@@ -19,7 +19,7 @@ use glasnost_sim::orders::Order;
 use glasnost_sim::rules::{Behaviour, FactoryKind, Kind};
 use glasnost_sim::world::{HouseId, Object, ObjectId, Target, World};
 
-use crate::scripted::{self, Plan, Role, Script, dist2, idle};
+use crate::scripted::{self, Plan, Role, Script, ThinkInput, dist2, idle};
 
 /// How the army fights once the truce ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,16 +79,29 @@ impl Knobs {
     };
 }
 
-pub(super) fn think(w: &World, h: HouseId, seed: u32, k: &Knobs) -> Vec<Order> {
+pub(super) fn think_input(
+    w: &World,
+    h: HouseId,
+    seed: u32,
+    k: &Knobs,
+    input: ThinkInput,
+) -> Vec<Order> {
     if !scripted::thinks_at(h, w.tick) {
         return Vec::new();
     }
     let script = Script::new(h, Plan::default());
+    script.begin_think_input(input);
+    let out = think_body(w, h, seed, k, &script);
+    script.end_think();
+    out
+}
+
+fn think_body(w: &World, h: HouseId, seed: u32, k: &Knobs, script: &Script) -> Vec<Order> {
     if !dm::preparing(w) {
         return match k.tactic {
-            Tactic::Hunt => super::baseline::hunt(w, &script),
-            Tactic::Together => together(w, &script, None),
-            Tactic::Patient(p) => patient(w, h, &script, p),
+            Tactic::Hunt => super::baseline::hunt(w, script),
+            Tactic::Together => together(w, script, None),
+            Tactic::Patient(p) => patient(w, h, script, p),
         };
     }
     let Some(seat) = dm::commander(w, h) else {
@@ -111,12 +124,12 @@ pub(super) fn think(w: &World, h: HouseId, seed: u32, k: &Knobs) -> Vec<Order> {
             .filter_map(|l| l.item.as_ref())
             .map(|i| i.owed)
             .sum::<i32>();
-    build(w, h, &script, &own, &mut cash, &mut out);
+    build(w, h, script, &own, &mut cash, &mut out);
 
     // A line is only useful if an affordable unit can get out in time.
     let can_train = |t: TypeRef, cash: i32, boost: Option<Boost>| {
         let steps = 1 + i32::from(boost.is_some_and(|b| b.kind() == t.kind));
-        crate::startable(w, h, t)
+        script.startable(w, t)
             && (1..=cash).contains(&production::price(w, h, t))
             && !scripted::spent_alone(w, t)
             && dm::in_roster(w, t)
@@ -193,7 +206,7 @@ pub(super) fn think(w: &World, h: HouseId, seed: u32, k: &Knobs) -> Vec<Order> {
         out.push(Order::Build { what: t });
     }
     if k.gather {
-        out.extend(gather(w, h, &script));
+        out.extend(gather(w, h, script));
     }
     out
 }
@@ -261,7 +274,7 @@ fn build(
             .filter(|&t| {
                 t.kind == Kind::Building
                     && scripted::role_of(w, t) == Some(role)
-                    && crate::startable(w, h, t)
+                    && script.startable(w, t)
                     && production::price(w, h, t) > 0
                     && script.place_cell(w, t).is_some()
             })
@@ -285,7 +298,8 @@ fn build(
 fn army(w: &World, script: &Script) -> Vec<ObjectId> {
     script
         .own(w)
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|&id| w.obj(id).is_some_and(|o| dm::fighter(w, o)))
         .collect()
 }
@@ -354,11 +368,33 @@ const BACK_LEAST: i64 = 16;
 /// half of it goes back.
 fn together(w: &World, script: &Script, held: Option<(CellXY, i64)>) -> Vec<Order> {
     let ours = army(w, script);
+    let targets = script.seen_enemies_where(w, |o| dm::fighter(w, o));
+    together_with(w, script, ours, targets, held)
+}
+
+fn together_with(
+    w: &World,
+    script: &Script,
+    ours: Vec<ObjectId>,
+    targets: Vec<(ObjectId, CellXY)>,
+    held: Option<(CellXY, i64)>,
+) -> Vec<Order> {
     let Some(mid) = centre(w, &ours) else {
         return Vec::new();
     };
     let from = held.map_or(mid, |(c, _)| c);
-    let targets = script.seen_enemies_where(w, |o| dm::fighter(w, o));
+    let in_zone: Vec<(ObjectId, CellXY)> = match held {
+        Some((at, r)) => targets
+            .into_iter()
+            .filter(|&(_, c)| dist2(at, c) <= r * r)
+            .collect(),
+        None => targets,
+    };
+    // Pre-sort once by idle priority `(dist2(from, p), p.x, p.y, id)` so each
+    // idle unit stops at the first target it can attack and reach (`id` order
+    // matches `targets` order, preserving exact `min_by_key` tie-breaking).
+    let mut idle_targets = in_zone.clone();
+    idle_targets.sort_unstable_by_key(|&(id, p)| (dist2(from, p), p.x, p.y, id));
     let mut out = Vec::new();
     let mut near = BTreeMap::new();
     let go = |actor, c| Order::Behaviour {
@@ -378,30 +414,35 @@ fn together(w: &World, script: &Script, held: Option<(CellXY, i64)>) -> Vec<Orde
             if let Some(Target::Cell(dest)) = o.dest
                 && o.target.is_none()
                 && o.beh.current == Some(Behaviour::Move)
-                && let Some(&(_, c)) = targets
-                    .iter()
-                    .filter(|&&(id, c)| {
-                        held.is_none_or(|(at, r)| dist2(at, c) <= r * r)
-                            && scripted::can_attack(w, actor, id)
-                            && script.reaches(w, actor, region, id, c)
-                    })
-                    .min_by_key(|&&(_, p)| (dist2(here, p), p.x, p.y))
-                && dist2(here, c) * TURN_FOR < dist2(here, dest)
             {
-                let c = script.reachable(w, actor, c, near.entry(c).or_default());
-                out.push(go(actor, c));
+                let limit = dist2(here, dest);
+                let mut best: Option<((i64, i32, i32), CellXY)> = None;
+                for &(id, p) in &in_zone {
+                    let d = dist2(here, p);
+                    if d * TURN_FOR >= limit {
+                        continue;
+                    }
+                    let key = (d, p.x, p.y);
+                    // `in_zone` is in `ObjectId` order, so strict `<` preserves
+                    // `min_by_key`'s first-in-order tie-breaking.
+                    if best.is_some_and(|(bk, _)| key >= bk) {
+                        continue;
+                    }
+                    if scripted::can_attack(w, actor, id) && script.reaches(w, actor, region, id, p)
+                    {
+                        best = Some((key, p));
+                    }
+                }
+                if let Some((_, c)) = best {
+                    let c = script.reachable(w, actor, c, near.entry(c).or_default());
+                    out.push(go(actor, c));
+                }
             }
             continue;
         }
-        if let Some(&(_, c)) = targets
-            .iter()
-            .filter(|&&(id, c)| {
-                held.is_none_or(|(at, r)| dist2(at, c) <= r * r)
-                    && scripted::can_attack(w, actor, id)
-                    && script.reaches(w, actor, region, id, c)
-            })
-            .min_by_key(|&&(_, p)| (dist2(from, p), p.x, p.y))
-        {
+        if let Some(&(_, c)) = idle_targets.iter().find(|&&(id, c)| {
+            scripted::can_attack(w, actor, id) && script.reaches(w, actor, region, id, c)
+        }) {
             let c = script.reachable(w, actor, c, near.entry(c).or_default());
             out.push(go(actor, c));
         } else if let Some((home, r)) = held
@@ -431,13 +472,15 @@ fn worth(w: &World, o: &Object) -> i64 {
 }
 
 fn patient(w: &World, h: HouseId, script: &Script, p: Patience) -> Vec<Order> {
-    let mine: i64 = army(w, script)
-        .into_iter()
-        .filter_map(|id| w.obj(id))
+    let ours = army(w, script);
+    let mine: i64 = ours
+        .iter()
+        .filter_map(|&id| w.obj(id))
         .map(|o| worth(w, o))
         .sum();
+    let targets = script.seen_enemies_where(w, |o| dm::fighter(w, o));
     let mut rivals: BTreeMap<u8, i64> = BTreeMap::new();
-    for (id, _) in script.seen_enemies_where(w, |o| dm::fighter(w, o)) {
+    for &(id, _) in &targets {
         if let Some(o) = w.obj(id)
             && let Some(owner) = o.owner
         {
@@ -449,10 +492,10 @@ fn patient(w: &World, h: HouseId, script: &Script, p: Patience) -> Vec<Order> {
     if mine * 10 >= strongest * p.ratio // nocite: the ratio is in tenths
         || late || w.tick >= dm::OVERTIME
     {
-        return together(w, script, None);
+        return together_with(w, script, ours, targets, None);
     }
-    match dm::commander(w, h).and_then(|c| c.home) {
-        Some(home) => together(w, script, Some((home, p.radius))),
-        None => together(w, script, None),
-    }
+    let held = dm::commander(w, h)
+        .and_then(|c| c.home)
+        .map(|home| (home, p.radius));
+    together_with(w, script, ours, targets, held)
 }

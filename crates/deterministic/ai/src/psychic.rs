@@ -102,6 +102,13 @@ pub(crate) fn reveal_cell(script: &Script, w: &World) -> Option<CellXY> {
     {
         return Some(c);
     }
+    if w.dummy_house(Some(script.house))
+        || (shroud::whole_map_revealed(w, script.house)
+            && !w.rules().econ.shroud.regrowth
+            && !w.rules().quirks.recover_keeps_pending)
+    {
+        return None;
+    }
     let near = |c: CellXY| {
         starts
             .iter()
@@ -109,13 +116,16 @@ pub(crate) fn reveal_cell(script: &Script, w: &World) -> Option<CellXY> {
             .min()
             .unwrap_or_else(|| dist2(home, c))
     };
-    w.cells
-        .grid
-        .iter()
-        .map(|(c, _)| c)
-        .filter(|c| c.x % LATTICE == 0 && c.y % LATTICE == 0)
-        .filter(|&c| w.cells.usable(c) && !shroud::explored(w, script.house, c))
-        .min_by_key(|&c| (near(c), c.y, c.x))
+    let mut best: Option<((i64, i32, i32), CellXY)> = None;
+    scripted::for_each_search_grid(w, LATTICE, |c| {
+        if w.cells.usable(c) && !shroud::explored(w, script.house, c) {
+            let key = (near(c), c.y, c.x);
+            if best.is_none_or(|(b, _)| key < b) {
+                best = Some((key, c));
+            }
+        }
+    });
+    best.map(|(_, c)| c)
 }
 
 /// The seen enemy units within [`GROUP`] cells of enemy `e` at `c`, of
@@ -144,7 +154,8 @@ impl Special {
     ) {
         let enemies: Vec<(ObjectId, CellXY)> = script
             .seen_enemies(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&(e, _)| w.obj(e).is_some_and(|o| o.kind != Kind::Building))
             .collect();
         if enemies.is_empty() {
@@ -240,7 +251,8 @@ mod tests {
     ) {
         let enemies: Vec<(ObjectId, CellXY)> = script
             .seen_enemies(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&(e, _)| w.obj(e).is_some_and(|o| o.kind != Kind::Building))
             .collect();
         if enemies.is_empty() {

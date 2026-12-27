@@ -14,10 +14,10 @@ use glasnost_map::CellXY;
 use glasnost_num::F64;
 use glasnost_num::geom::isqrt;
 use glasnost_sim::combat::data::SLOTS;
-use glasnost_sim::combat::{range, veterancy, weapon};
+use glasnost_sim::combat::{check, range, veterancy, weapon};
 use glasnost_sim::rules::Kind;
 use glasnost_sim::structures::{bunker, garrison};
-use glasnost_sim::world::{ObjectId, Pos, World};
+use glasnost_sim::world::{ObjectId, Pos, Target, World};
 
 /// The magnitude past which a range, a bonus or a distance takes no bound.
 // nocite: design: perf (#541) a sanity limit: no wrap can happen below it
@@ -62,6 +62,26 @@ pub(crate) fn root_lower(n: u64) -> i64 {
     s - s / 1024 - 4
 }
 
+/// Upper bound on the S-0307 F2 elevation bonus for a target at `target_level`,
+/// returning `None` when the intermediate sum could wrap `2^31` (caller must
+/// treat the target as conservatively reachable).
+fn elevation_bound(b: &Bound, target_level: i32) -> Option<i64> {
+    let Some(e2) = b.e2 else {
+        return Some(0);
+    };
+    // spec: S-0307 F2 (Δh = max(0, λ_A − λ_T)); Terms (an elevation level is at most the height level plus 4, and at least the height level)
+    let dh = (b.level + 4 - target_level).max(0);
+    // spec: S-0307 F2 (a height level is 104 leptons)
+    let h = 104 * i64::from(dh);
+    // spec: S-0307 F2 (σ = w(E₂² + (104 Δh)²): no wrap below 2³¹)
+    if e2 * e2 + h * h >= 1 << 31 {
+        return None;
+    }
+    // E₁ = ⌊r(σ)⌋ ≤ √σ + 1 ≤ |E₂| + h + 1 (to nearest, n may round up by one part in 2²³).
+    // nocite: design: perf (#541) a margin of 2 over that bound
+    Some(e2 + h + 2)
+}
+
 impl Reach {
     /// The bound of unit `id` in the world as it stands.
     pub(crate) fn of(w: &World, id: ObjectId) -> Reach {
@@ -81,21 +101,8 @@ impl Reach {
         if gx > BIG || gy > BIG {
             return true;
         }
-        let e = match b.e2 {
-            None => 0,
-            Some(e2) => {
-                // spec: S-0307 F2 (Δh = max(0, λ_A − λ_T)); Terms (an elevation level is at most the height level plus 4, and at least the height level)
-                let dh = (b.level + 4 - plain_level(w, m.cell())).max(0);
-                // spec: S-0307 F2 (a height level is 104 leptons)
-                let h = 104 * i64::from(dh);
-                // spec: S-0307 F2 (σ = w(E₂² + (104 Δh)²): no wrap below 2³¹)
-                if e2 * e2 + h * h >= 1 << 31 {
-                    return true;
-                }
-                // E₁ = ⌊r(σ)⌋ ≤ √σ + 1 ≤ |E₂| + h + 1 (to nearest, n may round up by one part in 2²³).
-                // nocite: design: perf (#541) a margin of 2 over that bound
-                e2 + h + 2
-            }
+        let Some(e) = elevation_bound(b, plain_level(w, m.cell())) else {
+            return true;
         };
         let (fw, fh) = (i64::from(o.foundation.0), i64::from(o.foundation.1));
         let beta = if o.kind == Kind::Building {
@@ -109,6 +116,176 @@ impl Reach {
         };
         // spec: S-0307 claim 9 (out when ⌊r⌋ > R + E₁ + β, not arcing; when the planar ⌊r⌋ > R + E₂, arcing; the 3-D distance is never below the planar one)
         root_lower((gx * gx + gy * gy) as u64) <= b.rr + e + beta
+    }
+
+    /// Exact [`Reach::may`] test against a precomputed [`TargetEntry`],
+    /// avoiding repeated `w.obj` / `reference_point` / `plain_level` lookups.
+    fn may_entry(&self, entry: &TargetEntry) -> bool {
+        let Some(b) = &self.0 else { return true };
+        // spec: S-0307 claim 8 (a) (S moves at most to its cell's centre: under one cell's width, 256 leptons, on each axis)
+        let gap = |a: i64, c: i64| ((a - c).abs() - 256).max(0);
+        let (gx, gy) = (
+            gap(i64::from(b.at.x), entry.mx),
+            gap(i64::from(b.at.y), entry.my),
+        );
+        if gx > BIG || gy > BIG {
+            return true;
+        }
+        let Some(e) = elevation_bound(b, entry.level) else {
+            return true;
+        };
+        root_lower((gx * gx + gy * gy) as u64) <= b.rr + e + entry.beta
+    }
+}
+
+/// Combined `approach::in_range(w, id, Target::Object(e)) && scripted::can_attack(w, id, e)`
+/// running `weapon::would_use` once instead of twice.
+pub(crate) fn in_range_and_can_attack(w: &World, id: ObjectId, e: ObjectId) -> bool {
+    let t = Some(Target::Object(e));
+    let (slot, wp) = weapon::would_use(w, id, t);
+    wp.is_some()
+        && range::in_range(w, id, wp, t, None)
+        && !matches!(
+            check::check_lasting(w, id, t, slot),
+            check::Answer::Illegal | check::Answer::Impossible
+        )
+}
+
+/// One precomputed target record inside [`TargetReach`].
+struct TargetEntry {
+    idx: usize,
+    id: ObjectId,
+    cell: CellXY,
+    mx: i64,
+    my: i64,
+    level: i32,
+    beta: i64,
+}
+
+/// X-sorted spatial index over a slice of `(ObjectId, CellXY)` targets,
+/// precomputing each target's reference point, height level and building
+/// radius `beta` once for all units in a loop.
+///
+/// Conservatively yields every target for which [`Reach::may`] returns `true`.
+pub(crate) struct TargetReach {
+    entries: Vec<TargetEntry>,
+    unbounded: Vec<(usize, ObjectId, CellXY)>,
+    max_beta: i64,
+    min_level: i32,
+}
+
+impl TargetReach {
+    /// Builds the spatial index for `targets` (preserving each item's original
+    /// slice index `idx` for score-table lookups).
+    pub(crate) fn new(w: &World, targets: &[(ObjectId, CellXY)]) -> Self {
+        let mut entries = Vec::with_capacity(targets.len());
+        let mut unbounded = Vec::new();
+        let mut max_beta = 0i64;
+        let mut min_level = i32::MAX;
+        for (idx, &(id, cell)) in targets.iter().enumerate() {
+            let Some(o) = w.obj(id) else {
+                // Missing objects return `true` from `Reach::may`.
+                unbounded.push((idx, id, cell));
+                continue;
+            };
+            let m = w.reference_point(id);
+            let (mx, my) = (i64::from(m.x), i64::from(m.y));
+            if mx.abs() > BIG || my.abs() > BIG {
+                unbounded.push((idx, id, cell));
+                continue;
+            }
+            let beta = if o.kind == Kind::Building {
+                let (fw, fh) = (i64::from(o.foundation.0), i64::from(o.foundation.1));
+                if fw.abs() > CELLS || fh.abs() > CELLS {
+                    unbounded.push((idx, id, cell));
+                    continue;
+                }
+                // spec: S-0307 claim 9 and Constants (β = 64 (W + H) for a building target)
+                (64 * (fw + fh)).max(0)
+            } else {
+                0
+            };
+            let level = plain_level(w, m.cell());
+            max_beta = max_beta.max(beta);
+            min_level = min_level.min(level);
+            entries.push(TargetEntry {
+                idx,
+                id,
+                cell,
+                mx,
+                my,
+                level,
+                beta,
+            });
+        }
+        entries.sort_unstable_by_key(|e| (e.mx, e.idx));
+        Self {
+            entries,
+            unbounded,
+            max_beta,
+            min_level,
+        }
+    }
+
+    /// Returns the conservative `entries` sub-slice that can pass `reach.may`.
+    fn x_slice(&self, reach: &Reach) -> &[TargetEntry] {
+        let Some(b) = &reach.0 else {
+            return &self.entries;
+        };
+        if self.entries.is_empty() {
+            return &[];
+        }
+        let bx = i64::from(b.at.x);
+        let by = i64::from(b.at.y);
+        if bx.abs() > BIG || by.abs() > BIG {
+            return &self.entries;
+        }
+        let Some(e_max) = elevation_bound(b, self.min_level) else {
+            return &self.entries;
+        };
+        let limit = (b.rr + e_max + self.max_beta).max(0);
+        // Conservative lepton span over `root_lower`'s error and the 256-lepton
+        // cell-centre shift in `Reach::may`.
+        // nocite: design: perf (conservative x-window bound matching `Reach::may`)
+        let x_span = limit + limit / 512 + 256 + 16;
+        if x_span > BIG {
+            return &self.entries;
+        }
+        let lo = self.entries.partition_point(|e| e.mx < bx - x_span);
+        let hi = self.entries.partition_point(|e| e.mx <= bx + x_span);
+        &self.entries[lo..hi]
+    }
+
+    /// Invokes `f(idx, id, cell)` on every target that passes `reach.may`.
+    pub(crate) fn for_each_candidate(
+        &self,
+        reach: &Reach,
+        mut f: impl FnMut(usize, ObjectId, CellXY),
+    ) {
+        for e in self.x_slice(reach) {
+            if reach.may_entry(e) {
+                f(e.idx, e.id, e.cell);
+            }
+        }
+        for &(idx, id, cell) in &self.unbounded {
+            f(idx, id, cell);
+        }
+    }
+
+    /// Returns whether any target passing `reach.may` satisfies `pred`.
+    pub(crate) fn any_candidate(
+        &self,
+        reach: &Reach,
+        mut pred: impl FnMut(usize, ObjectId, CellXY) -> bool,
+    ) -> bool {
+        for e in self.x_slice(reach) {
+            if reach.may_entry(e) && pred(e.idx, e.id, e.cell) {
+                return true;
+            }
+        }
+        self.unbounded
+            .iter()
+            .any(|&(idx, id, cell)| pred(idx, id, cell))
     }
 }
 
@@ -313,5 +490,50 @@ mod tests {
             passed > 0 && sifted > checked / 4,
             "{checked} {passed} {sifted}"
         );
+    }
+
+    /// `TargetReach` yields the exact same candidate set as `Reach::may`, and
+    /// `in_range_and_can_attack` matches `approach::in_range && scripted::can_attack`.
+    #[test]
+    fn target_reach_index_matches_linear_may_and_combined_attack() {
+        let r = ruleset("5", false, (1, "0.5", "2.0"));
+        let mut w = testkit::game_with(&r, 32, 1);
+        let a = spawn(&mut w, Kind::Vehicle, "CART", 0, testkit::mid(32, 0, 0), 0);
+        let mut targets = Vec::new();
+        // nocite: test data of our own (ring of enemy units and buildings around attacker)
+        for dy in [-12, -5, -2, 0, 3, 7, 13] {
+            for dx in [-11, -4, 0, 2, 6, 12] {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let c = testkit::mid(32, dx, dy);
+                let (kind, name) = if (dx + dy).rem_euclid(3) == 0 {
+                    (Kind::Building, "TOWER")
+                } else {
+                    (Kind::Vehicle, "BUGGY")
+                };
+                let id = spawn(&mut w, kind, name, 1, c, 0);
+                targets.push((id, c));
+            }
+        }
+        let reach = Reach::of(&w, a);
+        let index = TargetReach::new(&w, &targets);
+        let mut indexed: Vec<ObjectId> = Vec::new();
+        index.for_each_candidate(&reach, |_, id, _| indexed.push(id));
+        indexed.sort();
+        let mut linear: Vec<ObjectId> = targets
+            .iter()
+            .copied()
+            .filter(|&(id, _)| reach.may(&w, id))
+            .map(|(id, _)| id)
+            .collect();
+        linear.sort();
+        assert_eq!(indexed, linear);
+        assert!(!indexed.is_empty() && indexed.len() < targets.len());
+        for &(id, _) in &targets {
+            let want = glasnost_sim::approach::in_range(&w, a, Target::Object(id))
+                && crate::scripted::can_attack(&w, a, id);
+            assert_eq!(in_range_and_can_attack(&w, a, id), want, "{id:?}");
+        }
     }
 }

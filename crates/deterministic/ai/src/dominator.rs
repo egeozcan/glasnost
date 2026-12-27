@@ -106,28 +106,9 @@ impl Blast {
     }
 }
 
-/// The value of the objects of `owners` that an area hit of `amount` with
-/// `warhead` at `blast` is expected to destroy (infantry only with
-/// `infantry`): each object of the blast's layer within the warhead's spread radius loses the part
-/// of its value that the falloff and versus step takes of its strength
-/// (S-0303 F1, S-0302 F3), and all of it when that is at least its health. An estimate a person makes
-/// from the blast's size and what stands in it; the defences and the
-/// height of each object are left out.
-pub(crate) fn blast_loss(
-    w: &World,
-    owners: &[HouseId],
-    blast: Blast,
-    amount: i32,
-    warhead: Option<glasnost_sim::combat::data::WarheadId>,
-    infantry: bool,
-) -> i64 {
-    blast_value(w, blast, amount, warhead, |o| {
-        o.owner.is_some_and(|x| owners.contains(&x)) && (infantry || o.kind != Kind::Infantry)
-    })
-}
-
 /// The value of the objects passing `count` that an area hit of `amount`
-/// with `warhead` at `blast` is expected to destroy (see [`blast_loss`]).
+/// with `warhead` at `blast` is expected to destroy.
+#[cfg(test)]
 pub(crate) fn blast_value(
     w: &World,
     blast: Blast,
@@ -149,8 +130,19 @@ pub(crate) fn blast_value(
     )
 }
 
+/// The value object `o` loses to area hit damage `dmg` ([`blast_value`]'s term).
+pub(crate) fn object_loss(w: &World, o: &Object, dmg: i32) -> i64 {
+    if dmg >= o.health {
+        // Destroyed: its whole value.
+        return value(w, o);
+    }
+    let strength = glasnost_sim::combat::damage::strength(w, o.id).max(1);
+    value(w, o) * i64::from(dmg.max(0)) / i64::from(strength)
+}
+
 /// The value of `objects` that `hit` at `blast` is expected to destroy
 /// ([`blast_value`]'s sum).
+#[cfg(test)]
 fn hit_value<'o>(
     w: &World,
     blast: Blast,
@@ -160,21 +152,146 @@ fn hit_value<'o>(
     objects
         .filter_map(|o| {
             let dmg = hit.on(w, blast, o)?;
-            if dmg >= o.health {
-                // Destroyed: its whole value.
-                return Some(value(w, o));
-            }
-            let strength = glasnost_sim::combat::damage::strength(w, o.id).max(1);
-            Some(value(w, o) * i64::from(dmg.max(0)) / i64::from(strength))
+            Some(object_loss(w, o, dmg))
         })
         .sum()
+}
+
+/// Magnitude past which a blast coordinate, radius or foundation span falls
+/// back to an unpruned scan (never risks integer wrap).
+// nocite: design: perf (conservative spatial-index bound; never misses a hit)
+const BLAST_BIG: i64 = 1 << 24;
+// nocite: design: perf (building foundation cell bound for spatial-index pruning)
+const BLAST_MAX_FOUNDATION: i32 = 1024;
+// nocite: design: perf (building cell coordinate bound for spatial-index pruning)
+const BLAST_MAX_CELL: i32 = 1 << 16;
+
+/// One spatially indexed object for repeated area-damage queries at different
+/// candidate blast points.
+struct BlastEntry<'w> {
+    min_x: i64,
+    max_x: i64,
+    min_y: i64,
+    max_y: i64,
+    obj: &'w Object,
+}
+
+/// X-sorted bounding-box index over blast candidate objects, with a fallback
+/// list for objects whose coordinates or foundation exceed safe bounds.
+/// Conservatively yields every object for which [`hit_within`] can return
+/// `Some(_)`.
+pub(crate) struct BlastIndex<'w> {
+    entries: Vec<BlastEntry<'w>>,
+    max_width: i64,
+    unbounded: Vec<&'w Object>,
+}
+
+impl<'w> BlastIndex<'w> {
+    /// Indexes `objects` (already filtered to on-map, live, non-terrain, non-air).
+    pub(crate) fn new(w: &'w World, objects: impl Iterator<Item = &'w Object>) -> Self {
+        let mut entries = Vec::new();
+        let mut unbounded = Vec::new();
+        let mut max_width: i64 = 0;
+        for o in objects {
+            if o.kind == Kind::Building {
+                let (fw, fh) = o.foundation;
+                if fw <= 0 || fh <= 0 {
+                    // Empty foundation -> `area::object_distances` is empty.
+                    continue;
+                }
+                let tl = o.pos.cell();
+                if fw > BLAST_MAX_FOUNDATION
+                    || fh > BLAST_MAX_FOUNDATION
+                    || tl.x.abs() > BLAST_MAX_CELL
+                    || tl.y.abs() > BLAST_MAX_CELL
+                {
+                    unbounded.push(o);
+                    continue;
+                }
+                // spec: S-0303 claim 1 (cell centre in leptons: 256*c + 128)
+                let min_x = i64::from(tl.x) * 256 + 128; // spec: S-0303 claim 1
+                let max_x = i64::from(tl.x + fw - 1) * 256 + 128; // spec: S-0303 claim 1
+                let min_y = i64::from(tl.y) * 256 + 128; // spec: S-0303 claim 1
+                let max_y = i64::from(tl.y + fh - 1) * 256 + 128; // spec: S-0303 claim 1
+                max_width = max_width.max(max_x - min_x);
+                entries.push(BlastEntry {
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                    obj: o,
+                });
+            } else {
+                let q = w.reference_point(o.id);
+                if i64::from(q.x).abs() > BLAST_BIG || i64::from(q.y).abs() > BLAST_BIG {
+                    unbounded.push(o);
+                    continue;
+                }
+                let (x, y) = (i64::from(q.x), i64::from(q.y));
+                entries.push(BlastEntry {
+                    min_x: x,
+                    max_x: x,
+                    min_y: y,
+                    max_y: y,
+                    obj: o,
+                });
+            }
+        }
+        entries.sort_unstable_by_key(|e| (e.min_x, e.obj.id));
+        Self {
+            entries,
+            max_width,
+            unbounded,
+        }
+    }
+
+    /// Invokes `f` on every indexed object in `blast.layer` that could lie
+    /// within spread radius `r` of `blast.at`.
+    pub(crate) fn query(&self, blast: Blast, r: i32, mut f: impl FnMut(&'w Object)) {
+        let bx = i64::from(blast.at.x);
+        let by = i64::from(blast.at.y);
+        let r64 = i64::from(r);
+        if !(0..=BLAST_BIG).contains(&r64) || bx.abs() > BLAST_BIG || by.abs() > BLAST_BIG {
+            for e in &self.entries {
+                if e.obj.layer == blast.layer {
+                    f(e.obj);
+                }
+            }
+            for &o in &self.unbounded {
+                if o.layer == blast.layer {
+                    f(o);
+                }
+            }
+            return;
+        }
+        // Conservative margin covering both table-root error (`sqrt(n)/8192 + 2`)
+        // and the `c == centre` cell half-width (128 leptons).
+        // nocite: design: perf (conservative margin over root error and cell half-width)
+        let margin = r64 + r64 / 512 + 256;
+        let x_lo = bx - margin;
+        let x_hi = bx + margin;
+        let y_lo = by - margin;
+        let y_hi = by + margin;
+        let hi = self.entries.partition_point(|e| e.min_x <= x_hi);
+        let lo = self.entries[..hi].partition_point(|e| e.min_x < x_lo - self.max_width);
+        for e in &self.entries[lo..hi] {
+            if e.obj.layer == blast.layer && e.max_x >= x_lo && e.min_y <= y_hi && e.max_y >= y_lo {
+                f(e.obj);
+            }
+        }
+        for &o in &self.unbounded {
+            if o.layer == blast.layer {
+                f(o);
+            }
+        }
+    }
 }
 
 /// An area hit of `amount` with `warhead`, with the warhead's spread radius
 /// R (S-0303 F1) found once for all the objects it is tried on (design: own
 /// AI, #55: finding R for every object was most of the aim's time).
 #[derive(Clone, Copy)]
-struct Hit {
+pub(crate) struct Hit {
     amount: i32,
     warhead: glasnost_sim::combat::data::WarheadId,
     r: i32,
@@ -182,7 +299,7 @@ struct Hit {
 
 impl Hit {
     /// The hit, or none with no warhead or no damage (it hurts nothing).
-    fn of(
+    pub(crate) fn of(
         w: &World,
         amount: i32,
         warhead: Option<glasnost_sim::combat::data::WarheadId>,
@@ -199,9 +316,14 @@ impl Hit {
         })
     }
 
+    /// The spread radius R of the hit.
+    pub(crate) fn r(self) -> i32 {
+        self.r
+    }
+
     /// The damage the hit at `blast` is expected to deal to `o` (see
     /// [`hit_within`]).
-    fn on(self, w: &World, blast: Blast, o: &Object) -> Option<i32> {
+    pub(crate) fn on(self, w: &World, blast: Blast, o: &Object) -> Option<i32> {
         hit_within(w, blast, self.amount, self.warhead, self.r, o)
     }
 }
@@ -225,19 +347,16 @@ fn hit_within(
     }
     let p = blast.at;
     // spec: S-0303 claims 7, 8 and 10 (the distance of each hit) and claim 3 (only within R)
-    let hits: Vec<i32> = glasnost_sim::combat::area::object_distances(w, p, o.id)
-        .into_iter()
-        .filter(|&d| d <= r)
-        .collect();
-    if hits.is_empty() {
-        return None;
-    }
     // spec: S-0302 claims 5 and 6 (the defended and modified amount of each hit)
-    Some(
-        hits.into_iter()
-            .map(|d| glasnost_sim::combat::damage::hit_estimate(w, o.id, amount, h, d))
-            .sum(),
-    )
+    let mut sum = 0i32;
+    let mut any = false;
+    for d in glasnost_sim::combat::area::object_distances(w, p, o.id) {
+        if d <= r {
+            any = true;
+            sum += glasnost_sim::combat::damage::hit_estimate(w, o.id, amount, h, d);
+        }
+    }
+    any.then_some(sum)
 }
 
 /// What a launch at `c` is worth to `house`: the value of the seen enemy
@@ -260,11 +379,26 @@ fn worth(
     // The allied objects the sweep takes: counted whole, not again by the damage.
     let mut ally_taken: BTreeSet<ObjectId> = BTreeSet::new();
     let blast = Blast::ground(w, c);
-    let wrecks = wrecks(w, aim, blast);
+    // Single spatial pass over nearby objects: computes hits and whether any
+    // object is expected to be destroyed (`wrecks`) once instead of 3 full scans.
+    let mut hits: Vec<(&Object, i32)> = Vec::new();
+    let mut wrecks = false;
+    if let Some(hit) = aim.hit {
+        aim.index.query(blast, hit.r, |o| {
+            if let Some(dmg) = hit.on(w, blast, o) {
+                if dmg >= o.health {
+                    wrecks = true;
+                }
+                hits.push((o, dmg));
+            }
+        });
+    }
     for id in taken {
         let Some(o) = w.obj(id) else { continue };
         if takeable.contains(&id) {
-            let hit = aim.hit.and_then(|h| h.on(w, blast, o));
+            // Every takeable object that `hit.on` can hit is in `seen` on the
+            // ground layer and not in air, so it is already present in `hits`.
+            let hit = hits.iter().find(|&&(ho, _)| ho.id == id).map(|&(_, d)| d);
             // spec: S-0303 claim 11 (a death weapon a hit sets off runs in the middle of the detonation's hits)
             let chained = wrecks && hit.is_some();
             if chained || hit.is_some_and(|x| x >= o.health) {
@@ -287,24 +421,28 @@ fn worth(
             ally_taken.insert(id);
         }
     }
-    // spec: S-0612 claim 14 (own objects change no owner) and claim 9 (the area damage, of the imported amount and warhead)
-    // design: own AI (#33): the damage to the allies' objects the sweep does not take is loss too, as the mutator counts it
-    loss += aim.value(w, blast, |o| {
-        o.owner
+    for (o, dmg) in hits {
+        let part = object_loss(w, o, dmg);
+        // spec: S-0612 claim 14 (own objects change no owner) and claim 9 (the area damage, of the imported amount and warhead)
+        // design: own AI (#33): the damage to the allies' objects the sweep does not take is loss too, as the mutator counts it
+        if o.owner
             .is_some_and(|x| x == house || (me.allied_with(x) && !ally_taken.contains(&o.id)))
-    });
-    // spec: S-0612 claims 9 and 10 (the area damage hurts the seen enemy objects that are not taken: buildings, which are never taken (claim 13), units the takeover tests refuse, and takeable units it destroys)
-    gain += aim.value(w, blast, |o| {
-        seen.contains(&o.id) && (!takeable.contains(&o.id) || destroyed.contains(&o.id))
-    });
+        {
+            loss += part;
+        }
+        // spec: S-0612 claims 9 and 10 (the area damage hurts the seen enemy objects that are not taken: buildings, which are never taken (claim 13), units the takeover tests refuse, and takeable units it destroys)
+        if seen.contains(&o.id) && (!takeable.contains(&o.id) || destroyed.contains(&o.id)) {
+            gain += part;
+        }
+    }
     (gain, loss, n)
 }
 
 /// What the aim of one search reads once for all its cells (design: own
 /// AI, #55: three scans of every object a cell, each finding the
 /// warhead's spread radius again for every object, were most of the aim's
-/// time): the dominator's area hit, and the objects whose damage the aim
-/// counts.
+/// time): the dominator's area hit, and the spatially indexed objects whose
+/// damage the aim counts.
 struct Aim<'w> {
     house: HouseId,
     /// The dominator's area hit (S-0612 claim 9), none when it hurts
@@ -312,9 +450,9 @@ struct Aim<'w> {
     hit: Option<Hit>,
     /// The objects in play, not terrain, on the ground layer of the blast
     /// ([`Blast::ground`]) and not in the air, that are the house's, its
-    /// allies' or seen enemies (`seen`): every object [`wrecks`] and
-    /// [`worth`]'s damage count can hurt.
-    objects: Vec<&'w Object>,
+    /// allies' or seen enemies (`seen`), indexed by x-interval for fast
+    /// per-cell queries.
+    index: BlastIndex<'w>,
 }
 
 impl<'w> Aim<'w> {
@@ -323,55 +461,41 @@ impl<'w> Aim<'w> {
         let me = &w.houses[usize::from(house.0)];
         let d = &w.rules().superweapons.domination;
         let hit = Hit::of(w, d.damage, d.warhead);
-        let objects = if hit.is_some() {
-            w.objects
-                .values()
-                .filter(|o| o.on_map && o.health > 0 && o.kind != Kind::Terrain)
-                .filter(|o| {
-                    seen.contains(&o.id) || o.owner.is_some_and(|x| x == house || me.allied_with(x))
-                })
-                // spec: S-0303 claim 4 and S-0612 claim 9 (the dominator's blast hits the ground layer and no flying object)
-                .filter(|o| {
-                    o.layer == Layer::Ground && !glasnost_sim::combat::weapon::in_air(w, o.id)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Aim {
-            house,
-            hit,
-            objects,
-        }
-    }
-
-    /// [`blast_value`] of the aim's hit at `blast` over its objects that
-    /// pass `count`.
-    fn value(&self, w: &World, blast: Blast, count: impl Fn(&Object) -> bool) -> i64 {
-        self.hit.map_or(0, |hit| {
-            hit_value(
+        let index = if hit.is_some() {
+            BlastIndex::new(
                 w,
-                blast,
-                hit,
-                self.objects.iter().copied().filter(|o| count(o)),
+                w.objects
+                    .values()
+                    .filter(|o| o.on_map && o.health > 0 && o.kind != Kind::Terrain)
+                    .filter(|o| {
+                        seen.contains(&o.id)
+                            || o.owner.is_some_and(|x| x == house || me.allied_with(x))
+                    })
+                    // spec: S-0303 claim 4 and S-0612 claim 9 (the dominator's blast hits the ground layer and no flying object)
+                    .filter(|o| {
+                        o.layer == Layer::Ground && !glasnost_sim::combat::weapon::in_air(w, o.id)
+                    }),
             )
-        })
+        } else {
+            BlastIndex::new(w, std::iter::empty())
+        };
+        Aim { house, hit, index }
     }
 }
 
-/// Whether the area damage of a launch at `c` is expected to destroy any
-/// object the house sees (its own, its allies' or a seen enemy's). A
-/// destroyed object's death weapon goes off in the middle of the
-/// detonation (S-0303 claim 11), so the aim does not count on taking a
-/// unit inside the blast then: in the stock lane (M8 step B3) units the
-/// estimate spared were destroyed that way. `blast` is the launch's
-/// ([`Blast::ground`] at `c`), and the objects are the aim's.
-fn wrecks(w: &World, aim: &Aim, blast: Blast) -> bool {
-    aim.hit.is_some_and(|hit| {
-        aim.objects
-            .iter()
-            .any(|o| hit.on(w, blast, o).is_some_and(|x| x >= o.health))
-    })
+/// The seen enemy units from `seen` that a launch could take: not buildings
+/// (S-0612 claim 13), passing `glasnost_sim::mind::dominable`, and standing
+/// still ([`standing`]).
+fn takeable_from(w: &World, seen: &BTreeSet<ObjectId>) -> BTreeSet<ObjectId> {
+    seen.iter()
+        .copied()
+        .filter_map(|id| w.obj(id))
+        // spec: S-0612 claim 13 (a building is never taken)
+        .filter(|o| {
+            o.kind != Kind::Building && o.dest.is_none() && glasnost_sim::mind::dominable(w, o.id)
+        })
+        .map(|o| o.id)
+        .collect()
 }
 
 /// The seen enemy units a launch could take: not buildings (S-0612
@@ -390,8 +514,8 @@ fn takeable(script: &Script, w: &World, spent: &[ObjectId]) -> BTreeSet<ObjectId
 fn dominable(script: &Script, w: &World, spent: &[ObjectId]) -> BTreeSet<ObjectId> {
     script
         .seen_enemies(w)
-        .into_iter()
-        .filter_map(|(id, _)| w.obj(id))
+        .iter()
+        .filter_map(|&(id, _)| w.obj(id))
         // spec: S-0612 claim 13 (a building is never taken)
         .filter(|o| o.kind != Kind::Building && !spent.contains(&o.id))
         .filter(|o| glasnost_sim::mind::dominable(w, o.id))
@@ -412,15 +536,22 @@ fn standing(w: &World, id: ObjectId) -> bool {
 /// least one enemy unit beats every cell that takes none (the damage
 /// alone).
 fn best(script: &Script, w: &World, spent: &[ObjectId]) -> Option<(CellXY, i64, i64, usize)> {
-    best_take(script, w, spent).or_else(|| best_damage(script, w, spent))
+    let seen = seen(script, w, spent);
+    if seen.is_empty() {
+        return None;
+    }
+    let takeable = takeable_from(w, &seen);
+    let aim = Aim::new(w, script.house, &seen);
+    best_take_with(script, w, &aim, &takeable, &seen)
+        .or_else(|| best_damage_with(w, &aim, &takeable, &seen))
 }
 
 /// The seen enemy objects, less `spent`.
 fn seen(script: &Script, w: &World, spent: &[ObjectId]) -> BTreeSet<ObjectId> {
     script
         .seen_enemies(w)
-        .into_iter()
-        .map(|(id, _)| id)
+        .iter()
+        .map(|&(id, _)| id)
         .filter(|id| !spent.contains(id))
         .collect()
 }
@@ -429,8 +560,8 @@ fn seen(script: &Script, w: &World, spent: &[ObjectId]) -> BTreeSet<ObjectId> {
 /// a tie, among those whose gain is larger than their loss and that take
 /// at least `min` enemy units.
 fn pick(
-    script: &Script,
     w: &World,
+    aim: &Aim,
     cands: Vec<CellXY>,
     takeable: &BTreeSet<ObjectId>,
     seen: &BTreeSet<ObjectId>,
@@ -439,11 +570,10 @@ fn pick(
     if cands.is_empty() {
         return None;
     }
-    let aim = Aim::new(w, script.house, seen);
     cands
         .into_iter()
         .map(|c| {
-            let (gain, loss, n) = worth(w, &aim, c, takeable, seen);
+            let (gain, loss, n) = worth(w, aim, c, takeable, seen);
             (c, gain, loss, n)
         })
         .filter(|&(_, gain, loss, n)| gain > loss && n >= min)
@@ -451,15 +581,17 @@ fn pick(
 }
 
 /// The best cell whose sweep takes at least one seen enemy unit, among the
-/// explored cells from which the sweep reaches a seen takeable unit (a
-/// person aims anywhere it has seen, and the house's shroud is all it
-/// knows of the map).
-fn best_take(script: &Script, w: &World, spent: &[ObjectId]) -> Option<(CellXY, i64, i64, usize)> {
-    let takeable = takeable(script, w, spent);
+/// explored cells from which the sweep reaches a seen takeable unit.
+fn best_take_with(
+    script: &Script,
+    w: &World,
+    aim: &Aim,
+    takeable: &BTreeSet<ObjectId>,
+    seen: &BTreeSet<ObjectId>,
+) -> Option<(CellXY, i64, i64, usize)> {
     if takeable.is_empty() {
         return None;
     }
-    let seen = seen(script, w, spent);
     let mut cands: Vec<CellXY> = takeable
         .iter()
         .filter_map(|&id| w.obj(id))
@@ -470,18 +602,17 @@ fn best_take(script: &Script, w: &World, spent: &[ObjectId]) -> Option<(CellXY, 
         .collect();
     cands.sort_by_key(|c| (c.y, c.x));
     cands.dedup();
-    pick(script, w, cands, &takeable, &seen, 1)
+    pick(w, aim, cands, takeable, seen, 1)
 }
 
 /// The best cell for the area damage alone, among the cells of the seen
 /// enemy objects.
-fn best_damage(
-    script: &Script,
+fn best_damage_with(
     w: &World,
-    spent: &[ObjectId],
+    aim: &Aim,
+    takeable: &BTreeSet<ObjectId>,
+    seen: &BTreeSet<ObjectId>,
 ) -> Option<(CellXY, i64, i64, usize)> {
-    let takeable = takeable(script, w, spent);
-    let seen = seen(script, w, spent);
     let mut cands: Vec<CellXY> = seen
         .iter()
         .filter_map(|&id| w.obj(id))
@@ -489,7 +620,7 @@ fn best_damage(
         .collect();
     cands.sort_by_key(|c| (c.y, c.x));
     cands.dedup();
-    pick(script, w, cands, &takeable, &seen, 0)
+    pick(w, aim, cands, takeable, seen, 0)
 }
 
 /// Whether record `sw` of `house` has been ready for less than
@@ -523,13 +654,23 @@ pub(crate) fn dominate_cell(
     if glasnost_sim::domination::in_force(w) {
         return None;
     }
-    if let Some((c, ..)) = best_take(script, w, spent) {
-        return Some(c);
+    let seen = seen(script, w, spent);
+    if seen.is_empty() {
+        return None;
+    }
+    let takeable = takeable_from(w, &seen);
+    let mut aim: Option<Aim<'_>> = None;
+    if !takeable.is_empty() {
+        let a = aim.get_or_insert_with(|| Aim::new(w, script.house, &seen));
+        if let Some((c, ..)) = best_take_with(script, w, a, &takeable, &seen) {
+            return Some(c);
+        }
     }
     if holding(w, script.house, sw) {
         return None;
     }
-    best_damage(script, w, spent).map(|(c, ..)| c)
+    let a = aim.get_or_insert_with(|| Aim::new(w, script.house, &seen));
+    best_damage_with(w, a, &takeable, &seen).map(|(c, ..)| c)
 }
 
 /// What the lane's dominator probe reports for a house.
@@ -560,8 +701,8 @@ pub fn probe(w: &World, house: HouseId) -> Probe {
     let script = Script::new(house, crate::brain::default_plan());
     let seen: Vec<&Object> = script
         .seen_enemies(w)
-        .into_iter()
-        .filter_map(|(id, _)| w.obj(id))
+        .iter()
+        .filter_map(|&(id, _)| w.obj(id))
         .collect();
     let units: Vec<&&Object> = seen.iter().filter(|o| o.kind != Kind::Building).collect();
     let refused = units

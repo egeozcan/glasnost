@@ -202,8 +202,8 @@ fn slots_hit_air(w: &World, t: TypeRef, armour: usize, elite: bool) -> bool {
 pub fn drainers_in_air(script: &Script, w: &World) -> Vec<(ObjectId, usize)> {
     script
         .seen_enemies(w)
-        .into_iter()
-        .map(|(id, _)| id)
+        .iter()
+        .map(|&(id, _)| id)
         .filter(|&id| is_drainer(w, id) && weapon::airborne_by_height(w, id))
         .filter_map(|id| veterancy::type_combat(w, id).map(|tc| (id, tc.armour)))
         .collect()
@@ -423,7 +423,8 @@ fn answers(script: &Script, w: &World, threats: &[(ObjectId, usize)]) -> Vec<Opt
     let hits = |t: TypeRef| threats.iter().any(|&(_, a)| slots_hit_air(w, t, a, true));
     let defences: Vec<ObjectId> = script
         .own(w)
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|&id| {
             w.obj(id)
                 .is_some_and(|o| o.kind == Kind::Building && hits(tech::type_of(o)))
@@ -431,7 +432,8 @@ fn answers(script: &Script, w: &World, threats: &[(ObjectId, usize)]) -> Vec<Opt
         .collect();
     let units: Vec<ObjectId> = script
         .of_role(w, Role::Army)
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|&id| w.obj(id).is_some_and(|o| hits(tech::type_of(o))))
         .collect();
     let mut used: Vec<ObjectId> = Vec::new();
@@ -507,8 +509,8 @@ pub fn probe(script: &Script, w: &World) -> Probe {
     let found = answers(script, w, &threats);
     let draining_on_ground = script
         .seen_enemies(w)
-        .into_iter()
-        .map(|(id, _)| id)
+        .iter()
+        .map(|&(id, _)| id)
         .filter(|&id| is_drainer(w, id) && !threats.iter().any(|&(t, _)| t == id))
         .filter(|&id| {
             glasnost_sim::drain::partner(w, id)
@@ -544,7 +546,7 @@ pub fn probe(script: &Script, w: &World) -> Probe {
     if let Some(&(d, a)) = threats.first() {
         let home = script.home(w);
         let dc = w.obj(d).map(|x| x.pos.cell());
-        for id in script.of_role(w, Role::Army) {
+        for &id in script.of_role(w, Role::Army).iter() {
             let Some(o) = w.obj(id) else { continue };
             let mut n = 0;
             if !slots_hit_air(w, tech::type_of(o), a, true) {
@@ -576,7 +578,7 @@ pub fn probe(script: &Script, w: &World) -> Probe {
                 passed(&mut units, &mut n);
             }
         }
-        for id in script.own(w) {
+        for &id in script.own(w).iter() {
             let Some(o) = w.obj(id) else { continue };
             let mut n = 0;
             if o.kind != Kind::Building || !slots_hit_air(w, tech::type_of(o), a, true) {

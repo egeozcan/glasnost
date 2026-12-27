@@ -103,14 +103,12 @@ fn standing(w: &World, id: ObjectId) -> bool {
 /// Whether a seen enemy that `id` can attack stands in the range of the
 /// weapon it would use against it from where it stands (S-0307's range
 /// test, as the approach step asks it, S-0215 claim 37 b).
-fn enemy_in_range(w: &World, id: ObjectId, enemies: &[(ObjectId, CellXY)]) -> bool {
-    // design: perf (#544) a sift that refuses only enemies the range test must refuse
+fn enemy_in_range(w: &World, id: ObjectId, targets: &crate::reach::TargetReach) -> bool {
+    // design: perf (#544) x-indexed spatial sift over enemies that may be in range
     let reach = crate::reach::Reach::of(w, id);
-    enemies.iter().any(|&(e, _)| {
-        // spec: S-0215 claim 37 (b) (the range test of S-0307 with the weapon chosen for the target)
-        reach.may(w, e)
-            && glasnost_sim::approach::in_range(w, id, Target::Object(e))
-            && scripted::can_attack(w, id, e)
+    // spec: S-0215 claim 37 (b) (the range test of S-0307 with the weapon chosen for the target)
+    targets.any_candidate(&reach, |_, e, _| {
+        crate::reach::in_range_and_can_attack(w, id, e)
     })
 }
 
@@ -156,7 +154,14 @@ impl Special {
         out: &mut Vec<Order>,
     ) {
         let enemies = script.seen_enemies(w);
+        let mut target_reach: Option<crate::reach::TargetReach> = None;
         for &id in own {
+            let in_place = in_place_vehicle(w, id);
+            let deploy_fire = !in_place && deploy_fire_vehicle(w, id);
+            let firing = !in_place && !deploy_fire && firing_infantry(w, id);
+            if !in_place && !deploy_fire && !firing {
+                continue;
+            }
             if !targeting::selectable(w, id) {
                 continue;
             }
@@ -164,7 +169,8 @@ impl Special {
             if bunker::bunkered(w, id) || bunker::entering_bunker(w, id) {
                 continue;
             }
-            let order = if in_place_vehicle(w, id) {
+            let own_cell = firing && own_cell_firer(w, id);
+            let order = if in_place {
                 if inplace::in_transition(w, id) {
                     false
                 } else if inplace::deployed(w, id) {
@@ -173,7 +179,7 @@ impl Special {
                 } else {
                     standing(w, id) && enemy_within(w, id, &enemies, NEAR)
                 }
-            } else if deploy_fire_vehicle(w, id) {
+            } else if deploy_fire {
                 if w.obj(id)
                     .is_some_and(|o| o.beh.current == Some(Behaviour::Unload))
                 {
@@ -194,7 +200,7 @@ impl Special {
                 } else {
                     standing(w, id) && enemy_within(w, id, &enemies, NEAR)
                 }
-            } else if firing_infantry(w, id) && own_cell_firer(w, id) {
+            } else if own_cell {
                 if infantry_deployed(w, id) {
                     // Packing up: no seen enemy is near (its own-cell shot
                     // has no target to range; S-0215 claim 31 rows 3 to 5).
@@ -202,21 +208,27 @@ impl Special {
                 } else {
                     standing(w, id) && enemy_within(w, id, &enemies, NEAR)
                 }
-            } else if firing_infantry(w, id) {
-                if infantry_deployed(w, id) {
-                    !enemy_in_range(w, id, &enemies)
-                } else {
-                    standing(w, id) && enemy_in_range(w, id, &enemies)
-                }
+            } else if infantry_deployed(w, id) {
+                let targets =
+                    target_reach.get_or_insert_with(|| crate::reach::TargetReach::new(w, &enemies));
+                !enemy_in_range(w, id, targets)
+            } else if standing(w, id) {
+                let targets =
+                    target_reach.get_or_insert_with(|| crate::reach::TargetReach::new(w, &enemies));
+                enemy_in_range(w, id, targets)
             } else {
                 false
             };
             if order {
                 out.push(Order::Deploy { actor: id });
                 self.offer_use(crate::special::Use::Deploy, out);
-            } else if firing_infantry(w, id)
-                && !own_cell_firer(w, id)
-                && let Some(e) = self.retarget(id, &enemies, w)
+            } else if firing
+                && !own_cell
+                && let Some(e) = {
+                    let targets = target_reach
+                        .get_or_insert_with(|| crate::reach::TargetReach::new(w, &enemies));
+                    self.retarget(id, targets, w)
+                }
                 && let Some(orders) = click_if(w, script.house, id, e, &[Action::Attack])
             {
                 out.extend(orders);
@@ -243,7 +255,7 @@ impl Special {
     fn retarget(
         &self,
         id: ObjectId,
-        enemies: &[(ObjectId, CellXY)],
+        targets: &crate::reach::TargetReach,
         w: &World,
     ) -> Option<ObjectId> {
         let o = w.obj(id)?;
@@ -261,19 +273,22 @@ impl Special {
             return None;
         }
         let at = o.pos.cell();
-        // design: perf (#544) a sift that refuses only enemies the range test must refuse
+        // design: perf (#544) x-indexed spatial sift and key pruning before range/attack tests
         let reach = crate::reach::Reach::of(w, id);
-        enemies
-            .iter()
-            .filter(|&&(e, _)| {
-                // spec: S-0215 claim 37 (b) (the range test of S-0307 with the weapon chosen for the target)
-                reach.may(w, e)
-                    && glasnost_sim::approach::in_range(w, id, Target::Object(e))
-                    && scripted::can_attack(w, id, e)
-                    && self.memory.ok(w, id, Target::Object(e))
-                    && !self.memory.pending(w, id, Target::Object(e))
-            })
-            .min_by_key(|&&(e, c)| (dist2(c, at), e))
-            .map(|&(e, _)| e)
+        let mut best: Option<(i64, ObjectId)> = None;
+        targets.for_each_candidate(&reach, |_, e, c| {
+            let key = (dist2(c, at), e);
+            if best.is_some_and(|b| key >= b) {
+                return;
+            }
+            // spec: S-0215 claim 37 (b) (the range test of S-0307 with the weapon chosen for the target)
+            if crate::reach::in_range_and_can_attack(w, id, e)
+                && self.memory.ok(w, id, Target::Object(e))
+                && !self.memory.pending(w, id, Target::Object(e))
+            {
+                best = Some(key);
+            }
+        });
+        best.map(|(_, e)| e)
     }
 }

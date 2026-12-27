@@ -178,11 +178,11 @@ impl Game {
             return;
         }
         let on = p.on();
-        // design: own AI (AP1's seam): every house's own list from one pass
-        // over the objects, made when the first brain thinks; the brains'
-        // orders do not change the objects (`scripted::own_by_house`). The
+        // design: own AI (AP1's seam): one pass over the objects builds a
+        // shared per-tick roster when the first seat thinks; the seats'
+        // orders do not change the objects (`scripted::TickRoster`). The
         // bench counts the pass in that first brain's AI time.
-        let mut own: Option<Vec<Vec<glasnost_sim::world::ObjectId>>> = None;
+        let mut roster: Option<Arc<crate::scripted::TickRoster>> = None;
         for b in &mut self.seats {
             let h = b.house();
             if victory::defeated(&self.world, h) || self.world.houses[usize::from(h.0)].removed {
@@ -192,22 +192,35 @@ impl Game {
                 p.mark(Phase::Think(h.0));
             }
             if glasnost_sim::deathmatch::active(&self.world) {
-                for order in crate::deathmatch::think(&self.world, h, self.replay.setup.seed) {
+                if !crate::scripted::thinks_at(h, self.world.tick) {
+                    continue;
+                }
+                let roster = roster.get_or_insert_with(|| {
+                    if on {
+                        p.mark(Phase::Part("ai:own_by_house"));
+                    }
+                    crate::scripted::TickRoster::new(&self.world)
+                });
+                for order in crate::deathmatch::think_with_roster(
+                    &self.world,
+                    h,
+                    self.replay.setup.seed,
+                    Arc::clone(roster),
+                ) {
                     orders::issue(&mut self.world, h, order);
                 }
                 continue;
             }
-            let lists = own.get_or_insert_with(|| {
+            if !b.needs_tick(&self.world) {
+                continue;
+            }
+            let roster = roster.get_or_insert_with(|| {
                 if on {
                     p.mark(Phase::Part("ai:own_by_house"));
                 }
-                crate::scripted::own_by_house(&self.world)
+                crate::scripted::TickRoster::new(&self.world)
             });
-            let list = lists
-                .get_mut(usize::from(h.0))
-                .map(std::mem::take)
-                .unwrap_or_default();
-            let orders = b.think(&self.world, Some(list.into()), p);
+            let orders = b.think_with_roster(&self.world, Arc::clone(roster), p);
             if on {
                 p.mark(Phase::Issue);
             }

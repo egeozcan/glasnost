@@ -312,11 +312,57 @@ fn name_of(w: &World, t: TypeRef) -> &str {
 
 /// The role type `t` plays in the plan, if any (the first that fits).
 pub fn role_of(w: &World, t: TypeRef) -> Option<Role> {
-    let roles = [Role::Yard, Role::Power, Role::Refinery]
-        .into_iter()
-        .chain(FACTORIES.map(Role::Factory))
-        .chain([Role::Harvester, Role::Army]);
-    roles.into_iter().find(|&r| plays(w, t, r))
+    let r = w.rules();
+    match t.kind {
+        Kind::Building => {
+            let b = r.buildings.get(t.index as usize)?;
+            if b.factory == Some(FactoryKind::Building) {
+                return Some(Role::Yard);
+            }
+            if b.factory.is_none() && b.raw.econ.power.unwrap_or(0) > 0 {
+                return Some(Role::Power);
+            }
+            if b.raw.econ.refinery == Some(true)
+                || r.econ.tech.groups[tech::Group::Proc as usize].contains(&t.index)
+            {
+                return Some(Role::Refinery);
+            }
+            if !b.naval
+                && let Some(fk) = b.factory
+                && FACTORIES.contains(&fk)
+            {
+                return Some(Role::Factory(fk));
+            }
+            None
+        }
+        Kind::Aircraft => plays(w, t, Role::Army).then_some(Role::Army),
+        Kind::Vehicle | Kind::Infantry => {
+            let list = if t.kind == Kind::Vehicle {
+                &r.vehicles
+            } else {
+                &r.infantry
+            };
+            let u = list.get(t.index as usize)?;
+            if u.locomotor == Locomotor::None {
+                return None;
+            }
+            let slave_miner = t.kind == Kind::Vehicle && is_slave_miner(w, t);
+            if u.harvester || slave_miner {
+                return Some(Role::Harvester);
+            }
+            if !armed(u) {
+                return None;
+            }
+            if t.kind == Kind::Infantry {
+                let spy = u.raw.agent.unwrap_or(false) && !u.engineer;
+                return (!spy).then_some(Role::Army);
+            }
+            deploy::deploys_into(w, t.kind, t.index)
+                .is_none()
+                .then_some(Role::Army)
+        }
+        _ => None,
+    }
 }
 
 /// Whether type `t` plays `role`.
@@ -341,17 +387,26 @@ fn plays(w: &World, t: TypeRef, role: Role) -> bool {
             }
         }
         Kind::Aircraft => {
+            if role != Role::Army {
+                return false;
+            }
             let Some(u) = r.aircraft.get(t.index as usize) else {
                 return false;
             };
+            if !armed(u) || u.locomotor != Locomotor::Fly {
+                return false;
+            }
             // An armed flying aircraft that is not a spawner's slot type
             // (those come with their spawner, S-0506 claim 1).
             let slot = u.raw.spawned == Some(true)
                 || u.raw.missile_spawn == Some(true)
                 || r.missiles.spawners.values().any(|s| s.spawned == t.index);
-            role == Role::Army && armed(u) && u.locomotor == Locomotor::Fly && !slot
+            !slot
         }
         Kind::Vehicle | Kind::Infantry => {
+            if !matches!(role, Role::Harvester | Role::Army) {
+                return false;
+            }
             let list = if t.kind == Kind::Vehicle {
                 &r.vehicles
             } else {
@@ -360,17 +415,23 @@ fn plays(w: &World, t: TypeRef, role: Role) -> bool {
             let Some(u) = list.get(t.index as usize) else {
                 return false;
             };
-            let ground = matches!(t.kind, Kind::Infantry)
-                || deploy::deploys_into(w, t.kind, t.index).is_none();
             // Only types the simulation moves: driving, walking,
             // teleporting, ship and hovering vehicles and infantry.
-            let moves = u.locomotor != Locomotor::None;
-            // design: own AI (#454): a spy (S-0510 Import mapping, Agent) is the spies' part's, armed or not: an armed one (a disguise weapon, S-0516 claim 31) is no army unit to send in waves
-            let spy = t.kind == Kind::Infantry && u.raw.agent.unwrap_or(false) && !u.engineer;
+            if u.locomotor == Locomotor::None {
+                return false;
+            }
             match role {
-                Role::Harvester => (u.harvester || is_slave_miner(w, t)) && moves,
+                Role::Harvester => u.harvester || is_slave_miner(w, t),
                 Role::Army => {
-                    armed(u) && !u.harvester && !is_slave_miner(w, t) && ground && moves && !spy
+                    if !armed(u) || u.harvester || is_slave_miner(w, t) {
+                        return false;
+                    }
+                    if t.kind == Kind::Infantry {
+                        // design: own AI (#454): a spy (S-0510 Import mapping, Agent) is the spies' part's, armed or not: an armed one (a disguise weapon, S-0516 claim 31) is no army unit to send in waves
+                        !(u.raw.agent.unwrap_or(false) && !u.engineer)
+                    } else {
+                        deploy::deploys_into(w, t.kind, t.index).is_none()
+                    }
                 }
                 _ => false,
             }
@@ -478,12 +539,214 @@ fn counts_as_own(o: &Object) -> bool {
     o.on_map && o.health > 0
 }
 
+/// One live on-map object belonging to a player house, stored contiguously in
+/// `ObjectId` order inside [`TickRoster`] so per-tick threat scans avoid
+/// walking the `BTreeMap` of all world objects.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LiveEntry {
+    pub(crate) id: ObjectId,
+    pub(crate) owner: HouseId,
+    pub(crate) cell: CellXY,
+    pub(crate) target: Option<ObjectId>,
+    is_building: bool,
+}
+
+/// Axis-aligned cell bounding box `(min_x, max_x, min_y, max_y)`.
+pub(crate) type CellBounds = (i64, i64, i64, i64);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HouseSlot {
+    tracked: bool,
+    has_yard: bool,
+    own_start: usize,
+    own_end: usize,
+    bldg_start: usize,
+    bldg_end: usize,
+    bldg_bounds: Option<CellBounds>,
+}
+
+/// Zero-copy slice of a house's living on-map objects, backed either by the
+/// tick's shared flat [`TickRoster`] (zero per-house allocation) or an owned
+/// `Arc<[ObjectId]>`.
+#[derive(Clone, Debug)]
+pub(crate) enum OwnList {
+    Roster {
+        roster: Arc<TickRoster>,
+        start: usize,
+        end: usize,
+    },
+    Owned(Arc<[ObjectId]>),
+}
+
+impl std::ops::Deref for OwnList {
+    type Target = [ObjectId];
+
+    fn deref(&self) -> &[ObjectId] {
+        match self {
+            Self::Roster { roster, start, end } => &roster.own_ids[*start..*end],
+            Self::Owned(ids) => ids,
+        }
+    }
+}
+
+impl PartialEq for OwnList {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for OwnList {}
+
+/// Per-tick snapshot built in one pass over `w.objects` in [`crate::game::Game`]:
+/// every player house's living on-map objects in a flat buffer, each player
+/// house's building cells + bounding box + yard flag, and all live
+/// player-house objects in `ObjectId` order.
+#[derive(Clone, Debug)]
+pub(crate) struct TickRoster {
+    slots: Vec<HouseSlot>,
+    own_ids: Vec<ObjectId>,
+    bldg_cells: Vec<CellXY>,
+    pub(crate) player_live: Vec<LiveEntry>,
+}
+
+impl TickRoster {
+    /// Builds the tick's roster in one pass over `w.objects` using flat
+    /// buffers (no per-house `Vec` or `Arc` allocations).
+    pub(crate) fn new(w: &World) -> Arc<Self> {
+        let mut slots: Vec<HouseSlot> = w
+            .houses
+            .iter()
+            .map(|h| HouseSlot {
+                tracked: h.role == glasnost_sim::world::HouseRole::Player,
+                ..HouseSlot::default()
+            })
+            .collect();
+        // nocite: design: perf (initial capacity cap avoiding over-alloc on large maps)
+        let mut player_live: Vec<LiveEntry> = Vec::with_capacity(w.objects.len().min(256));
+        for o in w.objects.values().filter(|o| counts_as_own(o)) {
+            let Some(owner) = o.owner else { continue };
+            let hi = usize::from(owner.0);
+            let Some(slot) = slots.get_mut(hi) else {
+                continue;
+            };
+            if !slot.tracked {
+                continue;
+            }
+            slot.own_end += 1;
+            let cell = o.pos.cell();
+            let is_building = o.kind == Kind::Building;
+            if is_building {
+                slot.bldg_end += 1;
+                let (x, y) = (i64::from(cell.x), i64::from(cell.y));
+                slot.bldg_bounds = Some(match slot.bldg_bounds {
+                    None => (x, x, y, y),
+                    Some((x0, x1, y0, y1)) => (x.min(x0), x.max(x1), y.min(y0), y.max(y1)),
+                });
+                if !slot.has_yard && is_yard(w, o) {
+                    slot.has_yard = true;
+                }
+            }
+            let target = match o.target {
+                Some(Target::Object(t)) => Some(t),
+                _ => None,
+            };
+            player_live.push(LiveEntry {
+                id: o.id,
+                owner,
+                cell,
+                target,
+                is_building,
+            });
+        }
+        let mut own_cursor: usize = 0;
+        let mut bldg_cursor: usize = 0;
+        for slot in &mut slots {
+            let own_len = slot.own_end;
+            slot.own_start = own_cursor;
+            own_cursor += own_len;
+            slot.own_end = own_cursor;
+            let bldg_len = slot.bldg_end;
+            slot.bldg_start = bldg_cursor;
+            bldg_cursor += bldg_len;
+            slot.bldg_end = bldg_cursor;
+        }
+        let mut own_ids = vec![ObjectId(0); own_cursor];
+        let mut bldg_cells = vec![CellXY::new(0, 0); bldg_cursor];
+        let mut own_pos: [usize; 256] = [0; 256]; // nocite: HouseId is a u8 index
+        let mut bldg_pos: [usize; 256] = [0; 256]; // nocite: HouseId is a u8 index
+        for (i, slot) in slots.iter().enumerate() {
+            own_pos[i] = slot.own_start;
+            bldg_pos[i] = slot.bldg_start;
+        }
+        for e in &player_live {
+            let hi = usize::from(e.owner.0);
+            own_ids[own_pos[hi]] = e.id;
+            own_pos[hi] += 1;
+            if e.is_building {
+                bldg_cells[bldg_pos[hi]] = e.cell;
+                bldg_pos[hi] += 1;
+            }
+        }
+        Arc::new(Self {
+            slots,
+            own_ids,
+            bldg_cells,
+            player_live,
+        })
+    }
+
+    /// Whether `h`'s objects are tracked in this roster.
+    pub(crate) fn tracks(&self, h: HouseId) -> bool {
+        self.slots.get(usize::from(h.0)).is_some_and(|s| s.tracked)
+    }
+
+    /// `h`'s living on-map objects as a slice, if `h` is tracked in this roster.
+    pub(crate) fn own_slice(&self, h: HouseId) -> Option<&[ObjectId]> {
+        let s = self.slots.get(usize::from(h.0))?;
+        s.tracked.then(|| &self.own_ids[s.own_start..s.own_end])
+    }
+
+    /// `h`'s living on-map objects as an [`OwnList`], if `h` is tracked.
+    pub(crate) fn own_list(self: &Arc<Self>, h: HouseId) -> Option<OwnList> {
+        let s = self.slots.get(usize::from(h.0))?;
+        s.tracked.then(|| OwnList::Roster {
+            roster: Arc::clone(self),
+            start: s.own_start,
+            end: s.own_end,
+        })
+    }
+
+    /// Whether `h` owns a living on-map construction yard, if `h` is tracked.
+    pub(crate) fn has_yard(&self, h: HouseId) -> Option<bool> {
+        let s = self.slots.get(usize::from(h.0))?;
+        s.tracked.then_some(s.has_yard)
+    }
+
+    /// `h`'s living on-map building cells and precomputed bounding box.
+    pub(crate) fn buildings(&self, h: HouseId) -> (&[CellXY], Option<CellBounds>) {
+        match self.slots.get(usize::from(h.0)) {
+            Some(s) => (&self.bldg_cells[s.bldg_start..s.bldg_end], s.bldg_bounds),
+            None => (&[], None),
+        }
+    }
+}
+
+/// Optional per-tick precomputed input passed into a script think.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum ThinkInput {
+    #[default]
+    None,
+    Own(Arc<[ObjectId]>),
+    Roster(Arc<TickRoster>),
+}
+
 /// Every house's [`Script::own`] list, indexed by house, from one pass over
 /// the objects, each in object order (design: own AI, AP1's seam: one pass
 /// a tick for every brain instead of one each). Issuing an order only adds
 /// it to the house's pending list (`orders::issue`), so the objects do not
 /// change while the brains of a tick think in turn, and each list is the
 /// one the house's own scan would make.
+#[cfg(test)]
 pub(crate) fn own_by_house(w: &World) -> Vec<Vec<ObjectId>> {
     let mut by: Vec<Vec<ObjectId>> = vec![Vec::new(); w.houses.len()];
     for o in w.objects.values().filter(|o| counts_as_own(o)) {
@@ -636,30 +899,122 @@ pub(crate) fn dist2(a: CellXY, b: CellXY) -> i64 {
     dx * dx + dy * dy
 }
 
+/// Invokes `f` on every cell of `search_grid(w, step)` in increasing `(y, x)`
+/// without allocating an intermediate `Vec`.
+pub(crate) fn for_each_search_grid(w: &World, step: i32, mut f: impl FnMut(CellXY)) {
+    let grid = &w.cells.grid;
+    let Ok(by) = usize::try_from(step) else {
+        for (c, _) in grid.iter() {
+            if c.x % step == 0 && c.y % step == 0 {
+                f(c);
+            }
+        }
+        return;
+    };
+    if by == 0 || !grid.is_consistent() {
+        for (c, _) in grid.iter() {
+            if c.x % step == 0 && c.y % step == 0 {
+                f(c);
+            }
+        }
+        return;
+    }
+    let side = i32::from(grid.footprint().coordinate_side());
+    for y in (0..side).step_by(by) {
+        for x in (0..side).step_by(by) {
+            let c = CellXY::new(x, y);
+            if grid.get(c).is_some() {
+                f(c);
+            }
+        }
+    }
+}
+
+/// The nearest usable cell in `zone`'s reach region `r` to `c`, breaking ties
+/// by `(k.y, k.x)`, via expanding square rings around `c`. Stops strictly once
+/// `ring^2 > best_d2`, so every equal-distance cell on later rings is still
+/// visited and the result is bit-identical to a full-map scan. Falls back to
+/// a full scan if `!grid.is_consistent()` or `c` is far out of bounds.
+fn nearest_in_region(w: &World, c: CellXY, zone: MovementZone, r: u32) -> CellXY {
+    let full_scan = || {
+        w.cells
+            .grid
+            .iter()
+            .map(|(k, _)| k)
+            .filter(|&k| w.cells.usable(k) && regions::reach_in(w, k, zone) == Reach::Region(r))
+            .min_by_key(|&k| (dist2(k, c), k.y, k.x))
+            .unwrap_or(c)
+    };
+    let grid = &w.cells.grid;
+    if !grid.is_consistent() {
+        return full_scan();
+    }
+    let side = i32::from(grid.footprint().coordinate_side());
+    if side <= 0 {
+        return c;
+    }
+    let clamp_x = c.x.clamp(0, side - 1);
+    let clamp_y = c.y.clamp(0, side - 1);
+    let min_ring = (c.x - clamp_x).abs().max((c.y - clamp_y).abs());
+    let max_ring =
+        c.x.abs()
+            .max((side - 1 - c.x).abs())
+            .max(c.y.abs())
+            .max((side - 1 - c.y).abs());
+    // nocite: design: perf (guard against far out-of-bounds query cells)
+    if max_ring > side * 2 {
+        return full_scan();
+    }
+    let mut best: Option<(i64, i32, i32, CellXY)> = None;
+    let visit = |best: &mut Option<(i64, i32, i32, CellXY)>, k: CellXY| {
+        if w.cells.usable(k) && regions::reach_in(w, k, zone) == Reach::Region(r) {
+            let key = (dist2(k, c), k.y, k.x, k);
+            if best.is_none_or(|b| key < b) {
+                *best = Some(key);
+            }
+        }
+    };
+    for ring in min_ring..=max_ring {
+        let r64 = i64::from(ring);
+        if let Some((best_d2, _, _, _)) = best
+            && r64 * r64 > best_d2
+        {
+            break;
+        }
+        if ring == 0 {
+            visit(&mut best, c);
+            continue;
+        }
+        let x0 = (c.x - ring).max(0);
+        let x1 = (c.x + ring).min(side - 1);
+        for y in [c.y - ring, c.y + ring] {
+            if (0..side).contains(&y) {
+                for x in x0..=x1 {
+                    visit(&mut best, CellXY::new(x, y));
+                }
+            }
+        }
+        let inner_y0 = (c.y - ring + 1).max(0);
+        let inner_y1 = (c.y + ring - 1).min(side - 1);
+        for x in [c.x - ring, c.x + ring] {
+            if (0..side).contains(&x) && inner_y0 <= inner_y1 {
+                for y in inner_y0..=inner_y1 {
+                    visit(&mut best, CellXY::new(x, y));
+                }
+            }
+        }
+    }
+    best.map_or(c, |(_, _, _, k)| k)
+}
+
 /// The map's cells of a search grid of `step` cells: every cell of the
 /// map (`grid.iter()`) whose x and y are multiples of `step`, in the same
 /// increasing (y, x). Design: perf (#540, #546): the rows and columns of the
 /// grid are stepped through, not every cell of the map filtered; a grid
 /// that does not hold together (`is_consistent`) is filtered as before.
 pub(crate) fn search_grid(w: &World, step: i32) -> Vec<CellXY> {
-    let grid = &w.cells.grid;
-    let on_grid = |c: &CellXY| c.x % step == 0 && c.y % step == 0;
-    let Ok(by) = usize::try_from(step) else {
-        return grid.iter().map(|(c, _)| c).filter(on_grid).collect();
-    };
-    if by == 0 || !grid.is_consistent() {
-        return grid.iter().map(|(c, _)| c).filter(on_grid).collect();
-    }
-    let side = i32::from(grid.footprint().coordinate_side());
     let mut cells = Vec::new();
-    for y in (0..side).step_by(by) {
-        for x in (0..side).step_by(by) {
-            let c = CellXY::new(x, y);
-            if grid.get(c).is_some() {
-                cells.push(c);
-            }
-        }
-    }
+    for_each_search_grid(w, step, |c| cells.push(c));
     cells
 }
 
@@ -748,6 +1103,7 @@ impl Blocked {
 
     /// [`free_among`] with no object left out, when every cell lies in the
     /// square; none when one does not (the caller asks [`free_among`]).
+    #[cfg(test)]
     fn free(&self, cells: &[CellXY], gap: i32) -> Option<bool> {
         if !(0..=GAP).contains(&gap) {
             return None;
@@ -759,11 +1115,77 @@ impl Blocked {
         }
         Some(free)
     }
+
+    /// Allocation-free [`Blocked::free`] directly over a building's foundation
+    /// footprint (matching `placement::foundation_cells_of`, including the
+    /// `(2, 1)` refinery skip).
+    fn free_footprint(&self, p: &placement::PlaceType, top_left: CellXY, gap: i32) -> Option<bool> {
+        if !(0..=GAP).contains(&gap) {
+            return None;
+        }
+        for k in footprint_cells(p, top_left) {
+            let i = self.index(k)?;
+            if self.occupied[i] || i32::from(self.near[i]) <= gap {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+}
+
+/// The foundation cells of `p` at `top_left` without allocating a `Vec`
+/// (matching `placement::foundation_cells_of`, including the `(2, 1)` skip for
+/// 8-cell 3×3 refineries).
+fn footprint_cells(p: &placement::PlaceType, top_left: CellXY) -> impl Iterator<Item = CellXY> {
+    let (fw, fh) = p.size;
+    let refinery = p.refinery;
+    (0..fh.max(0)).flat_map(move |dy| {
+        // spec: S-0406 claim 2 and Constants (the 8-cell 3 × 3 word lacks the cell (2, 1))
+        (0..fw.max(0))
+            .filter(move |&dx| !(refinery && (dx, dy) == (2, 1)))
+            .map(move |dx| CellXY::new(top_left.x + dx, top_left.y + dy))
+    })
+}
+
+/// Explored-ground check matching `placement::explored` with hoisted `PlaceType`.
+fn explored_with(w: &World, house: HouseId, p: &placement::PlaceType, top_left: CellXY) -> bool {
+    if p.to_tile {
+        // spec: S-0406 claim 5 (a type with a to-tile field is exempt)
+        return true;
+    }
+    // spec: S-0406 claim 5 (every cell of the foundation rectangle, 9 cells for the 8-cell word)
+    (0..p.size.1).all(|dy| {
+        (0..p.size.0)
+            .all(|dx| shroud::explored(w, house, CellXY::new(top_left.x + dx, top_left.y + dy)))
+    })
+}
+
+/// Allocation-free [`free_among`] over a building's foundation footprint.
+fn free_among_footprint(
+    known: &[Known],
+    p: &placement::PlaceType,
+    top_left: CellXY,
+    gap: i32,
+    but: Option<ObjectId>,
+) -> bool {
+    known.iter().filter(|o| Some(o.id) != but).all(|o| {
+        let tl = o.top_left;
+        match o.foundation {
+            Some((fw, fh)) => footprint_cells(p, top_left).all(|k| {
+                k.x < tl.x - gap
+                    || k.x > tl.x + fw - 1 + gap
+                    || k.y < tl.y - gap
+                    || k.y > tl.y + fh - 1 + gap
+            }),
+            None => !footprint_cells(p, top_left).any(|k| k == tl),
+        }
+    })
 }
 
 /// Whether foundation cells `cells` hold none of `known` but object `but`
 /// and keep a gap of `gap` cells to each of its buildings
 /// ([`Script::free_gap`]).
+#[cfg(test)]
 fn free_among(known: &[Known], cells: &[CellXY], gap: i32, but: Option<ObjectId>) -> bool {
     known.iter().filter(|o| Some(o.id) != but).all(|o| {
         let tl = o.top_left;
@@ -777,6 +1199,110 @@ fn free_among(known: &[Known], cells: &[CellXY], gap: i32, but: Option<ObjectId>
             None => !cells.contains(&tl),
         }
     })
+}
+
+/// Single-pass per-think summary of a house's owned objects (on-map and
+/// off-map) in `w.objects`: counts by `TypeRef`, switched-on factories,
+/// unblacked-out power plant output, selling buildings, absorbers, grinders,
+/// tank bunkers, and garrisoned occupant count. Derived data only.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OwnSummary {
+    /// All objects owned by the house (any `on_map`, any `health`), by type.
+    pub(crate) owned_counts: BTreeMap<TypeRef, usize>,
+    /// Owned objects with `health > 0` (any `on_map`), by type.
+    pub(crate) live_counts: BTreeMap<TypeRef, usize>,
+    /// Living on-map objects (`on_map && health > 0`), by type.
+    pub(crate) on_map_live_counts: BTreeMap<TypeRef, usize>,
+    /// Owned on-map switched-on factory buildings not being sold or queued to
+    /// be sold (matching `tech::could_make` / `crate::could_start`, with no
+    /// `health > 0` filter).
+    pub(crate) switched_on_factories: Vec<ObjectId>,
+    /// Sum of `power::building_output(w, o.id)` over owned on-map buildings
+    /// (matching `crate::power::plant_output`).
+    pub(crate) plant_output: i32,
+    /// Owned buildings currently selling (`!s.packs`), for `watch_income`.
+    pub(crate) selling_buildings: Vec<ObjectId>,
+    /// Living on-map infantry absorbers (`absorber::absorbers`).
+    pub(crate) absorbers: Vec<ObjectId>,
+    /// Living on-map recycling buildings (`grinder::grinders`).
+    pub(crate) grinders: Vec<ObjectId>,
+    /// Living on-map tank bunkers (`bunker::bunkers`).
+    pub(crate) bunkers: Vec<ObjectId>,
+    /// Count of owned objects currently inside a structure (`garrison`).
+    pub(crate) inside_count: i32,
+}
+
+impl OwnSummary {
+    /// Builds the summary for `house` in one pass over `w.objects`.
+    fn build(w: &World, house: HouseId) -> Self {
+        let mut s = Self::default();
+        let mut inside: usize = 0;
+        let buildings = &w.rules().buildings;
+        for o in w.objects.values() {
+            if o.owner != Some(house) {
+                continue;
+            }
+            let t = tech::type_of(o);
+            *s.owned_counts.entry(t).or_default() += 1;
+            if o.health > 0 {
+                *s.live_counts.entry(t).or_default() += 1;
+                if o.on_map {
+                    *s.on_map_live_counts.entry(t).or_default() += 1;
+                }
+            }
+            if o.structure.inside.is_some() {
+                inside += 1;
+            }
+            if o.kind == Kind::Building {
+                if o.econ.sale.as_ref().is_some_and(|sale| !sale.packs) {
+                    s.selling_buildings.push(o.id);
+                }
+                if o.on_map {
+                    s.plant_output = s
+                        .plant_output
+                        .saturating_add(glasnost_sim::econ::power::building_output(w, o.id));
+                    if !o.econ.building.switched_off
+                        && !tech::being_sold(o)
+                        && !tech::queued_to_be_sold(o)
+                        && buildings
+                            .get(o.type_index as usize)
+                            .is_some_and(|br| br.factory.is_some())
+                    {
+                        s.switched_on_factories.push(o.id);
+                    }
+                    if o.health > 0 {
+                        if glasnost_sim::structures::absorb::infantry_absorber(w, o.id) {
+                            s.absorbers.push(o.id);
+                        }
+                        if glasnost_sim::structures::grinder::is_recycler(w, o.id) {
+                            s.grinders.push(o.id);
+                        }
+                        if glasnost_sim::structures::bunker::is_bunker(w, o.id) {
+                            s.bunkers.push(o.id);
+                        }
+                    }
+                }
+            }
+        }
+        s.inside_count = i32::try_from(inside).unwrap_or(i32::MAX);
+        s
+    }
+}
+
+type ClimbLineEntry = (
+    Arc<glasnost_sim::rules::SimRules>,
+    Vec<Option<production::LineKind>>,
+);
+
+/// Rules-constant cache of the distinct `production::LineKind`s of every
+/// building in [`Script::climbable`], keyed by `SimRules` identity.
+#[derive(Clone, Default)]
+struct ClimbLines(std::cell::RefCell<Option<ClimbLineEntry>>);
+
+impl std::fmt::Debug for ClimbLines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClimbLines")
+    }
 }
 
 /// A scripted house.
@@ -816,6 +1342,10 @@ pub struct Script {
     /// think (derived data: never saved, hashed or compared).
     #[serde(skip)]
     placed: PlaceMemo,
+    /// Rules-constant line kinds of [`Script::climbable`] (derived data:
+    /// never saved, hashed or compared).
+    #[serde(skip)]
+    climb_lines: ClimbLines,
 }
 
 /// [`Script::place_cell`]'s, [`Script::unblocker`]'s and
@@ -851,9 +1381,17 @@ struct Kept {
     /// The tech-climb building the script ordered this think
     /// ([`Script::climbed`]).
     climbed: Option<TypeRef>,
+    /// Per-tick snapshot shared across all AI seats in [`crate::game::Game`].
+    roster: Option<Arc<TickRoster>>,
+    /// [`Script::enemy_starts`], kept for the rest of a think.
+    enemy_starts: Option<Arc<[CellXY]>>,
     /// [`Script::own`] (design: own AI, #53 and #59: one object scan a
     /// think instead of one per question).
-    own: Option<Arc<[ObjectId]>>,
+    own: Option<OwnList>,
+    /// Single-pass per-think summary of the house's owned objects.
+    own_summary: Option<Arc<OwnSummary>>,
+    /// [`Script::field_refinery`] kept for the rest of a think.
+    field_refinery: Option<bool>,
     /// [`Script::seen_enemies`] (design: own AI, #53 and #59).
     seen: Option<Arc<[(ObjectId, CellXY)]>>,
     /// [`Script::known_objects`] with no object left out (design: own AI,
@@ -874,6 +1412,13 @@ struct Kept {
     ore: Option<Arc<[(CellXY, bool)]>>,
     /// [`Script::ore_goal`] (design: own AI, #58).
     ore_goal: Option<Option<CellXY>>,
+    /// [`Script::water_goal`] kept for the rest of a think.
+    water_goal: Option<Option<CellXY>>,
+    /// [`Script::place_refinery`] by type, kept for the rest of a think.
+    refinery_cells: BTreeMap<TypeRef, Option<CellXY>>,
+    /// Cross-region disk test of [`Script::reaches`], keyed by
+    /// `(zone, region, target_cell, range_leptons)`.
+    reaches_disk: BTreeMap<(u8, u32, CellXY, i32), bool>,
     /// [`Script::harvesters_wanted`] (design: own AI, #58).
     wanted: Option<usize>,
     /// [`Script::startable`] by type (design: own AI, #60).
@@ -1051,6 +1596,7 @@ impl Script {
             watch: Watch::default(),
             home_cell: None,
             placed: PlaceMemo::default(),
+            climb_lines: ClimbLines::default(),
         }
     }
 
@@ -1066,9 +1612,60 @@ impl Script {
     /// most of what `rebuild_yard`, which asks it first, cost).
     pub(crate) fn begin_think_with_own(&self, own: Arc<[ObjectId]>) {
         *self.placed.0.borrow_mut() = Some(Kept {
-            own: Some(own),
+            own: Some(OwnList::Owned(own)),
             ..Kept::default()
         });
+    }
+
+    /// [`Script::begin_think`] with the tick's shared [`TickRoster`].
+    pub(crate) fn begin_think_with_roster(&self, roster: Arc<TickRoster>) {
+        let own = roster.own_list(self.house);
+        *self.placed.0.borrow_mut() = Some(Kept {
+            roster: Some(roster),
+            own,
+            ..Kept::default()
+        });
+    }
+
+    /// Starts a think from `input`.
+    pub(crate) fn begin_think_input(&self, input: ThinkInput) {
+        match input {
+            ThinkInput::None => self.begin_think(),
+            ThinkInput::Own(own) => self.begin_think_with_own(own),
+            ThinkInput::Roster(roster) => self.begin_think_with_roster(roster),
+        }
+    }
+
+    /// The tick's shared [`TickRoster`], if this think was given one.
+    pub(crate) fn tick_roster(&self) -> Option<Arc<TickRoster>> {
+        self.placed
+            .0
+            .borrow()
+            .as_ref()
+            .and_then(|m| m.roster.clone())
+    }
+
+    /// The kept [`Script::seen_enemies`] list, if already computed in this think.
+    pub(crate) fn kept_seen(&self) -> Option<Arc<[(ObjectId, CellXY)]>> {
+        self.placed.0.borrow().as_ref().and_then(|m| m.seen.clone())
+    }
+
+    /// Whether the house currently owns a living on-map construction yard.
+    /// Reads the O(1) precomputed flag from [`TickRoster`] when available.
+    pub(crate) fn has_yard(&self, w: &World) -> bool {
+        if let Some(has) = self
+            .placed
+            .0
+            .borrow()
+            .as_ref()
+            .and_then(|m| m.roster.as_ref())
+            .and_then(|r| r.has_yard(self.house))
+        {
+            return has;
+        }
+        self.own(w)
+            .iter()
+            .any(|&id| w.obj(id).is_some_and(|o| is_yard(w, o)))
     }
 
     /// For the rest of the think that has begun, the house builds no
@@ -1105,31 +1702,63 @@ impl Script {
     /// [`Script::begin_think`] (with the house's own list when given one),
     /// keeping from `handed`, which `giver` kept on the same world in the
     /// same tick, the answers that depend only on the world and the house
-    /// (and on the plan's names, when the two plans name the same types).
-    /// The answers that depend on the script's own state (its home, and
-    /// so the cells it places on) and the think's flags start afresh, as
-    /// after [`Script::begin_think`]. Design: perf (#543).
+    /// (and on the plan's names, targets, or home when those match).
+    /// The think's flags start afresh, as after [`Script::begin_think`].
+    /// Design: perf (#543).
     pub(crate) fn begin_think_handed(
         &self,
+        w: &World,
         giver: &Script,
         handed: Handed,
-        own: Option<Arc<[ObjectId]>>,
+        input: ThinkInput,
     ) {
         let Some(k) = handed.0.filter(|_| giver.house == self.house) else {
-            match own {
-                Some(own) => self.begin_think_with_own(own),
-                None => self.begin_think(),
-            }
+            self.begin_think_input(input);
             return;
         };
+        let (roster, own) = match input {
+            ThinkInput::None => (k.roster, k.own),
+            ThinkInput::Own(own) => (k.roster, Some(OwnList::Owned(own))),
+            ThinkInput::Roster(roster) => {
+                let own = roster.own_list(self.house).or(k.own);
+                (Some(roster), own)
+            }
+        };
         let same_names = giver.plan.names == self.plan.names;
+        let same_targets = giver.targets == self.targets;
+        let same_home = k.home.is_some()
+            && (self.home_cell == giver.home_cell
+                || k.home
+                    == Some(
+                        self.find_home_in(
+                            w,
+                            own.as_deref()
+                                .map_or_else(|| self.scan_own(w), |s| s.to_vec())
+                                .as_slice(),
+                        ),
+                    ));
+        let same_wanted = same_home
+            && same_names
+            && giver.plan.harvesters == self.plan.harvesters
+            && giver.watch.knew_field == self.watch.knew_field;
         *self.placed.0.borrow_mut() = Some(Kept {
+            roster,
+            enemy_starts: if same_targets { k.enemy_starts } else { None },
             buildable: k.buildable,
             limited: k.limited,
-            own: own.or(k.own),
+            own,
+            own_summary: k.own_summary,
             seen: k.seen,
             known: k.known,
             blocked: k.blocked,
+            home: if same_home { k.home } else { None },
+            cells: if same_home { k.cells } else { BTreeMap::new() },
+            unblockers: if same_home {
+                k.unblockers
+            } else {
+                BTreeMap::new()
+            },
+            water_goal: if same_home { k.water_goal } else { None },
             roles: if same_names { k.roles } else { BTreeMap::new() },
             candidates: if same_names {
                 k.candidates
@@ -1137,6 +1766,18 @@ impl Script {
                 BTreeMap::new()
             },
             ore: k.ore,
+            ore_goal: if same_home && same_names {
+                k.ore_goal
+            } else {
+                None
+            },
+            refinery_cells: if same_home && same_names {
+                k.refinery_cells
+            } else {
+                BTreeMap::new()
+            },
+            wanted: if same_wanted { k.wanted } else { None },
+            reaches_disk: k.reaches_disk,
             startable: k.startable,
             knows_field: k.knows_field,
             ..Kept::default()
@@ -1257,14 +1898,12 @@ impl Script {
     /// the sim refuses.
     /// The list is kept for the rest of a think (design: own AI, #59 and
     /// #60).
-    pub(crate) fn candidates(&self, w: &World, role: Role) -> Vec<TypeRef> {
-        self.placed
-            .keep_by(
-                |m| &mut m.candidates,
-                role,
-                || self.find_candidates(w, role).into(),
-            )
-            .to_vec()
+    pub(crate) fn candidates(&self, w: &World, role: Role) -> Arc<[TypeRef]> {
+        self.placed.keep_by(
+            |m| &mut m.candidates,
+            role,
+            || self.find_candidates(w, role).into(),
+        )
     }
 
     /// [`Script::candidates`]'s search.
@@ -1286,13 +1925,36 @@ impl Script {
             .map_or(0, |&t| production::cost_field(w, t))
     }
 
+    /// Single-pass summary of the house's owned objects, kept for the rest of
+    /// a think.
+    pub(crate) fn own_summary(&self, w: &World) -> Arc<OwnSummary> {
+        self.placed.keep(
+            |m| &mut m.own_summary,
+            || Arc::new(OwnSummary::build(w, self.house)),
+        )
+    }
+
+    /// Cached [`crate::power::plant_output`] for the house.
+    pub(crate) fn plant_output(&self, w: &World) -> i32 {
+        self.own_summary(w).plant_output
+    }
+
+    /// Cached [`crate::power::short`] for the house.
+    pub(crate) fn power_short(&self, w: &World) -> bool {
+        crate::power::short_with(w, self.house, self.plant_output(w))
+    }
+
+    /// Cached [`crate::power::short_after`] for the house.
+    pub(crate) fn power_short_after(&self, w: &World, t: TypeRef) -> bool {
+        crate::power::short_after_with(w, self.house, self.plant_output(w), t)
+    }
+
     /// The house's living objects on the map, in object order; one scan a
     /// think, the list kept for the rest of it (design: own AI, #53 and
     /// #59: the world does not change while a brain thinks).
-    pub(crate) fn own(&self, w: &World) -> Vec<ObjectId> {
+    pub(crate) fn own(&self, w: &World) -> OwnList {
         self.placed
-            .keep(|m| &mut m.own, || self.scan_own(w).into())
-            .to_vec()
+            .keep(|m| &mut m.own, || OwnList::Owned(self.scan_own(w).into()))
     }
 
     /// [`Script::own`]'s scan.
@@ -1308,7 +1970,8 @@ impl Script {
     /// (S-0402 claim 19): economy, like its harvesters.
     pub(crate) fn slave_buildings(&self, w: &World) -> Vec<ObjectId> {
         self.own(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| {
                 w.obj(id).is_some_and(|o| o.kind == Kind::Building) && slaves::is_master(w, id)
             })
@@ -1323,7 +1986,7 @@ impl Script {
     pub(crate) fn has_refinery(&self, w: &World) -> bool {
         // spec: S-0402 claim 14 (a slave miner acts as its slaves' refinery as a vehicle too)
         !self.of_role(w, Role::Refinery).is_empty()
-            || self.own(w).into_iter().any(|id| {
+            || self.own(w).iter().any(|&id| {
                 w.obj(id)
                     .is_some_and(|o| is_slave_miner(w, tech::type_of(o)))
             })
@@ -1342,14 +2005,16 @@ impl Script {
     /// The explored cells of the map that hold a resource, in cell order,
     /// each with whether it is usable ([`World`]'s `cells.usable`); one scan
     /// a think, the list kept for the rest of it (design: own AI, #58: the
-    /// field questions of a think each scanned the whole map).
+    /// field questions of a think each scanned the whole map). Also populates
+    /// `knows_field`.
     fn explored_ore(&self, w: &World) -> Arc<[(CellXY, bool)]> {
-        self.placed.keep(
+        let ore = self.placed.keep(
             |m| &mut m.ore,
             || {
                 w.cells
                     .grid
                     .iter()
+                    .filter(|(_, cell)| cell.overlay != glasnost_map::NO_OVERLAY)
                     .map(|(c, _)| c)
                     .filter(|&c| {
                         resource::resource_at(w, c).is_some() && shroud::explored(w, self.house, c)
@@ -1357,7 +2022,11 @@ impl Script {
                     .map(|c| (c, w.cells.usable(c)))
                     .collect()
             },
-        )
+        );
+        if let Some(m) = self.placed.0.borrow_mut().as_mut() {
+            m.knows_field = Some(!ore.is_empty());
+        }
+        ore
     }
 
     /// The house's objects on the map that play `role`. A slave with a
@@ -1365,16 +2034,16 @@ impl Script {
     /// when its type is armed.
     /// The list is kept for the rest of a think (design: own AI, #53 and
     /// #59).
-    pub(crate) fn of_role(&self, w: &World, role: Role) -> Vec<ObjectId> {
+    pub(crate) fn of_role(&self, w: &World, role: Role) -> Arc<[ObjectId]> {
         self.placed
             .keep_by(|m| &mut m.roles, role, || self.find_of_role(w, role).into())
-            .to_vec()
     }
 
     /// [`Script::of_role`]'s search.
     fn find_of_role(&self, w: &World, role: Role) -> Vec<ObjectId> {
         self.own(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| {
                 w.obj(id).is_some_and(|o| {
                     let t = tech::type_of(o);
@@ -1405,7 +2074,10 @@ impl Script {
     /// [`Script::home`]'s search.
     // design: own AI (#12): home was the house's first yard by object number, else its first object
     fn find_home(&self, w: &World) -> Option<CellXY> {
-        let own = self.own(w);
+        self.find_home_in(w, &self.own(w))
+    }
+
+    fn find_home_in(&self, w: &World, own: &[ObjectId]) -> Option<CellXY> {
         let yards: Vec<CellXY> = own
             .iter()
             .filter_map(|&id| w.obj(id))
@@ -1439,16 +2111,21 @@ impl Script {
     /// players: lobby knowledge), in visiting order, less those where an
     /// ally's base stands ([`Script::ally_base_at`]). Read at every think,
     /// so an alliance made during the game counts from then on.
-    pub(crate) fn enemy_starts(&self, w: &World) -> Vec<CellXY> {
-        let me = &w.houses[usize::from(self.house.0)];
-        if !me.allies.iter().any(|&h| h != self.house) {
-            return self.targets.clone();
-        }
-        self.targets
-            .iter()
-            .copied()
-            .filter(|&c| !self.ally_base_at(w, c))
-            .collect()
+    pub(crate) fn enemy_starts(&self, w: &World) -> Arc<[CellXY]> {
+        self.placed.keep(
+            |m| &mut m.enemy_starts,
+            || {
+                let me = &w.houses[usize::from(self.house.0)];
+                if !me.allies.iter().any(|&h| h != self.house) {
+                    return Arc::from(self.targets.as_slice());
+                }
+                self.targets
+                    .iter()
+                    .copied()
+                    .filter(|&c| !self.ally_base_at(w, c))
+                    .collect()
+            },
+        )
     }
 
     /// Whether a building of a player house that this house allies (not
@@ -1499,7 +2176,8 @@ impl Script {
     fn next_start(&self, w: &World, seen: &[(ObjectId, CellXY)]) -> Option<CellXY> {
         // design: own AI (#27): a start seen empty (explored, S-0409 claims 9 and 19, with no enemy building seen by it) is no goal; with every start so, the ferry, the rally points and the teleport's landing aim at none, where they aimed at the starts in turn
         self.enemy_starts(w)
-            .into_iter()
+            .iter()
+            .copied()
             .find(|&c| !self.cleared(w, c, seen))
     }
 
@@ -1574,7 +2252,8 @@ impl Script {
     fn build(&self, w: &World, role: Role, out: &mut Vec<Order>) -> Option<TypeRef> {
         let t = self
             .candidates(w, role)
-            .into_iter()
+            .iter()
+            .copied()
             .find(|&t| self.placeable(w, t))?;
         self.order_build(w, t, out)
     }
@@ -1641,15 +2320,45 @@ impl Script {
         yes
     }
 
-    /// [`crate::startable`] for the house, asking the kept
-    /// [`Script::buildable`] first; the answer is kept for the rest of a
-    /// think (design: own AI, #60: the special builders ask it of many
-    /// types, each answer a scan of the objects).
+    /// [`crate::startable`] for the house, reusing cached `buildable`,
+    /// `at_limit`, and [`OwnSummary::switched_on_factories`] instead of
+    /// re-running `sidebar::legal -> tech::answer` or scanning `w.objects`;
+    /// the answer is kept for the rest of a think (design: own AI, #60).
     pub(crate) fn startable(&self, w: &World, t: TypeRef) -> bool {
         self.placed.keep_by(
             |m| &mut m.startable,
             t,
-            || self.buildable(w, t) && crate::could_start(w, self.house, t),
+            || {
+                // spec: S-0407 claim 13 (a build order names a type offered to the house)
+                if !tech::offered(w, self.house, t) {
+                    return false;
+                }
+                let line = production::line_of(w, self.house, t);
+                // spec: S-0411 claim 4 Legality (resuming a held item is exempt from limit and busy-line tests)
+                let resuming = line
+                    .and_then(|l| l.item.as_ref())
+                    .is_some_and(|i| i.t == t && i.hold != production::Hold::None && !i.done());
+                let is_building_line = matches!(
+                    production::line_kind(w, t),
+                    Some(production::LineKind::Building | production::LineKind::Defence)
+                );
+                // spec: S-0411 claim 6 (a building or defence line with an item takes no starting/queuing order)
+                if !resuming && is_building_line && line.is_some_and(|l| l.item.is_some()) {
+                    return false;
+                }
+                if !self.buildable(w, t) {
+                    return false;
+                }
+                // `self.buildable(w, t)` guarantees `tech::answer != Answer::Refused`, so
+                // `sidebar::legal`'s stale-offer check passes without re-running `tech::answer`.
+                if !resuming && self.at_limit(w, t) {
+                    return false;
+                }
+                self.own_summary(w)
+                    .switched_on_factories
+                    .iter()
+                    .any(|&id| w.obj(id).is_some_and(|b| tech::could_start(w, b, t)))
+            },
         )
     }
 
@@ -1770,10 +2479,40 @@ impl Script {
     /// ran every think while a building was in production and their answer
     /// was thrown away).
     fn climb_lines_busy(&self, w: &World) -> bool {
-        self.candidates(w, Role::Power)
-            .into_iter()
-            .chain(Self::climbable(w))
+        if !self
+            .candidates(w, Role::Power)
+            .iter()
+            .copied()
             .all(|t| self.busy(w, t))
+        {
+            return false;
+        }
+        let mut cache = self.climb_lines.0.borrow_mut();
+        let needs_init = match cache.as_ref() {
+            Some((rules, _)) => !std::ptr::eq(rules.as_ref(), w.rules()),
+            None => true,
+        };
+        if needs_init {
+            let mut kinds: Vec<Option<production::LineKind>> = Vec::new();
+            for t in Self::climbable(w) {
+                let lk = production::line_kind(w, t);
+                if !kinds.contains(&lk) {
+                    kinds.push(lk);
+                }
+            }
+            *cache = Some((w.rules_arc(), kinds));
+        }
+        let (_, kinds) = cache.as_ref().expect("just populated");
+        kinds.iter().all(|&lk| {
+            lk.and_then(|k| {
+                w.econ
+                    .lines
+                    .lines
+                    .iter()
+                    .find(|l| l.house == self.house && l.kind == k)
+            })
+            .is_some_and(|l| l.item.is_some() || !l.queue.is_empty())
+        })
     }
 
     /// The credits the house earned over the last whole window of
@@ -1856,11 +2595,11 @@ impl Script {
             .filter(|&(id, _)| w.obj(*id).is_none_or(|o| o.owner != Some(self.house)))
             .map(|(_, &r)| i64::from(r))
             .sum();
-        self.watch.sales = w
-            .objects
-            .values()
-            .filter(|o| o.owner == Some(self.house) && o.kind == Kind::Building)
-            .filter(|o| o.econ.sale.as_ref().is_some_and(|s| !s.packs))
+        self.watch.sales = self
+            .own_summary(w)
+            .selling_buildings
+            .iter()
+            .filter_map(|&id| w.obj(id))
             .map(|o| (o.id, sell::refund(w, self.house, tech::type_of(o))))
             .collect();
         self.watch.next_id = Some(w.next_id);
@@ -1950,7 +2689,8 @@ impl Script {
         };
         let sellable: Vec<ObjectId> = self
             .own(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| w.obj(id).is_some_and(|o| o.econ.sale.is_none()) && sell::sellable(w, id))
             .collect();
         let costliest = |ids: &mut dyn Iterator<Item = ObjectId>| {
@@ -1999,25 +2739,64 @@ impl Script {
     fn find_harvesters_wanted(&self, w: &World) -> usize {
         let mut centres = self.field_centres(w);
         centres.extend(self.home(w));
-        let mut cells = std::collections::BTreeSet::new();
-        for c in centres {
-            for dy in -FIELD_REACH..=FIELD_REACH {
-                for dx in -FIELD_REACH..=FIELD_REACH {
-                    let x = CellXY::new(c.x + dx, c.y + dy);
-                    if dx * dx + dy * dy <= FIELD_REACH * FIELD_REACH
-                        && resource::resource_at(w, x).is_some()
-                        && shroud::explored(w, self.house, x)
-                    {
-                        cells.insert((x.y, x.x));
+        let reach = i64::from(FIELD_REACH) * i64::from(FIELD_REACH);
+        let cached_ore = self.placed.0.borrow().as_ref().and_then(|m| m.ore.clone());
+        let count =
+            if centres.is_empty() {
+                0
+            } else if let Some(ore) = cached_ore {
+                ore.iter()
+                    .filter(|&&(x, _)| centres.iter().any(|&c| dist2(x, c) <= reach))
+                    .count()
+            } else {
+                centres.sort_unstable_by_key(|c| (c.y, c.x));
+                centres.dedup();
+                if centres.len() == 1 {
+                    let c = centres[0];
+                    let mut found: usize = 0;
+                    for dy in -FIELD_REACH..=FIELD_REACH {
+                        for dx in -FIELD_REACH..=FIELD_REACH {
+                            if dx * dx + dy * dy <= FIELD_REACH * FIELD_REACH {
+                                let x = CellXY::new(c.x + dx, c.y + dy);
+                                if w.cells
+                                    .grid
+                                    .get(x)
+                                    .is_some_and(|cell| cell.overlay != glasnost_map::NO_OVERLAY)
+                                    && resource::resource_at(w, x).is_some()
+                                    && shroud::explored(w, self.house, x)
+                                {
+                                    found += 1;
+                                }
+                            }
+                        }
                     }
+                    found
+                } else {
+                    let mut cells = std::collections::BTreeSet::new();
+                    for c in centres {
+                        for dy in -FIELD_REACH..=FIELD_REACH {
+                            for dx in -FIELD_REACH..=FIELD_REACH {
+                                if dx * dx + dy * dy <= FIELD_REACH * FIELD_REACH {
+                                    let x = CellXY::new(c.x + dx, c.y + dy);
+                                    if w.cells.grid.get(x).is_some_and(|cell| {
+                                        cell.overlay != glasnost_map::NO_OVERLAY
+                                    }) && resource::resource_at(w, x).is_some()
+                                        && shroud::explored(w, self.house, x)
+                                    {
+                                        cells.insert((x.y, x.x));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cells.len()
                 }
-            }
-        }
+            };
         let n = self.plan.harvesters as usize;
-        if cells.is_empty() && self.field_spent(w) {
+        if count == 0 && self.field_spent(w) {
             return 0;
         }
-        let want = (cells.len() / CELLS_PER_HARVESTER).max(n);
+        let want = (count / CELLS_PER_HARVESTER).max(n);
         // A slave miner is its slaves' own refinery (S-0402 claim 14), so
         // nothing queues: a person buys one for every field its slaves can
         // work (M7b AI round 2: a Yuri house with two slave miners earned a
@@ -2035,8 +2814,8 @@ impl Script {
     /// miners: the centres of the fields it works.
     fn field_centres(&self, w: &World) -> Vec<CellXY> {
         self.own(w)
-            .into_iter()
-            .filter_map(|id| w.obj(id))
+            .iter()
+            .filter_map(|&id| w.obj(id))
             .filter(|o| {
                 slaves::is_master(w, o.id)
                     || is_yard(w, o)
@@ -2136,11 +2915,23 @@ impl Script {
 
     /// Whether an explored cell of the map holds a resource for the house.
     fn knows_field(&self, w: &World) -> bool {
+        if let Some(m) = self.placed.0.borrow_mut().as_mut() {
+            if let Some(known) = m.knows_field {
+                return known;
+            }
+            if let Some(ore) = m.ore.as_ref() {
+                let known = !ore.is_empty();
+                m.knows_field = Some(known);
+                return known;
+            }
+        }
         self.placed.keep(
             |m| &mut m.knows_field,
             || {
-                w.cells.grid.iter().any(|(c, _)| {
-                    resource::resource_at(w, c).is_some() && shroud::explored(w, self.house, c)
+                w.cells.grid.iter().any(|(c, cell)| {
+                    cell.overlay != glasnost_map::NO_OVERLAY
+                        && resource::resource_at(w, c).is_some()
+                        && shroud::explored(w, self.house, c)
                 })
             },
         )
@@ -2223,8 +3014,7 @@ impl Script {
         if self.refinery_lost(w).is_some() {
             return Some(Role::Refinery);
         }
-        let low_power =
-            crate::power::short(w, self.house) || self.of_role(w, Role::Power).is_empty();
+        let low_power = self.power_short(w) || self.of_role(w, Role::Power).is_empty();
         low_power
             .then_some(Role::Power)
             .into_iter()
@@ -2238,7 +3028,8 @@ impl Script {
             // design: own AI (#40): a role none of whose types has a cell now does not hold up the roles after it (`build` orders only a type with a cell)
             .find(|&r| {
                 self.candidates(w, r)
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .any(|t| self.placeable(w, t))
             })
     }
@@ -2277,9 +3068,12 @@ impl Script {
         if !harvesters && !self.watch.selling {
             return None;
         }
-        self.candidates(w, Role::Refinery).into_iter().find(|&t| {
-            !keeps_slaves(w, t) && (harvesters || brings_harvester(t)) && self.placeable(w, t)
-        })
+        self.candidates(w, Role::Refinery)
+            .iter()
+            .copied()
+            .find(|&t| {
+                !keeps_slaves(w, t) && (harvesters || brings_harvester(t)) && self.placeable(w, t)
+            })
     }
 
     /// The refinery type the plan orders for a new field
@@ -2290,7 +3084,8 @@ impl Script {
             return None;
         }
         self.candidates(w, Role::Refinery)
-            .into_iter()
+            .iter()
+            .copied()
             .find(|&t| !keeps_slaves(w, t) && self.placeable(w, t))
     }
 
@@ -2321,6 +3116,12 @@ impl Script {
         {
             return false;
         }
+        self.placed
+            .keep(|m| &mut m.field_refinery, || self.find_field_refinery(w))
+    }
+
+    /// [`Script::field_refinery`]'s search.
+    fn find_field_refinery(&self, w: &World) -> bool {
         if self.slave_miners(w) || self.of_role(w, Role::Harvester).is_empty() {
             return false;
         }
@@ -2334,12 +3135,43 @@ impl Script {
             return false;
         }
         let reach = i64::from(FIELD_REACH) * i64::from(FIELD_REACH);
-        let near = self
-            .explored_ore(w)
-            .iter()
-            .filter(|&&(c, usable)| usable && refineries.iter().any(|&r| dist2(r, c) <= reach))
-            .count();
-        if near >= CELLS_PER_HARVESTER {
+        let cached_ore = self.placed.0.borrow().as_ref().and_then(|m| m.ore.clone());
+        let has_enough = if let Some(ore) = cached_ore {
+            ore.iter()
+                .filter(|&&(c, usable)| usable && refineries.iter().any(|&r| dist2(r, c) <= reach))
+                .nth(CELLS_PER_HARVESTER - 1)
+                .is_some()
+        } else {
+            // Check only the local `FIELD_REACH` disk around refineries before
+            // paying for a full-map `explored_ore` scan: stops after finding
+            // `CELLS_PER_HARVESTER` usable explored resource cells.
+            let mut found: Vec<CellXY> = Vec::with_capacity(CELLS_PER_HARVESTER);
+            'outer: for &r in &refineries {
+                for dy in -FIELD_REACH..=FIELD_REACH {
+                    for dx in -FIELD_REACH..=FIELD_REACH {
+                        if dx * dx + dy * dy <= FIELD_REACH * FIELD_REACH {
+                            let x = CellXY::new(r.x + dx, r.y + dy);
+                            if w.cells
+                                .grid
+                                .get(x)
+                                .is_some_and(|cell| cell.overlay != glasnost_map::NO_OVERLAY)
+                                && w.cells.usable(x)
+                                && resource::resource_at(w, x).is_some()
+                                && shroud::explored(w, self.house, x)
+                                && !found.contains(&x)
+                            {
+                                found.push(x);
+                                if found.len() >= CELLS_PER_HARVESTER {
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            found.len() >= CELLS_PER_HARVESTER
+        };
+        if has_enough {
             return false;
         }
         let Some(goal) = self.ore_goal(w) else {
@@ -2347,7 +3179,8 @@ impl Script {
         };
         let types: Vec<TypeRef> = self
             .candidates(w, Role::Refinery)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&t| !keeps_slaves(w, t))
             .collect();
         // design: the want holds only while the refinery could be ordered
@@ -2368,7 +3201,8 @@ impl Script {
     /// the house can build and place now.
     pub(crate) fn plant_type(&self, w: &World) -> Option<TypeRef> {
         self.candidates(w, Role::Power)
-            .into_iter()
+            .iter()
+            .copied()
             .find(|&t| self.placeable(w, t))
     }
 
@@ -2541,7 +3375,8 @@ impl Script {
                 // The cheapest power plant with a cell toward the water.
                 let goal = self.water_goal(w)?;
                 self.candidates(w, Role::Power)
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .find(|&t| self.place_toward(w, t, goal).is_some())
             };
             if let Some(role) = wanted {
@@ -2620,7 +3455,8 @@ impl Script {
             Vec::new()
         } else {
             self.candidates(w, Role::Army)
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&t| !crate::lifter::lifter_type(w, t))
                 .collect()
         };
@@ -2632,12 +3468,8 @@ impl Script {
         // the tech tree reaches its later types too seldom in a short game,
         // and the two vehicle lines' picks moved one shared counter, so
         // some types were never built.
-        let own = self.own(w);
-        let living = |t: TypeRef| {
-            own.iter()
-                .filter(|&&id| w.obj(id).is_some_and(|o| tech::type_of(o) == t))
-                .count()
-        };
+        let summary = self.own_summary(w);
+        let living = |t: TypeRef| summary.on_map_live_counts.get(&t).copied().unwrap_or(0);
         // design: own AI (#449, B12): the types the house sends alone and
         // loses on use (`spent_alone`) are offered only while what it has
         // spent on them (S-0407 claim 10's ever-built counts at the types'
@@ -2706,9 +3538,11 @@ impl Script {
         // by itself (S-0501 claims 21 to 30).
         let (air, army): (Vec<ObjectId>, Vec<ObjectId>) = self
             .of_role(w, Role::Army)
-            .into_iter()
+            .iter()
+            .copied()
             .partition(|&id| w.obj(id).is_some_and(|o| o.kind == Kind::Aircraft));
         let enemies = self.seen_enemies(w);
+        let mut air_scratch: Vec<((i64, i32, i32), ObjectId)> = Vec::new();
         for id in air
             .into_iter()
             .filter(|&id| idle(w, id) && glasnost_sim::air::ammo_left(w, id))
@@ -2716,11 +3550,13 @@ impl Script {
             let Some(at) = w.obj(id).map(|o| o.pos.cell()) else {
                 continue;
             };
-            if let Some(&(e, _)) = enemies
-                .iter()
-                .filter(|&&(e, _)| can_attack(w, id, e))
-                .min_by_key(|&&(_, c)| (dist2(c, at), c.y, c.x))
-            {
+            air_scratch.clear();
+            air_scratch.extend(enemies.iter().map(|&(e, c)| ((dist2(c, at), c.y, c.x), e)));
+            // `enemies` is in `ObjectId` order, so sorting by `(key, e)`
+            // preserves exact `min_by_key` tie-breaking while calling
+            // `can_attack` only until the first passing target.
+            air_scratch.sort_unstable();
+            if let Some(&(_, e)) = air_scratch.iter().find(|&&(_, e)| can_attack(w, id, e)) {
                 out.push(Order::Behaviour {
                     actor: id,
                     behaviour: Behaviour::Attack,
@@ -2737,29 +3573,66 @@ impl Script {
         // The nearest region cells to home (`reachable`), for the units
         // that gather there for a ferry.
         let mut gather: BTreeMap<(u8, u32), CellXY> = BTreeMap::new();
+        // X-sorted enemy view for O(log E + K) `ENGAGE` window lookups.
+        let mut enemies_by_x: Option<Vec<(i32, CellXY, ObjectId)>> = None;
+        let engage_r = ENGAGE as i32;
+        let engage_r2 = ENGAGE * ENGAGE;
         for id in army.iter().copied().filter(|&id| idle(w, id)) {
-            let Some(at) = w.obj(id).map(|o| o.pos.cell()) else {
+            let Some(o) = w.obj(id) else {
                 continue;
             };
+            let at = o.pos.cell();
             // design: own AI (#28): only an enemy the unit can fire at from where it stands, or reaches (its reach region, or its weapon's range from a cell of it, S-0212 claim 4) as the wave asks; an attack it could not carry out pinned it where it stood
             let mut region: Option<Option<u32>> = None;
-            let near = enemies
-                .iter()
-                .filter(|&&(e, c)| {
-                    dist2(c, at) <= ENGAGE * ENGAGE
-                        && can_attack(w, id, e)
-                        // spec: S-0215 claim 37 (b) (the range test of S-0307 with the weapon chosen for the target)
-                        && (glasnost_sim::approach::in_range(w, id, Target::Object(e))
-                            || self.reaches(
-                                w,
-                                id,
-                                *region.get_or_insert_with(|| self.reach_region(w, id)),
-                                e,
-                                c,
-                            ))
-                })
-                .min_by_key(|&&(_, c)| dist2(c, at));
-            if let Some(&(e, _)) = near {
+            let zone = w.rules().unit(o.kind, o.type_index).map(|u| u.zone);
+            let near = if enemies.is_empty() {
+                None
+            } else {
+                let by_x = enemies_by_x.get_or_insert_with(|| {
+                    let mut v: Vec<(i32, CellXY, ObjectId)> =
+                        enemies.iter().map(|&(e, c)| (c.x, c, e)).collect();
+                    v.sort_unstable_by_key(|&(x, _, e)| (x, e));
+                    v
+                });
+                let lo = by_x.partition_point(|&(x, _, _)| x < at.x - engage_r);
+                let hi = by_x.partition_point(|&(x, _, _)| x <= at.x + engage_r);
+                let mut best: Option<(i64, ObjectId)> = None;
+                for &(_, c, e) in &by_x[lo..hi] {
+                    let d = dist2(c, at);
+                    if d > engage_r2 || best.is_some_and(|b| (d, e) >= b) {
+                        continue;
+                    }
+                    let t = Some(Target::Object(e));
+                    let (slot, wp) = weapon::would_use(w, id, t);
+                    if wp.is_none()
+                        || matches!(
+                            check::check_lasting(w, id, t, slot),
+                            check::Answer::Illegal | check::Answer::Impossible
+                        )
+                    {
+                        continue;
+                    }
+                    // O(1) same-region / flier / water fast path before `range::in_range`,
+                    // falling back to `range::in_range` + cross-region `reaches` disk test.
+                    let reg = *region.get_or_insert_with(|| self.reach_region(w, id));
+                    let quick_reach = match (reg, zone) {
+                        (None, _) | (_, None) => true,
+                        (Some(r), Some(z)) => {
+                            z == MovementZone::Water
+                                || regions::reach_in(w, c, z) == Reach::Region(r)
+                        }
+                    };
+                    // spec: S-0215 claim 37 (b) (the range test of S-0307 with the weapon chosen for the target)
+                    if quick_reach
+                        || range::in_range(w, id, wp, t, None)
+                        || self.reaches(w, id, reg, e, c)
+                    {
+                        best = Some((d, e));
+                    }
+                }
+                best.map(|(_, e)| e)
+            };
+            if let Some(e) = near {
                 out.push(Order::Behaviour {
                     actor: id,
                     behaviour: Behaviour::Attack,
@@ -2867,7 +3740,7 @@ impl Script {
             // a wave takes on one enemy (M8 step A4 round 8, note 52)
             let home = self.home(w);
             let from = w.obj(waiting[0]).map(|o| o.pos.cell());
-            let mut by_home: Vec<(ObjectId, CellXY)> = enemies.clone();
+            let mut by_home: Vec<(ObjectId, CellXY)> = enemies.to_vec();
             if let Some(h) = home {
                 let focus = enemies
                     .iter()
@@ -3036,19 +3909,26 @@ impl Script {
             return false;
         }
         // spec: S-0307 claim 13 (the firer's weapon range, leptons)
-        let range = i64::from(range::firer_weapon_range(w, id, slot));
-        // spec: S-0204 claim 2 (a cell is 256 leptons)
-        let lepton = 256i64;
-        let cells = (range + lepton - 1) / lepton;
-        let span = i32::try_from(cells).unwrap_or(i32::MAX);
-        (-span..=span).any(|dy| {
-            (-span..=span).any(|dx| {
-                let k = CellXY::new(c.x + dx, c.y + dy);
-                dist2(k, c) * lepton * lepton <= range * range
-                    && w.cells.usable(k)
-                    && regions::reach_in(w, k, zone) == Reach::Region(r)
-            })
-        })
+        let range_leptons = range::firer_weapon_range(w, id, slot);
+        self.placed.keep_by(
+            |m| &mut m.reaches_disk,
+            (zone as u8, r, c, range_leptons),
+            || {
+                let range = i64::from(range_leptons);
+                // spec: S-0204 claim 2 (a cell is 256 leptons)
+                let lepton = 256i64;
+                let cells = (range + lepton - 1) / lepton;
+                let span = i32::try_from(cells).unwrap_or(i32::MAX);
+                (-span..=span).any(|dy| {
+                    (-span..=span).any(|dx| {
+                        let k = CellXY::new(c.x + dx, c.y + dy);
+                        dist2(k, c) * lepton * lepton <= range * range
+                            && w.cells.usable(k)
+                            && regions::reach_in(w, k, zone) == Reach::Region(r)
+                    })
+                })
+            },
+        )
     }
 
     /// Whether unit `id` is infantry that cannot walk to `goal`: it stands
@@ -3092,15 +3972,9 @@ impl Script {
         if regions::reach_in(w, c, zone) == Reach::Region(r) {
             return c;
         }
-        *near.entry((zone as u8, r)).or_insert_with(|| {
-            w.cells
-                .grid
-                .iter()
-                .map(|(k, _)| k)
-                .filter(|&k| w.cells.usable(k) && regions::reach_in(w, k, zone) == Reach::Region(r))
-                .min_by_key(|&k| (dist2(k, c), k.y, k.x))
-                .unwrap_or(c)
-        })
+        *near
+            .entry((zone as u8, r))
+            .or_insert_with(|| nearest_in_region(w, c, zone, r))
     }
 
     /// The nearest cell of the search grid, from `from`, that is in the
@@ -3236,10 +4110,9 @@ impl Script {
     /// seen by any explored cell of its foundation (#37).
     /// One scan a think, the list kept for the rest of it (design: own AI,
     /// #53 and #59).
-    pub(crate) fn seen_enemies(&self, w: &World) -> Vec<(ObjectId, CellXY)> {
+    pub(crate) fn seen_enemies(&self, w: &World) -> Arc<[(ObjectId, CellXY)]> {
         self.placed
             .keep(|m| &mut m.seen, || self.scan_seen_enemies(w).into())
-            .to_vec()
     }
 
     /// The [`Script::seen_enemies`] whose object passes `pick`, in object
@@ -3280,24 +4153,44 @@ impl Script {
         pick: impl Fn(&Object) -> bool,
     ) -> Vec<(ObjectId, CellXY)> {
         let me = &w.houses[usize::from(self.house.0)];
+        let mut is_enemy = [false; 256]; // nocite: HouseId is a u8 index
+        for (i, h) in w.houses.iter().enumerate() {
+            let owner = HouseId(i as u8);
+            // The house's view of the alliance, as the sim's targeting reads it (S-0309 claim 18).
+            // design: #439 (dummy mode: a dummy-mode house's objects are no enemy the AI sees)
+            is_enemy[i] = owner != self.house
+                && !me.allied_with(owner)
+                && h.role == glasnost_sim::world::HouseRole::Player
+                && !w.dummy_spares(Some(self.house), Some(owner));
+        }
+        if let Some(roster) = self.tick_roster() {
+            return roster
+                .player_live
+                .iter()
+                .filter(|e| is_enemy[usize::from(e.owner.0)])
+                .filter_map(|e| {
+                    let o = w.obj(e.id)?;
+                    (pick(o)
+                        && crate::in_view(w, self.house, e.id)
+                        && !crate::shown_as_disguise(w, self.house, e.id))
+                    .then_some((e.id, e.cell))
+                })
+                .collect();
+        }
         w.objects
             .values()
             .filter(|o| o.on_map && o.health > 0)
             .filter_map(|o| {
                 let owner = o.owner?;
-                let h = w.houses.get(usize::from(owner.0))?;
-                // The house's view of the alliance, as the sim's targeting reads it (S-0309 claim 18).
-                let enemy = owner != self.house
-                    && !me.allied_with(owner)
-                    && h.role == glasnost_sim::world::HouseRole::Player
-                    // design: #439 (dummy mode: a dummy-mode house's objects are no enemy the AI sees)
-                    && !w.dummy_spares(Some(self.house), Some(owner));
+                if !is_enemy[usize::from(owner.0)] {
+                    return None;
+                }
                 let c = o.pos.cell();
                 // A cloaked enemy the house does not sense is not seen (S-0516 claim 28: not drawn for it); a building by any explored cell of it (`crate::in_view`, #37).
                 let seen = || crate::in_view(w, self.house, o.id);
                 // design: own AI (#37): an enemy unit the house is shown as its disguise is taken for what it shows (S-0516 claims 35 and 37)
                 let disguised = || crate::shown_as_disguise(w, self.house, o.id);
-                (enemy && pick(o) && seen() && !disguised()).then_some((o.id, c))
+                (pick(o) && seen() && !disguised()).then_some((o.id, c))
             })
             .collect()
     }
@@ -3336,7 +4229,7 @@ impl Script {
         let mut legal: Vec<Option<bool>> = vec![None; cells.len()];
         let search = placement::PlaceSearch::new(w, self.house, t, &cells);
         let p = search.place_type();
-        let free = self.free_test(w);
+        let free = self.free_footprint_test(w);
         // A cramped base (a start in a small clearing) has no cell with the
         // usual gap: the gap narrows, as a person squeezes a building in
         // when the room is short, down to none.
@@ -3346,7 +4239,7 @@ impl Script {
                     // The cell test of `cell_fits` (an upgrade needs only the place order's conditions).
                     (p.upgrade_of.is_some() || search.cell_test(w, c)) && search.place_legal(w, c)
                 });
-                (ok && free(&placement::foundation_cells_of(p, c), gap)).then_some(c)
+                (ok && free(p, c, gap)).then_some(c)
             })
         })
     }
@@ -3365,14 +4258,18 @@ impl Script {
                     .map(move |dx| CellXY::new(goal.x + dx, goal.y + dy))
             })
         };
-        // design: perf (#546) the gap-free part of the test (`order_fits`) is taken once per cell, not once per gap
+        // design: perf (#546) the gap-free part of the test is taken once per cell, not once per gap
         let cells: Vec<CellXY> = (0..=SPIRAL_RINGS).flat_map(ring).collect();
+        let search = placement::PlaceSearch::new(w, self.house, t, &cells);
+        let p = search.place_type();
+        let free = self.free_footprint_test(w);
         let mut fits: Vec<Option<bool>> = vec![None; cells.len()];
         (0..=GAP).rev().find_map(|gap| {
             cells.iter().zip(fits.iter_mut()).find_map(|(&c, f)| {
-                (*f.get_or_insert_with(|| self.order_fits(w, t, c))
-                    && self.free_gap(w, t, c, None, gap))
-                .then_some(c)
+                let ok = *f.get_or_insert_with(|| {
+                    search.place_legal(w, c) && (p.upgrade_of.is_some() || search.cell_test(w, c))
+                });
+                (ok && free(p, c, gap)).then_some(c)
             })
         })
     }
@@ -3390,18 +4287,8 @@ impl Script {
         })
     }
 
-    /// Whether a place order for `t` at `c` is legal, the cell test passes
-    /// and the foundation is free.
-    fn fits(&self, w: &World, t: TypeRef, c: CellXY) -> bool {
-        self.fits_gap(w, t, c, GAP)
-    }
-
-    /// [`Script::fits`] with a gap of `gap` cells to other buildings.
-    fn fits_gap(&self, w: &World, t: TypeRef, c: CellXY, gap: i32) -> bool {
-        self.order_fits(w, t, c) && self.free_gap(w, t, c, None, gap)
-    }
-
-    /// The part of [`Script::fits_gap`] that does not depend on the gap.
+    /// The part of a placement check that does not depend on the gap.
+    #[cfg(test)]
     fn order_fits(&self, w: &World, t: TypeRef, c: CellXY) -> bool {
         // The place order's conditions and the cell test (S-0406 claims 3 to 6, 8 and 12).
         placement::place_legal(w, self.house, t, c) && self.cell_fits(w, t, c)
@@ -3409,6 +4296,7 @@ impl Script {
 
     /// The cell test of [`Script::order_fits`] (S-0406 claims 3 and 8); an
     /// upgrade needs only the place order's conditions.
+    #[cfg(test)]
     fn cell_fits(&self, w: &World, t: TypeRef, c: CellXY) -> bool {
         placement::place_type(w, t.index).upgrade_of.is_some()
             || placement::cell_test(w, t.index, c, &placement::Test::order(self.house))
@@ -3424,9 +4312,16 @@ impl Script {
     /// toward water too small or too far for the yard (M7b AI audit: on a
     /// map with a narrow strip of water the base walked nine power plants
     /// toward it and starved the economy).
+    /// Kept for the rest of a think.
     pub(crate) fn water_goal(&self, w: &World) -> Option<CellXY> {
+        self.placed
+            .keep(|m| &mut m.water_goal, || self.find_water_goal(w))
+    }
+
+    /// [`Script::water_goal`]'s search.
+    fn find_water_goal(&self, w: &World) -> Option<CellXY> {
         let home = self.home(w)?;
-        let stuck: Vec<u32> = w
+        let stuck: Vec<(u32, placement::PlaceType)> = w
             .rules()
             .buildings
             .iter()
@@ -3442,7 +4337,7 @@ impl Script {
                     && self.buildable(w, t)
                     && !self.placeable(w, t)
             })
-            .map(|(i, _)| i as u32)
+            .map(|(i, _)| (i as u32, placement::place_type(w, i as u32)))
             .collect();
         if stuck.is_empty() {
             return None;
@@ -3456,9 +4351,9 @@ impl Script {
                     .grid
                     .get(c)
                     .is_some_and(|cell| cell.land == glasnost_map::terrain::land::WATER)
-                    && stuck.iter().any(|&t| {
-                        placement::explored(w, self.house, t, c)
-                            && placement::cell_test(w, t, c, &test)
+                    && stuck.iter().any(|(t, p)| {
+                        explored_with(w, self.house, p, c)
+                            && placement::cell_test_with(w, *t, p, c, &test)
                     })
             })
             .min_by_key(|&c| (dist2(c, home), c.y, c.x))
@@ -3480,8 +4375,18 @@ impl Script {
             .spiral(w, WIDE_RINGS)
             .filter(|&c| dist2(c, goal) < reach)
             .collect();
+        if near.is_empty() {
+            return None;
+        }
         near.sort_by_key(|&c| (dist2(c, goal), c.y, c.x));
-        near.into_iter().find(|&c| self.fits(w, t, c))
+        let search = placement::PlaceSearch::new(w, self.house, t, &near);
+        let p = search.place_type();
+        let free = self.free_footprint_test(w);
+        near.into_iter().find(|&c| {
+            search.place_legal(w, c)
+                && (p.upgrade_of.is_some() || search.cell_test(w, c))
+                && free(p, c, GAP)
+        })
     }
 
     /// The explored resource cell a refinery goes beside: the one nearest
@@ -3514,7 +4419,10 @@ impl Script {
         ore.sort_by_key(|&c| (dist2(c, home), c.y, c.x));
         let reach = i64::from(FIELD_REACH) * i64::from(FIELD_REACH);
         let rich = |c: CellXY| {
-            ore.iter().filter(|&&o| dist2(o, c) <= reach).count() >= CELLS_PER_HARVESTER
+            ore.iter()
+                .filter(|&&o| dist2(o, c) <= reach)
+                .nth(CELLS_PER_HARVESTER - 1)
+                .is_some()
         };
         ore.iter()
             .copied()
@@ -3541,7 +4449,7 @@ impl Script {
             }
         };
         let mut any = false;
-        for id in self.of_role(w, Role::Harvester) {
+        for &id in self.of_role(w, Role::Harvester).iter() {
             let Some(o) = w.obj(id) else { continue };
             if is_slave_miner(w, tech::type_of(o)) || crate::jumpjets::flies(w, id) {
                 continue;
@@ -3591,6 +4499,15 @@ impl Script {
     /// house builds no slave-miner vehicle, M8 step B8), or for another
     /// role.
     pub(crate) fn place_refinery(&self, w: &World, t: TypeRef) -> Option<CellXY> {
+        self.placed.keep_by(
+            |m| &mut m.refinery_cells,
+            t,
+            || self.find_place_refinery(w, t),
+        )
+    }
+
+    /// [`Script::place_refinery`]'s search.
+    fn find_place_refinery(&self, w: &World, t: TypeRef) -> Option<CellXY> {
         if role_of(w, t) != Some(Role::Refinery) || self.slave_miners(w) || keeps_slaves(w, t) {
             return None;
         }
@@ -3608,30 +4525,35 @@ impl Script {
         goal: CellXY,
         within: Option<i64>,
     ) -> Option<CellXY> {
-        let search = {
-            let cells: Vec<CellXY> = self.spiral(w, WIDE_RINGS).collect();
-            placement::PlaceSearch::new(w, self.house, t, &cells)
+        let (fw, fh) = if t.kind == Kind::Building {
+            w.rules()
+                .buildings
+                .get(t.index as usize)
+                .map_or((0, 0), |b| b.foundation)
+        } else {
+            (0, 0)
         };
-        let p = search.place_type();
-        let (fw, fh) = p.size;
         let centre = |c: CellXY| CellXY::new(c.x + fw / 2, c.y + fh / 2); // nocite: the middle cell of the foundation
         let mut cells: Vec<CellXY> = self
             .spiral(w, WIDE_RINGS)
             .filter(|&c| within.is_none_or(|r| dist2(centre(c), goal) <= r))
             .collect();
+        if cells.is_empty() {
+            return None;
+        }
         cells.sort_by_key(|&c| (dist2(centre(c), goal), c.y, c.x));
+        let search = placement::PlaceSearch::new(w, self.house, t, &cells);
+        let p = search.place_type();
         let mut legal: Vec<Option<bool>> = vec![None; cells.len()];
-        let free = self.free_test(w);
+        let free = self.free_footprint_test(w);
         (0..=GAP).rev().find_map(|gap| {
             cells.iter().zip(legal.iter_mut()).find_map(|(&c, l)| {
                 let ok = *l.get_or_insert_with(|| {
-                    search.cell_test(w, c)
-                        && search.place_legal(w, c)
-                        && placement::foundation_cells_of(p, c)
-                            .iter()
-                            .all(|&f| resource::resource_at(w, f).is_none())
+                    search.place_legal(w, c)
+                        && search.cell_test(w, c)
+                        && footprint_cells(p, c).all(|f| resource::resource_at(w, f).is_none())
                 });
-                (ok && free(&placement::foundation_cells_of(p, c), gap)).then_some(c)
+                (ok && free(p, c, gap)).then_some(c)
             })
         })
     }
@@ -3650,35 +4572,31 @@ impl Script {
 
     /// [`Script::free_but`] with a gap of `gap` cells.
     fn free_gap(&self, w: &World, t: TypeRef, c: CellXY, but: Option<ObjectId>, gap: i32) -> bool {
-        let cells = placement::foundation_cells(w, t.index, c);
-        self.free_cells(w, &cells, gap, but)
-    }
-
-    /// Whether foundation cells `cells` hold none of the objects the house
-    /// knows but `but` and keep a gap of `gap` cells to its buildings
-    /// ([`free_among`]); during a think, with no object left out, read off
-    /// the think's [`Blocked`] map (the same answer).
-    fn free_cells(&self, w: &World, cells: &[CellXY], gap: i32, but: Option<ObjectId>) -> bool {
+        let p = placement::place_type(w, t.index);
         if but.is_none()
             && self.placed.thinking()
-            && let Some(free) = self.blocked(w).free(cells, gap)
+            && let Some(free) = self.blocked(w).free_footprint(&p, c, gap)
         {
             return free;
         }
-        free_among(&self.known_objects(w), cells, gap, but)
+        free_among_footprint(&self.known_objects(w), &p, c, gap, but)
     }
 
-    /// The free-gap test with no object left out, for a search that asks it
-    /// of many cells: [`Blocked`] during a think, else [`free_among`] over
-    /// the objects listed once (the same answers).
-    fn free_test(&self, w: &World) -> impl Fn(&[CellXY], i32) -> bool {
+    /// The allocation-free free-gap test over a building's foundation footprint,
+    /// for a search that asks it of many cells: [`Blocked::free_footprint`]
+    /// during a think, else [`free_among_footprint`] over the objects listed
+    /// once (the same answers).
+    fn free_footprint_test(
+        &self,
+        w: &World,
+    ) -> impl Fn(&placement::PlaceType, CellXY, i32) -> bool {
         let blocked = self.placed.thinking().then(|| self.blocked(w));
         let known = self.known_objects(w);
-        move |cells, gap| {
+        move |p, c, gap| {
             blocked
                 .as_ref()
-                .and_then(|b| b.free(cells, gap))
-                .unwrap_or_else(|| free_among(&known, cells, gap, None))
+                .and_then(|b| b.free_footprint(p, c, gap))
+                .unwrap_or_else(|| free_among_footprint(&known, p, c, gap, None))
         }
     }
 
@@ -3792,7 +4710,7 @@ impl Script {
                     std::borrow::Cow::Borrowed(w)
                 };
             if let Some(&(_, goal)) = enemies.iter().min_by_key(|&&(_, c)| dist2(c, home)) {
-                for id in self.of_role(w, Role::Army) {
+                for &id in self.of_role(w, Role::Army).iter() {
                     let Some(o) = w.obj(id) else { continue };
                     let Some(zone) = w.rules().unit(o.kind, o.type_index).map(|u| u.zone) else {
                         continue;
@@ -4167,8 +5085,8 @@ mod place_cell_tests {
                         let own = own_as_before(&s, w);
                         let enemies = seen_as_before(&s, w);
                         for _ in 0..2 {
-                            assert_eq!(s.own(w), own, "house {h}");
-                            assert_eq!(s.seen_enemies(w), enemies, "house {h}");
+                            assert_eq!(&*s.own(w), own.as_slice(), "house {h}");
+                            assert_eq!(&*s.seen_enemies(w), enemies.as_slice(), "house {h}");
                             assert_eq!(s.home(w), home_as_before(&s, w), "house {h}");
                         }
                         seen += enemies.len();
@@ -4318,7 +5236,10 @@ mod place_cell_tests {
         ore.sort_by_key(|&c| (dist2(c, home), c.y, c.x));
         let reach = i64::from(FIELD_REACH) * i64::from(FIELD_REACH);
         let rich = |c: CellXY| {
-            ore.iter().filter(|&&o| dist2(o, c) <= reach).count() >= CELLS_PER_HARVESTER
+            ore.iter()
+                .filter(|&&o| dist2(o, c) <= reach)
+                .nth(CELLS_PER_HARVESTER - 1)
+                .is_some()
         };
         ore.iter()
             .copied()
@@ -4423,7 +5344,8 @@ mod place_cell_tests {
                         assert!(s.climb(w).is_none_or(|t| s.busy(w, t)), "house {h}");
                         assert!(
                             s.candidates(w, Role::Power)
-                                .into_iter()
+                                .iter()
+                                .copied()
                                 .all(|t| s.busy(w, t)),
                             "house {h}"
                         );
@@ -4523,10 +5445,10 @@ mod place_cell_tests {
                     let want = s.scan_own(w);
                     assert_eq!(*list, want, "house {h}");
                     s.begin_think_with_own(list.clone().into());
-                    assert_eq!(s.own(w), want, "given: house {h}");
+                    assert_eq!(&*s.own(w), want.as_slice(), "given: house {h}");
                     s.end_think();
                     s.begin_think();
-                    assert_eq!(s.own(w), want, "scanned: house {h}");
+                    assert_eq!(&*s.own(w), want.as_slice(), "scanned: house {h}");
                     s.end_think();
                     listed += want.len();
                     left_out += w
@@ -4616,6 +5538,7 @@ mod handed_tests {
         let giver = Script::new(h, Plan::default());
         let ask = |s: &Script| {
             s.own(w);
+            s.own_summary(w);
             s.seen_enemies(w);
             s.known_objects(w);
             s.blocked(w);
@@ -4639,27 +5562,25 @@ mod handed_tests {
         ask(&giver);
         assert!(kept(&giver, |k| k.home.is_some() && !k.cells.is_empty()));
 
-        // The same names: everything but the script's own answers is kept.
+        // The same names and same home: world, plan, and home-keyed answers are
+        // kept while think flags and climbed start afresh.
         let same = Script::new(h, Plan::default());
-        same.begin_think_handed(&giver, giver.end_think_handing(), None);
+        same.begin_think_handed(w, &giver, giver.end_think_handing(), ThinkInput::None);
         assert!(giver.placed.0.borrow().is_none());
         assert!(kept(&same, |k| {
-            k.home.is_none()
-                && k.cells.is_empty()
-                && k.unblockers.is_empty()
-                && k.ore_goal.is_none()
-                && k.wanted.is_none()
-                && k.climbed.is_none()
-                && !k.home_field_only
-                && !k.less_alone
+            k.climbed.is_none() && !k.home_field_only && !k.less_alone && k.field_refinery.is_none()
         }));
         assert!(kept(&same, |k| {
             k.own.is_some()
+                && k.own_summary.is_some()
                 && k.seen.is_some()
                 && k.known.is_some()
                 && k.blocked.is_some()
                 && k.ore.is_some()
                 && k.knows_field.is_some()
+                && k.home.is_some()
+                && !k.cells.is_empty()
+                && !k.unblockers.is_empty()
                 && !k.buildable.is_empty()
                 && !k.limited.is_empty()
                 && !k.startable.is_empty()
@@ -4669,6 +5590,7 @@ mod handed_tests {
         let fresh = Script::new(h, Plan::default());
         assert_eq!(same.own(w), fresh.own(w));
         assert_eq!(same.seen_enemies(w), fresh.seen_enemies(w));
+        assert_eq!(same.home(w), fresh.home(w));
         assert_eq!(same.of_role(w, Role::Army), fresh.of_role(w, Role::Army));
         assert_eq!(
             same.candidates(w, Role::Army),
@@ -4678,8 +5600,67 @@ mod handed_tests {
         for &t in &types {
             assert_eq!(same.startable(w, t), fresh.startable(w, t), "{t:?}");
             assert_eq!(same.at_limit(w, t), fresh.at_limit(w, t), "{t:?}");
+            if t.kind == Kind::Building {
+                assert_eq!(same.place_cell(w, t), fresh.place_cell(w, t), "{t:?}");
+            }
         }
         same.end_think();
+
+        // Different `home_cell` that still resolves to the same home (one yard)
+        // keeps home-dependent answers and matches a fresh script.
+        let giver = Script::new(h, Plan::default());
+        giver.begin_think();
+        ask(&giver);
+        let mut same_resolved = Script::new(h, Plan::default());
+        same_resolved.home_cell = Some(CellXY::new(99, 99));
+        let mut fresh_resolved = Script::new(h, Plan::default());
+        fresh_resolved.home_cell = Some(CellXY::new(99, 99));
+        same_resolved.begin_think_handed(w, &giver, giver.end_think_handing(), ThinkInput::None);
+        assert_eq!(same_resolved.home(w), fresh_resolved.home(w));
+        same_resolved.end_think();
+
+        // Genuinely different resolved home (no yard, so a kept `home_cell`
+        // differs from the first building): home-dependent answers start afresh.
+        let mut w_no_yard = w.clone();
+        let yards: Vec<ObjectId> = w_no_yard
+            .objects
+            .values()
+            .filter(|o| o.owner == Some(h) && is_yard(&w_no_yard, o))
+            .map(|o| o.id)
+            .collect();
+        for id in yards {
+            w_no_yard.objects.remove(&id);
+        }
+        let giver = Script::new(h, Plan::default());
+        giver.begin_think();
+        giver.own(&w_no_yard);
+        giver.home(&w_no_yard);
+        giver.unblocker(&w_no_yard, types[0], 0);
+        for &t in &types {
+            if t.kind == Kind::Building {
+                giver.place_cell(&w_no_yard, t);
+            }
+        }
+        let mut diff_home = Script::new(h, Plan::default());
+        diff_home.home_cell = Some(CellXY::new(99, 99));
+        diff_home.begin_think_handed(
+            &w_no_yard,
+            &giver,
+            giver.end_think_handing(),
+            ThinkInput::None,
+        );
+        assert!(kept(&diff_home, |k| {
+            k.home.is_none()
+                && k.cells.is_empty()
+                && k.unblockers.is_empty()
+                && k.ore_goal.is_none()
+                && k.water_goal.is_none()
+                && k.refinery_cells.is_empty()
+                && k.wanted.is_none()
+                && k.own.is_some()
+        }));
+        assert_eq!(diff_home.home(&w_no_yard), Some(CellXY::new(99, 99)));
+        diff_home.end_think();
 
         // Other names: the plan's answers start afresh too.
         let giver = Script::new(h, Plan::default());
@@ -4688,9 +5669,12 @@ mod handed_tests {
         let mut plan = Plan::default();
         plan.names.army = vec!["other".into()];
         let other = Script::new(h, plan);
-        other.begin_think_handed(&giver, giver.end_think_handing(), None);
+        other.begin_think_handed(w, &giver, giver.end_think_handing(), ThinkInput::None);
         assert!(kept(&other, |k| k.roles.is_empty()
             && k.candidates.is_empty()
+            && k.ore_goal.is_none()
+            && k.refinery_cells.is_empty()
+            && k.wanted.is_none()
             && k.own.is_some()));
         other.end_think();
 
@@ -4699,7 +5683,7 @@ mod handed_tests {
         giver.begin_think();
         ask(&giver);
         let them = Script::new(HouseId(1), Plan::default());
-        them.begin_think_handed(&giver, giver.end_think_handing(), None);
+        them.begin_think_handed(w, &giver, giver.end_think_handing(), ThinkInput::None);
         assert!(kept(&them, |k| k.own.is_none() && k.buildable.is_empty()));
         them.end_think();
     }
@@ -4826,7 +5810,7 @@ mod start_tests {
         let targets = s.enemy_starts(&w);
         assert!(!targets.is_empty());
         assert_eq!(s.attack_goal(&w), Some(targets[0]), "a start not explored");
-        for &c in &targets {
+        for &c in targets.iter() {
             shroud::area_reveal(
                 &mut w,
                 HouseId(0),
@@ -5097,5 +6081,155 @@ mod pa2_cost {
             types.len(),
             goals.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod perf_equivalence_tests {
+    use super::*;
+    use crate::{fixture, game::Game};
+
+    /// Expanding-ring `nearest_in_region` matches the full-map scan on
+    /// multi-region maps including `(dist2, y, x)` ties and out-of-bounds queries.
+    #[test]
+    fn nearest_in_region_rings_match_full_scan() {
+        let maps = [
+            ("synthetic", fixture::map()),
+            ("synthetic-islands", fixture::map_islands()),
+            ("synthetic-strait", fixture::map_strait()),
+        ];
+        let mut checked = 0;
+        for (name, map) in maps {
+            let g = Game::new(
+                fixture::rules(),
+                &map,
+                name,
+                fixture::catalogue(),
+                fixture::setup(5),
+            )
+            .expect("the skirmish loads");
+            let w = &g.world;
+            let side = i32::from(w.cells.grid.footprint().coordinate_side());
+            let mut regions_seen = BTreeSet::new();
+            for (c, _) in w.cells.grid.iter().step_by(23) {
+                if !w.cells.usable(c) {
+                    continue;
+                }
+                for zone in [MovementZone::Normal, MovementZone::Water] {
+                    if let Reach::Region(r) = regions::reach_in(w, c, zone) {
+                        regions_seen.insert((zone, r));
+                    }
+                }
+            }
+            let queries = [
+                CellXY::new(0, 0),
+                CellXY::new(side / 2, side / 2),
+                CellXY::new(side - 1, side - 1),
+                CellXY::new(-3, side / 2),
+                CellXY::new(side + 4, -2),
+                CellXY::new(side * 4, side * 4),
+            ];
+            for (zone, r) in regions_seen {
+                for &q in &queries {
+                    let want = w
+                        .cells
+                        .grid
+                        .iter()
+                        .map(|(k, _)| k)
+                        .filter(|&k| {
+                            w.cells.usable(k) && regions::reach_in(w, k, zone) == Reach::Region(r)
+                        })
+                        .min_by_key(|&k| (dist2(k, q), k.y, k.x))
+                        .unwrap_or(q);
+                    let got = nearest_in_region(w, q, zone, r);
+                    assert_eq!(got, want, "{name} {zone:?} r={r} q={q:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    /// Allocation-free `Blocked::free_footprint` and `free_among_footprint`
+    /// match `Blocked::free` and `free_among` for all building types (including
+    /// 8-cell refinery footprints) and gaps.
+    #[test]
+    fn free_footprint_matches_foundation_slice_checks() {
+        let mut g = Game::new(
+            crate::fixture_m7b::rules(),
+            &crate::fixture_m7b::map(),
+            crate::fixture_m7b::MAP_NAME,
+            fixture::catalogue(),
+            crate::fixture_m7b::setup(11),
+        )
+        .expect("m7b loads");
+        for _ in 0..800 {
+            g.step();
+        }
+        let w = &g.world;
+        let s = Script::new(HouseId(0), Plan::default());
+        let known = s.scan_known_objects(w);
+        let blocked = Blocked::new(&known, w.cells.grid.len());
+        let home = s.home(w).expect("home");
+        let btypes: Vec<u32> = (0..w.rules().buildings.len() as u32).collect();
+        let mut checked = 0;
+        for &idx in &btypes {
+            let p = placement::place_type(w, idx);
+            for dy in -4..=4 {
+                for dx in -4..=4 {
+                    let tl = CellXY::new(home.x + dx, home.y + dy);
+                    let cells = placement::foundation_cells_of(&p, tl);
+                    for gap in 0..=GAP {
+                        let want = free_among(&known, &cells, gap, None);
+                        assert_eq!(
+                            free_among_footprint(&known, &p, tl, gap, None),
+                            want,
+                            "type {idx} tl={tl:?} gap={gap}"
+                        );
+                        if let Some(b_slice) = blocked.free(&cells, gap) {
+                            assert_eq!(b_slice, want);
+                        }
+                        if let Some(b_fp) = blocked.free_footprint(&p, tl, gap) {
+                            assert_eq!(b_fp, want, "blocked fp type {idx} tl={tl:?} gap={gap}");
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    /// `TickRoster` and `OwnSummary` match direct world scans across houses.
+    #[test]
+    fn tick_roster_and_own_summary_match_direct_scans() {
+        let mut g = Game::new(
+            crate::fixture_m7b::rules(),
+            &crate::fixture_m7b::map(),
+            crate::fixture_m7b::MAP_NAME,
+            fixture::catalogue(),
+            crate::fixture_m7b::setup(11),
+        )
+        .expect("m7b loads");
+        for _ in 0..1200 {
+            g.step();
+        }
+        let w = &g.world;
+        let roster = TickRoster::new(w);
+        let by = own_by_house(w);
+        for (h, expected) in by.iter().enumerate() {
+            let house = HouseId(h as u8);
+            if roster.tracks(house) {
+                assert_eq!(roster.own_slice(house).unwrap(), expected.as_slice());
+            }
+            let s = Script::new(house, Plan::default());
+            s.begin_think_with_roster(Arc::clone(&roster));
+            let sum = s.own_summary(w);
+            assert_eq!(sum.plant_output, crate::power::plant_output(w, house));
+            assert_eq!(sum.absorbers, crate::absorber::absorbers(w, house));
+            assert_eq!(sum.grinders, crate::grinder::grinders(w, house));
+            assert_eq!(sum.bunkers, crate::bunker::bunkers(w, house));
+            s.end_think();
+        }
     }
 }

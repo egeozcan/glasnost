@@ -294,6 +294,25 @@ impl ScriptState {
             _ => None,
         }
     }
+    /// Runs the seat's script with a shared per-tick [`crate::scripted::TickRoster`].
+    pub(crate) fn think_with_roster<P: Probe>(
+        &mut self,
+        view: &View<'_>,
+        schedule: Schedule,
+        level: AiDifficulty,
+        roster: Arc<crate::scripted::TickRoster>,
+        p: &mut P,
+    ) -> Vec<Order> {
+        let input = crate::scripted::ThinkInput::Roster(roster);
+        match self {
+            Self::Default(b) => {
+                b.think_scheduled_input(view.world(), p, input, schedule.thinks, level)
+            }
+            Self::Siege(s) => s.think_input(view, schedule, level, input, p),
+            Self::Vanguard(v) => v.think_input(view, schedule, level, input, p),
+            Self::Raptor(r) => r.think_input(view, schedule, level, input, p),
+        }
+    }
 }
 
 impl AiScript for ScriptState {
@@ -372,6 +391,45 @@ impl Seat {
             Schedule::of(h, w.tick),
             self.choice.difficulty,
             own,
+            p,
+        )
+    }
+
+    /// Whether this seat may emit any orders or mutate state on `w.tick`.
+    /// `Raptor` only places finished buildings between think ticks, so it can
+    /// skip building `TickRoster` when no building line has a finished item.
+    pub(crate) fn needs_tick(&self, w: &World) -> bool {
+        match &self.script {
+            ScriptState::Raptor(_) => {
+                let h = self.house();
+                crate::scripted::thinks_at(h, w.tick)
+                    || w.econ.lines.lines.iter().any(|l| {
+                        l.house == h
+                            && l.item.as_ref().is_some_and(|i| {
+                                i.t.kind == glasnost_sim::rules::Kind::Building
+                                    && i.done_tick.is_some()
+                            })
+                    })
+            }
+            _ => true,
+        }
+    }
+
+    /// The orders for the tick about to run in `w`, using a shared per-tick
+    /// [`crate::scripted::TickRoster`].
+    pub(crate) fn think_with_roster<P: Probe>(
+        &mut self,
+        w: &World,
+        roster: Arc<crate::scripted::TickRoster>,
+        p: &mut P,
+    ) -> Vec<Order> {
+        let h = self.house();
+        let view = View::new(w, h);
+        self.script.think_with_roster(
+            &view,
+            Schedule::of(h, w.tick),
+            self.choice.difficulty,
+            roster,
             p,
         )
     }

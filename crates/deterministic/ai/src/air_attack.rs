@@ -336,7 +336,8 @@ fn air_attacks(script: &Script, w: &World) -> Vec<(ObjectId, ObjectId)> {
     let house = script.house;
     script
         .seen_enemies(w)
-        .into_iter()
+        .iter()
+        .copied()
         .filter_map(|(a, _)| {
             let o = w.obj(a)?;
             let Some(Target::Object(x)) = o.target else {
@@ -487,7 +488,7 @@ impl Special {
             return;
         }
         let army: std::collections::BTreeSet<ObjectId> =
-            script.of_role(w, Role::Army).into_iter().collect();
+            script.of_role(w, Role::Army).iter().copied().collect();
         let home = script.home(w);
         let drainer_answers = crate::antiair::drainer_answers(script, w);
         let mut ordered: std::collections::BTreeSet<ObjectId> = std::collections::BTreeSet::new();

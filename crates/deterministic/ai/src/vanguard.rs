@@ -43,7 +43,6 @@ use std::sync::Arc;
 use glasnost_map::{CellXY, Map};
 use glasnost_num::F64;
 use glasnost_rules::sim::MovementZone;
-use glasnost_sim::approach;
 use glasnost_sim::combat::{damage, veterancy, weapon};
 use glasnost_sim::econ::{TypeRef, power, production, sell, shroud, tech};
 use glasnost_sim::orders::{self, Order};
@@ -616,7 +615,8 @@ impl Vanguard {
     fn own_ground_worth(&self, w: &World) -> i64 {
         self.eyes
             .of_role(w, Role::Army)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| w.obj(id).is_some_and(|o| o.kind != Kind::Aircraft))
             .map(|id| worth(w, id))
             .sum()
@@ -787,7 +787,8 @@ impl Vanguard {
         }
         let types: Vec<TypeRef> = eyes
             .candidates(w, Role::Refinery)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&ty| !scripted::keeps_slaves(w, ty))
             .collect();
         if types.iter().any(|&ty| eyes.busy(w, ty)) {
@@ -800,7 +801,7 @@ impl Vanguard {
         }) else {
             return;
         };
-        let pick = if crate::power::short_after(w, house, ref_type) {
+        let pick = if eyes.power_short_after(w, ref_type) {
             match eyes.plant_type(w) {
                 Some(p) => p,
                 None => return,
@@ -845,14 +846,15 @@ impl Vanguard {
             }
             let Some(fac) = eyes
                 .candidates(w, Role::Factory(k))
-                .into_iter()
+                .iter()
+                .copied()
                 .find(|&ty| {
                     production::price(w, house, ty) <= credits && eyes.place_cell(w, ty).is_some()
                 })
             else {
                 continue;
             };
-            let pick = if crate::power::short_after(w, house, fac) {
+            let pick = if eyes.power_short_after(w, fac) {
                 match eyes.plant_type(w) {
                     Some(p) => p,
                     None => return,
@@ -878,7 +880,8 @@ impl Vanguard {
         }
         let inf_count = eyes
             .of_role(w, Role::Army)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| w.obj(id).is_some_and(|o| o.kind == Kind::Infantry))
             .count();
         if inf_count >= BESIDE_CAP {
@@ -919,15 +922,12 @@ impl Vanguard {
             })
             .sum();
         let spare = i64::from(w.houses[usize::from(house.0)].credits) - owed - ordered;
-        let own = eyes.own(w);
-        let living = |ty: TypeRef| {
-            own.iter()
-                .filter(|&&id| w.obj(id).is_some_and(|o| tech::type_of(o) == ty))
-                .count()
-        };
+        let summary = eyes.own_summary(w);
+        let living = |ty: TypeRef| summary.on_map_live_counts.get(&ty).copied().unwrap_or(0);
         let pick = eyes
             .candidates(w, Role::Army)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&ty| {
                 ty.kind == Kind::Infantry
                     && !scripted::spent_alone(w, ty)
@@ -974,7 +974,8 @@ impl Vanguard {
         }
         let existing = eyes
             .own(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| {
                 w.obj(id).is_some_and(|o| {
                     o.kind == Kind::Building
@@ -1009,7 +1010,7 @@ impl Vanguard {
                 && eyes.startable(w, ty)
                 && !eyes.busy(w, ty)
                 && line_is_free(w, house, ty)
-                && !crate::power::short_after(w, house, ty)
+                && !eyes.power_short_after(w, ty)
                 && eyes.place_cell(w, ty).is_some()
         });
         if let Some(ty) = pick {
@@ -1031,7 +1032,7 @@ impl Vanguard {
         let auto_repairs = h.skill >= w.rules().combat.general.iq_repair_sell
             && credits >= w.rules().combat.general.credit_reserve;
         let mut toggled = BTreeSet::new();
-        for id in eyes.own(w) {
+        for &id in eyes.own(w).iter() {
             let Some(o) = w.obj(id) else { continue };
             if o.kind != Kind::Building || toggled.contains(&id) {
                 continue;
@@ -1085,7 +1086,7 @@ impl Vanguard {
         let mut own_glass_artillery: usize = 0;
         let mut own_infantry: usize = 0;
         let mut own_landable_air: usize = 0;
-        for &id in &own_army {
+        for &id in own_army.iter() {
             let Some(o) = w.obj(id) else { continue };
             let tr = tech::type_of(o);
             if can_hit_any_air(w, tr) {
@@ -1112,7 +1113,8 @@ impl Vanguard {
         let own_harvesters = eyes.of_role(w, Role::Harvester).len();
         let total_air_docks: usize = eyes
             .of_role(w, Role::Factory(FactoryKind::Aircraft))
-            .into_iter()
+            .iter()
+            .copied()
             .filter_map(|id| {
                 let o = w.obj(id)?;
                 let b = w.rules().buildings.get(o.type_index as usize)?;
@@ -1129,7 +1131,8 @@ impl Vanguard {
         // whether infantry should be throttled when credits are tight.
         let pick_best_army = |kind: Kind, line_k: Option<production::LineKind>| {
             eyes.candidates(w, Role::Army)
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&ty| {
                     ty.kind == kind
                         && production::line_kind(w, ty) == line_k
@@ -1164,7 +1167,8 @@ impl Vanguard {
         // pass (they read the world alone), with the think's kept startable answers
         let best_veh_score = || {
             eyes.candidates(w, Role::Army)
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&ty| {
                     ty.kind == Kind::Vehicle
                         && (!by_land || !naval(w, ty))
@@ -1189,7 +1193,8 @@ impl Vanguard {
         };
         let best_inf_score = || {
             eyes.candidates(w, Role::Army)
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&ty| {
                     ty.kind == Kind::Infantry
                         && !scripted::spent_alone(w, ty)
@@ -1306,7 +1311,8 @@ impl Vanguard {
         let air_units: Vec<ObjectId> = self
             .eyes
             .of_role(w, Role::Army)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| {
                 w.obj(id).is_some_and(|o| o.kind == Kind::Aircraft)
                     && idle(w, id)
@@ -1415,7 +1421,8 @@ impl Vanguard {
         let army: Vec<ObjectId> = self
             .eyes
             .of_role(w, Role::Army)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| free_for_army(w, id))
             .collect();
         let alive: BTreeSet<ObjectId> = army.iter().copied().collect();
@@ -1611,7 +1618,8 @@ impl Vanguard {
         let depots: Vec<ObjectId> = self
             .eyes
             .own(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| glasnost_sim::depot::is_depot(w, id))
             .collect();
         let healthy_allies: Vec<(ObjectId, CellXY)> = army
@@ -1767,6 +1775,7 @@ impl Vanguard {
         let mut assigned_dmg: BTreeMap<ObjectId, i64> = BTreeMap::new();
         // design: perf (#541) each enemy's score is taken once per call, not once per unit; it reads nothing the loop changes
         let mut scores: Vec<Option<(i64, bool)>> = vec![None; enemies.len()];
+        let target_reach = crate::reach::TargetReach::new(w, enemies);
         for &id in army {
             if busy.contains(&id) || micro_acted.contains(&id) || self.micro_guard.contains_key(&id)
             {
@@ -1783,15 +1792,12 @@ impl Vanguard {
                 _ => None,
             };
 
-            // design: perf (#541) a sift that refuses only enemies the range test must refuse
+            // design: perf (#541) x-indexed spatial sift over enemies that may be in range
             let reach = crate::reach::Reach::of(w, id);
-            for (i, &(e, _)) in enemies.iter().enumerate() {
-                let Some(eo) = w.obj(e) else { continue };
-                if !reach.may(w, e)
-                    || !approach::in_range(w, id, Target::Object(e))
-                    || !can_attack(w, id, e)
-                {
-                    continue;
+            target_reach.for_each_candidate(&reach, |i, e, _| {
+                let Some(eo) = w.obj(e) else { return };
+                if !crate::reach::in_range_and_can_attack(w, id, e) {
+                    return;
                 }
                 let (score, is_combat) =
                     *scores[i].get_or_insert_with(|| focus_target_score(w, eo));
@@ -1812,7 +1818,7 @@ impl Vanguard {
                 }) {
                     best = Some((eff_score, e));
                 }
-            }
+            });
             let Some((best_score, best_e)) = best else {
                 continue;
             };
@@ -2364,7 +2370,8 @@ impl<'a> Goals<'a> {
         let house = eyes.house;
         let open_starts = eyes
             .enemy_starts(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&s| {
                 !shroud::explored(w, house, s)
                     || enemies.iter().any(|&(e, c)| {
@@ -2479,17 +2486,14 @@ impl<'a> Goals<'a> {
     }
 }
 
-impl AiScript for Vanguard {
-    fn house(&self) -> HouseId {
-        self.brain.house()
-    }
-
-    fn think<P: Probe>(
+impl Vanguard {
+    /// Runs Vanguard's think with a [`crate::scripted::ThinkInput`].
+    pub(crate) fn think_input<P: Probe>(
         &mut self,
         view: &View<'_>,
         schedule: Schedule,
         level: AiDifficulty,
-        own: Option<Arc<[ObjectId]>>,
+        input: crate::scripted::ThinkInput,
         p: &mut P,
     ) -> Vec<Order> {
         let w = view.world();
@@ -2497,7 +2501,7 @@ impl AiScript for Vanguard {
         // design: perf (#543): the brain's think, as `AiScript::think` runs it, handing on the answers it kept
         let (mut out, handed) =
             self.brain
-                .think_scheduled_handing(w, p, own.clone(), schedule.thinks, level);
+                .think_scheduled_handing(w, p, input.clone(), schedule.thinks, level);
         // On EVERY tick (think and non-think), protect active micro units
         // from being hijacked by Brain::defend.
         self.protect_micro_units(w, &mut out);
@@ -2516,7 +2520,7 @@ impl AiScript for Vanguard {
         let busy: BTreeSet<ObjectId> = out.iter().filter_map(Order::actor).collect();
 
         self.eyes
-            .begin_think_handed(self.brain.script(), handed, own);
+            .begin_think_handed(w, self.brain.script(), handed, input);
 
         // Single exclusive fair-play enemy vision read for this think.
         let enemies = self.eyes.seen_enemies(w);
@@ -2573,6 +2577,27 @@ impl AiScript for Vanguard {
     }
 }
 
+impl AiScript for Vanguard {
+    fn house(&self) -> HouseId {
+        self.brain.house()
+    }
+
+    fn think<P: Probe>(
+        &mut self,
+        view: &View<'_>,
+        schedule: Schedule,
+        level: AiDifficulty,
+        own: Option<Arc<[ObjectId]>>,
+        p: &mut P,
+    ) -> Vec<Order> {
+        let input = own.map_or(
+            crate::scripted::ThinkInput::None,
+            crate::scripted::ThinkInput::Own,
+        );
+        self.think_input(view, schedule, level, input, p)
+    }
+}
+
 #[cfg(test)]
 mod defence_tests {
     use super::*;
@@ -2614,7 +2639,8 @@ mod defence_tests {
         }
         let existing = eyes
             .own(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| {
                 w.obj(id).is_some_and(|o| {
                     o.kind == Kind::Building
@@ -2790,10 +2816,12 @@ mod hunt_tests {
                     let mut goals = Goals::new(&eyes, w, home, &[], true);
                     goals.open_starts.clear();
                     let mut claimed = BTreeSet::new();
-                    let units = eyes
+                    let units: Vec<ObjectId> = eyes
                         .own(w)
-                        .into_iter()
-                        .filter(|&id| w.obj(id).is_some_and(|o| o.kind != Kind::Building));
+                        .iter()
+                        .copied()
+                        .filter(|&id| w.obj(id).is_some_and(|o| o.kind != Kind::Building))
+                        .collect();
                     for id in units {
                         let want = hunt_before(w, &eyes, id, &mut claimed);
                         assert_eq!(goals.for_unit(w, id), want, "{name}, house {h}, {id:?}");
@@ -2843,7 +2871,8 @@ mod hunt_tests {
         let home = eyes.home(w).expect("a home");
         let units: Vec<ObjectId> = eyes
             .own(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| w.obj(id).is_some_and(|o| o.kind != Kind::Building))
             .collect();
         let t = std::time::Instant::now();

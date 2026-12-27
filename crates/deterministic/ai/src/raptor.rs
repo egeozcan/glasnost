@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::brain::{Brain, EASY_EVERY};
 use crate::scripted::{self, Role, Script, can_attack, dist2, idle, role_of};
 use crate::scripts::{AiScript, Schedule, View};
-use crate::{power, special, tech_buildings, vanguard};
+use crate::{special, tech_buildings, vanguard};
 
 /// Stable script id in setups, replays and saves.
 pub const ID: u8 = 4; // nocite: design: own AI (Raptor)
@@ -110,7 +110,7 @@ impl Raptor {
         s.send_harvesters(w, &harvesters, economy.refineries > 0, out);
         let credits = w.houses[usize::from(s.house.0)].credits;
         if level != AiDifficulty::Easy && credits >= RESERVE {
-            for id in own {
+            for &id in own.iter() {
                 if w.obj(id)
                     .is_some_and(|o| o.kind == Kind::Building && !o.econ.building.repairing)
                     && sell::repairable(w, id)
@@ -274,7 +274,8 @@ struct Contact {
 
 fn contacts(s: &Script, w: &World) -> Vec<Contact> {
     s.seen_enemies(w)
-        .into_iter()
+        .iter()
+        .copied()
         .filter_map(|(id, cell)| {
             let o = w.obj(id)?;
             Some(Contact {
@@ -324,38 +325,66 @@ fn local_target(
     } else {
         9
     };
-    enemies
-        .iter()
-        .filter_map(|e| {
-            let d = dist2(at, e.cell);
-            // nocite: design: own AI (Raptor), close on defenders just outside rifle range
-            let engage = e.role == Some(Role::Army)
-                && (d <= radius * radius || (defend && dist2(home, e.cell) <= 14 * 14));
-            if !engage && !reach.may(w, e.id) {
-                return None;
-            }
-            let target = Some(Target::Object(e.id));
-            let (_, weapon) = weapon::would_use(w, id, target);
-            let in_range = range::in_range(w, id, weapon, target, None);
-            if !(in_range || engage) || !can_attack(w, id, e.id) {
-                return None;
-            }
-            // nocite: design: own AI (Raptor), prefer the army, then barracks and income
-            let rank = match e.role {
-                Some(Role::Army) => 0,
-                Some(Role::Harvester) => 2,
-                other => 1 + priority(other),
-            };
-            Some((
-                rank,
-                !in_range,
-                if in_range { e.health } else { 0 },
-                d,
-                e.id,
-            ))
-        })
-        .min()
-        .map(|(_, _, _, _, id)| id)
+    let mut best: Option<(u8, bool, i32, i64, ObjectId)> = None;
+    for e in enemies {
+        let d = dist2(at, e.cell);
+        // nocite: design: own AI (Raptor), close on defenders just outside rifle range
+        let engage = e.role == Some(Role::Army)
+            && (d <= radius * radius || (defend && dist2(home, e.cell) <= 14 * 14));
+        // nocite: design: own AI (Raptor), prefer the army, then barracks and income
+        let rank = match e.role {
+            Some(Role::Army) => 0,
+            Some(Role::Harvester) => 2,
+            other => 1 + priority(other),
+        };
+        // Fast lower-bound prune by rank alone before calling `reach.may`.
+        if best.is_some_and(|b| rank > b.0) {
+            continue;
+        }
+        let may_range = reach.may(w, e.id);
+        if !engage && !may_range {
+            continue;
+        }
+        // Lower bound on `(rank, !in_range, if in_range { e.health } else { 0 }, d, e.id)`:
+        // `false < true`, so if `may_range` the best possible key has `in_range = true`;
+        // if `!may_range` then `in_range` is guaranteed `false`.
+        let lb = if may_range {
+            (rank, false, e.health, d, e.id)
+        } else {
+            (rank, true, 0, d, e.id)
+        };
+        if best.is_some_and(|b| lb >= b) {
+            continue;
+        }
+        let target = Some(Target::Object(e.id));
+        let (slot, weapon) = weapon::would_use(w, id, target);
+        if weapon.is_none() {
+            continue;
+        }
+        let in_range = may_range && range::in_range(w, id, weapon, target, None);
+        if !(in_range || engage) {
+            continue;
+        }
+        let key = (
+            rank,
+            !in_range,
+            if in_range { e.health } else { 0 },
+            d,
+            e.id,
+        );
+        if best.is_some_and(|b| key >= b) {
+            continue;
+        }
+        if matches!(
+            glasnost_sim::combat::check::check_lasting(w, id, target, slot),
+            glasnost_sim::combat::check::Answer::Illegal
+                | glasnost_sim::combat::check::Answer::Impossible
+        ) {
+            continue;
+        }
+        best = Some(key);
+    }
+    best.map(|(_, _, _, _, id)| id)
 }
 
 /// Search goals shared by the column this think. Each soldier gets
@@ -390,12 +419,18 @@ impl Search {
             // nocite: design: own AI (Raptor), leave room for the formation
             return (dist2(at, c) > 4 * 4).then_some(c);
         }
-        if let Some(e) = enemies
-            .iter()
-            .filter(|e| can_attack(w, id, e.id))
-            .min_by_key(|e| (dist2(e.cell, at), e.id))
-        {
-            return Some(e.cell);
+        let mut best_enemy: Option<(i64, ObjectId, CellXY)> = None;
+        for e in enemies {
+            let d = dist2(e.cell, at);
+            if best_enemy.is_some_and(|(bd, bid, _)| (d, e.id) >= (bd, bid)) {
+                continue;
+            }
+            if can_attack(w, id, e.id) {
+                best_enemy = Some((d, e.id, e.cell));
+            }
+        }
+        if let Some((_, _, cell)) = best_enemy {
+            return Some(cell);
         }
         let cells = self.grid.get_or_insert_with(|| {
             scripted::search_grid(w, SEARCH_STEP)
@@ -403,11 +438,20 @@ impl Search {
                 .filter(|&c| w.cells.usable(c) && !shroud::explored(w, s.house, c))
                 .collect()
         });
-        let (index, _) = cells
-            .iter()
-            .enumerate()
-            .filter(|&(_, &c)| reaches(c))
-            .min_by_key(|&(_, &c)| dist2(at, c))?;
+        // Prune by running `best_d` before calling `reaches(c)`; strict `<`
+        // preserves `min_by_key`'s first-index tie-breaking and exact
+        // `swap_remove(index)` order.
+        let mut best_cell: Option<(i64, usize)> = None;
+        for (idx, &c) in cells.iter().enumerate() {
+            let d = dist2(at, c);
+            if best_cell.is_some_and(|(bd, _)| d >= bd) {
+                continue;
+            }
+            if reaches(c) {
+                best_cell = Some((d, idx));
+            }
+        }
+        let (_, index) = best_cell?;
         Some(cells.swap_remove(index))
     }
 }
@@ -504,7 +548,8 @@ fn produce(
     };
     let Some(what) = s
         .candidates(w, role)
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|&t| t.kind == Kind::Vehicle && !crate::siege::naval(w, t) && s.startable(w, t))
         .max_by_key(|&t| primary_range(w, t))
     else {
@@ -540,7 +585,8 @@ fn claim_income(s: &Script, w: &World, out: &mut Vec<Order>) -> Option<TypeRef> 
         .min()?;
     if let Some(id) = s
         .own(w)
-        .into_iter()
+        .iter()
+        .copied()
         .find(|&id| engineer::is_engineer(w, id))
     {
         if idle(w, id)
@@ -568,7 +614,8 @@ fn next_building(
     let extra = level != AiDifficulty::Easy && vanguard::multiple_factory_helps(w);
     let choose = |role| {
         s.candidates(w, role)
-            .into_iter()
+            .iter()
+            .copied()
             .find(|&t| s.startable(w, t) && s.place_cell(w, t).is_some())
     };
     let &Economy {
@@ -582,13 +629,14 @@ fn next_building(
         && extra
         && barracks == 1
         && s.candidates(w, Role::Army)
-            .into_iter()
+            .iter()
+            .copied()
             .find(|t| t.kind == Kind::Infantry)
             .is_some_and(|t| production::period(w, h, t) > 1);
     // nocite: design: own AI (Raptor), opening and expansion budgets
     let what = match opening {
         Opening::Infantry => [
-            (power::short(w, h), Role::Power),
+            (s.power_short(w), Role::Power),
             (barracks == 0 && credits > 4000, BARRACKS),
             (slow && credits > 6000, BARRACKS),
             (refineries == 0, Role::Refinery),
@@ -601,7 +649,7 @@ fn next_building(
         .filter(|&(want, _)| want)
         .find_map(|(_, role)| choose(role)),
         Opening::CombinedArms => [
-            (power::short(w, h), Role::Power),
+            (s.power_short(w), Role::Power),
             (refineries == 0, Role::Refinery),
             (barracks == 0, BARRACKS),
             (factories == 0, FACTORY),
@@ -622,7 +670,7 @@ fn next_building(
                 .flatten()
         }),
     }?;
-    Some(if power::short_after(w, h, what) {
+    Some(if s.power_short_after(w, what) {
         s.plant_type(w).unwrap_or(what)
     } else {
         what
@@ -633,7 +681,7 @@ fn next_building(
 /// group so we can build whichever radar our sidebar actually offers.
 fn radar(s: &Script, w: &World) -> Option<TypeRef> {
     let radars = &w.rules().econ.tech.groups[tech::Group::Radar as usize];
-    if s.own(w).into_iter().any(|id| {
+    if s.own(w).iter().any(|&id| {
         w.obj(id)
             .is_some_and(|o| o.kind == Kind::Building && radars.contains(&o.type_index))
     }) {
@@ -651,9 +699,10 @@ fn radar(s: &Script, w: &World) -> Option<TypeRef> {
 /// Fill out the column with the cheapest armed infantry. Mix in longer
 /// range support for armour and buildings, replacing losses as we go.
 fn soldier(s: &Script, w: &World, opening: Opening, army: &[ObjectId]) -> Option<TypeRef> {
-    let mut infantry = s
-        .candidates(w, Role::Army)
-        .into_iter()
+    let candidates = s.candidates(w, Role::Army);
+    let mut infantry = candidates
+        .iter()
+        .copied()
         .filter(|&t| t.kind == Kind::Infantry && !scripted::spent_alone(w, t) && s.startable(w, t));
     let rifle = infantry.next()?;
     let support = infantry
@@ -688,17 +737,13 @@ fn primary_range(w: &World, t: TypeRef) -> i32 {
         .map_or(0, |wp| rules.combat.weapon(wp).range)
 }
 
-impl AiScript for Raptor {
-    fn house(&self) -> HouseId {
-        self.base.house()
-    }
-
-    fn think<P: Probe>(
+impl Raptor {
+    pub(crate) fn think_input<P: Probe>(
         &mut self,
         view: &View<'_>,
         schedule: Schedule,
         level: AiDifficulty,
-        own: Option<Arc<[ObjectId]>>,
+        input: scripted::ThinkInput,
         p: &mut P,
     ) -> Vec<Order> {
         let w = view.world();
@@ -711,11 +756,7 @@ impl AiScript for Raptor {
                     == 0);
         let mut out = Vec::new();
         let s = self.base.script();
-        if let Some(own) = own {
-            s.begin_think_with_own(own);
-        } else {
-            s.begin_think();
-        }
+        s.begin_think_input(input);
         s.place_done(w, act, &mut out);
         if act {
             if p.on() {
@@ -736,5 +777,23 @@ impl AiScript for Raptor {
             out.truncate(orders::PENDING_LIMIT.saturating_sub(pending));
         }
         out
+    }
+}
+
+impl AiScript for Raptor {
+    fn house(&self) -> HouseId {
+        self.base.house()
+    }
+
+    fn think<P: Probe>(
+        &mut self,
+        view: &View<'_>,
+        schedule: Schedule,
+        level: AiDifficulty,
+        own: Option<Arc<[ObjectId]>>,
+        p: &mut P,
+    ) -> Vec<Order> {
+        let input = own.map_or(scripted::ThinkInput::None, scripted::ThinkInput::Own);
+        self.think_input(view, schedule, level, input, p)
     }
 }

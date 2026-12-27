@@ -118,13 +118,17 @@ pub fn bunkers(w: &World, house: HouseId) -> Vec<ObjectId> {
         .collect()
 }
 
-/// How many tank bunkers the house has or has queued.
-fn count(w: &World, house: HouseId) -> usize {
-    let on_map = w
-        .objects
-        .values()
-        .filter(|o| o.owner == Some(house) && bunker_type(w, tech::type_of(o)))
-        .count();
+/// How many tank bunkers the house has or has queued, read from
+/// [`Script::own_summary`].
+fn count(script: &Script, w: &World) -> usize {
+    let house = script.house;
+    let on_map: usize = script
+        .own_summary(w)
+        .owned_counts
+        .iter()
+        .filter(|&(t, _)| bunker_type(w, *t))
+        .map(|(_, &n)| n)
+        .sum();
     let queued: usize = all_types(w)
         .into_iter()
         .filter(|&t| bunker_type(w, t))
@@ -142,7 +146,7 @@ fn count(w: &World, house: HouseId) -> usize {
 /// it has fewer than [`WANTED`] and can pay [`RESERVE`] times the price.
 pub(crate) fn build_type(script: &Script, w: &World) -> Option<TypeRef> {
     let house = script.house;
-    if count(w, house) >= WANTED {
+    if count(script, w) >= WANTED {
         return None;
     }
     let credits = glasnost_sim::seams::available_credits(w, house);
@@ -261,7 +265,8 @@ impl Special {
         out: &mut Vec<Order>,
     ) {
         let house = script.house;
-        let buildings = bunkers(w, house);
+        let summary = script.own_summary(w);
+        let buildings = &summary.bunkers;
         let now = w.tick;
         self.bunker
             .let_out
@@ -285,7 +290,7 @@ impl Special {
             .map(|&b| (b, threatened(w, b, &enemies)))
             .collect();
         let attacked = |b: ObjectId| attacked.get(&b).copied().unwrap_or(false);
-        for &b in &buildings {
+        for &b in buildings {
             let Some(v) = bunker::occupant(w, b) else {
                 continue;
             };
@@ -310,7 +315,7 @@ impl Special {
         // design: own AI (#18): no vehicle is sent in while it would be let out at the next think: not into a bunker down to RETREAT_PERCENT, and not into one under threat (the vehicle would come out to fight); every idle vehicle near the base went in and out in turn
         // design: own AI (#427): the same bunker test as the exit's, so the threat near that bunker
         let mut sent: Vec<ObjectId> = Vec::new();
-        for &b in &buildings {
+        for &b in buildings {
             if taken(w, b)
                 || bunker::occupant(w, b).is_some()
                 || percent(w, b) <= RETREAT_PERCENT

@@ -32,9 +32,11 @@
 //! It reads only what a person in the house's seat sees and draws no random
 //! value. The numbers are tuning of our own opponent, not game behaviour.
 
+use std::collections::BTreeMap;
+
 use glasnost_map::CellXY;
 use glasnost_sim::rules::Kind;
-use glasnost_sim::world::{Layer, Object, World};
+use glasnost_sim::world::{HouseId, Layer, Object, World};
 
 use crate::scripted::Script;
 
@@ -138,75 +140,217 @@ fn made_value(w: &World) -> i64 {
         })
 }
 
+/// Magnitude past which explosion-mode radius or coordinates skip x-range
+/// pruning (never risks integer wrap).
+// nocite: design: perf (conservative spatial-filter bound)
+const BLAST_BIG: i64 = 1 << 24;
+
+/// Collects friendly live on-map objects matching `keep` across `owners`,
+/// reading from `TickRoster` when every owner is tracked there.
+fn friendly_objects<'w>(
+    script: &Script,
+    w: &'w World,
+    owners: &[HouseId],
+    mut keep: impl FnMut(&Object) -> bool,
+) -> Vec<&'w Object> {
+    if let Some(roster) = script.tick_roster()
+        && owners.iter().all(|&h| roster.tracks(h))
+    {
+        let mut out = Vec::new();
+        for &h in owners {
+            if let Some(ids) = roster.own_slice(h) {
+                for &id in ids {
+                    if let Some(o) = w.obj(id)
+                        && keep(o)
+                    {
+                        out.push(o);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    w.objects
+        .values()
+        .filter(|o| {
+            o.on_map && o.health > 0 && o.owner.is_some_and(|h| owners.contains(&h)) && keep(o)
+        })
+        .collect()
+}
+
 /// The best target cell for the house of `script` and what it is worth:
 /// `(cell, gain, loss, enemy infantry reached)`, among the cells where the
 /// gain is at least [`OUTWEIGH`] times the loss.
 fn best(script: &Script, w: &World) -> Option<(CellXY, i64, i64, usize)> {
     let house = script.house;
+    let enemies: Vec<&Object> = script
+        .seen_enemies(w)
+        .iter()
+        .filter_map(|&(id, _)| w.obj(id))
+        .filter(|o| o.kind == Kind::Infantry)
+        .collect();
+    if enemies.is_empty() {
+        return None;
+    }
     let me = &w.houses[usize::from(house.0)];
     let m = &w.rules().superweapons.mutation;
     let explosion = m.explosion;
     let made = made_value(w);
-    let enemies: Vec<&Object> = script
-        .seen_enemies(w)
-        .into_iter()
-        .filter_map(|(id, _)| w.obj(id))
-        .filter(|o| o.kind == Kind::Infantry)
-        .collect();
-    let own = |o: &&Object| o.owner == Some(house);
-    let friends: Vec<&Object> = w
-        .objects
-        .values()
-        .filter(|o| o.on_map && o.health > 0 && o.kind == Kind::Infantry)
-        .filter(|o| o.owner.is_some_and(|h| h == house || me.allied_with(h)))
-        .collect();
     let mut owners = vec![house];
     owners.extend(me.allies.iter().copied().filter(|&h| h != house));
+    let friends = friendly_objects(script, w, &owners, |o| o.kind == Kind::Infantry);
     let mut cands: Vec<CellXY> = enemies.iter().map(|o| o.pos.cell()).collect();
     cands.sort_by_key(|c| (c.y, c.x));
     cands.dedup();
+    if !explosion {
+        // Cell mode: bucket enemies and friends by `(cell, layer)` so each
+        // candidate only queries the <= 9 cells of `superweapons::block(w, c)`.
+        let mut enemy_cells: BTreeMap<(CellXY, Layer), (usize, i64)> = BTreeMap::new();
+        for &o in &enemies {
+            let e = enemy_cells.entry((o.pos.cell(), o.layer)).or_default();
+            e.0 += 1;
+            e.1 += crate::dominator::value(w, o) + made;
+        }
+        let mut friend_cells: BTreeMap<(CellXY, Layer), i64> = BTreeMap::new();
+        for &f in &friends {
+            let v = crate::dominator::value(w, f);
+            let fl = if f.owner == Some(house) {
+                (v - made).max(0)
+            } else {
+                v
+            };
+            *friend_cells.entry((f.pos.cell(), f.layer)).or_default() += fl;
+        }
+        return cands
+            .into_iter()
+            .filter_map(|c| {
+                let mut count: usize = 0;
+                let mut gain = 0i64;
+                let mut loss = 0i64;
+                for (_, x) in glasnost_sim::superweapons::block(w, c) {
+                    for l in glasnost_sim::superweapons::swept_layers(w, x) {
+                        if let Some(&(n, g)) = enemy_cells.get(&(x, l)) {
+                            count += n;
+                            gain += g;
+                        }
+                        if let Some(&fl) = friend_cells.get(&(x, l)) {
+                            loss += fl;
+                        }
+                    }
+                }
+                (count > 0 && gain >= OUTWEIGH * loss).then_some((c, gain, loss, count))
+            })
+            .max_by_key(|&(c, gain, loss, _)| (gain - loss, std::cmp::Reverse((c.y, c.x))));
+    }
+
+    // Explosion mode: hoist spread radius, `Hit::of`, per-infantry values,
+    // x-sorted infantry lists, and spatially indexed friendly non-infantry.
+    let r = i64::from(
+        m.explosion_warhead
+            .map_or(0, |h| glasnost_sim::combat::area::radii(w, h).0),
+    );
+    let r2 = r.saturating_mul(r);
+    let can_prune = (0..=BLAST_BIG).contains(&r);
+    let mut enemy_pts: Vec<(i64, i64, Layer, i64)> = enemies
+        .iter()
+        .map(|o| {
+            (
+                i64::from(o.pos.x),
+                i64::from(o.pos.y),
+                o.layer,
+                crate::dominator::value(w, o) + made,
+            )
+        })
+        .collect();
+    enemy_pts.sort_unstable_by_key(|&(x, y, _, _)| (x, y));
+    let mut friend_pts: Vec<(i64, i64, Layer, i64)> = friends
+        .iter()
+        .map(|f| {
+            let v = crate::dominator::value(w, f);
+            let fl = if f.owner == Some(house) {
+                (v - made).max(0)
+            } else {
+                v
+            };
+            (i64::from(f.pos.x), i64::from(f.pos.y), f.layer, fl)
+        })
+        .collect();
+    friend_pts.sort_unstable_by_key(|&(x, y, _, _)| (x, y));
+    let hit = crate::dominator::Hit::of(w, BLAST, m.explosion_warhead);
+    let friendly_blast = hit.map(|_| {
+        let non_inf = friendly_objects(script, w, &owners, |o| {
+            o.kind != Kind::Terrain
+                && o.kind != Kind::Infantry
+                && !glasnost_sim::combat::weapon::in_air(w, o.id)
+        });
+        crate::dominator::BlastIndex::new(w, non_inf.into_iter())
+    });
+
     cands
         .into_iter()
         .filter_map(|c| {
-            let reach = Reach::of(w, c);
-            let hit: Vec<&&Object> = enemies.iter().filter(|e| reach.holds(e)).collect();
-            if hit.is_empty() {
+            // spec: S-0611 F1 (the mutation point: the cell centre, lifted onto the deck on a high-bridge cell)
+            // spec: S-0303 claim 4 (a detonation on a bridge deck hits only deck objects, else only ground layers)
+            let layer = if w.high_bridge(c) {
+                Layer::Deck
+            } else {
+                Layer::Ground
+            };
+            let cx = i64::from(c.x) * 256 + 128; // spec: S-0611 F1
+            let cy = i64::from(c.y) * 256 + 128; // spec: S-0611 F1
+            let in_x = can_prune && cx.abs() <= BLAST_BIG && cy.abs() <= BLAST_BIG;
+            let e_slice = if in_x {
+                let lo = enemy_pts.partition_point(|&(x, _, _, _)| x < cx - r);
+                let hi = enemy_pts.partition_point(|&(x, _, _, _)| x <= cx + r);
+                &enemy_pts[lo..hi]
+            } else {
+                &enemy_pts[..]
+            };
+            let mut count: usize = 0;
+            let mut gain = 0i64;
+            for &(x, y, l, g) in e_slice {
+                if l == layer {
+                    let (dx, dy) = (x - cx, y - cy);
+                    if dx * dx + dy * dy <= r2 {
+                        count += 1;
+                        gain += g;
+                    }
+                }
+            }
+            if count == 0 {
                 return None;
             }
-            let gain: i64 = hit
-                .iter()
-                .map(|o| crate::dominator::value(w, o) + made)
-                .sum();
-            let mut loss: i64 = friends
-                .iter()
-                .filter(|f| reach.holds(f))
-                .map(|f| {
-                    let v = crate::dominator::value(w, f);
-                    if own(f) { (v - made).max(0) } else { v }
-                })
-                .sum();
-            if explosion {
+            let f_slice = if in_x {
+                let lo = friend_pts.partition_point(|&(x, _, _, _)| x < cx - r);
+                let hi = friend_pts.partition_point(|&(x, _, _, _)| x <= cx + r);
+                &friend_pts[lo..hi]
+            } else {
+                &friend_pts[..]
+            };
+            let mut loss = 0i64;
+            for &(x, y, l, fl) in f_slice {
+                if l == layer {
+                    let (dx, dy) = (x - cx, y - cy);
+                    if dx * dx + dy * dy <= r2 {
+                        loss += fl;
+                    }
+                }
+            }
+            if let (Some(hit), Some(index)) = (hit, friendly_blast.as_ref()) {
                 // spec: S-0611 claim 3 (one area hit with the explosion warhead; its reach, falloff and versus are S-0303's and S-0302's) and F1 (centred on the mutation point, lifted by the bridge lift on a high-bridge cell)
                 // spec: S-0303 claim 4 (a point on a high-bridge cell more than half a deck above the terrain hits the deck layer only)
                 // design: own AI (#34): the estimate reads the blast's own point and layer, not the dominator's ground point
                 let blast = crate::dominator::Blast {
                     at: glasnost_sim::superweapons::cell_point(w, c, true),
-                    layer: if w.high_bridge(c) {
-                        glasnost_sim::world::Layer::Deck
-                    } else {
-                        glasnost_sim::world::Layer::Ground
-                    },
+                    layer,
                 };
-                loss += crate::dominator::blast_loss(
-                    w,
-                    &owners,
-                    blast,
-                    BLAST,
-                    m.explosion_warhead,
-                    false,
-                );
+                index.query(blast, hit.r(), |o| {
+                    if let Some(dmg) = hit.on(w, blast, o) {
+                        loss += crate::dominator::object_loss(w, o, dmg);
+                    }
+                });
             }
-            (gain >= OUTWEIGH * loss).then_some((c, gain, loss, hit.len()))
+            (gain >= OUTWEIGH * loss).then_some((c, gain, loss, count))
         })
         .max_by_key(|&(c, gain, loss, _)| (gain - loss, std::cmp::Reverse((c.y, c.x))))
 }
@@ -243,8 +387,8 @@ pub fn probe(
     let script = Script::new(house, crate::brain::default_plan());
     let enemies: Vec<&Object> = script
         .seen_enemies(w)
-        .into_iter()
-        .filter_map(|(id, _)| w.obj(id))
+        .iter()
+        .filter_map(|&(id, _)| w.obj(id))
         .filter(|o| o.kind == Kind::Infantry)
         .collect();
     let mut any = 0;

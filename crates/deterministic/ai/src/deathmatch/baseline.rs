@@ -9,15 +9,22 @@ use glasnost_sim::orders::Order;
 use glasnost_sim::rules::{Behaviour, FactoryKind, Kind};
 use glasnost_sim::world::{HouseId, ObjectId, Target, World};
 
-use crate::scripted::{self, Plan, Role, Script, dist2, idle};
+use crate::scripted::{self, Plan, Role, Script, ThinkInput, dist2, idle};
 
-pub(crate) fn think(w: &World, h: HouseId, seed: u32) -> Vec<Order> {
+pub(crate) fn think_input(w: &World, h: HouseId, seed: u32, input: ThinkInput) -> Vec<Order> {
     if !scripted::thinks_at(h, w.tick) {
         return Vec::new();
     }
     let script = Script::new(h, Plan::default());
+    script.begin_think_input(input);
+    let out = think_body(w, h, seed, &script);
+    script.end_think();
+    out
+}
+
+fn think_body(w: &World, h: HouseId, seed: u32, script: &Script) -> Vec<Order> {
     if !dm::preparing(w) {
-        return hunt(w, &script);
+        return hunt(w, script);
     }
     let Some(seat) = dm::commander(w, h) else {
         return Vec::new();
@@ -31,7 +38,7 @@ pub(crate) fn think(w: &World, h: HouseId, seed: u32) -> Vec<Order> {
         return deploy_order(w, h, builder).into_iter().collect();
     }
     let me = &w.houses[usize::from(h.0)];
-    let available = |t: TypeRef| crate::startable(w, h, t) && production::price(w, h, t) > 0;
+    let available = |t: TypeRef| script.startable(w, t) && production::price(w, h, t) > 0;
     let lines = || w.econ.lines.lines.iter().filter(|l| l.house == h);
     let mut cash = me.credits
         - lines()
@@ -227,19 +234,26 @@ pub(super) fn hunt(w: &World, script: &Script) -> Vec<Order> {
     let targets = script.seen_enemies_where(w, |o| dm::fighter(w, o));
     let mut out = Vec::new();
     let mut near = std::collections::BTreeMap::new();
-    for actor in script.own(w) {
+    for &actor in script.own(w).iter() {
         let Some(o) = w.obj(actor) else { continue };
         if !dm::fighter(w, o) || !idle(w, actor) {
             continue;
         }
+        let at = o.pos.cell();
         let region = script.reach_region(w, actor);
-        if let Some(&(_, c)) = targets
-            .iter()
-            .filter(|&&(id, c)| {
-                scripted::can_attack(w, actor, id) && script.reaches(w, actor, region, id, c)
-            })
-            .min_by_key(|&&(_, p)| dist2(o.pos.cell(), p))
-        {
+        // `targets` is in `ObjectId` order, so pruning with `d >= best_d`
+        // preserves `min_by_key`'s exact first-in-order tie-breaking.
+        let mut best: Option<(i64, CellXY)> = None;
+        for &(id, p) in &targets {
+            let d = dist2(at, p);
+            if best.is_some_and(|(bd, _)| d >= bd) {
+                continue;
+            }
+            if scripted::can_attack(w, actor, id) && script.reaches(w, actor, region, id, p) {
+                best = Some((d, p));
+            }
+        }
+        if let Some((_, c)) = best {
             let c = script.reachable(w, actor, c, near.entry(c).or_default());
             out.push(Order::Behaviour {
                 actor,

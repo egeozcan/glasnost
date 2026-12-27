@@ -30,10 +30,10 @@
 
 use glasnost_sim::combat::check::{self, Answer};
 use glasnost_sim::combat::weapon;
-use glasnost_sim::econ::{TypeRef, production, tech};
+use glasnost_sim::econ::{TypeRef, production};
 use glasnost_sim::gattling;
 use glasnost_sim::rules::Kind;
-use glasnost_sim::world::{HouseId, ObjectId, Target, World};
+use glasnost_sim::world::{ObjectId, Target, World};
 
 use crate::scripted::{Script, all_types};
 
@@ -92,13 +92,17 @@ pub fn gattling_type(w: &World, t: TypeRef) -> bool {
     tc.is_some_and(|c| c.gattling)
 }
 
-/// How many gattling defence buildings the house has or has queued.
-fn defences(w: &World, house: HouseId) -> usize {
-    let on_map = w
-        .objects
-        .values()
-        .filter(|o| o.owner == Some(house) && defence(w, tech::type_of(o)))
-        .count();
+/// How many gattling defence buildings the house has or has queued, read from
+/// [`Script::own_summary`].
+fn defences(script: &Script, w: &World) -> usize {
+    let house = script.house;
+    let on_map: usize = script
+        .own_summary(w)
+        .owned_counts
+        .iter()
+        .filter(|&(t, _)| defence(w, *t))
+        .map(|(_, &n)| n)
+        .sum();
     let queued: usize = all_types(w)
         .into_iter()
         .filter(|&t| defence(w, t))
@@ -117,7 +121,7 @@ fn defences(w: &World, house: HouseId) -> usize {
 /// times the price.
 pub(crate) fn defence_type(script: &Script, w: &World) -> Option<TypeRef> {
     let house = script.house;
-    if defences(w, house) >= DEFENCES_WANTED {
+    if defences(script, w) >= DEFENCES_WANTED {
         return None;
     }
     let credits = glasnost_sim::seams::available_credits(w, house);
