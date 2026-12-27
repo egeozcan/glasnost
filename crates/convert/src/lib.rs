@@ -34,6 +34,8 @@ pub mod turrets;
 #[cfg(test)]
 mod pipeline_tests;
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod turrets_tests;
