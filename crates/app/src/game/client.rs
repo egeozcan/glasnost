@@ -405,9 +405,8 @@ pub struct Client {
     last_screen: Option<std::mem::Discriminant<Screen>>,
     /// The announcements' captions (M8 step C3).
     pub captions: Captions,
-    /// Host expiry timestamps mirroring `self.captions`, for demand-driven
-    /// wakeups without polling.
-    caption_deadlines: std::collections::VecDeque<i64>,
+    /// Captions in the last frame sent to the device.
+    drawn_captions: Captions,
     /// Host time when audio was last serviced (`update` or `background_pump`).
     last_audio_pump: Option<i64>,
     /// Clock reading of the last gameplay cycle, held between ticks while
@@ -417,8 +416,6 @@ pub struct Client {
     last_net_pump: Option<i64>,
     /// Last visible network state, including asynchronous link transitions.
     network_view: Option<Box<NetworkView>>,
-    /// Changes to the visible announcements, even at full caption capacity.
-    caption_rev: u64,
     /// The touch screen's gestures (`touch`; our own addition).
     touches: Touches,
     /// Whether this client has observed touch input (enables touch action
@@ -546,12 +543,11 @@ impl Client {
             end_focus: Focus::new(),
             last_screen: None,
             captions: Captions::new(),
-            caption_deadlines: std::collections::VecDeque::new(),
+            drawn_captions: Captions::new(),
             last_audio_pump: None,
             play_audio_ms: None,
             last_net_pump: None,
             network_view: None,
-            caption_rev: 0,
             touches: Touches::new(),
             touch_seen: false,
             touch_box_id: None,
@@ -944,7 +940,7 @@ impl Client {
         }
         let scale = self.ui_scale();
         if !self.settings.captions {
-            self.clear_captions();
+            self.captions.clear();
         }
         if let Some(s) = self.session.as_mut() {
             s.scroll_index = self.settings.scroll_index;
@@ -1056,7 +1052,7 @@ impl Client {
                         if let Some(p) = self.pointer {
                             s.pointer_moved(p);
                         }
-                        self.clear_captions();
+                        self.captions.clear();
                         // A fresh atlas per game: the icons of the last one go.
                         self.painter = Painter::with_side(self.atlas_side);
                         s.register_art(&mut self.painter);
@@ -2067,7 +2063,7 @@ impl Client {
         match e {
             SessionEvent::Leave => {
                 self.session = None;
-                self.clear_captions();
+                self.captions.clear();
                 if self.net.is_some() {
                     // Left on purpose: no rejoin (M9 N5).
                     self.keep_rejoin(None);
@@ -2113,7 +2109,7 @@ impl Client {
     /// The end screen's control pressed.
     fn end_press(&mut self) {
         self.session = None;
-        self.clear_captions();
+        self.captions.clear();
         self.net_leave();
         self.shell.end_done();
         if let Some(a) = self.audio.as_mut() {
@@ -2653,11 +2649,6 @@ impl Client {
     fn pump_network(&mut self, now_ms: i64) {
         self.net_pump(now_ms);
         self.last_net_pump = Some(now_ms);
-        // A lost match drops its session and captions inside net_pump.
-        // Its expiry timers must not follow the player into a rejoin.
-        if self.session.is_none() && !self.caption_deadlines.is_empty() {
-            self.clear_captions();
-        }
     }
 
     fn pump_game_audio(&mut self, now_ms: i64, cycle_ms: Option<i64>) {
@@ -2682,37 +2673,12 @@ impl Client {
             // spec: S-0701 claim 26 (caption each started announcement)
             for name in a.take_started() {
                 if self.settings.captions {
-                    self.push_caption(&name, now_ms);
+                    self.captions.push(&name, now_ms);
                 }
             }
         }
         self.last_audio_pump = Some(now_ms);
-        self.update_captions(now_ms);
-    }
-
-    fn clear_captions(&mut self) {
-        self.captions.clear();
-        self.caption_deadlines.clear();
-        self.caption_rev = self.caption_rev.wrapping_add(1);
-    }
-
-    fn push_caption(&mut self, name: &str, now_ms: i64) {
-        self.captions.push(name, now_ms);
-        self.caption_rev = self.caption_rev.wrapping_add(1);
-        self.caption_deadlines
-            .push_back(now_ms + super::captions::CAPTION_MS);
-        while self.caption_deadlines.len() > super::captions::CAPTION_LINES {
-            self.caption_deadlines.pop_front();
-        }
-    }
-
-    fn update_captions(&mut self, now_ms: i64) {
         self.captions.update(now_ms);
-        let before = self.caption_deadlines.len();
-        self.caption_deadlines.retain(|&until| now_ms < until);
-        if self.caption_deadlines.len() != before {
-            self.caption_rev = self.caption_rev.wrapping_add(1);
-        }
     }
 
     /// Refreshes the client's and active session's host clock before an input
@@ -2832,7 +2798,8 @@ impl Client {
 
     /// Whether the client needs another GPU frame immediately without waiting
     /// for a timer or external event (pending job, active touch fling or
-    /// long-press, deferred tick frame, or fast-speed active skirmish).
+    /// long-press, changed captions, deferred tick frame, or fast-speed
+    /// active skirmish).
     pub fn needs_redraw(&self) -> bool {
         if self.job.is_some()
             || self.pending_typing_scroll
@@ -2844,7 +2811,7 @@ impl Client {
         if self.shell.screen == Screen::Game
             && let Some(s) = self.session.as_ref()
         {
-            if s.needs_immediate_redraw() {
+            if self.captions != self.drawn_captions || s.needs_immediate_redraw() {
                 return true;
             }
             // At Fastest (8 ms) or speed 1 (16 ms), keep the vsync pipeline fed
@@ -2878,12 +2845,8 @@ impl Client {
             if let Some((_, until)) = self.hold_toast {
                 push(until);
             }
-            if let Some(&until) = self.caption_deadlines.front() {
+            if let Some(until) = self.captions.next_expiry() {
                 push(until);
-            } else if self.captions != Captions::default() {
-                // A caller can add a caption directly via the public caption
-                // list. Its private expiry is not known to the scheduler.
-                push(self.last_audio_pump.unwrap_or(now_ms).saturating_add(20));
             }
             if let Some(until) = self.network_view.as_ref().and_then(|n| n.chat_expiry) {
                 push(until);
@@ -3025,7 +2988,6 @@ impl Client {
         BackgroundView {
             screen: std::mem::discriminant(&self.shell.screen),
             busy: self.busy,
-            caption_rev: self.caption_rev,
             game: self.session.as_ref().map(|s| {
                 (
                     s.play.world().tick,
@@ -3097,7 +3059,14 @@ impl Client {
     /// Like [`Self::frame`], but the GPU can upload a changed radar
     /// directly from `radar_sent`. The last return value tells it when.
     pub(super) fn prepare_frame(&mut self) -> (DrawList, FrameImages, bool) {
-        self.prepare_frame_for(RadarTarget::Device)
+        let frame = self.prepare_frame_for(RadarTarget::Device);
+        // A CPU snapshot must leave any change due for the device.
+        if self.shell.screen == Screen::Game && self.session.is_some() {
+            remember(&mut self.drawn_captions, &self.captions);
+        } else {
+            self.drawn_captions.clear();
+        }
+        frame
     }
 
     fn prepare_frame_for(&mut self, radar: RadarTarget) -> (DrawList, FrameImages, bool) {
@@ -3464,8 +3433,8 @@ fn busy_veil(d: &mut DrawList, size: (i32, i32), status: &str) {
     );
 }
 
-/// Compare complete values to keep room edits, bounded chat history and
-/// handshake changes visible without cloning them on each pump.
+/// Compare complete values so edits to a full chat or caption list
+/// stay visible without cloning unchanged data on every pump or frame.
 fn remember<T: Clone + Eq>(previous: &mut T, current: &T) -> bool {
     if previous == current {
         return false;
@@ -3493,7 +3462,6 @@ struct NetworkView {
 struct BackgroundView {
     screen: std::mem::Discriminant<Screen>,
     busy: bool,
-    caption_rev: u64,
     game: Option<(i32, u64, usize)>,
 }
 
@@ -3644,6 +3612,7 @@ mod radar_tests;
 #[cfg(test)]
 pub(super) mod idle_loop_tests {
     use super::*;
+    use crate::game::captions::CAPTION_MS;
     use crate::game::play::{CLOCK_MS, MESSAGE_CLOCKS};
     use crate::game::status_font::StatusFont;
     use glasnost_audio::events::Audio;
@@ -4495,6 +4464,63 @@ pub(super) mod idle_loop_tests {
         assert_eq!(c.next_wake_ms(1_050), None);
     }
 
+    // spec: S-0701 claim 26. A public edit wakes a silent, paused game
+    // until the device receives the changed overlay, even across snapshots.
+    #[test]
+    fn direct_caption_push_and_clear_wake_an_idle_game_once() {
+        let mut c = started_client(4);
+        c.session.as_mut().unwrap().paused = true;
+        c.update(1_000);
+        let _ = c.frame();
+        assert_eq!(c.next_wake_ms(1_000), None);
+
+        c.captions.push("BETA", 1_000);
+        assert_eq!(c.next_wake_ms(1_000), Some(0));
+        assert!(c.background_pump(1_000));
+        let _ = c.frame_rgba();
+        assert!(c.redraw_due(1_000));
+        assert!(c.frame().0.texts().contains(&"BETA"));
+        assert!(!c.background_pump(1_000));
+        assert_eq!(c.next_wake_ms(1_000), Some(CAPTION_MS as u64));
+        assert_eq!(c.next_background_wake_ms(1_000), None);
+
+        c.captions.clear();
+        assert_eq!(c.next_wake_ms(1_000), Some(0));
+        assert!(c.background_pump(1_000));
+        assert!(!c.frame().0.texts().contains(&"BETA"));
+        assert!(!c.background_pump(1_000));
+        assert_eq!(c.next_wake_ms(1_000), None);
+    }
+
+    // spec: S-0701 claim 26. The oldest line is evicted at capacity,
+    // but host timestamps need not be in insertion order.
+    #[test]
+    fn replacing_a_full_caption_list_wakes_for_the_earliest_survivor() {
+        let mut c = started_client(4);
+        c.session.as_mut().unwrap().paused = true;
+        c.update(1_000);
+        c.captions.push("ONE", 0);
+        c.captions.push("TWO", 600);
+        c.captions.push("THREE", 300);
+        assert!(c.frame().0.texts().contains(&"ONE"));
+        assert_eq!(c.next_visual_deadline_ms(1_000), Some(CAPTION_MS));
+
+        c.captions.push("FOUR", 1_000);
+        assert!(c.redraw_due(1_000));
+        let (list, _) = c.frame();
+        assert!(!list.texts().contains(&"ONE"));
+        assert!(list.texts().contains(&"FOUR"));
+        assert_eq!(c.next_visual_deadline_ms(1_000), Some(CAPTION_MS + 300));
+        assert!(!c.background_pump(CAPTION_MS));
+        assert!(c.background_pump(CAPTION_MS + 300));
+        assert_eq!(c.captions.texts(), ["TWO", "FOUR"]);
+        assert!(!c.frame().0.texts().contains(&"THREE"));
+        assert_eq!(c.next_wake_ms(CAPTION_MS + 300), Some(300));
+        c.update(CAPTION_MS + 1_000);
+        let _ = c.frame();
+        assert_eq!(c.next_wake_ms(CAPTION_MS + 1_000), None);
+    }
+
     // spec: S-0201 claims 2 to 4. A timer and its redraw can each arrive
     // late. Small delays must not accumulate, with or without audio feeds.
     #[test]
@@ -4580,12 +4606,11 @@ pub(super) mod idle_loop_tests {
         assert!(g.redraw_due(3_020));
         g.hold_toast = None;
 
-        g.push_caption("UNIT READY", 2_070);
-        assert_eq!(
-            g.next_wake_ms(2_070),
-            Some(super::super::captions::CAPTION_MS as u64)
-        );
-        assert!(g.redraw_due(2_070 + super::super::captions::CAPTION_MS));
+        g.captions.push("UNIT READY", 2_070);
+        assert!(g.redraw_due(2_070));
+        assert!(g.frame().0.texts().contains(&"UNIT READY"));
+        assert_eq!(g.next_wake_ms(2_070), Some(CAPTION_MS as u64));
+        assert!(g.redraw_due(2_070 + CAPTION_MS));
 
         // Speed 1 (16 ms) stays hot to keep vsync fed, while background wake stays None.
         g.session.as_mut().unwrap().paused = false;
@@ -4732,12 +4757,10 @@ pub(super) mod idle_loop_tests {
         c
     }
 
-    // spec: S-0201 claims 15 and 16, S-0512 claim 18, S-0610 claim 11.
+    // spec: S-0201 claims 15 and 16.
     // Exchange both starts, then withhold the other human's first frame.
-    #[test]
-    fn client_peer_wait_reuses_only_current_deadline_inputs() {
-        use super::access_tests::{session, session_mut};
-        use glasnost_net::{Config, Phase, desync::Perturb};
+    fn waiting_for_peer() -> (Client, glasnost_net::Session) {
+        use glasnost_net::{Config, Phase};
         let mut c = network_game_with_peer(true);
         let local = c.net.as_mut().unwrap().lockstep.as_mut().unwrap();
         let mut peer =
@@ -4752,6 +4775,43 @@ pub(super) mod idle_loop_tests {
         assert_eq!(peer.phase(), Phase::Running);
         assert_eq!(local.phase(), Phase::Running);
         assert_eq!(local.waiting_for(), [1]);
+        (c, peer)
+    }
+
+    // spec: S-0701 claim 26, S-0201 claims 15 and 16. Polling a stalled
+    // link more often than the audio feed must not defer caption expiry.
+    #[test]
+    fn direct_caption_expires_once_during_a_peer_wait() {
+        let (mut c, _peer) = waiting_for_peer();
+        c.captions.push("BETA", 0);
+        c.update(CAPTION_MS - 20);
+        assert!(c.frame().0.texts().contains(&"BETA"));
+        let banner = c.net_banner();
+        for now in (CAPTION_MS - 16..CAPTION_MS).step_by(4) {
+            assert!(c.background_due(now));
+            assert!(!c.background_pump(now));
+            assert_eq!(c.next_wake_ms(now), Some(4));
+        }
+        assert!(c.background_due(CAPTION_MS));
+        assert!(c.redraw_due(CAPTION_MS));
+        let repaint = c.background_pump(CAPTION_MS);
+        assert_eq!(c.net_banner(), banner);
+        assert_eq!(c.lockstep().unwrap().waiting_for(), [1]);
+        assert!(c.captions.texts().is_empty());
+        assert!(repaint, "the displayed caption expired");
+        assert!(c.redraw_due(CAPTION_MS));
+        assert!(!c.frame().0.texts().contains(&"BETA"));
+        assert!(!c.redraw_due(CAPTION_MS));
+        assert_eq!(c.next_wake_ms(CAPTION_MS), Some(4));
+        assert!(!c.background_pump(CAPTION_MS + 4));
+    }
+
+    // spec: S-0201 claims 15 and 16, S-0512 claim 18, S-0610 claim 11.
+    #[test]
+    fn client_peer_wait_reuses_only_current_deadline_inputs() {
+        use super::access_tests::{session, session_mut};
+        use glasnost_net::desync::Perturb;
+        let (mut c, mut peer) = waiting_for_peer();
         c.update(0);
         let _ = c.frame();
         let counts = |c: &Client| {
@@ -5484,19 +5544,22 @@ pub(super) mod idle_loop_tests {
         use glasnost_net::lobby::{FromRelay, wire};
         let mut c = network_game();
         let begin = c.net.as_ref().unwrap().begin.clone().unwrap();
-        c.push_caption("READY", 0);
+        c.captions.push("READY", 0);
+        assert!(c.frame().0.texts().contains(&"READY"));
+        assert_eq!(c.captions.next_expiry(), Some(CAPTION_MS));
         TEST_LINK_STATE.set(crate::game::link::LinkState::Closed("test".into()));
         assert!(c.background_pump(10));
         assert_eq!(c.shell.screen, Screen::Multiplayer);
         assert!(c.session.is_none());
-        assert!(c.caption_deadlines.is_empty());
+        assert!(c.captions.texts().is_empty());
+        assert_eq!(c.captions.next_expiry(), None);
         TEST_LINK_STATE.set(crate::game::link::LinkState::Open);
         c.net_menu(NetHit::Reconnect);
         TEST_LINK_REPLY.set(Some(wire::encode(&FromRelay::Rejoined(begin))));
         c.update(20);
         assert!(c.job.take().is_some(), "the map load is in flight");
         assert_eq!(c.shell.screen, Screen::Game);
-        let now = super::super::captions::CAPTION_MS + 1;
+        let now = CAPTION_MS + 1;
         c.update(now);
         let _ = c.frame();
         assert!(!c.redraw_due(now));

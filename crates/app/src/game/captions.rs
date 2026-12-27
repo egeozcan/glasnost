@@ -44,6 +44,11 @@ impl Captions {
         self.shown.retain(|(_, until)| now_ms < *until);
     }
 
+    /// Earliest expiry, even for captions pushed out of timestamp order.
+    pub(super) fn next_expiry(&self) -> Option<i64> {
+        self.shown.iter().map(|(_, until)| *until).min()
+    }
+
     /// Removes every caption.
     pub fn clear(&mut self) {
         self.shown.clear();
