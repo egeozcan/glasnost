@@ -241,6 +241,12 @@ struct RadarKey {
     sight: u64,
 }
 
+/// Device uploads and CPU snapshots retain their images independently.
+enum RadarTarget {
+    Device,
+    Snapshot,
+}
+
 /// The client.
 pub struct Client {
     /// The screens.
@@ -318,6 +324,8 @@ pub struct Client {
     /// Alternates with `radar_sent` on a changed picture. The GPU borrows
     /// the upload directly, so both RGBA allocations stay on the client.
     radar_buf: Vec<u8>,
+    /// The picture in `cpu_images`, which can be newer or older than the device's.
+    cpu_radar_key: Option<RadarKey>,
     cpu_images: BTreeMap<u32, CpuImage>,
     /// The multiplayer screen's fields.
     pub netform: NetForm,
@@ -493,6 +501,7 @@ impl Client {
             radar_key: None,
             radar_sent: Vec::new(),
             radar_buf: Vec::new(),
+            cpu_radar_key: None,
             cpu_images: BTreeMap::new(),
             netform: NetForm {
                 build: net::BUILD.into(),
@@ -1034,6 +1043,7 @@ impl Client {
                         self.tick_wait = None;
                         self.play_audio_ms = None;
                         self.radar_key = None;
+                        self.cpu_radar_key = None;
                         self.game_serial += 1;
                         self.session = Some(s);
                         self.apply_settings();
@@ -3004,6 +3014,10 @@ impl Client {
     /// Like [`Self::frame`], but the GPU can upload a changed radar
     /// directly from `radar_sent`. The last return value tells it when.
     pub(super) fn prepare_frame(&mut self) -> (DrawList, FrameImages, bool) {
+        self.prepare_frame_for(RadarTarget::Device)
+    }
+
+    fn prepare_frame_for(&mut self, radar: RadarTarget) -> (DrawList, FrameImages, bool) {
         let scale = self.ui_scale();
         let size = scale.ui;
         let hover = self.pointer.map(|p| scale.to_ui(p));
@@ -3163,7 +3177,27 @@ impl Client {
                             sight,
                         };
                         let mut radar_changed = false;
-                        if self.radar_key != Some(key) && s.radar_rgba_into(&mut self.radar_buf) {
+                        if let RadarTarget::Snapshot = radar {
+                            if self.cpu_radar_key != Some(key) && s.radar.is_some() {
+                                let (w, h) = glasnost_ui::hud::RADAR;
+                                let image =
+                                    self.cpu_images.entry(RADAR_IMAGE).or_insert_with(|| {
+                                        CpuImage {
+                                            w,
+                                            h,
+                                            rgba: Vec::new(),
+                                        }
+                                    });
+                                if self.radar_key == Some(key) {
+                                    image.rgba.clone_from(&self.radar_sent);
+                                } else {
+                                    s.radar_rgba_into(&mut image.rgba);
+                                }
+                                self.cpu_radar_key = Some(key);
+                            }
+                        } else if self.radar_key != Some(key)
+                            && s.radar_rgba_into(&mut self.radar_buf)
+                        {
                             // design: render (#137) (an unchanged picture is not sent again)
                             if self.radar_key.is_none() || self.radar_buf != self.radar_sent {
                                 std::mem::swap(&mut self.radar_sent, &mut self.radar_buf);
@@ -3295,7 +3329,7 @@ impl Client {
         // The CPU images are this path's own: the shown preview is sent
         // again, whatever a GPU frame got before.
         self.previews.forget_upload();
-        let (list, images) = self.frame();
+        let (list, images, _) = self.prepare_frame_for(RadarTarget::Snapshot);
         for (id, w, h, rgba) in images.changed {
             self.cpu_images.insert(
                 id,
@@ -3887,6 +3921,52 @@ pub(super) mod idle_loop_tests {
         assert!(expected != before);
         assert!(sent(&mut c).unwrap() == expected);
         assert!(sent(&mut c).is_none());
+    }
+
+    // spec: S-0410 claims 1 and 6. The reference renderer and the device
+    // can ask for the same picture in either order (design #137, #523).
+    #[test]
+    fn cpu_snapshots_and_device_frames_keep_independent_radar_images() {
+        use super::access_tests::{client, session, session_mut};
+
+        let mut c = client((800, 600), 100);
+        super::watch_tests::start_watch(&mut c);
+        let tick = session(&c).play.world().tick;
+        let overview = session(&c).radar_rgba().unwrap();
+        c.new_device();
+        let (_, images) = c.frame();
+        assert!(
+            images
+                .changed
+                .iter()
+                .any(|img| img.0 == RADAR_IMAGE && img.3 == overview)
+        );
+        let _ = c.frame_rgba();
+        assert!(c.cpu_images[&RADAR_IMAGE].rgba == overview);
+        assert!(!c.prepare_frame().2);
+
+        // Taking a snapshot after a device loss must leave the upload due.
+        c.new_device();
+        let _ = c.frame_rgba();
+        assert!(c.prepare_frame().2);
+        assert!(!c.prepare_frame().2);
+
+        session_mut(&mut c).watch_number(1);
+        let player = session(&c).radar_rgba().unwrap();
+        assert!(player != overview);
+        let _ = c.frame_rgba();
+        assert!(c.cpu_images[&RADAR_IMAGE].rgba == player);
+        assert!(c.radar_sent == overview);
+        assert!(c.prepare_frame().2);
+        assert!(c.radar_sent == player);
+        assert!(!c.prepare_frame().2);
+
+        session_mut(&mut c).watch_number(0);
+        assert!(c.prepare_frame().2);
+        let _ = c.frame_rgba();
+        assert!(c.cpu_images[&RADAR_IMAGE].rgba == overview);
+        assert!(!c.prepare_frame().2);
+        assert_eq!(session(&c).play.world().tick, tick);
     }
 
     // design: render (#137, #523). The GPU sees a changed picture by
