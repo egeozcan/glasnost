@@ -685,6 +685,25 @@ fn settle(h: &mut [u8], side: i32) {
 
 /// The hill cells that the maps of a theater need: slopes, then their feet.
 pub fn banks(th: Theater) -> Vec<Bank> {
+    banks_ref(th).to_vec()
+}
+
+/// Cached hill cells for `th`, computed once per theater across worker threads.
+pub(crate) fn banks_ref(th: Theater) -> &'static [Bank] {
+    use std::sync::OnceLock;
+    static CACHE: [OnceLock<Vec<Bank>>; 6] = [const { OnceLock::new() }; 6];
+    let idx = match th {
+        Theater::Temperate => 0,
+        Theater::Snow => 1,
+        Theater::Urban => 2,
+        Theater::Desert => 3,
+        Theater::NewUrban => 4,
+        Theater::Lunar => 5,
+    };
+    CACHE[idx].get_or_init(|| compute_banks(th))
+}
+
+fn compute_banks(th: Theater) -> Vec<Bank> {
     let mut all = BTreeSet::new();
     // Keep the original bank indices stable. New maps reuse these tiles
     // and the standard ramps, so only the map archive needs replacing.
@@ -1375,11 +1394,11 @@ impl Field {
         let (w, h) = plan.size;
         let mut records = Vec::new();
         let shades = self.shades();
-        let banks = banks(plan.theater);
+        let banks = banks_ref(plan.theater);
         for y in 0..self.side - 1 {
             for x in 0..self.side - 1 {
                 if plan.legal(x, y) {
-                    let (tile, level) = self.tile(&shades, &banks, x, y);
+                    let (tile, level) = self.tile(&shades, banks, x, y);
                     records.push(Record {
                         x: x as u16,
                         y: y as u16,
@@ -1541,5 +1560,72 @@ impl Field {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::thread;
+
+    #[test]
+    fn banks_cache_isolation_concurrency_and_owned_copy() {
+        const N: usize = terrain::THEATERS.len();
+        let gate = Mutex::new(());
+        let seen = thread::scope(|scope| {
+            let mut workers = Vec::new();
+            {
+                // Release all workers before joining, even if a later spawn fails.
+                let _start = gate.lock().unwrap();
+                for tid in 0..2 * N {
+                    let gate = &gate;
+                    workers.push(scope.spawn(move || {
+                        drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
+                        // Start two workers on each theater, then visit the
+                        // others in opposite orders.
+                        let mut slices: [&[Bank]; N] = [&[]; N];
+                        for step in 0..N {
+                            let i = if tid < N {
+                                (tid + step) % N
+                            } else {
+                                (tid - step) % N
+                            };
+                            slices[i] = banks_ref(terrain::THEATERS[i]);
+                        }
+                        slices
+                    }));
+                }
+            }
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        let cached = terrain::THEATERS.map(banks_ref);
+        for (i, th) in terrain::THEATERS.into_iter().enumerate() {
+            let expected = compute_banks(th);
+            assert_eq!(cached[i], expected, "wrong hill banks for {th:?}");
+            for worker in &seen {
+                assert!(std::ptr::eq(worker[i], cached[i]), "cache miss for {th:?}");
+            }
+            if !cached[i].is_empty() {
+                for other in &cached[..i] {
+                    assert_ne!(
+                        other.as_ptr(),
+                        cached[i].as_ptr(),
+                        "shared cache for {th:?}"
+                    );
+                }
+            }
+
+            // The public API returns an independent copy.
+            let mut owned = banks(th);
+            assert_eq!(owned, expected);
+            owned.push(([9; 4], [9; 4]));
+            assert_eq!(banks(th), expected);
+            assert!(std::ptr::eq(banks_ref(th), cached[i]));
+        }
     }
 }
