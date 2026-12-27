@@ -565,6 +565,18 @@ mod tests {
             true
         }));
         assert_eq!(scratch.capacity(), 0);
+
+        // spec: S-0307 claims 7–9. Both targets pass a bounded sift,
+        // but the western one comes first only in the spatial index.
+        let cart = spawn(&mut w, Kind::Vehicle, "CART", 0, testkit::mid(32, 0, 0), 0);
+        let reach = Reach::of(&w, cart);
+        assert!(reach.0.is_some());
+        assert!(reach.may(&w, first) && reach.may(&w, second));
+        assert!(index.any_candidate(&reach, &mut scratch, |id| {
+            assert_eq!(id, first);
+            true
+        }));
+        assert_eq!(scratch.len(), 2);
     }
 
     /// `TargetReach` yields the exact same candidate set as `Reach::may`, and

@@ -556,15 +556,48 @@ fn standing(w: &World, id: ObjectId) -> bool {
 /// worth: `(cell, gain, loss, enemy units taken)`. A cell that takes at
 /// least one enemy unit beats every cell that takes none (the damage
 /// alone).
-fn best(script: &Script, w: &World, spent: &[ObjectId]) -> Option<(CellXY, i64, i64, usize)> {
+/// Only the firing decision supplies a record whose hold must be respected.
+fn best(
+    script: &Script,
+    w: &World,
+    spent: &[ObjectId],
+    sw: Option<u32>,
+) -> Option<(CellXY, i64, i64, usize)> {
     let seen = seen(script, w, spent);
     if seen.is_empty() {
         return None;
     }
     let takeable = takeable_from(w, &seen);
-    let aim = Aim::new(w, script.house, &seen);
-    best_take_with(script, w, &aim, &takeable, &seen)
-        .or_else(|| best_damage_with(w, &aim, &takeable, &seen))
+    // Build the blast index once, only if a candidate needs scoring.
+    // Even a takeable unit can have no swept cells (spec: S-0612 claim 11).
+    let mut aim = None;
+    let mut pick = |mut cands: Vec<CellXY>, min: usize| {
+        if cands.is_empty() {
+            return None;
+        }
+        cands.sort_by_key(|c| (c.y, c.x));
+        cands.dedup();
+        let aim = aim.get_or_insert_with(|| Aim::new(w, script.house, &seen));
+        cands
+            .into_iter()
+            .filter_map(|c| {
+                let (gain, loss, n) = worth(w, aim, c, &takeable, &seen);
+                (gain > loss && n >= min).then_some((c, gain, loss, n))
+            })
+            // Prefer the earlier cell in scan order on a tie.
+            .max_by_key(|&(c, gain, loss, _)| (gain - loss, std::cmp::Reverse((c.y, c.x))))
+    };
+    pick(take_candidates(script, w, &takeable), 1).or_else(|| {
+        if sw.is_some_and(|sw| holding(w, script.house, sw)) {
+            return None;
+        }
+        let damage = seen
+            .iter()
+            .filter_map(|&id| w.obj(id))
+            .map(|o| o.pos.cell())
+            .collect();
+        pick(damage, 0)
+    })
 }
 
 /// The seen enemy objects, less `spent`.
@@ -577,71 +610,16 @@ fn seen(script: &Script, w: &World, spent: &[ObjectId]) -> BTreeSet<ObjectId> {
         .collect()
 }
 
-/// The best of `cands` by gain less loss, the earlier cell in scan order on
-/// a tie, among those whose gain is larger than their loss and that take
-/// at least `min` enemy units.
-fn pick(
-    w: &World,
-    aim: &Aim,
-    cands: Vec<CellXY>,
-    takeable: &BTreeSet<ObjectId>,
-    seen: &BTreeSet<ObjectId>,
-    min: usize,
-) -> Option<(CellXY, i64, i64, usize)> {
-    if cands.is_empty() {
-        return None;
-    }
-    cands
-        .into_iter()
-        .map(|c| {
-            let (gain, loss, n) = worth(w, aim, c, takeable, seen);
-            (c, gain, loss, n)
-        })
-        .filter(|&(_, gain, loss, n)| gain > loss && n >= min)
-        .max_by_key(|&(c, gain, loss, _)| (gain - loss, std::cmp::Reverse((c.y, c.x))))
-}
-
-/// The best cell whose sweep takes at least one seen enemy unit, among the
-/// explored cells from which the sweep reaches a seen takeable unit.
-fn best_take_with(
-    script: &Script,
-    w: &World,
-    aim: &Aim,
-    takeable: &BTreeSet<ObjectId>,
-    seen: &BTreeSet<ObjectId>,
-) -> Option<(CellXY, i64, i64, usize)> {
-    if takeable.is_empty() {
-        return None;
-    }
-    let mut cands: Vec<CellXY> = takeable
+/// The explored cells from which the sweep reaches a seen takeable unit.
+fn take_candidates(script: &Script, w: &World, takeable: &BTreeSet<ObjectId>) -> Vec<CellXY> {
+    takeable
         .iter()
         .filter_map(|&id| w.obj(id))
         // spec: S-0612 claim 11 and S-0303 Terms (the swept cells around the unit's cell; the ring metric m(Δx, Δy) depends only on |Δx| and |Δy|, so these are the cells whose sweep reaches it)
         .flat_map(|o| glasnost_sim::domination::swept(w, o.pos.cell()))
         .map(|(c, _)| c)
         .filter(|&c| glasnost_sim::econ::shroud::explored(w, script.house, c))
-        .collect();
-    cands.sort_by_key(|c| (c.y, c.x));
-    cands.dedup();
-    pick(w, aim, cands, takeable, seen, 1)
-}
-
-/// The best cell for the area damage alone, among the cells of the seen
-/// enemy objects.
-fn best_damage_with(
-    w: &World,
-    aim: &Aim,
-    takeable: &BTreeSet<ObjectId>,
-    seen: &BTreeSet<ObjectId>,
-) -> Option<(CellXY, i64, i64, usize)> {
-    let mut cands: Vec<CellXY> = seen
-        .iter()
-        .filter_map(|&id| w.obj(id))
-        .map(|o| o.pos.cell())
-        .collect();
-    cands.sort_by_key(|c| (c.y, c.x));
-    cands.dedup();
-    pick(w, aim, cands, takeable, seen, 0)
+        .collect()
 }
 
 /// Whether record `sw` of `house` has been ready for less than
@@ -675,23 +653,7 @@ pub(crate) fn dominate_cell(
     if glasnost_sim::domination::in_force(w) {
         return None;
     }
-    let seen = seen(script, w, spent);
-    if seen.is_empty() {
-        return None;
-    }
-    let takeable = takeable_from(w, &seen);
-    let mut aim: Option<Aim<'_>> = None;
-    if !takeable.is_empty() {
-        let a = aim.get_or_insert_with(|| Aim::new(w, script.house, &seen));
-        if let Some((c, ..)) = best_take_with(script, w, a, &takeable, &seen) {
-            return Some(c);
-        }
-    }
-    if holding(w, script.house, sw) {
-        return None;
-    }
-    let a = aim.get_or_insert_with(|| Aim::new(w, script.house, &seen));
-    best_damage_with(w, a, &takeable, &seen).map(|(c, ..)| c)
+    best(script, w, spent, Some(sw)).map(|(c, ..)| c)
 }
 
 /// What the lane's dominator probe reports for a house.
@@ -760,7 +722,7 @@ pub fn probe(w: &World, house: HouseId) -> Probe {
         moving: dominable.len() - takeable.len(),
         refused,
         not_examined,
-        best: best(&script, w, &[]).map(|(_, g, l, n)| (g, l, n)),
+        best: best(&script, w, &[], None).map(|(_, g, l, n)| (g, l, n)),
     }
 }
 
@@ -881,6 +843,42 @@ mod aim_tests {
             seen.contains(&o.id) && (!takeable.contains(&o.id) || destroyed.contains(&o.id))
         });
         (gain, loss, n)
+    }
+
+    // spec: S-0512 claims 5 and 12, S-0612 claims 9, 11 and 13, S-0307 Terms
+    #[test]
+    fn empty_sweep_during_hold_skips_blast_scan() {
+        use glasnost_sim::superweapons::{SwKind, charge};
+        use glasnost_sim::testkit::{self, spawn};
+
+        let mut r = crate::fixture_m7b::ruleset();
+        r.sim.general.economy.shroud = Some(false);
+        r.sim.general.superweapons.dominator_capture_range = Some(-1);
+        let mut w = testkit::game_with(&r, 32, 1);
+        let house = HouseId(0);
+        let script = Script::new(house, crate::fixture::plan());
+        let sw = w
+            .rules()
+            .superweapons
+            .types
+            .iter()
+            .position(|t| t.kind == Some(SwKind::Dominator))
+            .unwrap() as u32;
+        charge::one_time_grant(&mut w, house, sw);
+        assert!(holding(&w, house, sw));
+
+        let c = CellXY::new(32, 32);
+        let enemy = spawn(&mut w, Kind::Infantry, "CROWD", 1, c, 0);
+        let high = CellXY::new(33, 32);
+        w.cells.grid.get_mut(high).unwrap().level = 1;
+        let jet = spawn(&mut w, Kind::Aircraft, "JET", 0, high, 0);
+        // Scanning this friendly aircraft would overflow the height check.
+        let o = w.obj_mut(jet).unwrap();
+        o.layer = Layer::Ground;
+        o.pos.z = i32::MIN;
+        assert!(w.surface_for(jet) > 0);
+        assert!(takeable(&script, &w, &[]).contains(&enemy));
+        assert_eq!(dominate_cell(&script, &w, sw, &[]), None);
     }
 
     // spec: S-0303 claim 11, S-0612 claims 9 and 10
