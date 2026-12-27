@@ -6,6 +6,8 @@
 //! positive with the air bonus (S-0307 F1). Engaged Raptor contacts
 //! bypass this sift and are scored by the exact range test.
 
+use std::cell::OnceCell;
+
 use glasnost_map::CellXY;
 use glasnost_num::F64;
 use glasnost_num::geom::isqrt;
@@ -158,13 +160,16 @@ struct TargetEntry {
     beta: i64,
 }
 
-/// X-sorted spatial index over a slice of `(ObjectId, CellXY)` targets,
-/// precomputing each target's reference point, height level and building
-/// radius `beta` once for all units in a loop.
-///
 /// Conservatively yields every target for which [`Reach::may`] returns `true`.
+/// Only bounded queries need the spatial index, shared across attackers.
 pub(crate) struct TargetReach<'a> {
+    world: &'a World,
     targets: &'a [(ObjectId, CellXY)],
+    spatial: OnceCell<SpatialIndex>,
+}
+
+/// X-sorted reference points, height levels and building radii.
+struct SpatialIndex {
     entries: Vec<TargetEntry>,
     unbounded: Vec<(usize, ObjectId, CellXY)>,
     max_coord: i64,
@@ -172,10 +177,10 @@ pub(crate) struct TargetReach<'a> {
     min_level: i32,
 }
 
-impl<'a> TargetReach<'a> {
+impl SpatialIndex {
     /// Builds the spatial index for `targets` (preserving each item's original
     /// slice index `idx` for score-table lookups).
-    pub(crate) fn new(w: &World, targets: &'a [(ObjectId, CellXY)]) -> Self {
+    fn new(w: &World, targets: &[(ObjectId, CellXY)]) -> Self {
         let mut entries = Vec::with_capacity(targets.len());
         let mut unbounded = Vec::new();
         let mut max_coord = 0i64;
@@ -222,7 +227,6 @@ impl<'a> TargetReach<'a> {
         }
         entries.sort_unstable_by_key(|e| (e.mx, e.idx));
         Self {
-            targets,
             entries,
             unbounded,
             max_coord,
@@ -232,10 +236,7 @@ impl<'a> TargetReach<'a> {
     }
 
     /// Returns the conservative `entries` sub-slice that can pass `reach.may`.
-    fn x_slice(&self, reach: &Reach) -> &[TargetEntry] {
-        let Some(b) = &reach.0 else {
-            return &self.entries;
-        };
+    fn x_slice(&self, b: &Bound) -> &[TargetEntry] {
         if self.entries.is_empty() {
             return &[];
         }
@@ -262,6 +263,16 @@ impl<'a> TargetReach<'a> {
         let hi = self.entries.partition_point(|e| e.mx <= bx + x_span);
         &self.entries[lo..hi]
     }
+}
+
+impl<'a> TargetReach<'a> {
+    pub(crate) fn new(world: &'a World, targets: &'a [(ObjectId, CellXY)]) -> Self {
+        Self {
+            world,
+            targets,
+            spatial: OnceCell::new(),
+        }
+    }
 
     /// Invokes `f(idx, id, cell)` on every target that passes `reach.may`.
     pub(crate) fn for_each_candidate(
@@ -269,12 +280,21 @@ impl<'a> TargetReach<'a> {
         reach: &Reach,
         mut f: impl FnMut(usize, ObjectId, CellXY),
     ) {
-        for e in self.x_slice(reach) {
+        let Some(bound) = &reach.0 else {
+            for (idx, &(id, cell)) in self.targets.iter().enumerate() {
+                f(idx, id, cell);
+            }
+            return;
+        };
+        let index = self
+            .spatial
+            .get_or_init(|| SpatialIndex::new(self.world, self.targets));
+        for e in index.x_slice(bound) {
             if reach.may_entry(e) {
                 f(e.idx, e.id, e.cell);
             }
         }
-        for &(idx, id, cell) in &self.unbounded {
+        for &(idx, id, cell) in &index.unbounded {
             f(idx, id, cell);
         }
     }
@@ -512,7 +532,7 @@ mod tests {
         o.foundation = (2, 1);
         let cell = o.pos.cell();
         let targets = [(t, cell)];
-        let index = TargetReach::new(&w, &targets);
+        let index = SpatialIndex::new(&w, &targets);
         assert_eq!(index.entries[0].mx, i64::from(i32::MAX.wrapping_add(128)));
     }
 
@@ -557,6 +577,7 @@ mod tests {
         let west = testkit::mid(32, -1, 0);
         let first = spawn(&mut w, Kind::Vehicle, "BUGGY", 1, east, 0);
         let second = spawn(&mut w, Kind::Vehicle, "BUGGY", 1, west, 0);
+        let cart = spawn(&mut w, Kind::Vehicle, "CART", 0, testkit::mid(32, 0, 0), 0);
         let targets = [(first, east), (second, west)];
         let index = TargetReach::new(&w, &targets);
         let mut scratch = Vec::new();
@@ -565,10 +586,13 @@ mod tests {
             true
         }));
         assert_eq!(scratch.capacity(), 0);
+        let mut visited = Vec::new();
+        index.for_each_candidate(&Reach(None), |i, id, cell| visited.push((i, id, cell)));
+        assert_eq!(visited, [(0, first, east), (1, second, west)]);
+        assert!(index.spatial.get().is_none());
 
         // spec: S-0307 claims 7–9. Both targets pass a bounded sift,
         // but the western one comes first only in the spatial index.
-        let cart = spawn(&mut w, Kind::Vehicle, "CART", 0, testkit::mid(32, 0, 0), 0);
         let reach = Reach::of(&w, cart);
         assert!(reach.0.is_some());
         assert!(reach.may(&w, first) && reach.may(&w, second));
@@ -577,6 +601,7 @@ mod tests {
             true
         }));
         assert_eq!(scratch.len(), 2);
+        assert!(index.spatial.get().is_some());
     }
 
     /// `TargetReach` yields the exact same candidate set as `Reach::may`, and

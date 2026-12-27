@@ -2125,12 +2125,13 @@ impl Script {
                 w.cells
                     .grid
                     .iter()
-                    .filter(|(_, cell)| cell.overlay != glasnost_map::NO_OVERLAY)
-                    .map(|(c, _)| c)
-                    .filter(|&c| {
-                        resource::resource_at(w, c).is_some() && shroud::explored(w, self.house, c)
+                    // spec: S-0401 claim 1 (the overlay determines resource presence)
+                    .filter(|&(c, cell)| {
+                        cell.overlay != glasnost_map::NO_OVERLAY
+                            && resource::tiberium_of_overlay(w, cell.overlay).is_some()
+                            && shroud::explored(w, self.house, c)
                     })
-                    .map(|c| (c, w.cells.usable(c)))
+                    .map(|(c, _)| (c, w.cells.usable(c)))
                     .collect()
             },
         );
@@ -2881,11 +2882,7 @@ impl Script {
                 for dx in -FIELD_REACH..=FIELD_REACH {
                     if dx * dx + dy * dy <= FIELD_REACH * FIELD_REACH {
                         let x = CellXY::new(c.x + dx, c.y + dy);
-                        if w.cells
-                            .grid
-                            .get(x)
-                            .is_some_and(|cell| cell.overlay != glasnost_map::NO_OVERLAY)
-                            && resource::resource_at(w, x).is_some()
+                        if resource::resource_at(w, x).is_some()
                             && shroud::explored(w, self.house, x)
                         {
                             found += 1;
@@ -2901,11 +2898,7 @@ impl Script {
                     for dx in -FIELD_REACH..=FIELD_REACH {
                         if dx * dx + dy * dy <= FIELD_REACH * FIELD_REACH {
                             let x = CellXY::new(c.x + dx, c.y + dy);
-                            if w.cells
-                                .grid
-                                .get(x)
-                                .is_some_and(|cell| cell.overlay != glasnost_map::NO_OVERLAY)
-                                && resource::resource_at(w, x).is_some()
+                            if resource::resource_at(w, x).is_some()
                                 && shroud::explored(w, self.house, x)
                             {
                                 cells.insert((x.y, x.x));
@@ -3053,8 +3046,9 @@ impl Script {
             |m| &mut m.knows_field,
             || {
                 w.cells.grid.iter().any(|(c, cell)| {
+                    // spec: S-0401 claim 1 (the overlay determines resource presence)
                     cell.overlay != glasnost_map::NO_OVERLAY
-                        && resource::resource_at(w, c).is_some()
+                        && resource::tiberium_of_overlay(w, cell.overlay).is_some()
                         && shroud::explored(w, self.house, c)
                 })
             },
@@ -3275,12 +3269,8 @@ impl Script {
                     for dx in -FIELD_REACH..=FIELD_REACH {
                         if dx * dx + dy * dy <= FIELD_REACH * FIELD_REACH {
                             let x = CellXY::new(r.x + dx, r.y + dy);
-                            if w.cells
-                                .grid
-                                .get(x)
-                                .is_some_and(|cell| cell.overlay != glasnost_map::NO_OVERLAY)
+                            if resource::resource_at(w, x).is_some()
                                 && w.cells.usable(x)
-                                && resource::resource_at(w, x).is_some()
                                 && shroud::explored(w, self.house, x)
                                 && !found.contains(&x)
                             {
