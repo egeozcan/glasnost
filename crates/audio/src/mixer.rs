@@ -456,8 +456,8 @@ impl Mixer {
             music_interrupted: false,
             music_held: false,
             sounds_held: false,
-            // nocite: our own UI (the music volume is at full unless the person sets it)
-            music_option: FULL,
+            // nocite: use the client's default until saved settings are applied
+            music_option: i32::from(crate::music::DEFAULT_VOLUME_PERCENT) * FULL / 100,
             acc: Vec::new(),
         }
     }

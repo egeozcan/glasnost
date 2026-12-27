@@ -73,6 +73,7 @@ fn defaults_are_the_specified_ones() {
     let s = Settings::default();
     assert_eq!(s.scroll_index, 3);
     assert_eq!((s.sound, s.voices), (100, 100));
+    assert_eq!(s.music, 30);
     for (a, c) in ACTIONS.iter().zip(['s', 'x', 'g', 'd', 'c']) {
         assert_eq!(s.bindings.key(*a), c);
     }
@@ -147,7 +148,9 @@ fn text_round_trips() {
 fn missing_unknown_and_wrong_fields_take_defaults() {
     let s = Settings::from_text("version=1\nsound=40\n");
     assert_eq!(s.sound, 40);
-    assert_eq!(s.music, 100);
+    assert_eq!(s.music, 30);
+    assert_eq!(Settings::from_text("music=bad\n").music, 30);
+    assert_eq!(Settings::from_text("music=100\n").music, 100);
     assert_eq!(s.bindings, Bindings::default());
     let s = Settings::from_text("version=9\nsound=41\nfuture=1\nrelay=ws://x/\n");
     assert_eq!((s.sound, s.relay.as_str()), (41, "ws://x/"));

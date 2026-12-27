@@ -434,7 +434,7 @@ fn a_refusing_store_gives_a_note_not_a_failure() {
         .rect_of(&SettingsHit::Step(Row::Music, -1))
         .unwrap();
     click(&mut c, r);
-    assert_eq!(c.settings.music, 90);
+    assert_eq!(c.settings.music, 20);
     assert!(c.settings_note.contains("blocked"));
     let _ = c.frame_rgba();
 }

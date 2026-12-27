@@ -57,6 +57,8 @@ The filenames use the weapon's `Report` name and a take number. For example, `Sn
 
 ## Soundtrack
 
+Background music starts at 30% unless the player has a saved volume setting.
+
 The menu's **Signal Corps** introduces a four-bar horn call. **Stand Down** slows it down for the results screen and **Spool Up** plays it on a sequencer during loading. In a skirmish, **Track Marks** opens with muted guitar and field drums. **Phase Relay**, **Graveyard Shift**, **Numbers Station**, **Overcrank** and **Copperhead** follow in the default play order.
 
 The parts in `audio/music/score.rs` use sixteenths of a bar for timing. The pack synthesises the instruments, mixes the performances in stereo and writes the loops as IMA ADPCM in `thememd.mix`. To hear the nine tracks as named WAV files without generating the rest of the pack, run

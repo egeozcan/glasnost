@@ -323,7 +323,7 @@ impl Default for Settings {
             // spec: S-0701 claim 35 (the voice option is at full)
             voices: 100,
             // nocite: our own client setting (music volume default)
-            music: 100,
+            music: glasnost_audio::music::DEFAULT_VOLUME_PERCENT,
             // spec: S-0101 Import mapping (a missing saved scroll setting gives 3)
             scroll_index: 3,
             // nocite: our own client setting (no scaling)
