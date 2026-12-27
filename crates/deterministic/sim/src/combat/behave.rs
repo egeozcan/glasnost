@@ -319,7 +319,7 @@ pub fn infantry_step(w: &mut World, id: ObjectId) {
         crate::infantry::request(w, id, q, false);
     }
     // The shot: on every tick in the attack state on which the stage equals F.
-    let Some(st) = w.obj(id).and_then(|o| o.infantry.clone()) else {
+    let Some(st) = w.obj(id).and_then(|o| o.infantry.as_ref()) else {
         return;
     };
     if !st.attack {
@@ -361,27 +361,23 @@ fn aa_delay(w: &mut World, id: ObjectId) -> i32 {
 // spec: S-0215 F8 (b = |256 × w₈|, w₈ the value modulo 256 in −128 … 127)
 pub fn building_process(w: &mut World, id: ObjectId) -> i32 {
     let stale = w.rules().quirks.stale_suspended_revert; // spec: S-0215 Edge cases (quirks.stale_suspended_revert)
-    let Some(o) = w.obj(id).cloned() else {
+    let tick = w.tick;
+    let Some(o) = w.obj(id) else {
         return 450; // spec: S-0215 claim 4 (450 ticks)
     };
     let rules = w.rules_arc();
     let half = rules.quirks.ranged_draw_half_span;
-    let tick = w.tick;
     let b = &rules.buildings[o.type_index as usize];
-    let armed = crate::combat::weapon::slot_weapon(w, id, 0).is_some();
     let cur = o.beh.current;
-    if cur == Some(Behaviour::Guard) && o.beh.expired && o.econ.idle_body.is_none() {
-        // spec: S-0309 claim 31 (a building whose build-up an owner change cut short and whose first construction processing cancelled the change's idle-body request: the idle body follows from the request that guard's first processing makes, S-0108 claim 6)
-        crate::econ::body::enter_idle(w, id, false);
-    }
-    // spec: S-0609 claim 7 (the elapsed-tick count c of this processing, read before any behaviour start resets it)
-    let c = o.beh.elapsed;
     if cur == Some(Behaviour::Attack) {
         if b.building.sam {
             return sam_attack(w, id);
         }
+        // spec: S-0609 claim 7 (the elapsed-tick count c of this processing, read before any behaviour start resets it)
+        let c = o.beh.elapsed;
+        let turret = o.turret;
         // spec: S-0309 claim 27 (DECIDED: a restored object off the map or destroyed in play is no target in the firing step); S-0513 r91 claim 39a (Q-2376 answered: a departed warp member that the building's temporal beam holds is a target here, so the building takes the rearming row, no shot, the 2-tick delay and a rotation towards the old position, and no guard is queued for the departure)
-        let Some(t) = crate::combat::held::firing_target(w, &o) else {
+        let Some(t) = crate::combat::held::firing_target(w, o) else {
             // spec: S-0518 claim 10 (a prism master's attack processed with no target resets its support count)
             crate::linked::reset_count(w, id);
             // spec: S-0213 claim 16d (revision 84, Q-2192: a building without the SAM flag issues its next route point only when its attack has no target, first, with claim 16c's queue of wait with an immediate start; when wait is then current it queues no guard) and Changes for other specs (S-0215 claim 32)
@@ -414,7 +410,7 @@ pub fn building_process(w: &mut World, id: ObjectId) -> i32 {
                 (b.turn_rate == 0, 256 * b.turn_rate)
             };
             let d = dir(w, building_aim_point(w, id), t);
-            let eps = delta(o.turret.value(tick), d).abs();
+            let eps = delta(turret.value(tick), d).abs();
             if zero || eps <= bound {
                 let keeps = rules.quirks.set_facing_keeps_target;
                 if let Some(ob) = w.obj_mut(id) {
@@ -496,6 +492,13 @@ pub fn building_process(w: &mut World, id: ObjectId) -> i32 {
         crate::gattling::building_attack(w, id, answer, c);
         return delay;
     }
+    let expired = o.beh.expired;
+    let had_target = o.target.is_some();
+    let armed = crate::combat::weapon::slot_weapon(w, id, 0).is_some();
+    if cur == Some(Behaviour::Guard) && expired && o.econ.idle_body.is_none() {
+        // spec: S-0309 claim 31 (a building whose build-up an owner change cut short and whose first construction processing cancelled the change's idle-body request: the idle body follows from the request that guard's first processing makes, S-0108 claim 6)
+        crate::econ::body::enter_idle(w, id, false);
+    }
     // spec: S-0609 claim 8 (every guard, sticky and area guard processing of a gattling building starts with a spin-down by c, armed or unarmed)
     if matches!(
         cur,
@@ -512,7 +515,7 @@ pub fn building_process(w: &mut World, id: ObjectId) -> i32 {
         // spec: S-0215 claim 32 (a pulse cannon, and a building that can be occupied but has no occupants, choose the anti-air delay whatever their target)
         let empty_garrison =
             b.building.can_be_occupied && crate::structures::garrison::count(w, id) == 0;
-        if o.target.is_some() && !b.building.emp_cannon && !empty_garrison {
+        if had_target && !b.building.emp_cannon && !empty_garrison {
             // spec: S-0215 claim 32 (a target: queues attack and starts it at once, 1 tick)
             if let Some(ob) = w.obj_mut(id) {
                 ob.beh
@@ -542,7 +545,7 @@ pub fn building_process(w: &mut World, id: ObjectId) -> i32 {
         dr.wrapping_add(w.rng.ranged(0, 2, half))
     } else {
         // spec: S-0417 claims 12 and 13 (idle apron clearing of a vehicle factory, its scatter draws before the delay draw)
-        crate::econ::release::idle_apron(w, id, o.beh.expired);
+        crate::econ::release::idle_apron(w, id, expired);
         // spec: S-0215 claim 32 (3 × D_r + U(0, 2))
         dr.wrapping_mul(3).wrapping_add(w.rng.ranged(0, 2, half))
     }
@@ -570,14 +573,15 @@ pub fn upgrade_gate(w: &World, id: ObjectId) -> Option<bool> {
 /// A SAM building's *attack* (S-0215 claim 32).
 fn sam_attack(w: &mut World, id: ObjectId) -> i32 {
     let stale = w.rules().quirks.stale_suspended_revert; // spec: S-0215 Edge cases (quirks.stale_suspended_revert)
-    let Some(o) = w.obj(id).cloned() else {
+    let Some((target, stage, type_index)) =
+        w.obj(id).map(|o| (o.target, o.beh.progress, o.type_index))
+    else {
         return 1;
     };
     let tick = w.tick;
     // spec: S-0513 r91 claim 39a (Q-2376 answered: a SAM-flag building whose beam holds a warp member that waits to land takes these rows as for a target on the map at the member's old position, at the world height it had there, which the departure keeps; so it keeps an aircraft member above height 0, its rearming one of the aimed stage's other answers, keeps any member while the power row applies, and otherwise drops the member and starts guard)
-    let suitable = matches!(o.target, Some(Target::Object(x))
+    let suitable = matches!(target, Some(Target::Object(x))
         if w.obj(x).is_some_and(|t| t.kind == Kind::Aircraft && t.pos.z != 0));
-    let stage = o.beh.progress;
     // spec: S-0215 claim 32 (the out-of-stage rule: nothing, the anti-air delay)
     if stage != 0 && stage != 1 {
         return aa_delay(w, id);
@@ -596,8 +600,8 @@ fn sam_attack(w: &mut World, id: ObjectId) -> i32 {
             }
             return 1;
         }
-        let Some(t) = o.target else { return 1 };
-        let b = &w.rules().buildings[o.type_index as usize];
+        let Some(t) = target else { return 1 };
+        let b = &w.rules().buildings[type_index as usize];
         let omega = b.turn_rate;
         let d = dir(w, building_aim_point(w, id), t);
         let aimed = {
@@ -610,7 +614,7 @@ fn sam_attack(w: &mut World, id: ObjectId) -> i32 {
         }
         return 1;
     }
-    let Some(t) = o.target.filter(|_| suitable) else {
+    let Some(t) = target.filter(|_| suitable) else {
         if let Some(ob) = w.obj_mut(id) {
             crate::spawn::clear_own_target(ob);
             ob.combat.burst = 0; // spec: S-0301 claim 4 (a cleared target resets the burst counter)
@@ -646,13 +650,17 @@ fn sam_attack(w: &mut World, id: ObjectId) -> i32 {
 /// claim 14).
 pub fn delayed_shot_turn(w: &mut World, id: ObjectId) {
     let tick = w.tick;
-    let Some(due) = w.obj(id).and_then(|o| o.combat.delayed_shot) else {
+    let Some(o) = w.obj(id) else { return };
+    let Some(due) = o.combat.delayed_shot else {
         return;
     };
     if tick < due {
         return;
     }
-    let Some(o) = w.obj(id).cloned() else { return };
+    // spec: S-0301 claim 14 and S-0308 claim 14 (the slot chosen when the delay started, not chosen again)
+    let slot = usize::from(o.combat.delayed_slot);
+    // spec: S-0301 claim 14 (the check and the shot use the building's target at the end of the delay; Q-1770 answered) and S-0309 claim 27 (with no target then, no check and no shot, and the shot is no longer pending; DECIDED: a restored object off the map or destroyed in play is no target)
+    let target = crate::combat::held::firing_target(w, o);
     if let Some(ob) = w.obj_mut(id) {
         ob.combat.delayed_shot = None;
     }
@@ -661,12 +669,9 @@ pub fn delayed_shot_turn(w: &mut World, id: ObjectId) {
         crate::linked::master_shot(w, id);
         return;
     }
-    // spec: S-0301 claim 14 (the check and the shot use the building's target at the end of the delay; Q-1770 answered) and S-0309 claim 27 (with no target then, no check and no shot, and the shot is no longer pending; DECIDED: a restored object off the map or destroyed in play is no target)
-    let Some(t) = crate::combat::held::firing_target(w, &o) else {
+    let Some(t) = target else {
         return;
     };
-    // spec: S-0301 claim 14 and S-0308 claim 14 (the slot chosen when the delay started, not chosen again)
-    let slot = usize::from(o.combat.delayed_slot);
     // spec: S-0301 claim 14 (the firing check again, with range, not refused by this shot itself, which is no longer pending: a shot on can fire, else dropped with no projectile, countdown or draw)
     if check(w, id, Some(t), slot, true) == Answer::CanFire {
         crate::combat::fire::shot(w, id, slot, t);
