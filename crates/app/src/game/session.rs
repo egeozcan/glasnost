@@ -1171,10 +1171,19 @@ impl Session {
         &mut self,
         f: impl FnOnce(&mut Live, &Inputs, &mut Scene) -> R,
     ) -> Option<R> {
-        // design: render (#120)
-        self.forget_picks();
         // The public callback may also edit the canonical world through Live.
         self.play.game.invalidate();
+        self.with_live_redraw(f)
+    }
+
+    /// Internal drawing can change bodies and picks, but leaves the
+    /// simulation inputs to the observer's sight cache alone.
+    fn with_live_redraw<R>(
+        &mut self,
+        f: impl FnOnce(&mut Live, &Inputs, &mut Scene) -> R,
+    ) -> Option<R> {
+        // design: render (#120)
+        self.forget_picks();
         self.with_live_kept(f)
     }
 
@@ -1305,7 +1314,10 @@ impl Session {
         let layers = self.play.capture.layers;
         self.play.capture = super::capture::Ring::new(&self.play.game);
         self.play.capture.layers = layers;
-        self.with_live(|live, inputs, scene| {
+        if self.observer.house.is_some() {
+            self.refresh_sight();
+        }
+        self.with_live_redraw(|live, inputs, scene| {
             live.resume();
             live.redraw(inputs, scene);
         });
@@ -1383,7 +1395,7 @@ impl Session {
         let played = lap();
         let effects = self.play.effects.clone();
         let put_off = self.put_off_frames;
-        let parts = self.with_live(|live, inputs, scene| {
+        let parts = self.with_live_redraw(|live, inputs, scene| {
             live.world.effects = effects;
             live.lap_clock = clock;
             live.after_tick();
@@ -1425,14 +1437,15 @@ impl Session {
 
     /// Draws the frame a tick put off, if one waits (design: render
     /// (#138)): before a frame is drawn, a pick is made from the scene or a
-    /// tick draws no frame. Through [`Session::with_live`], so the scene's
-    /// stamp moves on and the frame's picks are made again.
+    /// tick draws no frame. Redrawing advances the scene stamp and
+    /// clears the frame's picks.
     pub fn draw_owed_frame(&mut self) {
+        self.sync_watch_sight();
         if !std::mem::take(&mut self.frame_owed) {
             return;
         }
         if self.live_only(|live, _| live.owes_frame()) == Some(true) {
-            self.with_live(|live, inputs, scene| live.redraw(inputs, scene));
+            self.with_live_redraw(|live, inputs, scene| live.redraw(inputs, scene));
         }
     }
 
@@ -2324,7 +2337,7 @@ impl Session {
     pub(super) fn watch_radar_revision(&self) -> Option<(u64, u64)> {
         self.play
             .watching()
-            .then(|| (self.play.game.revision(), self.observer.sight_rev))
+            .then(|| (self.play.game.revision(), self.watch_sight().0))
     }
 
     /// The radar image (S-0410), RGBA of `hud::RADAR`.
@@ -2340,21 +2353,22 @@ impl Session {
             return false;
         };
         let w = &self.play.game.world;
-        match &self.observer.sight {
-            Some(s) => r.watch_rgba_into(w, s, self.watch_radar_revision(), out),
-            None => r.rgba_into(w, self.play.local, out),
+        if let (rev, Some(s)) = self.watch_sight() {
+            r.watch_rgba_into(w, &s, Some((self.play.game.revision(), rev)), out);
+        } else {
+            r.rgba_into(w, self.play.local, out);
         }
         true
     }
 
-    fn watch_selected_key(&self, strings_rev: u64) -> Option<observer::SelectedKey> {
+    fn watch_selected_key(
+        &self,
+        strings_rev: u64,
+        sight: Option<&crate::mapview::watch::Sight>,
+    ) -> Option<observer::SelectedKey> {
         let w = &self.play.game.world;
         let &id = self.play.selection.first()?;
-        let visible = self
-            .observer
-            .sight
-            .as_ref()
-            .is_none_or(|s| s.inspect(w, id));
+        let visible = sight.is_none_or(|s| s.inspect(w, id));
         let o = w.obj(id)?;
         Some(observer::SelectedKey {
             id,
@@ -2390,18 +2404,19 @@ impl Session {
     fn refresh_watch_cache_ensured(&self, strings_rev: u64) {
         let w = &self.play.game.world;
         let marker = self.watch_marker();
+        let (sight_rev, sight) = self.watch_sight();
         let key = observer::WatchCacheKey {
             tick: w.tick,
             ticks_run: ticks_run(w),
             house: self.observer.house,
             vision: self.observer.vision,
-            sight_rev: self.observer.sight_rev,
+            sight_rev,
             world_rev: self.play.game.revision(),
             strings_rev,
             radar_present: self.radar.is_some(),
             marker,
         };
-        let selected_key = self.watch_selected_key(strings_rev);
+        let selected_key = self.watch_selected_key(strings_rev, sight.as_ref());
         let zoom = self.zoom_panel();
         let view_box = self.radar_view_box();
 
@@ -4845,7 +4860,8 @@ impl Session {
     /// (S-0111 claims 21 to 23), in text units; empty for no tip.
     pub fn name_tip_text(&self, cell: CellXY, id: Option<ObjectId>) -> Vec<u16> {
         let w = &self.play.game.world;
-        let sight = self.observer.sight.as_ref();
+        let (_, sight) = self.watch_sight();
+        let sight = sight.as_ref();
         let local = self.play.local.or_else(|| sight.map(|s| s.house));
         if let Some(h) = local
             && !glasnost_sim::econ::shroud::explored(w, h, cell)
@@ -4884,7 +4900,7 @@ impl Session {
                 return Vec::new();
             }
         }
-        self.name_by_kind(&cache, o, own)
+        self.name_by_kind(&cache, o, own, local)
     }
 
     /// The name of claim 22 of S-0111 for object `o`, `own` when the local
@@ -4894,12 +4910,9 @@ impl Session {
         cache: &NameCache,
         o: &glasnost_sim::world::Object,
         own: bool,
+        local: Option<HouseId>,
     ) -> Vec<u16> {
         let w = &self.play.game.world;
-        let local = self
-            .play
-            .local
-            .or_else(|| self.observer.sight.as_ref().map(|s| s.house));
         let own_name = || {
             cache
                 .sim_entry(o.kind, o.type_index)
@@ -7121,6 +7134,146 @@ mod cache_and_deadline_tests {
         s.refresh_sight();
         assert_eq!(s.under(p), fresh);
         s.end_frame();
+    }
+
+    // spec: S-0409 claim 17. The enemy is explored without active coverage.
+    fn fog_target() -> (Session, ObjectId, Point) {
+        use glasnost_sim::{econ::shroud, world::Pos};
+
+        let mut s = bare_session(fixture::rules(), true);
+        s.loaded.import = make_import("[VehicleTypes]\n0=GUNNER\n[GUNNER]\nUIName=Name:Gunner\n");
+        s.strings = Some(strings::StringTable::new(vec![(
+            b"Name:Gunner".to_vec(),
+            "Tank".encode_utf16().collect(),
+        )]));
+        let at = fixture::at(0, 0);
+        let w = &mut s.play.game.world;
+        let unit = testkit::spawn(w, SKind::Vehicle, "GUNNER", 1, at, 0);
+        shroud::area_reveal(w, HouseId(0), Pos::centre(at, 0), 10);
+        s.step();
+        s.watch_number(1);
+        s.watch_action(watch::Action::Vision(watch::Vision::Fog), None);
+        let pos = s.play.world().obj(unit).unwrap().pos;
+        s.set_centre(project_lifted(pos.x, pos.y, pos.z));
+        let p = s.map_rect().centre();
+        (s, unit, p)
+    }
+
+    // spec: S-0409 claims 15, 17 and 19, S-0410 claim 7, S-0214 claims 24 and 35.
+    #[test]
+    fn watch_fog_shares_same_tick_satellite_changes_with_live_picks() {
+        use crate::mapview::watch::Sight;
+
+        let (mut s, unit, p) = fog_target();
+        let reference = bare_session(fixture::rules(), true).radar.unwrap();
+        let mut previous = s.radar_rgba().unwrap();
+        s.begin_frame();
+        assert_eq!(s.under(p).1, None);
+        for on in [true, false, true] {
+            let installed = s.observer.sight_rev;
+            s.play.selection = vec![unit];
+            s.play.game.world.econ.shroud.houses[0]
+                .as_mut()
+                .unwrap()
+                .spy_sat = on;
+            let w = s.play.world();
+            let sight = Sight::new(w, HouseId(0), true);
+            assert_eq!(sight.inspect(w, unit), on);
+            let actual = s.radar_rgba().unwrap();
+            assert!(actual != previous);
+            assert!(actual == reference.watch_rgba(w, &sight));
+            previous = actual;
+            let (world_rev, rev) = s.watch_radar_revision().unwrap();
+            assert_ne!(installed, rev);
+            assert_eq!(!s.watch_model().selected.is_empty(), on);
+            assert_eq!(
+                !s.name_tip_text(fixture::at(0, 0), Some(unit)).is_empty(),
+                on
+            );
+            // Immutable readers have a fresh bitmap while Live still has
+            // the old one. A pick must adopt it even within a warm frame.
+            assert_eq!(s.observer.sight_rev, installed);
+            assert_eq!(s.under(p).1, on.then_some(unit));
+            assert_eq!(s.observer.sight_rev, rev);
+            assert_eq!(s.screen_candidates().iter().any(|&(id, _)| id == unit), on);
+            assert_eq!(!s.play.selection.is_empty(), on);
+            let stamp = s.scene_stamp();
+            let projections = s.pick_work.1;
+            s.end_frame();
+            s.begin_frame();
+            assert_eq!(s.under(p).1, on.then_some(unit));
+            assert_eq!(s.watch_radar_revision(), Some((world_rev, rev)));
+            assert_eq!(s.scene_stamp(), stamp);
+            assert_eq!(s.pick_work.1, projections);
+        }
+        s.end_frame();
+    }
+
+    // spec: S-0409 claims 2 and 8. The only active sight is shared by
+    // another house in a game restored at the same tick.
+    #[test]
+    fn watch_fog_follows_replacement_and_removal_of_applied_sight() {
+        use glasnost_sim::econ::shroud;
+
+        let (mut s, unit, p) = fog_target();
+        let (cell, hit) = s.under(p);
+        assert_eq!(hit, None);
+        let w = s.play.world();
+        let mut replacement = Game::load(
+            &s.play.game.save(),
+            w.rules_arc(),
+            w.catalogue.clone().unwrap(),
+        )
+        .unwrap();
+        let index = w.cells.idx(cell).unwrap();
+        replacement.world.obj_mut(unit).unwrap().econ.sight.sight = Some(shroud::Applied {
+            owner: Some(HouseId(1)),
+            houses: vec![HouseId(1), HouseId(0)],
+            cells: vec![index as u32],
+        });
+        s.replace_game(replacement);
+        assert!(
+            s.observer
+                .sight
+                .as_ref()
+                .unwrap()
+                .inspect(s.play.world(), unit)
+        );
+        assert_eq!(s.under(p).1, Some(unit));
+        s.play.selection = vec![unit];
+        assert!(!s.watch_model().selected.is_empty());
+        s.with_live(|live, _, _| live.world.obj_mut(unit).unwrap().econ.sight.sight = None);
+        assert!(s.watch_model().selected.is_empty());
+        s.begin_frame();
+        assert!(s.play.selection.is_empty());
+        assert_eq!(s.under(p).1, None);
+        s.end_frame();
+    }
+
+    // spec: S-0410 claims 1 and 7, S-0111 claim 21, S-0214 claim 35.
+    // A local player's view takes precedence over an observer profile.
+    #[test]
+    fn local_radar_takes_precedence_over_a_watch_profile() {
+        let (mut s, unit, p) = fog_target();
+        let (cell, hit) = s.under(p);
+        assert_eq!(hit, None);
+        let watch = s.radar_rgba().unwrap();
+        for house in [HouseId(1), HouseId(0)] {
+            s.play.local = Some(house);
+            let expected = s
+                .radar
+                .as_ref()
+                .unwrap()
+                .rgba_composed(s.play.world(), Some(house));
+            assert!(s.radar_rgba().unwrap() == expected);
+            assert!(expected != watch);
+            assert!(!s.name_tip_text(cell, Some(unit)).is_empty());
+            assert_eq!(s.under(p).1, Some(unit));
+        }
+        s.play.local = None;
+        assert!(s.radar_rgba().unwrap() == watch);
+        assert!(s.name_tip_text(cell, Some(unit)).is_empty());
+        assert_eq!(s.under(p).1, None);
     }
 
     /// spec: S-0404, S-0414, S-0416 (same-tick mutations to object owner, health, house

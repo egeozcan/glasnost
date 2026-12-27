@@ -3195,9 +3195,16 @@ impl Client {
                                 }
                                 self.cpu_radar_key = Some(key);
                             }
-                        } else if self.radar_key != Some(key)
-                            && s.radar_rgba_into(&mut self.radar_buf)
-                        {
+                        } else if self.radar_key != Some(key) && s.radar.is_some() {
+                            // A snapshot may already have composed this view. Keep
+                            // the device's last upload intact for the pixel comparison.
+                            if self.cpu_radar_key == Some(key)
+                                && let Some(image) = self.cpu_images.get(&RADAR_IMAGE)
+                            {
+                                self.radar_buf.clone_from(&image.rgba);
+                            } else {
+                                s.radar_rgba_into(&mut self.radar_buf);
+                            }
                             // design: render (#137) (an unchanged picture is not sent again)
                             if self.radar_key.is_none() || self.radar_buf != self.radar_sent {
                                 std::mem::swap(&mut self.radar_sent, &mut self.radar_buf);
@@ -3931,6 +3938,7 @@ pub(super) mod idle_loop_tests {
 
         let mut c = client((800, 600), 100);
         super::watch_tests::start_watch(&mut c);
+        c.cpu_map = true;
         let tick = session(&c).play.world().tick;
         let overview = session(&c).radar_rgba().unwrap();
         c.new_device();
@@ -3951,18 +3959,36 @@ pub(super) mod idle_loop_tests {
         assert!(c.prepare_frame().2);
         assert!(!c.prepare_frame().2);
 
+        // Only the snapshot sees the player. When the device next draws
+        // the overview its pixels are unchanged, despite two viewer edits.
+        let sent = c.radar_sent.as_ptr();
+        let spare = c.radar_buf.as_ptr();
         session_mut(&mut c).watch_number(1);
         let player = session(&c).radar_rgba().unwrap();
         assert!(player != overview);
         let _ = c.frame_rgba();
         assert!(c.cpu_images[&RADAR_IMAGE].rgba == player);
         assert!(c.radar_sent == overview);
+        session_mut(&mut c).watch_number(0);
+        assert!(!c.prepare_frame().2);
+        assert_eq!(c.radar_sent.as_ptr(), sent);
+        assert_eq!(c.radar_buf.as_ptr(), spare);
+        assert!(c.cpu_images[&RADAR_IMAGE].rgba == player);
+        let _ = c.frame_rgba();
+        assert!(c.cpu_images[&RADAR_IMAGE].rgba == overview);
+
+        // The same switch left in place does need one upload.
+        session_mut(&mut c).watch_number(1);
+        let _ = c.frame_rgba();
+        assert!(c.cpu_images[&RADAR_IMAGE].rgba == player);
         assert!(c.prepare_frame().2);
+        assert_eq!(c.radar_sent.as_ptr(), spare);
         assert!(c.radar_sent == player);
         assert!(!c.prepare_frame().2);
 
         session_mut(&mut c).watch_number(0);
         assert!(c.prepare_frame().2);
+        assert_eq!(c.radar_sent.as_ptr(), sent);
         let _ = c.frame_rgba();
         assert!(c.cpu_images[&RADAR_IMAGE].rgba == overview);
         assert!(!c.prepare_frame().2);
