@@ -419,6 +419,33 @@ fn rgba_frames_survive_incremental_upload_and_growth() {
     }
 }
 
+/// The cell pass caches its draw batches. A rewrite can change the
+/// backdrop requirement even when neither rectangle moves or grows.
+#[test]
+fn rgba_cell_rewrite_switches_between_opaque_and_translucent() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    for _ in 0..3 {
+        s.add_row([0xf800; 256]);
+    }
+    let bg = s.add_image(IndexedImage::new(8, 8, vec![1; 64]).unwrap());
+    let pixels = |alpha| [0, 0, 200, alpha].repeat(64);
+    let fg = s.add_rgba(8, 8, pixels(255), None).unwrap();
+    s.items
+        .extend([flat_item(bg, 10, 10), flat_item(fg, 10, 10)]);
+    s.cell_pass_len = 2;
+    let mut r =
+        MapRenderer::new(&device, &queue, &s, glasnost_render::map_gpu::COLOR_FORMAT).unwrap();
+    assert_eq!(differing_from_cpu(&device, &queue, &mut r, &s), 0);
+    for a in [128, 255] {
+        s.put_rgba(Some(fg), 8, 8, pixels(a), None).unwrap();
+        r.sync(&device, &queue, &s).unwrap();
+        assert_eq!(differing_from_cpu(&device, &queue, &mut r, &s), 0);
+    }
+}
+
 /// design: render (#105): images added while the atlas is full make it
 /// grow: `sync` succeeds with no new renderer, and the images placed before
 /// and after the growth are drawn as the CPU reference draws them.

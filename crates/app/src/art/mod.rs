@@ -153,16 +153,14 @@ struct Loader<'a> {
 impl Loader<'_> {
     fn sprite_frames(&self, key: &[u8]) -> Result<usize> {
         let bytes = self.assets.get(key).ok_or("unknown sprite target")?;
-        // spec: S-0007 claims 6, 11, 13 and 15. Theater-specific SHPs can
-        // have the same extension as tiles. Only accept those names when
-        // the import actually resolved them to a colour sprite.
-        if !key.ends_with(b".SHP")
+        // spec: S-0007 claims 6, 11, 13 and 15, S-0402 claim 5a. A file
+        // extension alone can't distinguish map colour frames from tiles,
+        // fog or light masks. Harvesting uses a fixed name outside the import.
+        if key != crate::mapview::harvesting::SPRITE_FILE
             && !self.import.arts.values().any(|a| {
                 a.sprite
                     .iter()
                     .chain(a.building_sprites.values())
-                    .chain(&a.middle_sprite)
-                    .chain(&a.translucent)
                     .any(|name| name.eq_ignore_ascii_case(key))
             })
         {

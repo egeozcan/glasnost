@@ -51,7 +51,7 @@ Use still PNG, WebP, JPG or JPEG files. PNG and WebP support alpha. Zero-alpha p
 
 A single image replaces all visible colour frames of its sprite. To replace just one, give its zero-based `first` frame. For a sheet, `columns` and `rows` default to 1 and must divide the image exactly. Cells run left to right, then top to bottom, starting at `first` (default 0). All cells must fit in the original frame range. The game keeps original frames outside that range, shadows and depth companions. In the example, eight ready frames and 64 walk frames change while the other actions keep their normal artwork.
 
-The cell's centre lands at the original draw point. Use `offset` in map pixels, positive right and down, to adjust it. A matching RGB triplet in `team_color` selects the owner ramp for remappable sprites and keeps the original alpha. Other colours are literal. This layer targets map colour sprites. It does not replace terrain tile data, depth maps, cursors, fog or radar data.
+The cell's centre lands at the original draw point. Use `offset` in map pixels, positive right and down, to adjust it. A matching RGB triplet in `team_color` selects the owner ramp for remappable sprites and keeps the original alpha. Other colours are literal. Supported targets include map colour sprites, building parts and the harvesting animation (`OREGATH.SHP`). Terrain tiles, depth and lighting masks, cursors, status markers, fog and radar data use the original files.
 
 ## Models
 

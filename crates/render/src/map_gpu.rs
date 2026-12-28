@@ -1303,6 +1303,11 @@ impl MapRenderer {
                 };
                 let size = (img.width(), img.height());
                 if size == self.sizes[i] {
+                    // A change in alpha can add or remove a backdrop copy
+                    // in the cached batches without changing any geometry.
+                    if scene.is_rgba(id) && self.cull.as_ref().is_some_and(|c| c.uses_image(id)) {
+                        self.cell_prefix = None;
+                    }
                     self.write(queue, slot, size.0, size.1, img.pixels());
                     continue;
                 }

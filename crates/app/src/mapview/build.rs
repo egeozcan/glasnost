@@ -1566,6 +1566,18 @@ fn outside([left, top, right, bottom]: [i64; 4], (x, y): (i32, i32), r: i32) -> 
     x + r < left || x - r >= right || y + r < top || y - r >= bottom
 }
 
+/// Whether any part of a sprite rectangle meets the half-open view.
+fn frame_visible(
+    [left, top, right, bottom]: [i64; 4],
+    (px, py): (i32, i32),
+    [dx, dy]: [i32; 2],
+    (w, h): (u32, u32),
+) -> bool {
+    let x = i64::from(px) + i64::from(dx);
+    let y = i64::from(py) + i64::from(dy);
+    x < right && y < bottom && x + i64::from(w) > left && y + i64::from(h) > top
+}
+
 /// What a voxel vehicle or aircraft type is drawn with whatever the object
 /// (design: render (#133)): each field is what [`Builder::vehicle_voxels`]
 /// read for every drawing before, read once.
@@ -2115,13 +2127,15 @@ impl<'a> Builder<'a> {
             && let Some(cell) = sheet.cell(frame)
         {
             let (w, h) = sheet.size;
-            if let (Some([left, top, right, bottom]), Some((px, py))) = (view, point) {
-                let x = i64::from(px) + i64::from(sheet.offset.0 - w / 2);
-                let y = i64::from(py) + i64::from(sheet.offset.1 - h / 2);
-                if x >= right || y >= bottom || x + i64::from(w) <= left || y + i64::from(h) <= top
-                {
-                    return None;
-                }
+            if let (Some(view), Some(point)) = (view, point)
+                && !frame_visible(
+                    view,
+                    point,
+                    [sheet.offset.0 - w / 2, sheet.offset.1 - h / 2],
+                    (w as u32, h as u32),
+                )
+            {
+                return None;
             }
             let id = self.p.frames.get(scene, sheet, cell);
             return Some((id, sheet.offset, sheet.size));
@@ -2132,12 +2146,15 @@ impl<'a> Builder<'a> {
         let canvas = heads.canvas;
         // spec: S-0102 F6. Test the actual frame at its draw point.
         // Parts of a composite have no independent placement here.
-        if let (Some([left, top, right, bottom]), Some((px, py))) = (view, point) {
-            let x = i64::from(px) + i64::from(offset.0 - canvas.0 / 2);
-            let y = i64::from(py) + i64::from(offset.1 - canvas.1 / 2);
-            if x >= right || y >= bottom || x + i64::from(w) <= left || y + i64::from(h) <= top {
-                return None;
-            }
+        if let (Some(view), Some(point)) = (view, point)
+            && !frame_visible(
+                view,
+                point,
+                [offset.0 - canvas.0 / 2, offset.1 - canvas.1 / 2],
+                (u32::from(w), u32::from(h)),
+            )
+        {
+            return None;
         }
         let id = match heads.images[frame] {
             Some(id) => id,
@@ -5431,6 +5448,16 @@ impl<'a> Builder<'a> {
             if parts.iter().any(|&(id, _)| self.built.scene.is_rgba(id))
                 && let Some(sheet) = with_upper(sprite, |key| self.assets.modern.sprites.get(key))
             {
+                // A part can extend into view even when the body doesn't.
+                // Keep the whole pose then, but don't cache invisible poses.
+                if let Some(view) = self.p.object_view
+                    && !parts.iter().any(|&(id, offset)| {
+                        let img = &self.built.scene.images[id as usize];
+                        frame_visible(view, point, offset, (img.width(), img.height()))
+                    })
+                {
+                    return items;
+                }
                 if let Some(part) = self.p.mixed.get(
                     &mut self.built.scene,
                     &parts,

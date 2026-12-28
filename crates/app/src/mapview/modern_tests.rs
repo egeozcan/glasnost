@@ -223,8 +223,9 @@ fn sheets_follow_the_animation_and_use_only_their_own_range() {
     }
 }
 
-/// spec: S-0007 claim 13, S-0102 claim 23. Theater sprite names and
-/// terrain tiles share extensions. Keep the original shadow and tile data.
+/// spec: S-0007 claim 13, S-0102 claim 23, S-0402 claim 5a. Theater sprite
+/// names and terrain tiles share extensions. The harvesting image has a
+/// fixed name. Only map colour frames are eligible in either case.
 #[test]
 fn theater_sprite_uses_its_resolved_name_and_only_replaces_colour() {
     let (mut import, catalogue, mut assets) = context();
@@ -232,7 +233,9 @@ fn theater_sprite_uses_its_resolved_name_and_only_replaces_colour() {
     tree.sprite = Some(b"treex.tem".to_vec());
     let shp = assets.get(b"treex.shp").unwrap().to_vec();
     assets.insert(b"treex.tem", shp.clone());
-    assets.insert(b"unrelated.tem", shp);
+    for name in [b"unrelated.tem".as_slice(), b"FOG.SHP", b"OREGATH.SHP"] {
+        assets.insert(name, shp.clone());
+    }
     let tile = assets.get(b"clr01.tem").unwrap().to_vec();
     let warnings = install(
         &import,
@@ -240,11 +243,20 @@ fn theater_sprite_uses_its_resolved_name_and_only_replaces_colour() {
         json!({"version":1,"entries":[
             {"sprite":"CLR01.tem","file":"paint.png"},
             {"sprite":"unrelated.tem","file":"paint.png"},
+            {"sprite":"FOG.SHP","file":"paint.png"},
+            {"sprite":"OREGATH.SHP","file":"paint.png"},
             {"sprite":"TREEX.TEM","file":"paint.webp"}
         ]}),
         &[],
     );
-    assert_eq!(warnings.len(), 2);
+    assert_eq!(warnings.len(), 3);
+    assert!(warnings.iter().any(|w| w.contains("FOG.SHP")));
+    assert!(
+        assets
+            .modern
+            .sprites
+            .contains_key(super::harvesting::SPRITE_FILE)
+    );
     assert!(
         warnings
             .iter()
@@ -667,6 +679,57 @@ fn sprite_turret_preserves_colour_without_double_blending() {
             },
         );
     }
+}
+
+/// spec: S-0102 F6, S-0105 claim 12. Test the composite's drawing rectangle.
+#[test]
+fn offscreen_turrets_do_not_exhaust_the_visible_composite_budget() {
+    let mut buffer = Cursor::new(Vec::new());
+    RgbaImage::from_pixel(512, 512, image::Rgba([1, 2, 3, 200]))
+        .write_to(&mut buffer, ImageFormat::Png)
+        .unwrap();
+    on_map(
+        &format!("{RULES}\n[CARX]\nTurret=yes\n"),
+        json!([{"sprite":"CARX.SHP","file":"large.png","first":6}]),
+        &[("large.png", buffer.get_ref())],
+        |inputs| {
+            // Enough distinct original turret frames to fill the cache
+            // with sixteen 512 × 512 bodies before the one in view.
+            let mut assets = inputs.assets.clone();
+            assets.insert(b"carx.shp", super::tests::shp((10, 10), 64, (2, 2), (4, 4)));
+            let inputs = Inputs {
+                assets: &assets,
+                ..*inputs
+            };
+            let (built, mut painter) = build_parts(&inputs, true);
+            let mut scene = built.scene;
+            let units: Vec<_> = (0..=16)
+                .map(|i| {
+                    let mut m = unit(Kind::Vehicles);
+                    m.turret = i * 2048;
+                    if i < 16 {
+                        m.pos.0 += 6 * 256;
+                        m.pos.1 -= 6 * 256;
+                    }
+                    m
+                })
+                .collect();
+            let p = units[16].pos;
+            let (x, y) = project_lifted(p.0, p.1, p.2);
+            let (x, y) = (i64::from(x), i64::from(y));
+            painter.object_view = Some([x - 8, y - 8, x + 8, y + 8]);
+            let (entries, _) = painter.mobiles(&inputs, &mut scene, &units);
+            assert!(entries[16].items.iter().any(|i| scene.is_rgba(i.image)));
+            assert!(entries[..16].iter().all(|e| e.items.is_empty()));
+            // The very last column is visible even with the anchor,
+            // original turret and shadow entirely outside the view.
+            for dx in [255, 256] {
+                painter.object_view = Some([x + dx, y, x + dx + 1, y + 1]);
+                let (entries, _) = painter.mobiles(&inputs, &mut scene, &units[16..]);
+                assert_eq!(entries[0].items.len(), usize::from(dx == 255));
+            }
+        },
+    );
 }
 
 #[test]
