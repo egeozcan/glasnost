@@ -62,19 +62,34 @@ pub use window::{DrawLaps, DrawStats, GameOptions, GpuDraw, run_game};
 /// the simulation. Install assets, maps and saved games never select files.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_lua_ai(path: &str) -> Result<glasnost_ai::lua::Program, String> {
-    use glasnost_ai::lua::{Program, SOURCE_LIMIT};
+    let text = lua_file(path, "strategy", glasnost_ai::lua::SOURCE_LIMIT)?;
+    glasnost_ai::lua::Program::compile(&text)
+}
+
+/// Read an explicitly selected desktop map generator. A file error is
+/// presented in the generator so the other maps are still playable.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_lua_map(path: &str) -> Result<String, String> {
+    lua_file(path, "map", glasnost_mapgen::SOURCE_LIMIT)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn lua_file(path: &str, kind: &str, limit: usize) -> Result<String, String> {
     use std::io::Read;
 
-    let io = |e| format!("cannot read Lua strategy: {e}");
+    let io = |e| format!("cannot read Lua {kind}: {e}");
     let info = std::fs::metadata(path).map_err(io)?;
     if !info.is_file() {
-        return Err("Lua strategy must be a regular file".into());
+        return Err(format!("Lua {kind} must be a regular file"));
     }
     let mut text = String::new();
     std::fs::File::open(path)
         .map_err(io)?
-        .take(SOURCE_LIMIT as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_string(&mut text)
         .map_err(io)?;
-    Program::compile(&text)
+    if text.len() > limit {
+        return Err(format!("Lua source exceeds {limit} bytes"));
+    }
+    Ok(text)
 }

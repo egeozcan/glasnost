@@ -35,12 +35,12 @@ fn tap(c: &mut Client, p: Point, ms: i64) {
     let _ = c.frame();
 }
 
-fn tap_ui(c: &mut Client, r: Rect, ms: i64) {
+pub(super) fn tap_ui(c: &mut Client, r: Rect, ms: i64) {
     let sr = c.ui_scale().rect(r);
     tap(c, sr.centre(), ms);
 }
 
-fn drag(c: &mut Client, from: Point, to: Point, ms: i64) {
+pub(super) fn drag(c: &mut Client, from: Point, to: Point, ms: i64) {
     c.touch(Phase::Start, 1, from, ms, Modifiers::default());
     for k in 1..=6 {
         let p = Point::new(

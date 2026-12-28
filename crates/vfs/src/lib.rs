@@ -207,7 +207,9 @@ pub struct MountReport {
     pub case_clashes: Vec<(String, String)>,
 }
 
-/// The mounted install.
+/// The mounted install. Cloning the mount gives a private search order and
+/// archive index while sharing the underlying byte sources.
+#[derive(Clone)]
 pub struct Vfs<S = Rc<dyn ByteSource>> {
     keys: MixKeys,
     options: MountOptions,

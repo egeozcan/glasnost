@@ -1,0 +1,24 @@
+[package]
+name = "glasnost-mapgen"
+description = "Seeded, scriptable skirmish map authoring for Glasnost"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+glasnost-lua.workspace = true
+moonseed.workspace = true
+glasnost-map.workspace = true
+glasnost-sim.workspace = true
+glasnost-rules.workspace = true
+glasnost-convert.workspace = true
+glasnost-vfs.workspace = true
+
+[dev-dependencies]
+glasnost-ini.workspace = true
+glasnost-num.workspace = true
+
+[lints]
+workspace = true

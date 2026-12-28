@@ -798,8 +798,22 @@ pub enum SessionEvent {
     Settings,
 }
 
+/// The exact map selected at setup. Network play always uses an install file.
+pub enum MapSource {
+    /// A file in the install's map list.
+    Installed(FileRef),
+    /// A finished, validated local map, including its preview.
+    Generated(Vec<u8>),
+}
+
+impl From<FileRef> for MapSource {
+    fn from(file: FileRef) -> Self {
+        Self::Installed(file)
+    }
+}
+
 impl Session {
-    /// Loads the map file `file` of the mounted install and starts the game
+    /// Loads the selected map and starts the game
     /// `make` sets up from the map's rules, played from house `local` (a
     /// network game's slot), else from the first person's house, else, when
     /// the setup has no person's house, watched from no house (a watch
@@ -815,7 +829,7 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         vfs: &mut Vfs,
-        file: &FileRef,
+        file: MapSource,
         make: live::MakeSetup<'_>,
         local: Option<HouseId>,
         cursor: &CursorPaletteKeep,
@@ -824,10 +838,13 @@ impl Session {
         watch: bool,
         layers: Layers,
     ) -> Result<Self, String> {
-        let bytes = vfs
-            .read(file)
-            .await
-            .map_err(|e| format!("the map could not be read: {e}"))?;
+        let bytes = match file {
+            MapSource::Installed(file) => vfs
+                .read(&file)
+                .await
+                .map_err(|e| format!("the map could not be read: {e}"))?,
+            MapSource::Generated(bytes) => bytes,
+        };
         let map_id = content_hash(&bytes);
         let options = Options {
             skirmish: true,

@@ -80,6 +80,8 @@ Sound starts with your first click or key press, since browsers only allow sound
 - **Options:** Short game, Superweapons, Crates, Build off ally and Redeploy.
 - **Pathing and other fixes:** our own fixes for units that get stuck or give up, and a few visual glitches. It is on by default. Turn it off to play the original behaviour.
 
+**Generate a map.** Choose **Skirmish → Choose map → Generate map**. Pick a design, size, theater and number of starts. Type a seed and choose **Preview**, or **Reroll** until you like the terrain. **Use map** keeps that layout for local play. Yuri's Revenge and the Free Pack each have a symmetric design and a chaotic one. All four run on desktop and in the browser. To make your own, see [Writing Lua map generators](docs/dev/lua-mapgen.md) and add `--lua-map my-map.lua` to your desktop game command.
+
 **Deathmatch** is a local free-for-all under **Skirmish**. Choose connected land starts and turn **Deathmatch** on. Play against one or several computers or set every slot to AI to watch.
 
 - Each player starts with 8,000 credits and a construction vehicle. Select it and press **D** to deploy. You have four game minutes under truce to build power, barracks and land factories and produce an army. There is no income. Map scripts are disabled. Stage units within ten cells of home and short of halfway to the nearest start.

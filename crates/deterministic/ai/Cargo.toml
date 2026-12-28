@@ -12,7 +12,8 @@ glasnost-rules.workspace = true
 glasnost-map.workspace = true
 glasnost-num.workspace = true
 glasnost-sim.workspace = true
-moonseed = { version = "=0.2.0", default-features = false }
+moonseed.workspace = true
+glasnost-lua.workspace = true
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"

@@ -1,0 +1,456 @@
+//! Local skirmish generation. Keep the draft and the map already in use
+//! separate from one another and from the installed/network catalogue.
+
+use std::sync::Arc;
+
+use glasnost_ini::Document;
+use glasnost_mapgen::{Pack, Palette, Recipe, SIZES, STARTS, THEATERS, generate, generators};
+use glasnost_ui::mapgen::{GenHit, GeneratorView};
+use glasnost_ui::mappick::{MapList, MapQuery, Shown};
+use glasnost_ui::setup::{MapEntry, SetupHit};
+use glasnost_ui::shell::Screen;
+use glasnost_ui::widget::Focus;
+use glasnost_vfs::Vfs;
+
+use super::install::{Install, MapInfo, map_info_of, theater_label};
+use super::{Client, Job, Key};
+
+pub(super) const SEED_LEN: usize = 10;
+
+/// An owned snapshot for the loader. No shared Lua state or match RNG.
+pub struct Generation {
+    ticket: Arc<()>,
+    recipe: Recipe,
+    name: &'static str,
+    source: String,
+    palette: Option<Palette>,
+}
+
+/// Result of a preview, with the small resolved palette even on Lua failure.
+pub struct Generated {
+    ticket: Arc<()>,
+    palette: Option<Palette>,
+    result: Result<LocalMap, String>,
+}
+
+impl Generation {
+    pub(crate) fn failed(self, reason: String) -> Generated {
+        Generated {
+            ticket: self.ticket,
+            palette: self.palette,
+            result: Err(reason),
+        }
+    }
+
+    pub(super) async fn run(mut self, vfs: Option<Vfs>) -> Generated {
+        if let Some(mut mount) = vfs {
+            match Palette::load(&mut mount, self.recipe.theater).await {
+                Ok(p) => self.palette = Some(p),
+                Err(why) => return self.failed(why),
+            }
+        }
+        let Some(palette) = &self.palette else {
+            return self.failed("Load a game folder first".into());
+        };
+        let result = generate(self.recipe, &self.source, palette).map(|bytes| {
+            let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
+            LocalMap {
+                #[cfg(target_arch = "wasm32")]
+                probe_id: Default::default(),
+                info: map_info_of(&doc),
+                entry: MapEntry {
+                    label: format!("{} #{}", self.name, self.recipe.seed),
+                    starts: u32::from(self.recipe.players),
+                },
+                bytes,
+            }
+        });
+        Generated {
+            ticket: self.ticket,
+            palette: self.palette,
+            result,
+        }
+    }
+}
+
+pub(super) struct LocalMap {
+    #[cfg(target_arch = "wasm32")]
+    probe_id: std::sync::OnceLock<String>,
+    pub(super) bytes: Vec<u8>,
+    pub(super) info: MapInfo,
+    entry: MapEntry,
+}
+
+pub(super) struct State {
+    pub(super) open: bool,
+    pack: Pack,
+    design: usize,
+    players: u8,
+    size: usize,
+    theater: usize,
+    pub(super) seed: String,
+    palettes: [Option<Palette>; THEATERS.len()],
+    pending: Option<Arc<()>>,
+    error: Option<String>,
+    pub(super) draft: Option<LocalMap>,
+    pub(super) selected: Option<LocalMap>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            open: false,
+            pack: Pack::Yuri,
+            design: 0,
+            players: 4,
+            size: 0,
+            theater: 0,
+            seed: "42".into(),
+            palettes: Default::default(),
+            pending: None,
+            error: None,
+            draft: None,
+            selected: None,
+        }
+    }
+}
+
+impl State {
+    fn script(&self) -> (&'static str, &'static str, Option<&'static str>) {
+        match generators(self.pack).get(self.design) {
+            Some(g) => (g.name, g.description, Some(g.source)),
+            None => (
+                "Custom",
+                "Your desktop Lua file. Restart the game to load edits.",
+                None,
+            ),
+        }
+    }
+
+    pub(super) fn view<'a>(
+        &'a self,
+        shown: Shown<'a>,
+        typing: bool,
+        touch: bool,
+    ) -> GeneratorView<'a> {
+        let (name, description, _) = self.script();
+        GeneratorView {
+            pack: match self.pack {
+                Pack::Yuri => "Yuri's Revenge",
+                Pack::Free => "Free Pack",
+            },
+            name,
+            description,
+            starts: self.players,
+            size: SIZES[self.size],
+            theater: theater_label(THEATERS[self.theater]),
+            seed: &self.seed,
+            typing,
+            keyboard: touch && typing,
+            ready: self.draft.is_some(),
+            error: self.error.as_deref(),
+            shown,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.draft = None;
+        self.error = None;
+    }
+
+    pub(super) fn cancel_pending(&mut self) {
+        self.pending = None;
+    }
+
+    pub(super) fn seed_text(&mut self, text: &str, replace: bool) {
+        if self.pending.is_some() {
+            return;
+        }
+        let mut next = if replace {
+            String::new()
+        } else {
+            self.seed.clone()
+        };
+        next.extend(
+            text.chars()
+                .filter(char::is_ascii_digit)
+                .take(SEED_LEN - next.len()),
+        );
+        if next != self.seed {
+            self.seed = next;
+            self.invalidate();
+        }
+    }
+
+    fn request(&mut self, custom: Option<&Result<String, String>>) -> Result<Generation, String> {
+        self.invalidate();
+        let seed = self
+            .seed
+            .parse::<u32>()
+            .map_err(|_| "Enter a seed from 0 to 4294967295")?;
+        let (name, _, source) = self.script();
+        let source = match source {
+            Some(s) => s.to_owned(),
+            None => custom.ok_or("Choose a Lua file with --lua-map")?.clone()?,
+        };
+        let ticket = Arc::new(());
+        self.pending = Some(ticket.clone());
+        let recipe = Recipe {
+            seed,
+            pack: self.pack,
+            players: self.players,
+            size: SIZES[self.size],
+            theater: THEATERS[self.theater],
+        };
+        Ok(Generation {
+            ticket,
+            recipe,
+            name,
+            source,
+            palette: self.palettes[self.theater].clone(),
+        })
+    }
+}
+
+fn step(index: usize, delta: i32, len: usize) -> usize {
+    (index as i32 + delta).rem_euclid(len as i32) as usize
+}
+
+fn local_maps(install: &Install, selected: Option<&LocalMap>) -> MapList<'static> {
+    let mut entries: Vec<_> = install.maps.iter().map(|(_, m)| m.clone()).collect();
+    let mut facts: Vec<_> = install.map_info.iter().map(|m| m.facts.clone()).collect();
+    if let Some(m) = selected {
+        facts.resize(entries.len(), Default::default());
+        entries.push(m.entry.clone());
+        facts.push(m.info.facts.clone());
+    }
+    MapList::new(entries, facts)
+}
+
+impl Client {
+    /// Browser test probe. Calculate the draft's content identifier only
+    /// on request. The play identifier comes from the actual session.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn generator_probe(&self) -> &str {
+        let g = &self.generation;
+        match self.shell.screen {
+            Screen::Setup if g.open => {
+                if g.pending.is_some() {
+                    "generating"
+                } else if g.error.is_some() {
+                    "error"
+                } else if let Some(m) = &g.draft {
+                    m.probe_id
+                        .get_or_init(|| crate::game::session::content_hash(&m.bytes))
+                } else {
+                    "edited"
+                }
+            }
+            Screen::Setup if self.shell.picker.open => "picker",
+            Screen::Setup => "setup",
+            Screen::Game if g.selected.is_some() => {
+                self.session.as_ref().map_or("loading", |s| &s.map_id)
+            }
+            _ => "",
+        }
+    }
+
+    pub(super) fn reset_generator(&mut self, install: &Install) {
+        if self.generation.open {
+            self.leave_generator();
+        }
+        let was_generated = self.generation.selected.is_some()
+            && self
+                .install
+                .as_ref()
+                .zip(self.shell.setup.as_ref())
+                .is_some_and(|(previous, setup)| setup.map == previous.maps.len());
+        let pack = Pack::from_countries(&install.setup.countries);
+        self.generation = State {
+            pack,
+            design: if self.lua_map.is_some() {
+                generators(pack).len()
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        self.map_list = local_maps(install, None);
+        if let Some(s) = &mut self.shell.setup
+            && (was_generated || s.map >= install.maps.len())
+        {
+            s.map = 0;
+            s.choose_map(0, self.map_list.entries());
+        }
+    }
+
+    fn preview_map(&mut self) {
+        self.shell.picker.typing = false;
+        if self.setup_focus.shown {
+            // The preview scrolls to the top. Keep keyboard focus on a
+            // visible action, one Tab away from accepting a valid draft.
+            self.setup_focus.at = Some(SetupHit::Generate(GenHit::Preview));
+        }
+        self.reset_scroll();
+        match self.generation.request(self.lua_map.as_ref()) {
+            Ok(request) => {
+                // Use a private search order for a cold look-up. The live
+                // mount remains usable even on failure or cancellation.
+                let vfs = if request.palette.is_none() {
+                    self.vfs.clone()
+                } else {
+                    None
+                };
+                self.begin_job(Job::Generate { request, vfs });
+            }
+            Err(why) => self.generation.error = Some(why),
+        }
+    }
+
+    /// The browser can deliver an old result after a folder change. Such
+    /// a completion must not even clear the newer job's busy state.
+    pub(super) fn generated(&mut self, done: Generated) {
+        let g = &mut self.generation;
+        if !g
+            .pending
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, &done.ticket))
+        {
+            return;
+        }
+        self.busy = false;
+        g.pending = None;
+        g.palettes[g.theater] = done.palette;
+        self.previews.forget(super::maps::DRAFT);
+        match done.result {
+            Ok(m) => g.draft = Some(m),
+            Err(why) => g.error = Some(why),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn generation_failed(&mut self) -> bool {
+        if self.generation.pending.take().is_none() {
+            return false;
+        }
+        self.generation.error = Some("The map generator stopped. Try another design.".into());
+        true
+    }
+
+    fn use_generated(&mut self) {
+        let Some(install) = &self.install else { return };
+        let Some(setup) = &mut self.shell.setup else {
+            return;
+        };
+        let Some(m) = self.generation.draft.take() else {
+            return;
+        };
+        let index = install.maps.len();
+        self.generation.selected = Some(m);
+        self.map_list = local_maps(install, self.generation.selected.as_ref());
+        self.previews.forget(index);
+        self.previews.forget(super::maps::DRAFT);
+        setup.choose_map(index, self.map_list.entries());
+        let query = &mut self.shell.picker.query;
+        if !self.map_list.rows(query).2.contains(&index) {
+            *query = MapQuery {
+                sort: query.sort,
+                ..Default::default()
+            };
+        }
+        self.shell.picker.open = false;
+        self.refilter_maps();
+        self.keep_map_query();
+        self.leave_generator();
+    }
+
+    fn leave_generator(&mut self) {
+        self.generation.open = false;
+        self.generation.invalidate();
+        self.shell.picker.typing = false;
+        self.reset_scroll();
+        self.setup_focus = Focus::new();
+    }
+
+    pub(super) fn generate_press(&mut self, hit: GenHit) {
+        if self.busy || self.shell.screen != Screen::Setup || !self.shell.picker.open {
+            return;
+        }
+        let g = &mut self.generation;
+        if !g.open {
+            if hit == GenHit::Open {
+                g.open = true;
+                self.setup_focus = Focus::new();
+                self.preview_map();
+            }
+            return;
+        }
+        let presets = generators(g.pack).len();
+        match hit {
+            GenHit::Open => return,
+            GenHit::Back => return self.leave_generator(),
+            GenHit::Use => return self.use_generated(),
+            GenHit::Seed => {
+                self.shell.picker.typing = true;
+                return;
+            }
+            GenHit::ClearSeed => {
+                self.shell.picker.typing = true;
+                g.seed_text("", true);
+                return;
+            }
+            GenHit::Reroll => {
+                // A full-period step on u32, independent of all game RNGs.
+                g.seed = g
+                    .seed
+                    .parse::<u32>()
+                    .unwrap_or_default()
+                    .wrapping_mul(1664525)
+                    .wrapping_add(1013904223)
+                    .to_string();
+                return self.preview_map();
+            }
+            GenHit::Preview => return self.preview_map(),
+            GenHit::Design(delta) => {
+                g.design = step(
+                    g.design,
+                    delta,
+                    presets + usize::from(self.lua_map.is_some()),
+                );
+                if g.design < presets && !STARTS.contains(&g.players) {
+                    g.players = 4;
+                }
+            }
+            GenHit::Starts(delta) => {
+                g.players = if g.design == presets {
+                    2 + step(usize::from(g.players - 2), delta, 7) as u8
+                } else {
+                    let i = STARTS
+                        .iter()
+                        .position(|&n| n == g.players)
+                        .unwrap_or_default();
+                    STARTS[step(i, delta, STARTS.len())]
+                }
+            }
+            GenHit::Size(delta) => g.size = step(g.size, delta, SIZES.len()),
+            GenHit::Theater(delta) => g.theater = step(g.theater, delta, THEATERS.len()),
+        }
+        g.invalidate();
+    }
+
+    pub(super) fn generator_key(&mut self, k: Key) -> bool {
+        match k {
+            Key::Backspace if self.shell.picker.typing => {
+                if self.generation.seed.pop().is_some() {
+                    self.generation.invalidate();
+                }
+            }
+            Key::Escape => self.generate_press(GenHit::Back),
+            Key::Enter if self.shell.picker.typing || !self.setup_focus.shown => {
+                self.generate_press(GenHit::Preview)
+            }
+            _ => return false,
+        }
+        true
+    }
+}

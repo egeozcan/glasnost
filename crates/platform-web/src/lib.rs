@@ -121,6 +121,7 @@ mod web {
                 // design: #439 (dummy mode from the setup screen only on the web)
                 dummy: false,
                 lua_ai: None,
+                lua_map: None,
             })
         } else if mode == "viewer" {
             #[cfg(feature = "viewer")]

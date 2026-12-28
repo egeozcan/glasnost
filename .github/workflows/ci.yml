@@ -58,6 +58,7 @@ jobs:
           -p glasnost-vfs -p glasnost-audio
           -p glasnost-sim -p glasnost-ai -p glasnost-map -p glasnost-rules
           -p glasnost-num -p glasnost-sim-gate
+          -p glasnost-lua -p glasnost-mapgen
           -- -D warnings
 
   test:

@@ -1097,7 +1097,7 @@ mod session_palette_tests {
         let done = pollster::block_on(crate::game::client::run_job(
             crate::game::client::Job::Start {
                 vfs: vfs_start,
-                file,
+                file: file.into(),
                 lobby,
                 offered,
                 seed: 7,
