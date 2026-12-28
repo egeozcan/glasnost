@@ -7,13 +7,13 @@ cargo run --release -p glasnost-freepack -- free-pack
 cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack
 ```
 
-Writing the pack takes about three minutes on four cores. The repository holds the generator and its voice recordings. The generated game archives stay out of version control.
+Writing the pack takes about three minutes on four cores. The repository holds the generator, its sidebar artwork and its voice recordings. The generated game archives stay out of version control.
 
 The hosted game ([web.md](web.md), "Hosted site") comes with the pack built in.
 
 ## Provenance
 
-The crate generates the pictures, models, sound effects, music and maps. The spoken unit replies use our own script and the built-in voices of [Inworld TTS-1.5 Max on fal.ai](https://fal.ai/models/fal-ai/inworld-tts/api). The three sides, their units, their stories and all rules values are inventions of the pack. Nothing comes from the game's data. Type names and keys that the engine needs by name come from the approved specs and are cited where they are written.
+The crate generates the battlefield sprites, models, sound effects, music and maps. We made the [sidebar illustrations](../crates/freepack/cameos/) with OpenAI image generation, using text descriptions of the pack's own units, buildings and powers. The spoken unit replies use our own script and the built-in voices of [Inworld TTS-1.5 Max on fal.ai](https://fal.ai/models/fal-ai/inworld-tts/api). The three sides, their units, their stories and all rules values are inventions of the pack. Nothing comes from the game's data. Type names and keys that the engine needs by name come from the approved specs and are cited where they are written.
 
 ## What it holds
 
@@ -25,7 +25,7 @@ The crate generates the pictures, models, sound effects, music and maps. The spo
 | Infantry | `infantry.rs` | sprites in eight directions: standing, walking, firing, crawling, dying |
 | Terrain | `terrain.rs` | six theaters: tiles, slopes, shores, roads and their crumbling ends, trees, rocks, ore, gems, walls, marks |
 | Effects and shots | `fx.rs`, `fx/weapons.rs`, `volume.rs` | muzzle flashes, projectiles, impacts, fires, deaths, superweapon effects |
-| Icons | `cameo.rs`, `portrait.rs` | ray-traced scenes of every type and superweapon |
+| Icons | `cameos/`, `cameo.rs`, `cameo/sheets.rs` | captioned illustrations for units, buildings, walls and superweapons |
 | Interface | `panel.rs`, `font.rs` | cursors, buttons, health and load pips, the game font |
 | Colours | `palette.rs` | palettes, their theater versions and the voxel lighting table |
 | Sounds and speech | `audio.rs`, `audio/`, `speech.rs`, `speech/recordings.rs`, `text.rs`, `voices/` | effects, recorded unit replies and three synthesised announcers |
@@ -99,7 +99,9 @@ Each side carries its materials through all it owns. The Compact has pale domes,
 
 On the water, a ship casts a narrow shadow at the waterline. Glints mark the bow and stern. A moving ship leaves a series of spreading ripples below the hull, so the wake never covers the deck. Amphibious carriers cast a smaller shadow from the supports under the body. They leave the same ripples while crossing water.
 
-**The icons** (`cameo.rs`, `portrait.rs`) use the same vehicle models as the battlefield. The camera looks up at armour, over the decks of ships and along the banked wings of aircraft. Each machine has its own angle and distance. The camera measures the silhouette, including the tip of a gun or antenna, and leaves room for one or two lines of six-pixel capitals. Soldiers sit for portraits with their characteristic gear. A building is shown by one object that says what it does, such as a tank on the foundry's hook, an anchor for the harbour or a moth on its perch. The film is developed with bloom, grain and a palette of its own, which the pack writes as the icons' palette.
+**The icons** show each subject at work. Recruits march past the Muster Shed, a tank rolls out of the Tank Foundry and an engine hangs over the open Repair Pit. The artist's view can differ from the battlefield angle, so the Skiff's fin, the Behemoth's claws and the Vigil's radar panel stand out even at sidebar size.
+
+The pack reads 108 illustrations from twelve RGB sheets. Each picture is 60 × 40 pixels. [The sheet index](../crates/freepack/src/cameo/sheets.rs) identifies each picture by its rules ID. The generator adds one or two lines of six-pixel capitals and a bevel, then fits one palette to the [finished 60 × 48 icons](../crates/freepack/cameos/preview.png). The website's larger, uncaptioned posters still use the ray-traced models and portraits.
 
 ## The twenty new battlefields
 
@@ -139,5 +141,6 @@ The eight earlier maps keep their original tile indices. A free pack generated w
 - `cargo test -p glasnost-freepack --test firing` imports the rules and art settings and exercises every weapon slot, including building occupants. It covers deliberate attacks, guard fire, crossing targets on land and in the air, slopes, splashes, the Cantor's shriek and the Burner's death. The full pack suite also fires the three strategic attacks using the animation lengths read from the archives.
 - `cargo test -p glasnost-freepack` writes the pack and imports it for all six theaters without errors, warnings or missing pictures. It also opens a full skirmish lobby on every map and streams all nine tracks through the native music player. The twenty new layouts have checks for build space, overlapping objects, equal home ore, reachable resources and a three-cell-wide land route between starts. The suite checks that every named sound can be heard, every spoken word is in the dictionary, every label has a text, the sides share no name, weapon or voice, and each start of a map has as much ore.
 - `cargo run --release -p glasnost-freepack --example sheets -- DIR [sounds]` writes contact sheets of the art, and with `sounds` every sound as a WAV file.
-- `cargo run --release -p glasnost-freepack --example sheets -- DIR roster` writes `roster.png`. Read across a row to compare the same role in the Compact, Combine and Choir. Each cameo sits beside four views in different player colours. The tests check that vehicles fit above their captions and units have distinct sidebar pictures. They also check for visible player colour on each hull in 32 directions and each soldier in all eight ready poses.
+- `cargo run --release -p glasnost-freepack --example sheets -- DIR icons` writes `icons.png`. The tests check that every sidebar reference has a distinct picture above the caption and uses only opaque colours.
+- `cargo run --release -p glasnost-freepack --example sheets -- DIR roster` writes `roster.png`. Read across a row to compare the same role in the Compact, Combine and Choir. Each cameo sits beside four views in different player colours. The tests check for visible player colour on each hull in 32 directions and each soldier in all eight ready poses.
 - The local-only tools in [development.md](development.md) take the pack's folder as `GLASNOST_GAME_DIR`, so AI games and the side audit run on it.

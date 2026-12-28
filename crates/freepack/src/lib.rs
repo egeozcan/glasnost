@@ -3,9 +3,10 @@
 //! install of the game.
 //!
 //! The crate generates the settings, models, sprites, terrain, effects,
-//! fonts, sounds, music and maps. It mixes the unit replies from our own
-//! recorded scripts in `voices/`. The three sides, their units and all
-//! numbers are inventions of the pack. Nothing comes from the game's data.
+//! fonts, sounds, music and maps. It captions the artwork in `cameos/`
+//! and mixes the recorded unit replies in `voices/`.
+//! The three sides, their units and all numbers are inventions of the pack.
+//! Nothing comes from the game's data.
 //! [`pack::write`] puts the result into a folder of archives that the
 //! ordinary importer reads like an install.
 //!

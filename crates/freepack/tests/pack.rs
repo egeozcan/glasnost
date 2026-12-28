@@ -388,15 +388,24 @@ fn maps_are_fair() {
     }
 }
 
-/// Check the actual sidebar image named by each mobile unit, including
-/// aircraft. Compare the artwork above the captions, so changing only the
-/// name on a recycled picture cannot pass the test.
+/// Read each sidebar picture back from the archives, including structures
+/// and powers. Compare just the art above the captions and their shadows.
+// spec: S-0007 claims 22 and 31, S-0103 claim 13
 #[test]
 fn unit_cameos() {
     let art = ini("artmd.ini");
-    let mut seen = BTreeSet::new();
     for id in rules::speakers() {
-        let (_, icon) = art[&id].iter().find(|(k, _)| k == "Cameo").unwrap();
+        assert!(art[&id].iter().any(|(k, _)| k == "Cameo"), "{id}");
+    }
+    let rules = ini("rulesmd.ini");
+    let mut seen = BTreeSet::new();
+    for (id, entries) in art.iter().chain(&rules) {
+        let Some((_, icon)) = entries
+            .iter()
+            .find(|(k, _)| k == "Cameo" || k == "SidebarImage")
+        else {
+            continue;
+        };
         let shp = Shp::parse(&files()[&format!("{}.shp", icon.to_lowercase())]).unwrap();
         assert_eq!(
             (shp.width, shp.height, shp.frames.len()),
@@ -405,7 +414,7 @@ fn unit_cameos() {
         );
         let image = shp.decode_on_canvas(0).unwrap();
         assert!(!image.pixels().contains(&0), "{id} has a hole in its icon");
-        let art = &image.pixels()[..60 * 34];
+        let art = &image.pixels()[..60 * 31];
         assert!(seen.insert(art.to_vec()), "{id} reuses an icon");
     }
 }

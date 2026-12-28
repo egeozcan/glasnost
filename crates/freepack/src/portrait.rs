@@ -1,4 +1,4 @@
-//! The soldiers' portraits: heads and busts for the sidebar icons.
+//! Heads and busts for the website's soldier portraits.
 //!
 //! Faces are sculpted from a distance field, whose parts melt into each
 //! other as flesh does; helmets, armour and weapons are ordinary models.

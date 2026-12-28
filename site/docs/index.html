@@ -640,7 +640,7 @@ target/release/glasnost-relay --listen 0.0.0.0:8787</code></pre>
             the Free Pack—the regular importer reads it like any game directory.
           </p>
           <ul>
-            <li><strong>Art &amp; models:</strong> Ray-traced isometric buildings with shadows, build-ups, working animations, and damage states; painted voxel vehicles/ships/aircraft; 8-direction infantry sprites; 6 terrain theaters; volumetric fire/smoke/acid effects; and film-developed ray-traced sidebar icons.</li>
+            <li><strong>Art &amp; models</strong> include painted voxel vehicles, ships and aircraft, eight-direction infantry sprites and 108 illustrated sidebar icons. Ray-traced isometric buildings cast shadows and show construction, operation and damage. Six terrain theaters feature volumetric fire, smoke and acid effects.</li>
             <li><strong>Audio &amp; voices:</strong> Procedural weapon discharges and impact sounds with multi-take pitch/volume variation; 48 distinct unit voice banks written in original scripts and voiced using Inworld TTS-1.5 Max (mixed with faction radio coloration); 3 synthesized announcers; and 9 original stereo music tracks.</li>
             <li><strong>Auditioning &amp; inspection tools:</strong> Export art contact sheets, comparison rosters, or individual WAV files without building the full archives:</li>
           </ul>
@@ -712,7 +712,7 @@ cargo run -p glasnost-freepack --example sheets -- target/unit-sounds units</cod
           <ul>
             <li><strong>Two-team separation:</strong> A private specification side writes plain-language behavioural specs describing observable rules and edge cases. Automated lint and an isolated scrub reviewer strip any code-shaped prose, addresses, or internal identifiers before human sign-off admits a spec into <code>spec/</code>.</li>
             <li><strong>Isolated implementation:</strong> Engine implementers work strictly from approved behavioural specs (<code>spec/</code>), observable measurement records (<code>measurements/</code>), and this repository’s own code. Every behavioural constant and formula in simulation crates carries a CI-checked spec or measurement citation.</li>
-            <li><strong>Mostly developed using LLM agents:</strong> The specification drafts, scrub checks, engine implementation, test suites, and Free Pack generator are mostly developed using LLM agents operating under role-specific access boundaries, with human specification ownership, oracle measurements, code review, and DCO sign-off. Spoken unit replies in the Free Pack use original scripts generated with Inworld TTS-1.5 Max.</li>
+            <li><strong>Mostly developed using LLM agents:</strong> The specification drafts, scrub checks, engine implementation, test suites, and Free Pack generator are mostly developed using LLM agents operating under role-specific access boundaries, with human specification ownership, oracle measurements, code review, and DCO sign-off. Free Pack sidebar illustrations use OpenAI image generation. Spoken unit replies in the Free Pack use original scripts generated with Inworld TTS-1.5 Max.</li>
             <li><strong>No studio affiliation &amp; no proprietary data:</strong> Glasnost is an independent, non-commercial open-source project with no affiliation with, endorsement by, or support from any game studios or publishers. Repository checks (<code>cargo xtask stock-guard</code>) ensure no external game files or proprietary rules values ever enter the repository.</li>
           </ul>
           <p>
