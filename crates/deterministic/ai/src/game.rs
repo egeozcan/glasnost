@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::brain::Brain;
+use crate::lua::{Fault, Program};
 use crate::scripts::{ScriptState, Seat};
 
 /// Format version of a game save (the world's own save inside it carries
@@ -127,11 +128,69 @@ impl Game {
             .map(|h| Seat::start(setup.ai_seat(usize::from(h.0)), &world, map, h))
             .collect();
         let replay = Replay::new(world.rules(), map_name, setup);
-        Self {
+        let mut game = Self {
             world,
             seats,
             replay,
+        };
+        game.record_lua_inputs();
+        game
+    }
+
+    fn lua_inputs(&self) -> impl Iterator<Item = String> + '_ {
+        self.seats.iter().filter_map(|seat| match seat.script() {
+            ScriptState::Lua(l) => Some(format!(
+                "{}:lua:{}",
+                self.world.rules().hash,
+                hex(&l.replay_id())
+            )),
+            _ => None,
+        })
+    }
+
+    // The existing replay envelope only stores the setup and human
+    // orders. Bind a Lua replay to its other inputs without changing
+    // the simulation rules hash, wire format or any non-Lua replay.
+    fn record_lua_inputs(&mut self) {
+        // All seats start with the same map summary and program. On load,
+        // check every saved seat against this single identifier.
+        let id = self.lua_inputs().next();
+        if let Some(hash) = id {
+            self.replay.rules_hash = hash;
         }
+    }
+
+    fn check_local(&self) -> Result<(), SaveError> {
+        if self.world.econ.settings.network || glasnost_sim::deathmatch::active(&self.world) {
+            return Err(SaveError::Format(
+                "custom Lua requires a local regular skirmish".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Choose an explicitly supplied strategy for all Lua seats before
+    /// the first step of a local regular skirmish. Each keeps its own memory.
+    pub fn set_lua_program(&mut self, program: &Program) -> Result<(), SaveError> {
+        self.check_local()?;
+        if tick::ticks_run(&self.world) != 0 {
+            return Err(SaveError::Format(
+                "Lua strategy changed after game start".into(),
+            ));
+        }
+        for lua in self.seats.iter_mut().filter_map(Seat::lua_mut) {
+            lua.set_program(program);
+        }
+        self.record_lua_inputs();
+        Ok(())
+    }
+
+    /// Disabled Lua seats and their first fault, for local diagnostics.
+    pub fn lua_faults(&self) -> impl Iterator<Item = (HouseId, Fault)> + '_ {
+        self.seats.iter().filter_map(|s| match s.script() {
+            ScriptState::Lua(l) => l.fault().map(|f| (s.house(), f)),
+            _ => None,
+        })
     }
 
     /// Issues a person's order in the current tick; it is recorded in the
@@ -218,15 +277,18 @@ impl Game {
             if !b.needs_tick(&self.world) {
                 continue;
             }
-            let roster = roster.get_or_insert_with(|| {
-                if on {
-                    p.mark(Phase::Part("ai:own_by_house"));
-                }
-                crate::scripted::TickRoster::new(&self.world)
-            });
-            let orders = if repeated {
+            let orders = if matches!(b.script(), ScriptState::Lua(_)) {
+                // Lua builds its own filtered snapshot. No shared roster needed.
+                b.think(&self.world, None, p)
+            } else if repeated {
                 b.think(&self.world, Some(Arc::from([])), p)
             } else {
+                let roster = roster.get_or_insert_with(|| {
+                    if on {
+                        p.mark(Phase::Part("ai:own_by_house"));
+                    }
+                    crate::scripted::TickRoster::new(&self.world)
+                });
                 b.think_with_roster(&self.world, Arc::clone(roster), p)
             };
             if on {
@@ -247,8 +309,7 @@ impl Game {
         victory::outcome(&self.world)
     }
 
-    /// The special-ability orders each AI house has given (M6c), one per
-    /// seat in house order ([`Game::base_brains`]).
+    /// Special-ability orders (M6c) for each of [`Game::base_brains`] in house order.
     pub fn special_uses(&self) -> Vec<(HouseId, crate::special::Uses)> {
         self.base_brains()
             .into_iter()
@@ -256,8 +317,7 @@ impl Game {
             .collect()
     }
 
-    /// A counts-only diagnostic line per AI house, one per seat in house
-    /// order ([`Game::base_brains`]; local-lane reports).
+    /// A counts-only diagnostic line for each of [`Game::base_brains`] in house order.
     pub fn diagnose(&self) -> Vec<(HouseId, String)> {
         self.base_brains()
             .into_iter()
@@ -265,8 +325,7 @@ impl Game {
             .collect()
     }
 
-    /// What each house's anti-air step sees now, one per seat in house
-    /// order ([`Game::base_brains`]; local-lane reports).
+    /// Anti-air observations for each of [`Game::base_brains`] in house order.
     pub fn antiair_probes(&self) -> Vec<(HouseId, crate::antiair::Probe)> {
         self.base_brains()
             .into_iter()
@@ -274,8 +333,7 @@ impl Game {
             .collect()
     }
 
-    /// What each house's expansion step sees now, one per seat in house
-    /// order ([`Game::base_brains`]; local-lane reports).
+    /// Expansion observations for each of [`Game::base_brains`] in house order.
     pub fn expansion_probes(&self) -> Vec<(HouseId, crate::brain::ExpansionProbe)> {
         self.base_brains()
             .into_iter()
@@ -283,8 +341,7 @@ impl Game {
             .collect()
     }
 
-    /// What each house's economy sees now (`Brain::economy_probe`), one per
-    /// seat in house order ([`Game::base_brains`]; local-lane reports).
+    /// Economy observations for each of [`Game::base_brains`] in house order.
     pub fn economy_probes(&self) -> Vec<String> {
         self.base_brains()
             .into_iter()
@@ -292,9 +349,7 @@ impl Game {
             .collect()
     }
 
-    /// What each broke house waits behind now (`Brain::broke_probe`, M8
-    /// step B10), one per seat in house order ([`Game::base_brains`];
-    /// local-lane reports).
+    /// What each of [`Game::base_brains`] waits for when broke (M8 step B10), in house order.
     pub fn broke_probes(&self) -> Vec<(HouseId, crate::brain::BrokeProbe)> {
         self.base_brains()
             .into_iter()
@@ -323,19 +378,18 @@ impl Game {
             .collect()
     }
 
-    /// The brain that runs each AI house's base, one per seat in house
-    /// order (read only, for the per-house diagnostics).
+    /// The base brains, in house order, for diagnostics. A Lua seat has
+    /// no underlying Rust brain. Use [`Game::seats`] for every house.
     pub fn base_brains(&self) -> Vec<&Brain> {
-        // design: own AI (#465): every seat's row, so that a siege house is
-        // not missing from the lane's diagnostics; a new script decides here
-        // which brain answers for it
+        // design: own AI (#465): include scripts that wrap the base brain.
         self.seats
             .iter()
-            .map(|s| match s.script() {
-                ScriptState::Default(b) => b,
-                ScriptState::Siege(s) => s.base(),
-                ScriptState::Vanguard(v) => v.base(),
-                ScriptState::Raptor(r) => r.base(),
+            .filter_map(|s| match s.script() {
+                ScriptState::Default(b) => Some(b),
+                ScriptState::Siege(s) => Some(s.base()),
+                ScriptState::Vanguard(v) => Some(v.base()),
+                ScriptState::Raptor(r) => Some(r.base()),
+                ScriptState::Lua(_) => None,
             })
             .collect()
     }
@@ -545,6 +599,17 @@ impl Game {
         rules: Arc<SimRules>,
         catalogue: Arc<TileCatalogue>,
     ) -> Result<Self, SaveError> {
+        Self::load_with_lua(bytes, rules, catalogue, None)
+    }
+
+    /// Load with the local strategy used at game start. A save supplies
+    /// only its identity, never source, a path or bytecode.
+    pub fn load_with_lua(
+        bytes: &[u8],
+        rules: Arc<SimRules>,
+        catalogue: Arc<TileCatalogue>,
+        program: Option<&Program>,
+    ) -> Result<Self, SaveError> {
         let s: SavedGame =
             postcard::from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
         if s.version != GAME_FORMAT_VERSION {
@@ -562,11 +627,22 @@ impl Game {
                 )));
             }
         }
-        Ok(Self {
+        let mut game = Self {
             world,
             seats: s.seats,
             replay: s.replay,
-        })
+        };
+        if program.is_some() {
+            game.check_local()?;
+        }
+        for l in game.seats.iter_mut().filter_map(Seat::lua_mut) {
+            l.restore(program, &game.world)
+                .map_err(|e| SaveError::Format(e.to_string()))?;
+        }
+        if game.lua_inputs().any(|id| id != game.replay.rules_hash) {
+            return Err(SaveError::Format("saved Lua inputs do not match".into()));
+        }
+        Ok(game)
     }
 
     /// Replays a game from its replay up to its last tick, calling `each`
@@ -581,9 +657,27 @@ impl Game {
         rules: Arc<SimRules>,
         map: &Map,
         catalogue: Arc<TileCatalogue>,
+        each: impl FnMut(&Game),
+    ) -> Result<Self, SaveError> {
+        Self::run_replay_with_lua(replay, rules, map, catalogue, None, each)
+    }
+
+    /// As [`Game::run_replay`], verifying the exact strategy and map
+    /// summary before the first decision.
+    pub fn run_replay_with_lua(
+        replay: &Replay,
+        rules: Arc<SimRules>,
+        map: &Map,
+        catalogue: Arc<TileCatalogue>,
+        program: Option<&Program>,
         mut each: impl FnMut(&Game),
     ) -> Result<Self, SaveError> {
-        if replay.rules_hash != rules.hash {
+        if replay.rules_hash != rules.hash
+            && !replay
+                .rules_hash
+                .rsplit_once(":lua:")
+                .is_some_and(|(base, _)| base == rules.hash)
+        {
             return Err(SaveError::RulesMismatch {
                 saved: replay.rules_hash.clone(),
                 given: rules.hash.clone(),
@@ -591,6 +685,14 @@ impl Game {
         }
         let mut g = Self::new(rules, map, &replay.map, catalogue, replay.setup.clone())
             .map_err(SaveError::Load)?;
+        if let Some(program) = program {
+            g.set_lua_program(program)?;
+        }
+        if g.replay.rules_hash != replay.rules_hash {
+            return Err(SaveError::Format(
+                "Lua strategy or map preview mismatch".into(),
+            ));
+        }
         // spec: S-0201 claim 1 and S-0414 claim 8 (the final tick leaves the tick number at itself: count the ticks run; no tick runs after it, #463)
         while tick::ticks_run(&g.world) < replay.ticks && g.outcome().is_none() {
             g.issue_recorded(replay);

@@ -298,7 +298,7 @@ pub fn all_types(w: &World) -> Vec<TypeRef> {
 }
 
 /// A type's name.
-fn name_of(w: &World, t: TypeRef) -> &str {
+pub(crate) fn name_of(w: &World, t: TypeRef) -> &str {
     let r = w.rules();
     match t.kind {
         Kind::Building => r.buildings.get(t.index as usize).map(|b| b.name.as_str()),

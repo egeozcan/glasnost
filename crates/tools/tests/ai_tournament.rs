@@ -10,6 +10,7 @@ use glasnost_tools::ai_tournament::{self, GameResult, Options};
 fn options(threads: usize, out: &std::path::Path) -> Options {
     Options {
         game: "fixture".into(),
+        lua: None,
         entrants: [AiDifficulty::Easy, AiDifficulty::Hard]
             .into_iter()
             .map(|difficulty| AiSeat {
@@ -399,4 +400,68 @@ fn the_report_gives_the_order_free_ratings() {
         let name = ai_tournament::entrant_name(o.entrants[i]);
         assert!(line.contains(&format!("{name} {r:.1}")), "{line}");
     }
+}
+
+#[test]
+fn edit_tide_and_rerun_with_the_same_executable() {
+    use glasnost_sim::orders::Order;
+
+    let dir = std::env::temp_dir().join(format!("glasnost-tide-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bot.lua");
+    let args = [
+        "entrants=lua:hard,default".into(),
+        "ticks=90".into(),
+        format!("lua={}", path.display()),
+    ];
+    let load = |source: &str| {
+        std::fs::write(&path, source).unwrap();
+        Options::parse(&args)
+    };
+    let tide = include_str!("../../deterministic/ai/src/lua/tide.lua");
+    let a = load(tide).unwrap();
+    let b = load(&tide.replace("order.deploy(mcv)", "order.stop(mcv)")).unwrap();
+    let ground = &ai_tournament::fixture_grounds()[0];
+    let job = ai_tournament::jobs(&a, 1)[0];
+    let one = ai_tournament::play(&a, ground, job).unwrap();
+    let two = ai_tournament::play(&b, ground, job).unwrap();
+    assert_ne!(one.hash, two.hash);
+    let deployed = |o: &Options| {
+        let map = &glasnost_ai::fixture::map();
+        let mut setup = glasnost_ai::fixture::setup(1);
+        setup.ai = o.entrants.clone();
+        let mut game = Game::new(
+            ground.rules.clone(),
+            map,
+            "test",
+            ground.tiles.clone(),
+            setup,
+        )
+        .unwrap();
+        game.set_lua_program(o.lua.as_ref().unwrap()).unwrap();
+        let mut seen = false;
+        for _ in 0..90 {
+            game.step_observing(|w| {
+                seen |= w.houses[0]
+                    .pending
+                    .iter()
+                    .any(|o| matches!(o, Order::Deploy { .. }));
+            });
+        }
+        seen
+    };
+    assert!(deployed(&a));
+    assert!(!deployed(&b));
+    assert!(ai_tournament::replay(&two.replay, None).is_err());
+    let report = ai_tournament::replay_with_lua(&two.replay, None, b.lua.as_ref()).unwrap();
+    assert!(report.contains(&two.hash));
+    let broken = load("order.stop({})").unwrap();
+    let error = ai_tournament::play(&broken, ground, job).unwrap_err();
+    assert!(error.contains("invalid order arguments"), "{error}");
+    assert!(load("local broken =").unwrap_err().contains("line"));
+    assert!(load(&" ".repeat(glasnost_ai::lua::SOURCE_LIMIT + 1)).is_err());
+    std::fs::write(&path, [0xff]).unwrap();
+    assert!(Options::parse(&args).is_err());
+    assert!(glasnost_app::game::load_lua_ai(dir.to_str().unwrap()).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

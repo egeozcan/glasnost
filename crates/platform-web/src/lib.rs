@@ -120,6 +120,7 @@ mod web {
                 probe: param("probe") == "1",
                 // design: #439 (dummy mode from the setup screen only on the web)
                 dummy: false,
+                lua_ai: None,
             })
         } else if mode == "viewer" {
             #[cfg(feature = "viewer")]

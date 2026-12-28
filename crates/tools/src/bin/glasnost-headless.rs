@@ -89,7 +89,7 @@
 //!   `GLASNOST_GAME_DIR` set on the install's maps. Writes `report.txt` and
 //!   each game's replay to the git-ignored
 //!   `local-lane/ai-issues/b9/tournament/` (or `out=`).
-//! - `glasnost-headless ai-replay FILE`: one tournament replay played again
+//! - `glasnost-headless ai-replay FILE [lua=FILE]`: one tournament replay played again
 //!   (#466, `glasnost_tools::ai_tournament::replay`): the ground from the
 //!   replay's map name (a fixture ground, or `install map N` on the
 //!   install of `GLASNOST_GAME_DIR`), the saved AI seats rerun; prints the
@@ -490,10 +490,26 @@ fn main() -> ExitCode {
                 eprintln!("usage: glasnost-headless {}", ai_tournament::REPLAY_USAGE);
                 return ExitCode::from(2);
             };
+            let program = match &args[2..] {
+                [] => None,
+                [arg] if arg.starts_with("lua=") => {
+                    match glasnost_app::game::load_lua_ai(&arg[4..]) {
+                        Ok(program) => Some(program),
+                        Err(e) => {
+                            eprintln!("glasnost-headless ai-replay: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("usage: glasnost-headless {}", ai_tournament::REPLAY_USAGE);
+                    return ExitCode::from(2);
+                }
+            };
             let dir = std::env::var_os(GAME_DIR_VAR).map(|d| d.to_string_lossy().into_owned());
             let played = std::fs::read(path)
                 .map_err(|e| e.to_string())
-                .and_then(|b| ai_tournament::replay(&b, dir.as_deref()));
+                .and_then(|b| ai_tournament::replay_with_lua(&b, dir.as_deref(), program.as_ref()));
             match played {
                 Ok(end) => {
                     print!("{end}");

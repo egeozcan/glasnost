@@ -161,9 +161,18 @@ pub fn content_hash(bytes: &[u8]) -> String {
     format!("map-{h:016x}")
 }
 
-/// The SHA-256 of a setup's saved form, hexadecimal.
+/// The SHA-256 of the saved setup, including the bundled program's
+/// identity only when a Lua seat is present.
 pub fn setup_hash(setup: &GameSetup) -> String {
-    let bytes = postcard::to_allocvec(setup).expect("a setup serializes");
+    let mut bytes = postcard::to_allocvec(setup).expect("a setup serializes");
+    if setup
+        .houses
+        .iter()
+        .enumerate()
+        .any(|(i, h)| h.ai && setup.ai_seat(i).script == glasnost_ai::lua::ID)
+    {
+        bytes.extend_from_slice(glasnost_ai::lua::Program::bundled().digest());
+    }
     // nocite: hexadecimal text of a digest (64 digits)
     Sha256::digest(&bytes)
         .iter()

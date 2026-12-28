@@ -300,6 +300,8 @@ pub struct Client {
     pub vfs: Option<Vfs>,
     /// The running game.
     pub session: Option<Session>,
+    /// Explicit native strategy. Never used when joining or hosting a lobby.
+    pub(crate) lua_ai: Option<glasnost_ai::lua::Program>,
     /// The quads' atlas and palettes.
     pub painter: Painter,
     /// The side of the painter's atlas: the device's sprite atlas side
@@ -561,6 +563,7 @@ impl Client {
             net: None,
             net_status: (String::new(), false),
             net_loading: false,
+            lua_ai: None,
             chat_field: None,
             clock: 0,
             mods: Modifiers::default(),
@@ -1124,6 +1127,15 @@ impl Client {
                     // (the multiplayer screen says so): no game.
                     Ok(_) if net_start && self.net.is_none() => {}
                     Ok(mut s) => {
+                        if !net_start
+                            && !glasnost_sim::deathmatch::active(&s.play.game.world)
+                            && let Some(program) = &self.lua_ai
+                            && let Err(e) = s.play.game.set_lua_program(program)
+                        {
+                            self.status = e.to_string();
+                            self.shell.start_failed();
+                            return;
+                        }
                         // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)
                         if s.strings.is_none() {
                             s.set_strings(self.install.as_ref().and_then(|i| i.strings.clone()));
@@ -3939,6 +3951,47 @@ pub(super) mod idle_loop_tests {
         c.session = Some(s);
         c.shell.screen = Screen::Game;
         c
+    }
+
+    #[test]
+    fn local_lua_file_reaches_the_match_and_reports_a_fault_only_once() {
+        use glasnost_ai::lua::{self, Fault, Program};
+        use glasnost_sim::world::AiSeat;
+
+        let mut setup = glasnost_ai::fixture::setup(7);
+        setup.ai = vec![
+            AiSeat {
+                script: lua::ID,
+                ..AiSeat::DEFAULT
+            },
+            AiSeat::DEFAULT,
+        ];
+        let mut c = started_client_with(4, &setup);
+        let session = c.session.take().unwrap();
+        c.lua_ai = Some(Program::compile("order.stop({})").unwrap());
+        c.done(Done::Started(
+            Vfs::default(),
+            Box::new(Ok(session)),
+            SoundBank::new(),
+        ));
+        let play = &mut c.session.as_mut().unwrap().play;
+        play.status_font = Some(test_status_font());
+        play.status_width = 1000;
+        for _ in 0..60 {
+            play.step();
+        }
+        assert_eq!(play.game.world.tick, 60);
+        assert_eq!(
+            play.game.lua_faults().collect::<Vec<_>>(),
+            [(HouseId(0), Fault::Request)]
+        );
+        assert_eq!(
+            play.messages
+                .iter()
+                .filter(|m| m.text().starts_with("Lua AI stopped for player 1"))
+                .count(),
+            1
+        );
     }
 
     thread_local! {

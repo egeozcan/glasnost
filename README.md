@@ -88,6 +88,8 @@ Sound starts with your first click or key press, since browsers only allow sound
 
 **The computer opponent** plays Allied, Soviet and Yuri with an installed game. It uses the same orders and visibility rules as a human player. In a regular skirmish, each AI row has a **Script** and a **Difficulty**. The starting choice is **Default** on **Normal**.
 
+Choose **Lua** to play [Tide](crates/deterministic/ai/src/lua/tide.lua). It builds a base and scouts the starting spots shown on the map preview. To try your own strategy on desktop, copy Tide, edit the copy and start the game with `--game --lua-ai my-bot.lua`. Choose **Lua** for each AI that should run it. [Writing Lua opponents](docs/dev/lua-ai.md) covers the player view, orders, limits and a tournament you can run without game files.
+
 For the [free pack](docs/free-pack.md), choose **[Raptor](docs/dev/ai-scripts.md#raptor)** under **Script**. It plays the Meridian Compact, Kiln Combine and Verdant Choir. With starting units it guards its miners, captures nearby oil pumps and attacks with infantry and artillery. With a lone construction vehicle it goes for an early infantry rush.
 
 **Watch the computers play.** In **Skirmish**, change **You** to **AI**, leave at least two opposing computers in play and choose **Watch game**. This works in Deathmatch too. You start with the whole map revealed. Compare credits, units on the field, kills and losses in the sidebar. The coloured bars compare each army's unit count with the largest.

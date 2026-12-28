@@ -262,6 +262,7 @@ pub struct Play {
     pub status_font: Option<StatusFont>,
     /// Why the game stopped, when a tick failed.
     pub failed: Option<String>,
+    reported_lua: Vec<HouseId>,
     /// The cheer command's rate limit (S-0213 claim 19).
     pub cheer: CheerMemory,
     /// The last tick's presentation events, for sound.
@@ -358,6 +359,7 @@ impl Play {
             status_problems: Vec::new(),
             status_font: None,
             failed: None,
+            reported_lua: Vec::new(),
             cheer,
             effects: Vec::new(),
             cues: Vec::new(),
@@ -554,6 +556,19 @@ impl Play {
             Ok(true) => {}
         }
         self.effects = std::mem::take(&mut self.game.world.effects);
+        let fault = self
+            .game
+            .lua_faults()
+            .find(|(h, _)| !self.reported_lua.contains(h));
+        if let Some((house, reason)) = fault {
+            self.reported_lua.push(house);
+            let message = format!(
+                "Lua AI stopped for player {}: {reason}",
+                usize::from(house.0) + 1
+            );
+            log::warn!("{message}");
+            self.say(message);
+        }
         // The pathing report's ring (M8 A4) after the tick, before any
         // order of the next.
         self.capture.after_tick(&self.game);

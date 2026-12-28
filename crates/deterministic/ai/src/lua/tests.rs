@@ -1,0 +1,691 @@
+//! Synthetic skirmishes and Lua boundary tests.
+use super::observation::observe;
+use super::preview::Summary;
+use super::vm::{Intent, Memory, Scalar, decide};
+use super::*;
+use crate::{fixture, game::Game, scripts::View};
+use glasnost_sim::world::{AiDifficulty, HouseId};
+
+const ME: HouseId = HouseId(0); // nocite: synthetic test player
+
+fn game() -> Game {
+    Game::new(
+        fixture::rules(),
+        &fixture::map(),
+        "test",
+        fixture::catalogue(),
+        fixture::setup(1),
+    )
+    .unwrap()
+}
+
+fn run(source: &str) -> Result<(Vec<Intent>, Memory), Fault> {
+    let g = game();
+    let (s, _) = observe(&View::new(&g.world, ME), AiDifficulty::Hard);
+    decide(
+        &Program::compile(source).unwrap(),
+        &Summary::new(&fixture::map()),
+        &s,
+        &Memory::new(),
+    )
+}
+
+#[test]
+fn no_host_or_engine_access() {
+    let (_, m) = run(r#"
+        memory.safe = not (io or os or load or loadfile or dofile or require or package or debug
+            or string or math or coroutine or collectgarbage or print or _orders or _G
+            or game.seed or game.world or game.houses or game.map.grid or game.own[1].id)
+        memory.label = game.difficulty
+        memory.count = #game.own
+        memory.cost = 9 // 2
+    "#)
+    .unwrap();
+    assert_eq!(m["safe"], Scalar::Bool(true));
+    assert_eq!(m["label"], Scalar::Text("hard".into()));
+    assert_eq!(m["cost"], Scalar::Int(4));
+    assert!(matches!(m["count"], Scalar::Int(n) if n > 0));
+    assert!(matches!(
+        run("memory.bad = '1.5' + 1"),
+        Err(Fault::Runtime(_))
+    ));
+    assert!(matches!(
+        run("local x = 1\nmissing(x)"),
+        Err(Fault::Runtime(Some(2)))
+    ));
+}
+
+#[test]
+fn quotas_and_bad_output_fail_closed() {
+    for (s, expected) in [
+        (
+            "memory.x = 1; order.deploy(game.own[1]); while true do end",
+            Fault::Fuel,
+        ),
+        (
+            "local x = 'abcd'; while true do x = x .. x end",
+            Fault::Memory,
+        ),
+        (
+            "for i in range(1,65) do order.stop(game.own[1]) end",
+            Fault::TooMany,
+        ),
+        ("memory.loop = memory", Fault::State),
+        ("memory[1] = 'x'", Fault::State),
+        ("memory = {}", Fault::State),
+        (
+            "for i in range(1,65) do memory['v' .. i] = true end",
+            Fault::State,
+        ),
+        ("memory.actor = game.own[1]", Fault::State),
+        ("memory.text = '\\255'", Fault::State),
+        ("order.deploy({id=1})", Fault::Request),
+        ("order.deploy(1)", Fault::Request),
+        ("order.attack(game.own[1],game.own[1])", Fault::Request),
+        ("order.build(game.own[1])", Fault::Request),
+        ("order.move(game.own[1], '2', 4)", Fault::Request),
+    ] {
+        assert_eq!(run(s), Err(expected), "{s}");
+    }
+}
+
+#[test]
+fn restored_seats_obey_the_same_memory_and_map_bounds() {
+    let g = game();
+    let mut l = Lua::start(&fixture::map(), ME);
+    l.memory.insert("key".into(), Scalar::Text("x".repeat(129)));
+    assert_eq!(l.restore(None, &g.world), Err(Fault::State));
+    l.memory = (0..65)
+        .map(|i| (i.to_string(), Scalar::Bool(true)))
+        .collect();
+    assert_eq!(l.restore(None, &g.world), Err(Fault::State));
+    l.memory.clear();
+    l.map.water = Some(25);
+    l.map.starts = vec![(1, fixture::at(0, 0)); 9];
+    assert!(l.restore(None, &g.world).is_err());
+}
+
+#[test]
+fn deathmatch_keeps_its_own_policy() {
+    let mut setup = fixture::setup(1);
+    glasnost_sim::deathmatch::configure(&mut setup);
+    let mut g = Game::new(
+        fixture::rules(),
+        &fixture::map(),
+        "test",
+        fixture::catalogue(),
+        setup,
+    )
+    .unwrap();
+    assert!(
+        g.set_lua_program(&Program::compile("while true do end").unwrap())
+            .is_err()
+    );
+}
+
+#[test]
+fn tide_can_request_deployment_from_a_fresh_snapshot() {
+    let (intents, _) = run(include_str!("tide.lua")).unwrap();
+    assert!(
+        intents.contains(&Intent::Key(0, glasnost_sim::targeting::KeyCommand::Deploy)),
+        "{intents:?}"
+    );
+}
+
+fn match_with_lua(map: &glasnost_map::Map) -> Game {
+    let mut setup = fixture::setup(5); // nocite: synthetic skirmish seed
+    setup.ai = vec![
+        glasnost_sim::world::AiSeat {
+            script: ID,
+            difficulty: AiDifficulty::Normal,
+        },
+        glasnost_sim::world::AiSeat::DEFAULT,
+    ];
+    Game::new(fixture::rules(), map, "test", fixture::catalogue(), setup).unwrap()
+}
+
+#[test]
+fn tide_builds_and_sends_a_force_using_player_orders() {
+    use glasnost_sim::orders::Order;
+    use glasnost_sim::rules::Behaviour;
+    let mut g = match_with_lua(&fixture::map());
+    let mut roles = std::collections::BTreeSet::new();
+    let mut accepted = [false; 5];
+    for _ in 0..6000 {
+        g.step_observing(|w| {
+            for order in &w.houses[0].pending {
+                match order {
+                    Order::Deploy { .. } => accepted[0] = true,
+                    Order::Build { .. } => accepted[1] = true,
+                    Order::Place { cell: Some(_), .. } => accepted[2] = true,
+                    Order::Behaviour {
+                        behaviour: Behaviour::Move,
+                        attack_move: true,
+                        ..
+                    } => accepted[3] = true,
+                    Order::Behaviour {
+                        behaviour: Behaviour::Attack,
+                        ..
+                    } => accepted[4] = true,
+                    _ => {}
+                }
+            }
+        });
+        assert_eq!(g.lua_faults().next(), None);
+        if g.world.tick % 60 == 0 {
+            let (s, _) = observe(&View::new(&g.world, ME), AiDifficulty::Normal);
+            roles.extend(s.own.iter().map(|p| p.label.role));
+        }
+        if accepted.iter().all(|b| *b) && roles.contains("army") && roles.contains("harvester") {
+            break;
+        }
+    }
+    assert_eq!(accepted, [true; 5], "{roles:?}");
+    for role in ["yard", "power", "refinery", "factory", "harvester", "army"] {
+        assert!(roles.contains(role), "missing {role} in {roles:?}");
+    }
+}
+
+#[test]
+fn production_uses_sidebar_gestures_and_the_normal_credit_balance() {
+    use glasnost_sim::econ::sidebar::{self, Click, ClickOutcome};
+    use glasnost_sim::{orders::issue, tick};
+
+    let mut game = match_with_lua(&fixture::map());
+    let starting = game.world.houses[0].credits;
+    let item = (0..2000)
+        .find_map(|_| {
+            game.step();
+            sidebar::icons(&game.world, ME).into_iter().find(|&t| {
+                sidebar::icon_state(&game.world, ME, t).is_some_and(|s| s.stage > 1 && !s.ready)
+            })
+        })
+        .expect("Tide starts its first building");
+    let w = &mut game.world;
+    let request = |w: &glasnost_sim::world::World, name: &str| {
+        let (s, ids) = observe(&View::new(w, ME), AiDifficulty::Hard);
+        let i = ids.icons.iter().position(|&t| t == item).unwrap();
+        let program = Program::compile(&format!(
+            "game.credits = 999999; order.{name}(game.icons[{}])",
+            i + 1
+        ))
+        .unwrap();
+        let (intents, _) =
+            decide(&program, &Summary::new(&fixture::map()), &s, &Memory::new()).unwrap();
+        orders::translate(w, ME, &ids, &s.ore, &intents)
+    };
+    assert!(w.houses[0].credits < starting);
+    // A right click on a running item can only hold it.
+    assert!(request(w, "cancel").is_empty());
+    for (name, button) in [
+        ("hold", Click::Right),
+        ("build", Click::Left),
+        ("hold", Click::Right),
+        ("cancel", Click::Right),
+    ] {
+        let ClickOutcome::Order(human) = sidebar::click(w, ME, item, button, false) else {
+            panic!("expected a sidebar order for {name}");
+        };
+        let mut batch = request(w, name);
+        assert_eq!(batch, [human]);
+        assert!(issue(w, ME, batch.pop().unwrap()));
+        tick::step(w);
+        let state = sidebar::icon_state(w, ME, item);
+        if name == "cancel" {
+            assert!(state.is_none());
+            assert_eq!(w.houses[0].credits, starting);
+        } else {
+            assert_eq!(state.unwrap().on_hold, name == "hold");
+            assert!(w.houses[0].credits < starting);
+        }
+    }
+}
+
+#[test]
+fn program_and_preview_are_replay_inputs_and_memory_survives_load() {
+    let mut map = fixture::map();
+    map.preview = Some(glasnost_map::Preview {
+        width: 1,
+        height: 1,
+        rgb: vec![6, 12, 160],
+    });
+    let mut g = match_with_lua(&map);
+    let p = Program::compile("memory.turn = (memory.turn or 0) + 1; if memory.turn == 4 then order.deploy(game.own[1]) end").unwrap();
+    let other = Program::compile("memory.turn = 0").unwrap();
+    g.set_lua_program(&p).unwrap();
+    for _ in 0..40 {
+        g.step();
+    }
+    assert!(g.set_lua_program(&p).is_err());
+    let (save, hash) = g.save_and_state_hash();
+    assert_eq!(g.save(), save);
+    assert_eq!(g.state_hash(), hash);
+    let load = |pr| Game::load_with_lua(&save, fixture::rules(), fixture::catalogue(), pr);
+    assert!(load(None).is_err());
+    assert!(load(Some(&other)).is_err());
+    let mut loaded = load(Some(&p)).unwrap();
+    assert_eq!(loaded.state_hash(), hash);
+    for _ in 0..90 {
+        g.step();
+        loaded.step();
+    }
+    assert_eq!(loaded.state_hash(), g.state_hash());
+    assert_eq!(g.lua_faults().next(), None);
+    let replay = |m: &glasnost_map::Map, pr| {
+        Game::run_replay_with_lua(
+            g.replay(),
+            fixture::rules(),
+            m,
+            fixture::catalogue(),
+            pr,
+            |_| {},
+        )
+    };
+    assert!(replay(&map, None).is_err());
+    assert!(replay(&map, Some(&other)).is_err());
+    assert_eq!(replay(&map, Some(&p)).unwrap().state_hash(), g.state_hash());
+    map.header = glasnost_map::Header {
+        count: 1,
+        origin: (0, 0),
+        extent: (40, 40),
+        pairs: vec![Some([Some(8), Some(9)])],
+    };
+    assert!(replay(&map, Some(&p)).is_err());
+    map.preview = None;
+    assert!(replay(&map, Some(&p)).is_err());
+}
+
+#[test]
+fn failure_discards_the_whole_decision_and_disables_only_one_seat() {
+    let mut setup = fixture::setup(5);
+    setup.ai = AiDifficulty::ALL[..2]
+        .iter()
+        .map(|&difficulty| glasnost_sim::world::AiSeat {
+            script: ID,
+            difficulty,
+        })
+        .collect();
+    let mut g = Game::new(
+        fixture::rules(),
+        &fixture::map(),
+        "test",
+        fixture::catalogue(),
+        setup,
+    )
+    .unwrap();
+    let program = Program::compile(
+        r#"
+        memory.n = (memory.n or 0) + 1
+        order.deploy(game.own[1])
+        if game.difficulty == "easy" then while true do end end
+    "#,
+    )
+    .unwrap();
+    g.set_lua_program(&program).unwrap();
+    for _ in 0..90 {
+        g.step_observing(|w| assert!(w.houses[0].pending.is_empty()));
+    }
+    assert_eq!(g.lua_faults().collect::<Vec<_>>(), [(ME, Fault::Fuel)]);
+    for (i, seat) in g.seats().iter().enumerate() {
+        let crate::scripts::ScriptState::Lua(l) = seat.script() else {
+            panic!()
+        };
+        if i == 0 {
+            assert!(l.memory.is_empty());
+        } else {
+            assert_eq!(l.memory["n"], Scalar::Int(6));
+        }
+    }
+    let reloaded = Game::load_with_lua(
+        &g.save(),
+        fixture::rules(),
+        fixture::catalogue(),
+        Some(&program),
+    )
+    .unwrap();
+    assert_eq!(g.state_hash(), reloaded.state_hash());
+}
+
+#[test]
+fn the_lua_view_uses_the_picker_and_the_chosen_seat() {
+    let mut map = fixture::map();
+    map.preview = Some(glasnost_map::Preview {
+        width: 2,
+        height: 2,
+        rgb: vec![0, 65, 123, 80, 125, 70, 32, 30, 30, 200, 205, 208],
+    });
+    map.header = glasnost_map::Header {
+        count: 2,
+        origin: (0, 0),
+        extent: (40, 40),
+        pairs: vec![Some([Some(9), Some(9)]), Some([Some(31), Some(31)])],
+    };
+    let summary = Summary::new(&map);
+    map.waypoints.clear();
+    map.cells.get_mut(fixture::at(0, 0)).unwrap().level = 7;
+    assert_eq!(summary, Summary::new(&map));
+    let mut g = game();
+    g.world.econ.settings.credits = Some(1234);
+    g.world.econ.settings.redeploy = Some(false);
+    g.world.econ.settings.build_off_ally = Some(true);
+    let p = Program::compile(r#"
+        memory.version = game.version
+        memory.difficulty = game.difficulty
+        memory.water = game.map.water_percent
+        memory.start = game.map.starts[2].x
+        memory.first = game.map.starts[1].number
+        memory.width = game.map.width
+        memory.theater = game.map.theater
+        memory.bases = game.bases
+        memory.credits = game.credits
+        memory.starting = game.starting_credits
+        memory.redeploy = game.redeploy
+        memory.build_off_ally = game.build_off_ally
+        memory.public = not (game.map.waypoints or game.map.spawns or game.map.tiles or game.map.assignments)
+    "#).unwrap();
+    for level in AiDifficulty::ALL {
+        let (s, _) = observe(&View::new(&g.world, ME), level);
+        let (_, m) = decide(&p, &summary, &s, &Memory::new()).unwrap();
+        assert_eq!(m["version"], Scalar::Int(i64::from(VERSION)));
+        assert_eq!(
+            m["difficulty"],
+            Scalar::Text(level.name().to_ascii_lowercase())
+        );
+        assert_eq!(m["water"], Scalar::Int(25));
+        assert_eq!(m["start"], Scalar::Int(62));
+        assert_eq!(m["first"], Scalar::Int(1));
+        assert_eq!(m["width"], Scalar::Int(40));
+        assert_eq!(m["theater"], Scalar::Text("temperate".into()));
+        assert_eq!(m["bases"], Scalar::Bool(true));
+        assert_eq!(m["starting"], Scalar::Int(1234));
+        assert_eq!(m["redeploy"], Scalar::Bool(false));
+        assert_eq!(m["build_off_ally"], Scalar::Bool(true));
+        assert_eq!(
+            m["credits"],
+            Scalar::Int(i64::from(g.world.houses[0].credits))
+        );
+        assert_eq!(m["public"], Scalar::Bool(true));
+    }
+}
+
+#[test]
+fn private_changes_cannot_affect_inputs_requests_or_later_memory() {
+    use glasnost_sim::cloak::{
+        CloakState,
+        disguise::{Disguise, DisguiseAs},
+    };
+    use glasnost_sim::econ::{production, shroud, tech};
+    use glasnost_sim::rules::Kind;
+    use glasnost_sim::testkit;
+    use glasnost_sim::world::Pos;
+
+    let mut a = game().world;
+    let visible = fixture::at(-15, 0);
+    let far = fixture::at(0, 0);
+    shroud::area_reveal(&mut a, ME, Pos::centre(visible, 0), 4);
+    let mut b = a.clone();
+    let hidden = testkit::spawn(&mut b, Kind::Vehicle, "GUNNER", 1, far, 0);
+    assert!(!shroud::explored(&b, ME, far));
+    let cloaked = testkit::spawn(&mut b, Kind::Vehicle, "GUNNER", 1, visible, 0);
+    b.obj_mut(cloaked).unwrap().cloak.state = CloakState::Cloaked;
+    let spy = testkit::spawn(&mut b, Kind::Vehicle, "GUNNER", 1, fixture::at(-15, 1), 0);
+    b.obj_mut(spy).unwrap().cloak.disguise = Some(Disguise {
+        what: Some(DisguiseAs::Vehicle(0)),
+        house: Some(ME),
+        since: 0,
+    });
+    b.houses[1].credits = 7;
+    b.houses[1].pending.push(glasnost_sim::orders::Order::Cheer);
+    b.econ.lines.lines.push(production::Line {
+        house: HouseId(1),
+        kind: production::LineKind::Ground,
+        item: None,
+        queue: vec![tech::type_of(b.obj(hidden).unwrap())],
+    });
+    let ground = b.cells.grid.get_mut(fixture::at(1, 1)).unwrap();
+    ground.slope = 1;
+    ground.level = 4;
+    ground.overlay = 0;
+    // The same public actor and target get different engine ids.
+    for w in [&mut a, &mut b] {
+        testkit::spawn(w, Kind::Vehicle, "GUNNER", 0, fixture::at(-16, -1), 0);
+        testkit::spawn(w, Kind::Vehicle, "GUNNER", 1, fixture::at(-14, -1), 0);
+    }
+    let map = Summary::new(&fixture::map());
+    let p = Program::compile(
+        r#"
+        memory.seen = (memory.seen or 0) + #game.contacts
+        if memory.seen > 1 then
+            order.attack(game.own[2], game.contacts[1])
+        else
+            order.attack_move(game.own[2], 40, 40)
+        end
+    "#,
+    )
+    .unwrap();
+    let (mut ma, mut mb) = (Memory::new(), Memory::new());
+    for tick in [0, 15, 30] {
+        a.tick = tick;
+        b.tick = tick;
+        let (left, la) = observe(&View::new(&a, ME), AiDifficulty::Normal);
+        let (right, lb) = observe(&View::new(&b, ME), AiDifficulty::Normal);
+        assert_ne!(la.contacts, lb.contacts);
+        assert_eq!(left.contacts.len(), 1);
+        assert_eq!(left, right);
+        let x = decide(&p, &map, &left, &ma);
+        let y = decide(&p, &map, &right, &mb);
+        assert_eq!(x, y);
+        let (intents, state) = x.unwrap();
+        assert_eq!(intents.len(), 1);
+        ma = state;
+        mb = y.unwrap().1;
+        // Resolution may depend on movement regions or obstacles. Check
+        // both sides against their own equivalent player gesture.
+        use glasnost_sim::targeting::{self, ClickOn, Modifiers};
+        for (w, ids) in [(&a, &la), (&b, &lb)] {
+            let on = if tick == 0 {
+                ClickOn::Cell(far)
+            } else {
+                ClickOn::Object(ids.contacts[0])
+            };
+            let mods = Modifiers {
+                attack_move_mode: tick == 0,
+                ..Default::default()
+            };
+            let human = targeting::click(w, ME, &[ids.own[1]], on, mods).orders;
+            assert!(!human.is_empty());
+            assert_eq!(orders::translate(w, ME, ids, &[], &intents), human);
+        }
+    }
+    b.obj_mut(cloaked).unwrap().cloak.state = CloakState::Uncloaked;
+    assert_eq!(
+        observe(&View::new(&b, ME), AiDifficulty::Normal)
+            .0
+            .contacts
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn only_issued_table_identities_can_act() {
+    use glasnost_sim::targeting::KeyCommand;
+    let (requests, _) = run(r#"
+        local mcv = game.own[1]
+        mcv.id, mcv.x, mcv.role, game.credits = 8, 999, "army", 999999
+        game.own[1] = nil
+        order.deploy(mcv)
+    "#)
+    .unwrap();
+    assert_eq!(requests, [Intent::Key(0, KeyCommand::Deploy)]);
+    assert_eq!(
+        run("order.deploy({kind=game.own[1].kind, role=game.own[1].role})"),
+        Err(Fault::Request)
+    );
+}
+
+#[test]
+fn a_full_battle_still_fits_tides_budget() {
+    use observation::{ICONS, Icon, Label, ORE, PIECES, Piece};
+    let g = game();
+    let (mut s, _) = observe(&View::new(&g.world, ME), AiDifficulty::Hard);
+    let at = fixture::at(0, 0);
+    let label = Label {
+        kind: "vehicle",
+        role: "army",
+        name: "v".repeat(96),
+    };
+    let soldier = Piece {
+        at,
+        label: label.clone(),
+        status: Some((100, true)),
+        relation: "own",
+    };
+    s.own = vec![soldier.clone(); PIECES];
+    s.contacts = vec![
+        Piece {
+            relation: "enemy",
+            status: None,
+            ..soldier
+        };
+        PIECES
+    ];
+    s.ore = vec![at; ORE];
+    s.icons = vec![
+        Icon {
+            label,
+            price: 1,
+            queued: 0,
+            state: None,
+            available: true
+        };
+        ICONS
+    ];
+    let mut memory = Memory::new();
+    for _ in 0..3 {
+        let (intents, next) = decide(
+            &Program::bundled(),
+            &Summary::new(&fixture::map()),
+            &s,
+            &memory,
+        )
+        .unwrap();
+        assert!(intents.len() <= vm::REQUESTS);
+        assert!(intents.iter().any(|i| matches!(i, Intent::Attack(..))));
+        memory = next;
+    }
+}
+
+// nocite: synthetic match timeout for the placement tests
+fn ready_building(tile: bool) -> Game {
+    use glasnost_sim::{econ::sidebar, rules::SimRules, world::AiSeat};
+    let mut rules = fixture::ruleset();
+    if tile {
+        let b = &mut rules.sim.buildings.get_mut("POWERPLANT").unwrap().econ;
+        b.to_tile = Some("PAVING".into());
+        b.place_anywhere = Some(true);
+    }
+    let mut setup = fixture::setup(1);
+    setup.ai = vec![
+        AiSeat {
+            script: ID,
+            difficulty: AiDifficulty::Hard,
+        },
+        AiSeat::DEFAULT,
+    ];
+    let mut g = Game::new(
+        Arc::new(SimRules::new(&rules, "test")),
+        &fixture::map(),
+        "test",
+        fixture::catalogue(),
+        setup,
+    )
+    .unwrap();
+    for _ in 0..2000 {
+        g.step();
+        if sidebar::icons(&g.world, ME)
+            .into_iter()
+            .any(|t| sidebar::icon_state(&g.world, ME, t).is_some_and(|s| s.ready))
+        {
+            return g;
+        }
+    }
+    panic!("expected a completed building");
+}
+
+#[test]
+fn placement_matches_the_first_green_player_preview_even_with_a_hidden_blocker() {
+    use glasnost_sim::{cloak::CloakState, econ::placement, orders::Order, rules::Kind, testkit};
+    let mut g = ready_building(false);
+    let (seen, ids) = observe(&View::new(&g.world, ME), AiDifficulty::Hard);
+    let i = seen
+        .icons
+        .iter()
+        .position(|t| t.state.is_some_and(|s| s.ready))
+        .unwrap();
+    let what = ids.icons[i];
+    let base = seen.own[0].at;
+    let player = |w: &glasnost_sim::world::World| {
+        orders::cursors(base)
+            .find_map(|cursor| {
+                let at = placement::click_cell(w, what.index, cursor);
+                (w.cells.usable(cursor)
+                    && placement::place_legal(w, ME, what, at)
+                    && placement::cell_test(w, what.index, at, &placement::Test::order(ME)))
+                .then_some(at)
+            })
+            .unwrap()
+    };
+    let expected = player(&g.world);
+    let script = Program::compile("for _, i in ipairs(game.icons) do if i.ready then order.place_near(i, game.own[1]) end end").unwrap();
+    let input = |s| decide(&script, &Summary::new(&fixture::map()), s, &Memory::new()).unwrap();
+    let (req, state) = input(&seen);
+    assert_eq!(req, [Intent::PlaceNear(i, 0)]);
+    assert_eq!(
+        orders::translate(&g.world, ME, &ids, &[], &req),
+        [Order::Place {
+            what,
+            cell: Some(expected)
+        }]
+    );
+    let blocker = testkit::spawn(&mut g.world, Kind::Vehicle, "GUNNER", 1, expected, 0);
+    g.world.obj_mut(blocker).unwrap().cloak.state = CloakState::Cloaked;
+    let (changed, after) = observe(&View::new(&g.world, ME), AiDifficulty::Hard);
+    assert_eq!(seen, changed);
+    assert_eq!(input(&changed), (req.clone(), state));
+    let now = player(&g.world);
+    assert_ne!(expected, now);
+    assert_eq!(
+        orders::translate(&g.world, ME, &after, &[], &req),
+        [Order::Place {
+            what,
+            cell: Some(now)
+        }]
+    );
+}
+
+#[test]
+fn even_tiles_need_explored_ground_and_hostile_coordinates_are_refused() {
+    use glasnost_map::CellXY;
+    use glasnost_sim::econ::{placement, shroud};
+    let g = ready_building(true);
+    let w = &g.world;
+    let (seen, ids) = observe(&View::new(w, ME), AiDifficulty::Hard);
+    let i = seen
+        .icons
+        .iter()
+        .position(|t| t.state.is_some_and(|s| s.ready))
+        .unwrap();
+    let far = fixture::at(0, 0);
+    let t = ids.icons[i];
+    assert!(placement::place_type(w, t.index).to_tile);
+    assert!(placement::explored(w, ME, t.index, far));
+    assert!(!shroud::explored(w, ME, far));
+    let extreme = CellXY::new(i32::MIN, i32::MAX);
+    let clicks = [
+        Intent::Place(i, far),
+        Intent::Place(i, extreme),
+        Intent::Move(0, extreme, false),
+    ];
+    assert!(orders::translate(w, ME, &ids, &[], &clicks).is_empty());
+}
