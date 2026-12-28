@@ -759,6 +759,21 @@ fn refuse(w: &mut World, id: ObjectId) {
     });
 }
 
+/// Clears any active heading point and its reservation without altering
+/// `o.path.steps` (used by `path::compute` before re-running a fresh search
+/// for a yield refuge that `assign_destination` already previewed via `take`).
+pub(crate) fn clear_heading_point(w: &mut World, id: ObjectId) {
+    if let Some(old) = state(w, id).and_then(|h| h.point) {
+        unmark(w, id, old);
+    }
+    with(w, id, |s| s.point = None);
+    if let Some(pos) = w.obj(id).map(|o| o.pos)
+        && state(w, id).is_some_and(|h| h.claims.is_empty())
+    {
+        mark(w, id, pos);
+    }
+}
+
 /// The path update that precedes a heading-point choice (claims 5, 7 and
 /// 15): with no stored step and an order-level destination, the completion
 /// in its cell, else a fresh search when the retry delay allows it. A failed
@@ -905,12 +920,13 @@ fn fresh_search(w: &mut World, id: ObjectId) -> Search {
         ob.dest = Some(Target::Cell(k.cell()));
     }
     let res = search_dest(w, id, t);
-    if kept.is_some() {
-        let cleared = w.obj(id).is_none_or(|o| o.dest.is_none());
-        if let Some(ob) = w.obj_mut(id) {
-            ob.dest = None;
-        }
-        if cleared {
+    if let Some(k) = kept {
+        let cur = w.obj(id).and_then(|o| o.dest);
+        if cur.is_some() && state(w, id).is_some_and(|h| h.retained == Some(k)) {
+            if let Some(ob) = w.obj_mut(id) {
+                ob.dest = None;
+            }
+        } else if cur.is_none() {
             with(w, id, |h| h.retained = None);
         }
     }
@@ -1010,8 +1026,8 @@ fn step_check(w: &mut World, id: ObjectId, repeated: bool) -> Choice {
             // replacing the heading point when the paths cross.
             if !r.quirks.crossing_tracks_unchecked {
                 if drive::clearance::hover_blocker(w, &o, cell).is_some() {
-                    drive::clearance::wait_for_clearance(w, id);
-                    let gave_up = w.obj(id).is_none_or(|o| o.dest.is_none());
+                    wait_for_clearance(w, id);
+                    let gave_up = destination_point(w, id).is_none();
                     return refused(w, gave_up);
                 }
                 if take_crate(w) {
@@ -1059,6 +1075,22 @@ fn step_check(w: &mut World, id: ObjectId, repeated: bool) -> Choice {
                 // spec: S-0503 table T1 (repeated check, blocked: it gives up the move, its destination cleared)
                 drive::give_up(w, id);
                 return refused(w, true);
+            }
+            // design: C7-P4 stalled blockers (mirror drive.rs: a step blocked by
+            // a unit with a destination, such as S-0212 claim 27's close case,
+            // starts the blockage timer so head-on hover deadlocks can yield).
+            let tick = w.tick;
+            let (layer, _) = occupancy::layers_for(w, cell, reference);
+            if !r.quirks.path_through_stalled_blockers
+                && w.cells.list(cell, layer).iter().any(|&b| {
+                    b != id
+                        && w.obj(b).is_some_and(|x| {
+                            matches!(x.kind, Kind::Vehicle | Kind::Infantry) && x.dest.is_some()
+                        })
+                })
+                && let Some(ob) = w.obj_mut(id)
+            {
+                ob.path.blocked_since.get_or_insert(tick);
             }
             search_and_recheck(w, id)
         }
@@ -1201,6 +1233,43 @@ fn contact_here(w: &World, id: ObjectId) -> bool {
     }
 }
 
+/// Runs `drive::clearance::wait_for_clearance` while lending a retained *D*
+/// (S-0503 claim 16) when `o.dest` is `None`, mirroring [`fresh_search`].
+fn wait_for_clearance(w: &mut World, id: ObjectId) {
+    let kept = w
+        .obj(id)
+        .filter(|o| o.dest.is_none())
+        .and_then(|o| o.hover.as_ref())
+        .and_then(|h| h.retained);
+    if let Some(k) = kept
+        && let Some(ob) = w.obj_mut(id)
+    {
+        ob.dest = Some(Target::Cell(k.cell()));
+    }
+    drive::clearance::wait_for_clearance(w, id);
+    if let Some(k) = kept {
+        let cur = w.obj(id).and_then(|o| o.dest);
+        // Only restore `dest = None` if `wait_for_clearance` did not replace
+        // `dest` with a yield refuge (C7-P5, which clears `h.retained`); if it
+        // cleared `dest`, drop `retained`.
+        if cur.is_some() && state(w, id).is_some_and(|h| h.retained == Some(k)) {
+            if let Some(ob) = w.obj_mut(id) {
+                ob.dest = None;
+            }
+        } else if cur.is_none() {
+            with(w, id, |h| {
+                h.retained = None;
+                h.held = None;
+            });
+        }
+    } else if w.obj(id).is_none_or(|o| o.dest.is_none()) {
+        with(w, id, |h| {
+            h.retained = None;
+            h.held = None;
+        });
+    }
+}
+
 /// Travels `d` leptons along the movement heading (claim 6, F4).
 fn travel(w: &mut World, id: ObjectId, d: i32) {
     let t = w.tick;
@@ -1225,11 +1294,75 @@ fn travel(w: &mut World, id: ObjectId, d: i32) {
     if !r.quirks.crossing_tracks_unchecked
         && drive::clearance::hover_step(w, &o, Pos::new(x, y, o.pos.z)).is_some()
     {
-        with(w, id, |s| {
-            s.phi = F64::ZERO;
-            s.throttle = F64::ZERO;
-        });
-        return;
+        if let Some(p) = h.point {
+            if drive::clearance::hover_step(w, &o, p).is_some() {
+                // design: C7-P7, S-0503 claims 5, 12 and 13. The committed
+                // leg itself is blocked: drop the heading point, restore the
+                // between-steps claim on our own cell, put the unconsumed
+                // step back if we have not crossed into `p.cell()`, and wait
+                // for clearance / re-path instead of freezing in place.
+                unmark(w, id, p);
+                with(w, id, |s| {
+                    s.point = None;
+                    s.between = true;
+                    s.phi = F64::ZERO;
+                    s.throttle = F64::ZERO;
+                    s.rho = F64::ZERO;
+                });
+                mark(w, id, o.pos);
+                if destination_point(w, id).is_some() {
+                    let here = o.pos.cell();
+                    let target = p.cell();
+                    if here != target {
+                        let step = crate::regions::STEPS
+                            .iter()
+                            .position(|&(dx, dy)| {
+                                dx == target.x - here.x && dy == target.y - here.y
+                            })
+                            .map(|d| d as u8);
+                        if let Some(ob) = w.obj_mut(id) {
+                            match step {
+                                Some(dir) => {
+                                    ob.path.steps.insert(0, dir);
+                                    ob.path.steps.truncate(crate::path::STORED);
+                                }
+                                None => ob.path.steps.clear(),
+                            }
+                        }
+                    }
+                    wait_for_clearance(w, id);
+                    // Clean up any heading point a yield refuge may have
+                    // assigned when `blockage_delay <= 0` (C7-P5 / C7-P7).
+                    refuse(w, id);
+                } else if let Some(ob) = w.obj_mut(id) {
+                    ob.path.steps.clear();
+                    ob.path.blocked_since = None;
+                }
+                return;
+            }
+            let beta = direction(
+                i64::from(p.x - o.pos.x),
+                i64::from(p.y - o.pos.y),
+                r.quirks.table_direction,
+            );
+            // design: C7-P7. When the direct leg to `p` is clear, brake
+            // sideways drift while `eta` finishes turning onto `beta`. Once
+            // aligned (`eta == beta`), fall through along the verified leg
+            // so stride aliasing between `d` and `HOVER_STRIDE` cannot freeze.
+            if eta != beta {
+                with(w, id, |s| {
+                    s.phi = F64::ZERO;
+                    s.throttle = F64::ZERO;
+                });
+                return;
+            }
+        } else {
+            with(w, id, |s| {
+                s.phi = F64::ZERO;
+                s.throttle = F64::ZERO;
+            });
+            return;
+        }
     }
     if h.between && h.point.is_some() {
         // spec: S-0503 claim 13 (the positive advance with a heading point ends the between-steps state: the flag at the actual position is cleared before the position moves, even if it stays in that cell)

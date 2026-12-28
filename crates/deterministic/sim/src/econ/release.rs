@@ -737,6 +737,48 @@ fn naval_row(w: &mut World, k: ObjectId, unit: ObjectId) -> Outcome {
     let c = w.reference_point(k);
     let cc = c.cell();
     let goal = rally(w, k);
+    let unit_rules = w
+        .obj(unit)
+        .and_then(|u| w.rules().unit(u.kind, u.type_index))
+        .cloned();
+    // design: C7-P7, S-0404 claim 13 and S-0212 claim 4. Keep water-only
+    // units in the water body the naval yard stands on, rather than
+    // spawning them across land into a disconnected pond with no dock.
+    let yard_water = if !w.rules().quirks.unchecked_unit_placement
+        && let Some(u) = unit_rules.as_ref().filter(|u| crate::naval::water_only(u))
+    {
+        crate::regions::ensure(w);
+        // design: C7-P7, S-0211 claim 12. Query the water reach region matching
+        // `passability::suitable_surface` even when a ship omits `MovementZone`
+        // (default Normal) or uses an Amphibious zone that merges land and water.
+        let water_zone = if u.zone == glasnost_rules::sim::MovementZone::WaterBeach {
+            glasnost_rules::sim::MovementZone::WaterBeach
+        } else {
+            glasnost_rules::sim::MovementZone::Water
+        };
+        let mut regs: Vec<u32> = w
+            .obj(k)
+            .map(|b| super::placement::foundation_cells(w, b.type_index, b.pos.cell()))
+            .into_iter()
+            .flatten()
+            .filter_map(|fc| match crate::regions::reach_in(w, fc, water_zone) {
+                crate::regions::Reach::Region(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        regs.sort_unstable();
+        regs.dedup();
+        (!regs.is_empty()).then_some((water_zone, regs))
+    } else {
+        None
+    };
+    let same_water = |w: &World, cell: CellXY| match yard_water.as_ref() {
+        None => true,
+        Some((zone, regs)) => matches!(
+            crate::regions::reach_in(w, cell, *zone),
+            crate::regions::Reach::Region(r) if regs.contains(&r)
+        ),
+    };
     let mut exit = None;
     if let Some(t) = goal {
         let r = point(w, t);
@@ -765,15 +807,13 @@ fn naval_row(w: &mut World, k: ObjectId, unit: ObjectId) -> Outcome {
             && !holds_object(w, cell)
             && w.cells.usable(cell)
             && crate::passability::ground_placement_ok(w, unit, cell)
+            && same_water(w, cell)
         {
             exit = Some(cell);
         }
     }
     if exit.is_none() {
-        let class = w
-            .obj(unit)
-            .and_then(|u| w.rules().unit(u.kind, u.type_index))
-            .and_then(|u| u.class);
+        let class = unit_rules.as_ref().and_then(|u| u.class);
         crate::regions::ensure(w);
         // spec: S-0404 claim 13 (otherwise the nearby-cell search of S-0212 claim 25 around c's cell for the unit's movement kind)
         // design: C7-P7. Filter during the ring search so an unsuitable
@@ -782,7 +822,7 @@ fn naval_row(w: &mut World, k: ObjectId, unit: ObjectId) -> Outcome {
             w,
             cc,
             crate::path::NearbyUse::Scatter { class, deck: false },
-            Some(&|w, c| crate::passability::ground_placement_ok(w, unit, c)),
+            Some(&|w, c| crate::passability::ground_placement_ok(w, unit, c) && same_water(w, c)),
         );
     }
     let Some(exit) = exit else {

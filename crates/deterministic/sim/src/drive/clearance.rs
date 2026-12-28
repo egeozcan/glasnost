@@ -224,16 +224,31 @@ pub(crate) fn check_exits(w: &World, id: ObjectId, from: CellXY, mode: crate::pa
     if o.pos.cell() != from {
         return false;
     }
-    // design: C7-P7. Check the first step from the current cell.
+    // design: C7-P7. Check the first step from the current cell. Hovers can
+    // stop off centre and are also blocked by stationary drive/ship vehicles,
+    // and an off-centre hover two cells away can obstruct a neighbour step.
     // spec: S-0208 table P, S-0212 Terms and claim 22 (eight neighbours)
-    o.walk.is_some()
-        || (o.kind == Kind::Vehicle
-            && (0..8).any(|d| {
-                w.cells.list(neighbour(from, d), o.layer).iter().any(|&p| {
-                    w.obj(p)
+    if o.walk.is_some() || o.hover.is_some() {
+        return true;
+    }
+    if !non_train_vehicle(w, o) {
+        return false;
+    }
+    // design: C7-P7. A standing off-centre hover two cells away can lie
+    // within 2 * VEHICLE leptons of a neighbour cell's centre.
+    // spec: S-0204 claim 3 (256 leptons a cell), S-0503 claim 7
+    const EXIT_SCAN: i32 = 2;
+    let side = i32::from(w.cells.footprint().coordinate_side());
+    let xs = (from.x - EXIT_SCAN).max(0)..=(from.x + EXIT_SCAN).min(side - 1);
+    let ys = (from.y - EXIT_SCAN).max(0)..=(from.y + EXIT_SCAN).min(side - 1);
+    ys.flat_map(move |y| xs.clone().map(move |x| CellXY::new(x, y)))
+        .any(|c| {
+            w.cells.list(c, o.layer).iter().any(|&p| {
+                p != id
+                    && w.obj(p)
                         .is_some_and(|b| b.walk.is_some() || b.hover.is_some())
-                })
-            }))
+            })
+        })
 }
 
 /// A detour may start with a straight step even when a longer curve
@@ -248,18 +263,29 @@ pub(crate) fn blocked_detour(
 ) -> bool {
     let Some(o) = w.obj(id) else { return false };
     if from != o.pos.cell() {
-        return o.kind == Kind::Vehicle && corner_blocked(w, o, from, next, layer);
+        return non_train_vehicle(w, o)
+            && (corner_blocked(w, o, from, next, layer) || centre_blocked(w, o, next, layer));
     }
     if o.walk.is_some() {
         crate::walk::no_clear_approach(w, id, next, layer)
     } else if o.hover.is_some() {
         hover_blocker(w, o, next).is_some()
     } else {
-        o.drive.is_some()
-            && w.rules()
-                .unit(o.kind, o.type_index)
-                .is_some_and(|u| !u.train)
-            && blocker(w, id, d, None).is_some()
+        o.drive.is_some() && non_train_vehicle(w, o) && blocker(w, id, d, None).is_some()
+    }
+}
+
+fn non_train_vehicle(w: &World, o: &Object) -> bool {
+    o.kind == Kind::Vehicle
+        && w.rules()
+            .unit(o.kind, o.type_index)
+            .is_some_and(|u| !u.train)
+}
+
+fn enter_target(o: &Object) -> Option<ObjectId> {
+    match (o.beh.seen(), o.dest) {
+        (Some(Behaviour::Enter), Some(Target::Object(target))) => Some(target),
+        _ => None,
     }
 }
 
@@ -270,17 +296,61 @@ fn corner_blocked(w: &World, o: &Object, a: CellXY, b: CellXY, layer: Layer) -> 
     if a.x == b.x || a.y == b.y {
         return false;
     }
+    let entering = enter_target(o);
     // spec: S-0204 claim 3, S-0208 table P, S-0210 claims 1 and 2.
     let corner = (a.x.max(b.x) * 256, a.y.max(b.y) * 256);
     for cell in [CellXY::new(a.x, b.y), CellXY::new(b.x, a.y)] {
         for &peer in w.cells.list(cell, layer) {
+            if Some(peer) == entering {
+                continue;
+            }
             let Some(p) = w.obj(peer) else { continue };
-            if (p.walk.is_none() && p.hover.is_none()) || p.dest.is_some() || p.id == o.id {
+            let standing =
+                p.walk.is_some() || p.hover.is_some() || (o.hover.is_some() && p.drive.is_some());
+            if !standing || p.dest.is_some() || p.id == o.id {
                 continue;
             }
             let gap = VEHICLE + if p.walk.is_some() { WALKER } else { VEHICLE };
             let dx = p.pos.x.abs_diff(corner.0);
             let dy = p.pos.y.abs_diff(corner.1);
+            if dx < gap
+                && dy < gap
+                && dx * dx + dy * dy < gap * gap
+                && !(occupancy::is_crusher(w, o.id) && occupancy::crushable_by(w, o.id, peer))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// design: C7-P7. A standing off-centre hover or walker in a neighbour of
+// `cell` can lie within clearance of `cell`'s centre itself, obstructing
+// every approach into `cell` (straight and diagonal alike).
+pub(crate) fn cell_centre_blocked(w: &World, id: ObjectId, cell: CellXY, layer: Layer) -> bool {
+    let Some(o) = w.obj(id) else { return false };
+    non_train_vehicle(w, o) && centre_blocked(w, o, cell, layer)
+}
+
+fn centre_blocked(w: &World, o: &Object, cell: CellXY, layer: Layer) -> bool {
+    let entering = enter_target(o);
+    let centre = Pos::centre(cell, 0);
+    // spec: S-0212 Terms (eight compass neighbours around a cell).
+    for d in 0..8 {
+        for &peer in w.cells.list(neighbour(cell, d), layer) {
+            if Some(peer) == entering {
+                continue;
+            }
+            let Some(p) = w.obj(peer) else { continue };
+            let standing =
+                p.walk.is_some() || p.hover.is_some() || (o.hover.is_some() && p.drive.is_some());
+            if !standing || p.dest.is_some() || p.id == o.id {
+                continue;
+            }
+            let gap = VEHICLE + if p.walk.is_some() { WALKER } else { VEHICLE };
+            let dx = p.pos.x.abs_diff(centre.x);
+            let dy = p.pos.y.abs_diff(centre.y);
             if dx < gap
                 && dy < gap
                 && dx * dx + dy * dy < gap * gap
@@ -376,10 +446,7 @@ fn peers<'a>(
     first: CellXY,
 ) -> impl Iterator<Item = &'a Object> + Clone + 'a {
     let crusher = o.kind != Kind::Infantry && occupancy::is_crusher(w, o.id);
-    let enter_target = match (o.beh.seen(), o.dest) {
-        (Some(Behaviour::Enter), Some(Target::Object(target))) => Some(target),
-        _ => None,
-    };
+    let enter_target = enter_target(o);
     let side = i32::from(w.cells.footprint().coordinate_side());
     let xs = (first.x - REACH).max(0)..=(first.x + REACH).min(side - 1);
     let ys = (first.y - REACH).max(0)..=(first.y + REACH).min(side - 1);

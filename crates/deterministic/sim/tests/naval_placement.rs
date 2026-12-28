@@ -171,3 +171,107 @@ fn a_ground_factory_cannot_release_a_ship() {
     assert_eq!(release::release(&mut w, yard, id), Outcome::Failed);
     assert!(!w.obj(id).unwrap().on_map);
 }
+
+// spec: S-0404 claim 13 and S-0212 claim 4.
+// design: C7-P7. A naval yard on one water body must not launch a ship across
+// land into a disconnected pond that has no dock, whether via its rally exit
+// or via the scatter fallback.
+#[test]
+fn a_naval_yard_never_launches_a_ship_into_a_disconnected_pond() {
+    use glasnost_sim::save;
+
+    let setup = |layer: Layers, block_basin_exit: bool| {
+        let mut r = ships(layer);
+        r.sim.land_types.entry(LandType::Clear).or_default().float =
+            Some(glasnost_rules::sim::Decimal("0".into()));
+        let mut w = game(&r);
+        let yard = building(&mut w, "NAVALDOCK", 0, 0, 0);
+        let tl = w.obj(yard).unwrap().pos.cell();
+        // Basin A: the 2x2 yard foundation plus one open water cell to the west.
+        let basin_exit = CellXY::new(tl.x - 1, tl.y);
+        for dx in 0..2 {
+            for dy in 0..2 {
+                let c = CellXY::new(tl.x + dx, tl.y + dy);
+                w.cells.grid.get_mut(c).unwrap().land = land::WATER;
+                glasnost_sim::regions::cell_changed(&mut w, c);
+            }
+        }
+        w.cells.grid.get_mut(basin_exit).unwrap().land = land::WATER;
+        glasnost_sim::regions::cell_changed(&mut w, basin_exit);
+        // Pond B: separated from basin A by a 1-cell land strip to the east,
+        // right where a rally exit or scatter ring would otherwise look first.
+        let mut pond = Vec::new();
+        for dx in 3..=5 {
+            for dy in -1..=2 {
+                let c = CellXY::new(tl.x + dx, tl.y + dy);
+                w.cells.grid.get_mut(c).unwrap().land = land::WATER;
+                glasnost_sim::regions::cell_changed(&mut w, c);
+                pond.push(c);
+            }
+        }
+        w.obj_mut(yard).unwrap().guard_spot = Some(Target::Cell(CellXY::new(tl.x + 4, tl.y + 1)));
+        if block_basin_exit {
+            w.cells.occ_mut(basin_exit, Layer::Ground).unwrap().vehicles = 1;
+        }
+        let boat = t(&w, Kind::Vehicle, "BOAT");
+        let id = objects::create(&mut w, Kind::Vehicle, boat.index, Some(HouseId(0)));
+        (w, yard, id, basin_exit, pond)
+    };
+
+    // With one open cell in basin A, PLAY_FIXES launches into basin A (never pond B).
+    let (mut w, yard, id, basin_exit, pond) = setup(Layers::PLAY_FIXES, false);
+    let mut loaded = save::load(&save::save(&w), w.rules_arc(), w.catalogue_arc()).unwrap();
+    assert_eq!(save::state_hash(&w), save::state_hash(&loaded));
+    for world in [&mut w, &mut loaded] {
+        assert_eq!(release::release(world, yard, id), Outcome::Released);
+        let at = world.obj(id).unwrap().pos.cell();
+        assert_eq!(at, basin_exit);
+        assert!(!pond.contains(&at));
+    }
+    assert_eq!(save::state_hash(&w), save::state_hash(&loaded));
+
+    // When basin A has no free water cell left, PLAY_FIXES fails instead of
+    // spawning across land into pond B, while REFERENCE keeps S-0404's fallback.
+    for (layer, want) in [
+        (Layers::PLAY_FIXES, Outcome::Failed),
+        (Layers::REFERENCE, Outcome::Released),
+    ] {
+        let (mut w, yard, id, _, pond) = setup(layer, true);
+        assert_eq!(release::release(&mut w, yard, id), want);
+        if want == Outcome::Released {
+            assert!(pond.contains(&w.obj(id).unwrap().pos.cell()));
+        } else {
+            assert!(!w.obj(id).unwrap().on_map);
+        }
+    }
+
+    // Even when a water-only ship specifies Normal or Amphibious as its
+    // MovementZone, PLAY_FIXES still keeps it in the dock's water region.
+    for zone in [MovementZone::Normal, MovementZone::Amphibious] {
+        let mut r = ships(Layers::PLAY_FIXES);
+        r.sim.land_types.entry(LandType::Clear).or_default().float =
+            Some(glasnost_rules::sim::Decimal("0".into()));
+        r.sim.vehicles.get_mut("BOAT").unwrap().movement_zone = Some(zone);
+        let mut w = game(&r);
+        let yard = building(&mut w, "NAVALDOCK", 0, 0, 0);
+        let tl = w.obj(yard).unwrap().pos.cell();
+        for dx in 0..2 {
+            for dy in 0..2 {
+                let c = CellXY::new(tl.x + dx, tl.y + dy);
+                w.cells.grid.get_mut(c).unwrap().land = land::WATER;
+                glasnost_sim::regions::cell_changed(&mut w, c);
+            }
+        }
+        for dx in 3..=5 {
+            for dy in -1..=2 {
+                let c = CellXY::new(tl.x + dx, tl.y + dy);
+                w.cells.grid.get_mut(c).unwrap().land = land::WATER;
+                glasnost_sim::regions::cell_changed(&mut w, c);
+            }
+        }
+        let boat = t(&w, Kind::Vehicle, "BOAT");
+        let id = objects::create(&mut w, Kind::Vehicle, boat.index, Some(HouseId(0)));
+        assert_eq!(release::release(&mut w, yard, id), Outcome::Failed);
+        assert!(!w.obj(id).unwrap().on_map);
+    }
+}
