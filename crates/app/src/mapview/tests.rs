@@ -2497,6 +2497,52 @@ fn a_maps_ore_reads_every_body_of_its_run() {
     let image = &b.scene.images[bodies[0].image as usize];
     assert_eq!(image.width(), 111 - 98);
     assert_eq!(image.pixels()[0], 4);
+
+    // spec: S-0112 claims 4, 10. Changing the resource to image 2
+    // moves the flat run to 27. The same cell now draws 27 + 9 = 36,
+    // even though the map still stores 102 and the pack still says 1.
+    import
+        .arts
+        .insert((Kind::Overlays, 36), art_of("OV36", "ov36.shp"));
+    let mut files = crate::game::RuleFiles::default();
+    files
+        .push(
+            "ore.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{"tiberiums":{"RUBIES":{"image":2}}}}"#.into(),
+        )
+        .unwrap();
+    let resolved = files
+        .resolve_import(
+            &mut import,
+            glasnost_rules::layers::Layers::REFERENCE,
+            Default::default(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        resolved.ruleset.sim.tiberiums["RUBIES"].image_run,
+        Some([27, 12, 8])
+    );
+    let wanted = super::build::wanted_files(&map, &map.cells, &import, &catalogue, &|_| true);
+    assert!(wanted.contains(&ov(36)));
+    assert!(!wanted.contains(&ov(111)));
+    assets.insert(b"ov36.shp", shp((40, 10), 24, (21, 2), (4, 4)));
+    import.tree = resolved.tree;
+    let patched = build(
+        &map,
+        &import,
+        &catalogue,
+        &palettes,
+        &assets,
+        &Options::default(),
+    );
+    let body = items_of(&patched, "overlay")
+        .into_iter()
+        .find(|i| i.paint != Paint::Shadow)
+        .unwrap();
+    let image = &patched.scene.images[body.image as usize];
+    assert_eq!(image.width(), 21);
+    assert_eq!(image.pixels()[0], 4);
 }
 
 /// A crate placed during play is drawn, though a skirmish map's own crates

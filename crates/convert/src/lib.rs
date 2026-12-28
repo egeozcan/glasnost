@@ -181,6 +181,9 @@ pub struct Import {
     /// gameplay name used for map placements and type lookups.
     art_sources: BTreeMap<(kinds::Kind, usize), ArtSource>,
     legacy_sources: LegacySources,
+    /// Resource sprite runs in gameplay registration order for a custom
+    /// game. With no rules files the viewer uses the imported INI history.
+    pub resource_runs: Option<Vec<Option<[i32; 3]>>>,
     /// The art database as read, for the art keys the renderer reads.
     pub art_file: Option<InputFile>,
     /// Cached parse of `art_file` under default INI quirks, reused by
@@ -960,6 +963,7 @@ fn prepare(
         arts: Default::default(),
         art_sources: Default::default(),
         legacy_sources: Default::default(),
+        resource_runs: None,
         art_file,
         art_doc,
         turret_tables,

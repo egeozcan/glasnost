@@ -145,6 +145,19 @@ impl File {
                             "only quirks belong in globals. Use sim.general for game settings",
                         ));
                     }
+                    // spec: S-0010 claim 4, S-0518 claim 16. The schema
+                    // retains these names for older rulesets, but only
+                    // the importer reads them, before our first layer.
+                    if let Some(quirks) = m.value.get("quirks") {
+                        for key in ["role_one_past_end", "prism_modifier_reread_scale"] {
+                            if let Some(value) = quirks.get(key) {
+                                return Err(error(
+                                    value.span,
+                                    &format!("globals.quirks.{key} affects import only"),
+                                ));
+                            }
+                        }
+                    }
                 }
                 _ => {
                     return Err(error(
@@ -299,9 +312,44 @@ impl RuleFiles {
         }
         let resolved =
             glasnost_rules::finish_ruleset(resolver, options).map_err(|e| self.diagnostic(e))?;
+        // spec: S-0004. A sides array replaces the whole list. Validate
+        // the surviving list against all countries, including later adds.
+        let rules = &resolved.ruleset;
+        if let Some((file, sides)) = files
+            .iter()
+            .rev()
+            .find_map(|file| Some((file, file.patch.get("sides")?)))
+        {
+            let countries = rules.types.get("countries");
+            for side in &rules.sides {
+                for id in &side.members {
+                    if !countries.is_some_and(|c| c.contains_key(id)) {
+                        return Err(file.error(
+                            sides.span,
+                            format!("side {:?}: unknown country {id:?}", side.name),
+                        ));
+                    }
+                }
+            }
+        }
+        // spec: S-0009 Constants (no-overlay value), S-0112 Terms.
+        // Bound both the sprite preload range and the simulation's sums.
+        for (id, t) in &rules.sim.tiberiums {
+            if let Some([p, f, s]) = t.image_run
+                && (p < 0
+                    || f <= 0
+                    || s < 0
+                    || i64::from(p) + i64::from(f) + i64::from(s)
+                        > i64::from(glasnost_map::NO_OVERLAY))
+            {
+                return Err(self.diagnostic_text(&format!(
+                    "sim.tiberiums.{id}.image_run needs a positive flat length and overlay positions within 0..=254"
+                )));
+            }
+        }
         // spec: S-0201 claim 7, S-0412. Check only settings the player
         // supplied and kept. Leave the handling of pack defaults intact.
-        let g = &resolved.ruleset.sim.general;
+        let g = &rules.sim.general;
         for (field, invalid, expected) in [
             (
                 "sim.general.lobby_game_speed",
@@ -355,7 +403,12 @@ impl RuleFiles {
         self.diagnostic_text(short.trim())
     }
 
-    fn diagnostic_text(&self, message: &str) -> String {
+    /// Include the active basenames when a constraint involves several
+    /// layers, such as a minimum and default set in different files.
+    pub fn diagnostic_text(&self, message: &str) -> String {
+        if self.is_empty() {
+            return message.to_owned();
+        }
         let names = self
             .active()
             .iter()

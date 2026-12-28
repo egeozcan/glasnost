@@ -122,6 +122,17 @@ fn bind(import: &mut Import, rules: &Ruleset, aliases: &Aliases) -> Result<(), S
             .registries
             .get(kind.key())
             .map_or(&[][..], Vec::as_slice);
+        // spec: S-0112 claims 4, 10 and 12. The pack's Image history
+        // doesn't include player edits. Preload and draw the same runs
+        // as the simulation, including a cleared run or a copied type.
+        if kind == Kind::Tiberiums {
+            import.resource_runs = Some(
+                names
+                    .iter()
+                    .map(|id| rules.sim.tiberiums.get(id).and_then(|t| t.image_run))
+                    .collect(),
+            );
+        }
         let keys = crate::emit::type_keys(reg);
         if names == keys && !aliases.contains_key(&kind) {
             continue;

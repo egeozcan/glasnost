@@ -351,6 +351,19 @@ fn broken_projectile_and_death_weapon_links_are_errors() {
 
 #[test]
 fn validate_explicit_starting_forces_and_country_lists() {
+    // spec: S-0004. A side can use a country added by a later file.
+    let north = r#"{"schema":1,"mode":"patch","sides":[{"name":"North","members":["Frost"]}]}"#;
+    let frost = r#"{"schema":1,"mode":"patch","sim":{"countries":{"Frost":{"$new":true}}}}"#;
+    assert!(apply(&[north, frost]).is_ok());
+    let typo = north.replace("Frost", "Frots");
+    let Err(err) = apply(&[&typo, frost]) else {
+        panic!("misspelled side member was accepted")
+    };
+    assert!(
+        err.contains("file0.jsonc") && err.contains("North") && err.contains("Frots"),
+        "{err}"
+    );
+    assert!(apply(&[&typo, frost, north]).is_ok());
     for fields in [
         r#""general":{"base_unit":["Missing"]}"#,
         r#""infantry":{"Scout":{"owner":["Missing"]}}"#,
@@ -523,6 +536,22 @@ fn reject_invalid_and_ineffective_edits_without_falling_back() {
         (
             r#"{"schema":1,"mode":"patch","globals":{"quirks":{"invented":true}}}"#,
             "invented",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","globals":{"quirks":{"role_one_past_end":false}}}"#,
+            "import only",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","globals":{"quirks":{"prism_modifier_reread_scale":false}}}"#,
+            "import only",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"tiberiums":{"Ore":{"$new":true,"image_run":[248,12,8]}}}}"#,
+            "image_run",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"tiberiums":{"Ore":{"$new":true,"image_run":[1,2147483647,0]}}}}"#,
+            "image_run",
         ),
         (r#"{"schema":1,"mode":"patch","types":{}}"#, "section"),
     ] {

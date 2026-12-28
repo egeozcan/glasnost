@@ -744,6 +744,15 @@ fn user_rules_errors_keep_the_install_closed() {
         ),
     ] {
         let mut rules = crate::game::RuleFiles::default();
+        if reason == "max_money" {
+            rules
+                .push(
+                    "private/start.jsonc",
+                    r#"{"schema":1,"mode":"patch","sim":{"general":{"economy":{"money":13500}}}}"#
+                        .into(),
+                )
+                .unwrap();
+        }
         rules
             .push(
                 "input.jsonc",
@@ -757,6 +766,14 @@ fn user_rules_errors_keep_the_install_closed() {
         }
         assert!(c.install.is_none() && c.session.is_none());
         assert!(c.status.contains(reason), "{}", c.status);
+        assert!(c.status.contains("input.jsonc"), "{}", c.status);
+        if reason == "max_money" {
+            assert!(
+                c.status.contains("start.jsonc") && !c.status.contains("private"),
+                "{}",
+                c.status
+            );
+        }
     }
 }
 

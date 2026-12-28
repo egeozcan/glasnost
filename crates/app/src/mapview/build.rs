@@ -1019,9 +1019,15 @@ pub(crate) fn wanted_files_with_art(
     out
 }
 
-/// Each tiberium's image run, in tiberium list order, from the image
-/// numbers its rules layers gave (S-0112 claim 10).
+/// Each tiberium's image run, in registration order. A custom game
+/// already resolved the runs when applying its layers (S-0112 claim 10).
 fn tiberium_runs(import: &Import) -> Vec<Option<Run>> {
+    if let Some(runs) = &import.resource_runs {
+        return runs
+            .iter()
+            .map(|run| run.map(|[p, f, s]| Run { p, f, s }))
+            .collect();
+    }
     let q = OverlayQuirks::default();
     let Some(list) = import.outcome.registries.get(&Kind::Tiberiums) else {
         return Vec::new();

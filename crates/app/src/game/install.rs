@@ -347,7 +347,7 @@ pub async fn prepare_with_rules(
         .map_err(|e| format!("the rules did not resolve: {e}"))?;
     let setup = setup_rules(&ruleset, &SimRules::new(&ruleset, &sim_rules_hash));
     if setup.countries.len() < 2 {
-        return Err("the rules offer fewer than two countries".into());
+        return Err(files.diagnostic_text("the rules offer fewer than two countries"));
     }
     if let Some((money, units)) = original_ranges {
         let g = &ruleset.sim.general.economy;
@@ -355,7 +355,9 @@ pub async fn prepare_with_rules(
         if money != (g.min_money, g.money, g.max_money)
             && (min < 0 || !(min..=max).contains(&setup.money))
         {
-            return Err("sim.general.economy needs 0 <= min_money <= money <= max_money".into());
+            return Err(files.diagnostic_text(
+                "sim.general.economy needs 0 <= min_money <= money <= max_money",
+            ));
         }
         let (min, max) = setup.units_range;
         // A limit on custom setup inputs, independent of the importer's
@@ -363,7 +365,7 @@ pub async fn prepare_with_rules(
         if units != (g.min_unit_count, g.unit_count, g.max_unit_count)
             && (min < 0 || max > 1024 || !(min..=max).contains(&setup.units))
         {
-            return Err("sim.general.economy needs 0 <= min_unit_count <= unit_count <= max_unit_count <= 1024".into());
+            return Err(files.diagnostic_text("sim.general.economy needs 0 <= min_unit_count <= unit_count <= max_unit_count <= 1024"));
         }
     }
     let mut maps = Vec::new();
