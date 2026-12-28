@@ -3943,9 +3943,7 @@ fn blur_weighted(
     wide: f32,
     track_way: bool,
 ) -> Vec<(Rgb, f32, f32)> {
-    let weights: Vec<f32> = (-r..=r)
-        .map(|k| (-((k * k) as f32) / wide).exp())
-        .collect();
+    let weights: Vec<f32> = (-r..=r).map(|k| (-((k * k) as f32) / wide).exp()).collect();
     let n = (w * h) as usize;
     let mut hx = vec![([0.0f32; 3], 0.0f32, 0.0f32); n];
     for y in 0..h {
@@ -4224,10 +4222,7 @@ fn render_poster_rgb(star: &Star, shot: &Shot, name: &str, scale: i32, rays: i32
     let flares: Vec<_> = shot.flares.iter().chain(shots(name)).copied().collect();
     for py in 0..h {
         for px in 0..w {
-            let (u, v) = (
-                (px as f32 + 0.5) / h as f32,
-                (py as f32 + 0.5) / h as f32,
-            );
+            let (u, v) = ((px as f32 + 0.5) / h as f32, (py as f32 + 0.5) / h as f32);
             let c = &mut linear[(py * w + px) as usize];
             if shot.dust > 0.0 {
                 let nn = fbm(u * 4.0 + 8.0, v * 6.0 + 8.0, shot.seed + 90);

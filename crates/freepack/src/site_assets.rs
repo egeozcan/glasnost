@@ -22,7 +22,9 @@ use glasnost_render::voxel::{self, VoxelQuirks};
 use crate::buildings::{Civil, Role, Style};
 use crate::solid::{Lens, Picture};
 use crate::terrain::{Ground, Theater};
-use crate::{audio, cameo, fx, infantry, maps, palette, rules, sprite, terrain, text, units, voxels};
+use crate::{
+    audio, cameo, fx, infantry, maps, palette, rules, sprite, terrain, text, units, voxels,
+};
 
 /// High-resolution hero subjects rendered at 600x480 for the landing page and
 /// faction showcase banners (four per side: flagship armor, hero infantry,
@@ -70,7 +72,14 @@ pub fn write(dir: &Path) -> Result<Summary, String> {
     let scenes_dir = dir.join("scenes");
     let maps_dir = dir.join("maps");
     let audio_dir = dir.join("audio");
-    for d in [dir, &units_dir, &hero_dir, &scenes_dir, &maps_dir, &audio_dir] {
+    for d in [
+        dir,
+        &units_dir,
+        &hero_dir,
+        &scenes_dir,
+        &maps_dir,
+        &audio_dir,
+    ] {
         fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
 
@@ -185,7 +194,14 @@ impl Canvas {
         }
     }
 
-    fn draw_picture(&mut self, pic: &Picture, pal: &[palette::Rgb; 256], cx: i32, cy: i32, alpha: f32) {
+    fn draw_picture(
+        &mut self,
+        pic: &Picture,
+        pal: &[palette::Rgb; 256],
+        cx: i32,
+        cy: i32,
+        alpha: f32,
+    ) {
         let x0 = cx - pic.w / 2;
         let y0 = cy - pic.h / 2;
         for py in 0..pic.h {
@@ -370,14 +386,8 @@ fn render_voxel_sprite(id: &str, facing: u16, turret_facing: u16) -> Picture {
             _ => &pose.barrel,
         };
         if part.is_empty()
-            && let Some(sh) = voxel::draw_shadow(
-                model,
-                voxels::SHADOW_SECTION,
-                &pose.shadow,
-                0,
-                air,
-                &quirks,
-            )
+            && let Some(sh) =
+                voxel::draw_shadow(model, voxels::SHADOW_SECTION, &pose.shadow, 0, air, &quirks)
         {
             paste(sh, true);
         }
@@ -571,8 +581,7 @@ fn scene_temperate_clash() -> (u32, u32, Vec<u8>) {
         let sand = !river && (cy - river_center).abs() < 2.25;
         let road = !river
             && !sand
-            && ((cy - 16.5).abs() < 1.1
-                || ((cx - 10.5).abs() < 1.0 && cy > 9.0 && cy < 23.0));
+            && ((cy - 16.5).abs() < 1.1 || ((cx - 10.5).abs() < 1.0 && cy > 9.0 && cy < 23.0));
         let rough = ((cx * 0.4).sin() + (cy * 0.45).cos()) > 1.15;
         let g = if road {
             Ground::Pave
@@ -604,12 +613,40 @@ fn scene_temperate_clash() -> (u32, u32, Vec<u8>) {
 
     let objs = vec![
         // North bank rural landmarks across the river
-        SceneObj::Civil { cx: 8.6, cy: 1.9, civil: Civil::Farm },
-        SceneObj::Civil { cx: 13.0, cy: 1.6, civil: Civil::Workshop },
-        SceneObj::Tree { cx: 5.8, cy: 2.2, theater: Theater::Temperate, variant: 1 },
-        SceneObj::Tree { cx: 6.9, cy: 1.5, theater: Theater::Temperate, variant: 3 },
-        SceneObj::Tree { cx: 11.1, cy: 2.0, theater: Theater::Temperate, variant: 5 },
-        SceneObj::Tree { cx: 15.6, cy: 1.4, theater: Theater::Temperate, variant: 2 },
+        SceneObj::Civil {
+            cx: 8.6,
+            cy: 1.9,
+            civil: Civil::Farm,
+        },
+        SceneObj::Civil {
+            cx: 13.0,
+            cy: 1.6,
+            civil: Civil::Workshop,
+        },
+        SceneObj::Tree {
+            cx: 5.8,
+            cy: 2.2,
+            theater: Theater::Temperate,
+            variant: 1,
+        },
+        SceneObj::Tree {
+            cx: 6.9,
+            cy: 1.5,
+            theater: Theater::Temperate,
+            variant: 3,
+        },
+        SceneObj::Tree {
+            cx: 11.1,
+            cy: 2.0,
+            theater: Theater::Temperate,
+            variant: 5,
+        },
+        SceneObj::Tree {
+            cx: 15.6,
+            cy: 1.4,
+            theater: Theater::Temperate,
+            variant: 2,
+        },
         // Meridian Compact main base (Cobalt, left side, all on dry ground cy >= 8.5)
         SceneObj::Building {
             cx: 6.5,
@@ -818,17 +855,71 @@ fn scene_temperate_clash() -> (u32, u32, Vec<u8>) {
             color: "Scarlet",
         },
         // Scenic Temperate woods (all strictly on dry ground)
-        SceneObj::Tree { cx: 2.0, cy: 11.2, theater: Theater::Temperate, variant: 4 },
-        SceneObj::Tree { cx: 3.4, cy: 19.6, theater: Theater::Temperate, variant: 1 },
-        SceneObj::Tree { cx: 5.4, cy: 20.8, theater: Theater::Temperate, variant: 3 },
-        SceneObj::Tree { cx: 14.2, cy: 9.8, theater: Theater::Temperate, variant: 2 },
-        SceneObj::Tree { cx: 15.8, cy: 9.5, theater: Theater::Temperate, variant: 5 },
-        SceneObj::Tree { cx: 23.8, cy: 12.2, theater: Theater::Temperate, variant: 4 },
-        SceneObj::Tree { cx: 16.5, cy: 23.4, theater: Theater::Temperate, variant: 0 },
-        SceneObj::Tree { cx: 18.0, cy: 23.8, theater: Theater::Temperate, variant: 6 },
+        SceneObj::Tree {
+            cx: 2.0,
+            cy: 11.2,
+            theater: Theater::Temperate,
+            variant: 4,
+        },
+        SceneObj::Tree {
+            cx: 3.4,
+            cy: 19.6,
+            theater: Theater::Temperate,
+            variant: 1,
+        },
+        SceneObj::Tree {
+            cx: 5.4,
+            cy: 20.8,
+            theater: Theater::Temperate,
+            variant: 3,
+        },
+        SceneObj::Tree {
+            cx: 14.2,
+            cy: 9.8,
+            theater: Theater::Temperate,
+            variant: 2,
+        },
+        SceneObj::Tree {
+            cx: 15.8,
+            cy: 9.5,
+            theater: Theater::Temperate,
+            variant: 5,
+        },
+        SceneObj::Tree {
+            cx: 23.8,
+            cy: 12.2,
+            theater: Theater::Temperate,
+            variant: 4,
+        },
+        SceneObj::Tree {
+            cx: 16.5,
+            cy: 23.4,
+            theater: Theater::Temperate,
+            variant: 0,
+        },
+        SceneObj::Tree {
+            cx: 18.0,
+            cy: 23.8,
+            theater: Theater::Temperate,
+            variant: 6,
+        },
         // Combat explosions
-        SceneObj::Effect { cx: 19.0, cy: 16.3, name: "ZAPL", frame: 2, alpha: 0.92, lift: 18 },
-        SceneObj::Effect { cx: 17.3, cy: 17.9, name: "BOOMM", frame: 3, alpha: 0.9, lift: 16 },
+        SceneObj::Effect {
+            cx: 19.0,
+            cy: 16.3,
+            name: "ZAPL",
+            frame: 2,
+            alpha: 0.92,
+            lift: 18,
+        },
+        SceneObj::Effect {
+            cx: 17.3,
+            cy: 17.9,
+            name: "BOOMM",
+            frame: 3,
+            alpha: 0.9,
+            lift: 16,
+        },
     ];
     draw_sorted_objects(&mut canvas, objs);
 
@@ -860,9 +951,7 @@ fn scene_choir_urban() -> (u32, u32, Vec<u8>) {
     let mut canvas = Canvas::new(SCENE_W, SCENE_H);
     paint_isometric_terrain(&mut canvas, Theater::NewUrban, |cx, cy| {
         let canal = (cy - 22.8).abs() < 1.5;
-        let street = (cx - 16.5).abs() < 1.4
-            || (cy - 15.8).abs() < 1.3
-            || (cy - 7.8).abs() < 1.1;
+        let street = (cx - 16.5).abs() < 1.4 || (cy - 15.8).abs() < 1.3 || (cy - 7.8).abs() < 1.1;
         let g = if street {
             Ground::Pave
         } else if ((cx.floor() as i32 + cy.floor() as i32) & 3) == 0 {
@@ -888,20 +977,79 @@ fn scene_choir_urban() -> (u32, u32, Vec<u8>) {
 
     let objs = vec![
         // Authentic New Urban city blocks framing the upper avenue
-        SceneObj::Civil { cx: 2.2, cy: 11.4, civil: Civil::Flats },
-        SceneObj::Civil { cx: 5.4, cy: 10.6, civil: Civil::Hotel },
-        SceneObj::Civil { cx: 8.6, cy: 10.6, civil: Civil::Tower },
-        SceneObj::Civil { cx: 11.8, cy: 10.6, civil: Civil::Twin(0) },
-        SceneObj::Civil { cx: 14.2, cy: 10.6, civil: Civil::Shop },
-        SceneObj::Civil { cx: 3.4, cy: 6.4, civil: Civil::Shop },
-        SceneObj::Civil { cx: 6.8, cy: 4.8, civil: Civil::Twin(1) },
-        SceneObj::Civil { cx: 10.4, cy: 4.4, civil: Civil::Cinema },
-        SceneObj::Civil { cx: 13.8, cy: 3.8, civil: Civil::Terrace },
-        SceneObj::Civil { cx: 17.6, cy: 4.8, civil: Civil::Store },
-        SceneObj::Civil { cx: 12.2, cy: 12.8, civil: Civil::Pump },
-        SceneObj::Tree { cx: 4.2, cy: 12.4, theater: Theater::NewUrban, variant: 2 },
-        SceneObj::Tree { cx: 10.4, cy: 12.5, theater: Theater::NewUrban, variant: 0 },
-        SceneObj::Tree { cx: 15.0, cy: 7.0, theater: Theater::NewUrban, variant: 4 },
+        SceneObj::Civil {
+            cx: 2.2,
+            cy: 11.4,
+            civil: Civil::Flats,
+        },
+        SceneObj::Civil {
+            cx: 5.4,
+            cy: 10.6,
+            civil: Civil::Hotel,
+        },
+        SceneObj::Civil {
+            cx: 8.6,
+            cy: 10.6,
+            civil: Civil::Tower,
+        },
+        SceneObj::Civil {
+            cx: 11.8,
+            cy: 10.6,
+            civil: Civil::Twin(0),
+        },
+        SceneObj::Civil {
+            cx: 14.2,
+            cy: 10.6,
+            civil: Civil::Shop,
+        },
+        SceneObj::Civil {
+            cx: 3.4,
+            cy: 6.4,
+            civil: Civil::Shop,
+        },
+        SceneObj::Civil {
+            cx: 6.8,
+            cy: 4.8,
+            civil: Civil::Twin(1),
+        },
+        SceneObj::Civil {
+            cx: 10.4,
+            cy: 4.4,
+            civil: Civil::Cinema,
+        },
+        SceneObj::Civil {
+            cx: 13.8,
+            cy: 3.8,
+            civil: Civil::Terrace,
+        },
+        SceneObj::Civil {
+            cx: 17.6,
+            cy: 4.8,
+            civil: Civil::Store,
+        },
+        SceneObj::Civil {
+            cx: 12.2,
+            cy: 12.8,
+            civil: Civil::Pump,
+        },
+        SceneObj::Tree {
+            cx: 4.2,
+            cy: 12.4,
+            theater: Theater::NewUrban,
+            variant: 2,
+        },
+        SceneObj::Tree {
+            cx: 10.4,
+            cy: 12.5,
+            theater: Theater::NewUrban,
+            variant: 0,
+        },
+        SceneObj::Tree {
+            cx: 15.0,
+            cy: 7.0,
+            theater: Theater::NewUrban,
+            variant: 4,
+        },
         // Verdant Choir compound (Leaf green, right side)
         SceneObj::Building {
             cx: 21.0,
@@ -1044,11 +1192,40 @@ fn scene_choir_urban() -> (u32, u32, Vec<u8>) {
             pose: 2,
             color: "Sky",
         },
-        SceneObj::Tree { cx: 8.2, cy: 14.5, theater: Theater::NewUrban, variant: 1 },
-        SceneObj::Tree { cx: 9.0, cy: 21.0, theater: Theater::NewUrban, variant: 3 },
-        SceneObj::Tree { cx: 24.5, cy: 19.2, theater: Theater::NewUrban, variant: 2 },
-        SceneObj::Effect { cx: 14.8, cy: 16.8, name: "SPLATL", frame: 2, alpha: 0.9, lift: 14 },
-        SceneObj::Effect { cx: 16.8, cy: 15.6, name: "PSYRING", frame: 2, alpha: 0.85, lift: 22 },
+        SceneObj::Tree {
+            cx: 8.2,
+            cy: 14.5,
+            theater: Theater::NewUrban,
+            variant: 1,
+        },
+        SceneObj::Tree {
+            cx: 9.0,
+            cy: 21.0,
+            theater: Theater::NewUrban,
+            variant: 3,
+        },
+        SceneObj::Tree {
+            cx: 24.5,
+            cy: 19.2,
+            theater: Theater::NewUrban,
+            variant: 2,
+        },
+        SceneObj::Effect {
+            cx: 14.8,
+            cy: 16.8,
+            name: "SPLATL",
+            frame: 2,
+            alpha: 0.9,
+            lift: 14,
+        },
+        SceneObj::Effect {
+            cx: 16.8,
+            cy: 15.6,
+            name: "PSYRING",
+            frame: 2,
+            alpha: 0.85,
+            lift: 22,
+        },
     ];
     draw_sorted_objects(&mut canvas, objs);
 
@@ -1072,7 +1249,9 @@ fn scene_naval_coastal() -> (u32, u32, Vec<u8>) {
         let shore = cx + 0.55 * cy;
         let wet = shore > 23.0 + 1.2 * (cy * 0.4).sin();
         let beach = !wet && shore > 21.4 + 1.2 * (cy * 0.4).sin();
-        let road = !wet && !beach && ((cy - 15.5).abs() < 1.0 || (cx - 10.2).abs() < 0.95 && cy > 4.5 && cy < 16.5);
+        let road = !wet
+            && !beach
+            && ((cy - 15.5).abs() < 1.0 || (cx - 10.2).abs() < 0.95 && cy > 4.5 && cy < 16.5);
         let g = if beach {
             Ground::Sand
         } else if road {
@@ -1150,7 +1329,11 @@ fn scene_naval_coastal() -> (u32, u32, Vec<u8>) {
             turret: None,
             color: "Tangerine",
         },
-        SceneObj::Civil { cx: 14.4, cy: 2.4, civil: Civil::Pump },
+        SceneObj::Civil {
+            cx: 14.4,
+            cy: 2.4,
+            civil: Civil::Pump,
+        },
         SceneObj::Vehicle {
             cx: 7.4,
             cy: 6.6,
@@ -1277,15 +1460,64 @@ fn scene_naval_coastal() -> (u32, u32, Vec<u8>) {
             lift: 52,
         },
         // Headland woods
-        SceneObj::Tree { cx: 3.0, cy: 7.4, theater: Theater::Temperate, variant: 1 },
-        SceneObj::Tree { cx: 4.2, cy: 6.2, theater: Theater::Temperate, variant: 3 },
-        SceneObj::Tree { cx: 10.6, cy: 3.4, theater: Theater::Temperate, variant: 5 },
-        SceneObj::Tree { cx: 17.8, cy: 2.8, theater: Theater::Temperate, variant: 2 },
-        SceneObj::Tree { cx: 8.5, cy: 18.4, theater: Theater::Temperate, variant: 2 },
-        SceneObj::Tree { cx: 10.2, cy: 19.6, theater: Theater::Temperate, variant: 4 },
-        SceneObj::Tree { cx: 7.4, cy: 11.6, theater: Theater::Temperate, variant: 0 },
-        SceneObj::Effect { cx: 17.9, cy: 16.9, name: "SPLASH2", frame: 2, alpha: 0.9, lift: 8 },
-        SceneObj::Effect { cx: 16.5, cy: 14.5, name: "BOOMAIR", frame: 2, alpha: 0.9, lift: 44 },
+        SceneObj::Tree {
+            cx: 3.0,
+            cy: 7.4,
+            theater: Theater::Temperate,
+            variant: 1,
+        },
+        SceneObj::Tree {
+            cx: 4.2,
+            cy: 6.2,
+            theater: Theater::Temperate,
+            variant: 3,
+        },
+        SceneObj::Tree {
+            cx: 10.6,
+            cy: 3.4,
+            theater: Theater::Temperate,
+            variant: 5,
+        },
+        SceneObj::Tree {
+            cx: 17.8,
+            cy: 2.8,
+            theater: Theater::Temperate,
+            variant: 2,
+        },
+        SceneObj::Tree {
+            cx: 8.5,
+            cy: 18.4,
+            theater: Theater::Temperate,
+            variant: 2,
+        },
+        SceneObj::Tree {
+            cx: 10.2,
+            cy: 19.6,
+            theater: Theater::Temperate,
+            variant: 4,
+        },
+        SceneObj::Tree {
+            cx: 7.4,
+            cy: 11.6,
+            theater: Theater::Temperate,
+            variant: 0,
+        },
+        SceneObj::Effect {
+            cx: 17.9,
+            cy: 16.9,
+            name: "SPLASH2",
+            frame: 2,
+            alpha: 0.9,
+            lift: 8,
+        },
+        SceneObj::Effect {
+            cx: 16.5,
+            cy: 14.5,
+            name: "BOOMAIR",
+            frame: 2,
+            alpha: 0.9,
+            lift: 44,
+        },
     ];
     draw_sorted_objects(&mut canvas, objs);
 
@@ -1318,10 +1550,8 @@ fn render_maps(dir: &Path) -> Result<usize, String> {
                             let (pw, ph) = (2 * m.size.0, m.size.1);
                             let px = f.preview(pw, ph);
                             let (w, h) = (pw as usize, (ph * 2) as usize);
-                            let mut rgb: Vec<u8> = px
-                                .chunks(w * 3)
-                                .flat_map(|r| [r, r].concat())
-                                .collect();
+                            let mut rgb: Vec<u8> =
+                                px.chunks(w * 3).flat_map(|r| [r, r].concat()).collect();
                             draw_start_beacons(&mut rgb, w, h, m.size.0, &f.starts);
                             (m.file, sprite::png(w as u32, h as u32, &rgb))
                         })
@@ -1683,54 +1913,246 @@ fn resolve_prereqs(raw: &str, side_prefix: &str) -> Vec<String> {
 
 fn unit_role_and_blurb(id: &str) -> (&'static str, &'static str, &'static str) {
     match id {
-        "MEWARD" => ("line_infantry", "Line Infantry", "Rifle trooper equipped with a pulse rifle; can garrison civilian buildings."),
-        "MEARC" => ("anti_armor_infantry", "Anti-Armor & AA", "Fires homing arc darts against both vehicles and aircraft."),
-        "MEWRIGHT" => ("engineer", "Engineer", "Captures enemy and neutral structures, repairs damaged friendly buildings, and restores bridges."),
-        "MEAEGIS" => ("heavy_infantry", "Heavy Trooper", "Crush-proof plated soldier armed with a short-range beam lance."),
-        "MEAUREL" => ("hero", "Hero Commando", "Single-limit commando carrying a long-range sun lance, anti-air flare launcher, C4 charges, and self-healing."),
-        "KISTOKE" => ("line_infantry", "Line Infantry", "Low-cost automatic rifleman suited for early pressure and garrisoning urban blocks."),
-        "KIBOIL" => ("anti_armor_infantry", "Anti-Armor & AA", "Heavy flak-armored trooper firing rockets at armor and aircraft."),
-        "KIFITTER" => ("engineer", "Engineer", "Captures neutral oil pumps and rival structures, or repairs friendly buildings instantaneously."),
-        "KIBURN" => ("heavy_infantry", "Close Assault", "Short-range flame trooper whose fuel tank detonates in a fiery blast on death."),
-        "KIFOREM" => ("hero", "Hero Commando", "Heavily armored single-limit commando with a rapid rivet cannon, C4 demolition, and self-healing."),
-        "VCACOLY" => ("line_infantry", "Line Infantry", "Fast self-healing thorn rifleman that excels at garrisoning and skirmish raids."),
-        "VCSPIT" => ("anti_armor_infantry", "Anti-Armor & AA", "Self-healing specialist launching corrosive seeker spores at armor and aircraft."),
-        "VCGRAFT" => ("engineer", "Engineer", "Captures neutral tech buildings and enemy structures or mends damaged Choir works."),
-        "VCHOUND" => ("heavy_infantry", "Scout & Anti-Infantry", "Swift self-healing hound that shreds enemy infantry in melee and detects disguises."),
-        "VCCANTOR" => ("hero", "Psionic Hero", "Single-limit psionic commander that takes control of enemy units and deploys to unleash a hostile-only shriek."),
-        "MEFOUND" => ("mcv", "Mobile Construction Yard", "Deploys into a Compact Yard to establish or relocate a base."),
-        "MEGLEAN" => ("harvester", "Ore Harvester", "Hovering mineral collector that ferries ore and crystal loads back to the Ore Lock."),
-        "MESKIFF" => ("light_armor", "Fast Assault Tank", "Swift hovercraft firing lance bolts for flanking maneuvers and harvester raids."),
-        "MEHALO" => ("heavy_armor", "Heavy Beam Tank", "Armored main battle tank whose rotating emitter cuts through heavy armor with cyan beams."),
-        "MEVIGIL" => ("anti_air_vehicle", "Anti-Air & Scout", "Fast dual-role patrol craft pairing a ground pulse gun with a dedicated long-range anti-air flak launcher."),
-        "MELENS" => ("artillery", "Long-Range Siege", "Precision beam carriage firing high-intensity split beams from far outside base defense range."),
-        "MEBARGE" => ("transport", "Amphibious Transport", "Hover transport carrying up to 8 infantry or vehicles across both land and open water."),
-        "MEKITE" => ("hover_flyer", "Airborne Raider", "Agile jumpjet craft that cruises over cliffs and water to harass ground and air targets."),
-        "MEKEEL" => ("destroyer", "Naval Escort", "Fast warship combining deck bolts with long-range anti-air fire to screen fleets."),
-        "MESPIRE" => ("capital_ship", "Siege Warship", "Long-range capital vessel projecting devastating split beams deep inland from the coast."),
-        "MESWIFT" => ("strike_aircraft", "Strike Fighter", "High-speed pad-launched fighter delivering rapid double dart salvos."),
-        "KIWORKS" => ("mcv", "Mobile Construction Yard", "Heavily armored tracked yard carrier that deploys into a Works Yard."),
-        "KIHAUL" => ("harvester", "Ore Harvester", "High-capacity heavy tracked hauler built to survive raids while harvesting ore."),
-        "KIRIVET" => ("light_armor", "Main Battle Tank", "Durable tracked gun carrier with heavy armor and armor-piercing shells."),
-        "KIANVIL" => ("heavy_armor", "Heavy Assault Tank", "Self-healing twin-barrel juggernaut armed with dual cannons and anti-air rocket racks."),
-        "KIRATTLE" => ("anti_air_vehicle", "Anti-Air & Anti-Infantry", "Rapid-fire turret vehicle shredding infantry on the ground and aircraft overhead."),
-        "KITHUMP" => ("artillery", "Siege Mortar", "Lobbed high-explosive mortar that reaches over slopes and walls to demolish fortified bases."),
-        "KICRATE" => ("transport", "Amphibious Transport", "Heavy hover barge carrying up to 10 slots of troops and armor across land and sea."),
-        "KIGYRO" => ("hover_flyer", "Airborne Gunship", "Rotary gunship strafing ground troops and intercepting aircraft from aloft."),
-        "KITUG" => ("destroyer", "Naval Escort", "Steam-driven ironclad pairing heavy deck shells with flak air cover."),
-        "KIDREAD" => ("capital_ship", "Siege Battleship", "Massive artillery warship raining twin long-range mortar salvos across coastal strongholds."),
-        "KIBOMB" => ("strike_aircraft", "Heavy Bomber", "Tough three-bomb strike aircraft releasing guided high-explosive bombs on attack runs."),
-        "VCMOTHER" => ("mcv", "Mobile Construction Yard", "Self-healing mobile pod that roots into a Mother House."),
-        "VCGRAZE" => ("harvester", "Ore Harvester", "Self-healing legged collector harvesting ore and crystals for the Retort House."),
-        "VCBEETLE" => ("light_armor", "Assault Walker", "Agile self-healing walker spitting corrosive acid bolts at enemy armor."),
-        "VCBEHEM" => ("heavy_armor", "Heavy Siege Walker", "Self-healing heavy walker combining area bile blasts with twin anti-air quill volleys."),
-        "VCTHORN" => ("anti_air_vehicle", "Anti-Air & Anti-Infantry", "Nimble self-healing walker firing thorn bursts at ground targets and quill volleys at aircraft."),
-        "VCSNAIL" => ("artillery", "Siege Artillery", "Armored self-healing mortar walker lobbing heavy corrosive bile shells over slopes."),
-        "VCLOUSE" => ("transport", "Amphibious Transport", "Self-healing amphibious walker carrying up to 8 slots across land and sea."),
-        "VCWASP" => ("hover_flyer", "Airborne Striker", "Fastest airborne skirmisher, swooping in with dual bursts against land and air."),
-        "VCEEL" => ("destroyer", "Naval Escort", "Swift self-healing electric warship jolting surface foes while launching anti-air quills."),
-        "VCKRAKEN" => ("capital_ship", "Siege Leviathan", "Heavily armored naval artillery vessel hurling long-range bile salvos onto coastal bases."),
-        "VCMOTH" => ("strike_aircraft", "Strike Flyer", "Self-healing airborne bomber releasing dual payloads of corrosive bile dust."),
+        "MEWARD" => (
+            "line_infantry",
+            "Line Infantry",
+            "Rifle trooper equipped with a pulse rifle; can garrison civilian buildings.",
+        ),
+        "MEARC" => (
+            "anti_armor_infantry",
+            "Anti-Armor & AA",
+            "Fires homing arc darts against both vehicles and aircraft.",
+        ),
+        "MEWRIGHT" => (
+            "engineer",
+            "Engineer",
+            "Captures enemy and neutral structures, repairs damaged friendly buildings, and restores bridges.",
+        ),
+        "MEAEGIS" => (
+            "heavy_infantry",
+            "Heavy Trooper",
+            "Crush-proof plated soldier armed with a short-range beam lance.",
+        ),
+        "MEAUREL" => (
+            "hero",
+            "Hero Commando",
+            "Single-limit commando carrying a long-range sun lance, anti-air flare launcher, C4 charges, and self-healing.",
+        ),
+        "KISTOKE" => (
+            "line_infantry",
+            "Line Infantry",
+            "Low-cost automatic rifleman suited for early pressure and garrisoning urban blocks.",
+        ),
+        "KIBOIL" => (
+            "anti_armor_infantry",
+            "Anti-Armor & AA",
+            "Heavy flak-armored trooper firing rockets at armor and aircraft.",
+        ),
+        "KIFITTER" => (
+            "engineer",
+            "Engineer",
+            "Captures neutral oil pumps and rival structures, or repairs friendly buildings instantaneously.",
+        ),
+        "KIBURN" => (
+            "heavy_infantry",
+            "Close Assault",
+            "Short-range flame trooper whose fuel tank detonates in a fiery blast on death.",
+        ),
+        "KIFOREM" => (
+            "hero",
+            "Hero Commando",
+            "Heavily armored single-limit commando with a rapid rivet cannon, C4 demolition, and self-healing.",
+        ),
+        "VCACOLY" => (
+            "line_infantry",
+            "Line Infantry",
+            "Fast self-healing thorn rifleman that excels at garrisoning and skirmish raids.",
+        ),
+        "VCSPIT" => (
+            "anti_armor_infantry",
+            "Anti-Armor & AA",
+            "Self-healing specialist launching corrosive seeker spores at armor and aircraft.",
+        ),
+        "VCGRAFT" => (
+            "engineer",
+            "Engineer",
+            "Captures neutral tech buildings and enemy structures or mends damaged Choir works.",
+        ),
+        "VCHOUND" => (
+            "heavy_infantry",
+            "Scout & Anti-Infantry",
+            "Swift self-healing hound that shreds enemy infantry in melee and detects disguises.",
+        ),
+        "VCCANTOR" => (
+            "hero",
+            "Psionic Hero",
+            "Single-limit psionic commander that takes control of enemy units and deploys to unleash a hostile-only shriek.",
+        ),
+        "MEFOUND" => (
+            "mcv",
+            "Mobile Construction Yard",
+            "Deploys into a Compact Yard to establish or relocate a base.",
+        ),
+        "MEGLEAN" => (
+            "harvester",
+            "Ore Harvester",
+            "Hovering mineral collector that ferries ore and crystal loads back to the Ore Lock.",
+        ),
+        "MESKIFF" => (
+            "light_armor",
+            "Fast Assault Tank",
+            "Swift hovercraft firing lance bolts for flanking maneuvers and harvester raids.",
+        ),
+        "MEHALO" => (
+            "heavy_armor",
+            "Heavy Beam Tank",
+            "Armored main battle tank whose rotating emitter cuts through heavy armor with cyan beams.",
+        ),
+        "MEVIGIL" => (
+            "anti_air_vehicle",
+            "Anti-Air & Scout",
+            "Fast dual-role patrol craft pairing a ground pulse gun with a dedicated long-range anti-air flak launcher.",
+        ),
+        "MELENS" => (
+            "artillery",
+            "Long-Range Siege",
+            "Precision beam carriage firing high-intensity split beams from far outside base defense range.",
+        ),
+        "MEBARGE" => (
+            "transport",
+            "Amphibious Transport",
+            "Hover transport carrying up to 8 infantry or vehicles across both land and open water.",
+        ),
+        "MEKITE" => (
+            "hover_flyer",
+            "Airborne Raider",
+            "Agile jumpjet craft that cruises over cliffs and water to harass ground and air targets.",
+        ),
+        "MEKEEL" => (
+            "destroyer",
+            "Naval Escort",
+            "Fast warship combining deck bolts with long-range anti-air fire to screen fleets.",
+        ),
+        "MESPIRE" => (
+            "capital_ship",
+            "Siege Warship",
+            "Long-range capital vessel projecting devastating split beams deep inland from the coast.",
+        ),
+        "MESWIFT" => (
+            "strike_aircraft",
+            "Strike Fighter",
+            "High-speed pad-launched fighter delivering rapid double dart salvos.",
+        ),
+        "KIWORKS" => (
+            "mcv",
+            "Mobile Construction Yard",
+            "Heavily armored tracked yard carrier that deploys into a Works Yard.",
+        ),
+        "KIHAUL" => (
+            "harvester",
+            "Ore Harvester",
+            "High-capacity heavy tracked hauler built to survive raids while harvesting ore.",
+        ),
+        "KIRIVET" => (
+            "light_armor",
+            "Main Battle Tank",
+            "Durable tracked gun carrier with heavy armor and armor-piercing shells.",
+        ),
+        "KIANVIL" => (
+            "heavy_armor",
+            "Heavy Assault Tank",
+            "Self-healing twin-barrel juggernaut armed with dual cannons and anti-air rocket racks.",
+        ),
+        "KIRATTLE" => (
+            "anti_air_vehicle",
+            "Anti-Air & Anti-Infantry",
+            "Rapid-fire turret vehicle shredding infantry on the ground and aircraft overhead.",
+        ),
+        "KITHUMP" => (
+            "artillery",
+            "Siege Mortar",
+            "Lobbed high-explosive mortar that reaches over slopes and walls to demolish fortified bases.",
+        ),
+        "KICRATE" => (
+            "transport",
+            "Amphibious Transport",
+            "Heavy hover barge carrying up to 10 slots of troops and armor across land and sea.",
+        ),
+        "KIGYRO" => (
+            "hover_flyer",
+            "Airborne Gunship",
+            "Rotary gunship strafing ground troops and intercepting aircraft from aloft.",
+        ),
+        "KITUG" => (
+            "destroyer",
+            "Naval Escort",
+            "Steam-driven ironclad pairing heavy deck shells with flak air cover.",
+        ),
+        "KIDREAD" => (
+            "capital_ship",
+            "Siege Battleship",
+            "Massive artillery warship raining twin long-range mortar salvos across coastal strongholds.",
+        ),
+        "KIBOMB" => (
+            "strike_aircraft",
+            "Heavy Bomber",
+            "Tough three-bomb strike aircraft releasing guided high-explosive bombs on attack runs.",
+        ),
+        "VCMOTHER" => (
+            "mcv",
+            "Mobile Construction Yard",
+            "Self-healing mobile pod that roots into a Mother House.",
+        ),
+        "VCGRAZE" => (
+            "harvester",
+            "Ore Harvester",
+            "Self-healing legged collector harvesting ore and crystals for the Retort House.",
+        ),
+        "VCBEETLE" => (
+            "light_armor",
+            "Assault Walker",
+            "Agile self-healing walker spitting corrosive acid bolts at enemy armor.",
+        ),
+        "VCBEHEM" => (
+            "heavy_armor",
+            "Heavy Siege Walker",
+            "Self-healing heavy walker combining area bile blasts with twin anti-air quill volleys.",
+        ),
+        "VCTHORN" => (
+            "anti_air_vehicle",
+            "Anti-Air & Anti-Infantry",
+            "Nimble self-healing walker firing thorn bursts at ground targets and quill volleys at aircraft.",
+        ),
+        "VCSNAIL" => (
+            "artillery",
+            "Siege Artillery",
+            "Armored self-healing mortar walker lobbing heavy corrosive bile shells over slopes.",
+        ),
+        "VCLOUSE" => (
+            "transport",
+            "Amphibious Transport",
+            "Self-healing amphibious walker carrying up to 8 slots across land and sea.",
+        ),
+        "VCWASP" => (
+            "hover_flyer",
+            "Airborne Striker",
+            "Fastest airborne skirmisher, swooping in with dual bursts against land and air.",
+        ),
+        "VCEEL" => (
+            "destroyer",
+            "Naval Escort",
+            "Swift self-healing electric warship jolting surface foes while launching anti-air quills.",
+        ),
+        "VCKRAKEN" => (
+            "capital_ship",
+            "Siege Leviathan",
+            "Heavily armored naval artillery vessel hurling long-range bile salvos onto coastal bases.",
+        ),
+        "VCMOTH" => (
+            "strike_aircraft",
+            "Strike Flyer",
+            "Self-healing airborne bomber releasing dual payloads of corrosive bile dust.",
+        ),
         _ => ("other", "Unit", "Original Glasnost Free Pack combatant."),
     }
 }
@@ -1744,23 +2166,91 @@ fn building_role_and_blurb(id: &str) -> (&'static str, &'static str, &'static st
         );
     }
     match &id[2..] {
-        "YARD" => ("yard", "Construction Yard", "Heart of the base; builds structures and can pack back up into a Mobile Construction Yard."),
-        "POWR" => ("power", "Power Generator", "Supplies electrical power to keep radar, defenses, and superweapons running at full speed."),
-        "REFN" => ("refinery", "Ore Refinery", "Processes harvested ore and crystals into credits; comes with one free harvester on completion."),
-        "BARR" => ("barracks", "Infantry Barracks", "Trains infantry squads and unlocks basic base defenses."),
-        "FACT" => ("factory", "Vehicle Factory", "Assembles ground armor, artillery, harvesters, and airborne skirmishers. Extra factories speed up production."),
-        "RADR" => ("radar", "Radar Station", "Activates the battlefield minimap and unlocks mid-tier artillery, jumpjets, and heavy defenses."),
-        "LABO" => ("lab", "Technology Center", "Unlocks elite heavy armor, capital ships, faction heroes, ore purifiers, and superweapons."),
-        "PADS" => ("pad", "Aircraft Pad", "Builds, houses, and reloads fixed-wing strike aircraft."),
-        "DOCK" => ("dock", "Naval Yard", "Water-bound shipyard building amphibious transports, escort warships, and coastal siege vessels."),
-        "DEPO" => ("depot", "Repair Bay", "Restores damaged vehicles and unlocks replacement Mobile Construction Yards."),
-        "GUNN" => ("gun_defense", "Anti-Ground Turret", "Powered rotating turret guarding base approaches against vehicles and infantry."),
-        "FLAK" => ("aa_defense", "Anti-Air Emplacement", "Dedicated air-defense turret protecting the base against bombers and airborne raiders (air targets only)."),
-        "HEVY" => ("heavy_defense", "Heavy Base Defense", "High-powered tier-2 emplacement capable of halting armored pushes."),
-        "STRK" => ("strike_super", "Strike Superweapon", "Single-limit strategic facility charging the faction's offensive superweapon."),
-        "SUPP" => ("support_super", "Support Superweapon", "Single-limit tactical support installation charging the faction's defensive or intel superweapon."),
-        "MINT" => ("mint", "Ore Purifier", "Single-limit economic amplifier boosting every harvested ore and crystal delivery by 24%."),
-        _ => ("other", "Structure", "Original Glasnost Free Pack structure."),
+        "YARD" => (
+            "yard",
+            "Construction Yard",
+            "Heart of the base; builds structures and can pack back up into a Mobile Construction Yard.",
+        ),
+        "POWR" => (
+            "power",
+            "Power Generator",
+            "Supplies electrical power to keep radar, defenses, and superweapons running at full speed.",
+        ),
+        "REFN" => (
+            "refinery",
+            "Ore Refinery",
+            "Processes harvested ore and crystals into credits; comes with one free harvester on completion.",
+        ),
+        "BARR" => (
+            "barracks",
+            "Infantry Barracks",
+            "Trains infantry squads and unlocks basic base defenses.",
+        ),
+        "FACT" => (
+            "factory",
+            "Vehicle Factory",
+            "Assembles ground armor, artillery, harvesters, and airborne skirmishers. Extra factories speed up production.",
+        ),
+        "RADR" => (
+            "radar",
+            "Radar Station",
+            "Activates the battlefield minimap and unlocks mid-tier artillery, jumpjets, and heavy defenses.",
+        ),
+        "LABO" => (
+            "lab",
+            "Technology Center",
+            "Unlocks elite heavy armor, capital ships, faction heroes, ore purifiers, and superweapons.",
+        ),
+        "PADS" => (
+            "pad",
+            "Aircraft Pad",
+            "Builds, houses, and reloads fixed-wing strike aircraft.",
+        ),
+        "DOCK" => (
+            "dock",
+            "Naval Yard",
+            "Water-bound shipyard building amphibious transports, escort warships, and coastal siege vessels.",
+        ),
+        "DEPO" => (
+            "depot",
+            "Repair Bay",
+            "Restores damaged vehicles and unlocks replacement Mobile Construction Yards.",
+        ),
+        "GUNN" => (
+            "gun_defense",
+            "Anti-Ground Turret",
+            "Powered rotating turret guarding base approaches against vehicles and infantry.",
+        ),
+        "FLAK" => (
+            "aa_defense",
+            "Anti-Air Emplacement",
+            "Dedicated air-defense turret protecting the base against bombers and airborne raiders (air targets only).",
+        ),
+        "HEVY" => (
+            "heavy_defense",
+            "Heavy Base Defense",
+            "High-powered tier-2 emplacement capable of halting armored pushes.",
+        ),
+        "STRK" => (
+            "strike_super",
+            "Strike Superweapon",
+            "Single-limit strategic facility charging the faction's offensive superweapon.",
+        ),
+        "SUPP" => (
+            "support_super",
+            "Support Superweapon",
+            "Single-limit tactical support installation charging the faction's defensive or intel superweapon.",
+        ),
+        "MINT" => (
+            "mint",
+            "Ore Purifier",
+            "Single-limit economic amplifier boosting every harvested ore and crystal delivery by 24%.",
+        ),
+        _ => (
+            "other",
+            "Structure",
+            "Original Glasnost Free Pack structure.",
+        ),
     }
 }
 
@@ -1808,34 +2298,118 @@ fn superweapon_blurb(id: &str) -> (&'static str, &'static str, bool, &'static st
 
 fn map_opening_note(name: &str) -> (bool, &'static str) {
     match name {
-        "Lockwater" => (false, "Classic river valley with three dry fords; contest the center crossing or flank wide."),
-        "Twin Dunes" => (false, "Classic desert ridges and scattered oasis pools rewarding early scouting and high-ground artillery."),
-        "Frostmere" => (false, "Classic four-corner frozen lake—push around the shores or launch amphibious raids across open water."),
-        "Parish Ring" => (false, "Classic urban block ring forming natural garrison corridors around a dry central square."),
-        "Quiet Basin" => (false, "Classic cratered lunar highlands funneling armor through narrow passes between scattered pools."),
-        "Salt Market" => (false, "Classic coastal desert trade town flanked by open water on both sides—watch for naval bombardments."),
-        "Embassy Row" => (false, "Classic six-player street grid packed with garrisonable towers and straight armored avenues."),
-        "Eightfold Shore" => (false, "Classic eight-player temperate theater around a wide inland sea built for combined land and naval warfare."),
-        "The Weir" => (true, "Take the workshop on the spillway or race across a side ford for gems."),
-        "Glassworks" => (true, "Garrison the factory strip between cooling canals or turn the corner to secure a pump."),
-        "Moth Wings" => (true, "Rush the pump along the narrow spine or go around the meltwater wings to raid a mine."),
-        "Sun Dog" => (true, "Split your force around the lake or hold one arc and use the dunes to reach a workshop."),
-        "Kite String" => (true, "Follow the triangle to an infirmary or slip behind an impact basin for a second ore field."),
-        "Heron Delta" => (true, "Take a pump on the inside bank or contest a crossing where two river channels meet."),
-        "Night Tram" => (true, "Patrol the outer tram line for ore or fight through the shop fronts to the inner gem beds."),
-        "Crab Pots" => (true, "Turn left or right around the lagoon to contest a fishing village. Watch the sea behind your base."),
-        "Paper Mountains" => (true, "Send a miner beyond the ridge for gems or escort it down a switchback to renewable ore."),
-        "Tank Farm" => (true, "Work through the grid of settling ponds for pumps or circle outside to hit a miner."),
-        "Evening Star" => (true, "Hold a tip of the flooded star or race down a spoke for the gems in its folds."),
-        "Silk Fans" => (true, "Expand along the wide side of a curved canal or take the inner loop to the oil pump."),
-        "Honeycomb" => (true, "Capture the nearer pump, then choose which neighboring salt pan to contest for ore."),
-        "Tuning Forks" => (true, "Push down the strip between the twin inlets for gems or round the ends to secure ore."),
-        "Closing Time" => (true, "Fight for gems at a canal crossing or get inside the clock face to hold the ore district."),
-        "Water Lilies" => (true, "Take gems between two pads or follow your own stem inward for ore and a pump."),
-        "Escapement" => (true, "Hold the outer ore circuit or move through the staggered canals toward a workshop."),
-        "Breakwater" => (true, "Defend a shared wharf or take the customs ring and threaten another harbor."),
-        "Redshift" => (true, "Race along the orbital road for workshops or send miners into the spiral between craters."),
-        "Wind Rose" => (true, "Capture an outer pump or race down a valley for the gem beds around the central infirmary."),
+        "Lockwater" => (
+            false,
+            "Classic river valley with three dry fords; contest the center crossing or flank wide.",
+        ),
+        "Twin Dunes" => (
+            false,
+            "Classic desert ridges and scattered oasis pools rewarding early scouting and high-ground artillery.",
+        ),
+        "Frostmere" => (
+            false,
+            "Classic four-corner frozen lake—push around the shores or launch amphibious raids across open water.",
+        ),
+        "Parish Ring" => (
+            false,
+            "Classic urban block ring forming natural garrison corridors around a dry central square.",
+        ),
+        "Quiet Basin" => (
+            false,
+            "Classic cratered lunar highlands funneling armor through narrow passes between scattered pools.",
+        ),
+        "Salt Market" => (
+            false,
+            "Classic coastal desert trade town flanked by open water on both sides—watch for naval bombardments.",
+        ),
+        "Embassy Row" => (
+            false,
+            "Classic six-player street grid packed with garrisonable towers and straight armored avenues.",
+        ),
+        "Eightfold Shore" => (
+            false,
+            "Classic eight-player temperate theater around a wide inland sea built for combined land and naval warfare.",
+        ),
+        "The Weir" => (
+            true,
+            "Take the workshop on the spillway or race across a side ford for gems.",
+        ),
+        "Glassworks" => (
+            true,
+            "Garrison the factory strip between cooling canals or turn the corner to secure a pump.",
+        ),
+        "Moth Wings" => (
+            true,
+            "Rush the pump along the narrow spine or go around the meltwater wings to raid a mine.",
+        ),
+        "Sun Dog" => (
+            true,
+            "Split your force around the lake or hold one arc and use the dunes to reach a workshop.",
+        ),
+        "Kite String" => (
+            true,
+            "Follow the triangle to an infirmary or slip behind an impact basin for a second ore field.",
+        ),
+        "Heron Delta" => (
+            true,
+            "Take a pump on the inside bank or contest a crossing where two river channels meet.",
+        ),
+        "Night Tram" => (
+            true,
+            "Patrol the outer tram line for ore or fight through the shop fronts to the inner gem beds.",
+        ),
+        "Crab Pots" => (
+            true,
+            "Turn left or right around the lagoon to contest a fishing village. Watch the sea behind your base.",
+        ),
+        "Paper Mountains" => (
+            true,
+            "Send a miner beyond the ridge for gems or escort it down a switchback to renewable ore.",
+        ),
+        "Tank Farm" => (
+            true,
+            "Work through the grid of settling ponds for pumps or circle outside to hit a miner.",
+        ),
+        "Evening Star" => (
+            true,
+            "Hold a tip of the flooded star or race down a spoke for the gems in its folds.",
+        ),
+        "Silk Fans" => (
+            true,
+            "Expand along the wide side of a curved canal or take the inner loop to the oil pump.",
+        ),
+        "Honeycomb" => (
+            true,
+            "Capture the nearer pump, then choose which neighboring salt pan to contest for ore.",
+        ),
+        "Tuning Forks" => (
+            true,
+            "Push down the strip between the twin inlets for gems or round the ends to secure ore.",
+        ),
+        "Closing Time" => (
+            true,
+            "Fight for gems at a canal crossing or get inside the clock face to hold the ore district.",
+        ),
+        "Water Lilies" => (
+            true,
+            "Take gems between two pads or follow your own stem inward for ore and a pump.",
+        ),
+        "Escapement" => (
+            true,
+            "Hold the outer ore circuit or move through the staggered canals toward a workshop.",
+        ),
+        "Breakwater" => (
+            true,
+            "Defend a shared wharf or take the customs ring and threaten another harbor.",
+        ),
+        "Redshift" => (
+            true,
+            "Race along the orbital road for workshops or send miners into the spiral between craters.",
+        ),
+        "Wind Rose" => (
+            true,
+            "Capture an outer pump or race down a valley for the gem beds around the central infirmary.",
+        ),
         _ => (false, "Procedural Free Pack battlefield."),
     }
 }
@@ -1926,7 +2500,11 @@ fn country_bonus(ini: &Sections, country: &str) -> (String, String, String) {
             return (format!("{k}={raw}"), short, detail);
         }
     }
-    (String::new(), "Standard".to_owned(), "Standard faction doctrine.".to_owned())
+    (
+        String::new(),
+        "Standard".to_owned(),
+        "Standard faction doctrine.".to_owned(),
+    )
 }
 
 fn build_catalog() -> String {
@@ -2012,10 +2590,8 @@ fn build_catalog() -> String {
                 )
             })
             .collect();
-        let hero_art_paths: Vec<String> = hero_art
-            .iter()
-            .map(|id| format!("hero/{id}.png"))
-            .collect();
+        let hero_art_paths: Vec<String> =
+            hero_art.iter().map(|id| format!("hero/{id}.png")).collect();
         let comma = if idx + 1 < side_meta.len() { "," } else { "" };
         let _ = writeln!(
             out,
@@ -2176,7 +2752,11 @@ fn build_catalog() -> String {
             "null".to_owned()
         };
         let (role_key, role_label, blurb) = unit_role_and_blurb(id);
-        let comma = if idx + 1 < unit_entries.len() { "," } else { "" };
+        let comma = if idx + 1 < unit_entries.len() {
+            ","
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
             "    {{\"id\":{},\"name\":{},\"side\":{},\"category\":{},\"roleKey\":{},\"roleLabel\":{},\"cost\":{cost},\"hp\":{hp},\"armor\":{},\"speed\":{speed},\"sight\":{sight},\"locomotion\":{},\"hitsGround\":{hits_ground},\"hitsAir\":{hits_air},\"maxDps\":{max_dps:.1},\"groundDps\":{ground_dps:.1},\"airDps\":{air_dps:.1},\"maxRange\":{max_range:.2},\"groundRange\":{ground_range:.2},\"airRange\":{air_range:.2},\"prerequisites\":{},\"primary\":{},\"secondary\":{},\"traits\":{},\"quotes\":{},\"voiceAudio\":{voice_audio},\"description\":{},\"image\":{}}}{comma}",
@@ -2215,10 +2795,22 @@ fn build_catalog() -> String {
         let weapon = format_weapon(&ini, get(&ini, id, "Primary"), no_land);
         let hits_ground = weapon.as_ref().is_some_and(|w| w.hits_ground);
         let hits_air = weapon.as_ref().is_some_and(|w| w.hits_air);
-        let ground_dps = weapon.as_ref().filter(|w| w.hits_ground).map_or(0.0f32, |w| w.dps);
-        let air_dps = weapon.as_ref().filter(|w| w.hits_air).map_or(0.0f32, |w| w.dps);
-        let ground_range = weapon.as_ref().filter(|w| w.hits_ground).map_or(0.0f32, |w| w.range);
-        let air_range = weapon.as_ref().filter(|w| w.hits_air).map_or(0.0f32, |w| w.range);
+        let ground_dps = weapon
+            .as_ref()
+            .filter(|w| w.hits_ground)
+            .map_or(0.0f32, |w| w.dps);
+        let air_dps = weapon
+            .as_ref()
+            .filter(|w| w.hits_air)
+            .map_or(0.0f32, |w| w.dps);
+        let ground_range = weapon
+            .as_ref()
+            .filter(|w| w.hits_ground)
+            .map_or(0.0f32, |w| w.range);
+        let air_range = weapon
+            .as_ref()
+            .filter(|w| w.hits_air)
+            .map_or(0.0f32, |w| w.range);
         let max_dps = ground_dps.max(air_dps);
         let max_range = ground_range.max(air_range);
         let sw = get(&ini, id, "SuperWeapon");
@@ -2265,7 +2857,11 @@ fn build_catalog() -> String {
             traits.push("Anti-Air Only".to_owned());
         }
         let (role_key, role_label, blurb) = building_role_and_blurb(id);
-        let comma = if idx + 1 < building_ids.len() { "," } else { "" };
+        let comma = if idx + 1 < building_ids.len() {
+            ","
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
             "    {{\"id\":{},\"name\":{},\"side\":{},\"category\":{},\"roleKey\":{},\"roleLabel\":{},\"cost\":{cost},\"hp\":{hp},\"armor\":{},\"power\":{power},\"sight\":{sight},\"hitsGround\":{hits_ground},\"hitsAir\":{hits_air},\"maxDps\":{max_dps:.1},\"groundDps\":{ground_dps:.1},\"airDps\":{air_dps:.1},\"maxRange\":{max_range:.2},\"groundRange\":{ground_range:.2},\"airRange\":{air_range:.2},\"prerequisites\":{},\"weapon\":{},\"superweapon\":{},\"traits\":{},\"description\":{},\"image\":{}}}{comma}",
@@ -2370,12 +2966,7 @@ fn build_catalog() -> String {
             "Halo Tank, Aurelie Sun Lance, Aegis Guard, Prism Column",
             false,
         ),
-        (
-            &["Acid"],
-            "Corrosive Acid (Acid)",
-            "Beetle, Spitter",
-            false,
-        ),
+        (&["Acid"], "Corrosive Acid (Acid)", "Beetle, Spitter", false),
         (
             &["Shock"],
             "Electric Shock (Shock)",
@@ -2443,14 +3034,22 @@ fn build_catalog() -> String {
         let (v_heavy, heavy_label) = range_fmt(&heavy_vals);
         let (v_bld, bld_label) = range_fmt(&bld_vals);
         let air_light_label = format!("{light_label} (Air)");
-        let comma = if idx + 1 < warhead_rows.len() { "," } else { "" };
+        let comma = if idx + 1 < warhead_rows.len() {
+            ","
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
             "    {{\"family\":{},\"users\":{},\"airOnly\":{air_only},\"infantry\":{v_inf},\"infantryLabel\":{},\"light\":{v_light},\"lightLabel\":{},\"heavy\":{v_heavy},\"heavyLabel\":{},\"building\":{v_bld},\"buildingLabel\":{}}}{comma}",
             json_str(family),
             json_str(users),
             json_str(if air_only { "Air only" } else { &inf_label }),
-            json_str(if air_only { &air_light_label } else { &light_label }),
+            json_str(if air_only {
+                &air_light_label
+            } else {
+                &light_label
+            }),
             json_str(if air_only { "Air only" } else { &heavy_label }),
             json_str(if air_only { "Air only" } else { &bld_label }),
         );

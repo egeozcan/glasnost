@@ -487,7 +487,10 @@ fn respond(dir: &Path, mut stream: TcpStream) -> std::io::Result<()> {
     let mut parts = request_line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
     let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p.split('#').next().unwrap_or(p), Some(q.split('#').next().unwrap_or(q))),
+        Some((p, q)) => (
+            p.split('#').next().unwrap_or(p),
+            Some(q.split('#').next().unwrap_or(q)),
+        ),
         None => (target.split('#').next().unwrap_or(target), None),
     };
     let trimmed = path.trim_start_matches('/');
