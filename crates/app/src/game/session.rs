@@ -75,6 +75,8 @@ const ICON_SPRITES: u32 = 1000;
 /// First sprite id of the alternate sidebar icons (S-0007 claim 25).
 // nocite: our own sprite id, above the main icons'
 const ALT_ICON_SPRITES: u32 = 6000;
+/// Separate range for optional direct-colour main cameos.
+const PACK_ICONS: u32 = 1_000_000;
 /// The 64-bit FNV-1a hash of a map file: the map's name in replays, so
 /// that no map is named by its title (our own identifier). It lives in
 /// `glasnost-net` since M9 N4, where the desync tool finds a report's map
@@ -292,8 +294,8 @@ pub struct Session {
     /// Decoded icon frames by type and superweapon (S-0007 claims 22, 25
     /// and 31).
     icons: BTreeMap<hud::Entry, IndexedImage>,
-    /// Sprite ids of the registered icons.
-    icon_ids: BTreeMap<hud::Entry, u32>,
+    /// Sprite ids and actual registered dimensions of the main icons.
+    icon_ids: BTreeMap<hud::Entry, (u32, i32, i32)>,
     /// Decoded alternate icon frames by type (S-0007 claim 25).
     alt_icons: BTreeMap<TypeRef, IndexedImage>,
     /// Sprite ids of the registered alternate icons.
@@ -2737,18 +2739,30 @@ impl Session {
             }
             self.buttons = sidebar_art::button_art(art, |k, i| ok.contains(&(k, i)));
         }
-        let Some(pal) = self.icon_palette else {
-            return;
-        };
-        let row = painter.add_palette(pal);
-        for (next, (t, img)) in (ICON_SPRITES..).zip(&self.icons) {
-            if painter.add_sprite(next, 0, img, row) {
-                self.icon_ids.insert(*t, next);
+        if let Some(pal) = self.icon_palette {
+            let row = painter.add_palette(pal);
+            for (next, (t, img)) in (ICON_SPRITES..).zip(&self.icons) {
+                if painter.add_sprite(next, 0, img, row) {
+                    self.icon_ids
+                        .insert(*t, (next, img.width() as i32, img.height() as i32));
+                }
+            }
+            for (next, (t, img)) in (ALT_ICON_SPRITES..).zip(&self.alt_icons) {
+                if painter.add_sprite(next, 0, img, row) {
+                    self.alt_icon_ids.insert(*t, next);
+                }
             }
         }
-        for (next, (t, img)) in (ALT_ICON_SPRITES..).zip(&self.alt_icons) {
-            if painter.add_sprite(next, 0, img, row) {
-                self.alt_icon_ids.insert(*t, next);
+        // Optional main cameos have their own storage. Keep the existing
+        // alternate-icon choice and the original on registration failure.
+        for (id, (ty, img)) in (PACK_ICONS..).zip(&self.resources.loaded.assets.modern.icons) {
+            if painter.add_rgba_icon(id, img) {
+                self.icon_ids.insert(
+                    hud::Entry::Type(*ty),
+                    (id, img.width() as i32, img.height() as i32),
+                );
+            } else {
+                log::warn!("glasnost-art icon for {ty:?} did not fit, keeping existing art");
             }
         }
     }
@@ -5765,7 +5779,6 @@ impl Session {
                         .unwrap_or_default()
                 };
                 let ids = &self.icon_ids;
-                let icons = &self.icons;
                 let (alt_ids, alt_icons) = (&self.alt_icon_ids, &self.alt_icons);
                 let art = |t: hud::Entry| {
                     // spec: S-0007 claim 25 (the alternate icon exactly when the type has one, is trainable and the local house has infiltrated the matching factory; chosen each time the sidebar shows the icon)
@@ -5777,9 +5790,8 @@ impl Session {
                     {
                         return Some((id, 0, img.width() as i32, img.height() as i32));
                     }
-                    let id = *ids.get(&t)?;
-                    let img = icons.get(&t)?;
-                    Some((id, 0, img.width() as i32, img.height() as i32))
+                    let &(id, w, h) = ids.get(&t)?;
+                    Some((id, 0, w, h))
                 };
                 let model = self.play.hud_model(&name, &art);
                 *slot = Some(HudModelCache {
@@ -6941,6 +6953,44 @@ pub(super) mod cache_and_deadline_tests {
         let loaded =
             Loaded::bare(fixture::map(), rules, fixture::catalogue(), &setup).expect("bare load");
         Session::bare(loaded, "test".into(), None).expect("bare session")
+    }
+
+    /// Optional art registers without a legacy cameo, across painter
+    /// recreation. Preserve the alternate-icon path (S-0007 claim 25).
+    #[test]
+    fn modern_icon_registration_uses_its_own_dimensions() {
+        let mut s = bare_session(fixture::rules(), false);
+        let ty = TypeRef {
+            kind: SKind::Vehicle,
+            index: 0,
+        };
+        s.icons.clear();
+        s.alt_icons
+            .insert(ty, IndexedImage::new(4, 4, vec![2; 16]).unwrap());
+        s.loaded.assets.modern.icons.insert(
+            ty,
+            Arc::new(image::RgbaImage::from_pixel(
+                37,
+                19,
+                image::Rgba([6, 90, 120, 255]),
+            )),
+        );
+        for _ in 0..2 {
+            let mut painter = Painter::with_side(256);
+            s.register_art(&mut painter);
+            assert_eq!(s.icon_ids[&hud::Entry::Type(ty)], (PACK_ICONS, 37, 19));
+            assert!(painter.has_sprite(PACK_ICONS, 0));
+            assert!(painter.has_sprite(s.alt_icon_ids[&ty], 0));
+        }
+        // A failed allocation must not leave the previous painter's id.
+        s.icons.insert(
+            hud::Entry::Type(ty),
+            IndexedImage::new(2, 3, vec![3; 6]).unwrap(),
+        );
+        let mut painter = Painter::with_side(256);
+        painter.palettes.resize(2016, [0; 1024]);
+        s.register_art(&mut painter);
+        assert_eq!(s.icon_ids[&hud::Entry::Type(ty)], (ICON_SPRITES, 2, 3));
     }
 
     /// spec: S-0004 claim 17. Ordinary frames and ticks use the same

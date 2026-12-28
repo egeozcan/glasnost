@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "entries": [
+    { "model": "VCBEETLE", "file": "foil.glb", "size": 73 },
+    { "model": "VCSNAIL", "file": "pincer.obj", "size": 81 },
+    { "model": "VCTHORN", "file": "sweep.gltf", "size": 75 },
+    { "model": "VCMOTH", "file": "sweep.gltf", "size": 95 },
+    { "sprite": "VCGRAFT.shp", "file": "beacon.png", "columns": 8, "rows": 9, "offset": [0, -13], "team_color": [255, 0, 255] },
+    { "icon": "VCGRAFT", "file": "beacon.webp" },
+    { "icon": "VCPOWR", "file": "cell.jpg" }
+  ]
+}

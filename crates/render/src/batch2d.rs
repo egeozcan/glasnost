@@ -23,6 +23,9 @@ pub const MODE_SPRITE: u32 = 1;
 pub const MODE_GLYPH: u32 = 2;
 /// Mode: an RGBA image.
 pub const MODE_IMAGE: u32 = 3;
+/// A small direct-colour sprite packed row-major into the RGBA palette
+/// texture. It never uses space reserved for legacy glyphs and sprites.
+pub const MODE_RGBA_SPRITE: u32 = 4;
 
 /// The atlas's side in texels (the WebGL2 floor of the texture size).
 pub const ATLAS_SIZE: u32 = 2048;
@@ -68,6 +71,18 @@ impl Quad {
             dst: [x, y, region[2], region[3]],
             src: region,
             mode_row: MODE_SPRITE | row << 8,
+            ..Self::default()
+        }
+    }
+
+    /// A sprite stored as consecutive RGBA texels starting at palette
+    /// row `base`. Keep the original stride across clipping and scaling.
+    pub fn rgba_sprite(x: i32, y: i32, size: (i32, i32), base: u32) -> Self {
+        Self {
+            dst: [x, y, size.0, size.1],
+            src: [0, 0, size.0, size.1],
+            rgba: size.0 as u32,
+            mode_row: MODE_RGBA_SPRITE | base << 8,
             ..Self::default()
         }
     }
@@ -346,6 +361,12 @@ pub fn reference(
                 let (tx, ty) = texel(q, px - x, py - y);
                 let c = match q.mode() {
                     MODE_SOLID => Some(q.rgba.to_le_bytes()),
+                    MODE_RGBA_SPRITE => {
+                        let at = (ty as u32 * q.rgba + tx as u32) as usize;
+                        palettes
+                            .get((q.mode_row >> 8) as usize + at / 256)
+                            .map(|row| row.as_chunks::<4>().0[at % 256])
+                    }
                     MODE_IMAGE => images.get(&q.image).map(|im| {
                         let at = ((ty * im.w + tx) * 4) as usize;
                         [

@@ -297,8 +297,12 @@ impl Filter {
 /// A scene.
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
-    /// Images (palette indices, 0 transparent; tile depth data too).
+    /// Images (palette indices or coverage, 0 transparent; tile depth data too).
     pub images: Vec<IndexedImage>,
+    /// Direct-colour images only. The key is the normal coverage image,
+    /// followed in the atlas by RGB and a palette index. The flag
+    /// says whether any pixel needs to sample the backdrop.
+    pub(crate) colours: std::collections::BTreeMap<u32, bool>,
     /// Signed companion depth images.
     pub signed: Vec<SignedImage>,
     /// Palette rows.
@@ -368,10 +372,93 @@ impl Scene {
         (self.images.len() - 1) as u32
     }
 
+    /// Adds a straight-alpha RGBA frame. A missing or zero palette index
+    /// means literal RGB. Indices 1–255 select the item's palette instead
+    /// (for instance, an owner's colours), keeping the source alpha.
+    /// The first image holds alpha for picking and depth. The second holds
+    /// RGB and the index. Both use the same byte atlas and incremental
+    /// uploads without increasing the cost of storing indexed images.
+    /// Shadow and particle paints treat nonzero alpha as a binary mask.
+    pub fn add_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        indices: Option<&[u8]>,
+    ) -> Option<u32> {
+        self.put_rgba(None, width, height, rgba, indices)
+    }
+
+    /// Stores both planes atomically. A transient object-pass composite can
+    /// reuse a previous pair. A 0 × 0 replacement frees its pixels but reserves
+    /// both ids, keeping them out of the ordinary indexed image pool.
+    pub fn put_rgba(
+        &mut self,
+        reuse: Option<u32>,
+        width: u32,
+        height: u32,
+        mut rgba: Vec<u8>,
+        indices: Option<&[u8]>,
+    ) -> Option<u32> {
+        let n = (width as usize).checked_mul(height as usize)?;
+        if (n == 0 && (reuse.is_none() || width != 0 || height != 0))
+            || reuse.is_some_and(|i| !self.is_rgba(i))
+            || rgba.len() != n.checked_mul(4)?
+            || indices.is_some_and(|i| i.len() != n)
+        {
+            return None;
+        }
+        let mut partial = false;
+        let mask = rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+            .map(|(i, pixel)| {
+                partial |= matches!(pixel[3], 1..=254);
+                std::mem::replace(&mut pixel[3], indices.map_or(0, |p| p[i]))
+            })
+            .collect();
+        let bytes = IndexedImage::new(width.checked_mul(4)?, height, rgba).ok()?;
+        let coverage = IndexedImage::new(width, height, mask).ok()?;
+        let id = if let Some(id) = reuse {
+            self.images[id as usize] = coverage;
+            self.images[id as usize + 1] = bytes;
+            self.note_rewrite(id);
+            self.note_rewrite(id + 1);
+            id
+        } else {
+            let id = self.add_image(coverage);
+            self.add_image(bytes);
+            id
+        };
+        self.colours.insert(id, partial);
+        Some(id)
+    }
+
+    /// Straight RGB and optional palette index (0 for literal RGB) in
+    /// the same order as the alpha bytes in the coverage image.
+    pub fn rgb_indices(&self, id: u32) -> Option<&[[u8; 4]]> {
+        self.is_rgba(id)
+            .then(|| self.images[id as usize + 1].pixels().as_chunks::<4>().0)
+    }
+
+    /// Whether this image has its own colours in addition to its coverage.
+    pub fn is_rgba(&self, id: u32) -> bool {
+        self.colours.contains_key(&id)
+    }
+
+    fn immutable(&self, id: u32) -> bool {
+        !self.colours.is_empty() && (self.is_rgba(id) || self.is_rgba(id.saturating_sub(1)))
+    }
+
     /// Replaces image `id` in place with `image` of the same size, and
     /// records the rewrite. Returns false, changing nothing, when there is
-    /// no such image or the sizes differ.
+    /// no such image, the sizes differ or it belongs to a direct-colour pair.
     pub fn replace_image(&mut self, id: u32, image: IndexedImage) -> bool {
+        if self.immutable(id) {
+            return false;
+        }
         let Some(old) = self.images.get_mut(id as usize) else {
             return false;
         };
@@ -396,8 +483,11 @@ impl Scene {
     /// Replaces image `id` in place with `image` of any size, and records
     /// the rewrite; an uploader moves it when its size changed (design:
     /// render (#104, #105)). A 0 × 0 `image` releases the old one's pixels.
-    /// Returns false, changing nothing, when there is no such image.
+    /// Returns false for a missing image or either half of a direct-colour pair.
     pub fn resize_image(&mut self, id: u32, image: IndexedImage) -> bool {
+        if self.immutable(id) {
+            return false;
+        }
         let Some(old) = self.images.get_mut(id as usize) else {
             return false;
         };
@@ -614,7 +704,12 @@ impl Scene {
             depth,
             paint: item.paint,
         };
-        frame.draw(&d, &self.rows, quirks)
+        let colours = if item.paint.uses_image_colour() {
+            self.rgb_indices(item.image)
+        } else {
+            None
+        };
+        frame.draw_with_rgba(&d, &self.rows, quirks, colours)
     }
 
     /// Every item (index into [`Scene::items`], draw order) whose image has a

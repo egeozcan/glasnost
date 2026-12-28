@@ -11,6 +11,8 @@ Writing the pack takes about three minutes on four cores. The repository holds t
 
 The hosted game ([web.md](web.md), "Hosted site") comes with the pack built in.
 
+To try alternative vehicle and aircraft models, an animated sprite and sidebar icons on a locally generated pack, see [Optional art packs](art-packs.md). The example is a separate command and leaves the generated archives untouched.
+
 ## Provenance
 
 The crate generates the battlefield sprites, models, sound effects, music and maps. We made the [sidebar illustrations](../crates/freepack/cameos/) with OpenAI image generation, using text descriptions of the pack's own units, buildings and powers. The spoken unit replies use our own script and the built-in voices of [Inworld TTS-1.5 Max on fal.ai](https://fal.ai/models/fal-ai/inworld-tts/api). The three sides, their units, their stories and all rules values are inventions of the pack. Nothing comes from the game's data. Type names and keys that the engine needs by name come from the approved specs and are cited where they are written.

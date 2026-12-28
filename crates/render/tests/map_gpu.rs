@@ -382,6 +382,70 @@ fn flat_item(image: u32, x: i32, y: i32) -> Item {
     }
 }
 
+/// Design: new facings and frames use the same incremental uploads as
+/// ordinary sprites. Force colour planes and masks onto different layers.
+#[test]
+fn rgba_frames_survive_incremental_upload_and_growth() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = scene();
+    let mut r = MapRenderer::with_side(
+        &device,
+        &queue,
+        &s,
+        glasnost_render::map_gpu::COLOR_FORMAT,
+        64,
+    )
+    .unwrap();
+    for i in 0..24 {
+        let rgba = (0..16 * 20)
+            .flat_map(|j| [(j + i) as u8, 177, 229, (j * 17) as u8])
+            .collect();
+        let id = s.add_rgba(16, 20, rgba, None).unwrap();
+        s.items.push(flat_item(id, 15 * (i % 8), 18 * (i / 8)));
+        r.sync(&device, &queue, &s).unwrap();
+    }
+    assert_eq!(differing_from_cpu(&device, &queue, &mut r, &s), 0);
+    // Both planes of a transient turret frame can be retired and reused.
+    let id = s.items.last().unwrap().image;
+    assert_eq!(s.put_rgba(Some(id), 0, 0, vec![], None), Some(id));
+    r.sync(&device, &queue, &s).unwrap();
+    for (w, h, a) in [(12, 14, 255), (12, 14, 81), (14, 22, 128)] {
+        let rgba = [16, 200, 80, a].repeat((w * h) as usize);
+        assert_eq!(s.put_rgba(Some(id), w, h, rgba, None), Some(id));
+        r.sync(&device, &queue, &s).unwrap();
+        assert_eq!(differing_from_cpu(&device, &queue, &mut r, &s), 0);
+    }
+}
+
+/// The cell pass caches its draw batches. A rewrite can change the
+/// backdrop requirement even when neither rectangle moves or grows.
+#[test]
+fn rgba_cell_rewrite_switches_between_opaque_and_translucent() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    for _ in 0..3 {
+        s.add_row([0xf800; 256]);
+    }
+    let bg = s.add_image(IndexedImage::new(8, 8, vec![1; 64]).unwrap());
+    let pixels = |alpha| [0, 0, 200, alpha].repeat(64);
+    let fg = s.add_rgba(8, 8, pixels(255), None).unwrap();
+    s.items
+        .extend([flat_item(bg, 10, 10), flat_item(fg, 10, 10)]);
+    s.cell_pass_len = 2;
+    let mut r =
+        MapRenderer::new(&device, &queue, &s, glasnost_render::map_gpu::COLOR_FORMAT).unwrap();
+    assert_eq!(differing_from_cpu(&device, &queue, &mut r, &s), 0);
+    for a in [128, 255] {
+        s.put_rgba(Some(fg), 8, 8, pixels(a), None).unwrap();
+        r.sync(&device, &queue, &s).unwrap();
+        assert_eq!(differing_from_cpu(&device, &queue, &mut r, &s), 0);
+    }
+}
+
 /// design: render (#105): images added while the atlas is full make it
 /// grow: `sync` succeeds with no new renderer, and the images placed before
 /// and after the growth are drawn as the CPU reference draws them.

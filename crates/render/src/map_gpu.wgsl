@@ -41,7 +41,9 @@ struct Instance {
     // transparent index), bits 1 and 2 the translucency code (S-0102 claim
     // 32), bit 3 a pixel particle (S-0616 claim 28), bits 16 to 31 the protection colour mask K
     // (S-0102 claim 34, F9); z the shade table's row count N for a drawing
-    // that reads the light-alpha values, else 0; w its rho.
+    // that reads the light-alpha values, else 0; w its rho. With bit 5
+    // (direct colour), x packs row | N << 16, z the RGBA slot x | y << 16
+    // and w the rho | slot layer << 16.
     @location(3) paint: vec4<u32>,
     // The companion depth image's world x, y, width and height; for a tile
     // with depth data, its depth image's width and height in z and w.
@@ -253,13 +255,22 @@ fn fs_main(in: Varyings) -> Fragment {
         pix.depth = f32(depth) / 65536.0;
         return pix;
     }
+    let direct = (in.paint.y & 32u) != 0u;
     var row = i32(in.paint.x);
-    if in.paint.z > 0u {
+    var count = in.paint.z;
+    var rho = in.paint.w;
+    if direct {
+        row = i32(in.paint.x & 65535u);
+        count = in.paint.x >> 16u;
+        rho = in.paint.w & 65535u;
+    }
+    var gain = 127u * 127u;
+    if count > 0u {
         // S-0104 claim 15: row = min(N - 1, floor(a * rho * (N - 1) / 32258)),
         // a the pixel's light-alpha value after the covers (S-0110 claim 5).
-        let a = i32(textureLoad(light_alpha, px, 0).r);
-        let span = i32(in.paint.z) - 1;
-        row = row + min(span, (a * i32(in.paint.w) * span) / 32258);
+        gain = textureLoad(light_alpha, px, 0).r * rho;
+        let span = i32(count) - 1;
+        row = row + min(span, (i32(gain) * span) / 32258);
     }
     // design: render (#151): a pixel whose row is past the scene's rows is not drawn and stores no depth, as on the CPU
     if row >= view.rows {
@@ -268,7 +279,29 @@ fn fs_main(in: Varyings) -> Fragment {
     let column = row / view.rows_per_column;
     let y = row - column * view.rows_per_column;
     var out: Fragment;
-    out.color = textureLoad(rows, vec2<i32>(column * 256 + i32(index), y), 0);
+    var coverage = 255u;
+    var palette = index;
+    if direct {
+        // The coverage image is alpha. The companion holds RGB and
+        // the palette index (0 for literal RGB), as in Scene::put_rgba.
+        coverage = index;
+        let origin = vec2<i32>(i32(in.paint.z & 65535u), i32(in.paint.z >> 16u));
+        let pos = origin + vec2<i32>(local.x * 4, local.y);
+        let layer = i32(in.paint.w >> 16u);
+        palette = textureLoad(atlas, pos + vec2<i32>(3, 0), layer, 0).r;
+        if palette == 0u {
+            let rgb = vec3<u32>(
+                textureLoad(atlas, pos, layer, 0).r,
+                textureLoad(atlas, pos + vec2<i32>(1, 0), layer, 0).r,
+                textureLoad(atlas, pos + vec2<i32>(2, 0), layer, 0).r
+            );
+            let c = min(rgb * gain / (127u * 127u), vec3<u32>(255u));
+            out.color = vec4<f32>(expand(c.r >> 3u, 5u), expand(c.g >> 2u, 6u), expand(c.b >> 3u, 5u), 0.0);
+        }
+    }
+    if !direct || palette != 0u {
+        out.color = textureLoad(rows, vec2<i32>(column * 256 + i32(palette), y), 0);
+    }
     let code = (in.paint.y >> 1u) & 3u;
     let mask = in.paint.y >> 16u;
     if code == 0u && mask != 0u {
@@ -294,6 +327,12 @@ fn fs_main(in: Varyings) -> Fragment {
             expand(blend(s.b, d.b, code), 5u),
             1.0,
         );
+    }
+    if coverage < 255u {
+        let s = packed(out.color);
+        let d = packed(textureLoad(backdrop, px, 0));
+        let c = (s * coverage + d * (255u - coverage) + vec3<u32>(127u)) / 255u;
+        out.color = vec4<f32>(expand(c.r, 5u), expand(c.g, 6u), expand(c.b, 5u), 0.0);
     }
     // Alpha 0 keeps an opaque drawing's own colour under the blend (design:
     // render (#114)); the translucent pipelines do not blend.

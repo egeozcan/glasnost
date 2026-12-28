@@ -1,0 +1,94 @@
+# Optional art packs
+
+Add a folder named `glasnost-art` beside the game's `.mix` archives. Put a `pack.json` manifest and any replacement files inside it. Use the same game folder on desktop and in the browser. The browser's **Game folder** picker needs the **parent** folder with the archives.
+
+Each player can choose their own art. Replacements stay local and affect drawing only. The game still uses the original rules, object positions, animation timing, orders, save format and multiplayer checks. To turn the pack off, rename or remove `glasnost-art` and reload the game folder. Pick it again in the browser after editing any files.
+
+## Try it with the free pack
+
+Run these commands from the repository root. Choose a new output directory if you already have a folder called `free-pack`. If you already generated the [free pack](free-pack.md), skip the first command.
+
+```sh
+cargo run --release -p glasnost-freepack -- free-pack
+cargo run -p glasnost-app --example modern_art -- free-pack
+cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack
+```
+
+The [example generator](../crates/app/examples/modern_art/main.rs) creates only `free-pack/glasnost-art` and refuses to replace an existing folder. It draws its own art. No external models or images are needed. Start a skirmish as **Lithe**, **Vesper** or **Umbrel**, the three Verdant Choir countries. Look for the lightning bolt on the Acid Cell icon, the Grafter's hovering beacon and the Beetle's new skimmer body. Order a vehicle to move in a different direction to see it turn. In the web build, select the generated game folder on the main menu. The bundled web pack has no local overrides.
+
+## Write a manifest
+
+A pack can have just one entry. This excerpt uses type IDs and a sprite filename from the free pack. See the [complete example](../crates/app/examples/modern_art/pack.json) for all six formats.
+
+```json
+{
+  "version": 1,
+  "entries": [
+    { "model": "VCBEETLE", "file": "foil.glb", "size": 73 },
+    { "model": "VCMOTH", "file": "sweep.gltf", "size": 95, "yaw": 0 },
+    { "sprite": "VCGRAFT.shp", "file": "beacon.png", "columns": 8, "rows": 9,
+      "offset": [0, -13], "team_color": [255, 0, 255] },
+    { "icon": "VCGRAFT", "file": "beacon.webp" }
+  ]
+}
+```
+
+Use exactly one target per entry and only the fields listed here. Target and file names are ASCII case-insensitive. The first valid entry for a target wins. A model takes priority over a vehicle's sprite. An icon and a model can name the same type.
+
+| Target | How to identify it | Optional fields |
+| --- | --- | --- |
+| `model` | Vehicle or aircraft type ID in the rules | `kind`, `size`, `yaw` |
+| `sprite` | Resolved SHP filename including its extension, as used by the map renderer | `columns`, `rows`, `first`, `offset`, `team_color` |
+| `icon` | Building, vehicle, infantry or aircraft type ID in the rules | `kind` |
+
+If different type lists share an ID, specify the `kind` or the ambiguous entry will be skipped. For example, `{"model":"DUAL","kind":"aircraft","file":"wing.glb"}` leaves the vehicle named DUAL alone. Both models and icons accept `vehicle` or `aircraft`. Icons also accept `building` or `infantry`.
+
+Use the internal IDs from the rules or the asset viewer. Display names can differ. A single SHP can supply more than one type. A theater-specific sprite requires the filename used in that theater, such as `TREE01.TEM` on temperate free-pack maps. The same extension on a terrain tile does not make it a sprite. If the game recognises a sprite but the current map does not load it, the pack skips that mapping silently and saves its budget for other entries.
+
+Keep all files, including sidecars and textures, directly inside `glasnost-art`. Use unique filenames up to 128 characters with ASCII letters, digits, spaces, dots, hyphens and underscores. Avoid leading or trailing spaces or dots. Paths, links on disk, URLs, percent escapes and case collisions are unsupported. The pack cannot look up files from unrelated folders, archives or the network.
+
+## Images
+
+Use still PNG, WebP, JPG or JPEG files. PNG and WebP support alpha. Zero-alpha pixels leave the underlying drawing and depth untouched. Partial alpha blends against the scene. The map uses 16-bit colour. Literal colours on sprites and models respond to brightness and shroud but keep their hue during palette tint effects. Team accents follow the house palette. Sidebar icons retain their own colours and are fitted inside 68 × 52 pixels with the aspect ratio preserved. Alternate promotion icons, production shading, buttons and click areas still use the game's existing logic.
+
+A single image replaces all visible colour frames of its sprite. To replace just one, give its zero-based `first` frame. For a sheet, `columns` and `rows` default to 1 and must divide the image exactly. Cells run left to right, then top to bottom, starting at `first` (default 0). All cells must fit in the original frame range. The game keeps original frames outside that range, shadows and depth companions. In the example, eight ready frames and 64 walk frames change while the other actions keep their normal artwork.
+
+The cell's centre lands at the original draw point. Use `offset` in map pixels, positive right and down, to adjust it. A matching RGB triplet in `team_color` selects the owner ramp for remappable sprites and keeps the original alpha. Other colours are literal. Supported targets include map colour sprites, building parts and the harvesting animation (`OREGATH.SHP`). Terrain tiles, depth and lighting masks, cursors, status markers, fog and radar data use the original files.
+
+## Models
+
+Export a static, triangulated model with **+Y up and +Z forward**. The centre of its bounding box footprint sits on the unit's ground point. `size` sets the 3D bounding box diagonal in map pixels, default 64, range 4–128. Positive `yaw` rotates clockwise in degrees, from −360 to 360. Use a material named `team` for shaded house colours.
+
+A model replaces the entire body. It turns as one piece through the game's 32 headings. Modelled turrets do not aim independently. Aircraft use their flight heading when flying and draw at the unit's altitude. The renderer uses flat directional lighting, a depth buffer within the model and the usual unit depth test against the map. Shadows follow the ground. It caches the result per entry and heading.
+
+- **[glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html)** supports binary `.glb`, JSON `.gltf` with local `.bin` files or embedded base64, the selected scene or first scene, node transforms, multiple triangle primitives, float positions, optional unsigned 8/16/32-bit indices, vertex colours, base colour factors and textures on `TEXCOORD_0`. Use PNG or JPEG textures as siblings, data URIs or embedded buffer views. Texture sampling is nearest-neighbour. Export without required extensions, compression, sparse accessors, skinning or morph targets.
+- **OBJ** supports positions, texture coordinates, normals in face references, positive and negative indices, triangles and convex polygons. Use a local `.mtl` for named materials with `Kd`, `map_Kd`, `d` or `Tr`. Keep texture filenames literal, without map options. Triangulate concave faces before exporting.
+- Animation clips, physically based material effects and authored normals do not drive the drawing. Masked textures discard cutouts. For partial transparency the nearest surface blends with the map. Multiple translucent surfaces within one model do not accumulate.
+
+## Troubleshooting
+
+Search for `glasnost-art` in the desktop log or the browser console. The map viewer also lists import warnings. An entry number, target or file and a short reason identify a skipped replacement. The first 24 entry failures are reported individually. A damaged JSON document, unsupported version or oversized manifest disables the optional pack. A missing, ambiguous, unsupported or oversized asset skips its mapping. If a model has no visible pixels or exceeds the drawing budget at a heading, the original drawing is used there. Failures are cached for the scene.
+
+| Resource | Limit |
+| --- | --- |
+| Manifest | 128 KiB and 256 entries |
+| Files read | 8 MiB each, 32 MiB total including the manifest |
+| Images | 4096 per side, 4,194,304 pixels each, 16,777,216 decoded pixels overall |
+| Sprites | 1024 cells per sheet, 512 × 512 pixels per cell, ±512 pixels per offset, 4,194,304 sheet pixels across mappings |
+| Mixed vehicle sprites | 512 × 512 pixels for the combined body, turret and barrel. Up to 4096 combinations or 4,194,304 pixels cached across recent redraws |
+| Sidebar | 128 main icon replacements |
+| Geometry | 65,536 triangles per model, 131,072 across decoded models, 255 named materials per model |
+| glTF | 4096 nodes, 64 levels, 256 buffers and 256 images, bounded JSON complexity |
+| Model images | Reserve `32 × (size + 2)²` pixels per mapping from 8,388,608 pixels. Each heading has an 8-million-sample work limit across triangle bounding boxes. |
+
+Use smaller models, fewer overlapping triangles or smaller sheets if a limit is reached. Decoding attempts count toward the input and expansion limits, including failures. Entries that use the same image file or the same texture range and media type in a shared glTF `.bin` reuse the decoded image. Views of the same embedded texture range and media type share a decode within one document. Earlier accepted entries keep their space.
+
+## Check compatibility locally
+
+To repeat the integration test, start with two copies of the generated free pack. Leave one untouched and run the example generator on the other. Set `GLASNOST_FREE_PACK` to the clean folder and `GLASNOST_MODERN_PACK` to the other, then run
+
+```sh
+cargo test --locked -p glasnost-app --test modern_art -- --ignored
+```
+
+The test plays the same seed twice, checks for different rendered pixels and matching multiplayer start values, compares save and replay bytes, and loads each run's save and replay under the other art setup.

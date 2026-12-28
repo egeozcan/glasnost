@@ -13,11 +13,11 @@ use glasnost_ui::draw::{DrawList, Prim, Rgba, TEXT_MED_PCT};
 use glasnost_ui::font;
 use glasnost_ui::geom::{Rect, Scale};
 
-/// A registered sprite frame: its atlas region and palette row.
+/// A registered sprite frame and its location in the UI textures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SpriteFrame {
-    region: [i32; 4],
-    row: u32,
+enum SpriteFrame {
+    Indexed { region: [i32; 4], row: u32 },
+    Rgba { size: (i32, i32), base: u32 },
 }
 
 /// How a hatch can be tiled without changing the coverage of the
@@ -284,7 +284,33 @@ impl Painter {
             return false;
         };
         self.sprites
-            .insert((id, frame), SpriteFrame { region, row });
+            .insert((id, frame), SpriteFrame::Indexed { region, row });
+        true
+    }
+
+    /// Register a fitted cameo without consuming any of the index atlas.
+    /// Even a full set leaves room for the cursor and later UI palettes.
+    pub(crate) fn add_rgba_icon(&mut self, id: u32, image: &image::RgbaImage) -> bool {
+        let base = self.palettes.len();
+        let pixels = image.as_raw();
+        if pixels.is_empty()
+            || base + pixels.len().div_ceil(1024) > batch2d::ATLAS_SIZE as usize - 32
+        {
+            return false;
+        }
+        for bytes in pixels.chunks(1024) {
+            let mut row = [0; 1024];
+            row[..bytes.len()].copy_from_slice(bytes);
+            self.add_palette(row);
+        }
+        let size = (image.width() as i32, image.height() as i32);
+        self.sprites.insert(
+            (id, 0),
+            SpriteFrame::Rgba {
+                size,
+                base: base as u32,
+            },
+        );
         true
     }
 
@@ -390,11 +416,16 @@ impl Painter {
                     y,
                     clip,
                 } => {
-                    if let Some(s) = self.sprites.get(&(*id, *frame)) {
-                        out.extend(batch2d::clip(
-                            Quad::sprite(*x, *y, s.region, s.row),
-                            r4(*clip),
-                        ));
+                    if let Some(&s) = self.sprites.get(&(*id, *frame)) {
+                        let q = match s {
+                            SpriteFrame::Indexed { region, row } => {
+                                Quad::sprite(*x, *y, region, row)
+                            }
+                            SpriteFrame::Rgba { size, base } => {
+                                Quad::rgba_sprite(*x, *y, size, base)
+                            }
+                        };
+                        out.extend(batch2d::clip(q, r4(*clip)));
                     }
                 }
                 Prim::Image { id, rect } => {
@@ -775,6 +806,32 @@ mod tests {
         let small = IndexedImage::new(4, 4, vec![1; 16]).unwrap();
         assert!(p.add_sprite(7, 1, &small, 0));
         assert!(p.has_sprite(7, 1) && p.tried_sprite(7, 1));
+    }
+
+    #[test]
+    fn modern_icons_leave_the_atlas_for_legacy_art_and_later_cursor_frames() {
+        let mut p = Painter::with_side(256);
+        let original = IndexedImage::new(32, 32, vec![4; 1024]).unwrap();
+        assert!(p.add_sprite(10, 0, &original, 0));
+        assert!(p.add_sprite(11, 0, &original, 0));
+        p.atlas.uploaded();
+        let img = image::RgbaImage::from_fn(68, 52, |x, y| {
+            image::Rgba([x as u8, y as u8, 209, if x == 52 { 0 } else { 255 }])
+        });
+        for n in 0..128 {
+            assert!(p.add_rgba_icon(100 + n, &img));
+        }
+        assert!(!p.atlas.dirty());
+        assert!(p.has_sprite(10, 0) && p.has_sprite(11, 0));
+        assert!(p.add_sprite(900, 3, &original, 0));
+        let mut d = DrawList::new();
+        d.sprite(227, 0, -49, -46, Rect::new(2, 1, 7, 3));
+        let q = p.quads(&d);
+        assert_eq!(q[0].dst, [2, 1, 7, 3]);
+        let px = p.reference(&q, &BTreeMap::new(), (10, 5));
+        assert_eq!(&px[12 * 4..12 * 4 + 3], &[51, 47, 209]);
+        assert_eq!(&px[13 * 4..13 * 4 + 3], &[0, 0, 0]);
+        assert_eq!(&px[38 * 4..38 * 4 + 3], &[57, 49, 209]);
     }
 
     #[test]

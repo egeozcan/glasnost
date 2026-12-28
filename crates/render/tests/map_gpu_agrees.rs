@@ -163,6 +163,182 @@ fn assert_agree(cpu: &[u8], gpu: &[u8], what: &str) {
     );
 }
 
+/// spec: S-0102 claim 26, S-0616 claim 28. Shadows and particles
+/// use nonzero mask coverage, independent of the source colour.
+#[test]
+fn rgba_masks_preserve_shadow_and_particle_paints() {
+    let mut s = with_rows();
+    let ground = s.add_image(IndexedImage::new(8, 2, vec![49; 16]).unwrap());
+    s.items.push(item(
+        ground,
+        (0, 0),
+        DepthTest::Writer,
+        flat(0),
+        Paint::Row(0),
+    ));
+    let original = s.add_image(IndexedImage::new(4, 1, vec![0, 1, 1, 1]).unwrap());
+    let mask = s
+        .add_rgba(
+            4,
+            1,
+            [0, 1, 128, 255]
+                .into_iter()
+                .flat_map(|a| [255, 32, 127, a])
+                .collect(),
+            None,
+        )
+        .unwrap();
+    for (x, image) in [(0, original), (4, mask)] {
+        s.items.push(item(
+            image,
+            (x, 0),
+            DepthTest::Reader,
+            flat(-1),
+            Paint::Shadow,
+        ));
+        s.items.push(item(
+            image,
+            (x, 1),
+            DepthTest::Reader,
+            flat(-1),
+            Paint::Pixel(glasnost_fmt::image::Rgb8::new(180, 90, 240)),
+        ));
+    }
+    let q = ComposeQuirks::default();
+    let cpu = cpu_picture(&s, &q);
+    for row in &cpu.as_chunks::<{ 4 * SIZE.0 as usize }>().0[..2] {
+        assert_ne!(&row[..4], &row[4..8]);
+        assert_eq!(&row[..16], &row[16..32]);
+    }
+    if let Some(gpu::SharedDevice { device, queue, .. }) = device() {
+        assert_agree(
+            &cpu,
+            &gpu_picture(&device, &queue, &s, COLOR_FORMAT, &q),
+            "RGBA masks",
+        );
+    }
+}
+
+/// A mixed sprite must be able to reference every visible legacy index.
+/// Use deliberately different literal RGB so a wrong lookup is visible.
+#[test]
+fn rgba_preserves_all_visible_indices_through_shading() {
+    let mut s = with_rows();
+    let indices: Vec<_> = (1..=255).collect();
+    let original = s.add_image(IndexedImage::new(17, 15, indices.clone()).unwrap());
+    let mixed = s
+        .add_rgba(17, 15, [255, 32, 127, 255].repeat(255), Some(&indices))
+        .unwrap();
+    for (x, image) in [(0, original), (17, mixed)] {
+        s.items.push(item(
+            image,
+            (x, 0),
+            DepthTest::Reader,
+            flat(0),
+            Paint::Lit(Shade::new(0, 3, 500)),
+        ));
+    }
+    let q = ComposeQuirks::default();
+    let cpu = cpu_picture(&s, &q);
+    for row in &cpu.as_chunks::<{ 4 * SIZE.0 as usize }>().0[..15] {
+        assert_eq!(&row[..17 * 4], &row[17 * 4..34 * 4]);
+    }
+    if let Some(gpu::SharedDevice { device, queue, .. }) = device() {
+        assert_agree(
+            &cpu,
+            &gpu_picture(&device, &queue, &s, COLOR_FORMAT, &q),
+            "all palette entries",
+        );
+    }
+}
+
+/// Design: optional RGBA art keeps coverage, the depth rules (S-0102)
+/// and the light-alpha plane (S-0110) in both compositors.
+#[test]
+fn direct_colour_respects_alpha_picking_depth_and_light() {
+    let q = ComposeQuirks::default();
+    let f = Filter::default();
+    let view = View {
+        origin: (0, 0),
+        size: SIZE,
+        reference: DEPTH_REFERENCE,
+    };
+    let mut s = Scene::default();
+    let mut palette = [31; 256];
+    palette[16] = 0x07e0;
+    s.add_row(palette);
+    let under = s.add_image(IndexedImage::new(6, 1, vec![2; 6]).unwrap());
+    let mut ground = item(under, (0, 0), DepthTest::Writer, flat(0), Paint::Row(0));
+    ground.object = Some(1);
+    s.items.push(ground);
+    let mask = s
+        .add_rgba(
+            5,
+            1,
+            [0, 128, 255, 255, 255]
+                .into_iter()
+                .flat_map(|a| [255, 0, 0, a])
+                .collect(),
+            Some(&[0, 0, 0, 16, 0]),
+        )
+        .unwrap();
+    assert!(!s.resize_image(mask + 1, IndexedImage::empty()));
+    assert!(!s.replace_image(mask, IndexedImage::new(5, 1, vec![1; 5]).unwrap()));
+    let mut top = item(
+        mask,
+        (0, 0),
+        DepthTest::Writer,
+        flat(-1),
+        Paint::Lit(Shade::new(0, 1, 1000)),
+    );
+    top.object = Some(2);
+    s.items.push(top);
+    let hidden = s.add_rgba(2, 1, vec![255; 8], None).unwrap();
+    s.items.push(item(
+        hidden,
+        (4, 0),
+        DepthTest::Reader,
+        flat(-1),
+        Paint::Row(0),
+    ));
+    let cpu = s.compose(&view, &f, &q);
+    assert_eq!(
+        &cpu.color[..6],
+        &[31, (16 << 11) | 15, 0xf800, 0x07e0, 0xf800, 0xffff]
+    );
+    assert_eq!(cpu.depth[0], cpu.depth[1] + 1);
+    assert_eq!(s.object_at(0, 0, &view, &f, &q), Some(1));
+    assert_eq!(s.object_at(1, 0, &view, &f, &q), Some(2));
+    assert_eq!(
+        s.compose_lit(&view, &f, &q, Some(vec![0; (SIZE.0 * SIZE.1) as usize]))
+            .color[2],
+        0
+    );
+    for (i, paint) in [
+        Paint::Lit(Shade::new(0, 1, 675).with_mask(31)),
+        translucent(2),
+        Paint::Row(0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.items.push(item(
+            mask,
+            (i as i32 - 1, 1),
+            DepthTest::Reader,
+            flat(0),
+            paint,
+        ));
+    }
+    if let Some(gpu::SharedDevice { device, queue, .. }) = device() {
+        assert_agree(
+            &cpu_picture(&s, &q),
+            &gpu_picture(&device, &queue, &s, COLOR_FORMAT, &q),
+            "RGBA atlas",
+        );
+    }
+}
+
 /// design: render (#531): a target of COLOR_FORMAT's sRGB form, which `MapRenderer::new` takes,
 /// holds the same bytes as a COLOR_FORMAT target and the CPU reference's packed colours, with
 /// the masked (S-0102 claim 34, F9), translucent (claim 32, F8) and shadow (claim 26, F7) paints

@@ -261,6 +261,14 @@ pub enum Paint {
     Pixel(Rgb8),
 }
 
+impl Paint {
+    /// Shadows (S-0102 claim 26) and particles (S-0616 claim 28) use
+    /// only the presence of a pixel, even on a direct-colour image.
+    pub(crate) fn uses_image_colour(self) -> bool {
+        !matches!(self, Self::Shadow | Self::Pixel(_))
+    }
+}
+
 /// A blending translucency code of S-0102 claim 32 and F8 (S-0109 claims
 /// 20 and 21 choose it). Code 0 replaces the destination and is not one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,6 +441,18 @@ impl Frame {
     /// pixels were painted (passed every test of the drawing), which the
     /// pointer pick reads ([`crate::scene::Scene::object_at`]).
     pub fn draw(&mut self, d: &Drawing<'_>, rows: &[Row565], q: &ComposeQuirks) -> usize {
+        self.draw_with_rgba(d, rows, q, None)
+    }
+
+    /// The same coverage and depth tests for both palette and direct-colour
+    /// drawings. Only the latter supply a second RGB and palette index plane.
+    pub(crate) fn draw_with_rgba(
+        &mut self,
+        d: &Drawing<'_>,
+        rows: &[Row565],
+        q: &ComposeQuirks,
+        rgb_indices: Option<&[[u8; 4]]>,
+    ) -> usize {
         let (w, h) = (d.image.width() as i32, d.image.height() as i32);
         let (fw, fh) = (self.width as i32, self.height as i32);
         let x0 = d.x.max(0);
@@ -452,7 +472,7 @@ impl Frame {
             }
             Paint::Shadow | Paint::Pixel(_) => None,
         };
-        if !matches!(d.paint, Paint::Shadow | Paint::Pixel(_)) && first_row.is_none() {
+        if d.paint.uses_image_colour() && first_row.is_none() {
             return 0;
         }
         let diamond = matches!(d.paint, Paint::Diamond(_) | Paint::LitDiamond(_));
@@ -478,6 +498,13 @@ impl Frame {
                 if index == 0 && !(diamond && in_diamond(ix as i32, iy as i32)) {
                     continue;
                 }
+                let (index, colour) = match rgb_indices {
+                    Some(pixels) => {
+                        let [r, g, b, palette] = pixels[iy as usize * w as usize + ix as usize];
+                        (palette, Some([r, g, b, index]))
+                    }
+                    None => (index, None),
+                };
                 let depth = match &d.depth {
                     DepthSource::Tile { tile_depth, .. } => match tile_depth {
                         // spec: S-0102 F3 (depth = (e + d(t + 30)) mod 65536, reduced before the test)
@@ -486,7 +513,7 @@ impl Frame {
                         }
                         // spec: S-0102 claim 9 (tiles without depth data do not touch the buffer)
                         None => {
-                            painted += usize::from(self.paint(x, y, index, d.paint, rows));
+                            painted += usize::from(self.paint(x, y, index, d.paint, rows, colour));
                             continue;
                         }
                     },
@@ -513,7 +540,7 @@ impl Frame {
                     DepthTest::Writer | DepthTest::Reader => depth < stored,
                     // spec: S-0102 claim 25 (a smudge neither reads nor writes depth)
                     DepthTest::Ignore => {
-                        painted += usize::from(self.paint(x, y, index, d.paint, rows));
+                        painted += usize::from(self.paint(x, y, index, d.paint, rows, colour));
                         continue;
                     }
                 };
@@ -522,7 +549,7 @@ impl Frame {
                 }
                 // A pixel the paint does not draw (its shade row missing, a
                 // pixel particle in full shroud) stores no depth either.
-                if !self.paint(x, y, index, d.paint, rows) {
+                if !self.paint(x, y, index, d.paint, rows, colour) {
                     continue;
                 }
                 painted += 1;
@@ -565,32 +592,51 @@ impl Frame {
     }
 
     /// Paints pixel (`x`, `y`); whether it drew it.
-    fn paint(&mut self, x: i32, y: i32, index: u8, paint: Paint, rows: &[Row565]) -> bool {
+    fn paint(
+        &mut self,
+        x: i32,
+        y: i32,
+        index: u8,
+        paint: Paint,
+        rows: &[Row565],
+        rgba: Option<[u8; 4]>,
+    ) -> bool {
         let i = (y as u32 * self.width + x as u32) as usize;
+        let source = |row: &Row565, shade: Option<Shade>| {
+            if index == 0
+                && let Some([r, g, b, _]) = rgba
+            {
+                // At normal brightness and normal visibility both factors
+                // are 127. Keep continuous colour between palette steps.
+                let gain = shade.map_or(127 * 127, |s| u32::from(self.alpha[i]) * u32::from(s.rho));
+                let lit = |c: u8| (u32::from(c) * gain / (127 * 127)).min(255) as u8;
+                pack565(Rgb8::new(lit(r), lit(g), lit(b)))
+            } else {
+                row[usize::from(index)]
+            }
+        };
         let colour = match paint {
-            Paint::Row(r) | Paint::Diamond(r) => rows.get(r).map(|row| row[usize::from(index)]),
+            Paint::Row(r) | Paint::Diamond(r) => rows.get(r).map(|row| source(row, None)),
             // spec: S-0104 claim 15, S-0110 claim 5 (the pixel's light-alpha value picks the row)
             // spec: S-0102 claim 34, F9 (an opaque, depth-passing pixel becomes S ∨ K after
             // palette conversion and shade selection)
             Paint::Lit(s) | Paint::LitDiamond(s) => rows
                 .get(s.row(self.alpha[i]))
-                .map(|row| row[usize::from(index)] | s.mask),
+                .map(|row| source(row, Some(s)) | s.mask),
             // spec: S-0102 claim 32 (the selected, lit hi-colour source pixel blends with the
             // already-painted destination by F8)
-            Paint::Translucent(s, t) => rows.get(s.row(self.alpha[i])).map(|row| {
-                blend(
-                    row[usize::from(index)],
-                    self.color[i],
-                    t,
-                    PixelLayout::Rgb565,
-                )
-            }),
+            Paint::Translucent(s, t) => rows
+                .get(s.row(self.alpha[i]))
+                .map(|row| blend(source(row, Some(s)), self.color[i], t, PixelLayout::Rgb565)),
             Paint::Shadow => Some(darken565(self.color[i])),
             Paint::Pixel(c) => pixel_colour(c, self.alpha[i]).map(pack565),
         };
         match colour {
             Some(c) => {
-                self.color[i] = c;
+                self.color[i] = match rgba {
+                    Some([_, _, _, a]) if a < 255 => over565(c, self.color[i], a),
+                    _ => c,
+                };
                 true
             }
             None => false,
@@ -608,6 +654,18 @@ impl Frame {
         }
         out
     }
+}
+
+/// Straight-alpha source-over in the map's channel precision, rounded
+/// to nearest. The GPU applies the same operation to its packed backdrop.
+fn over565(src: u16, dst: u16, alpha: u8) -> u16 {
+    let a = u32::from(alpha);
+    let channel = |shift: u32, mask: u16| {
+        let s = u32::from((src >> shift) & mask);
+        let d = u32::from((dst >> shift) & mask);
+        ((s * a + d * (255 - a) + 127) / 255) as u16
+    };
+    (channel(11, 31) << 11) | (channel(5, 63) << 5) | channel(0, 31)
 }
 
 /// The colour a pixel particle of colour `c` takes where the light-alpha

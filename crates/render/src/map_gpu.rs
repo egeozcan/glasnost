@@ -1303,6 +1303,11 @@ impl MapRenderer {
                 };
                 let size = (img.width(), img.height());
                 if size == self.sizes[i] {
+                    // A change in alpha can add or remove a backdrop copy
+                    // in the cached batches without changing any geometry.
+                    if scene.is_rgba(id) && self.cull.as_ref().is_some_and(|c| c.uses_image(id)) {
+                        self.cell_prefix = None;
+                    }
                     self.write(queue, slot, size.0, size.1, img.pixels());
                     continue;
                 }
@@ -1824,7 +1829,7 @@ impl MapRenderer {
                 // design: render (#151): a tile's depth image size in `companion` (z, w); past it e = 0, as the CPU reads (compose::Frame::draw)
                 companion_rect = [0, 0, di.width() as i32, di.height() as i32];
             }
-            let (role, flags, bias, reference_row, depth_slot) = match item.depth {
+            let (mut role, flags, bias, reference_row, depth_slot) = match item.depth {
                 ItemDepth::Tile {
                     depth,
                     reference_row,
@@ -1921,9 +1926,7 @@ impl MapRenderer {
                 // design: render (#108): nor is an item whose depth image is larger than the atlas
                 return;
             }
-            if !matches!(item.paint, Paint::Shadow | Paint::Pixel(_))
-                && row as usize >= scene.rows.len()
-            {
+            if item.paint.uses_image_colour() && row as usize >= scene.rows.len() {
                 // As the CPU reference (compose::Frame::draw): a drawing
                 // whose first palette row is missing is not drawn.
                 return;
@@ -1933,6 +1936,33 @@ impl MapRenderer {
                 y: 0,
                 layer: NO_IMAGE,
             });
+            let mut paint = [row, diamond, shade_rows, rho];
+            if item.paint.uses_image_colour()
+                && let Some(&partial) = scene.colours.get(&item.image)
+            {
+                let colour = slots[item.image as usize + 1];
+                if !colour.present() {
+                    return;
+                }
+                // A 4096² row texture has at most 65536 rows. Pack their
+                // base and count together to leave room for the RGBA slot
+                // without growing every instance or adding a sampler.
+                paint = [
+                    row | (shade_rows << 16),
+                    diamond | (1 << 5),
+                    colour.x | (colour.y << 16),
+                    rho | (colour.layer << 16),
+                ];
+                if partial {
+                    role = match role {
+                        Role::Tile => Role::BlendTile,
+                        Role::Writer => Role::BlendWriter,
+                        Role::Reader => Role::BlendReader,
+                        Role::Ignore => Role::BlendIgnore,
+                        other => other,
+                    };
+                }
+            }
             out_list.push(Instance {
                 image: [
                     slot.x,
@@ -1942,7 +1972,7 @@ impl MapRenderer {
                 ],
                 place: [item.x, item.y, bias, reference_row],
                 depth: [ds.x, ds.y, ds.layer, flags],
-                paint: [row, diamond, shade_rows, rho],
+                paint,
                 companion: companion_rect,
             });
             let idx = (base_index + out_list.len() - 1) as u32;

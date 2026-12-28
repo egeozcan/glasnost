@@ -34,8 +34,8 @@ pub(crate) async fn mount(files: Vec<PickedFile>) -> Result<(Vfs, String), Strin
     }
 }
 
-/// The picked files of a native folder: top-level files only, archives
-/// opened for reading, everything else listed by size and never opened.
+/// The picked files of a native folder. The optional art folder is kept
+/// separate from top-level files, exactly as with the web folder picker.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn native_files(dir: &std::path::Path) -> Result<Vec<PickedFile>, String> {
     use std::rc::Rc;
@@ -48,6 +48,12 @@ pub fn native_files(dir: &std::path::Path) -> Result<Vec<PickedFile>, String> {
         std::fs::read_dir(dir).map_err(|e| format!("cannot list the folder ({:?})", e.kind()))?;
     let mut files = Vec::new();
     for e in entries.flatten() {
+        if e.file_name().eq_ignore_ascii_case(crate::art::DIRECTORY)
+            && e.file_type().is_ok_and(|t| t.is_dir())
+        {
+            art_files(&e.path(), &mut files);
+            continue;
+        }
         let Ok(meta) = e.metadata() else { continue };
         if !meta.is_file() {
             continue;
@@ -71,6 +77,67 @@ pub fn native_files(dir: &std::path::Path) -> Result<Vec<PickedFile>, String> {
         files.push(PickedFile { path: name, source });
     }
     Ok(files)
+}
+
+/// Read only named resources, without keeping a file descriptor for
+/// every asset. The path comes from directory enumeration, never pack text.
+#[cfg(not(target_arch = "wasm32"))]
+fn art_files(dir: &std::path::Path, files: &mut Vec<PickedFile>) {
+    use glasnost_vfs::source::{FileSource, SharedSource};
+    use glasnost_vfs::{ByteSource, ReadFuture};
+
+    #[derive(Clone)]
+    struct ArtFile(std::path::PathBuf, u64);
+
+    impl ByteSource for ArtFile {
+        fn shared(&self) -> Option<SharedSource> {
+            Some(std::sync::Arc::new(self.clone()))
+        }
+        fn len(&self) -> u64 {
+            self.1
+        }
+        fn read_at(&self, offset: u64, len: usize) -> ReadFuture<'_> {
+            Box::pin(async move {
+                if !self.0.symlink_metadata()?.is_file()
+                    || !self
+                        .0
+                        .parent()
+                        .is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+                {
+                    return Err(std::io::ErrorKind::InvalidInput.into());
+                }
+                FileSource::open(&self.0)?.read_at(offset, len).await
+            })
+        }
+    }
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    if !entries.flatten().any(|entry| {
+        entry.file_name().eq_ignore_ascii_case(crate::art::MANIFEST)
+            && entry.file_type().is_ok_and(|t| t.is_file())
+    }) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !crate::art::resource_name(&name) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_file() && entry.file_type().is_ok_and(|t| t.is_file()) {
+            files.push(PickedFile {
+                path: format!("{}/{name}", crate::art::DIRECTORY),
+                source: std::rc::Rc::new(ArtFile(entry.path(), meta.len())),
+            });
+        }
+    }
 }
 
 /// Id of the folder input element in `web/index.html` and `site/index.html`.

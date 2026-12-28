@@ -1,0 +1,329 @@
+//! A pack sees only the flat set of files picked inside its directory.
+//! No archive search, OS path resolution, URI fetches or gameplay data.
+
+use std::{collections::BTreeMap, io::Cursor, sync::Arc};
+
+use glasnost_vfs::{Resolved, Vfs};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
+
+pub(super) type Result<T> = std::result::Result<T, &'static str>;
+pub(crate) const MANIFEST: &str = "pack.json";
+const MANIFEST_BYTES: u64 = 128 * 1024;
+const FILE_BYTES: u64 = 8 * 1024 * 1024;
+const INPUT_BYTES: u64 = 32 * 1024 * 1024;
+const IMAGE_PIXELS: u64 = 4 * 1024 * 1024;
+const PACK_PIXELS: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && name.trim() == name
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_. ".contains(&c))
+}
+
+pub(super) fn extension(name: &str) -> String {
+    name.rsplit_once('.')
+        .map_or(String::new(), |(_, ext)| ext.to_ascii_lowercase())
+}
+
+pub(crate) fn resource_name(name: &str) -> bool {
+    valid_name(name)
+        && (name.eq_ignore_ascii_case(MANIFEST)
+            || matches!(
+                extension(name).as_str(),
+                "glb" | "gltf" | "bin" | "obj" | "mtl" | "png" | "webp" | "jpg" | "jpeg"
+            ))
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ImageKey {
+    File(String),
+    // A validated view of a shared external glTF buffer. Include the
+    // declared media type so a cache hit cannot bypass format checks.
+    Range {
+        file: String,
+        offset: usize,
+        length: usize,
+        mime: &'static str,
+    },
+}
+
+pub(super) struct Resources<'a> {
+    vfs: &'a Vfs,
+    files: BTreeMap<String, Option<Resolved>>,
+    bytes: BTreeMap<String, Result<Arc<Vec<u8>>>>,
+    images: BTreeMap<ImageKey, Result<Arc<RgbaImage>>>,
+    pub(super) libraries: BTreeMap<String, Result<Arc<super::mesh::Library>>>,
+    remaining: u64,
+    pixels: u64,
+    pub(super) triangles: usize,
+}
+
+impl<'a> Resources<'a> {
+    pub(super) fn picked(vfs: &'a Vfs) -> Option<Self> {
+        // The browser can return every sibling directory on a case-sensitive
+        // volume. Only the exact directory owning the manifest contributes
+        // files, as on desktop. A second manifest makes the pack ambiguous.
+        let mut manifests = vfs.loose_files().iter().filter_map(|f| {
+            let (dir, name) = f.name.split_once('/')?;
+            (dir.eq_ignore_ascii_case(super::DIRECTORY) && name.eq_ignore_ascii_case(MANIFEST))
+                .then_some(dir)
+        });
+        let owner = manifests.next()?;
+        let mut files = BTreeMap::new();
+        for f in vfs.loose_files() {
+            let Some((dir, name)) = f.name.split_once('/') else {
+                continue;
+            };
+            if dir != owner || !resource_name(name) {
+                continue;
+            }
+            // Never depend on OS or FileList enumeration order.
+            files
+                .entry(name.to_ascii_lowercase())
+                .and_modify(|f| *f = None)
+                .or_insert_with(|| {
+                    Some(Resolved::Loose {
+                        name: f.name.clone(),
+                        source: f.source,
+                        len: f.len,
+                    })
+                });
+        }
+        if manifests.next().is_some() {
+            files.insert(MANIFEST.into(), None);
+        }
+        Some(Self {
+            vfs,
+            files,
+            bytes: BTreeMap::new(),
+            images: BTreeMap::new(),
+            libraries: BTreeMap::new(),
+            remaining: INPUT_BYTES,
+            pixels: PACK_PIXELS,
+            triangles: 131_072,
+        })
+    }
+
+    pub(super) async fn read(&mut self, name: &str) -> Result<Arc<Vec<u8>>> {
+        if !valid_name(name) {
+            return Err("expected a plain file name inside glasnost-art");
+        }
+        let key = name.to_ascii_lowercase();
+        if let Some(result) = self.bytes.get(&key) {
+            return result.clone();
+        }
+        let file = self
+            .files
+            .get(&key)
+            .ok_or("file missing from the art folder")?
+            .as_ref()
+            .ok_or("ambiguous file names differing only in case")?;
+        let limit = if key == MANIFEST {
+            MANIFEST_BYTES
+        } else {
+            FILE_BYTES
+        };
+        if file.len() > limit {
+            return Err("file exceeds the size limit");
+        }
+        self.remaining = self
+            .remaining
+            .checked_sub(file.len())
+            .ok_or("pack input limit exceeded")?;
+        let result = self
+            .vfs
+            .read_resolved(file)
+            .await
+            .map_err(|_| "file could not be read")
+            .map(Arc::new);
+        self.bytes.insert(key, result.clone());
+        result
+    }
+
+    pub(super) async fn image(&mut self, name: &str) -> Result<Arc<RgbaImage>> {
+        let format = match extension(name).as_str() {
+            "png" => ImageFormat::Png,
+            "jpg" | "jpeg" => ImageFormat::Jpeg,
+            "webp" => ImageFormat::WebP,
+            _ => return Err("expected a PNG, JPEG or WebP image"),
+        };
+        let bytes = self.read(name).await?;
+        self.cached_image(ImageKey::File(name.to_ascii_lowercase()), &bytes, format)
+    }
+
+    pub(super) fn cached_image(
+        &mut self,
+        key: ImageKey,
+        bytes: &[u8],
+        format: ImageFormat,
+    ) -> Result<Arc<RgbaImage>> {
+        if let Some(r) = self.images.get(&key) {
+            return r.clone();
+        }
+        let result = self.decode(bytes, format);
+        self.images.insert(key, result.clone());
+        result
+    }
+
+    pub(super) fn decode(&mut self, bytes: &[u8], format: ImageFormat) -> Result<Arc<RgbaImage>> {
+        if image::guess_format(bytes).ok() != Some(format) {
+            return Err("image header does not match its format");
+        }
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        let decoder = reader
+            .into_decoder()
+            .map_err(|_| "invalid or oversized image header")?;
+        let (w, h) = decoder.dimensions();
+        let pixels = u64::from(w) * u64::from(h);
+        if !(1..=IMAGE_PIXELS).contains(&pixels) || w > 4096 || h > 4096 {
+            return Err("image exceeds the pixel limit");
+        }
+        // Count attempted expansions as well, including corrupt streams.
+        self.pixels = self
+            .pixels
+            .checked_sub(pixels)
+            .ok_or("pack pixel limit exceeded")?;
+        let img = DynamicImage::from_decoder(decoder).map_err(|_| "invalid image data")?;
+        Ok(Arc::new(img.into_rgba8()))
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn input_and_pixel_budgets_charge_once_without_evicting_earlier_files() {
+    use super::tests::{picked, png};
+    use pollster::block_on;
+
+    let vfs = picked(vec![
+        ("a.bin", vec![7; 4]),
+        ("b.bin", vec![8; 2]),
+        ("c.bin", vec![9]),
+        ("a.png", png(2, 2, [1; 4])),
+        ("b.png", png(2, 1, [2; 4])),
+        ("c.png", png(1, 1, [3; 4])),
+    ]);
+    let mut files = Resources::picked(&vfs).unwrap();
+    files.remaining = 5;
+    let first = block_on(files.read("a.bin")).unwrap();
+    assert!(
+        block_on(files.read("b.bin"))
+            .unwrap_err()
+            .contains("input limit")
+    );
+    assert!(block_on(files.read("c.bin")).is_ok());
+    assert_eq!(files.remaining, 0);
+    assert!(Arc::ptr_eq(&first, &block_on(files.read("A.BIN")).unwrap()));
+
+    let mut files = Resources::picked(&vfs).unwrap();
+    files.pixels = 5;
+    let first = block_on(files.image("a.png")).unwrap();
+    assert!(
+        block_on(files.image("b.png"))
+            .unwrap_err()
+            .contains("pack pixel limit")
+    );
+    assert!(block_on(files.image("c.png")).is_ok());
+    assert_eq!(files.pixels, 0);
+    assert!(Arc::ptr_eq(
+        &first,
+        &block_on(files.image("A.PNG")).unwrap()
+    ));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn embedded_texture_aliases_share_a_decode_only_inside_their_document() {
+    use super::{
+        mesh,
+        tests::{glb, picked, png, triangle},
+    };
+    use pollster::block_on;
+    use serde_json::json;
+
+    let (mut doc, mut data) = triangle(4);
+    let image = png(2, 2, [128; 4]);
+    let view = json!({"buffer":0, "byteOffset":data.len(), "byteLength":image.len()});
+    doc["bufferViews"]
+        .as_array_mut()
+        .unwrap()
+        .extend([view.clone(), view]);
+    data.extend(image);
+    doc["buffers"][0]["byteLength"] = json!(data.len());
+    doc["images"] =
+        json!([{"bufferView":2, "mimeType":"image/png"},{"bufferView":3, "mimeType":"image/png"}]);
+    doc["textures"] = json!([{"source":0},{"source":1}]);
+    doc["materials"] = json!([{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},
+        {"pbrMetallicRoughness":{"baseColorTexture":{"index":1}}}]);
+    doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+    let binary = glb(doc.clone(), data.clone());
+    doc["images"][1]["mimeType"] = json!("image/jpeg");
+    let vfs = picked(vec![
+        ("one.glb", binary.clone()),
+        ("two.glb", binary),
+        ("wrong.glb", glb(doc, data)),
+    ]);
+    let mut files = Resources::picked(&vfs).unwrap();
+    files.pixels = 8;
+    for (name, left) in [("one.glb", 4), ("two.glb", 0)] {
+        block_on(mesh::load(&mut files, name)).unwrap();
+        assert_eq!(files.pixels, left);
+    }
+    files.pixels = 8;
+    assert!(block_on(mesh::load(&mut files, "wrong.glb")).is_err());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn shared_binary_textures_charge_one_decode_per_range() {
+    use super::{
+        mesh,
+        tests::{picked, png, triangle},
+    };
+    use pollster::block_on;
+    use serde_json::json;
+
+    let (mut doc, mut data) = triangle(4);
+    let image = png(2, 2, [128; 4]);
+    let offset = data.len();
+    doc["bufferViews"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"buffer":0, "byteOffset":offset, "byteLength":image.len()}));
+    data.extend_from_slice(&image);
+    doc["buffers"][0]["byteLength"] = json!(data.len());
+    doc["images"] = json!([{"bufferView":2, "mimeType":"image/png"}]);
+    doc["textures"] = json!([{"source":0}]);
+    doc["materials"] = json!([{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]);
+    doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+    let mut entries = vec![
+        ("local.bin", data),
+        ("one.gltf", doc.to_string().into_bytes()),
+    ];
+    doc["buffers"][0]["uri"] = json!("local.bin");
+    entries.push(("two.gltf", doc.to_string().into_bytes()));
+    doc["images"][0]["mimeType"] = json!("image/jpeg");
+    entries.push(("wrong.gltf", doc.to_string().into_bytes()));
+    doc["images"][0]["mimeType"] = json!("image/png");
+    doc["bufferViews"][2]["byteOffset"] = json!(offset - 4);
+    entries.push(("shifted.gltf", doc.to_string().into_bytes()));
+    let vfs = picked(entries);
+    let mut files = Resources::picked(&vfs).unwrap();
+    files.pixels = 4;
+    for name in ["one.gltf", "two.gltf"] {
+        block_on(mesh::load(&mut files, name)).unwrap();
+        assert_eq!(files.pixels, 0);
+    }
+    for name in ["wrong.gltf", "shifted.gltf"] {
+        assert!(block_on(mesh::load(&mut files, name)).is_err());
+    }
+}
