@@ -550,6 +550,14 @@ fn reject_invalid_and_ineffective_edits_without_falling_back() {
             "image_run",
         ),
         (
+            r#"{"schema":1,"mode":"patch","sim":{"tiberiums":{"Ore":{"$new":true,"image_run":[254,1,0]}}}}"#,
+            "image_run",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"tiberiums":{"Ore":{"$new":true,"image_run":[27,12,1]}}}}"#,
+            "image_run",
+        ),
+        (
             r#"{"schema":1,"mode":"patch","sim":{"tiberiums":{"Ore":{"$new":true,"image_run":[1,2147483647,0]}}}}"#,
             "image_run",
         ),

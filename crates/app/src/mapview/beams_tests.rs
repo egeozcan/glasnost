@@ -11,6 +11,63 @@ fn pos(x: i32, y: i32, z: i32) -> Pos {
     Pos::new(x, y, z)
 }
 
+// spec: S-0316, S-0514 claim 23, S-0518 claim 18. The view decides
+// which line to draw from the weapon that actually fired.
+#[test]
+fn user_rules_turn_off_an_imported_beam_and_add_new_ones() {
+    use glasnost_sim::combat::effects::Effect;
+    use glasnost_sim::world::ObjectId;
+    let (mut import, _, _) = crate::mapview::tests::context_with(
+        "[Countries]\n0=Alphaland\n1=Betaland\n\
+         [InfantryTypes]\n0=Scout\n[Scout]\nPrimary=OldGlow\n[OldGlow]\nIsLaser=yes\n",
+    );
+    let mut files = crate::game::RuleFiles::default();
+    files
+        .push(
+            "lights.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{"weapons":{
+        "OldGlow":{"is_laser":false},
+        "Spark":{"$new":true,"is_laser":true},
+        "Flash":{"$new":true,"is_rad_beam":true},
+        "Bolt":{"$new":true,"is_electric_bolt":true,"is_rad_beam":true}
+    }}}"#
+                .into(),
+        )
+        .unwrap();
+    let resolved = files
+        .resolve_import(
+            &mut import,
+            glasnost_rules::layers::Layers::REFERENCE,
+            Default::default(),
+            false,
+        )
+        .unwrap();
+    let w = glasnost_sim::testkit::game_with(&resolved.ruleset, 8, 1);
+    let show = |name: &str| {
+        let mut lines = Lines::new(Settings::read(&import, w.rules(), &[]));
+        lines.take(
+            &w,
+            &Effect::Line {
+                firer: ObjectId(1),
+                weapon: w.rules().combat.weapon_index[name],
+                from: pos(0, 0, 0),
+                primary: pos(0, 0, 0),
+                to: pos(256, 256, 0),
+                building: None,
+                prism: None,
+            },
+            0,
+            0,
+        );
+        (lines.beams.len(), lines.flashes.len())
+    };
+    assert_eq!(show("OldGlow"), (0, 0));
+    assert_eq!(show("Spark"), (1, 0));
+    assert_eq!(show("Flash"), (0, 1));
+    // The bolt suppresses the flash. Its own effect is sent separately.
+    assert_eq!(show("Bolt"), (0, 0));
+}
+
 /// A beam between two screen points with flat biases.
 fn beam(from: (i32, i32), to: (i32, i32), sector: u8, duration: i32, look: Look) -> Beam {
     Beam {

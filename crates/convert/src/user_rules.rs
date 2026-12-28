@@ -332,18 +332,19 @@ impl RuleFiles {
                 }
             }
         }
-        // spec: S-0009 Constants (no-overlay value), S-0112 Terms.
-        // Bound both the sprite preload range and the simulation's sums.
+        // spec: S-0009 Constants (no-overlay value), S-0112 Constants
+        // and S-0401 claim 11. Spreading always uses twelve flat
+        // positions. Keep the whole run inside the overlay index range.
         for (id, t) in &rules.sim.tiberiums {
             if let Some([p, f, s]) = t.image_run
                 && (p < 0
-                    || f <= 0
-                    || s < 0
+                    || f != 12
+                    || !matches!(s, 0 | 8)
                     || i64::from(p) + i64::from(f) + i64::from(s)
                         > i64::from(glasnost_map::NO_OVERLAY))
             {
                 return Err(self.diagnostic_text(&format!(
-                    "sim.tiberiums.{id}.image_run needs a positive flat length and overlay positions within 0..=254"
+                    "sim.tiberiums.{id}.image_run needs 12 flat and 0 or 8 sloped sprites within positions 0..=254"
                 )));
             }
         }

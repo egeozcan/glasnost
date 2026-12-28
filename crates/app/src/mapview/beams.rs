@@ -1209,24 +1209,14 @@ impl Settings {
     ) -> Self {
         use glasnost_convert::kinds::Kind;
         use glasnost_ini::value;
+        // spec: S-0316, S-0514 and S-0518 Import mapping. A weapon can
+        // have a new identity or override the flags of its pack entry.
+        // Use the same resolved weapon as the shot and its colours.
         let flags = rules
             .combat
             .weapons
             .iter()
-            .map(|wr| {
-                let idx = super::build::find_type(import, Kind::Weapons, wr.name.as_bytes());
-                let flag = |key: &[u8]| {
-                    idx.is_some_and(|i| {
-                        super::build::rule_bool(import, Kind::Weapons, i, key, false)
-                    })
-                };
-                // spec: S-0518 Import mapping and S-0514 Import mapping (IsLaser, IsElectricBolt, IsRadBeam: booleans, absent no)
-                (
-                    flag(b"IsLaser"),
-                    flag(b"IsElectricBolt"),
-                    flag(b"IsRadBeam"),
-                )
-            })
+            .map(|weapon| (weapon.laser, weapon.electric_bolt, weapon.rad_beam))
             .collect();
         let rails = rules
             .gas
