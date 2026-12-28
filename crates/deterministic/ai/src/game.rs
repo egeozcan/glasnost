@@ -620,6 +620,13 @@ impl Game {
         }
         let world = save::load(&s.world, rules, catalogue)?;
         for seat in &s.seats {
+            // ai_state_bytes uses the declared choice to preserve the
+            // original default-only hash. It must match what will run.
+            if seat.choice().script != seat.script().id() {
+                return Err(SaveError::Format(
+                    "AI seat choice and script state disagree".into(),
+                ));
+            }
             if usize::from(seat.house().0) >= world.houses.len() {
                 return Err(SaveError::Format(format!(
                     "AI seat has house {} the game lacks",
@@ -1147,6 +1154,34 @@ mod tests {
         assert_eq!(loaded.state_hash(), g.state_hash());
         loaded.step();
         assert_eq!(loaded.world.tick, 1);
+    }
+
+    #[test]
+    fn load_rejects_an_ai_choice_that_disagrees_with_its_state() {
+        use glasnost_sim::world::AiSeat;
+        let lua = AiSeat {
+            script: crate::lua::ID,
+            ..AiSeat::DEFAULT
+        };
+        for (actual, declared) in [(lua, AiSeat::DEFAULT), (AiSeat::DEFAULT, lua)] {
+            let mut setup = fixture::setup(5);
+            setup.ai = vec![actual, AiSeat::DEFAULT];
+            let mut g = Game::new(
+                fixture::rules(),
+                &fixture::map(),
+                "synthetic",
+                fixture::catalogue(),
+                setup,
+            )
+            .unwrap();
+            // Same two fields as Seat, with only the declared choice changed.
+            let bytes = postcard::to_allocvec(&(declared, g.seats[0].script())).unwrap();
+            g.seats[0] = postcard::from_bytes(&bytes).unwrap();
+            assert!(matches!(
+                Game::load(&g.save(), fixture::rules(), fixture::catalogue()),
+                Err(SaveError::Format(_))
+            ));
+        }
     }
 
     #[test]
