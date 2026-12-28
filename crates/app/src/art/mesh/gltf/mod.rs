@@ -271,14 +271,15 @@ pub(super) async fn load(files: &mut Resources<'_>, bytes: &[u8], binary: bool) 
         return Err("glTF resource limit exceeded");
     }
     let buffers = buffer::read(files, &doc.buffers, bin).await?;
-    let arrays = Arrays {
+    let mut arrays = Arrays {
         sources: &doc.buffers,
         buffers: &buffers,
         views: &doc.buffer_views,
         accessors: &doc.accessors,
+        embedded: Default::default(),
     };
     let mut mesh = Mesh::default();
-    material::load(&mut mesh, &doc, files, &arrays).await?;
+    material::load(&mut mesh, &doc, files, &mut arrays).await?;
     doc.geometry(files, &mut mesh, &arrays)?;
     Ok(mesh)
 }

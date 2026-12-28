@@ -81,7 +81,7 @@ Search for `glasnost-art` in the desktop log or the browser console. The map vie
 | glTF | 4096 nodes, 64 levels, 256 buffers and 256 images, bounded JSON complexity |
 | Model images | Reserve `32 × (size + 2)²` pixels per mapping from 8,388,608 pixels. Each heading has an 8-million-sample work limit across triangle bounding boxes. |
 
-Use smaller models, fewer overlapping triangles or smaller sheets if a limit is reached. Decoding attempts count toward the input and expansion limits, including failures. Entries that use the same image file or the same texture range and media type in a shared glTF `.bin` reuse the decoded image. Earlier accepted entries keep their space.
+Use smaller models, fewer overlapping triangles or smaller sheets if a limit is reached. Decoding attempts count toward the input and expansion limits, including failures. Entries that use the same image file or the same texture range and media type in a shared glTF `.bin` reuse the decoded image. Views of the same embedded texture range and media type share a decode within one document. Earlier accepted entries keep their space.
 
 ## Check compatibility locally
 

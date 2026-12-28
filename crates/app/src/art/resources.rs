@@ -242,6 +242,48 @@ fn input_and_pixel_budgets_charge_once_without_evicting_earlier_files() {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
+fn embedded_texture_aliases_share_a_decode_only_inside_their_document() {
+    use super::{
+        mesh,
+        tests::{glb, picked, png, triangle},
+    };
+    use pollster::block_on;
+    use serde_json::json;
+
+    let (mut doc, mut data) = triangle(4);
+    let image = png(2, 2, [128; 4]);
+    let view = json!({"buffer":0, "byteOffset":data.len(), "byteLength":image.len()});
+    doc["bufferViews"]
+        .as_array_mut()
+        .unwrap()
+        .extend([view.clone(), view]);
+    data.extend(image);
+    doc["buffers"][0]["byteLength"] = json!(data.len());
+    doc["images"] =
+        json!([{"bufferView":2, "mimeType":"image/png"},{"bufferView":3, "mimeType":"image/png"}]);
+    doc["textures"] = json!([{"source":0},{"source":1}]);
+    doc["materials"] = json!([{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},
+        {"pbrMetallicRoughness":{"baseColorTexture":{"index":1}}}]);
+    doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+    let binary = glb(doc.clone(), data.clone());
+    doc["images"][1]["mimeType"] = json!("image/jpeg");
+    let vfs = picked(vec![
+        ("one.glb", binary.clone()),
+        ("two.glb", binary),
+        ("wrong.glb", glb(doc, data)),
+    ]);
+    let mut files = Resources::picked(&vfs).unwrap();
+    files.pixels = 8;
+    for (name, left) in [("one.glb", 4), ("two.glb", 0)] {
+        block_on(mesh::load(&mut files, name)).unwrap();
+        assert_eq!(files.pixels, left);
+    }
+    files.pixels = 8;
+    assert!(block_on(mesh::load(&mut files, "wrong.glb")).is_err());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
 fn shared_binary_textures_charge_one_decode_per_range() {
     use super::{
         mesh,

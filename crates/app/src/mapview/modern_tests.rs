@@ -836,6 +836,46 @@ fn offscreen_turrets_do_not_exhaust_the_visible_composite_budget() {
     );
 }
 
+/// An offscreen model can have a much wider, visible mixed fallback.
+/// Probe whether the model draws before allocating a composite that
+/// would never be shown.
+#[test]
+fn a_valid_model_never_caches_its_speculative_turret_fallback() {
+    let hidden = b"mtllib zero.mtl\nusemtl glass\nv 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n";
+    for (model, expected) in [(WEDGE, 0), (hidden.as_slice(), 1)] {
+        on_map(
+            &format!("{RULES}\n[CARX]\nTurret=yes\n"),
+            json!([
+                {"model":"CARX","file":"one.obj","size":8},
+                {"sprite":"carx.shp","file":"paint.png","first":6,"offset":[40,0]},
+            ]),
+            &[("one.obj", model), ("zero.mtl", b"newmtl glass\nd 0\n")],
+            |inputs| {
+                let (built, mut painter) = build_parts(inputs, true);
+                let mut scene = built.scene;
+                let units = [unit(Kind::Vehicles)];
+                let (x, y, z) = units[0].pos;
+                let (x, y) = project_lifted(x, y, z);
+                let (x, y) = (i64::from(x), i64::from(y));
+                painter.object_view = Some([x + 39, y - 1, x + 41, y + 1]);
+                for _ in 0..2 {
+                    let (entries, _) = painter.mobiles(inputs, &mut scene, &units);
+                    assert_eq!(entries[0].items.len(), expected);
+                    // The model is at most 10 pixels wide and the sheet
+                    // cell is 6. Only a combined image spans the gap.
+                    let mixed = scene
+                        .images
+                        .iter()
+                        .enumerate()
+                        .filter(|(id, img)| scene.is_rgba(*id as u32) && img.width() > 40)
+                        .count();
+                    assert_eq!(mixed, expected);
+                }
+            },
+        );
+    }
+}
+
 #[test]
 fn oversized_turret_composition_falls_back_to_the_complete_original() {
     on_map(

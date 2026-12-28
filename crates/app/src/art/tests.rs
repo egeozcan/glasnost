@@ -287,7 +287,7 @@ pub(super) fn triangle(width: usize) -> (Value, Vec<u8>) {
     (json, data)
 }
 
-fn glb(mut doc: Value, mut data: Vec<u8>) -> Vec<u8> {
+pub(super) fn glb(mut doc: Value, mut data: Vec<u8>) -> Vec<u8> {
     doc["buffers"][0].as_object_mut().unwrap().remove("uri");
     let mut json = doc.to_string().into_bytes();
     while !json.len().is_multiple_of(4) {

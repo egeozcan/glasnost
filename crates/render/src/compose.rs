@@ -261,6 +261,14 @@ pub enum Paint {
     Pixel(Rgb8),
 }
 
+impl Paint {
+    /// Shadows (S-0102 claim 26) and particles (S-0616 claim 28) use
+    /// only the presence of a pixel, even on a direct-colour image.
+    pub(crate) fn uses_image_colour(self) -> bool {
+        !matches!(self, Self::Shadow | Self::Pixel(_))
+    }
+}
+
 /// A blending translucency code of S-0102 claim 32 and F8 (S-0109 claims
 /// 20 and 21 choose it). Code 0 replaces the destination and is not one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,7 +472,7 @@ impl Frame {
             }
             Paint::Shadow | Paint::Pixel(_) => None,
         };
-        if !matches!(d.paint, Paint::Shadow | Paint::Pixel(_)) && first_row.is_none() {
+        if d.paint.uses_image_colour() && first_row.is_none() {
             return 0;
         }
         let diamond = matches!(d.paint, Paint::Diamond(_) | Paint::LitDiamond(_));

@@ -1926,9 +1926,7 @@ impl MapRenderer {
                 // design: render (#108): nor is an item whose depth image is larger than the atlas
                 return;
             }
-            if !matches!(item.paint, Paint::Shadow | Paint::Pixel(_))
-                && row as usize >= scene.rows.len()
-            {
+            if item.paint.uses_image_colour() && row as usize >= scene.rows.len() {
                 // As the CPU reference (compose::Frame::draw): a drawing
                 // whose first palette row is missing is not drawn.
                 return;
@@ -1939,7 +1937,9 @@ impl MapRenderer {
                 layer: NO_IMAGE,
             });
             let mut paint = [row, diamond, shade_rows, rho];
-            if let Some(&partial) = scene.colours.get(&item.image) {
+            if item.paint.uses_image_colour()
+                && let Some(&partial) = scene.colours.get(&item.image)
+            {
                 let colour = slots[item.image as usize + 1];
                 if !colour.present() {
                     return;

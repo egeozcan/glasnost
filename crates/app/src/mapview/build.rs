@@ -5269,12 +5269,8 @@ impl<'a> Builder<'a> {
             Group::Vehicles
         };
         if let Some(model) = self.assets.modern.models.get(&(m.kind, m.idx)) {
-            // spec: S-0105 claim 3 (flight heading), S-0504 claim 16 (sinking).
-            let heading = if matches!(m.attitude, Attitude::Flying { .. }) {
-                m.turret
-            } else {
-                m.body
-            };
+            let heading = m.model_heading();
+            // spec: S-0504 claim 16 (sinking).
             let shadow = model.shadow && !matches!(m.attitude, Attitude::Sinking { .. });
             let ground = self.shadow_point(m, point, model.ground_anchor);
             let radius = model.size as i32 + 1;
@@ -5488,6 +5484,19 @@ impl<'a> Builder<'a> {
                     })
                 };
                 let in_view = visible(&self.built.scene, &parts);
+                // vehicle_items can probe an offscreen model's wider fallback.
+                // Resolve that heading before spending composite cache space
+                // on a sprite which a successful model would replace.
+                if in_view
+                    && let Some(model) = self.assets.modern.models.get(&(k, i))
+                    && self
+                        .p
+                        .poses
+                        .get(&mut self.built.scene, model, m.model_heading())
+                        .is_some()
+                {
+                    return Vec::new();
+                }
                 match self.p.mixed.get(
                     &mut self.built.scene,
                     &parts,
@@ -6775,6 +6784,17 @@ pub struct Mobile {
     /// Whether it is on a bridge deck (S-0104 claim 13, the deck rows);
     /// `false` without a game state.
     pub deck: bool,
+}
+
+impl Mobile {
+    fn model_heading(&self) -> u16 {
+        // spec: S-0105 claim 3 (flight heading).
+        if matches!(self.attitude, Attitude::Flying { .. }) {
+            self.turret
+        } else {
+            self.body
+        }
+    }
 }
 
 /// The selected turret index of a vehicle (S-0105 claim 43, state table

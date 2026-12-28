@@ -60,7 +60,7 @@ fn pixel(x: f32, y: f32, angle: f32, stage: f32) -> [u8; 4] {
     c
 }
 /// The free pack's ready frames, then eight walking frames per direction.
-pub(super) fn write(out: &std::path::Path) -> image::ImageResult<()> {
+fn beacon_sheet() -> RgbaImage {
     let mut sheet = RgbaImage::new(36 * 8, 32 * 9);
     for i in 0..72 {
         let (d, frame) = if i < 8 {
@@ -68,7 +68,8 @@ pub(super) fn write(out: &std::path::Path) -> image::ImageResult<()> {
         } else {
             ((i - 8) / 8, (i - 8) % 8)
         };
-        let angle = TAU * d as f32 / 8.0;
+        // spec: S-0107 claim 3. The groups run counterclockwise from screen up.
+        let angle = -TAU * d as f32 / 8.0;
         let stage = (TAU * frame as f32 / 8.).sin();
         for y in 0..32 {
             for x in 0..36 {
@@ -77,6 +78,25 @@ pub(super) fn write(out: &std::path::Path) -> image::ImageResult<()> {
             }
         }
     }
+    sheet
+}
+
+/// spec: S-0107 claim 3. Group 2 faces screen left and 6 faces right.
+/// Check the white nose on the ready and first walking frames.
+#[test]
+fn beacon_points_in_the_direction_of_travel() {
+    let sheet = beacon_sheet();
+    for (group, nose) in [(2, 8), (6, 27)] {
+        for frame in [group, 8 + group * 8] {
+            let pixel = |x: u32| sheet.get_pixel(frame % 8 * 36 + x, frame / 8 * 32 + 16).0;
+            assert_eq!(pixel(nose), [237, 255, 249, 255]);
+            assert_ne!(pixel(35 - nose), [237, 255, 249, 255]);
+        }
+    }
+}
+
+pub(super) fn write(out: &std::path::Path) -> image::ImageResult<()> {
+    let sheet = beacon_sheet();
     {
         use image::{ImageEncoder, codecs::png::*};
         let output = std::fs::File::create(out.join("beacon.png"))?;

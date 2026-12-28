@@ -378,6 +378,7 @@ impl Scene {
     /// The first image holds alpha for picking and depth. The second holds
     /// RGB and the index. Both use the same byte atlas and incremental
     /// uploads without increasing the cost of storing indexed images.
+    /// Shadow and particle paints treat nonzero alpha as a binary mask.
     pub fn add_rgba(
         &mut self,
         width: u32,
@@ -703,7 +704,12 @@ impl Scene {
             depth,
             paint: item.paint,
         };
-        frame.draw_with_rgba(&d, &self.rows, quirks, self.rgb_indices(item.image))
+        let colours = if item.paint.uses_image_colour() {
+            self.rgb_indices(item.image)
+        } else {
+            None
+        };
+        frame.draw_with_rgba(&d, &self.rows, quirks, colours)
     }
 
     /// Every item (index into [`Scene::items`], draw order) whose image has a

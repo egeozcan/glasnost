@@ -1,7 +1,7 @@
 //! GLB chunks and glTF 2.0 typed arrays. Check address arithmetic on the
 //! target platform before any slicing or per-vertex work.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::STANDARD_PAD_INDIFFERENT};
 use glam::Vec4;
@@ -129,11 +129,15 @@ pub(super) async fn read(
     Ok(out)
 }
 
+// Buffer index, offset, length and declared media type within one document.
+type EmbeddedRange = (usize, usize, usize, &'static str);
+
 pub(super) struct Arrays<'a> {
     pub sources: &'a [Buffer],
     pub buffers: &'a [Arc<Vec<u8>>],
     pub views: &'a [View],
     pub accessors: &'a [Accessor],
+    pub embedded: BTreeMap<EmbeddedRange, Arc<RgbaImage>>,
 }
 
 pub(super) enum Usage {
@@ -158,7 +162,7 @@ impl Arrays<'_> {
     }
 
     pub(super) fn image(
-        &self,
+        &mut self,
         id: usize,
         files: &mut Resources<'_>,
         format: ImageFormat,
@@ -180,7 +184,20 @@ impl Arrays<'_> {
             };
             return files.cached_image(key, bytes, format);
         }
-        files.decode(bytes, format)
+        // Distinct image records and views can name the very same bytes.
+        // Keep local buffer numbers scoped to this glTF document.
+        let key = (
+            view.buffer,
+            view.byte_offset,
+            bytes.len(),
+            format.to_mime_type(),
+        );
+        if let Some(image) = self.embedded.get(&key) {
+            return Ok(image.clone());
+        }
+        let image = files.decode(bytes, format)?;
+        self.embedded.insert(key, image.clone());
+        Ok(image)
     }
 
     pub(super) fn rows(&self, id: usize, usage: Usage) -> Result<Rows<'_>> {

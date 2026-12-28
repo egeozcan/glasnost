@@ -163,6 +163,62 @@ fn assert_agree(cpu: &[u8], gpu: &[u8], what: &str) {
     );
 }
 
+/// spec: S-0102 claim 26, S-0616 claim 28. Shadows and particles
+/// use nonzero mask coverage, independent of the source colour.
+#[test]
+fn rgba_masks_preserve_shadow_and_particle_paints() {
+    let mut s = with_rows();
+    let ground = s.add_image(IndexedImage::new(8, 2, vec![49; 16]).unwrap());
+    s.items.push(item(
+        ground,
+        (0, 0),
+        DepthTest::Writer,
+        flat(0),
+        Paint::Row(0),
+    ));
+    let original = s.add_image(IndexedImage::new(4, 1, vec![0, 1, 1, 1]).unwrap());
+    let mask = s
+        .add_rgba(
+            4,
+            1,
+            [0, 1, 128, 255]
+                .into_iter()
+                .flat_map(|a| [255, 32, 127, a])
+                .collect(),
+            None,
+        )
+        .unwrap();
+    for (x, image) in [(0, original), (4, mask)] {
+        s.items.push(item(
+            image,
+            (x, 0),
+            DepthTest::Reader,
+            flat(-1),
+            Paint::Shadow,
+        ));
+        s.items.push(item(
+            image,
+            (x, 1),
+            DepthTest::Reader,
+            flat(-1),
+            Paint::Pixel(glasnost_fmt::image::Rgb8::new(180, 90, 240)),
+        ));
+    }
+    let q = ComposeQuirks::default();
+    let cpu = cpu_picture(&s, &q);
+    for row in &cpu.as_chunks::<{ 4 * SIZE.0 as usize }>().0[..2] {
+        assert_ne!(&row[..4], &row[4..8]);
+        assert_eq!(&row[..16], &row[16..32]);
+    }
+    if let Some(gpu::SharedDevice { device, queue, .. }) = device() {
+        assert_agree(
+            &cpu,
+            &gpu_picture(&device, &queue, &s, COLOR_FORMAT, &q),
+            "RGBA masks",
+        );
+    }
+}
+
 /// A mixed sprite must be able to reference every visible legacy index.
 /// Use deliberately different literal RGB so a wrong lookup is visible.
 #[test]

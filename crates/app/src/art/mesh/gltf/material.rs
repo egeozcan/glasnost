@@ -28,7 +28,7 @@ impl Image {
     async fn read(
         &self,
         files: &mut Resources<'_>,
-        arrays: &buffer::Arrays<'_>,
+        arrays: &mut buffer::Arrays<'_>,
     ) -> Result<Arc<RgbaImage>> {
         let declared = self.mime_type.as_deref().map(format).transpose()?;
         match (self.uri.as_deref(), self.buffer_view) {
@@ -109,7 +109,7 @@ pub(super) async fn load(
     mesh: &mut Mesh,
     doc: &super::Document,
     files: &mut Resources<'_>,
-    arrays: &buffer::Arrays<'_>,
+    arrays: &mut buffer::Arrays<'_>,
 ) -> Result<()> {
     // Material 0 is used by primitives with no explicit material.
     mesh.add_material(Material::default())?;
