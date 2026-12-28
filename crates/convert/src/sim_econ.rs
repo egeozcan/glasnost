@@ -2191,21 +2191,22 @@ pub(super) fn is_one_text(d: &str) -> bool {
 /// *S* (0 for a tiberium that never had another value), −1 changes
 /// nothing. `None`: no run (S-0112 claim 12).
 pub(crate) fn image_run(values: &[i32]) -> Option<[i32; 3]> {
+    values.iter().copied().fold(None, apply_image)
+}
+
+/// One more image number on a resource's existing run (S-0112 claim 10).
+pub(crate) fn apply_image(run: Option<[i32; 3]>, image: i32) -> Option<[i32; 3]> {
     // spec: S-0112 Constants (F = 12 for every image number; S = 8 for every value other than 2 and −1)
     const FLAT: i32 = 12;
     const SLOPED: i32 = 8; // spec: S-0112 Constants (S = 8)
-    let mut run: Option<[i32; 3]> = None;
-    for &v in values {
-        // spec: S-0112 Constants (image runs: 2 → P 27, keeps S; 3 → 127; 4 → 147; any other value except −1 → 102)
-        run = match v {
-            -1 => run,
-            2 => Some([27, FLAT, run.map_or(0, |r| r[2])]),
-            3 => Some([127, FLAT, SLOPED]),
-            4 => Some([147, FLAT, SLOPED]),
-            _ => Some([102, FLAT, SLOPED]),
-        };
+    // spec: S-0112 Constants (image runs: 2 → P 27, keeps S; 3 → 127; 4 → 147; any other value except −1 → 102)
+    match image {
+        -1 => run,
+        2 => Some([27, FLAT, run.map_or(0, |r| r[2])]),
+        3 => Some([127, FLAT, SLOPED]),
+        4 => Some([147, FLAT, SLOPED]),
+        _ => Some([102, FLAT, SLOPED]),
     }
-    run
 }
 
 /// The text limit of the factory field (S-0003 Import mapping row C19).

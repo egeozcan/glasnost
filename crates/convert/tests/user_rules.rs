@@ -234,21 +234,101 @@ fn a_new_weapon_is_not_a_pack_art_source() {
     );
 }
 
-// spec: S-0308 claim 1. Slot 18 is usable, a 19th would be discarded.
+// spec: S-0308 claim 1, S-0313 claim 1a. Slot 18 is usable, a 19th would be discarded.
 #[test]
 fn reject_numbered_weapons_beyond_the_last_slot() {
-    for field in ["weapon_slots", "elite_weapon_slots"] {
+    for field in [
+        "weapon_slots",
+        "elite_weapon_slots",
+        "weapon_flh",
+        "elite_weapon_flh",
+    ] {
         let patch = |len| {
-            let mut names = vec![""; len];
-            names[len - 1] = "Beam";
+            let entries = if field.ends_with("_flh") {
+                format!("{:?}", vec![[1, 2, 3]; len])
+            } else {
+                let mut names = vec![""; len];
+                names[len - 1] = "Beam";
+                format!("{names:?}")
+            };
             format!(
-                r#"{{"schema":1,"mode":"patch","sim":{{"infantry":{{"Scout":{{"combat":{{"{field}":{names:?}}}}}}}}}}}"#
+                r#"{{"schema":1,"mode":"patch","sim":{{"infantry":{{"Scout":{{"combat":{{"{field}":{entries}}}}}}}}}}}"#
             )
         };
         assert!(apply(&[&patch(18)]).is_ok());
         let err = apply(&[&patch(19)]).expect_err("the 19th weapon would do nothing");
         assert!(err.contains(field) && err.contains("18"), "{err}");
     }
+}
+
+// spec: S-0305 claim 1.
+#[test]
+fn each_verses_item_needs_an_armour_class() {
+    let patch = |n| {
+        let values = vec!["1.0"; n];
+        format!(
+            r#"{{"schema":1,"mode":"patch","sim":{{"warheads":{{"Spark":{{"$new":true,"verses":{values:?}}}}}}}}}"#
+        )
+    };
+    assert!(apply(&[&patch(11)]).is_ok());
+    let err = apply(&[&patch(12)]).unwrap_err();
+    assert!(err.contains("verses") && err.contains("11"), "{err}");
+}
+
+// spec: S-0112 claim 10, S-0401 claim 11. Spreading uses the run of
+// overlay indices. Image 2 preserves the preceding slope count.
+#[test]
+fn resource_image_edits_reach_the_run_used_to_spread() {
+    let start = r#"{"schema":1,"mode":"patch","sim":{"tiberiums":{
+        "Ore":{"$new":true,"image":1},"Fresh":{"$new":true,"image":2}
+    }}}"#;
+    let change = r#"{"schema":1,"mode":"patch","sim":{"tiberiums":{
+        "Ore":{"image":3},"Other":{"$copy":"Ore","image":2},"Fresh":{"image":null}
+    }}}"#;
+    let initial = apply(&[start]).unwrap().ruleset.sim.tiberiums;
+    assert_eq!(initial["Ore"].image_run, Some([102, 12, 8]));
+    assert_eq!(initial["Fresh"].image_run, Some([27, 12, 0]));
+    let mut import = base();
+    let result = files(&[start, change])
+        .unwrap()
+        .resolve_import(&mut import, Layers::PLAY_FIXES, Default::default(), true)
+        .unwrap();
+    let types = &result.ruleset.sim.tiberiums;
+    assert_eq!(types["Ore"].image_run, Some([127, 12, 8]));
+    assert_eq!(types["Other"].image_run, Some([27, 12, 8]));
+    assert_eq!(types["Fresh"].image_run, None);
+    let snapshot = import.export_rules(&result);
+    assert_eq!(apply(&[&snapshot]).unwrap().ruleset.sim.tiberiums, *types);
+    let explicit = r#"{"schema":1,"mode":"patch","sim":{"tiberiums":{
+        "Ore":{"image":4,"image_run":[31,12,8]}
+    }}}"#;
+    let reset = r#"{"schema":1,"mode":"patch","sim":{"tiberiums":{"Ore":{"image_run":null}}}}"#;
+    assert_eq!(
+        apply(&[start, explicit]).unwrap().ruleset.sim.tiberiums["Ore"].image_run,
+        Some([31, 12, 8])
+    );
+    assert_eq!(
+        apply(&[start, explicit, reset])
+            .unwrap()
+            .ruleset
+            .sim
+            .tiberiums["Ore"]
+            .image_run,
+        Some([147, 12, 8])
+    );
+}
+
+#[test]
+fn a_valid_deletion_does_not_hide_the_location_of_a_type_error() {
+    let patch = r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{
+        "veteran_abilities":null,
+        "cost":"cheap"
+    }}}}"#;
+    let err = apply(&[CHANGE, patch]).unwrap_err();
+    assert!(
+        err.contains("file1.jsonc:3:") && err.contains("integer"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -513,10 +593,12 @@ fn selected_bytes_and_number_of_files_are_bounded() {
 /// numbered loadout, and a mode and map that override the same unit.
 #[test]
 fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
+    use base64::Engine as _;
     use glasnost_convert::game::{LoadOptions, load_with_rules};
     use glasnost_fmt::mix::{MixWriter, WriteLayout, id_hash};
     use glasnost_vfs::{MemSource, PickedFile, Vfs};
     use pollster::block_on;
+    use sha1::{Digest, Sha1};
     use std::rc::Rc;
 
     const ORIGINAL: &str = "[Sides]\nDuo=East,West\n[Countries]\n0=East\n1=West\n[East]\nSide=Duo\n[West]\nSide=Duo\n[InfantryTypes]\n1=Scout\n2=Pilot\n\
@@ -530,7 +612,15 @@ fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
         [ParticleSystems]\n0=Mist\n[Mist]\nLifetime=8\n";
     const MAP: &str =
         "[Map]\nTheater=TEMPERATE\nSize=0,0,9,9\nLocalSize=0,0,9,9\n[Scout]\nCost=432\n";
+    // spec: S-0005 claim 21b, S-0006 claim 12. The language layer
+    // participates in the normal load only with a valid digest.
+    let body = "[Scout]\nStrength=312\nCost=286\nSight=5\n[Pilot]\nStrength=413\n";
+    let doc = glasnost_ini::Document::parse(body.as_bytes(), Default::default(), &mut Vec::new());
+    let sum = Sha1::digest(glasnost_convert::inputs::digest_text(&doc));
+    let digest = base64::engine::general_purpose::STANDARD.encode(sum);
+    let lang = format!("{body}[Digest]\n1={digest}\n");
     let mut members = vec![
+        (id_hash("langrule.ini"), lang.as_bytes().to_vec()),
         (
             id_hash("sidec01.mix"),
             MixWriter {
@@ -608,9 +698,17 @@ fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
     );
     let scout = &original.ruleset.sim.infantry["Scout"];
     assert_eq!((scout.cost, scout.sight), (Some(432), Some(11)));
+    assert_eq!(scout.strength, Some(312));
+    let override_lang =
+        r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"strength":572}}}}"#;
+    let (patched, _) = load(&files(&[override_lang]).unwrap()).unwrap();
+    assert_eq!(patched.ruleset.sim.infantry["Scout"].strength, Some(572));
+    assert_eq!(patched.ruleset.sim.infantry["Pilot"].strength, Some(413));
     let edited = files(&[CHANGE, DISABLE, EXTEND]).unwrap();
     let (changed, import) = load(&edited).unwrap();
     let scout = &changed.ruleset.sim.infantry["Scout"];
+    assert_eq!(scout.strength, Some(312));
+    assert_eq!(changed.ruleset.sim.infantry["Zed"].strength, Some(312));
     assert_eq!((scout.cost, scout.sight), (Some(333), Some(11)));
     assert_eq!(scout.primary, None);
     assert_eq!(scout.elite_primary.as_deref(), Some("Bright"));
@@ -701,6 +799,7 @@ fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
     assert!(load(&bad).unwrap_err().contains("unknown weapon"));
     let (replaced, _) = load(&files(&[EXTEND, REPLACE]).unwrap()).unwrap();
     assert_eq!(replaced.ruleset.registries["infantry"], ["Only"]);
+    assert_eq!(replaced.ruleset.sim.infantry["Only"].strength, None);
     assert!(replaced.ruleset.sim.weapons.is_empty());
     assert_eq!(
         load(&RuleFiles::default()).unwrap().0.sim_rules_hash,
@@ -711,5 +810,11 @@ fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
             .unwrap()
             .bytes,
         ORIGINAL.as_bytes()
+    );
+    assert_eq!(
+        block_on(glasnost_convert::inputs::read(&vfs, "langrule.ini"))
+            .unwrap()
+            .bytes,
+        lang.as_bytes()
     );
 }

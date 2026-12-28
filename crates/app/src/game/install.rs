@@ -279,6 +279,19 @@ pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
     prepare_with_rules(vfs, &super::RuleFiles::default()).await
 }
 
+// The importer keeps the named warnings (S-0703 Edge cases). Custom
+// sides can make previously valid restrictions fail. Keep imported
+// identifiers out of the custom game's log and headless tool output.
+pub(super) fn music_warnings(files: &super::RuleFiles, warnings: &[String]) {
+    if files.is_empty() {
+        for warning in warnings {
+            log::warn!("{warning}");
+        }
+    } else if !warnings.is_empty() {
+        log::warn!("music warnings for custom rules: {}", warnings.len());
+    }
+}
+
 /// Prepare the menu with the same rule files the match will use. Play
 /// fixes are still a lobby choice and take effect on the selected map.
 pub async fn prepare_with_rules(
@@ -388,13 +401,9 @@ pub async fn prepare_with_rules(
     if let Some(m) = music.as_ref() {
         // spec: S-0703 Edge cases (outside a game the side restrictions are checked against the sides of the rules data)
         let sides: Vec<String> = ruleset.sides.iter().map(|s| s.name.clone()).collect();
-        for w in m.db.side_warnings(&sides) {
-            log::warn!("{w}");
-        }
+        music_warnings(files, &m.db.side_warnings(&sides));
         // spec: S-0703 claim 8a (our engine: the importer warning for a found sound file that does not parse, naming the entry)
-        for w in &m.warnings {
-            log::warn!("{w}");
-        }
+        music_warnings(files, &m.warnings);
     }
     // spec: S-0111 claim 19a (with quirks.art_cache_never_invalidated on, the cursor palette is read once when the program starts, before any game)
     let cursor_palette = super::session::CursorPaletteKeep::at_program_start(vfs).await;

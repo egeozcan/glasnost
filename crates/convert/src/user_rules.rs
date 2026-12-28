@@ -338,9 +338,13 @@ impl RuleFiles {
         {
             // Span offsets are local to a file. Confirm the offending value
             // against each fragment before assigning it a source location.
+            // Remove tombstones here too, or a valid deletion can mask
+            // the actual error later in the fragment.
             for f in files.iter().rev() {
-                if let Err(local) =
-                    glasnost_rules::de::from_node::<glasnost_rules::schema::Ruleset>(&f.patch)
+                let fragment = Resolver::with_base(f.patch.clone(), Provenance::default());
+                if let Ok((tree, _)) = fragment.finish()
+                    && let Err(local) =
+                        glasnost_rules::de::from_node::<glasnost_rules::schema::Ruleset>(&tree)
                     && local.span == Some(span)
                     && local.message == e.message
                 {

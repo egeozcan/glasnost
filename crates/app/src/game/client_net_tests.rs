@@ -168,6 +168,14 @@ fn press_room(c: &mut Client, hit: SetupHit) {
 /// The start job a client hands out, run on the synthetic data: the game
 /// of the room's setup on the synthetic map, played from the slot.
 fn run_start(c: &mut Client) {
+    // Rules tests mount actual synthetic archives and use the real
+    // network start job, including the files supplied by net_begin.
+    if !c.rule_files.is_empty() {
+        while let Some(job) = c.job.take() {
+            c.done(pollster::block_on(run_job(job)));
+        }
+        return;
+    }
     let Some(Job::Start {
         vfs,
         lobby,
@@ -1323,34 +1331,81 @@ mod direct;
 #[path = "client_net_script_tests.rs"]
 mod script;
 
+// spec: S-0005, S-0009, S-0301. Give each peer an independent
+// installation and selection, including different local filenames.
+fn rules_peers(relay: &Relay, clock: &Clock, same: bool) -> (Client, Client) {
+    use crate::game::native_jobs::tests::{Gate, files};
+    let make = |name: &str, damage: i32| {
+        let mut rules = crate::game::RuleFiles::default();
+        let patch = format!(
+            r#"{{"schema":1,"mode":"patch","sim":{{"weapons":{{"Flare":{{"$new":true,"damage":{damage}}}}}}}}}"#
+        );
+        rules.push(&format!("private-{name}.jsonc"), patch).unwrap();
+        let mut c = Client::with_rules(rules);
+        c.direct = None;
+        c.cpu_map = false;
+        c.mount(files(&Gate::default(), 1));
+        run_start(&mut c);
+        assert!(c.install.is_some(), "{}", c.status);
+        c.netform.relay = format!("ws://{}/", relay.addr);
+        c.netform.name = name.into();
+        c
+    };
+    let mut a = make("Ann", 47);
+    let mut b = make("Bea", if same { 47 } else { 48 });
+    press_menu(&mut a, MenuHit::Multiplayer);
+    press_net(&mut a, NetHit::Host);
+    pump(clock, &mut [&mut a], "the room", |c| {
+        c[0].room_code().is_some()
+    });
+    press_room(&mut a, SetupHit::Kind(1, -1));
+    pump(clock, &mut [&mut a], "an open row", |c| {
+        c[0].room().unwrap().setup.slots[1].kind == SlotKind::Human
+    });
+    press_menu(&mut b, MenuHit::Multiplayer);
+    b.netform.code = a.room_code().unwrap().to_owned();
+    press_net(&mut b, NetHit::Join);
+    (a, b)
+}
+
+#[test]
+fn matching_user_rules_reach_both_network_games() {
+    let (_rt, relay) = relay(6);
+    let clock = Clock::new();
+    let (mut a, mut b) = rules_peers(&relay, &clock, true);
+    pump(&clock, &mut [&mut a, &mut b], "join", |c| {
+        c[1].shell.screen == Screen::Room
+    });
+    press_room(&mut b, SetupHit::Start_);
+    pump(&clock, &mut [&mut a, &mut b], "ready", |c| {
+        c[0].room()
+            .unwrap()
+            .members
+            .iter()
+            .all(|m| m.ready || m.row == 0)
+    });
+    press_room(&mut a, SetupHit::Start_);
+    pump(&clock, &mut [&mut a, &mut b], "the start", |c| {
+        c.iter().all(|c| c.session.is_some())
+    });
+    let [a_hash, b_hash] = [&a, &b].map(|c| {
+        let game = &c.session.as_ref().unwrap().play.game;
+        let rules = game.world.rules();
+        assert_eq!(rules.weapons["Flare"].damage, Some(47));
+        assert_eq!(game.replay().rules_hash, rules.hash);
+        rules.hash.clone()
+    });
+    assert_eq!(a_hash, b_hash);
+    relay.stop();
+}
+
 /// A client's room announcement includes its ordered local rules stack.
 /// Only the hash goes to the relay.
 #[test]
 fn different_user_rules_prevent_joining() {
     let (_rt, relay) = relay(7);
     let clock = Clock::new();
-    let mut a = client(&relay, "Ann");
-    let mut b = client(&relay, "Bea");
-    a.rule_files
-        .push(
-            "private.jsonc",
-            r#"{"schema":1,"mode":"patch","sim":{"general":{"economy":{"crates":false}}}}"#.into(),
-        )
-        .unwrap();
-    let install = a.install.as_mut().unwrap();
-    install.rules_hash = a.rule_files.lobby_hash(install.rules_hash.clone());
-    press_menu(&mut a, MenuHit::Multiplayer);
-    press_net(&mut a, NetHit::Host);
-    pump(&clock, &mut [&mut a], "the room", |c| {
-        c[0].room_code().is_some()
-    });
-    press_room(&mut a, SetupHit::Kind(1, -1));
-    pump(&clock, &mut [&mut a], "an open row", |c| {
-        c[0].room().unwrap().setup.slots[1].kind == SlotKind::Human
-    });
-    press_menu(&mut b, MenuHit::Multiplayer);
-    b.netform.code = a.room_code().unwrap().to_owned();
-    press_net(&mut b, NetHit::Join);
+    let (mut a, mut b) = rules_peers(&relay, &clock, false);
     pump(&clock, &mut [&mut a, &mut b], "the rules refusal", |c| {
         !c[1].networked()
     });

@@ -87,10 +87,16 @@ pub(super) fn read(
                 }
             }
         }
-        // spec: S-0308 claim 1. The simulation has no 19th slot.
+        // spec: S-0308 claim 1, S-0313 claim 1a. The simulation has no
+        // 19th weapon or muzzle position.
         if let Some(combat) = m.value.get("combat") {
             let limit = crate::sim::WEAPON_SLOTS;
-            for field in ["weapon_slots", "elite_weapon_slots"] {
+            for field in [
+                "weapon_slots",
+                "elite_weapon_slots",
+                "weapon_flh",
+                "elite_weapon_flh",
+            ] {
                 if let Some(Value::Array(items)) = combat.get(field).map(|v| &v.value)
                     && let Some(extra) = items.get(limit)
                 {
@@ -100,6 +106,19 @@ pub(super) fn read(
                     ));
                 }
             }
+        }
+        // spec: S-0305 claim 1. Verses has one multiplier per armour class.
+        if kind == Kind::Warheads
+            && let Some(Value::Array(items)) = m.value.get("verses").map(|v| &v.value)
+            && let Some(extra) = items.get(glasnost_ini::value::ARMOUR_CLASS_COUNT)
+        {
+            return Err((
+                extra.span,
+                format!(
+                    "sim.{name}.{id}.verses: expected at most {} values",
+                    glasnost_ini::value::ARMOUR_CLASS_COUNT
+                ),
+            ));
         }
         let fields = object_mut(&mut m.value)
             .map_err(|_| err("expected a record. Disable individual fields instead"))?;
@@ -295,8 +314,75 @@ impl Registry {
         check_removals(file, &file.patch, Some(resolver.tree()))?;
         resolver
             .apply_node(&file.patch, &src)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        apply_resource_images(resolver, file)
     }
+}
+
+// spec: S-0112 claim 10, S-0401 claim 11. Spreading consumes the
+// resolved run, not the image number. Apply an image edit to the run
+// left by earlier files (including a copy). An explicit run wins in
+// this layer, as in an exported snapshot with its full history resolved.
+fn apply_resource_images(resolver: &mut Resolver, file: &File) -> Result<(), String> {
+    fn rows(tree: &Node) -> &[Member] {
+        tree.get("sim")
+            .and_then(|s| s.get("tiberiums"))
+            .and_then(Node::members)
+            .unwrap_or_default()
+    }
+    let edits: BTreeSet<_> = rows(&file.patch)
+        .iter()
+        .filter_map(|row| {
+            let fields = &row.value;
+            match fields.get("image_run").map(|run| &run.value) {
+                Some(Value::Null) => Some(&row.key),
+                None if fields.get("image").is_some() => Some(&row.key),
+                _ => None,
+            }
+        })
+        .collect();
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let mut derived = Vec::new();
+    for row in rows(resolver.tree()) {
+        if !edits.contains(&row.key) {
+            continue;
+        }
+        let Some(image) = row.value.get("image") else {
+            continue;
+        };
+        let value = if matches!(image.value, Value::Null) {
+            image.clone()
+        } else {
+            let Ok(number) = glasnost_rules::de::from_node::<i32>(image) else {
+                continue; // the normal schema check reports bad types
+            };
+            let old = row
+                .value
+                .get("image_run")
+                .and_then(|run| glasnost_rules::de::from_node(run).ok());
+            let Some(run) = crate::sim::econ::apply_image(old, number) else {
+                continue;
+            };
+            jsonc::array(run.map(|n| jsonc::integer(n.into())).into())
+        };
+        let run = jsonc::object([(
+            "image_run".into(),
+            Node {
+                span: image.span,
+                ..value
+            },
+        )]);
+        derived.push((row.key.clone(), run));
+    }
+    if !derived.is_empty() {
+        let sim = jsonc::object([("tiberiums".into(), jsonc::object(derived))]);
+        resolver
+            .apply_node(&jsonc::object([("sim".into(), sim)]), &file.source())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 // The resolver discards tombstones before deserialization. Catch typos in

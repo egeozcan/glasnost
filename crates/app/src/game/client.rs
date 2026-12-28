@@ -1308,9 +1308,7 @@ impl Client {
         audio.set_theme(s.loaded.theme.clone());
         audio.start(w, s.play.local);
         if let Some(m) = audio.music() {
-            for warning in m.warnings() {
-                log::warn!("{warning}");
-            }
+            install::music_warnings(&self.rule_files, m.warnings());
         }
         self.apply_settings();
     }
