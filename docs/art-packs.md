@@ -37,9 +37,11 @@ Use exactly one target per entry and only the fields listed here. Target and fil
 
 | Target | How to identify it | Optional fields |
 | --- | --- | --- |
-| `model` | Vehicle or aircraft type ID in the rules | `size`, `yaw` |
+| `model` | Vehicle or aircraft type ID in the rules | `kind`, `size`, `yaw` |
 | `sprite` | Resolved SHP filename including its extension, as used by the map renderer | `columns`, `rows`, `first`, `offset`, `team_color` |
-| `icon` | Building, vehicle, infantry or aircraft type ID in the rules | None |
+| `icon` | Building, vehicle, infantry or aircraft type ID in the rules | `kind` |
+
+If different type lists share an ID, specify the `kind` or the ambiguous entry will be skipped. For example, `{"model":"DUAL","kind":"aircraft","file":"wing.glb"}` leaves the vehicle named DUAL alone. Both models and icons accept `vehicle` or `aircraft`. Icons also accept `building` or `infantry`.
 
 Use the internal IDs from the rules or the asset viewer. Display names can differ. A single SHP can supply more than one type. A theater-specific sprite requires the filename used in that theater, such as `TREE01.TEM` on temperate free-pack maps. The same extension on a terrain tile does not make it a sprite.
 

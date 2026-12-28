@@ -66,6 +66,7 @@ struct Manifest {
 enum Entry {
     Model {
         model: String,
+        kind: Option<String>,
         file: String,
         size: Option<u32>,
         #[serde(default)]
@@ -74,6 +75,7 @@ enum Entry {
     Sprite(sheet::Grid),
     Icon {
         icon: String,
+        kind: Option<String>,
         file: String,
     },
 }
@@ -81,7 +83,7 @@ enum Entry {
 impl Entry {
     fn label(&self) -> String {
         let (kind, target, file) = match self {
-            Self::Icon { icon, file } => ("icon", icon, file),
+            Self::Icon { icon, file, .. } => ("icon", icon, file),
             Self::Sprite(grid) => ("sprite", &grid.sprite, &grid.file),
             Self::Model { model, file, .. } => ("model", model, file),
         };
@@ -96,20 +98,46 @@ impl Entry {
     }
 }
 
-fn icon_type(rules: &SimRules, name: &str) -> Option<TypeRef> {
+// Different type registries may use the same name (S-0007 A22(e)).
+// Never infer the kind from iteration order.
+fn resolve_type<K: Copy, T>(
+    kinds: &[(&str, K)],
+    requested: Option<&str>,
+    lookup: impl Fn(K) -> Option<T>,
+    unknown: &'static str,
+) -> Result<T> {
+    if let Some(requested) = requested {
+        let &(_, kind) = kinds
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(requested))
+            .ok_or("unsupported kind for this target")?;
+        return lookup(kind).ok_or("unknown type ID for requested kind");
+    }
+    let mut matches = kinds.iter().filter_map(|&(_, kind)| lookup(kind));
+    let target = matches.next().ok_or(unknown)?;
+    if matches.next().is_some() {
+        return Err("ambiguous type ID, specify kind");
+    }
+    Ok(target)
+}
+
+fn icon_type(rules: &SimRules, name: &str, requested: Option<&str>) -> Result<TypeRef> {
     let folded = name.as_bytes().to_ascii_lowercase();
-    [
-        Kind::Building,
-        Kind::Vehicle,
-        Kind::Infantry,
-        Kind::Aircraft,
-    ]
-    .into_iter()
-    .find_map(|kind| {
-        rules
-            .index_of_folded(kind, &folded)
-            .map(|index| TypeRef { kind, index })
-    })
+    resolve_type(
+        &[
+            ("building", Kind::Building),
+            ("vehicle", Kind::Vehicle),
+            ("infantry", Kind::Infantry),
+            ("aircraft", Kind::Aircraft),
+        ],
+        requested,
+        |kind| {
+            rules
+                .index_of_folded(kind, &folded)
+                .map(|index| TypeRef { kind, index })
+        },
+        "unknown icon type",
+    )
 }
 
 /// Fit once, retaining aspect ratio. Filter premultiplied channels so
@@ -175,14 +203,20 @@ impl Loader<'_> {
         match entry {
             Entry::Model {
                 model,
+                kind,
                 file,
                 size,
                 yaw,
             } => {
-                let (kind, idx) = [ArtKind::Vehicles, ArtKind::Aircraft]
-                    .into_iter()
-                    .find_map(|k| find_type(self.import, k, model.as_bytes()).map(|i| (k, i)))
-                    .ok_or("unknown vehicle or aircraft type")?;
+                let (kind, idx) = resolve_type(
+                    &[
+                        ("vehicle", ArtKind::Vehicles),
+                        ("aircraft", ArtKind::Aircraft),
+                    ],
+                    kind.as_deref(),
+                    |k| find_type(self.import, k, model.as_bytes()).map(|i| (k, i)),
+                    "unknown vehicle or aircraft type",
+                )?;
                 if self.pack.models.contains_key(&(kind, idx)) {
                     return Err("duplicate model");
                 }
@@ -231,11 +265,9 @@ impl Loader<'_> {
                 let sheet = Sheet::new(id, img, count, grid, &mut self.sheet_pixels)?;
                 self.pack.sprites.insert(key, sheet);
             }
-            Entry::Icon { icon, file } => {
-                let ty = self
-                    .rules
-                    .and_then(|rules| icon_type(rules, &icon))
-                    .ok_or("unknown icon type")?;
+            Entry::Icon { icon, kind, file } => {
+                let rules = self.rules.ok_or("unknown icon type")?;
+                let ty = icon_type(rules, &icon, kind.as_deref())?;
                 if self.pack.icons.contains_key(&ty) {
                     return Err("duplicate icon");
                 }

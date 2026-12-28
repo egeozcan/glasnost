@@ -81,7 +81,9 @@ fn install(
         ("aircraft", "JETX"),
         ("infantry", "MANX"),
     ] {
-        r.registries.insert(group.into(), vec![name.into()]);
+        // DUAL deliberately shares its ID across type lists.
+        r.registries
+            .insert(group.into(), vec![name.into(), "DUAL".into()]);
     }
     let rules = SimRules::new(&r, "test");
     let mut warnings = Vec::new();
@@ -411,6 +413,44 @@ fn only_bad_entries_are_skipped_with_bounded_diagnostics() {
 
 const WEDGE: &[u8] =
     b"v -1 0 -1\nv 1 0 -1\nv 0 0 2\nv -1 1 -1\nf 1 2 3\nf 1 3 4\nf 2 3 4\nf 1 2 4\n";
+
+/// spec: S-0007 A22(e). An identifier can occur in more than one type
+/// list. Optional artwork can target each independently.
+#[test]
+fn shared_type_names_require_a_kind_and_resolve_independently() {
+    let (import, _, mut assets) = context_with("[VehicleTypes]\n1=DUAL\n[AircraftTypes]\n1=DUAL\n");
+    let warnings = install(
+        &import,
+        &mut assets,
+        json!({"version":1,"entries":[
+            {"model":"DUAL","file":"one.obj"},
+            {"icon":"dual","file":"paint.png"},
+            {"model":"dual","kind":"aircraft","file":"one.obj","size":43},
+            {"model":"DUAL","kind":"VEHICLE","file":"one.obj","size":79},
+            {"icon":"dual","kind":"aircraft","file":"paint.jpg"},
+            {"icon":"DUAL","kind":"vehicle","file":"paint.webp"},
+            {"model":"dual","kind":"building","file":"one.obj"},
+            {"icon":"CARX","kind":"aircraft","file":"paint.webp"}
+        ]}),
+        &[("one.obj", WEDGE)],
+    );
+    assert_eq!(warnings.len(), 4, "{warnings:?}");
+    assert!(
+        warnings[..2]
+            .iter()
+            .all(|w| w.contains("ambiguous") && w.contains("kind"))
+    );
+    let models = &assets.modern.models;
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[&(Kind::Aircraft, 0)].size, 43);
+    assert_eq!(models[&(Kind::Vehicles, 0)].size, 79);
+    let icons = &assets.modern.icons;
+    assert_eq!(icons.len(), 2);
+    for (kind, alpha) in [(SimKind::Vehicle, 0), (SimKind::Aircraft, 255)] {
+        let ty = glasnost_sim::econ::TypeRef { kind, index: 1 };
+        assert_eq!(icons[&ty].get_pixel(0, 0)[3], alpha);
+    }
+}
 
 #[test]
 fn model_reservations_cover_all_headings_and_charge_each_mapping() {
