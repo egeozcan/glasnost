@@ -106,21 +106,43 @@ fn restored_seats_obey_the_same_memory_and_map_bounds() {
 }
 
 #[test]
-fn deathmatch_keeps_its_own_policy() {
+fn custom_programs_require_a_local_regular_skirmish() {
+    use glasnost_sim::world::AiSeat;
     let mut setup = fixture::setup(1);
+    setup.ai = vec![
+        AiSeat {
+            script: ID,
+            ..AiSeat::DEFAULT
+        },
+        AiSeat::DEFAULT,
+    ];
+    let mut viewer = setup.clone();
+    viewer.sandbox = true;
+    let mut network = setup.clone();
+    network.skirmish.network = true;
     glasnost_sim::deathmatch::configure(&mut setup);
-    let mut g = Game::new(
-        fixture::rules(),
-        &fixture::map(),
-        "test",
-        fixture::catalogue(),
-        setup,
-    )
-    .unwrap();
-    assert!(
-        g.set_lua_program(&Program::compile("while true do end").unwrap())
+    let program = Program::bundled();
+    for settings in [viewer, network, setup] {
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "test",
+            fixture::catalogue(),
+            settings,
+        )
+        .unwrap();
+        assert!(g.set_lua_program(&program).is_err());
+        // Even the correct digest does not authorize an explicit override.
+        assert!(
+            Game::load_with_lua(
+                &g.save(),
+                fixture::rules(),
+                fixture::catalogue(),
+                Some(&program)
+            )
             .is_err()
-    );
+        );
+    }
 }
 
 #[test]
@@ -243,6 +265,58 @@ fn tide_recruits_an_army_when_the_faction_has_no_refinery() {
         "the faction has a choice of miners and combat units"
     );
     assert!(ordered, "Tide never recruited an available combat unit");
+}
+
+#[test]
+fn tide_spends_stranded_credits_on_affordable_troops() {
+    use observation::{Icon, Label, Piece};
+    let g = game();
+    let (mut s, _) = observe(&View::new(&g.world, ME), AiDifficulty::Normal);
+    let label = |kind, role| Label {
+        kind,
+        role,
+        name: String::new(),
+    };
+    let own = |label| Piece {
+        at: fixture::at(0, 0),
+        label,
+        relation: "own",
+        status: Some((100, true)),
+    };
+    s.own = vec![
+        own(label("building", "refinery")),
+        own(label("infantry", "army")),
+    ];
+    let offer = |label, price| Icon {
+        label,
+        price,
+        queued: 0,
+        state: None,
+        available: true,
+    };
+    s.icons = vec![
+        offer(label("infantry", "army"), 200),
+        offer(label("vehicle", "army"), 800),
+        offer(label("vehicle", "harvester"), 1000),
+    ];
+    let recruit = |s: &observation::Snapshot| {
+        let (intents, _) = decide(
+            &Program::bundled(),
+            &Summary::new(&fixture::map()),
+            s,
+            &Memory::new(),
+        )
+        .unwrap();
+        intents.into_iter().find(|i| matches!(i, Intent::Build(_)))
+    };
+    s.credits = 1000;
+    assert_eq!(recruit(&s), Some(Intent::Build(2)));
+    s.credits = 350;
+    assert_eq!(recruit(&s), Some(Intent::Build(0)));
+    s.icons.pop(); // The preferred vehicle also costs more than we have.
+    assert_eq!(recruit(&s), Some(Intent::Build(0)));
+    s.credits = 199;
+    assert_eq!(recruit(&s), None);
 }
 
 // spec: S-0411 claims 4 and 9, S-0404 claim 7. A unit missed its one

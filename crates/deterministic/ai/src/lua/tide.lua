@@ -71,6 +71,11 @@ if not busy then
         -- is no way to expand the base, use the remaining funds to fight.
         recruit = (army % 3 ~= 0 and offers.tank) or offers.army
     end
+    -- With no miners, waiting for a more expensive unit can last forever.
+    -- If a miner is working, keep saving for the preferred recruit.
+    if miners == 0 and recruit and recruit.price > game.credits then
+        recruit = offers.army
+    end
     if recruit and game.credits >= recruit.price then order.build(recruit) end
 end
 

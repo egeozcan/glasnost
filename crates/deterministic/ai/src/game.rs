@@ -183,7 +183,10 @@ impl Game {
     }
 
     fn check_local(&self) -> Result<(), SaveError> {
-        if self.world.econ.settings.network || glasnost_sim::deathmatch::active(&self.world) {
+        if self.replay.setup.sandbox
+            || self.world.econ.settings.network
+            || glasnost_sim::deathmatch::active(&self.world)
+        {
             return Err(SaveError::Format(
                 "custom Lua requires a local regular skirmish".into(),
             ));
