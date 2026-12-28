@@ -175,7 +175,7 @@ fn check_landscapes(samples: u32) {
 #[test]
 fn guide_is_runnable_for_every_player_count() {
     let source = include_str!("../../../docs/dev/lua-mapgen.md")
-        .split_once("```lua\n")
+        .split_once("```lua")
         .unwrap()
         .1
         .split_once("```")

@@ -307,7 +307,7 @@ fn invalid_custom_and_snow_cancel_leave_an_installed_map_playable() {
 #[test]
 fn keyboard_custom_file_and_mobile_seed_edits() {
     let source = include_str!("../../../../docs/dev/lua-mapgen.md")
-        .split_once("```lua\n")
+        .split_once("```lua")
         .unwrap()
         .1
         .split_once("```")

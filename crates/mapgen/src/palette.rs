@@ -8,7 +8,7 @@ use glasnost_convert::{
 };
 use glasnost_map::{
     NO_OVERLAY, NO_TILE, Theater,
-    terrain::{TileCatalogue, land, land_of_code},
+    terrain::{Roles, TileCatalogue, land, land_of_code},
 };
 use glasnost_rules::{layers::Layers, sim::LocomotionClass};
 use glasnost_sim::{consts::LOW_MULTIPLIER, rules::SimRules};
@@ -43,6 +43,26 @@ fn authored(catalogue: &Catalogue, tile: i32) -> Option<i32> {
             n.checked_add(s.authored.unwrap_or(s.count).max(0))
         })?;
     (raw != NO_TILE && catalogue.translate(raw) == tile).then_some(raw)
+}
+
+// spec: S-0010 claims 10–11. The loader smooths fixed ranges, even when
+// a bad tileset count makes them spill into the next set. Clear and water
+// must stay put. A decorative tile may only change within its own family.
+fn unambiguous(r: Roles, tile: i32, family: Option<(i32, i32)>) -> bool {
+    let within = |start: i32, count| start >= 0 && tile >= start && tile - start < count;
+    if within(r.ramp, 20) || within(r.smooth_ramp, 12) {
+        return false;
+    }
+    let pairs = [
+        (r.rough_ground, r.rough_transition),
+        (r.sand_ground, r.sand_transition),
+        (r.green_ground, r.green_transition),
+        (r.pave_ground, r.pave_transition),
+    ];
+    pairs.into_iter().enumerate().all(|(i, (base, edge))| {
+        // Only rough smoothing is active with an unset transition role.
+        (i != 0 && edge < 0) || family == Some((base, edge)) || (tile != base && !within(edge, 16))
+    })
 }
 
 // spec: S-0211 (land multipliers for units using a normal route)
@@ -130,19 +150,25 @@ impl Palette {
         };
         let clear = authored(cat, roles.clear)
             .filter(|_| {
-                flat(roles.clear) == Some(land::CLEAR)
+                unambiguous(roles, roles.clear, None)
+                    && flat(roles.clear) == Some(land::CLEAR)
                     && rules.land[land::CLEAR as usize].buildable
                     && walkable(rules, land::CLEAR)
             })
             .ok_or("This theater has no usable clear ground")?;
         let water = authored(cat, roles.water)
-            .filter(|_| flat(roles.water) == Some(land::WATER))
+            .filter(|_| {
+                unambiguous(roles, roles.water, None) && flat(roles.water) == Some(land::WATER)
+            })
             .ok_or("This theater has no usable water")?;
 
         // spec: S-0010 claim 10 (smoothing can replace the base by any of
         // the fifteen nonzero edge masks). Ignore incomplete cosmetic sets.
         let ground = |base, transition: i32| {
-            let safe = |tile| flat(tile).is_some_and(|g| g != land::WATER && walkable(rules, g));
+            let safe = |tile| {
+                unambiguous(roles, tile, Some((base, transition)))
+                    && flat(tile).is_some_and(|g| g != land::WATER && walkable(rules, g))
+            };
             let complete =
                 transition >= 0 && (1..=15).all(|m| transition.checked_add(m).is_some_and(safe));
             authored(cat, base)
@@ -181,20 +207,8 @@ mod tests {
     use glasnost_map::terrain::{TileCell, TileInfo};
     use glasnost_sim::{econ::resource::Tiberium, rules::OverlayRules};
 
-    #[test]
-    fn authored_offsets_transition_safety_and_resource_runs() {
-        let doc = Document::parse(
-            b"[General]\nWaterSet=1\nClearTile=2\nRoughTile=3\nClearToRoughLat=4\n\
-            [TileSet0000]\nFileName=aa\nTilesInSet=7\nLastTilesInSet=2\n\
-            [TileSet0001]\nFileName=bb\nTilesInSet=1\n\
-            [TileSet0002]\nFileName=cc\nTilesInSet=1\n\
-            [TileSet0003]\nFileName=dd\nTilesInSet=1\n\
-            [TileSet0004]\nFileName=ee\nTilesInSet=16\n",
-            Default::default(),
-            &mut Vec::new(),
-        );
-        let cat = Catalogue::read(&doc, to_vfs_theater(Theater::Snow));
-        let tile = |code| TileInfo {
+    fn tile(code: u8) -> TileInfo {
+        TileInfo {
             width: 1,
             height: 1,
             has_image: true,
@@ -203,14 +217,10 @@ mod tests {
                 slope: 0,
             })],
             ..Default::default()
-        };
-        let mut tiles = TileCatalogue {
-            tiles: vec![tile(14); 26],
-            roles: cat.roles,
-            ..Default::default()
-        };
-        tiles.tiles[7] = tile(9);
-        tiles.tiles[8] = tile(0);
+        }
+    }
+
+    fn rules() -> SimRules {
         let mut rules = SimRules::new(&Default::default(), "synthetic");
         for row in &mut rules.land {
             row.buildable = true;
@@ -232,6 +242,64 @@ mod tests {
             55
         ];
         rules.overlays[16].has_art = false;
+        rules
+    }
+
+    #[test]
+    fn short_transition_or_ramp_sets_cannot_rewrite_land_on_load() {
+        // spec: S-0010 claims 10–11. A transition range always spans 16
+        // indices, even if its tileset only declares 15.
+        let doc = Document::parse(
+            b"[General]\nClearTile=0\nRoughTile=1\nClearToRoughLat=2\nWaterSet=3\n\
+            [TileSet0000]\nTilesInSet=1\n[TileSet0001]\nTilesInSet=1\n\
+            [TileSet0002]\nTilesInSet=15\n[TileSet0003]\nTilesInSet=1\n",
+            Default::default(),
+            &mut Vec::new(),
+        );
+        let mut cat = Catalogue::read(&doc, to_vfs_theater(Theater::Snow));
+        let rules = rules();
+        let mut tiles = TileCatalogue {
+            tiles: vec![tile(14); 18],
+            roles: cat.roles,
+            ..Default::default()
+        };
+        tiles.tiles[0] = tile(0);
+        tiles.tiles[17] = tile(9);
+        let resolve = |cat: &Catalogue, tiles: &TileCatalogue| {
+            Palette::resolve(Theater::Snow, cat, tiles, &rules)
+        };
+        assert!(resolve(&cat, &tiles).unwrap_err().contains("water"));
+        cat.roles.rough_transition = -1;
+        cat.roles.ramp = 0;
+        tiles.roles = cat.roles;
+        assert!(resolve(&cat, &tiles).unwrap_err().contains("clear"));
+        cat.roles.ramp = -1;
+        cat.roles.smooth_ramp = 6;
+        tiles.roles = cat.roles;
+        assert!(resolve(&cat, &tiles).unwrap_err().contains("water"));
+    }
+
+    #[test]
+    fn authored_offsets_transition_safety_and_resource_runs() {
+        let doc = Document::parse(
+            b"[General]\nWaterSet=1\nClearTile=2\nRoughTile=3\nClearToRoughLat=4\n\
+            [TileSet0000]\nFileName=aa\nTilesInSet=7\nLastTilesInSet=2\n\
+            [TileSet0001]\nFileName=bb\nTilesInSet=1\n\
+            [TileSet0002]\nFileName=cc\nTilesInSet=1\n\
+            [TileSet0003]\nFileName=dd\nTilesInSet=1\n\
+            [TileSet0004]\nFileName=ee\nTilesInSet=16\n",
+            Default::default(),
+            &mut Vec::new(),
+        );
+        let mut cat = Catalogue::read(&doc, to_vfs_theater(Theater::Snow));
+        let mut tiles = TileCatalogue {
+            tiles: vec![tile(14); 26],
+            roles: cat.roles,
+            ..Default::default()
+        };
+        tiles.tiles[7] = tile(9);
+        tiles.tiles[8] = tile(0);
+        let mut rules = rules();
         let resolve = |t: &TileCatalogue, r: &SimRules| Palette::resolve(Theater::Snow, &cat, t, r);
         let p = resolve(&tiles, &rules).unwrap();
         assert_eq!((p.water, p.clear, p.rough, p.sand), (2, 3, 4, 3));
@@ -249,5 +317,12 @@ mod tests {
         tiles.tiles[7].has_image = true;
         rules.land[land::CLEAR as usize].buildable = false;
         assert!(resolve(&tiles, &rules).unwrap_err().contains("clear"));
+        rules.land[land::CLEAR as usize].buildable = true;
+        tiles.tiles[25] = tile(14);
+        // spec: S-0010 claim 11. An otherwise safe edge can also be a ramp.
+        cat.roles.ramp = 25;
+        tiles.roles = cat.roles;
+        let p = Palette::resolve(Theater::Snow, &cat, &tiles, &rules).unwrap();
+        assert_eq!(p.rough, p.clear);
     }
 }
