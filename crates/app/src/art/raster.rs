@@ -113,7 +113,7 @@ fn shade(t: &Triangle, m: &Material, w: Vec3, light: f32, shadow: bool) -> ([u8;
         Alpha::Blend => (colour.w * 255.).round() as u8,
     };
     if shadow {
-        return ([0, 0, 0, alpha], 1);
+        return ([0, 0, 0, alpha], 0);
     }
     if m.team {
         // spec: S-0103 claim 6 (the house ramp, brightest first).
@@ -127,7 +127,7 @@ fn shade(t: &Triangle, m: &Material, w: Vec3, light: f32, shadow: bool) -> ([u8;
             srgb(colour.z * light),
             alpha,
         ],
-        1,
+        0,
     )
 }
 
@@ -259,7 +259,7 @@ impl Raster {
                     let i = (y * self.scale + dy) * self.stride + x * self.scale;
                     for p in &self.samples[i..i + self.scale] {
                         let a = u32::from(p.rgba[3]);
-                        if p.index > 1 {
+                        if p.index != 0 {
                             team += a;
                             ramp += u32::from(p.index) * a;
                         } else {
@@ -278,7 +278,7 @@ impl Raster {
                 let index = if team > direct {
                     (ramp / team) as u8
                 } else {
-                    1
+                    0
                 };
                 indices.push(index);
                 rgba.extend(rgb.map(|c| (c / direct.max(1)) as u8));

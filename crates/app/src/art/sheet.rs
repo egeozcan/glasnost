@@ -108,7 +108,7 @@ impl Frames {
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .map(|p| if p[..3] == team { 23 } else { 1 })
+                    .map(|p| if p[..3] == team { 23 } else { 0 })
                     .collect::<Vec<_>>()
             });
             scene

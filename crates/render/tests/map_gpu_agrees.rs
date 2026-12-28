@@ -163,6 +163,39 @@ fn assert_agree(cpu: &[u8], gpu: &[u8], what: &str) {
     );
 }
 
+/// A mixed sprite must be able to reference every visible legacy index.
+/// Use deliberately different literal RGB so a wrong lookup is visible.
+#[test]
+fn rgba_preserves_all_visible_indices_through_shading() {
+    let mut s = with_rows();
+    let indices: Vec<_> = (1..=255).collect();
+    let original = s.add_image(IndexedImage::new(17, 15, indices.clone()).unwrap());
+    let mixed = s
+        .add_rgba(17, 15, [255, 32, 127, 255].repeat(255), Some(&indices))
+        .unwrap();
+    for (x, image) in [(0, original), (17, mixed)] {
+        s.items.push(item(
+            image,
+            (x, 0),
+            DepthTest::Reader,
+            flat(0),
+            Paint::Lit(Shade::new(0, 3, 500)),
+        ));
+    }
+    let q = ComposeQuirks::default();
+    let cpu = cpu_picture(&s, &q);
+    for row in &cpu.as_chunks::<{ 4 * SIZE.0 as usize }>().0[..15] {
+        assert_eq!(&row[..17 * 4], &row[17 * 4..34 * 4]);
+    }
+    if let Some(gpu::SharedDevice { device, queue, .. }) = device() {
+        assert_agree(
+            &cpu,
+            &gpu_picture(&device, &queue, &s, COLOR_FORMAT, &q),
+            "all palette entries",
+        );
+    }
+}
+
 /// Design: optional RGBA art keeps coverage, the depth rules (S-0102)
 /// and the light-alpha plane (S-0110) in both compositors.
 #[test]
@@ -190,7 +223,7 @@ fn direct_colour_respects_alpha_picking_depth_and_light() {
                 .into_iter()
                 .flat_map(|a| [255, 0, 0, a])
                 .collect(),
-            Some(&[0, 1, 1, 16, 1]),
+            Some(&[0, 0, 0, 16, 0]),
         )
         .unwrap();
     assert!(!s.resize_image(mask + 1, IndexedImage::empty()));

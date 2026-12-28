@@ -100,25 +100,28 @@ impl Composites {
         let mut indices = vec![0; (w * h) as usize];
         for &(id, [x, y]) in parts {
             let frame = &scene.images[id as usize];
-            let literal = scene.rgba_pixels(id);
-            for (i, &index) in frame.pixels().iter().enumerate() {
-                if index == 0 {
+            let colours = scene.rgb_indices(id);
+            for (i, &coverage) in frame.pixels().iter().enumerate() {
+                if coverage == 0 {
                     continue;
                 }
                 let sx = i as u32 % frame.width() + (x - l) as u32;
                 let sy = i as u32 / frame.width() + (y - t) as u32;
                 let dst = pixels.get_pixel_mut(sx, sy);
                 let out = &mut indices[(sy * w + sx) as usize];
-                let src = if index == 1
-                    && let Some(literal) = literal
-                {
-                    Rgba(literal[i])
-                } else {
-                    let (r, g, b) = expand565(palette[usize::from(index)]);
-                    Rgba([r, g, b, literal.map_or(255, |p| p[i][3])])
+                let (index, mut src) = match colours {
+                    Some(pixels) => {
+                        let [r, g, b, index] = pixels[i];
+                        (index, Rgba([r, g, b, coverage]))
+                    }
+                    None => (coverage, Rgba([0, 0, 0, 255])),
                 };
+                if index != 0 {
+                    let (r, g, b) = expand565(palette[usize::from(index)]);
+                    src = Rgba([r, g, b, src[3]]);
+                }
                 // Preserve palette lookups wherever a pixel still has a
-                // single index. Index 1 always carries its literal colour.
+                // single index. A mix of different colours uses literal RGB.
                 if src[3] == 255 || dst[3] == 0 {
                     *out = index;
                     *dst = src;
@@ -135,7 +138,7 @@ impl Composites {
                     }
                     dst[3] = ((total + 127) / 255) as u8;
                     if *out != index {
-                        *out = 1;
+                        *out = 0;
                     }
                 }
             }
@@ -172,6 +175,69 @@ mod tests {
     use super::*;
     use glasnost_fmt::image::IndexedImage;
 
+    /// spec: S-0104 claim 15. Even palette entry 1 must take the same
+    /// shade row when the other part of the vehicle is custom art.
+    #[test]
+    fn indexed_turret_retains_its_first_palette_colour_in_dim_light() {
+        use glasnost_render::{
+            compose::{ComposeQuirks, DEPTH_REFERENCE, DepthTest, Paint, Profile},
+            scene::{Filter, Group, Item, ItemDepth, View},
+        };
+        let mut scene = Scene::default();
+        let shade = Shade::new(0, 53, 1000);
+        for i in 0..53 {
+            let mut row = [0; 256];
+            row[1] = if i == shade.row(127) {
+                31 << 11
+            } else {
+                15 << 11
+            };
+            scene.add_row(row);
+        }
+        let body = scene
+            .add_rgba(2, 1, [0, 255, 0, 255].repeat(2), None)
+            .unwrap();
+        let turret = scene.add_image(IndexedImage::new(1, 1, vec![1]).unwrap());
+        let parts = [(body, [0, 0]), (turret, [0, 0])];
+        let Composite::Draw((mixed, _)) =
+            Composites::default().get(&mut scene, &parts, shade, 0, 0, true)
+        else {
+            panic!("expected a visible composite");
+        };
+        for (x, image) in [(0, turret), (1, mixed)] {
+            scene.items.push(Item {
+                image,
+                x,
+                y: 0,
+                test: DepthTest::Reader,
+                depth: ItemDepth::Profile {
+                    profile: Profile::Upright,
+                    bias: 0,
+                    companion: None,
+                },
+                paint: Paint::Lit(shade),
+                group: Group::Vehicles,
+                provisional: false,
+                object: None,
+                stack: None,
+            });
+        }
+        let view = View {
+            origin: (0, 0),
+            size: (3, 1),
+            reference: DEPTH_REFERENCE,
+        };
+        let frame = scene.compose_lit(
+            &view,
+            &Filter::default(),
+            &ComposeQuirks::default(),
+            Some(vec![64; 3]),
+        );
+        assert_eq!(frame.color[0], 15 << 11);
+        assert_eq!(frame.color[1], frame.color[0]);
+        assert_eq!(frame.color[2], 32 << 5);
+    }
+
     #[test]
     fn translucent_turret_blends_over_the_owners_colours_before_cloaking() {
         let mut scene = Scene::default();
@@ -187,10 +253,11 @@ mod tests {
             panic!("expected a visible composite");
         };
         assert_eq!(part.1, [-1, -1]);
-        assert_eq!(scene.images[part.0 as usize].pixels(), &[1, 1, 0, 23]);
-        let rgba = scene.rgba_pixels(part.0).unwrap();
-        assert_eq!(rgba[0], [0, 0, 255, 128]);
-        assert_eq!(rgba[1], [127, 0, 128, 255]);
+        assert_eq!(scene.images[part.0 as usize].pixels(), &[128, 255, 0, 255]);
+        let colours = scene.rgb_indices(part.0).unwrap();
+        assert_eq!(colours[0], [0, 0, 255, 0]);
+        assert_eq!(colours[1], [127, 0, 128, 0]);
+        assert_eq!(colours[3][3], 23);
         assert_eq!(
             cache.get(&mut scene, &parts, row, 1, 0, true),
             Composite::Draw(part)
@@ -203,10 +270,10 @@ mod tests {
         let Composite::Draw(updated) = cache.get(&mut scene, &parts, row, 2, 0, true) else {
             panic!("expected a relit composite");
         };
-        assert_eq!(scene.rgba_pixels(updated.0).unwrap()[1], [0, 127, 128, 255]);
+        assert_eq!(scene.rgb_indices(updated.0).unwrap()[1], [0, 127, 128, 0]);
         cache.retire(&mut scene, |last| last < 2);
-        assert!(scene.rgba_pixels(part.0).unwrap().is_empty());
-        assert_eq!(scene.rgba_pixels(updated.0).unwrap().len(), 4);
+        assert!(scene.rgb_indices(part.0).unwrap().is_empty());
+        assert_eq!(scene.rgb_indices(updated.0).unwrap().len(), 4);
         assert_eq!(cache.pixels, 4);
     }
 }

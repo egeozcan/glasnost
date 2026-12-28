@@ -25,6 +25,7 @@ use super::build::{
     Assets, Attitude, InfantryFrame, Inputs, Mobile, Options, ShadowAnchor, build, build_parts,
 };
 use super::tests::{RULES, context, context_with, scene_map_text};
+use crate::art::tests::rgba_pixels as pixels;
 
 const PLACED_CAR: &[u8] = b"[Basic]\nNewINIFormat=4\n[Map]\nSize=0,0,10,10\n\
     LocalSize=0,0,10,10\n[Units]\n0=Neutral,CARX,256,6,9,64\n";
@@ -154,11 +155,6 @@ fn on_map(rules: &str, entries: Value, extra: &[(&str, &[u8])], check: impl FnOn
     });
 }
 
-fn pixels(scene: &Scene, id: u32) -> &[u8] {
-    assert!(scene.is_rgba(id));
-    scene.images[id as usize + 1].pixels()
-}
-
 /// spec: S-0107, S-0102. The colour frame follows the existing animation,
 /// the shadow still reads its original frame and ignores the new sheet.
 #[test]
@@ -203,15 +199,15 @@ fn sheets_follow_the_animation_and_use_only_their_own_range() {
                     }
                     assert_eq!((body.x, body.y), (x + 1, y - 8));
                     let rgba = pixels(&scene, body.image);
-                    assert_eq!(rgba.len(), 3 * 2 * 4);
+                    assert_eq!(rgba.len(), 3 * 2);
                     if matches!(ext, "jpg" | "jpeg") {
-                        assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+                        assert!(rgba.iter().all(|p| p[3] == 255));
                     } else {
-                        assert_eq!(rgba[3], [0, 255, 120, 255][frame as usize - 3]);
-                        let mask = scene.images[body.image as usize].pixels();
-                        assert_eq!(mask[0], [0, 23, 1, 1][frame as usize - 3]);
+                        assert_eq!(rgba[0][3], [0, 255, 120, 255][frame as usize - 3]);
+                        let colours = scene.rgb_indices(body.image).unwrap();
+                        assert_eq!(colours[0][3], [0, 23, 0, 0][frame as usize - 3]);
                         if frame == 6 {
-                            assert_eq!(rgba[..4], [25, 125, 225, 255]);
+                            assert_eq!(rgba[0], [25, 125, 225, 255]);
                         }
                     }
                 }
@@ -293,7 +289,7 @@ fn theater_sprite_uses_its_resolved_name_and_only_replaces_colour() {
     assert_eq!(items.len(), 2);
     let body = items.iter().find(|i| i.paint != Paint::Shadow).unwrap();
     let shadow = items.iter().find(|i| i.paint == Paint::Shadow).unwrap();
-    assert_eq!(built.scene.rgba_pixels(body.image).unwrap().len(), 24);
+    assert_eq!(pixels(&built.scene, body.image).len(), 24);
     assert!(!built.scene.is_rgba(shadow.image));
     assert_eq!(built.scene.images[shadow.image as usize].pixels(), &[2; 4]);
 }
@@ -327,6 +323,36 @@ fn icons_cover_every_type_and_format() {
             }
         );
     }
+}
+
+/// Resolved terrain, smudge and overlay art can be absent from the map's
+/// working set. Don't let it crowd real errors out of the diagnostics.
+#[test]
+fn inactive_resolved_sprites_leave_room_for_actionable_warnings() {
+    let (mut import, _, mut assets) = context();
+    let mut entries = Vec::new();
+    for i in 1..=25 {
+        let name = format!("TREE{i}.tem");
+        import.arts.insert(
+            (Kind::TerrainObjects, i),
+            super::tests::art_of("TREE", &name),
+        );
+        entries.push(json!({"sprite":name,"file":"paint.png"}));
+    }
+    entries.push(json!({"sprite":"unknown.shp","file":"paint.png"}));
+    entries.push(json!({"sprite":"treex.shp","file":"missing.png"}));
+    entries.push(json!({"sprite":"manx.shp","file":"paint.webp"}));
+    let warnings = install(
+        &import,
+        &mut assets,
+        json!({"version":1,"entries":entries}),
+        &[],
+    );
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("unknown.shp"));
+    assert!(warnings[1].contains("missing.png"));
+    assert_eq!(assets.modern.sprites.len(), 1);
+    assert!(assets.modern.sprites.contains_key(b"MANX.SHP".as_slice()));
 }
 
 #[test]
@@ -722,10 +748,12 @@ fn sprite_turret_preserves_colour_without_double_blending() {
                     .to_rgba8();
                 let mask = &scene.images[body.image as usize];
                 assert_eq!((mask.width(), mask.height()), (6, 4));
-                let rgba = scene.rgba_pixels(body.image).unwrap();
+                let rgba = pixels(&scene, body.image);
+                let colours = scene.rgb_indices(body.image).unwrap();
                 for (x, y, p) in source.enumerate_pixels() {
                     if !repeat && (2..4).contains(&x) && (1..3).contains(&y) {
-                        assert_eq!(mask.get(x, y), Some(21)); // opaque turret
+                        assert_eq!(mask.get(x, y), Some(255)); // opaque turret
+                        assert_eq!(colours[(y * 6 + x) as usize][3], 21);
                     } else if p[3] == 0 {
                         assert_eq!(mask.get(x, y), Some(0));
                         assert_eq!(rgba[(y * 6 + x) as usize][3], 0);

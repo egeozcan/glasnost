@@ -7,7 +7,7 @@ mod raster;
 mod resources;
 mod sheet;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -179,8 +179,7 @@ struct Loader<'a> {
 }
 
 impl Loader<'_> {
-    fn sprite_frames(&self, key: &[u8]) -> Result<usize> {
-        let bytes = self.assets.get(key).ok_or("unknown sprite target")?;
+    fn sprite_frames(&self, key: &[u8]) -> Result<Option<usize>> {
         // spec: S-0007 claims 6, 11, 13 and 15, S-0402 claim 5a. A file
         // extension alone can't distinguish map colour frames from tiles,
         // fog or light masks. Harvesting uses a fixed name outside the import.
@@ -194,8 +193,14 @@ impl Loader<'_> {
         {
             return Err("target is not a resolved colour sprite");
         }
+        // The import resolves all types, but a map only loads the terrain,
+        // overlays and smudges it uses. Ignore inactive mappings without
+        // opening files or spending any of the pack's budgets.
+        let Some(bytes) = self.assets.get(key) else {
+            return Ok(None);
+        };
         glasnost_fmt::shp::Shp::parse(bytes)
-            .map(|shp| shp.frames.len())
+            .map(|shp| Some(shp.frames.len()))
             .map_err(|_| "invalid sprite target")
     }
 
@@ -260,7 +265,9 @@ impl Loader<'_> {
                 if self.pack.sprites.contains_key(&key) {
                     return Err("duplicate sprite");
                 }
-                let count = self.sprite_frames(&key)?;
+                let Some(count) = self.sprite_frames(&key)? else {
+                    return Ok(());
+                };
                 let img = self.files.image(&grid.file).await?;
                 let sheet = Sheet::new(id, img, count, grid, &mut self.sheet_pixels)?;
                 self.pack.sprites.insert(key, sheet);

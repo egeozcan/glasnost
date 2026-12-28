@@ -280,12 +280,16 @@ fn fs_main(in: Varyings) -> Fragment {
     let y = row - column * view.rows_per_column;
     var out: Fragment;
     var coverage = 255u;
+    var palette = index;
     if direct {
+        // The coverage image is alpha. The companion holds RGB and
+        // the palette index (0 for literal RGB), as in Scene::put_rgba.
+        coverage = index;
         let origin = vec2<i32>(i32(in.paint.z & 65535u), i32(in.paint.z >> 16u));
         let pos = origin + vec2<i32>(local.x * 4, local.y);
         let layer = i32(in.paint.w >> 16u);
-        coverage = textureLoad(atlas, pos + vec2<i32>(3, 0), layer, 0).r;
-        if index == 1u {
+        palette = textureLoad(atlas, pos + vec2<i32>(3, 0), layer, 0).r;
+        if palette == 0u {
             let rgb = vec3<u32>(
                 textureLoad(atlas, pos, layer, 0).r,
                 textureLoad(atlas, pos + vec2<i32>(1, 0), layer, 0).r,
@@ -295,8 +299,8 @@ fn fs_main(in: Varyings) -> Fragment {
             out.color = vec4<f32>(expand(c.r >> 3u, 5u), expand(c.g >> 2u, 6u), expand(c.b >> 3u, 5u), 0.0);
         }
     }
-    if !direct || index != 1u {
-        out.color = textureLoad(rows, vec2<i32>(column * 256 + i32(index), y), 0);
+    if !direct || palette != 0u {
+        out.color = textureLoad(rows, vec2<i32>(column * 256 + i32(palette), y), 0);
     }
     let code = (in.paint.y >> 1u) & 3u;
     let mask = in.paint.y >> 16u;

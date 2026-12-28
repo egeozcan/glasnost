@@ -297,10 +297,10 @@ impl Filter {
 /// A scene.
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
-    /// Images (palette indices, 0 transparent; tile depth data too).
+    /// Images (palette indices or coverage, 0 transparent; tile depth data too).
     pub images: Vec<IndexedImage>,
     /// Direct-colour images only. The key is the normal coverage image,
-    /// followed in the atlas by the four bytes of each colour. The flag
+    /// followed in the atlas by RGB and a palette index. The flag
     /// says whether any pixel needs to sample the backdrop.
     pub(crate) colours: std::collections::BTreeMap<u32, bool>,
     /// Signed companion depth images.
@@ -372,12 +372,12 @@ impl Scene {
         (self.images.len() - 1) as u32
     }
 
-    /// Adds a straight-alpha RGBA frame. The first image holds
-    /// coverage for picking and depth. Its index 1 means use the original
-    /// colour. Optional per-pixel indices above 1 select the item's palette
-    /// instead (for instance, an owner's colours), keeping the source alpha.
-    /// The second image fits the same byte atlas, including incremental
-    /// uploads, without increasing the cost of storing indexed images.
+    /// Adds a straight-alpha RGBA frame. A missing or zero palette index
+    /// means literal RGB. Indices 1–255 select the item's palette instead
+    /// (for instance, an owner's colours), keeping the source alpha.
+    /// The first image holds alpha for picking and depth. The second holds
+    /// RGB and the index. Both use the same byte atlas and incremental
+    /// uploads without increasing the cost of storing indexed images.
     pub fn add_rgba(
         &mut self,
         width: u32,
@@ -396,7 +396,7 @@ impl Scene {
         reuse: Option<u32>,
         width: u32,
         height: u32,
-        rgba: Vec<u8>,
+        mut rgba: Vec<u8>,
         indices: Option<&[u8]>,
     ) -> Option<u32> {
         let n = (width as usize).checked_mul(height as usize)?;
@@ -409,17 +409,13 @@ impl Scene {
         }
         let mut partial = false;
         let mask = rgba
-            .as_chunks::<4>()
+            .as_chunks_mut::<4>()
             .0
-            .iter()
+            .iter_mut()
             .enumerate()
             .map(|(i, pixel)| {
                 partial |= matches!(pixel[3], 1..=254);
-                if pixel[3] == 0 {
-                    0
-                } else {
-                    indices.map_or(1, |p| p[i].max(1))
-                }
+                std::mem::replace(&mut pixel[3], indices.map_or(0, |p| p[i]))
             })
             .collect();
         let bytes = IndexedImage::new(width.checked_mul(4)?, height, rgba).ok()?;
@@ -439,8 +435,9 @@ impl Scene {
         Some(id)
     }
 
-    /// Straight RGBA pixels in the same order as the coverage image.
-    pub fn rgba_pixels(&self, id: u32) -> Option<&[[u8; 4]]> {
+    /// Straight RGB and optional palette index (0 for literal RGB) in
+    /// the same order as the alpha bytes in the coverage image.
+    pub fn rgb_indices(&self, id: u32) -> Option<&[[u8; 4]]> {
         self.is_rgba(id)
             .then(|| self.images[id as usize + 1].pixels().as_chunks::<4>().0)
     }
@@ -706,7 +703,7 @@ impl Scene {
             depth,
             paint: item.paint,
         };
-        frame.draw_with_rgba(&d, &self.rows, quirks, self.rgba_pixels(item.image))
+        frame.draw_with_rgba(&d, &self.rows, quirks, self.rgb_indices(item.image))
     }
 
     /// Every item (index into [`Scene::items`], draw order) whose image has a

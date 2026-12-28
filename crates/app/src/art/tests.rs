@@ -9,6 +9,16 @@ use pollster::block_on;
 use serde_json::{Value, json};
 use std::rc::Rc;
 
+pub(crate) fn rgba_pixels(scene: &Scene, id: u32) -> Vec<[u8; 4]> {
+    scene
+        .rgb_indices(id)
+        .unwrap()
+        .iter()
+        .zip(scene.images[id as usize].pixels())
+        .map(|(&[r, g, b, _], &a)| [r, g, b, a])
+        .collect()
+}
+
 pub(super) fn picked(entries: Vec<(&str, Vec<u8>)>) -> Vfs {
     let mut vfs = Vfs::default();
     let mut files = vec![PickedFile {
@@ -213,11 +223,9 @@ fn obj_relative_indices_materials_textures_and_invalid_references() {
     let mut cache = Poses::default();
     let mut scene = Scene::default();
     let pose = cache.get(&mut scene, &m, 0).unwrap();
-    let rgba = scene.images[pose.body.0 as usize + 1].pixels();
+    let rgba = rgba_pixels(&scene, pose.body.0);
     assert!(
-        rgba.as_chunks::<4>()
-            .0
-            .iter()
+        rgba.iter()
             .any(|&[r, g, b, a]| r == 0 && b > g && g > 0 && a == 123)
     );
     for bad in [
@@ -375,7 +383,7 @@ fn gltf_samples_distinct_texels_from_local_and_embedded_images() {
         let m = model(block_on(mesh::load(&mut files, "test.gltf")).unwrap());
         let mut scene = Scene::default();
         let pose = Poses::default().get(&mut scene, &m, 0).unwrap();
-        let rgba = scene.rgba_pixels(pose.body.0).unwrap();
+        let rgba = rgba_pixels(&scene, pose.body.0);
         assert!(rgba.iter().any(|&[r, g, _, a]| r > 0 && g == 0 && a == 255));
         assert!(rgba.iter().any(|&[r, g, _, a]| r == 0 && g > 0 && a == 128));
         assert!(rgba.iter().all(|p| p[2] == 0));
@@ -516,7 +524,7 @@ fn same_geometry_has_the_right_size_and_orientation_for_every_entry() {
     let mut poses = Poses::default();
     let mut draw = |model: &Model, heading| {
         let p = poses.get(&mut scene, model, heading).unwrap();
-        scene.images[p.body.0 as usize + 1].pixels().to_vec()
+        rgba_pixels(&scene, p.body.0)
     };
     let original = draw(&first, 0);
     assert_ne!(original, draw(&rotated, 0));

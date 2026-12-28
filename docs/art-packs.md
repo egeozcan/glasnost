@@ -43,7 +43,7 @@ Use exactly one target per entry and only the fields listed here. Target and fil
 
 If different type lists share an ID, specify the `kind` or the ambiguous entry will be skipped. For example, `{"model":"DUAL","kind":"aircraft","file":"wing.glb"}` leaves the vehicle named DUAL alone. Both models and icons accept `vehicle` or `aircraft`. Icons also accept `building` or `infantry`.
 
-Use the internal IDs from the rules or the asset viewer. Display names can differ. A single SHP can supply more than one type. A theater-specific sprite requires the filename used in that theater, such as `TREE01.TEM` on temperate free-pack maps. The same extension on a terrain tile does not make it a sprite.
+Use the internal IDs from the rules or the asset viewer. Display names can differ. A single SHP can supply more than one type. A theater-specific sprite requires the filename used in that theater, such as `TREE01.TEM` on temperate free-pack maps. The same extension on a terrain tile does not make it a sprite. If the game recognises a sprite but the current map does not load it, the pack skips that mapping silently and saves its budget for other entries.
 
 Keep all files, including sidecars and textures, directly inside `glasnost-art`. Use unique filenames up to 128 characters with ASCII letters, digits, spaces, dots, hyphens and underscores. Avoid leading or trailing spaces or dots. Paths, links on disk, URLs, percent escapes and case collisions are unsupported. The pack cannot look up files from unrelated folders, archives or the network.
 

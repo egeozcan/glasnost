@@ -437,13 +437,13 @@ impl Frame {
     }
 
     /// The same coverage and depth tests for both palette and direct-colour
-    /// drawings. Only the latter supply a second RGBA plane.
+    /// drawings. Only the latter supply a second RGB and palette index plane.
     pub(crate) fn draw_with_rgba(
         &mut self,
         d: &Drawing<'_>,
         rows: &[Row565],
         q: &ComposeQuirks,
-        rgba: Option<&[[u8; 4]]>,
+        rgb_indices: Option<&[[u8; 4]]>,
     ) -> usize {
         let (w, h) = (d.image.width() as i32, d.image.height() as i32);
         let (fw, fh) = (self.width as i32, self.height as i32);
@@ -490,7 +490,13 @@ impl Frame {
                 if index == 0 && !(diamond && in_diamond(ix as i32, iy as i32)) {
                     continue;
                 }
-                let colour = rgba.map(|pixels| pixels[iy as usize * w as usize + ix as usize]);
+                let (index, colour) = match rgb_indices {
+                    Some(pixels) => {
+                        let [r, g, b, palette] = pixels[iy as usize * w as usize + ix as usize];
+                        (palette, Some([r, g, b, index]))
+                    }
+                    None => (index, None),
+                };
                 let depth = match &d.depth {
                     DepthSource::Tile { tile_depth, .. } => match tile_depth {
                         // spec: S-0102 F3 (depth = (e + d(t + 30)) mod 65536, reduced before the test)
@@ -589,7 +595,7 @@ impl Frame {
     ) -> bool {
         let i = (y as u32 * self.width + x as u32) as usize;
         let source = |row: &Row565, shade: Option<Shade>| {
-            if index == 1
+            if index == 0
                 && let Some([r, g, b, _]) = rgba
             {
                 // At normal brightness and normal visibility both factors
