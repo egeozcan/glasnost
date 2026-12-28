@@ -372,7 +372,7 @@ impl Scene {
         (self.images.len() - 1) as u32
     }
 
-    /// Adds an immutable, straight-alpha RGBA frame. The first image holds
+    /// Adds a straight-alpha RGBA frame. The first image holds
     /// coverage for picking and depth. Its index 1 means use the original
     /// colour. Optional per-pixel indices above 1 select the item's palette
     /// instead (for instance, an owner's colours), keeping the source alpha.
@@ -385,8 +385,26 @@ impl Scene {
         rgba: Vec<u8>,
         indices: Option<&[u8]>,
     ) -> Option<u32> {
+        self.put_rgba(None, width, height, rgba, indices)
+    }
+
+    /// Stores both planes atomically. A transient object-pass composite can
+    /// reuse a previous pair. A 0 × 0 replacement frees its pixels but reserves
+    /// both ids, keeping them out of the ordinary indexed image pool.
+    pub fn put_rgba(
+        &mut self,
+        reuse: Option<u32>,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        indices: Option<&[u8]>,
+    ) -> Option<u32> {
         let n = (width as usize).checked_mul(height as usize)?;
-        if n == 0 || rgba.len() != n.checked_mul(4)? || indices.is_some_and(|i| i.len() != n) {
+        if (n == 0 && (reuse.is_none() || width != 0 || height != 0))
+            || reuse.is_some_and(|i| !self.is_rgba(i))
+            || rgba.len() != n.checked_mul(4)?
+            || indices.is_some_and(|i| i.len() != n)
+        {
             return None;
         }
         let mut partial = false;
@@ -405,10 +423,26 @@ impl Scene {
             })
             .collect();
         let bytes = IndexedImage::new(width.checked_mul(4)?, height, rgba).ok()?;
-        let id = self.add_image(IndexedImage::new(width, height, mask).ok()?);
-        self.add_image(bytes);
+        let coverage = IndexedImage::new(width, height, mask).ok()?;
+        let id = if let Some(id) = reuse {
+            self.images[id as usize] = coverage;
+            self.images[id as usize + 1] = bytes;
+            self.note_rewrite(id);
+            self.note_rewrite(id + 1);
+            id
+        } else {
+            let id = self.add_image(coverage);
+            self.add_image(bytes);
+            id
+        };
         self.colours.insert(id, partial);
         Some(id)
+    }
+
+    /// Straight RGBA pixels in the same order as the coverage image.
+    pub fn rgba_pixels(&self, id: u32) -> Option<&[[u8; 4]]> {
+        self.is_rgba(id)
+            .then(|| self.images[id as usize + 1].pixels().as_chunks::<4>().0)
     }
 
     /// Whether this image has its own colours in addition to its coverage.
@@ -451,7 +485,7 @@ impl Scene {
     /// Replaces image `id` in place with `image` of any size, and records
     /// the rewrite; an uploader moves it when its size changed (design:
     /// render (#104, #105)). A 0 × 0 `image` releases the old one's pixels.
-    /// Returns false for a missing image or an immutable direct-colour pair.
+    /// Returns false for a missing image or either half of a direct-colour pair.
     pub fn resize_image(&mut self, id: u32, image: IndexedImage) -> bool {
         if self.immutable(id) {
             return false;
@@ -672,10 +706,7 @@ impl Scene {
             depth,
             paint: item.paint,
         };
-        let rgba = self
-            .is_rgba(item.image)
-            .then(|| self.images[item.image as usize + 1].pixels());
-        frame.draw_with_rgba(&d, &self.rows, quirks, rgba)
+        frame.draw_with_rgba(&d, &self.rows, quirks, self.rgba_pixels(item.image))
     }
 
     /// Every item (index into [`Scene::items`], draw order) whose image has a

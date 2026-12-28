@@ -339,6 +339,32 @@ fn only_bad_entries_are_skipped_with_bounded_diagnostics() {
 const WEDGE: &[u8] =
     b"v -1 0 -1\nv 1 0 -1\nv 0 0 2\nv -1 1 -1\nf 1 2 3\nf 1 3 4\nf 2 3 4\nf 1 2 4\n";
 
+#[test]
+fn model_reservations_cover_all_headings_and_charge_each_mapping() {
+    let mut types = String::new();
+    let mut entries = Vec::new();
+    // Fifteen full-sized entries leave space for a small one. Reusing the
+    // mesh must not bypass the per-entry reservation of cached poses.
+    for i in 1..=17 {
+        types.push_str(&format!("{i}=UNIT{i}\n"));
+        let size = if i == 17 { 32 } else { 128 };
+        entries.push(json!({"model":format!("UNIT{i}"),"file":"wedge.obj","size":size}));
+    }
+    let (import, _, mut assets) = context_with(&format!("[VehicleTypes]\n{types}"));
+    let warnings = install(
+        &import,
+        &mut assets,
+        json!({"version":1,"entries":entries}),
+        &[("wedge.obj", WEDGE)],
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("UNIT16") && warnings[0].contains("model pixel limit"));
+    let models = &assets.modern.models;
+    assert_eq!(models.len(), 16);
+    assert_eq!(models[&(Kind::Vehicles, 0)].size, 128);
+    assert_eq!(models[&(Kind::Vehicles, 16)].size, 32);
+}
+
 /// spec: S-0105 claims 1, 3, 40 and S-0102 claim 18. Compare actual
 /// pixels as well as scene ids so a cached but unrotated image cannot pass.
 #[test]
@@ -538,18 +564,65 @@ fn sprite_turret_preserves_colour_without_double_blending() {
                 let items = &entries[0].items;
                 assert_eq!(items[0].paint, Paint::Shadow);
                 assert!(!scene.is_rgba(items[0].image));
-                assert_eq!(items.len(), if repeat { 2 } else { 3 });
-                assert_eq!(
-                    pixels(&scene, items[1].image),
-                    image::load_from_memory(&picture(ImageFormat::Png))
-                        .unwrap()
-                        .to_rgba8()
-                        .as_raw()
-                );
-                if !repeat {
-                    assert!(!scene.is_rgba(items[2].image));
+                // A single upright rectangle means one depth anchor and
+                // one cloak blend, even when the turret is still indexed.
+                assert_eq!(items.len(), 2);
+                let body = items[1];
+                let source = image::load_from_memory(&picture(ImageFormat::Png))
+                    .unwrap()
+                    .to_rgba8();
+                let mask = &scene.images[body.image as usize];
+                assert_eq!((mask.width(), mask.height()), (6, 4));
+                let rgba = scene.rgba_pixels(body.image).unwrap();
+                for (x, y, p) in source.enumerate_pixels() {
+                    if !repeat && (2..4).contains(&x) && (1..3).contains(&y) {
+                        assert_eq!(mask.get(x, y), Some(21)); // opaque turret
+                    } else if p[3] == 0 {
+                        assert_eq!(mask.get(x, y), Some(0));
+                        assert_eq!(rgba[(y * 6 + x) as usize][3], 0);
+                    } else {
+                        assert_eq!(rgba[(y * 6 + x) as usize], p.0);
+                    }
                 }
+                let mut cloaked = items.clone();
+                super::live::cloak_items(
+                    glasnost_sim::cloak::view::Look::Translucent50,
+                    false,
+                    None,
+                    &mut cloaked,
+                );
+                assert_eq!(cloaked.len(), 1);
+                assert!(matches!(cloaked[0].paint, Paint::Translucent(..)));
+                assert_eq!(cloaked[0].image, body.image);
+                let count = scene.images.len();
+                for _ in 0..8 {
+                    painter.end_redraw(&mut scene);
+                }
+                assert_eq!(scene.images[body.image as usize].width() == 0, !repeat);
+                let (again, _) = painter.mobiles(inputs, &mut scene, &[unit(Kind::Vehicles)]);
+                assert_eq!(again[0].items[1].image, body.image);
+                assert_eq!(scene.images.len(), count);
+                assert_eq!(scene.images[body.image as usize].width(), 6);
             },
         );
     }
+}
+
+#[test]
+fn oversized_turret_composition_falls_back_to_the_complete_original() {
+    on_map(
+        &format!("{RULES}\n[CARX]\nTurret=yes\n"),
+        json!([{"sprite":"CARX.SHP","file":"paint.png","first":6,"offset":[512,0]}]),
+        &[],
+        |inputs| {
+            let (built, mut painter) = build_parts(inputs, true);
+            let mut scene = built.scene;
+            let (entries, _) = painter.mobiles(inputs, &mut scene, &[unit(Kind::Vehicles)]);
+            let items = &entries[0].items;
+            assert_eq!(items.len(), 2);
+            let body = items[1];
+            assert!(!scene.is_rgba(body.image));
+            assert_eq!(scene.images[body.image as usize].pixels(), &[21; 4]);
+        },
+    );
 }

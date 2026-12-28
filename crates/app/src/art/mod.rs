@@ -1,6 +1,7 @@
 //! Optional local presentation data. Only the renderer and HUD see this
 //! layer. The import, rules hashes and serializable game state never do.
 
+mod composite;
 mod mesh;
 mod raster;
 mod resources;
@@ -21,6 +22,7 @@ use image::RgbaImage;
 use serde::Deserialize;
 
 use crate::mapview::build::{Assets, find_type, rule_bool};
+pub(crate) use composite::Composites;
 pub(crate) use raster::Poses;
 pub(crate) use resources::MANIFEST;
 #[cfg(not(target_arch = "wasm32"))]

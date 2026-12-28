@@ -52,12 +52,21 @@ pub(super) struct Resources<'a> {
 
 impl<'a> Resources<'a> {
     pub(super) fn picked(vfs: &'a Vfs) -> Option<Self> {
+        // The browser can return every sibling directory on a case-sensitive
+        // volume. Only the exact directory owning the manifest contributes
+        // files, as on desktop. A second manifest makes the pack ambiguous.
+        let mut manifests = vfs.loose_files().iter().filter_map(|f| {
+            let (dir, name) = f.name.split_once('/')?;
+            (dir.eq_ignore_ascii_case(super::DIRECTORY) && name.eq_ignore_ascii_case(MANIFEST))
+                .then_some(dir)
+        });
+        let owner = manifests.next()?;
         let mut files = BTreeMap::new();
         for f in vfs.loose_files() {
             let Some((dir, name)) = f.name.split_once('/') else {
                 continue;
             };
-            if !dir.eq_ignore_ascii_case(super::DIRECTORY) || !resource_name(name) {
+            if dir != owner || !resource_name(name) {
                 continue;
             }
             // Never depend on OS or FileList enumeration order.
@@ -72,7 +81,10 @@ impl<'a> Resources<'a> {
                     })
                 });
         }
-        files.contains_key(MANIFEST).then_some(Self {
+        if manifests.next().is_some() {
+            files.insert(MANIFEST.into(), None);
+        }
+        Some(Self {
             vfs,
             files,
             bytes: BTreeMap::new(),
@@ -163,4 +175,46 @@ impl<'a> Resources<'a> {
         let img = DynamicImage::from_decoder(decoder).map_err(|_| "invalid image data")?;
         Ok(Arc::new(img.into_rgba8()))
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn input_and_pixel_budgets_charge_once_without_evicting_earlier_files() {
+    use super::tests::{picked, png};
+    use pollster::block_on;
+
+    let vfs = picked(vec![
+        ("a.bin", vec![7; 4]),
+        ("b.bin", vec![8; 2]),
+        ("c.bin", vec![9]),
+        ("a.png", png(2, 2, [1; 4])),
+        ("b.png", png(2, 1, [2; 4])),
+        ("c.png", png(1, 1, [3; 4])),
+    ]);
+    let mut files = Resources::picked(&vfs).unwrap();
+    files.remaining = 5;
+    let first = block_on(files.read("a.bin")).unwrap();
+    assert!(
+        block_on(files.read("b.bin"))
+            .unwrap_err()
+            .contains("input limit")
+    );
+    assert!(block_on(files.read("c.bin")).is_ok());
+    assert_eq!(files.remaining, 0);
+    assert!(Arc::ptr_eq(&first, &block_on(files.read("A.BIN")).unwrap()));
+
+    let mut files = Resources::picked(&vfs).unwrap();
+    files.pixels = 5;
+    let first = block_on(files.image("a.png")).unwrap();
+    assert!(
+        block_on(files.image("b.png"))
+            .unwrap_err()
+            .contains("pack pixel limit")
+    );
+    assert!(block_on(files.image("c.png")).is_ok());
+    assert_eq!(files.pixels, 0);
+    assert!(Arc::ptr_eq(
+        &first,
+        &block_on(files.image("A.PNG")).unwrap()
+    ));
 }

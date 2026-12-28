@@ -1384,6 +1384,7 @@ fn read_companion(bytes: Option<&[u8]>) -> Result<(SignedImage, (i32, i32)), Str
 pub struct Painter {
     art: Arc<Document>,
     frames: crate::art::Frames,
+    mixed: crate::art::Composites,
     poses: crate::art::Poses,
     lights: Lights,
     rows: Rows,
@@ -5410,32 +5411,48 @@ impl<'a> Builder<'a> {
                 items.extend(shadow_item(self, u - 2));
             }
             // A sprite frame as a part placed relative to the draw point (S-0102 F6).
-            let sprite_part = |b: &mut Self, f: usize| {
-                b.sprite_frame(sprite, f, None, true)
+            let sprite_part = |b: &mut Self, f: usize, colour: bool| {
+                b.sprite_frame(sprite, f, None, colour)
                     .map(|(id, (fx, fy), (cw, ch))| (id, [-cw / 2 + fx, -ch / 2 + fy]))
             };
-            let body_part = sprite_part(self, frame);
+            let body_part = sprite_part(self, frame, true);
             let barrel = self.sprite_body_barrel(m);
             // spec: S-0102 claim 22 (turret frame ((t₃₂ + 4) mod 32) + 8·F_w)
             let t = (n_step(m.turret, 32) as i32 + 4) % 32 + 8 * walk_frames;
-            let turret_part = usize::try_from(t)
-                .ok()
-                .and_then(|t| sprite_part(self, t))
+            let turret_frame = usize::try_from(t).ok();
+            let turret_part = turret_frame
+                .and_then(|t| sprite_part(self, t, true))
                 // A single replacement repeated across the whole SHP
                 // already represents the turret. Don't blend it twice.
                 .filter(|&(id, _)| {
                     !self.built.scene.is_rgba(id) || body_part.is_none_or(|(body, _)| body != id)
                 });
-            let parts = sprite_turret_parts(body_part, barrel, turret_part, m.turret);
+            let mut parts = sprite_turret_parts(body_part, barrel, turret_part, m.turret);
             if parts.iter().any(|&(id, _)| self.built.scene.is_rgba(id)) {
-                // Preserve both the part order and each part's own colours.
-                // The indexed compositor would copy only the coverage mask.
-                items.extend(parts.into_iter().map(|part| {
-                    Self::part_item(part, point, u, Paint::Lit(row), Group::Vehicles, m.object)
-                }));
-            } else {
-                items.extend(self.composed_item(&parts, point, u, row, m.object));
+                if let Some(part) =
+                    self.p
+                        .mixed
+                        .get(&mut self.built.scene, &parts, row, self.p.pool.now)
+                {
+                    items.push(Self::part_item(
+                        part,
+                        point,
+                        u,
+                        Paint::Lit(row),
+                        Group::Vehicles,
+                        m.object,
+                    ));
+                    return items;
+                }
+                // Fall back as a whole if the mixed rectangle cannot fit.
+                parts = sprite_turret_parts(
+                    sprite_part(self, frame, false),
+                    barrel,
+                    turret_frame.and_then(|t| sprite_part(self, t, false)),
+                    m.turret,
+                );
             }
+            items.extend(self.composed_item(&parts, point, u, row, m.object));
         } else {
             items.extend(body(self, frame));
             // spec: S-0102 claims 21 and 28 (the own shadow right after the body: −L(z) − 4, flat); claim 13 (only while h = 0)
@@ -6985,6 +7002,7 @@ impl Painter {
         Self {
             art: art.into(),
             frames: crate::art::Frames::default(),
+            mixed: crate::art::Composites::default(),
             poses: crate::art::Poses::default(),
             lights: Lights {
                 side: 0,
@@ -7849,6 +7867,7 @@ impl Painter {
         let now = pool.now;
         pool.now += 1;
         let stale = |used: u64| used + TRANSIENT_REDRAWS <= now;
+        self.mixed.retire(scene, stale);
         let mut released = BTreeSet::new();
         let mut gone = BTreeSet::new();
         rocked.retain(|&(kind, idx, pose), (cache, used)| {

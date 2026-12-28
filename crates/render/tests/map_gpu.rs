@@ -407,6 +407,16 @@ fn rgba_frames_survive_incremental_upload_and_growth() {
         r.sync(&device, &queue, &s).unwrap();
     }
     assert_eq!(differing_from_cpu(&device, &queue, &mut r, &s), 0);
+    // Both planes of a transient turret frame can be retired and reused.
+    let id = s.items.last().unwrap().image;
+    assert_eq!(s.put_rgba(Some(id), 0, 0, vec![], None), Some(id));
+    r.sync(&device, &queue, &s).unwrap();
+    for (w, h, a) in [(12, 14, 255), (12, 14, 81), (14, 22, 128)] {
+        let rgba = [16, 200, 80, a].repeat((w * h) as usize);
+        assert_eq!(s.put_rgba(Some(id), w, h, rgba, None), Some(id));
+        r.sync(&device, &queue, &s).unwrap();
+        assert_eq!(differing_from_cpu(&device, &queue, &mut r, &s), 0);
+    }
 }
 
 /// design: render (#105): images added while the atlas is full make it

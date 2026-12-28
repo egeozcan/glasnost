@@ -437,13 +437,13 @@ impl Frame {
     }
 
     /// The same coverage and depth tests for both palette and direct-colour
-    /// drawings. Only the latter supply a second, immutable RGBA plane.
+    /// drawings. Only the latter supply a second RGBA plane.
     pub(crate) fn draw_with_rgba(
         &mut self,
         d: &Drawing<'_>,
         rows: &[Row565],
         q: &ComposeQuirks,
-        rgba: Option<&[u8]>,
+        rgba: Option<&[[u8; 4]]>,
     ) -> usize {
         let (w, h) = (d.image.width() as i32, d.image.height() as i32);
         let (fw, fh) = (self.width as i32, self.height as i32);
@@ -490,9 +490,7 @@ impl Frame {
                 if index == 0 && !(diamond && in_diamond(ix as i32, iy as i32)) {
                     continue;
                 }
-                let colour = rgba.map(|pixels| {
-                    pixels.as_chunks::<4>().0[iy as usize * w as usize + ix as usize]
-                });
+                let colour = rgba.map(|pixels| pixels[iy as usize * w as usize + ix as usize]);
                 let depth = match &d.depth {
                     DepthSource::Tile { tile_depth, .. } => match tile_depth {
                         // spec: S-0102 F3 (depth = (e + d(t + 30)) mod 65536, reduced before the test)

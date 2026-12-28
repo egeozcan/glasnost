@@ -9,10 +9,10 @@ use pollster::block_on;
 use serde_json::{Value, json};
 use std::rc::Rc;
 
-fn picked(entries: Vec<(&str, Vec<u8>)>) -> Vfs {
+pub(super) fn picked(entries: Vec<(&str, Vec<u8>)>) -> Vfs {
     let mut vfs = Vfs::default();
     let mut files = vec![PickedFile {
-        path: "Glasnost-Art/PACK.JSON".into(),
+        path: "glasnost-art/PACK.JSON".into(),
         source: Rc::new(MemSource(vec![])),
     }];
     files.extend(entries.into_iter().map(|(name, data)| PickedFile {
@@ -23,12 +23,32 @@ fn picked(entries: Vec<(&str, Vec<u8>)>) -> Vfs {
     vfs
 }
 
-fn png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+pub(super) fn png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
     let mut out = std::io::Cursor::new(Vec::new());
     RgbaImage::from_pixel(w, h, image::Rgba(rgba))
         .write_to(&mut out, ImageFormat::Png)
         .unwrap();
     out.into_inner()
+}
+
+#[test]
+fn only_the_manifest_directory_supplies_resources() {
+    let mut vfs = picked(vec![("a.bin", vec![8])]);
+    let sibling = |file: &str| PickedFile {
+        path: format!("GLASNOST-ART/{file}"),
+        source: Rc::new(MemSource(vec![1])),
+    };
+    block_on(vfs.mount_install(vec![sibling("a.bin"), sibling("other.bin")]));
+    let mut files = Resources::picked(&vfs).unwrap();
+    assert_eq!(&**block_on(files.read("A.BIN")).unwrap(), &[8]);
+    assert!(block_on(files.read("other.bin")).is_err());
+    block_on(vfs.mount_install(vec![sibling("pack.json")]));
+    let mut files = Resources::picked(&vfs).unwrap();
+    assert!(
+        block_on(files.read(MANIFEST))
+            .unwrap_err()
+            .contains("ambiguous")
+    );
 }
 
 #[test]
@@ -96,6 +116,32 @@ fn image_limits_apply_before_expansion_and_format_must_match() {
             .decode(&png(2049, 2048, [0; 4]), ImageFormat::Png)
             .is_err()
     );
+}
+
+#[test]
+fn sheet_and_triangle_limits_preserve_previous_entries() {
+    let grid = || serde_json::from_value(json!({"sprite":"a.shp","file":"a.png"})).unwrap();
+    let mut remaining = 5;
+    let small = Arc::new(RgbaImage::new(1, 1));
+    let large = Arc::new(RgbaImage::new(2, 2));
+    let first = Sheet::new(0, large.clone(), 1, grid(), &mut remaining).unwrap();
+    assert!(Sheet::new(1, large, 1, grid(), &mut remaining).is_err());
+    assert!(Sheet::new(2, small, 1, grid(), &mut remaining).is_ok());
+    assert_eq!(first.cell(0), Some(0));
+    assert_eq!(remaining, 0);
+
+    let one = b"v 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n";
+    let vfs = picked(vec![("a.obj", one.to_vec()), ("b.obj", one.to_vec())]);
+    let mut files = Resources::picked(&vfs).unwrap();
+    files.triangles = 1;
+    let first = block_on(mesh::load(&mut files, "a.obj")).unwrap();
+    assert!(
+        block_on(mesh::load(&mut files, "b.obj"))
+            .unwrap_err()
+            .contains("triangle limit")
+    );
+    assert_eq!(first.triangles.len(), 1);
+    assert_eq!(files.triangles, 0);
 }
 
 #[test]

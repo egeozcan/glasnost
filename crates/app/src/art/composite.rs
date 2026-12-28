@@ -1,0 +1,170 @@
+//! Mixed sprite vehicles follow the same single-rectangle rule as
+//! indexed bodies, turrets and barrels (S-0105 claim 12). Compose before
+//! the depth test, cloak and light pass so all three are applied once.
+
+use std::collections::BTreeMap;
+
+use glasnost_render::{
+    compose::{Shade, expand565},
+    scene::Scene,
+};
+use image::{Rgba, RgbaImage};
+
+type Part = (u32, [i32; 2]);
+type Key = (usize, u64, Vec<Part>);
+
+#[derive(Default)]
+pub(crate) struct Composites {
+    // A partially covered palette pixel may contribute to literal RGB.
+    // Include the owner's neutral palette row in the key.
+    cache: BTreeMap<Key, (Part, u64)>,
+    free: Vec<u32>,
+    pixels: usize,
+    warned: bool,
+}
+
+impl Composites {
+    pub(crate) fn get(
+        &mut self,
+        scene: &mut Scene,
+        parts: &[Part],
+        row: Shade,
+        now: u64,
+    ) -> Option<Part> {
+        if let [part] = parts {
+            return Some(*part);
+        }
+        let neutral = Shade::new(row.base as usize, usize::from(row.rows), 1000).row(127);
+        let revision = scene
+            .rows_rewritten
+            .get(&(neutral as u32))
+            .copied()
+            .unwrap_or_default();
+        let key = (neutral, revision, parts.to_vec());
+        if let Some((part, used)) = self.cache.get_mut(&key) {
+            *used = now;
+            return Some(*part);
+        }
+        let rect = |&(id, [x, y]): &Part| {
+            let img = &scene.images[id as usize];
+            (x, y, x + img.width() as i32, y + img.height() as i32)
+        };
+        let (l, t, r, b) = parts
+            .iter()
+            .map(rect)
+            .reduce(|a, c| (a.0.min(c.0), a.1.min(c.1), a.2.max(c.2), a.3.max(c.3)))?;
+        let (w, h) = ((r - l) as u32, (b - t) as u32);
+        if w > 512
+            || h > 512
+            || self.cache.len() >= 4096
+            || self.pixels + (w * h) as usize > 4 * 1024 * 1024
+        {
+            if !self.warned {
+                log::warn!(
+                    "glasnost-art mixed turret sprite exceeds the composition limit, keeping original art"
+                );
+                self.warned = true;
+            }
+            return None;
+        }
+        let palette = scene.rows.get(neutral)?;
+        let mut pixels = RgbaImage::new(w, h);
+        let mut indices = vec![0; (w * h) as usize];
+        for &(id, [x, y]) in parts {
+            let frame = &scene.images[id as usize];
+            let literal = scene.rgba_pixels(id);
+            for (i, &index) in frame.pixels().iter().enumerate() {
+                if index == 0 {
+                    continue;
+                }
+                let sx = i as u32 % frame.width() + (x - l) as u32;
+                let sy = i as u32 / frame.width() + (y - t) as u32;
+                let dst = pixels.get_pixel_mut(sx, sy);
+                let out = &mut indices[(sy * w + sx) as usize];
+                let src = if index == 1
+                    && let Some(literal) = literal
+                {
+                    Rgba(literal[i])
+                } else {
+                    let (r, g, b) = expand565(palette[usize::from(index)]);
+                    Rgba([r, g, b, literal.map_or(255, |p| p[i][3])])
+                };
+                // Preserve palette lookups wherever a pixel still has a
+                // single index. Index 1 always carries its literal colour.
+                if src[3] == 255 || dst[3] == 0 {
+                    *out = index;
+                    *dst = src;
+                } else {
+                    // Straight-alpha source over. Round only once, keeping
+                    // an opaque body opaque for every turret alpha.
+                    let a = u32::from(src[3]);
+                    let front = a * 255;
+                    let back = u32::from(dst[3]) * (255 - a);
+                    let total = front + back;
+                    for c in 0..3 {
+                        let weighted = u32::from(src[c]) * front + u32::from(dst[c]) * back;
+                        dst[c] = ((weighted + total / 2) / total) as u8;
+                    }
+                    dst[3] = ((total + 127) / 255) as u8;
+                    if *out != index {
+                        *out = 1;
+                    }
+                }
+            }
+        }
+        let id = scene.put_rgba(self.free.pop(), w, h, pixels.into_raw(), Some(&indices))?;
+        let part = (id, [l, t]);
+        self.cache.insert(key, (part, now));
+        self.pixels += (w * h) as usize;
+        Some(part)
+    }
+
+    /// Retire poses with the other transient images (including any barrel
+    /// they reference), keeping RGBA pairs available for the next redraw.
+    pub(crate) fn retire(&mut self, scene: &mut Scene, stale: impl Fn(u64) -> bool) {
+        self.cache.retain(|_, &mut ((id, _), used)| {
+            if !stale(used) {
+                return true;
+            }
+            self.pixels -= scene.images[id as usize].pixels().len();
+            scene
+                .put_rgba(Some(id), 0, 0, Vec::new(), None)
+                .expect("a composite pair");
+            self.free.push(id);
+            false
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glasnost_fmt::image::IndexedImage;
+
+    #[test]
+    fn translucent_turret_blends_over_the_owners_colours_before_cloaking() {
+        let mut scene = Scene::default();
+        let base = scene.add_row([0xf800; 256]);
+        let body = scene.add_image(IndexedImage::new(1, 2, vec![23; 2]).unwrap());
+        let turret = scene
+            .add_rgba(2, 1, [0, 0, 255, 128].repeat(2), None)
+            .unwrap();
+        let parts = [(body, [0, -1]), (turret, [-1, -1])];
+        let row = Shade::new(base, 1, 1000);
+        let mut cache = Composites::default();
+        let part = cache.get(&mut scene, &parts, row, 0).unwrap();
+        assert_eq!(part.1, [-1, -1]);
+        assert_eq!(scene.images[part.0 as usize].pixels(), &[1, 1, 0, 23]);
+        let rgba = scene.rgba_pixels(part.0).unwrap();
+        assert_eq!(rgba[0], [0, 0, 255, 128]);
+        assert_eq!(rgba[1], [127, 0, 128, 255]);
+        assert_eq!(cache.get(&mut scene, &parts, row, 1), Some(part));
+        assert!(scene.replace_rows(base, &[[0x07e0; 256]]));
+        let updated = cache.get(&mut scene, &parts, row, 2).unwrap();
+        assert_eq!(scene.rgba_pixels(updated.0).unwrap()[1], [0, 127, 128, 255]);
+        cache.retire(&mut scene, |last| last < 2);
+        assert!(scene.rgba_pixels(part.0).unwrap().is_empty());
+        assert_eq!(scene.rgba_pixels(updated.0).unwrap().len(), 4);
+        assert_eq!(cache.pixels, 4);
+    }
+}

@@ -73,6 +73,7 @@ Search for `glasnost-art` in the desktop log or the browser console. The map vie
 | Files read | 8 MiB each, 32 MiB total including the manifest |
 | Images | 4096 per side, 4,194,304 pixels each, 16,777,216 decoded pixels overall |
 | Sprites | 1024 cells per sheet, 512 × 512 pixels per cell, ±512 pixels per offset, 4,194,304 sheet pixels across mappings |
+| Mixed vehicle sprites | 512 × 512 pixels for the combined body, turret and barrel. Up to 4096 combinations or 4,194,304 pixels cached across recent redraws |
 | Sidebar | 128 main icon replacements |
 | Geometry | 65,536 triangles per model, 131,072 across decoded models, 255 named materials per model |
 | glTF | 4096 nodes, 64 levels, 256 buffers and 256 images, bounded JSON complexity |
