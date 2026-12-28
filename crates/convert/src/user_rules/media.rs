@@ -134,6 +134,24 @@ fn bind(import: &mut Import, rules: &Ruleset, aliases: &Aliases) -> Result<(), S
             );
         }
         let keys = crate::emit::type_keys(reg);
+        if kind == Kind::Overlays {
+            // spec: S-0009 claim 12 and Constants. Keep unaddressable
+            // entries already in the pack when reloading its snapshot.
+            // A new ID must fit in a cell, even in a replacement.
+            let limit = usize::from(glasnost_map::NO_OVERLAY);
+            for (i, id) in names.iter().enumerate().skip(limit) {
+                if keys.get(i) != Some(id) {
+                    return Err(format!(
+                        "sim.overlays.{id}: new overlay indices must be in 0..=254"
+                    ));
+                }
+            }
+            import.overlay_types = names
+                .iter()
+                .take(limit)
+                .map(|id| rules.sim.overlays.get(id).cloned().unwrap_or_default())
+                .collect();
+        }
         if names == keys && !aliases.contains_key(&kind) {
             continue;
         }

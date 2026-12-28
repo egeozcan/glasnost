@@ -184,6 +184,9 @@ pub struct Import {
     /// Resource sprite runs in gameplay registration order for a custom
     /// game. With no rules files the viewer uses the imported INI history.
     pub resource_runs: Option<Vec<Option<[i32; 3]>>>,
+    /// Effective overlay types for sprite loading and drawing in a custom
+    /// match. Indexed by map cell overlay, empty for an unmodified import.
+    pub overlay_types: Vec<glasnost_rules::sim::OverlayType>,
     /// The art database as read, for the art keys the renderer reads.
     pub art_file: Option<InputFile>,
     /// Cached parse of `art_file` under default INI quirks, reused by
@@ -964,6 +967,7 @@ fn prepare(
         art_sources: Default::default(),
         legacy_sources: Default::default(),
         resource_runs: None,
+        overlay_types: Vec::new(),
         art_file,
         art_doc,
         turret_tables,

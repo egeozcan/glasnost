@@ -280,6 +280,17 @@ impl Registry {
                     format!("sim.{}.{id} is already registered", kind.key()),
                 ));
             }
+            // spec: S-0009 claim 12 and Constants. A patch appends to
+            // the registry, so we already know the next cell index.
+            if !file.replace
+                && kind == Kind::Overlays
+                && ids.order.len() >= usize::from(glasnost_map::NO_OVERLAY)
+            {
+                return Err(file.error(
+                    record.span,
+                    format!("sim.overlays.{id}: new overlay indices must be in 0..=254"),
+                ));
+            }
             let meta = jsonc::object([
                 ("index".to_owned(), jsonc::integer(ids.order.len() as i128)),
                 ("created".to_owned(), jsonc::string("user")),

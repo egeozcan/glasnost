@@ -2498,6 +2498,45 @@ fn a_maps_ore_reads_every_body_of_its_run() {
     assert_eq!(image.width(), 111 - 98);
     assert_eq!(image.pixels()[0], 4);
 
+    // spec: S-0112 claims 1 and 4, S-0406 claim 11, S-0520 claim 3.
+    // A non-resource cell uses its own sprite. The map contains no
+    // wall or crate, so the live game must preload their new sprites.
+    let mut ordinary = import.clone();
+    let mut flags = crate::game::RuleFiles::default();
+    flags
+        .push(
+            "flags.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{"overlays":{
+        "OV102":{"tiberium":false},"OV100":{"wall":true},"OV101":{"crate":true}
+    }}}"#
+                .into(),
+        )
+        .unwrap();
+    let resolved = flags
+        .resolve_import(
+            &mut ordinary,
+            glasnost_rules::layers::Layers::REFERENCE,
+            Default::default(),
+            false,
+        )
+        .unwrap();
+    let live = super::build::game_files(&ordinary);
+    assert!(live.contains(&ov(100)) && live.contains(&ov(101)));
+    ordinary.tree = resolved.tree;
+    let plain = build(
+        &map,
+        &ordinary,
+        &catalogue,
+        &palettes,
+        &assets,
+        &Options::default(),
+    );
+    let body = items_of(&plain, "overlay")
+        .into_iter()
+        .find(|i| i.paint != Paint::Shadow)
+        .unwrap();
+    assert_eq!(plain.scene.images[body.image as usize].width(), 102 - 98);
+
     // spec: S-0112 claims 4, 10. Changing the resource to image 2
     // moves the flat run to 27. The same cell now draws 27 + 9 = 36,
     // even though the map still stores 102 and the pack still says 1.

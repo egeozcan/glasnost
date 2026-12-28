@@ -1019,6 +1019,37 @@ pub(crate) fn wanted_files_with_art(
     out
 }
 
+/// The overlay's drawing flags and rock flag (S-0112 claim 1, S-0102
+/// claims 12 and 24). A custom game's pack supplies the sprites, while
+/// the resolved type determines how the overlay behaves on the map.
+fn overlay_flags(import: &Import, idx: usize) -> (Flags, bool) {
+    if let Some(o) = import.overlay_types.get(idx) {
+        return (
+            Flags {
+                tiberium: o.tiberium.unwrap_or(false),
+                wall: o.wall.unwrap_or(false),
+                crate_: o.crate_.unwrap_or(false),
+                rubble: o.rubble.unwrap_or(false),
+                railroad: o.land == Some(glasnost_rules::sim::LandType::Railroad),
+            },
+            o.rock.unwrap_or(false),
+        );
+    }
+    let flag = |key: &[u8]| rule_bool(import, Kind::Overlays, idx, key, false);
+    (
+        Flags {
+            tiberium: flag(b"Tiberium"),
+            wall: flag(b"Wall"),
+            crate_: flag(b"Crate"),
+            rubble: flag(b"IsRubble"),
+            // spec: S-0102 Import mapping (overlay Land: a railroad land type)
+            railroad: rule(import, Kind::Overlays, idx, b"Land")
+                .is_some_and(|v| value::text(v, usize::MAX).eq_ignore_ascii_case(b"Railroad")),
+        },
+        flag(b"IsARock"),
+    )
+}
+
 /// Each tiberium's image run, in registration order. A custom game
 /// already resolved the runs when applying its layers (S-0112 claim 10).
 fn tiberium_runs(import: &Import) -> Vec<Option<Run>> {
@@ -1121,11 +1152,11 @@ pub(crate) fn game_files_with_art(import: &Import, art: &Document) -> BTreeSet<V
         // spec: S-0406 claim 11, S-0112 claims 1 and 7 (new wall segments
         // draw the overlay's sprite), S-0520 claim 3 (crates can also
         // appear in play), S-0009 claim 12 (map crates are absent).
-        if kind == Kind::Overlays
-            && (rule_bool(import, kind, idx, b"Wall", false)
-                || rule_bool(import, kind, idx, b"Crate", false))
-        {
-            art_files(import, kind, idx, &mut out);
+        if kind == Kind::Overlays {
+            let (flags, _) = overlay_flags(import, idx);
+            if flags.wall || flags.crate_ {
+                art_files(import, kind, idx, &mut out);
+            }
         }
     }
     // spec: S-0102 claim 31 (the shared building companion depth image)
@@ -2526,16 +2557,7 @@ impl<'a> Builder<'a> {
                 beyond += 1;
                 continue;
             }
-            let flag = |key: &[u8]| rule_bool(self.import, k, idx, key, false);
-            let flags = Flags {
-                tiberium: flag(b"Tiberium"),
-                wall: flag(b"Wall"),
-                crate_: flag(b"Crate"),
-                rubble: flag(b"IsRubble"),
-                // spec: S-0102 Import mapping (overlay Land: a railroad land type)
-                railroad: rule(self.import, k, idx, b"Land")
-                    .is_some_and(|v| value::text(v, usize::MAX).eq_ignore_ascii_case(b"Railroad")),
-            };
+            let (flags, rock) = overlay_flags(self.import, idx);
             // spec: S-0009 claim 12 (the map's crate overlays never appear in skirmish or multiplayer,
             // quirks.skirmish_drops_map_crates); S-0520 claim 3 (a crate placed during play is an overlay
             // of the cell and is drawn)
@@ -2610,7 +2632,6 @@ impl<'a> Builder<'a> {
                 self.note(notes::RUBBLE);
             }
             // spec: S-0102 claim 12 (drawn flat unless the type says otherwise; walls always upright)
-            let rock = flag(b"IsARock");
             let flat = !flags.wall
                 && (flags.tiberium || rule_bool(self.import, k, idx, b"DrawFlat", true));
             // spec: S-0102 Constants (overlay depth bias: level + 4 for bridge decks)

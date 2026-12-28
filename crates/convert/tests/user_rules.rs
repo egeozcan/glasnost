@@ -275,6 +275,52 @@ fn each_verses_item_needs_an_armour_class() {
     assert!(err.contains("verses") && err.contains("11"), "{err}");
 }
 
+// spec: S-0009 claim 12 and Constants. An overlay cell stores a byte,
+// and 255 means no overlay. An existing list may still be longer.
+#[test]
+fn new_overlays_need_a_cell_index_but_imported_lists_round_trip() {
+    let pack = |count: usize| {
+        let mut ini = String::from("[OverlayTypes]\n");
+        for i in 0..count {
+            ini.push_str(&format!("{i}=Tile{i}\n"));
+        }
+        convert(
+            &Inputs {
+                base: Some(InputFile {
+                    name: "tiles.ini".into(),
+                    origin: "synthetic".into(),
+                    bytes: ini.into_bytes(),
+                }),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+    };
+    let resolve = |import: &mut Import, files_: &[&str]| {
+        files(files_)
+            .unwrap()
+            .resolve_import(import, Layers::REFERENCE, Default::default(), true)
+    };
+    let patch =
+        r#"{"schema":1,"mode":"patch","sim":{"overlays":{"Fence":{"$new":true,"wall":true}}}}"#;
+    let last = resolve(&mut pack(254), &[patch]).unwrap();
+    assert_eq!(last.ruleset.registries["overlays"][254], "Fence");
+    let Err(err) = resolve(&mut pack(255), &[patch]) else {
+        panic!("registered overlay 255")
+    };
+    assert!(err.contains("Fence") && err.contains("254"), "{err}");
+
+    let mut long = pack(256);
+    let original = resolve(&mut long, &[]).unwrap();
+    let snapshot = long.export_rules(&original);
+    let loaded = resolve(&mut pack(256), &[&snapshot]).unwrap();
+    assert_eq!(loaded.ruleset.registries["overlays"][255], "Tile255");
+    let Err(err) = resolve(&mut pack(255), &[&snapshot]) else {
+        panic!("new out-of-range overlay in a replacement")
+    };
+    assert!(err.contains("Tile255") && err.contains("254"), "{err}");
+}
+
 // spec: S-0112 claim 10, S-0401 claim 11. Spreading uses the run of
 // overlay indices. Image 2 preserves the preceding slope count.
 #[test]
