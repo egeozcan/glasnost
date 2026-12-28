@@ -272,6 +272,7 @@ pub(super) async fn load(files: &mut Resources<'_>, bytes: &[u8], binary: bool) 
     }
     let buffers = buffer::read(files, &doc.buffers, bin).await?;
     let arrays = Arrays {
+        sources: &doc.buffers,
         buffers: &buffers,
         views: &doc.buffer_views,
         accessors: &doc.accessors,

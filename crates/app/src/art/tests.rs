@@ -247,7 +247,7 @@ fn obj_relative_indices_materials_textures_and_invalid_references() {
 
 // Three vertices, interleaved normalized UVs and vertex colours, then
 // indices. Both a view offset and an accessor offset are exercised.
-fn triangle(width: usize) -> (Value, Vec<u8>) {
+pub(super) fn triangle(width: usize) -> (Value, Vec<u8>) {
     let mut data = vec![0; 4];
     for [x, y, z] in [[0f32, 0., 0.], [1., 0., 0.], [0., 0., 2.]] {
         for v in [x, y, z] {

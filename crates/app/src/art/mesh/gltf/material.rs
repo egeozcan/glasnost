@@ -34,7 +34,7 @@ impl Image {
         match (self.uri.as_deref(), self.buffer_view) {
             (None, Some(at)) => {
                 let mime = declared.ok_or("missing embedded image type")?;
-                files.decode(arrays.image(at)?, mime)
+                arrays.image(at, files, mime)
             }
             (Some(uri), None) if uri.starts_with("data:") => {
                 let (mime, bytes) = buffer::data(uri)?;

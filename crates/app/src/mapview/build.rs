@@ -5477,40 +5477,49 @@ impl<'a> Builder<'a> {
             if parts.iter().any(|&(id, _)| self.built.scene.is_rgba(id))
                 && let Some(sheet) = with_upper(sprite, |key| self.assets.modern.sprites.get(key))
             {
-                // A part can extend into view even when the body doesn't.
-                // Keep the whole pose then, but don't cache invisible poses.
-                if let Some(view) = self.p.object_view
-                    && !parts.iter().any(|&(id, offset)| {
-                        let img = &self.built.scene.images[id as usize];
-                        frame_visible(view, point, offset, (img.width(), img.height()))
+                use crate::art::Composite;
+                let view = self.p.object_view;
+                let visible = |scene: &Scene, parts: &[PlacedPart]| {
+                    view.is_none_or(|view| {
+                        parts.iter().any(|&(id, offset)| {
+                            let img = &scene.images[id as usize];
+                            frame_visible(view, point, offset, (img.width(), img.height()))
+                        })
                     })
-                {
-                    return items;
-                }
-                if let Some(part) = self.p.mixed.get(
+                };
+                let in_view = visible(&self.built.scene, &parts);
+                match self.p.mixed.get(
                     &mut self.built.scene,
                     &parts,
                     row,
                     self.p.pool.now,
                     sheet.id,
+                    in_view,
                 ) {
-                    items.push(Self::part_item(
-                        part,
-                        point,
-                        u,
-                        Paint::Lit(row),
-                        Group::Vehicles,
-                        m.object,
-                    ));
-                    return items;
+                    Composite::Draw(part) => {
+                        items.push(Self::part_item(
+                            part,
+                            point,
+                            u,
+                            Paint::Lit(row),
+                            Group::Vehicles,
+                            m.object,
+                        ));
+                        return items;
+                    }
+                    Composite::Culled => return items,
+                    Composite::Fallback => {
+                        parts = sprite_turret_parts(
+                            sprite_part(self, frame, false),
+                            barrel,
+                            turret_frame.and_then(|t| sprite_part(self, t, false)),
+                            m.turret,
+                        );
+                        if !visible(&self.built.scene, &parts) {
+                            return items;
+                        }
+                    }
                 }
-                // Fall back as a whole if the mixed rectangle cannot fit.
-                parts = sprite_turret_parts(
-                    sprite_part(self, frame, false),
-                    barrel,
-                    turret_frame.and_then(|t| sprite_part(self, t, false)),
-                    m.turret,
-                );
             }
             items.extend(self.composed_item(&parts, point, u, row, m.object));
         } else {

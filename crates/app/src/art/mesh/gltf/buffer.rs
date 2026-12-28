@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD_PAD_INDIFFERENT};
 use glam::Vec4;
+use image::{ImageFormat, RgbaImage};
 use serde::Deserialize;
 
 use super::{Resources, Result, extension};
+use crate::art::resources::ImageKey;
 
 fn word(bytes: &[u8]) -> usize {
     u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize
@@ -128,6 +130,7 @@ pub(super) async fn read(
 }
 
 pub(super) struct Arrays<'a> {
+    pub sources: &'a [Buffer],
     pub buffers: &'a [Arc<Vec<u8>>],
     pub views: &'a [View],
     pub accessors: &'a [Accessor],
@@ -154,12 +157,30 @@ impl Arrays<'_> {
         Ok((v, range))
     }
 
-    pub(super) fn image(&self, id: usize) -> Result<&[u8]> {
+    pub(super) fn image(
+        &self,
+        id: usize,
+        files: &mut Resources<'_>,
+        format: ImageFormat,
+    ) -> Result<Arc<RgbaImage>> {
         let (view, bytes) = self.view(id)?;
         if view.byte_stride.is_some() {
             return Err("invalid image stride");
         }
-        Ok(bytes)
+        // Only a named .bin can be shared across documents. GLB chunks
+        // and data URIs are local to the document that owns them.
+        if let Some(name) = self.sources[view.buffer].uri.as_deref()
+            && !name.starts_with("data:")
+        {
+            let key = ImageKey::Range {
+                file: name.to_ascii_lowercase(),
+                offset: view.byte_offset,
+                length: bytes.len(),
+                mime: format.to_mime_type(),
+            };
+            return files.cached_image(key, bytes, format);
+        }
+        files.decode(bytes, format)
     }
 
     pub(super) fn rows(&self, id: usize, usage: Usage) -> Result<Rows<'_>> {

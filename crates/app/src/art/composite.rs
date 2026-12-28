@@ -13,6 +13,13 @@ use image::{Rgba, RgbaImage};
 type Part = (u32, [i32; 2]);
 type Key = (usize, u64, Vec<Part>);
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Composite {
+    Draw(Part),
+    Culled,
+    Fallback,
+}
+
 #[derive(Default)]
 pub(crate) struct Composites {
     // A partially covered palette pixel may contribute to literal RGB.
@@ -31,9 +38,11 @@ impl Composites {
         row: Shade,
         now: u64,
         entry: usize,
-    ) -> Option<Part> {
+        visible: bool,
+    ) -> Composite {
+        use Composite::{Culled, Draw, Fallback};
         if let [part] = parts {
-            return Some(*part);
+            return if visible { Draw(*part) } else { Culled };
         }
         let neutral = Shade::new(row.base as usize, usize::from(row.rows), 1000).row(127);
         let revision = scene
@@ -43,17 +52,23 @@ impl Composites {
             .unwrap_or_default();
         let key = (neutral, revision, parts.to_vec());
         if let Some((part, used)) = self.cache.get_mut(&key) {
+            if !visible {
+                return Culled;
+            }
             *used = now;
-            return Some(*part);
+            return Draw(*part);
         }
         let rect = |&(id, [x, y]): &Part| {
             let img = &scene.images[id as usize];
             (x, y, x + img.width() as i32, y + img.height() as i32)
         };
-        let (l, t, r, b) = parts
+        let Some((l, t, r, b)) = parts
             .iter()
             .map(rect)
-            .reduce(|a, c| (a.0.min(c.0), a.1.min(c.1), a.2.max(c.2), a.3.max(c.3)))?;
+            .reduce(|a, c| (a.0.min(c.0), a.1.min(c.1), a.2.max(c.2), a.3.max(c.3)))
+        else {
+            return Fallback;
+        };
         let (w, h) = ((r - l) as u32, (b - t) as u32);
         let limit = if w > 512 || h > 512 {
             Some("combined dimensions exceed 512 pixels")
@@ -71,9 +86,16 @@ impl Composites {
                     entry + 1
                 );
             }
-            return None;
+            return Fallback;
         }
-        let palette = scene.rows.get(neutral)?;
+        // Check the limits before culling. An oversized composition can
+        // fall back to an original body that extends into the view.
+        if !visible {
+            return Culled;
+        }
+        let Some(palette) = scene.rows.get(neutral) else {
+            return Fallback;
+        };
         let mut pixels = RgbaImage::new(w, h);
         let mut indices = vec![0; (w * h) as usize];
         for &(id, [x, y]) in parts {
@@ -118,11 +140,14 @@ impl Composites {
                 }
             }
         }
-        let id = scene.put_rgba(self.free.pop(), w, h, pixels.into_raw(), Some(&indices))?;
+        let Some(id) = scene.put_rgba(self.free.pop(), w, h, pixels.into_raw(), Some(&indices))
+        else {
+            return Fallback;
+        };
         let part = (id, [l, t]);
         self.cache.insert(key, (part, now));
         self.pixels += (w * h) as usize;
-        Some(part)
+        Draw(part)
     }
 
     /// Retire poses with the other transient images (including any barrel
@@ -158,15 +183,26 @@ mod tests {
         let parts = [(body, [0, -1]), (turret, [-1, -1])];
         let row = Shade::new(base, 1, 1000);
         let mut cache = Composites::default();
-        let part = cache.get(&mut scene, &parts, row, 0, 0).unwrap();
+        let Composite::Draw(part) = cache.get(&mut scene, &parts, row, 0, 0, true) else {
+            panic!("expected a visible composite");
+        };
         assert_eq!(part.1, [-1, -1]);
         assert_eq!(scene.images[part.0 as usize].pixels(), &[1, 1, 0, 23]);
         let rgba = scene.rgba_pixels(part.0).unwrap();
         assert_eq!(rgba[0], [0, 0, 255, 128]);
         assert_eq!(rgba[1], [127, 0, 128, 255]);
-        assert_eq!(cache.get(&mut scene, &parts, row, 1, 0), Some(part));
+        assert_eq!(
+            cache.get(&mut scene, &parts, row, 1, 0, true),
+            Composite::Draw(part)
+        );
+        assert_eq!(
+            cache.get(&mut scene, &parts, row, 2, 0, false),
+            Composite::Culled
+        );
         assert!(scene.replace_rows(base, &[[0x07e0; 256]]));
-        let updated = cache.get(&mut scene, &parts, row, 2, 0).unwrap();
+        let Composite::Draw(updated) = cache.get(&mut scene, &parts, row, 2, 0, true) else {
+            panic!("expected a relit composite");
+        };
         assert_eq!(scene.rgba_pixels(updated.0).unwrap()[1], [0, 127, 128, 255]);
         cache.retire(&mut scene, |last| last < 2);
         assert!(scene.rgba_pixels(part.0).unwrap().is_empty());

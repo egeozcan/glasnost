@@ -39,11 +39,24 @@ pub(crate) fn resource_name(name: &str) -> bool {
             ))
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ImageKey {
+    File(String),
+    // A validated view of a shared external glTF buffer. Include the
+    // declared media type so a cache hit cannot bypass format checks.
+    Range {
+        file: String,
+        offset: usize,
+        length: usize,
+        mime: &'static str,
+    },
+}
+
 pub(super) struct Resources<'a> {
     vfs: &'a Vfs,
     files: BTreeMap<String, Option<Resolved>>,
     bytes: BTreeMap<String, Result<Arc<Vec<u8>>>>,
-    images: BTreeMap<String, Result<Arc<RgbaImage>>>,
+    images: BTreeMap<ImageKey, Result<Arc<RgbaImage>>>,
     pub(super) libraries: BTreeMap<String, Result<Arc<super::mesh::Library>>>,
     remaining: u64,
     pixels: u64,
@@ -133,10 +146,6 @@ impl<'a> Resources<'a> {
     }
 
     pub(super) async fn image(&mut self, name: &str) -> Result<Arc<RgbaImage>> {
-        let key = name.to_ascii_lowercase();
-        if let Some(r) = self.images.get(&key) {
-            return r.clone();
-        }
         let format = match extension(name).as_str() {
             "png" => ImageFormat::Png,
             "jpg" | "jpeg" => ImageFormat::Jpeg,
@@ -144,7 +153,19 @@ impl<'a> Resources<'a> {
             _ => return Err("expected a PNG, JPEG or WebP image"),
         };
         let bytes = self.read(name).await?;
-        let result = self.decode(&bytes, format);
+        self.cached_image(ImageKey::File(name.to_ascii_lowercase()), &bytes, format)
+    }
+
+    pub(super) fn cached_image(
+        &mut self,
+        key: ImageKey,
+        bytes: &[u8],
+        format: ImageFormat,
+    ) -> Result<Arc<RgbaImage>> {
+        if let Some(r) = self.images.get(&key) {
+            return r.clone();
+        }
+        let result = self.decode(bytes, format);
         self.images.insert(key, result.clone());
         result
     }
@@ -217,4 +238,50 @@ fn input_and_pixel_budgets_charge_once_without_evicting_earlier_files() {
         &first,
         &block_on(files.image("A.PNG")).unwrap()
     ));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn shared_binary_textures_charge_one_decode_per_range() {
+    use super::{
+        mesh,
+        tests::{picked, png, triangle},
+    };
+    use pollster::block_on;
+    use serde_json::json;
+
+    let (mut doc, mut data) = triangle(4);
+    let image = png(2, 2, [128; 4]);
+    let offset = data.len();
+    doc["bufferViews"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"buffer":0, "byteOffset":offset, "byteLength":image.len()}));
+    data.extend_from_slice(&image);
+    doc["buffers"][0]["byteLength"] = json!(data.len());
+    doc["images"] = json!([{"bufferView":2, "mimeType":"image/png"}]);
+    doc["textures"] = json!([{"source":0}]);
+    doc["materials"] = json!([{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]);
+    doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+    let mut entries = vec![
+        ("local.bin", data),
+        ("one.gltf", doc.to_string().into_bytes()),
+    ];
+    doc["buffers"][0]["uri"] = json!("local.bin");
+    entries.push(("two.gltf", doc.to_string().into_bytes()));
+    doc["images"][0]["mimeType"] = json!("image/jpeg");
+    entries.push(("wrong.gltf", doc.to_string().into_bytes()));
+    doc["images"][0]["mimeType"] = json!("image/png");
+    doc["bufferViews"][2]["byteOffset"] = json!(offset - 4);
+    entries.push(("shifted.gltf", doc.to_string().into_bytes()));
+    let vfs = picked(entries);
+    let mut files = Resources::picked(&vfs).unwrap();
+    files.pixels = 4;
+    for name in ["one.gltf", "two.gltf"] {
+        block_on(mesh::load(&mut files, name)).unwrap();
+        assert_eq!(files.pixels, 0);
+    }
+    for name in ["wrong.gltf", "shifted.gltf"] {
+        assert!(block_on(mesh::load(&mut files, name)).is_err());
+    }
 }

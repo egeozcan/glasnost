@@ -783,6 +783,54 @@ fn oversized_turret_composition_falls_back_to_the_complete_original() {
             let body = items[1];
             assert!(!scene.is_rgba(body.image));
             assert_eq!(scene.images[body.image as usize].pixels(), &[21; 4]);
+
+            // Only the left edge of the original body is inside the
+            // viewport. Neither the displaced replacement nor the
+            // original turret overlaps it, but their union is too wide.
+            use glasnost_fmt::{
+                image::IndexedImage,
+                shp::{ShpWriter, WriteFrame},
+            };
+            let frames = (0..32)
+                .map(|i| {
+                    let side = if i == 6 { 8 } else { 2 };
+                    let at = (10 - side) as u16 / 2;
+                    WriteFrame {
+                        x: at,
+                        y: at,
+                        image: IndexedImage::new(side, side, vec![i + 1; (side * side) as usize])
+                            .unwrap(),
+                        compression: 1,
+                    }
+                })
+                .collect();
+            let mut assets = inputs.assets.clone();
+            assets.insert(
+                b"carx.shp",
+                ShpWriter {
+                    width: 10,
+                    height: 10,
+                    frames,
+                }
+                .write(),
+            );
+            let inputs = Inputs {
+                assets: &assets,
+                ..*inputs
+            };
+            let (built, mut painter) = build_parts(&inputs, true);
+            let mut scene = built.scene;
+            let units = [unit(Kind::Vehicles)];
+            let (x, y, z) = units[0].pos;
+            let (x, y) = project_lifted(x, y, z);
+            let (x, y) = (i64::from(x), i64::from(y));
+            painter.object_view = Some([x - 4, y - 1, x - 2, y + 1]);
+            let (entries, _) = painter.mobiles(&inputs, &mut scene, &units);
+            assert_eq!(entries[0].items.len(), 1);
+            let image = entries[0].items[0].image;
+            assert!(!scene.is_rgba(image));
+            assert_eq!(scene.images[image as usize].width(), 8);
+            assert_eq!(scene.images[image as usize].get(0, 0), Some(7));
         },
     );
 }

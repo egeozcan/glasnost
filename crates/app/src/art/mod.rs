@@ -22,7 +22,7 @@ use image::RgbaImage;
 use serde::Deserialize;
 
 use crate::mapview::build::{Assets, find_type, rule_bool};
-pub(crate) use composite::Composites;
+pub(crate) use composite::{Composite, Composites};
 pub(crate) use raster::Poses;
 pub(crate) use resources::MANIFEST;
 #[cfg(not(target_arch = "wasm32"))]
