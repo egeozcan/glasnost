@@ -3250,6 +3250,23 @@ Lifetime=-1
         } else {
             "Locomotor=@drive\nSpeedType=Track\nMovementZone=Crusher\nCrusher=yes\n"
         };
+        // Dock-built vessels and amphibious barges require a shipyard; do not
+        // spawn them as starting units in ponds with no docks (S-0009 claim 45).
+        let explicit_start = body.lines().any(|l| {
+            l.trim()
+                .to_ascii_lowercase()
+                .starts_with("allowedtostartinmultiplayer=")
+        });
+        let start_pool = if !explicit_start
+            && (naval(&id)
+                || body
+                    .lines()
+                    .any(|l| l.trim().eq_ignore_ascii_case("Naval=yes")))
+        {
+            "AllowedToStartInMultiplayer=no\n"
+        } else {
+            ""
+        };
         // The Anvil and Behemoth carry longer-range interceptors.
         // Give them time to swing the turret on a rear crossing pass
         // while keeping the pickets a little quicker to turn.
@@ -3263,7 +3280,7 @@ Lifetime=-1
         let who = if id.starts_with("CV") { "" } else { &id };
         let _ = writeln!(
             out,
-            "\n[{id}]\nUIName=Name:{id}\nName={id}\n{level}{motion}ROT={}\nCategory=AFV\nSize=3\nThreatPosed=15\nCrewed=no\nExplosion={}\nDebrisAnims=DEBRIS1,DEBRIS2\nMinDebris=2\nMaxDebris=5\nBombable=yes\nVeteranAbilities=STRONGER,FIREPOWER,SIGHT\nEliteAbilities=SELF_HEAL,STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=Wreck\n{}{}",
+            "\n[{id}]\nUIName=Name:{id}\nName={id}\n{level}{motion}{start_pool}ROT={}\nCategory=AFV\nSize=3\nThreatPosed=15\nCrewed=no\nExplosion={}\nDebrisAnims=DEBRIS1,DEBRIS2\nMinDebris=2\nMaxDebris=5\nBombable=yes\nVeteranAbilities=STRONGER,FIREPOWER,SIGHT\nEliteAbilities=SELF_HEAL,STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=Wreck\n{}{}",
             rotation,
             burst(&id),
             move_sound(&id),
