@@ -838,8 +838,8 @@ pub fn model(
                     // spec: S-0512 claim 16 (while not ready, and always for drain-mode types, the icon shows the charging progress)
                     charge: (!ready || drain).then(|| charge::stage(w, house, k)),
                     state: match label {
-                        Label::Charging => Some("Charging"),
-                        Label::Active => Some("Active"),
+                        Label::Charging => Some("CHARGING"),
+                        Label::Active => Some("ACTIVE"),
                         _ => None,
                     },
                 }
@@ -2639,25 +2639,40 @@ fn cameo(d: &mut DrawList, r: Rect, c: &CameoView, hot: bool, hold_pct: Option<u
         let veil = r.h - r.h * stage.clamp(0, 54) / 54;
         d.fill(Rect::new(r.x, r.y, r.w, veil), [0, 0, 0, 120]);
     }
-    // spec: S-0512 claim 16 (on hold while suspended; otherwise ready; drain-mode types show their state)
+    // spec: S-0411 claims 7 and 8, S-0512 claim 16 (on hold while suspended; otherwise ready; drain-mode types show their state)
     let label = if c.on_hold {
-        Some(("On hold", colour::ACCENT))
+        Some(("ON HOLD", colour::ACCENT))
     } else if c.ready {
-        Some(("Ready", colour::GOOD))
+        Some(("READY", colour::GOOD))
     } else {
         c.state.map(|s| (s, colour::TEXT))
     };
-    if let Some((s, ink)) = label {
-        let band = Rect::new(r.x, r.bottom() - 13, r.w, 13);
-        d.fill(band, [0, 0, 0, 170]);
-        d.text_centred(band, s, ink);
+    // Keep the badges opposite the name: artwork carries it at the foot,
+    // while our placeholder has its name and price at the top.
+    let inner = r.inset(1);
+    let height = 12;
+    let y = if c.art.is_some() {
+        inner.y
+    } else {
+        inner.bottom() - height
+    };
+    let mut label_width = 0;
+    if let Some((s, background)) = label {
+        label_width = font::text_width(s) + 8;
+        let badge = Rect::new(inner.x, y, label_width, height);
+        d.fill(badge, background);
+        d.text_centred(badge, s, colour::BACKDROP);
     }
     if let Some(q) = c.queued {
         let s = q.to_string();
-        let bw = font::text_width(&s) + 4;
-        let b = Rect::new(r.right() - bw, r.y, bw, 11);
-        d.fill(b, [0, 0, 0, 170]);
-        d.text(b.x + 2, b.y + 2, s, colour::TEXT, b);
+        let bw = font::text_width(&s) + 6;
+        // A wide count gets its own row towards the middle of the card.
+        let mut b = Rect::new(inner.right() - bw, y, bw, height);
+        if label_width + bw > inner.w {
+            b.y += if c.art.is_some() { height } else { -height };
+        }
+        d.fill(b, colour::BACKDROP);
+        d.text(b.x + 3, b.y + 2, s, colour::TEXT, b);
     }
     // Live touch long-press feedback while holding to pause/cancel a build.
     if let Some(pct) = hold_pct.filter(|&p| p >= 20) {
@@ -3629,6 +3644,46 @@ mod tests {
             t.iter().position(|s| *s == "Rain ").unwrap(),
         );
         assert!(a < b);
+    }
+
+    /// spec: S-0411 claims 7 and 8. Keep the state and count legible together,
+    /// clear of the picture's caption or the placeholder's name and price.
+    #[test]
+    fn cameo_badges_leave_the_caption_clear() {
+        let r = Rect::new(14, 300, CAMEO.0, CAMEO.1);
+        for art in [Some((1, 0, 60, 48)), None] {
+            for (ready, label, count) in [(true, "READY", 2), (false, "ON HOLD", 123)] {
+                let c = CameoView {
+                    art,
+                    ready,
+                    on_hold: !ready,
+                    queued: Some(count),
+                    ..cameo_view(1)
+                };
+                let mut d = DrawList::new();
+                cameo(&mut d, r, &c, true, None);
+                let badge = |s: &str| {
+                    d.prims
+                        .iter()
+                        .find_map(|p| match p {
+                            Prim::Text { text, clip, .. } if text == s => Some(*clip),
+                            _ => None,
+                        })
+                        .unwrap()
+                };
+                let status = badge(label);
+                let number = badge(&count.to_string());
+                assert!(status.intersect(&number).is_empty());
+                for b in [status, number] {
+                    assert_eq!(b.intersect(&r.inset(1)), b);
+                    if art.is_some() {
+                        assert!(b.bottom() <= r.bottom() - 16);
+                    } else {
+                        assert!(b.y >= r.y + 27);
+                    }
+                }
+            }
+        }
     }
 
     /// design: render (#522): a cameo without art is our hatched card: its diagonal lines, one

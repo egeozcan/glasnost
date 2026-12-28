@@ -642,7 +642,8 @@ const WORDS: &[(&str, &str)] = &[
     ("TXT_HOLD", "On hold"),
     ("TXT_CHARGING", "Charging"),
     ("TXT_FIRESTORM_ON", "Active"),
-    ("TXT_MONEY_FORMAT_2", "%hs - $%d"),
+    // spec: S-0411 claims 20 and 23: %s takes the name, each space starts a new line.
+    ("TXT_MONEY_FORMAT_2", "%s $%d"),
     ("TXT_POWER_DRAIN", "Power %d / %d"),
     ("TXT_REPAIR_MODE", "Repair"),
     ("TXT_SELL_MODE", "Sell"),
