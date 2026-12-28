@@ -98,7 +98,13 @@ fn markers(map: &Map, h: &Header) -> Vec<(i32, CellXY)> {
             let u = axis(x?, h.origin.0, h.extent.0, f.width)?;
             let v = axis(y?, h.origin.1, h.extent.1, f.height)?;
             // Invert the isometric projection used to draw a map thumbnail.
-            let c = CellXY::new(u.checked_add(v)?, f.width.checked_sub(u)?.checked_add(v)?);
+            let mut c = CellXY::new(u.checked_add(v)?, f.width.checked_sub(u)?.checked_add(v)?);
+            // Both axes were rounded down. The other parity, one cell
+            // east, projects to the same marker and can be the only legal
+            // inverse at the top or left edge of the diamond.
+            if !f.is_legal(c) {
+                c.x = c.x.checked_add(1)?;
+            }
             f.is_legal(c).then_some((i as i32 + 1, c))
         })
         .collect()
@@ -117,16 +123,51 @@ mod tests {
             rgb: [45, 122, 80].repeat(4096),
         };
         assert_eq!(water_percent(&p), Some(0));
-        for (i, px) in p.rgb.chunks_exact_mut(3).enumerate() {
+        for (i, px) in p.rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             if i >= 2048 || i % 2 == 1 {
                 px.copy_from_slice(&[0, 60, 120]);
             }
         }
         assert_eq!(water_percent(&p), Some(0));
-        for px in p.rgb[..2048 * 3].chunks_exact_mut(3).step_by(2) {
+        for px in p.rgb[..2048 * 3]
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .step_by(2)
+        {
             px.fill(0);
         }
         assert_eq!(water_percent(&p), None);
+    }
+
+    // spec: S-0009 claims 24–25 (thumbnail and numbered markers).
+    #[test]
+    fn both_parities_at_the_map_edges_keep_their_markers() {
+        let mut map = fixture::map();
+        map.footprint.width = 70;
+        map.footprint.height = 43;
+        // The free-pack projection rounds both axes down. The missing
+        // parity bit may shift x by one cell, but must never lose a start.
+        let project = |c: CellXY| [(c.x - c.y + 70) / 2, (c.x + c.y - 70) / 2];
+        for x in 0..=113 {
+            for y in 0..=113 {
+                let c = CellXY::new(x, y);
+                if !map.footprint.is_legal(c) {
+                    continue;
+                }
+                let point = project(c);
+                let header = Header {
+                    count: 1,
+                    origin: (0, 0),
+                    extent: (70, 43),
+                    pairs: vec![Some(point.map(Some))],
+                };
+                let shown = markers(&map, &header);
+                assert_eq!(shown.len(), 1, "{c:?} projected to {point:?}");
+                assert_eq!(project(shown[0].1), point);
+                assert!(map.footprint.is_legal(shown[0].1));
+            }
+        }
     }
 
     // spec: S-0009 claims 24–25 (thumbnail and numbered markers).

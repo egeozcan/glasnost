@@ -31,6 +31,11 @@ for _, item in ipairs(game.icons) do
     if item.ready and item.kind == "building" and yard and not placing then
         order.place_near(item, yard)
         placing = true
+    elseif item.ready and item.kind ~= "building" then
+        -- A factory can lose power just as a unit finishes. Click again
+        -- if the automatic release missed its chance.
+        busy = true
+        order.build(item)
     elseif item.stage > 0 then
         if item.kind ~= "building" then busy = true end
         if item.on_hold and game.credits > 0 then order.build(item) end

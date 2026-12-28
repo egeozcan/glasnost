@@ -187,6 +187,103 @@ fn tide_builds_and_sends_a_force_using_player_orders() {
     }
 }
 
+// spec: S-0411 claims 4 and 9, S-0404 claim 7. A unit missed its one
+// automatic release while its factory was switched off. Tide can retry.
+#[test]
+fn tide_releases_a_ready_unit_after_the_factory_comes_back() {
+    use glasnost_sim::econ::{events, production, sidebar};
+    use glasnost_sim::rules::Kind;
+    let mut g = match_with_lua(&fixture::map());
+    assert!(g.world.rules().quirks.release_order_once);
+    let t = (0..4000)
+        .find_map(|_| {
+            g.step();
+            sidebar::icons(&g.world, ME).into_iter().find(|&t| {
+                t.kind != Kind::Building
+                    && sidebar::icon_state(&g.world, ME, t).is_some_and(|s| s.ready)
+            })
+        })
+        .expect("Tide produced a unit");
+    let unit = production::item_object(&g.world, ME, t).unwrap();
+    let factory = production::releasing_building(&g.world, ME, t).unwrap();
+    let switch = |g: &mut Game, off| {
+        g.world.obj_mut(factory).unwrap().econ.building.switched_off = off;
+        events::switched(&mut g.world, factory);
+    };
+    switch(&mut g, true);
+    g.step();
+    switch(&mut g, false);
+    assert_eq!(production::item_object(&g.world, ME, t), Some(unit));
+    let mut released = false;
+    for _ in 0..30 {
+        g.step_observing(|w| {
+            released |= w.houses[0].pending.contains(&Order::Place {
+                what: t,
+                cell: None,
+            });
+        });
+        if released {
+            break;
+        }
+    }
+    assert!(released);
+    assert!(g.world.obj(unit).unwrap().on_map);
+}
+
+// spec: S-0213 table T2, S-0214 (command keys and resource clicks).
+#[test]
+fn guard_scatter_stop_and_harvest_match_player_input() {
+    use glasnost_sim::econ::shroud;
+    use glasnost_sim::rules::{Behaviour, Kind};
+    use glasnost_sim::targeting::{self, ClickOn, KeyCommand, Modifiers};
+    use glasnost_sim::{testkit, world::Pos};
+    let mut w = game().world;
+    let miner = testkit::spawn(&mut w, Kind::Vehicle, "MINER", 0, fixture::at(-20, 4), 0);
+    shroud::area_reveal(&mut w, ME, Pos::centre(fixture::at(-22, 8), 0), 3);
+    let (s, ids) = observe(&View::new(&w, ME), AiDifficulty::Normal);
+    let p = Program::compile(
+        r#"
+        for _, u in ipairs(game.own) do
+            if u.role == "harvester" then
+                order.guard(u)
+                order.scatter(u)
+                order.stop(u)
+                order.harvest(u, game.ore[1])
+            end
+        end
+    "#,
+    )
+    .unwrap();
+    let (intents, _) = decide(&p, &Summary::new(&fixture::map()), &s, &Memory::new()).unwrap();
+    let mut player = Vec::new();
+    for key in [KeyCommand::Guard, KeyCommand::Scatter, KeyCommand::Stop] {
+        player.extend(targeting::key_command(&w, ME, &[miner], key));
+    }
+    player.extend(
+        targeting::click(
+            &w,
+            ME,
+            &[miner],
+            ClickOn::Cell(s.ore[0]),
+            Modifiers::default(),
+        )
+        .orders,
+    );
+    assert_eq!(player.len(), 4);
+    assert!(matches!(
+        player[3],
+        Order::Behaviour {
+            behaviour: Behaviour::Harvest,
+            ..
+        }
+    ));
+    assert_eq!(orders::translate(&w, ME, &ids, &s.ore, &intents), player);
+    assert_eq!(
+        run("order.harvest(game.own[1], {x=42,y=42})"),
+        Err(Fault::Request)
+    );
+}
+
 // spec: S-0404 claims 4–6 (payment and refund), S-0411 claims 4–5 and 8 (clicks and clock).
 #[test]
 fn production_uses_sidebar_gestures_and_the_normal_credit_balance() {
