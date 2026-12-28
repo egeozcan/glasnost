@@ -313,10 +313,12 @@ fn paint_isometric_terrain(
 fn render_building_sprite(style: Style, role: Role, turret_id: Option<&str>) -> Picture {
     let mut model = role.model(style, 0.15);
     if let Some(tid) = turret_id {
-        let tur = units::craft(tid).whole().yaw(0.75);
-        let z_top = model.bounds().map_or(0.0, |b| b.1.2);
-        let z_bot = tur.bounds().map_or(0.0, |b| b.0.2);
-        model.add(&tur.at(crate::solid::V(0.0, 0.0, z_top - z_bot - 0.05)));
+        let bearing = if style == Style::Meridian {
+            -0.40
+        } else {
+            2.45
+        };
+        units::mount_gun(&mut model, tid, bearing);
     }
     let lens = Lens::centred(220, 220);
     let mut pic = lens.shadow(&model);
@@ -332,7 +334,7 @@ fn render_civil_sprite(civil: Civil) -> Picture {
     pic
 }
 
-fn render_voxel_sprite(id: &str, facing: u16, turret_facing: u16) -> Picture {
+fn render_voxel_sprite(id: &str, facing: u16, turret_facing: u16, lift: i32) -> Picture {
     let vpl = Vpl::parse(&palette::lighting_table()).expect("vpl");
     let quirks = VoxelQuirks::default();
     let files: Vec<_> = units::craft(id)
@@ -348,19 +350,22 @@ fn render_voxel_sprite(id: &str, facing: u16, turret_facing: u16) -> Picture {
         facing,
         turret_facing,
         units::turret_offset(id),
-        16384,
+        voxel::ELEVATION_LEVEL,
         &quirks,
     );
-    let (w, h) = (148i32, 132i32);
+    let (w, h) = (148, 132 + 2 * lift);
     let mut p = Picture::new(w, h);
     let mut paste = |img: voxel::PartImage, shadow: bool| {
+        // The hull rises while the footprint stays on the terrain.
+        // spec: S-0105 claims 29-31
+        let cy = h / 2 - if shadow { 0 } else { lift };
         for y in 0..img.height {
             for x in 0..img.width {
                 let c = img.pixels[(y * img.width + x) as usize];
                 if c != 0 {
                     p.set(
                         x as i32 + img.offset[0] as i32 + w / 2,
-                        y as i32 + img.offset[1] as i32 + h / 2 + 12,
+                        y as i32 + img.offset[1] as i32 + cy,
                         if shadow { palette::SHADOW } else { c },
                     );
                 }
@@ -458,7 +463,7 @@ enum SceneObj {
         cx: f32,
         cy: f32,
         id: &'static str,
-        pose: usize,
+        facing: usize,
         color: &'static str,
     },
     Tree {
@@ -488,6 +493,58 @@ impl SceneObj {
             SceneObj::Effect { cx, cy, .. } => cx + cy + 1.5,
         }
     }
+}
+
+/// Project the same primary mount as in a match, with the pose used
+/// to paint its owner. Only the four beam sources in these scenes fire.
+// spec: S-0313 claims 1-3 and 7, S-0105 claims 3-4 and 8
+fn beam_start(objs: &[SceneObj], name: &str) -> (i32, i32) {
+    let gun = rules::gun(name);
+    let tower = rules::side_buildings()
+        .into_iter()
+        .find(|(id, _, role)| id == name && *role == Role::Heavy)
+        .map(|(_, side, _)| rules::SIDES[side].2);
+    for obj in objs {
+        match *obj {
+            SceneObj::Building {
+                cx,
+                cy,
+                style,
+                role: Role::Heavy,
+                ..
+            } if tower == Some(style) => {
+                let (x, y) = Canvas::iso(cx, cy);
+                // The building's origin is 16 px above the scene point.
+                // Its emitter is over the centre of its one-cell foundation.
+                return (
+                    x,
+                    y - 16 + 15 - glasnost_render::projection::height_lift(gun[2]),
+                );
+            }
+            SceneObj::Vehicle {
+                cx,
+                cy,
+                id,
+                facing,
+                turret,
+                lift,
+                ..
+            } if id == name => {
+                let (x, y) = Canvas::iso(cx, cy);
+                let pose = voxel::vehicle_parts(
+                    facing,
+                    turret,
+                    units::turret_offset(id),
+                    voxel::ELEVATION_LEVEL,
+                    &VoxelQuirks::default(),
+                );
+                let [u, v, _] = pose.turret.apply(gun.map(voxel::vehicle_turret_shift));
+                return (x + u.round() as i32, y - lift - v.round() as i32);
+            }
+            _ => {}
+        }
+    }
+    panic!("missing beam source {name}");
 }
 
 fn draw_sorted_objects(canvas: &mut Canvas, mut objs: Vec<SceneObj>) {
@@ -525,22 +582,22 @@ fn draw_sorted_objects(canvas: &mut Canvas, mut objs: Vec<SceneObj>) {
                 color,
                 lift,
             } => {
-                let pic = render_voxel_sprite(id, facing, turret);
+                let pic = render_voxel_sprite(id, facing, turret, lift);
                 let pal = pal_for(color);
                 let (sx, sy) = Canvas::iso(cx, cy);
-                canvas.draw_picture(&pic, &pal, sx, sy - 12 - lift, 1.0);
+                canvas.draw_picture(&pic, &pal, sx, sy, 1.0);
             }
             SceneObj::Infantry {
                 cx,
                 cy,
                 id,
-                pose,
+                facing,
                 color,
             } => {
-                let poses = infantry::look(id);
+                let pic = infantry::standing(id, facing);
                 let pal = pal_for(color);
                 let (sx, sy) = Canvas::iso(cx, cy);
-                canvas.draw_picture(&poses[pose % poses.len()], &pal, sx, sy - 10, 1.0);
+                canvas.draw_picture(&pic, &pal, sx, sy, 1.0);
             }
             SceneObj::Tree {
                 cx,
@@ -709,8 +766,8 @@ fn scene_temperate_clash() -> (u32, u32, Vec<u8>) {
             cx: 9.8,
             cy: 20.0,
             id: "MEGLEAN",
-            facing: 0x2000,
-            turret: 0x2000,
+            facing: 0xA000,
+            turret: 0xA000,
             color: "Cobalt",
             lift: 0,
         },
@@ -719,7 +776,7 @@ fn scene_temperate_clash() -> (u32, u32, Vec<u8>) {
             cy: 17.0,
             id: "MEHALO",
             facing: 0x3800,
-            turret: 0x3800,
+            turret: 0x3000,
             color: "Cobalt",
             lift: 0,
         },
@@ -745,21 +802,21 @@ fn scene_temperate_clash() -> (u32, u32, Vec<u8>) {
             cx: 14.8,
             cy: 15.4,
             id: "MEAUREL",
-            pose: 2,
+            facing: 2,
             color: "Cobalt",
         },
         SceneObj::Infantry {
             cx: 15.6,
             cy: 16.0,
             id: "MEWARD",
-            pose: 2,
+            facing: 2,
             color: "Cobalt",
         },
         SceneObj::Infantry {
             cx: 15.2,
             cy: 16.6,
             id: "MEARC",
-            pose: 2,
+            facing: 2,
             color: "Cobalt",
         },
         // Kiln Combine forward outpost & armored assault (Scarlet, dry ground cy >= 9.5)
@@ -837,21 +894,21 @@ fn scene_temperate_clash() -> (u32, u32, Vec<u8>) {
             cx: 19.8,
             cy: 19.2,
             id: "KIFOREM",
-            pose: 6,
+            facing: 6,
             color: "Scarlet",
         },
         SceneObj::Infantry {
             cx: 20.8,
             cy: 19.8,
             id: "KISTOKE",
-            pose: 6,
+            facing: 6,
             color: "Scarlet",
         },
         SceneObj::Infantry {
             cx: 21.5,
             cy: 19.3,
             id: "KIBURN",
-            pose: 6,
+            facing: 6,
             color: "Scarlet",
         },
         // Scenic Temperate woods (all strictly on dry ground)
@@ -905,8 +962,8 @@ fn scene_temperate_clash() -> (u32, u32, Vec<u8>) {
         },
         // Combat explosions
         SceneObj::Effect {
-            cx: 19.0,
-            cy: 16.3,
+            cx: 19.8,
+            cy: 16.2,
             name: "ZAPL",
             frame: 2,
             alpha: 0.92,
@@ -921,22 +978,22 @@ fn scene_temperate_clash() -> (u32, u32, Vec<u8>) {
             lift: 16,
         },
     ];
+    let prism = beam_start(&objs, "MEHEVY");
+    let halo = beam_start(&objs, "MEHALO");
     draw_sorted_objects(&mut canvas, objs);
 
     // Prism Column cyan laser striking the lead Anvil
-    let prism = Canvas::iso(13.4, 14.8);
     let target = Canvas::iso(19.8, 16.2);
     canvas.draw_beam(
-        (prism.0 + 4, prism.1 - 74),
+        prism,
         (target.0 - 4, target.1 - 16),
         [0.85, 1.0, 1.0],
         [0.12, 0.85, 1.0],
     );
     // Halo Tank firing cyan beam
-    let halo = Canvas::iso(15.0, 17.0);
     let target2 = Canvas::iso(20.6, 14.0);
     canvas.draw_beam(
-        (halo.0 + 14, halo.1 - 24),
+        halo,
         (target2.0 - 4, target2.1 - 14),
         [0.85, 1.0, 1.0],
         [0.10, 0.78, 1.0],
@@ -1133,21 +1190,21 @@ fn scene_choir_urban() -> (u32, u32, Vec<u8>) {
             cx: 17.0,
             cy: 15.6,
             id: "VCCANTOR",
-            pose: 6,
+            facing: 6,
             color: "Leaf",
         },
         SceneObj::Infantry {
             cx: 17.8,
             cy: 16.2,
             id: "VCACOLY",
-            pose: 6,
+            facing: 6,
             color: "Leaf",
         },
         SceneObj::Infantry {
             cx: 16.3,
             cy: 16.4,
             id: "VCHOUND",
-            pose: 6,
+            facing: 6,
             color: "Leaf",
         },
         // Meridian & Kiln contenders on left
@@ -1182,14 +1239,14 @@ fn scene_choir_urban() -> (u32, u32, Vec<u8>) {
             cx: 13.5,
             cy: 16.0,
             id: "MEAEGIS",
-            pose: 2,
+            facing: 2,
             color: "Sky",
         },
         SceneObj::Infantry {
             cx: 12.6,
             cy: 15.4,
             id: "MEAEGIS",
-            pose: 2,
+            facing: 2,
             color: "Sky",
         },
         SceneObj::Tree {
@@ -1219,21 +1276,21 @@ fn scene_choir_urban() -> (u32, u32, Vec<u8>) {
             lift: 14,
         },
         SceneObj::Effect {
-            cx: 16.8,
-            cy: 15.6,
+            cx: 13.0,
+            cy: 18.4,
             name: "PSYRING",
             frame: 2,
             alpha: 0.85,
             lift: 22,
         },
     ];
+    let screamer = beam_start(&objs, "VCHEVY");
     draw_sorted_objects(&mut canvas, objs);
 
     // Acid/electric arc from Choir Screamer tower
-    let screamer = Canvas::iso(21.8, 15.2);
     let target = Canvas::iso(11.8, 16.5);
     canvas.draw_beam(
-        (screamer.0 - 4, screamer.1 - 70),
+        screamer,
         (target.0 + 6, target.1 - 14),
         [0.85, 1.0, 0.72],
         [0.24, 0.92, 0.35],
@@ -1281,6 +1338,7 @@ fn scene_naval_coastal() -> (u32, u32, Vec<u8>) {
         (21.2, 15.0, 34.0, 16.0),
         (18.6, 19.6, 44.0, 21.0),
         (21.2, 17.8, 36.0, 17.0),
+        (22.6, 12.6, 30.0, 14.0),
         (14.8, 21.0, 30.0, 14.0),
     ] {
         let (sx, sy) = Canvas::iso(cx, cy);
@@ -1338,8 +1396,8 @@ fn scene_naval_coastal() -> (u32, u32, Vec<u8>) {
             cx: 7.4,
             cy: 6.6,
             id: "KIHAUL",
-            facing: 0x3800,
-            turret: 0x3800,
+            facing: 0,
+            turret: 0,
             color: "Tangerine",
             lift: 0,
         },
@@ -1519,12 +1577,12 @@ fn scene_naval_coastal() -> (u32, u32, Vec<u8>) {
             lift: 44,
         },
     ];
+    let spire = beam_start(&objs, "MESPIRE");
     draw_sorted_objects(&mut canvas, objs);
 
-    let spire = Canvas::iso(18.6, 19.6);
     let dread = Canvas::iso(17.2, 17.2);
     canvas.draw_beam(
-        (spire.0 - 4, spire.1 - 56),
+        spire,
         (dread.0 + 4, dread.1 - 14),
         [0.85, 1.0, 1.0],
         [0.12, 0.85, 1.0],

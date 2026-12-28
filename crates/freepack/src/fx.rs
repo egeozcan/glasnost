@@ -964,7 +964,9 @@ fn foam(r: f32, frames: usize) -> Vec<Picture> {
 
 /// Water thrown up.
 fn splash(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
-    let s = (r * 3.0) as i32 / 2 * 2;
+    // The column of foam reaches higher than the surrounding ripples.
+    let w = (r * 3.0) as i32 / 2 * 2;
+    let h = (r * 2.0).ceil() as i32 * 2;
     let drops = splat(r, frames, seed);
     (0..frames)
         .map(|f| {
@@ -986,13 +988,13 @@ fn splash(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                 })
                 .collect();
             let foam = billow(
-                (s, s),
+                (w, h),
                 &heap,
                 (Ramp::Snow, Ramp::Snow),
                 ((t - 0.5) * 2.0).max(0.0),
                 seed,
             );
-            let mut p = paint(s, s, |x, y| {
+            let mut p = paint(w, h, |x, y| {
                 let d = (x * x + 4.0 * y * y).sqrt();
                 let e = 1.0 - (d - r * (0.4 + 0.9 * t)).abs() / (2.6 * (1.0 - t) + 0.4);
                 let grain = noise(
@@ -1003,22 +1005,15 @@ fn splash(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                 (e > (0.25 + 0.6 * t) * grain)
                     .then_some(Dot::Tone(Ramp::Water, 0.72 + 0.26 * e - 0.3 * t))
             });
-            for y in 0..s {
-                for x in 0..s {
-                    let c = foam.get(x, y);
-                    if c != 0 {
-                        p.set(x, y, c);
-                    }
-                }
-            }
+            p.paste(&foam, 0, 0);
             let o = &drops[f];
             for y in 0..o.h {
                 for x in 0..o.w {
                     let c = o.get(x, y);
                     if c != 0 {
                         p.set(
-                            x + (s - o.w) / 2,
-                            y + (s - o.h) / 2,
+                            x + (w - o.w) / 2,
+                            y + (h - o.h) / 2,
                             c.max(Ramp::Water.at(10)),
                         );
                     }
@@ -1701,9 +1696,13 @@ fn debris(kind: i32) -> Vec<Picture> {
 
 /// A death: a figure and what happens to it.
 fn death(kind: &str) -> Vec<Picture> {
-    let lens = Lens::centred(64, 104);
+    // Leave room for the outstretched gun as the figure turns.
+    let lens = Lens::centred(96, 112);
+    // Effects follow the figure, whose feet are at the canvas centre.
+    let on_body = |height| lens.spot(V(0.0, 0.0, height));
     let one = |t: f32, facing: usize, seed: i32| {
         let p = lens.body(&infantry::victim(kind, t, facing));
+        let melt_line = on_body(0.96 * (1.0 - t)).1;
         let (w, h) = (p.w, p.h);
         let mut out = Picture::new(w, h);
         for y in 0..h {
@@ -1726,7 +1725,7 @@ fn death(kind: &str) -> Vec<Picture> {
                     } else {
                         Dot::Tone(Ramp::Grey, 0.28 + 0.75 * lit)
                     }),
-                    "MELTMAN" if c != 0 => (fy > -26.0 + 26.0 * t).then_some(Dot::Tone(
+                    "MELTMAN" if c != 0 => (y as f32 >= melt_line).then_some(Dot::Tone(
                         if n < t * 1.6 { Ramp::Grass } else { Ramp::Leaf },
                         0.46 + 0.90 * lit,
                     )),
@@ -1762,6 +1761,7 @@ fn death(kind: &str) -> Vec<Picture> {
     if kind == "BURNMAN" {
         // spec: S-0615 F1 (eight cycles, stored counter-clockwise from north-west)
         let flames = fire(8.5, 30.0, 6, 31);
+        let (cx, cy) = on_body(0.36);
         let mut v = Vec::new();
         for cycle in 0..8 {
             for (f, o) in flames.iter().enumerate() {
@@ -1769,7 +1769,11 @@ fn death(kind: &str) -> Vec<Picture> {
                 for y in 0..o.h {
                     for x in 0..o.w {
                         if o.get(x, y) != 0 && noise(x / 3, (y + f as i32 * 5) / 3, 3) < 0.62 {
-                            p.set(x + 28 - o.w / 2, y + 28 - o.h / 2, o.get(x, y));
+                            p.set(
+                                x + cx as i32 - o.w / 2,
+                                y + cy as i32 - o.h / 2,
+                                o.get(x, y),
+                            );
                         }
                     }
                 }
@@ -1789,13 +1793,14 @@ fn death(kind: &str) -> Vec<Picture> {
         })
         .collect();
     if kind == "SHOCKED" {
+        let (x, y) = on_body(0.52);
         for (f, p) in v.iter_mut().enumerate().take(13) {
             for k in 0..3 {
                 let a = noise(f as i32, k, 5) * TAU;
                 crook(
                     p,
-                    (28.0, 24.0),
-                    (28.0 + a.cos() * 20.0, 24.0 + a.sin() * 18.0),
+                    (x, y),
+                    (x + a.cos() * 20.0, y + a.sin() * 18.0),
                     9.0,
                     f as i32 * 5 + k,
                     8,
@@ -1807,11 +1812,13 @@ fn death(kind: &str) -> Vec<Picture> {
     if kind == "PSYMAN" {
         for (f, p) in v.iter_mut().enumerate() {
             let r = 4.0 + f as f32;
+            let t = f as f32 / (n - 1) as f32;
+            let (x, y) = on_body(0.53 + infantry::victim_lift(t));
             for i in 0..24 {
                 let a = i as f32 / 24.0 * TAU + f as f32 * 0.4;
                 p.set(
-                    (28.0 + a.cos() * r) as i32,
-                    (30.0 - f as f32 + a.sin() * r * 0.4) as i32,
+                    (x + a.cos() * r) as i32,
+                    (y + a.sin() * r * 0.4) as i32,
                     LAMPS + 6,
                 );
             }
@@ -1956,13 +1963,16 @@ fn prize(kind: &str) -> Model {
 fn gift(kind: &str) -> Vec<Picture> {
     let frames = 18;
     let m = prize(kind);
+    // spec: S-0520 claim 11 (the prize appears 200 leptons above
+    // the crate), S-0101 F2 (project back down to the ground).
+    let ground = glasnost_render::projection::height_lift(200) as f32;
     (0..frames)
         .map(|f| {
             let t = f as f32 / frames as f32;
             let lift = 26.0 * t;
             // A ring of light runs out over the ground under it.
-            let mut out = paint(48, 90, |x, y| {
-                let d = ((x / 20.0).powi(2) + ((y - 16.0) / 9.0).powi(2)).sqrt();
+            let mut out = paint(56, 100, |x, y| {
+                let d = ((x / 20.0).powi(2) + ((y - ground) / 9.0).powi(2)).sqrt();
                 let wide = 0.25 + 0.75 * (1.0 - (1.0 - t).powi(3));
                 let v = 1.0 - (d - wide).abs() * 7.0;
                 let v = v * (1.0 - t / 0.7) + 0.5 * (noise(x as i32 + 60, y as i32 + 60, 77) - 0.5);
@@ -1970,14 +1980,7 @@ fn gift(kind: &str) -> Vec<Picture> {
             });
             let small = 1.0 - ((t - 0.75) * 3.6).max(0.0);
             let p = lump(&m.yaw(TAU * t + 0.6).scale(small), 40, 40, 1.0);
-            for y in 0..40 {
-                for x in 0..40 {
-                    let c = p.get(x, y);
-                    if c != 0 {
-                        out.set(x + 4, y + 22 - lift as i32, c);
-                    }
-                }
-            }
+            out.paste(&p, (out.w - p.w) / 2, (out.h - p.h) / 2 - 3 - lift as i32);
             out
         })
         .collect()
@@ -2068,7 +2071,7 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "FLASHG" => flash(12.0, 3, Ramp::Grass, 6, 1),
         "COIL" => plasma(13.0, 6, (Ramp::Grass, Ramp::Concrete, 6), 37),
         "VENT" => over(flash(17.0, 4, Ramp::Grass, 6, 43), &drip(4)),
-        "CHOMP" => drip(4),
+        "CHOMP" => over(drip(4), &flash(8.0, 2, Ramp::Grass, 6, 71)),
         "CHIME" => weapons::chime(17.0, 5, 6.0),
         "RELEASE" => smoke(7.0, 4, Ramp::Steel, 0.65, 20),
         "DRIP" => drip(6),
@@ -2118,12 +2121,14 @@ pub fn frames(name: &str) -> Vec<Picture> {
                 let a = (f as f32 / 8.0 * TAU).sin() * 0.05;
                 let mut m = Model::new();
                 let sail = [soft(0.40, 0.38, 0.27), soft(0.33, 0.32, 0.24)];
-                let load = V(0.0, 0.0, 0.22);
+                // Clear raised hands and helmets. The two sets of lines
+                // meet the harness at the shoulders.
+                let crown = V(a, -a, 0.80);
                 // Sixteen gores of drab silk, bellied between the cords, and the
                 // owner's mark on two of them.
                 for i in 0..16 {
                     let d = |k: f32, r: f32, z: f32| {
-                        V(r, 0.0, z).yaw((i as f32 + k) * TAU / 16.0) + V(a, -a, 0.0)
+                        V(r, 0.0, z).yaw((i as f32 + k) * TAU / 16.0) + crown
                     };
                     let line = [
                         d(0.5, 0.05, 1.42),
@@ -2143,11 +2148,19 @@ pub fn frames(name: &str) -> Vec<Picture> {
                         },
                     );
                     if i % 2 == 0 {
-                        m.rod(d(0.0, 0.54, 0.99), load, 0.013, soft(0.60, 0.58, 0.50));
+                        let rim = d(0.0, 0.54, 0.99);
+                        let side = if rim.0 > rim.1 { 0.09 } else { -0.09 };
+                        let load = V(side, -side, 0.50);
+                        m.rod(rim, load, 0.013, soft(0.60, 0.58, 0.50));
                     }
                 }
-                m.rod(V(a, -a, 1.43), V(a, -a, 1.47), 0.07, DARK);
-                lump(&m, 72, 140, 1.0)
+                m.rod(
+                    crown + V(0.0, 0.0, 1.43),
+                    crown + V(0.0, 0.0, 1.47),
+                    0.07,
+                    DARK,
+                );
+                lump(&m, 72, 192, 1.0)
             })
             .collect(),
         "PSYLINK" => (0..12)

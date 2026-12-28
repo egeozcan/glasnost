@@ -15,6 +15,7 @@ use glasnost_vfs::theater::Theater;
 use glasnost_vfs::{GameOptions, MountOptions, PickedFile, Vfs};
 
 mod feedback;
+mod placement;
 mod strikes;
 mod support;
 

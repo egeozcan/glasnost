@@ -190,6 +190,16 @@ pub fn turret_offset(id: &str) -> i32 {
     }
 }
 
+/// Assemble a gun post for a still picture. The pedestal starts at the
+/// top corner of the cell and the turntable sits over its centre.
+// spec: S-0105 (turret anchor), S-0313 claim 8
+pub(crate) fn mount_gun(base: &mut Model, id: &str, bearing: f32) {
+    let gun = craft(id).whole().yaw(bearing);
+    let deck = base.bounds().map_or(0.0, |b| b.1.2);
+    let foot = gun.bounds().map_or(0.0, |b| b.0.2);
+    base.add(&gun.at(V(0.5, 0.5, deck - foot - 0.05)));
+}
+
 /// Every id [`craft`] knows.
 pub const IDS: [&str; 41] = [
     "MEFOUND", "MEGLEAN", "MESKIFF", "MEHALO", "MEVIGIL", "MELENS", "MEBARGE", "MEKEEL", "MESPIRE",
@@ -2234,9 +2244,14 @@ fn kiln(id: &str) -> Craft {
                 hub(&mut t, V(0.107, 0.295 * s, 0.449), s, 0.069);
             }
             t.slab(V(-0.455, -0.20, 0.49), V(0.10, 0.40, 0.035), CANVAS);
-            hatch(&mut t, V(-0.12, 0.13, 0.565), 0.090, PLATE);
-            t.rod(V(-0.14, -0.13, 0.56), V(-0.14, -0.13, 0.62), 0.075, IRON);
-            gun(&mut t, V(-0.12, -0.13, 0.64), X, 0.24, 0.016);
+            // The interceptor rack fires once from each side of the roof.
+            for s in SIDES {
+                let rail = |x| V(x, 0.13 * s, 0.64);
+                t.rod(V(-0.14, 0.13 * s, 0.56), rail(-0.14), 0.075, IRON);
+                t.rod(rail(-0.21), rail(0.10), 0.055, BARREL);
+                t.rod(rail(0.06), rail(0.12), 0.061, FORGED);
+                t.rod(rail(0.12), rail(0.123), 0.044, PIT);
+            }
             whip(&mut t, V(-0.30, 0.22, 0.52), 0.36);
             let mut b = Model::new();
             block(&mut b, V(0.24, 0.0, 0.39), V(0.14, 0.44, 0.14), PLATE);

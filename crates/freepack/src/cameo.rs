@@ -3633,12 +3633,8 @@ fn stage_job(id: &str, job: &Job) -> Option<(Star, Shot, &'static str)> {
             let mut deck = 0.0;
             if let Some(g) = gun {
                 // It turns its muzzle past the camera's shoulder.
-                let gun = units::craft(&g).whole().yaw(shot.bearing - 0.50);
                 deck = m.bounds().map_or(0.0, |b| b.1.2);
-                let z = |m: &Model, top: bool| {
-                    m.bounds().map_or(0.0, |b| if top { b.1.2 } else { b.0.2 })
-                };
-                m.add(&gun.at(V(0.0, 0.0, z(&m, true) - z(&gun, false) - 0.05)));
+                units::mount_gun(&mut m, &g, shot.bearing - 0.50);
                 shot.blasts = vec![(1.02, 0.20, 0.16, 0.3)];
             }
             // Pads, pits and harbours show what they are for.

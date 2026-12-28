@@ -89,6 +89,75 @@ fn mounts(r: &SimRules) -> Vec<Mount<'_>> {
     list
 }
 
+/// A successful hit alone cannot tell us whether the shot left the gun.
+/// Place the unit facing east, as in the assembled model, and check both
+/// sides of a burst in three dimensions, even when the hull would hide a gap.
+// spec: S-0313 claims 1-3 (pivot, lateral sign), S-0105 claims 6, 42 (elevation, banking)
+#[test]
+fn shots_start_on_their_models() {
+    use glasnost_freepack::{solid::V, units};
+    use glasnost_render::voxel;
+    use glasnost_sim::combat::position::fire_point;
+
+    let base = arena();
+    let rules = rules::rules_ini();
+    for m in mounts(base.rules()) {
+        if !matches!(m.kind, Kind::Vehicle | Kind::Aircraft) {
+            continue;
+        }
+        let craft = units::craft(m.unit);
+        // The assembled model already includes the barrel's pitch.
+        let slot = m.slot.unwrap();
+        let model = if let (0, Some(barrel)) = (slot, &craft.barrel) {
+            assert_eq!(
+                rules::value(&rules, m.unit, "FireAngle").as_deref(),
+                Some("0"),
+                "{}",
+                m.unit
+            );
+            barrel.mirror_y()
+        } else if let Some(turret) = &craft.turret {
+            turret.mirror_y()
+        } else {
+            craft.whole()
+        };
+        let balls = model.balls();
+        let mut world = base.clone();
+        let id = m.place(&mut world);
+        let p = world.obj(id).unwrap().pos;
+        let weapon = world.rules().combat.weapon(m.weapon);
+        for shot in 0..weapon.burst.clamp(1, 2) {
+            let q = fire_point(&world, id, slot, shot);
+            let at = V((q.x - p.x) as f32, (q.y - p.y) as f32, (q.z - p.z) as f32);
+            // Allow rounding to whole leptons. A bomb releases just below
+            // the two racks, within two pixels of them.
+            let r = if m.unit == "KIBOMB" { 12.0 } else { 1.0 };
+            let offsets = [-r, 0.0, r];
+            let touches = offsets.iter().any(|&x| {
+                offsets.iter().any(|&y| {
+                    offsets.iter().any(|&z| {
+                        model
+                            .sample(&balls, (at + V(x, y, z)).times(1.0 / 256.0))
+                            .is_some()
+                    })
+                })
+            });
+            assert!(touches, "{} {} round {shot} at {at:?}", m.unit, weapon.name);
+            if m.kind == Kind::Aircraft {
+                // Pitch and bank tilt the plane but leave its weapon offsets
+                // level. Keep the two within about two pixels in a turn.
+                for turn in [-1, 0, 1] {
+                    let pose = support::flight(&rules, m.unit, turn);
+                    let tilt = voxel::flying_body_local(16384, &pose, &Default::default());
+                    let [x, y, z] = tilt.apply([at.0, -at.1, at.2]);
+                    let gap = (at - V(x, -y, z)).len();
+                    assert!(gap < 14.0, "{} turn {turn} misses by {gap} leptons", m.unit);
+                }
+            }
+        }
+    }
+}
+
 /// Expected roles, independent of the projectile flags being tested.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {

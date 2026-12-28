@@ -2531,6 +2531,91 @@ impl Civil {
         }
     }
 
+    /// Where the occupants fire from, in pixels from the top corner of
+    /// the foundation. The barn and warehouse have doors instead of windows.
+    // spec: S-0313 claim 6, F3 (garrison muzzle points)
+    pub(crate) fn firing_points(self) -> Vec<(i32, i32)> {
+        match self {
+            Civil::Cottage => vec![(-14, 1), (9, 5), (-7, 4), (16, 1)],
+            Civil::Flats => vec![
+                (7, -13),
+                (-28, 1),
+                (20, 4),
+                (-11, -23),
+                (-35, 7),
+                (40, -5),
+                (-9, 16),
+                (14, 15),
+            ],
+            Civil::Tower => vec![
+                (-12, -21),
+                (12, -21),
+                (-22, -9),
+                (22, -9),
+                (-6, -7),
+                (6, -7),
+                (-17, -31),
+                (17, -31),
+                (-28, 12),
+                (28, 12),
+            ],
+            Civil::Terrace => vec![
+                (-16, -4),
+                (9, -18),
+                (27, 8),
+                (-25, 4),
+                (-7, -23),
+                (20, 11),
+                (8, 6),
+                (-19, 28),
+            ],
+            Civil::Rotunda => vec![
+                (-11, -5),
+                (11, -5),
+                (-21, -10),
+                (21, -10),
+                (-5, -13),
+                (5, -28),
+                (-18, -21),
+                (18, -21),
+                (-15, 2),
+                (12, 4),
+            ],
+            Civil::Farm => vec![(-16, 10), (-9, 23), (-7, 16), (-18, 17), (-14, 22)],
+            Civil::Ruin => vec![(-24, 6), (12, 14), (23, 16), (-12, 9), (-35, 21), (0, -8)],
+            Civil::Shop => vec![(-17, -14), (14, -8), (-34, 11), (33, -8), (-4, -7), (21, 7)],
+            Civil::Hotel => vec![
+                (-27, -7),
+                (27, -7),
+                (-11, -9),
+                (11, -9),
+                (-34, 8),
+                (34, 8),
+                (-6, -17),
+                (6, -17),
+            ],
+            // The ticket windows under the marquee.
+            Civil::Cinema => vec![(4, 37), (20, 29), (12, 33), (8, 35), (24, 27), (16, 31)],
+            Civil::Store => vec![
+                (18, 20),
+                (32, 12),
+                (2, 28),
+                (14, 24),
+                (36, 16),
+                (20, 28),
+                (-1, 32),
+                (31, 24),
+            ],
+            Civil::Twin(k) => TWINS[usize::from(k)]
+                .0
+                .firing_points()
+                .into_iter()
+                .map(|(x, y)| (-x, y))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Its model; `t` is the phase of its moving parts.
     pub fn model(self, t: f32) -> Model {
         if let Civil::Twin(k) = self {

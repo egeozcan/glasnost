@@ -24,6 +24,15 @@ pub(super) fn muzzle(name: &str, facing: u8) -> Vec<Picture> {
         .map(|f| {
             let t = f as f32 / frames as f32;
             let mut puffs = Vec::new();
+            // A brief corona around the end of the lance or carbine
+            // keeps the jet joined to the barrel between drawn facings.
+            if f == 0 && matches!(name, "IONJET" | "SAPJET") {
+                puffs.push(Puff {
+                    at: V(0.0, 0.0, 0.0),
+                    r: width * 1.8,
+                    heat: 1.0,
+                });
+            }
             for i in 0..5 {
                 let q = |k| noise(i, k, seed);
                 let angle = if i == 0 {
@@ -237,7 +246,7 @@ pub(super) fn trail(hot: Ramp, smoke: bool, seed: i32) -> Vec<Picture> {
     (0..6)
         .map(|f| {
             let t = f as f32 / 6.0;
-            let mut p = paint(24, 24, |x, y| {
+            let mut p = paint(28, 36, |x, y| {
                 let d = (x * x + (y + 5.0 * t).powi(2)).sqrt();
                 let turbulence = wisps(x + 10.0, y + 3.0 * t, 2.7, seed);
                 if smoke && d < (3.4 + 5.0 * t) * (0.5 + turbulence) {
@@ -253,8 +262,8 @@ pub(super) fn trail(hot: Ramp, smoke: bool, seed: i32) -> Vec<Picture> {
             for i in 0..5 {
                 let q = |k| noise(i, k, seed);
                 let fall = if smoke { -3.0 * t } else { 5.0 * t * t };
-                let x = (12.0 + (q(1) - 0.5) * (5.0 + 12.0 * t)) as i32;
-                let y = (12.0 + (q(2) - 0.5) * (6.0 + 8.0 * t) + fall) as i32;
+                let x = (p.w as f32 * 0.5 + (q(1) - 0.5) * (5.0 + 12.0 * t)) as i32;
+                let y = (p.h as f32 * 0.5 + (q(2) - 0.5) * (6.0 + 8.0 * t) + fall) as i32;
                 let ink = index(Dot::Ray(hot, 0.93 - 0.64 * t - 0.19 * q(3)), x, y);
                 p.set(x, y, ink);
                 if q(4) > t {

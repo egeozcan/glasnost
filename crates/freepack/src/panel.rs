@@ -754,13 +754,23 @@ fn gather() -> Vec<u8> {
             (0..15).map(move |f| (q, f))
         })
         .map(|(q, f)| {
-            let a = q as f32 * PI / 4.0 - 0.75 * PI;
+            // Facing 0 is map north (−y), one eighth-turn clockwise
+            // from straight up on the screen. The lens projects it.
+            let a = q as f32 * PI / 4.0 - PI / 2.0;
+            // The brushes, teeth and nozzle meet the ground about 0.82
+            // cells forward. F8 already moves the canvas towards them.
+            let intake = 0.82 - 30.0 / 256.0;
             let mut m = Model::new();
             for i in 0..16 {
                 let t = (f as f32 / 15.0 + i as f32 / 16.0).fract();
-                let side = (noise(i, 1, 5) - 0.5) * 0.8 * (1.0 - t);
-                let at = V(0.95 - 0.45 * t, side, 0.06 + 0.45 * t * (1.6 - t)).yaw(a);
-                let k = 0.045 * (1.2 - t);
+                let left = 1.0 - t;
+                let side = (noise(i, 1, 5) - 0.5) * 0.85 * left;
+                // A few bright chips kick up above the far side of the
+                // hull. Both arcs flatten out as they reach the intake.
+                let kick = if i % 3 == 0 { 2.05 } else { 0.25 };
+                let height = 0.03 + 0.05 * t + kick * t * left * left;
+                let at = V(intake + 0.46 * left, side, height).yaw(a);
+                let k = 0.050 - 0.030 * t;
                 m.ball(
                     at,
                     V(k, k, k),

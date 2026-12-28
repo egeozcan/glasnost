@@ -78,6 +78,8 @@ struct Pose {
     stride: f32,
     /// Knee bend that lowers the body.
     crouch: f32,
+    /// Weight on the rear knee while firing from the ground.
+    kneel: f32,
     /// Turn of the upper body.
     twist: f32,
     /// Height above the ground.
@@ -92,6 +94,7 @@ const STAND: Pose = Pose {
     pitch: 0.02,
     stride: 0.30,
     crouch: 0.05,
+    kneel: 0.0,
     twist: 0.10,
     lift: 0.0,
     arms: Arms::Carry,
@@ -126,6 +129,19 @@ impl Rig<'_> {
         let back = V(-0.45 * s, 0.0, 0.10 * s.abs() + self.pose.lift);
         let lean = |q: V, (s, c): (f32, f32)| V(q.0 * c + q.2 * s, q.1, q.2 * c - q.0 * s);
         let prop = self.prone() * PROP;
+        if self.pose.kneel > 0.0 {
+            // Pull one foot forward along the ground. Pivot only the
+            // chest, so the trailing boot stays down through the rise.
+            let rise = self.pose.kneel;
+            let hip = 0.46 * k - 0.13;
+            q.2 -= 0.13 * (1.0 - (v.2 - 0.46).abs() / 0.24).max(0.0);
+            let low = |z| 0.10 + rise * (z - 0.10);
+            if v.2 <= 0.46 {
+                return V((v.2 - 0.46) * (1.0 - rise) + q.0 * rise, q.1, low(q.2));
+            }
+            return V(0.0, 0.0, low(hip))
+                + lean(q - V(0.0, 0.0, hip), (self.pose.pitch - prop).sin_cos());
+        }
         if prop > 0.0 && v.2 > 0.46 {
             // Who aims from the ground props the chest up on the elbows.
             let waist = V(0.0, 0.0, 0.46 * k);
@@ -138,6 +154,9 @@ impl Rig<'_> {
 
     /// How far down the body is, 0 to 1.
     fn down(&self) -> f32 {
+        if self.pose.kneel > 0.0 {
+            return 1.0 - self.pose.kneel;
+        }
         ((self.pose.pitch.abs() - 0.95) / 0.45).clamp(0.0, 1.0)
     }
 
@@ -231,19 +250,29 @@ impl Rig<'_> {
             let u = self.pose.stride * s;
             // On the ground they fall apart, one drawn up.
             let l = self.limp();
-            let up = if s > 0.0 { l } else { 0.0 };
             let u = u * (1.0 - l);
             let hip = V(0.0, 0.088 * s, 0.46);
-            let knee = V(
-                u * 0.19 + 0.05 * (1.0 - l),
-                (0.109 + 0.09 * l + 0.10 * up) * s,
-                0.25 + 0.07 * up,
-            );
-            let foot = V(
-                u * 0.33 + 0.041 * s * (1.0 - u.abs()) * (1.0 - l),
-                (0.133 + 0.13 * l - 0.03 * up) * s,
-                0.05 + 0.08 * (-u - 0.35).max(0.0) + 0.07 * up,
-            );
+            let (knee, foot) = if self.pose.kneel > 0.0 {
+                let (x, z) = if s > 0.0 {
+                    (0.25, 0.31)
+                } else {
+                    (-0.08, 0.075)
+                };
+                (V(x, 0.14 * s, z), V(0.34 * s, 0.16 * s, 0.05))
+            } else {
+                let up = if s > 0.0 { l } else { 0.0 };
+                let knee = V(
+                    u * 0.19 + 0.05 * (1.0 - l),
+                    (0.109 + 0.09 * l + 0.10 * up) * s,
+                    0.25 + 0.07 * up,
+                );
+                let foot = V(
+                    u * 0.33 + 0.041 * s * (1.0 - u.abs()) * (1.0 - l),
+                    (0.133 + 0.13 * l - 0.03 * up) * s,
+                    0.05 + 0.08 * (-u - 0.35).max(0.0) + 0.07 * up,
+                );
+                (knee, foot)
+            };
             // The hind leg lies in shade, so that the two stay apart.
             let near = 1.28 + 0.23 * u;
             let (m, b) = (m.dim(near), b.dim(1.22 * near));
@@ -1556,6 +1585,17 @@ fn hound(m: &mut Model, pose: Pose) {
     }
 }
 
+/// Equipment reaches highest at rest, at discharge or when raised
+/// overhead, depending on how the figure carries it.
+// spec: S-0601 claim 18 (one ring height for all poses)
+pub(crate) fn ring_poses(id: &str) -> [Model; 3] {
+    let raised = Pose {
+        arms: Arms::Up(0.0),
+        ..STAND
+    };
+    [STAND, firing(DISCHARGE, false), raised].map(|pose| figure(id, pose).scale(height(id)))
+}
+
 /// How tall a figure stands, in cells.
 fn height(id: &str) -> f32 {
     match id {
@@ -1597,6 +1637,11 @@ fn manner(id: &str, key: &str, t: f32, pose: Pose) -> Pose {
     let a = t * std::f32::consts::TAU;
     let rise = (t * std::f32::consts::PI).sin();
     match (&id[..2], key) {
+        // Civilians have both hands free for the suspension lines.
+        ("CV", "Paradrop") => Pose {
+            arms: Arms::Up(0.0),
+            ..pose
+        },
         // Raise the weapon and look along it.
         ("ME", "Idle2") => Pose {
             arms: Arms::Aim(0.0),
@@ -1684,37 +1729,67 @@ fn manner(id: &str, key: &str, t: f32, pose: Pose) -> Pose {
     }
 }
 
+// Both stances share a muzzle. Brace on one knee for the discharge
+// and return to the elbows as the recoil subsides.
+// spec: S-0107 claim 11 (shot stage), S-0313 claims 1-3 (one FLH per slot)
+pub(crate) const FIRE_FRAME: usize = 2;
+const FIRE_RISE: [f32; 6] = [0.20, 0.65, 1.0, 0.90, 0.53, 0.16];
+const DISCHARGE: f32 = FIRE_FRAME as f32 / FIRE_RISE.len() as f32;
+
+fn firing(t: f32, prone: bool) -> Pose {
+    let stage = (t * FIRE_RISE.len() as f32).round() as usize;
+    let recoil = if stage >= FIRE_FRAME { 1.0 - t } else { 0.0 };
+    let pitch = 0.09 - 0.12 * recoil;
+    let rise = if prone { FIRE_RISE[stage] } else { 1.0 };
+    Pose {
+        arms: Arms::Aim(0.10 * recoil),
+        crouch: 0.22,
+        stride: 0.55,
+        pitch: pitch * rise + LIE * (1.0 - rise),
+        kneel: if prone { rise } else { 0.0 },
+        twist: 0.16,
+        flash: stage == FIRE_FRAME,
+        ..STAND
+    }
+}
+
+// A shot can still be due while changing stance. Hold the weapon on
+// target through that stage, without painting a flash into a move.
+// spec: S-0107 claims 6, 8, 11 (uninterruptible kinds, completion after firing)
+const CHANGE_STAGES: usize = FIRE_FRAME + 1;
+
+fn change_stance(t: f32, down: bool) -> Pose {
+    let stage = (t * CHANGE_STAGES as f32).round() as usize;
+    if stage == FIRE_FRAME {
+        return Pose {
+            flash: false,
+            ..firing(DISCHARGE, down)
+        };
+    }
+    if down {
+        Pose {
+            pitch: 0.08 + 0.25 * t,
+            crouch: 0.28 + 0.8 * t,
+            arms: Arms::Aim(0.0),
+            ..STAND
+        }
+    } else {
+        firing(stage as f32 / FIRE_RISE.len() as f32, true)
+    }
+}
+
 /// The blocks in file order.
 const BLOCKS: [Block; 16] = [
     ("Ready", 1, true, |_| STAND),
     ("Walk", 8, true, walk),
-    ("FireUp", 6, true, |t| Pose {
-        arms: Arms::Aim(0.10 * (1.0 - t) * f32::from(u8::from(t > 0.1))),
-        // One foot ahead, the weight behind the shot.
-        crouch: 0.22,
-        stride: 0.55,
-        pitch: 0.09 - 0.12 * (1.0 - t) * f32::from(u8::from(t > 0.1)),
-        twist: 0.16,
-        flash: t < 0.34,
-        ..STAND
-    }),
+    ("FireUp", FIRE_RISE.len(), true, |t| firing(t, false)),
     ("Prone", 1, true, |_| Pose {
         pitch: LIE,
         arms: Arms::Aim(0.0),
         ..STAND
     }),
-    ("Down", 2, true, |t| Pose {
-        pitch: 0.5 + 1.2 * t,
-        crouch: 0.6,
-        arms: Arms::Aim(0.0),
-        ..STAND
-    }),
-    ("Up", 2, true, |t| Pose {
-        pitch: 1.1 - 1.2 * t,
-        crouch: 0.6,
-        arms: Arms::Aim(0.0),
-        ..STAND
-    }),
+    ("Down", CHANGE_STAGES, true, |t| change_stance(t, true)),
+    ("Up", CHANGE_STAGES, true, |t| change_stance(t, false)),
     ("Crawl", 6, true, |t| Pose {
         pitch: LIE,
         stride: 0.8 * (t * std::f32::consts::TAU).sin(),
@@ -1722,12 +1797,7 @@ const BLOCKS: [Block; 16] = [
         arms: Arms::Aim(0.0),
         ..STAND
     }),
-    ("FireProne", 6, true, |t| Pose {
-        pitch: LIE,
-        arms: Arms::Aim(0.08 * (1.0 - t) * f32::from(u8::from(t > 0.1))),
-        flash: t < 0.34,
-        ..STAND
-    }),
+    ("FireProne", FIRE_RISE.len(), true, |t| firing(t, true)),
     ("Idle1", 12, false, |t| Pose {
         twist: 0.7 * (t * std::f32::consts::TAU).sin(),
         ..STAND
@@ -1765,9 +1835,11 @@ const BLOCKS: [Block; 16] = [
         lift: 0.10 * (t * std::f32::consts::TAU).sin().max(0.0),
         ..STAND
     }),
+    // Keep the weapon across the body and clear of the silk.
     ("Paradrop", 1, false, |_| Pose {
-        arms: Arms::Up(0.0),
-        stride: 0.3,
+        crouch: 0.20,
+        pitch: 0.09,
+        stride: 0.58,
         ..STAND
     }),
     ("Panic", 6, true, |t| Pose {
@@ -1816,8 +1888,10 @@ pub fn sequence() -> Vec<(String, String)> {
     out
 }
 
-const W: i32 = 120;
-const H: i32 = 96;
+// Leave space for the raised lance, the hammer and their shadows.
+// The sprite writer crops individual frames around the painted pixels.
+const W: i32 = 160;
+const H: i32 = 160;
 
 /// Turns a figure built ahead of +x to face the block `g`.
 // spec: S-0107 (block g = 7 is north, falling clockwise)
@@ -1914,29 +1988,46 @@ pub fn sprite(id: &str) -> Vec<u8> {
     sprite::shp_shadowed(bodies, shadows)
 }
 
-/// A few pictures of a type: standing, walking, firing, prone, dying.
-pub fn look(id: &str) -> Vec<Picture> {
+fn on_shadow(m: &Model) -> Picture {
     let lens = Lens {
         figure: true,
         ..Lens::centred(W, H)
     };
+    let mut p = lens.shadow(m);
+    p.paste(&edged(&lens.body(m)), 0, 0);
+    p
+}
+
+/// A standing figure for a scene, facing clockwise from map north.
+pub(crate) fn standing(id: &str, facing: usize) -> Picture {
+    let model = figure(id, STAND).scale(height(id));
+    on_shadow(&turned(&model, 7 - facing))
+}
+
+/// A few pictures of a type: standing, walking, firing, prone, dying.
+pub fn look(id: &str) -> Vec<Picture> {
     let k = height(id);
     let mut out = Vec::new();
     let mut one = |pose: Pose, g: usize| {
         let m = turned(&figure(id, pose).scale(k), g);
-        let mut p = lens.shadow(&m);
-        p.paste(&edged(&lens.body(&m)), 0, 0);
-        out.push(p);
+        out.push(on_shadow(&m));
     };
     one(STAND, 4);
     one(STAND, 5);
     one(STAND, 1);
     one(walk(0.25), 3);
-    one((BLOCKS[2].3)(0.0), 5);
-    one((BLOCKS[7].3)(0.0), 5);
+    one(firing(DISCHARGE, false), 5);
+    one(firing(DISCHARGE, true), 5);
     one(manner(id, "Die1", 0.45, (BLOCKS[10].3)(0.45)), 4);
     one(manner(id, "Cheer", 0.2, (BLOCKS[13].3)(0.2)), 4);
     out
+}
+
+const PSY_RISE: f32 = 0.55;
+
+/// How far the psychic death lifts the figure and the light around it.
+pub(crate) fn victim_lift(t: f32) -> f32 {
+    PSY_RISE * t * height("MEWARD")
 }
 
 /// How a figure of the death animations looks at time `t` from 0 to 1.
@@ -1965,7 +2056,7 @@ pub fn victim(kind: &str, t: f32, facing: usize) -> Model {
             arms: Arms::Carry,
             pitch: 0.35 * t,
             crouch: 0.5 * t,
-            lift: 0.55 * t,
+            lift: PSY_RISE * t,
             twist: t * 3.0,
             ..STAND
         },

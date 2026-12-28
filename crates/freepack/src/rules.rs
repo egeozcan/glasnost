@@ -709,6 +709,11 @@ Weight=3
 ";
 
 /// Aircraft that fly from a pad.
+/// The Swift's wing mounts limit its bank, the Moth's nose guns its
+/// pitch. The Dropforge releases from the centre, so it can turn harder.
+/// The ring heights clear the raised wing and tail at full bank.
+// spec: S-0105 claim 42, S-0313 claims 1-3 (only the drawing tilts)
+// spec: S-0601 claim 18 (mobile control rings)
 const AIRCRAFT: &str = "
 [MESWIFT]
 Cost=1150
@@ -719,6 +724,9 @@ ROT=10
 Sight=8
 Ammo=2
 Primary=SwiftDart
+PitchAngle=4
+RollAngle=5
+MindControlRingOffset=321
 Fighter=yes
 Dock=MEPADS
 Prerequisite=MEPADS
@@ -732,6 +740,7 @@ ROT=8
 Sight=7
 Ammo=3
 Primary=DropBomb
+MindControlRingOffset=385
 Fighter=yes
 Dock=KIPADS
 Prerequisite=KIPADS
@@ -745,6 +754,9 @@ ROT=8
 Sight=8
 Ammo=2
 Primary=MothDust
+PitchAngle=2
+RollAngle=10
+MindControlRingOffset=320
 Dock=VCPADS
 SelfHealing=yes
 Prerequisite=VCPADS
@@ -1110,7 +1122,7 @@ Speed=80
 Projectile=AirDart
 Warhead=IonBurst
 Report=SndArc
-Anim=FLASHC
+Anim=FLASHX
 [SkiffBolt]
 Damage=44
 ROF=46
@@ -2774,7 +2786,8 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
     ("WAKE", "Translucent=yes\nRate=225\nFlat=yes\nLayer=surface"),
     ("ORDER", "Rate=450\nFlat=yes"),
     ("SPARKLE", "Rate=300"),
-    ("PARACH", "LoopCount=-1"),
+    // spec: S-0522 claim 18 (draw the canopy cords behind the trooper)
+    ("PARACH", "LoopCount=-1\nYSortAdjust=-1"),
     ("PSYLINK", "LoopCount=-1"),
     (
         "PSYRING",
@@ -3220,15 +3233,28 @@ Lifetime=-1
                 _ => "DieMan",
             },
         );
+        let height = infantry::ring_poses(&id)
+            .iter()
+            .map(|m| ring_height(m, 0))
+            .max()
+            .unwrap();
+        let _ = writeln!(out, "MindControlRingOffset={height}");
     }
     for id in sections(VEHICLES) {
         // The turret setting follows the model.
         let mut body = section_body(VEHICLES, &id)
             .replace("Turret=yes\n", "")
             .replace("Turret=no\n", "");
-        if units::craft(&id).turret.is_some() {
+        let craft = units::craft(&id);
+        if craft.turret.is_some() {
             // spec: S-0701 claim 23 (the attached sound while turning)
             body += "Turret=yes\nTurretRotateSound=MovTurn\n";
+        }
+        if craft.barrel.is_some() {
+            // Pitch is built into the barrel. Raising it again after
+            // placement would leave the shot below the bore.
+            // spec: S-0105 claim 6, S-0313 claim 11d
+            body += "FireAngle=0\n";
         }
         // spec: S-0415 claim 6 (the deploy sound belongs to the vehicle)
         if body.contains("DeploysInto=") {
@@ -3287,6 +3313,14 @@ Lifetime=-1
             voices(who),
             body,
         );
+        let hull = craft.body.iter().map(|s| ring_height(&s.model, 0));
+        let guns = craft
+            .turret
+            .iter()
+            .chain(&craft.barrel)
+            .map(|m| ring_height(m, craft.turret_offset));
+        let height = hull.chain(guns).max().unwrap_or_default();
+        let _ = writeln!(out, "MindControlRingOffset={height}");
     }
     for id in sections(AIRCRAFT) {
         let _ = writeln!(
@@ -3437,7 +3471,31 @@ fn section_body(text: &str, section: &str) -> String {
     out
 }
 
-/// Muzzles measured at the discharge pose of each standing figure,
+/// Clear the silhouette in any facing. A part reaches highest on screen
+/// when it points straight away from us, along the map diagonal. Use
+/// each part's own reach, so a long hull doesn't also lift a short mast.
+/// A turret can turn independently, adding its reach from the pivot to
+/// the distance from the pivot to the centre of the hull.
+// spec: S-0601 claim 18 (mobile ring height), S-0101 F2 (height projection)
+// spec: S-0105 claims 3, 4, 8 (turret pivot)
+fn ring_height(model: &crate::solid::Model, pivot: i32) -> i32 {
+    let pivot = pivot as f32 / 256.0;
+    let top = model
+        .part_bounds()
+        .into_iter()
+        .map(|(lo, hi)| {
+            let x = (lo.0 - pivot).abs().max((hi.0 - pivot).abs());
+            let y = lo.1.abs().max(hi.1.abs());
+            let r = pivot.abs() + x.hypot(y);
+            (hi.2 * 256.0 + r * std::f32::consts::SQRT_2 * 104.0).ceil() as i32
+        })
+        .max()
+        .unwrap_or_default();
+    // The lower half of PSYLINK is six pixels deep. Allow eight.
+    top + 56
+}
+
+/// Muzzles measured at the discharge pose shared by both stances,
 /// in leptons along the gun, to the soldier's left and above the ground.
 // spec: S-0313 claims 1-3, S-0107 (FireUp)
 fn muzzle(id: &str) -> [i32; 3] {
@@ -3521,21 +3579,7 @@ pub fn art_ini() -> String {
             out,
             "\n[{name}]\nImage={name}\nFoundation={w}x{h}\nHeight=3\nTheater=no\nNewTheater=no"
         );
-        for (n, (x, y)) in [
-            (0, 6),
-            (18, -4),
-            (-18, -4),
-            (9, 2),
-            (-9, 2),
-            (26, 0),
-            (-26, 0),
-            (0, -10),
-            (14, -14),
-            (-14, -14),
-        ]
-        .iter()
-        .enumerate()
-        {
+        for (n, (x, y)) in c.firing_points().iter().enumerate() {
             let _ = writeln!(out, "MuzzleFlash{n}={x},{y}");
         }
         if c == Civil::Pump {
@@ -3554,10 +3598,29 @@ pub fn art_ini() -> String {
     }
     for id in infantry::IDS {
         let [f, l, u] = muzzle(id);
+        let shot = infantry::FIRE_FRAME;
         let _ = writeln!(
             out,
-            "\n[{id}]\nImage={id}\nCameo={id}IC\nSequence={id}Sequence\nCrawls=yes\nRemapable=yes\nFireUp=2\nFireProne=2\nPrimaryFireFLH={f},{l},{u}\nSecondaryFireFLH={f},{l},{u}\n\n[{id}Sequence]"
+            "\n[{id}]\nImage={id}\nCameo={id}IC\nSequence={id}Sequence\nCrawls=yes\nRemapable=yes\nFireUp={shot}\nFireProne={shot}\nPrimaryFireFLH={f},{l},{u}\nSecondaryFireFLH={f},{l},{u}"
         );
+        if id == "VCCANTOR" {
+            // Fan out from the chest. The pipe tips swing away from
+            // these fixed anchors when the Cantor goes prone.
+            // spec: S-0601 claim 17, F5 (alternate link anchors)
+            for (i, [x, y, z]) in [
+                [0, 0, 128],
+                [0, -12, 120],
+                [0, 12, 120],
+                [0, -24, 112],
+                [0, 24, 112],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let _ = writeln!(out, "AlternateFLH{i}={x},{y},{z}");
+            }
+        }
+        let _ = writeln!(out, "\n[{id}Sequence]");
         for (k, v) in infantry::sequence() {
             let _ = writeln!(out, "{k}={v}");
         }
@@ -3583,9 +3646,9 @@ pub fn art_ini() -> String {
             let [f, l, u] = gun(id);
             let [f2, l2, u2] = match id {
                 "KIANVIL" => [34, 36, 179],
-                "KIRATTLE" => [70, 111, 298],
+                "KIRATTLE" => [132, 114, 300],
                 "VCBEHEM" => [198, 22, 158],
-                "VCTHORN" => [96, 0, 312],
+                "VCTHORN" => [35, 0, 333], // steeper rear quill
                 _ => [f, l, u],
             };
             let _ = writeln!(
@@ -3665,7 +3728,7 @@ pub fn height_of(role: Role) -> i32 {
 /// Muzzle positions in the scaled models of `units`, relative to the
 /// pivot. On paired barrels the other round uses the opposite side.
 // spec: S-0313 claims 1-3 (lateral sign on successive rounds)
-fn gun(id: &str) -> [i32; 3] {
+pub(crate) fn gun(id: &str) -> [i32; 3] {
     match id {
         "MEGUNN" => [146, 0, 136],
         "MEFLAK" => [55, 44, 203],
@@ -3687,7 +3750,7 @@ fn gun(id: &str) -> [i32; 3] {
         "MESWIFT" => [42, 103, 29],
         "KIRIVET" => [172, 0, 203],
         "KIANVIL" => [285, 35, 165],
-        "KIRATTLE" => [70, 73, 272],
+        "KIRATTLE" => [132, 74, 276],
         "KITHUMP" => [55, 0, 246],
         "KITUG" => [161, 0, 145],
         "KIDREAD" => [133, 28, 97],
