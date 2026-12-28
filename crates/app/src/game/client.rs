@@ -159,7 +159,7 @@ pub async fn run_job(job: Job) -> Done {
                 // takes it too (S-0412 claims 6 and 7)
                 ui_setup::game_setup(&lobby, rules, &offered, seed, seed).map_err(|e| e.to_string())
             };
-            let r = Session::start(
+            let r = Session::start_with_rules(
                 &mut vfs,
                 file,
                 &make,

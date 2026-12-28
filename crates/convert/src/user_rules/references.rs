@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use glasnost_rules::Resolved;
 use glasnost_rules::jsonc::{Member, Node, Value};
 
-use super::{Kind, RuleFiles, media::Aliases};
+use super::{Kind, RuleFiles};
+use crate::LegacySources;
 
 struct Link<'a> {
     group: &'a str,
@@ -182,12 +183,24 @@ impl LegacyLinks {
         )
     }
 
-    pub fn check(
-        &self,
-        files: &RuleFiles,
-        resolved: &Resolved,
-        aliases: &Aliases,
-    ) -> Result<(), String> {
+    pub fn check(&self, files: &RuleFiles, resolved: &Resolved) -> Result<LegacySources, String> {
+        // Follow gameplay copies back through earlier layers. Choosing
+        // different presentation data must never change this decision.
+        let mut sources = BTreeMap::new();
+        for f in files.active() {
+            for rec in &f.records {
+                let key = rec.kind.key();
+                let source = if let Some(from) = rec.copy.as_deref() {
+                    sources.get(&(key, from)).copied().unwrap_or(from)
+                } else if let Some(legacy) = rec.legacy.as_deref() {
+                    legacy
+                } else {
+                    continue;
+                };
+                sources.insert((key, rec.id.as_str()), source);
+            }
+        }
+        let mut used = LegacySources::new();
         let r = &resolved.ruleset;
         for link in links(resolved.tree.get("sim")) {
             let id = link.id;
@@ -210,15 +223,19 @@ impl LegacyLinks {
             if valid {
                 continue;
             }
-            let source = aliases
-                .iter()
-                .find(|(kind, _)| kind.key() == link.group)
-                .and_then(|(_, group)| group.get(link.record))
-                .map_or(link.record, |alias| alias.source.as_str());
+            let source = sources
+                .get(&(link.group, link.record))
+                .copied()
+                .unwrap_or(link.record);
             if !self.0.contains(&link.at(source)) {
                 return Err(link.error(files, label));
             }
+            if source != link.record {
+                used.entry(link.group.into())
+                    .or_default()
+                    .insert(link.record.into(), source.into());
+            }
         }
-        Ok(())
+        Ok(used)
     }
 }

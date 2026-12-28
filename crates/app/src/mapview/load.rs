@@ -255,7 +255,6 @@ pub async fn load(
         None,
         None,
         Layers::REFERENCE,
-        &Default::default(),
     )
     .await
 }
@@ -343,6 +342,34 @@ pub(super) fn local_slot(
 /// the session's palette state ([`game_palettes`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn load_with(
+    vfs: &mut Vfs,
+    bytes: Vec<u8>,
+    origin: String,
+    options: &Options,
+    play: bool,
+    canvas: VoxelCanvas,
+    kept: Option<PaletteState>,
+    make: Option<live::MakeSetup<'_>>,
+    layers: Layers,
+) -> Loaded {
+    load_with_rules(
+        vfs,
+        bytes,
+        origin,
+        options,
+        play,
+        canvas,
+        kept,
+        make,
+        layers,
+        &Default::default(),
+    )
+    .await
+}
+
+/// Load a map using a player-selected rules stack after the usual layers.
+#[allow(clippy::too_many_arguments)]
+pub async fn load_with_rules(
     vfs: &mut Vfs,
     bytes: Vec<u8>,
     origin: String,
@@ -977,7 +1004,6 @@ mod session_palette_tests {
             None,
             Some(&make),
             Layers::REFERENCE,
-            &Default::default(),
         ));
         // spec: S-0009 Import mapping, S-0703 claim 11 and Import mapping ([Basic] Theme)
         assert_eq!(live_loaded.theme.as_deref(), Some(&b"MainTheme"[..]));

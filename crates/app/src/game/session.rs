@@ -837,6 +837,34 @@ impl Session {
         colour_blind: bool,
         watch: bool,
         layers: Layers,
+    ) -> Result<Self, String> {
+        Self::start_with_rules(
+            vfs,
+            file,
+            make,
+            local,
+            cursor,
+            palettes,
+            colour_blind,
+            watch,
+            layers,
+            &Default::default(),
+        )
+        .await
+    }
+
+    /// Start a session with the same local selection used for setup.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_rules(
+        vfs: &mut Vfs,
+        file: MapSource,
+        make: live::MakeSetup<'_>,
+        local: Option<HouseId>,
+        cursor: &CursorPaletteKeep,
+        palettes: Option<glasnost_render::palette::PaletteState>,
+        colour_blind: bool,
+        watch: bool,
+        layers: Layers,
         rule_files: &super::RuleFiles,
     ) -> Result<Self, String> {
         let bytes = match file {
@@ -857,7 +885,7 @@ impl Session {
             }),
             ..Options::default()
         };
-        let mut loaded = load::load_with(
+        let mut loaded = load::load_with_rules(
             vfs,
             bytes,
             map_id.clone(),
@@ -6341,7 +6369,7 @@ async fn read_icons(
             .or_else(|| {
                 loaded
                     .import
-                    .art_alias(Kind::Superweapons, i)
+                    .superweapon_alias_icon(i)
                     .and_then(|b| std::str::from_utf8(b).ok())
             })
             .unwrap_or(&t.name);

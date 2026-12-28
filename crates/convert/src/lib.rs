@@ -149,6 +149,9 @@ impl std::fmt::Debug for ArtDocCache {
     }
 }
 
+// Exact imported gameplay IDs for copies retaining an unresolved link.
+type LegacySources = BTreeMap<String, BTreeMap<String, String>>;
+
 // Exact registry key for export, and the original section name for rendering.
 #[derive(Clone, Debug)]
 struct ArtSource {
@@ -176,7 +179,8 @@ pub struct Import {
     pub arts: std::collections::BTreeMap<(kinds::Kind, usize), art::TypeArt>,
     /// Pack identities for aliased media. The registry always holds the
     /// gameplay name used for map placements and type lookups.
-    art_sources: std::collections::BTreeMap<(kinds::Kind, usize), ArtSource>,
+    art_sources: BTreeMap<(kinds::Kind, usize), ArtSource>,
+    legacy_sources: LegacySources,
     /// The art database as read, for the art keys the renderer reads.
     pub art_file: Option<InputFile>,
     /// Cached parse of `art_file` under default INI quirks, reused by
@@ -191,10 +195,25 @@ pub struct Import {
 
 impl Import {
     /// The original type behind a custom ID, if it has a different name.
-    pub fn art_alias(&self, kind: kinds::Kind, index: usize) -> Option<&[u8]> {
+    fn art_alias(&self, kind: kinds::Kind, index: usize) -> Option<&[u8]> {
         self.art_sources
             .get(&(kind, index))
             .map(|source| source.name.as_slice())
+    }
+
+    /// The sidebar image of a superweapon's pack alias, defaulting
+    /// to the aliased section name (S-0007 claim 31).
+    pub fn superweapon_alias_icon(&self, index: usize) -> Option<&[u8]> {
+        let kind = kinds::Kind::Superweapons;
+        let name = self.art_alias(kind, index)?;
+        let record = self.outcome.registries.get(&kind)?.get(index)?;
+        Some(
+            record
+                .keys
+                .get(&b"SidebarImage"[..])
+                .and_then(|state| state.value.as_deref())
+                .unwrap_or(name),
+        )
     }
 
     /// The pack's own section name, which can differ from both the
@@ -940,6 +959,7 @@ fn prepare(
         warnings,
         arts: Default::default(),
         art_sources: Default::default(),
+        legacy_sources: Default::default(),
         art_file,
         art_doc,
         turret_tables,

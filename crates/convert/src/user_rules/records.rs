@@ -13,6 +13,7 @@ pub(super) struct Record {
     pub id: String,
     pub copy: Option<String>,
     pub art: Option<String>,
+    pub legacy: Option<String>,
     new: bool,
     span: Span,
 }
@@ -56,6 +57,7 @@ pub(super) fn read(
             .map_err(|_| err("expected a record. Disable individual fields instead"))?;
         let mut copy = None;
         let mut art = None;
+        let mut legacy = None;
         let mut new = false;
         for f in fields.iter() {
             let source = || {
@@ -69,6 +71,8 @@ pub(super) fn read(
                 "$new" if matches!(f.value.value, Value::Bool(true)) => new = true,
                 "$copy" => copy = Some(source()?),
                 "$art" => art = Some(source()?),
+                "$legacy" if replace => legacy = Some(source()?),
+                "$legacy" => return Err(err("$legacy is only for replacement snapshots")),
                 k if k.starts_with('$') => return Err(err("use $new: true, $copy or $art")),
                 _ => {}
             }
@@ -85,6 +89,7 @@ pub(super) fn read(
             id: id.clone(),
             copy,
             art,
+            legacy,
             new: replace || new,
             span,
         });

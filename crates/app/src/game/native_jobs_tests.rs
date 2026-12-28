@@ -79,7 +79,7 @@ fn files_with_map_unit(count: usize) -> Vec<PickedFile> {
         100,
         "[InfantryTypes]\n0=Scout\n[Scout]\nVoiceMove=Hop\nPrimary=ABCDEFGHIJKLMNOPQRSTUVWXY\n\
          [BuildingTypes]\n1=Plant\n[Plant]\nDock=Ba, Bc\n\
-         [SuperWeaponTypes]\n0=Pulse\n[Pulse]\nRechargeTime=3\n",
+         [SuperWeaponTypes]\n0=Pulse\n1=Wave\n[Pulse]\nRechargeTime=3\n[Wave]\nSidebarImage=Beacon\n",
         "[InfantryTypes]\n1=Courier\n[Courier]\nVoiceMove=Rush\n",
     )
 }
@@ -142,18 +142,21 @@ fn fixture(
     if base.contains("[Pulse]") {
         use glasnost_fmt::image::IndexedImage;
         use glasnost_fmt::shp::{ShpWriter, WriteFrame};
-        let icon = ShpWriter {
-            width: 2,
-            height: 2,
-            frames: vec![WriteFrame {
-                x: 0,
-                y: 0,
-                image: IndexedImage::new(2, 2, vec![1, 2, 3, 4]).unwrap(),
-                compression: 1,
-            }],
-        }
-        .write();
-        entries.push((id_hash("Pulse.shp"), icon));
+        let icon = |colour| {
+            ShpWriter {
+                width: 2,
+                height: 2,
+                frames: vec![WriteFrame {
+                    x: 0,
+                    y: 0,
+                    image: IndexedImage::new(2, 2, vec![colour, 2, 3, 4]).unwrap(),
+                    compression: 1,
+                }],
+            }
+            .write()
+        };
+        entries.push((id_hash("Pulse.shp"), icon(1)));
+        entries.push((id_hash("Beacon.shp"), icon(8)));
     }
     use glasnost_convert::map::synth::{MapText, Record, record_bytes};
     let terrain = record_bytes(&[Record {
@@ -552,7 +555,7 @@ fn user_rules_reach_the_worker_and_repeated_games_have_the_same_hash() {
 }
 
 #[test]
-fn user_rules_keep_voices_after_a_map_registration_and_the_default_superweapon_icon() {
+fn user_rules_keep_voices_after_a_map_registration_and_superweapon_icons() {
     use glasnost_sim::rules::Kind;
     let mut files = crate::game::RuleFiles::default();
     files
@@ -560,7 +563,11 @@ fn user_rules_keep_voices_after_a_map_registration_and_the_default_superweapon_i
             "patch.jsonc",
             r#"{"schema":1,"mode":"patch","sim":{
         "infantry":{"Zed":{"$copy":"Scout"}},
-        "superweapons":{"Echo":{"$copy":"Pulse"}}
+        "superweapons":{
+            "Echo":{"$copy":"Pulse"},
+            "Flash":{"$new":true,"$art":"Wave"},
+            "Light":{"$new":true,"$art":"Wave","sidebar_image":"Pulse"}
+        }
     }}"#
             .into(),
         )
@@ -577,7 +584,11 @@ fn user_rules_keep_voices_after_a_map_registration_and_the_default_superweapon_i
     // spec: S-0007 claim 31. Without an explicit image the copy
     // should use its original type's sidebar icon.
     assert!(session.sw_icon(0).is_some());
-    assert_eq!(session.sw_icon(0), session.sw_icon(1));
+    assert!(session.sw_icon(1).is_some());
+    assert_ne!(session.sw_icon(0), session.sw_icon(1));
+    assert_eq!(session.sw_icon(0), session.sw_icon(2));
+    assert_eq!(session.sw_icon(1), session.sw_icon(3));
+    assert_eq!(session.sw_icon(0), session.sw_icon(4));
     let game = &session.play.game;
     let sounds = c.audio.as_ref().unwrap().names();
     let ids = &game.world.rules().infantry;

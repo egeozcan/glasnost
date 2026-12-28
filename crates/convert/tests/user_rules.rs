@@ -337,6 +337,10 @@ fn reject_invalid_and_ineffective_edits_without_falling_back() {
             "projectile",
         ),
         (
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"$legacy":"Pilot"}}}}"#,
+            "only for replacement",
+        ),
+        (
             r#"{"schema":1,"mode":"patch","sim":{"weapons":{"Bolt":{"$new":true,"$art":"Wrong"}}}}"#,
             "pack type",
         ),
@@ -554,6 +558,38 @@ fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
             .unwrap_err()
             .contains("unknown weapon")
     );
+    // An art alias cannot grant a dangling gameplay link, or make
+    // the same link disappear when a variant changes only its art.
+    let different_art = r#"{"schema":1,"mode":"patch","sim":{"infantry":{
+        "Flyer":{"$copy":"Pilot","$art":"Scout"}}}}"#;
+    let (variant, art) = load(&files(&[different_art]).unwrap()).unwrap();
+    let snapshot = art.export_rules(&variant);
+    let tree = jsonc::parse(&snapshot).unwrap();
+    let flyer = tree
+        .get("sim")
+        .unwrap()
+        .get("infantry")
+        .unwrap()
+        .get("Flyer")
+        .unwrap();
+    assert_eq!(
+        flyer.get("$art").and_then(jsonc::Node::as_str),
+        Some("Scout")
+    );
+    assert_eq!(
+        flyer.get("$legacy").and_then(jsonc::Node::as_str),
+        Some("Pilot")
+    );
+    let (again, bound) = load(&files(&[&snapshot]).unwrap()).unwrap();
+    assert_eq!(bound.export_rules(&again), snapshot);
+    assert_eq!(
+        again.ruleset.sim.infantry["Flyer"],
+        original.ruleset.sim.infantry["Pilot"]
+    );
+    let invalid = r#"{"schema":1,"mode":"patch","sim":{"infantry":{
+        "Fresh":{"$new":true,"$art":"Pilot","primary":"ABCDEFGHIJKLMNOPQRSTUVWXY"}}}}"#;
+    let err = load(&files(&[invalid]).unwrap()).expect_err("art must not grant a gameplay link");
+    assert!(err.contains("unknown weapon"), "{err}");
     let snapshot = import.export_rules(&changed);
     let (reload, _) = load(&files(&[&snapshot]).unwrap()).unwrap();
     for kind in ["buildings", "animations", "weapons", "tiberiums"] {

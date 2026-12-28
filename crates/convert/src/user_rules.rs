@@ -205,7 +205,7 @@ impl RuleFiles {
         let aliases = file
             .records
             .iter()
-            .filter(|r| r.art.is_some() || r.copy.is_some())
+            .filter(|r| r.art.is_some() || r.copy.is_some() || r.legacy.is_some())
             .count();
         if self.aliases + aliases > MAX_ALIASES {
             return Err(format!(
@@ -267,7 +267,7 @@ impl RuleFiles {
             .map(|_| references::LegacyLinks::read(base.0.get("sim")));
         let r = self.resolve(base, layers, options)?;
         if let Some(legacy) = legacy {
-            legacy.check(self, &r, &self.aliases())?;
+            legacy.check(self, &r)?;
         }
         Ok(r)
     }
@@ -379,15 +379,19 @@ impl crate::Import {
                 let mut record = by_id
                     .get(id)
                     .map_or_else(|| jsonc::object(std::iter::empty()), |&n| n.clone());
-                if let Some(source) = self.art_sources.get(&(kind, i))
-                    && source.id != *id
-                    && let Value::Object(members) = &mut record.value
-                {
-                    members.push(Member {
-                        key: "$art".into(),
-                        key_span: Span::default(),
-                        value: jsonc::string(&source.id),
-                    });
+                let art = self.art_sources.get(&(kind, i)).map(|source| &source.id);
+                let legacy = self.legacy_sources.get(key).and_then(|group| group.get(id));
+                for (directive, source) in [("$art", art), ("$legacy", legacy)] {
+                    if let Some(source) = source
+                        && source != id
+                        && let Value::Object(members) = &mut record.value
+                    {
+                        members.push(Member {
+                            key: directive.into(),
+                            key_span: Span::default(),
+                            value: jsonc::string(source),
+                        });
+                    }
                 }
                 (id.clone(), record)
             });

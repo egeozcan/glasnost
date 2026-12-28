@@ -12,14 +12,14 @@ use crate::Import;
 use crate::layers::{ColourDef, How, SideRec, TypeRec};
 use crate::names::{decode, encode};
 
-pub(super) struct Alias {
-    pub source: String,
+struct Alias {
+    source: String,
     explicit: bool,
 }
-pub(super) type Aliases = BTreeMap<Kind, BTreeMap<String, Alias>>;
+type Aliases = BTreeMap<Kind, BTreeMap<String, Alias>>;
 
 impl RuleFiles {
-    pub(super) fn aliases(&self) -> Aliases {
+    fn aliases(&self) -> Aliases {
         let mut aliases = Aliases::new();
         for f in self.active() {
             for a in &f.records {
@@ -73,9 +73,8 @@ impl RuleFiles {
         };
         let r = self.resolve(base, layers, options)?;
         if let Some(legacy) = legacy {
-            let aliases = self.aliases();
-            legacy.check(self, &r, &aliases)?;
-            bind(import, &r.ruleset, &aliases).map_err(|why| self.diagnostic_text(&why))?;
+            import.legacy_sources = legacy.check(self, &r)?;
+            bind(import, &r.ruleset, &self.aliases()).map_err(|why| self.diagnostic_text(&why))?;
         }
         Ok(r)
     }
