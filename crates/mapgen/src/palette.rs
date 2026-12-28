@@ -65,12 +65,14 @@ fn unambiguous(r: Roles, tile: i32, family: Option<(i32, i32)>) -> bool {
     })
 }
 
-// spec: S-0211 (land multipliers for units using a normal route)
+// spec: S-0211 claims 11–12. Normal routes require open ground in
+// addition to positive movement multipliers.
 fn walkable(rules: &SimRules, ground: u8) -> bool {
     use LocomotionClass::{Foot, Track, Wheel};
-    [Foot, Track, Wheel]
-        .into_iter()
-        .all(|class| rules.multiplier(ground, class).to_f64().gt(LOW_MULTIPLIER))
+    !matches!(ground, land::BEACH | land::WATER)
+        && [Foot, Track, Wheel]
+            .into_iter()
+            .all(|class| rules.multiplier(ground, class).to_f64().gt(LOW_MULTIPLIER))
 }
 
 // spec: S-0112 and S-0401 (flat resource runs), S-0009 claim 12 (placement)
@@ -94,6 +96,7 @@ fn resource(rules: &SimRules, index: usize) -> Option<Vec<u8>> {
             };
             o.tiberium
                 && !o.crate_
+                && !o.crushable
                 && !o.rock
                 && !o.wall
                 && (o.has_art || o.cell_anim.is_some())
@@ -167,9 +170,7 @@ impl Palette {
         let ground = |base, transition: i32| {
             let usable = |tile| {
                 flat(tile).filter(|&g| {
-                    g != land::WATER
-                        && walkable(rules, g)
-                        && unambiguous(roles, tile, Some((base, transition)))
+                    walkable(rules, g) && unambiguous(roles, tile, Some((base, transition)))
                 })
             };
             // spec: S-0010 claim 10. Rotate or reflect the N/E/S/W bits
@@ -324,6 +325,16 @@ mod tests {
             mixed.tiles[10 + mask] = tile(0);
         }
         assert_eq!(resolve(&mixed, &rules).unwrap().rough, 4);
+        // spec: S-0211 claims 11–12. Positive speeds do not make a
+        // beach or a crushable overlay traversable by the Normal zone.
+        let mut beach = tiles.clone();
+        beach.tiles[9..].fill(tile(10));
+        assert_eq!(resolve(&beach, &rules).unwrap().rough, 3);
+        rules.overlays[45].crushable = true;
+        assert_eq!(resolve(&tiles, &rules).unwrap().ore, [46]);
+        rules.overlays[46].land = land::BEACH;
+        assert!(resolve(&tiles, &rules).unwrap_err().contains("ore"));
+        rules.overlays[46].land = land::CLEAR;
         tiles.tiles[25].cells[0].as_mut().unwrap().slope = 2;
         assert_eq!(resolve(&tiles, &rules).unwrap().rough, 3);
         tiles.tiles[25] = tile(9);

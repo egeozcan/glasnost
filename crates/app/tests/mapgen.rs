@@ -167,13 +167,20 @@ fn playable(session: &Session, r: Recipe, design: &str) {
     if symmetric {
         for p in map.footprint.visiting_order(false) {
             let q = transform(p);
+            // spec: S-0009 claim 4. Only the outside half-row of sea
+            // can rotate out of bounds on the staggered grid.
+            if w.cells.usable(p) && !w.cells.usable(q) {
+                assert_eq!(p.x + p.y, 3 * r.size - 8);
+                assert_eq!(w.cells.cell(p).unwrap().land, land::WATER);
+                assert_eq!(design, "Tidal Loom");
+            }
             if !map.footprint.is_legal(q) {
                 continue;
             }
             let a = w.cells.cell(p).unwrap();
             let b = w.cells.cell(q).unwrap();
             assert!(
-                a.land == b.land && a.slope == b.slope,
+                a.land == b.land && a.slope == b.slope && a.level == b.level,
                 "asymmetric terrain at {p:?}"
             );
             assert!(resource::resource_at(w, p) == resource::resource_at(w, q));

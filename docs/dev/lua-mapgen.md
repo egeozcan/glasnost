@@ -92,8 +92,10 @@ The simulation and lobby have their own random streams.
 
 Use whole cells measured from the centre. The playable drawing area starts clear,
 at a single elevation. It contains every point with `abs(x) + abs(y) <= map.radius`.
-The engine puts water outside that diamond. On the isometric screen the diamond
-looks like a rectangle twice as wide as it is high.
+On screen this diamond looks like a rectangle twice as wide as it is high.
+Three cells of usable water surround it on every side. The game's staggered
+grid adds one more navigable half-row of water along the bottom, outside
+the drawing area. Symmetry covers the drawing area and the three-cell rim.
 
 ```text
  (-r, 0)                         (0, -r)

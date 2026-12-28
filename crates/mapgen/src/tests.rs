@@ -372,6 +372,33 @@ fn quotas_control_script_and_host_work() {
 }
 
 #[test]
+fn usable_water_rim_is_even_to_the_last_staggered_half_row() {
+    // spec: S-0009 claim 4. Check the actual height-aware limits, even
+    // for the water outside the area the script can paint.
+    use glasnost_convert::map::decode;
+    use glasnost_ini::Document;
+    for size in SIZES {
+        let r = Recipe { size, ..recipe() };
+        let palette = palette(r.theater);
+        let bytes = generate(r, TIDAL_LOOM.source, &palette).unwrap();
+        let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
+        let map = decode(&doc, &Default::default()).map;
+        for c in map.footprint.visiting_order(false) {
+            let cell = map.cells.get(c).unwrap();
+            let radius = (c.x - size).abs() + (c.y - size).abs();
+            let usable = map.footprint.is_usable(c, i32::from(cell.level), false);
+            let rim = r.radius() + 3;
+            let last_row = c.x + c.y == 2 * size + rim + 1 && (c.x - c.y).abs() <= rim;
+            assert_eq!(usable, radius <= rim || last_row, "{c:?} in {size}");
+            assert_eq!(cell.level, 0);
+            if radius > r.radius() {
+                assert_eq!(cell.tile, palette.water);
+            }
+        }
+    }
+}
+
+#[test]
 fn map_bytes_round_trip_markers_materials_and_stages() {
     use glasnost_convert::map::{decode, list_facts};
     use glasnost_ini::Document;

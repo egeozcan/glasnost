@@ -63,7 +63,14 @@ fn colour(field: &Field, p: CellXY, material: Material) -> [u8; 3] {
 // and enum names enter the file. The script never contributes INI text.
 pub(super) fn encode(field: &Field, palette: &Palette) -> Vec<u8> {
     let n = field.recipe.size;
-    let fp = Footprint::new(n, n, [2, 4, n - 4, n - 10]);
+    // spec: S-0009 claim 4. LocalSize spans an even number of screen
+    // half-rows and an odd number of half-columns. Centre the entire
+    // canvas and three cells of water on every side. The one staggered
+    // half-row left at the bottom contains only water.
+    let inset = 4;
+    let span = n - 2 * inset;
+    let local = [inset, inset, span, span - 1];
+    let fp = Footprint::new(n, n, local);
     let (pw, ph) = (4 * n, 2 * n);
     let mut preview = DEEP.map(|c| i16::from(c) * 4).repeat((pw * ph) as usize);
     let mut records = Vec::with_capacity(fp.legal_count() as usize + 1);
@@ -121,10 +128,12 @@ pub(super) fn encode(field: &Field, palette: &Palette) -> Vec<u8> {
     let players = field.starts.len();
     let mut ini = format!(
         "[Basic]\nName=Generated {}\nNewINIFormat=4\nMinPlayers=2\nMaxPlayers={players}\nGameMode=standard\nMultiplayerOnly=1\nTiberiumGrowthEnabled=yes\n\
-         [Map]\nSize=0,0,{n},{n}\nLocalSize=2,4,{},{}\nTheater={}\n[Waypoints]\n",
+         [Map]\nSize=0,0,{n},{n}\nLocalSize={},{},{},{}\nTheater={}\n[Waypoints]\n",
         field.recipe.seed,
-        n - 4,
-        n - 10,
+        local[0],
+        local[1],
+        local[2],
+        local[3],
         to_vfs_theater(field.recipe.theater).identifier(),
     );
     for (i, p) in field.starts.iter().enumerate() {
