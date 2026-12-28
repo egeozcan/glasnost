@@ -53,6 +53,40 @@ pub(super) fn read(
         let span = m.key_span;
         let id = &m.key;
         let err = |why: &str| (span, format!("sim.{name}.{id}: {why}"));
+        // These two maps use strings in the resolved schema, but only
+        // the names in the import tables have a meaning in play.
+        // spec: S-0107 Import mapping, S-0108 claim 20
+        if let Some(rows) = m.value.get("sequences").and_then(Node::members) {
+            for row in rows {
+                if !crate::sim::SEQUENCE_KINDS
+                    .iter()
+                    .any(|(key, _)| *key == row.key)
+                {
+                    return Err((
+                        row.key_span,
+                        format!("sim.{name}.{id}.sequences: unknown sequence {:?}", row.key),
+                    ));
+                }
+            }
+        }
+        if let Some(rows) = m
+            .value
+            .get("econ")
+            .and_then(|e| e.get("slot_names"))
+            .and_then(Node::members)
+        {
+            for row in rows {
+                if !crate::sim::econ::SLOT_MODEL_BASES.contains(&row.key.as_str()) {
+                    return Err((
+                        row.key_span,
+                        format!(
+                            "sim.{name}.{id}.econ.slot_names: unknown slot {:?}",
+                            row.key
+                        ),
+                    ));
+                }
+            }
+        }
         // spec: S-0308 claim 1. The simulation has no 19th slot.
         if let Some(combat) = m.value.get("combat") {
             let limit = crate::sim::WEAPON_SLOTS;

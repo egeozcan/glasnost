@@ -186,7 +186,7 @@ const BEHAVIOUR_FLAGS: [(&str, &str); 6] = [
 /// Sequence kinds: our snake-case names and their keys (S-0107 Terms and
 /// Import mapping).
 // spec: S-0107 Import mapping (kind names to keys)
-const SEQUENCE_KINDS: [(&str, &str); 42] = [
+pub(crate) const SEQUENCE_KINDS: [(&str, &str); 42] = [
     ("stand", "Ready"),
     ("guard", "Guard"),
     ("prone", "Prone"),

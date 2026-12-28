@@ -6,6 +6,8 @@ use std::process::Command;
 
 fn rejected(args: &[&str], reason: &str) {
     let output = Command::new(env!("CARGO_BIN_EXE_glasnost"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
         .args(args)
         .output()
         .unwrap();
@@ -44,8 +46,23 @@ fn rules_require_an_explicit_game_install_and_exclude_the_benchmark() {
         &["--game", "--game-dir", ".", "--export-rules"],
         "needs a value",
     );
-    for flag in ["--rules", "--export-rules"] {
-        for next in ["--check-rules", "--map", "-h", ""] {
+    // A single dash still makes a valid substring for a map search.
+    rejected(&["--game", "--map", "-", "--check-rules"], "--game-dir");
+    for flag in [
+        "--rules",
+        "--export-rules",
+        "--map",
+        "--game-dir",
+        "--lua-map",
+    ] {
+        for next in [
+            "--check-rules",
+            "--rules",
+            "--export-rules",
+            "--map",
+            "-h",
+            "",
+        ] {
             rejected(
                 &["--game", "--game-dir", ".", flag, next],
                 &format!("{flag} needs a value"),

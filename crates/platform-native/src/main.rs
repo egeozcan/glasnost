@@ -57,7 +57,15 @@ fn main() -> std::process::ExitCode {
     let mut export = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+        // A missing value must not swallow a following command such as
+        // --check-rules and send a headless invocation into the window.
+        let mut value = |name: &str| {
+            let rules_path = matches!(name, "--rules" | "--export-rules");
+            args.next()
+                .filter(|v| !v.is_empty() && !v.starts_with("--") && v != "-h")
+                .filter(|v| !rules_path || !v.starts_with('-'))
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
         let parsed = match arg.as_str() {
             "--backend" => value("--backend").and_then(|v| v.parse().map(|b| options.backend = b)),
             "--frames" => value("--frames").and_then(|v| {
@@ -88,17 +96,13 @@ fn main() -> std::process::ExitCode {
             "--export-rules" if export.is_some() => {
                 Err("choose one --export-rules destination".into())
             }
-            "--rules" | "--export-rules" => args
-                .next()
-                .filter(|path| !path.is_empty() && !path.starts_with('-'))
-                .ok_or_else(|| format!("{arg} needs a value"))
-                .map(|path| {
-                    if arg == "--rules" {
-                        rules.push(path);
-                    } else {
-                        export = Some(path);
-                    }
-                }),
+            "--rules" | "--export-rules" => value(&arg).map(|path| {
+                if arg == "--rules" {
+                    rules.push(path);
+                } else {
+                    export = Some(path);
+                }
+            }),
             "--map" => value("--map").map(|v| open_map = Some(v)),
             "--relay" => value("--relay").map(|v| relay = Some(v)),
             "--relay-only" => {

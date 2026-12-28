@@ -233,7 +233,7 @@ const DOCK_ANIMS: &[(&str, &str)] = &[
 
 /// The slots whose names the simulation's slot model reads (S-0108 claim
 /// 20; S-0402 claim 11), by art base key.
-const SLOT_MODEL_BASES: &[&str] = &[
+pub(crate) const SLOT_MODEL_BASES: &[&str] = &[
     "PreProductionAnim",
     "ProductionAnim",
     "SpecialAnim",

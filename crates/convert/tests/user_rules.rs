@@ -328,6 +328,33 @@ fn check_the_active_speed_without_rejecting_an_unchanged_pack_default() {
 }
 
 #[test]
+fn animation_tables_accept_only_names_the_simulation_reads() {
+    let valid = r#"{"schema":1,"mode":"patch","sim":{
+        "infantry":{"Scout":{"sequences":{"walk":{"count":4}}}},
+        "buildings":{"Yard":{"$new":true,"econ":{"slot_names":{"ProductionAnim":["Glow","Dim"]}}}}
+    }}"#;
+    // This synthetic registration has no building art. Check the names
+    // independently of the later map-specific media lookup.
+    let import = base();
+    let resolved = files(&[valid])
+        .unwrap()
+        .resolve_menu(
+            (import.tree, import.provenance),
+            Layers::PLAY_FIXES,
+            Default::default(),
+        )
+        .unwrap();
+    let sim = &resolved.ruleset.sim;
+    assert_eq!(sim.infantry["Scout"].sequences["walk"].count, 4);
+    let slots = sim.buildings["Yard"].econ.slot_names.as_ref().unwrap();
+    assert_eq!(slots["ProductionAnim"], ["Glow", "Dim"]);
+    for (name, typo) in [("walk", "wlak"), ("ProductionAnim", "ProdutionAnim")] {
+        let err = files(&[&valid.replace(name, typo)]).unwrap_err();
+        assert!(err.contains("file0.jsonc:") && err.contains(typo), "{err}");
+    }
+}
+
+#[test]
 fn reject_invalid_and_ineffective_edits_without_falling_back() {
     for (bad, expected) in [
         ("[]", "rules object"),
