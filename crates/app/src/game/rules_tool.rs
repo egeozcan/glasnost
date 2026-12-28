@@ -46,21 +46,14 @@ pub fn check(
     pollster::block_on(async {
         let picked = crate::files::native_files(Path::new(dir))?;
         let (mut vfs, _) = crate::files::mount(picked).await?;
-        let (resolved, index, count) = check_game(&mut vfs, files, map).await?;
-        let mut summary = format!(
-            "Rules OK for map #{} of {count}. Simulation hash {}.",
-            index + 1,
-            resolved.sim_rules_hash,
-        );
-        if let Some(path) = export {
-            let text = files.export(&resolved);
-            drop(resolved);
+        let (mut summary, text) = check_game(&mut vfs, files, map, export.is_some()).await?;
+        if let (Some(path), Some(text)) = (export, text) {
             // A snapshot becomes its own menu rules, even if a map
             // supplied a registration or changed the setup defaults.
             // Verify that exact path before writing the player's file.
             let mut snapshot = RuleFiles::default();
             snapshot.push("export", text.clone())?;
-            check_game(&mut vfs, &snapshot, map)
+            check_game(&mut vfs, &snapshot, map, false)
                 .await
                 .map_err(|why| format!("cannot reload the export on this map: {why}"))?;
             write_new(Path::new(path), &text)?;
@@ -74,7 +67,8 @@ async fn check_game(
     vfs: &mut glasnost_vfs::Vfs,
     files: &RuleFiles,
     map: Option<&str>,
-) -> Result<(glasnost_rules::Resolved, usize, usize), String> {
+    export: bool,
+) -> Result<(String, Option<String>), String> {
     let install = install::prepare_with_rules(vfs, files).await?;
     let want = map.unwrap_or_default().to_lowercase();
     let index = install
@@ -121,7 +115,16 @@ async fn check_game(
         GameMode::Skirmish,
         Some(&make),
     )?;
-    Ok((resolved, index, maps.len()))
+    let summary = format!(
+        "Rules OK for map #{} of {}. Simulation hash {}.",
+        index + 1,
+        maps.len(),
+        resolved.sim_rules_hash,
+    );
+    Ok((
+        summary,
+        export.then(|| inputs.import.export_rules(&resolved)),
+    ))
 }
 
 fn write_new(path: &Path, text: &str) -> Result<(), String> {

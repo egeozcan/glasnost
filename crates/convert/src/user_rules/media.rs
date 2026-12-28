@@ -12,7 +12,11 @@ use crate::Import;
 use crate::layers::{ColourDef, How, SideRec, TypeRec};
 use crate::names::{decode, encode};
 
-type Aliases = BTreeMap<Kind, BTreeMap<String, String>>;
+pub(super) struct Alias {
+    pub source: String,
+    explicit: bool,
+}
+pub(super) type Aliases = BTreeMap<Kind, BTreeMap<String, Alias>>;
 
 impl RuleFiles {
     pub(super) fn aliases(&self) -> Aliases {
@@ -24,11 +28,17 @@ impl RuleFiles {
                 };
                 let group = aliases.entry(a.kind).or_default();
                 let source = if a.art.is_none() {
-                    group.get(source).unwrap_or(source)
+                    group.get(source).map_or(source, |a| &a.source)
                 } else {
                     source
                 };
-                group.insert(a.id.clone(), source.clone());
+                group.insert(
+                    a.id.clone(),
+                    Alias {
+                        source: source.clone(),
+                        explicit: a.art.is_some(),
+                    },
+                );
             }
         }
         aliases
@@ -44,11 +54,12 @@ impl RuleFiles {
         options: ResolveOptions,
         keep_tree: bool,
     ) -> Result<Resolved, String> {
-        let replacement = self.active().first().filter(|f| f.replace);
+        let legacy = (!self.is_empty())
+            .then(|| super::references::LegacyLinks::read(import.tree.get("sim")));
         let empty = || jsonc::object(std::iter::empty());
-        let base = if replacement.is_some() {
+        let base = if self.active().first().is_some_and(|f| f.replace) {
             if !keep_tree && let jsonc::Value::Object(fields) = &mut import.tree.value {
-                fields.retain(|m| matches!(m.key.as_str(), "ini_globals" | "art_sections" | "sim"));
+                fields.retain(|m| matches!(m.key.as_str(), "ini_globals" | "art_sections"));
                 import.provenance = Default::default();
             }
             (empty(), Default::default())
@@ -60,15 +71,11 @@ impl RuleFiles {
                 std::mem::take(&mut import.provenance),
             )
         };
-        let r = self.resolve_menu(base, layers, options)?;
-        if let Some(file) = replacement {
-            super::records::check_references(&r.ruleset, file, import.tree.get("sim"))?;
-            if !keep_tree && let jsonc::Value::Object(fields) = &mut import.tree.value {
-                fields.retain(|m| m.key != "sim");
-            }
-        }
-        if !self.is_empty() {
-            bind(import, &r.ruleset, &self.aliases()).map_err(|why| self.diagnostic_text(&why))?;
+        let r = self.resolve(base, layers, options)?;
+        if let Some(legacy) = legacy {
+            let aliases = self.aliases();
+            legacy.check(self, &r, &aliases)?;
+            bind(import, &r.ruleset, &aliases).map_err(|why| self.diagnostic_text(&why))?;
         }
         Ok(r)
     }
@@ -141,12 +148,18 @@ fn bind(import: &mut Import, rules: &Ruleset, aliases: &Aliases) -> Result<(), S
                 return Err(format!("invalid new type ID in sim.{}: {id:?}", kind.key()));
             }
             let alias = aliases.get(&kind).and_then(|a| a.get(id));
-            let original = alias.unwrap_or(id);
+            let original = alias.map_or(id, |a| &a.source);
             let name = decode(id).ok_or_else(|| format!("unreadable {} ID", kind.key()))?;
             if let Some(&j) = indices.get(original) {
                 let mut record = reg[j].clone();
-                if record.name != name {
-                    import.art_sources.insert((kind, i), record.name);
+                if record.name != name || original != id {
+                    import.art_sources.insert(
+                        (kind, i),
+                        crate::ArtSource {
+                            id: original.clone(),
+                            name: record.name,
+                        },
+                    );
                 }
                 record.name = name;
                 records.push(record);
@@ -161,7 +174,7 @@ fn bind(import: &mut Import, rules: &Ruleset, aliases: &Aliases) -> Result<(), S
             } else {
                 // A copy of a fresh weapon can intentionally inherit no
                 // media. A misspelled alias must not silently do the same.
-                if (alias.is_some() && !names.contains(original))
+                if alias.is_some_and(|a| a.explicit)
                     || matches!(
                         kind,
                         Kind::Infantry | Kind::Vehicles | Kind::Aircraft | Kind::Buildings

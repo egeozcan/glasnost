@@ -147,7 +147,7 @@ fn copies_append_in_source_order_and_keep_their_media_through_export() {
         r.ruleset.sim.weapons["New"].range.as_ref().unwrap().0,
         "2.75"
     );
-    let text = f.export(&r);
+    let text = import.export_rules(&r);
     assert!(!text.contains("invented.ini"));
     assert!(!text.contains("$copy"));
     let again = files(&[&text]).unwrap();
@@ -168,7 +168,7 @@ fn copies_append_in_source_order_and_keep_their_media_through_export() {
         loaded.ruleset.types["infantry"]["Next"].ini["VoiceMove"],
         "Hop"
     );
-    assert_eq!(again.export(&loaded), text);
+    assert_eq!(other.export_rules(&loaded), text);
 }
 
 #[test]
@@ -178,14 +178,17 @@ fn a_new_weapon_without_pack_media_can_be_copied_and_reloaded() {
         "infantry":{"Pilot":{"primary":"Second"}}
     }}"#;
     let f = files(&[EXTEND, change]).unwrap();
+    let mut import = base();
     let r = f
-        .resolve_import(&mut base(), Layers::REFERENCE, Default::default(), false)
+        .resolve_import(&mut import, Layers::REFERENCE, Default::default(), false)
         .unwrap();
     let data = &r.ruleset.sim;
     assert_eq!(data.weapons["Second"].range, data.weapons["New"].range);
     assert_eq!(data.weapons["New"].damage, Some(11));
     assert_eq!(data.weapons["Second"].damage, Some(22));
-    let reload = apply(&[&f.export(&r)]).unwrap();
+    let text = import.export_rules(&r);
+    assert!(!text.contains("\"$art\": \"New\""));
+    let reload = apply(&[&text]).unwrap();
     assert_eq!(reload.ruleset.sim.weapons, data.weapons);
     assert_eq!(
         reload.ruleset.sim.infantry["Pilot"].primary.as_deref(),
@@ -195,6 +198,39 @@ fn a_new_weapon_without_pack_media_can_be_copied_and_reloaded() {
     assert!(
         e.contains("cannot remove absent") && e.contains("primary"),
         "{e}"
+    );
+}
+
+#[test]
+fn check_only_surviving_links_including_links_inherited_by_copies() {
+    let bad = r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"primary":"Missing"}}}}"#;
+    let repair = r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"primary":"Beam"}}}}"#;
+    let copy = r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Other":{"$copy":"Scout"}}}}"#;
+    let r = apply(&[bad, repair]).unwrap();
+    assert_eq!(
+        r.ruleset.sim.infantry["Scout"].primary.as_deref(),
+        Some("Beam")
+    );
+    assert!(
+        apply(&[bad, DISABLE]).unwrap().ruleset.sim.infantry["Scout"]
+            .primary
+            .is_none()
+    );
+    let err = apply(&[bad, copy, repair]).unwrap_err();
+    assert!(
+        err.contains("Other.primary") && err.contains("Missing"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_new_weapon_is_not_a_pack_art_source() {
+    let bad =
+        r#"{"schema":1,"mode":"patch","sim":{"weapons":{"Second":{"$new":true,"$art":"New"}}}}"#;
+    let error = apply(&[EXTEND, bad]).expect_err("bad explicit alias");
+    assert!(
+        error.contains("pack type") && error.contains("New"),
+        "{error}"
     );
 }
 
@@ -391,7 +427,7 @@ fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
         [BuildingTypes]\n1=Plant\n[Plant]\nDock=Ba, Bc\n\
         [Warheads]\n1=Ink\n[Ink]\nAnimList=Spark , ,Ember\n\
         [Tiberiums]\n0=Ore\n1=ORE\n\
-        [VehicleTypes]\n1=Cart\n[Cart]\nTurretCount=2\nWeaponCount=2\nWeapon1=Torch\nWeapon2=Beam\n\
+        [VehicleTypes]\n1=Cart\n[Cart]\nTurretCount=2\nWeaponCount=2\nWeapon1=ABCDEFGHIJKLMNOPQRSTUVWXY\nWeapon2=Beam\n\
         [OverlayTypes]\n0=Stripe\n1=Arrow\n\
         [ParticleSystems]\n0=Mist\n[Mist]\nLifetime=8\n";
     const MAP: &str =
@@ -444,9 +480,9 @@ fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
             "{:?}",
             game.inputs.import.errors
         );
-        game.inputs.resolved
+        game.inputs.resolved.map(|r| (r, game.inputs.import))
     };
-    let original = load(&RuleFiles::default()).unwrap();
+    let (original, _) = load(&RuleFiles::default()).unwrap();
     // spec: S-0003 claim 12, S-0004 claims 8 and 13. List items keep
     // their spaces, and a long weapon name can be kept as an unresolved
     // reference to a type whose stored name was cut to 24 bytes.
@@ -475,14 +511,14 @@ fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
     let scout = &original.ruleset.sim.infantry["Scout"];
     assert_eq!((scout.cost, scout.sight), (Some(432), Some(11)));
     let edited = files(&[CHANGE, DISABLE, EXTEND]).unwrap();
-    let changed = load(&edited).unwrap();
+    let (changed, import) = load(&edited).unwrap();
     let scout = &changed.ruleset.sim.infantry["Scout"];
     assert_eq!((scout.cost, scout.sight), (Some(333), Some(11)));
     assert_eq!(scout.primary, None);
     assert_eq!(scout.elite_primary.as_deref(), Some("Bright"));
     assert_eq!(
         changed.ruleset.sim.vehicles["Cart"].combat.weapon_slots,
-        Some(vec!["Torch".into(), "Beam".into()])
+        Some(vec!["ABCDEFGHIJKLMNOPQRSTUVWXY".into(), "Beam".into()])
     );
     assert_eq!(
         changed.ruleset.sim.infantry["Zed"].primary.as_deref(),
@@ -496,8 +532,30 @@ fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
             .iter()
             .any(String::is_empty)
     );
-    let snapshot = edited.export(&changed);
-    let reload = load(&files(&[&snapshot]).unwrap()).unwrap();
+    // spec: S-0308 claim 1. Changing the second numbered slot must
+    // preserve a legacy name in the first position, but not let it move.
+    let slots = r#"{"schema":1,"mode":"patch","sim":{"vehicles":{"Cart":{
+        "combat":{"weapon_slots":["ABCDEFGHIJKLMNOPQRSTUVWXY","Bright"]}}}}}"#;
+    let (cart, _) = load(&files(&[slots]).unwrap()).unwrap();
+    assert_eq!(
+        cart.ruleset.sim.vehicles["Cart"]
+            .combat
+            .weapon_slots
+            .as_ref()
+            .unwrap()[1],
+        "Bright"
+    );
+    let moved = slots.replace(
+        "\"ABCDEFGHIJKLMNOPQRSTUVWXY\",\"Bright\"",
+        "\"Bright\",\"ABCDEFGHIJKLMNOPQRSTUVWXY\"",
+    );
+    assert!(
+        load(&files(&[&moved]).unwrap())
+            .unwrap_err()
+            .contains("unknown weapon")
+    );
+    let snapshot = import.export_rules(&changed);
+    let (reload, _) = load(&files(&[&snapshot]).unwrap()).unwrap();
     for kind in ["buildings", "animations", "weapons", "tiberiums"] {
         assert_eq!(
             reload.ruleset.registries[kind],
@@ -511,11 +569,11 @@ fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
     let typo = snapshot.replace("ABCDEFGHIJKLMNOPQRSTUVWXY", "ABCDEFGHIJKLMNOPQRSTUVWXZ");
     let bad = files(&[&typo]).unwrap();
     assert!(load(&bad).unwrap_err().contains("unknown weapon"));
-    let replaced = load(&files(&[EXTEND, REPLACE]).unwrap()).unwrap();
+    let (replaced, _) = load(&files(&[EXTEND, REPLACE]).unwrap()).unwrap();
     assert_eq!(replaced.ruleset.registries["infantry"], ["Only"]);
     assert!(replaced.ruleset.sim.weapons.is_empty());
     assert_eq!(
-        load(&RuleFiles::default()).unwrap().sim_rules_hash,
+        load(&RuleFiles::default()).unwrap().0.sim_rules_hash,
         original.sim_rules_hash
     );
     assert_eq!(

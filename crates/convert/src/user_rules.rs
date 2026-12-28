@@ -7,6 +7,7 @@
 
 mod media;
 mod records;
+mod references;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -259,6 +260,24 @@ impl RuleFiles {
         layers: Layers,
         options: ResolveOptions,
     ) -> Result<Resolved, String> {
+        let legacy = self
+            .active()
+            .first()
+            .filter(|f| !f.replace)
+            .map(|_| references::LegacyLinks::read(base.0.get("sim")));
+        let r = self.resolve(base, layers, options)?;
+        if let Some(legacy) = legacy {
+            legacy.check(self, &r, &self.aliases())?;
+        }
+        Ok(r)
+    }
+
+    fn resolve(
+        &self,
+        base: (Node, Provenance),
+        layers: Layers,
+        options: ResolveOptions,
+    ) -> Result<Resolved, String> {
         let files = self.active();
         let Some(first) = files.first() else {
             return glasnost_rules::resolve_ruleset_with(Some(base), &layers.sources(), options)
@@ -278,12 +297,7 @@ impl RuleFiles {
         for file in files {
             registry.apply(&mut resolver, file)?;
         }
-        let resolved =
-            glasnost_rules::finish_ruleset(resolver, options).map_err(|e| self.diagnostic(e))?;
-        for file in files.iter().filter(|file| !file.replace) {
-            records::check_references(&resolved.ruleset, file, None)?;
-        }
-        Ok(resolved)
+        glasnost_rules::finish_ruleset(resolver, options).map_err(|e| self.diagnostic(e))
     }
 
     fn diagnostic(&self, error: glasnost_rules::Error) -> String {
@@ -322,12 +336,11 @@ impl RuleFiles {
     }
 }
 
-impl RuleFiles {
+impl crate::Import {
     /// An editable replacement for the gameplay data active on this map.
     /// Include even registered types with no non-default fields. Their
     /// position is significant (S-0004). Never write import paths or notes.
-    pub fn export(&self, resolved: &Resolved) -> String {
-        let aliases = self.aliases();
+    pub fn export_rules(&self, resolved: &Resolved) -> String {
         let tree = &resolved.tree;
         let mut root = vec![
             (
@@ -362,17 +375,18 @@ impl RuleFiles {
                 .iter()
                 .map(|m| (&m.key, &m.value))
                 .collect();
-            let records = ids.iter().map(|id| {
+            let records = ids.iter().enumerate().map(|(i, id)| {
                 let mut record = by_id
                     .get(id)
                     .map_or_else(|| jsonc::object(std::iter::empty()), |&n| n.clone());
-                if let Some(source) = aliases.get(&kind).and_then(|a| a.get(id))
+                if let Some(source) = self.art_sources.get(&(kind, i))
+                    && source.id != *id
                     && let Value::Object(members) = &mut record.value
                 {
                     members.push(Member {
                         key: "$art".into(),
                         key_span: Span::default(),
-                        value: jsonc::string(source),
+                        value: jsonc::string(&source.id),
                     });
                 }
                 (id.clone(), record)

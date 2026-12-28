@@ -149,6 +149,13 @@ impl std::fmt::Debug for ArtDocCache {
     }
 }
 
+// Exact registry key for export, and the original section name for rendering.
+#[derive(Clone, Debug)]
+struct ArtSource {
+    id: String,
+    name: Vec<u8>,
+}
+
 /// The result of an import.
 #[derive(Clone, Debug)]
 pub struct Import {
@@ -169,7 +176,7 @@ pub struct Import {
     pub arts: std::collections::BTreeMap<(kinds::Kind, usize), art::TypeArt>,
     /// Pack identities for aliased media. The registry always holds the
     /// gameplay name used for map placements and type lookups.
-    art_sources: std::collections::BTreeMap<(kinds::Kind, usize), Vec<u8>>,
+    art_sources: std::collections::BTreeMap<(kinds::Kind, usize), ArtSource>,
     /// The art database as read, for the art keys the renderer reads.
     pub art_file: Option<InputFile>,
     /// Cached parse of `art_file` under default INI quirks, reused by
@@ -185,7 +192,9 @@ pub struct Import {
 impl Import {
     /// The original type behind a custom ID, if it has a different name.
     pub fn art_alias(&self, kind: kinds::Kind, index: usize) -> Option<&[u8]> {
-        self.art_sources.get(&(kind, index)).map(Vec::as_slice)
+        self.art_sources
+            .get(&(kind, index))
+            .map(|source| source.name.as_slice())
     }
 
     /// The pack's own section name, which can differ from both the

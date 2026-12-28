@@ -85,7 +85,7 @@ fn installed_rules_export_reload_and_patch() {
     let vfs = c.vfs.as_mut().unwrap();
     let load = |vfs: &mut glasnost_vfs::Vfs, files: &RuleFiles| {
         let bytes = block_on(vfs.read(&map)).unwrap();
-        block_on(load_with_rules(
+        let inputs = block_on(load_with_rules(
             vfs,
             bytes,
             "local".into(),
@@ -93,17 +93,21 @@ fn installed_rules_export_reload_and_patch() {
             LoadOptions::for_play(),
             files,
         ))
-        .inputs
-        .resolved
-        .unwrap_or_else(|_| panic!("map resolution failed"))
+        .inputs;
+        let r = inputs
+            .resolved
+            .unwrap_or_else(|_| panic!("map resolution failed"));
+        (r, inputs.import)
     };
     let default = RuleFiles::default();
-    let before = load(vfs, &default);
-    let text = default.export(&before);
+    let (before, import) = load(vfs, &default);
+    let text = import.export_rules(&before);
+    drop(import);
     let mut files = RuleFiles::default();
     assert!(files.push("snapshot.jsonc", text.clone()).is_ok());
-    let after = load(vfs, &files);
-    assert!(files.export(&after) == text);
+    let (after, import) = load(vfs, &files);
+    assert!(import.export_rules(&after) == text);
+    drop(import);
     for (kind, names) in &before.ruleset.registries {
         if kind != "smudges" && !names.is_empty() {
             assert!(after.ruleset.registries.get(kind) == Some(names));
@@ -125,7 +129,7 @@ fn installed_rules_export_reload_and_patch() {
         .replace("ID", &key);
     let mut changes = RuleFiles::default();
     assert!(changes.push("changes.jsonc", patch.clone()).is_ok());
-    let modified = load(vfs, &changes);
+    let (modified, _) = load(vfs, &changes);
     assert!(modified.ruleset.sim.vehicles["LocalVariant"] == *unit);
     assert!(modified.ruleset.sim.vehicles[id].primary.is_none());
     assert!(modified.ruleset.sim.vehicles[id].cost == Some(155));
