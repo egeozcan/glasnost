@@ -403,6 +403,30 @@ fn the_report_gives_the_order_free_ratings() {
 }
 
 #[test]
+fn tournament_and_replay_report_the_tick_of_the_failed_decision() {
+    let source = "if game.tick == 30 then order.stop({}) end";
+    let mut o = Options::parse(&["entrants=lua,default".into(), "ticks=90".into()]).unwrap();
+    let program = glasnost_ai::lua::Program::compile(source).unwrap();
+    o.lua = Some(program.clone());
+    let g = &ai_tournament::fixture_grounds()[0];
+    let job = ai_tournament::jobs(&o, 1)[0];
+    let live = ai_tournament::play(&o, g, job).unwrap_err();
+
+    // A client match can continue after a Lua seat has stopped.
+    let mut setup = glasnost_ai::fixture::setup(1);
+    setup.ai = o.entrants;
+    let mut game = Game::new(g.rules.clone(), &g.map, &g.name, g.tiles.clone(), setup).unwrap();
+    game.set_lua_program(&program).unwrap();
+    for _ in 0..90 {
+        game.step();
+    }
+    let bytes = game.replay().to_bytes();
+    let replayed = ai_tournament::replay_with_lua(&bytes, None, Some(&program)).unwrap_err();
+    assert_eq!(live, replayed);
+    assert!(live.contains("house 0 at tick 30:"), "{live}");
+}
+
+#[test]
 fn edit_tide_and_rerun_with_the_same_executable() {
     use glasnost_sim::orders::Order;
 

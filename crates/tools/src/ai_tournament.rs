@@ -385,7 +385,7 @@ pub fn play(o: &Options, g: &Ground, job: Job) -> Result<Played, String> {
     }
     while glasnost_sim::tick::ticks_run(&game.world) < o.ticks && game.outcome().is_none() {
         game.step();
-        check_lua(&game)?;
+        check_lua_after_tick(&game)?;
         game.world.effects.clear();
     }
     let end = end_of(&game);
@@ -471,11 +471,14 @@ pub fn replay(bytes: &[u8], dir: Option<&str>) -> Result<String, String> {
     replay_with_lua(bytes, dir, None)
 }
 
-fn check_lua(game: &Game) -> Result<(), String> {
+// The script saw the tick that just ran. The world counter has already
+// advanced except on the final tick (S-0201 claim 1).
+fn check_lua_after_tick(game: &Game) -> Result<(), String> {
     if let Some((house, fault)) = game.lua_faults().next() {
         return Err(format!(
             "Lua AI stopped for house {} at tick {}: {fault}",
-            house.0, game.world.tick
+            house.0,
+            glasnost_sim::tick::ticks_run(&game.world) - 1
         ));
     }
     Ok(())
@@ -492,15 +495,22 @@ pub fn replay_with_lua(
         return Err("the replay has no AI house: play it with glasnost-headless replay".into());
     }
     let g = replay_ground(&rep.map, dir)?;
-    let game = Game::run_replay_with_lua(&rep, g.rules.clone(), &g.map, g.tiles.clone(), program, |_| {}).map_err(
-        |e| match e {
+    // A replay can continue long after a seat stopped. Retain the
+    // first fault with its original decision tick.
+    let mut lua_result = Ok(());
+    let observe = |game: &Game| {
+        if lua_result.is_ok() {
+            lua_result = check_lua_after_tick(game);
+        }
+    };
+    let game = Game::run_replay_with_lua(&rep, g.rules, &g.map, g.tiles, program, observe)
+        .map_err(|e| match e {
             glasnost_sim::save::SaveError::RulesMismatch { .. } if dir.is_some() => format!(
                 "{e} (an install ground's rules depend on GLASNOST_PLAY_FIXES: set it as the tournament had it)"
             ),
             e => e.to_string(),
-        },
-    )?;
-    check_lua(&game)?;
+        })?;
+    lua_result?;
     let end = end_of(&game);
     let res = match end.result {
         GameResult::A => "house 0",
