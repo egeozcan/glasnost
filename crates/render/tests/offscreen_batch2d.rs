@@ -50,7 +50,14 @@ fn batch_pixels_match_the_cpu_reference() {
     let sr = atlas.add(12, 10, &sprite).unwrap();
     let glyph: Vec<u8> = (0..5 * 7).map(|i| u8::from(i % 3 == 0)).collect();
     let gr = atlas.add(5, 7, &glyph).unwrap();
-    let rows = [palette(0), palette(77)];
+    let mut rows = [palette(0), palette(77), palette(35), palette(90)];
+    for (i, p) in rows[2..]
+        .iter_mut()
+        .flat_map(|r| r.as_chunks_mut::<4>().0.iter_mut())
+        .enumerate()
+    {
+        p[3] = [0, 128, 255][i % 3];
+    }
     let img = CpuImage {
         w: 4,
         h: 3,
@@ -73,6 +80,15 @@ fn batch_pixels_match_the_cpu_reference() {
         Quad::solid([10, 10, 30, 20], [0, 0, 255, 128]),
     ];
     quads.extend(batch2d::clip(Quad::sprite(50, 20, sr, 1), [0, 0, 56, 26]));
+    // Clip a direct-colour icon across the boundary between two rows,
+    // preserving the original stride. Its texel 0 is a real colour too.
+    quads.extend(batch2d::clip(
+        Quad::rgba_sprite(7, 11, (20, 20), 2),
+        [9, 15, 16, 15],
+    ));
+    let mut scaled = Quad::rgba_sprite(30, 0, (12, 12), 3);
+    scaled.dst[2..].copy_from_slice(&[21, 21]);
+    quads.push(scaled);
     quads.extend(batch2d::line((0, 47), (63, 30), [255, 255, 255, 255]));
 
     let mut batch = Batch2d::new(&device, OFFSCREEN_FORMAT);

@@ -57,6 +57,7 @@ use super::unload::{self, Unloading};
 #[derive(Clone, Debug, Default)]
 pub struct Assets {
     files: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub(crate) modern: crate::art::Pack,
 }
 
 impl Assets {
@@ -1382,6 +1383,8 @@ fn read_companion(bytes: Option<&[u8]>) -> Result<(SignedImage, (i32, i32)), Str
 /// cell lights, palette rows and the images already added to the scene.
 pub struct Painter {
     art: Arc<Document>,
+    frames: crate::art::Frames,
+    poses: crate::art::Poses,
     lights: Lights,
     rows: Rows,
     /// The shared 1 × 1 images of the target lines and of the pixel
@@ -2100,10 +2103,28 @@ impl<'a> Builder<'a> {
         file: &[u8],
         frame: usize,
         point: Option<(i32, i32)>,
+        colour: bool,
     ) -> Option<SpriteFrame> {
         let assets = self.assets;
         let scene = &mut self.built.scene;
         let view = self.p.object_view;
+        if colour
+            && !assets.modern.sprites.is_empty()
+            && let Some(sheet) = with_upper(file, |key| assets.modern.sprites.get(key))
+            && let Some(cell) = sheet.cell(frame)
+        {
+            let (w, h) = sheet.size;
+            if let (Some([left, top, right, bottom]), Some((px, py))) = (view, point) {
+                let x = i64::from(px) + i64::from(sheet.offset.0 - w / 2);
+                let y = i64::from(py) + i64::from(sheet.offset.1 - h / 2);
+                if x >= right || y >= bottom || x + i64::from(w) <= left || y + i64::from(h) <= top
+                {
+                    return None;
+                }
+            }
+            let id = self.p.frames.get(scene, sheet, cell);
+            return Some((id, sheet.offset, sheet.size));
+        }
         let heads = self.p.shp_heads(assets, file)?;
         let &[x, y, w, h] = heads.frames.get(frame)?;
         let offset = (i32::from(x), i32::from(y));
@@ -2153,7 +2174,8 @@ impl<'a> Builder<'a> {
         provisional: bool,
         object: Option<u32>,
     ) -> Option<Item> {
-        let (image, (fx, fy), (cw, ch)) = self.sprite_frame(file, frame, Some(p))?;
+        let (image, (fx, fy), (cw, ch)) =
+            self.sprite_frame(file, frame, Some(p), !matches!(paint, Paint::Shadow))?;
         Some(Item {
             image,
             // spec: S-0102 F6 (⌊W/2⌋ and ⌊H/2⌋: W and H are positive, so truncation is the floor)
@@ -5203,17 +5225,72 @@ impl<'a> Builder<'a> {
         items
     }
 
-    /// A vehicle's or aircraft's items: voxel parts (S-0105), or for a
-    /// vehicle a sprite (S-0102 claims 21 and 22). An aircraft whose art is
-    /// not a voxel model shows no body (claim 21).
+    fn shadow_point(&self, m: &Mobile, point: (i32, i32), ground: bool) -> (i32, i32) {
+        // spec: S-0105 claims 40 and 44 (an aircraft's ground point, raised
+        // over a high bridge, also used for hunter-seekers in this engine).
+        if ground {
+            let anchor = m.shadow.unwrap_or_else(|| ShadowAnchor {
+                ground: self.terrain_height(m.pos.0, m.pos.1),
+                deck: false,
+            });
+            let (sx, sy) = project_lifted(m.pos.0, m.pos.1, anchor.ground);
+            (sx, sy - if anchor.deck { SHADOW_DECK_RAISE } else { 0 })
+        } else {
+            // spec: S-0105 claim 44 (B moved down by L(a); the flying locomotor too, our engine's correction)
+            vehicle_shadow_point(point, m.above)
+        }
+    }
+
+    /// A whole replacement if available. The original drawing is voxel
+    /// parts (S-0105), or for a vehicle a sprite (S-0102 claims 21 and 22).
+    /// Aircraft without a model show no body (claim 21).
     fn vehicle_items(&mut self, m: &Mobile, point: (i32, i32), u: i32, row: Shade) -> Vec<Item> {
-        let Some(art) = self.type_art((m.kind, m.idx)) else {
-            return Vec::new();
-        };
         let group = if m.kind == Kind::Aircraft {
             Group::Aircraft
         } else {
             Group::Vehicles
+        };
+        if let Some(model) = self.assets.modern.models.get(&(m.kind, m.idx)) {
+            // spec: S-0105 claim 3 (flight heading), S-0504 claim 16 (sinking).
+            let heading = if matches!(m.attitude, Attitude::Flying { .. }) {
+                m.turret
+            } else {
+                m.body
+            };
+            let shadow = model.shadow && !matches!(m.attitude, Attitude::Sinking { .. });
+            let ground = self.shadow_point(m, point, model.ground_anchor);
+            let radius = model.size as i32 + 1;
+            if let Some(view) = self.p.object_view
+                && outside(view, point, radius)
+                && (!shadow || outside(view, ground, radius))
+            {
+                return Vec::new();
+            }
+            if let Some(pose) = self.p.poses.get(&mut self.built.scene, model, heading) {
+                let mut items = Vec::with_capacity(2);
+                if shadow && let Some(part) = pose.shadow {
+                    items.push(Self::part_item(
+                        part,
+                        ground,
+                        u,
+                        Paint::Shadow,
+                        Group::Shadows,
+                        m.object,
+                    ));
+                }
+                items.push(Self::part_item(
+                    pose.body,
+                    point,
+                    u,
+                    Paint::Lit(row),
+                    group,
+                    m.object,
+                ));
+                return items;
+            }
+        }
+        let Some(art) = self.type_art((m.kind, m.idx)) else {
+            return Vec::new();
         };
         if art.voxels.contains_key("body") {
             self.vehicle_voxels(m, art, point, u, row, group)
@@ -5334,16 +5411,31 @@ impl<'a> Builder<'a> {
             }
             // A sprite frame as a part placed relative to the draw point (S-0102 F6).
             let sprite_part = |b: &mut Self, f: usize| {
-                b.sprite_frame(sprite, f, None)
+                b.sprite_frame(sprite, f, None, true)
                     .map(|(id, (fx, fy), (cw, ch))| (id, [-cw / 2 + fx, -ch / 2 + fy]))
             };
             let body_part = sprite_part(self, frame);
             let barrel = self.sprite_body_barrel(m);
             // spec: S-0102 claim 22 (turret frame ((t₃₂ + 4) mod 32) + 8·F_w)
             let t = (n_step(m.turret, 32) as i32 + 4) % 32 + 8 * walk_frames;
-            let turret_part = usize::try_from(t).ok().and_then(|t| sprite_part(self, t));
+            let turret_part = usize::try_from(t)
+                .ok()
+                .and_then(|t| sprite_part(self, t))
+                // A single replacement repeated across the whole SHP
+                // already represents the turret. Don't blend it twice.
+                .filter(|&(id, _)| {
+                    !self.built.scene.is_rgba(id) || body_part.is_none_or(|(body, _)| body != id)
+                });
             let parts = sprite_turret_parts(body_part, barrel, turret_part, m.turret);
-            items.extend(self.composed_item(&parts, point, u, row, m.object));
+            if parts.iter().any(|&(id, _)| self.built.scene.is_rgba(id)) {
+                // Preserve both the part order and each part's own colours.
+                // The indexed compositor would copy only the coverage mask.
+                items.extend(parts.into_iter().map(|part| {
+                    Self::part_item(part, point, u, Paint::Lit(row), Group::Vehicles, m.object)
+                }));
+            } else {
+                items.extend(self.composed_item(&parts, point, u, row, m.object));
+            }
         } else {
             items.extend(body(self, frame));
             // spec: S-0102 claims 21 and 28 (the own shadow right after the body: −L(z) − 4, flat); claim 13 (only while h = 0)
@@ -6004,21 +6096,7 @@ impl<'a> Builder<'a> {
             _ => rocking.map(|r| Pose::Rocked(r.pitch.to_bits(), r.roll.to_bits())),
         };
         let object = m.object;
-        // spec: S-0105 claim 40 (an aircraft's shadow draw point is the projection of its horizontal
-        // position at the terrain surface height there, 60 pixels higher over a qualifying high
-        // bridge, whatever its flight height; it is not the body's lifted point).
-        // spec: S-0105 claim 44 Locomotors (our engine: claim 40's P itself for a vehicle type with the hunter-seeker property, a corrected presentation glitch without a switch)
-        let shadow_point = if kind == Kind::Aircraft || t.hunter_seeker {
-            let anchor = m.shadow.unwrap_or_else(|| ShadowAnchor {
-                ground: self.terrain_height(m.pos.0, m.pos.1),
-                deck: false,
-            });
-            let (sx, sy) = project_lifted(m.pos.0, m.pos.1, anchor.ground);
-            (sx, sy - if anchor.deck { SHADOW_DECK_RAISE } else { 0 })
-        } else {
-            // spec: S-0105 claim 44 (B moved down by L(a); the flying locomotor too, our engine's correction)
-            vehicle_shadow_point(point, m.above)
-        };
+        let shadow_point = self.shadow_point(m, point, kind == Kind::Aircraft || t.hunter_seeker);
         let mut items = Vec::new();
         // spec: S-0105 claims 29 to 31 (the main body's shadow section in frame 0; skipped with the no-shadow option); S-0504 claim 16 (none while sinking)
         let shadow = t.shadow.filter(|_| !sinking);
@@ -6906,6 +6984,8 @@ impl Painter {
     fn new(art: impl Into<Arc<Document>>, canvas: voxel::VoxelCanvas) -> Self {
         Self {
             art: art.into(),
+            frames: crate::art::Frames::default(),
+            poses: crate::art::Poses::default(),
             lights: Lights {
                 side: 0,
                 cells: Vec::new(),

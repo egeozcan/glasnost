@@ -10,6 +10,8 @@ Glasnost contains none of the game: no graphics, sounds, maps, rules or programs
 
 You point Glasnost at your game folder, the one with the game's `.mix` archive files directly inside it. Glasnost reads those archives and nothing is uploaded anywhere. It never changes your game folder.
 
+You can add an optional [local art pack](docs/art-packs.md) with glTF, GLB or OBJ vehicles and aircraft, or PNG, WebP and JPEG sprites and sidebar icons. The desktop and browser builds use the same folder layout. Existing installs work as they are.
+
 ## Play in your browser
 
 Open **<https://egeozcan.github.io/glasnost/>** for the project landing page, Free Pack factions and battlefields reference, and documentation, then click **Play in Browser** (or go directly to `https://egeozcan.github.io/glasnost/play/`). It plays our own [free pack](docs/free-pack.md) right away, with nothing to install or pick. The first visit downloads about 55 MB, and later visits only what changed. To play with your own copy of the game there, click **Game folder** on the main menu.

@@ -382,6 +382,33 @@ fn flat_item(image: u32, x: i32, y: i32) -> Item {
     }
 }
 
+/// Design: new facings and frames use the same incremental uploads as
+/// ordinary sprites. Force colour planes and masks onto different layers.
+#[test]
+fn rgba_frames_survive_incremental_upload_and_growth() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = scene();
+    let mut r = MapRenderer::with_side(
+        &device,
+        &queue,
+        &s,
+        glasnost_render::map_gpu::COLOR_FORMAT,
+        64,
+    )
+    .unwrap();
+    for i in 0..24 {
+        let rgba = (0..16 * 20)
+            .flat_map(|j| [(j + i) as u8, 177, 229, (j * 17) as u8])
+            .collect();
+        let id = s.add_rgba(16, 20, rgba, None).unwrap();
+        s.items.push(flat_item(id, 15 * (i % 8), 18 * (i / 8)));
+        r.sync(&device, &queue, &s).unwrap();
+    }
+    assert_eq!(differing_from_cpu(&device, &queue, &mut r, &s), 0);
+}
+
 /// design: render (#105): images added while the atlas is full make it
 /// grow: `sync` succeeds with no new renderer, and the images placed before
 /// and after the growth are drawn as the CPU reference draws them.

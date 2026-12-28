@@ -9,6 +9,7 @@
 //   1 sprite: atlas index through a palette row; index 0 is transparent
 //   2 glyph:  atlas index 0 is transparent, any other index the colour
 //   3 image:  an RGBA image texel
+//   4 RGBA sprite: consecutive RGBA texels from the given palette row
 
 struct Screen {
     size: vec2<f32>,
@@ -73,6 +74,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let texel = in.src.xy + clamp(t, vec2<i32>(0, 0), in.src.zw - vec2<i32>(1, 1));
     if (mode == 3u) {
         return textureLoad(image, texel, 0);
+    }
+    if (mode == 4u) {
+        let at = texel.y * i32(in.rgba) + texel.x;
+        return textureLoad(palettes, vec2<i32>(at % 256, row + at / 256), 0);
     }
     let index = textureLoad(atlas, texel, 0).r;
     if (index == 0u) {

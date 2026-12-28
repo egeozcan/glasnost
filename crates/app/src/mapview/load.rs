@@ -497,6 +497,8 @@ pub async fn load_with(
         options.unresolved_owners = owners.unresolved;
         map_warnings.extend(owners.warnings);
     }
+    assets.modern =
+        crate::art::load(vfs, &import, &assets, rules.as_deref(), &mut map_warnings).await;
     let inputs = Inputs {
         map: &map,
         import: &import,

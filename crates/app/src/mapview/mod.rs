@@ -26,6 +26,8 @@ pub mod live;
 #[cfg(test)]
 mod live_tests;
 pub mod load;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod modern_tests;
 #[cfg(test)]
 mod named_palette_tests;
 pub mod particles;

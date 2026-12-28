@@ -37,6 +37,11 @@ log = "0.4"
 # The pathing report's file (M8 A4): postcard body, SHA-256 checksum.
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
+# Optional art packs. Decode picked files in memory on both desktop and wasm.
+serde_json = { version = "1", features = ["raw_value"] }
+base64 = "0.23"
+glam = "0.30"
+image = { version = "0.25.10", default-features = false, features = ["png", "webp", "jpeg"] }
 sha2 = "0.11"
 winit = "0.30.13"
 

@@ -1824,7 +1824,7 @@ impl MapRenderer {
                 // design: render (#151): a tile's depth image size in `companion` (z, w); past it e = 0, as the CPU reads (compose::Frame::draw)
                 companion_rect = [0, 0, di.width() as i32, di.height() as i32];
             }
-            let (role, flags, bias, reference_row, depth_slot) = match item.depth {
+            let (mut role, flags, bias, reference_row, depth_slot) = match item.depth {
                 ItemDepth::Tile {
                     depth,
                     reference_row,
@@ -1933,6 +1933,31 @@ impl MapRenderer {
                 y: 0,
                 layer: NO_IMAGE,
             });
+            let mut paint = [row, diamond, shade_rows, rho];
+            if let Some(&partial) = scene.colours.get(&item.image) {
+                let colour = slots[item.image as usize + 1];
+                if !colour.present() {
+                    return;
+                }
+                // A 4096² row texture has at most 65536 rows. Pack their
+                // base and count together to leave room for the RGBA slot
+                // without growing every instance or adding a sampler.
+                paint = [
+                    row | (shade_rows << 16),
+                    diamond | (1 << 5),
+                    colour.x | (colour.y << 16),
+                    rho | (colour.layer << 16),
+                ];
+                if partial {
+                    role = match role {
+                        Role::Tile => Role::BlendTile,
+                        Role::Writer => Role::BlendWriter,
+                        Role::Reader => Role::BlendReader,
+                        Role::Ignore => Role::BlendIgnore,
+                        other => other,
+                    };
+                }
+            }
             out_list.push(Instance {
                 image: [
                     slot.x,
@@ -1942,7 +1967,7 @@ impl MapRenderer {
                 ],
                 place: [item.x, item.y, bias, reference_row],
                 depth: [ds.x, ds.y, ds.layer, flags],
-                paint: [row, diamond, shade_rows, rho],
+                paint,
                 companion: companion_rect,
             });
             let idx = (base_index + out_list.len() - 1) as u32;
