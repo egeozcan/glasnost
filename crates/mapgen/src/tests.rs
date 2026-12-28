@@ -131,7 +131,9 @@ fn check_landscapes(samples: u32) {
                         let seed = if i == samples - 1 {
                             u32::MAX
                         } else {
-                            i.wrapping_mul(0x9e3779b9)
+                            // Spread short sweeps over the whole seed space.
+                            // The odd RNG step keeps these streams far apart.
+                            i.reverse_bits()
                         };
                         let recipe = Recipe {
                             pack,

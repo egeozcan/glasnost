@@ -165,14 +165,24 @@ impl Palette {
         // spec: S-0010 claim 10 (smoothing can replace the base by any of
         // the fifteen nonzero edge masks). Ignore incomplete cosmetic sets.
         let ground = |base, transition: i32| {
-            let safe = |tile| {
-                unambiguous(roles, tile, Some((base, transition)))
-                    && flat(tile).is_some_and(|g| g != land::WATER && walkable(rules, g))
+            let usable = |tile| {
+                flat(tile).filter(|&g| {
+                    g != land::WATER
+                        && walkable(rules, g)
+                        && unambiguous(roles, tile, Some((base, transition)))
+                })
             };
-            let complete =
-                transition >= 0 && (1..=15).all(|m| transition.checked_add(m).is_some_and(safe));
+            // spec: S-0010 claim 10. Rotate or reflect the N/E/S/W bits
+            // of a mask. Alternate artwork must preserve the land type.
+            let edge = |mask: u8| transition.checked_add(i32::from(mask)).and_then(usable);
+            let complete = transition >= 0
+                && (1u8..=15).all(|m| {
+                    let turn = ((m << 1) & 15) | (m >> 3);
+                    let mirror = m.reverse_bits() >> 4;
+                    edge(m).is_some_and(|g| edge(turn) == Some(g) && edge(mirror) == Some(g))
+                });
             authored(cat, base)
-                .filter(|_| safe(base) && complete)
+                .filter(|_| usable(base).is_some() && complete)
                 .unwrap_or(clear)
         };
         Ok(Self {
@@ -305,6 +315,15 @@ mod tests {
         assert_eq!((p.water, p.clear, p.rough, p.sand), (2, 3, 4, 3));
         assert_eq!(p.ore, vec![45, 46]);
         assert_eq!(p.gems, vec![17]);
+        // spec: S-0010 claim 10. Offsets 1 and 8 reflect into one
+        // another. Both are walkable, but their land must match too.
+        let mut mixed = tiles.clone();
+        mixed.tiles[11] = tile(0);
+        assert_eq!(resolve(&mixed, &rules).unwrap().rough, 3);
+        for mask in [2, 4, 8] {
+            mixed.tiles[10 + mask] = tile(0);
+        }
+        assert_eq!(resolve(&mixed, &rules).unwrap().rough, 4);
         tiles.tiles[25].cells[0].as_mut().unwrap().slope = 2;
         assert_eq!(resolve(&tiles, &rules).unwrap().rough, 3);
         tiles.tiles[25] = tile(9);
