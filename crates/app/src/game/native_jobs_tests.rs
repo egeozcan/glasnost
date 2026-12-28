@@ -79,6 +79,7 @@ fn files_with_map_unit(count: usize) -> Vec<PickedFile> {
         100,
         "[InfantryTypes]\n0=Scout\n[Scout]\nVoiceMove=Hop\nPrimary=ABCDEFGHIJKLMNOPQRSTUVWXY\n\
          [BuildingTypes]\n1=Plant\n[Plant]\nDock=Ba, Bc\n\
+         [Animations]\n1=Gleam\n2=Halo\n\
          [SuperWeaponTypes]\n0=Pulse\n1=Wave\n[Pulse]\nRechargeTime=3\n[Wave]\nSidebarImage=Beacon\n",
         "[InfantryTypes]\n1=Courier\n[Courier]\nVoiceMove=Rush\n",
     )
@@ -157,6 +158,11 @@ fn fixture(
         };
         entries.push((id_hash("Pulse.shp"), icon(1)));
         entries.push((id_hash("Beacon.shp"), icon(8)));
+        entries.push((
+            id_hash("artmd.ini"),
+            b"[Gleam]\nStartSound=Tick\nStopSound=Tock\n[HALO]\nReport=Up\nStopSound=Down\n"
+                .to_vec(),
+        ));
     }
     use glasnost_convert::map::synth::{MapText, Record, record_bytes};
     let terrain = record_bytes(&[Record {
@@ -605,6 +611,41 @@ fn user_rules_keep_voices_after_a_map_registration_and_superweapon_icons() {
 }
 
 #[test]
+fn user_rules_animation_cues_follow_swapped_art_and_keep_gameplay_names() {
+    // spec: S-0109 claim 13, S-0701 claim 22. Resolve art keys against
+    // the selected pack section, then look up sounds by gameplay name.
+    let mut rules = crate::game::RuleFiles::default();
+    rules
+        .push(
+            "swap.jsonc",
+            r#"{"schema":1,"mode":"replace","sim":{
+        "countries":{"East":{"econ":{"multiplay":true}},"West":{"econ":{"multiplay":true}}},
+        "animations":{"Gleam":{"$art":"Halo"},"Halo":{"$art":"Gleam"},"Ring":{"$art":"Halo"}}
+    }}"#
+            .into(),
+        )
+        .unwrap();
+    let mut c = Client::with_rules(rules);
+    c.mount(files_with_map_unit(1));
+    while let Some(job) = c.job.take() {
+        c.done(pollster::block_on(run_job(job)));
+    }
+    start(&mut c);
+    let job = c.job.take().unwrap();
+    c.done(pollster::block_on(run_job(job)));
+    assert!(c.session.is_some(), "{}", c.status);
+    let sounds = c.audio.as_ref().unwrap().names();
+    for (name, start, stop) in [
+        ("Gleam", "Up", "Down"),
+        ("Halo", "Tick", "Tock"),
+        ("Ring", "Up", "Down"),
+    ] {
+        assert_eq!(sounds.anim_report(name), Some(start), "{name}");
+        assert_eq!(sounds.anim_stop(name), Some(stop), "{name}");
+    }
+}
+
+#[test]
 fn user_rules_rejected_at_map_load_show_the_reason_on_setup() {
     let mut rules = crate::game::RuleFiles::default();
     rules
@@ -648,6 +689,8 @@ fn user_rules_errors_keep_the_install_closed() {
     for (fields, reason) in [
         (r#""infantry":{"Ghost":{"cost":42}}"#, "Ghost"),
         (r#""general":{"economy":{"max_money":10}}"#, "max_money"),
+        (r#""general":{"lobby_game_speed":7}"#, "lobby_game_speed"),
+        (r#""general":{"lobby_game_speed":-1}"#, "lobby_game_speed"),
         (
             r#""general":{"economy":{"unit_count":2000000000}}"#,
             "unit_count",

@@ -288,6 +288,46 @@ fn validate_explicit_starting_forces_and_country_lists() {
 }
 
 #[test]
+fn check_the_active_speed_without_rejecting_an_unchanged_pack_default() {
+    // spec: S-0201 claim 7. A selected speed uses the lobby's index.
+    let quick = r#"{"schema":1,"mode":"patch","sim":{"general":{"lobby_game_speed":0}}}"#;
+    let slow = quick.replace(":0", ":6");
+    let bad = quick.replace(":0", ":7");
+    for (good, expected) in [(quick, 0), (slow.as_str(), 6)] {
+        let r = apply(&[&bad, good]).unwrap();
+        assert_eq!(r.ruleset.sim.general.lobby_game_speed, Some(expected));
+    }
+    let Err(err) = apply(&[quick, &bad]) else {
+        panic!("accepted an unsupported lobby speed");
+    };
+    assert!(
+        err.contains("file1.jsonc") && err.contains("lobby_game_speed"),
+        "{err}"
+    );
+    let mut import = convert(
+        &Inputs {
+            base: Some(InputFile {
+                name: "invented.ini".into(),
+                origin: "synthetic".into(),
+                bytes: b"[MultiplayerDialogSettings]\nGameSpeed=7\n".to_vec(),
+            }),
+            ..Default::default()
+        },
+        &Default::default(),
+    );
+    let r =
+        files(&[r#"{"schema":1,"mode":"patch","sim":{"general":{"economy":{"crates":false}}}}"#])
+            .unwrap()
+            .resolve_import(&mut import, Layers::REFERENCE, Default::default(), false)
+            .unwrap();
+    assert_eq!(r.ruleset.sim.general.lobby_game_speed, Some(7));
+    let text = import.export_rules(&r);
+    let reloaded = apply(&[&text]).unwrap();
+    assert_eq!(reloaded.ruleset.sim.general.lobby_game_speed, Some(6));
+    assert_eq!(import.export_rules(&reloaded), text);
+}
+
+#[test]
 fn reject_invalid_and_ineffective_edits_without_falling_back() {
     for (bad, expected) in [
         ("[]", "rules object"),
@@ -308,6 +348,14 @@ fn reject_invalid_and_ineffective_edits_without_falling_back() {
         (
             r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"primray":null}}}}"#,
             "primray",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sides":[{"name":"North","memebrs":null}]}"#,
+            "memebrs",
+        ),
+        (
+            r#"{"schema":1,"mode":"replace","colours":[{"name":"Sea","hsv":[2,7,9],"extra":null}]}"#,
+            "extra",
         ),
         (
             r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"primray":"Beam"}}}}"#,
@@ -371,7 +419,9 @@ fn reject_invalid_and_ineffective_edits_without_falling_back() {
         ),
         (r#"{"schema":1,"mode":"patch","types":{}}"#, "section"),
     ] {
-        let err = apply(&[bad]).unwrap_err();
+        let Err(err) = apply(&[bad]) else {
+            panic!("accepted invalid rules {bad}");
+        };
         assert!(
             err.contains("file0.jsonc") && !err.contains("private") && err.contains(expected),
             "{bad}: {err}"

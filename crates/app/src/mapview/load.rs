@@ -499,9 +499,12 @@ pub async fn load_with_rules(
         if !rule_files.is_empty() && started.is_ok() {
             match rule_files.attach_sound_names(&import, &mut r.ruleset) {
                 Ok(()) => {
-                    rule_sounds = Some(Box::new(glasnost_audio::names::SoundNames::from_ruleset(
-                        &r.ruleset,
-                    )))
+                    use glasnost_audio::names::SoundNames;
+                    use glasnost_convert::kinds::Kind;
+                    let sounds = SoundNames::from_ruleset_with_animation_art(&r.ruleset, |i| {
+                        import.art_name(Kind::Animations, i)
+                    });
+                    rule_sounds = Some(Box::new(sounds));
                 }
                 Err(e) => started = Err(e),
             }

@@ -297,7 +297,28 @@ impl RuleFiles {
         for file in files {
             registry.apply(&mut resolver, file)?;
         }
-        glasnost_rules::finish_ruleset(resolver, options).map_err(|e| self.diagnostic(e))
+        let resolved =
+            glasnost_rules::finish_ruleset(resolver, options).map_err(|e| self.diagnostic(e))?;
+        // spec: S-0201 claim 7. Check only a speed the player supplied
+        // and kept. Leave the engine's handling of pack defaults intact.
+        if resolved
+            .ruleset
+            .sim
+            .general
+            .lobby_game_speed
+            .is_some_and(|s| !(0..=6).contains(&s))
+            && let Some((file, span)) = files.iter().rev().find_map(|file| {
+                let speed = file
+                    .patch
+                    .get("sim")?
+                    .get("general")?
+                    .get("lobby_game_speed")?;
+                Some((file, speed.span))
+            })
+        {
+            return Err(file.error(span, "sim.general.lobby_game_speed must be between 0 and 6"));
+        }
+        Ok(resolved)
     }
 
     fn diagnostic(&self, error: glasnost_rules::Error) -> String {
@@ -358,7 +379,18 @@ impl crate::Import {
         let mut sections = Vec::new();
         for field in ["general", "land_types", "behaviours", "difficulty"] {
             if let Some(node) = sim.and_then(|s| s.get(field)) {
-                sections.push((field.to_owned(), node.clone()));
+                let mut value = node.clone();
+                // spec: S-0201 claim 7. A pack can supply a value outside
+                // the lobby. Export the index actually used by SimRules
+                // so the snapshot itself is a valid player selection.
+                if field == "general"
+                    && let Some(speed) = resolved.ruleset.sim.general.lobby_game_speed
+                    && let Value::Object(fields) = &mut value.value
+                    && let Some(m) = fields.iter_mut().find(|m| m.key == "lobby_game_speed")
+                {
+                    m.value = jsonc::integer(i128::from(speed.clamp(0, 6)));
+                }
+                sections.push((field.to_owned(), value));
             }
         }
         for kind in Kind::all().filter(|&k| k != Kind::Smudges) {

@@ -268,6 +268,14 @@ impl Registry {
 // The resolver discards tombstones before deserialization. Catch typos in
 // removals here, while the key and its original location are still known.
 fn check_removals(file: &File, patch: &Node, before: Option<&Node>) -> Result<(), String> {
+    // Arrays replace their predecessors wholesale. An object in a new
+    // array has no inherited fields to remove, even at the same index.
+    if let Value::Array(items) = &patch.value {
+        for item in items {
+            check_removals(file, item, None)?;
+        }
+        return Ok(());
+    }
     let Some(edits) = patch.members() else {
         return Ok(());
     };
@@ -280,7 +288,10 @@ fn check_removals(file: &File, patch: &Node, before: Option<&Node>) -> Result<()
             .collect::<BTreeMap<_, _>>()
     });
     for m in edits {
-        if !matches!(m.value.value, Value::Null | Value::Object(_)) {
+        if !matches!(
+            m.value.value,
+            Value::Null | Value::Object(_) | Value::Array(_)
+        ) {
             continue;
         }
         let prior = match &index {
