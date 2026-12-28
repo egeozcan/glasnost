@@ -95,8 +95,10 @@ numbered preview markers, each with `number`, `x` and `y`. These are approximate
 cells projected from the preview, with no occupants or assigned houses.
 `water_percent` estimates the fraction of blue-dominant pixels uploaded by the map picker, rounded
 to a whole percent. Artwork, snow and custom palettes can mislead it. A missing,
-all-black or incorrectly sized image gives `nil` water and an empty list. Missing or invalid
-markers stay absent. Scout to learn more.
+all-black or incorrectly sized image gives `nil` water and an empty list. The picker
+can show a marker with a missing coordinate defaulted to zero during import.
+Lua uses the same default and skips markers that cannot be projected onto the map.
+Scout to learn more.
 
 Observation uses the seat's own skirmish shroud and detection rules. A building
 can become visible through a foundation cell. The host withholds contacts excluded

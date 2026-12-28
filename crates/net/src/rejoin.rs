@@ -238,6 +238,12 @@ mod tests {
         let mut setup = fixture::setup(5);
         setup.skirmish.network = true;
         setup.houses[0].ai = false;
+        // Existing seats still use the original setup bytes alone.
+        let plain = postcard::to_allocvec(&setup).unwrap();
+        assert_eq!(
+            crate::start::setup_hash(&setup),
+            hex(&Sha256::digest(plain).into())
+        );
         setup.ai = vec![
             AiSeat::DEFAULT,
             AiSeat {
@@ -262,11 +268,16 @@ mod tests {
             &setup,
             Params::default(),
         );
+        let fingerprint = |program: &lua::Program| {
+            let mut bytes = postcard::to_allocvec(&setup).unwrap();
+            bytes.extend_from_slice(program.digest());
+            hex(&Sha256::digest(bytes).into())
+        };
+        let bundled = lua::Program::bundled();
+        assert_eq!(info.setup_hash, fingerprint(&bundled));
         let local = lua::Program::compile("memory.turn = 1").unwrap();
         let mut other = info.clone();
-        let mut bytes = postcard::to_allocvec(&setup).unwrap();
-        bytes.extend_from_slice(local.digest());
-        other.setup_hash = hex(&Sha256::digest(bytes).into());
+        other.setup_hash = fingerprint(&local);
         assert_eq!(info.mismatch(&other), Some(Field::Setup));
 
         let mut game = make();
@@ -303,7 +314,6 @@ mod tests {
         assert_eq!(resumed.state_hash(), game.state_hash());
         assert_eq!(resumed.lua_faults().next(), None);
         // A save from a different build cannot select a different program.
-        let bundled = lua::Program::bundled();
         let pos = transfer
             .save
             .windows(bundled.digest().len())

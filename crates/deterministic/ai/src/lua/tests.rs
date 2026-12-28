@@ -818,6 +818,39 @@ fn placement_matches_the_first_green_player_preview_even_with_a_hidden_blocker()
     );
 }
 
+#[test]
+fn all_placement_requests_share_one_preview_budget() {
+    use glasnost_map::CellXY;
+    use glasnost_sim::{econ::shroud, world::Pos};
+    let mut g = ready_building(true);
+    let w = &mut g.world;
+    let (seen, ids) = observe(&View::new(w, ME), AiDifficulty::Hard);
+    let i = seen
+        .icons
+        .iter()
+        .position(|t| t.state.is_some_and(|s| s.ready))
+        .unwrap();
+    // spec: S-0409, S-0406. Leave an explored patch a few rings out
+    // so the first green preview takes several attempts to find.
+    let yard = seen.own[0].at;
+    w.econ.shroud.houses[0].as_mut().unwrap().marks.fill(0);
+    let patch = CellXY::new(yard.x + 9, yard.y);
+    shroud::area_reveal(w, ME, Pos::centre(patch, 0), 3);
+    let clicks = orders::cursors(yard)
+        .position(|c| !orders::translate(w, ME, &ids, &[], &[Intent::Place(i, c)]).is_empty())
+        .unwrap()
+        + 1;
+    // The entire decision uses the first 512 previews. Translation
+    // happens before any accepted order can change the world.
+    let requests = [Intent::PlaceNear(i, 0); vm::REQUESTS];
+    let expected = 512 / clicks;
+    assert!((1..requests.len()).contains(&expected));
+    assert_eq!(
+        orders::translate(w, ME, &ids, &[], &requests).len(),
+        expected
+    );
+}
+
 // spec: S-0406 claim 5 (tile exception), S-0409 (exploration).
 #[test]
 fn even_tiles_need_explored_ground_and_hostile_coordinates_are_refused() {
