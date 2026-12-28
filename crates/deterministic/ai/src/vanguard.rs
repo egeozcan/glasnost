@@ -42,7 +42,6 @@ use std::sync::Arc;
 
 use glasnost_map::{CellXY, Map};
 use glasnost_num::F64;
-use glasnost_rules::sim::MovementZone;
 use glasnost_sim::combat::{damage, veterancy, weapon};
 use glasnost_sim::econ::{TypeRef, power, production, sell, shroud, tech};
 use glasnost_sim::orders::{self, Order};
@@ -586,29 +585,10 @@ impl Vanguard {
         &self.army.out
     }
 
-    /// Whether every enemy start lies in the reach region of our first ground
-    /// vehicle (every enemy is reachable by land).
+    /// Whether every enemy start lies in the land reach region of our first
+    /// land-only ground vehicle (or our home cell when we own none yet).
     fn by_land(&self, w: &World) -> bool {
-        let eyes = &self.eyes;
-        let ground = eyes.own(w).iter().find_map(|&id| {
-            let o = w.obj(id)?;
-            if o.kind != Kind::Vehicle {
-                return None;
-            }
-            let zone = w.rules().unit(o.kind, o.type_index)?.zone;
-            if zone == MovementZone::Water {
-                return None;
-            }
-            eyes.reach_region(w, id).map(|r| (zone, r))
-        });
-        let Some((zone, r)) = ground else {
-            return false;
-        };
-        let starts = eyes.enemy_starts(w);
-        !starts.is_empty()
-            && starts
-                .iter()
-                .all(|&c| regions::reach_in(w, c, zone) == Reach::Region(r))
+        crate::siege::reached_by_land(&self.eyes, w)
     }
 
     /// Worth of our living ground combat army units.
@@ -634,7 +614,7 @@ impl Vanguard {
 
     /// Drops superweapon buildings when disabled by tuning, substituting a
     /// non-superweapon climb building only if the tech gate allows it.
-    fn no_superweapons(&self, w: &World, tech_open: bool, out: &mut Vec<Order>) {
+    fn no_superweapons(&self, w: &World, tech_open: bool, drop_navy: bool, out: &mut Vec<Order>) {
         let before = out.len();
         out.retain(|o| !matches!(o, Order::Build { what } if gives_superweapon(w, *what)));
         if out.len() == before || !tech_open {
@@ -643,10 +623,9 @@ impl Vanguard {
         let has_building = out
             .iter()
             .any(|o| matches!(o, Order::Build { what } if what.kind == Kind::Building));
-        if let Some(c) = self.eyes.climb(w)
-            && !has_building
-            && !gives_superweapon(w, c)
-            && !naval(w, c)
+        if let Some(c) = self.eyes.climb_excluding(w, |w, b| {
+            gives_superweapon(w, b) || (drop_navy && naval(w, b))
+        }) && !has_building
             && !self.eyes.busy(w, c)
         {
             out.push(Order::Build { what: c });
@@ -673,10 +652,10 @@ impl Vanguard {
         let has_building = out
             .iter()
             .any(|o| matches!(o, Order::Build { what } if what.kind == Kind::Building));
-        if let Some(c) = self.eyes.climb(w)
+        if let Some(c) = self
+            .eyes
+            .climb_excluding(w, |w, b| naval(w, b) || gives_superweapon(w, b))
             && !has_building
-            && !naval(w, c)
-            && !gives_superweapon(w, c)
             && !self.eyes.busy(w, c)
         {
             out.push(Order::Build { what: c });
@@ -2500,10 +2479,16 @@ impl Vanguard {
     ) -> Vec<Order> {
         let w = view.world();
         let house = self.house();
+        let t = tuning(level);
         // design: perf (#543): the brain's think, as `AiScript::think` runs it, handing on the answers it kept
-        let (mut out, handed) =
-            self.brain
-                .think_scheduled_handing(w, p, input.clone(), schedule.thinks, level);
+        let (mut out, handed) = self.brain.think_scheduled_handing(
+            w,
+            p,
+            input.clone(),
+            schedule.thinks,
+            level,
+            !t.navy,
+        );
         // On EVERY tick (think and non-think), protect active micro units
         // from being hijacked by Brain::defend.
         self.protect_micro_units(w, &mut out);
@@ -2513,7 +2498,6 @@ impl Vanguard {
         // The brain's orders, which pass through `finalize_orders` untouched.
         let base = out.clone();
 
-        let t = tuning(level);
         let acts = w
             .tick
             .div_euclid(scripted::THINK_PERIOD)
@@ -2537,7 +2521,7 @@ impl Vanguard {
 
         // Pillar 1: Rules-adaptive economy & base management.
         if !t.superweapons {
-            self.no_superweapons(w, tech_open, &mut out);
+            self.no_superweapons(w, tech_open, !t.navy && by_land, &mut out);
         }
         if !t.navy {
             self.no_navy(w, by_land, tech_open, &mut out);
@@ -2961,6 +2945,68 @@ mod tests {
             go(8, 6),
         ];
         assert_eq!(out, want);
+    }
+
+    // design: own AI (Vanguard): on island maps (`drop_navy == false`),
+    // dropping a disabled superweapon building must still allow substituting
+    // a naval yard during tech climb.
+    #[test]
+    fn no_superweapons_keeps_naval_yard_climb_on_island_maps() {
+        use glasnost_sim::testkit;
+        use glasnost_sim::world::Pos;
+
+        let mut r = fixture::ruleset();
+        r.sim.buildings.get_mut("NAVY").unwrap().cost = Some(100);
+        let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(
+            &r,
+            "synthetic-island-vanguard",
+        ));
+        let map = fixture::map_islands();
+        let mut w = new_game(rules, &map, fixture::catalogue(), &fixture::setup(5)).expect("loads");
+        let home = fixture::at(-fixture::START_DX, 0);
+        for (b, dx, dy) in [
+            ("YARD", 0, 0),
+            ("POWERPLANT", 3, 0),
+            ("POWERPLANT", 0, fixture::SEA_DY + 3),
+            ("REFINERY", 0, 3),
+            ("PARADEGROUND", -3, 0),
+            ("FOUNDRY", 3, 3),
+        ] {
+            testkit::spawn(
+                &mut w,
+                Kind::Building,
+                b,
+                0,
+                CellXY::new(home.x + dx, home.y + dy),
+                0,
+            );
+        }
+        for dx in -6..=6 {
+            glasnost_sim::econ::shroud::area_reveal(
+                &mut w,
+                HouseId(0),
+                Pos::centre(fixture::at(-fixture::START_DX + dx, fixture::SEA_DY), 0),
+                4,
+            );
+        }
+        testkit::run(&mut w, 1);
+        let bld = |name: &str| TypeRef {
+            kind: Kind::Building,
+            index: w
+                .rules()
+                .buildings
+                .iter()
+                .position(|b| b.name == name)
+                .expect(name) as u32,
+        };
+        let silo = bld("SILO");
+        let navy = bld("NAVY");
+        let v = Vanguard::start(&w, &map, HouseId(0), AiDifficulty::Hard);
+        v.eyes.begin_think();
+        let mut out = vec![Order::Build { what: silo }];
+        v.no_superweapons(&w, true, false, &mut out);
+        v.eyes.end_think();
+        assert_eq!(out, vec![Order::Build { what: navy }]);
     }
 
     // spec: S-0213 claim 2 (an order issued while the pending list is full is dropped): the room left cuts Vanguard's own orders before the brain's

@@ -759,6 +759,8 @@ impl Raptor {
         let mut out = Vec::new();
         let s = self.base.script();
         s.begin_think_input(input);
+        // Raptor builds no navy, so finished buildings never walk toward ponds.
+        s.skip_navy();
         s.place_done(w, act, &mut out);
         if act {
             if p.on() {

@@ -108,6 +108,218 @@ fn a_naval_yard_does_not_keep_the_infantry_home() {
     );
 }
 
+// design: own AI (Brain::ferry) and S-0507 claim 7: a loaded amphibious ferry
+// stopped on open water more than ASHORE (4) cells from any coast cannot deploy
+// on water and must still be ordered back toward reachable land instead of
+// staying stranded offshore forever.
+#[test]
+fn a_loaded_ferry_stopped_far_offshore_heads_for_land() {
+    let mut map = fixture::map_naval();
+    // Create a wide water expanse around (0, -20) so the ferry stands > 4 cells
+    // from every dry cell.
+    let offshore = fixture::at(0, -18);
+    let cells: Vec<CellXY> = map.cells.iter().map(|(c, _)| c).collect();
+    for c in cells {
+        if (c.x - offshore.x).abs().max((c.y - offshore.y).abs()) <= 7
+            && let Some(cell) = map.cells.get_mut(c)
+        {
+            cell.tile = fixture::WATER_TILE;
+            cell.overlay = glasnost_map::NO_OVERLAY;
+        }
+    }
+    let mut w = yard_up(&map);
+    let ferry = testkit::spawn(&mut w, Kind::Vehicle, "LIFT", 0, offshore, 0);
+    let rider = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, offshore, 0);
+    glasnost_sim::transport::board(&mut w, rider, ferry);
+    // Reveal the whole map so the AI sees its shores and enemy start.
+    let spots: Vec<CellXY> = w
+        .cells
+        .grid
+        .iter()
+        .map(|(c, _)| c)
+        .filter(|c| c.x % 4 == 0 && c.y % 4 == 0)
+        .collect();
+    for c in spots {
+        glasnost_sim::econ::shroud::area_reveal(&mut w, HouseId(0), Pos::centre(c, 0), 4);
+    }
+    testkit::run(&mut w, 1);
+    let mut brain = Brain::with_plan(&w, &map, HouseId(0), fixture::plan());
+    to_think(&mut w, &brain);
+    let orders = brain.think(&w);
+    let moved_ashore = orders.iter().find_map(|o| match o {
+        Order::Behaviour {
+            actor,
+            behaviour: Behaviour::Move,
+            dest: Some(Target::Cell(c)),
+            ..
+        } if *actor == ferry => Some(*c),
+        _ => None,
+    });
+    let dest = moved_ashore.expect("stranded offshore ferry must be ordered to land");
+    assert_ne!(
+        w.cells.cell(dest).unwrap().land,
+        glasnost_map::terrain::land::WATER,
+        "ferry destination {dest:?} must be dry land"
+    );
+}
+
+// design: own AI (Brain::ferry): even when every enemy start is already seen
+// empty (`base_goal == None`) and the narrow home ring is full, a loaded
+// amphibious ferry stopped offshore must still be ordered to dry land, and
+// water crates must never hijack an amphibious ferry.
+#[test]
+fn loaded_offshore_ferry_recovers_without_base_goal_and_ignores_water_crates() {
+    let mut map = fixture::map_naval();
+    let offshore = fixture::at(0, -18);
+    let cells: Vec<CellXY> = map.cells.iter().map(|(c, _)| c).collect();
+    for c in cells {
+        if (c.x - offshore.x).abs().max((c.y - offshore.y).abs()) <= 7
+            && let Some(cell) = map.cells.get_mut(c)
+        {
+            cell.tile = fixture::WATER_TILE;
+            cell.overlay = glasnost_map::NO_OVERLAY;
+        }
+    }
+    let mut w = yard_up(&map);
+    // Remove every house 1 object so all enemy starts are seen empty (base_goal == None).
+    let enemies: Vec<ObjectId> = w
+        .objects
+        .values()
+        .filter(|o| o.owner == Some(HouseId(1)))
+        .map(|o| o.id)
+        .collect();
+    for id in enemies {
+        glasnost_sim::objects::remove(&mut w, id);
+    }
+    let ferry = testkit::spawn(&mut w, Kind::Vehicle, "LIFT", 0, offshore, 0);
+    let rider = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, offshore, 0);
+    glasnost_sim::transport::board(&mut w, rider, ferry);
+    // Place an explored water crate right next to the ferry.
+    let crate_cell = CellXY::new(offshore.x + 2, offshore.y);
+    w.crates.places.insert(
+        0,
+        glasnost_sim::crates::Place {
+            cell: crate_cell,
+            start: w.tick,
+            life: 1000,
+            trigger: false,
+        },
+    );
+    let spots: Vec<CellXY> = w
+        .cells
+        .grid
+        .iter()
+        .map(|(c, _)| c)
+        .filter(|c| c.x % 4 == 0 && c.y % 4 == 0)
+        .collect();
+    for c in spots {
+        glasnost_sim::econ::shroud::area_reveal(&mut w, HouseId(0), Pos::centre(c, 0), 4);
+    }
+    testkit::run(&mut w, 1);
+    let mut brain = Brain::with_plan(&w, &map, HouseId(0), fixture::plan());
+    to_think(&mut w, &brain);
+    let orders = brain.think(&w);
+    let ferry_dests: Vec<CellXY> = orders
+        .iter()
+        .filter_map(|o| match o {
+            Order::Behaviour {
+                actor,
+                behaviour: Behaviour::Move,
+                dest: Some(Target::Cell(c)),
+                ..
+            } if *actor == ferry => Some(*c),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !ferry_dests.is_empty(),
+        "loaded offshore ferry must move ashore even when base_goal is None"
+    );
+    for dest in ferry_dests {
+        assert_ne!(dest, crate_cell, "water crate must not hijack the ferry");
+        assert_ne!(
+            w.cells.cell(dest).unwrap().land,
+            glasnost_map::terrain::land::WATER,
+            "ferry destination {dest:?} must be dry land"
+        );
+    }
+}
+
+// design: own AI (Brain::ferry). A partially loaded ferry on water near home
+// with free infantry nearby must never stall on water: when it has a valid drop
+// it stages onto dry land so infantry can board; when it has no drop (e.g. no
+// base goal) it moves ashore to unload instead of holding its passenger on water.
+#[test]
+fn a_partially_loaded_ferry_on_water_near_home_stages_onto_dry_land() {
+    let mut map = fixture::map_naval();
+    let home = fixture::at(-fixture::START_DX, 0);
+    // Put a small water pocket 2 cells north of home (well inside FERRY_HOME).
+    let water = CellXY::new(home.x, home.y - 2);
+    let cell = map.cells.get_mut(water).unwrap();
+    cell.tile = fixture::WATER_TILE;
+    cell.overlay = glasnost_map::NO_OVERLAY;
+    for reveal_all in [false, true] {
+        let mut w = yard_up(&map);
+        assert_eq!(
+            w.cells.cell(water).unwrap().land,
+            glasnost_map::terrain::land::WATER
+        );
+        let ferry = testkit::spawn(&mut w, Kind::Vehicle, "LIFT", 0, water, 0);
+        let rider = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, water, 0);
+        glasnost_sim::transport::board(&mut w, rider, ferry);
+        let _free_inf = testkit::spawn(
+            &mut w,
+            Kind::Infantry,
+            "WALKER",
+            0,
+            CellXY::new(home.x + 2, home.y),
+            0,
+        );
+        if reveal_all {
+            // Remove enemies and reveal the whole map so `base_goal` is None
+            // (`has_drop == false`).
+            let enemies: Vec<ObjectId> = w
+                .objects
+                .values()
+                .filter(|o| o.owner == Some(HouseId(1)))
+                .map(|o| o.id)
+                .collect();
+            for id in enemies {
+                glasnost_sim::objects::remove(&mut w, id);
+            }
+            let spots: Vec<CellXY> = w
+                .cells
+                .grid
+                .iter()
+                .map(|(c, _)| c)
+                .filter(|c| c.x % 4 == 0 && c.y % 4 == 0)
+                .collect();
+            for c in spots {
+                glasnost_sim::econ::shroud::area_reveal(&mut w, HouseId(0), Pos::centre(c, 0), 4);
+            }
+        }
+        testkit::run(&mut w, 1);
+        let mut brain = Brain::with_plan(&w, &map, HouseId(0), fixture::plan());
+        to_think(&mut w, &brain);
+        let orders = brain.think(&w);
+        let dest = orders.iter().find_map(|o| match o {
+            Order::Behaviour {
+                actor,
+                behaviour: Behaviour::Move,
+                dest: Some(Target::Cell(c)),
+                ..
+            } if *actor == ferry => Some(*c),
+            _ => None,
+        });
+        assert!(
+            dest.is_some_and(
+                |c| w.cells.cell(c).unwrap().land != glasnost_map::terrain::land::WATER
+            ),
+            "reveal_all={reveal_all}: partially loaded ferry on water near home must move to dry land, got: {orders:?}"
+        );
+    }
+}
+
 // design: own AI (#4) and S-0307 claim 17 (an attack with no approach position drops the target): an enemy on an island within the defence radius of the base but out of every reachable cell's weapon range is not attacked again at every tick by the house's army at home.
 #[test]
 fn an_intruder_out_of_reach_is_not_attacked_every_tick() {

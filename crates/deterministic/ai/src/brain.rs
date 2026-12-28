@@ -321,7 +321,7 @@ impl Brain {
     /// changes nothing.
     pub fn think_with<P: Probe>(&mut self, w: &World, p: &mut P) -> Vec<Order> {
         let thinks = self.thinks_at(w.tick);
-        self.think_from(w, p, ThinkInput::None, thinks, AiDifficulty::Normal)
+        self.think_from(w, p, ThinkInput::None, thinks, AiDifficulty::Normal, false)
             .0
     }
 
@@ -433,7 +433,7 @@ impl Brain {
         level: AiDifficulty,
     ) -> Vec<Order> {
         let input = own.map_or(ThinkInput::None, ThinkInput::Own);
-        self.think_from(w, p, input, thinks, level).0
+        self.think_from(w, p, input, thinks, level, false).0
     }
 
     /// [`Brain::think_scheduled`] with a [`ThinkInput`].
@@ -445,13 +445,16 @@ impl Brain {
         thinks: bool,
         level: AiDifficulty,
     ) -> Vec<Order> {
-        self.think_from(w, p, input, thinks, level).0
+        self.think_from(w, p, input, thinks, level, false).0
     }
 
     /// [`Brain::think_scheduled`], handing on the answers the think kept
     /// (its own script's, [`crate::scripted::Script::end_think_handing`])
     /// for a script that thinks next on the same world: the Siege's and
-    /// the Vanguard's (design: perf (#543)).
+    /// the Vanguard's (design: perf (#543)). When `no_navy_on_land` is true
+    /// and every enemy start is reachable by land on a think tick (or on a
+    /// non-think tick with a finished building ready to place), base walks
+    /// toward ponds and naval-yard climbs are suppressed for this tick.
     pub(crate) fn think_scheduled_handing<P: Probe>(
         &mut self,
         w: &World,
@@ -459,8 +462,9 @@ impl Brain {
         input: ThinkInput,
         thinks: bool,
         level: AiDifficulty,
+        no_navy_on_land: bool,
     ) -> (Vec<Order>, crate::scripted::Handed) {
-        self.think_from(w, p, input, thinks, level)
+        self.think_from(w, p, input, thinks, level, no_navy_on_land)
     }
 
     /// The think, from the house's own list or tick roster when given one;
@@ -472,6 +476,7 @@ impl Brain {
         input: ThinkInput,
         thinks: bool,
         level: AiDifficulty,
+        no_navy_on_land: bool,
     ) -> (Vec<Order>, crate::scripted::Handed) {
         // design: own AI (#449, B10): at easy the house acts on one of every `EASY_EVERY` of its think ticks; on the others it plays as between thinks, so it builds, sends its army and answers a raid on its base later, as a slow player does. Read from the tick alone: no state is added, and normal and hard think as before
         let thinks = thinks
@@ -495,6 +500,20 @@ impl Brain {
         // design: own AI (#449, B12): at hard the round keeps the units the house sends alone to a smaller share of the army's spend (`HARD_SPENT_SHARE`), so more of hard's money fights in its waves: with the round's share at normal, normal drew hard's third harvester, and in the B12 level round hard on country index 1 won none of its 24 games against normal
         if level == AiDifficulty::Hard {
             self.script.spend_less_alone();
+        }
+        let has_done_building = !thinks
+            && no_navy_on_land
+            && w.econ.lines.lines.iter().any(|l| {
+                l.house == self.house()
+                    && l.item
+                        .as_ref()
+                        .is_some_and(|i| i.t.kind == Kind::Building && i.done_tick.is_some())
+            });
+        if (thinks || has_done_building)
+            && no_navy_on_land
+            && crate::siege::reached_by_land(&self.script, w)
+        {
+            self.script.skip_navy();
         }
         mark(p, "ai:script");
         let mut out = if thinks {
@@ -2308,7 +2327,7 @@ impl Brain {
         u.passengers > 0
             && !scripted::armed(u)
             && u.locomotor != glasnost_sim::rules::Locomotor::None
-            && u.zone != Z::Water
+            && !glasnost_sim::naval::water_only(u)
             && (!crossing
                 || (u.zone == Z::Amphibious
                     && u.locomotor == glasnost_sim::rules::Locomotor::Hover))
@@ -2351,6 +2370,18 @@ impl Brain {
         matches!(from, regions::Reach::Region(_)) && regions::reach_in(w, goal, zone) != from
     }
 
+    /// Whether dry land cell `c` is free of the static unload disqualifiers
+    /// of S-0507 claim 7 (tunnel cell, bridge deck or straight bridge
+    /// neighbour).
+    fn unloadable_land(w: &World, c: CellXY) -> bool {
+        // spec: S-0507 claim 7 (tunnel cell, bridge deck or straight neighbour bridge deck)
+        const STRAIGHT: [(i32, i32); 5] = [(0, 0), (0, -1), (1, 0), (0, 1), (-1, 0)];
+        !transport::tunnel_cell(w, c)
+            && !STRAIGHT
+                .iter()
+                .any(|&(dx, dy)| w.cells.is_bridge(CellXY::new(c.x + dx, c.y + dy)))
+    }
+
     /// The free land cell nearest to `from` (the first in cell order on
     /// equal distance) within the ring of `near` to `far` cells around
     /// `center` that ferry `f` can reach and, when `zone` is given, from
@@ -2369,7 +2400,13 @@ impl Brain {
             .and_then(|o| w.rules().unit(o.kind, o.type_index))?
             .zone;
         let mine = regions::reach_in(w, from, fz);
-        let goal = zone.map(|z| (z, regions::reach_in(w, center, z)));
+        let goal = match zone {
+            Some(z) => match regions::reach_in(w, center, z) {
+                regions::Reach::Region(r) => Some((z, regions::Reach::Region(r))),
+                _ => return None,
+            },
+            None => None,
+        };
         // design: own AI (#38): free of every object the house sees standing there
         let taken = self.seen_taken(w);
         // design: own AI (#58): only the square around `center` that holds
@@ -2387,6 +2424,7 @@ impl Brain {
                     && d <= far * far
                     && cell.land != land::WATER
                     && w.cells.usable(*c)
+                    && Self::unloadable_land(w, *c)
                     && !taken.contains(c)
             })
             .map(|(c, _)| c)
@@ -2399,6 +2437,34 @@ impl Brain {
                         && matches!(r, regions::Reach::Region(_)))
             })
             .filter(|&c| goal.is_none_or(|(z, r)| regions::reach_in(w, c, z) == r))
+            .min_by_key(|&c| (dist2(c, from), c.y, c.x))
+    }
+
+    /// Full-map fallback for a ferry stranded offshore when the narrow rings
+    /// around `at`, `goal` and `home` hold no free unloadable dry cell.
+    fn nearest_land_cell(&self, w: &World, f: ObjectId, from: CellXY) -> Option<CellXY> {
+        let fz = w
+            .obj(f)
+            .and_then(|o| w.rules().unit(o.kind, o.type_index))?
+            .zone;
+        let mine = regions::reach_in(w, from, fz);
+        let taken = self.seen_taken(w);
+        w.cells
+            .grid
+            .iter()
+            .filter(|(c, cell)| {
+                cell.land != land::WATER
+                    && w.cells.usable(*c)
+                    && Self::unloadable_land(w, *c)
+                    && !taken.contains(c)
+            })
+            .map(|(c, _)| c)
+            .filter(|&c| {
+                let r = regions::reach_in(w, c, fz);
+                r == mine
+                    || (!matches!(mine, regions::Reach::Region(_))
+                        && matches!(r, regions::Reach::Region(_)))
+            })
             .min_by_key(|&c| (dist2(c, from), c.y, c.x))
     }
 
@@ -2425,7 +2491,7 @@ impl Brain {
     /// - empty and away, goes home.
     fn ferry(&self, w: &World, out: &mut Vec<Order>) {
         let house = self.house();
-        let (Some(home), Some(goal)) = (self.script.home(w), self.script.base_goal(w)) else {
+        let Some(home) = self.script.home(w) else {
             return;
         };
         let mods = Modifiers::default();
@@ -2463,12 +2529,13 @@ impl Brain {
         }
         let goal_for = |z: Option<glasnost_rules::sim::MovementZone>| {
             z.and_then(|z| goals.get(&(z as u8)).copied())
-                .unwrap_or(goal)
         };
+        let has_any_goal = !goals.is_empty();
         let crossing = infantry
             .iter()
-            .any(|&p| Self::crossing(w, p, goal_for(zone_of(p))));
-        if !ferries.iter().any(|&f| Self::ferry_suits(w, f, crossing))
+            .any(|&p| goal_for(zone_of(p)).is_some_and(|g| Self::crossing(w, p, g)));
+        if has_any_goal
+            && !ferries.iter().any(|&f| Self::ferry_suits(w, f, crossing))
             && !infantry.is_empty()
             && !self.script.selling()
             && self.script.harvesters_kept(w)
@@ -2486,32 +2553,6 @@ impl Brain {
             let Some(o) = w.obj(f) else { continue };
             let at = o.pos.cell();
             let aboard = transport::count(w, f);
-            // A passenger that finds no exit blocks those behind it, and the
-            // transport keeps retrying until the unload is interrupted
-            // (S-0507 claim 10). A person sees the ferry stand there full and
-            // moves it on to land nearby, where the unload click is made
-            // again.
-            if o.beh.current == Some(Behaviour::Unload)
-                && aboard > 0
-                && o.dest.is_none()
-                && w.tick - o.beh.start_tick > UNLOAD_STUCK
-            {
-                if let Some(c) = self.land_cell(w, f, at, (1, ASHORE), at, None) {
-                    out.push(Order::Behaviour {
-                        actor: f,
-                        behaviour: Behaviour::Move,
-                        attack_move: false,
-                        target: None,
-                        dest: Some(Target::Cell(c)),
-                    });
-                }
-                continue;
-            }
-            if !idle(w, f) {
-                continue;
-            }
-            let room = transport::capacity(w, f);
-            let at_home = dist2(at, home) <= FERRY_HOME * FERRY_HOME;
             let go = |c: CellXY| Order::Behaviour {
                 actor: f,
                 behaviour: Behaviour::Move,
@@ -2525,8 +2566,43 @@ impl Brain {
                 let zone = transport::passengers(w, f)
                     .first()
                     .and_then(|&p| zone_of(p));
-                self.land_cell(w, f, goal_for(zone), (DROP_NEAR, DROP_FAR), at, zone)
+                let g = goal_for(zone)?;
+                self.land_cell(w, f, g, (DROP_NEAR, DROP_FAR), at, zone)
             };
+            let home_stage = || {
+                self.land_cell(w, f, home, (WAIT_NEAR, WAIT_FAR), at, None)
+                    .or_else(|| self.land_cell(w, f, home, (1, FERRY_HOME), at, None))
+                    .or_else(|| self.nearest_land_cell(w, f, at))
+            };
+            // Reachable land when a loaded ferry cannot deploy where it
+            // stands (e.g. stopped on open water farther than ASHORE cells
+            // from the coast): nearby shore first, then the drop site, then
+            // home land / nearest reachable dry cell so it is never stranded.
+            let ashore = || {
+                self.land_cell(w, f, at, (1, ASHORE), at, None)
+                    .or_else(to_goal)
+                    .or_else(home_stage)
+            };
+            // A passenger that finds no exit blocks those behind it, and the
+            // transport keeps retrying until the unload is interrupted
+            // (S-0507 claim 10). A person sees the ferry stand there full and
+            // moves it on to land nearby, where the unload click is made
+            // again.
+            if o.beh.current == Some(Behaviour::Unload)
+                && aboard > 0
+                && o.dest.is_none()
+                && w.tick - o.beh.start_tick > UNLOAD_STUCK
+            {
+                if let Some(c) = ashore() {
+                    out.push(go(c));
+                }
+                continue;
+            }
+            if !idle(w, f) {
+                continue;
+            }
+            let room = transport::capacity(w, f);
+            let at_home = dist2(at, home) <= FERRY_HOME * FERRY_HOME;
             // A loaded ferry that has drifted just outside the home radius
             // would only drop infantry that are gathered and boarded again:
             // it leaves for the goal instead.
@@ -2542,7 +2618,7 @@ impl Brain {
             }
             if !at_home {
                 if aboard == 0 {
-                    if let Some(c) = self.land_cell(w, f, home, (WAIT_NEAR, WAIT_FAR), at, None) {
+                    if let Some(c) = home_stage() {
                         out.push(go(c));
                     }
                 } else if targeting::cursor(w, house, &[f], ClickOn::Object(f), mods)
@@ -2550,19 +2626,21 @@ impl Brain {
                 {
                     out.extend(targeting::click(w, house, &[f], ClickOn::Object(f), mods).orders);
                 } else if o.dest.is_none()
-                    && let Some(c) = self.land_cell(w, f, at, (1, ASHORE), at, None)
+                    && let Some(c) = ashore()
                 {
                     out.push(go(c));
                 }
                 continue;
             }
-            // A ferry that stands where a building does (a factory's exit)
-            // takes nobody aboard (S-0507 claim 4): it moves off first.
-            if w.cells
+            // A ferry that stands on a building (a factory's exit) or on water
+            // (a dock's release cell) moves onto dry staging land first.
+            let on_building = w
+                .cells
                 .occ(at, Layer::Ground)
-                .is_some_and(|c| c.buildings > 0)
-            {
-                if let Some(c) = self.land_cell(w, f, home, (WAIT_NEAR, WAIT_FAR), at, None) {
+                .is_some_and(|c| c.buildings > 0);
+            let on_water = w.cells.cell(at).is_some_and(|c| c.land == land::WATER);
+            if on_building || (aboard == 0 && on_water) {
+                if let Some(c) = home_stage() {
                     out.push(go(c));
                 }
                 continue;
@@ -2598,8 +2676,19 @@ impl Brain {
                     targeting::cursor(w, house, &[p], ClickOn::Object(f), mods) == Action::Enter
                 })
                 .collect();
+            let suits = Self::ferry_suits(w, f, crossing);
+            // design: own AI (#9): and only while it has a drop cell for them near the goal, so that it does not take them aboard only to let them out
+            let has_drop = free.first().is_some_and(|&p| {
+                let zone = zone_of(p);
+                goal_for(zone).is_some_and(|g| {
+                    self.land_cell(w, f, g, (DROP_NEAR, DROP_FAR), at, zone)
+                        .is_some()
+                })
+            });
             let full = aboard >= FERRY_LOAD;
-            if full || (aboard > 0 && entering.is_empty() && free.is_empty()) {
+            if full
+                || (aboard > 0 && entering.is_empty() && (free.is_empty() || !suits || !has_drop))
+            {
                 if let Some(c) = to_goal() {
                     out.push(go(c));
                 } else if targeting::cursor(w, house, &[f], ClickOn::Object(f), mods)
@@ -2607,20 +2696,23 @@ impl Brain {
                 {
                     // design: own AI (#9): with no drop cell near the goal a full ferry at home lets its passengers out (they stayed aboard for as long as the goal stood), as it does away from home
                     out.extend(targeting::click(w, house, &[f], ClickOn::Object(f), mods).orders);
+                } else if o.dest.is_none()
+                    && let Some(c) = ashore()
+                {
+                    out.push(go(c));
+                }
+                continue;
+            }
+            // A partially loaded ferry waiting on water for more riders must
+            // stage onto dry land first so infantry can actually board it.
+            if on_water {
+                if let Some(c) = home_stage() {
+                    out.push(go(c));
                 }
                 continue;
             }
             // Only a ferry that suits the run takes infantry aboard.
-            if !Self::ferry_suits(w, f, crossing) {
-                continue;
-            }
-            // design: own AI (#9): and only while it has a drop cell for them near the goal, so that it does not take them aboard only to let them out
-            let has_drop = free.first().is_none_or(|&p| {
-                let zone = zone_of(p);
-                self.land_cell(w, f, goal_for(zone), (DROP_NEAR, DROP_FAR), at, zone)
-                    .is_some()
-            });
-            if !has_drop {
+            if !suits || !has_drop {
                 continue;
             }
             for p in free {
@@ -3612,7 +3704,13 @@ mod land_cell_tests {
             .and_then(|o| w.rules().unit(o.kind, o.type_index))?
             .zone;
         let mine = regions::reach_in(w, from, fz);
-        let goal = zone.map(|z| (z, regions::reach_in(w, center, z)));
+        let goal = match zone {
+            Some(z) => match regions::reach_in(w, center, z) {
+                regions::Reach::Region(r) => Some((z, regions::Reach::Region(r))),
+                _ => return None,
+            },
+            None => None,
+        };
         let taken = b.seen_taken(w);
         w.cells
             .grid
@@ -3623,6 +3721,7 @@ mod land_cell_tests {
                     && d <= far * far
                     && cell.land != land::WATER
                     && w.cells.usable(*c)
+                    && Brain::unloadable_land(w, *c)
                     && !taken.contains(c)
             })
             .map(|(c, _)| c)

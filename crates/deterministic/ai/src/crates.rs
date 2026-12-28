@@ -112,6 +112,8 @@ impl Special {
     ) {
         let house = script.house;
         self.crate_orders.forget(w);
+        let ordered: std::collections::BTreeSet<ObjectId> =
+            out.iter().filter_map(Order::actor).collect();
         let mut taken: Vec<ObjectId> = Vec::new();
         for p in w.crates.places.values() {
             if !shroud::explored(w, house, p.cell) || !glasnost_sim::crates::is_crate(w, p.cell) {
@@ -127,13 +129,14 @@ impl Special {
             let best = own
                 .iter()
                 .copied()
-                .filter(|id| !taken.contains(id))
+                .filter(|id| !taken.contains(id) && !ordered.contains(id))
                 .filter(|&id| {
                     let Some(o) = w.obj(id) else { return false };
                     matches!(o.kind, Kind::Vehicle | Kind::Infantry)
                         && o.on_map
                         && scripted::idle(w, id)
                         && targeting::selectable(w, id)
+                        && !glasnost_sim::transport::vehicle_transport(w, id)
                         && w.rules()
                             .unit(o.kind, o.type_index)
                             .is_some_and(|u| !u.harvester && !u.engineer)
