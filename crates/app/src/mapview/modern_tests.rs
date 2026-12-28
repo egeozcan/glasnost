@@ -540,6 +540,42 @@ fn invisible_models_fall_back_to_the_whole_legacy_vehicle() {
     );
 }
 
+/// An invisible model can have a fallback well outside its own bounds.
+/// A successful model still takes priority even when only the fallback
+/// would be in view.
+#[test]
+fn offscreen_model_respects_the_visible_fallback_on_first_and_later_draws() {
+    let invisible = b"mtllib zero.mtl\nusemtl glass\nv 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n";
+    for (model, expected) in [(invisible.as_slice(), 1), (WEDGE, 0)] {
+        on_map(
+            RULES,
+            json!([
+                {"model":"CARX","file":"one.obj","size":32},
+                {"sprite":"CARX.SHP","file":"paint.png","offset":[512,0]}
+            ]),
+            &[("one.obj", model), ("zero.mtl", b"newmtl glass\nd 0\n")],
+            |inputs| {
+                let (built, mut painter) = build_parts(inputs, true);
+                let mut scene = built.scene;
+                let units = [unit(Kind::Vehicles)];
+                let (x, y, z) = units[0].pos;
+                let (px, py) = project_lifted(x, y, z);
+                let (x, y) = (i64::from(px), i64::from(py));
+                painter.object_view = Some([x + 66, y - 100, x + 600, y + 100]);
+                for _ in 0..2 {
+                    let (entries, _) = painter.mobiles(inputs, &mut scene, &units);
+                    let items = &entries[0].items;
+                    assert_eq!(items.len(), expected);
+                    if let Some(body) = items.first() {
+                        assert_eq!((body.x, body.y), (px + 512 - 3, py - 2));
+                        assert!(scene.is_rgba(body.image));
+                    }
+                }
+            },
+        );
+    }
+}
+
 /// A placed unit and a live one share the same rendering rules. The
 /// replacement must respect a nearer map writer (S-0102 claims 9 and 10).
 #[test]

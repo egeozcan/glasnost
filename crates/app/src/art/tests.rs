@@ -341,6 +341,48 @@ fn gltf_glb_scenes_transforms_offsets_strides_and_all_unsigned_indices() {
 }
 
 #[test]
+fn gltf_samples_distinct_texels_from_local_and_embedded_images() {
+    let (mut doc, mut data) = triangle(2);
+    // Interpolate U from 0 to 1. V is 1 at all vertices, so CLAMP_TO_EDGE
+    // must sample the bottom row even at the edge of the texture.
+    data[4 + 20 + 12] = 255;
+    let texels = RgbaImage::from_fn(2, 2, |x, y| {
+        image::Rgba(match (x, y) {
+            (_, 0) => [0, 0, 255, 255],
+            (0, _) => [255, 0, 0, 255],
+            _ => [0, 255, 0, 128],
+        })
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    texels.write_to(&mut out, ImageFormat::Png).unwrap();
+    let png = out.into_inner();
+    doc["samplers"] = json!([{"wrapT":33071}]);
+    doc["textures"] = json!([{"source":0,"sampler":0}]);
+    doc["materials"] =
+        json!([{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}},"alphaMode":"BLEND"}]);
+    doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+    for uri in [
+        "ink.png".to_owned(),
+        format!("data:image/png;base64,{}", STANDARD.encode(&png)),
+    ] {
+        doc["images"] = json!([{"uri":uri}]);
+        let vfs = picked(vec![
+            ("test.gltf", doc.to_string().into_bytes()),
+            ("local.bin", data.clone()),
+            ("INK.PNG", png.clone()),
+        ]);
+        let mut files = Resources::picked(&vfs).unwrap();
+        let m = model(block_on(mesh::load(&mut files, "test.gltf")).unwrap());
+        let mut scene = Scene::default();
+        let pose = Poses::default().get(&mut scene, &m, 0).unwrap();
+        let rgba = scene.rgba_pixels(pose.body.0).unwrap();
+        assert!(rgba.iter().any(|&[r, g, _, a]| r > 0 && g == 0 && a == 255));
+        assert!(rgba.iter().any(|&[r, g, _, a]| r == 0 && g > 0 && a == 128));
+        assert!(rgba.iter().all(|p| p[2] == 0));
+    }
+}
+
+#[test]
 fn glb_texture_from_buffer_view_and_masked_nonindexed_primitive() {
     let (mut doc, mut data) = triangle(4);
     let pixel = png(1, 1, [3, 4, 255, 80]);

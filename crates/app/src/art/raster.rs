@@ -29,6 +29,13 @@ pub(crate) struct Poses {
 }
 
 impl Poses {
+    /// Only a successfully drawn heading can rule out a fallback.
+    pub(crate) fn drawn(&self, model: &Model, heading: u16) -> bool {
+        self.cache
+            .get(&(model.id, voxel::facing32(heading)))
+            .is_some_and(Option::is_some)
+    }
+
     pub(crate) fn get(&mut self, scene: &mut Scene, model: &Model, heading: u16) -> Option<Pose> {
         // Use the entry as well as the heading. Two types can intentionally
         // share geometry with different sizes, orientations and shadows.

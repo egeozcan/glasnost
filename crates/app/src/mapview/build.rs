@@ -5282,7 +5282,25 @@ impl<'a> Builder<'a> {
                 && outside(view, point, radius)
                 && (!shadow || outside(view, ground, radius))
             {
-                return Vec::new();
+                if self.p.poses.drawn(model, heading) {
+                    return Vec::new();
+                }
+                // A failed pose can reveal a wider or displaced fallback.
+                // Resolve an unseen heading only if that fallback intersects
+                // the view. A valid model still takes priority offscreen.
+                let fallback = self.vehicle_fallback(m, point, u, row, group);
+                if !fallback.iter().any(|item| {
+                    let img = &self.built.scene.images[item.image as usize];
+                    frame_visible(view, (item.x, item.y), [0, 0], (img.width(), img.height()))
+                }) || self
+                    .p
+                    .poses
+                    .get(&mut self.built.scene, model, heading)
+                    .is_some()
+                {
+                    return Vec::new();
+                }
+                return fallback;
             }
             if let Some(pose) = self.p.poses.get(&mut self.built.scene, model, heading) {
                 let mut items = Vec::with_capacity(2);
@@ -5307,6 +5325,17 @@ impl<'a> Builder<'a> {
                 return items;
             }
         }
+        self.vehicle_fallback(m, point, u, row, group)
+    }
+
+    fn vehicle_fallback(
+        &mut self,
+        m: &Mobile,
+        point: (i32, i32),
+        u: i32,
+        row: Shade,
+        group: Group,
+    ) -> Vec<Item> {
         let Some(art) = self.type_art((m.kind, m.idx)) else {
             return Vec::new();
         };
