@@ -34,7 +34,8 @@ pub struct Install<M = InstallMusic> {
     /// Base rules hash, including the selected file stack in custom games.
     /// A network room's members must agree before selecting a map.
     pub rules_hash: String,
-    /// The sound names of the base rules.
+    /// The sound names of the base rules. Custom games use their own
+    /// table, built after the map and all files have registered types.
     pub names: SoundNames,
     /// The sound database (S-0005 Import mapping), read by S-0701 claims 1
     /// to 3 when a game starts, under that game's quirk switches.
@@ -300,30 +301,25 @@ pub async fn prepare_with_rules(
     let opts = glasnost_rules::ResolveOptions {
         render_rules_hash: false,
     };
-    let (result, media) = if files.is_empty() {
-        // Preserve the usual menu's memory use. Release the raw install
-        // before resolution, and the resolved tree before scanning maps.
-        let glasnost_convert::Import {
-            tree, provenance, ..
-        } = glasnost_convert::import(vfs, &options).await;
-        (files.resolve((tree, provenance), layers, opts), None)
-    } else {
-        let mut import = glasnost_convert::import(vfs, &options).await;
-        (
-            files.resolve_import(&mut import, layers, opts, false),
-            Some(import),
-        )
-    };
+    // A replacement may name media registered only by its chosen map.
+    // Resolve the menu gameplay here, then bind media in the actual game.
+    // Drop the input files and documents before resolving, and the
+    // resolved tree before scanning maps.
+    let glasnost_convert::Import {
+        tree, provenance, ..
+    } = glasnost_convert::import(vfs, &options).await;
     let glasnost_rules::Resolved {
-        mut ruleset,
+        ruleset,
         sim_rules_hash,
         ..
-    } = result.map_err(|e| format!("the rules did not resolve: {e}"))?;
+    } = files
+        .resolve((tree, provenance), layers, opts)
+        .map_err(|e| format!("the rules did not resolve: {e}"))?;
     let setup = setup_rules(&ruleset, &SimRules::new(&ruleset, &sim_rules_hash));
     if setup.countries.len() < 2 {
         return Err("the rules offer fewer than two countries".into());
     }
-    if let Some(import) = media {
+    if !files.is_empty() {
         let (min, max, _) = setup.money_range;
         if min < 0
             || !(min..=max).contains(&setup.money)
@@ -342,7 +338,6 @@ pub async fn prepare_with_rules(
         if min < 0 || max > 1024 || !(min..=max).contains(&setup.units) {
             return Err("sim.general.economy needs 0 <= min_unit_count <= unit_count <= max_unit_count <= 1024".into());
         }
-        files.attach_sound_names(&import, &mut ruleset)?;
     }
     let mut maps = Vec::new();
     let mut map_hashes = Vec::new();
@@ -366,7 +361,11 @@ pub async fn prepare_with_rules(
     if maps.is_empty() {
         return Err("no multiplayer map with two start positions was found".into());
     }
-    let names = SoundNames::from_ruleset(&ruleset);
+    let names = if files.is_empty() {
+        SoundNames::from_ruleset(&ruleset)
+    } else {
+        SoundNames::default()
+    };
     // spec: S-0005 Import mapping (`soundmd.ini`, the sound database; `evamd.ini`, the speech database)
     let [sounds, speech] = databases(vfs, ["soundmd.ini", "evamd.ini"]).await;
     let (bank, report) = bank::discover(vfs).await;

@@ -167,6 +167,9 @@ pub struct Import {
     /// Each type's art for the import's theater (S-0007), by kind and
     /// registration index; empty without a theater.
     pub arts: std::collections::BTreeMap<(kinds::Kind, usize), art::TypeArt>,
+    /// Pack identities for aliased media. The registry always holds the
+    /// gameplay name used for map placements and type lookups.
+    art_sources: std::collections::BTreeMap<(kinds::Kind, usize), Vec<u8>>,
     /// The art database as read, for the art keys the renderer reads.
     pub art_file: Option<InputFile>,
     /// Cached parse of `art_file` under default INI quirks, reused by
@@ -180,6 +183,15 @@ pub struct Import {
 }
 
 impl Import {
+    /// The pack's own section name, which can differ from both the
+    /// gameplay ID and the image name (S-0007, S-0105 and S-0108).
+    pub fn art_name(&self, kind: kinds::Kind, index: usize) -> Option<&[u8]> {
+        if let Some(name) = self.art_sources.get(&(kind, index)) {
+            return Some(name);
+        }
+        Some(&self.outcome.registries.get(&kind)?.get(index)?.name)
+    }
+
     /// The art database as a parsed [`Document`] under default INI quirks
     /// (empty when no art file was read). Reuses the cached document unless
     /// [`Import::art_file`] was modified or replaced, in which case the new
@@ -913,6 +925,7 @@ fn prepare(
         errors,
         warnings,
         arts: Default::default(),
+        art_sources: Default::default(),
         art_file,
         art_doc,
         turret_tables,

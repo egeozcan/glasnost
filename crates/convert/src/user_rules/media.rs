@@ -34,7 +34,7 @@ impl RuleFiles {
         aliases
     }
 
-    /// The common entry for the menu, a game and local rules tools.
+    /// Resolve a particular map and bind the selected pack's media.
     /// Keep a diagnostic import intact when requested. A replacement has
     /// no use for the converted tree except as a source of sound names.
     pub fn resolve_import(
@@ -47,6 +47,10 @@ impl RuleFiles {
         let replacing = self.active().first().is_some_and(|f| f.replace);
         let empty = || jsonc::object(std::iter::empty());
         let base = if replacing {
+            if !keep_tree && let jsonc::Value::Object(fields) = &mut import.tree.value {
+                fields.retain(|m| matches!(m.key.as_str(), "ini_globals" | "art_sections"));
+                import.provenance = Default::default();
+            }
             (empty(), Default::default())
         } else if keep_tree {
             (import.tree.clone(), import.provenance.clone())
@@ -120,6 +124,9 @@ fn bind(import: &mut Import, rules: &Ruleset, aliases: &Aliases) -> Result<(), S
             let name = decode(id).ok_or_else(|| format!("unreadable {} ID", kind.key()))?;
             if let Some(&j) = indices.get(original) {
                 let mut record = reg[j].clone();
+                if record.name != name {
+                    import.art_sources.insert((kind, i), record.name);
+                }
                 record.name = name;
                 records.push(record);
                 if let Some(art) = import.arts.get(&(kind, j)) {
@@ -140,7 +147,7 @@ fn bind(import: &mut Import, rules: &Ruleset, aliases: &Aliases) -> Result<(), S
                     )
                 {
                     return Err(format!(
-                        "sim.{}.{id}: no matching pack type {original:?}; set $art to a pack ID of this kind",
+                        "sim.{}.{id}: no matching pack type {original:?}. Set $art to a pack ID of this kind",
                         kind.key()
                     ));
                 }

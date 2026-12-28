@@ -54,7 +54,7 @@ pub(super) fn read(
         let id = &m.key;
         let err = |why: &str| (span, format!("sim.{name}.{id}: {why}"));
         let fields = object_mut(&mut m.value)
-            .map_err(|_| err("expected a record; disable individual fields instead"))?;
+            .map_err(|_| err("expected a record. Disable individual fields instead"))?;
         let mut copy = None;
         let mut art = None;
         let mut new = false;
@@ -172,7 +172,7 @@ impl Registry {
                         .push((id.clone(), node.clone()));
                 }
             } else if !new && !ids.exact.contains(id) {
-                return Err(err("unknown ID; check spelling or declare $new or $copy"));
+                return Err(err("unknown ID. Check spelling or declare $new or $copy"));
             }
         }
         let mut types = BTreeMap::<Kind, Vec<(String, Node)>>::new();
@@ -292,19 +292,36 @@ pub(super) fn check_references(r: &Ruleset, file: &File) -> Result<(), String> {
                 if valid {
                     Ok(())
                 } else {
+                    let mut path = format!("sim.{}.{}", group.key, rec.key);
+                    if !field.is_empty() {
+                        path.push('.');
+                        path.push_str(field);
+                    }
                     Err(file.error(
                         value.span,
                         format!(
-                            "sim.{}.{}.{field}: unknown {target} {:?}",
-                            group.key,
-                            rec.key,
+                            "{path}: unknown {target} {:?}",
                             value.as_str().unwrap_or_default()
                         ),
                     ))
                 }
             };
             let named = |field: &str| rec.value.get(field).and_then(|v| Some((v, v.as_str()?)));
+            let weapon = |field: &str, value: &Node| {
+                if let Some(id) = value.as_str() {
+                    check(field, value, "weapon", r.sim.weapons.contains_key(id))?;
+                }
+                Ok::<_, String>(())
+            };
             match group.key.as_str() {
+                "general" if rec.key == "death_weapon" => weapon("", &rec.value)?,
+                "projectiles" => {
+                    for field in ["airburst_weapon", "shrapnel_weapon"] {
+                        if let Some(v) = rec.value.get(field) {
+                            weapon(field, v)?;
+                        }
+                    }
+                }
                 "weapons" => {
                     if let Some((v, id)) = named("projectile") {
                         check(
@@ -327,13 +344,16 @@ pub(super) fn check_references(r: &Ruleset, file: &File) -> Result<(), String> {
                         "occupy_weapon",
                         "elite_occupy_weapon",
                     ] {
-                        if let Some((v, id)) = named(field) {
-                            check(field, v, "weapon", r.sim.weapons.contains_key(id))?;
+                        if let Some(v) = rec.value.get(field) {
+                            weapon(field, v)?;
                         }
                     }
                     let Some(combat) = rec.value.get("combat") else {
                         continue;
                     };
+                    if let Some(v) = combat.get("death_weapon") {
+                        weapon("combat.death_weapon", v)?;
+                    }
                     for field in ["weapon_slots", "elite_weapon_slots"] {
                         if let Some(Value::Array(slots)) = combat.get(field).map(|v| &v.value) {
                             // spec: S-0308 claim 1 (an empty string is an unused slot).

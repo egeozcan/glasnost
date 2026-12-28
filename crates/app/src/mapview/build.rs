@@ -402,12 +402,7 @@ pub fn find_type(import: &Import, kind: Kind, name: &[u8]) -> Option<usize> {
 /// from this section alone, whatever section its image name names.
 pub fn anim_own_section(import: &Import, idx: usize) -> &[u8] {
     // spec: S-0007 claim 34 (own art section = section named by the animation's type name)
-    import
-        .outcome
-        .registries
-        .get(&Kind::Animations)
-        .and_then(|r| r.get(idx))
-        .map_or(&[][..], |t| &t.name)
+    import.art_name(Kind::Animations, idx).unwrap_or_default()
 }
 
 /// A rules key of a type, as layered.
@@ -3012,6 +3007,16 @@ impl<'a> Builder<'a> {
 }
 
 impl Painter {
+    // spec: S-0105 Import mapping (UseBuffer uses the pack type's
+    // own section, including when a variant has a different gameplay ID).
+    pub(super) fn use_buffer(&self, import: &Import, kind: Kind, idx: usize) -> bool {
+        import
+            .art_name(kind, idx)
+            .and_then(|name| self.art.value(name, b"UseBuffer"))
+            .and_then(value::boolean)
+            .unwrap_or(false)
+    }
+
     /// The foundation W × H of building type `idx` of `import` (S-0108
     /// Import mapping).
     pub fn foundation(&self, import: &Import, idx: usize) -> (i32, i32) {
@@ -3050,15 +3055,15 @@ impl Painter {
                     .map_or((1, 1), |(_, s)| *s),
             )
         };
-        let name = &import.outcome.registries[&Kind::Buildings][idx].name;
+        let name = import.art_name(Kind::Buildings, idx).unwrap_or_default();
         let image = import
             .arts
             .get(&(Kind::Buildings, idx))
-            .map_or(name.clone(), |a| a.image.clone());
+            .map_or(name, |a| a.image.as_slice());
         // spec: S-0108 Import mapping (the id's section decides when it gives a size other than 1 × 1)
         match read(name) {
             Some(s) if s != (1, 1) => s,
-            _ => read(&image).unwrap_or((1, 1)),
+            _ => read(image).unwrap_or((1, 1)),
         }
     }
 
@@ -4640,13 +4645,7 @@ impl<'a> Builder<'a> {
             .unwrap_or(0);
         // spec: S-0105 claim 6 (a building's elevation is level until it re-aims to fire)
         let elevation = voxel::ELEVATION_LEVEL;
-        let name = self.import.outcome.registries[&k][idx].name.clone();
-        let depth_buffered = self
-            .p
-            .art
-            .value(&name, b"UseBuffer")
-            .and_then(value::boolean)
-            .unwrap_or(false);
+        let depth_buffered = self.p.use_buffer(self.import, k, idx);
         // spec: S-0102 claim 13 (a building's voxel parts: −L(z) + the turret slot depth adjustment)
         let bias = -lz + rule_int(self.import, k, idx, b"TurretAnimZAdjust", 0);
         // spec: S-0104 claim 13 (every part of an ordinary building: U of its top-left cell);
@@ -5575,14 +5574,7 @@ impl<'a> Builder<'a> {
                 .and_then(value::integer)
                 .unwrap_or(0)
         });
-        let name = self.import.outcome.registries[&kind][idx].name.clone();
-        // spec: S-0105 Import mapping (UseBuffer is read from the art section of the type's own name)
-        let depth_buffered = self
-            .p
-            .art
-            .value(&name, b"UseBuffer")
-            .and_then(value::boolean)
-            .unwrap_or(false);
+        let depth_buffered = self.p.use_buffer(self.import, kind, idx);
         // spec: S-0105 claim 12 (Frame, Q-1885 question 4: always HVA frame 0, in both states of
         // quirks.barrel_frame_zero, since no voxel turret is drawn whose frame it could take)
         let barrel_frame = 0;
@@ -6028,14 +6020,7 @@ impl<'a> Builder<'a> {
         let offset = self
             .sim_turret_offset(kind, idx)
             .unwrap_or_else(|| art_int(self, b"TurretOffset", 0));
-        let name = &self.import.outcome.registries[&kind][idx].name;
-        // spec: S-0105 Import mapping (UseBuffer is read from the art section of the type's own name)
-        let depth_buffered = self
-            .p
-            .art
-            .value(name, b"UseBuffer")
-            .and_then(value::boolean)
-            .unwrap_or(false);
+        let depth_buffered = self.p.use_buffer(self.import, kind, idx);
         // spec: S-0105 claim 44 Locomotors (our engine: claim 40's P itself for a vehicle type with the hunter-seeker property, a corrected presentation glitch without a switch)
         let hunter_seeker =
             kind == Kind::Vehicles && rule_bool(self.import, kind, idx, b"HunterSeeker", false);
@@ -7681,7 +7666,7 @@ impl Painter {
     pub fn art_int(&self, import: &Import, kind: Kind, idx: usize, key: &[u8]) -> Option<i32> {
         let image = match import.arts.get(&(kind, idx)) {
             Some(a) => a.image.clone(),
-            None => import.outcome.registries.get(&kind)?.get(idx)?.name.clone(),
+            None => import.art_name(kind, idx)?.to_vec(),
         };
         self.art.value(&image, key).and_then(value::integer)
     }
@@ -7690,7 +7675,7 @@ impl Painter {
     pub fn art_bool(&self, import: &Import, kind: Kind, idx: usize, key: &[u8]) -> Option<bool> {
         let image = match import.arts.get(&(kind, idx)) {
             Some(a) => a.image.clone(),
-            None => import.outcome.registries.get(&kind)?.get(idx)?.name.clone(),
+            None => import.art_name(kind, idx)?.to_vec(),
         };
         self.art.value(&image, key).and_then(value::boolean)
     }

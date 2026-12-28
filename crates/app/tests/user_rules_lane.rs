@@ -190,6 +190,27 @@ fn free_pack_examples_are_playable() {
         c.update(n * 1000);
     }
     shot(&mut c, "duel");
+    let session = c.session.as_ref().unwrap();
+    let game = &session.play.game;
+    let replay = save::Replay::from_bytes(&game.replay().to_bytes()).unwrap();
+    let play_back = |rules| {
+        glasnost_ai::game::Game::run_replay(
+            &replay,
+            rules,
+            &session.loaded.map,
+            game.world.catalogue.clone().unwrap(),
+            |_| {},
+        )
+    };
+    assert!(replay.ticks > 0);
+    assert_eq!(
+        play_back(game.world.rules_arc()).unwrap().state_hash(),
+        game.state_hash()
+    );
+    assert!(matches!(
+        play_back(old.clone()),
+        Err(save::SaveError::RulesMismatch { .. })
+    ));
     let w = &mut c.session.as_mut().unwrap().play.game.world;
     assert_eq!(w.rules().country_names, ["Frost", "Ember"]);
     assert_eq!(w.rules().vehicles.len(), 1);

@@ -136,7 +136,7 @@ impl File {
                     {
                         return Err(error(
                             field.key_span,
-                            "only quirks belong in globals; use sim.general for game settings",
+                            "only quirks belong in globals. Use sim.general for game settings",
                         ));
                     }
                 }
@@ -258,6 +258,7 @@ impl RuleFiles {
                 .map_err(|e| e.to_string());
         };
         let mut resolver = if first.replace {
+            drop(base);
             Resolver::default()
         } else {
             let mut r = Resolver::with_base(base.0, base.1);

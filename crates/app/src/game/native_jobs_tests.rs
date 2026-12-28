@@ -66,6 +66,30 @@ pub(in crate::game) fn files(gate: &Gate, count: usize) -> Vec<PickedFile> {
 }
 
 fn files_with_theme(gate: &Gate, count: usize, theme: &str, frames: usize) -> Vec<PickedFile> {
+    fixture(gate, count, theme, frames, "", "")
+}
+
+// spec: S-0004, S-0006, S-0701. A type added by the first map
+// changes the index that a player's next registration will receive.
+fn files_with_map_unit(count: usize) -> Vec<PickedFile> {
+    fixture(
+        &Gate::default(),
+        count,
+        "Tone",
+        100,
+        "[InfantryTypes]\n0=Scout\n[Scout]\nVoiceMove=Hop\n",
+        "[InfantryTypes]\n1=Courier\n[Courier]\nVoiceMove=Rush\n",
+    )
+}
+
+fn fixture(
+    gate: &Gate,
+    count: usize,
+    theme: &str,
+    frames: usize,
+    base: &str,
+    first_map: &str,
+) -> Vec<PickedFile> {
     let archive = |path: &str, mut files: Vec<(u32, Vec<u8>)>| {
         files.sort_by_key(|e| e.0);
         let bytes = MixWriter {
@@ -95,7 +119,10 @@ fn files_with_theme(gate: &Gate, count: usize, theme: &str, frames: usize) -> Ve
     let mut entries = vec![
         (
             id_hash("rulesmd.ini"),
-            b"[Countries]\n0=East\n1=West\n[East]\nMultiplay=yes\n[West]\nMultiplay=yes\n".to_vec(),
+            format!(
+                "[Countries]\n0=East\n1=West\n[East]\nMultiplay=yes\n[West]\nMultiplay=yes\n{base}"
+            )
+            .into_bytes(),
         ),
         (
             id_hash("temperatmd.ini"),
@@ -120,8 +147,9 @@ fn files_with_theme(gate: &Gate, count: usize, theme: &str, frames: usize) -> Ve
         ice: 0,
     }]);
     for n in 0..count {
+        let extra = if n == 0 { first_map } else { "" };
         let map = MapText {
-            ini: format!("[Basic]\nName=North {n}\nNewINIFormat=4\n[Map]\nTheater=TEMPERATE\nSize=0,0,40,40\nLocalSize=2,4,36,32\n[Waypoints]\n0=30030\n1=50050\n"),
+            ini: format!("[Basic]\nName=North {n}\nNewINIFormat=4\n[Map]\nTheater=TEMPERATE\nSize=0,0,40,40\nLocalSize=2,4,36,32\n[Waypoints]\n0=30030\n1=50050\n{extra}"),
             terrain: Some(terrain.clone()),
             ..Default::default()
         }.text();
@@ -506,6 +534,42 @@ fn user_rules_reach_the_worker_and_repeated_games_have_the_same_hash() {
 }
 
 #[test]
+fn user_rules_keep_the_voice_of_a_unit_added_after_a_map_registration() {
+    use glasnost_sim::rules::Kind;
+    let mut files = crate::game::RuleFiles::default();
+    files
+        .push(
+            "patch.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{
+        "infantry":{"Zed":{"$copy":"Scout"}}
+    }}"#
+            .into(),
+        )
+        .unwrap();
+    let mut c = Client::with_rules(files);
+    c.mount(files_with_map_unit(1));
+    while let Some(job) = c.job.take() {
+        c.done(pollster::block_on(run_job(job)));
+    }
+    start(&mut c);
+    let job = c.job.take().unwrap();
+    c.done(pollster::block_on(run_job(job)));
+    let game = &c.session.as_ref().unwrap().play.game;
+    let sounds = c.audio.as_ref().unwrap().names();
+    let ids = &game.world.rules().infantry;
+    assert_eq!(
+        ids.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        ["Scout", "Courier", "Zed"]
+    );
+    for (i, voice) in [(0, "Hop"), (1, "Rush"), (2, "Hop")] {
+        assert_eq!(
+            sounds.of_type(Kind::Infantry, i).unwrap().voice_move,
+            [voice]
+        );
+    }
+}
+
+#[test]
 fn user_rules_rejected_at_map_load_show_the_reason_on_setup() {
     let mut rules = crate::game::RuleFiles::default();
     rules
@@ -582,7 +646,7 @@ fn user_rules_check_and_export_are_local_and_never_overwrite() {
     use crate::game::{RuleFiles, rules_tool};
     let dir = std::env::temp_dir().join(format!("glasnost-export-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    for file in files(&Gate::default(), 2) {
+    for file in files_with_map_unit(2) {
         let bytes = pollster::block_on(file.source.read_at(0, file.source.len() as usize)).unwrap();
         std::fs::write(dir.join(file.path), bytes).unwrap();
     }
@@ -592,12 +656,15 @@ fn user_rules_check_and_export_are_local_and_never_overwrite() {
     let files = RuleFiles::default();
     assert!(rules_tool::check(dir, &files, Some("absent"), Some(path)).is_err());
     assert!(!dest.exists());
-    let result = rules_tool::check(dir, &files, Some("NORTH 1"), Some(path)).unwrap();
+    let result = rules_tool::check(dir, &files, Some("NORTH 0"), Some(path)).unwrap();
     assert!(result.contains("Rules OK"));
     let bytes = std::fs::read(&dest).unwrap();
     let selected = rules_tool::read(&[path.into()]).unwrap();
-    rules_tool::check(dir, &selected, None, None).unwrap();
-    assert!(rules_tool::check(dir, &selected, None, Some(path)).is_err());
+    assert!(std::str::from_utf8(&bytes).unwrap().contains("Courier"));
+    rules_tool::check(dir, &selected, Some("north 0"), None).unwrap();
+    let conflict = rules_tool::check(dir, &selected, Some("north 1"), None).unwrap_err();
+    assert!(conflict.contains("Courier"), "{conflict}");
+    assert!(rules_tool::check(dir, &selected, Some("north 0"), Some(path)).is_err());
     assert_eq!(std::fs::read(&dest).unwrap(), bytes);
     std::fs::remove_dir_all(dir).unwrap();
 }

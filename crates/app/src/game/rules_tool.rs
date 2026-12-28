@@ -46,82 +46,82 @@ pub fn check(
     pollster::block_on(async {
         let picked = crate::files::native_files(Path::new(dir))?;
         let (mut vfs, _) = crate::files::mount(picked).await?;
-        let install = install::prepare_with_rules(&mut vfs, files).await?;
-        let want = map.unwrap_or_default().to_lowercase();
-        let index = install
-            .maps
-            .iter()
-            .position(|(m, _)| m.name.to_lowercase().contains(&want))
-            .ok_or("no offered multiplayer map matches --map")?;
-        let maps: Vec<_> = install.maps.iter().map(|(_, m)| m.clone()).collect();
-        let mut setup = Setup::new(&install.setup);
-        setup.choose_map(index, &maps);
-        let lobby = setup
-            .lobby(&install.setup, &maps)
-            .map_err(|e| e.to_string())?;
-        let bytes = vfs
-            .read(&install.maps[index].0.file)
-            .await
-            .map_err(|e| format!("cannot read the selected map: {e}"))?;
-        let inputs = load_with_rules(
-            &mut vfs,
-            bytes,
-            install.map_hashes[index].clone(),
-            lobby.layers,
-            LoadOptions {
-                diagnostics: false,
-                retain_tile_files: false,
-            },
-            files,
-        )
-        .await
-        .inputs;
-        let resolved = inputs.resolved?;
-        let tiles = inputs
-            .tiles
-            .ok_or("no tile catalogue for the selected map")?;
-        // spec: S-0412 claims 6 and 7 (the same resolution of lobby choices
-        // as a real start). Use a fixed test seed for reproducibility.
-        let make = |rules: &glasnost_sim::rules::SimRules| {
-            game_setup(&lobby, rules, &install.setup.countries, 1, 1).map_err(|e| e.to_string())
-        };
-        live::start_with(
-            &inputs.map,
-            &resolved,
-            tiles,
-            GameMode::Skirmish,
-            Some(&make),
-        )?;
+        let (resolved, index, count) = check_game(&mut vfs, files, map).await?;
+        let mut summary = format!(
+            "Rules OK for map #{} of {count}. Simulation hash {}.",
+            index + 1,
+            resolved.sim_rules_hash,
+        );
         if let Some(path) = export {
             let text = files.export(&resolved);
-            // The import can have more values than the input a player
-            // selected. Never write a snapshot the reader would refuse.
+            drop(resolved);
+            // A snapshot becomes its own menu rules, even if a map
+            // supplied a registration or changed the setup defaults.
+            // Verify that exact path before writing the player's file.
             let mut snapshot = RuleFiles::default();
             snapshot.push("export", text.clone())?;
-            snapshot.resolve(
-                (
-                    glasnost_rules::jsonc::object(std::iter::empty()),
-                    Default::default(),
-                ),
-                lobby.layers,
-                glasnost_rules::ResolveOptions {
-                    render_rules_hash: false,
-                },
-            )?;
+            check_game(&mut vfs, &snapshot, map)
+                .await
+                .map_err(|why| format!("cannot reload the export on this map: {why}"))?;
             write_new(Path::new(path), &text)?;
+            summary.push_str(" Wrote a local replacement. Keep imported data private.");
         }
-        Ok(format!(
-            "Rules OK for map #{} of {}. Simulation hash {}.{}",
-            index + 1,
-            maps.len(),
-            resolved.sim_rules_hash,
-            if export.is_some() {
-                " Wrote a local replacement. Keep imported data private."
-            } else {
-                ""
-            }
-        ))
+        Ok(summary)
     })
+}
+
+async fn check_game(
+    vfs: &mut glasnost_vfs::Vfs,
+    files: &RuleFiles,
+    map: Option<&str>,
+) -> Result<(glasnost_rules::Resolved, usize, usize), String> {
+    let install = install::prepare_with_rules(vfs, files).await?;
+    let want = map.unwrap_or_default().to_lowercase();
+    let index = install
+        .maps
+        .iter()
+        .position(|(m, _)| m.name.to_lowercase().contains(&want))
+        .ok_or("no offered multiplayer map matches --map")?;
+    let maps: Vec<_> = install.maps.iter().map(|(_, m)| m.clone()).collect();
+    let mut setup = Setup::new(&install.setup);
+    setup.choose_map(index, &maps);
+    let lobby = setup
+        .lobby(&install.setup, &maps)
+        .map_err(|e| e.to_string())?;
+    let bytes = vfs
+        .read(&install.maps[index].0.file)
+        .await
+        .map_err(|e| format!("cannot read the selected map: {e}"))?;
+    let inputs = load_with_rules(
+        vfs,
+        bytes,
+        install.map_hashes[index].clone(),
+        lobby.layers,
+        LoadOptions {
+            diagnostics: false,
+            retain_tile_files: false,
+        },
+        files,
+    )
+    .await
+    .inputs;
+    let resolved = inputs.resolved?;
+    let tiles = inputs
+        .tiles
+        .ok_or("no tile catalogue for the selected map")?;
+    // spec: S-0412 claims 6 and 7 (the same resolution of lobby choices
+    // as a real start). Use a fixed test seed for reproducibility.
+    let make = |rules: &glasnost_sim::rules::SimRules| {
+        game_setup(&lobby, rules, &install.setup.countries, 1, 1).map_err(|e| e.to_string())
+    };
+    live::start_with(
+        &inputs.map,
+        &resolved,
+        tiles,
+        GameMode::Skirmish,
+        Some(&make),
+    )?;
+    Ok((resolved, index, maps.len()))
 }
 
 fn write_new(path: &Path, text: &str) -> Result<(), String> {

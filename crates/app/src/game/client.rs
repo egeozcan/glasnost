@@ -1284,7 +1284,13 @@ impl Client {
         audio.set_speech(speech.unwrap_or_default());
         audio.set_bank(install.bank.clone());
         audio.set_voices(voices);
-        audio.set_names(install.names.clone());
+        audio.set_names(
+            s.loaded
+                .rule_sounds
+                .as_deref()
+                .unwrap_or(&install.names)
+                .clone(),
+        );
         // spec: S-0703 claim 2 (the side restriction is matched against the sides as built for this game, S-0004 claim 1)
         let sides = s.loaded.import.outcome.sides.iter();
         audio.set_sides(

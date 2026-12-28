@@ -40,9 +40,15 @@ Glasnost reads `rulesmd.ini` through its usual archive lookup. It converts the g
 
 Both desktop tools prepare the menu and start a default two-player skirmish in memory. They use the first offered map, or the first map whose name contains `--map "NAME"`, ignoring case. A successful check prints the map number and simulation hash. A failure exits with an error. The check tests setup and loading. Play a match to check that the design works, including starting forces, movement and production.
 
-An export includes the chosen map’s **gameplay overrides** and the default play fixes. It does not contain the map itself, art, install paths or import history. You can also use `--rules` with `--export-rules` to combine several files into one replacement for the browser. The destination must be new.
+An export includes the chosen map’s **gameplay overrides** and the default play fixes. It does not contain the map itself, art, install paths or import history. You can also use `--rules` with `--export-rules` to combine several files into one replacement for the browser. The game verifies that the export reloads on the same map before writing it. The destination must be new.
 
 **Keep exports private.** They can contain rules from your installed game. Keep them out of source control, bug reports and shared examples.
+
+If you’re building from source, you can also run the opt-in installation test. It finds a vehicle with a named primary weapon, edits and copies it, then loads the exported rules and patch in a skirmish. It keeps the snapshot in memory.
+
+```sh
+GLASNOST_GAME_DIR="GAME_FOLDER" cargo test -p glasnost-app --test user_rules_lane installed_rules_export_reload_and_patch -- --ignored
+```
 
 ## Patch, disable and extend
 
@@ -115,7 +121,7 @@ For field names, units and defaults see [the resolved schema](../../data/schema/
 - In a patch, an ID alone edits an existing record. Use `"$new": true` to declare a fresh one, or `"$copy": "ID"` to copy an existing record of the same kind from the **previous** layer. You can link a new weapon from a unit in the same file. Copying a new definition as a template requires a subsequent file. A copy is independent of later edits to its source.
 - In a replacement, every record declares a type, including `{}`. Leave out `$new` and `$copy`. Record order is registration order. Patches append new names in file order. Avoid tools that alphabetize objects.
 - Use `"$art": "ID"` on a new definition to select a pack type of the same kind. Infantry, vehicles, aircraft and buildings need matching pack IDs or a valid alias. A copy normally keeps its source’s media. An art alias alone supplies no gameplay fields and cannot open a path.
-- Targets must exist both at menu load and on the chosen map. An ID introduced only by a specific map cannot be the target of an ordinary menu patch. An exported replacement includes that map’s definitions. Use `--map` when checking the match you plan to play.
+- Targets must exist both at menu load and on the chosen map. An ID introduced only by a specific map cannot be the target of an ordinary menu patch. An exported replacement includes that map’s definitions. The game checks media against the selected map when you start. If only that map supplies a type, play on that map or use a compatible `$art` alias. Use `--map` when checking the match you plan to play.
 - Selected files have a combined limit of 16 MiB, 32 files, 250,000 JSON values and 1,024 copies or aliases. The reader allows 32 levels of nesting. Keys are at most 255 UTF-8 bytes each and 512 bytes together along one path. Credit and unit defaults must fit their nonnegative ranges. The credit increment is positive and the maximum starting unit count is at most 1,024.
 
 **Troubleshooting.** Check the filename, line and field in the error. Compare the ID with a fresh export from the same folder and map. Unknown fields, invalid numbers and broken weapon links fail the load. Some fields represent one imported key twice, such as a building’s `naval` and `combat.naval`. Set both when the validator asks. Files load once at startup. No folder, map or multiplayer peer can select a rules file for you.

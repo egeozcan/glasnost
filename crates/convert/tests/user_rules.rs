@@ -199,6 +199,23 @@ fn a_new_weapon_without_pack_media_can_be_copied_and_reloaded() {
 }
 
 #[test]
+fn broken_projectile_and_death_weapon_links_are_errors() {
+    for field in [
+        r#""projectiles":{"Arc":{"$new":true,"airburst_weapon":"Typo"}}"#,
+        r#""projectiles":{"Arc":{"$new":true,"shrapnel_weapon":"Typo"}}"#,
+        r#""infantry":{"Scout":{"combat":{"death_weapon":"Typo"}}}"#,
+        r#""general":{"death_weapon":"Typo"}"#,
+    ] {
+        let patch = format!(r#"{{"schema":1,"mode":"patch","sim":{{{field}}}}}"#);
+        let err = apply(&[&patch]).unwrap_err();
+        assert!(
+            err.contains("unknown weapon") && err.contains("Typo"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn reject_invalid_and_ineffective_edits_without_falling_back() {
     for (bad, expected) in [
         ("[]", "rules object"),

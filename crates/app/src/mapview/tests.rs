@@ -128,6 +128,65 @@ pub(super) fn context_with(rules: &str) -> (glasnost_convert::Import, Catalogue,
     context_full(rules, ART)
 }
 
+// spec: S-0007 claim 34, S-0105 and S-0108 Import mapping. A variant
+// keeps its source's own section as well as a separate image section.
+#[test]
+fn user_rules_reuse_pack_art_sections_without_reusing_gameplay_names() {
+    let (mut import, catalogue, assets) = context_full(
+        "[BuildingTypes]\n1=HUTX\n[VehicleTypes]\n1=CARX\n[Animations]\n1=GLOW\n",
+        "[HUTX]\nFoundation=3x2\n[SHELL]\nFoundation=1x1\n[CARX]\nUseBuffer=yes\n[GLOW]\nRate=55\n",
+    );
+    import.arts.get_mut(&(Kind::Buildings, 0)).unwrap().image = b"SHELL".to_vec();
+    let mut files = crate::game::RuleFiles::default();
+    files
+        .push(
+            "switch.jsonc",
+            r#"{"schema":1,"mode":"replace","sim":{
+        "buildings":{"Depot":{"$art":"HUTX"}},
+        "vehicles":{"Car":{"$art":"CARX"}},
+        "animations":{"Light":{"$art":"GLOW"}}
+    }}"#
+            .into(),
+        )
+        .unwrap();
+    let r = files
+        .resolve_import(
+            &mut import,
+            glasnost_rules::layers::Layers::REFERENCE,
+            Default::default(),
+            false,
+        )
+        .unwrap();
+    import.tree = r.tree;
+    let map = decode(
+        &Document::parse(&scene_map_text(), Quirks::default(), &mut Vec::new()),
+        &DecodeContext::default(),
+    )
+    .map;
+    let inputs = super::build::Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &PaletteState::at_program_start(None, None, PaletteQuirks::default()),
+        assets: &assets,
+        options: &Options::default(),
+        rules: None,
+        cells: None,
+    };
+    let (_, painter) = super::build::build_parts(&inputs, false);
+    assert_eq!(
+        super::build::find_type(&import, Kind::Buildings, b"Depot"),
+        Some(0)
+    );
+    assert_eq!(
+        super::build::find_type(&import, Kind::Buildings, b"HUTX"),
+        None
+    );
+    assert_eq!(painter.foundation(&import, 0), (3, 2));
+    assert!(painter.use_buffer(&import, Kind::Vehicles, 0));
+    assert_eq!(super::build::anim_own_section(&import, 0), b"GLOW");
+}
+
 /// The test context with the rules text `rules` and the art text `art`.
 pub(super) fn context_full(
     rules: &str,

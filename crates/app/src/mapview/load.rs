@@ -54,6 +54,9 @@ pub struct Loaded {
     pub live: Option<Live>,
     /// The typed rules, when the ruleset resolved.
     pub rules: Option<Arc<SimRules>>,
+    /// Custom games bind voices to the final registration order, including
+    /// any types introduced by the map before a player's additions.
+    pub(crate) rule_sounds: Option<Box<glasnost_audio::names::SoundNames>>,
     /// The edge-scroll multiplier μ (S-0101 F9 and Import mapping:
     /// `[AudioVisual] ScrollMultiplier`, 1.0 when absent), presentation only.
     pub scroll_multiplier: glasnost_num::F64,
@@ -214,6 +217,7 @@ impl Loaded {
             problems: Vec::new(),
             live: Some(live),
             rules: Some(rules),
+            rule_sounds: None,
             // spec: S-0101 Import mapping (ScrollMultiplier absent: 1.0)
             scroll_multiplier: glasnost_num::F64::from_i64(1, glasnost_num::Rounding::TowardZero),
             // spec: S-0410 Import mapping (bare rules: FlashFrameTime and RadarCombatFlashTime absent)
@@ -384,7 +388,7 @@ pub async fn load_with(
     let theme = map_ini.value(b"Basic", b"Theme").map(<[u8]>::to_vec);
     let theater: Theater = to_vfs_theater(map.theater);
     let palettes = game_palettes(vfs, theater, kept).await;
-    let started = if play {
+    let mut started = if play {
         match (&resolved, tiles) {
             (Err(e), _) => Err(format!("the rules did not resolve: {e}")),
             (Ok(_), None) => Err("no tile catalogue for the simulation".into()),
@@ -461,7 +465,20 @@ pub async fn load_with(
     // In `LoadOptions::for_play()`, `import.tree` was moved into `resolved.tree`
     // without cloning. Restore it before `Live::new` reads building keys such as
     // `ChargedAnimTime` (S-0108 claim 18).
-    if !diagnostics && let Ok(r) = resolved {
+    let mut rule_sounds = None;
+    if !diagnostics && let Ok(mut r) = resolved {
+        // spec: S-0701. A custom type's pack audio belongs to its index
+        // in this game. Attach raw names only after constructing SimRules.
+        if !rule_files.is_empty() && started.is_ok() {
+            match rule_files.attach_sound_names(&import, &mut r.ruleset) {
+                Ok(()) => {
+                    rule_sounds = Some(Box::new(glasnost_audio::names::SoundNames::from_ruleset(
+                        &r.ruleset,
+                    )))
+                }
+                Err(e) => started = Err(e),
+            }
+        }
         import.tree = r.tree;
     }
     let mut options = options.clone();
@@ -551,6 +568,7 @@ pub async fn load_with(
         problems,
         live,
         rules,
+        rule_sounds,
         scroll_multiplier,
         flash_times,
         cells,
