@@ -390,7 +390,11 @@ fn a_failed_start_returns_the_mount_and_accepts_a_retry() {
         loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
     }
     start(&mut c);
-    let Some(Job::Start { file, .. }) = &mut c.job else {
+    let Some(Job::Start {
+        file: crate::game::session::MapSource::Installed(file),
+        ..
+    }) = &mut c.job
+    else {
         unreachable!()
     };
     file.archive = glasnost_vfs::ArchiveId(u32::MAX);

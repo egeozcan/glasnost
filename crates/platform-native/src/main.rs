@@ -4,7 +4,7 @@
 //! file-system importer and the game itself; the shell lives in `glasnost-app`
 //! and is shared with the web build.
 //!
-//! Usage: `glasnost [--game [--dummy] [--lua-ai FILE] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]`.
+//! Usage: `glasnost [--game [--dummy] [--lua-ai FILE] [--lua-map FILE] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]`.
 //! `--dummy` starts the skirmish setup with our own *Dummy mode* on (#439,
 //! a testing tool: no computer attacks the person, who has no shroud).
 //! With `--game`, the game client (M5b: menu, skirmish setup, a game against
@@ -51,6 +51,7 @@ fn main() -> std::process::ExitCode {
     let mut offscreen = false;
     let mut dummy = false;
     let mut lua_ai = None;
+    let mut lua_map = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -75,6 +76,7 @@ fn main() -> std::process::ExitCode {
                 Ok(())
             }
             "--game-dir" => value("--game-dir").map(|v| game_dir = Some(v)),
+            "--lua-map" => value("--lua-map").map(|v| lua_map = Some(v)),
             "--lua-ai" => value("--lua-ai").map(|v| lua_ai = Some(v)),
             "--map" => value("--map").map(|v| open_map = Some(v)),
             "--relay" => value("--relay").map(|v| relay = Some(v)),
@@ -92,7 +94,7 @@ fn main() -> std::process::ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: glasnost [--game [--dummy] [--lua-ai FILE] [--bench SPEC [--offscreen]] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]"
+                    "usage: glasnost [--game [--dummy] [--lua-ai FILE] [--lua-map FILE] [--bench SPEC [--offscreen]] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -128,6 +130,11 @@ fn main() -> std::process::ExitCode {
         eprintln!("glasnost: --bench, --offscreen and --dummy go with --game");
         return ExitCode::from(2);
     }
+    if lua_map.is_some() && (!game || bench.is_some()) {
+        eprintln!("glasnost: --lua-map FILE requires --game without --bench");
+        return ExitCode::from(2);
+    }
+    let lua_map = lua_map.as_deref().map(glasnost_app::game::load_lua_map);
     if lua_ai.is_some() && (!game || bench.is_some()) {
         eprintln!("glasnost: --lua-ai FILE requires --game without --bench");
         return ExitCode::from(2);
@@ -179,6 +186,7 @@ fn main() -> std::process::ExitCode {
             probe: false,
             dummy,
             lua_ai,
+            lua_map,
         })
     } else if viewer {
         glasnost_app::run_viewer(ViewerOptions {

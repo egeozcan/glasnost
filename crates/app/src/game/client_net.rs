@@ -1078,10 +1078,10 @@ impl Client {
         let (Some(install), Some(vfs)) = (self.install.as_ref(), self.vfs.take()) else {
             return fail(self, "The install is busy.".into());
         };
-        let lobby = match b
-            .local_setup(index)
-            .lobby(&install.setup, self.map_list.entries())
-        {
+        let lobby = match b.local_setup(index).lobby(
+            &install.setup,
+            &self.map_list.entries()[..install.maps.len()],
+        ) {
             // spec: S-0213 claim 15 (Network games: every machine checks an order's actor's owner immediately before applying it)
             Ok(mut l) => {
                 l.settings.network = true;
@@ -1100,7 +1100,7 @@ impl Client {
         };
         let job = Job::Start {
             vfs,
-            file: install.maps[index].0.file,
+            file: install.maps[index].0.file.into(),
             lobby,
             offered: install.setup.countries.clone(),
             seed: b.seed,
@@ -1433,7 +1433,7 @@ impl Client {
         match self.shell.screen {
             Screen::Multiplayer => self.netform.focus.is_some(),
             Screen::Room | Screen::Game => self.net.as_ref().is_some_and(|n| n.typing),
-            Screen::Setup => self.shell.picker.open && self.shell.picker.typing,
+            Screen::Setup => !self.busy && self.shell.picker.open && self.shell.picker.typing,
             _ => false,
         }
     }
@@ -1652,6 +1652,7 @@ impl Client {
             | SetupHit::ClearSearch
             | SetupHit::Filter(..)
             | SetupHit::ScrollMaps(_)
+            | SetupHit::Generate(_)
             | SetupHit::MapsDone => return None,
         })
     }

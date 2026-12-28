@@ -2166,6 +2166,8 @@ pub enum SetupHit {
     Filter(FilterKind, i32),
     /// Scroll the picker's list by rows.
     ScrollMaps(i32),
+    /// Open or operate the local Lua map generator.
+    Generate(crate::mapgen::GenHit),
     /// Close the picker.
     MapsDone,
 }

@@ -107,6 +107,8 @@ The pack reads 108 illustrations from twelve RGB sheets. Each picture is 60 × 4
 
 ## The twenty new battlefields
 
+For a new battlefield, choose **Skirmish → Choose map → Generate map**. **Tidal Loom** rotates flooded basins around a shared gem field. **Wild Bloom** threads winding paths through irregular wetlands. Type a seed to revisit a favourite layout or use **Reroll** to scout a fresh one. You can also [write your own Lua map generator](dev/lua-mapgen.md).
+
 Choose **Skirmish → Choose map** and search by name. The player count is the number of starting positions. For a smaller match the first two positions are on opposite sides where possible. With an odd number of positions the spacing is most even with every slot filled.
 
 Each player has the same amount of ore within 18 cells of home and a nearby lode that grows more. Purple gems run out. An engineer can capture an oil pump for income, an infirmary to heal infantry, or a workshop to repair vehicles.

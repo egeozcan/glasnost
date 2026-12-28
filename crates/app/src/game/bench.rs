@@ -593,7 +593,7 @@ impl Bench {
         c.session = None;
         let job = Job::Start {
             vfs,
-            file: install.maps[self.opts.map].0.file,
+            file: install.maps[self.opts.map].0.file.into(),
             lobby,
             offered: install.setup.countries.clone(),
             seed: self.opts.seed,

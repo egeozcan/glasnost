@@ -1322,3 +1322,41 @@ mod direct;
 /// file's helpers.
 #[path = "client_net_script_tests.rs"]
 mod script;
+
+#[test]
+fn a_generated_skirmish_map_stays_out_of_the_room() {
+    use super::generation_tests;
+    use glasnost_ui::setup::Flag;
+    let (_rt, relay) = relay(71);
+    let clock = Clock::new();
+    let mut c = generation_tests::client();
+    let installed = c.install.as_ref().unwrap().map_hashes[0].clone();
+    generation_tests::press(&mut c, GenHit::Open);
+    generation_tests::press(&mut c, GenHit::Use);
+    assert_eq!(c.map_list.entries().len(), 2);
+    assert_eq!(c.shell.setup.as_ref().unwrap().map, 1);
+    c.setup_press(SetupHit::Back);
+
+    c.direct = None;
+    c.netform.relay = format!("ws://{}/", relay.addr);
+    c.netform.name = "Kai".into();
+    press_menu(&mut c, MenuHit::Multiplayer);
+    press_net(&mut c, NetHit::Host);
+    pump(&clock, &mut [&mut c], "the room", |c| c[0].room().is_some());
+    let _ = c.frame();
+    assert!(
+        c.setup_targets
+            .rect_of(&SetupHit::Generate(GenHit::Open))
+            .is_none()
+    );
+    let room = c.room().unwrap();
+    assert_eq!(room.map.hash, installed);
+    let before = room.setup.flags[Flag::Crates as usize];
+    c.room_press(SetupHit::Map(1));
+    c.room_press(SetupHit::Toggle(Flag::Crates));
+    pump(&clock, &mut [&mut c], "the following room edit", |c| {
+        c[0].room().unwrap().setup.flags[Flag::Crates as usize] != before
+    });
+    assert_eq!(c.room().unwrap().map.hash, installed);
+    assert!(!c.generation.open);
+}

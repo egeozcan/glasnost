@@ -92,13 +92,16 @@ pub struct GameOptions {
     /// Mirror the game's view centre and selection count into the page
     /// (`?probe=1`, web only) for the browser checks of touch and touchpad
     /// scrolling: `data-glasnost-view` holds `x,y` and
-    /// `data-glasnost-selected` the count, in a game.
+    /// `data-glasnost-selected` the count, in a game. `data-glasnost-map`
+    /// identifies a preview and the map loaded from it in the generator test.
     pub probe: bool,
     /// Start the skirmish setup with our own *Dummy mode* on (`--dummy`,
     /// #439).
     pub dummy: bool,
     /// Explicit local skirmish strategy for Lua seats (native only).
     pub lua_ai: Option<glasnost_ai::lua::Program>,
+    /// Explicit local skirmish generator or a recoverable file error.
+    pub lua_map: Option<Result<String, String>>,
 }
 
 impl GameOptions {
@@ -175,6 +178,7 @@ pub fn run_game(options: GameOptions) -> Result<(), winit::error::EventLoopError
     // design: #439 (`--dummy`: the skirmish setup starts with dummy mode on)
     client.shell.dummy = options.dummy;
     client.lua_ai = options.lua_ai.clone();
+    client.lua_map = options.lua_map.clone();
     if cfg!(not(target_arch = "wasm32")) && options.game_dir.is_none() {
         client.status = "Start with --game-dir DIR to read an install.".into();
     }
@@ -210,6 +214,8 @@ pub fn run_game(options: GameOptions) -> Result<(), winit::error::EventLoopError
         display_probed: String::new(),
         insets_probed: String::new(),
         text_probed: String::new(),
+        #[cfg(target_arch = "wasm32")]
+        map_probed: String::new(),
         hidden: Hidden::default(),
         redraw_requested: false,
         recovery: Recovery::default(),
@@ -271,6 +277,8 @@ struct GameApp {
     insets_probed: String,
     /// The active text probe last published ([`publish_text`]).
     text_probed: String,
+    #[cfg(target_arch = "wasm32")]
+    map_probed: String,
     /// Whether the window is hidden, so that it asks for no redraw (#99).
     hidden: Hidden,
     /// Whether a redraw has already been requested and has not yet started.
@@ -1081,6 +1089,15 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     publish_display(&self.client, &mut self.display_probed);
                     publish_insets(&self.client, &mut self.insets_probed);
                     publish_text(&self.client, &mut self.text_probed);
+                    #[cfg(target_arch = "wasm32")]
+                    if self.client.generator_probe() != self.map_probed
+                        && let Some(body) = web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.body())
+                    {
+                        self.map_probed = self.client.generator_probe().to_owned();
+                        let _ = body.dataset().set("glasnostMap", &self.map_probed);
+                    }
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
@@ -1209,10 +1226,28 @@ impl ApplicationHandler<GameEvent> for GameApp {
 }
 
 #[cfg(target_arch = "wasm32")]
+async fn next_animation_frame() {
+    if let Some(window) = web_sys::window() {
+        let frame = js_sys::Promise::new(&mut |resolve, reject| {
+            if let Err(e) = window.request_animation_frame(&resolve) {
+                let _ = reject.call1(&wasm_bindgen::JsValue::UNDEFINED, &e);
+            }
+        });
+        let _ = wasm_bindgen_futures::JsFuture::from(frame).await;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 fn spawn_web_job(proxy: &EventLoopProxy<GameEvent>, client: &mut Client) {
     if let Some(job) = client.job.take() {
         let proxy = proxy.clone();
         wasm_bindgen_futures::spawn_local(async move {
+            // A cached generator can finish without ever awaiting I/O.
+            // Let the browser draw the busy state before taking the CPU.
+            if matches!(job, super::client::Job::Generate { .. }) {
+                next_animation_frame().await;
+                next_animation_frame().await;
+            }
             let done = run_job(job).await;
             let _ = proxy.send_event(GameEvent::Done(Box::new(done)));
         });
@@ -2532,6 +2567,16 @@ fn sync_mobile_text(bridge: &MobileBridgeState, client: &Client, touch_input: bo
             bridge.last_max_len.set(Some(max_len));
         }
         let new_field = !focused || bridge.field_tag.get() != tag;
+        if new_field {
+            let _ = input.set_attribute(
+                "inputmode",
+                if tag == super::client::MAP_SEED_FIELD {
+                    "numeric"
+                } else {
+                    "text"
+                },
+            );
+        }
         if bridge.value.borrow_mut().write_back(&rust_text, new_field) {
             bridge.field_tag.set(tag);
             input.set_value(&rust_text);

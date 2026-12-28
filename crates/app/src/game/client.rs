@@ -29,12 +29,15 @@ use glasnost_sim::world::HouseId;
 use glasnost_ui::draw::{DrawList, colour};
 use glasnost_ui::end::End;
 use glasnost_ui::geom::{Point, Rect, SafeArea, Scale};
+use glasnost_ui::mapgen::GenHit;
 use glasnost_ui::menu::{self, MenuHit};
 use glasnost_ui::netmenu::{NetField, NetForm, NetHit};
 use glasnost_ui::setup::{self as ui_setup, Lobby, SetupHit};
 use glasnost_ui::shell::{Event, Screen, Shell};
 use glasnost_ui::widget::{Focus, Nav, ScrollMetrics, Targets};
-use glasnost_vfs::{FileRef, PickedFile, Vfs};
+#[cfg(test)]
+use glasnost_vfs::FileRef;
+use glasnost_vfs::{PickedFile, Vfs};
 
 use super::captions::Captions;
 use super::direct::{Ice, OpenPair, Shape, Timeouts, platform_direct};
@@ -44,7 +47,9 @@ use super::link::{Connect, DEFAULT_RELAY, platform_connect};
 use super::paint::Painter;
 use super::play::Button;
 use super::report::{SaveReport, platform_save};
-use super::session::{GroupCommand, MAP_IMAGE, RADAR_IMAGE, Session, SessionEvent, SideKey};
+use super::session::{
+    GroupCommand, MAP_IMAGE, MapSource, RADAR_IMAGE, Session, SessionEvent, SideKey,
+};
 use super::touch::{self, Carry, Gesture, Strip, Touches, WheelDelta};
 use crate::mapview::live::Pacer;
 use crate::settings::{AUTO_SCALE, Action, Bindings, Settings, Store};
@@ -61,12 +66,19 @@ pub enum Job {
     Mount(Vec<PickedFile>),
     /// Read the menus' data from the mounted install.
     Prepare(Vfs),
+    /// Generate a local preview using a cached palette or a private mount.
+    Generate {
+        /// Owned source and recipe.
+        request: Generation,
+        /// Only needed to resolve an uncached theater.
+        vfs: Option<Vfs>,
+    },
     /// Load a map and start its game.
     Start {
         /// The file system.
         vfs: Vfs,
         /// The map file.
-        file: FileRef,
+        file: MapSource,
         /// The setup screen's choices.
         lobby: Lobby,
         /// The countries the screen offered.
@@ -99,6 +111,8 @@ pub enum Done {
     Mounted(Result<Vfs, String>),
     /// The menus' data, with the file system back.
     Prepared(Vfs, Result<Box<Install>, String>),
+    /// A preview or its diagnostic.
+    Generated(Generated),
     /// The game started, or why not, with the file system back and the
     /// local voice set's announcement files (S-0701 claim 34).
     Started(Vfs, Box<Result<Session, String>>, SoundBank),
@@ -121,6 +135,7 @@ pub async fn run_job(job: Job) -> Done {
             let r = install::prepare(&mut vfs).await.map(Box::new);
             Done::Prepared(vfs, r)
         }
+        Job::Generate { request, vfs } => Done::Generated(request.run(vfs).await),
         Job::Start {
             mut vfs,
             file,
@@ -141,7 +156,7 @@ pub async fn run_job(job: Job) -> Done {
             };
             let r = Session::start(
                 &mut vfs,
-                &file,
+                file,
                 &make,
                 local,
                 &cursor,
@@ -302,6 +317,8 @@ pub struct Client {
     pub session: Option<Session>,
     /// Explicit native strategy. Never used when joining or hosting a lobby.
     pub(crate) lua_ai: Option<glasnost_ai::lua::Program>,
+    pub(crate) lua_map: Option<Result<String, String>>,
+    generation: generation::State,
     /// The quads' atlas and palettes.
     pub painter: Painter,
     /// The side of the painter's atlas: the device's sprite atlas side
@@ -564,6 +581,8 @@ impl Client {
             net_status: (String::new(), false),
             net_loading: false,
             lua_ai: None,
+            lua_map: None,
+            generation: Default::default(),
             chat_field: None,
             clock: 0,
             mods: Modifiers::default(),
@@ -683,7 +702,11 @@ impl Client {
                 NetField::Code => Some((3, &self.netform.code)),
             },
             Screen::Setup if self.shell.picker.open && self.shell.picker.typing => {
-                Some((4, &self.shell.picker.query.search))
+                if self.generation.open {
+                    Some((MAP_SEED_FIELD, &self.generation.seed))
+                } else {
+                    Some((4, &self.shell.picker.query.search))
+                }
             }
             Screen::Room => self
                 .net
@@ -709,7 +732,11 @@ impl Client {
                 NetField::Code => Some(glasnost_ui::netmenu::CODE_CHARS),
             },
             Screen::Setup if self.shell.picker.open && self.shell.picker.typing => {
-                Some(glasnost_ui::mappick::SEARCH_CHARS)
+                Some(if self.generation.open {
+                    generation::SEED_LEN
+                } else {
+                    glasnost_ui::mappick::SEARCH_CHARS
+                })
             }
             Screen::Room | Screen::Game if self.net.as_ref().is_some_and(|n| n.typing) => {
                 Some(glasnost_net::lobby::CHAT_CHARS)
@@ -740,6 +767,10 @@ impl Client {
                 }
             }
             Screen::Setup if self.shell.picker.open && self.shell.picker.typing => {
+                if self.generation.open {
+                    self.generation.seed_text(&clean, true);
+                    return;
+                }
                 self.shell.picker.query.search.clear();
                 if !clean.is_empty() {
                     self.shell.picker.query.type_text(&clean);
@@ -889,6 +920,7 @@ impl Client {
     /// Suggested HTML `enterkeyhint` attribute for the active mobile text input.
     pub fn enter_key_hint(&self) -> &'static str {
         match self.shell.screen {
+            Screen::Setup if self.generation.open => "done",
             Screen::Setup if self.shell.picker.open && self.shell.picker.typing => "search",
             Screen::Room | Screen::Game if self.net.as_ref().is_some_and(|n| n.typing) => "send",
             Screen::Multiplayer => match self.netform.focus {
@@ -929,6 +961,9 @@ impl Client {
                     .map(|s| s.rect)
                     .or_else(|| self.net_targets.rect_of(&NetHit::Field(f)))
             }),
+            Screen::Setup if self.generation.open && self.shell.picker.typing => self
+                .setup_targets
+                .rect_of(&SetupHit::Generate(GenHit::Seed)),
             Screen::Setup if self.shell.picker.open && self.shell.picker.typing => self
                 .setup_targets
                 .stops
@@ -982,6 +1017,7 @@ impl Client {
                     n.typing = false;
                 }
             }
+            Screen::Setup if self.generation.open => self.generate_press(GenHit::Preview),
             Screen::Setup if self.shell.picker.open => {
                 self.shell.picker.typing = false;
             }
@@ -1043,6 +1079,9 @@ impl Client {
     /// Hands `job` to the host's runner; the client is busy until it is
     /// done.
     pub fn begin_job(&mut self, job: Job) {
+        if !matches!(job, Job::Generate { .. }) {
+            self.generation.cancel_pending();
+        }
         self.busy = true;
         self.job = Some(job);
     }
@@ -1050,8 +1089,7 @@ impl Client {
     /// Mounts picked install files.
     pub fn mount(&mut self, files: Vec<PickedFile>) {
         self.status = "Mounting the install...".into();
-        self.busy = true;
-        self.job = Some(Job::Mount(files));
+        self.begin_job(Job::Mount(files));
     }
 
     /// An unwinding loader lost its in-flight mount. Never reuse its
@@ -1059,10 +1097,14 @@ impl Client {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn loader_failed(&mut self) {
         self.busy = false;
+        if self.generation_failed() {
+            return;
+        }
         self.mount_failed = true;
         self.status = "Loading failed. Pick the install again.".into();
         if self.vfs.is_none() {
             self.install = None;
+            self.generation = Default::default();
             self.map_list = Default::default();
             self.blind_rules = None;
             self.previews = maps::Previews::default();
@@ -1075,9 +1117,14 @@ impl Client {
 
     /// The result of a job.
     pub fn done(&mut self, d: Done) {
-        self.busy = false;
-        self.mount_failed = matches!(d, Done::Mounted(Err(_)));
+        // A generation completion can be stale. Let its ticket decide
+        // whether it finishes the current job.
+        if !matches!(d, Done::Generated(_)) {
+            self.busy = false;
+            self.mount_failed = matches!(d, Done::Mounted(Err(_)));
+        }
         match d {
+            Done::Generated(reply) => self.generated(reply),
             Done::Mounted(Ok(vfs)) => {
                 self.status = "Reading the rules and maps...".into();
                 self.busy = true;
@@ -1097,13 +1144,7 @@ impl Client {
                 match r {
                     Ok(i) => {
                         self.status = format!("Install ready: {}.", i.summary);
-                        self.map_list = glasnost_ui::mappick::MapList::new(
-                            i.maps.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>(),
-                            i.map_info
-                                .iter()
-                                .map(|m| m.facts.clone())
-                                .collect::<Vec<_>>(),
-                        );
+                        self.reset_generator(&i);
                         let mut blind = i.setup.clone();
                         blind.colours = install::colour_blind_swatches();
                         self.blind_rules = Some(blind);
@@ -1329,7 +1370,18 @@ impl Client {
             self.shell.start_failed();
             return;
         };
-        let Some((listing, _)) = install.maps.get(lobby.map) else {
+        let file = if lobby.map == install.maps.len() {
+            self.generation
+                .selected
+                .as_ref()
+                .map(|m| MapSource::Generated(m.bytes.clone()))
+        } else {
+            install
+                .maps
+                .get(lobby.map)
+                .map(|(listing, _)| listing.file.into())
+        };
+        let Some(file) = file else {
             self.vfs = Some(vfs);
             self.shell.start_failed();
             return;
@@ -1339,7 +1391,7 @@ impl Client {
         self.busy = true;
         self.job = Some(Job::Start {
             vfs,
-            file: listing.file,
+            file,
             lobby,
             offered: install.setup.countries.clone(),
             seed: self.next_seed,
@@ -1942,9 +1994,7 @@ impl Client {
                 return;
             }
         }
-        let compact_picker = self.shell.screen == Screen::Setup
-            && self.shell.picker.open
-            && glasnost_ui::geom::is_compact(self.ui_size());
+        let compact_picker = self.picker_scrolls() && glasnost_ui::geom::is_compact(self.ui_size());
         let (region, pitch) = match (&self.shell.screen, self.session.as_ref()) {
             (Screen::Game, Some(s)) if !s.paused && s.watch_scroll_viewport_contains(p) => {
                 (touch::Region::Scroll, 1)
@@ -1964,7 +2014,7 @@ impl Client {
             // desktop keeps row-per-row dragging.
             (Screen::Setup, _) if compact_picker => (touch::Region::Scroll, 1),
             // design: map picker (lead's request 2026-11-13): a drag on the open picker scrolls its list a row per row height; a tap still clicks
-            (Screen::Setup, _) if self.shell.picker.open => {
+            (Screen::Setup, _) if self.picker_scrolls() => {
                 (touch::Region::Bar, self.picker_pitch())
             }
             _ if self.scroll_metrics.max_scroll() > 0
@@ -2163,8 +2213,14 @@ impl Client {
                 let hit = self.setup_targets.hit(q);
                 if self.shell.picker.open {
                     // design: map picker (lead's request 2026-11-13): as on the multiplayer screen, a click off the search field ends its typing
-                    self.shell.picker.typing =
-                        matches!(hit, Some(SetupHit::SearchField | SetupHit::ClearSearch));
+                    self.shell.picker.typing = matches!(
+                        hit,
+                        Some(
+                            SetupHit::SearchField
+                                | SetupHit::ClearSearch
+                                | SetupHit::Generate(GenHit::Seed | GenHit::ClearSeed)
+                        )
+                    );
                 }
                 if let Some(hit) = hit {
                     self.setup_focus.at = Some(hit);
@@ -2537,11 +2593,7 @@ impl Client {
             Screen::Setup => {
                 let hit = self.setup_focus.nav(&self.setup_targets, nav);
                 self.picker_focus_moved();
-                self.scroll_focus_into_view(
-                    self.setup_focus
-                        .target(&self.setup_targets)
-                        .and_then(|h| self.setup_targets.rect_of(&h)),
-                );
+                self.setup_scroll_to_focus();
                 if let Some(hit) = hit {
                     self.setup_press(hit);
                 }
@@ -3462,6 +3514,7 @@ impl Client {
         if let Some(KeyboardBar { bar, done: br, .. }) = self.keyboard {
             let (hint, label): (String, &str) = match self.shell.screen {
                 Screen::Room => ("Room chat".to_owned(), "Send"),
+                Screen::Setup if self.generation.open => ("Map seed".to_owned(), "Preview"),
                 Screen::Setup if self.shell.picker.open && self.shell.picker.typing => {
                     let total = self.map_list.entries().len();
                     let (_, _, rows) = self.map_list.rows(&self.shell.picker.query);
@@ -3689,6 +3742,13 @@ mod net;
 #[path = "client_settings.rs"]
 mod settings_screen;
 
+/// Mobile text bridge tag distinct from search, multiplayer and chat.
+pub(super) const MAP_SEED_FIELD: u8 = 7;
+
+#[path = "client_generation.rs"]
+mod generation;
+pub use generation::{Generated, Generation};
+
 #[path = "client_maps.rs"]
 mod maps;
 pub use maps::PREVIEW_IMAGE;
@@ -3706,6 +3766,10 @@ mod net_tests;
 #[cfg(test)]
 #[path = "client_access_tests.rs"]
 mod access_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "client_generation_tests.rs"]
+mod generation_tests;
 
 #[cfg(test)]
 #[path = "client_maps_tests.rs"]

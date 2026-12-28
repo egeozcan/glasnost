@@ -1,2 +1,3 @@
 # The embedded Lua helpers and strategy are part of the lockstep fingerprint.
 crates/deterministic/ai/src/lua/*.lua text eol=lf
+crates/mapgen/**/*.lua text eol=lf

@@ -5,6 +5,8 @@ members = [
     "crates/vfs",
     "crates/ini",
     "crates/convert",
+    "crates/mapgen",
+    "crates/deterministic/lua",
     "crates/deterministic/num",
     "crates/deterministic/rules",
     "crates/deterministic/map",
@@ -35,6 +37,9 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
+moonseed = { version = "=0.2.0", default-features = false }
+glasnost-lua = { path = "crates/deterministic/lua" }
+glasnost-mapgen = { path = "crates/mapgen" }
 glasnost-fmt = { path = "crates/fmt" }
 glasnost-vfs = { path = "crates/vfs" }
 glasnost-ini = { path = "crates/ini" }

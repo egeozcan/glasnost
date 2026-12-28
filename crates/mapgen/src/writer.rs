@@ -1,0 +1,151 @@
+//! One source of truth for the map, the preview and the numbered markers.
+
+use std::fmt::Write as _;
+
+use glasnost_convert::map::{
+    synth::{MapText, Record, overlay_stream, record_bytes},
+    to_vfs_theater,
+};
+use glasnost_map::{CellXY, Footprint, NO_OVERLAY, Theater};
+
+use crate::{
+    Palette,
+    field::{Field, Material},
+};
+
+const DEEP: [u8; 3] = [22, 61, 93];
+
+fn colour(field: &Field, p: CellXY, material: Material) -> [u8; 3] {
+    use Material::*;
+    let snow = field.recipe.theater == Theater::Snow;
+    match material {
+        Water => {
+            let shore = [(0, 1), (0, -1), (1, 0), (-1, 0)]
+                .into_iter()
+                .any(|(x, y)| field.get(CellXY::new(p.x + x, p.y + y)) != Water);
+            if shore { [67, 161, 185] } else { DEEP }
+        }
+        Ore(d) => [255, 164 + 6 * d, 39],
+        Gems(d) => [246, 78 + 5 * d, 229],
+        Pave => [131, 135, 141],
+        Rough => {
+            if snow {
+                [115, 131, 136]
+            } else {
+                [117, 91, 62]
+            }
+        }
+        Green => {
+            if snow {
+                [130, 173, 165]
+            } else {
+                [54, 113, 78]
+            }
+        }
+        Sand => {
+            if snow {
+                [183, 197, 194]
+            } else {
+                [211, 183, 122]
+            }
+        }
+        Clear => {
+            if snow {
+                [221, 231, 234]
+            } else {
+                [146, 162, 100]
+            }
+        }
+    }
+}
+
+// spec: S-0009 claims 7, 12, 13, 24 and 25. Only validated numeric values
+// and enum names enter the file. The script never contributes INI text.
+pub(super) fn encode(field: &Field, palette: &Palette) -> Vec<u8> {
+    let n = field.recipe.size;
+    let fp = Footprint::new(n, n, [2, 4, n - 4, n - 10]);
+    let (pw, ph) = (4 * n, 2 * n);
+    let mut preview = DEEP.map(|c| i16::from(c) * 4).repeat((pw * ph) as usize);
+    let mut records = Vec::with_capacity(fp.legal_count() as usize + 1);
+    let (mut types, mut stages) = (Vec::new(), Vec::new());
+    for cell in fp.visiting_order(false) {
+        let p = CellXY::new(cell.x - n, cell.y - n);
+        let material = field.get(p);
+        let tile = palette.tile(material);
+        records.push(Record {
+            x: cell.x as u16,
+            y: cell.y as u16,
+            tile,
+            sub_tile: 0,
+            level: 0,
+            ice: 0,
+        });
+        let shown = match material {
+            Material::Ore(d) | Material::Gems(d) => {
+                let run = if matches!(material, Material::Ore(_)) {
+                    &palette.ore
+                } else {
+                    &palette.gems
+                };
+                // The variant is invariant under reflection and quarter turns.
+                let variant = (p.x * p.x + p.y * p.y) as usize % run.len();
+                types.push((cell.x as usize, cell.y as usize, run[variant]));
+                stages.push((cell.x as usize, cell.y as usize, d));
+                material
+            }
+            _ if tile == palette.clear => Material::Clear,
+            _ => material,
+        };
+        // A projected cell covers a 4x2 diamond. Blend its two edges at
+        // actual pixel coverage to avoid sawtooth canals at picker scale.
+        let (px, py) = (2 * (n + p.x - p.y), n + p.x + p.y);
+        let rgb = colour(field, p, shown);
+        for y in py - 1..(py + 1).min(ph) {
+            for (dx, weight) in [(-2, 1), (-1, 3), (0, 3), (1, 1)] {
+                let i = (3 * (y * pw + px + dx)) as usize;
+                for k in 0..3 {
+                    preview[i + k] += weight * (i16::from(rgb[k]) - i16::from(DEEP[k]));
+                }
+            }
+        }
+    }
+    records.push(Record {
+        x: 0,
+        y: 0,
+        tile: 0,
+        sub_tile: 0,
+        level: 0,
+        ice: 0,
+    });
+
+    let players = field.starts.len();
+    let mut ini = format!(
+        "[Basic]\nName=Generated {}\nNewINIFormat=4\nMinPlayers=2\nMaxPlayers={players}\nGameMode=standard\nMultiplayerOnly=1\nTiberiumGrowthEnabled=yes\n\
+         [Map]\nSize=0,0,{n},{n}\nLocalSize=2,4,{},{}\nTheater={}\n[Waypoints]\n",
+        field.recipe.seed,
+        n - 4,
+        n - 10,
+        to_vfs_theater(field.recipe.theater).identifier(),
+    );
+    for (i, p) in field.starts.iter().enumerate() {
+        let _ = writeln!(ini, "{i}={}", (n + p.x) + 1000 * (n + p.y));
+    }
+    let extent = 2 * n;
+    let _ = writeln!(
+        ini,
+        "[Header]\nNumberStartingPoints={players}\nStartX=0\nStartY=0\nWidth={extent}\nHeight={extent}"
+    );
+    for (i, p) in field.starts.iter().enumerate() {
+        let _ = writeln!(ini, "Waypoint{}={},{}", i + 1, n + p.x - p.y, n + p.x + p.y);
+    }
+    let _ = writeln!(ini, "[Preview]\nSize=0,0,{pw},{ph}");
+    MapText {
+        ini,
+        terrain: Some(record_bytes(&records)),
+        overlay: Some(overlay_stream(NO_OVERLAY, &types)),
+        overlay_data: Some(overlay_stream(0, &stages)),
+        preview: Some(preview.into_iter().map(|v| (v / 4) as u8).collect()),
+    }
+    .text()
+    .into_bytes()
+}

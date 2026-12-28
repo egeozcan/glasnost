@@ -100,6 +100,16 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
                 .map_err(|vfs| Box::new(Done::Prepared(*vfs, Err(LOCAL.into()))))?;
             Box::new(move || Job::Prepare(vfs.into_local()))
         }
+        Job::Generate { request, vfs } => {
+            let mount = match vfs.map(|v| v.into_shared()).transpose() {
+                Ok(shared) => shared,
+                Err(_) => return Err(Box::new(Done::Generated(request.failed(LOCAL.into())))),
+            };
+            Box::new(move || Job::Generate {
+                request,
+                vfs: mount.map(|v| v.into_local()),
+            })
+        }
         Job::Start {
             vfs,
             file,
@@ -165,6 +175,7 @@ fn result(done: Done) -> ResultOnMain {
                 Done::Prepared(vfs, r)
             })
         }
+        Done::Generated(reply) => Box::new(move || Done::Generated(reply)),
         Done::Started(vfs, session, voices) => {
             let vfs = share(vfs);
             Box::new(move || Done::Started(vfs.into_local(), session, voices))
@@ -236,6 +247,7 @@ impl Loader {
             client.done(match (e.0.work)() {
                 Job::Folder(_) | Job::Mount(_) => Done::Mounted(Err(why)),
                 Job::Prepare(vfs) => Done::Prepared(vfs, Err(why)),
+                Job::Generate { request, .. } => Done::Generated(request.failed(why)),
                 Job::Start { vfs, .. } => Done::Started(vfs, Box::new(Err(why)), SoundBank::new()),
             });
         }

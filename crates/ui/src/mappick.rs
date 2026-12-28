@@ -916,7 +916,7 @@ impl MapPicker {
                 line(&mut d, "No embedded preview", colour::DIM);
             }
         }
-        // The count, and Done.
+        // The count, Generate map and Done.
         let by = outer.bottom() - 30;
         let (status, ink) = if shown.is_empty() {
             (
@@ -931,6 +931,9 @@ impl MapPicker {
         };
         d.text_left(Rect::new(x0, by, 360, 20), &font::fit(&status, 360), ink);
         let done = Rect::new(outer.right() - 120, by, 110, 20);
+        let generate = Rect::new(done.x - 124, by, 116, done.h);
+        widget::button(&mut d, generate, "Generate map", hot(generate), true);
+        t.push(generate, SetupHit::Generate(crate::mapgen::GenHit::Open));
         widget::button(&mut d, done, "Done", hot(done), true);
         t.push(done, SetupHit::MapsDone);
         (d, t, ScrollMetrics::default())
@@ -1315,7 +1318,7 @@ impl MapPicker {
                 )
             };
             let foot_h = (footer.h - safe.bottom).max(38);
-            let done_w = 120;
+            let done_w = (inner_w / 4).clamp(64, 120);
             let done_h = (foot_h - 10).clamp(36, 44);
             let done = Rect::new(
                 w - safe.right - pad - done_w,
@@ -1323,11 +1326,15 @@ impl MapPicker {
                 done_w,
                 done_h,
             );
+            let generate_w = (inner_w * 2 / 5).clamp(92, 152);
+            let generate = Rect::new(done.x - gap - generate_w, done.y, generate_w, done.h);
             d.text_left_med(
-                Rect::new(x0, done.y, (done.x - x0 - 8).max(0), done.h),
+                Rect::new(x0, done.y, (generate.x - x0 - gap).max(0), done.h),
                 &status,
                 ink,
             );
+            widget::button(&mut d, generate, "Generate map", hot(generate), true);
+            t.push(generate, SetupHit::Generate(crate::mapgen::GenHit::Open));
             widget::button_primary(
                 &mut d,
                 done,

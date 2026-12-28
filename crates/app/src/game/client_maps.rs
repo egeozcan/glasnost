@@ -13,12 +13,31 @@ use std::collections::VecDeque;
 
 use glasnost_ui::draw::DrawList;
 use glasnost_ui::geom::{Point, Rect};
+use glasnost_ui::mapgen::GenHit;
 use glasnost_ui::mappick::{self, PreviewShow, Shown};
 use glasnost_ui::setup::{Listed, SetupHit};
 use glasnost_ui::shell::Screen;
 use glasnost_ui::widget::Focus;
 
-use super::{Client, Key, busy_veil};
+use super::install::{Install, MapInfo};
+use super::{Client, Key, busy_veil, generation};
+
+/// A separate cache key for an uncommitted generator result.
+pub(super) const DRAFT: usize = usize::MAX;
+
+fn preview_info<'a>(
+    install: &'a Install,
+    g: &'a generation::State,
+    at: usize,
+) -> (usize, Option<&'a MapInfo>) {
+    if g.open {
+        (DRAFT, g.draft.as_ref().map(|m| &m.info))
+    } else if at == install.maps.len() {
+        (at, g.selected.as_ref().map(|m| &m.info))
+    } else {
+        (at, install.map_info.get(at))
+    }
+}
 
 /// The image id of the chosen map's preview (the game's battlefield and
 /// radar are 1 and 2).
@@ -59,6 +78,13 @@ impl Previews {
             self.kept.pop_front();
         }
         self.kept.push_back((at, d));
+    }
+
+    pub(super) fn forget(&mut self, at: usize) {
+        self.kept.retain(|(i, _)| *i != at);
+        if self.uploaded == Some(at) {
+            self.forget_upload();
+        }
     }
 
     /// The device holds no preview (a new one, or none yet).
@@ -106,6 +132,12 @@ impl Client {
 
     /// A setup-screen control pressed (a click or the keyboard).
     pub(super) fn setup_press(&mut self, hit: SetupHit) {
+        if let SetupHit::Generate(g) = hit {
+            return self.generate_press(g);
+        }
+        if self.generation.open {
+            return;
+        }
         let Some(i) = self.install.as_ref() else {
             return;
         };
@@ -135,9 +167,16 @@ impl Client {
         }
     }
 
-    /// Text typed into the picker's search.
+    /// Text typed into the picker's search or the generator's seed.
     pub(super) fn search_typed(&mut self, text: &str) {
+        if self.busy {
+            return;
+        }
         if self.shell.picker.open && self.shell.picker.typing {
+            if self.generation.open {
+                self.generation.seed_text(text, false);
+                return;
+            }
             self.shell.picker.query.type_text(text);
             self.refilter_maps();
         }
@@ -151,6 +190,9 @@ impl Client {
     pub(super) fn picker_key(&mut self, k: Key) -> bool {
         if self.shell.screen != Screen::Setup || !self.shell.picker.open || self.busy {
             return false;
+        }
+        if self.generation.open {
+            return self.generator_key(k);
         }
         let free = !self.setup_focus.shown;
         match k {
@@ -179,14 +221,27 @@ impl Client {
         if self.shell.picker.open {
             self.shell.picker.typing = matches!(
                 self.setup_focus.target(&self.setup_targets),
-                Some(SetupHit::SearchField)
+                Some(SetupHit::SearchField | SetupHit::Generate(GenHit::Seed))
             );
         }
     }
 
+    pub(super) fn setup_scroll_to_focus(&mut self) {
+        let target = self.setup_focus.target(&self.setup_targets);
+        // A scrolled-out generator row has a logical focus stop but no
+        // pointer target. The footer is pinned outside the viewport.
+        let rect = match target {
+            Some(SetupHit::Generate(GenHit::Preview | GenHit::Use | GenHit::Back)) => None,
+            Some(SetupHit::Generate(_)) => self.setup_focus.rect(&self.setup_targets),
+            Some(h) => self.setup_targets.rect_of(&h),
+            None => None,
+        };
+        self.scroll_focus_into_view(rect);
+    }
+
     /// Whether the open picker takes the wheel and touch drags.
     pub(super) fn picker_scrolls(&self) -> bool {
-        self.shell.screen == Screen::Setup && self.shell.picker.open
+        self.shell.screen == Screen::Setup && self.shell.picker.open && !self.generation.open
     }
 
     /// A wheel step `delta` (S-0411 claim 18's sign: positive, the content
@@ -218,11 +273,11 @@ impl Client {
         let (Some(s), Some(i)) = (self.shell.setup.as_ref(), self.install.as_ref()) else {
             return;
         };
-        let at = s.map;
+        let (at, info) = preview_info(i, &self.generation, s.map);
         if self.previews.get(at).is_some() {
             return;
         }
-        let Some(src) = i.map_info.get(at).and_then(|m| m.preview.as_ref()) else {
+        let Some(src) = info.and_then(|m| m.preview.as_ref()) else {
             return;
         };
         // spec: S-0009 claim 24 and S-0012 claim 8 (the preview's pixels, read row by row from its expanded block; a short stream leaves the rest black)
@@ -237,8 +292,8 @@ impl Client {
         let (Some(s), Some(i)) = (self.shell.setup.as_ref(), self.install.as_ref()) else {
             return PreviewShow::None;
         };
-        let at = s.map;
-        if !i.map_info.get(at).is_some_and(|m| m.preview.is_some()) {
+        let (at, info) = preview_info(i, &self.generation, s.map);
+        if !info.is_some_and(|m| m.preview.is_some()) {
             return PreviewShow::None;
         }
         let Some(d) = self.previews.get(at) else {
@@ -268,10 +323,16 @@ impl Client {
         let (Some(setup), Some(i)) = (self.shell.setup.as_ref(), self.install.as_ref()) else {
             return DrawList::new();
         };
-        let marks = i.map_info.get(setup.map).and_then(|m| m.marks.as_ref());
+        let marks = preview_info(i, &self.generation, setup.map)
+            .1
+            .and_then(|m| m.marks.as_ref());
         let shown = Shown { preview, marks };
         let (maps, facts, list) = self.map_list.rows(&self.shell.picker.query);
-        let (mut d, t, metrics) = if self.shell.picker.open {
+        let (mut d, t, metrics) = if self.generation.open {
+            self.generation
+                .view(shown, self.shell.picker.typing, self.touch_seen)
+                .view(size, safe, hover, self.screen_scroll)
+        } else if self.shell.picker.open {
             let (rows, _) = mappick::MapPicker::list_metrics(size);
             self.shell.picker.visible_rows = rows;
             let keyboard_mode = self.touch_seen && self.shell.picker.typing;
@@ -308,7 +369,12 @@ impl Client {
         self.update_scroll_metrics(metrics);
         self.setup_focus.mark(&mut d, &t);
         if self.busy {
-            busy_veil(&mut d, size, &self.status);
+            let status = if self.generation.open {
+                "Generating map..."
+            } else {
+                &self.status
+            };
+            busy_veil(&mut d, size, status);
         }
         self.setup_targets = t;
         d
