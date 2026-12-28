@@ -299,24 +299,29 @@ impl RuleFiles {
         }
         let resolved =
             glasnost_rules::finish_ruleset(resolver, options).map_err(|e| self.diagnostic(e))?;
-        // spec: S-0201 claim 7. Check only a speed the player supplied
-        // and kept. Leave the engine's handling of pack defaults intact.
-        if resolved
-            .ruleset
-            .sim
-            .general
-            .lobby_game_speed
-            .is_some_and(|s| !(0..=6).contains(&s))
-            && let Some((file, span)) = files.iter().rev().find_map(|file| {
-                let speed = file
-                    .patch
-                    .get("sim")?
-                    .get("general")?
-                    .get("lobby_game_speed")?;
-                Some((file, speed.span))
-            })
-        {
-            return Err(file.error(span, "sim.general.lobby_game_speed must be between 0 and 6"));
+        // spec: S-0201 claim 7, S-0412. Check only settings the player
+        // supplied and kept. Leave the handling of pack defaults intact.
+        let g = &resolved.ruleset.sim.general;
+        for (field, invalid, expected) in [
+            (
+                "sim.general.lobby_game_speed",
+                g.lobby_game_speed.is_some_and(|v| !(0..=6).contains(&v)),
+                "between 0 and 6",
+            ),
+            (
+                "sim.general.economy.money_increment",
+                g.economy.money_increment.is_some_and(|v| v <= 0),
+                "positive",
+            ),
+        ] {
+            if invalid
+                && let Some((file, span)) = files.iter().rev().find_map(|file| {
+                    let value = field.split('.').try_fold(&file.patch, Node::get)?;
+                    Some((file, value.span))
+                })
+            {
+                return Err(file.error(span, format!("{field} must be {expected}")));
+            }
         }
         Ok(resolved)
     }
@@ -353,8 +358,25 @@ impl RuleFiles {
             .map(|f| f.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{names}: {message}")
+        // The setup screen has room for only a few lines. Keep the
+        // offending field and reason visible even for a long file stack.
+        format!("{message} ({names})")
     }
+}
+
+// Set an existing integer on the export copy only. Omitted values keep
+// their normal absent-key behavior.
+fn set_integer(mut node: &mut Node, path: &str, value: i32) {
+    for key in path.split('.') {
+        let Value::Object(fields) = &mut node.value else {
+            return;
+        };
+        let Some(m) = fields.iter_mut().find(|m| m.key == key) else {
+            return;
+        };
+        node = &mut m.value;
+    }
+    *node = jsonc::integer(i128::from(value));
 }
 
 impl crate::Import {
@@ -380,15 +402,16 @@ impl crate::Import {
         for field in ["general", "land_types", "behaviours", "difficulty"] {
             if let Some(node) = sim.and_then(|s| s.get(field)) {
                 let mut value = node.clone();
-                // spec: S-0201 claim 7. A pack can supply a value outside
-                // the lobby. Export the index actually used by SimRules
-                // so the snapshot itself is a valid player selection.
-                if field == "general"
-                    && let Some(speed) = resolved.ruleset.sim.general.lobby_game_speed
-                    && let Value::Object(fields) = &mut value.value
-                    && let Some(m) = fields.iter_mut().find(|m| m.key == "lobby_game_speed")
-                {
-                    m.value = jsonc::integer(i128::from(speed.clamp(0, 6)));
+                // spec: S-0201 claim 7, S-0412. The lobby normalizes these
+                // two pack values. Export their effective settings.
+                if field == "general" {
+                    let g = &resolved.ruleset.sim.general;
+                    if let Some(speed) = g.lobby_game_speed {
+                        set_integer(&mut value, "lobby_game_speed", speed.clamp(0, 6));
+                    }
+                    if let Some(step) = g.economy.money_increment {
+                        set_integer(&mut value, "economy.money_increment", step.max(1));
+                    }
                 }
                 sections.push((field.to_owned(), value));
             }

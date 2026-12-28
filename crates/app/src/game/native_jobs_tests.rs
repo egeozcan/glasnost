@@ -80,6 +80,7 @@ fn files_with_map_unit(count: usize) -> Vec<PickedFile> {
         "[InfantryTypes]\n0=Scout\n[Scout]\nVoiceMove=Hop\nPrimary=ABCDEFGHIJKLMNOPQRSTUVWXY\n\
          [BuildingTypes]\n1=Plant\n[Plant]\nDock=Ba, Bc\n\
          [Animations]\n1=Gleam\n2=Halo\n\
+         [MultiplayerDialogSettings]\nMoneyIncrement=0\nUnitCount=0\nMinUnitCount=1\n\
          [SuperWeaponTypes]\n0=Pulse\n1=Wave\n[Pulse]\nRechargeTime=3\n[Wave]\nSidebarImage=Beacon\n",
         "[InfantryTypes]\n1=Courier\n[Courier]\nVoiceMove=Rush\n",
     )
@@ -685,10 +686,52 @@ fn user_rules_rejected_at_map_load_show_the_reason_on_setup() {
 }
 
 #[test]
+fn user_rules_show_a_map_media_error_before_a_long_file_list() {
+    let mut rules = crate::game::RuleFiles::default();
+    for i in 0..8 {
+        rules
+            .push(
+                &format!("{i}-{}.jsonc", "a".repeat(80)),
+                r#"{"schema":1,"mode":"patch"}"#.into(),
+            )
+            .unwrap();
+    }
+    rules
+        .push(
+            "variant.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{
+        "infantry":{"NoIcon":{"$new":true,"$art":"MissingScout"}}
+    }}"#
+            .into(),
+        )
+        .unwrap();
+    let mut c = Client::with_rules(rules);
+    c.resize((640, 480));
+    c.mount(files(&Gate::default(), 1));
+    while let Some(job) = c.job.take() {
+        c.done(pollster::block_on(run_job(job)));
+    }
+    start(&mut c);
+    let job = c.job.take().unwrap();
+    c.done(pollster::block_on(run_job(job)));
+    assert_eq!(c.shell.screen, Screen::Setup);
+    assert!(c.session.is_none());
+    let display = c.frame().0.texts().join(" ");
+    assert!(
+        display.contains("NoIcon") && display.contains("MissingScout"),
+        "{display}"
+    );
+}
+
+#[test]
 fn user_rules_errors_keep_the_install_closed() {
     for (fields, reason) in [
         (r#""infantry":{"Ghost":{"cost":42}}"#, "Ghost"),
         (r#""general":{"economy":{"max_money":10}}"#, "max_money"),
+        (
+            r#""general":{"economy":{"money_increment":0}}"#,
+            "money_increment",
+        ),
         (r#""general":{"lobby_game_speed":7}"#, "lobby_game_speed"),
         (r#""general":{"lobby_game_speed":-1}"#, "lobby_game_speed"),
         (
@@ -731,7 +774,15 @@ fn user_rules_check_and_export_are_local_and_never_overwrite() {
     let dir = dir.to_str().unwrap();
     let dest = std::path::Path::new(dir).join("snapshot.jsonc");
     let path = dest.to_str().unwrap();
-    let files = RuleFiles::default();
+    // spec: S-0412. An unrelated edit keeps the imported default unit
+    // count even when below the slider, and the effective credits step.
+    let mut files = RuleFiles::default();
+    files
+        .push(
+            "price.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"cost":135}}}}"#.into(),
+        )
+        .unwrap();
     assert!(rules_tool::check(dir, &files, Some("absent"), Some(path)).is_err());
     assert!(!dest.exists());
     let result = rules_tool::check(dir, &files, Some("NORTH 0"), Some(path)).unwrap();
@@ -739,6 +790,24 @@ fn user_rules_check_and_export_are_local_and_never_overwrite() {
     let bytes = std::fs::read(&dest).unwrap();
     let selected = rules_tool::read(&[path.into()]).unwrap();
     assert!(std::str::from_utf8(&bytes).unwrap().contains("Courier"));
+    let tree = glasnost_rules::jsonc::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    let economy = tree
+        .get("sim")
+        .unwrap()
+        .get("general")
+        .unwrap()
+        .get("economy")
+        .unwrap();
+    for (field, expected) in [
+        ("unit_count", 0),
+        ("min_unit_count", 1),
+        ("money_increment", 1),
+    ] {
+        assert_eq!(
+            glasnost_rules::de::from_node::<i32>(economy.get(field).unwrap()).unwrap(),
+            expected
+        );
+    }
     rules_tool::check(dir, &selected, Some("north 0"), None).unwrap();
     let conflict = rules_tool::check(dir, &selected, Some("north 1"), None).unwrap_err();
     assert!(conflict.contains("Courier"), "{conflict}");

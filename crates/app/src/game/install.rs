@@ -308,6 +308,23 @@ pub async fn prepare_with_rules(
     let glasnost_convert::Import {
         tree, provenance, ..
     } = glasnost_convert::import(vfs, &options).await;
+    // spec: S-0412. Some packs offer a default outside the slider.
+    // An unrelated edit or an exact snapshot must preserve that setup.
+    let original_ranges = (!files.is_empty()).then(|| {
+        let economy = tree
+            .get("sim")
+            .and_then(|s| s.get("general"))
+            .and_then(|g| g.get("economy"));
+        let get = |key| glasnost_rules::de::from_node::<i32>(economy?.get(key)?).ok();
+        (
+            (get("min_money"), get("money"), get("max_money")),
+            (
+                get("min_unit_count"),
+                get("unit_count"),
+                get("max_unit_count"),
+            ),
+        )
+    });
     let glasnost_rules::Resolved {
         ruleset,
         sim_rules_hash,
@@ -319,23 +336,20 @@ pub async fn prepare_with_rules(
     if setup.countries.len() < 2 {
         return Err("the rules offer fewer than two countries".into());
     }
-    if !files.is_empty() {
+    if let Some((money, units)) = original_ranges {
+        let g = &ruleset.sim.general.economy;
         let (min, max, _) = setup.money_range;
-        if min < 0
-            || !(min..=max).contains(&setup.money)
-            || ruleset
-                .sim
-                .general
-                .economy
-                .money_increment
-                .is_some_and(|step| step <= 0)
+        if money != (g.min_money, g.money, g.max_money)
+            && (min < 0 || !(min..=max).contains(&setup.money))
         {
-            return Err("sim.general.economy needs 0 <= min_money <= money <= max_money and a positive money_increment".into());
+            return Err("sim.general.economy needs 0 <= min_money <= money <= max_money".into());
         }
         let (min, max) = setup.units_range;
         // A limit on custom setup inputs, independent of the importer's
         // treatment of existing packs.
-        if min < 0 || max > 1024 || !(min..=max).contains(&setup.units) {
+        if units != (g.min_unit_count, g.unit_count, g.max_unit_count)
+            && (min < 0 || max > 1024 || !(min..=max).contains(&setup.units))
+        {
             return Err("sim.general.economy needs 0 <= min_unit_count <= unit_count <= max_unit_count <= 1024".into());
         }
     }
