@@ -23,7 +23,7 @@ use glasnost_sim::probe::{Phase, Probe};
 use glasnost_sim::rules::SimRules;
 use glasnost_sim::save::{self, Replay, SaveError};
 use glasnost_sim::tick;
-use glasnost_sim::world::{GameSetup, HouseId, HouseRole, World};
+use glasnost_sim::world::{AiSeat, GameSetup, HouseId, HouseRole, World};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -92,15 +92,18 @@ impl Serialize for Bytes<'_> {
     }
 }
 
-/// The AI houses of a setup.
-fn ai_houses(setup: &GameSetup) -> Vec<HouseId> {
+/// The seats created at the start, in house order, excluding removed houses.
+fn active_ai_seats<'a>(
+    world: &'a World,
+    setup: &'a GameSetup,
+) -> impl Iterator<Item = (HouseId, AiSeat)> + 'a {
     setup
         .houses
         .iter()
+        .zip(&world.houses)
         .enumerate()
-        .filter(|(_, h)| h.ai && h.role == HouseRole::Player)
-        .map(|(i, _)| HouseId(i as u8))
-        .collect()
+        .filter(|(_, (h, house))| h.ai && h.role == HouseRole::Player && !house.removed)
+        .map(|(i, _)| (HouseId(i as u8), setup.ai_seat(i)))
 }
 
 impl Game {
@@ -122,10 +125,8 @@ impl Game {
     /// world returned by [`new_game`] for this map and setup. The client
     /// already has that world for the initial drawing (design: #557).
     pub fn from_start(world: World, map: &Map, map_name: &str, setup: GameSetup) -> Self {
-        let seats = ai_houses(&setup)
-            .into_iter()
-            .filter(|&h| !world.houses[usize::from(h.0)].removed)
-            .map(|h| Seat::start(setup.ai_seat(usize::from(h.0)), &world, map, h))
+        let seats = active_ai_seats(&world, &setup)
+            .map(|(h, choice)| Seat::start(choice, &world, map, h))
             .collect();
         let replay = Replay::new(world.rules(), map_name, setup);
         let mut game = Self {
@@ -158,6 +159,27 @@ impl Game {
         if let Some(hash) = id {
             self.replay.rules_hash = hash;
         }
+    }
+
+    fn lua_inputs_match(&self) -> bool {
+        let mut inputs = self.lua_inputs();
+        let Some(id) = inputs.next() else {
+            // A tagged replay cannot lose its last Lua seat.
+            return self.replay.rules_hash == self.world.rules().hash;
+        };
+        if id != self.replay.rules_hash || inputs.any(|other| other != id) {
+            return false;
+        }
+        // The program and preview are shared, but each Lua seat has its
+        // own difficulty and memory. Match the replay's roster as well.
+        let expected = active_ai_seats(&self.world, &self.replay.setup)
+            .filter(|(_, choice)| choice.script == crate::lua::ID);
+        let saved = self
+            .seats
+            .iter()
+            .filter(|s| s.choice().script == crate::lua::ID)
+            .map(|s| (s.house(), s.choice()));
+        expected.eq(saved)
     }
 
     fn check_local(&self) -> Result<(), SaveError> {
@@ -646,7 +668,7 @@ impl Game {
             l.restore(program, &game.world)
                 .map_err(|e| SaveError::Format(e.to_string()))?;
         }
-        if game.lua_inputs().any(|id| id != game.replay.rules_hash) {
+        if !game.lua_inputs_match() {
             return Err(SaveError::Format("saved Lua inputs do not match".into()));
         }
         Ok(game)
@@ -1154,6 +1176,46 @@ mod tests {
         assert_eq!(loaded.state_hash(), g.state_hash());
         loaded.step();
         assert_eq!(loaded.world.tick, 1);
+    }
+
+    #[test]
+    fn saved_lua_seats_must_match_the_replay_setup() {
+        use glasnost_sim::world::{AiDifficulty, AiSeat};
+        let mut setup = fixture::setup(5);
+        let choice = AiSeat {
+            script: crate::lua::ID,
+            difficulty: AiDifficulty::Hard,
+        };
+        setup.ai = vec![choice, choice];
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "synthetic",
+            fixture::catalogue(),
+            setup,
+        )
+        .unwrap();
+        let program = Program::compile("memory.n = (memory.n or 0) + 1").unwrap();
+        g.set_lua_program(&program).unwrap();
+        let load = |g: &Game| {
+            Game::load_with_lua(
+                &g.save(),
+                fixture::rules(),
+                fixture::catalogue(),
+                Some(&program),
+            )
+        };
+        assert!(load(&g).is_ok());
+        g.replay.setup.ai[0].difficulty = AiDifficulty::Easy;
+        assert!(load(&g).is_err());
+        g.replay.setup.ai[0] = choice;
+        g.seats[0] = g.seats[1].clone();
+        assert!(load(&g).is_err());
+        g.seats.pop();
+        assert!(load(&g).is_err());
+        g.seats.clear();
+        assert!(load(&g).is_err());
+        assert!(Game::load(&g.save(), fixture::rules(), fixture::catalogue()).is_err());
     }
 
     #[test]

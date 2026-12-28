@@ -66,7 +66,9 @@ if not busy then
     local recruit
     if miners < 2 and count.refinery and offers.harvester then
         recruit = offers.harvester
-    elseif miners > 0 or not yard or (not offers.harvester and not next_building) then
+    elseif miners > 0 or not yard or not next_building or next_building.price > game.credits then
+        -- Some factions can train miners but have no refinery. If there
+        -- is no way to expand the base, use the remaining funds to fight.
         recruit = (army % 3 ~= 0 and offers.tank) or offers.army
     end
     if recruit and game.credits >= recruit.price then order.build(recruit) end

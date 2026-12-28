@@ -187,6 +187,64 @@ fn tide_builds_and_sends_a_force_using_player_orders() {
     }
 }
 
+// spec: S-0411 (sidebar), S-0404 (production). A custom faction can
+// train a miner even when it has no building where one could unload.
+#[test]
+fn tide_recruits_an_army_when_the_faction_has_no_refinery() {
+    use glasnost_sim::{rules::SimRules, world::AiSeat};
+    let mut rules = fixture::ruleset();
+    let refinery = rules.sim.buildings.get_mut("REFINERY").unwrap();
+    refinery.econ.required_houses = Some(vec!["Betaland".into()]);
+    let mut setup = fixture::setup(5);
+    setup.ai = vec![
+        AiSeat {
+            script: ID,
+            ..AiSeat::DEFAULT
+        },
+        AiSeat::DEFAULT,
+    ];
+    let mut g = Game::new(
+        Arc::new(SimRules::new(&rules, "no-refinery")),
+        &fixture::map(),
+        "test",
+        fixture::catalogue(),
+        setup,
+    )
+    .unwrap();
+    let mut available = false;
+    let mut ordered = false;
+    for _ in 0..3000 {
+        g.step_observing(|w| {
+            if !crate::scripted::thinks_at(ME, w.tick) {
+                return;
+            }
+            let (s, ids) = observe(&View::new(w, ME), AiDifficulty::Normal);
+            assert!(!s.icons.iter().any(|i| i.label.role == "refinery"));
+            let offered = |role| {
+                s.icons
+                    .iter()
+                    .any(|i| i.label.role == role && i.available && i.price <= s.credits)
+            };
+            if offered("harvester") && offered("army") {
+                available = true;
+                ordered = ids.icons.iter().zip(&s.icons).any(|(&what, icon)| {
+                    icon.label.role == "army"
+                        && w.houses[0].pending.contains(&Order::Build { what })
+                });
+            }
+        });
+        assert_eq!(g.lua_faults().next(), None);
+        if ordered {
+            break;
+        }
+    }
+    assert!(
+        available,
+        "the faction has a choice of miners and combat units"
+    );
+    assert!(ordered, "Tide never recruited an available combat unit");
+}
+
 // spec: S-0411 claims 4 and 9, S-0404 claim 7. A unit missed its one
 // automatic release while its factory was switched off. Tide can retry.
 #[test]
