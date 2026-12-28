@@ -1,352 +1,702 @@
 <!doctype html>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-<!-- The hosted game's page (docs/web.md, "Hosted site"). `cargo xtask site`
-     puts it beside the client and the free pack; site.json names both. -->
-<html lang="en">
+<html lang="en" data-root="./">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Glasnost</title>
-  <meta name="description" content="A real-time strategy game that runs in your browser: three original sides, land, sea and air, and a computer opponent.">
-  <link rel="icon" href="data:,">
-  <style>
-    :root { color-scheme: dark; --ground: #121418; --panel: #23262e; --line: #575c66;
-            --ink: #d4d7de; --quiet: #9a9fab; --amber: #efab36; }
-    html, body { margin: 0; height: 100%; height: 100dvh; background: var(--ground); color: var(--ink);
-                 font: 14px/1.5 system-ui, sans-serif; overflow: hidden; overscroll-behavior: none; }
-    /* As in web/index.html: every touch goes to the game. */
-    canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; outline: none;
-             touch-action: none; user-select: none; -webkit-user-select: none;
-             -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
-    /* Off-screen text bridge for mobile virtual keyboards (16px avoids iOS zoom). */
-    #glasnost-text { position: fixed; left: 0; top: 0; width: 1px; height: 1px;
-                     opacity: 0; font-size: 16px; border: 0; padding: 0;
-                     pointer-events: none; }
-    /* Zero-layout probe exposing CSS safe-area insets to the WASM layout. */
-    #glasnost-safe { position: fixed; inset: 0; pointer-events: none; visibility: hidden;
-                     padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
-                              env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
-    a { color: inherit; }
-    :focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
-    button { font: inherit; color: var(--ink); background: #343841; border: 1px solid var(--line);
-             padding: 6px 18px; cursor: pointer; }
-    button:hover { border-color: var(--amber); }
-
-    #loader { position: fixed; inset: 0; z-index: 1; background: var(--ground); text-align: center; }
-    #loader[hidden] { display: none; }
-    #loader h1 { margin: 16vh 0 0; padding: 12px; font: 600 15px/1.4 ui-monospace, monospace;
-                 letter-spacing: .35em; text-indent: .35em; color: var(--amber);
-                 border-bottom: 1px solid #a9a99c;
-                 background: repeating-linear-gradient(135deg, #1f2229 0 6px, var(--panel) 6px 12px); }
-    #loader p { margin: 10px 16px; color: var(--quiet); overflow-wrap: anywhere; }
-    #work { margin: 18vh auto 0; width: min(360px, 80vw); }
-    progress { appearance: none; width: 100%; height: 10px; border: 1px solid var(--line); background: var(--panel); }
-    progress::-webkit-progress-bar { background: var(--panel); }
-    progress::-webkit-progress-value { background: var(--amber); }
-    progress::-moz-progress-bar { background: var(--amber); }
-    #retry { margin-top: 8px; }
-
-    footer { position: fixed; left: max(12px, env(safe-area-inset-left));
-             right: max(12px, env(safe-area-inset-right));
-             top: max(8px, env(safe-area-inset-top)); z-index: 2; font-size: 12px; color: var(--quiet); }
-
-    dialog { max-width: min(520px, calc(100vw - 24px)); box-sizing: border-box; padding: 0 22px 20px; color: var(--ink);
-             background: var(--panel); border: 1px solid var(--line); border-top: 2px solid var(--amber); }
-    dialog::backdrop { background: rgb(0 0 0 / .6); }
-    dialog h2 { font-size: 17px; margin: 18px 0 10px; }
-    dialog .small { font-size: 12.5px; color: var(--quiet); }
-    dialog form { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
-    #choose { border-color: var(--amber); }
-    @media (pointer: coarse) {
-      button { min-height: 44px; padding: 10px 20px; }
-    }
-  </style>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Glasnost — Open-Source Browser &amp; Desktop RTS</title>
+  <meta name="description" content="Play Glasnost directly in your browser: an open-source Rust & WebAssembly RTS engine with three original Free Pack sides, 28 battlefields, and support for your own Command & Conquer: Red Alert 2 – Yuri's Revenge game files.">
+  <meta property="og:title" content="Glasnost — Open-Source Browser &amp; Desktop RTS">
+  <meta property="og:description" content="Play directly in your browser with the built-in Free Pack or your own Red Alert 2: Yuri's Revenge game files. Zero install, fair-play AI, Deathmatch, and lockstep multiplayer.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://egeozcan.github.io/glasnost/assets/live-skirmish.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23101319'/%3E%3Cpath d='M16 4l10 12-10 12L6 16z' fill='none' stroke='%23efab36' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%23efab36'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/site.css">
+  <script>
+    // Preserve direct links that targeted the previous root game page (?mode=game, ?relay=, ?bench=).
+    (() => {
+      const p = new URLSearchParams(location.search);
+      if (p.has("mode") || p.has("relay") || p.has("bench")) {
+        location.replace(`play/${location.search}${location.hash}`);
+      }
+    })();
+  </script>
 </head>
 <body>
-  <main id="loader">
-    <h1>GLASNOST</h1>
-    <p>An independent engine. Not affiliated with or endorsed by any publisher.</p>
-    <div id="work">
-      <progress id="bar" max="1" value="0" aria-labelledby="message"></progress>
-      <p id="message" role="status">Loading…</p>
-      <button id="retry" type="button" hidden>Try again</button>
-      <noscript><p>The game needs JavaScript and WebGL2.</p></noscript>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./" aria-label="Glasnost home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="#efab36" stroke-width="2">
+            <polygon points="12 2 22 12 12 22 2 12"/>
+            <circle cx="12" cy="12" r="3" fill="#efab36" stroke="none"/>
+          </svg>
+        </span>
+        GLASNOST
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="./" aria-current="page">Overview</a>
+        <a href="factions/">Factions</a>
+        <a href="battlefields/">Battlefields</a>
+        <a href="docs/">Docs</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="nav-github" data-source-commit data-repo-url="https://github.com/egeozcan/glasnost" href="https://github.com/egeozcan/glasnost" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
+          </svg>
+          GitHub
+        </a>
+        <a class="btn btn-primary btn-sm" href="play/">Play Now</a>
+      </div>
+
+      <button class="nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="mobile-drawer" aria-label="Open menu">
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M3 5h14M3 10h14M3 15h14"/>
+        </svg>
+      </button>
     </div>
+  </header>
+
+  <div id="mobile-drawer" class="mobile-drawer">
+    <nav aria-label="Mobile navigation">
+      <a href="./" aria-current="page">Overview</a>
+      <a href="factions/">Factions &amp; Units</a>
+      <a href="battlefields/">Battlefields &amp; Soundtrack</a>
+      <a href="docs/">Documentation</a>
+      <a data-source-commit data-repo-url="https://github.com/egeozcan/glasnost" href="https://github.com/egeozcan/glasnost" target="_blank" rel="noopener">GitHub Repository</a>
+      <a class="btn btn-primary" href="play/">Play in Browser</a>
+    </nav>
+  </div>
+
+  <main id="main">
+    <!-- ── Hero ──────────────────────────────────────────────────────────────── -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <span class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            Free Open-Source RTS · Rust &amp; WebAssembly
+          </span>
+          <h1>Three Original Sides. <span class="accent">Play Instantly in Your Browser.</span></h1>
+          <p class="hero-lead">
+            Open-source deterministic RTS in WebGPU/WebGL2 and native Rust. Play immediately with the built-in
+            <strong>Free Pack</strong> (3 original sides, 48 units, 28 maps) or mount your own local
+            <strong>Command &amp; Conquer: Red Alert 2 – Yuri’s Revenge</strong> <code>.mix</code> game folder via
+            <strong>Game folder</strong> (never uploaded).
+          </p>
+
+          <div class="hero-ctas">
+            <a class="btn btn-primary btn-lg" href="play/">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <path d="M3.5 2.2v11.6L13.5 8 3.5 2.2z"/>
+              </svg>
+              Play in Browser
+            </a>
+            <a class="btn btn-secondary btn-lg" href="factions/">Explore Factions</a>
+            <a class="btn btn-ghost btn-lg" href="docs/#first-match">First Match Guide</a>
+          </div>
+
+          <div class="hero-meta">
+            <span><strong>Zero install</strong> · WebGPU / WebGL2</span>
+            <span><strong data-pack-mb>~50 MB</strong> first load, cached</span>
+            <span><strong>GPL-3.0-or-later</strong></span>
+          </div>
+        </div>
+
+        <aside class="spotlight-frame" data-spotlight aria-label="Free Pack live battlefield and faction showcase">
+          <div class="spotlight-bar">
+            <div class="spotlight-tabs" role="tablist" aria-label="Switch spotlight view">
+              <button type="button" class="spotlight-tab active" role="tab" aria-selected="true" aria-controls="spotlight-panel" data-side="BATTLE">Battlefield</button>
+              <button type="button" class="spotlight-tab" role="tab" aria-selected="false" aria-controls="spotlight-panel" data-side="ME">Meridian</button>
+              <button type="button" class="spotlight-tab" role="tab" aria-selected="false" aria-controls="spotlight-panel" data-side="KI">Kiln</button>
+              <button type="button" class="spotlight-tab" role="tab" aria-selected="false" aria-controls="spotlight-panel" data-side="VC">Choir</button>
+            </div>
+            <button type="button" class="audio-btn" data-spotlight-voice hidden aria-pressed="false" aria-label="Play unit voice clip">▶ Voice</button>
+          </div>
+
+          <div id="spotlight-panel" class="spotlight-stage" role="tabpanel">
+            <img data-spotlight-img src="assets/scenes/battle-temperate.png" alt="Free Pack battlefield art — Meridian Compact vs Kiln Combine" width="960" height="540">
+            <div class="spotlight-overlay">
+              <div>
+                <div class="section-kicker" data-spotlight-role>Free Pack Battlefield Art · Staged Assets</div>
+                <h2 class="spotlight-title" data-spotlight-title>Temperate Clash</h2>
+                <p class="spotlight-desc" data-spotlight-desc>Staged with Free Pack models: Prism Columns and Halo Tanks engaging twin-barrel Anvils.</p>
+              </div>
+              <a class="btn btn-secondary btn-sm" href="factions/">Field Manual</a>
+            </div>
+          </div>
+
+          <div class="spotlight-thumbs" data-spotlight-thumbs>
+            <button type="button" class="spotlight-thumb active" data-thumb="0" aria-pressed="true" aria-label="Show Temperate Clash">
+              <img src="assets/scenes/battle-temperate.png" alt="Temperate Clash" width="240" height="135">
+              <span>Battle Art</span>
+            </button>
+            <button type="button" class="spotlight-thumb" data-thumb="1" aria-pressed="false" aria-label="Show Live WebGL2 Match">
+              <img src="assets/live-skirmish.png" alt="Live WebGL2 Skirmish" width="240" height="135">
+              <span>Live Client</span>
+            </button>
+            <button type="button" class="spotlight-thumb" data-thumb="2" aria-pressed="false" aria-label="Show Urban Crystal Siege">
+              <img src="assets/scenes/choir-siege.png" alt="Urban Crystal Siege" width="240" height="135">
+              <span>Urban Art</span>
+            </button>
+            <button type="button" class="spotlight-thumb" data-thumb="3" aria-pressed="false" aria-label="Show Coastal Fleet">
+              <img src="assets/scenes/naval-coastal.png" alt="Coastal Fleet" width="240" height="135">
+              <span>Coastal Art</span>
+            </button>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ── Telemetry Ribbon ──────────────────────────────────────────────────── -->
+    <div class="telemetry-ribbon" aria-label="Free Pack contents at a glance">
+      <div class="container telemetry-grid">
+        <div class="telemetry-cell">
+          <span class="telemetry-value">3</span>
+          <span class="telemetry-label">Original Sides</span>
+        </div>
+        <div class="telemetry-cell">
+          <span class="telemetry-value">10</span>
+          <span class="telemetry-label">Countries</span>
+        </div>
+        <div class="telemetry-cell">
+          <span class="telemetry-value">48</span>
+          <span class="telemetry-label">Playable Units</span>
+        </div>
+        <div class="telemetry-cell">
+          <span class="telemetry-value">6</span>
+          <span class="telemetry-label">Superweapons</span>
+        </div>
+        <div class="telemetry-cell">
+          <span class="telemetry-value">28</span>
+          <span class="telemetry-label">Battlefields</span>
+        </div>
+        <div class="telemetry-cell">
+          <span class="telemetry-value">9</span>
+          <span class="telemetry-label">Music Tracks</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- ── Gameplay Capture & Free Pack Art Showcase ─────────────────────────── -->
+    <section class="section section-band" id="gameplay">
+      <div class="container" data-gameplay-showcase>
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">Live Client &amp; Free Pack Art</span>
+            <h2>See Glasnost in Action</h2>
+            <p>
+              Start with an unretouched live capture of the WebGL2 browser client running a real Watch Mode skirmish
+              with its radar and sidebar, then browse three staged battlefield compositions rendered from Free Pack assets.
+            </p>
+          </div>
+          <a class="btn btn-primary" href="play/">Launch Live Skirmish →</a>
+        </div>
+
+        <div class="scene-switcher scene-switcher-4" role="tablist" aria-label="Choose gameplay capture or battlefield art">
+          <button type="button" class="scene-tab active" role="tab" aria-selected="true" aria-controls="gameplay-stage" data-scene="live">
+            <strong>01 · Live WebGL2 Skirmish</strong>
+            <span>Unretouched Browser Client · Radar &amp; HUD</span>
+          </button>
+          <button type="button" class="scene-tab" role="tab" aria-selected="false" aria-controls="gameplay-stage" data-scene="temperate">
+            <strong>02 · Temperate Clash</strong>
+            <span>Free Pack Battlefield Art · Staged Assets</span>
+          </button>
+          <button type="button" class="scene-tab" role="tab" aria-selected="false" aria-controls="gameplay-stage" data-scene="urban">
+            <strong>03 · Urban Crystal Siege</strong>
+            <span>Free Pack Battlefield Art · Staged Assets</span>
+          </button>
+          <button type="button" class="scene-tab" role="tab" aria-selected="false" aria-controls="gameplay-stage" data-scene="naval">
+            <strong>04 · Land, Sea &amp; Air</strong>
+            <span>Free Pack Battlefield Art · Staged Assets</span>
+          </button>
+        </div>
+
+        <figure id="gameplay-stage" class="gameplay-frame" role="tabpanel">
+          <img data-scene-img src="assets/live-skirmish.png" alt="Unretouched live WebGL2 capture of Glasnost running a Free Pack skirmish with base buildings, ore harvesters, minimap radar, and observer HUD" width="1280" height="720" loading="lazy">
+          <figcaption class="gameplay-caption">
+            <div>
+              <strong data-scene-title>Live WebGL2 Skirmish Capture (Watch Mode)</strong> —
+              <span data-scene-detail>Unretouched capture from the actual browser client showing base construction, harvesters mining ore, full minimap radar, zoom controls, and real-time player comparison HUD.</span>
+            </div>
+            <a class="feature-link" style="padding: 0;" href="docs/#first-match">Learn opening tactics →</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- ── The Three Free Pack Sides ─────────────────────────────────────────── -->
+    <section class="section" id="factions">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">Glasnost Free Pack</span>
+            <h2>Three Asymmetric Sides Built From Scratch</h2>
+            <p>
+              Every unit, building, voxel hull, ray-traced portrait, weapon report, announcer voice, and soundtrack
+              in the hosted game is generated directly from the repository’s Free Pack.
+            </p>
+          </div>
+          <a class="btn btn-secondary" href="factions/">Open Field Manual →</a>
+        </div>
+
+        <div class="factions-grid">
+          <!-- Meridian Compact -->
+          <article class="faction-card" data-side="ME">
+            <div class="faction-media">
+              <img src="assets/hero/MEHALO.png" alt="Meridian Compact Halo Tank" width="600" height="480" loading="lazy">
+              <div class="faction-media-strip">
+                <img src="assets/units/MEAUREL.png" alt="Aurelie" width="240" height="192" loading="lazy">
+                <img src="assets/units/HaloStorm.png" alt="Halo Storm" width="240" height="192" loading="lazy">
+              </div>
+            </div>
+            <div class="faction-body">
+              <h3 class="faction-name">Meridian Compact</h3>
+              <p class="faction-tagline">Hovercraft · Precision Beams · Orbital Storms</p>
+              <p class="faction-desc">
+                Polished steel domes, pale trim, and cyan energy rings. Fast hover raiders and split-beam
+                siege carriages strike from range while Aegis shields guard vital structures.
+              </p>
+              <dl class="faction-specs">
+                <div class="faction-spec-row"><dt>Mobility</dt><dd>Hover &amp; Fast Air</dd></div>
+                <div class="faction-spec-row"><dt>Hero</dt><dd>Aurelie (Sun Lance + AA + C4)</dd></div>
+                <div class="faction-spec-row"><dt>Strike</dt><dd>Halo Storm (10 min)</dd></div>
+                <div class="faction-spec-row"><dt>Support</dt><dd>Aegis Field (6 min)</dd></div>
+              </dl>
+              <div class="country-pills" aria-label="Meridian Compact countries">
+                <span class="chip chip-meridian">Averne · +6% Fire Rate</span>
+                <span class="chip chip-meridian">Solhavn · −12% Air Cost</span>
+                <span class="chip chip-meridian">Tirenne · +8% Unit Speed</span>
+                <span class="chip chip-meridian">Brightwater · +7% Income</span>
+              </div>
+              <a class="btn btn-secondary" href="factions/#meridian">Inspect Meridian Dossier →</a>
+            </div>
+          </article>
+
+          <!-- Kiln Combine -->
+          <article class="faction-card" data-side="KI">
+            <div class="faction-media">
+              <img src="assets/hero/KIANVIL.png" alt="Kiln Combine Anvil heavy tank" width="600" height="480" loading="lazy">
+              <div class="faction-media-strip">
+                <img src="assets/units/KIFOREM.png" alt="The Foreman" width="240" height="192" loading="lazy">
+                <img src="assets/units/FurnaceRocket.png" alt="Furnace Rocket" width="240" height="192" loading="lazy">
+              </div>
+            </div>
+            <div class="faction-body">
+              <h3 class="faction-name">Kiln Combine</h3>
+              <p class="faction-tagline">Riveted Iron · Tracked Armor · Furnace Fire</p>
+              <p class="faction-desc">
+                Blackened iron hulls, firebrick deckhouses, and roaring furnaces. Crush front lines with
+                twin-barrel Anvils, high-arc mortars, heavy bombers, and Slag Plating invulnerability.
+              </p>
+              <dl class="faction-specs">
+                <div class="faction-spec-row"><dt>Mobility</dt><dd>Heavy Tracks &amp; Ironclads</dd></div>
+                <div class="faction-spec-row"><dt>Hero</dt><dd>The Foreman (Rivet Cannon + C4)</dd></div>
+                <div class="faction-spec-row"><dt>Strike</dt><dd>Furnace Rocket (11 min)</dd></div>
+                <div class="faction-spec-row"><dt>Support</dt><dd>Slag Plating (5.5 min)</dd></div>
+              </dl>
+              <div class="country-pills" aria-label="Kiln Combine countries">
+                <span class="chip chip-kiln">Cinderholt · +6% Firepower</span>
+                <span class="chip chip-kiln">Morrowgate · −10% Build Time</span>
+                <span class="chip chip-kiln">Dravik · Lighter Armor (Challenge)</span>
+              </div>
+              <a class="btn btn-secondary" href="factions/#kiln">Inspect Kiln Dossier →</a>
+            </div>
+          </article>
+
+          <!-- Verdant Choir -->
+          <article class="faction-card" data-side="VC">
+            <div class="faction-media">
+              <img src="assets/hero/VCBEHEM.png" alt="Verdant Choir Behemoth heavy walker" width="600" height="480" loading="lazy">
+              <div class="faction-media-strip">
+                <img src="assets/units/VCCANTOR.png" alt="The Cantor" width="240" height="192" loading="lazy">
+                <img src="assets/units/GrandChorus.png" alt="Grand Chorus" width="240" height="192" loading="lazy">
+              </div>
+            </div>
+            <div class="faction-body">
+              <h3 class="faction-name">Verdant Choir</h3>
+              <p class="faction-tagline">Copper Walkers · Corrosive Acid · Mind Control</p>
+              <p class="faction-desc">
+                Patinated copper, brass pipes, and green acid vats. Nearly every combat unit passively
+                self-heals in the field, backed by bile artillery, psychic sensors, and The Cantor.
+              </p>
+              <dl class="faction-specs">
+                <div class="faction-spec-row"><dt>Mobility</dt><dd>Self-Healing Walkers</dd></div>
+                <div class="faction-spec-row"><dt>Hero</dt><dd>The Cantor (Mind Control + Shriek)</dd></div>
+                <div class="faction-spec-row"><dt>Strike</dt><dd>Grand Chorus (10.5 min)</dd></div>
+                <div class="faction-spec-row"><dt>Support</dt><dd>Far Whisper (3 min)</dd></div>
+              </dl>
+              <div class="country-pills" aria-label="Verdant Choir countries">
+                <span class="chip chip-choir">Lithe · +15% Infantry Speed</span>
+                <span class="chip chip-choir">Vesper · −14% Infantry Cost</span>
+                <span class="chip chip-choir">Umbrel · −14% Defense Cost</span>
+              </div>
+              <a class="btn btn-secondary" href="factions/#choir">Inspect Choir Dossier →</a>
+            </div>
+          </article>
+        </div>
+
+        <div class="style-picker" aria-label="Which side suits your playstyle">
+          <div class="style-card" data-side="ME">
+            <span class="section-kicker" style="color: var(--meridian)">Like Hit-and-Run Precision?</span>
+            <h3>Pick Meridian Compact</h3>
+            <p>Harass miners with fast Skiffs and Kites, out-range defenses with Lens Carriages, and deny strikes with Aegis Field.</p>
+            <a class="feature-link" href="factions/#tech-tree">See Meridian tech tree →</a>
+          </div>
+          <div class="style-card" data-side="KI">
+            <span class="section-kicker" style="color: var(--kiln)">Prefer Heavy Armor &amp; Siege?</span>
+            <h3>Pick Kiln Combine</h3>
+            <p>Steamroll bases with twin-barrel Anvils protected by Slag Plating, backed by Thumper mortars and Dropforge bombers.</p>
+            <a class="feature-link" href="factions/#kiln">See Kiln heavy roster →</a>
+          </div>
+          <div class="style-card" data-side="VC">
+            <span class="section-kicker" style="color: var(--choir)">Enjoy Tricks &amp; Attrition?</span>
+            <h3>Pick Verdant Choir</h3>
+            <p>Outlast skirmishes with army-wide self-healing, flip enemy heavy tanks with The Cantor, and scout with Far Whisper.</p>
+            <a class="feature-link" href="factions/#choir">See Choir psionic roster →</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Capabilities & Game Modes ─────────────────────────────────────────── -->
+    <section class="section section-band" id="features">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">Engine &amp; Modes</span>
+            <h2>Built for Skirmish, Deathmatch &amp; Lockstep Multiplayer</h2>
+            <p>
+              One shared Rust codebase powers both the WebAssembly browser client and native desktop binary,
+              backed by a strictly deterministic fixed-point simulation.
+            </p>
+          </div>
+          <a class="btn btn-secondary" href="docs/">Read Full Docs →</a>
+        </div>
+
+        <div class="cards-grid-3">
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="2" y="3" width="20" height="14" rx="2"/>
+                <path d="M8 21h8M12 17v4"/>
+              </svg>
+            </div>
+            <h3>Free Pack + Your Own Game Files</h3>
+            <p>
+              Runs client-side via WebGPU/WebGL2 with the built-in Free Pack cached locally—or click
+              <strong>Game folder</strong> on the main menu (or pass <code>--game-dir</code> on desktop) to play with
+              your own installed <strong>Red Alert 2: Yuri’s Revenge</strong> game files directly from disk.
+            </p>
+            <a class="feature-link" href="docs/#getting-started">Setup, game files &amp; native build →</a>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="9"/>
+                <path d="M12 7v5l3 3"/>
+              </svg>
+            </div>
+            <h3>Deathmatch Mode</h3>
+            <p>
+              A Glasnost-original free-for-all: 8,000 credits, a 4-minute build truce, a 01:00 public army snapshot
+              with a private infantry or vehicle overdrive boost, simultaneous demolition at 00:00, and Overtime Hunt.
+            </p>
+            <a class="feature-link" href="docs/#deathmatch">Deathmatch rules →</a>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 2l8 4v6c0 5.5-3.8 9.7-8 10-4.2-.3-8-4.5-8-10V6l8-4z"/>
+                <path d="M9 12l2 2 4-4"/>
+              </svg>
+            </div>
+            <h3>Fair-Play AI &amp; Raptor</h3>
+            <p>
+              Every AI script obeys the exact same fog-of-war shroud, economy, and order rules as a human—no
+              hidden credits or stat multipliers. Select <strong>Raptor</strong> for a dedicated Free Pack opponent.
+            </p>
+            <a class="feature-link" href="docs/#ai-opponents">AI scripts &amp; Raptor →</a>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/>
+                <path d="M8.6 7.5L15.4 7.5M7.5 8.6L10.7 15.4M16.5 8.6L13.3 15.4"/>
+              </svg>
+            </div>
+            <h3>Lockstep Multiplayer &amp; WebRTC</h3>
+            <p>
+              Deterministic state-hashed rooms through your own lightweight <code>glasnost-relay</code> (browser
+              matches over HTTPS require a <code>wss://</code> reverse proxy), automatic WebRTC links, and 60s reconnect grace.
+            </p>
+            <a class="feature-link" href="docs/#multiplayer">Relay &amp; hosting guide →</a>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+            </div>
+            <h3>Spectator &amp; Watch Mode</h3>
+            <p>
+              Set every slot to AI in Skirmish or Deathmatch to watch live battles with 25%–100% zoom, per-player
+              economy and queue tabs (<kbd>1</kbd>–<kbd>8</kbd>), fog toggles, and order-following camera.
+            </p>
+            <a class="feature-link" href="docs/#watch-mode">Spectator controls →</a>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="2" y="5" width="20" height="14" rx="2"/>
+                <path d="M6 9h2M10 9h2M14 9h4M6 13h4M12 13h6"/>
+              </svg>
+            </div>
+            <h3>Controls &amp; Accessibility</h3>
+            <p>
+              Keyboard-only menus and sidebar, remappable command keys, browser-safe control groups (<kbd>N</kbd>+digit),
+              announcement captions, color-blind house colors, and Auto HiDPI interface scaling.
+            </p>
+            <a class="feature-link" href="docs/#controls">Complete keymap →</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Featured Battlefields ─────────────────────────────────────────────── -->
+    <section class="section" id="battlefields">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">Six Theaters · 2 to 8 Players</span>
+            <h2>28 Procedural Battlefields &amp; Original Soundtrack</h2>
+            <p>
+              20 authored atlas landscapes (guaranteed symmetric home ore within 18 cells, renewable lodes, and
+              3-cell land routes) plus 8 classic layouts across Temperate, New Urban, Snow, Desert, Lunar, and Urban theaters.
+            </p>
+          </div>
+          <a class="btn btn-secondary" href="battlefields/">Explore All 28 Maps &amp; Music →</a>
+        </div>
+
+        <div class="map-legend" aria-label="Map preview legend">
+          <span class="legend-item"><span class="legend-beacon" aria-hidden="true"></span>Start Position</span>
+          <span class="legend-item"><span class="legend-swatch" style="background: #ebad2e;" aria-hidden="true"></span>Ore Field</span>
+          <span class="legend-item"><span class="legend-swatch" style="background: #9e85f2;" aria-hidden="true"></span>Crystal Gems</span>
+          <span class="legend-item"><span class="legend-swatch" style="background: #1f4d7a;" aria-hidden="true"></span>Water</span>
+          <span class="legend-item"><span class="legend-swatch" style="background: #d8ccb0;" aria-hidden="true"></span>Roads &amp; Structures</span>
+        </div>
+
+        <div class="maps-grid">
+          <a class="map-card" href="battlefields/?map=fpweir">
+            <div class="map-thumb">
+              <img src="assets/maps/fpweir.png" alt="The Weir battlefield preview" loading="lazy">
+              <div class="map-badges">
+                <span class="chip chip-amber">2 Players</span>
+                <span class="chip">Temperate</span>
+              </div>
+            </div>
+            <div class="map-body">
+              <h3>The Weir <span class="map-size">86×70</span></h3>
+              <p>Take the workshop on the spillway or race across a side ford for gems.</p>
+            </div>
+          </a>
+
+          <a class="map-card" href="battlefields/?map=fpglass">
+            <div class="map-thumb">
+              <img src="assets/maps/fpglass.png" alt="Glassworks battlefield preview" loading="lazy">
+              <div class="map-badges">
+                <span class="chip chip-amber">2 Players</span>
+                <span class="chip">New Urban</span>
+              </div>
+            </div>
+            <div class="map-body">
+              <h3>Glassworks <span class="map-size">76×76</span></h3>
+              <p>Garrison the factory strip between cooling canals or turn the corner to secure an oil pump.</p>
+            </div>
+          </a>
+
+          <a class="map-card" href="battlefields/?map=fpfold">
+            <div class="map-thumb">
+              <img src="assets/maps/fpfold.png" alt="Paper Mountains battlefield preview" loading="lazy">
+              <div class="map-badges">
+                <span class="chip chip-amber">4 Players</span>
+                <span class="chip">Snow</span>
+              </div>
+            </div>
+            <div class="map-body">
+              <h3>Paper Mountains <span class="map-size">86×86</span></h3>
+              <p>Send a miner beyond the ridge for gems or escort it down a switchback to renewable ore.</p>
+            </div>
+          </a>
+
+          <a class="map-card" href="battlefields/?map=fptank">
+            <div class="map-thumb">
+              <img src="assets/maps/fptank.png" alt="Tank Farm battlefield preview" loading="lazy">
+              <div class="map-badges">
+                <span class="chip chip-amber">4 Players</span>
+                <span class="chip">Desert</span>
+              </div>
+            </div>
+            <div class="map-body">
+              <h3>Tank Farm <span class="map-size">98×98</span></h3>
+              <p>Work through the grid of settling ponds for pumps or circle outside to hit a miner.</p>
+            </div>
+          </a>
+
+          <a class="map-card" href="battlefields/?map=fpstar">
+            <div class="map-thumb">
+              <img src="assets/maps/fpstar.png" alt="Evening Star battlefield preview" loading="lazy">
+              <div class="map-badges">
+                <span class="chip chip-amber">5 Players</span>
+                <span class="chip">Lunar</span>
+              </div>
+            </div>
+            <div class="map-body">
+              <h3>Evening Star <span class="map-size">104×104</span></h3>
+              <p>Hold a tip of the flooded star or race down a spoke for the gems in its folds.</p>
+            </div>
+          </a>
+
+          <a class="map-card" href="battlefields/?map=fppier">
+            <div class="map-thumb">
+              <img src="assets/maps/fppier.png" alt="Breakwater battlefield preview" loading="lazy">
+              <div class="map-badges">
+                <span class="chip chip-amber">8 Players</span>
+                <span class="chip">Urban</span>
+              </div>
+            </div>
+            <div class="map-body">
+              <h3>Breakwater <span class="map-size">118×118</span></h3>
+              <p>Defend a shared wharf or take the customs ring and threaten another harbor.</p>
+            </div>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Final Launch Band ─────────────────────────────────────────────────── -->
+    <section class="section section-band">
+      <div class="container">
+        <div class="launch-band">
+          <div>
+            <span class="section-kicker">Ready to Deploy</span>
+            <h2>Jump Into a Skirmish Right Now</h2>
+            <p>
+              Launch the built-in Free Pack directly in your browser, mount your own Red Alert 2: Yuri’s Revenge folder
+              from the main menu, or build the native Rust client locally.
+            </p>
+            <div class="hero-ctas" style="margin-bottom: 0;">
+              <a class="btn btn-primary btn-lg" href="play/">Launch Game in Browser</a>
+              <a class="btn btn-secondary btn-lg" href="docs/#first-match">First 10 Minutes Guide</a>
+            </div>
+          </div>
+
+          <div class="code-panel">
+            <div class="code-head">
+              <span>Run natively from source (Rust)</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre><code>git clone https://github.com/egeozcan/glasnost.git &amp;&amp; cd glasnost
+cargo run --release -p glasnost-freepack -- free-pack
+cargo run --release -p glasnost-platform-native -- \
+  --game --game-dir free-pack</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
-  <footer id="about">
-    <a id="source" href="https://github.com/egeozcan/glasnost" target="_blank" rel="noopener">Source code</a>
-    (GPL-3.0-or-later) · <a href="licenses.txt" target="_blank" rel="noopener">Licences</a>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-top">
+        <div class="footer-brand">
+          <a class="brand" href="./">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="#efab36" stroke-width="2">
+                <polygon points="12 2 22 12 12 22 2 12"/>
+                <circle cx="12" cy="12" r="3" fill="#efab36" stroke="none"/>
+              </svg>
+            </span>
+            GLASNOST
+          </a>
+          <p>
+            A free, open-source real-time strategy engine in Rust &amp; WebAssembly, bundled on this site with
+            the original Glasnost Free Pack.
+          </p>
+        </div>
+
+        <div class="footer-col">
+          <h3>Explore</h3>
+          <ul>
+            <li><a href="play/">Play in Browser</a></li>
+            <li><a href="factions/">Factions &amp; Field Manual</a></li>
+            <li><a href="battlefields/">Battlefields &amp; Soundtrack</a></li>
+            <li><a href="docs/">Documentation</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h3>Project</h3>
+          <ul>
+            <li><a data-source-commit data-repo-url="https://github.com/egeozcan/glasnost" href="https://github.com/egeozcan/glasnost" target="_blank" rel="noopener">Source on GitHub</a></li>
+            <li><a href="docs/#provenance">Provenance &amp; Process</a></li>
+            <li><a href="https://github.com/egeozcan/glasnost/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a></li>
+            <li><a href="licenses.txt" target="_blank" rel="noopener">Third-Party Licences</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-disclosures" role="note" aria-label="Project provenance and disclosures">
+        <div class="disclosure-item">
+          <h4>Clean-Room Process (Not Lawyer-Certified)</h4>
+          <p>
+            Glasnost is built using a documented two-team specification and implementation workflow that may be
+            considered a “clean room” approach. However, this process has <strong>not been certified by lawyers</strong>
+            and the project makes no legal clean-room certification claim.
+          </p>
+        </div>
+        <div class="disclosure-item">
+          <h4>No Game Studio Affiliation</h4>
+          <p>
+            Glasnost is an independent, non-commercial open-source project with <strong>no affiliation with,
+            endorsement by, or support from Electronic Arts Inc. or any game studios or publishers</strong>.
+            Command &amp; Conquer, Red Alert, and Yuri’s Revenge are trademarks of Electronic Arts Inc., used only to
+            describe local game-file compatibility. No proprietary files are included; all hosted factions, art,
+            voices, music, and maps belong to the original Free Pack.
+          </p>
+        </div>
+        <div class="disclosure-item">
+          <h4>Built Mostly With LLM Agents</h4>
+          <p>
+            The engine source code, behavioural specifications, tests, and Free Pack generator are
+            <strong>mostly developed using LLM agents</strong> under human specification ownership, oracle
+            measurement, review, and sign-off. Spoken unit replies use original scripts voiced via Inworld TTS-1.5 Max.
+          </p>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span>Licensed under GPL-3.0-or-later · Glasnost Free Pack included</span>
+        <span>
+          <a data-source-commit data-show-sha="true" data-repo-url="https://github.com/egeozcan/glasnost" href="https://github.com/egeozcan/glasnost" target="_blank" rel="noopener">Source code</a>
+          · <a href="licenses.txt" target="_blank" rel="noopener">Licences</a>
+        </span>
+      </div>
+    </div>
   </footer>
 
-  <!-- The game's folder input: its Game folder button clicks this. -->
-  <input type="file" id="glasnost-folder" webkitdirectory multiple hidden>
-  <!-- Mobile virtual keyboard bridge for canvas text fields (multiplayer, map search, chat). -->
-  <input id="glasnost-text" type="text" inputmode="text" enterkeyhint="done" autocomplete="off"
-         autocorrect="off" autocapitalize="off" spellcheck="false" aria-hidden="true" tabindex="-1">
-  <div id="glasnost-safe" aria-hidden="true"></div>
-  <dialog id="own-files" aria-labelledby="own-files-title">
-    <h2 id="own-files-title">Use your own game files</h2>
-    <p>Glasnost comes with its own factions, art and maps, and you don't need anything else to play.</p>
-    <p>If you own Command &amp; Conquer: Yuri's Revenge, the engine can also read your installed copy.
-      Your files stay on your computer and are never uploaded.</p>
-    <p class="small">Your browser may ask whether to "upload" the folder. That only lets this page read it.
-      Reload the page to get the built-in game back.</p>
-    <p class="small">Glasnost is an independent, non-commercial open-source project. It is not affiliated with,
-      endorsed by or supported by Electronic Arts, and it includes none of their files.
-      Command &amp; Conquer and Yuri's Revenge are trademarks of Electronic Arts.</p>
-    <form method="dialog">
-      <button id="choose" value="choose">Choose folder</button>
-      <button value="cancel">Cancel</button>
-    </form>
-  </dialog>
-
-  <script type="module">
-    const $ = (id) => document.getElementById(id);
-    const data = document.body.dataset;
-    const megabytes = (n) => Math.round(n / 1e6);
-
-    /// Resolves once the client's `data-glasnost-<key>` satisfies `ok`.
-    const when = (key, ok) => new Promise((resolve) => {
-      const look = () => {
-        if (!data[key] || !ok(data[key])) return;
-        observer.disconnect();
-        resolve(data[key]);
-      };
-      const observer = new MutationObserver(look);
-      observer.observe(document.body, { attributes: true });
-      look();
-    });
-
-    // The first failure stays on the page: what follows from it, or was
-    // still under way, does not replace it.
-    let failed = false;
-    const say = (text) => {
-      if (!failed && $("message").textContent !== text) $("message").textContent = text;
-    };
-    const fail = (text) => {
-      say(text);
-      failed = true;
-      $("loader").hidden = false;
-      $("bar").hidden = true;
-      $("retry").hidden = false;
-    };
-    $("retry").onclick = () => location.reload();
-
-    async function get(url, options) {
-      const response = await fetch(url, options);
-      if (!response.ok) {
-        console.error(`${url}: ${response.status}`);
-        throw new Error(`the server answered ${response.status}`);
-      }
-      return response;
-    }
-
-    /// One archive of the pack. Its gzipped bytes are kept in the browser's
-    /// cache under a name that changes with them, so a return visit
-    /// downloads only what is new.
-    async function archive(entry, cache, received) {
-      const url = new URL(entry.file, document.baseURI).href;
-      const unpack = async (compressed) => {
-        const stream = compressed.pipeThrough(new DecompressionStream("gzip"));
-        const file = new File([await new Response(stream).blob()], entry.name);
-        if (file.size !== entry.size) throw new Error(`${entry.file} is incomplete`);
-        return file;
-      };
-      let kept;
-      try {
-        kept = await cache?.match(url);
-      } catch (e) {
-        console.warn(`cache lookup for ${entry.file} failed:`, e);
-      }
-      if (kept) {
-        try {
-          const stream = kept.body ?? (await kept.blob()).stream();
-          const file = await unpack(stream);
-          received(entry.packed);
-          return file;
-        } catch (e) {
-          // Leave the corrupt entry in place until a validated cache.put()
-          // replaces it, so a stale rejection cannot evict a fresh entry.
-          console.warn(`downloading ${entry.file} again:`, e);
-        }
-      }
-      const abort = new AbortController();
-      const response = await get(url, { signal: abort.signal });
-      const body = response.body ?? (await response.blob()).stream();
-      const counted = body.pipeThrough(new TransformStream({
-        transform(chunk, controller) {
-          received(chunk.byteLength);
-          controller.enqueue(chunk);
-        },
-      }));
-      if (!cache) {
-        try {
-          return await unpack(counted);
-        } catch (e) {
-          abort.abort();
-          throw e;
-        }
-      }
-      const [forCache, forUnpack] = counted.tee();
-      // Gate the cache stream's EOF on unpack and size validation so
-      // cache.put() never commits unverified bytes or deletes a shared entry.
-      let resolveVerified, rejectVerified;
-      const verified = new Promise((resolve, reject) => {
-        resolveVerified = resolve;
-        rejectVerified = reject;
-      });
-      verified.catch(() => {});
-      let gateController;
-      const gatedCache = forCache.pipeThrough(new TransformStream({
-        start(controller) {
-          gateController = controller;
-        },
-        transform(chunk, controller) {
-          controller.enqueue(chunk);
-        },
-        async flush() {
-          await verified;
-        },
-      }));
-      // A full or refused cache costs only the next visit's download.
-      let unpackFailed = false;
-      let caching;
-      try {
-        caching = Promise.resolve(cache.put(url, new Response(gatedCache)));
-      } catch (e) {
-        caching = Promise.reject(e);
-      }
-      caching = caching.catch((e) => {
-        if (!unpackFailed) console.warn("not kept:", e);
-        return gatedCache.cancel().catch(() => {
-          gateController.error(e);
-        });
-      });
-      let file;
-      try {
-        file = await unpack(forUnpack);
-      } catch (e) {
-        unpackFailed = true;
-        abort.abort();
-        rejectVerified(e);
-        gateController.error(e);
-        await forUnpack.cancel().catch(() => {});
-        await caching;
-        throw e;
-      }
-      resolveVerified();
-      await caching;
-      return file;
-    }
-
-    async function pack(entries) {
-      let cache = null;
-      try {
-        cache = await globalThis.caches?.open("glasnost-pack") ?? null;
-      } catch {}
-      const total = entries.reduce((sum, e) => sum + e.packed, 0);
-      const bar = $("bar");
-      let done = 0;
-      let raf = 0;
-      let active = true;
-      const flush = () => {
-        raf = 0;
-        bar.value = total > 0 ? Math.min(1, done / total) : 1;
-        say(`Loading the game: ${megabytes(done)} of ${megabytes(total)} MB`);
-      };
-      const received = (bytes) => {
-        if (!active) return;
-        done += bytes;
-        if (!raf) raf = requestAnimationFrame(flush);
-      };
-      let files;
-      try {
-        files = await Promise.all(entries.map((e) => archive(e, cache, received)));
-      } finally {
-        active = false;
-        if (raf) {
-          cancelAnimationFrame(raf);
-          raf = 0;
-        }
-      }
-      flush();
-      // Archives of earlier versions.
-      if (cache) {
-        const current = new Set(entries.map((e) => new URL(e.file, document.baseURI).href));
-        let keys = [];
-        try {
-          keys = await cache.keys() ?? [];
-        } catch {}
-        for (const old of keys) {
-          if (!current.has(old.url)) {
-            try {
-              await cache.delete(old);
-            } catch {}
-          }
-        }
-      }
-      return files;
-    }
-
-    /// Starts the client. It reads its options from the address, where the
-    /// site always means the game.
-    async function client(version) {
-      const { default: init } = await import(`./client/${version}/glasnost_platform_web.js`);
-      const address = location.href;
-      const game = new URL(address);
-      game.searchParams.set("mode", "game");
-      history.replaceState(null, "", game);
-      await init();
-      history.replaceState(null, "", address);
-      await when("glasnostStatus", (s) => s !== "error");
-    }
-
-    // The Game folder button: say what is meant before the browser asks.
-    const input = $("glasnost-folder");
-    let agreed = false;
-    input.addEventListener("click", (e) => {
-      if (agreed) return;
-      e.preventDefault();
-      $("own-files").returnValue = "";
-      $("own-files").showModal();
-    });
-    $("own-files").addEventListener("close", () => document.querySelector("canvas")?.focus());
-    $("choose").addEventListener("click", () => {
-      agreed = true;
-      input.click();
-      agreed = false;
-    });
-
-    // The links leave with the first click or key in the game.
-    for (const kind of ["pointerdown", "keydown"]) {
-      document.addEventListener(kind, (e) => {
-        if (e.target instanceof HTMLCanvasElement) $("about").hidden = true;
-      }, { capture: true });
-    }
-    // Safari's pinch gestures would zoom the page past touch-action.
-    for (const kind of ["gesturestart", "gesturechange", "gestureend"]) {
-      document.addEventListener(kind, (e) => e.preventDefault(), { passive: false });
-    }
-
-    when("glasnostStatus", (s) => s === "error")
-      .then(() => fail(`The game could not run in this browser. It needs WebGL2. Details: ${data.glasnostDetail}`));
-    try {
-      const site = await (await get("site.json", { cache: "no-cache" })).json();
-      $("source").href += `/tree/${site.commit}`;
-      const [files] = await Promise.all([pack(site.pack), client(site.client)]);
-      say("Reading the rules and maps…");
-      // The pack goes in as a folder the player picked.
-      const picked = new DataTransfer();
-      for (const file of files) picked.items.add(file);
-      input.files = picked.files;
-      input.dispatchEvent(new Event("change"));
-      if (await when("glasnostMount", () => true) === "error") throw new Error("its files could not be read");
-      $("loader").hidden = true;
-      document.querySelector("canvas").focus();
-    } catch (e) {
-      console.error(e);
-      fail(`The game could not be loaded: ${e.message ?? e}`);
-    }
-  </script>
+  <script src="assets/site.js" defer></script>
 </body>
 </html>

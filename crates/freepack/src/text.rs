@@ -490,6 +490,11 @@ impl Response {
     }
 }
 
+/// Spoken selection, movement and attack quotes for a playable unit type.
+pub fn unit_quotes(id: &str) -> Option<[[&'static str; 3]; 3]> {
+    LINES.iter().find(|(u, _)| *u == id).map(|(_, q)| *q)
+}
+
 /// Keep rules, sample lists and bank in step. The general acknowledgement
 /// also covers orders without a more specific voice key.
 // spec: S-0701 claims 16 to 18 and F6

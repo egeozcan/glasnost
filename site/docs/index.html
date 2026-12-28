@@ -1,0 +1,846 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Documentation — Glasnost RTS Engine</title>
+  <meta name="description" content="Complete Glasnost documentation: first-match opening guide, browser and desktop play, controls and accessibility, Skirmish, Deathmatch, Watch Mode, fair-play AI scripts (Raptor), lockstep multiplayer relay setup, Free Pack, and provenance.">
+  <meta property="og:title" content="Documentation — Glasnost RTS Engine">
+  <meta property="og:description" content="Opening build orders, controls, Deathmatch, Spectator Watch Mode, Raptor AI, lockstep multiplayer relay setup, and provenance.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://egeozcan.github.io/glasnost/assets/live-skirmish.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23101319'/%3E%3Cpath d='M16 4l10 12-10 12L6 16z' fill='none' stroke='%23efab36' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%23efab36'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../" aria-label="Glasnost home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="#efab36" stroke-width="2">
+            <polygon points="12 2 22 12 12 22 2 12"/>
+            <circle cx="12" cy="12" r="3" fill="#efab36" stroke="none"/>
+          </svg>
+        </span>
+        GLASNOST
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../">Overview</a>
+        <a href="../factions/">Factions</a>
+        <a href="../battlefields/">Battlefields</a>
+        <a href="./" aria-current="page">Docs</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="nav-github" data-source-commit data-repo-url="https://github.com/egeozcan/glasnost" href="https://github.com/egeozcan/glasnost" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
+          </svg>
+          GitHub
+        </a>
+        <a class="btn btn-primary btn-sm" href="../play/">Play Now</a>
+      </div>
+
+      <button class="nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="mobile-drawer" aria-label="Open menu">
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M3 5h14M3 10h14M3 15h14"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="mobile-drawer" class="mobile-drawer">
+    <nav aria-label="Mobile navigation">
+      <a href="../">Overview</a>
+      <a href="../factions/">Factions &amp; Units</a>
+      <a href="../battlefields/">Battlefields &amp; Soundtrack</a>
+      <a href="./" aria-current="page">Documentation</a>
+      <a data-source-commit data-repo-url="https://github.com/egeozcan/glasnost" href="https://github.com/egeozcan/glasnost" target="_blank" rel="noopener">GitHub Repository</a>
+      <a class="btn btn-primary" href="../play/">Play in Browser</a>
+    </nav>
+  </div>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="container">
+        <span class="eyebrow">
+          <span class="eyebrow-dot" aria-hidden="true"></span>
+          Player &amp; Technical Manual
+        </span>
+        <h1>Glasnost Documentation</h1>
+        <p>
+          Everything you need to play in the browser or natively on desktop, master Deathmatch and Spectator mode,
+          host lockstep multiplayer relays, inspect the Free Pack, and understand how the engine is built.
+        </p>
+      </div>
+    </section>
+
+    <div class="container docs-layout">
+      <button type="button" class="btn btn-secondary docs-mobile-toc-btn" id="docs-toc-toggle" aria-expanded="false" aria-controls="docs-sidebar">
+        <span>Documentation Contents</span>
+        <span>☰</span>
+      </button>
+
+      <aside id="docs-sidebar" class="docs-sidebar" aria-label="Documentation table of contents">
+        <div class="docs-search-wrap">
+          <label for="docs-filter" class="sr-only">Filter documentation sections</label>
+          <input id="docs-filter" class="search-input" type="search" placeholder="Filter topics (e.g. control groups, relay, raptor)…">
+          <button type="button" class="btn btn-ghost btn-sm" id="docs-filter-clear" hidden aria-label="Clear filter">×</button>
+        </div>
+
+        <div class="docs-toc-group">
+          <p class="docs-toc-label">Play</p>
+          <ul class="docs-toc">
+            <li><a href="#getting-started">Getting Started</a></li>
+            <li><a href="#first-match">Your First 10 Minutes</a></li>
+            <li><a href="#game-modes">Skirmish &amp; Settings</a></li>
+            <li><a href="#deathmatch">Deathmatch Mode</a></li>
+            <li><a href="#watch-mode">Watch Mode (Spectator)</a></li>
+            <li><a href="#controls">Controls &amp; Accessibility</a></li>
+          </ul>
+        </div>
+
+        <div class="docs-toc-group">
+          <p class="docs-toc-label">Opponents &amp; Network</p>
+          <ul class="docs-toc">
+            <li><a href="#ai-opponents">AI Scripts &amp; Raptor</a></li>
+            <li><a href="#multiplayer">Multiplayer &amp; Relay</a></li>
+            <li><a href="#reporting">Pathing &amp; Desync Reports</a></li>
+          </ul>
+        </div>
+
+        <div class="docs-toc-group">
+          <p class="docs-toc-label">Engine &amp; Project</p>
+          <ul class="docs-toc">
+            <li><a href="#free-pack">The Free Pack</a></li>
+            <li><a href="#architecture">Architecture &amp; Determinism</a></li>
+            <li><a href="#provenance">Provenance &amp; Clean-Room Process</a></li>
+            <li><a href="#status">Current Status &amp; Contributing</a></li>
+          </ul>
+        </div>
+      </aside>
+
+      <article class="docs-content" id="docs-content">
+        <p id="docs-filter-status" class="roster-status" style="margin: 0 0 18px; display: none;" role="status"></p>
+
+        <!-- ── 1. Getting Started ────────────────────────────────────────────── -->
+        <section class="doc-section" id="getting-started">
+          <span class="section-kicker">01 · Setup</span>
+          <h2>Getting Started</h2>
+
+          <h3>Play in Your Browser</h3>
+          <p>
+            Open the <a href="../play/">hosted game page</a> to play immediately with the built-in
+            <a href="../factions/">Glasnost Free Pack</a>—nothing to install or configure.
+            The first visit downloads <strong data-pack-mb>~55 MB</strong> of gzipped Free Pack archives and stores
+            them in the browser’s Cache API (<code>glasnost-pack</code>). Return visits download only archives whose
+            contents changed.
+          </p>
+          <ul>
+            <li><strong>Browsers:</strong> Requires WebGL2 (WebGPU is used automatically where available, falling back cleanly to WebGL2). Chromium-based browsers and Firefox are actively supported.</li>
+            <li><strong>Audio:</strong> Sound and stereo music unlock on your first click or key press, following browser autoplay policy.</li>
+            <li><strong>Backend query overrides:</strong> Append <code>?backend=webgl2</code> or <code>?backend=webgpu</code> to the game URL to force a specific graphics backend.</li>
+            <li><strong>Use your own Red Alert 2: Yuri’s Revenge game files:</strong> Clicking <strong>Game folder</strong> on the main menu lets you select your installed <strong>Command &amp; Conquer: Red Alert 2 – Yuri’s Revenge</strong> directory (the folder containing its <code>.mix</code> archives). Files are read lazily on your machine via <code>File.slice</code>, are never uploaded, and are never modified. Reload the page to return to the built-in Free Pack.</li>
+          </ul>
+
+          <h3>Build &amp; Run on Desktop</h3>
+          <p>
+            The desktop executable shares the same Rust engine, renderer, audio mixer, and UI as the browser build.
+            Install Rust via <a href="https://rustup.rs" target="_blank" rel="noopener">rustup.rs</a>—the repository’s
+            <code>rust-toolchain.toml</code> automatically selects the pinned Rust version.
+          </p>
+          <div class="cards-grid-2" style="margin: 14px 0;">
+            <div class="code-panel">
+              <div class="code-head">
+                <span>Fedora (ALSA headers for PipeWire / PulseAudio)</span>
+                <button type="button" class="copy-btn" data-copy-target>Copy</button>
+              </div>
+              <pre><code>sudo dnf install alsa-lib-devel</code></pre>
+            </div>
+            <div class="code-panel">
+              <div class="code-head">
+                <span>Debian / Ubuntu (ALSA headers)</span>
+                <button type="button" class="copy-btn" data-copy-target>Copy</button>
+              </div>
+              <pre><code>sudo apt install libasound2-dev</code></pre>
+            </div>
+          </div>
+          <p>Windows and macOS require no extra system packages (add <code>--no-default-features</code> to build without audio). To play natively with your own installed <strong>Command &amp; Conquer: Red Alert 2 – Yuri’s Revenge</strong> files instead of generating the Free Pack, pass <code>--game-dir "/path/to/your/game/folder"</code>.</p>
+
+          <div class="code-panel" style="margin: 14px 0;">
+            <div class="code-head">
+              <span>Clone, generate the Free Pack (~3 min on 4 cores), and launch native desktop</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre><code>git clone https://github.com/egeozcan/glasnost.git
+cd glasnost
+cargo run --release -p glasnost-freepack -- free-pack
+cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack</code></pre>
+          </div>
+
+          <h3>Serve the Web Build Locally</h3>
+          <div class="code-panel" style="margin: 14px 0;">
+            <div class="code-head">
+              <span>1. Install the exact locked wasm-bindgen CLI (one-time)</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre><code>cargo install wasm-bindgen-cli --version 0.2.129 --locked</code></pre>
+          </div>
+          <div class="cards-grid-2" style="margin: 14px 0;">
+            <div class="code-panel">
+              <div class="code-head">
+                <span>2a. Full build &amp; local server (http://127.0.0.1:8000/)</span>
+                <button type="button" class="copy-btn" data-copy-target>Copy</button>
+              </div>
+              <pre><code>cargo xtask site --serve</code></pre>
+            </div>
+            <div class="code-panel">
+              <div class="code-head">
+                <span>2b. Fast rebuild reusing existing Free Pack</span>
+                <button type="button" class="copy-btn" data-copy-target>Copy</button>
+              </div>
+              <pre><code>cargo xtask site --reuse-pack --serve</code></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- ── 2. Your First 10 Minutes (Opening Guide) ──────────────────────── -->
+        <section class="doc-section" id="first-match" data-keywords="build order opening guide strategy tutorial beginner mcv deploy harvesters oil pump anti air counters">
+          <span class="section-kicker">02 · Quickstart Strategy</span>
+          <h2>Your First 10 Minutes</h2>
+          <p>
+            New to Glasnost or the Free Pack? Pick a 2-player Authored Atlas map such as
+            <a href="../battlefields/?map=fpweir">The Weir</a> or <a href="../battlefields/?map=fpglass">Glassworks</a>,
+            set one AI opponent to <strong>Default · Easy</strong> (or <strong>Raptor · Normal</strong> once you want
+            a real fight), and follow this five-step opening:
+          </p>
+
+          <div class="step-timeline">
+            <article class="step-card">
+              <span class="step-badge">0:00 – 0:20 · Step 1</span>
+              <h3>Deploy Your Mobile Construction Vehicle (MCV)</h3>
+              <p>
+                Every match begins with an undeployed construction vehicle (<strong>Founder</strong>, <strong>Works Wagon</strong>,
+                or <strong>Mother Pod</strong>) and an empty build sidebar. Click your MCV and press <kbd>D</kbd> (or
+                click it a second time) to unpack it into your <strong>Construction Yard</strong> and unlock base building.
+              </p>
+            </article>
+
+            <article class="step-card">
+              <span class="step-badge">0:20 – 1:15 · Step 2</span>
+              <h3>Power → Refinery → Barracks &amp; Scouts</h3>
+              <p>
+                Place your <strong>Power Generator</strong>, then your <strong>Ore Refinery</strong> (which includes a
+                free ore harvester), then your <strong>Barracks</strong>. Train 2–3 rifle infantry and 1 Engineer
+                immediately, sending infantry outward to clear shroud and locate nearby gems and neutral tech buildings.
+              </p>
+            </article>
+
+            <article class="step-card">
+              <span class="step-badge">1:15 – 3:00 · Step 3</span>
+              <h3>Capture an Oil Pump &amp; Add a Second Harvester</h3>
+              <p>
+                Escort your Engineer into the nearest neutral <strong>Oil Pump</strong> (+800 instant credits plus a
+                steady passive drip). Build a <strong>Vehicle Factory</strong> and train a second Harvester so two
+                collectors keep your production lines funded continuously. Garrison neutral civilian buildings along
+                chokepoints with riflemen for cheap early map control.
+              </p>
+            </article>
+
+            <article class="step-card">
+              <span class="step-badge">3:00 – 5:30 · Step 4</span>
+              <h3>Radar, Assault Armor &amp; Mobile Anti-Air</h3>
+              <p>
+                Build your <strong>Radar Station</strong> to activate the minimap and unlock mid-tier artillery and
+                airborne raiders. Pair 3–4 assault tanks (<strong>Skiff</strong> / <strong>Rivet Trike</strong> /
+                <strong>Beetle</strong>) with a dual-role anti-air vehicle (<strong>Vigil</strong>, <strong>Rattler</strong>,
+                or <strong>Thornback</strong>) or AA infantry so early flyers cannot pick off your harvesters.
+              </p>
+            </article>
+
+            <article class="step-card">
+              <span class="step-badge">5:30 – 10:00 · Step 5</span>
+              <h3>Tech Center, Heavy Armor &amp; Siege Push</h3>
+              <p>
+                Construct your <strong>Technology Center</strong> to unlock frontline heavy armor (<strong>Halo Tank</strong>,
+                <strong>Anvil</strong>, <strong>Behemoth</strong>), your faction Hero, an <strong>Ore Purifier</strong>
+                (+24% harvest value), and Tier 3 superweapons. Pair frontline armor with long-range siege
+                (<strong>Lens Carriage</strong>, <strong>Thumper</strong>, <strong>Bile Snail</strong>) to crack enemy
+                base defenses from outside turret range.
+              </p>
+            </article>
+          </div>
+
+          <h3>Faction Opening Building Names</h3>
+          <div class="faction-cheat-grid">
+            <div class="faction-cheat-card" data-side="ME">
+              <h4>Meridian Compact</h4>
+              <dl>
+                <div><dt>Countries</dt><dd>Averne, Solhavn, Tirenne, Brightwater</dd></div>
+                <div><dt>MCV → Yard</dt><dd>Founder → Compact Yard</dd></div>
+                <div><dt>Power</dt><dd>Sun Dome</dd></div>
+                <div><dt>Refinery</dt><dd>Ore Lock</dd></div>
+                <div><dt>Barracks</dt><dd>Warden Hall</dd></div>
+                <div><dt>Factory</dt><dd>Assembly Bay</dd></div>
+                <div><dt>Radar / Tech</dt><dd>Listening Dish / Observatory</dd></div>
+              </dl>
+            </div>
+            <div class="faction-cheat-card" data-side="KI">
+              <h4>Kiln Combine</h4>
+              <dl>
+                <div><dt>Countries</dt><dd>Cinderholt, Morrowgate, Dravik</dd></div>
+                <div><dt>MCV → Yard</dt><dd>Works Wagon → Works Yard</dd></div>
+                <div><dt>Power</dt><dd>Boiler House</dd></div>
+                <div><dt>Refinery</dt><dd>Smelter</dd></div>
+                <div><dt>Barracks</dt><dd>Muster Shed</dd></div>
+                <div><dt>Factory</dt><dd>Tank Foundry</dd></div>
+                <div><dt>Radar / Tech</dt><dd>Signal Mast / Drawing Office</dd></div>
+              </dl>
+            </div>
+            <div class="faction-cheat-card" data-side="VC">
+              <h4>Verdant Choir</h4>
+              <dl>
+                <div><dt>Countries</dt><dd>Lithe, Vesper, Umbrel</dd></div>
+                <div><dt>MCV → Yard</dt><dd>Mother Pod → Mother House</dd></div>
+                <div><dt>Power</dt><dd>Acid Cell</dd></div>
+                <div><dt>Refinery</dt><dd>Retort House</dd></div>
+                <div><dt>Barracks</dt><dd>Vat House</dd></div>
+                <div><dt>Factory</dt><dd>Shell Works</dd></div>
+                <div><dt>Radar / Tech</dt><dd>Listening Horn / Coil Chamber</dd></div>
+              </dl>
+            </div>
+          </div>
+
+          <div class="callout callout-info">
+            <strong>Know Your Counters &amp; Tech Tree</strong>
+            <p>
+              Explore every faction’s complete 33-entry prerequisite breakdown in the
+              <a href="../factions/#tech-tree">Visual Tech Tree</a> and check exact warhead damage multipliers in the
+              <a href="../factions/#counters">Armor &amp; Counter Guide</a>.
+            </p>
+          </div>
+        </section>
+
+        <!-- ── 3. Skirmish & Settings ────────────────────────────────────────── -->
+        <section class="doc-section" id="game-modes">
+          <span class="section-kicker">03 · Gameplay</span>
+          <h2>Skirmish &amp; Settings</h2>
+          <p>From the main menu, click <strong>Skirmish</strong> to configure a match against computer opponents:</p>
+          <ul>
+            <li><strong>Map Picker:</strong> Click <strong>Choose map</strong> or the preview image to search maps by name, filter by player count, size, and theater, and inspect start markers. Your search and filters are remembered.</li>
+            <li><strong>Players:</strong> Configure each slot as <strong>You</strong>, <strong>AI</strong>, or <strong>Closed</strong>, choosing country, house color, team, and start location. On AI rows, pick both a <strong>Script</strong> and <strong>Difficulty</strong>.</li>
+            <li><strong>Match Rules:</strong> Starting credits (3,000–24,000), starting units (0–10), game speed, Short game, Superweapons, Crates, Build off ally, and Redeploy.</li>
+            <li><strong>Pathing and other fixes:</strong> Enabled by default. Applies Glasnost’s own fixes for stuck vehicles, aborted movement orders, and visual edge cases. Toggle it off to play baseline rules behavior.</li>
+          </ul>
+
+          <div class="callout">
+            <strong>Tip for Free Pack Skirmishes</strong>
+            <p>Select <strong>Raptor</strong> under <strong>Script</strong> on AI rows for a dedicated commander tailored to Meridian Compact, Kiln Combine, and Verdant Choir.</p>
+          </div>
+
+          <h3>Display Scale, Interface Size &amp; Pause</h3>
+          <p>
+            Press <kbd>Esc</kbd> during a local skirmish to pause, adjust game speed, open <strong>Settings</strong>,
+            surrender, or return to the menu. Skirmishes also pause automatically when the window loses focus.
+          </p>
+          <ul>
+            <li><strong>Interface size:</strong> Defaults to <strong>Auto</strong>, scaling menus and the sidebar proportionally to your window while preserving battlefield zoom. Fixed sizes from 100% to 400% are also selectable.</li>
+            <li><strong>Display scale:</strong> Keeps pixel rendering razor-sharp on 2×/HiDPI screens (Auto, 1×, 2×, or 3×).</li>
+            <li><strong>Settings persistence:</strong> Saved automatically in browser storage on the web, or <code>~/.config/glasnost/settings.txt</code> on Linux.</li>
+          </ul>
+        </section>
+
+        <!-- ── 4. Deathmatch ─────────────────────────────────────────────────── -->
+        <section class="doc-section" id="deathmatch">
+          <span class="section-kicker">04 · Original Mode</span>
+          <h2>Deathmatch Mode</h2>
+          <p>
+            <strong>Deathmatch</strong> is a Glasnost-original local free-for-all available under <strong>Skirmish</strong>.
+            Choose a map with connected land starts and toggle <strong>Deathmatch</strong> on. Every occupied slot fights
+            for itself—play against one or more AIs, or set every slot to AI to watch.
+          </p>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th scope="col">Phase</th>
+                  <th scope="col">Clock</th>
+                  <th scope="col">Rules &amp; Tactical Decisions</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Build Truce</strong></td>
+                  <td><code>04:00 → 01:00</code></td>
+                  <td>Fixed <strong>8,000 credits</strong> and one Mobile Construction Vehicle—no income, crates, superweapons, naval yards, or aircraft. Refinery prerequisites are waived so you build straight into power, barracks, and vehicle factories. Stage fielded units within 10 cells of home.</td>
+                </tr>
+                <tr>
+                  <td><strong>Last Call</strong></td>
+                  <td><code>01:00 → 00:00</code></td>
+                  <td>One public intel snapshot reveals every opponent’s fielded infantry and vehicles. Each commander makes one private, irreversible HUD choice: <strong>Double Infantry</strong> or <strong>Double Vehicles</strong>—doubling that production line’s speed for the final minute at standard cost. Keep factory exits clear; queued items that cannot finish in time are highlighted.</td>
+                </tr>
+                <tr>
+                  <td><strong>At Zero</strong></td>
+                  <td><code>00:00</code></td>
+                  <td>All buildings, unused construction vehicles, and unfinished queues are demolished simultaneously with zero refunds. The entire map is revealed and the truce lifts—command your surviving army to eliminate all rivals.</td>
+                </tr>
+                <tr>
+                  <td><strong>The Hunt (Overtime)</strong></td>
+                  <td><code>+05:00</code></td>
+                  <td>After five minutes of combat, every 10 game seconds all remaining fighters lose an escalating share of max HP (5%, 10%, 15%…) to guarantee a decisive finish. Last army standing wins; simultaneous wipeout is a draw.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ── 5. Watch Mode ─────────────────────────────────────────────────── -->
+        <section class="doc-section" id="watch-mode">
+          <span class="section-kicker">05 · Spectator</span>
+          <h2>Watch Mode (All-AI Matches)</h2>
+          <p>
+            In <strong>Skirmish</strong> (standard or Deathmatch), change <strong>You</strong> to <strong>AI</strong>,
+            leave at least two opposing computer players, and click <strong>Watch game</strong>. The match opens with
+            full map visibility and live comparison bars in the sidebar.
+          </p>
+          <ul>
+            <li><strong>Zoom:</strong> Scroll the mouse wheel over the battlefield or click <strong>−</strong> / <strong>+</strong> (down to 25% or full-map fit). Click the percentage readout to reset to 100%.</li>
+            <li><strong>Player inspection:</strong> Click a player row or press <kbd>1</kbd>–<kbd>8</kbd> to view that house’s credits, power balance, live points, army counts, and production queues. Use <strong>‹</strong> and <strong>›</strong> to cycle active players, or press <kbd>0</kbd> for the global overview.</li>
+            <li><strong>Camera tracking:</strong> Enable <strong>Following</strong> to jump automatically wherever the selected AI issues orders. Pan freely at any time; press <kbd>Home</kbd> to snap back to the player’s base.</li>
+            <li><strong>Visibility modes:</strong> Switch between <strong>All</strong> (full map), <strong>Player</strong> (that AI’s explored terrain), and <strong>Fog</strong> (dims explored cells outside current sight and hides unseen enemies).</li>
+          </ul>
+        </section>
+
+        <!-- ── 6. Controls & Accessibility ───────────────────────────────────── -->
+        <section class="doc-section" id="controls" data-keywords="control groups hotkeys shortcuts keybinds keyboard mouse touch">
+          <span class="section-kicker">06 · Input</span>
+          <h2>Controls &amp; Accessibility</h2>
+
+          <h3>Mouse</h3>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th scope="col">Action</th><th scope="col">Effect</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>Left click</strong></td><td>Select unit or structure; with units selected, issue contextual order (move, attack, capture, deploy).</td></tr>
+                <tr><td><strong>Left drag</strong></td><td>Box-select units inside the rectangle.</td></tr>
+                <tr><td><kbd>Shift</kbd> + drag / click</td><td>Add to or toggle units in the current selection.</td></tr>
+                <tr><td><kbd>Ctrl</kbd> + click</td><td>Force fire on a unit, building, or ground cell.</td></tr>
+                <tr><td><kbd>Alt</kbd> + click</td><td>Force move (or crush eligible infantry).</td></tr>
+                <tr><td><strong>Right click</strong></td><td>Deselect, or cancel building placement, repair, sell, or superweapon aiming.</td></tr>
+                <tr><td><strong>Right drag</strong> / screen edge</td><td>Pan the battlefield camera.</td></tr>
+                <tr><td><strong>Mouse wheel over sidebar</strong></td><td>Scroll build icons.</td></tr>
+                <tr><td><strong>Left click on radar</strong></td><td>Jump the camera to that sector (or aim radar-targetable superweapons).</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Customizable Command Keys</h3>
+          <p>Remap any letter or digit command key on the <strong>Settings</strong> screen:</p>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th scope="col">Default Key</th><th scope="col">Command</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><kbd>S</kbd></td><td>Stop current orders</td></tr>
+                <tr><td><kbd>X</kbd></td><td>Scatter selected units</td></tr>
+                <tr><td><kbd>G</kbd></td><td>Guard current position</td></tr>
+                <tr><td><kbd>D</kbd></td><td>Deploy (MCV into Yard, unload transport, Cantor shriek)</td></tr>
+                <tr><td><kbd>C</kbd></td><td>Cheer</td></tr>
+                <tr><td><kbd>Z</kbd> (hold)</td><td>Route planning mode: click waypoints, release to dispatch</td></tr>
+                <tr><td><kbd>T</kbd></td><td>Select units of the same type (tap twice to reach across the map)</td></tr>
+                <tr><td><kbd>N</kbd> + <kbd>1</kbd>–<kbd>9</kbd></td><td>Create control group (browser-safe alternative when <kbd>Ctrl</kbd>+digit switches tabs)</td></tr>
+                <tr><td><kbd>M</kbd>, then <kbd>P</kbd></td><td>Mark a moment, then save a 20-second pathing report</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Fixed Shortcuts</h3>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th scope="col">Key</th><th scope="col">Action</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><kbd>Esc</kbd></td><td>Options menu (pauses local skirmish)</td></tr>
+                <tr><td><kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd></td><td>Scroll battlefield view</td></tr>
+                <tr><td><kbd>Ctrl</kbd> + digit</td><td>Assign control group</td></tr>
+                <tr><td>Digit (tap / double-tap)</td><td>Select control group; double-tap quickly to center camera</td></tr>
+                <tr><td><kbd>Shift</kbd> + digit</td><td>Add control group to current selection</td></tr>
+                <tr><td><kbd>Alt</kbd> + digit</td><td>Select control group and center camera immediately</td></tr>
+                <tr><td><kbd>Delete</kbd></td><td>Delete selected route planning waypoint</td></tr>
+                <tr><td><kbd>Enter</kbd></td><td>Open / send chat in multiplayer games</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Touch, Touchpad &amp; Accessibility</h3>
+          <ul>
+            <li><strong>Touchscreens:</strong> Drag one finger to pan the battlefield or scroll sidebar icons; tap to left-click; two-finger tap to right-click.</li>
+            <li><strong>Touchpads:</strong> Two-finger swipe pans the view or scrolls the sidebar (toggleable in Settings).</li>
+            <li><strong>Keyboard-only navigation:</strong> Every menu, skirmish lobby, map picker, and in-game sidebar operates fully from the keyboard (<kbd>Tab</kbd>, arrow keys, <kbd>Enter</kbd>, <kbd>Space</kbd>, <kbd>PgUp</kbd>/<kbd>PgDn</kbd>).</li>
+            <li><strong>Visual &amp; audio aids:</strong> Enable <strong>Captions</strong> for announcer lines, <strong>Color-blind house colors</strong> for distinct team contrast, and <strong>Unit name tips</strong> on hover in Settings.</li>
+          </ul>
+        </section>
+
+        <!-- ── 7. AI Opponents ───────────────────────────────────────────────── -->
+        <section class="doc-section" id="ai-opponents">
+          <span class="section-kicker">07 · Computer Opponents</span>
+          <h2>AI Scripts &amp; Fair Play</h2>
+
+          <div class="callout callout-info">
+            <strong>Strict Shroud &amp; Economy Parity</strong>
+            <p>
+              Every AI script in Glasnost receives only what a human player in its seat sees—automated tests verify
+              that placing an unseen enemy under the shroud produces identical AI orders tick for tick. Difficulty
+              levels change strategy and tempo only, never unit stats or credit bonuses.
+            </p>
+          </div>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th scope="col">Script</th><th scope="col">Best For</th><th scope="col">Playstyle</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Raptor</strong></td>
+                  <td>Free Pack (Recommended)</td>
+                  <td>Built specifically for Meridian Compact, Kiln Combine, and Verdant Choir. Adapts its opening to your starting army: with escorts it secures 4 harvesters, captures oil pumps, and rushes artillery; with a lone MCV it opens with a rapid barracks push. Won <strong>632 / 672 (94.05%)</strong> outright against Default Normal across all 28 Free Pack maps.</td>
+                </tr>
+                <tr>
+                  <td><strong>Default</strong></td>
+                  <td>General Skirmish</td>
+                  <td>Balanced base builder that expands harvesters, climbs tech tiers, uses defenses and superweapons, and sends regular waves.</td>
+                </tr>
+                <tr>
+                  <td><strong>Siege</strong></td>
+                  <td>Aggressive Macro</td>
+                  <td>Skips superweapons in favor of extra refineries, additional war factories, and consolidated army pushes timed against remembered enemy strength.</td>
+                </tr>
+                <tr>
+                  <td><strong>Vanguard</strong></td>
+                  <td>Tactical Micro</td>
+                  <td>Adapts unit mix to loaded rules, focuses fire on wounded targets, and pulls damaged vehicles back for preservation.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Difficulty Tiers</h3>
+          <ul>
+            <li><strong>Easy:</strong> Plans once every three think ticks, stays on its home ore field (1–2 harvesters), sends smaller waves, and skips superweapons.</li>
+            <li><strong>Normal:</strong> Standard planning cadence, full tech climb, active base defense, and combined-arms waves.</li>
+            <li><strong>Hard:</strong> Scales economy aggressively (up to 6 harvesters on rich fields), reacts to raids across openings, and reduces inefficient single-unit losses.</li>
+          </ul>
+        </section>
+
+        <!-- ── 8. Multiplayer & Relay ────────────────────────────────────────── -->
+        <section class="doc-section" id="multiplayer">
+          <span class="section-kicker">08 · Networking</span>
+          <h2>Multiplayer &amp; Relay Hosting</h2>
+          <p>
+            Glasnost uses deterministic lockstep networking: every player runs the full simulation locally and exchanges
+            only compact player orders. Periodic state hashes detect any divergence immediately. Players meet through
+            <code>glasnost-relay</code>—a tiny native server that manages rooms and forwards messages without needing
+            any game files. Optional peer-to-peer WebRTC links automatically reduce input delay alongside the relay.
+          </p>
+
+          <h3>1. Build &amp; Run the Relay</h3>
+          <div class="code-panel" style="margin: 12px 0;">
+            <div class="code-head">
+              <span>Start glasnost-relay on TCP port 8787</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre><code>cargo build --release -p glasnost-relay
+target/release/glasnost-relay --listen 0.0.0.0:8787</code></pre>
+          </div>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th scope="col">Relay Flag</th><th scope="col">Default</th><th scope="col">Purpose</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>--listen ADDR</code></td><td><code>127.0.0.1:8787</code></td><td>Bind interface and port (use <code>0.0.0.0:8787</code> for LAN/internet).</td></tr>
+                <tr><td><code>--max-rooms N</code></td><td><code>256</code></td><td>Maximum concurrent game rooms.</td></tr>
+                <tr><td><code>--max-connections N</code></td><td><code>1024</code></td><td>Maximum concurrent WebSocket clients.</td></tr>
+                <tr><td><code>--grace SECONDS</code></td><td><code>60</code></td><td>Game-time reconnect window before a dropped player surrenders.</td></tr>
+                <tr><td><code>--stats SECONDS</code></td><td><code>60</code></td><td>Interval for aggregate count summaries (0 disables; no room codes or IPs are logged).</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>2. TLS Proxy for HTTPS Browser Players (<code>wss://</code>)</h3>
+          <p>
+            Pages served over <code>https://</code> (including GitHub Pages) require a <code>wss://</code> WebSocket
+            relay. Put Caddy or nginx in front of a localhost relay—both native and browser clients work with the same
+            <code>wss://</code> URL:
+          </p>
+          <div class="code-panel" style="margin: 12px 0;">
+            <div class="code-head">
+              <span>Caddyfile example (automatic TLS)</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre><code>relay.example.org {
+    reverse_proxy 127.0.0.1:8787
+}</code></pre>
+          </div>
+
+          <div class="code-panel" style="margin: 12px 0;">
+            <div class="code-head">
+              <span>nginx WebSocket proxy example</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre><code>location / {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 3600s;
+}</code></pre>
+          </div>
+
+          <h3>3. Connect, Host &amp; Reconnect</h3>
+          <ul>
+            <li><strong>Build &amp; rules match:</strong> Every player must run the same clean commit build ID (shown at the bottom of the Multiplayer screen) and the same game data/map.</li>
+            <li><strong>Browser URL params:</strong> Pass <code>?relay=wss://relay.example.org/</code> on the <a href="../play/">play page</a> (plus optional <code>&amp;ice=stun:HOST:3478</code> for NAT traversal or <code>&amp;direct=off</code> to stay relay-only).</li>
+            <li><strong>Native CLI flags:</strong> Pass <code>--relay wss://relay.example.org/</code> (or type it into the Multiplayer screen’s Relay field).</li>
+            <li><strong>Hosting:</strong> Click <strong>Multiplayer → Host</strong>, share the 8-character room code, select a map, set human slots to <strong>Open</strong>, and wait for guests to click <strong>Ready</strong>.</li>
+            <li><strong>Mid-game reconnect:</strong> If a player disconnects, they have 60 seconds of game time (default) to click <strong>Reconnect</strong> on the Multiplayer screen—even after restarting the client—and catch up from a live host snapshot.</li>
+          </ul>
+        </section>
+
+        <!-- ── 9. Pathing & Desync Reports ───────────────────────────────────── -->
+        <section class="doc-section" id="reporting">
+          <span class="section-kicker">09 · Diagnostics</span>
+          <h2>Pathing &amp; Desync Reports</h2>
+          <ul>
+            <li><strong>Pathing report:</strong> If a unit takes an unexpected route or gets stuck, press <kbd>M</kbd> as it happens, then <kbd>P</kbd> within 20 seconds. Desktop saves to <code>path-reports/</code>; the browser triggers a download.</li>
+            <li><strong>Desync report:</strong> If two clients’ simulation state hashes ever diverge in a network game, each client automatically saves a <code>.gdsync</code> report (to <code>desync-reports/</code> on desktop or Downloads in the browser). Compare two reports locally with <code>glasnost-headless desync A.gdsync B.gdsync</code>.</li>
+            <li><strong>Privacy note:</strong> Both report formats contain a full match snapshot; keep them out of git and include your build ID when filing an issue.</li>
+          </ul>
+        </section>
+
+        <!-- ── 10. The Free Pack ─────────────────────────────────────────────── -->
+        <section class="doc-section" id="free-pack">
+          <span class="section-kicker">10 · Original Content</span>
+          <h2>The Glasnost Free Pack</h2>
+          <p>
+            <code>crates/freepack</code> generates a complete, self-contained game dataset in standard archive formats
+            so Glasnost can be played, tested, and hosted without external files. Nothing inside the engine special-cases
+            the Free Pack—the regular importer reads it like any game directory.
+          </p>
+          <ul>
+            <li><strong>Art &amp; models:</strong> Ray-traced isometric buildings with shadows, build-ups, working animations, and damage states; painted voxel vehicles/ships/aircraft; 8-direction infantry sprites; 6 terrain theaters; volumetric fire/smoke/acid effects; and film-developed ray-traced sidebar icons.</li>
+            <li><strong>Audio &amp; voices:</strong> Procedural weapon discharges and impact sounds with multi-take pitch/volume variation; 48 distinct unit voice banks written in original scripts and voiced using Inworld TTS-1.5 Max (mixed with faction radio coloration); 3 synthesized announcers; and 9 original stereo music tracks.</li>
+            <li><strong>Auditioning &amp; inspection tools:</strong> Export art contact sheets, comparison rosters, or individual WAV files without building the full archives:</li>
+          </ul>
+          <div class="code-panel" style="margin: 12px 0;">
+            <div class="code-head">
+              <span>Inspect Free Pack art, sounds, or soundtrack standalone</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre><code>cargo run --release -p glasnost-freepack --example sheets -- target/roster roster
+cargo run -p glasnost-freepack --example sheets -- target/soundtrack music
+cargo run -p glasnost-freepack --example sheets -- target/unit-sounds units</code></pre>
+          </div>
+          <p>Browse every unit, structure, country modifier, and superweapon in the <a href="../factions/">Factions &amp; Field Manual</a>, and explore all 28 maps and 9 music tracks in the <a href="../battlefields/">Battlefields &amp; Soundtrack Atlas</a>.</p>
+        </section>
+
+        <!-- ── 11. Architecture & Determinism ────────────────────────────────── -->
+        <section class="doc-section" id="architecture">
+          <span class="section-kicker">11 · Engineering</span>
+          <h2>Workspace Architecture &amp; Determinism</h2>
+          <p>
+            The Rust workspace strictly isolates deterministic game simulation from rendering, audio, I/O, and networking.
+            Automated checks (<code>cargo xtask check</code>) enforce these boundaries on every change:
+          </p>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th scope="col">Layer</th><th scope="col">Crates</th><th scope="col">Guarantees</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Deterministic Core</strong></td>
+                  <td><code>num</code>, <code>rules</code>, <code>map</code>, <code>sim</code>, <code>ai</code></td>
+                  <td>Zero floats (<code>f32</code>/<code>f64</code>), zero <code>HashMap</code> iteration, zero threads, clocks, or I/O. Fixed tick pipeline order, seeded RNG, full serialization, and bit-identical state hashes across native &amp; wasm32.</td>
+                </tr>
+                <tr>
+                  <td><strong>Import &amp; Formats</strong></td>
+                  <td><code>fmt</code>, <code>vfs</code>, <code>ini</code>, <code>convert</code></td>
+                  <td>Panic-free fuzz-tested archive/asset parsers, layered INI rules importer, and typed schema resolution.</td>
+                </tr>
+                <tr>
+                  <td><strong>Client &amp; Media</strong></td>
+                  <td><code>render</code>, <code>audio</code>, <code>ui</code>, <code>app</code>, <code>platform-native</code>, <code>platform-web</code></td>
+                  <td>wgpu renderer constrained to WebGL2 core (WebGPU upgrade where present), integer software audio mixer, shared winit shell.</td>
+                </tr>
+                <tr>
+                  <td><strong>Networking</strong></td>
+                  <td><code>net</code>, <code>relay</code>, <code>rtc</code>, <code>netlab</code></td>
+                  <td>I/O-free lockstep protocol core, standalone WebSocket relay, and optional WebRTC peer transport.</td>
+                </tr>
+                <tr>
+                  <td><strong>Content &amp; Gates</strong></td>
+                  <td><code>freepack</code>, <code>sim-gate</code>, <code>tools</code>, <code>xtask</code></td>
+                  <td>Original Free Pack generator, native/wasm32 golden hash gate, headless tournament runner, and CI checks.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ── 12. Provenance & Clean-Room Process ───────────────────────────── -->
+        <section class="doc-section" id="provenance">
+          <span class="section-kicker">12 · Transparency</span>
+          <h2>Provenance, Clean-Room Workflow &amp; LLM Development</h2>
+          <p>
+            Glasnost is developed using a documented <strong>two-team specification and implementation process</strong>
+            that may be considered a “clean room” approach—however, it has <strong>not been certified by lawyers</strong>
+            and makes no legal clean-room certification claim.
+          </p>
+          <ul>
+            <li><strong>Two-team separation:</strong> A private specification side writes plain-language behavioural specs describing observable rules and edge cases. Automated lint and an isolated scrub reviewer strip any code-shaped prose, addresses, or internal identifiers before human sign-off admits a spec into <code>spec/</code>.</li>
+            <li><strong>Isolated implementation:</strong> Engine implementers work strictly from approved behavioural specs (<code>spec/</code>), observable measurement records (<code>measurements/</code>), and this repository’s own code. Every behavioural constant and formula in simulation crates carries a CI-checked spec or measurement citation.</li>
+            <li><strong>Mostly developed using LLM agents:</strong> The specification drafts, scrub checks, engine implementation, test suites, and Free Pack generator are mostly developed using LLM agents operating under role-specific access boundaries, with human specification ownership, oracle measurements, code review, and DCO sign-off. Spoken unit replies in the Free Pack use original scripts generated with Inworld TTS-1.5 Max.</li>
+            <li><strong>No studio affiliation &amp; no proprietary data:</strong> Glasnost is an independent, non-commercial open-source project with no affiliation with, endorsement by, or support from any game studios or publishers. Repository checks (<code>cargo xtask stock-guard</code>) ensure no external game files or proprietary rules values ever enter the repository.</li>
+          </ul>
+          <p>
+            Read the complete provenance rules in
+            <a href="https://github.com/egeozcan/glasnost/blob/main/PROVENANCE.md" target="_blank" rel="noopener">PROVENANCE.md</a>
+            on GitHub.
+          </p>
+        </section>
+
+        <!-- ── 13. Current Status & Contributing ─────────────────────────────── -->
+        <section class="doc-section" id="status">
+          <span class="section-kicker">13 · Roadmap</span>
+          <h2>Current Status &amp; Contributing</h2>
+
+          <h3>What Works Today</h3>
+          <ul>
+            <li>Full skirmish matches against fair-play AI across land, sea, and air—including garrisons, engineers, tech buildings, crates, superweapons, and psionic units.</li>
+            <li>Original Deathmatch mode and full-map AI Spectator / Watch mode with zoom.</li>
+            <li>Deterministic multiplayer over <code>glasnost-relay</code> with WebRTC direct links, chat, and mid-game reconnect.</li>
+            <li>Stereo sound effects, 48 unit voice banks, 3 announcers, 9 original music tracks, HiDPI Auto scaling, and keyboard-only accessibility.</li>
+          </ul>
+
+          <h3>Not Yet Implemented</h3>
+          <ul>
+            <li>Single-player campaign and cinematics.</li>
+            <li>Manual save/load games and a standalone replay viewer.</li>
+            <li>Heavy late-game battles can still stutter in browser software/WASM environments.</li>
+          </ul>
+
+          <h3>Contributing</h3>
+          <p>
+            Glasnost is licensed under <strong>GPL-3.0-or-later</strong>. Every commit requires a Developer Certificate
+            of Origin sign-off (<code>git commit -s</code>) and must follow the reading rules in
+            <a href="https://github.com/egeozcan/glasnost/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">CONTRIBUTING.md</a>.
+          </p>
+          <div class="code-panel" style="margin: 12px 0;">
+            <div class="code-head">
+              <span>Run workspace tests and repository integrity checks</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre><code>cargo test --workspace
+cargo xtask check</code></pre>
+          </div>
+        </section>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-top">
+        <div class="footer-brand">
+          <a class="brand" href="../">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="#efab36" stroke-width="2">
+                <polygon points="12 2 22 12 12 22 2 12"/>
+                <circle cx="12" cy="12" r="3" fill="#efab36" stroke="none"/>
+              </svg>
+            </span>
+            GLASNOST
+          </a>
+          <p>
+            A free, open-source real-time strategy engine in Rust &amp; WebAssembly, bundled on this site with
+            the original Glasnost Free Pack.
+          </p>
+        </div>
+
+        <div class="footer-col">
+          <h3>Explore</h3>
+          <ul>
+            <li><a href="../play/">Play in Browser</a></li>
+            <li><a href="../factions/">Factions &amp; Field Manual</a></li>
+            <li><a href="../battlefields/">Battlefields &amp; Soundtrack</a></li>
+            <li><a href="./">Documentation</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h3>Project</h3>
+          <ul>
+            <li><a data-source-commit data-repo-url="https://github.com/egeozcan/glasnost" href="https://github.com/egeozcan/glasnost" target="_blank" rel="noopener">Source on GitHub</a></li>
+            <li><a href="#provenance">Provenance &amp; Process</a></li>
+            <li><a href="https://github.com/egeozcan/glasnost/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a></li>
+            <li><a href="../licenses.txt" target="_blank" rel="noopener">Third-Party Licences</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-disclosures" role="note" aria-label="Project provenance and disclosures">
+        <div class="disclosure-item">
+          <h4>Clean-Room Process (Not Lawyer-Certified)</h4>
+          <p>
+            Glasnost is built using a documented two-team specification and implementation workflow that may be
+            considered a “clean room” approach. However, this process has <strong>not been certified by lawyers</strong>
+            and the project makes no legal clean-room certification claim.
+          </p>
+        </div>
+        <div class="disclosure-item">
+          <h4>No Game Studio Affiliation</h4>
+          <p>
+            Glasnost is an independent, non-commercial open-source project with <strong>no affiliation with,
+            endorsement by, or support from Electronic Arts Inc. or any game studios or publishers</strong>.
+            Command &amp; Conquer, Red Alert, and Yuri’s Revenge are trademarks of Electronic Arts Inc., used only to
+            describe local game-file compatibility. No proprietary files are included; all hosted factions, art,
+            voices, music, and maps belong to the original Free Pack.
+          </p>
+        </div>
+        <div class="disclosure-item">
+          <h4>Built Mostly With LLM Agents</h4>
+          <p>
+            The engine source code, behavioural specifications, tests, and Free Pack generator are
+            <strong>mostly developed using LLM agents</strong> under human specification ownership, oracle
+            measurement, review, and sign-off. Spoken unit replies use original scripts voiced via Inworld TTS-1.5 Max.
+          </p>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span>Licensed under GPL-3.0-or-later · Glasnost Free Pack included</span>
+        <span>
+          <a data-source-commit data-show-sha="true" data-repo-url="https://github.com/egeozcan/glasnost" href="https://github.com/egeozcan/glasnost" target="_blank" rel="noopener">Source code</a>
+          · <a href="../licenses.txt" target="_blank" rel="noopener">Licences</a>
+        </span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../assets/site.js" defer></script>
+  <script src="../assets/docs.js" defer></script>
+</body>
+</html>

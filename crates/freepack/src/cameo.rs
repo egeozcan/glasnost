@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use glasnost_fmt::image::{Palette, Rgb8};
 use glasnost_fmt::pal::Palette6;
 
-use crate::buildings::{HAZARD, HOUSE, ORE, Role, Style, crystals, limb, ring};
+use crate::buildings::{Civil, HAZARD, HOUSE, ORE, Role, Style, crystals, limb, ring};
 use crate::font::{tiny, tiny_width};
 use crate::palette::Rgb;
 use crate::portrait::{self, Flesh};
@@ -3613,7 +3613,7 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
     })
 }
 
-fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
+fn stage_job(id: &str, job: &Job) -> Option<(Star, Shot, &'static str)> {
     let side = |i: usize| SIDES[i].2;
     match job {
         Job::Building(s, role, k) => {
@@ -3628,7 +3628,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             let mut shot = building_shot(id, st, *k);
             // What a crowded works is known by fills the picture alone.
             if let Some(star) = close_up(role, st, &mut shot) {
-                return take(&star, &shot, rules::name_of(id));
+                return Some((star, shot, rules::name_of(id)));
             }
             let mut deck = 0.0;
             if let Some(g) = gun {
@@ -3808,14 +3808,14 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             } else if (*k % 3 == 0 || *role == Role::Refinery) && st == Style::Kiln {
                 shot.sky = Sky::Storm;
             }
-            take(
-                &Star {
+            Some((
+                Star {
                     model: m,
                     flesh: None,
                 },
-                &shot,
+                shot,
                 rules::name_of(id),
-            )
+            ))
         }
         Job::Wall(s) => {
             let mut shot = building_shot(id, side(*s), 2);
@@ -3835,7 +3835,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 model: wall(side(*s)),
                 flesh: None,
             };
-            take(&star, &shot, rules::name_of(id))
+            Some((star, shot, rules::name_of(id)))
         }
         Job::Soldier(who) => {
             let s = SIDES.iter().position(|s| who.starts_with(s.0)).unwrap_or(0);
@@ -3882,27 +3882,548 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             if shot.place != Place::Open {
                 shot.skyline = Skyline::None;
             }
-            take(&star, &shot, rules::name_of(who))
+            Some((star, shot, rules::name_of(who)))
         }
         Job::Vehicle(who, s, role) => {
             let model = units::craft(who).whole();
             let shot = vehicle_shot(who, side(*s), *role);
-            take(&Star { model, flesh: None }, &shot, rules::name_of(who))
+            Some((Star { model, flesh: None }, shot, rules::name_of(who)))
         }
         Job::Power(name) => {
             let (star, shot) = power(name);
-            take(&star, &shot, rules::name_of(name))
+            Some((star, shot, rules::name_of(name)))
         }
-        Job::Blank => {
-            let mut p = vec![[0.16, 0.17, 0.18]; (W * H) as usize];
-            for (i, c) in p.iter_mut().enumerate() {
-                let (x, y) = (i as i32 % W, i as i32 / W);
-                *c = scaled(*c, 0.7 + 0.5 * noise(0, y, 3) + 0.10 * noise(x, y, 4));
+        Job::Blank => None,
+    }
+}
+
+fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
+    if let Some((star, shot, name)) = stage_job(id, job) {
+        take(&star, &shot, name)
+    } else {
+        let mut p = vec![[0.16, 0.17, 0.18]; (W * H) as usize];
+        for (i, c) in p.iter_mut().enumerate() {
+            let (x, y) = (i as i32 % W, i as i32 / W);
+            *c = scaled(*c, 0.7 + 0.5 * noise(0, y, 3) + 0.10 * noise(x, y, 4));
+        }
+        caption(&mut p, &Title::new(""));
+        p
+    }
+}
+
+/// Stages a capturable neutral tech structure for the site field manual.
+fn stage_civil(id: &str, civil: Civil) -> (Star, Shot, &'static str) {
+    let model = civil.model(0.1);
+    let mut shot = building_shot(id, Style::Kiln, 0);
+    shot.sky = match civil {
+        Civil::Pump => Sky::Dusk,
+        Civil::Infirmary => Sky::Dawn,
+        _ => Sky::Storm,
+    };
+    shot.skyline = Skyline::Hills;
+    shot.blasts.clear();
+    shot.paint = [0.76, 0.56, 0.18];
+    shot.bearing = 0.78;
+    shot.height = 0.14;
+    shot.tight = 0.96;
+    shot.off = 2.0;
+    let (lo, hi) = model
+        .bounds()
+        .unwrap_or((V(0.0, 0.0, 0.0), V(1.0, 1.0, 1.0)));
+    shot.focus = Some((lo - V(0.2, 0.2, 0.0), hi + V(0.2, 0.2, 0.2)));
+    (Star { model, flesh: None }, shot, rules::name_of(id))
+}
+
+/// Separable 2D Gaussian blur for `(Rgb, weight)` buffers at arbitrary resolution.
+fn blur_weighted(
+    src: &[(Rgb, f32)],
+    w: i32,
+    h: i32,
+    r: i32,
+    wide: f32,
+    track_way: bool,
+) -> Vec<(Rgb, f32, f32)> {
+    let weights: Vec<f32> = (-r..=r)
+        .map(|k| (-((k * k) as f32) / wide).exp())
+        .collect();
+    let n = (w * h) as usize;
+    let mut hx = vec![([0.0f32; 3], 0.0f32, 0.0f32); n];
+    for y in 0..h {
+        let row = (y * w) as usize;
+        for x in 0..w {
+            let (mut sum, mut m_sum, mut ix_sum) = ([0.0f32; 3], 0.0f32, 0.0f32);
+            for (idx, &k) in weights.iter().enumerate() {
+                let i = idx as i32 - r;
+                let a = x + i;
+                if (0..w).contains(&a) {
+                    let (c, m) = src[row + a as usize];
+                    sum = plus(sum, c, k);
+                    m_sum += k * m;
+                    if track_way {
+                        ix_sum += k * m * i as f32;
+                    }
+                }
             }
-            caption(&mut p, &Title::new(""));
-            p
+            hx[row + x as usize] = (sum, m_sum, ix_sum);
         }
     }
+    let mut out = vec![([0.0f32; 3], 0.0f32, 0.0f32); n];
+    for y in 0..h {
+        for x in 0..w {
+            let (mut sum, mut m_sum, mut way) = ([0.0f32; 3], 0.0f32, 0.0f32);
+            for (idx, &k) in weights.iter().enumerate() {
+                let j = idx as i32 - r;
+                let b = y + j;
+                if (0..h).contains(&b) {
+                    let (c, m, ix) = hx[(b * w + x) as usize];
+                    sum = plus(sum, c, k);
+                    m_sum += k * m;
+                    if track_way {
+                        way += k * (m * j as f32 - ix);
+                    }
+                }
+            }
+            out[(y * w + x) as usize] = (sum, m_sum, way);
+        }
+    }
+    out
+}
+
+/// Renders a captionless true-color 24-bit RGB film poster at `(W * scale, H * scale)`.
+fn render_poster_rgb(star: &Star, shot: &Shot, name: &str, scale: i32, rays: i32) -> Vec<u8> {
+    let (w, h) = (W * scale, H * scale);
+    let sf = scale as f32;
+    let air = shot.sky.air();
+    let (lo, hi) = star
+        .model
+        .bounds()
+        .unwrap_or((V(-0.5, -0.5, 0.0), V(0.5, 0.5, 1.0)));
+    let face = shot.framing == Framing::Portrait;
+    let vehicle = shot.framing == Framing::Vehicle;
+    let (span, mid) = if face {
+        (2.6, V(0.05, 0.0, -0.30))
+    } else {
+        ((hi - lo).len() * 0.62, (lo + hi).times(0.5))
+    };
+    let (sb, cb) = shot.bearing.sin_cos();
+    let (sh, ch) = shot.height.sin_cos();
+    let back = V(cb * ch, sb * ch, sh);
+    let eye = mid + back.times(if face { 5.4 } else { shot.off * span });
+    let ahead = back.times(-1.0);
+    let right = V(0.0, 0.0, 1.0).cross(ahead).unit();
+    let up = ahead.cross(right).unit();
+    let (sr, cr) = shot.roll.sin_cos();
+    let (right, up) = (
+        right.times(cr) + up.times(sr),
+        up.times(cr) - right.times(sr),
+    );
+    let toward =
+        |r: f32, u: f32, b: f32| (right.times(r) + V(0.0, 0.0, u) + V(cb, sb, 0.0).times(b)).unit();
+    let fires = shot
+        .blasts
+        .iter()
+        .filter(|b| b.3 < 0.7)
+        .map(|&(x, y, r, age)| {
+            let way = toward(1.6 * (x - 0.62), 0.9 * (0.45 - y), -0.35);
+            (way, (6.0 * r * (1.0 - age)).min(1.6))
+        })
+        .collect();
+    let stage = Stage {
+        star,
+        fires,
+        balls: star.model.balls(),
+        lamps: star.model.lamps(),
+        shot,
+        air,
+        key: toward(-0.72, 0.62, 0.62),
+        rim: toward(0.80, 0.42, -0.62),
+        ahead,
+        right,
+        eye,
+        ground: lo.2.max(if star.flesh.is_none() { 0.0 } else { lo.2 }),
+        span,
+    };
+    let (mut zoom, mut ox, mut oy) = (0.0245, 0.0, 0.0);
+    if face {
+        zoom = if star.flesh.is_some() { 0.0086 } else { 0.0098 } / shot.tight;
+    } else {
+        let crop = if vehicle { 0 } else { 22 };
+        let (mut across, mut down) = ([0u32; 120], [0u32; 120]);
+        let grid = 0.030 / shot.off;
+        for y in -60..60 {
+            for x in -60..60 {
+                let (x, y) = (x as f32, y as f32);
+                let d = ahead + right.times((x + 0.5) * grid) - up.times((y + 0.5) * grid);
+                let d = d.unit();
+                if let Some((t, _, _)) = stage.meet(eye, d)
+                    && shot.focus.is_none_or(|(a, b)| {
+                        let p = eye + d.times(t);
+                        (a.0..b.0).contains(&p.0)
+                            && (a.1..b.1).contains(&p.1)
+                            && (a.2..b.2).contains(&p.2)
+                    })
+                {
+                    across[(x + 60.0) as usize] += 1;
+                    down[(y + 60.0) as usize] += 1;
+                }
+            }
+        }
+        let ends = |n: &[u32; 120]| {
+            let all: u32 = n.iter().sum();
+            let edge = |back: bool| {
+                let mut sum = 0;
+                let mut way = (0..120).map(|k| if back { 119 - k } else { k });
+                way.find(|&k| {
+                    sum += n[k];
+                    sum * 1000 > all * crop
+                })
+                .unwrap_or(60)
+            };
+            let (a, b) = (edge(false), edge(true));
+            (a as f32 - 60.0, b as f32 - 59.0)
+        };
+        let ((x0, x1), (y0, y1)) = (ends(&across), ends(&down));
+        if x1 > x0 {
+            // Captionless poster uses the full frame height with a clean border margin.
+            let room = (H - 4) as f32;
+            let k = ((x1 - x0) / (W - 4) as f32).max((y1 - y0) / room);
+            zoom = grid * k / shot.tight;
+            ox = (x0 + x1) / 2.0 * grid;
+            let centre = H as f32 / 2.0;
+            oy = (y0 + y1) / 2.0 * grid - zoom * (centre - H as f32 / 2.0);
+        }
+    }
+    let rise = if vehicle && shot.floor == Floor::Earth {
+        0.75 * shot.height.max(0.0)
+    } else {
+        0.0
+    };
+    let n = (w * h) as usize;
+    let mut fg = vec![([0.0f32; 3], 0.0f32); n];
+    let mut bg = vec![([0.0f32; 3], 0.0f32); n];
+    for py in 0..h {
+        for px in 0..w {
+            let i = (py * w + px) as usize;
+            for k in 0..rays * rays {
+                let spin = noise(px * 8 + k, py, 33);
+                let jx = (k % rays) as f32 + noise(px * 8 + k, py, 31);
+                let jy = (k / rays) as f32 + noise(px * 8 + k, py, 32);
+                let vx = (px as f32 + jx / rays as f32) / sf;
+                let vy = (py as f32 + jy / rays as f32) / sf;
+                let (u, v) = (vx / H as f32, vy / H as f32);
+                let d = (ahead
+                    + right.times(ox + (vx - 30.0) * zoom)
+                    + up.times(-oy - (vy - 24.0) * zoom))
+                .unit();
+                let (az, el) = stage.angles(d);
+                let low = if shot.floor != Floor::None && d.2 < -0.004 {
+                    (stage.ground - eye.2) / d.2
+                } else {
+                    f32::MAX
+                };
+                match stage.meet(eye, d) {
+                    Some((t, nrm, m)) if t < low => {
+                        let nrm = if nrm.dot(d) > 0.0 {
+                            nrm.times(-1.0)
+                        } else {
+                            nrm
+                        };
+                        let c = stage.shade(eye + d.times(t), nrm, m, d, spin);
+                        fg[i].0 = plus(fg[i].0, c, 1.0);
+                        fg[i].1 += 1.0;
+                    }
+                    _ if low < f32::MAX && el + rise < -0.004 => {
+                        bg[i].0 = plus(bg[i].0, stage.floor(d, low, spin), 1.0);
+                        bg[i].1 += 1.0;
+                    }
+                    _ => {
+                        let (k, lift) = if face {
+                            (1.35, 0.22)
+                        } else if vehicle && shot.floor == Floor::None {
+                            (1.22, 0.28 + 1.22 * shot.height)
+                        } else if shot.floor == Floor::None {
+                            (
+                                1.0,
+                                0.16 - shot.height.min(0.0) + 0.35 * shot.height.max(0.0),
+                            )
+                        } else if vehicle {
+                            (1.42, rise * 1.42)
+                        } else {
+                            (1.0, 0.0)
+                        };
+                        let c = backdrop(&air, shot, az * k, el * k + lift, u, v);
+                        bg[i].0 = plus(bg[i].0, c, 1.0);
+                        bg[i].1 += 1.0;
+                    }
+                }
+            }
+        }
+    }
+    let share: Vec<f32> = fg.iter().zip(&bg).map(|(s, f)| s.1 / (s.1 + f.1)).collect();
+
+    // Compose foreground and soft background using separable filters.
+    let place = shot.place != Place::Open;
+    let luma = |c: Rgb| 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+    let avg_luma = |v: &[(Rgb, f32)]| {
+        let all: f32 = v.iter().map(|p| p.1).sum();
+        let dark: f32 = v.iter().map(|p| luma(p.0).min(1.2 * p.1)).sum();
+        dark / all.max(0.01)
+    };
+    let (own, field) = (avg_luma(&fg), avg_luma(&bg).max(0.02));
+    let (calm, wide) = match shot.framing {
+        Framing::Vehicle => (0.68, 2.45),
+        Framing::Portrait => (1.0, if place { 0.30 } else { 1.8 }),
+        Framing::Scene if place => (0.95, 0.30),
+        Framing::Scene => (0.62, 0.75),
+    };
+    let aim = if own > 0.21 {
+        0.30 * own
+    } else {
+        2.1 * own + 0.10
+    };
+    let lift = if face {
+        1.0
+    } else {
+        (aim / field).clamp(if place { 0.65 } else { 0.45 }, 1.9)
+    };
+    let s2 = sf * sf;
+    let bg_blur = blur_weighted(&bg, w, h, 3 * scale, wide * s2, false);
+    let fg_halo = blur_weighted(&fg, w, h, 6 * scale, 14.0 * s2, true);
+    let bg_halo = blur_weighted(&bg, w, h, 6 * scale, 14.0 * s2, false);
+    let mut linear = Vec::with_capacity(n);
+    for i in 0..n {
+        let (c, m) = fg[i];
+        let all = m + bg[i].1;
+        let (b, bn, _) = bg_blur[i];
+        let mut back = if bn > 0.0 {
+            scaled(b, 1.0 / bn)
+        } else {
+            [0.0; 3]
+        };
+        if !face && luma(back) < 1.1 {
+            let k = (field / luma(back).max(0.004)).powf(1.0 - calm);
+            back = scaled(back, k.clamp(0.35, 3.0) * lift);
+        }
+        let (s, near, way) = fg_halo[i];
+        let open = bg_halo[i].1;
+        if near > 0.0 {
+            let turn = 0.5 + 0.5 * (way / (near * sf) / 2.5).clamp(-1.0, 1.0);
+            let sh = (2.0 * near / (near + open)).min(1.0);
+            let (own_l, sky_l) = (luma(scaled(s, 1.0 / near)), luma(back));
+            if own_l < 1.15 * sky_l + 0.05 {
+                let sh = sh * turn * turn * turn;
+                back = plus(scaled(back, 1.0 + 1.10 * sh), [0.13, 0.12, 0.11], sh);
+            } else {
+                back = scaled(back, 1.0 - 0.74 * sh * (1.20 - 0.4 * turn));
+            }
+        }
+        linear.push(plus(scaled(c, 1.0 / all), back, 1.0 - m / all));
+    }
+
+    // Atmospheric veil (dust, sparks, muzzle flares).
+    let flares: Vec<_> = shot.flares.iter().chain(shots(name)).copied().collect();
+    for py in 0..h {
+        for px in 0..w {
+            let (u, v) = (
+                (px as f32 + 0.5) / h as f32,
+                (py as f32 + 0.5) / h as f32,
+            );
+            let c = &mut linear[(py * w + px) as usize];
+            if shot.dust > 0.0 {
+                let nn = fbm(u * 4.0 + 8.0, v * 6.0 + 8.0, shot.seed + 90);
+                let k = step(0.52, 1.0, v + 0.9 * (nn - 0.5)) * shot.dust;
+                let tone = mix(scaled(air.horizon, 0.40), scaled(air.key, 0.16), nn);
+                *c = mix(*c, tone, k);
+            }
+            if let Some(b) = shot.blasts.iter().find(|b| b.3 < 0.7) {
+                for i in 0..8 {
+                    let q = |k: i32| noise(shot.seed + i, k, 95);
+                    let far = 0.15 + 0.75 * q(1);
+                    let turn = -2.6 + 3.4 * q(2) + if b.0 < 0.6 { 1.4 } else { 0.0 };
+                    let (dx, dy) = (turn.cos(), turn.sin());
+                    let (x, y) = (b.0 + dx * far, b.1 + dy * far * 0.8);
+                    let along = (u - x) * dx + (v - y) * dy;
+                    let off = (u - x) * dy - (v - y) * dx;
+                    let k = (-(along / 0.030).powi(2) - (off / 0.010).powi(2)).exp();
+                    *c = plus(*c, [2.6, 1.1, 0.25], 0.9 * k * (1.1 - far));
+                }
+            }
+            for &(x, y, r, tint) in &flares {
+                let d = ((u - x).powi(2) + (v - y).powi(2)).sqrt() / r;
+                let spike = (1.0 - ((u - x).abs().min((v - y).abs())) / (0.10 * r)).max(0.0);
+                let k = 1.7 * (-d * d * 9.0).exp() + 0.32 * (-d * 2.2).exp();
+                *c = plus(*c, tint, k + 0.7 * spike * (1.0 - d).max(0.0).powi(2));
+            }
+        }
+    }
+
+    // Filmic bloom, vignette, ACES tone curve and gentle sharpening.
+    let hot: Vec<(Rgb, f32)> = linear
+        .iter()
+        .map(|c| (c.map(|v| (v - 1.1).clamp(0.0, 3.0)), 1.0))
+        .collect();
+    let bloom = blur_weighted(&hot, w, h, 5 * scale, 9.0 * s2, false);
+    let mut tones = Vec::with_capacity(n);
+    for py in 0..h {
+        for px in 0..w {
+            let i = (py * w + px) as usize;
+            let mut c = linear[i];
+            let (glare, all, _) = bloom[i];
+            if all > 0.0 {
+                c = plus(c, glare, 0.365 / all);
+            }
+            let vx = (px as f32 + 0.5) / sf;
+            let vy = (py as f32 + 0.5) / sf;
+            let (u, v) = ((vx - 29.5) / 34.0, (vy - 21.0) / 30.0);
+            c = scaled(c, 1.0 - 0.34 * step(0.60, 1.30, (u * u + v * v).sqrt()));
+            let l = 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+            let c = c.map(|v| (l + (v - l) * 0.98).max(0.0) * 0.84);
+            tones.push(c.map(|x| {
+                let y = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14);
+                y.clamp(0.0, 1.0).powf(1.0 / 2.15)
+            }));
+        }
+    }
+    let at = |x: i32, y: i32| tones[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+    let mut rgb = Vec::with_capacity(n * 3);
+    for py in 0..h {
+        for px in 0..w {
+            let i = (py * w + px) as usize;
+            let c = at(px, py);
+            let mut soft = [0.0; 3];
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                soft = plus(soft, at(px + dx, py + dy), 0.25);
+            }
+            let own_s = share[i];
+            let grain = (0.014 - 0.010 * own_s) * (noise(px, py, shot.seed + 7) - 0.5);
+            let edge = 0.06 + 0.18 * own_s;
+            for k in 0..3 {
+                let v = (c[k] + edge * (c[k] - soft[k]) + grain).clamp(0.0, 1.0);
+                rgb.push((v * 255.0).round() as u8);
+            }
+        }
+    }
+    rgb
+}
+
+/// A rendered true-color poster for the hosted website.
+pub struct SitePoster {
+    /// Type or superweapon identifier (e.g. `MEHALO`, `HaloStorm`, `CVPUMP`).
+    pub id: String,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Row-major 24-bit RGB pixels.
+    pub rgb: Vec<u8>,
+}
+
+/// Renders true-color captionless posters for every playable unit, building,
+/// wall, superweapon and capturable neutral structure at 4x cameo resolution
+/// (`240x192`), plus high-resolution (`600x480`) hero posters for `hero_ids`.
+pub fn render_site_posters(hero_ids: &[&str]) -> (Vec<SitePoster>, Vec<SitePoster>) {
+    enum SiteJob {
+        Standard(Job),
+        Civil(Civil),
+    }
+
+    let mut jobs: Vec<(String, SiteJob)> = Vec::new();
+    for (i, (id, s, role)) in rules::side_buildings().into_iter().enumerate() {
+        jobs.push((id, SiteJob::Standard(Job::Building(s, role, i % 16))));
+    }
+    for (i, s) in SIDES.iter().enumerate() {
+        jobs.push((format!("{}WALL", s.0), SiteJob::Standard(Job::Wall(i))));
+    }
+    for id in crate::infantry::IDS {
+        if !id.starts_with("CV") {
+            jobs.push((id.to_owned(), SiteJob::Standard(Job::Soldier(id))));
+        }
+    }
+    for (i, s) in SIDES.iter().enumerate() {
+        for (role, id) in units::fleet(s.0).enumerate() {
+            jobs.push((id.to_owned(), SiteJob::Standard(Job::Vehicle(id, i, role))));
+        }
+    }
+    for (name, _) in rules::super_icons() {
+        jobs.push((name.clone(), SiteJob::Standard(Job::Power(name))));
+    }
+    for (id, civil) in [
+        ("CVPUMP", Civil::Pump),
+        ("CVINFI", Civil::Infirmary),
+        ("CVWORX", Civil::Workshop),
+    ] {
+        jobs.push((id.to_owned(), SiteJob::Civil(civil)));
+    }
+
+    let render_one = |id: &str, job: &SiteJob, scale: i32, rays: i32| -> SitePoster {
+        let (star, shot, name) = match job {
+            SiteJob::Standard(j) => stage_job(id, j).expect("site job stages a subject"),
+            SiteJob::Civil(c) => stage_civil(id, *c),
+        };
+        let rgb = render_poster_rgb(&star, &shot, name, scale, rays);
+        SitePoster {
+            id: id.to_owned(),
+            width: (W * scale) as u32,
+            height: (H * scale) as u32,
+            rgb,
+        }
+    };
+
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let units = std::thread::scope(|scope| {
+        let hands: Vec<_> = (0..threads)
+            .map(|t| {
+                let jobs = &jobs;
+                scope.spawn(move || {
+                    jobs.iter()
+                        .skip(t)
+                        .step_by(threads)
+                        .map(|(id, j)| render_one(id, j, 4, 2))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut piles: Vec<_> = hands
+            .into_iter()
+            .map(|h| h.join().expect("poster thread").into_iter())
+            .collect();
+        (0..jobs.len())
+            .map(|i| piles[i % threads].next().expect("poster for job"))
+            .collect::<Vec<_>>()
+    });
+
+    let hero_jobs: Vec<usize> = hero_ids
+        .iter()
+        .filter_map(|wanted| jobs.iter().position(|(id, _)| id == wanted))
+        .collect();
+    let heroes = std::thread::scope(|scope| {
+        let hands: Vec<_> = (0..threads)
+            .map(|t| {
+                let jobs = &jobs;
+                let hero_jobs = &hero_jobs;
+                scope.spawn(move || {
+                    hero_jobs
+                        .iter()
+                        .skip(t)
+                        .step_by(threads)
+                        .map(|&idx| {
+                            let (id, j) = &jobs[idx];
+                            render_one(id, j, 10, 2)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut piles: Vec<_> = hands
+            .into_iter()
+            .map(|h| h.join().expect("hero poster thread").into_iter())
+            .collect();
+        (0..hero_jobs.len())
+            .map(|i| piles[i % threads].next().expect("hero poster"))
+            .collect::<Vec<_>>()
+    });
+
+    (units, heroes)
 }
 
 /// The icons and the palette they share.

@@ -370,6 +370,34 @@ pub struct Field {
     ends: Vec<(i32, i32, i32)>,
 }
 
+impl Field {
+    /// Returns the human-readable tactical features present on this generated
+    /// battlefield (capturable tech buildings, crystal gems, water, and
+    /// renewable ore lodes) for the hosted Battlefields Atlas.
+    pub fn site_features(&self) -> Vec<&'static str> {
+        let mut features = Vec::new();
+        if self.houses.iter().any(|&(_, _, id)| id == "CVPUMP") {
+            features.push("Oil Pump");
+        }
+        if self.houses.iter().any(|&(_, _, id)| id == "CVINFI") {
+            features.push("Infirmary");
+        }
+        if self.houses.iter().any(|&(_, _, id)| id == "CVWORX") {
+            features.push("Workshop");
+        }
+        if self.ore.iter().any(|&(_, _, id, _)| id >= 27) {
+            features.push("Crystal Gems");
+        }
+        if self.wet.iter().filter(|&&w| w).count() >= 120 {
+            features.push("Water");
+        }
+        if !self.lodes.is_empty() {
+            features.push("Renewable Ore");
+        }
+        features
+    }
+}
+
 impl Plan {
     /// Whether a cell exists.
     // spec: S-0009 claim 1 (legal cells)

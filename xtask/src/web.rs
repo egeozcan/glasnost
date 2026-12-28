@@ -441,6 +441,11 @@ fn content_type(path: &Path) -> &'static str {
         Some("css") => "text/css; charset=utf-8",
         Some("json") => "application/json",
         Some("txt") => "text/plain; charset=utf-8",
+        Some("png") => "image/png",
+        Some("svg") => "image/svg+xml",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("wav") => "audio/wav",
         _ => "application/octet-stream",
     }
 }
@@ -481,14 +486,31 @@ fn respond(dir: &Path, mut stream: TcpStream) -> std::io::Result<()> {
     }
     let mut parts = request_line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
-    let path = target.split(['?', '#']).next().unwrap_or("/");
-    let rel = if path == "/" {
-        "index.html"
-    } else {
-        path.trim_start_matches('/')
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.split('#').next().unwrap_or(p), Some(q.split('#').next().unwrap_or(q))),
+        None => (target.split('#').next().unwrap_or(target), None),
     };
-    let file = dir.join(rel);
+    let trimmed = path.trim_start_matches('/');
+    let rel = if trimmed.is_empty() {
+        "index.html".to_owned()
+    } else if trimmed.ends_with('/') {
+        format!("{trimmed}index.html")
+    } else {
+        trimmed.to_owned()
+    };
     let safe = !rel.split('/').any(|seg| seg == ".." || seg.is_empty());
+    let file = dir.join(&rel);
+    if safe && matches!(method, "GET" | "HEAD") && !path.ends_with('/') && file.is_dir() {
+        let loc = match query {
+            Some(q) => format!("{path}/?{q}"),
+            None => format!("{path}/"),
+        };
+        write!(
+            stream,
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )?;
+        return stream.flush();
+    }
     let (status, body, ctype) = match method {
         "GET" | "HEAD" => match safe.then(|| read_published(dir, &file)) {
             Some(Ok(body)) => ("200 OK", body, content_type(&file)),

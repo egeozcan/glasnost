@@ -27,6 +27,7 @@ pub mod palette;
 pub mod panel;
 pub mod portrait;
 pub mod rules;
+pub mod site_assets;
 pub mod solid;
 pub mod speech;
 pub mod sprite;

@@ -69,15 +69,21 @@ The command always generates the pack itself and takes no folder, so that nobody
 
 | In `dist/site` | |
 |---|---|
-| `index.html` | the page, from `site/` |
+| `index.html` | the landing page, from `site/` |
+| `play/index.html` | the browser game canvas and loader, from `site/play/` |
+| `factions/index.html` | the Free Pack faction dossiers, visual tech trees, armor counters, and unit field manual, from `site/factions/` |
+| `battlefields/index.html` | the 28-map battlefields atlas and playable original soundtrack previews, from `site/battlefields/` |
+| `docs/index.html` | the player and technical documentation hub, from `site/docs/` |
+| `404.html` | static fallback page with navigation back to overview, factions, battlefields, docs, and play |
+| `assets/` | shared styles, scripts, `catalog.json`, ray-traced Free Pack posters, HD hero art, in-engine gameplay scenes, battlefield previews, and audio clips |
 | `site.json` | the commit, the client's folder and the pack's archives |
 | `client/<hash>/` | the script and wasm of one build |
 | `pack/<hash>.bin` | the pack's archives, gzipped, each named after its contents |
-| `licenses.txt` | our licence and those of the font and the crates compiled in |
+| `licenses.txt` | our licence and those of the crates compiled in |
 
-The page downloads the archives, keeps them in the browser's cache (`glasnost-pack`) and hands them to the client through the same folder input that **Game folder** uses. A return visit downloads only archives that changed. The first visit takes about 55 MB, and GitHub Pages has a soft limit of 100 GB a month.
+The landing page links to `play/`, which downloads the archives, keeps them in the browser's cache (`glasnost-pack`) and hands them to the client through the same folder input that **Game folder** uses. A return visit downloads only archives that changed. The first visit takes about 55 MB, and GitHub Pages has a soft limit of 100 GB a month.
 
-The page names no other game. **Game folder** opens a notice first, which says which game's files the engine can read, that they stay on the computer, and that the project has no affiliation. The query parameters above work here too, except `mode`: the site is always the game. Network games need a `wss://` relay of your own (`?relay=`).
+The hosted faction manual and battlefields showcase present only the original [free pack](free-pack.md), while the landing page and documentation also note local compatibility with your own installed Command & Conquer: Red Alert 2 – Yuri's Revenge game files (never uploaded, with clear non-affiliation and trademark notices). On `play/`, **Game folder** opens a notice first, which says which game's files the engine can read, that they stay on the computer, and that the project has no affiliation. The query parameters above work on `play/` too, except `mode`: `play/` is always the game (links to `/?mode=game`, `/?relay=` or `/?bench=` forward to `play/`). Network games need a `wss://` relay of your own (`?relay=`).
 
 `node web-tests/site.mjs` checks all of this in Chromium after `cargo xtask site`.
 

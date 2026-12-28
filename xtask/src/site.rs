@@ -1,10 +1,12 @@
-//! `cargo xtask site`: the hosted game in `dist/site`, ready for a static
-//! host such as GitHub Pages (docs/web.md, "Hosted site").
+//! `cargo xtask site`: the hosted landing page, faction guide, docs and web
+//! game in `dist/site`, ready for a static host such as GitHub Pages
+//! (docs/web.md, "Hosted site").
 //!
-//! The site is the release web client and our own free pack
-//! (docs/free-pack.md) behind `site/index.html`. The pack is always one that
-//! this command generated itself: it takes no folder, so that nobody's game
-//! files can be published by mistake.
+//! The site combines the static pages in `site/`, the release web client, our
+//! own free pack (docs/free-pack.md) and showcase assets generated directly
+//! from `glasnost-freepack`. The pack is always one that this command
+//! generated itself: it takes no folder, so that nobody's game files can be
+//! published by mistake.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -75,6 +77,7 @@ fn build(reuse_pack: bool) -> Result<PathBuf, String> {
 
     let pack_lock = web::ArtifactLock::acquire(&target_dir.join(".free-pack.lock"))?;
     let pack = free_pack(&root, &target_dir, reuse_pack)?;
+    let site_assets = free_pack_site_assets(&root, &target_dir, reuse_pack)?;
     create(&site_stage.path().join("pack"))?;
     let mut archives = Vec::new();
     for path in workspace::files_with_extension(&pack, "mix") {
@@ -89,6 +92,7 @@ fn build(reuse_pack: bool) -> Result<PathBuf, String> {
         write(&site_stage.path().join(&archive.file), &packed)?;
         archives.push(archive);
     }
+    copy_dir_compressed(&site_assets, &site_stage.path().join("assets"))?;
     drop(pack_lock);
     if archives.is_empty() {
         return Err(format!("{}: no archives", workspace::rel(&pack)));
@@ -100,10 +104,7 @@ fn build(reuse_pack: bool) -> Result<PathBuf, String> {
         &site_stage.path().join("licenses.txt"),
         licences(&root)?.as_bytes(),
     )?;
-    write(
-        &site_stage.path().join("index.html"),
-        &read(&root.join("site/index.html"))?,
-    )?;
+    copy_dir_plain(&root.join("site"), site_stage.path())?;
 
     let out = dist.join("site");
     site_stage.publish(&out)?;
@@ -135,6 +136,156 @@ fn free_pack(root: &Path, target_dir: &Path, reuse: bool) -> Result<PathBuf, Str
     )?;
     stage.publish_unlocked(&dir)?;
     Ok(dir)
+}
+
+/// Generated site showcase assets (`catalog.json`, ray-traced unit/hero
+/// posters and battlefield previews). Callers must hold
+/// `target_dir/.free-pack.lock`.
+fn free_pack_site_assets(root: &Path, target_dir: &Path, reuse: bool) -> Result<PathBuf, String> {
+    let dir = target_dir.join("free-pack-site");
+    if reuse && dir.join("catalog.json").exists() {
+        println!("reusing {}", dir.display());
+        return Ok(dir);
+    }
+    let stage = web::StagingDir::new(target_dir, "free-pack-site-stage")?;
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    web::run_cmd(
+        Command::new(cargo)
+            .current_dir(root)
+            .args(["run", "--release", "--locked", "--target-dir"])
+            .arg(target_dir)
+            .args(["--package", "glasnost-freepack", "--", "--site-assets"])
+            .arg(stage.path()),
+    )?;
+    stage.publish_unlocked(&dir)?;
+    Ok(dir)
+}
+
+/// Recursively copies `src` into `dst`.
+fn copy_dir_plain(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir(src, dst, false)
+}
+
+/// Recursively copies `src` into `dst`, zlib-compressing stored PNG images.
+fn copy_dir_compressed(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir(src, dst, true)
+}
+
+fn copy_dir(src: &Path, dst: &Path, compress_png: bool) -> Result<(), String> {
+    create(dst)?;
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(src)
+        .map_err(|e| format!("{}: {e}", src.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{}: {e}", src.display()))?
+        .into_iter()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().ok_or("missing file name")?;
+        let target = dst.join(name);
+        if path.is_dir() {
+            copy_dir(&path, &target, compress_png)?;
+        } else if path.is_file() {
+            let bytes = read(&path)?;
+            if compress_png && path.extension().and_then(|e| e.to_str()) == Some("png") {
+                write(&target, &recompress_rgb_png(&bytes)?)?;
+            } else {
+                write(&target, &bytes)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Re-encodes a stored 8-bit RGB PNG (as produced by `freepack::sprite::png`)
+/// with PNG Sub scanline filtering and best zlib compression so site images
+/// stay compact. Falls back to the original bytes if the input is not a simple
+/// uncompressed 8-bit RGB PNG.
+fn recompress_rgb_png(png: &[u8]) -> Result<Vec<u8>, String> {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() < 8 || &png[..8] != SIG {
+        return Ok(png.to_vec());
+    }
+    let mut pos = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut idat = Vec::new();
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = &png[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(len) else {
+            return Ok(png.to_vec());
+        };
+        if data_end + 4 > png.len() {
+            return Ok(png.to_vec());
+        }
+        let data = &png[data_start..data_end];
+        match kind {
+            b"IHDR" if data.len() == 13 => {
+                width = u32::from_be_bytes(data[0..4].try_into().unwrap());
+                height = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                // Only handle 8-bit RGB, non-interlaced.
+                if data[8..13] != [8, 2, 0, 0, 0] {
+                    return Ok(png.to_vec());
+                }
+            }
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = data_end + 4;
+    }
+    if width == 0 || height == 0 || idat.is_empty() {
+        return Ok(png.to_vec());
+    }
+    let mut raw = Vec::new();
+    {
+        use std::io::Read as _;
+        let mut decoder = flate2::read::ZlibDecoder::new(idat.as_slice());
+        if decoder.read_to_end(&mut raw).is_err() {
+            return Ok(png.to_vec());
+        }
+    }
+    let stride = width as usize * 3;
+    if raw.len() != height as usize * (stride + 1) {
+        return Ok(png.to_vec());
+    }
+    let mut filtered = Vec::with_capacity(raw.len());
+    for row in raw.chunks_exact(stride + 1) {
+        if row[0] != 0 {
+            return Ok(png.to_vec());
+        }
+        let pixels = &row[1..];
+        filtered.push(1); // Sub filter
+        for (i, &px) in pixels.iter().enumerate() {
+            let left = if i >= 3 { pixels[i - 3] } else { 0 };
+            filtered.push(px.wrapping_sub(left));
+        }
+    }
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    z.write_all(&filtered)
+        .and_then(|()| z.finish())
+        .map_err(|e| format!("png zlib: {e}"))
+        .map(|compressed| {
+            let mut out = SIG.to_vec();
+            let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+                out.extend((data.len() as u32).to_be_bytes());
+                let mut body = kind.to_vec();
+                body.extend_from_slice(data);
+                out.extend_from_slice(&body);
+                out.extend(glasnost_fmt::mix::crc32(&body).to_be_bytes());
+            };
+            let mut head = Vec::with_capacity(13);
+            head.extend(width.to_be_bytes());
+            head.extend(height.to_be_bytes());
+            head.extend([8, 2, 0, 0, 0]);
+            chunk(b"IHDR", &head);
+            chunk(b"IDAT", &compressed);
+            chunk(b"IEND", &[]);
+            out
+        })
 }
 
 fn create(dir: &Path) -> Result<(), String> {
@@ -456,5 +607,39 @@ proc-macro2 v1.0.107 (*)
         assert!(!notice.contains("with the font above"));
         assert!(!notice.contains("egui "));
         assert!(!notice.contains("wasm-bindgen-macro "));
+    }
+
+    #[test]
+    fn rgb_png_recompression_shrinks_and_preserves_valid_chunks() {
+        let (w, h) = (32u32, 24u32);
+        let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+        for y in 0..h {
+            raw.push(0);
+            for x in 0..w {
+                raw.extend_from_slice(&[(x * 4) as u8, (y * 6) as u8, 80]);
+            }
+        }
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+        z.write_all(&raw).unwrap();
+        let stored_idat = z.finish().unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut push_chunk = |kind: &[u8; 4], data: &[u8]| {
+            png.extend((data.len() as u32).to_be_bytes());
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            png.extend_from_slice(&body);
+            png.extend(glasnost_fmt::mix::crc32(&body).to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend(w.to_be_bytes());
+        ihdr.extend(h.to_be_bytes());
+        ihdr.extend([8, 2, 0, 0, 0]);
+        push_chunk(b"IHDR", &ihdr);
+        push_chunk(b"IDAT", &stored_idat);
+        push_chunk(b"IEND", &[]);
+
+        let smaller = recompress_rgb_png(&png).unwrap();
+        assert!(smaller.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(smaller.len() < png.len());
     }
 }
