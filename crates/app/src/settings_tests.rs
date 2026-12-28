@@ -140,7 +140,23 @@ fn text_round_trips() {
     for s in [Settings::default(), custom()] {
         assert_eq!(Settings::from_text(&s.to_text()), s);
     }
-    assert!(custom().to_text().starts_with("version=1\n"));
+    assert!(custom().to_text().starts_with("version=2\n"));
+}
+
+#[test]
+fn interface_size_follows_the_view_unless_a_size_was_chosen() {
+    let old = Settings::from_text("version=1\nscale=100\nsound=40\n");
+    assert_eq!(old.ui_scale, AUTO_SCALE);
+    assert_eq!(old.sound, 40);
+    assert!(old.to_text().contains("scale=auto\n"));
+    assert_eq!(Settings::from_text("version=1\nscale=125\n").ui_scale, 125);
+    for ui_scale in SCALES {
+        let s = Settings {
+            ui_scale,
+            ..Settings::default()
+        };
+        assert_eq!(Settings::from_text(&s.to_text()), s);
+    }
 }
 
 /// An older file lacking fields, a newer one with more, and garbage all load.
@@ -181,7 +197,7 @@ fn missing_unknown_and_wrong_fields_take_defaults() {
     let s = Settings::from_text("sound=900\nmusic=-5\nscroll=99\nscale=77\n");
     assert_eq!(
         (s.sound, s.music, s.scroll_index, s.ui_scale),
-        (100, 0, 6, 100)
+        (100, 0, 6, AUTO_SCALE)
     );
 }
 
@@ -326,13 +342,15 @@ fn steps_stay_in_range() {
     s.step_scroll(-10);
     assert_eq!(s.scroll_label(), "1 of 7");
     s.step_scale(-1);
+    assert_eq!(s.ui_scale, AUTO_SCALE);
+    s.step_scale(1);
     assert_eq!(s.ui_scale, 100);
     s.step_scale(1);
     assert_eq!(s.ui_scale, 125);
     for _ in 0..9 {
         s.step_scale(1);
     }
-    assert_eq!(s.ui_scale, 300);
+    assert_eq!(s.ui_scale, 400);
     // The display scale steps Auto, 1x, 2x, 3x and stops at either end.
     s.step_display(-1);
     assert_eq!(s.display_scale, 0);

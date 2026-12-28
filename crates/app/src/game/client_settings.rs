@@ -176,7 +176,9 @@ impl Client {
                 level(s.music),
                 s.scroll_label(),
                 self.display().label(s.display_scale),
-                if fits == i32::from(s.ui_scale) {
+                if s.ui_scale == settings::AUTO_SCALE {
+                    format!("Auto ({fits}%)")
+                } else if fits == i32::from(s.ui_scale) {
                     format!("{}%", s.ui_scale)
                 } else {
                     format!("{}% ({fits}% fits)", s.ui_scale)

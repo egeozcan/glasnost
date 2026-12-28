@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use glasnost_fmt::image::IndexedImage;
 use glasnost_render::batch2d::{self, Atlas, CpuImage, MODE_SOLID, Quad};
-use glasnost_ui::draw::{DrawList, Prim, Rgba};
+use glasnost_ui::draw::{DrawList, Prim, Rgba, TEXT_MED_PCT};
 use glasnost_ui::font;
 use glasnost_ui::geom::{Rect, Scale};
 
@@ -27,7 +27,10 @@ enum Tiling {
     Plain,
     /// A clip or integral transform already encloses these tiles.
     Whole,
-    Fractional(i32),
+    Fractional {
+        period: i32,
+        start: i32,
+    },
     Lines,
 }
 
@@ -36,12 +39,25 @@ impl Tiling {
         if scale.is_one() {
             return self;
         }
-        match (self, scale.percent) {
-            (Self::Plain, 125) => Self::Fractional(4),
-            (Self::Plain, 150) => Self::Fractional(2),
-            (Self::Plain, n) if n > 0 && n % 100 == 0 => Self::Whole,
-            // A tile is sampled only once. Lines round at every layer, and
-            // even a translation can shift the next layer's sampling period.
+        // A tile is sampled only once. Lines round at every layer, and
+        // even a translation can shift the next layer's sampling period.
+        if !matches!(self, Self::Plain) || scale.percent < 100 {
+            return Self::Lines;
+        }
+        match scale.percent % 100 {
+            0 => Self::Whole,
+            25 => Self::Fractional {
+                period: 4,
+                start: 1,
+            },
+            50 => Self::Fractional {
+                period: 2,
+                start: 0,
+            },
+            75 => Self::Fractional {
+                period: 4,
+                start: 3,
+            },
             _ => Self::Lines,
         }
     }
@@ -53,13 +69,13 @@ impl Tiling {
         }
     }
 
-    /// Nearest sampling repeats source widths 1,1,2,1 at 125% and 1,2 at
-    /// 150%. Scale::rect produces these sequences starting at logical
-    /// coordinate 1 (mod 4) and 0 (mod 2), respectively. Tile whole periods
-    /// there and draw the few leading and trailing pixels as narrow strips.
+    /// Nearest sampling repeats source widths 1,1,2,1 at 125%, 1,2 at 150%
+    /// and 2,1,2,2 at 175%. Each extra 100% adds one to every width.
+    /// Tile whole periods where Scale::rect produces the same sequence
+    /// and draw the few leading and trailing pixels as narrow strips.
     fn span(self, at: i32, available: i32) -> i32 {
-        if let Self::Fractional(period) = self {
-            if at.rem_euclid(period) != period / 2 - 1 {
+        if let Self::Fractional { period, start } = self {
+            if at.rem_euclid(period) != start {
                 return 1;
             }
             return (available / period * period).max(1);
@@ -91,6 +107,9 @@ pub struct Painter {
     glyphs: [Option<[i32; 4]>; 129],
     /// Flat O(1) ASCII medium-glyph lookup table; index 128 holds the `'?'` fallback.
     med_glyphs: [Option<[i32; 4]>; 129],
+    /// Full-size atlas regions paired with their hand-drawn 150% masks.
+    /// A glyph cropped by a clip no longer has a matching region.
+    scaled_glyphs: BTreeMap<[i32; 4], [i32; 4]>,
     /// Pre-baked step-6 diagonal hatch mask (`(HATCH6_W + 6) × HATCH6_H`).
     hatch6: Option<[i32; 4]>,
     /// Pre-baked step-12 diagonal hatch mask (`(HATCH12_W + 12) × HATCH12_H`).
@@ -186,15 +205,8 @@ impl Painter {
                 glyphs[g.ch as usize] = Some(r);
             }
         }
-        let fallback = glyphs[b'?' as usize];
-        for (i, slot) in glyphs.iter_mut().enumerate() {
-            if i != b' ' as usize && slot.is_none() {
-                *slot = fallback;
-            }
-        }
-        glyphs[b' ' as usize] = None;
-
         let mut med_glyphs = [None; 129];
+        let mut scaled_glyphs = BTreeMap::new();
         for g in font::med_glyphs() {
             if g.width == 0 {
                 continue;
@@ -204,15 +216,23 @@ impl Painter {
                 && (g.ch as usize) < 128
             {
                 med_glyphs[g.ch as usize] = Some(r);
+                if let Some(base) = glyphs[g.ch as usize]
+                    && r[2] <= base[2] * TEXT_MED_PCT / 100
+                    && r[3] == base[3] * TEXT_MED_PCT / 100
+                {
+                    scaled_glyphs.insert(base, r);
+                }
             }
         }
-        let med_fallback = med_glyphs[b'?' as usize];
-        for (i, slot) in med_glyphs.iter_mut().enumerate() {
-            if i != b' ' as usize && slot.is_none() {
-                *slot = med_fallback;
+        for face in [&mut glyphs, &mut med_glyphs] {
+            let fallback = face[b'?' as usize];
+            for slot in face.iter_mut() {
+                if slot.is_none() {
+                    *slot = fallback;
+                }
             }
+            face[b' ' as usize] = None;
         }
-        med_glyphs[b' ' as usize] = None;
 
         let hatch6 = add_hatch_tile(&mut atlas, HATCH6_W, HATCH6_H, 6);
         let hatch12 = add_hatch_tile(&mut atlas, HATCH12_W, HATCH12_H, 12);
@@ -227,6 +247,7 @@ impl Painter {
             dirty: true,
             glyphs,
             med_glyphs,
+            scaled_glyphs,
             hatch6,
             hatch12,
             sprites: BTreeMap::new(),
@@ -389,12 +410,8 @@ impl Painter {
                     rgba,
                 } => self.hatch_quads(out, *rect, *step, *phase, *rgba, tiling),
                 Prim::Layer { scale, list } => {
-                    // Clipped in logical pixels, then each destination
-                    // scaled; the sources stay, so the 2D batch's nearest
-                    // sampling enlarges glyphs, sprites and images alike.
-                    // For unclipped glyphs at non-integer scales (e.g. 150%),
-                    // derive glyph size directly from source dimensions so
-                    // stroke weights stay uniform regardless of x/y parity.
+                    // Clip before enlarging. For fractional text, scale the
+                    // glyph's width and height independently of x/y parity.
                     let start = out.len();
                     self.push_quads(list, out, tiling.enter_layer(scale));
                     let mut write = start;
@@ -406,12 +423,22 @@ impl Painter {
                             && q.dst[3] == q.src[3]
                             && !self.is_hatch(q.src)
                         {
-                            Rect::new(
+                            let mut glyph = Rect::new(
                                 scale.x(q.dst[0]),
                                 scale.y(q.dst[1]),
                                 (q.dst[2] * scale.percent / 100).max(1),
                                 (q.dst[3] * scale.percent / 100).max(1),
-                            )
+                            );
+                            // Prefer the native face where it fits. Keep the
+                            // original advance and centre the ink within it.
+                            if scale.percent == TEXT_MED_PCT
+                                && let Some(&med) = self.scaled_glyphs.get(&q.src)
+                            {
+                                q.src = med;
+                                glyph.x += (glyph.w - med[2]) / 2;
+                                glyph.w = med[2];
+                            }
+                            glyph
                         } else {
                             scale.rect(Rect::new(q.dst[0], q.dst[1], q.dst[2], q.dst[3]))
                         };
@@ -699,6 +726,37 @@ mod tests {
         assert_eq!(q[1].src, plain[1].src);
     }
 
+    #[test]
+    fn a_medium_layer_uses_native_glyphs_within_the_original_text_layout() {
+        let p = Painter::new();
+        let mut line = DrawList::new();
+        let clip = Rect::new(
+            0,
+            0,
+            font::advance('A') + font::advance('1') + font::advance('i') + 3,
+            9,
+        );
+        line.text(0, 0, "A1iA", colour::TEXT, clip);
+        let base = p.quads(&line);
+        let scale = Scale::fit(150, (1280, 720));
+        let mut scaled = DrawList::new();
+        scaled.scaled(scale, line);
+        let q = p.quads(&scaled);
+        assert_eq!(q.len(), 4);
+        for (glyph, ch) in q.iter().zip(b"A1") {
+            assert_eq!(glyph.src, p.med_glyphs[usize::from(*ch)].unwrap());
+            assert_eq!(glyph.dst[2..], glyph.src[2..]);
+        }
+        // The narrow i and the last A (cut by the clip) retain their masks.
+        assert_eq!(q[2].src, base[2].src);
+        assert_eq!(q[3].src, base[3].src);
+        for (glyph, original) in q.iter().zip(base) {
+            let [x, _, w, _] = original.dst;
+            assert!(glyph.dst[0] >= scale.x(x));
+            assert!(glyph.dst[0] + glyph.dst[2] <= scale.x(x + w));
+        }
+    }
+
     /// design: render (#103): a sprite frame the atlas cannot take is
     /// remembered as tried, so callers do not decode it again each frame;
     /// the atlas has the side asked for and still holds the font.
@@ -836,7 +894,7 @@ mod tests {
     /// Hatch tiles (step 12 for menu bands, step 6 for placeholder cameos)
     /// must produce byte-for-byte identical pixels to the original diagonal
     /// `Prim::Line` loops on `Painter::reference` at 100% unscaled and at
-    /// 125%, 150%, and 200% `Prim::Layer` scales (including odd origins and
+    /// fractional and whole `Prim::Layer` scales (including odd origins and
     /// nested `Prim::Clip` rects), while keeping unclipped bands tiled.
     #[test]
     fn hatch_tiles_match_diagonal_lines_pixel_for_pixel() {
@@ -872,11 +930,10 @@ mod tests {
             );
         }
 
-        // 2. Real `Scale::fit` at actual 125%, 150%, and 200% (both even width
-        //    1600 with `at.x == 0` and odd width 1601 where 150%/200% have
-        //    `at.x == -1`) on full-width verbatim menu bands.
+        // 2. Real `Scale::fit` on full-width menu bands at even and odd
+        //    widths, including fractional scales with a shifted origin.
         for (screen_w, screen_h) in [(1600, 1200), (1601, 1200)] {
-            for pct in [125, 150, 200] {
+            for pct in [125, 150, 175, 200, 250] {
                 let scale = Scale::fit(pct, (screen_w, screen_h));
                 assert_eq!(
                     scale.percent, pct,
@@ -907,7 +964,7 @@ mod tests {
             }
         }
 
-        // 3. Unscaled (100%) and scaled (125%, 150%, 200%) comparison for odd
+        // 3. Unscaled and scaled comparison for odd
         //    logical origins (including a negative one) across both cameos
         //    (step 6, phase 0) and menu bands (step 12, phase 11), both direct
         //    and inside a nested `Prim::Clip`.
@@ -933,6 +990,11 @@ mod tests {
             },
             Scale {
                 percent: 150,
+                at: Point::new(-1, 3),
+                ui: (130, 90),
+            },
+            Scale {
+                percent: 175,
                 at: Point::new(-1, 3),
                 ui: (130, 90),
             },
@@ -1060,9 +1122,12 @@ mod tests {
             new_band.hatch(band, 12, 11, colour::RAISED);
 
             assert_eq!(p.quads(&old_band).len(), 7_216);
-            for (percent, limit) in [(100, 20), (125, 125), (150, 20), (200, 20), (300, 20)] {
+            for choice in glasnost_ui::geom::SCALES {
+                let scale = Scale::fit(i32::from(choice), (5760, 3240));
+                let percent = scale.percent;
+                let limit = if percent % 50 == 0 { 20 } else { 125 };
                 let mut scaled = DrawList::new();
-                scaled.scaled(Scale::fit(percent, (5760, 3240)), new_band.clone());
+                scaled.scaled(scale, new_band.clone());
                 let n = p.quads(&scaled).len();
                 assert!(n <= limit, "{percent}% drew {n} hatch quads");
             }
@@ -1133,7 +1198,10 @@ mod tests {
             (100, None),
             (125, None),
             (150, None),
+            (175, None),
             (200, None),
+            (250, None),
+            (350, None),
             (200, Some(Rect::new(9, 7, 193, 233))),
         ] {
             let scale = Scale {

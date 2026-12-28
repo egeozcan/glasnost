@@ -95,6 +95,15 @@ impl Rect {
 // nocite: our own client setting (the smallest scaled interface, the size the screens are laid out for)
 pub const MIN_UI: (i32, i32) = (640, 480);
 
+/// Follow the available view size instead of requesting a fixed percentage.
+// nocite: our own client setting (automatic interface size)
+pub const AUTO_SCALE: u16 = 0;
+
+/// Interface size choices, in settings order. Auto and oversized requests
+/// both pick from these same steps so the user can also choose them by hand.
+// nocite: our own client setting (interface size steps)
+pub const SCALES: [u16; 10] = [AUTO_SCALE, 100, 125, 150, 175, 200, 250, 300, 350, 400];
+
 /// The smallest logical interface size on a compact (mobile) viewport, where
 /// the screens switch to their touch-friendly responsive layouts.
 // nocite: our own client setting (mobile responsive layout floor)
@@ -216,22 +225,29 @@ impl Scale {
         }
     }
 
-    /// The scale `percent` gives on a screen of `size`, lowered so that the
-    /// logical screen keeps at least [`MIN_UI`] (and never below 100). A
-    /// lowered scale is a whole multiple of 100, so every logical pixel,
-    /// and so every glyph pixel, covers the same number of screen pixels:
-    /// a fractional fit scales the bitmap font unevenly. The
-    /// logical screen covers the whole screen with its right edge on the
-    /// screen's right edge; part of a logical pixel may pass the left and
-    /// bottom edges.
+    /// Fit the interface in view pixels, after display scaling. [`AUTO_SCALE`]
+    /// leaves room beside the 620-wide menus and keeps the 168-wide sidebar
+    /// to about a fifth of the view. A fixed percentage may use the full
+    /// desktop layout down to [`MIN_UI`]. Smaller windows keep 100% and
+    /// switch to their compact layouts.
+    ///
+    /// The logical screen covers the whole view, right edges aligned. Part
+    /// of a logical pixel may pass the left and bottom edges.
     pub fn fit(percent: i32, size: (i32, i32)) -> Self {
         let (w, h) = (size.0.max(1), size.1.max(1));
-        let cap = (w * 100 / MIN_UI.0).min(h * 100 / MIN_UI.1);
-        // design: readable text and display scale (lead's request 2026-11-10): a lowered scale snaps down to a whole factor so text stays even
-        let p = if percent <= cap {
-            percent
+        let auto = percent == i32::from(AUTO_SCALE);
+        // design: keep room for the battlefield beside the enlarged sidebar
+        let min_width = if auto { 800 } else { MIN_UI.0 };
+        let cap = (w * 100 / min_width).min(h * 100 / MIN_UI.1);
+        let p = if auto || percent > cap {
+            SCALES
+                .into_iter()
+                .rev()
+                .map(i32::from)
+                .find(|&step| step <= cap)
+                .unwrap_or(100)
         } else {
-            cap / 100 * 100
+            percent
         }
         .max(100);
         let ui = (ceil_div(w * 100, p), ceil_div(h * 100, p));
@@ -290,8 +306,8 @@ mod tests {
             (1920, 1080),
             (2560, 1440),
         ] {
-            for pct in [100, 125, 150, 200, 300] {
-                let s = Scale::fit(pct, size);
+            for pct in SCALES {
+                let s = Scale::fit(i32::from(pct), size);
                 assert!(s.ui.0 >= MIN_UI.0 && s.ui.1 >= MIN_UI.1, "{size:?} {pct}");
                 // The logical screen covers the screen, its right edge on the screen's.
                 assert_eq!(s.x(s.ui.0), size.0, "{size:?} {pct}");
@@ -314,12 +330,37 @@ mod tests {
     }
 
     #[test]
-    fn a_scale_too_large_for_the_screen_is_lowered() {
-        assert_eq!(Scale::fit(300, (1024, 768)).percent, 100);
+    fn auto_follows_both_view_dimensions_without_shrinking_compact_layouts() {
+        for (size, expected) in [
+            ((390, 844), 100),
+            ((852, 393), 100),
+            ((640, 480), 100),
+            ((800, 600), 100),
+            ((1024, 768), 125),
+            ((1280, 720), 150),
+            ((1366, 768), 150),
+            ((2000, 950), 175),
+            ((1920, 1080), 200),
+            ((2560, 1280), 250),
+            ((2560, 1440), 300),
+            ((3840, 2160), 400),
+            ((3840, 800), 150),
+            ((1080, 1920), 125),
+        ] {
+            let s = Scale::fit(i32::from(AUTO_SCALE), size);
+            assert_eq!(s.percent, expected, "{size:?}");
+            assert_eq!(is_compact(s.ui), is_compact(size));
+        }
+    }
+
+    #[test]
+    fn a_scale_too_large_for_the_screen_uses_the_largest_fitting_step() {
+        assert_eq!(Scale::fit(300, (1024, 768)).percent, 150);
         assert_eq!(Scale::fit(300, (1920, 1080)).percent, 200);
         assert_eq!(Scale::fit(200, (1280, 960)).percent, 200);
-        assert_eq!(Scale::fit(200, (800, 600)).percent, 100);
-        assert_eq!(Scale::fit(200, (1011, 741)).percent, 100);
+        assert_eq!(Scale::fit(200, (1280, 959)).percent, 175);
+        assert_eq!(Scale::fit(200, (800, 600)).percent, 125);
+        assert_eq!(Scale::fit(200, (1011, 741)).percent, 150);
         // A chosen fractional size that fits is kept as chosen.
         assert_eq!(Scale::fit(150, (1280, 960)).percent, 150);
         assert_eq!(Scale::fit(150, (320, 200)).percent, 100);

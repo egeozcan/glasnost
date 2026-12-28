@@ -7,7 +7,7 @@
 //     Choose folder does and mounts the folder picked there (here the pack
 //     without its music) in place of the pack;
 //   - a second visit takes the whole pack from the browser's cache;
-//   - a skirmish starts;
+//   - the setup controls follow a resize and a skirmish starts,
 //   - without WebGL the page says that the game cannot run.
 //
 // Usage: node site.mjs [--dist ../dist/site] [--out out] [--headed] [--executable PATH]
@@ -148,12 +148,18 @@ try {
   await ready();
   check(packRequests() === before && (await mounted()) === pack, "a second visit takes the pack from the cache");
 
-  // Skirmish, then Start (as in touch.mjs).
+  // Open Skirmish at laptop size, then resize while the setup is open.
   await page.keyboard.press("Enter");
   await page.keyboard.press("Enter");
   await steady();
-  await page.keyboard.press("Shift+Tab");
-  await page.keyboard.press("Space");
+  const large = { width: 2000, height: 950 };
+  await page.setViewportSize(large);
+  await page.waitForFunction(() => document.body.dataset.glasnostDisplay?.startsWith("2000x950 "));
+  await shot("setup");
+  // Auto uses 175% here. Start game is 245 logical pixels right of centre
+  // and 200 below it, outside the previous panel at 150%.
+  const scale = 1.75;
+  await page.mouse.click(large.width / 2 + 245 * scale, large.height / 2 + 200 * scale);
   const started = await page
     .waitForFunction(() => (document.body.dataset.glasnostView ?? "") !== "", null, { timeout: 240_000 })
     .then(() => true, () => false);

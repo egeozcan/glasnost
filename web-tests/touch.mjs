@@ -84,7 +84,11 @@ try {
   if (status.glasnostStatus === "error") throw new Error(`app reported an error: ${status.glasnostDetail}`);
   console.log(`presented with ${status.glasnostBackend}; picking the install folder`);
   await page.locator("#glasnost-folder").setInputFiles(path.resolve(args.install));
-  await page.waitForTimeout(Number(args.load ?? 30_000));
+  await page.waitForFunction(() => document.body.dataset.glasnostMount, null, {
+    timeout: Number(args.load ?? 120_000),
+  });
+  if ((await data()).glasnostMount === "error") throw new Error("could not load the install");
+  await settle();
   fs.mkdirSync(outDir, { recursive: true });
   await page.screenshot({ path: path.join(outDir, "touch-menu.png") });
   // Skirmish, then Start (as `start_by_keyboard` in the client's tests).
@@ -102,8 +106,9 @@ try {
   console.log(`in the game, view ${await view()}`);
 
   // A one-finger tap on the base unit: the view starts on it, so search
-  // outward from the battlefield's middle (the sidebar is on the right).
-  const middle = { x: Math.round((size.width - 170) / 2), y: Math.round(size.height / 2) };
+  // outward from the battlefield's middle. Auto uses 150% at 1280 × 800.
+  const sidebar = 168 * 1.5;
+  const middle = { x: Math.round((size.width - sidebar) / 2), y: Math.round(size.height / 2) };
   let unit = null;
   search: for (let r = 0; r <= 60; r += 12) {
     for (let dy = -r; dy <= r; dy += 12) {

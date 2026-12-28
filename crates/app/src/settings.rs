@@ -9,12 +9,13 @@
 
 use std::path::PathBuf;
 
+pub use glasnost_ui::geom::{AUTO_SCALE, SCALES};
 use glasnost_ui::mappick::MapQuery;
 
-/// The format version this build writes. Version 1 holds every field below;
-/// a later version may add fields, which older builds ignore.
+/// Version 2 distinguishes a deliberate 100% interface from the default
+/// written to every version 1 file, even for an unrelated settings change.
 // nocite: our own client setting (storage format)
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The key `localStorage` keeps the text under on the web.
 // nocite: our own client setting (storage name)
@@ -208,10 +209,6 @@ impl Bindings {
 // spec: S-0101 Terms (scroll index r, 0 fastest to 6 slowest) and Import mapping (ordinary control range 0 … 6)
 pub const SCROLL_RANGE: (i32, i32) = (0, 6);
 
-/// The display scales offered, percent.
-// nocite: our own client setting (display scale steps)
-pub const SCALES: [u16; 5] = [100, 125, 150, 200, 300];
-
 /// The longest relay address kept, in characters.
 // nocite: our own client setting (matches the multiplayer screen's field)
 const RELAY_CHARS: usize = 200;
@@ -227,8 +224,8 @@ pub struct Settings {
     pub music: u8,
     /// Scroll-speed index, [`SCROLL_RANGE`].
     pub scroll_index: i32,
-    /// Interface size, percent of view pixels, one of [`SCALES`] (lowered
-    /// where the view is too small for it: `glasnost_ui::geom::Scale::fit`).
+    /// Interface size, [`AUTO_SCALE`] or a fixed percentage from [`SCALES`]
+    /// (lowered where the view is too small by [`glasnost_ui::geom::Scale::fit`]).
     /// It enlarges the sidebar and the menus only; the display scale
     /// enlarges the whole picture.
     pub ui_scale: u16,
@@ -326,8 +323,7 @@ impl Default for Settings {
             music: glasnost_audio::music::DEFAULT_VOLUME_PERCENT,
             // spec: S-0101 Import mapping (a missing saved scroll setting gives 3)
             scroll_index: 3,
-            // nocite: our own client setting (no scaling)
-            ui_scale: 100,
+            ui_scale: AUTO_SCALE,
             // design: readable text and display scale (lead's request 2026-11-10): Auto by default
             display_scale: crate::game::display::AUTO,
             // nocite: our own client setting (captions shown by default)
@@ -365,7 +361,12 @@ impl Settings {
             "sound={}\nvoices={}\nmusic={}\n",
             self.sound, self.voices, self.music
         );
-        s += &format!("scroll={}\nscale={}\n", self.scroll_index, self.ui_scale);
+        s += &format!("scroll={}\n", self.scroll_index);
+        if self.ui_scale == AUTO_SCALE {
+            s += "scale=auto\n";
+        } else {
+            s += &format!("scale={}\n", self.ui_scale);
+        }
         // design: readable text and display scale (lead's request 2026-11-10): `display=auto`, `1`, `2` or `3`; a file without it reads as Auto
         s += &format!("display={}\n", self.display_label());
         s += &format!(
@@ -411,6 +412,7 @@ impl Settings {
     /// default; keys that clash fall back to the default bindings together.
     pub fn from_text(text: &str) -> Self {
         let mut s = Self::default();
+        let mut version = None;
         let mut keys = Bindings::default();
         let mut taken: Vec<(Action, char)> = Vec::new();
         for line in text.lines() {
@@ -424,6 +426,7 @@ impl Settings {
                 _ => None,
             };
             match k.trim() {
+                "version" => version = num(),
                 "sound" => s.sound = num().map_or(s.sound, |n| n.clamp(0, 100) as u8),
                 "voices" => s.voices = num().map_or(s.voices, |n| n.clamp(0, 100) as u8),
                 "music" => s.music = num().map_or(s.music, |n| n.clamp(0, 100) as u8),
@@ -433,9 +436,14 @@ impl Settings {
                     });
                 }
                 "scale" => {
-                    if let Some(n) = num().filter(|n| SCALES.iter().any(|x| i64::from(*x) == *n)) {
-                        s.ui_scale = n as u16;
-                    }
+                    let scale = match v.trim() {
+                        "auto" => Some(AUTO_SCALE),
+                        n => n
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|n| *n != AUTO_SCALE && SCALES.contains(n)),
+                    };
+                    s.ui_scale = scale.unwrap_or(s.ui_scale);
                 }
                 "display" => {
                     let d = match v.trim() {
@@ -481,6 +489,9 @@ impl Settings {
                     }
                 }
             }
+        }
+        if version == Some(1) && s.ui_scale == 100 {
+            s.ui_scale = AUTO_SCALE;
         }
         for &(a, c) in &taken {
             keys.0[a.index()] = c;

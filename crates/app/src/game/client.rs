@@ -47,7 +47,7 @@ use super::report::{SaveReport, platform_save};
 use super::session::{GroupCommand, MAP_IMAGE, RADAR_IMAGE, Session, SessionEvent, SideKey};
 use super::touch::{self, Carry, Gesture, Strip, Touches, WheelDelta};
 use crate::mapview::live::Pacer;
-use crate::settings::{Action, Bindings, Settings, Store};
+use crate::settings::{AUTO_SCALE, Action, Bindings, Settings, Store};
 use glasnost_ui::settings::SettingsHit;
 
 /// Asynchronous work the client asks for. One job is in flight at a time,
@@ -606,9 +606,12 @@ impl Client {
         }
     }
 
-    /// The interface scale for the window: the settings' scale, lowered
-    /// where the screen would be smaller than the smallest interface.
+    /// Auto follows the available view on both native and web windows.
+    /// Windowless snapshots and benchmarks use exact pixels by default.
     pub fn ui_scale(&self) -> Scale {
+        if self.window.is_none() && self.settings.ui_scale == AUTO_SCALE {
+            return Scale::one(self.size);
+        }
         Scale::fit(i32::from(self.settings.ui_scale), self.size)
     }
 
@@ -1355,9 +1358,9 @@ impl Client {
         self.resize_view(d.view());
     }
 
-    /// Sets the window size in view pixels, one per screen pixel (tests,
-    /// local snapshots and the benchmark; the window layer uses
-    /// [`Client::set_window`]).
+    /// Sets an exact pixel size for tests, local snapshots and the benchmark.
+    /// Both automatic scales stay at 1×. Use [`Client::set_window`] for
+    /// the window's display and interface fitting.
     pub fn resize(&mut self, size: (i32, i32)) {
         self.window = None;
         self.resize_view(size);

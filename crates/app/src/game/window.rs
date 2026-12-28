@@ -3394,12 +3394,13 @@ mod tests {
         };
         let options = GameOptions::default();
         pointer.sync_web(&mut client, &options, web(2.0));
-        pointer.moved(&mut client, (1280.0, 836.0));
+        // Game folder is 36 logical pixels below centre, at 150% on 2x.
+        pointer.moved(&mut client, (1280.0, 908.0));
         pointer.sync_web(&mut client, &options, web(1.0));
         let _ = client.frame();
-        let at = Point::new(1280, 836);
+        let at = Point::new(1280, 908);
         assert_eq!(pointer.hover, Some(at));
-        assert_eq!(pointer.touch(&client, (640.0, 418.0)), at);
+        assert_eq!(pointer.touch(&client, (640.0, 454.0)), at);
         stationary_click(&mut pointer, &mut client, MouseButton::Left, 0);
         assert!(client.pick_install);
         pointer.sync_web(
@@ -3410,8 +3411,8 @@ mod tests {
                 ..web(1.0)
             },
         );
-        assert_eq!(pointer.position(&client), Point::new(640, 418));
-        assert_eq!(pointer.hover, Some(Point::new(640, 418)));
+        assert_eq!(pointer.position(&client), Point::new(640, 454));
+        assert_eq!(pointer.hover, Some(Point::new(640, 454)));
     }
 
     /// design: zoom and backing-store resizes arrive in either order. The
@@ -3428,6 +3429,7 @@ mod tests {
             (1140, 1.1, 1.0, 528.0_f64.next_down() / 1.1, false),
         ] {
             let fit = |pointer: &mut Viewport, client: &mut Client, scale: f64, dpr: f64| {
+                client.settings.ui_scale = 100; // Keep the exact button edge above.
                 let w = (f64::from(width) * scale).round() as u32;
                 let h = (800.0 * scale).round() as u32;
                 pointer.window_size = (w, h);
@@ -3485,6 +3487,7 @@ mod tests {
         };
         for (x, hit) in [(560.0, true), (560.0_f64.next_down(), false)] {
             let mut client = Client::new();
+            client.settings.ui_scale = 100;
             client.set_window((1300, 800), 1.0);
             let mut pointer = Viewport {
                 window_size: (1300, 800),
@@ -3547,6 +3550,7 @@ mod tests {
     fn a_ratio_change_refits_the_keyboard_and_its_touch_target() {
         let options = GameOptions::default();
         let mut client = Client::new();
+        client.settings.ui_scale = 100;
         client.set_window((2560, 1600), 2.0);
         let mut viewport = Viewport {
             window_size: (2560, 1600),
@@ -3584,7 +3588,8 @@ mod tests {
             ..Default::default()
         };
         viewport.sync_web(&mut client, &options, with_keyboard(1.0));
-        assert_eq!(insets(&client), [88, 18, 56, 24, 480]);
+        assert_eq!(client.ui_scale().percent, 200);
+        assert_eq!(insets(&client), [44, 9, 28, 12, 240]);
         viewport.moved(&mut client, (16.0, 44.0));
         assert_eq!(viewport.hover, Some(Point::new(24, 88)));
         assert_eq!(viewport.touch(&client, (16.0, 44.0)), Point::new(24, 88));
@@ -3663,6 +3668,7 @@ mod tests {
         use glasnost_ui::settings::{Row, SettingsHit};
 
         let mut client = Client::new();
+        client.settings.ui_scale = 100;
         client.set_window((2560, 1600), 2.0);
         client.shell.screen = Screen::Settings;
         let mut pointer = Viewport {

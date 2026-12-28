@@ -38,20 +38,48 @@ fn a_two_times_window_gives_a_view_of_its_logical_size() {
     let c = two_times();
     assert_eq!(c.size, (1280, 800));
     assert_eq!(c.display().factor, 2);
-    assert_eq!(
-        c.ui_size(),
-        (1280, 800),
-        "the interface at 100 % of the view"
-    );
+    let ui = c.ui_scale();
+    assert_eq!(ui.percent, 150);
+    assert_eq!(ui.ui, (854, 534));
     // A move to a 1x monitor (a new scale factor, then the new size).
     let mut c = c;
     c.set_window((2560, 1600), 1.0);
     assert_eq!((c.size, c.display().factor), ((2560, 1600), 1));
+    assert_eq!(c.ui_scale().percent, 300);
     c.set_window((1280, 800), 1.0);
     assert_eq!(c.size, (1280, 800));
-    // A client sized only through `resize` draws one view pixel per screen pixel.
-    c.resize((800, 600));
-    assert_eq!(c.display(), Display::one((800, 600)));
+    assert_eq!(c.ui_scale(), ui, "equal views get the same interface");
+    // The benchmark and snapshots request exact pixels, even at large sizes.
+    c.resize((2560, 1600));
+    assert_eq!(c.display(), Display::one((2560, 1600)));
+    assert!(c.ui_scale().is_one());
+    c.settings.ui_scale = 200;
+    assert_eq!(c.ui_scale().percent, 200);
+}
+
+#[test]
+fn skirmish_controls_follow_the_window_through_resizes() {
+    let mut c = access_tests::client((2000, 950), AUTO_SCALE);
+    let r = c.menu_targets.rect_of(&MenuHit::Skirmish).unwrap();
+    let at = host_middle(&c, r);
+    host_click(&mut c, at);
+    assert_eq!(c.shell.screen, Screen::Setup);
+
+    for (size, percent) in [((2000, 950), 175), ((1024, 768), 125), ((1920, 1080), 200)] {
+        c.set_window(size, 1.0);
+        let _ = c.frame();
+        assert_eq!(c.ui_scale().percent, percent);
+        let opening = !c.shell.picker.open;
+        let hit = if opening {
+            SetupHit::OpenMaps
+        } else {
+            SetupHit::MapsDone
+        };
+        let r = c.setup_targets.rect_of(&hit).unwrap();
+        let at = host_middle(&c, r);
+        host_click(&mut c, at);
+        assert_eq!(c.shell.picker.open, opening, "{size:?}");
+    }
 }
 
 #[test]
@@ -90,6 +118,7 @@ fn the_settings_row_changes_the_factor_at_once() {
     assert!(d.0.texts().contains(&"Display scale"));
     assert!(d.0.texts().contains(&"Interface size"));
     assert!(d.0.texts().contains(&"Auto (2x)"));
+    assert!(d.0.texts().contains(&"Auto (150%)"));
     let step = |c: &mut Client| {
         let r = c
             .settings_targets
@@ -107,6 +136,7 @@ fn the_settings_row_changes_the_factor_at_once() {
     assert_eq!(c.settings.display_scale, 1);
     assert_eq!((c.size, c.display().factor), ((2560, 1600), 1));
     assert!(texts.contains(&"1x".to_owned()));
+    assert!(texts.contains(&"Auto (300%)".to_owned()));
     let texts = step(&mut c);
     assert_eq!((c.size, c.display().factor), ((1280, 800), 2));
     assert!(texts.contains(&"2x".to_owned()));

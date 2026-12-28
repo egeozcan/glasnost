@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::mapview::load::Loaded;
+use crate::settings::SCALES;
 use glasnost_ai::fixture;
 use glasnost_convert::find::Listing;
 use glasnost_fmt::mix::MixEntry;
@@ -24,12 +25,8 @@ use glasnost_vfs::ArchiveId;
 
 use super::super::play::Tool;
 
-/// The interface scales the settings offer.
-const SCALES: [u16; 5] = [100, 125, 150, 200, 300];
-
-/// The window sizes tried: a large one every scale fits, and one that
-/// lowers the largest.
-const SIZES: [(i32, i32); 2] = [(1280, 960), (1024, 768)];
+/// The largest size fits every scale. The others lower oversized choices.
+const SIZES: [(i32, i32); 3] = [(2560, 1920), (1280, 960), (1024, 768)];
 
 pub(super) fn install() -> Install {
     let file = FileRef {
@@ -84,7 +81,7 @@ pub(super) fn client(size: (i32, i32), scale: u16) -> Client {
     let mut c = Client::new();
     c.cpu_map = false;
     c.settings.ui_scale = scale;
-    c.resize(size);
+    c.set_window(size, 1.0);
     c.done(Done::Prepared(Vfs::default(), Ok(Box::new(install()))));
     let _ = c.frame();
     c
@@ -328,20 +325,23 @@ fn targets_hit_at_every_scale() {
     }
 }
 
-/// The largest scale is lowered on a small window, and the settings screen
-/// says so.
+/// The settings screen names a temporary reduction and restores the
+/// requested size when the window grows again.
 #[test]
 fn a_scale_too_large_is_lowered_and_named() {
-    let mut c = client((1024, 768), 300);
-    assert_eq!(c.ui_scale().percent, 100);
+    let mut c = client((1024, 768), 400);
+    assert_eq!(c.ui_scale().percent, 150);
     let r = c.menu_targets.rect_of(&MenuHit::Settings).unwrap();
     click(&mut c, r);
     let (list, _) = c.frame();
     assert!(
-        list.texts().contains(&"300% (100% fits)"),
+        list.texts().contains(&"400% (150% fits)"),
         "{:?}",
         list.texts()
     );
+    c.set_window((3840, 2160), 1.0);
+    assert_eq!(c.ui_scale().percent, 400);
+    assert!(c.frame().0.texts().contains(&"400%"));
 }
 
 /// Every control of the menu, the settings, the setup, the multiplayer and

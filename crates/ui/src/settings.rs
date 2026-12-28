@@ -140,13 +140,15 @@ pub fn view_safe(
     let pw = 620;
     let cw = 290;
     let left_h = 24 * ROWS.len() as i32;
-    // design: the fixed keys sit in two columns under both columns, so the
-    // panel stays within a 640x480 logical screen with 9 bindings.
-    let keys_h = 18 + 22 * page.bindings.len() as i32;
+    // Fit all 11 bindings, both columns of fixed keys and the note even
+    // when the interface has just 480 logical pixels of height.
+    let key_pitch = 20;
+    let keys_h = 18 + key_pitch * page.bindings.len() as i32;
     let fixed_lines = (page.fixed.len() as i32 + 1) / 2;
     let content = left_h.max(keys_h) + 18 + 14 * fixed_lines;
-    let ph = 26 + content + 98;
-    let r = Rect::new((w - pw) / 2, ((h - ph) / 2).max(4), pw, ph);
+    let actions_y = 26 + content + 12;
+    let ph = actions_y + 30 + 14 + 10;
+    let r = Rect::new((w - pw) / 2, (h - ph) / 2, pw, ph);
     widget::panel(&mut d, r, Some("SETTINGS"));
     let x0 = r.x + 10;
     let x1 = r.x + 20 + cw;
@@ -174,7 +176,7 @@ pub fn view_safe(
         };
         widget::button(&mut d, br, &text, waiting || hot(br), true);
         t.push(br, SettingsHit::Rebind(i));
-        y += 22;
+        y += key_pitch;
     }
     let y = r.y + 26 + left_h.max(keys_h);
     d.text_left(Rect::new(x0, y + 2, cw, 14), "Fixed keys", colour::ACCENT);
@@ -192,7 +194,7 @@ pub fn view_safe(
             colour::DIM,
         );
     }
-    let y = r.y + 26 + content + 12;
+    let y = r.y + actions_y;
     let reset = Rect::new(x0, y, 160, 20);
     widget::button(&mut d, reset, "Reset to defaults", hot(reset), true);
     t.push(reset, SettingsHit::Reset);
@@ -558,7 +560,15 @@ mod tests {
             // The client's counts: 11 bindings, 16 fixed keys.
             p.bindings = (0..11).map(|i| (format!("A{i}"), "K".into())).collect();
             p.fixed = (0..16).map(|i| (format!("F{i}"), "K".into())).collect();
-            let (_, t) = view(size, &p, None);
+            p.note = "Settings could not be kept.";
+            let (d, t) = view(size, &p, None);
+            assert!(d.texts().contains(&p.note));
+            let screen = Rect::new(0, 0, size.0, size.1);
+            for prim in &d.prims {
+                if let crate::draw::Prim::Frame { rect, .. } = prim {
+                    assert_eq!(rect.intersect(&screen), *rect, "{size:?} {rect:?}");
+                }
+            }
             for (r, _) in &t.list {
                 assert!(
                     r.x >= 0 && r.y >= 0 && r.right() <= size.0 && r.bottom() <= size.1,

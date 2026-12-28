@@ -102,6 +102,8 @@ For the [free pack](docs/free-pack.md), choose **[Raptor](docs/dev/ai-scripts.md
 
 **Settings** (from the main menu, or from the options menu outside network games) has sound effects, voices and music volume, scroll speed, captions for announcements, colour-blind house colours, name tips over units, touchpad scrolling, **Display scale** and **Interface size**, and the command keys. Settings are kept between sessions.
 
+**Interface size** defaults to **Auto**. Menus and the sidebar grow with the window while the battlefield keeps its zoom. The setting shows the percentage in use. You can also pick a fixed size from 100% to 400%. If it gets too large for the window, the game uses the largest size that fits and restores your choice when there's room. **Display scale** adjusts the entire picture for your display's pixel density.
+
 ## Controls
 
 ### Mouse

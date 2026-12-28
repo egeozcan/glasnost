@@ -283,6 +283,8 @@ fn settings_screen_changes_persist_to_the_store() {
     let store = Shared::default();
     let mut c = Client::new();
     c.attach_store(Box::new(store.clone()));
+    c.set_window((1280, 720), 1.0);
+    assert_eq!(c.ui_scale().percent, 150);
     open_settings(&mut c);
     let r = c
         .settings_targets
@@ -304,7 +306,7 @@ fn settings_screen_changes_persist_to_the_store() {
     click(&mut c, r);
     let _ = c.frame_rgba();
     let kept = store.read().unwrap();
-    assert!(kept.contains("sound=80") && kept.contains("scroll=2") && kept.contains("scale=125"));
+    assert!(kept.contains("sound=80") && kept.contains("scroll=2") && kept.contains("scale=100"));
 
     // Back to the menu.
     let r = c.settings_targets.rect_of(&SettingsHit::Back).unwrap();
@@ -313,13 +315,17 @@ fn settings_screen_changes_persist_to_the_store() {
 
     let mut again = Client::new();
     again.attach_store(Box::new(store.clone()));
+    again.set_window((1920, 1080), 1.0);
     assert_eq!(again.settings, c.settings);
+    assert_eq!(again.ui_scale().percent, 100);
 
     // Reset restores the defaults and keeps them.
     open_settings(&mut c);
     let r = c.settings_targets.rect_of(&SettingsHit::Reset).unwrap();
     click(&mut c, r);
     assert_eq!(c.settings, Settings::default());
+    assert_eq!(c.ui_scale().percent, 150);
+    assert!(store.read().unwrap().contains("scale=auto"));
     assert!(store.read().unwrap().contains("sound=100"));
 }
 
