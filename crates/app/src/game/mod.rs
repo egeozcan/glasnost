@@ -57,3 +57,24 @@ pub mod window;
 
 pub use glasnost_net::desync::Perturb;
 pub use window::{DrawLaps, DrawStats, GameOptions, GpuDraw, run_game};
+
+/// Read a strategy explicitly selected on the command line, once, outside
+/// the simulation. Install assets, maps and saved games never select files.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_lua_ai(path: &str) -> Result<glasnost_ai::lua::Program, String> {
+    use glasnost_ai::lua::{Program, SOURCE_LIMIT};
+    use std::io::Read;
+
+    let io = |e| format!("cannot read Lua strategy: {e}");
+    let info = std::fs::metadata(path).map_err(io)?;
+    if !info.is_file() {
+        return Err("Lua strategy must be a regular file".into());
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .map_err(io)?
+        .take(SOURCE_LIMIT as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(io)?;
+    Program::compile(&text)
+}

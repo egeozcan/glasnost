@@ -44,6 +44,7 @@ use glasnost_sim::world::{AiDifficulty, AiSeat, HouseId, ObjectId, World};
 use serde::{Deserialize, Serialize};
 
 use crate::brain::{self, Brain};
+use crate::lua::{self, Lua};
 use crate::raptor::{self, Raptor};
 use crate::siege::{self, Siege};
 use crate::vanguard::{self, Vanguard};
@@ -193,6 +194,12 @@ pub const REGISTRY: &[Entry] = &[
         name: "Raptor",
         about: "glasnost_ai::raptor: scouts, oil income and combined arms with starting troops, an infantry rush without them",
     },
+    Entry {
+        id: lua::ID,
+        key: "lua",
+        name: "Lua",
+        about: "Tide, a Lua strategy that builds a base and scouts the map preview's start markers",
+    },
 ];
 
 /// The registry entry of id `id`.
@@ -228,6 +235,8 @@ pub enum ScriptState {
     Vanguard(Box<Vanguard>),
     /// Script 4, combined arms or an infantry rush with [`Raptor`].
     Raptor(Box<Raptor>),
+    /// Script 5, a player-view Lua strategy.
+    Lua(Box<Lua>),
 }
 
 impl ScriptState {
@@ -243,6 +252,7 @@ impl ScriptState {
                 Self::Vanguard(Box::new(Vanguard::start(w, map, house, seat.difficulty)))
             }
             raptor::ID => Self::Raptor(Box::new(Raptor::start(w, map, house))),
+            lua::ID => Self::Lua(Box::new(Lua::start(map, house))),
             _ => Self::Default(Brain::with_plan(
                 w,
                 map,
@@ -259,6 +269,7 @@ impl ScriptState {
             Self::Siege(_) => siege::ID,
             Self::Vanguard(_) => vanguard::ID,
             Self::Raptor(_) => raptor::ID,
+            Self::Lua(_) => lua::ID,
         }
     }
 
@@ -310,6 +321,7 @@ impl ScriptState {
             Self::Siege(s) => s.think_input(view, schedule, level, input, p),
             Self::Vanguard(v) => v.think_input(view, schedule, level, input, p),
             Self::Raptor(r) => r.think_input(view, schedule, level, input, p),
+            Self::Lua(l) => l.think(view, schedule, level, None, p),
         }
     }
 }
@@ -321,6 +333,7 @@ impl AiScript for ScriptState {
             Self::Siege(s) => AiScript::house(&**s),
             Self::Vanguard(v) => AiScript::house(&**v),
             Self::Raptor(r) => r.house(),
+            Self::Lua(l) => l.house(),
         }
     }
 
@@ -337,6 +350,7 @@ impl AiScript for ScriptState {
             Self::Siege(s) => AiScript::think(&mut **s, view, schedule, level, own, p),
             Self::Vanguard(v) => AiScript::think(&mut **v, view, schedule, level, own, p),
             Self::Raptor(r) => r.think(view, schedule, level, own, p),
+            Self::Lua(l) => l.think(view, schedule, level, own, p),
         }
     }
 }
@@ -375,6 +389,13 @@ impl Seat {
         &self.script
     }
 
+    pub(crate) fn lua_mut(&mut self) -> Option<&mut Lua> {
+        match &mut self.script {
+            ScriptState::Lua(l) => Some(l),
+            _ => None,
+        }
+    }
+
     /// The orders for the tick about to run in `w`, at the seat's
     /// difficulty and on the house's schedule.
     pub fn think<P: Probe>(
@@ -399,6 +420,7 @@ impl Seat {
     /// skip building `TickRoster` when no building line has a finished item.
     pub(crate) fn needs_tick(&self, w: &World) -> bool {
         match &self.script {
+            ScriptState::Lua(l) => l.fault().is_none() && Schedule::of(l.house(), w.tick).thinks,
             ScriptState::Raptor(_) => {
                 let h = self.house();
                 crate::raptor::Raptor::acts(Schedule::of(h, w.tick), self.choice.difficulty)

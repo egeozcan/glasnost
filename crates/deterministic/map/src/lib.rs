@@ -276,6 +276,30 @@ pub struct Preview {
     pub rgb: Vec<u8>,
 }
 
+impl Preview {
+    /// Dimensions and RGB pixels shown in the map picker. Player-view
+    /// strategies use the same samples, including on oversized previews.
+    // nocite: design: map picker (longest side uploaded, in pixels)
+    pub fn picker_pixels(&self) -> (u32, u32, impl Iterator<Item = [u8; 3]> + '_) {
+        const SIDE_MOST: u32 = 1024;
+        let step = self.width.max(self.height).div_ceil(SIDE_MOST).max(1);
+        let (w, h) = (self.width.div_ceil(step), self.height.div_ceil(step));
+        // spec: S-0009 claim 24 and S-0012 claim 8 (a short stream leaves the rest black)
+        let pixels = self.rgb.as_chunks::<3>().0;
+        let samples = (0..h).flat_map(move |y| {
+            let row = u64::from(y * step) * u64::from(self.width);
+            (0..w).map(move |x| {
+                usize::try_from(row + u64::from(x * step))
+                    .ok()
+                    .and_then(|i| pixels.get(i))
+                    .copied()
+                    .unwrap_or_default()
+            })
+        });
+        (w, h, samples)
+    }
+}
+
 /// One lighting set of S-0104 (claim 1): ambient and tint in hundredths,
 /// ground bias and level factor in thousandths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

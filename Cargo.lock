@@ -1602,6 +1602,7 @@ dependencies = [
  "glasnost-num",
  "glasnost-rules",
  "glasnost-sim",
+ "moonseed",
  "postcard",
  "serde",
  "sha2 0.11.0",
@@ -2596,6 +2597,15 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "moonseed"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af4bda42c4e3af440ec3aa6c284b6f0c22be27cee4bb3f08143dc12ebfc24e15"
+dependencies = [
+ "libm",
 ]
 
 [[package]]

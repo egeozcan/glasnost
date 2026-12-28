@@ -97,6 +97,8 @@ pub struct GameOptions {
     /// Start the skirmish setup with our own *Dummy mode* on (`--dummy`,
     /// #439).
     pub dummy: bool,
+    /// Explicit local skirmish strategy for Lua seats (native only).
+    pub lua_ai: Option<glasnost_ai::lua::Program>,
 }
 
 impl GameOptions {
@@ -172,6 +174,7 @@ pub fn run_game(options: GameOptions) -> Result<(), winit::error::EventLoopError
     }
     // design: #439 (`--dummy`: the skirmish setup starts with dummy mode on)
     client.shell.dummy = options.dummy;
+    client.lua_ai = options.lua_ai.clone();
     if cfg!(not(target_arch = "wasm32")) && options.game_dir.is_none() {
         client.status = "Start with --game-dir DIR to read an install.".into();
     }

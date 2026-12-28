@@ -7,6 +7,7 @@
 //! and names the first differing [`Field`], and since the other peer
 //! compares the same two values it refuses too.
 
+use glasnost_ai::lua;
 use glasnost_sim::world::{GameSetup, HouseRole};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -89,8 +90,8 @@ pub struct StartInfo {
     /// The map's content hash (`game::session::content_hash` in the
     /// client).
     pub map_hash: String,
-    /// SHA-256 of the whole game setup (countries, colours, teams, starts,
-    /// settings), hexadecimal; see [`setup_hash`].
+    /// SHA-256 of the saved setup and, for a Lua computer slot, the
+    /// identity of the bundled program every peer will run.
     pub setup_hash: String,
     /// The game seed (the setup's).
     pub seed: u32,
@@ -161,17 +162,19 @@ pub fn content_hash(bytes: &[u8]) -> String {
     format!("map-{h:016x}")
 }
 
-/// The SHA-256 of a setup's saved form, hexadecimal.
+/// The SHA-256 of the saved setup alone. Path reports already bind the
+/// actual strategy in their snapshot, which may use a local Lua file.
 pub fn setup_hash(setup: &GameSetup) -> String {
-    let bytes = postcard::to_allocvec(setup).expect("a setup serializes");
-    // nocite: hexadecimal text of a digest (64 digits)
-    Sha256::digest(&bytes)
-        .iter()
-        .fold(String::with_capacity(64), |mut s, b| {
-            use std::fmt::Write as _;
-            let _ = write!(s, "{b:02x}"); // nocite: hexadecimal text of a digest
-            s
-        })
+    fingerprint(setup, None)
+}
+
+fn fingerprint(setup: &GameSetup, program: Option<&lua::Program>) -> String {
+    let mut hash = Sha256::new();
+    hash.update(postcard::to_allocvec(setup).expect("a setup serializes"));
+    if let Some(program) = program {
+        hash.update(program.digest());
+    }
+    crate::sim::hex(&hash.finalize().into())
 }
 
 /// The slot table of a setup: one slot per player house, in house order,
@@ -204,13 +207,21 @@ impl StartInfo {
         setup: &GameSetup,
         params: Params,
     ) -> Self {
+        let slots = slots_of(setup);
+        let program = slots
+            .iter()
+            .any(|slot| {
+                slot.kind == SlotKind::Computer
+                    && setup.ai_seat(usize::from(slot.house)).script == lua::ID
+            })
+            .then(lua::Program::bundled);
         Self {
             build: build.to_owned(),
             rules_hash: rules_hash.to_owned(),
             map_hash: map_hash.to_owned(),
-            setup_hash: setup_hash(setup),
+            setup_hash: fingerprint(setup, program.as_ref()),
             seed: setup.seed,
-            slots: slots_of(setup),
+            slots,
             params: params.sane(),
         }
     }

@@ -42,8 +42,7 @@ use crate::desync::Inputs;
 use crate::inspect;
 
 /// The command line.
-pub const USAGE: &str =
-    "path-report FILE [--out DIR] [--unit ID]... [--tick T] [--names] [--any-build]";
+pub const USAGE: &str = "path-report FILE [--out DIR] [--unit ID]... [--tick T] [--names] [--any-build] [--lua-ai FILE]";
 
 /// The most units of interest followed.
 // nocite: our own tool (a readable report)
@@ -68,6 +67,8 @@ pub struct Options {
     pub names: bool,
     /// Replay a report written by another build.
     pub any_build: bool,
+    /// A local Lua strategy supplied by the user, never by the report.
+    pub lua_ai: Option<String>,
 }
 
 /// Reads the command line after `path-report`.
@@ -83,6 +84,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         };
         match a.as_str() {
             "--out" => o.out = Some(PathBuf::from(value("--out")?)),
+            "--lua-ai" => o.lua_ai = Some(value("--lua-ai")?),
             "--unit" => {
                 let v = value("--unit")?;
                 o.units.push(
@@ -416,8 +418,19 @@ pub fn analyse(b: &Bundle, inputs: &Inputs, o: &Options) -> Result<Analysis, Ref
             inputs.rules.hash, b.rules_hash
         )));
     }
-    let mut g = Game::load(&b.snapshot, inputs.rules.clone(), inputs.catalogue.clone())
-        .map_err(|e| Refused(format!("the report's snapshot does not load: {e}")))?;
+    let program = o
+        .lua_ai
+        .as_deref()
+        .map(glasnost_app::game::load_lua_ai)
+        .transpose()
+        .map_err(Refused)?;
+    let mut g = Game::load_with_lua(
+        &b.snapshot,
+        inputs.rules.clone(),
+        inputs.catalogue.clone(),
+        program.as_ref(),
+    )
+    .map_err(|e| Refused(format!("the report's snapshot does not load: {e}")))?;
     if g.replay().map != b.map_hash {
         return Err(Refused(format!(
             "the snapshot's map is {}, the report names {}",

@@ -57,6 +57,7 @@ pub mod gunner;
 pub mod jumpjets;
 pub mod lifter;
 pub mod linked;
+pub mod lua;
 pub mod memory;
 pub mod mind;
 pub mod mutator;

@@ -4,6 +4,10 @@ Our own design under the lead's no-cheating rule: an AI house knows what a perso
 knows and gives orders a person could give. Nothing here is game behaviour; every number is
 tuning of our own opponent or tooling (`design: own AI (#449)` or `nocite`).
 
+For a strategy you can edit without recompiling the game, start with
+[Writing Lua opponents](lua-ai.md). The Rust interface below is for engine code.
+Lua only receives a copy of the player-visible fields described in the guide.
+
 ## The contract
 
 `glasnost_ai::scripts::AiScript` is what a script is:
@@ -37,32 +41,35 @@ name for the setup screen and a line about it.
 | 2 | `siege` | Siege | the default's base without superweapons and one army sent as a strike (`siege::Siege`; see [Siege](#siege-script-as1)) |
 | 3 | `vanguard` | Vanguard | adapts the economy and unit mix to the rules, coordinates fire and pulls back wounded vehicles |
 | 4 | `raptor` | Raptor | [combined arms or an infantry rush](#raptor) for all three free-pack sides |
+| 5 | `lua` | Lua | [Tide](lua-ai.md), an editable strategy with private memory for each seat |
 
 An unknown id (a setup from a later build) plays the default script (`scripts::known`).
 
-To add a script: give it the next id, add a variant to `scripts::ScriptState` that holds its state
+To add a built-in Rust script, give it the next id, add a variant to `scripts::ScriptState` that holds its state
 (serializable, since it is saved and hashed), start it in `ScriptState::start`, implement
 `AiScript` for its state, and add its entry to `REGISTRY`. The shroud test then covers it.
 
 ## State, saves and the hash
 
 Each AI house's `scripts::Seat` holds its choice (`AiSeat`: script id and difficulty) and its
-script's state. `Game::save` and `Game::load` keep the seats (AI game format 139), and
+script's state. `Game::save` and `Game::load` keep the seats, and
 `Game::state_hash` hashes the world with the AI state. A game in which every seat is the default
 script at normal hashes its brains exactly as before (the bytes of the brain list), so the
 goldens did not move; any other choice hashes the seats, choice included.
 
 The choice lives in the setup: `GameSetup.ai`, one `AiSeat` per house in house order, empty by
 default (`serde(default)`; a missing entry is the default script at normal). The simulation
-carries it and never reads it. A replay holds the setup (save format 161), so a replay plays the
+carries it and never reads it. A replay holds the setup, so a replay plays the
 same scripts at the same difficulty again. The skirmish setup screen has a Script and a Difficulty
 cell on each computer row, and writes the choices only when one is not the default; the lobby's
-choices edit carries a computer row's choice over the wire (wire version 13); the skirmish lane's
+choices edit carries a computer row's choice over the wire. The skirmish lane's
 AI modes take `GLASNOST_AI_SEATS=default:easy,default:hard`.
 
 Postcard is not self-describing, so `serde(default)` does not make an older replay's bytes load;
 an older replay is refused by its version, as before. A setup with no choices, or with fewer
 entries than houses, plays the default at normal (`a_setup_without_choices_plays_the_default_at_normal`).
+
+For a Lua game, keep the same source and preview for [replay and save compatibility](lua-ai.md#saves-and-replays).
 
 ## Difficulty
 
@@ -943,6 +950,7 @@ export GLASNOST_PLAY_FIXES=1
 `glasnost-headless ai-tournament [key=value …]` (`glasnost_tools::ai_tournament`):
 
 - **Entrants:** `entrants=key:level,…` (default the default script at easy, normal and hard).
+- Supply `lua=FILE` to run a local strategy for every Lua entrant. With no file, Lua plays Tide.
 - **Games:** every pair of entrants on every ground (`maps=`: fixture grounds 0 and 1, or the
   install's map indices with `game=install`), seed (`seeds=1-4` or a list), start assignment and
   side assignment: four games per pair, ground and seed, in that fixed order. The pair's first
@@ -977,7 +985,7 @@ export GLASNOST_PLAY_FIXES=1
   managed replays are exactly the successful games of the current report: none left past a
   shorter run's last game, and none at the number of a game that failed this time. Any other
   file in the folder (another name, a folder) is left alone.
-- **Playing a replay again** (#466): `glasnost-headless ai-replay FILE`
+- **Playing a replay again** (#466): `glasnost-headless ai-replay FILE [lua=STRATEGY]`
   (`ai_tournament::replay`). A tournament replay holds the setup with each house's AI seat
   (script and difficulty), not the houses' orders, so the AI plays the game again through
   `Game::run_replay`. The command prints the game's line in the report's form, ending on the

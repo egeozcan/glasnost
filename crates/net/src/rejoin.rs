@@ -145,6 +145,11 @@ impl Transfer {
             .ok_or_else(|| RejoinError::Load("no tile catalogue".into()))?;
         let g = Game::load(&self.save, like.world.rules_arc(), catalogue)
             .map_err(|e| RejoinError::Load(format!("{e:?}")))?;
+        // A Lua replay binds the strategy and public map summary as well
+        // as the rules. Check against the rejoining peer's own game.
+        if g.replay().rules_hash != like.replay().rules_hash {
+            return Err(RejoinError::Load("replay inputs differ".into()));
+        }
         let loaded = g.state_hash();
         if hash_from_hex(&loaded) != Some(self.hash) {
             return Err(RejoinError::Hash {
@@ -221,6 +226,105 @@ impl Assembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lua_checkpoint_rejoins_with_the_bundled_strategy_only() {
+        use crate::session::Config;
+        use crate::start::{Field, Params, StartInfo};
+        use glasnost_ai::{fixture, lua};
+        use glasnost_sim::world::{AiDifficulty, AiSeat, GameSetup};
+        use sha2::{Digest, Sha256};
+
+        let mut setup = fixture::setup(5);
+        setup.skirmish.network = true;
+        setup.houses[0].ai = false;
+        let info_for = |s: &GameSetup| {
+            StartInfo::new(
+                "test",
+                &fixture::rules().hash,
+                "fixture",
+                s,
+                Params::default(),
+            )
+        };
+        // Existing seats still use the original setup bytes alone.
+        let plain = postcard::to_allocvec(&setup).unwrap();
+        assert_eq!(
+            info_for(&setup).setup_hash,
+            hex(&Sha256::digest(plain).into())
+        );
+        setup.ai = vec![
+            AiSeat::DEFAULT,
+            AiSeat {
+                script: lua::ID,
+                difficulty: AiDifficulty::Hard,
+            },
+        ];
+        let make = || {
+            Game::new(
+                fixture::rules(),
+                &fixture::map(),
+                "fixture",
+                fixture::catalogue(),
+                setup.clone(),
+            )
+            .unwrap()
+        };
+        let info = info_for(&setup);
+        let fingerprint = |program: &lua::Program| {
+            let mut bytes = postcard::to_allocvec(&setup).unwrap();
+            bytes.extend_from_slice(program.digest());
+            hex(&Sha256::digest(bytes).into())
+        };
+        let bundled = lua::Program::bundled();
+        assert_eq!(info.setup_hash, fingerprint(&bundled));
+        let local = lua::Program::compile("memory.turn = 1").unwrap();
+        let mut other = info.clone();
+        other.setup_hash = fingerprint(&local);
+        assert_eq!(info.mismatch(&other), Some(Field::Setup));
+
+        let mut game = make();
+        assert!(game.set_lua_program(&local).is_err());
+        let mut session = Session::new(Config::new(30), info, 0, 0).unwrap();
+        for i in 0..100 {
+            session.step(i, &mut game).unwrap();
+        }
+        let sent = Transfer::of(&session, &game).unwrap();
+        let mut transfer = Transfer::from_bytes(&sent.to_bytes()).unwrap();
+        let mut other_map = fixture::map();
+        other_map.preview = Some(glasnost_map::Preview {
+            width: 1,
+            height: 1,
+            rgb: vec![0, 40, 120],
+        });
+        let other_game = Game::new(
+            fixture::rules(),
+            &other_map,
+            "fixture",
+            fixture::catalogue(),
+            setup.clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            transfer.load(&other_game),
+            Err(RejoinError::Load(_))
+        ));
+        let mut resumed = transfer.load(&make()).unwrap();
+        for _ in 0..100 {
+            resumed.step();
+            game.step();
+        }
+        assert_eq!(resumed.state_hash(), game.state_hash());
+        assert_eq!(resumed.lua_faults().next(), None);
+        // A save from a different build cannot select a different program.
+        let pos = transfer
+            .save
+            .windows(bundled.digest().len())
+            .position(|s| s == bundled.digest())
+            .unwrap();
+        transfer.save[pos] ^= 1;
+        assert!(matches!(transfer.load(&make()), Err(RejoinError::Load(_))));
+    }
 
     #[test]
     fn parts_go_back_together_in_order_only() {

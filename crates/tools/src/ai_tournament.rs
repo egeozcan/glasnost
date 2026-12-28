@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glasnost_ai::fixture;
 use glasnost_ai::game::Game;
+use glasnost_ai::lua::{self, Program};
 use glasnost_ai::scripts;
 use glasnost_map::Map;
 use glasnost_map::terrain::TileCatalogue;
@@ -53,14 +54,14 @@ use glasnost_sim::rules::{Kind, SimRules};
 use glasnost_sim::world::{AiDifficulty, AiSeat, HouseId, World};
 
 /// The usage line.
-pub const USAGE: &str = "ai-tournament [game=fixture|install] [entrants=default:easy,default:normal,default:hard] [seeds=1-2] [maps=0] [sides=A,B] [units=0] [ticks=27000] [threads=2] [out=DIR]";
+pub const USAGE: &str = "ai-tournament [game=fixture|install] [entrants=default:easy,default:normal,default:hard] [lua=FILE] [seeds=1-2] [maps=0] [sides=A,B] [units=0] [ticks=27000] [threads=2] [out=DIR]";
 
 /// The command that plays a tournament replay again ([`replay`]).
 pub const REPLAY_COMMAND: &str = "glasnost-headless ai-replay";
 
 /// The replay command's usage line.
 pub const REPLAY_USAGE: &str =
-    "ai-replay FILE (a tournament replay; GLASNOST_GAME_DIR set for an install ground)";
+    "ai-replay FILE [lua=FILE] (a tournament replay; GLASNOST_GAME_DIR set for an install ground)";
 
 /// The rating every entrant starts at.
 // nocite: our own tooling (the usual Elo start)
@@ -81,6 +82,8 @@ pub struct Options {
     pub game: String,
     /// The entrants, in the report's order.
     pub entrants: Vec<AiSeat>,
+    /// Optional local program compiled once, shared by every Lua entrant.
+    pub lua: Option<Program>,
     /// The seeds.
     pub seeds: Vec<u32>,
     /// The grounds: indices of the fixture maps ([`fixture_grounds`]) or of
@@ -103,6 +106,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             game: "fixture".into(),
+            lua: None,
             entrants: AiDifficulty::ALL
                 .into_iter()
                 .map(|difficulty| AiSeat {
@@ -157,6 +161,7 @@ impl Options {
             let bad = |_| format!("bad value for {k}: {v}");
             match k {
                 "game" => o.game = v.into(),
+                "lua" => o.lua = Some(glasnost_app::game::load_lua_ai(v)?),
                 "entrants" => {
                     o.entrants = v.split(',').map(parse_entrant).collect::<Result<_, _>>()?;
                 }
@@ -187,6 +192,9 @@ impl Options {
         }
         if o.entrants.len() < 2 {
             return Err("a tournament needs two entrants".into());
+        }
+        if o.lua.is_some() && !o.entrants.iter().any(|e| e.script == lua::ID) {
+            return Err("lua=FILE requires a Lua entrant, e.g. entrants=lua:hard,default".into());
         }
         if o.seeds.is_empty() || o.maps.is_empty() {
             return Err("no seed or no map".into());
@@ -372,8 +380,12 @@ pub fn play(o: &Options, g: &Ground, job: Job) -> Result<Played, String> {
     s.ai = vec![o.entrants[job.a], o.entrants[job.b]];
     let mut game = Game::new(g.rules.clone(), &g.map, &g.name, g.tiles.clone(), s)
         .map_err(|e| format!("{e:?}"))?;
+    if let Some(program) = &o.lua {
+        game.set_lua_program(program).map_err(|e| e.to_string())?;
+    }
     while glasnost_sim::tick::ticks_run(&game.world) < o.ticks && game.outcome().is_none() {
         game.step();
+        check_lua_after_tick(&game)?;
         game.world.effects.clear();
     }
     let end = end_of(&game);
@@ -456,19 +468,49 @@ pub fn replay_ground(map: &str, dir: Option<&str>) -> Result<Ground, String> {
 /// `Game::run_replay`. Returns a line in the report's form, ending on the
 /// first 16 digits of the state hash, and the full hash on a second line.
 pub fn replay(bytes: &[u8], dir: Option<&str>) -> Result<String, String> {
+    replay_with_lua(bytes, dir, None)
+}
+
+// The script saw the tick that just ran. The world counter has already
+// advanced except on the final tick (S-0201 claim 1).
+fn check_lua_after_tick(game: &Game) -> Result<(), String> {
+    if let Some((house, fault)) = game.lua_faults().next() {
+        return Err(format!(
+            "Lua AI stopped for house {} at tick {}: {fault}",
+            house.0,
+            glasnost_sim::tick::ticks_run(&game.world) - 1
+        ));
+    }
+    Ok(())
+}
+
+/// Play a local tournament replay with an explicitly chosen Lua strategy.
+pub fn replay_with_lua(
+    bytes: &[u8],
+    dir: Option<&str>,
+    program: Option<&Program>,
+) -> Result<String, String> {
     let rep = glasnost_sim::save::Replay::from_bytes(bytes).map_err(|e| e.to_string())?;
     if !rep.setup.houses.iter().any(|h| h.ai) {
         return Err("the replay has no AI house: play it with glasnost-headless replay".into());
     }
     let g = replay_ground(&rep.map, dir)?;
-    let game = Game::run_replay(&rep, g.rules.clone(), &g.map, g.tiles.clone(), |_| {}).map_err(
-        |e| match e {
+    // A replay can continue long after a seat stopped. Retain the
+    // first fault with its original decision tick.
+    let mut lua_result = Ok(());
+    let observe = |game: &Game| {
+        if lua_result.is_ok() {
+            lua_result = check_lua_after_tick(game);
+        }
+    };
+    let game = Game::run_replay_with_lua(&rep, g.rules, &g.map, g.tiles, program, observe)
+        .map_err(|e| match e {
             glasnost_sim::save::SaveError::RulesMismatch { .. } if dir.is_some() => format!(
                 "{e} (an install ground's rules depend on GLASNOST_PLAY_FIXES: set it as the tournament had it)"
             ),
             e => e.to_string(),
-        },
-    )?;
+        })?;
+    lua_result?;
     let end = end_of(&game);
     let res = match end.result {
         GameResult::A => "house 0",
@@ -703,9 +745,10 @@ pub fn report(o: &Options, grounds: &[Ground], results: &[Result<Played, String>
             .collect::<Vec<_>>()
             .join(", ")
     );
+    let strategy = if o.lua.is_some() { " lua=FILE" } else { "" };
     let _ = writeln!(
         s,
-        "\nreplays: replays/game-NNN.replay for each game below that did not fail; play one again with `{REPLAY_COMMAND} FILE` (with GLASNOST_GAME_DIR set for an install ground)"
+        "\nreplays: replays/game-NNN.replay for each game below that did not fail; play one again with `{REPLAY_COMMAND} FILE{strategy}` (with GLASNOST_GAME_DIR set for an install ground)"
     );
     let _ = writeln!(
         s,
@@ -806,6 +849,11 @@ pub fn run_on(o: &Options, grounds: &[Ground]) -> Result<String, String> {
         }
     }
     std::fs::write(report_file, &text).map_err(|e| e.to_string())?;
+    if o.entrants.iter().any(|e| e.script == lua::ID)
+        && let Some(e) = results.iter().find_map(|r| r.as_ref().err())
+    {
+        return Err(e.clone());
+    }
     Ok(text)
 }
 

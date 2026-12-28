@@ -222,11 +222,13 @@ pub enum Scenario {
     DuelM7a,
     /// Our own AI against itself on the synthetic M7b map (M7b).
     DuelM7b,
+    /// Two independent Tide seats, with a synthetic thumbnail and a checkpoint.
+    Lua,
 }
 
 impl Scenario {
     /// Every scenario, in gate order.
-    pub const ALL: [Scenario; 9] = [
+    pub const ALL: [Scenario; 10] = [
         Scenario::Scripted,
         Scenario::Combat,
         Scenario::Skirmish,
@@ -236,6 +238,7 @@ impl Scenario {
         Scenario::DuelM6c,
         Scenario::DuelM7a,
         Scenario::DuelM7b,
+        Scenario::Lua,
     ];
 
     /// The scenario's name, also its golden file's stem.
@@ -250,6 +253,7 @@ impl Scenario {
             Scenario::DuelM6c => "duel-m6c",
             Scenario::DuelM7a => "duel-m7a",
             Scenario::DuelM7b => "duel-m7b",
+            Scenario::Lua => "lua",
         }
     }
 
@@ -321,10 +325,62 @@ pub fn layered(mut ruleset: Ruleset, name: &str, layers: Layers) -> std::sync::A
     std::sync::Arc::new(SimRules::new(&ruleset, &format!("{name}+play-fixes")))
 }
 
+fn lua_duel(ticks: i32) -> Vec<String> {
+    use glasnost_ai::{game::Game, lua};
+    use glasnost_sim::world::{AiDifficulty, AiSeat};
+
+    let mut map = fixture::map();
+    map.preview = Some(glasnost_map::Preview {
+        width: 2,
+        height: 1,
+        rgb: vec![30, 75, 120, 110, 150, 70],
+    });
+    map.header = glasnost_map::Header {
+        count: 2,
+        origin: (0, 0),
+        extent: (40, 40),
+        pairs: vec![Some([Some(9), Some(9)]), Some([Some(31), Some(31)])],
+    };
+    let mut setup = fixture::setup(SEED);
+    setup.ai = [AiDifficulty::Easy, AiDifficulty::Hard]
+        .map(|difficulty| AiSeat {
+            difficulty,
+            script: lua::ID,
+        })
+        .to_vec();
+    let mut game = Game::new(fixture::rules(), &map, "lua", fixture::catalogue(), setup).unwrap();
+    let mut out = Vec::new();
+    for i in 0..ticks {
+        if game.outcome().is_some() {
+            break;
+        }
+        game.step();
+        game.world.effects.clear();
+        assert_eq!(game.lua_faults().next(), None);
+        out.push(game.state_hash());
+        if i + 1 == DEBUG_TICKS / 2 {
+            let (save, hash) = game.save_and_state_hash();
+            game = Game::load(&save, fixture::rules(), fixture::catalogue()).unwrap();
+            assert_eq!(game.state_hash(), hash);
+        }
+    }
+    let rerun = Game::run_replay(
+        game.replay(),
+        fixture::rules(),
+        &map,
+        fixture::catalogue(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(game.state_hash(), rerun.state_hash());
+    out
+}
+
 /// The state hash after each of the first `ticks` ticks of a replay (the
 /// skirmish and the duels stop earlier when their game is over).
 pub fn hashes(scenario: Scenario, ticks: i32) -> Vec<String> {
     match scenario {
+        Scenario::Lua => return lua_duel(ticks),
         // Since the M6b2 spec revisions (S-0215 revision 45: a falling infantry unit is not
         // ready to change; S-0513 and S-0207 timing) the straight duel's full run no longer
         // reaches a launcher shot either, like the naval duel; rocket flights are covered by
@@ -419,7 +475,8 @@ pub fn hashes(scenario: Scenario, ticks: i32) -> Vec<String> {
         | Scenario::DuelNaval
         | Scenario::DuelM6c
         | Scenario::DuelM7a
-        | Scenario::DuelM7b => {
+        | Scenario::DuelM7b
+        | Scenario::Lua => {
             unreachable!("handled above")
         }
     };

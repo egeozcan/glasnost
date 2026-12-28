@@ -441,7 +441,11 @@ fn the_search_and_filters_are_kept() {
 fn large_previews_shrink_and_the_cache_is_bounded() {
     let (w, h) = (2500u32, 3);
     let rgb: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, 0, 0]).collect();
-    let d = preview_rgba(w, h, &rgb);
+    let d = preview_rgba(&glasnost_map::Preview {
+        width: w,
+        height: h,
+        rgb,
+    });
     let (dw, dh, px) = (d.w, d.h, &d.rgba);
     assert_eq!((dw, dh), (834, 1), "every third pixel");
     assert_eq!(px[4], 3, "the second pixel is the fourth");
