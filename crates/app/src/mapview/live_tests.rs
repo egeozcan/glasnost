@@ -8842,6 +8842,35 @@ fn charged_anim_time_is_read_from_the_building_section() {
     );
     assert_eq!(super::live::charged_anim_time(&import, "SHED", m), None);
     assert_eq!(super::live::charged_anim_time(&import, "NONE", m), None);
+
+    // Keep the pack's animation timing even when a replacement reverses
+    // the building indices and gives each a new ID.
+    let mut import = import;
+    let mut files = crate::game::RuleFiles::default();
+    files
+        .push(
+            "timing.jsonc",
+            r#"{"schema":1,"mode":"replace","sim":{"buildings":{
+        "Store":{"$art":"SHED"},"Beacon":{"$art":"DOME"}
+    }}}"#
+                .into(),
+        )
+        .unwrap();
+    let r = files
+        .resolve_import(
+            &mut import,
+            glasnost_rules::layers::Layers::REFERENCE,
+            Default::default(),
+            false,
+        )
+        .unwrap();
+    import.tree = r.tree;
+    assert_eq!(
+        super::live::charged_anim_time(&import, "Beacon", m),
+        Some(tc)
+    );
+    assert_eq!(super::live::charged_anim_time(&import, "Store", m), None);
+    assert_eq!(super::live::charged_anim_time(&import, "DOME", m), None);
 }
 
 /// spec: S-0111 F4 (p = max(2, ⌊N(14, s) / 4⌋): 28, 14, 9, 7, 5, 4 and 4 for s = 0 … 6; image

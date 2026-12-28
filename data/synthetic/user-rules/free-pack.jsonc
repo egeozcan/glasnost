@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: CC0-1.0
+// glasnost-synthetic: original example for the Glasnost rules format.
+{
+  "schema": 1,
+  "mode": "patch",
+  "sim": {
+    "infantry": {
+      "MEWARD": { "cost": 155 },
+      "MEARC": { "primary": null }, // This unit has one weapon.
+    },
+    "vehicles": {
+      // A variant with the original's art, movement and prerequisites.
+      "LANTERN": { "$copy": "MESKIFF", "primary": "Amber", "cost": 820 },
+    },
+    "weapons": {
+      "Amber": { "$copy": "SkiffBolt", "damage": 72 },
+    },
+  },
+}

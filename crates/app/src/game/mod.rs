@@ -46,6 +46,8 @@ pub mod play;
 pub mod pointing;
 pub mod pump;
 pub mod report;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod rules_tool;
 pub mod scroll;
 pub mod session;
 pub mod sidebar_art;
@@ -55,6 +57,7 @@ pub mod strings;
 pub mod touch;
 pub mod window;
 
+pub use glasnost_convert::user_rules::RuleFiles;
 pub use glasnost_net::desync::Perturb;
 pub use window::{DrawLaps, DrawStats, GameOptions, GpuDraw, run_game};
 

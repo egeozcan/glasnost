@@ -553,6 +553,37 @@ try {
   check(started, "a skirmish starts");
   check(await page.locator("#about").isHidden(), "the links leave with the first key in the game");
 
+  // Rules for an installed game can bypass the hosted pack completely.
+  await page.setViewportSize(size);
+  const localRules = async (file) => {
+    await page.goto(`${playUrl}&rules=pick`);
+    await page.locator("#rules-input").setInputFiles(path.resolve(here, "../data/synthetic/user-rules", file));
+  };
+  await localRules("setup.jsonc");
+  await page.locator("#rules-folder").check();
+  await shot("rules");
+  await page.getByRole("button", { name: "Use rules", exact: true }).click();
+  await ready();
+  check(!(await mounted()) && packRequests() === before, "rules for a local installation skip the hosted pack");
+  await page.locator("#glasnost-folder").setInputFiles(folder);
+  await page.waitForFunction(() => document.body.dataset.glasnostMount, null, { timeout: 60_000 });
+  check((await mounted()) === own, "local rules load with the selected game folder");
+
+  await localRules("duel.jsonc");
+  await page.getByRole("button", { name: "Use rules", exact: true }).click();
+  await ready();
+  check((await mounted()) === pack, "replacement rules also load with the built-in pack");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  await steady();
+  // The laptop viewport uses 150% scale. Click Start on the drawn setup.
+  await page.mouse.click(size.width / 2 + 245 * 1.5, size.height / 2 + 200 * 1.5);
+  const duel = await page
+    .waitForFunction(() => !!document.body.dataset.glasnostView, null, { timeout: 120_000 })
+    .then(() => true, () => false);
+  await shot("duel");
+  check(duel, "the replacement skirmish starts");
+
   const plain = await launch(["--disable-gpu", "--disable-3d-apis"]);
   try {
     const page = await plain.newPage();

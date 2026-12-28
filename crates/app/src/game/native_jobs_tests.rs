@@ -181,7 +181,7 @@ fn mount_prepare_and_start_leave_the_client_free_until_delivery() {
         assert!(c.busy(), "only the event loop applies the result");
         loader.finish(&mut c, event);
         match stage {
-            "mount" => assert!(matches!(c.job, Some(Job::Prepare(_))), "{}", c.status),
+            "mount" => assert!(matches!(c.job, Some(Job::Prepare(..))), "{}", c.status),
             "prepare" => {
                 let i = c.install.as_ref().unwrap_or_else(|| panic!("{}", c.status));
                 assert_eq!(i.maps.len(), 3);
@@ -357,7 +357,7 @@ fn a_missing_worker_clears_busy_and_returns_the_mount() {
     drop(rx);
     let mut loader = Loader { tx, active: None };
     let mut c = Client::new();
-    c.begin_job(Job::Prepare(Vfs::default()));
+    c.begin_job(Job::Prepare(Vfs::default(), Default::default()));
     loader.dispatch(&mut c);
     assert!(!c.busy() && c.vfs.is_some() && c.job.is_none());
     assert!(c.status.contains("could not start"));
@@ -372,7 +372,7 @@ fn a_failed_rescan_preserves_the_previous_install_and_file_references() {
         loader.dispatch(&mut c);
         loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
     }
-    c.begin_job(Job::Prepare(Vfs::default()));
+    c.begin_job(Job::Prepare(Vfs::default(), Default::default()));
     loader.dispatch(&mut c);
     loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
     assert!(!c.busy() && c.status.contains("cannot start"));
@@ -451,4 +451,153 @@ fn native_dispatch_cost() {
         eprintln!("hash={}", game.state_hash());
         assert_eq!(&game.save(), expected.get_or_insert_with(|| game.save()));
     }
+}
+
+// spec: S-0005, S-0009, S-0412. The same chosen files must reach
+// preparation, the loader thread, the lobby identity and the replay.
+#[test]
+fn user_rules_reach_the_worker_and_repeated_games_have_the_same_hash() {
+    let patch = include_str!("../../../../data/synthetic/user-rules/setup.jsonc");
+    let play = |name: Option<&str>| {
+        let mut rules = crate::game::RuleFiles::default();
+        if let Some(name) = name {
+            rules.push(name, patch.to_owned()).unwrap();
+        }
+        let mut c = Client::with_rules(rules);
+        let (mut loader, rx) = loader();
+        c.mount(files(&Gate::default(), 1));
+        for _ in 0..2 {
+            loader.dispatch(&mut c);
+            loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+        }
+        let install = c.install.as_ref().unwrap();
+        if name.is_some() {
+            assert_eq!(install.setup.money, 13500);
+            assert!(c.status.contains("custom rules"));
+        }
+        let hash = install.rules_hash.clone();
+        start(&mut c);
+        loader.dispatch(&mut c);
+        loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+        let game = &mut c.session.as_mut().unwrap().play.game;
+        assert_eq!(game.replay().rules_hash, game.world.rules().hash);
+        if name.is_some() {
+            assert_eq!(game.world.houses[0].credits, 13500);
+            assert!(!glasnost_sim::econ::setup::crates(&game.world));
+        }
+        for _ in 0..10 {
+            game.step();
+        }
+        let saved = game.save();
+        let other = glasnost_ai::game::Game::load(
+            &saved,
+            game.world.rules_arc(),
+            game.world.catalogue.clone().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(other.state_hash(), game.state_hash());
+        (hash, game.replay().rules_hash.clone(), game.state_hash())
+    };
+    let default = play(None);
+    let custom = play(Some("local.jsonc"));
+    assert_ne!(default.0, custom.0);
+    assert_ne!(default.1, custom.1);
+    assert_eq!(custom, play(Some("different.jsonc")));
+}
+
+#[test]
+fn user_rules_rejected_at_map_load_show_the_reason_on_setup() {
+    let mut rules = crate::game::RuleFiles::default();
+    rules
+        .push(
+            "menu.jsonc",
+            include_str!("../../../../data/synthetic/user-rules/setup.jsonc").into(),
+        )
+        .unwrap();
+    let mut c = Client::with_rules(rules);
+    c.resize((1024, 768));
+    c.mount(files(&Gate::default(), 1));
+    while let Some(job) = c.job.take() {
+        c.done(pollster::block_on(run_job(job)));
+    }
+    start(&mut c);
+    // Inject a conflict at the map stage, after a successful preparation.
+    let Some(Job::Start { rule_files, .. }) = &mut c.job else {
+        unreachable!()
+    };
+    rule_files
+        .push(
+            "conflict.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{"vehicles":{"NotHere":{"cost":45}}}}"#.into(),
+        )
+        .unwrap();
+    let job = c.job.take().unwrap();
+    c.done(pollster::block_on(run_job(job)));
+    assert_eq!(c.shell.screen, Screen::Setup);
+    assert!(c.session.is_none());
+    assert!(
+        c.frame().0.prims.iter().any(|prim| matches!(prim,
+            glasnost_ui::draw::Prim::Text { text, .. } if text.contains("NotHere")
+        )),
+        "{}",
+        c.status
+    );
+}
+
+#[test]
+fn user_rules_errors_keep_the_install_closed() {
+    for (fields, reason) in [
+        (r#""infantry":{"Ghost":{"cost":42}}"#, "Ghost"),
+        (r#""general":{"economy":{"max_money":10}}"#, "max_money"),
+        (
+            r#""general":{"economy":{"unit_count":2000000000}}"#,
+            "unit_count",
+        ),
+        (
+            r#""countries":{"East":{"econ":{"multiplay":false}}}"#,
+            "two countries",
+        ),
+    ] {
+        let mut rules = crate::game::RuleFiles::default();
+        rules
+            .push(
+                "input.jsonc",
+                format!(r#"{{"schema":1,"mode":"patch","sim":{{{fields}}}}}"#),
+            )
+            .unwrap();
+        let mut c = Client::with_rules(rules);
+        c.mount(files(&Gate::default(), 1));
+        while let Some(job) = c.job.take() {
+            c.done(pollster::block_on(run_job(job)));
+        }
+        assert!(c.install.is_none() && c.session.is_none());
+        assert!(c.status.contains(reason), "{}", c.status);
+    }
+}
+
+// spec: S-0005, S-0009, S-0412. Exercise the headless commands with
+// the same synthetic MIX archives as the native worker.
+#[test]
+fn user_rules_check_and_export_are_local_and_never_overwrite() {
+    use crate::game::{RuleFiles, rules_tool};
+    let dir = std::env::temp_dir().join(format!("glasnost-export-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for file in files(&Gate::default(), 2) {
+        let bytes = pollster::block_on(file.source.read_at(0, file.source.len() as usize)).unwrap();
+        std::fs::write(dir.join(file.path), bytes).unwrap();
+    }
+    let dir = dir.to_str().unwrap();
+    let dest = std::path::Path::new(dir).join("snapshot.jsonc");
+    let path = dest.to_str().unwrap();
+    let files = RuleFiles::default();
+    assert!(rules_tool::check(dir, &files, Some("absent"), Some(path)).is_err());
+    assert!(!dest.exists());
+    let result = rules_tool::check(dir, &files, Some("NORTH 1"), Some(path)).unwrap();
+    assert!(result.contains("Rules OK"));
+    let bytes = std::fs::read(&dest).unwrap();
+    let selected = rules_tool::read(&[path.into()]).unwrap();
+    rules_tool::check(dir, &selected, None, None).unwrap();
+    assert!(rules_tool::check(dir, &selected, None, Some(path)).is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    std::fs::remove_dir_all(dir).unwrap();
 }

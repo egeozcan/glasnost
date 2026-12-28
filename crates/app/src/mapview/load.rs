@@ -251,6 +251,7 @@ pub async fn load(
         None,
         None,
         Layers::REFERENCE,
+        &Default::default(),
     )
     .await
 }
@@ -347,6 +348,7 @@ pub async fn load_with(
     kept: Option<PaletteState>,
     make: Option<live::MakeSetup<'_>>,
     layers: Layers,
+    rule_files: &crate::game::RuleFiles,
 ) -> Loaded {
     let diagnostics = make.is_none();
     let LoadedGame {
@@ -362,7 +364,7 @@ pub async fn load_with(
             },
         map_doc: map_ini,
         mut retained_tiles,
-    } = glasnost_convert::game::load_with(
+    } = glasnost_convert::game::load_with_rules(
         vfs,
         bytes,
         origin,
@@ -375,6 +377,7 @@ pub async fn load_with(
         } else {
             LoadOptions::for_play()
         },
+        rule_files,
     )
     .await;
     // spec: S-0703 Import mapping ([Basic] Theme, the map theme; the music player cuts and matches it); S-0009 Import mapping ([Basic] Theme: read and kept as map data, absent: no map theme)
@@ -515,7 +518,11 @@ pub async fn load_with(
         Ok(s) => Some(Live::new(&inputs, &mut built, painter, s)),
         Err(e) => {
             if play {
-                problems.push(format!("the sandbox game did not start: {e}"));
+                problems.push(if rule_files.is_empty() {
+                    format!("the sandbox game did not start: {e}")
+                } else {
+                    e
+                });
             }
             canvas = painter.canvas().clone();
             None
@@ -952,6 +959,7 @@ mod session_palette_tests {
             None,
             Some(&make),
             Layers::REFERENCE,
+            &Default::default(),
         ));
         // spec: S-0009 Import mapping, S-0703 claim 11 and Import mapping ([Basic] Theme)
         assert_eq!(live_loaded.theme.as_deref(), Some(&b"MainTheme"[..]));
@@ -1097,6 +1105,7 @@ mod session_palette_tests {
         let done = pollster::block_on(crate::game::client::run_job(
             crate::game::client::Job::Start {
                 vfs: vfs_start,
+                rule_files: Default::default(),
                 file: file.into(),
                 lobby,
                 offered,

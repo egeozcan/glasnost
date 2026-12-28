@@ -145,6 +145,7 @@
             <li><strong>Browsers:</strong> Requires WebGL2 (WebGPU is used automatically where available, falling back cleanly to WebGL2). Chromium-based browsers and Firefox are actively supported.</li>
             <li><strong>Audio:</strong> Sound and stereo music unlock on your first click or key press, following browser autoplay policy.</li>
             <li><strong>Backend query overrides:</strong> Append <code>?backend=webgl2</code> or <code>?backend=webgpu</code> to the game URL to force a specific graphics backend.</li>
+            <li><a href="../play/?rules=pick">Play with a local rules file</a> to change the Free Pack or your own installed game. A JSONC patch can change a price, disable an attack or add a new unit. A replacement supplies a complete ruleset. See the <a href="https://github.com/egeozcan/glasnost/blob/main/docs/game/rules-files.md">rules guide and examples</a>.</li>
             <li><strong>Use your own Red Alert 2: Yuri’s Revenge game files:</strong> Clicking <strong>Game folder</strong> on the main menu lets you select your installed <strong>Command &amp; Conquer: Red Alert 2 – Yuri’s Revenge</strong> directory (the folder containing its <code>.mix</code> archives). Files are read lazily on your machine via <code>File.slice</code>, are never uploaded, and are never modified. Reload the page to return to the built-in Free Pack.</li>
           </ul>
 
@@ -611,7 +612,7 @@ target/release/glasnost-relay --listen 0.0.0.0:8787</code></pre>
 
           <h3>3. Connect, Host &amp; Reconnect</h3>
           <ul>
-            <li><strong>Build &amp; rules match:</strong> Every player must run the same clean commit build ID (shown at the bottom of the Multiplayer screen) and the same game data/map.</li>
+            <li><strong>Build &amp; rules match:</strong> Every player must run the same clean commit build ID (shown at the bottom of the Multiplayer screen) and the same game data, map and custom rules files.</li>
             <li><strong>Browser URL params:</strong> Pass <code>?relay=wss://relay.example.org/</code> on the <a href="../play/">play page</a> (plus optional <code>&amp;ice=stun:HOST:3478</code> for NAT traversal or <code>&amp;direct=off</code> to stay relay-only).</li>
             <li><strong>Native CLI flags:</strong> Pass <code>--relay wss://relay.example.org/</code> (or type it into the Multiplayer screen’s Relay field).</li>
             <li><strong>Hosting:</strong> Click <strong>Multiplayer → Host</strong>, share the 8-character room code, select a map, set human slots to <strong>Open</strong>, and wait for guests to click <strong>Ready</strong>.</li>

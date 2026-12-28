@@ -837,6 +837,7 @@ impl Session {
         colour_blind: bool,
         watch: bool,
         layers: Layers,
+        rule_files: &super::RuleFiles,
     ) -> Result<Self, String> {
         let bytes = match file {
             MapSource::Installed(file) => vfs
@@ -866,6 +867,7 @@ impl Session {
             palettes,
             Some(make),
             layers,
+            rule_files,
         )
         .await;
         // spec: S-0111 claim 19a (one cursor palette for the cursor images, the wrench and the bomb icon: the session's kept copy with quirks.art_cache_never_invalidated on, this game's read with it off)

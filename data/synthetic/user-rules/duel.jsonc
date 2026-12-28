@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: CC0-1.0
+// glasnost-synthetic: original example for the Glasnost rules format.
+{
+  "schema": 1,
+  "mode": "replace",
+  // A mobile skirmish. The Free Pack supplies a map and the vehicle art.
+  "sides": [
+    { "name": "North", "members": ["Frost"] },
+    { "name": "South", "members": ["Ember"] },
+  ],
+  "sim": {
+    "general": {
+      "economy": {
+        "bases": false, "crates": false, "short_game": false,
+        "unit_count": 4, "super_weapons_allowed": false,
+      },
+    },
+    "countries": {
+      "Frost": { "econ": { "multiplay": true, "side": "North" } },
+      "Ember": { "econ": { "multiplay": true, "side": "South" } },
+    },
+    "land_types": {
+      "clear": { "track": "100%" },
+      "road": { "track": "115%" },
+      "rough": { "track": "85%" },
+      "tiberium": { "track": "95%" },
+      "beach": { "track": "90%" },
+    },
+    "vehicles": {
+      "Lance": {
+        "$art": "MESKIFF",
+        "owner": ["Frost", "Ember"],
+        "allowed_to_start_in_multiplayer": true,
+        "tech_level": 1, "cost": 200, "strength": 320, "sight": 10,
+        "locomotor": "drive", "locomotion_class": "track",
+        "movement_zone": "crusher", "speed": 8, "rot": 9,
+        "primary": "Spark",
+      },
+    },
+    "weapons": {
+      "Spark": {
+        "projectile": "Flash", "warhead": "Impact",
+        "range": "6.5", "speed": 100, "damage": 40, "rof": 30,
+        "is_laser": true, "laser_duration": 8,
+        "laser_inner_color": [255, 202, 110],
+      },
+    },
+    "projectiles": { "Flash": { "inviso": true } },
+    "warheads": { "Impact": { "verses": ["1"] } },
+  },
+}

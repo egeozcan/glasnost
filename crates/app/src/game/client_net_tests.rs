@@ -1323,6 +1323,46 @@ mod direct;
 #[path = "client_net_script_tests.rs"]
 mod script;
 
+/// A client's room announcement includes its ordered local rules stack.
+/// Only the hash goes to the relay.
+#[test]
+fn different_user_rules_prevent_joining() {
+    let (_rt, relay) = relay(7);
+    let clock = Clock::new();
+    let mut a = client(&relay, "Ann");
+    let mut b = client(&relay, "Bea");
+    a.rule_files
+        .push(
+            "private.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{"general":{"economy":{"crates":false}}}}"#.into(),
+        )
+        .unwrap();
+    let install = a.install.as_mut().unwrap();
+    install.rules_hash = a.rule_files.lobby_hash(install.rules_hash.clone());
+    press_menu(&mut a, MenuHit::Multiplayer);
+    press_net(&mut a, NetHit::Host);
+    pump(&clock, &mut [&mut a], "the room", |c| {
+        c[0].room_code().is_some()
+    });
+    press_room(&mut a, SetupHit::Kind(1, -1));
+    pump(&clock, &mut [&mut a], "an open row", |c| {
+        c[0].room().unwrap().setup.slots[1].kind == SlotKind::Human
+    });
+    press_menu(&mut b, MenuHit::Multiplayer);
+    b.netform.code = a.room_code().unwrap().to_owned();
+    press_net(&mut b, NetHit::Join);
+    pump(&clock, &mut [&mut a, &mut b], "the rules refusal", |c| {
+        !c[1].networked()
+    });
+    assert!(
+        b.net_status.1 && b.net_status.0.contains("rules"),
+        "{:?}",
+        b.net_status
+    );
+    assert!(!b.net_status.0.contains("private"));
+    relay.stop();
+}
+
 #[test]
 fn a_generated_skirmish_map_stays_out_of_the_room() {
     use super::generation_tests;

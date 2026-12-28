@@ -30,6 +30,7 @@ pub mod refs;
 pub mod sim;
 pub mod theater;
 pub mod turrets;
+pub mod user_rules;
 
 #[cfg(test)]
 mod pipeline_tests;

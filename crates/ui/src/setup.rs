@@ -593,8 +593,10 @@ impl Setup {
 
     /// Applies one step of a control.
     pub fn apply(&mut self, hit: &SetupHit, rules: &SetupRules, maps: &[MapEntry]) {
-        let step =
-            |v: i32, d: i32, lo: i32, hi: i32, s: i32| (v + d * s.max(1)).clamp(lo, hi.max(lo));
+        let step = |v: i32, d: i32, lo: i32, hi: i32, s: i32| {
+            v.saturating_add(d.saturating_mul(s.max(1)))
+                .clamp(lo, hi.max(lo))
+        };
         match *hit {
             SetupHit::Map(d) if !maps.is_empty() => {
                 let i = (self.map as i32 + d).rem_euclid(maps.len() as i32) as usize;

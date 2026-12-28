@@ -1,0 +1,123 @@
+# Write your own game rules
+
+A rules file changes the game you load. You can patch your own **Red Alert 2: Yuri’s Revenge** installation or the [Free Pack](../free-pack.md), combine several changes, or supply a complete replacement. Your archives and original INI files stay untouched.
+
+## Try a change
+
+[setup.jsonc](../../data/synthetic/user-rules/setup.jsonc) works with either game folder. It sets the default credits to 13,500 and starts with **Crates** unchecked. Both are still choices on the skirmish screen.
+
+From the repository root, [build the desktop game](../../README.md#play-on-your-desktop). Replace `GAME_FOLDER` with your installation folder.
+
+```sh
+target/release/glasnost --game --game-dir "GAME_FOLDER" --rules data/synthetic/user-rules/setup.jsonc
+```
+
+The menu says **custom rules**. Open **Skirmish** to see the defaults. Restart to pick up saved edits. Omit `--rules` to go back to normal.
+
+You can also [generate a local skirmish map](../dev/lua-mapgen.md). The generator uses the mounted game folder for the preview. The selected rules apply when you play the accepted map. The desktop check and export commands use installed maps only.
+
+**In a browser**, add `?rules=pick` to the hosted play page, or use `?mode=game&rules=pick` on a local web build. Choose one JSONC file and press **Use rules**. On the hosted page, check **Use my own game folder** first to skip the Free Pack, then choose **Game folder** from the game menu. The browser reads the file locally for this session. **Continue without rules** or Escape skips the file. Reload to try another file.
+
+## Start with your own installation
+
+Glasnost reads `rulesmd.ini` through its usual archive lookup. It converts the gameplay fields it supports, including the applicable language, mode and map overrides (S-0005, S-0006). Your file edits those converted values. You do not need to extract the INIs, enable loose files or edit an archive.
+
+1. Export an editable snapshot for a skirmish. Use a new filename in a private folder. The repository ignores `local-data/`.
+
+   ```sh
+   mkdir -p local-data
+   target/release/glasnost --game --game-dir "GAME_FOLDER" --export-rules local-data/mine.jsonc
+   ```
+
+2. Find an ID under `sim.vehicles`, `sim.infantry` or `sim.buildings`. Follow its `primary` to `sim.weapons` and then follow `projectile` and `warhead` to their tables. Keep the exact spelling and case. A name in a menu may be a translated label.
+3. For a full replacement, edit the snapshot. For a few changes, put just those fields in a separate `patch` file, as below. Check the result without opening a window.
+
+   ```sh
+   target/release/glasnost --game --game-dir "GAME_FOLDER" --rules local-data/mine.jsonc --check-rules
+   ```
+
+4. Run the same command without `--check-rules` to play.
+
+Both desktop tools prepare the menu and start a default two-player skirmish in memory. They use the first offered map, or the first map whose name contains `--map "NAME"`, ignoring case. A successful check prints the map number and simulation hash. A failure exits with an error. The check tests setup and loading. Play a match to check that the design works, including starting forces, movement and production.
+
+An export includes the chosen map’s **gameplay overrides** and the default play fixes. It does not contain the map itself, art, install paths or import history. You can also use `--rules` with `--export-rules` to combine several files into one replacement for the browser. The destination must be new.
+
+**Keep exports private.** They can contain rules from your installed game. Keep them out of source control, bug reports and shared examples.
+
+## Patch, disable and extend
+
+This example uses **Free Pack** IDs. For an installed game substitute IDs from your own export.
+
+```jsonc
+{
+  "schema": 1,
+  "mode": "patch",
+  "sim": {
+    "infantry": {
+      "MEWARD": { "cost": 155 },
+      "MEARC": { "primary": null }
+    },
+    "vehicles": {
+      "LANTERN": { "$copy": "MESKIFF", "primary": "Amber", "cost": 820 }
+    },
+    "weapons": {
+      "Amber": { "$copy": "SkiffBolt", "damage": 72 }
+    }
+  }
+}
+```
+
+- **Change a value.** The first infantry type costs 155. Other fields, including its weapon, are inherited.
+- **Remove a capability.** The second infantry type has just one weapon. Removing `primary` disarms it. To restore it, set `"primary": "ArcTube"` in a later patch. For a boolean capability use `false`, for example `"crusher": false` on a vehicle. Removing the field with `null` would restore its absent-field behavior, which can be enabled by default.
+- **Add a variant.** `LANTERN` copies the existing vehicle’s movement, art, owners and prerequisites, then takes a new price and a new weapon. The original keeps its weapon. A later patch can edit `LANTERN` or `Amber` by name.
+
+Try the [working patch](../../data/synthetic/user-rules/free-pack.jsonc) together with the setup change, in order.
+
+```sh
+target/release/glasnost --game --game-dir free-pack --rules data/synthetic/user-rules/setup.jsonc --rules data/synthetic/user-rules/free-pack.jsonc
+```
+
+**Weapon slots matter** (S-0308). Look for `secondary`, `elite_primary`, `elite_secondary`, `occupy_weapon` and `elite_occupy_weapon` as well. If a record has `combat.weapon_slots` or `combat.elite_weapon_slots`, edit the entire numbered array. Use `""` for an unused slot, preserving its position. An empty array clears those numbered slots. Removing the array with `null` lets named slots apply again. A separate elite or garrison attack can still work.
+
+To keep a type out of normal production and starting pools while preserving its registry position, set `"tech_level": -1` and `"allowed_to_start_in_multiplayer": false` on a mobile unit. Map placements, base units, scripts and other grant mechanisms are separate.
+
+## Replace everything
+
+[duel.jsonc](../../data/synthetic/user-rules/duel.jsonc) is a complete example written from scratch. Two countries start with mobile units, no bases and their own weapon. Only the vehicle’s appearance comes from the pack. Try it on a connected land map.
+
+```sh
+target/release/glasnost --game --game-dir free-pack --rules data/synthetic/user-rules/duel.jsonc
+```
+
+`"mode": "replace"` clears the imported gameplay tables, play fixes and earlier custom layers. The engine supplies its ordinary defaults for absent fields. The game still needs a compatible pack for maps, terrain and media. A replacement keeps its own gameplay rules when you select another map. Map coordinates, preplaced objects, triggers and numeric references such as overlay indices still come from that map. Preserve registry order when those references matter.
+
+For a new skirmish, give at least two of the first ten countries `"econ": { "multiplay": true }` (S-0412). Set up country sides, units owned by each country, traversable land and an affordable starting pool. With bases enabled, list a suitable vehicle for each country under `sim.general.base_unit` (S-0009). A lobby choice such as starting credits still takes precedence over its default. Deathmatch also has [its own setup rules](deathmatch.md).
+
+## Format reference
+
+A file is one UTF-8 JSON object. `//` and `/* … */` comments and trailing commas are allowed. Duplicate keys are errors. `schema` must be the integer `1`. `mode` must be `"patch"` or `"replace"`.
+
+| Optional field | What you can edit |
+| --- | --- |
+| `sim.general` | Global gameplay values, including `economy` and setup defaults |
+| `sim.land_types`, `sim.behaviours`, `sim.difficulty` | Named rows of the existing engine tables |
+| `sim.countries`, `sim.infantry`, `sim.vehicles`, `sim.aircraft`, `sim.buildings` | Named countries and playable types |
+| `sim.weapons`, `sim.projectiles`, `sim.warheads`, `sim.superweapons` | Named combat definitions |
+| `sim.terrain_objects`, `sim.overlays`, `sim.tiberiums` | Named terrain and resource definitions |
+| `sim.animations`, `sim.particles`, `sim.particle_systems`, `sim.voxel_animations` | Typed fields of simulation effects |
+| `globals.quirks` | Individual existing engine switches, for example `"deadlock_no_yield": false` |
+| `sides`, `colours` | Whole arrays in definition order |
+
+For field names, units and defaults see [the resolved schema](../../data/schema/ruleset.schema.json), starting at `SimData`. It describes the fields **after** merging. The player file adds `mode` and the directives below. The engine generates `registries` and `types`. Raw INI keys, import history, scripts and the separate top-level synthetic `objects` and `weapons` collections are outside this format.
+
+- Use integers for integer values, such as a weapon’s `damage` or `rof` in ticks. Write decimal fields as strings such as `"6.5"` for range in cells and `"85%"` for a land speed. A warhead’s `verses` uses plain decimal strings without percent signs. No floating-point JSON numbers.
+- Apply patches in argument order, after the converted game and the lobby’s optional play fixes. Objects merge recursively. Later scalar values and complete arrays win. `null` removes an existing field. To avoid misspelled deletions, removing a missing field is an error. Disabling a single field keeps the registered type and its index. Deleting a complete registered type in a patch is rejected.
+- In a patch, an ID alone edits an existing record. Use `"$new": true` to declare a fresh one, or `"$copy": "ID"` to copy an existing record of the same kind from the **previous** layer. You can link a new weapon from a unit in the same file. Copying a new definition as a template requires a subsequent file. A copy is independent of later edits to its source.
+- In a replacement, every record declares a type, including `{}`. Leave out `$new` and `$copy`. Record order is registration order. Patches append new names in file order. Avoid tools that alphabetize objects.
+- Use `"$art": "ID"` on a new definition to select a pack type of the same kind. Infantry, vehicles, aircraft and buildings need matching pack IDs or a valid alias. A copy normally keeps its source’s media. An art alias alone supplies no gameplay fields and cannot open a path.
+- Targets must exist both at menu load and on the chosen map. An ID introduced only by a specific map cannot be the target of an ordinary menu patch. An exported replacement includes that map’s definitions. Use `--map` when checking the match you plan to play.
+- Selected files have a combined limit of 16 MiB, 32 files, 250,000 JSON values and 1,024 copies or aliases. The reader allows 32 levels of nesting. Keys are at most 255 UTF-8 bytes each and 512 bytes together along one path. Credit and unit defaults must fit their nonnegative ranges. The credit increment is positive and the maximum starting unit count is at most 1,024.
+
+**Troubleshooting.** Check the filename, line and field in the error. Compare the ID with a fresh export from the same folder and map. Unknown fields, invalid numbers and broken weapon links fail the load. Some fields represent one imported key twice, such as a building’s `naval` and `combat.naval`. Set both when the validator asks. Files load once at startup. No folder, map or multiplayer peer can select a rules file for you.
+
+**Multiplayer and saves.** Use the same game data and ordered files on every client. The lobby compares a fingerprint that ignores local filenames, whitespace and comments, but preserves key order. The match, replay and save use the resolved simulation hash. An exported replacement can play the same while having a different hash because the raw import records are absent. Keep the original file stack for existing saves and replays.

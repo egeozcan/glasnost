@@ -65,7 +65,7 @@ pub enum Job {
     /// Mount the picked install files.
     Mount(Vec<PickedFile>),
     /// Read the menus' data from the mounted install.
-    Prepare(Vfs),
+    Prepare(Vfs, super::RuleFiles),
     /// Generate a local preview using a cached palette or a private mount.
     Generate {
         /// Owned source and recipe.
@@ -77,6 +77,8 @@ pub enum Job {
     Start {
         /// The file system.
         vfs: Vfs,
+        /// The same local files used to prepare the menu.
+        rule_files: super::RuleFiles,
         /// The map file.
         file: MapSource,
         /// The setup screen's choices.
@@ -131,13 +133,16 @@ pub async fn run_job(job: Job) -> Done {
             Err(e) => Done::Mounted(Err(e)),
         },
         Job::Mount(files) => mount(files).await,
-        Job::Prepare(mut vfs) => {
-            let r = install::prepare(&mut vfs).await.map(Box::new);
+        Job::Prepare(mut vfs, rule_files) => {
+            let r = install::prepare_with_rules(&mut vfs, &rule_files)
+                .await
+                .map(Box::new);
             Done::Prepared(vfs, r)
         }
         Job::Generate { request, vfs } => Done::Generated(request.run(vfs).await),
         Job::Start {
             mut vfs,
+            rule_files,
             file,
             lobby,
             offered,
@@ -164,6 +169,7 @@ pub async fn run_job(job: Job) -> Done {
                 colour_blind,
                 watch,
                 lobby.layers,
+                &rule_files,
             )
             .await;
             let mut voices = SoundBank::new();
@@ -315,6 +321,9 @@ pub struct Client {
     pub vfs: Option<Vfs>,
     /// The running game.
     pub session: Option<Session>,
+    rule_files: super::RuleFiles,
+    /// A file may apply to the menu and conflict with a particular map.
+    rules_error: Option<(usize, String)>,
     /// Explicit native strategy. Never used when joining or hosting a lobby.
     pub(crate) lua_ai: Option<glasnost_ai::lua::Program>,
     pub(crate) lua_map: Option<Result<String, String>>,
@@ -520,7 +529,14 @@ pub struct Client {
 impl Client {
     /// A client at the main menu.
     pub fn new() -> Self {
+        Self::with_rules(super::RuleFiles::default())
+    }
+
+    /// Keep a snapshot for the lifetime of the client, including restarts.
+    pub fn with_rules(rule_files: super::RuleFiles) -> Self {
         Self {
+            rule_files,
+            rules_error: None,
             shell: Shell::new(),
             install: None,
             palettes: None,
@@ -1128,7 +1144,7 @@ impl Client {
             Done::Mounted(Ok(vfs)) => {
                 self.status = "Reading the rules and maps...".into();
                 self.busy = true;
-                self.job = Some(Job::Prepare(vfs));
+                self.job = Some(Job::Prepare(vfs, self.rule_files.clone()));
             }
             Done::Mounted(Err(e)) => {
                 crate::status::publish_mount(None);
@@ -1143,6 +1159,7 @@ impl Client {
                 }
                 match r {
                     Ok(i) => {
+                        self.rules_error = None;
                         self.status = format!("Install ready: {}.", i.summary);
                         self.reset_generator(&i);
                         let mut blind = i.setup.clone();
@@ -1188,8 +1205,12 @@ impl Client {
                         if s.strings.is_none() {
                             s.set_strings(self.install.as_ref().and_then(|i| i.strings.clone()));
                         }
-                        for p in &s.problems {
-                            log::info!("game load: {p}");
+                        if self.rule_files.is_empty() {
+                            for p in &s.problems {
+                                log::info!("game load: {p}");
+                            }
+                        } else if let Some(i) = &self.install {
+                            self.status = format!("Install ready: {}.", i.summary);
                         }
                         // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
                         self.palettes = Some(s.loaded.palettes.clone());
@@ -1224,13 +1245,18 @@ impl Client {
                     }
                     Err(e) => {
                         self.status = e.clone();
-                        log::warn!("the game did not start: {e}");
+                        if self.rule_files.is_empty() {
+                            log::warn!("the game did not start: {e}");
+                        }
                         // design: net (#512): a network game's load stays on the multiplayer screen also when its link went while the map loaded; the setup screen may have no skirmish to show
                         if net_start || self.net.is_some() {
                             self.net_leave();
                             self.net_status = (format!("The game did not start: {e}"), true);
                             self.shell.screen = Screen::Multiplayer;
                         } else {
+                            if !self.rule_files.is_empty() {
+                                self.rules_error = self.shell.setup.as_ref().map(|s| (s.map, e));
+                            }
                             self.shell.start_failed();
                         }
                     }
@@ -1387,10 +1413,12 @@ impl Client {
             return;
         };
         self.session = None;
+        self.rules_error = None;
         self.status = "Loading the map...".into();
         self.busy = true;
         self.job = Some(Job::Start {
             vfs,
+            rule_files: self.rule_files.clone(),
             file,
             lobby,
             offered: install.setup.countries.clone(),
@@ -4864,7 +4892,10 @@ pub(super) mod idle_loop_tests {
         c.fling = None;
 
         // Pending job wakes immediately.
-        c.job = Some(Job::Prepare(glasnost_vfs::Vfs::default()));
+        c.job = Some(Job::Prepare(
+            glasnost_vfs::Vfs::default(),
+            Default::default(),
+        ));
         assert!(c.needs_redraw());
         c.job = None;
 

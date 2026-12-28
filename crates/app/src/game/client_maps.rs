@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 
-use glasnost_ui::draw::DrawList;
+use glasnost_ui::draw::{DrawList, colour};
 use glasnost_ui::geom::{Point, Rect};
 use glasnost_ui::mapgen::GenHit;
 use glasnost_ui::mappick::{self, PreviewShow, Shown};
@@ -366,6 +366,7 @@ impl Client {
                 self.screen_scroll,
             )
         };
+        let map = setup.map;
         self.update_scroll_metrics(metrics);
         self.setup_focus.mark(&mut d, &t);
         if self.busy {
@@ -375,6 +376,19 @@ impl Client {
                 &self.status
             };
             busy_veil(&mut d, size, status);
+        } else if !self.generation.open
+            && !self.shell.picker.open
+            && let Some((at, reason)) = &self.rules_error
+            && *at == map
+        {
+            // Use the heading area and keep the map chooser available.
+            let w = (size.0 - safe.left - safe.right - 12).max(1);
+            let lines = glasnost_ui::font::wrap(reason, w);
+            for (n, line) in lines.iter().take(3).enumerate() {
+                let row = Rect::new(safe.left + 6, safe.top + n as i32 * 13, w, 13);
+                d.fill(row, colour::PANEL);
+                d.text_centred(row, line, colour::BAD);
+            }
         }
         self.setup_targets = t;
         d

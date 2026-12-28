@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: CC0-1.0
+// glasnost-synthetic: original example for the Glasnost rules format.
+{
+  "schema": 1,
+  "mode": "patch",
+  // Works with an installed game or the Free Pack. These are editable
+  // skirmish defaults. Set the range too so the default always fits.
+  "sim": {
+    "general": {
+      "economy": {
+        "min_money": 2000,
+        "max_money": 26000,
+        "money": 13500,
+        "money_increment": 500,
+        "crates": false,
+      },
+    },
+  },
+}

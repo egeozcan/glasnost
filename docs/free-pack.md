@@ -11,6 +11,8 @@ Writing the pack takes about three minutes on four cores. The repository holds t
 
 The hosted game ([web.md](web.md), "Hosted site") comes with the pack built in.
 
+Try [custom game rules](game/rules-files.md) to change a unit, give a new variant its own weapon, or play a mobile skirmish with a complete replacement ruleset.
+
 To try alternative vehicle and aircraft models, an animated sprite and sidebar icons on a locally generated pack, see [Optional art packs](art-packs.md). The example is a separate command and leaves the generated archives untouched.
 
 ## Provenance

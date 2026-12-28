@@ -31,8 +31,8 @@ pub struct Install<M = InstallMusic> {
     /// What the map picker knows of each offered map, in the order of
     /// `maps` (empty: nothing known).
     pub map_info: Vec<MapInfo>,
-    /// The base rules' hash (`sim_rules_hash`), which a network room's
-    /// members must share.
+    /// Base rules hash, including the selected file stack in custom games.
+    /// A network room's members must agree before selecting a map.
     pub rules_hash: String,
     /// The sound names of the base rules.
     pub names: SoundNames,
@@ -275,6 +275,15 @@ async fn databases<const N: usize>(vfs: &Vfs, names: [&str; N]) -> [Option<Docum
 /// Reads the install's menus data: the base rules resolved, the
 /// multiplayer maps with at least two start positions, and the samples.
 pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
+    prepare_with_rules(vfs, &super::RuleFiles::default()).await
+}
+
+/// Prepare the menu with the same rule files the match will use. Play
+/// fixes are still a lobby choice and take effect on the selected map.
+pub async fn prepare_with_rules(
+    vfs: &mut Vfs,
+    files: &super::RuleFiles,
+) -> Result<Install, String> {
     // spec: S-0015 claims 1 and 2, S-0005 claim 16 (the string table `ra2md.csf` is read once, when the program starts; one that cannot be resolved, or whose header fails claim 2's checks, stops the program from starting)
     let mut table = super::strings::read(vfs)
         .await
@@ -287,27 +296,53 @@ pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
         diagnostics: false,
         ..Default::default()
     };
-    // Drop the input files, documents and registries before resolving, and
-    // the resolved tree before scanning maps. Only the typed rules and hash
-    // are used to prepare the menus.
-    let glasnost_convert::Import {
-        tree, provenance, ..
-    } = glasnost_convert::import(vfs, &options).await;
+    let layers = glasnost_rules::layers::Layers::REFERENCE;
+    let opts = glasnost_rules::ResolveOptions {
+        render_rules_hash: false,
+    };
+    let (result, media) = if files.is_empty() {
+        // Preserve the usual menu's memory use. Release the raw install
+        // before resolution, and the resolved tree before scanning maps.
+        let glasnost_convert::Import {
+            tree, provenance, ..
+        } = glasnost_convert::import(vfs, &options).await;
+        (files.resolve((tree, provenance), layers, opts), None)
+    } else {
+        let mut import = glasnost_convert::import(vfs, &options).await;
+        (
+            files.resolve_import(&mut import, layers, opts, false),
+            Some(import),
+        )
+    };
     let glasnost_rules::Resolved {
-        ruleset,
+        mut ruleset,
         sim_rules_hash,
         ..
-    } = glasnost_rules::resolve_ruleset_with(
-        Some((tree, provenance)),
-        &[],
-        glasnost_rules::ResolveOptions {
-            render_rules_hash: false,
-        },
-    )
-    .map_err(|e| format!("the rules did not resolve: {e}"))?;
+    } = result.map_err(|e| format!("the rules did not resolve: {e}"))?;
     let setup = setup_rules(&ruleset, &SimRules::new(&ruleset, &sim_rules_hash));
     if setup.countries.len() < 2 {
         return Err("the rules offer fewer than two countries".into());
+    }
+    if let Some(import) = media {
+        let (min, max, _) = setup.money_range;
+        if min < 0
+            || !(min..=max).contains(&setup.money)
+            || ruleset
+                .sim
+                .general
+                .economy
+                .money_increment
+                .is_some_and(|step| step <= 0)
+        {
+            return Err("sim.general.economy needs 0 <= min_money <= money <= max_money and a positive money_increment".into());
+        }
+        let (min, max) = setup.units_range;
+        // A limit on custom setup inputs, independent of the importer's
+        // treatment of existing packs.
+        if min < 0 || max > 1024 || !(min..=max).contains(&setup.units) {
+            return Err("sim.general.economy needs 0 <= min_unit_count <= unit_count <= max_unit_count <= 1024".into());
+        }
+        files.attach_sound_names(&import, &mut ruleset)?;
     }
     let mut maps = Vec::new();
     let mut map_hashes = Vec::new();
@@ -351,7 +386,12 @@ pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
     // spec: S-0111 claim 19a (with quirks.art_cache_never_invalidated on, the cursor palette is read once when the program starts, before any game)
     let cursor_palette = super::session::CursorPaletteKeep::at_program_start(vfs).await;
     let summary = format!(
-        "{} maps, {} countries, {} samples, {} music tracks",
+        "{}{} maps, {} countries, {} samples, {} music tracks",
+        if files.is_empty() {
+            ""
+        } else {
+            "custom rules, "
+        },
         maps.len(),
         setup.countries.len(),
         report.samples,
@@ -362,7 +402,7 @@ pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
         maps,
         map_hashes,
         map_info,
-        rules_hash: sim_rules_hash,
+        rules_hash: files.lobby_hash(sim_rules_hash),
         names,
         sounds,
         speech,

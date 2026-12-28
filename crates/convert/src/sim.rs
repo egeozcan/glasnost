@@ -137,7 +137,7 @@ const MOVEMENT_ZONES: [(&str, &str); 13] = [
 
 /// Behaviour sections (S-0215 Import mapping) and our snake-case names.
 // spec: S-0215 Import mapping (behaviour property sections)
-const BEHAVIOURS: [(&str, &str); 32] = [
+pub(crate) const BEHAVIOURS: [(&str, &str); 32] = [
     ("ambush", "Ambush"),
     ("area_guard", "Area Guard"),
     ("attack", "Attack"),

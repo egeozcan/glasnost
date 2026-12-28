@@ -1100,6 +1100,7 @@ impl Client {
         };
         let job = Job::Start {
             vfs,
+            rule_files: self.rule_files.clone(),
             file: install.maps[index].0.file.into(),
             lobby,
             offered: install.setup.countries.clone(),

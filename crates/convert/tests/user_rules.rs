@@ -1,0 +1,445 @@
+//! Player-defined rules on synthetic registrations (spec: S-0004),
+//! a map override (spec: S-0006) and a single weapon (spec: S-0308).
+use glasnost_convert::inputs::{InputFile, Inputs};
+use glasnost_convert::user_rules::{MAX_BYTES, MAX_FILES, RuleFiles};
+use glasnost_convert::{Import, convert};
+use glasnost_rules::layers::Layers;
+use glasnost_rules::{Resolved, jsonc};
+
+fn base() -> Import {
+    let source = |text: &str| {
+        Some(InputFile {
+            name: "invented.ini".into(),
+            origin: "synthetic".into(),
+            bytes: text.as_bytes().to_vec(),
+        })
+    };
+    convert(
+        &Inputs {
+            base: source(
+                "[InfantryTypes]\n0=Scout\n1=Pilot\n[Scout]\nCost=221\nSight=7\nPrimary=Beam\nVoiceMove=Hop\n[Pilot]\nCost=773\n[Beam]\nDamage=17\n",
+            ),
+            map: source("[Scout]\nCost=432\n"),
+            ..Default::default()
+        },
+        &Default::default(),
+    )
+}
+
+fn files(texts: &[&str]) -> Result<RuleFiles, String> {
+    let mut files = RuleFiles::default();
+    for (i, text) in texts.iter().enumerate() {
+        files.push(&format!("private/file{i}.jsonc"), text.to_string())?;
+    }
+    Ok(files)
+}
+
+fn apply(texts: &[&str]) -> Result<Resolved, String> {
+    files(texts)?.resolve_import(&mut base(), Layers::PLAY_FIXES, Default::default(), true)
+}
+
+const CHANGE: &str = r#"{
+    // One edit wins over the map.
+    "schema": 1, "mode": "patch",
+    "sim": {"infantry": {"Scout": {"cost": 333, "veteran_abilities": ["faster"],},},},
+    "globals": {"quirks": {"deadlock_no_yield": true}},
+}"#;
+const DISABLE: &str = r#"{
+    "schema":1,"mode":"patch",
+    "sim":{"infantry":{"Scout":{"primary":null,"veteran_abilities":[]}}},
+    "globals":{"quirks":{"deadlock_no_yield":false}}
+}"#;
+const EXTEND: &str = r#"{
+    "schema":1,"mode":"patch",
+    "sim":{
+        "infantry":{"Zed":{"$copy":"Scout","primary":"Aardvark"},"Ada":{"$copy":"Pilot"}},
+        "weapons":{"Aardvark":{"$copy":"Beam","damage":67},"New":{"$new":true,"range":"2.75"}}
+    }
+}"#;
+const REPLACE: &str = r#"{
+    "schema":1,"mode":"replace",
+    "sim":{
+        "countries":{"East":{"econ":{"multiplay":true}},"West":{"econ":{"multiplay":true}}},
+        "infantry":{"Only":{"$art":"Pilot","cost":89}}
+    }
+}"#;
+
+#[test]
+fn no_selection_is_identical_and_ordered_edits_reach_the_real_tables() {
+    let import = base();
+    let original = glasnost_rules::resolve_ruleset(
+        Some((import.tree, import.provenance)),
+        &Layers::PLAY_FIXES.sources(),
+    )
+    .unwrap();
+    let untouched = apply(&[]).unwrap();
+    assert_eq!(original.sim_rules_hash, untouched.sim_rules_hash);
+    assert_eq!(original.ruleset, untouched.ruleset);
+    assert_eq!(untouched.ruleset.sim.infantry["Scout"].cost, Some(432));
+    assert!(!untouched.ruleset.globals.quirks.deadlock_no_yield);
+    let first = apply(&[CHANGE]).unwrap();
+    assert!(first.ruleset.globals.quirks.deadlock_no_yield);
+    let modified = apply(&[CHANGE, DISABLE]).unwrap();
+    assert_ne!(modified.sim_rules_hash, first.sim_rules_hash);
+    let scout = &modified.ruleset.sim.infantry["Scout"];
+    assert_eq!(scout.cost, Some(333));
+    assert_eq!(scout.sight, Some(7));
+    assert!(scout.veteran_abilities.is_empty());
+    assert_eq!(scout.primary, None);
+    assert_eq!(
+        modified.ruleset.sim.infantry["Pilot"],
+        original.ruleset.sim.infantry["Pilot"]
+    );
+    assert!(!modified.ruleset.globals.quirks.deadlock_no_yield);
+    let rearm = r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"primary":"Beam"}}}}"#;
+    let restored = apply(&[CHANGE, DISABLE, rearm]).unwrap();
+    assert_eq!(
+        restored.ruleset.sim.infantry["Scout"].primary.as_deref(),
+        Some("Beam")
+    );
+    let path = ["sim", "infantry", "Scout", "primary"].map(str::to_owned);
+    assert_eq!(
+        restored.provenance.get(&path).last().unwrap().file,
+        "file2.jsonc"
+    );
+}
+
+#[test]
+fn replace_discards_all_previous_values_registration_and_history() {
+    let r = apply(&[CHANGE, EXTEND, REPLACE]).unwrap();
+    assert_eq!(r.sim_rules_hash, apply(&[REPLACE]).unwrap().sim_rules_hash);
+    assert!(r.ruleset.globals.quirks.deadlock_no_yield);
+    assert_eq!(r.ruleset.registries["infantry"], ["Only"]);
+    assert_eq!(r.ruleset.registries["countries"], ["East", "West"]);
+    assert!(r.ruleset.sim.weapons.is_empty());
+    assert!(r.ruleset.import.is_none());
+    assert!(r.ruleset.ini_globals.is_empty());
+    assert!(
+        r.provenance
+            .get(&["sim", "infantry", "Scout", "cost"].map(str::to_owned))
+            .is_empty()
+    );
+    let after = r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Only":{"sight":19}}}}"#;
+    let r = apply(&[CHANGE, REPLACE, after]).unwrap();
+    assert_eq!(r.ruleset.sim.infantry["Only"].cost, Some(89));
+    assert_eq!(r.ruleset.sim.infantry["Only"].sight, Some(19));
+}
+
+#[test]
+fn copies_append_in_source_order_and_keep_their_media_through_export() {
+    let f = files(&[CHANGE, EXTEND, r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"cost":24},"Next":{"$copy":"Zed"}}}}"#]).unwrap();
+    let mut import = base();
+    let r = f
+        .resolve_import(&mut import, Layers::REFERENCE, Default::default(), false)
+        .unwrap();
+    assert_eq!(
+        r.ruleset.registries["infantry"],
+        ["Scout", "Pilot", "Zed", "Ada", "Next"]
+    );
+    assert_eq!(r.ruleset.sim.infantry["Next"].cost, Some(333));
+    assert_eq!(
+        r.ruleset.sim.infantry["Next"].primary.as_deref(),
+        Some("Aardvark")
+    );
+    assert_eq!(r.ruleset.sim.weapons["Beam"].damage, Some(17));
+    assert_eq!(r.ruleset.sim.weapons["Aardvark"].damage, Some(67));
+    assert_eq!(
+        r.ruleset.sim.weapons["New"].range.as_ref().unwrap().0,
+        "2.75"
+    );
+    let text = f.export(&r);
+    assert!(!text.contains("invented.ini"));
+    assert!(!text.contains("$copy"));
+    let again = files(&[&text]).unwrap();
+    let mut other = base();
+    let mut loaded = again
+        .resolve_import(&mut other, Layers::PLAY_FIXES, Default::default(), false)
+        .unwrap();
+    assert_eq!(
+        r.ruleset.registries["infantry"],
+        loaded.ruleset.registries["infantry"]
+    );
+    assert_eq!(r.ruleset.sim.infantry, loaded.ruleset.sim.infantry);
+    assert_eq!(r.ruleset.sim.weapons, loaded.ruleset.sim.weapons);
+    again
+        .attach_sound_names(&other, &mut loaded.ruleset)
+        .unwrap();
+    assert_eq!(
+        loaded.ruleset.types["infantry"]["Next"].ini["VoiceMove"],
+        "Hop"
+    );
+    assert_eq!(again.export(&loaded), text);
+}
+
+#[test]
+fn a_new_weapon_without_pack_media_can_be_copied_and_reloaded() {
+    let change = r#"{"schema":1,"mode":"patch","sim":{
+        "weapons":{"Second":{"$copy":"New","damage":22},"New":{"damage":11}},
+        "infantry":{"Pilot":{"primary":"Second"}}
+    }}"#;
+    let f = files(&[EXTEND, change]).unwrap();
+    let r = f
+        .resolve_import(&mut base(), Layers::REFERENCE, Default::default(), false)
+        .unwrap();
+    let data = &r.ruleset.sim;
+    assert_eq!(data.weapons["Second"].range, data.weapons["New"].range);
+    assert_eq!(data.weapons["New"].damage, Some(11));
+    assert_eq!(data.weapons["Second"].damage, Some(22));
+    let reload = apply(&[&f.export(&r)]).unwrap();
+    assert_eq!(reload.ruleset.sim.weapons, data.weapons);
+    assert_eq!(
+        reload.ruleset.sim.infantry["Pilot"].primary.as_deref(),
+        Some("Second")
+    );
+    let e = apply(&[DISABLE, DISABLE]).unwrap_err();
+    assert!(
+        e.contains("cannot remove absent") && e.contains("primary"),
+        "{e}"
+    );
+}
+
+#[test]
+fn reject_invalid_and_ineffective_edits_without_falling_back() {
+    for (bad, expected) in [
+        ("[]", "rules object"),
+        (r#"{"schema":2,"mode":"patch"}"#, "schema 1"),
+        (r#"{"schema":1,"mode":"guess"}"#, "mode"),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{},"sim":{}}"#,
+            "duplicate",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"cost":2.5}}}}"#,
+            "decimal",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"cost":"cheap"}}}}"#,
+            "integer",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"primray":null}}}}"#,
+            "primray",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"primray":"Beam"}}}}"#,
+            "primray",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"primary":"Typo"}}}}"#,
+            "unknown weapon",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":null}}}"#,
+            "individual fields",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Typo":{"cost":1}}}}"#,
+            "unknown ID",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"scout":{"$copy":"Scout"}}}}"#,
+            "already registered",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"New":{"$copy":"Missing"}}}}"#,
+            "source",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"New":{"$new":true,"$copy":"Scout"}}}}"#,
+            "only once",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"New":{"$new":true,"$art":"Wrong"}}}}"#,
+            "pack type",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"weapons":{"Beam":{"projectile":"Wrong"}}}}"#,
+            "projectile",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"weapons":{"Bolt":{"$new":true,"$art":"Wrong"}}}}"#,
+            "pack type",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"weapons":{"Beam":{"warhead":"Wrong"}}}}"#,
+            "warhead",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","globals":{"quirks":{"invented":true}}}"#,
+            "invented",
+        ),
+        (r#"{"schema":1,"mode":"patch","types":{}}"#, "section"),
+    ] {
+        let err = apply(&[bad]).unwrap_err();
+        assert!(
+            err.contains("file0.jsonc") && !err.contains("private") && err.contains(expected),
+            "{bad}: {err}"
+        );
+    }
+}
+
+#[test]
+fn lobby_fingerprints_are_local_path_independent_and_cover_map_only_effects() {
+    let f = files(&[CHANGE]).unwrap();
+    let mut other = RuleFiles::default();
+    let pretty = jsonc::write(&jsonc::parse(CHANGE).unwrap());
+    other.push("different.jsonc", pretty).unwrap();
+    assert_eq!(f.lobby_hash("x".into()), other.lobby_hash("x".into()));
+    assert_ne!(
+        f.lobby_hash("x".into()),
+        files(&[DISABLE]).unwrap().lobby_hash("x".into())
+    );
+    assert_eq!(files(&[]).unwrap().lobby_hash("x".into()), "x");
+    assert_eq!(
+        files(&[CHANGE, REPLACE]).unwrap().lobby_hash("x".into()),
+        files(&[REPLACE]).unwrap().lobby_hash("x".into())
+    );
+}
+
+#[test]
+fn selected_bytes_and_number_of_files_are_bounded() {
+    let mut f = RuleFiles::default();
+    assert!(f.push("big", " ".repeat(MAX_BYTES + 1)).is_err());
+    let deep = format!("{}0{}", "[".repeat(33), "]".repeat(33));
+    assert!(f.push("deep", deep).unwrap_err().contains("nesting"));
+    let long = format!(r#"{{"sides":[{{"{}":1}}]}}"#, "x".repeat(256));
+    assert!(f.push("key", long).unwrap_err().contains("255 bytes"));
+    let many = format!(
+        r#"{{"schema":1,"mode":"patch","sides":[{}]}}"#,
+        "0,".repeat(250_001)
+    );
+    assert!(
+        f.push("wide", many)
+            .unwrap_err()
+            .contains("too many JSON values")
+    );
+    let aliases = (0..1025)
+        .map(|i| format!(r#""a{i}":{{"$copy":"Scout"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let variants = format!(r#"{{"schema":1,"mode":"patch","sim":{{"infantry":{{{aliases}}}}}}}"#);
+    assert!(
+        f.push("copies", variants)
+            .unwrap_err()
+            .contains("aliased records")
+    );
+    assert!(f.is_empty());
+    for _ in 0..MAX_FILES {
+        f.push("patch", CHANGE.into()).unwrap();
+    }
+    assert!(f.push("another", CHANGE.into()).is_err());
+}
+
+/// spec: S-0004, S-0005, S-0006, S-0009, S-0308. These bytes are
+/// invented. Exercise the normal YR archive search, conversion of a
+/// numbered loadout, and a mode and map that override the same unit.
+#[test]
+fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
+    use glasnost_convert::game::{LoadOptions, load_with_rules};
+    use glasnost_fmt::mix::{MixWriter, WriteLayout, id_hash};
+    use glasnost_vfs::{MemSource, PickedFile, Vfs};
+    use pollster::block_on;
+    use std::rc::Rc;
+
+    const ORIGINAL: &str = "[Sides]\nDuo=East,West\n[Countries]\n0=East\n1=West\n[East]\nSide=Duo\n[West]\nSide=Duo\n[InfantryTypes]\n1=Scout\n2=Pilot\n\
+        [Scout]\nCost=221\nSight=7\nPrimary=Beam\nElitePrimary=Bright\n[Beam]\nDamage=17\n\
+        [VehicleTypes]\n1=Cart\n[Cart]\nTurretCount=2\nWeaponCount=2\nWeapon1=Torch\nWeapon2=Beam\n\
+        [OverlayTypes]\n0=Stripe\n1=Arrow\n\
+        [ParticleSystems]\n0=Mist\n[Mist]\nLifetime=8\n";
+    const MAP: &str =
+        "[Map]\nTheater=TEMPERATE\nSize=0,0,9,9\nLocalSize=0,0,9,9\n[Scout]\nCost=432\n";
+    let mut members = vec![
+        (
+            id_hash("sidec01.mix"),
+            MixWriter {
+                layout: WriteLayout::Plain,
+                files: vec![(id_hash("demo.dat"), vec![1])],
+            }
+            .write(),
+        ),
+        (id_hash("rulesmd.ini"), ORIGINAL.as_bytes().to_vec()),
+        (
+            id_hash("mpmodesmd.ini"),
+            b"[Battle]\n1=Mode,Tip,dawn.ini,Open\n".to_vec(),
+        ),
+        (
+            id_hash("dawn.ini"),
+            b"[Scout]\nCost=399\nSight=11\n".to_vec(),
+        ),
+    ];
+    for name in glasnost_convert::inputs::REQUIRED_DATABASES {
+        members.push((id_hash(name), b"[Invented]\nA=1\n".to_vec()));
+    }
+    members.sort_by_key(|e| e.0);
+    let bytes = MixWriter {
+        layout: WriteLayout::Plain,
+        files: members,
+    }
+    .write();
+    let mut vfs = Vfs::default();
+    block_on(vfs.mount_install(vec![PickedFile {
+        path: "ra2md.mix".into(),
+        source: Rc::new(MemSource(bytes)),
+    }]));
+    block_on(vfs.mount_startup(Default::default()));
+    let mut load = |selection: &RuleFiles| {
+        let game = block_on(load_with_rules(
+            &mut vfs,
+            MAP.as_bytes().to_vec(),
+            "synthetic".into(),
+            Layers::PLAY_FIXES,
+            LoadOptions::for_play(),
+            selection,
+        ));
+        assert!(
+            game.inputs.import.errors.is_empty(),
+            "{:?}",
+            game.inputs.import.errors
+        );
+        game.inputs.resolved.unwrap()
+    };
+    let original = load(&RuleFiles::default());
+    let scout = &original.ruleset.sim.infantry["Scout"];
+    assert_eq!((scout.cost, scout.sight), (Some(432), Some(11)));
+    let edited = files(&[CHANGE, DISABLE, EXTEND]).unwrap();
+    let changed = load(&edited);
+    let scout = &changed.ruleset.sim.infantry["Scout"];
+    assert_eq!((scout.cost, scout.sight), (Some(333), Some(11)));
+    assert_eq!(scout.primary, None);
+    assert_eq!(scout.elite_primary.as_deref(), Some("Bright"));
+    assert_eq!(
+        changed.ruleset.sim.vehicles["Cart"].combat.weapon_slots,
+        Some(vec!["Torch".into(), "Beam".into()])
+    );
+    assert_eq!(
+        changed.ruleset.sim.infantry["Zed"].primary.as_deref(),
+        Some("Aardvark")
+    );
+    assert_eq!(changed.ruleset.registries["overlays"], ["Stripe", "Arrow"]);
+    // spec: S-0004 claim 2, S-0006 claim 5. An omitted emitted
+    // particle can give the import a registered empty name.
+    assert!(
+        changed.ruleset.registries["particles"]
+            .iter()
+            .any(String::is_empty)
+    );
+    let snapshot = edited.export(&changed);
+    let reload = load(&files(&[&snapshot]).unwrap());
+    assert_eq!(reload.ruleset.registries["overlays"], ["Stripe", "Arrow"]);
+    assert_eq!(reload.ruleset.sim.weapons, changed.ruleset.sim.weapons);
+    assert_eq!(reload.ruleset.sim.particles, changed.ruleset.sim.particles);
+    assert_eq!(reload.ruleset.sim.infantry, changed.ruleset.sim.infantry);
+    let replaced = load(&files(&[EXTEND, REPLACE]).unwrap());
+    assert_eq!(replaced.ruleset.registries["infantry"], ["Only"]);
+    assert!(replaced.ruleset.sim.weapons.is_empty());
+    assert_eq!(
+        load(&RuleFiles::default()).sim_rules_hash,
+        original.sim_rules_hash
+    );
+    assert_eq!(
+        block_on(glasnost_convert::inputs::read(&vfs, "rulesmd.ini"))
+            .unwrap()
+            .bytes,
+        ORIGINAL.as_bytes()
+    );
+}

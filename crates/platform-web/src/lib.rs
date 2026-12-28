@@ -55,6 +55,9 @@ mod tests {
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "start"))]
+mod rules;
+
+#[cfg(all(target_arch = "wasm32", feature = "start"))]
 mod web {
     #[cfg(feature = "viewer")]
     use glasnost_app::ViewerOptions;
@@ -100,8 +103,13 @@ mod web {
             },
             None => None,
         };
+        let rules = param("rules");
+        if !rules.is_empty() && (rules != "pick" || mode != "game" || bench.is_some()) {
+            Status::Error("Use ?rules=pick in game mode without a benchmark.".into()).publish();
+            return;
+        }
         let result = if mode == "game" {
-            glasnost_app::run_game(GameOptions {
+            let options = GameOptions {
                 backend,
                 game_dir: None,
                 exit_after_frames: None,
@@ -120,9 +128,15 @@ mod web {
                 probe: param("probe") == "1",
                 // design: #439 (dummy mode from the setup screen only on the web)
                 dummy: false,
+                rule_files: Default::default(),
                 lua_ai: None,
                 lua_map: None,
-            })
+            };
+            if rules == "pick" {
+                wasm_bindgen_futures::spawn_local(crate::rules::launch(options));
+                return;
+            }
+            glasnost_app::run_game(options)
         } else if mode == "viewer" {
             #[cfg(feature = "viewer")]
             {
