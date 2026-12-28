@@ -142,6 +142,7 @@ fn played() -> (Play, Bundle) {
 fn local_lua_path_report_requires_the_explicit_matching_file() {
     use glasnost_ai::lua::{self, Program};
     use glasnost_sim::world::AiSeat;
+    use sha2::{Digest, Sha256};
     let mut setup = fixture::setup(7);
     setup.ai = vec![
         AiSeat {
@@ -163,11 +164,18 @@ fn local_lua_path_report_requires_the_explicit_matching_file() {
         .unwrap();
     let mut p = Play::new(game, None);
     step(&mut p, 60);
-    let b = p.capture.bundle(&p.game, false, Look::default()).unwrap();
+    let mut b = p.capture.bundle(&p.game, false, Look::default()).unwrap();
+    // The snapshot binds the actual program. The report's setup must
+    // stay independent of the bundled opponent in either build.
+    let setup = postcard::to_allocvec(&p.game.replay().setup).unwrap();
+    assert_eq!(
+        b.setup_hash,
+        glasnost_net::sim::hex(&Sha256::digest(setup).into())
+    );
     let inputs = Inputs::synthetic(&b.rules_hash).unwrap();
     assert!(path_report::analyse(&b, &inputs, &Options::default()).is_err());
     let path = std::env::temp_dir().join(format!("glasnost-path-ai-{}.lua", std::process::id()));
-    let opts = path_report::parse(&[
+    let mut opts = path_report::parse(&[
         "game.gpath".into(),
         "--lua-ai".into(),
         path.to_str().unwrap().into(),
@@ -177,6 +185,12 @@ fn local_lua_path_report_requires_the_explicit_matching_file() {
     assert!(path_report::analyse(&b, &inputs, &opts).is_err());
     std::fs::write(&path, text).unwrap();
     assert!(path_report::analyse(&b, &inputs, &opts).unwrap().reproduced);
+    b.build.push_str("-other");
+    assert!(path_report::analyse(&b, &inputs, &opts).is_err());
+    opts.any_build = true;
+    assert!(path_report::analyse(&b, &inputs, &opts).unwrap().reproduced);
+    std::fs::write(&path, "memory.turn = 0").unwrap();
+    assert!(path_report::analyse(&b, &inputs, &opts).is_err());
     std::fs::remove_file(path).unwrap();
 }
 

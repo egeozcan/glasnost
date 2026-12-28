@@ -232,16 +232,25 @@ mod tests {
         use crate::session::Config;
         use crate::start::{Field, Params, StartInfo};
         use glasnost_ai::{fixture, lua};
-        use glasnost_sim::world::{AiDifficulty, AiSeat};
+        use glasnost_sim::world::{AiDifficulty, AiSeat, GameSetup};
         use sha2::{Digest, Sha256};
 
         let mut setup = fixture::setup(5);
         setup.skirmish.network = true;
         setup.houses[0].ai = false;
+        let info_for = |s: &GameSetup| {
+            StartInfo::new(
+                "test",
+                &fixture::rules().hash,
+                "fixture",
+                s,
+                Params::default(),
+            )
+        };
         // Existing seats still use the original setup bytes alone.
         let plain = postcard::to_allocvec(&setup).unwrap();
         assert_eq!(
-            crate::start::setup_hash(&setup),
+            info_for(&setup).setup_hash,
             hex(&Sha256::digest(plain).into())
         );
         setup.ai = vec![
@@ -261,13 +270,7 @@ mod tests {
             )
             .unwrap()
         };
-        let info = StartInfo::new(
-            "test",
-            &fixture::rules().hash,
-            "fixture",
-            &setup,
-            Params::default(),
-        );
+        let info = info_for(&setup);
         let fingerprint = |program: &lua::Program| {
             let mut bytes = postcard::to_allocvec(&setup).unwrap();
             bytes.extend_from_slice(program.digest());

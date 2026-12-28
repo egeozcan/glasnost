@@ -160,8 +160,10 @@ rules hash is unchanged. The loader rejects a different strategy or a replay wit
 a different preview summary before running a decision.
 
 For a pathing report from a custom match, supply the strategy explicitly with
-`glasnost-headless path-report FILE --lua-ai my-bot.lua`. The report includes
-the program identity, even when captured before the first tick.
+`glasnost-headless path-report FILE --lua-ai my-bot.lua`. The snapshot includes
+the program identity, even when captured before the first tick. With `--any-build`,
+the tool still checks your file and API version. A change to the bundled Tide alone
+does not invalidate a report from a custom strategy.
 
 Engine hosts can call `Game::set_lua_program` before the first local skirmish tick,
 then supply the same `Program` to `Game::load_with_lua` and
