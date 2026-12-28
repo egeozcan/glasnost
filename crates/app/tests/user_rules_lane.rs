@@ -23,9 +23,11 @@ const SETUP: &str = include_str!("../../../data/synthetic/user-rules/setup.jsonc
 const PATCH: &str = include_str!("../../../data/synthetic/user-rules/free-pack.jsonc");
 const DUEL: &str = include_str!("../../../data/synthetic/user-rules/duel.jsonc");
 
+// Keep the job and map import futures off the test thread's stack. Both
+// hold large intermediate values during a debug build of the loader.
 fn run(c: &mut Client) {
     while let Some(job) = c.job.take() {
-        c.done(block_on(run_job(job)));
+        c.done(block_on(Box::pin(run_job(job))));
     }
 }
 
@@ -85,14 +87,14 @@ fn installed_rules_export_reload_and_patch() {
     let vfs = c.vfs.as_mut().unwrap();
     let load = |vfs: &mut glasnost_vfs::Vfs, files: &RuleFiles| {
         let bytes = block_on(vfs.read(&map)).unwrap();
-        let inputs = block_on(load_with_rules(
+        let inputs = block_on(Box::pin(load_with_rules(
             vfs,
             bytes,
             "local".into(),
             Layers::PLAY_FIXES,
             LoadOptions::for_play(),
             files,
-        ))
+        )))
         .inputs;
         let r = inputs
             .resolved

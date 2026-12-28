@@ -168,11 +168,19 @@ fn press_room(c: &mut Client, hit: SetupHit) {
 /// The start job a client hands out, run on the synthetic data: the game
 /// of the room's setup on the synthetic map, played from the slot.
 fn run_start(c: &mut Client) {
-    // Rules tests mount actual synthetic archives and use the real
-    // network start job, including the files supplied by net_begin.
+    if c.job.is_none() {
+        return;
+    }
+    // Rules tests mount synthetic archives. Run their jobs on the desktop
+    // loader: debug map builders can exceed a test thread's stack.
     if !c.rule_files.is_empty() {
-        while let Some(job) = c.job.take() {
-            c.done(pollster::block_on(run_job(job)));
+        let (mut loader, rx) = crate::game::native_jobs::tests::loader();
+        while c.job.is_some() {
+            loader.dispatch(c);
+            let finished = rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("loader job");
+            loader.finish(c, finished);
         }
         return;
     }
