@@ -1,10 +1,10 @@
-//! The sidebar icons: small film posters of every unit, building and power.
+//! The sidebar uses original illustrations from `cameos/`. The pack
+//! adds the names and fits a shared palette to the finished icons.
 //!
-//! In the field a unit is a miniature seen from above. Here it is the star:
-//! a perspective camera close to the ground, a warm key light and a cool rim,
-//! mirrored skies in the metal, weather and explosions behind. The pictures
-//! are traced in linear light, developed like film, and reduced to a palette
-//! of their own that is fitted to all of them together.
+//! The larger, captionless posters for the website are still ray-traced
+//! from the models and portraits at their own resolution.
+
+mod sheets;
 
 use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
@@ -24,8 +24,6 @@ use crate::units;
 pub const W: i32 = 60;
 /// The height of an icon.
 pub const H: i32 = 48;
-/// Rays per pixel along each side.
-const RAYS: i32 = 4;
 
 /// The sky behind a subject.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1402,281 +1400,6 @@ impl Stage<'_> {
     }
 }
 
-/// Traces a picture in linear light.
-fn film(star: &Star, shot: &Shot, caption_top: i32) -> (Vec<Rgb>, Vec<f32>) {
-    let air = shot.sky.air();
-    let (lo, hi) = star
-        .model
-        .bounds()
-        .unwrap_or((V(-0.5, -0.5, 0.0), V(0.5, 0.5, 1.0)));
-    let face = shot.framing == Framing::Portrait;
-    let vehicle = shot.framing == Framing::Vehicle;
-    let (span, mid) = if face {
-        (2.6, V(0.05, 0.0, -0.30))
-    } else {
-        ((hi - lo).len() * 0.62, (lo + hi).times(0.5))
-    };
-    // Models face x; the camera stands ahead of them and to one side.
-    let (sb, cb) = shot.bearing.sin_cos();
-    let (sh, ch) = shot.height.sin_cos();
-    let back = V(cb * ch, sb * ch, sh);
-    let eye = mid + back.times(if face { 5.4 } else { shot.off * span });
-    let ahead = back.times(-1.0);
-    // The axes of the models are left-handed, like the map's.
-    let right = V(0.0, 0.0, 1.0).cross(ahead).unit();
-    let up = ahead.cross(right).unit();
-    // What the tilted film calls right and up.
-    let (sr, cr) = shot.roll.sin_cos();
-    let (right, up) = (
-        right.times(cr) + up.times(sr),
-        up.times(cr) - right.times(sr),
-    );
-    let toward =
-        |r: f32, u: f32, b: f32| (right.times(r) + V(0.0, 0.0, u) + V(cb, sb, 0.0).times(b)).unit();
-    let fires = shot
-        .blasts
-        .iter()
-        .filter(|b| b.3 < 0.7)
-        .map(|&(x, y, r, age)| {
-            let way = toward(1.6 * (x - 0.62), 0.9 * (0.45 - y), -0.35);
-            (way, (6.0 * r * (1.0 - age)).min(1.6))
-        })
-        .collect();
-    let stage = Stage {
-        star,
-        fires,
-        balls: star.model.balls(),
-        lamps: star.model.lamps(),
-        shot,
-        air,
-        key: toward(-0.72, 0.62, 0.62),
-        rim: toward(0.80, 0.42, -0.62),
-        ahead,
-        right,
-        eye,
-        ground: lo.2.max(if star.flesh.is_none() { 0.0 } else { lo.2 }),
-        span,
-    };
-    // Fit the subject's outline into the frame by shifting the film.
-    let (mut zoom, mut ox, mut oy) = (0.0245, 0.0, 0.0);
-    if face {
-        zoom = if star.flesh.is_some() { 0.0086 } else { 0.0098 } / shot.tight;
-    } else {
-        // Discard the thinnest extremities by area. Keep more of a
-        // vehicle's silhouette so that even a narrow barrel reads.
-        let crop = if vehicle { 0 } else { 22 };
-        let (mut across, mut down) = ([0u32; 120], [0u32; 120]);
-        let grid = 0.030 / shot.off;
-        for y in -60..60 {
-            for x in -60..60 {
-                let (x, y) = (x as f32, y as f32);
-                // Each sample represents the square around it. Survey its
-                // centre so that a narrow tip keeps the same margin on
-                // the left and right of the finished icon.
-                let d = ahead + right.times((x + 0.5) * grid) - up.times((y + 0.5) * grid);
-                let d = d.unit();
-                if let Some((t, _, _)) = stage.meet(eye, d)
-                    && shot.focus.is_none_or(|(a, b)| {
-                        let p = eye + d.times(t);
-                        (a.0..b.0).contains(&p.0)
-                            && (a.1..b.1).contains(&p.1)
-                            && (a.2..b.2).contains(&p.2)
-                    })
-                {
-                    across[(x + 60.0) as usize] += 1;
-                    down[(y + 60.0) as usize] += 1;
-                }
-            }
-        }
-        let ends = |n: &[u32; 120]| {
-            let all: u32 = n.iter().sum();
-            let edge = |back: bool| {
-                let mut sum = 0;
-                let mut way = (0..120).map(|k| if back { 119 - k } else { k });
-                way.find(|&k| {
-                    sum += n[k];
-                    sum * 1000 > all * crop
-                })
-                .unwrap_or(60)
-            };
-            let (a, b) = (edge(false), edge(true));
-            (a as f32 - 60.0, b as f32 - 59.0)
-        };
-        let ((x0, x1), (y0, y1)) = (ends(&across), ends(&down));
-        if x1 > x0 {
-            // Reserve both lines when the name wraps. The first and last
-            // columns of the picture belong to the bevel.
-            let room = (caption_top - 3) as f32;
-            let k = ((x1 - x0) / (W - 4) as f32).max((y1 - y0) / room);
-            zoom = grid * k / shot.tight;
-            ox = (x0 + x1) / 2.0 * grid;
-            let centre = room / 2.0 + if vehicle { 2.0 } else { 1.0 };
-            oy = (y0 + y1) / 2.0 * grid - zoom * (centre - H as f32 / 2.0);
-        }
-    }
-    // A land vehicle crests a ridge. The ground falls away behind it,
-    // leaving a strip of sky even when we look down into a hopper.
-    let rise = if vehicle && shot.floor == Floor::Earth {
-        0.75 * shot.height.max(0.0)
-    } else {
-        0.0
-    };
-    // The subject and what lies behind it, each with its share of the rays.
-    let mut star = vec![([0.0f32; 3], 0.0f32); (W * H) as usize];
-    let mut far = star.clone();
-    for py in 0..H {
-        for px in 0..W {
-            let i = (py * W + px) as usize;
-            for k in 0..RAYS * RAYS {
-                let spin = noise(px * 8 + k, py, 33);
-                let jx = (k % RAYS) as f32 + noise(px * 8 + k, py, 31);
-                let jy = (k / RAYS) as f32 + noise(px * 8 + k, py, 32);
-                let x = px as f32 + jx / RAYS as f32;
-                let y = py as f32 + jy / RAYS as f32;
-                let (u, v) = (x / H as f32, y / H as f32);
-                let d = (ahead
-                    + right.times(ox + (x - 30.0) * zoom)
-                    + up.times(-oy - (y - 24.0) * zoom))
-                .unit();
-                let (az, el) = stage.angles(d);
-                // The way to the ground, which hides what lies under it.
-                let low = if shot.floor != Floor::None && d.2 < -0.004 {
-                    (stage.ground - eye.2) / d.2
-                } else {
-                    f32::MAX
-                };
-                match stage.meet(eye, d) {
-                    Some((t, n, m)) if t < low => {
-                        let n = if n.dot(d) > 0.0 { n.times(-1.0) } else { n };
-                        let c = stage.shade(eye + d.times(t), n, m, d, spin);
-                        star[i].0 = plus(star[i].0, c, 1.0);
-                        star[i].1 += 1.0;
-                    }
-                    _ if low < f32::MAX && el + rise < -0.004 => {
-                        far[i].0 = plus(far[i].0, stage.floor(d, low, spin), 1.0);
-                        far[i].1 += 1.0;
-                    }
-                    // A long lens spreads the sky less than the frame needs, and
-                    // what flies has sky below it too.
-                    _ => {
-                        let (k, lift) = if face {
-                            (1.35, 0.22)
-                        } else if vehicle && shot.floor == Floor::None {
-                            (1.22, 0.28 + 1.22 * shot.height)
-                        } else if shot.floor == Floor::None {
-                            (
-                                1.0,
-                                0.16 - shot.height.min(0.0) + 0.35 * shot.height.max(0.0),
-                            )
-                        } else if vehicle {
-                            (1.42, rise * 1.42)
-                        } else {
-                            (1.0, 0.0)
-                        };
-                        let c = backdrop(&air, shot, az * k, el * k + lift, u, v);
-                        far[i].0 = plus(far[i].0, c, 1.0);
-                        far[i].1 += 1.0;
-                    }
-                }
-            }
-        }
-    }
-    let share = star
-        .iter()
-        .zip(&far)
-        .map(|(s, f)| s.1 / (s.1 + f.1))
-        .collect();
-    (compose(&star, &far, shot), share)
-}
-
-/// Lays the subject over its background. A long lens leaves the background
-/// a little out of focus, and air between the two sets a dark subject off
-/// against light haze and a bright one against shade.
-fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], shot: &Shot) -> Vec<Rgb> {
-    let face = shot.framing == Framing::Portrait;
-    let place = shot.place != Place::Open;
-    let luma = |c: Rgb| 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2];
-    let around = |v: &[(Rgb, f32)], x: i32, y: i32, r: i32, wide: f32| {
-        let (mut sum, mut n, mut way) = ([0.0f32; 3], 0.0f32, 0.0f32);
-        for j in -r..=r {
-            for i in -r..=r {
-                let (a, b) = (x + i, y + j);
-                if (0..W).contains(&a) && (0..H).contains(&b) {
-                    let k = (-((i * i + j * j) as f32) / wide).exp();
-                    let (c, m) = v[(b * W + a) as usize];
-                    sum = plus(sum, c, k);
-                    n += k * m;
-                    way += k * m * (j - i) as f32;
-                }
-            }
-        }
-        (sum, n, way)
-    };
-    // The field keeps out of the subject's way: calmer than it is, and as a
-    // whole much darker than a bright machine or much lighter than a dark
-    // one.
-    let sum = |v: &[(Rgb, f32)]| {
-        let all: f32 = v.iter().map(|p| p.1).sum();
-        let dark: f32 = v.iter().map(|p| luma(p.0).min(1.2 * p.1)).sum();
-        dark / all.max(0.01)
-    };
-    let (own, field) = (sum(star), sum(far).max(0.02));
-    // Contrast and blur of the background. The aerials and barrels of
-    // vehicles read best against a wide, soft field.
-    let (calm, wide) = match shot.framing {
-        Framing::Vehicle => (0.68, 2.45),
-        Framing::Portrait => (1.0, if place { 0.30 } else { 1.8 }),
-        Framing::Scene if place => (0.95, 0.30),
-        Framing::Scene => (0.62, 0.75),
-    };
-    let aim = if own > 0.21 {
-        0.30 * own
-    } else {
-        2.1 * own + 0.10
-    };
-    let lift = if face {
-        1.0
-    } else {
-        (aim / field).clamp(if place { 0.65 } else { 0.45 }, 1.9)
-    };
-    let mut out = Vec::with_capacity(star.len());
-    for y in 0..H {
-        for x in 0..W {
-            let i = (y * W + x) as usize;
-            let (c, m) = star[i];
-            let all = m + far[i].1;
-            let (b, n, _) = around(far, x, y, 3, wide);
-            let mut back = if n > 0.0 {
-                scaled(b, 1.0 / n)
-            } else {
-                [0.0; 3]
-            };
-            if !face && luma(back) < 1.1 {
-                let k = (field / luma(back).max(0.004)).powf(1.0 - calm);
-                back = scaled(back, k.clamp(0.35, 3.0) * lift);
-            }
-            // How near the subject is, and how bright beside this point.
-            let (s, near, way) = around(star, x, y, 6, 14.0);
-            let open = around(far, x, y, 6, 14.0).1;
-            if near > 0.0 {
-                // The light comes over its shoulder: haze on the upper
-                // right, shade on the lower left.
-                let turn = 0.5 + 0.5 * (way / near / 2.5).clamp(-1.0, 1.0);
-                let share = (2.0 * near / (near + open)).min(1.0);
-                let (own, sky) = (luma(scaled(s, 1.0 / near)), luma(back));
-                if own < 1.15 * sky + 0.05 {
-                    let share = share * turn * turn * turn;
-                    back = plus(scaled(back, 1.0 + 1.10 * share), [0.13, 0.12, 0.11], share);
-                } else {
-                    back = scaled(back, 1.0 - 0.74 * share * (1.20 - 0.4 * turn));
-                }
-            }
-            out.push(plus(scaled(c, 1.0 / all), back, 1.0 - m / all));
-        }
-    }
-    out
-}
-
 /// What the subject fires or gives off when its picture is taken.
 fn shots(name: &str) -> &'static [(f32, f32, f32, Rgb)] {
     const BLUE: Rgb = [0.3, 1.1, 1.7];
@@ -1699,95 +1422,7 @@ fn shots(name: &str) -> &'static [(f32, f32, f32, Rgb)] {
     }
 }
 
-/// What the air in front of the subject adds: drifting dust and flares.
-fn veil(film: &mut [Rgb], shot: &Shot, name: &str) {
-    let flares: Vec<_> = shot.flares.iter().chain(shots(name)).copied().collect();
-    let air = shot.sky.air();
-    for py in 0..H {
-        for px in 0..W {
-            let (u, v) = ((px as f32 + 0.5) / H as f32, (py as f32 + 0.5) / H as f32);
-            let c = &mut film[(py * W + px) as usize];
-            if shot.dust > 0.0 {
-                let n = fbm(u * 4.0 + 8.0, v * 6.0 + 8.0, shot.seed + 90);
-                let k = step(0.52, 1.0, v + 0.9 * (n - 0.5)) * shot.dust;
-                let tone = mix(scaled(air.horizon, 0.40), scaled(air.key, 0.16), n);
-                *c = mix(*c, tone, k);
-            }
-            // Sparks from a fresh fire blow across the frame.
-            if let Some(b) = shot.blasts.iter().find(|b| b.3 < 0.7) {
-                for i in 0..8 {
-                    let q = |k: i32| noise(shot.seed + i, k, 95);
-                    let far = 0.15 + 0.75 * q(1);
-                    let turn = -2.6 + 3.4 * q(2) + if b.0 < 0.6 { 1.4 } else { 0.0 };
-                    let (dx, dy) = (turn.cos(), turn.sin());
-                    let (x, y) = (b.0 + dx * far, b.1 + dy * far * 0.8);
-                    let along = (u - x) * dx + (v - y) * dy;
-                    let off = (u - x) * dy - (v - y) * dx;
-                    let k = (-(along / 0.030).powi(2) - (off / 0.010).powi(2)).exp();
-                    *c = plus(*c, [2.6, 1.1, 0.25], 0.9 * k * (1.1 - far));
-                }
-            }
-            for &(x, y, r, tint) in &flares {
-                let d = ((u - x).powi(2) + (v - y).powi(2)).sqrt() / r;
-                let spike = (1.0 - ((u - x).abs().min((v - y).abs())) / (0.10 * r)).max(0.0);
-                let k = 1.7 * (-d * d * 9.0).exp() + 0.32 * (-d * 2.2).exp();
-                *c = plus(*c, tint, k + 0.7 * spike * (1.0 - d).max(0.0).powi(2));
-            }
-        }
-    }
-}
-
-/// Develops the film: bloom, the shoulder and toe of the emulsion, a dark
-/// edge, sharpening for the small size, and grain. Gives display colours.
-fn develop(film: &[Rgb], share: &[f32], seed: i32) -> Vec<Rgb> {
-    let at = |v: &[Rgb], x: i32, y: i32| v[(y.clamp(0, H - 1) * W + x.clamp(0, W - 1)) as usize];
-    let hot: Vec<Rgb> = film
-        .iter()
-        .map(|c| c.map(|v| (v - 1.1).clamp(0.0, 3.0)))
-        .collect();
-    let mut tones = Vec::with_capacity(film.len());
-    for y in 0..H {
-        for x in 0..W {
-            let mut c = film[(y * W + x) as usize];
-            let (mut glare, mut all) = ([0.0; 3], 0.0);
-            for j in -5..=5 {
-                for i in -5..=5 {
-                    let k = (-((i * i + j * j) as f32) / 9.0).exp();
-                    glare = plus(glare, at(&hot, x + i, y + j), k);
-                    all += k;
-                }
-            }
-            c = plus(c, glare, 0.365 / all);
-            let (u, v) = ((x as f32 - 29.5) / 34.0, (y as f32 - 21.0) / 30.0);
-            c = scaled(c, 1.0 - 0.42 * step(0.55, 1.25, (u * u + v * v).sqrt()));
-            // Compress bright highlights and hold back the saturation.
-            let l = 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2];
-            let c = c.map(|v| (l + (v - l) * 0.967).max(0.0) * 0.802);
-            tones.push(c.map(|x| {
-                let y = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14);
-                y.clamp(0.0, 1.0).powf(1.0 / 2.15)
-            }));
-        }
-    }
-    let mut out = Vec::with_capacity(tones.len());
-    for y in 0..H {
-        for x in 0..W {
-            let c = at(&tones, x, y);
-            let mut soft = [0.0; 3];
-            for (i, j) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                soft = plus(soft, at(&tones, x + i, y + j), 0.25);
-            }
-            // The subject is sharp and clean before a softer, grainy field.
-            let own = share[(y * W + x) as usize];
-            let grain = (0.029 - 0.023 * own) * (noise(x, y, seed + 7) - 0.5);
-            let edge = 0.08 + 0.27 * own;
-            out.push([0, 1, 2].map(|k| (c[k] + edge * (c[k] - soft[k]) + grain).clamp(0.0, 1.0)));
-        }
-    }
-    out
-}
-
-/// The camera and the lettering must agree on the available height.
+/// One or two lines in the sidebar typeface.
 struct Title<'a> {
     upper: &'a str,
     lower: &'a str,
@@ -1850,16 +1485,6 @@ fn caption(p: &mut [Rgb], title: &Title<'_>) {
             }
         }
     }
-}
-
-/// Takes a picture of a star.
-fn take(star: &Star, shot: &Shot, name: &str) -> Vec<Rgb> {
-    let title = Title::new(name);
-    let (mut f, share) = film(star, shot, title.top());
-    veil(&mut f, shot, name);
-    let mut p = develop(&f, &share, shot.seed);
-    caption(&mut p, &title);
-    p
 }
 
 /// A number for a name, so that every picture has its own weather.
@@ -2319,14 +1944,14 @@ fn wall(style: Style) -> Model {
     m
 }
 
-/// Something to photograph.
+/// Something to photograph for the website.
 enum Job {
     Building(usize, Role, usize),
     Wall(usize),
     Soldier(&'static str),
     Vehicle(&'static str, usize, usize),
     Power(String),
-    Blank,
+    Civil(Civil),
 }
 
 /// The one part that a crowded works is known by, as a star of its own.
@@ -3613,7 +3238,7 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
     })
 }
 
-fn stage_job(id: &str, job: &Job) -> Option<(Star, Shot, &'static str)> {
+fn stage_job(id: &str, job: &Job) -> (Star, Shot, &'static str) {
     let side = |i: usize| SIDES[i].2;
     match job {
         Job::Building(s, role, k) => {
@@ -3628,7 +3253,7 @@ fn stage_job(id: &str, job: &Job) -> Option<(Star, Shot, &'static str)> {
             let mut shot = building_shot(id, st, *k);
             // What a crowded works is known by fills the picture alone.
             if let Some(star) = close_up(role, st, &mut shot) {
-                return Some((star, shot, rules::name_of(id)));
+                return (star, shot, rules::name_of(id));
             }
             let mut deck = 0.0;
             if let Some(g) = gun {
@@ -3804,14 +3429,14 @@ fn stage_job(id: &str, job: &Job) -> Option<(Star, Shot, &'static str)> {
             } else if (*k % 3 == 0 || *role == Role::Refinery) && st == Style::Kiln {
                 shot.sky = Sky::Storm;
             }
-            Some((
+            (
                 Star {
                     model: m,
                     flesh: None,
                 },
                 shot,
                 rules::name_of(id),
-            ))
+            )
         }
         Job::Wall(s) => {
             let mut shot = building_shot(id, side(*s), 2);
@@ -3831,7 +3456,7 @@ fn stage_job(id: &str, job: &Job) -> Option<(Star, Shot, &'static str)> {
                 model: wall(side(*s)),
                 flesh: None,
             };
-            Some((star, shot, rules::name_of(id)))
+            (star, shot, rules::name_of(id))
         }
         Job::Soldier(who) => {
             let s = SIDES.iter().position(|s| who.starts_with(s.0)).unwrap_or(0);
@@ -3878,32 +3503,18 @@ fn stage_job(id: &str, job: &Job) -> Option<(Star, Shot, &'static str)> {
             if shot.place != Place::Open {
                 shot.skyline = Skyline::None;
             }
-            Some((star, shot, rules::name_of(who)))
+            (star, shot, rules::name_of(who))
         }
         Job::Vehicle(who, s, role) => {
             let model = units::craft(who).whole();
             let shot = vehicle_shot(who, side(*s), *role);
-            Some((Star { model, flesh: None }, shot, rules::name_of(who)))
+            (Star { model, flesh: None }, shot, rules::name_of(who))
         }
         Job::Power(name) => {
             let (star, shot) = power(name);
-            Some((star, shot, rules::name_of(name)))
+            (star, shot, rules::name_of(name))
         }
-        Job::Blank => None,
-    }
-}
-
-fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
-    if let Some((star, shot, name)) = stage_job(id, job) {
-        take(&star, &shot, name)
-    } else {
-        let mut p = vec![[0.16, 0.17, 0.18]; (W * H) as usize];
-        for (i, c) in p.iter_mut().enumerate() {
-            let (x, y) = (i as i32 % W, i as i32 / W);
-            *c = scaled(*c, 0.7 + 0.5 * noise(0, y, 3) + 0.10 * noise(x, y, 4));
-        }
-        caption(&mut p, &Title::new(""));
-        p
+        Job::Civil(civil) => stage_civil(id, *civil),
     }
 }
 
@@ -4313,44 +3924,36 @@ pub struct SitePoster {
 /// wall, superweapon and capturable neutral structure at 4x cameo resolution
 /// (`240x192`), plus high-resolution (`600x480`) hero posters for `hero_ids`.
 pub fn render_site_posters(hero_ids: &[&str]) -> (Vec<SitePoster>, Vec<SitePoster>) {
-    enum SiteJob {
-        Standard(Job),
-        Civil(Civil),
-    }
-
-    let mut jobs: Vec<(String, SiteJob)> = Vec::new();
+    let mut jobs: Vec<(String, Job)> = Vec::new();
     for (i, (id, s, role)) in rules::side_buildings().into_iter().enumerate() {
-        jobs.push((id, SiteJob::Standard(Job::Building(s, role, i % 16))));
+        jobs.push((id, Job::Building(s, role, i % 16)));
     }
     for (i, s) in SIDES.iter().enumerate() {
-        jobs.push((format!("{}WALL", s.0), SiteJob::Standard(Job::Wall(i))));
+        jobs.push((format!("{}WALL", s.0), Job::Wall(i)));
     }
     for id in crate::infantry::IDS {
         if !id.starts_with("CV") {
-            jobs.push((id.to_owned(), SiteJob::Standard(Job::Soldier(id))));
+            jobs.push((id.to_owned(), Job::Soldier(id)));
         }
     }
     for (i, s) in SIDES.iter().enumerate() {
         for (role, id) in units::fleet(s.0).enumerate() {
-            jobs.push((id.to_owned(), SiteJob::Standard(Job::Vehicle(id, i, role))));
+            jobs.push((id.to_owned(), Job::Vehicle(id, i, role)));
         }
     }
     for (name, _) in rules::super_icons() {
-        jobs.push((name.clone(), SiteJob::Standard(Job::Power(name))));
+        jobs.push((name.clone(), Job::Power(name)));
     }
     for (id, civil) in [
         ("CVPUMP", Civil::Pump),
         ("CVINFI", Civil::Infirmary),
         ("CVWORX", Civil::Workshop),
     ] {
-        jobs.push((id.to_owned(), SiteJob::Civil(civil)));
+        jobs.push((id.to_owned(), Job::Civil(civil)));
     }
 
-    let render_one = |id: &str, job: &SiteJob, scale: i32, rays: i32| -> SitePoster {
-        let (star, shot, name) = match job {
-            SiteJob::Standard(j) => stage_job(id, j).expect("site job stages a subject"),
-            SiteJob::Civil(c) => stage_civil(id, *c),
-        };
+    let render_one = |id: &str, job: &Job, scale: i32, rays: i32| -> SitePoster {
+        let (star, shot, name) = stage_job(id, job);
         let rgb = render_poster_rgb(&star, &shot, name, scale, rays);
         SitePoster {
             id: id.to_owned(),
@@ -4425,61 +4028,56 @@ pub struct Gallery {
     pub icons: Vec<(String, Picture)>,
 }
 
-/// Every icon, taken once.
+/// The unused slot has a dark brushed-metal face and no lettering.
+fn blank() -> Vec<Rgb> {
+    let mut p = vec![[0.16, 0.17, 0.18]; (W * H) as usize];
+    for (i, c) in p.iter_mut().enumerate() {
+        let (x, y) = (i as i32 % W, i as i32 / W);
+        *c = scaled(*c, 0.7 + 0.5 * noise(0, y, 3) + 0.10 * noise(x, y, 4));
+    }
+    caption(&mut p, &Title::new(""));
+    p
+}
+
+/// Every icon, in roster order, with the palette shared by all of them.
+// spec: S-0007 claims 22 and 31 (icon names), S-0103 claim 13 (icon palette)
 pub fn gallery() -> &'static Gallery {
     static GALLERY: OnceLock<Gallery> = OnceLock::new();
     GALLERY.get_or_init(|| {
-        let mut jobs: Vec<(String, Job)> = Vec::new();
-        for (i, (id, s, role)) in rules::side_buildings().into_iter().enumerate() {
-            jobs.push((id, Job::Building(s, role, i % 16)));
+        let mut art = sheets::artwork();
+        let buildings = rules::side_buildings().into_iter().map(|(id, ..)| id);
+        let walls = SIDES.iter().map(|s| format!("{}WALL", s.0));
+        let soldiers = crate::infantry::IDS.into_iter().map(str::to_owned);
+        let fleet = SIDES
+            .iter()
+            .flat_map(|s| units::fleet(s.0))
+            .map(str::to_owned);
+        let types = buildings.chain(walls).chain(soldiers).chain(fleet);
+        let entries = types
+            .map(|id| {
+                let file = format!("{id}IC");
+                (id, file)
+            })
+            .chain(rules::super_icons());
+
+        let mut files = Vec::new();
+        let mut shots = Vec::new();
+        for (id, file) in entries {
+            let mut picture = art
+                .remove(id.as_str())
+                .unwrap_or_else(|| panic!("missing cameo for {id}"));
+            caption(&mut picture, &Title::new(rules::name_of(&id)));
+            files.push(file);
+            shots.push(picture);
         }
-        for (i, s) in SIDES.iter().enumerate() {
-            jobs.push((format!("{}WALL", s.0), Job::Wall(i)));
-        }
-        for id in crate::infantry::IDS {
-            if !id.starts_with("CV") {
-                jobs.push((id.to_owned(), Job::Soldier(id)));
-            }
-        }
-        for (i, s) in SIDES.iter().enumerate() {
-            for (role, id) in units::fleet(s.0).enumerate() {
-                jobs.push((id.to_owned(), Job::Vehicle(id, i, role)));
-            }
-        }
-        for j in &mut jobs {
-            j.0.push_str("IC");
-        }
-        for (name, file) in rules::super_icons() {
-            jobs.push((file, Job::Power(name)));
-        }
-        jobs.push(("XXICON".into(), Job::Blank));
-        // The pictures do not depend on each other, so any thread may take
-        // any of them; the results keep the order of the list.
-        let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        let shots: Vec<Vec<Rgb>> = std::thread::scope(|scope| {
-            let hands: Vec<_> = (0..threads)
-                .map(|t| {
-                    let jobs = &jobs;
-                    scope.spawn(move || {
-                        let mine = jobs.iter().skip(t).step_by(threads);
-                        mine.map(|(id, j)| shoot(id.trim_end_matches("IC"), j))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            let mut piles: Vec<_> = hands
-                .into_iter()
-                .map(|h| h.join().expect("a camera thread").into_iter())
-                .collect();
-            (0..jobs.len())
-                .map(|i| piles[i % threads].next().expect("a picture for every job"))
-                .collect()
-        });
+        assert!(art.is_empty(), "unused cameos: {:?}", art.keys());
+        files.push("XXICON".into());
+        shots.push(blank());
         let colours = fit(&shots);
-        let icons = jobs
+        let icons = files
             .into_iter()
             .zip(&shots)
-            .map(|((id, _), s)| (id, reduce(s, &colours)))
+            .map(|(file, shot)| (file, reduce(shot, &colours)))
             .collect();
         Gallery { colours, icons }
     })
@@ -4625,33 +4223,32 @@ pub fn palette_file() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
-    /// No aerial, claw or gun should run under the frame or the name.
-    /// Test the coverage before the sky and lettering hide any clipping.
+    // spec: S-0007 claims 22 and 31, S-0103 claim 13
     #[test]
-    fn vehicles_fit_their_cameos() {
-        for (prefix, _, style, _) in SIDES {
-            for (role, id) in units::fleet(prefix).enumerate() {
-                let top = Title::new(rules::name_of(id)).top();
-                let shot = vehicle_shot(id, style, role);
-                let star = Star {
-                    model: units::craft(id).whole(),
-                    flesh: None,
-                };
-                let (_, coverage) = film(&star, &shot, top);
-                let mut visible = false;
-                for (i, &share) in coverage.iter().enumerate() {
-                    if share >= 0.5 {
-                        let (x, y) = (i as i32 % W, i as i32 / W);
-                        assert!(
-                            (1..W - 1).contains(&x) && (1..top).contains(&y),
-                            "{id} cropped at ({x}, {y})"
-                        );
-                        visible = true;
-                    }
-                }
-                assert!(visible, "{id} missing");
-            }
+    fn every_referenced_cameo_has_its_own_art() {
+        let art = rules::art_ini();
+        let mut expected = art
+            .lines()
+            .filter_map(|s| s.strip_prefix("Cameo="))
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        expected.extend(rules::super_icons().into_iter().map(|(_, file)| file));
+        expected.insert("XXICON".into());
+
+        let mut seen = BTreeSet::new();
+        for (file, icon) in &gallery().icons {
+            assert!(expected.remove(file), "unexpected or repeated {file}");
+            assert_eq!((icon.w, icon.h), (W, H), "{file}");
+            assert!(
+                icon.px.iter().all(|&p| usize::from(p) >= FIRST),
+                "{file} uses a reserved colour"
+            );
+            // Exclude both caption lines and the shadow above them.
+            let face = &icon.px[..(W * (H - 17)) as usize];
+            assert!(seen.insert(face), "{file} reuses a picture");
         }
+        assert!(expected.is_empty(), "missing cameos: {expected:?}");
     }
 }
