@@ -1130,11 +1130,18 @@ impl Client {
                         if !net_start
                             && !glasnost_sim::deathmatch::active(&s.play.game.world)
                             && let Some(program) = &self.lua_ai
-                            && let Err(e) = s.play.game.set_lua_program(program)
+                            && s.play
+                                .game
+                                .seats()
+                                .iter()
+                                .any(|s| s.choice().script == glasnost_ai::lua::ID)
                         {
-                            self.status = e.to_string();
-                            self.shell.start_failed();
-                            return;
+                            if let Err(e) = s.play.game.set_lua_program(program) {
+                                self.status = e.to_string();
+                                self.shell.start_failed();
+                                return;
+                            }
+                            s.play.capture.refresh_start(&s.play.game);
                         }
                         // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)
                         if s.strings.is_none() {
@@ -3975,6 +3982,16 @@ pub(super) mod idle_loop_tests {
             SoundBank::new(),
         ));
         let play = &mut c.session.as_mut().unwrap().play;
+        let initial = play.capture.snapshots().next().unwrap();
+        assert_eq!(initial.ticks_run, 0);
+        let from_report = glasnost_ai::game::Game::load_with_lua(
+            &initial.bytes,
+            glasnost_ai::fixture::rules(),
+            glasnost_ai::fixture::catalogue(),
+            c.lua_ai.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(from_report.state_hash(), play.game.state_hash());
         play.status_font = Some(test_status_font());
         play.status_width = 1000;
         for _ in 0..60 {

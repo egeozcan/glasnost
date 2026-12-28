@@ -50,21 +50,20 @@ fn water_percent(p: &Preview) -> Option<i32> {
     let n = u64::from(p.width) * u64::from(p.height);
     // spec: S-0009 claim 24 (packed RGB). A missing stream with dimensions
     // decodes to black in a loaded map, but the picker has no image.
-    if n == 0 || n.checked_mul(3)? != p.rgb.len() as u64 || p.rgb.iter().all(|&b| b == 0) {
+    if n == 0 || n.checked_mul(3)? != p.rgb.len() as u64 {
         return None;
     }
+    let (width, height, samples) = p.picker_pixels();
+    let shown = u64::from(width) * u64::from(height);
+    let mut blank = true;
+    let mut water = 0;
     // nocite: design: own AI, count blue-dominant pixels, discount pale snow and purple deposits
-    let water = p
-        .rgb
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .filter(|rgb| {
-            let [r, g, b] = [i32::from(rgb[0]), i32::from(rgb[1]), i32::from(rgb[2])];
-            b - r >= 24 && b - g >= 10 && g >= r
-        })
-        .count() as u64;
-    Some(((water * 100 + n / 2) / n) as i32) // nocite: round to the nearest percent
+    for rgb in samples {
+        blank &= rgb == [0, 0, 0];
+        let [r, g, b] = rgb.map(i32::from);
+        water += u64::from(b - r >= 24 && b - g >= 10 && g >= r);
+    }
+    (!blank).then_some(((water * 100 + shown / 2) / shown) as i32) // nocite: round to the nearest percent
 }
 
 // spec: S-0009 claim 25 and Formulas. Compute the same per-mille
@@ -110,6 +109,27 @@ mod tests {
     use super::*;
     use crate::fixture;
 
+    #[test]
+    fn oversized_thumbnails_only_count_pixels_the_picker_uploads() {
+        let mut p = Preview {
+            width: 2048,
+            height: 2,
+            rgb: [45, 122, 80].repeat(4096),
+        };
+        assert_eq!(water_percent(&p), Some(0));
+        for (i, px) in p.rgb.chunks_exact_mut(3).enumerate() {
+            if i >= 2048 || i % 2 == 1 {
+                px.copy_from_slice(&[0, 60, 120]);
+            }
+        }
+        assert_eq!(water_percent(&p), Some(0));
+        for px in p.rgb[..2048 * 3].chunks_exact_mut(3).step_by(2) {
+            px.fill(0);
+        }
+        assert_eq!(water_percent(&p), None);
+    }
+
+    // spec: S-0009 claims 24–25 (thumbnail and numbered markers).
     #[test]
     fn estimate_from_picker_only() {
         let mut map = fixture::map();

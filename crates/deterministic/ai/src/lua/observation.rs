@@ -126,7 +126,7 @@ pub(super) fn observe(view: &View<'_>, level: AiDifficulty) -> (Snapshot, Handle
     for o in w.objects.values() {
         let id = o.id;
         let mine = o.owner == Some(h);
-        // spec: S-0409, S-0406 claim 2, S-0214 Terms, S-0516 claims 26–37.
+        // spec: S-0409, S-0406 claim 2, S-0214 Terms and claim 35 (d), S-0516 claims 26–37.
         // Match normal play, even during Watch. Do not expose the real
         // identity of a unit currently shown as its disguise.
         if o.health <= 0
@@ -136,6 +136,7 @@ pub(super) fn observe(view: &View<'_>, level: AiDifficulty) -> (Snapshot, Handle
             || (!mine
                 && (w.dummy_spares(Some(h), o.owner)
                     || !crate::explored_part(w, h, o)
+                    || !targeting::findable(w, id, Some(h))
                     || cloak::shown_disguise(w, id, Some(h)).is_some()))
         {
             continue;

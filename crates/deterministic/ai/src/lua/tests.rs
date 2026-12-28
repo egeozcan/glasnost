@@ -144,6 +144,7 @@ fn match_with_lua(map: &glasnost_map::Map) -> Game {
     Game::new(fixture::rules(), map, "test", fixture::catalogue(), setup).unwrap()
 }
 
+// spec: S-0213 claims 1–3, S-0214 claim 11, S-0404 and S-0406 (accepted commands).
 #[test]
 fn tide_builds_and_sends_a_force_using_player_orders() {
     use glasnost_sim::orders::Order;
@@ -186,6 +187,7 @@ fn tide_builds_and_sends_a_force_using_player_orders() {
     }
 }
 
+// spec: S-0404 claims 4–6 (payment and refund), S-0411 claims 4–5 and 8 (clicks and clock).
 #[test]
 fn production_uses_sidebar_gestures_and_the_normal_credit_balance() {
     use glasnost_sim::econ::sidebar::{self, Click, ClickOutcome};
@@ -346,6 +348,7 @@ fn failure_discards_the_whole_decision_and_disables_only_one_seat() {
     assert_eq!(g.state_hash(), reloaded.state_hash());
 }
 
+// spec: S-0009 claims 24–25 (preview), S-0412 (lobby options).
 #[test]
 fn the_lua_view_uses_the_picker_and_the_chosen_seat() {
     let mut map = fixture::map();
@@ -408,6 +411,7 @@ fn the_lua_view_uses_the_picker_and_the_chosen_seat() {
     }
 }
 
+// spec: S-0409, S-0516 claims 26–37 (shroud, cloak and disguise), S-0214 (clicks).
 #[test]
 fn private_changes_cannot_affect_inputs_requests_or_later_memory() {
     use glasnost_sim::cloak::{
@@ -508,6 +512,55 @@ fn private_changes_cannot_affect_inputs_requests_or_later_memory() {
 }
 
 #[test]
+fn cursor_invisible_types_neither_appear_nor_accept_attacks() {
+    use glasnost_sim::econ::shroud;
+    use glasnost_sim::rules::{Kind, SimRules};
+    use glasnost_sim::{testkit, world::Pos};
+
+    // spec: S-0214 claim 35 (d). The cell is fully explored, the object
+    // selectable and uncloaked. Only the type's Invisible flag differs.
+    for (kind, name) in [(Kind::Vehicle, "TRUCK"), (Kind::Building, "POWERPLANT")] {
+        let scenario = |invisible| {
+            let mut r = fixture::ruleset();
+            if kind == Kind::Building {
+                r.sim.buildings.get_mut(name).unwrap().econ.invisible = Some(invisible);
+            } else {
+                r.sim.vehicles.get_mut(name).unwrap().econ.invisible = Some(invisible);
+            }
+            let mut w = Game::new(
+                Arc::new(SimRules::new(&r, "test")),
+                &fixture::map(),
+                "test",
+                fixture::catalogue(),
+                fixture::setup(1),
+            )
+            .unwrap()
+            .world;
+            let at = fixture::at(-14, 0);
+            shroud::area_reveal(&mut w, ME, Pos::centre(at, 0), 5);
+            let gun = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, fixture::at(-16, 0), 0);
+            let (before, _) = observe(&View::new(&w, ME), AiDifficulty::Hard);
+            testkit::spawn(&mut w, kind, name, 1, at, 0);
+            let (after, ids) = observe(&View::new(&w, ME), AiDifficulty::Hard);
+            if invisible {
+                assert_eq!(before, after);
+                assert!(ids.contacts.is_empty());
+            } else {
+                assert_eq!(after.contacts.len(), 1);
+            }
+            let actor = ids.own.iter().position(|&id| id == gun).unwrap();
+            (w, ids, actor)
+        };
+        let (shown, ids, actor) = scenario(false);
+        let (hidden, _, _) = scenario(true);
+        let attack = [Intent::Attack(actor, 0)];
+        assert_eq!(orders::translate(&shown, ME, &ids, &[], &attack).len(), 1);
+        // Even a stale handle from the visible world must fail at translation.
+        assert!(orders::translate(&hidden, ME, &ids, &[], &attack).is_empty());
+    }
+}
+
+#[test]
 fn only_issued_table_identities_can_act() {
     use glasnost_sim::targeting::KeyCommand;
     let (requests, _) = run(r#"
@@ -581,9 +634,12 @@ fn ready_building(tile: bool) -> Game {
     use glasnost_sim::{econ::sidebar, rules::SimRules, world::AiSeat};
     let mut rules = fixture::ruleset();
     if tile {
-        let b = &mut rules.sim.buildings.get_mut("POWERPLANT").unwrap().econ;
-        b.to_tile = Some("PAVING".into());
-        b.place_anywhere = Some(true);
+        let b = rules.sim.buildings.get_mut("POWERPLANT").unwrap();
+        b.foundation = Some([3, 3]);
+        b.foundation_refinery = Some(true);
+        b.econ.to_tile = Some("PAVING".into());
+        b.econ.place_anywhere = Some(true);
+        b.econ.adjacent = Some(30);
     }
     let mut setup = fixture::setup(1);
     setup.ai = vec![
@@ -613,6 +669,7 @@ fn ready_building(tile: bool) -> Game {
     panic!("expected a completed building");
 }
 
+// spec: S-0406 claims 3–7 (legality and cursor), S-0516 claim 28 (hidden cloak).
 #[test]
 fn placement_matches_the_first_green_player_preview_even_with_a_hidden_blocker() {
     use glasnost_sim::{cloak::CloakState, econ::placement, orders::Order, rules::Kind, testkit};
@@ -664,12 +721,13 @@ fn placement_matches_the_first_green_player_preview_even_with_a_hidden_blocker()
     );
 }
 
+// spec: S-0406 claim 5 (tile exception), S-0409 (exploration).
 #[test]
 fn even_tiles_need_explored_ground_and_hostile_coordinates_are_refused() {
     use glasnost_map::CellXY;
     use glasnost_sim::econ::{placement, shroud};
-    let g = ready_building(true);
-    let w = &g.world;
+    let mut g = ready_building(true);
+    let w = &mut g.world;
     let (seen, ids) = observe(&View::new(w, ME), AiDifficulty::Hard);
     let i = seen
         .icons
@@ -688,4 +746,36 @@ fn even_tiles_need_explored_ground_and_hostile_coordinates_are_refused() {
         Intent::Move(0, extreme, false),
     ];
     assert!(orders::translate(w, ME, &ids, &[], &clicks).is_empty());
+
+    // spec: S-0406 claims 2 and 5, S-0409 T1. Reveal the eight foundation
+    // cells, leaving the cutout on the east edge of the rectangle dark.
+    let reveal = |w: &mut glasnost_sim::world::World, x, y| {
+        let p = glasnost_sim::world::Pos::centre(fixture::at(x, y), 0);
+        shroud::area_reveal(w, ME, p, 1);
+    };
+    for (x, y) in [(-1, 0), (1, -2), (1, 2)] {
+        reveal(w, x, y);
+    }
+    let top = placement::click_cell(w, t.index, far);
+    let cells = placement::foundation_cells(w, t.index, top);
+    assert_eq!(cells.len(), 8);
+    assert!(cells.into_iter().all(|c| shroud::explored(w, ME, c)));
+    assert!(!shroud::explored(w, ME, fixture::at(1, 0)));
+    assert!(placement::place_legal(w, ME, t, top));
+    assert!(placement::cell_test(
+        w,
+        t.index,
+        top,
+        &placement::Test::order(ME)
+    ));
+    let place = [Intent::Place(i, far)];
+    assert!(orders::translate(w, ME, &ids, &[], &place).is_empty());
+    reveal(w, 1, 0);
+    assert_eq!(
+        orders::translate(w, ME, &ids, &[], &place),
+        [Order::Place {
+            what: t,
+            cell: Some(top)
+        }]
+    );
 }

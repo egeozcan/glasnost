@@ -95,7 +95,7 @@
 //!   install of `GLASNOST_GAME_DIR`), the saved AI seats rerun; prints the
 //!   game's line in the report's form, ending on its hash.
 //! - `glasnost-headless path-report FILE [--out DIR] [--unit ID]… [--tick
-//!   T] [--names] [--any-build]`: a pathing report the client saved (M8
+//!   T] [--names] [--any-build] [--lua-ai FILE]`: a pathing report the client saved (M8
 //!   A4, `glasnost_tools::path_report`) replayed with the movement trace
 //!   on; writes `report.txt` and `paths.png` (and `state-T.txt` with
 //!   `--tick`) to `--out` or a folder named after the file next to it. On

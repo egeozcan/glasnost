@@ -85,7 +85,9 @@ impl Batch<'_> {
                 let owner = w.obj(target)?.owner;
                 if w.allied(Some(h), owner)
                     || w.dummy_spares(Some(h), owner)
-                    || !targeting::clickable_by(w, target, Some(h))
+                    // spec: S-0214 claim 35 (d). Apply the player's cursor
+                    // exclusions before submitting an object click.
+                    || !targeting::findable(w, target, Some(h))
                 {
                     return None;
                 }
@@ -176,9 +178,14 @@ impl Batch<'_> {
         let p = placement::place_type(w, t.index);
         // spec: S-0406 claims 4–7, 12. Match the player's green preview.
         // Also require explored ground for tiles exempted by place_legal.
-        if !placement::foundation_cells_of(&p, cell)
-            .into_iter()
-            .all(|c| w.cells.footprint().is_legal(c) && shroud::explored(w, h, c))
+        // The entire rectangle counts, including the 3x3 cutout.
+        let explored = (0..p.size.1).all(|dy| {
+            (0..p.size.0).all(|dx| {
+                let c = CellXY::new(cell.x + dx, cell.y + dy);
+                w.cells.footprint().is_legal(c) && shroud::explored(w, h, c)
+            })
+        });
+        if !explored
             || !placement::place_legal(w, h, t, cell)
             || (p.upgrade_of.is_none()
                 && !placement::cell_test_with(w, t.index, &p, cell, &placement::Test::order(h)))

@@ -319,6 +319,14 @@ impl Ring {
         r
     }
 
+    /// Refresh the first snapshot when the client finishes choosing the
+    /// local strategy. Keep the session's configured speed and rules layers.
+    pub(crate) fn refresh_start(&mut self, g: &Game) {
+        debug_assert_eq!(glasnost_sim::tick::ticks_run(&g.world), 0);
+        self.snapshots.clear();
+        self.take(g);
+    }
+
     fn take(&mut self, g: &Game) {
         self.snapshots.push_back(Snapshot {
             ticks_run: glasnost_sim::tick::ticks_run(&g.world),

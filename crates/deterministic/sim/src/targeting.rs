@@ -277,6 +277,36 @@ fn seized_out(w: &World, id: ObjectId) -> bool {
     crate::lift::seized(w, id)
 }
 
+/// Whether a viewer that does not own the chosen object can find it
+/// (S-0214 claim 35 (d)): not fully cloaked and unsensed, nor a building at
+/// fade level 15 unsensed (S-0516 claim 26), nor of an invisible type, nor
+/// a building of a type invisible in the game.
+pub fn findable(w: &World, id: ObjectId, viewer: Option<HouseId>) -> bool {
+    let Some(o) = w.obj(id) else { return false };
+    // spec: S-0214 claim 35 (d) and S-0516 claim 26 (fully cloaked and not sensed; a building at fade level 15 not sensed)
+    if !crate::cloak::view::clickable(w, id, viewer) {
+        return false;
+    }
+    let r = w.rules();
+    // spec: S-0214 Import mapping (`Invisible` on an infantry, vehicle, aircraft or building type: invisible type, absent no; `InvisibleInGame` on a building type: invisible in the game, absent no)
+    let (invisible, in_game) = match o.kind {
+        Kind::Building => r
+            .buildings
+            .get(o.type_index as usize)
+            .map_or((false, false), |b| {
+                (
+                    b.raw.econ.invisible.unwrap_or(false),
+                    b.raw.invisible_in_game.unwrap_or(false),
+                )
+            }),
+        Kind::Terrain => (false, false),
+        _ => r.unit(o.kind, o.type_index).map_or((false, false), |u| {
+            (u.raw.econ.invisible.unwrap_or(false), false)
+        }),
+    };
+    !invisible && !in_game
+}
+
 /// Whether a click of house `v` on the object finds it as the clicked
 /// object (S-0214 Terms, *clicked object*): [`selectable`] apart from the
 /// viewer, and not excluded from clicks by its cloak (S-0516 claim 26). A

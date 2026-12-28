@@ -28,11 +28,6 @@ pub const PREVIEW_IMAGE: u32 = 3;
 // design: map picker (lead's request 2026-11-13)
 const KEPT: usize = 32;
 
-/// The longest preview side uploaded: a larger preview is shown at every
-/// n-th pixel, n the smallest that fits.
-// design: map picker (lead's request 2026-11-13)
-const SIDE_MOST: u32 = 1024;
-
 /// Wheel notches move the picker's list this many rows.
 // design: map picker (lead's request 2026-11-13)
 const WHEEL_ROWS: i32 = 3;
@@ -78,18 +73,12 @@ impl Previews {
     }
 }
 
-/// A `width` × `height` RGB preview as RGBA, at every n-th pixel when a
-/// side is over [`SIDE_MOST`].
-pub(super) fn preview_rgba(width: u32, height: u32, rgb: &[u8]) -> Decoded {
-    let step = width.max(height).div_ceil(SIDE_MOST).max(1);
-    let (w, h) = (width.div_ceil(step), height.div_ceil(step));
+/// The map picker's samples as RGBA, ready for upload.
+pub(super) fn preview_rgba(preview: &glasnost_map::Preview) -> Decoded {
+    let (w, h, pixels) = preview.picker_pixels();
     let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
-    for y in 0..h {
-        for x in 0..w {
-            let i = ((y * step) as usize * width as usize + (x * step) as usize) * 3;
-            let px = rgb.get(i..i + 3).unwrap_or(&[0, 0, 0]);
-            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-        }
+    for [r, g, b] in pixels {
+        rgba.extend_from_slice(&[r, g, b, 255]);
     }
     Decoded { w, h, rgba }
 }
@@ -238,7 +227,7 @@ impl Client {
         };
         // spec: S-0009 claim 24 and S-0012 claim 8 (the preview's pixels, read row by row from its expanded block; a short stream leaves the rest black)
         let p = src.decode();
-        let d = preview_rgba(p.width, p.height, &p.rgb);
+        let d = preview_rgba(&p);
         self.previews.insert(at, d);
     }
 

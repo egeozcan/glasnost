@@ -93,14 +93,15 @@ Positions are isometric game cells. `width` and `height` describe the diamond,
 so they are not independent maximum coordinates. `map.starts` contains at most eight
 numbered preview markers, each with `number`, `x` and `y`. These are approximate
 cells projected from the preview, with no occupants or assigned houses.
-`water_percent` estimates the fraction of blue-dominant thumbnail pixels, rounded
+`water_percent` estimates the fraction of blue-dominant pixels uploaded by the map picker, rounded
 to a whole percent. Artwork, snow and custom palettes can mislead it. A missing,
 all-black or incorrectly sized image gives `nil` water and an empty list. Missing or invalid
 markers stay absent. Scout to learn more.
 
 Observation uses the seat's own skirmish shroud and detection rules. A building
-can become visible through a foundation cell. A hidden cloak or a currently shown
-disguise withholds the contact. Watch mode's extra visibility never enters the
+can become visible through a foundation cell. The host withholds contacts excluded
+by the player's cursor rules, including invisible types, as well as units currently
+shown in disguise. Watch mode's extra visibility never enters the
 snapshot. No engine IDs, seed, opponent balances, production queues, private
 waypoints, terrain grid or live world queries are available.
 
@@ -119,7 +120,7 @@ waypoints, terrain grid or live world queries are available.
 
 Orders have no return value. The host resolves them after the decision. A blocked move
 may pick a nearby cell just as a player's click would. Placement requires explored
-ground across the foundation, even for tiles. There are at most 512 placement previews
+ground across the entire foundation rectangle, even for tiles. There are at most 512 placement previews
 per decision. Unavailable actions, missing funds and blocked locations follow the normal
 game rules. Check the next snapshot and try again if appropriate.
 
@@ -155,6 +156,10 @@ VM. For Lua games the replay's rules identifier gains a suffix covering the API
 version, trusted helpers, source and public map summary. The underlying simulation
 rules hash is unchanged. The loader rejects a different strategy or a replay with
 a different preview summary before running a decision.
+
+For a pathing report from a custom match, supply the strategy explicitly with
+`glasnost-headless path-report FILE --lua-ai my-bot.lua`. The report includes
+the program identity, even when captured before the first tick.
 
 Engine hosts can call `Game::set_lua_program` before the first local skirmish tick,
 then supply the same `Program` to `Game::load_with_lua` and
