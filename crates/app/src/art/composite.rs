@@ -2,7 +2,7 @@
 //! indexed bodies, turrets and barrels (S-0105 claim 12). Compose before
 //! the depth test, cloak and light pass so all three are applied once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glasnost_render::{
     compose::{Shade, expand565},
@@ -20,7 +20,7 @@ pub(crate) struct Composites {
     cache: BTreeMap<Key, (Part, u64)>,
     free: Vec<u32>,
     pixels: usize,
-    warned: bool,
+    warned: BTreeSet<usize>,
 }
 
 impl Composites {
@@ -30,6 +30,7 @@ impl Composites {
         parts: &[Part],
         row: Shade,
         now: u64,
+        entry: usize,
     ) -> Option<Part> {
         if let [part] = parts {
             return Some(*part);
@@ -54,16 +55,21 @@ impl Composites {
             .map(rect)
             .reduce(|a, c| (a.0.min(c.0), a.1.min(c.1), a.2.max(c.2), a.3.max(c.3)))?;
         let (w, h) = ((r - l) as u32, (b - t) as u32);
-        if w > 512
-            || h > 512
-            || self.cache.len() >= 4096
-            || self.pixels + (w * h) as usize > 4 * 1024 * 1024
-        {
-            if !self.warned {
+        let limit = if w > 512 || h > 512 {
+            Some("combined dimensions exceed 512 pixels")
+        } else if self.cache.len() >= 4096 {
+            Some("4096 cached combinations")
+        } else if self.pixels + (w * h) as usize > 4 * 1024 * 1024 {
+            Some("combined pixel budget exhausted")
+        } else {
+            None
+        };
+        if let Some(reason) = limit {
+            if self.warned.insert(entry) {
                 log::warn!(
-                    "glasnost-art mixed turret sprite exceeds the composition limit, keeping original art"
+                    "glasnost-art entry {} could not combine turret sprites ({reason}), keeping original art",
+                    entry + 1
                 );
-                self.warned = true;
             }
             return None;
         }
@@ -152,15 +158,15 @@ mod tests {
         let parts = [(body, [0, -1]), (turret, [-1, -1])];
         let row = Shade::new(base, 1, 1000);
         let mut cache = Composites::default();
-        let part = cache.get(&mut scene, &parts, row, 0).unwrap();
+        let part = cache.get(&mut scene, &parts, row, 0, 0).unwrap();
         assert_eq!(part.1, [-1, -1]);
         assert_eq!(scene.images[part.0 as usize].pixels(), &[1, 1, 0, 23]);
         let rgba = scene.rgba_pixels(part.0).unwrap();
         assert_eq!(rgba[0], [0, 0, 255, 128]);
         assert_eq!(rgba[1], [127, 0, 128, 255]);
-        assert_eq!(cache.get(&mut scene, &parts, row, 1), Some(part));
+        assert_eq!(cache.get(&mut scene, &parts, row, 1, 0), Some(part));
         assert!(scene.replace_rows(base, &[[0x07e0; 256]]));
-        let updated = cache.get(&mut scene, &parts, row, 2).unwrap();
+        let updated = cache.get(&mut scene, &parts, row, 2, 0).unwrap();
         assert_eq!(scene.rgba_pixels(updated.0).unwrap()[1], [0, 127, 128, 255]);
         cache.retire(&mut scene, |last| last < 2);
         assert!(scene.rgba_pixels(part.0).unwrap().is_empty());

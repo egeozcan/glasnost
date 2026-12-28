@@ -5428,12 +5428,16 @@ impl<'a> Builder<'a> {
                     !self.built.scene.is_rgba(id) || body_part.is_none_or(|(body, _)| body != id)
                 });
             let mut parts = sprite_turret_parts(body_part, barrel, turret_part, m.turret);
-            if parts.iter().any(|&(id, _)| self.built.scene.is_rgba(id)) {
-                if let Some(part) =
-                    self.p
-                        .mixed
-                        .get(&mut self.built.scene, &parts, row, self.p.pool.now)
-                {
+            if parts.iter().any(|&(id, _)| self.built.scene.is_rgba(id))
+                && let Some(sheet) = with_upper(sprite, |key| self.assets.modern.sprites.get(key))
+            {
+                if let Some(part) = self.p.mixed.get(
+                    &mut self.built.scene,
+                    &parts,
+                    row,
+                    self.p.pool.now,
+                    sheet.id,
+                ) {
                     items.push(Self::part_item(
                         part,
                         point,

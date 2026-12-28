@@ -223,6 +223,67 @@ fn sheets_follow_the_animation_and_use_only_their_own_range() {
     }
 }
 
+/// spec: S-0007 claim 13, S-0102 claim 23. Theater sprite names and
+/// terrain tiles share extensions. Keep the original shadow and tile data.
+#[test]
+fn theater_sprite_uses_its_resolved_name_and_only_replaces_colour() {
+    let (mut import, catalogue, mut assets) = context();
+    let tree = import.arts.get_mut(&(Kind::TerrainObjects, 0)).unwrap();
+    tree.sprite = Some(b"treex.tem".to_vec());
+    let shp = assets.get(b"treex.shp").unwrap().to_vec();
+    assets.insert(b"treex.tem", shp.clone());
+    assets.insert(b"unrelated.tem", shp);
+    let tile = assets.get(b"clr01.tem").unwrap().to_vec();
+    let warnings = install(
+        &import,
+        &mut assets,
+        json!({"version":1,"entries":[
+            {"sprite":"CLR01.tem","file":"paint.png"},
+            {"sprite":"unrelated.tem","file":"paint.png"},
+            {"sprite":"TREEX.TEM","file":"paint.webp"}
+        ]}),
+        &[],
+    );
+    assert_eq!(warnings.len(), 2);
+    assert!(
+        warnings
+            .iter()
+            .all(|w| w.contains("not a resolved colour sprite"))
+    );
+    assert_eq!(assets.get(b"clr01.tem").unwrap(), tile);
+    let doc = Document::parse(
+        b"[Basic]\nNewINIFormat=4\n[Map]\nSize=0,0,10,10\n\
+          LocalSize=0,0,10,10\n[Terrain]\n9006=TREEX\n",
+        Quirks::default(),
+        &mut Vec::new(),
+    );
+    let map = decode(&doc, &DecodeContext::default()).map;
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let built = build(
+        &map,
+        &import,
+        &catalogue,
+        &palettes,
+        &assets,
+        &Options::default(),
+    );
+    let items = built
+        .scene
+        .items
+        .iter()
+        .filter(|item| {
+            item.object
+                .is_some_and(|o| built.objects[o as usize].kind == "terrain object")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(items.len(), 2);
+    let body = items.iter().find(|i| i.paint != Paint::Shadow).unwrap();
+    let shadow = items.iter().find(|i| i.paint == Paint::Shadow).unwrap();
+    assert_eq!(built.scene.rgba_pixels(body.image).unwrap().len(), 24);
+    assert!(!built.scene.is_rgba(shadow.image));
+    assert_eq!(built.scene.images[shadow.image as usize].pixels(), &[2; 4]);
+}
+
 /// spec: S-0007 and S-0411. Type indices are those in the resolved
 /// registry. The fit applies to every supported format.
 #[test]

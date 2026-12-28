@@ -38,16 +38,16 @@ Use exactly one target per entry and only the fields listed here. Target and fil
 | Target | How to identify it | Optional fields |
 | --- | --- | --- |
 | `model` | Vehicle or aircraft type ID in the rules | `size`, `yaw` |
-| `sprite` | Resolved SHP filename including `.shp`, as used by the map renderer | `columns`, `rows`, `first`, `offset`, `team_color` |
+| `sprite` | Resolved SHP filename including its extension, as used by the map renderer | `columns`, `rows`, `first`, `offset`, `team_color` |
 | `icon` | Building, vehicle, infantry or aircraft type ID in the rules | None |
 
-Use the internal IDs from the rules or the asset viewer. Display names can differ. A single SHP can supply more than one type. A theater-specific sprite requires the filename used in that theater.
+Use the internal IDs from the rules or the asset viewer. Display names can differ. A single SHP can supply more than one type. A theater-specific sprite requires the filename used in that theater, such as `TREE01.TEM` on temperate free-pack maps. The same extension on a terrain tile does not make it a sprite.
 
 Keep all files, including sidecars and textures, directly inside `glasnost-art`. Use unique filenames up to 128 characters with ASCII letters, digits, spaces, dots, hyphens and underscores. Avoid leading or trailing spaces or dots. Paths, links on disk, URLs, percent escapes and case collisions are unsupported. The pack cannot look up files from unrelated folders, archives or the network.
 
 ## Images
 
-Use still PNG, WebP, JPG or JPEG files. PNG and WebP support alpha. Zero-alpha pixels leave the underlying drawing and depth untouched. Partial alpha blends against the scene. The map uses the game's lighting and 16-bit colour. Sidebar icons retain their own colours and are fitted inside 68 × 52 pixels with the aspect ratio preserved. Alternate promotion icons, production shading, buttons and click areas still use the game's existing logic.
+Use still PNG, WebP, JPG or JPEG files. PNG and WebP support alpha. Zero-alpha pixels leave the underlying drawing and depth untouched. Partial alpha blends against the scene. The map uses 16-bit colour. Literal colours on sprites and models respond to brightness and shroud but keep their hue during palette tint effects. Team accents follow the house palette. Sidebar icons retain their own colours and are fitted inside 68 × 52 pixels with the aspect ratio preserved. Alternate promotion icons, production shading, buttons and click areas still use the game's existing logic.
 
 A single image replaces all visible colour frames of its sprite. To replace just one, give its zero-based `first` frame. For a sheet, `columns` and `rows` default to 1 and must divide the image exactly. Cells run left to right, then top to bottom, starting at `first` (default 0). All cells must fit in the original frame range. The game keeps original frames outside that range, shadows and depth companions. In the example, eight ready frames and 64 walk frames change while the other actions keep their normal artwork.
 

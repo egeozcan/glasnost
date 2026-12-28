@@ -24,7 +24,7 @@ pub(super) struct Grid {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Sheet {
-    id: usize,
+    pub(crate) id: usize,
     image: Arc<RgbaImage>,
     columns: u32,
     start: usize,

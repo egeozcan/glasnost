@@ -151,6 +151,28 @@ struct Loader<'a> {
 }
 
 impl Loader<'_> {
+    fn sprite_frames(&self, key: &[u8]) -> Result<usize> {
+        let bytes = self.assets.get(key).ok_or("unknown sprite target")?;
+        // spec: S-0007 claims 6, 11, 13 and 15. Theater-specific SHPs can
+        // have the same extension as tiles. Only accept those names when
+        // the import actually resolved them to a colour sprite.
+        if !key.ends_with(b".SHP")
+            && !self.import.arts.values().any(|a| {
+                a.sprite
+                    .iter()
+                    .chain(a.building_sprites.values())
+                    .chain(&a.middle_sprite)
+                    .chain(&a.translucent)
+                    .any(|name| name.eq_ignore_ascii_case(key))
+            })
+        {
+            return Err("target is not a resolved colour sprite");
+        }
+        glasnost_fmt::shp::Shp::parse(bytes)
+            .map(|shp| shp.frames.len())
+            .map_err(|_| "invalid sprite target")
+    }
+
     async fn install(&mut self, id: usize, entry: Entry) -> Result<()> {
         match entry {
             Entry::Model {
@@ -206,14 +228,7 @@ impl Loader<'_> {
                 if self.pack.sprites.contains_key(&key) {
                     return Err("duplicate sprite");
                 }
-                let count = self
-                    .assets
-                    .get(&key)
-                    .filter(|_| key.ends_with(b".SHP"))
-                    .and_then(|b| glasnost_fmt::shp::Shp::parse(b).ok())
-                    .ok_or("unknown or invalid sprite target")?
-                    .frames
-                    .len();
+                let count = self.sprite_frames(&key)?;
                 let img = self.files.image(&grid.file).await?;
                 let sheet = Sheet::new(id, img, count, grid, &mut self.sheet_pixels)?;
                 self.pack.sprites.insert(key, sheet);
