@@ -59,6 +59,7 @@
         status.innerHTML = `Rendering with <b>${d.glasnostBackend}</b>` +
           (d.glasnostDetail === "webgpu-extras" ? " (WebGPU extras available)" : " (core path)");
       } else if (d.glasnostStatus === "error") {
+        status.hidden = false;
         status.textContent = `Error: ${d.glasnostDetail}`;
       } else {
         status.textContent = `${d.glasnostStatus}…`;

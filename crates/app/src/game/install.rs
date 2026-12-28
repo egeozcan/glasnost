@@ -31,10 +31,11 @@ pub struct Install<M = InstallMusic> {
     /// What the map picker knows of each offered map, in the order of
     /// `maps` (empty: nothing known).
     pub map_info: Vec<MapInfo>,
-    /// The base rules' hash (`sim_rules_hash`), which a network room's
-    /// members must share.
+    /// Base rules hash, including the selected file stack in custom games.
+    /// A network room's members must agree before selecting a map.
     pub rules_hash: String,
-    /// The sound names of the base rules.
+    /// The sound names of the base rules. Custom games use their own
+    /// table, built after the map and all files have registered types.
     pub names: SoundNames,
     /// The sound database (S-0005 Import mapping), read by S-0701 claims 1
     /// to 3 when a game starts, under that game's quirk switches.
@@ -275,6 +276,28 @@ async fn databases<const N: usize>(vfs: &Vfs, names: [&str; N]) -> [Option<Docum
 /// Reads the install's menus data: the base rules resolved, the
 /// multiplayer maps with at least two start positions, and the samples.
 pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
+    prepare_with_rules(vfs, &super::RuleFiles::default()).await
+}
+
+// The importer keeps the named warnings (S-0703 Edge cases). Custom
+// sides can make previously valid restrictions fail. Keep imported
+// identifiers out of the custom game's log and headless tool output.
+pub(super) fn music_warnings(files: &super::RuleFiles, warnings: &[String]) {
+    if files.is_empty() {
+        for warning in warnings {
+            log::warn!("{warning}");
+        }
+    } else if !warnings.is_empty() {
+        log::warn!("music warnings for custom rules: {}", warnings.len());
+    }
+}
+
+/// Prepare the menu with the same rule files the match will use. Play
+/// fixes are still a lobby choice and take effect on the selected map.
+pub async fn prepare_with_rules(
+    vfs: &mut Vfs,
+    files: &super::RuleFiles,
+) -> Result<Install, String> {
     // spec: S-0015 claims 1 and 2, S-0005 claim 16 (the string table `ra2md.csf` is read once, when the program starts; one that cannot be resolved, or whose header fails claim 2's checks, stops the program from starting)
     let mut table = super::strings::read(vfs)
         .await
@@ -287,27 +310,63 @@ pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
         diagnostics: false,
         ..Default::default()
     };
-    // Drop the input files, documents and registries before resolving, and
-    // the resolved tree before scanning maps. Only the typed rules and hash
-    // are used to prepare the menus.
+    let layers = glasnost_rules::layers::Layers::REFERENCE;
+    let opts = glasnost_rules::ResolveOptions {
+        render_rules_hash: false,
+    };
+    // A replacement may name media registered only by its chosen map.
+    // Resolve the menu gameplay here, then bind media in the actual game.
+    // Drop the input files and documents before resolving, and the
+    // resolved tree before scanning maps.
     let glasnost_convert::Import {
         tree, provenance, ..
     } = glasnost_convert::import(vfs, &options).await;
+    // spec: S-0412. Some packs offer a default outside the slider.
+    // An unrelated edit or an exact snapshot must preserve that setup.
+    let original_ranges = (!files.is_empty()).then(|| {
+        let economy = tree
+            .get("sim")
+            .and_then(|s| s.get("general"))
+            .and_then(|g| g.get("economy"));
+        let get = |key| glasnost_rules::de::from_node::<i32>(economy?.get(key)?).ok();
+        (
+            (get("min_money"), get("money"), get("max_money")),
+            (
+                get("min_unit_count"),
+                get("unit_count"),
+                get("max_unit_count"),
+            ),
+        )
+    });
     let glasnost_rules::Resolved {
         ruleset,
         sim_rules_hash,
         ..
-    } = glasnost_rules::resolve_ruleset_with(
-        Some((tree, provenance)),
-        &[],
-        glasnost_rules::ResolveOptions {
-            render_rules_hash: false,
-        },
-    )
-    .map_err(|e| format!("the rules did not resolve: {e}"))?;
+    } = files
+        .resolve_menu((tree, provenance), layers, opts)
+        .map_err(|e| format!("the rules did not resolve: {e}"))?;
     let setup = setup_rules(&ruleset, &SimRules::new(&ruleset, &sim_rules_hash));
     if setup.countries.len() < 2 {
-        return Err("the rules offer fewer than two countries".into());
+        return Err(files.diagnostic_text("the rules offer fewer than two countries"));
+    }
+    if let Some((money, units)) = original_ranges {
+        let g = &ruleset.sim.general.economy;
+        let (min, max, _) = setup.money_range;
+        if money != (g.min_money, g.money, g.max_money)
+            && (min < 0 || !(min..=max).contains(&setup.money))
+        {
+            return Err(files.diagnostic_text(
+                "sim.general.economy needs 0 <= min_money <= money <= max_money",
+            ));
+        }
+        let (min, max) = setup.units_range;
+        // A limit on custom setup inputs, independent of the importer's
+        // treatment of existing packs.
+        if units != (g.min_unit_count, g.unit_count, g.max_unit_count)
+            && (min < 0 || max > 1024 || !(min..=max).contains(&setup.units))
+        {
+            return Err(files.diagnostic_text("sim.general.economy needs 0 <= min_unit_count <= unit_count <= max_unit_count <= 1024"));
+        }
     }
     let mut maps = Vec::new();
     let mut map_hashes = Vec::new();
@@ -331,7 +390,11 @@ pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
     if maps.is_empty() {
         return Err("no multiplayer map with two start positions was found".into());
     }
-    let names = SoundNames::from_ruleset(&ruleset);
+    let names = if files.is_empty() {
+        SoundNames::from_ruleset(&ruleset)
+    } else {
+        SoundNames::default()
+    };
     // spec: S-0005 Import mapping (`soundmd.ini`, the sound database; `evamd.ini`, the speech database)
     let [sounds, speech] = databases(vfs, ["soundmd.ini", "evamd.ini"]).await;
     let (bank, report) = bank::discover(vfs).await;
@@ -340,18 +403,19 @@ pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
     if let Some(m) = music.as_ref() {
         // spec: S-0703 Edge cases (outside a game the side restrictions are checked against the sides of the rules data)
         let sides: Vec<String> = ruleset.sides.iter().map(|s| s.name.clone()).collect();
-        for w in m.db.side_warnings(&sides) {
-            log::warn!("{w}");
-        }
+        music_warnings(files, &m.db.side_warnings(&sides));
         // spec: S-0703 claim 8a (our engine: the importer warning for a found sound file that does not parse, naming the entry)
-        for w in &m.warnings {
-            log::warn!("{w}");
-        }
+        music_warnings(files, &m.warnings);
     }
     // spec: S-0111 claim 19a (with quirks.art_cache_never_invalidated on, the cursor palette is read once when the program starts, before any game)
     let cursor_palette = super::session::CursorPaletteKeep::at_program_start(vfs).await;
     let summary = format!(
-        "{} maps, {} countries, {} samples, {} music tracks",
+        "{}{} maps, {} countries, {} samples, {} music tracks",
+        if files.is_empty() {
+            ""
+        } else {
+            "custom rules, "
+        },
         maps.len(),
         setup.countries.len(),
         report.samples,
@@ -362,7 +426,7 @@ pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
         maps,
         map_hashes,
         map_info,
-        rules_hash: sim_rules_hash,
+        rules_hash: files.lobby_hash(sim_rules_hash),
         names,
         sounds,
         speech,

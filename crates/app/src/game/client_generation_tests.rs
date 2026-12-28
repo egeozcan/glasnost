@@ -136,7 +136,11 @@ pub(super) fn client() -> Client {
 }
 
 fn with_file(source: Option<Result<String, String>>) -> Client {
-    let mut c = Client::new();
+    with_options(source, Default::default())
+}
+
+fn with_options(source: Option<Result<String, String>>, rules: crate::game::RuleFiles) -> Client {
+    let mut c = Client::with_rules(rules);
     c.lua_map = source;
     c.mount(files());
     finish(&mut c);
@@ -160,6 +164,42 @@ fn upload(c: &mut Client) -> Vec<u8> {
         .find(|i| i.0 == PREVIEW_IMAGE)
         .unwrap_or_else(|| panic!("no preview: {:?}", frame.texts()))
         .3
+}
+
+#[test]
+fn user_rules_reach_the_generated_map_without_changing_the_preview() {
+    // spec: S-0009, S-0401, S-0412. Exercise setup and a field read
+    // directly by the simulation independently of the lobby.
+    let mut rules = crate::game::RuleFiles::default();
+    rules
+        .push(
+            "setup.jsonc",
+            include_str!("../../../../data/synthetic/user-rules/setup.jsonc").into(),
+        )
+        .unwrap();
+    rules
+        .push(
+            "ore.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{"tiberiums":{"Copper":{"value":39}}}}"#.into(),
+        )
+        .unwrap();
+    let mut c = with_options(None, rules);
+    assert_eq!(c.install.as_ref().unwrap().setup.money, 13500);
+    press(&mut c, GenHit::Open);
+    let draft = content_hash(&c.generation.draft.as_ref().unwrap().bytes);
+    c.rules_error = Some((1, "Previous map".into()));
+    press(&mut c, GenHit::Use);
+    assert!(c.rules_error.is_none());
+    c.setup_press(SetupHit::Start_);
+    finish(&mut c);
+    let session = c.session.as_ref().expect("load failed");
+    assert_eq!(session.map_id, draft);
+    let world = &session.play.game.world;
+    assert_eq!(world.houses[0].credits, 13500);
+    assert!(!glasnost_sim::econ::setup::crates(world));
+    let types = &world.rules().econ.resource.tiberiums;
+    assert_eq!(types[0].value, 39);
+    assert_eq!(types[1].value, 7);
 }
 
 #[test]

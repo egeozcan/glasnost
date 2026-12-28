@@ -4,7 +4,7 @@
 //! file-system importer and the game itself; the shell lives in `glasnost-app`
 //! and is shared with the web build.
 //!
-//! Usage: `glasnost [--game [--dummy] [--lua-ai FILE] [--lua-map FILE] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]`.
+//! Usage: `glasnost [--game [--dummy] [--lua-ai FILE] [--lua-map FILE] [--rules FILE]... [--check-rules] [--export-rules FILE] [--map NAME] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]`.
 //! `--dummy` starts the skirmish setup with our own *Dummy mode* on (#439,
 //! a testing tool: no computer attacks the person, who has no shroud).
 //! With `--game`, the game client (M5b: menu, skirmish setup, a game against
@@ -52,9 +52,20 @@ fn main() -> std::process::ExitCode {
     let mut dummy = false;
     let mut lua_ai = None;
     let mut lua_map = None;
+    let mut rules = Vec::new();
+    let mut check = false;
+    let mut export = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+        // A missing value must not swallow a following command such as
+        // --check-rules and send a headless invocation into the window.
+        let mut value = |name: &str| {
+            let rules_path = matches!(name, "--rules" | "--export-rules");
+            args.next()
+                .filter(|v| !v.is_empty() && !v.starts_with("--") && v != "-h")
+                .filter(|v| !rules_path || !v.starts_with('-'))
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
         let parsed = match arg.as_str() {
             "--backend" => value("--backend").and_then(|v| v.parse().map(|b| options.backend = b)),
             "--frames" => value("--frames").and_then(|v| {
@@ -78,6 +89,20 @@ fn main() -> std::process::ExitCode {
             "--game-dir" => value("--game-dir").map(|v| game_dir = Some(v)),
             "--lua-map" => value("--lua-map").map(|v| lua_map = Some(v)),
             "--lua-ai" => value("--lua-ai").map(|v| lua_ai = Some(v)),
+            "--check-rules" => {
+                check = true;
+                Ok(())
+            }
+            "--export-rules" if export.is_some() => {
+                Err("choose one --export-rules destination".into())
+            }
+            "--rules" | "--export-rules" => value(&arg).map(|path| {
+                if arg == "--rules" {
+                    rules.push(path);
+                } else {
+                    export = Some(path);
+                }
+            }),
             "--map" => value("--map").map(|v| open_map = Some(v)),
             "--relay" => value("--relay").map(|v| relay = Some(v)),
             "--relay-only" => {
@@ -94,7 +119,7 @@ fn main() -> std::process::ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: glasnost [--game [--dummy] [--lua-ai FILE] [--lua-map FILE] [--bench SPEC [--offscreen]] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]"
+                    "usage: glasnost [--game [--dummy] [--lua-ai FILE] [--lua-map FILE] [--rules FILE]... [--check-rules] [--export-rules FILE] [--map NAME] [--bench SPEC [--offscreen]] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]\n  --rules FILE         Apply a local JSONC file in argument order.\n  --check-rules        Check a skirmish without a window.\n  --export-rules FILE  Check and write a new, private replacement file.\n  Both commands need --game --game-dir DIR. Use --map NAME to select a map."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -134,11 +159,56 @@ fn main() -> std::process::ExitCode {
         eprintln!("glasnost: --lua-map FILE requires --game without --bench");
         return ExitCode::from(2);
     }
-    let lua_map = lua_map.as_deref().map(glasnost_app::game::load_lua_map);
     if lua_ai.is_some() && (!game || bench.is_some()) {
         eprintln!("glasnost: --lua-ai FILE requires --game without --bench");
         return ExitCode::from(2);
     }
+    let headless = check || export.is_some();
+    if (headless || !rules.is_empty())
+        && (!game || bench.is_some() || offscreen || game_dir.is_none())
+    {
+        eprintln!(
+            "glasnost: rules options require --game --game-dir DIR without --bench or --offscreen"
+        );
+        return ExitCode::from(2);
+    }
+    if headless
+        && (dummy || lua_ai.is_some() || lua_map.is_some() || options.exit_after_frames.is_some())
+    {
+        eprintln!(
+            "glasnost: --dummy, --lua-ai, --lua-map and --frames do not apply to a rules check or export"
+        );
+        return ExitCode::from(2);
+    }
+    if !headless && !rules.is_empty() && open_map.is_some() {
+        eprintln!("glasnost: --map with --rules requires --check-rules or --export-rules");
+        return ExitCode::from(2);
+    }
+    let rule_files = match glasnost_app::game::rules_tool::read(&rules) {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!("glasnost: --rules: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if headless {
+        return match glasnost_app::game::rules_tool::check(
+            game_dir.as_deref().expect("checked above"),
+            &rule_files,
+            open_map.as_deref(),
+            export.as_deref(),
+        ) {
+            Ok(summary) => {
+                println!("{summary}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("glasnost: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let lua_map = lua_map.as_deref().map(glasnost_app::game::load_lua_map);
     let lua_ai = match lua_ai
         .as_deref()
         .map(glasnost_app::game::load_lua_ai)
@@ -185,6 +255,7 @@ fn main() -> std::process::ExitCode {
             bench,
             probe: false,
             dummy,
+            rule_files,
             lua_ai,
             lua_map,
         })

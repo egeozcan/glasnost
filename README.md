@@ -72,6 +72,8 @@ Sound starts with your first click or key press, since browsers only allow sound
 
 ## Playing
 
+**[Custom game rules](docs/game/rules-files.md).** Change a price, disable an attack, add a unit or replace all the gameplay rules. This works with your own Yuri's Revenge install and with the Free Pack. Add `--rules FILE.jsonc` to the desktop command or open the play page with `?rules=pick`. Use `--export-rules FILE.jsonc` on desktop to see the IDs and fields in your own game. Keep exports private.
+
 **Skirmish.** From the main menu, **Skirmish** opens the setup screen:
 
 - **Map:** any multiplayer map in your install with at least two start positions. **Choose map** (or a click on the preview) opens the map picker: type part of a name to search, filter by players, size, theater and preview, and sort by name, players or size. The picker shows each map's preview with its numbered start markers, and it remembers your search and filters.

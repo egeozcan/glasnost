@@ -128,6 +128,65 @@ pub(super) fn context_with(rules: &str) -> (glasnost_convert::Import, Catalogue,
     context_full(rules, ART)
 }
 
+// spec: S-0007 claim 34, S-0105 and S-0108 Import mapping. A variant
+// keeps its source's own section as well as a separate image section.
+#[test]
+fn user_rules_reuse_pack_art_sections_without_reusing_gameplay_names() {
+    let (mut import, catalogue, assets) = context_full(
+        "[BuildingTypes]\n1=HUTX\n[VehicleTypes]\n1=CARX\n[Animations]\n1=GLOW\n",
+        "[HUTX]\nFoundation=3x2\n[SHELL]\nFoundation=1x1\n[CARX]\nUseBuffer=yes\n[GLOW]\nRate=55\n",
+    );
+    import.arts.get_mut(&(Kind::Buildings, 0)).unwrap().image = b"SHELL".to_vec();
+    let mut files = crate::game::RuleFiles::default();
+    files
+        .push(
+            "switch.jsonc",
+            r#"{"schema":1,"mode":"replace","sim":{
+        "buildings":{"Depot":{"$art":"HUTX"}},
+        "vehicles":{"Car":{"$art":"CARX"}},
+        "animations":{"Light":{"$art":"GLOW"}}
+    }}"#
+            .into(),
+        )
+        .unwrap();
+    let r = files
+        .resolve_import(
+            &mut import,
+            glasnost_rules::layers::Layers::REFERENCE,
+            Default::default(),
+            false,
+        )
+        .unwrap();
+    import.tree = r.tree;
+    let map = decode(
+        &Document::parse(&scene_map_text(), Quirks::default(), &mut Vec::new()),
+        &DecodeContext::default(),
+    )
+    .map;
+    let inputs = super::build::Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &PaletteState::at_program_start(None, None, PaletteQuirks::default()),
+        assets: &assets,
+        options: &Options::default(),
+        rules: None,
+        cells: None,
+    };
+    let (_, painter) = super::build::build_parts(&inputs, false);
+    assert_eq!(
+        super::build::find_type(&import, Kind::Buildings, b"Depot"),
+        Some(0)
+    );
+    assert_eq!(
+        super::build::find_type(&import, Kind::Buildings, b"HUTX"),
+        None
+    );
+    assert_eq!(painter.foundation(&import, 0), (3, 2));
+    assert!(painter.use_buffer(&import, Kind::Vehicles, 0));
+    assert_eq!(super::build::anim_own_section(&import, 0), b"GLOW");
+}
+
 /// The test context with the rules text `rules` and the art text `art`.
 pub(super) fn context_full(
     rules: &str,
@@ -2437,6 +2496,91 @@ fn a_maps_ore_reads_every_body_of_its_run() {
     assert_eq!(bodies.len(), 1);
     let image = &b.scene.images[bodies[0].image as usize];
     assert_eq!(image.width(), 111 - 98);
+    assert_eq!(image.pixels()[0], 4);
+
+    // spec: S-0112 claims 1 and 4, S-0406 claim 11, S-0520 claim 3.
+    // A non-resource cell uses its own sprite. The map contains no
+    // wall or crate, so the live game must preload their new sprites.
+    let mut ordinary = import.clone();
+    let mut flags = crate::game::RuleFiles::default();
+    flags
+        .push(
+            "flags.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{"overlays":{
+        "OV102":{"tiberium":false},"OV100":{"wall":true},"OV101":{"crate":true}
+    }}}"#
+                .into(),
+        )
+        .unwrap();
+    let resolved = flags
+        .resolve_import(
+            &mut ordinary,
+            glasnost_rules::layers::Layers::REFERENCE,
+            Default::default(),
+            false,
+        )
+        .unwrap();
+    let live = super::build::game_files(&ordinary);
+    assert!(live.contains(&ov(100)) && live.contains(&ov(101)));
+    ordinary.tree = resolved.tree;
+    let plain = build(
+        &map,
+        &ordinary,
+        &catalogue,
+        &palettes,
+        &assets,
+        &Options::default(),
+    );
+    let body = items_of(&plain, "overlay")
+        .into_iter()
+        .find(|i| i.paint != Paint::Shadow)
+        .unwrap();
+    assert_eq!(plain.scene.images[body.image as usize].width(), 102 - 98);
+
+    // spec: S-0112 claims 4, 10. Changing the resource to image 2
+    // moves the flat run to 27. The same cell now draws 27 + 9 = 36,
+    // even though the map still stores 102 and the pack still says 1.
+    import
+        .arts
+        .insert((Kind::Overlays, 36), art_of("OV36", "ov36.shp"));
+    let mut files = crate::game::RuleFiles::default();
+    files
+        .push(
+            "ore.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{"tiberiums":{"RUBIES":{"image":2}}}}"#.into(),
+        )
+        .unwrap();
+    let resolved = files
+        .resolve_import(
+            &mut import,
+            glasnost_rules::layers::Layers::REFERENCE,
+            Default::default(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        resolved.ruleset.sim.tiberiums["RUBIES"].image_run,
+        Some([27, 12, 8])
+    );
+    let wanted = super::build::wanted_files(&map, &map.cells, &import, &catalogue, &|_| true);
+    assert!(wanted.contains(&ov(36)));
+    assert!(!wanted.contains(&ov(111)));
+    assets.insert(b"ov36.shp", shp((40, 10), 24, (21, 2), (4, 4)));
+    import.tree = resolved.tree;
+    let patched = build(
+        &map,
+        &import,
+        &catalogue,
+        &palettes,
+        &assets,
+        &Options::default(),
+    );
+    let body = items_of(&patched, "overlay")
+        .into_iter()
+        .find(|i| i.paint != Paint::Shadow)
+        .unwrap();
+    let image = &patched.scene.images[body.image as usize];
+    assert_eq!(image.width(), 21);
     assert_eq!(image.pixels()[0], 4);
 }
 

@@ -16,6 +16,7 @@ use glasnost_vfs::theater::Theater;
 use crate::inputs::{InputFile, Parsed};
 use crate::map::{DecodeContext, Decoded, decode, theater_of, to_vfs_theater};
 use crate::theater::{Catalogue, data_file_names};
+use crate::user_rules::RuleFiles;
 use crate::{Import, ImportOptions};
 
 /// Options controlling optional work during [`load_with`].
@@ -116,6 +117,26 @@ pub async fn load_with(
     layers: Layers,
     load_options: LoadOptions,
 ) -> LoadedGame {
+    load_with_rules(
+        vfs,
+        bytes,
+        origin,
+        layers,
+        load_options,
+        &RuleFiles::default(),
+    )
+    .await
+}
+
+/// As [`load_with`], applying the selected rules after the map and play fixes.
+pub async fn load_with_rules(
+    vfs: &mut Vfs,
+    bytes: Vec<u8>,
+    origin: String,
+    layers: Layers,
+    load_options: LoadOptions,
+    files: &RuleFiles,
+) -> LoadedGame {
     let mut problems = Vec::new();
     // design: perf (#570): the theater, last rules layer and decoder use
     // the same document. Only the final decode needs to expand the packs.
@@ -134,25 +155,14 @@ pub async fn load_with(
     let (mut import, doc) = crate::import_with_map(vfs, &options, Some(parsed)).await;
     drop(file);
     problems.extend(import.errors.iter().cloned());
-    let (tree, provenance) = if load_options.diagnostics {
-        (import.tree.clone(), import.provenance.clone())
-    } else {
-        (
-            std::mem::replace(
-                &mut import.tree,
-                glasnost_rules::jsonc::object(std::iter::empty()),
-            ),
-            std::mem::take(&mut import.provenance),
-        )
-    };
-    let resolved = glasnost_rules::resolve_ruleset_with(
-        Some((tree, provenance)),
-        &layers.sources(),
+    let resolved = files.resolve_import(
+        &mut import,
+        layers,
         ResolveOptions {
             render_rules_hash: load_options.diagnostics,
         },
-    )
-    .map_err(|e| e.to_string());
+        load_options.diagnostics,
+    );
     let mut catalogue = Catalogue::default();
     let mut tiles = None;
     let mut retained_tiles = BTreeMap::new();

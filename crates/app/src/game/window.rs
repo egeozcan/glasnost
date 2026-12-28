@@ -98,6 +98,8 @@ pub struct GameOptions {
     /// Start the skirmish setup with our own *Dummy mode* on (`--dummy`,
     /// #439).
     pub dummy: bool,
+    /// Local game rules selected before the install is opened.
+    pub rule_files: super::RuleFiles,
     /// Explicit local skirmish strategy for Lua seats (native only).
     pub lua_ai: Option<glasnost_ai::lua::Program>,
     /// Explicit local skirmish generator or a recoverable file error.
@@ -148,7 +150,7 @@ enum GameEvent {
 pub fn run_game(options: GameOptions) -> Result<(), winit::error::EventLoopError> {
     let event_loop = EventLoop::<GameEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
-    let mut client = Client::new();
+    let mut client = Client::with_rules(options.rule_files.clone());
     if let Some(store) = crate::settings::platform_store() {
         client.attach_store(store);
     }

@@ -95,6 +95,7 @@ fn start(c: &mut Client, map: usize, seed: u32, ai: bool) -> Result<(), String> 
         .map_err(|p| format!("{p:?}"))?;
     let vfs = c.vfs.take().ok_or("no vfs")?;
     let job = Job::Start {
+        rule_files: Default::default(),
         vfs,
         file: install.maps[map].0.file.into(),
         lobby,

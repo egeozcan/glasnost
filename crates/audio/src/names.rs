@@ -379,6 +379,15 @@ fn list_field(stored: Option<&String>, untrimmed: bool) -> Vec<String> {
 impl SoundNames {
     /// Collects the sound names of a resolved ruleset.
     pub fn from_ruleset(r: &Ruleset) -> Self {
+        Self::from_ruleset_with_animation_art(r, |_| None)
+    }
+
+    /// Keep simulation names for cue lookup, even when a custom animation
+    /// uses a different pack section for its art (S-0109, S-0701).
+    pub fn from_ruleset_with_animation_art<'a>(
+        r: &Ruleset,
+        art_name: impl Fn(usize) -> Option<&'a [u8]>,
+    ) -> Self {
         // spec: S-0003 claim 12 (quirks.list_items_untrimmed, default on)
         let untrimmed = r
             .import
@@ -569,11 +578,13 @@ impl SoundNames {
         }
         // spec: S-0109 Import mapping (`Report` in the animation's art section: its start sound); S-0701 Import mapping (`StartSound`, or `Report`, and `StopSound`)
         if let Some(reg) = r.registries.get("animations") {
-            for name in reg {
-                let section = r.art_sections.get(name).or_else(|| {
+            for (index, name) in reg.iter().enumerate() {
+                let art = art_name(index).map(text_of);
+                let section_name = art.as_deref().unwrap_or(name);
+                let section = r.art_sections.get(section_name).or_else(|| {
                     r.art_sections
                         .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .find(|(k, _)| k.eq_ignore_ascii_case(section_name))
                         .map(|(_, v)| v)
                 });
                 let rules = r.types.get("animations").and_then(|m| m.get(name));

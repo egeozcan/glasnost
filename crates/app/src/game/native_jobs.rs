@@ -94,11 +94,11 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
                 )
             })
         }
-        Job::Prepare(vfs) => {
+        Job::Prepare(vfs, rule_files) => {
             let vfs = vfs
                 .into_shared()
                 .map_err(|vfs| Box::new(Done::Prepared(*vfs, Err(LOCAL.into()))))?;
-            Box::new(move || Job::Prepare(vfs.into_local()))
+            Box::new(move || Job::Prepare(vfs.into_local(), rule_files))
         }
         Job::Generate { request, vfs } => {
             let mount = match vfs.map(|v| v.into_shared()).transpose() {
@@ -112,6 +112,7 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
         }
         Job::Start {
             vfs,
+            rule_files,
             file,
             lobby,
             offered,
@@ -132,6 +133,7 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
             })?;
             Box::new(move || Job::Start {
                 vfs: vfs.into_local(),
+                rule_files,
                 file,
                 lobby,
                 offered,
@@ -246,7 +248,7 @@ impl Loader {
             let why = "The game loader could not start.".to_string();
             client.done(match (e.0.work)() {
                 Job::Folder(_) | Job::Mount(_) => Done::Mounted(Err(why)),
-                Job::Prepare(vfs) => Done::Prepared(vfs, Err(why)),
+                Job::Prepare(vfs, _) => Done::Prepared(vfs, Err(why)),
                 Job::Generate { request, .. } => Done::Generated(request.failed(why)),
                 Job::Start { vfs, .. } => Done::Started(vfs, Box::new(Err(why)), SoundBank::new()),
             });

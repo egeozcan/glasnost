@@ -66,6 +66,34 @@ pub(in crate::game) fn files(gate: &Gate, count: usize) -> Vec<PickedFile> {
 }
 
 fn files_with_theme(gate: &Gate, count: usize, theme: &str, frames: usize) -> Vec<PickedFile> {
+    fixture(gate, count, theme, frames, "", "")
+}
+
+// spec: S-0004, S-0006, S-0701. A type added by the first map
+// changes the index that a player's next registration will receive.
+fn files_with_map_unit(count: usize) -> Vec<PickedFile> {
+    fixture(
+        &Gate::default(),
+        count,
+        "Tone",
+        100,
+        "[InfantryTypes]\n0=Scout\n[Scout]\nVoiceMove=Hop\nPrimary=ABCDEFGHIJKLMNOPQRSTUVWXY\n\
+         [BuildingTypes]\n1=Plant\n[Plant]\nDock=Ba, Bc\n\
+         [Animations]\n1=Gleam\n2=Halo\n\
+         [MultiplayerDialogSettings]\nMoneyIncrement=0\nUnitCount=0\nMinUnitCount=1\n\
+         [SuperWeaponTypes]\n0=Pulse\n1=Wave\n[Pulse]\nRechargeTime=3\n[Wave]\nSidebarImage=Beacon\n",
+        "[InfantryTypes]\n1=Courier\n[Courier]\nVoiceMove=Rush\n",
+    )
+}
+
+fn fixture(
+    gate: &Gate,
+    count: usize,
+    theme: &str,
+    frames: usize,
+    base: &str,
+    first_map: &str,
+) -> Vec<PickedFile> {
     let archive = |path: &str, mut files: Vec<(u32, Vec<u8>)>| {
         files.sort_by_key(|e| e.0);
         let bytes = MixWriter {
@@ -95,7 +123,10 @@ fn files_with_theme(gate: &Gate, count: usize, theme: &str, frames: usize) -> Ve
     let mut entries = vec![
         (
             id_hash("rulesmd.ini"),
-            b"[Countries]\n0=East\n1=West\n[East]\nMultiplay=yes\n[West]\nMultiplay=yes\n".to_vec(),
+            format!(
+                "[Countries]\n0=East\n1=West\n[East]\nMultiplay=yes\n[West]\nMultiplay=yes\n{base}"
+            )
+            .into_bytes(),
         ),
         (
             id_hash("temperatmd.ini"),
@@ -110,6 +141,30 @@ fn files_with_theme(gate: &Gate, count: usize, theme: &str, frames: usize) -> Ve
             glasnost_fmt::pcm::Pcm::synthetic_tone(8000, 1, frames, 40, 1000, 1).to_wav(),
         ),
     ];
+    if base.contains("[Pulse]") {
+        use glasnost_fmt::image::IndexedImage;
+        use glasnost_fmt::shp::{ShpWriter, WriteFrame};
+        let icon = |colour| {
+            ShpWriter {
+                width: 2,
+                height: 2,
+                frames: vec![WriteFrame {
+                    x: 0,
+                    y: 0,
+                    image: IndexedImage::new(2, 2, vec![colour, 2, 3, 4]).unwrap(),
+                    compression: 1,
+                }],
+            }
+            .write()
+        };
+        entries.push((id_hash("Pulse.shp"), icon(1)));
+        entries.push((id_hash("Beacon.shp"), icon(8)));
+        entries.push((
+            id_hash("artmd.ini"),
+            b"[Gleam]\nStartSound=Tick\nStopSound=Tock\n[HALO]\nReport=Up\nStopSound=Down\n"
+                .to_vec(),
+        ));
+    }
     use glasnost_convert::map::synth::{MapText, Record, record_bytes};
     let terrain = record_bytes(&[Record {
         x: 30,
@@ -120,8 +175,9 @@ fn files_with_theme(gate: &Gate, count: usize, theme: &str, frames: usize) -> Ve
         ice: 0,
     }]);
     for n in 0..count {
+        let extra = if n == 0 { first_map } else { "" };
         let map = MapText {
-            ini: format!("[Basic]\nName=North {n}\nNewINIFormat=4\n[Map]\nTheater=TEMPERATE\nSize=0,0,40,40\nLocalSize=2,4,36,32\n[Waypoints]\n0=30030\n1=50050\n"),
+            ini: format!("[Basic]\nName=North {n}\nNewINIFormat=4\n[Map]\nTheater=TEMPERATE\nSize=0,0,40,40\nLocalSize=2,4,36,32\n[Waypoints]\n0=30030\n1=50050\n{extra}"),
             terrain: Some(terrain.clone()),
             ..Default::default()
         }.text();
@@ -181,7 +237,7 @@ fn mount_prepare_and_start_leave_the_client_free_until_delivery() {
         assert!(c.busy(), "only the event loop applies the result");
         loader.finish(&mut c, event);
         match stage {
-            "mount" => assert!(matches!(c.job, Some(Job::Prepare(_))), "{}", c.status),
+            "mount" => assert!(matches!(c.job, Some(Job::Prepare(..))), "{}", c.status),
             "prepare" => {
                 let i = c.install.as_ref().unwrap_or_else(|| panic!("{}", c.status));
                 assert_eq!(i.maps.len(), 3);
@@ -357,7 +413,7 @@ fn a_missing_worker_clears_busy_and_returns_the_mount() {
     drop(rx);
     let mut loader = Loader { tx, active: None };
     let mut c = Client::new();
-    c.begin_job(Job::Prepare(Vfs::default()));
+    c.begin_job(Job::Prepare(Vfs::default(), Default::default()));
     loader.dispatch(&mut c);
     assert!(!c.busy() && c.vfs.is_some() && c.job.is_none());
     assert!(c.status.contains("could not start"));
@@ -372,7 +428,7 @@ fn a_failed_rescan_preserves_the_previous_install_and_file_references() {
         loader.dispatch(&mut c);
         loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
     }
-    c.begin_job(Job::Prepare(Vfs::default()));
+    c.begin_job(Job::Prepare(Vfs::default(), Default::default()));
     loader.dispatch(&mut c);
     loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
     assert!(!c.busy() && c.status.contains("cannot start"));
@@ -451,4 +507,328 @@ fn native_dispatch_cost() {
         eprintln!("hash={}", game.state_hash());
         assert_eq!(&game.save(), expected.get_or_insert_with(|| game.save()));
     }
+}
+
+// spec: S-0005, S-0009, S-0412. The same chosen files must reach
+// preparation, the loader thread, the lobby identity and the replay.
+#[test]
+fn user_rules_reach_the_worker_and_repeated_games_have_the_same_hash() {
+    let patch = include_str!("../../../../data/synthetic/user-rules/setup.jsonc");
+    let play = |name: Option<&str>| {
+        let mut rules = crate::game::RuleFiles::default();
+        if let Some(name) = name {
+            rules.push(name, patch.to_owned()).unwrap();
+        }
+        let mut c = Client::with_rules(rules);
+        let (mut loader, rx) = loader();
+        c.mount(files(&Gate::default(), 1));
+        for _ in 0..2 {
+            loader.dispatch(&mut c);
+            loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+        }
+        let install = c.install.as_ref().unwrap();
+        if name.is_some() {
+            assert_eq!(install.setup.money, 13500);
+            assert!(c.status.contains("custom rules"));
+        }
+        let hash = install.rules_hash.clone();
+        start(&mut c);
+        loader.dispatch(&mut c);
+        loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+        let game = &mut c.session.as_mut().unwrap().play.game;
+        assert_eq!(game.replay().rules_hash, game.world.rules().hash);
+        if name.is_some() {
+            assert_eq!(game.world.houses[0].credits, 13500);
+            assert!(!glasnost_sim::econ::setup::crates(&game.world));
+        }
+        for _ in 0..10 {
+            game.step();
+        }
+        let saved = game.save();
+        let other = glasnost_ai::game::Game::load(
+            &saved,
+            game.world.rules_arc(),
+            game.world.catalogue.clone().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(other.state_hash(), game.state_hash());
+        (hash, game.replay().rules_hash.clone(), game.state_hash())
+    };
+    let default = play(None);
+    let custom = play(Some("local.jsonc"));
+    assert_ne!(default.0, custom.0);
+    assert_ne!(default.1, custom.1);
+    assert_eq!(custom, play(Some("different.jsonc")));
+}
+
+#[test]
+fn user_rules_keep_voices_after_a_map_registration_and_superweapon_icons() {
+    use glasnost_sim::rules::Kind;
+    let mut files = crate::game::RuleFiles::default();
+    files
+        .push(
+            "patch.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{
+        "infantry":{"Zed":{"$copy":"Scout"}},
+        "superweapons":{
+            "Echo":{"$copy":"Pulse"},
+            "Flash":{"$new":true,"$art":"Wave"},
+            "Light":{"$new":true,"$art":"Wave","sidebar_image":"Pulse"}
+        }
+    }}"#
+            .into(),
+        )
+        .unwrap();
+    let mut c = Client::with_rules(files);
+    c.mount(files_with_map_unit(1));
+    while let Some(job) = c.job.take() {
+        c.done(pollster::block_on(run_job(job)));
+    }
+    start(&mut c);
+    let job = c.job.take().unwrap();
+    c.done(pollster::block_on(run_job(job)));
+    let session = c.session.as_ref().unwrap();
+    // spec: S-0007 claim 31. Without an explicit image the copy
+    // should use its original type's sidebar icon.
+    assert!(session.sw_icon(0).is_some());
+    assert!(session.sw_icon(1).is_some());
+    assert_ne!(session.sw_icon(0), session.sw_icon(1));
+    assert_eq!(session.sw_icon(0), session.sw_icon(2));
+    assert_eq!(session.sw_icon(1), session.sw_icon(3));
+    assert_eq!(session.sw_icon(0), session.sw_icon(4));
+    let game = &session.play.game;
+    let sounds = c.audio.as_ref().unwrap().names();
+    let ids = &game.world.rules().infantry;
+    assert_eq!(
+        ids.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        ["Scout", "Courier", "Zed"]
+    );
+    for (i, voice) in [(0, "Hop"), (1, "Rush"), (2, "Hop")] {
+        assert_eq!(
+            sounds.of_type(Kind::Infantry, i).unwrap().voice_move,
+            [voice]
+        );
+    }
+}
+
+#[test]
+fn user_rules_animation_cues_follow_swapped_art_and_keep_gameplay_names() {
+    // spec: S-0109 claim 13, S-0701 claim 22. Resolve art keys against
+    // the selected pack section, then look up sounds by gameplay name.
+    let mut rules = crate::game::RuleFiles::default();
+    rules
+        .push(
+            "swap.jsonc",
+            r#"{"schema":1,"mode":"replace","sim":{
+        "countries":{"East":{"econ":{"multiplay":true}},"West":{"econ":{"multiplay":true}}},
+        "animations":{"Gleam":{"$art":"Halo"},"Halo":{"$art":"Gleam"},"Ring":{"$art":"Halo"}}
+    }}"#
+            .into(),
+        )
+        .unwrap();
+    let mut c = Client::with_rules(rules);
+    c.mount(files_with_map_unit(1));
+    while let Some(job) = c.job.take() {
+        c.done(pollster::block_on(run_job(job)));
+    }
+    start(&mut c);
+    let job = c.job.take().unwrap();
+    c.done(pollster::block_on(run_job(job)));
+    assert!(c.session.is_some(), "{}", c.status);
+    let sounds = c.audio.as_ref().unwrap().names();
+    for (name, start, stop) in [
+        ("Gleam", "Up", "Down"),
+        ("Halo", "Tick", "Tock"),
+        ("Ring", "Up", "Down"),
+    ] {
+        assert_eq!(sounds.anim_report(name), Some(start), "{name}");
+        assert_eq!(sounds.anim_stop(name), Some(stop), "{name}");
+    }
+}
+
+#[test]
+fn user_rules_rejected_at_map_load_show_the_reason_on_setup() {
+    let mut rules = crate::game::RuleFiles::default();
+    rules
+        .push(
+            "menu.jsonc",
+            include_str!("../../../../data/synthetic/user-rules/setup.jsonc").into(),
+        )
+        .unwrap();
+    let mut c = Client::with_rules(rules);
+    c.resize((1024, 768));
+    c.mount(files(&Gate::default(), 1));
+    while let Some(job) = c.job.take() {
+        c.done(pollster::block_on(run_job(job)));
+    }
+    start(&mut c);
+    // Inject a conflict at the map stage, after a successful preparation.
+    let Some(Job::Start { rule_files, .. }) = &mut c.job else {
+        unreachable!()
+    };
+    rule_files
+        .push(
+            "conflict.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{"vehicles":{"NotHere":{"cost":45}}}}"#.into(),
+        )
+        .unwrap();
+    let job = c.job.take().unwrap();
+    c.done(pollster::block_on(run_job(job)));
+    assert_eq!(c.shell.screen, Screen::Setup);
+    assert!(c.session.is_none());
+    assert!(
+        c.frame().0.prims.iter().any(|prim| matches!(prim,
+            glasnost_ui::draw::Prim::Text { text, .. } if text.contains("NotHere")
+        )),
+        "{}",
+        c.status
+    );
+}
+
+#[test]
+fn user_rules_show_a_map_media_error_before_a_long_file_list() {
+    let mut rules = crate::game::RuleFiles::default();
+    for i in 0..8 {
+        rules
+            .push(
+                &format!("{i}-{}.jsonc", "a".repeat(80)),
+                r#"{"schema":1,"mode":"patch"}"#.into(),
+            )
+            .unwrap();
+    }
+    rules
+        .push(
+            "variant.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{
+        "infantry":{"NoIcon":{"$new":true,"$art":"MissingScout"}}
+    }}"#
+            .into(),
+        )
+        .unwrap();
+    let mut c = Client::with_rules(rules);
+    c.resize((640, 480));
+    c.mount(files(&Gate::default(), 1));
+    while let Some(job) = c.job.take() {
+        c.done(pollster::block_on(run_job(job)));
+    }
+    start(&mut c);
+    let job = c.job.take().unwrap();
+    c.done(pollster::block_on(run_job(job)));
+    assert_eq!(c.shell.screen, Screen::Setup);
+    assert!(c.session.is_none());
+    let display = c.frame().0.texts().join(" ");
+    assert!(
+        display.contains("NoIcon") && display.contains("MissingScout"),
+        "{display}"
+    );
+}
+
+#[test]
+fn user_rules_errors_keep_the_install_closed() {
+    for (fields, reason) in [
+        (r#""infantry":{"Ghost":{"cost":42}}"#, "Ghost"),
+        (r#""general":{"economy":{"max_money":10}}"#, "max_money"),
+        (
+            r#""general":{"economy":{"money_increment":0}}"#,
+            "money_increment",
+        ),
+        (r#""general":{"lobby_game_speed":7}"#, "lobby_game_speed"),
+        (r#""general":{"lobby_game_speed":-1}"#, "lobby_game_speed"),
+        (
+            r#""general":{"economy":{"unit_count":2000000000}}"#,
+            "unit_count",
+        ),
+        (
+            r#""countries":{"East":{"econ":{"multiplay":false}}}"#,
+            "two countries",
+        ),
+    ] {
+        let mut rules = crate::game::RuleFiles::default();
+        if reason == "max_money" {
+            rules
+                .push(
+                    "private/start.jsonc",
+                    r#"{"schema":1,"mode":"patch","sim":{"general":{"economy":{"money":13500}}}}"#
+                        .into(),
+                )
+                .unwrap();
+        }
+        rules
+            .push(
+                "input.jsonc",
+                format!(r#"{{"schema":1,"mode":"patch","sim":{{{fields}}}}}"#),
+            )
+            .unwrap();
+        let mut c = Client::with_rules(rules);
+        c.mount(files(&Gate::default(), 1));
+        while let Some(job) = c.job.take() {
+            c.done(pollster::block_on(run_job(job)));
+        }
+        assert!(c.install.is_none() && c.session.is_none());
+        assert!(c.status.contains(reason), "{}", c.status);
+        assert!(c.status.contains("input.jsonc"), "{}", c.status);
+        if reason == "max_money" {
+            assert!(
+                c.status.contains("start.jsonc") && !c.status.contains("private"),
+                "{}",
+                c.status
+            );
+        }
+    }
+}
+
+// spec: S-0005, S-0009, S-0412. Exercise the headless commands with
+// the same synthetic MIX archives as the native worker.
+#[test]
+fn user_rules_check_and_export_are_local_and_never_overwrite() {
+    use crate::game::{RuleFiles, rules_tool};
+    let dir = std::env::temp_dir().join(format!("glasnost-export-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for file in files_with_map_unit(2) {
+        let bytes = pollster::block_on(file.source.read_at(0, file.source.len() as usize)).unwrap();
+        std::fs::write(dir.join(file.path), bytes).unwrap();
+    }
+    let dir = dir.to_str().unwrap();
+    let dest = std::path::Path::new(dir).join("snapshot.jsonc");
+    let path = dest.to_str().unwrap();
+    // spec: S-0412. An unrelated edit keeps the imported default unit
+    // count even when below the slider, and the effective credits step.
+    let mut files = RuleFiles::default();
+    files
+        .push(
+            "price.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{"Scout":{"cost":135}}}}"#.into(),
+        )
+        .unwrap();
+    assert!(rules_tool::check(dir, &files, Some("absent"), Some(path)).is_err());
+    assert!(!dest.exists());
+    let result = rules_tool::check(dir, &files, Some("NORTH 0"), Some(path)).unwrap();
+    assert!(result.contains("Rules OK"));
+    let bytes = std::fs::read(&dest).unwrap();
+    let selected = rules_tool::read(&[path.into()]).unwrap();
+    assert!(std::str::from_utf8(&bytes).unwrap().contains("Courier"));
+    let tree = glasnost_rules::jsonc::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    let economy = tree
+        .get("sim")
+        .unwrap()
+        .get("general")
+        .unwrap()
+        .get("economy")
+        .unwrap();
+    for (field, expected) in [
+        ("unit_count", 0),
+        ("min_unit_count", 1),
+        ("money_increment", 1),
+    ] {
+        assert_eq!(
+            glasnost_rules::de::from_node::<i32>(economy.get(field).unwrap()).unwrap(),
+            expected
+        );
+    }
+    rules_tool::check(dir, &selected, Some("north 0"), None).unwrap();
+    let conflict = rules_tool::check(dir, &selected, Some("north 1"), None).unwrap_err();
+    assert!(conflict.contains("Courier"), "{conflict}");
+    assert!(rules_tool::check(dir, &selected, Some("north 0"), Some(path)).is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    std::fs::remove_dir_all(dir).unwrap();
 }

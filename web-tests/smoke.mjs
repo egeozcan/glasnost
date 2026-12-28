@@ -7,12 +7,13 @@
 //
 // Usage: node smoke.mjs [--browser chromium|firefox|webkit] [--backend webgl2|webgpu|auto]
 //                       [--webgpu] [--expect WebGL2|WebGPU] [--dist ../dist/web] [--out out] [--headed]
-//                       [--viewer [--install DIR] | --game]
+//                       [--viewer [--install DIR] | --game [--rules [--install DIR]]]
 //
 // --viewer opens the asset viewer (?mode=viewer) instead of the demo and
 // imports DIR (default: the synthetic MIX fixtures) through its folder input.
 // --game opens the game client (?mode=game) and checks that its main menu
-// draws.
+// draws. Add --rules to exercise local rules selection, correction and
+// cancellation. With --install DIR, also check mounting with the selection.
 //
 // --webgpu turns on Chromium's WebGPU flags (implied by --backend webgpu), so
 // `--backend auto --webgpu --expect WebGPU` checks the runtime selection.
@@ -53,9 +54,10 @@ const server = http.createServer((req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const viewer = args.viewer === true;
 const game = args.game === true;
+const rules = game && args.rules === true;
 const mode = viewer ? "&mode=viewer" : game ? "&mode=game" : "";
-const suffix = viewer ? "-viewer" : game ? "-game" : "";
-const url = `http://127.0.0.1:${server.address().port}/?backend=${backend}${mode}`;
+const suffix = viewer ? "-viewer" : rules ? "-rules" : game ? "-game" : "";
+const url = `http://127.0.0.1:${server.address().port}/?backend=${backend}${mode}${rules ? "&rules=pick" : ""}`;
 // Synthetic install for the viewer lane: our own fixture archives, never game data.
 const syntheticInstall = path.resolve(here, args.install ?? "../tests/fixtures/synthetic/mix");
 
@@ -89,6 +91,36 @@ try {
   page.on("pageerror", (e) => logs.push(`[pageerror] ${e.message}`));
   await page.goto(url);
 
+  if (rules) {
+    const input = page.locator("#rules-input");
+    const apply = page.getByRole("button", { name: "Use rules", exact: true });
+    const load = async (json) => {
+      await input.setInputFiles({ name: "example.jsonc", mimeType: "application/json", buffer: Buffer.from(json) });
+      await apply.click();
+    };
+    fs.mkdirSync(outDir, { recursive: true });
+    await input.waitFor({ timeout: timeoutMs });
+    await page.screenshot({ path: path.join(outDir, "rules-picker.png") });
+    await load('{"schema":999,"mode":"patch"}');
+    await page.locator("#rules-error").filter({ hasText: "example.jsonc" }).waitFor();
+    if (await page.locator("canvas").count()) fail("a bad file started the game");
+    await page.getByRole("button", { name: "Continue without rules" }).click();
+    await page.waitForSelector('body[data-glasnost-status="presented"] canvas');
+    if (await page.getAttribute("body", "data-glasnost-rules")) fail("cancel retained a selection");
+    await page.goto(url);
+    if (args.install) {
+      // Syntactically valid but incompatible with the selected pack. The
+      // loader must reject the patch instead of mounting the original.
+      await load('{"schema":1,"mode":"patch","sim":{"vehicles":{"UnregisteredExample":{"cost":135}}}}');
+      await page.waitForSelector('body[data-glasnost-status="presented"] canvas');
+      await page.locator("#glasnost-folder").setInputFiles(syntheticInstall);
+      await page.waitForFunction(() => document.body.dataset.glasnostMount === "error", null, { timeout: timeoutMs });
+      await page.goto(url);
+    }
+    await input.setInputFiles(path.resolve(here, "../data/synthetic/user-rules/setup.jsonc"));
+    await apply.click();
+  }
+
   const handle = await page.waitForFunction(
     () => ["presented", "error"].includes(document.body.dataset.glasnostStatus) && { ...document.body.dataset },
     null,
@@ -104,7 +136,8 @@ try {
     }
     console.log(`[${browserName}/${backend}] presented with ${data.glasnostBackend} (${data.glasnostDetail})`);
 
-    if (viewer) {
+    if (rules && !data.glasnostRules) fail("a valid local rules file was skipped");
+    if (viewer || (rules && args.install)) {
       // Import a synthetic folder through the folder input, as a user would.
       //
       // Playwright's Firefox backend sometimes never answers a directory
@@ -128,8 +161,8 @@ try {
         .waitForFunction(() => document.body.dataset.glasnostMount, null, { timeout: timeoutMs })
         .then((h) => h.jsonValue())
         .catch(() => null);
-      console.log(`[${browserName}/${backend}] viewer mount: ${mount}`);
-      if (!mount || !mount.startsWith("mounted:")) fail(`viewer did not mount the synthetic folder (${mount})`);
+      console.log(`[${browserName}/${backend}] mount: ${mount}`);
+      if (!mount || !mount.startsWith("mounted:")) fail(`client did not mount the chosen folder (${mount})`);
     }
 
     // Let a few frames render, then screenshot just the canvas.

@@ -22,26 +22,34 @@ use glasnost_sim::{
 mod support;
 use support::{PLAYER, SIZE};
 
+fn rules_with(files: &glasnost_convert::user_rules::RuleFiles) -> Arc<SimRules> {
+    let file = |name: &str, text: String| {
+        Some(InputFile {
+            name: name.into(),
+            origin: "free pack".into(),
+            bytes: text.into_bytes(),
+        })
+    };
+    let inputs = Inputs {
+        base: file("rulesmd.ini", rules::rules_ini()),
+        art: file("artmd.ini", rules::art_ini()),
+        ..Default::default()
+    };
+    let mut pack = convert(&inputs, &Default::default());
+    let resolved = files
+        .resolve_import(
+            &mut pack,
+            glasnost_rules::layers::Layers::REFERENCE,
+            Default::default(),
+            false,
+        )
+        .unwrap();
+    Arc::new(SimRules::new(&resolved.ruleset, &resolved.sim_rules_hash))
+}
+
 fn arena() -> World {
     static RULES: OnceLock<Arc<SimRules>> = OnceLock::new();
-    let r = RULES.get_or_init(|| {
-        let file = |name: &str, text: String| {
-            Some(InputFile {
-                name: name.into(),
-                origin: "free pack".into(),
-                bytes: text.into_bytes(),
-            })
-        };
-        let inputs = Inputs {
-            base: file("rulesmd.ini", rules::rules_ini()),
-            art: file("artmd.ini", rules::art_ini()),
-            ..Default::default()
-        };
-        let pack = convert(&inputs, &Default::default());
-        let resolved =
-            glasnost_rules::resolve_ruleset(Some((pack.tree, pack.provenance)), &[]).unwrap();
-        Arc::new(SimRules::new(&resolved.ruleset, &resolved.sim_rules_hash))
-    });
+    let r = RULES.get_or_init(|| rules_with(&Default::default()));
     support::arena(r.clone())
 }
 
@@ -882,4 +890,72 @@ fn every_superweapon_occupies_its_radar_slot() {
         }
     }
     assert_eq!(active.len(), 6, "{active:?}");
+}
+
+// spec: S-0004, S-0214, S-0301, S-0308. Play the example on the
+// imported Free Pack. Amber sorts before existing weapon names.
+#[test]
+fn user_rules_disarm_one_type_and_arm_a_variant_alongside_the_original() {
+    let patch = include_str!("../../../data/synthetic/user-rules/free-pack.jsonc");
+    let mut files = glasnost_convert::user_rules::RuleFiles::default();
+    files.push("patch", patch.into()).unwrap();
+    let mut w = support::arena(rules_with(&files));
+    let r = w.rules_arc();
+    let a = spawn(&mut w, Kind::Infantry, "MEARC", 0, mid(SIZE, 0, 0), 16384);
+    let b = spawn(&mut w, Kind::Vehicle, "KIHAUL", 1, mid(SIZE, 4, 0), 32768);
+    assert_eq!(weapon::slot_weapon(&w, a, 0), None);
+    assert_ne!(
+        targeting::action(&w, PLAYER, a, ClickOn::Object(b), Default::default()),
+        Action::Attack
+    );
+    for _ in 0..120 {
+        w.effects.clear();
+        tick::step(&mut w);
+        assert!(
+            !w.effects
+                .iter()
+                .any(|e| matches!(e, Effect::Shot { firer, .. } if *firer == a))
+        );
+    }
+
+    let hit = |base: &World, unit: &str, name: &str| {
+        let r = base.rules();
+        let m = mounts(r)
+            .into_iter()
+            .find(|m| m.unit == unit && m.slot == Some(0))
+            .unwrap();
+        assert_eq!(r.combat.weapon(m.weapon).name, name);
+        let mut game = base.clone();
+        let a = m.place(&mut game);
+        let b = m.enemy(&mut game, m.distance(r), 0, false);
+        first_hit(&mut game, m, a, b, true);
+    };
+    let armed = support::arena(r);
+    hit(&armed, "MESKIFF", "SkiffBolt");
+    hit(&armed, "LANTERN", "Amber");
+    hit(&armed, "MEWARD", "PulseRifle");
+
+    files
+        .push(
+            "restore",
+            r#"{"schema":1,"mode":"patch","sim":{
+        "infantry":{"MEARC":{"primary":"ArcTube"}},
+        "weapons":{"Amber":{"damage":91}}
+    }}"#
+            .into(),
+        )
+        .unwrap();
+    let again = support::arena(rules_with(&files));
+    hit(&again, "MEARC", "ArcTube");
+    assert_eq!(
+        again
+            .rules()
+            .combat
+            .weapons
+            .iter()
+            .find(|w| w.name == "Amber")
+            .unwrap()
+            .damage,
+        91
+    );
 }

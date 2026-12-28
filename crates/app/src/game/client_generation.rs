@@ -346,6 +346,15 @@ impl Client {
             return;
         };
         let index = install.maps.len();
+        // Every generated map shares this slot. A previous map's rules
+        // error doesn't apply to the newly accepted bytes.
+        if self
+            .rules_error
+            .as_ref()
+            .is_some_and(|(at, _)| *at == index)
+        {
+            self.rules_error = None;
+        }
         self.generation.selected = Some(m);
         self.map_list = local_maps(install, self.generation.selected.as_ref());
         self.previews.forget(index);

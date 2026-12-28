@@ -1,0 +1,29 @@
+<style>
+  #glasnost-rules { box-sizing: border-box; width: min(440px, calc(100vw - 28px));
+    padding: 22px; background: #222630; color: #f0efe6; border: 1px solid #656873;
+    border-top: 2px solid #efbb69; font: 15px/1.5 system-ui, sans-serif; color-scheme: dark; }
+  #glasnost-rules::backdrop { background: rgb(0 0 0 / 65%); }
+  #glasnost-rules h2 { font-size: 19px; margin: 0; }
+  #glasnost-rules p { margin: 8px 0 16px; }
+  #glasnost-rules form { display: grid; gap: 14px; margin: 0; }
+  #glasnost-rules input { max-width: 100%; accent-color: #efbb69; }
+  #glasnost-rules div { display: flex; gap: 10px; flex-wrap: wrap; }
+  #glasnost-rules button, #rules-input::file-selector-button { font: inherit; color: inherit;
+    padding: 8px 12px; border: 1px solid #80838e; background: #343841; cursor: pointer; }
+  #rules-input::file-selector-button { margin-right: 10px; }
+  #glasnost-rules button[value="apply"] { background: #efbb69; color: #11151d; border-color: #efbb69; }
+  #glasnost-rules :focus-visible { outline: 2px solid #f9cd7e; outline-offset: 3px; }
+  #rules-error { overflow-wrap: anywhere; color: #ffb79b; }
+  #rules-error:empty { display: none; }
+</style>
+<h2 id="rules-title">Game rules</h2>
+<p>Choose one JSONC file for this session. It stays on your device.</p>
+<form method="dialog">
+  <input id="rules-input" aria-label="Local rules file" type="file" accept=".jsonc,.json" required autofocus>
+  <label id="rules-source"><input id="rules-folder" type="checkbox"> Use my own game folder instead of the Free Pack</label>
+  <span id="rules-error" role="alert"></span>
+  <div>
+    <button value="apply">Use rules</button>
+    <button value="skip" formnovalidate>Continue without rules</button>
+  </div>
+</form>

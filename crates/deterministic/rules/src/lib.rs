@@ -125,6 +125,12 @@ pub fn resolve_ruleset_with(
     for layer in layers {
         resolver.apply(layer).map_err(|e| Error::Resolve(vec![e]))?;
     }
+    finish_ruleset(resolver, options)
+}
+
+/// Finish a resolver built from already parsed layers. Both the import
+/// pipeline and player-authored files use the same schema, checks and hash.
+pub fn finish_ruleset(resolver: Resolver, options: ResolveOptions) -> Result<Resolved, Error> {
     let (tree, provenance) = resolver.finish().map_err(Error::Resolve)?;
     // spec: S-0003 Edge cases (quirks.decimal_conversion_rounding, default on; off: every decimal correctly rounded)
     let nearest = tree

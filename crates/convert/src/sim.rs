@@ -137,7 +137,7 @@ const MOVEMENT_ZONES: [(&str, &str); 13] = [
 
 /// Behaviour sections (S-0215 Import mapping) and our snake-case names.
 // spec: S-0215 Import mapping (behaviour property sections)
-const BEHAVIOURS: [(&str, &str); 32] = [
+pub(crate) const BEHAVIOURS: [(&str, &str); 32] = [
     ("ambush", "Ambush"),
     ("area_guard", "Area Guard"),
     ("attack", "Attack"),
@@ -186,7 +186,7 @@ const BEHAVIOUR_FLAGS: [(&str, &str); 6] = [
 /// Sequence kinds: our snake-case names and their keys (S-0107 Terms and
 /// Import mapping).
 // spec: S-0107 Import mapping (kind names to keys)
-const SEQUENCE_KINDS: [(&str, &str); 42] = [
+pub(crate) const SEQUENCE_KINDS: [(&str, &str); 42] = [
     ("stand", "Ready"),
     ("guard", "Guard"),
     ("prone", "Prone"),
@@ -3274,6 +3274,7 @@ pub fn attach(tree: &mut Node, sim: Node) {
 
 #[path = "sim_combat.rs"]
 mod combat;
+pub(crate) use combat::SLOTS as WEAPON_SLOTS;
 pub use combat::converted_keys;
 
 #[path = "sim_econ.rs"]

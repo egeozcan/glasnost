@@ -102,6 +102,7 @@
       Your files stay on your computer and are never uploaded.</p>
     <p class="small">Your browser may ask whether to "upload" the folder. That only lets this page read it.
       Reload the page to get the built-in game back.</p>
+    <p><a href="?rules=pick">Start with a local rules file</a></p>
     <p class="small">Glasnost is an independent, non-commercial open-source project. It is not affiliated with,
       endorsed by or supported by Electronic Arts, and it includes none of their files.
       Command &amp; Conquer and Yuri's Revenge are trademarks of Electronic Arts.</p>
@@ -342,18 +343,33 @@
     }
 
     when("glasnostStatus", (s) => s === "error")
-      .then(() => fail(`The game could not run in this browser. It needs WebGL2. Details: ${data.glasnostDetail}`));
+      .then(() => fail(new URLSearchParams(location.search).has("rules")
+        ? `The game could not start. ${data.glasnostDetail}`
+        : `The game could not run in this browser. It needs WebGL2. Details: ${data.glasnostDetail}`));
     try {
       const site = await (await get(new URL("site.json", siteRoot), { cache: "no-cache" })).json();
       $("source").href += `/tree/${site.commit}`;
-      const [files] = await Promise.all([pack(site.pack), client(site.client)]);
-      say("Reading the rules and maps…");
-      // The pack goes in as a folder the player picked.
-      const picked = new DataTransfer();
-      for (const file of files) picked.items.add(file);
-      input.files = picked.files;
-      input.dispatchEvent(new Event("change"));
-      if (await when("glasnostMount", () => true) === "error") throw new Error("its files could not be read");
+      // A local rules file can target the player's own installation.
+      // Let them choose it without fetching or trying the built-in pack.
+      let files;
+      if (new URLSearchParams(location.search).get("rules") === "pick") {
+        await client(site.client);
+        if (data.glasnostRules !== "folder") files = await pack(site.pack);
+      } else {
+        [files] = await Promise.all([pack(site.pack), client(site.client)]);
+      }
+      if (files) {
+        say("Reading the rules and maps…");
+        // The pack goes in as a folder the player picked.
+        const picked = new DataTransfer();
+        for (const file of files) picked.items.add(file);
+        input.files = picked.files;
+        input.dispatchEvent(new Event("change"));
+        const result = await when("glasnostMount", () => true);
+        // The game menu shows the specific local rules error and lets the
+        // player choose another installation. Don't cover it with the loader.
+        if (result === "error" && !data.glasnostRules) throw new Error("its files could not be read");
+      }
       $("loader").hidden = true;
       document.querySelector("canvas").focus();
     } catch (e) {

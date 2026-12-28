@@ -141,6 +141,8 @@ pub enum ErrorKind {
     TrailingContent,
     /// Nesting deeper than [`MAX_DEPTH`].
     TooDeep,
+    /// A caller-supplied limit on the size of the tree was exceeded.
+    TooManyValues,
 }
 
 /// A parse error with the source range it refers to.
@@ -167,6 +169,7 @@ impl std::fmt::Display for ParseError {
             ErrorKind::DuplicateKey(k) => write!(f, "duplicate key {k:?}"),
             ErrorKind::TrailingContent => write!(f, "content after the root value"),
             ErrorKind::TooDeep => write!(f, "nesting deeper than {MAX_DEPTH} levels"),
+            ErrorKind::TooManyValues => write!(f, "too many JSON values in selected files"),
         }
     }
 }
@@ -178,14 +181,24 @@ pub const MAX_DEPTH: usize = 128;
 
 /// Parses one JSONC document.
 pub fn parse(src: &str) -> Result<Node, ParseError> {
-    let mut p = Parser { src, pos: 0 };
+    parse_limited(src, usize::MAX).map(|(node, _)| node)
+}
+
+/// Limit allocation while parsing compact player inputs, including arrays
+/// with many tiny values. Return the number consumed along with the tree.
+pub fn parse_limited(src: &str, max_values: usize) -> Result<(Node, usize), ParseError> {
+    let mut p = Parser {
+        src,
+        pos: 0,
+        remaining: max_values,
+    };
     p.skip_trivia()?;
     let root = p.value(0)?;
     p.skip_trivia()?;
     if p.pos < src.len() {
         return Err(p.error_here(ErrorKind::TrailingContent));
     }
-    Ok(root)
+    Ok((root, max_values - p.remaining))
 }
 
 /// 1-based line and column (in characters) of a byte offset.
@@ -327,6 +340,7 @@ pub fn object(members: impl IntoIterator<Item = (String, Node)>) -> Node {
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    remaining: usize,
 }
 
 impl Parser<'_> {
@@ -397,6 +411,10 @@ impl Parser<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Result<Node, ParseError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| self.error_here(ErrorKind::TooManyValues))?;
         let start = self.pos;
         let value = match self.peek() {
             None => return Err(self.error_here(ErrorKind::UnexpectedEnd)),
@@ -629,6 +647,16 @@ mod tests {
 
     fn kind(src: &str) -> ErrorKind {
         parse(src).unwrap_err().kind
+    }
+
+    #[test]
+    fn bounded_parse_counts_containers_and_leaves() {
+        let doc = r#"{"k":[true, "item"]}"#;
+        assert_eq!(parse_limited(doc, 4), Ok((parse(doc).unwrap(), 4)));
+        assert_eq!(
+            parse_limited(doc, 3).unwrap_err().kind,
+            ErrorKind::TooManyValues
+        );
     }
 
     #[test]

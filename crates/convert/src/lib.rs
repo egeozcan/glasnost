@@ -30,6 +30,7 @@ pub mod refs;
 pub mod sim;
 pub mod theater;
 pub mod turrets;
+pub mod user_rules;
 
 #[cfg(test)]
 mod pipeline_tests;
@@ -148,6 +149,16 @@ impl std::fmt::Debug for ArtDocCache {
     }
 }
 
+// Exact imported gameplay IDs for copies retaining an unresolved link.
+type LegacySources = BTreeMap<String, BTreeMap<String, String>>;
+
+// Exact registry key for export, and the original section name for rendering.
+#[derive(Clone, Debug)]
+struct ArtSource {
+    id: String,
+    name: Vec<u8>,
+}
+
 /// The result of an import.
 #[derive(Clone, Debug)]
 pub struct Import {
@@ -166,6 +177,16 @@ pub struct Import {
     /// Each type's art for the import's theater (S-0007), by kind and
     /// registration index; empty without a theater.
     pub arts: std::collections::BTreeMap<(kinds::Kind, usize), art::TypeArt>,
+    /// Pack identities for aliased media. The registry always holds the
+    /// gameplay name used for map placements and type lookups.
+    art_sources: BTreeMap<(kinds::Kind, usize), ArtSource>,
+    legacy_sources: LegacySources,
+    /// Resource sprite runs in gameplay registration order for a custom
+    /// game. With no rules files the viewer uses the imported INI history.
+    pub resource_runs: Option<Vec<Option<[i32; 3]>>>,
+    /// Effective overlay types for sprite loading and drawing in a custom
+    /// match. Indexed by map cell overlay, empty for an unmodified import.
+    pub overlay_types: Vec<glasnost_rules::sim::OverlayType>,
     /// The art database as read, for the art keys the renderer reads.
     pub art_file: Option<InputFile>,
     /// Cached parse of `art_file` under default INI quirks, reused by
@@ -179,6 +200,37 @@ pub struct Import {
 }
 
 impl Import {
+    /// The original type behind a custom ID, if it has a different name.
+    fn art_alias(&self, kind: kinds::Kind, index: usize) -> Option<&[u8]> {
+        self.art_sources
+            .get(&(kind, index))
+            .map(|source| source.name.as_slice())
+    }
+
+    /// The sidebar image of a superweapon's pack alias, defaulting
+    /// to the aliased section name (S-0007 claim 31).
+    pub fn superweapon_alias_icon(&self, index: usize) -> Option<&[u8]> {
+        let kind = kinds::Kind::Superweapons;
+        let name = self.art_alias(kind, index)?;
+        let record = self.outcome.registries.get(&kind)?.get(index)?;
+        Some(
+            record
+                .keys
+                .get(&b"SidebarImage"[..])
+                .and_then(|state| state.value.as_deref())
+                .unwrap_or(name),
+        )
+    }
+
+    /// The pack's own section name, which can differ from both the
+    /// gameplay ID and the image name (S-0007, S-0105 and S-0108).
+    pub fn art_name(&self, kind: kinds::Kind, index: usize) -> Option<&[u8]> {
+        if let Some(name) = self.art_alias(kind, index) {
+            return Some(name);
+        }
+        Some(&self.outcome.registries.get(&kind)?.get(index)?.name)
+    }
+
     /// The art database as a parsed [`Document`] under default INI quirks
     /// (empty when no art file was read). Reuses the cached document unless
     /// [`Import::art_file`] was modified or replaced, in which case the new
@@ -912,6 +964,10 @@ fn prepare(
         errors,
         warnings,
         arts: Default::default(),
+        art_sources: Default::default(),
+        legacy_sources: Default::default(),
+        resource_runs: None,
+        overlay_types: Vec::new(),
         art_file,
         art_doc,
         turret_tables,

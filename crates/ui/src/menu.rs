@@ -89,11 +89,17 @@ pub fn view_safe(
         }
         y += 32;
     }
-    d.text_centred(
-        Rect::new(0, h - 30, w, 14),
-        status,
-        if ready { colour::TEXT } else { colour::BAD },
-    );
+    // Keep the diagnostic visible even when a long local filename takes
+    // up the first line. Four lines fit below Quit at the minimum size.
+    let lines = font::wrap(status, w - 2);
+    let count = lines.len().min(4) as i32;
+    for (i, line) in lines.iter().take(4).enumerate() {
+        d.text_centred(
+            Rect::new(0, h - 30 - 14 * (count - 1 - i as i32), w, 14),
+            line,
+            if ready { colour::TEXT } else { colour::BAD },
+        );
+    }
     (d, t)
 }
 
@@ -219,6 +225,16 @@ fn view_compact(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_rules_filename_still_leaves_room_for_the_error() {
+        let status = format!(
+            "the rules did not resolve: {}.jsonc:2:7: unknown ID Ghost",
+            "W".repeat(90)
+        );
+        let (draw, _) = view((640, 480), &status, false, true, None);
+        assert!(draw.texts().join(" ").contains("unknown ID Ghost"));
+    }
 
     #[test]
     fn buttons_hit_and_skirmish_waits_for_an_install() {

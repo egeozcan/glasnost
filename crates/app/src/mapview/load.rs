@@ -54,6 +54,9 @@ pub struct Loaded {
     pub live: Option<Live>,
     /// The typed rules, when the ruleset resolved.
     pub rules: Option<Arc<SimRules>>,
+    /// Custom games bind voices to the final registration order, including
+    /// any types introduced by the map before a player's additions.
+    pub(crate) rule_sounds: Option<Box<glasnost_audio::names::SoundNames>>,
     /// The edge-scroll multiplier μ (S-0101 F9 and Import mapping:
     /// `[AudioVisual] ScrollMultiplier`, 1.0 when absent), presentation only.
     pub scroll_multiplier: glasnost_num::F64,
@@ -214,6 +217,7 @@ impl Loaded {
             problems: Vec::new(),
             live: Some(live),
             rules: Some(rules),
+            rule_sounds: None,
             // spec: S-0101 Import mapping (ScrollMultiplier absent: 1.0)
             scroll_multiplier: glasnost_num::F64::from_i64(1, glasnost_num::Rounding::TowardZero),
             // spec: S-0410 Import mapping (bare rules: FlashFrameTime and RadarCombatFlashTime absent)
@@ -348,6 +352,35 @@ pub async fn load_with(
     make: Option<live::MakeSetup<'_>>,
     layers: Layers,
 ) -> Loaded {
+    load_with_rules(
+        vfs,
+        bytes,
+        origin,
+        options,
+        play,
+        canvas,
+        kept,
+        make,
+        layers,
+        &Default::default(),
+    )
+    .await
+}
+
+/// Load a map using a player-selected rules stack after the usual layers.
+#[allow(clippy::too_many_arguments)]
+pub async fn load_with_rules(
+    vfs: &mut Vfs,
+    bytes: Vec<u8>,
+    origin: String,
+    options: &Options,
+    play: bool,
+    canvas: VoxelCanvas,
+    kept: Option<PaletteState>,
+    make: Option<live::MakeSetup<'_>>,
+    layers: Layers,
+    rule_files: &crate::game::RuleFiles,
+) -> Loaded {
     let diagnostics = make.is_none();
     let LoadedGame {
         inputs:
@@ -362,7 +395,7 @@ pub async fn load_with(
             },
         map_doc: map_ini,
         mut retained_tiles,
-    } = glasnost_convert::game::load_with(
+    } = glasnost_convert::game::load_with_rules(
         vfs,
         bytes,
         origin,
@@ -375,13 +408,14 @@ pub async fn load_with(
         } else {
             LoadOptions::for_play()
         },
+        rule_files,
     )
     .await;
     // spec: S-0703 Import mapping ([Basic] Theme, the map theme; the music player cuts and matches it); S-0009 Import mapping ([Basic] Theme: read and kept as map data, absent: no map theme)
     let theme = map_ini.value(b"Basic", b"Theme").map(<[u8]>::to_vec);
     let theater: Theater = to_vfs_theater(map.theater);
     let palettes = game_palettes(vfs, theater, kept).await;
-    let started = if play {
+    let mut started = if play {
         match (&resolved, tiles) {
             (Err(e), _) => Err(format!("the rules did not resolve: {e}")),
             (Ok(_), None) => Err("no tile catalogue for the simulation".into()),
@@ -458,7 +492,23 @@ pub async fn load_with(
     // In `LoadOptions::for_play()`, `import.tree` was moved into `resolved.tree`
     // without cloning. Restore it before `Live::new` reads building keys such as
     // `ChargedAnimTime` (S-0108 claim 18).
-    if !diagnostics && let Ok(r) = resolved {
+    let mut rule_sounds = None;
+    if !diagnostics && let Ok(mut r) = resolved {
+        // spec: S-0701. A custom type's pack audio belongs to its index
+        // in this game. Attach raw names only after constructing SimRules.
+        if !rule_files.is_empty() && started.is_ok() {
+            match rule_files.attach_sound_names(&import, &mut r.ruleset) {
+                Ok(()) => {
+                    use glasnost_audio::names::SoundNames;
+                    use glasnost_convert::kinds::Kind;
+                    let sounds = SoundNames::from_ruleset_with_animation_art(&r.ruleset, |i| {
+                        import.art_name(Kind::Animations, i)
+                    });
+                    rule_sounds = Some(Box::new(sounds));
+                }
+                Err(e) => started = Err(e),
+            }
+        }
         import.tree = r.tree;
     }
     let mut options = options.clone();
@@ -515,7 +565,11 @@ pub async fn load_with(
         Ok(s) => Some(Live::new(&inputs, &mut built, painter, s)),
         Err(e) => {
             if play {
-                problems.push(format!("the sandbox game did not start: {e}"));
+                problems.push(if rule_files.is_empty() {
+                    format!("the sandbox game did not start: {e}")
+                } else {
+                    e
+                });
             }
             canvas = painter.canvas().clone();
             None
@@ -544,6 +598,7 @@ pub async fn load_with(
         problems,
         live,
         rules,
+        rule_sounds,
         scroll_multiplier,
         flash_times,
         cells,
@@ -1097,6 +1152,7 @@ mod session_palette_tests {
         let done = pollster::block_on(crate::game::client::run_job(
             crate::game::client::Job::Start {
                 vfs: vfs_start,
+                rule_files: Default::default(),
                 file: file.into(),
                 lobby,
                 offered,

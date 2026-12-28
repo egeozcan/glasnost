@@ -402,12 +402,7 @@ pub fn find_type(import: &Import, kind: Kind, name: &[u8]) -> Option<usize> {
 /// from this section alone, whatever section its image name names.
 pub fn anim_own_section(import: &Import, idx: usize) -> &[u8] {
     // spec: S-0007 claim 34 (own art section = section named by the animation's type name)
-    import
-        .outcome
-        .registries
-        .get(&Kind::Animations)
-        .and_then(|r| r.get(idx))
-        .map_or(&[][..], |t| &t.name)
+    import.art_name(Kind::Animations, idx).unwrap_or_default()
 }
 
 /// A rules key of a type, as layered.
@@ -1024,9 +1019,46 @@ pub(crate) fn wanted_files_with_art(
     out
 }
 
-/// Each tiberium's image run, in tiberium list order, from the image
-/// numbers its rules layers gave (S-0112 claim 10).
+/// The overlay's drawing flags and rock flag (S-0112 claim 1, S-0102
+/// claims 12 and 24). A custom game's pack supplies the sprites, while
+/// the resolved type determines how the overlay behaves on the map.
+fn overlay_flags(import: &Import, idx: usize) -> (Flags, bool) {
+    if let Some(o) = import.overlay_types.get(idx) {
+        return (
+            Flags {
+                tiberium: o.tiberium.unwrap_or(false),
+                wall: o.wall.unwrap_or(false),
+                crate_: o.crate_.unwrap_or(false),
+                rubble: o.rubble.unwrap_or(false),
+                railroad: o.land == Some(glasnost_rules::sim::LandType::Railroad),
+            },
+            o.rock.unwrap_or(false),
+        );
+    }
+    let flag = |key: &[u8]| rule_bool(import, Kind::Overlays, idx, key, false);
+    (
+        Flags {
+            tiberium: flag(b"Tiberium"),
+            wall: flag(b"Wall"),
+            crate_: flag(b"Crate"),
+            rubble: flag(b"IsRubble"),
+            // spec: S-0102 Import mapping (overlay Land: a railroad land type)
+            railroad: rule(import, Kind::Overlays, idx, b"Land")
+                .is_some_and(|v| value::text(v, usize::MAX).eq_ignore_ascii_case(b"Railroad")),
+        },
+        flag(b"IsARock"),
+    )
+}
+
+/// Each tiberium's image run, in registration order. A custom game
+/// already resolved the runs when applying its layers (S-0112 claim 10).
 fn tiberium_runs(import: &Import) -> Vec<Option<Run>> {
+    if let Some(runs) = &import.resource_runs {
+        return runs
+            .iter()
+            .map(|run| run.map(|[p, f, s]| Run { p, f, s }))
+            .collect();
+    }
     let q = OverlayQuirks::default();
     let Some(list) = import.outcome.registries.get(&Kind::Tiberiums) else {
         return Vec::new();
@@ -1120,11 +1152,11 @@ pub(crate) fn game_files_with_art(import: &Import, art: &Document) -> BTreeSet<V
         // spec: S-0406 claim 11, S-0112 claims 1 and 7 (new wall segments
         // draw the overlay's sprite), S-0520 claim 3 (crates can also
         // appear in play), S-0009 claim 12 (map crates are absent).
-        if kind == Kind::Overlays
-            && (rule_bool(import, kind, idx, b"Wall", false)
-                || rule_bool(import, kind, idx, b"Crate", false))
-        {
-            art_files(import, kind, idx, &mut out);
+        if kind == Kind::Overlays {
+            let (flags, _) = overlay_flags(import, idx);
+            if flags.wall || flags.crate_ {
+                art_files(import, kind, idx, &mut out);
+            }
         }
     }
     // spec: S-0102 claim 31 (the shared building companion depth image)
@@ -2525,16 +2557,7 @@ impl<'a> Builder<'a> {
                 beyond += 1;
                 continue;
             }
-            let flag = |key: &[u8]| rule_bool(self.import, k, idx, key, false);
-            let flags = Flags {
-                tiberium: flag(b"Tiberium"),
-                wall: flag(b"Wall"),
-                crate_: flag(b"Crate"),
-                rubble: flag(b"IsRubble"),
-                // spec: S-0102 Import mapping (overlay Land: a railroad land type)
-                railroad: rule(self.import, k, idx, b"Land")
-                    .is_some_and(|v| value::text(v, usize::MAX).eq_ignore_ascii_case(b"Railroad")),
-            };
+            let (flags, rock) = overlay_flags(self.import, idx);
             // spec: S-0009 claim 12 (the map's crate overlays never appear in skirmish or multiplayer,
             // quirks.skirmish_drops_map_crates); S-0520 claim 3 (a crate placed during play is an overlay
             // of the cell and is drawn)
@@ -2609,7 +2632,6 @@ impl<'a> Builder<'a> {
                 self.note(notes::RUBBLE);
             }
             // spec: S-0102 claim 12 (drawn flat unless the type says otherwise; walls always upright)
-            let rock = flag(b"IsARock");
             let flat = !flags.wall
                 && (flags.tiberium || rule_bool(self.import, k, idx, b"DrawFlat", true));
             // spec: S-0102 Constants (overlay depth bias: level + 4 for bridge decks)
@@ -3012,6 +3034,16 @@ impl<'a> Builder<'a> {
 }
 
 impl Painter {
+    // spec: S-0105 Import mapping (UseBuffer uses the pack type's
+    // own section, including when a variant has a different gameplay ID).
+    pub(super) fn use_buffer(&self, import: &Import, kind: Kind, idx: usize) -> bool {
+        import
+            .art_name(kind, idx)
+            .and_then(|name| self.art.value(name, b"UseBuffer"))
+            .and_then(value::boolean)
+            .unwrap_or(false)
+    }
+
     /// The foundation W × H of building type `idx` of `import` (S-0108
     /// Import mapping).
     pub fn foundation(&self, import: &Import, idx: usize) -> (i32, i32) {
@@ -3050,15 +3082,15 @@ impl Painter {
                     .map_or((1, 1), |(_, s)| *s),
             )
         };
-        let name = &import.outcome.registries[&Kind::Buildings][idx].name;
+        let name = import.art_name(Kind::Buildings, idx).unwrap_or_default();
         let image = import
             .arts
             .get(&(Kind::Buildings, idx))
-            .map_or(name.clone(), |a| a.image.clone());
+            .map_or(name, |a| a.image.as_slice());
         // spec: S-0108 Import mapping (the id's section decides when it gives a size other than 1 × 1)
         match read(name) {
             Some(s) if s != (1, 1) => s,
-            _ => read(&image).unwrap_or((1, 1)),
+            _ => read(image).unwrap_or((1, 1)),
         }
     }
 
@@ -4640,13 +4672,7 @@ impl<'a> Builder<'a> {
             .unwrap_or(0);
         // spec: S-0105 claim 6 (a building's elevation is level until it re-aims to fire)
         let elevation = voxel::ELEVATION_LEVEL;
-        let name = self.import.outcome.registries[&k][idx].name.clone();
-        let depth_buffered = self
-            .p
-            .art
-            .value(&name, b"UseBuffer")
-            .and_then(value::boolean)
-            .unwrap_or(false);
+        let depth_buffered = self.p.use_buffer(self.import, k, idx);
         // spec: S-0102 claim 13 (a building's voxel parts: −L(z) + the turret slot depth adjustment)
         let bias = -lz + rule_int(self.import, k, idx, b"TurretAnimZAdjust", 0);
         // spec: S-0104 claim 13 (every part of an ordinary building: U of its top-left cell);
@@ -5575,14 +5601,7 @@ impl<'a> Builder<'a> {
                 .and_then(value::integer)
                 .unwrap_or(0)
         });
-        let name = self.import.outcome.registries[&kind][idx].name.clone();
-        // spec: S-0105 Import mapping (UseBuffer is read from the art section of the type's own name)
-        let depth_buffered = self
-            .p
-            .art
-            .value(&name, b"UseBuffer")
-            .and_then(value::boolean)
-            .unwrap_or(false);
+        let depth_buffered = self.p.use_buffer(self.import, kind, idx);
         // spec: S-0105 claim 12 (Frame, Q-1885 question 4: always HVA frame 0, in both states of
         // quirks.barrel_frame_zero, since no voxel turret is drawn whose frame it could take)
         let barrel_frame = 0;
@@ -6028,14 +6047,7 @@ impl<'a> Builder<'a> {
         let offset = self
             .sim_turret_offset(kind, idx)
             .unwrap_or_else(|| art_int(self, b"TurretOffset", 0));
-        let name = &self.import.outcome.registries[&kind][idx].name;
-        // spec: S-0105 Import mapping (UseBuffer is read from the art section of the type's own name)
-        let depth_buffered = self
-            .p
-            .art
-            .value(name, b"UseBuffer")
-            .and_then(value::boolean)
-            .unwrap_or(false);
+        let depth_buffered = self.p.use_buffer(self.import, kind, idx);
         // spec: S-0105 claim 44 Locomotors (our engine: claim 40's P itself for a vehicle type with the hunter-seeker property, a corrected presentation glitch without a switch)
         let hunter_seeker =
             kind == Kind::Vehicles && rule_bool(self.import, kind, idx, b"HunterSeeker", false);
@@ -7681,7 +7693,7 @@ impl Painter {
     pub fn art_int(&self, import: &Import, kind: Kind, idx: usize, key: &[u8]) -> Option<i32> {
         let image = match import.arts.get(&(kind, idx)) {
             Some(a) => a.image.clone(),
-            None => import.outcome.registries.get(&kind)?.get(idx)?.name.clone(),
+            None => import.art_name(kind, idx)?.to_vec(),
         };
         self.art.value(&image, key).and_then(value::integer)
     }
@@ -7690,7 +7702,7 @@ impl Painter {
     pub fn art_bool(&self, import: &Import, kind: Kind, idx: usize, key: &[u8]) -> Option<bool> {
         let image = match import.arts.get(&(kind, idx)) {
             Some(a) => a.image.clone(),
-            None => import.outcome.registries.get(&kind)?.get(idx)?.name.clone(),
+            None => import.art_name(kind, idx)?.to_vec(),
         };
         self.art.value(&image, key).and_then(value::boolean)
     }

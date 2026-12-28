@@ -1190,14 +1190,26 @@ pub fn charged_anim_time(
     mode: glasnost_num::Rounding,
 ) -> Option<glasnost_num::F64> {
     // spec: S-0108 Import mapping (ChargedAnimTime: building, decimal, held in single precision, game minutes)
-    let text = import
+    // A user-defined building can have its own ID and a pack building's
+    // media. Its raw animation keys live on the remapped render record.
+    let entry = import
         .tree
         .get("types")?
         .get(Kind::Buildings.key())?
-        .get(name)?
-        .get("ini")?
-        .get("ChargedAnimTime")?
-        .as_str()?;
+        .get(name)?;
+    let text = if entry.get("created").and_then(|v| v.as_str()) == Some("user") {
+        let glasnost_rules::jsonc::Value::Integer(index) = &entry.get("index")?.value else {
+            return None;
+        };
+        let record = import
+            .outcome
+            .registries
+            .get(&Kind::Buildings)?
+            .get(usize::try_from(index.to_i64()?).ok()?)?;
+        std::str::from_utf8(record.keys.get(&b"ChargedAnimTime"[..])?.value.as_deref()?).ok()?
+    } else {
+        entry.get("ini")?.get("ChargedAnimTime")?.as_str()?
+    };
     // spec: S-0108 F6 (t_c is the single-precision field widened exactly to binary64); S-0003 claim 7 (a single-precision field's value)
     glasnost_num::decimal::parse(text, glasnost_num::decimal::Field::Single, mode).ok()
 }

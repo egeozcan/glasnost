@@ -838,6 +838,35 @@ impl Session {
         watch: bool,
         layers: Layers,
     ) -> Result<Self, String> {
+        Self::start_with_rules(
+            vfs,
+            file,
+            make,
+            local,
+            cursor,
+            palettes,
+            colour_blind,
+            watch,
+            layers,
+            &Default::default(),
+        )
+        .await
+    }
+
+    /// Start a session with the same local selection used for setup.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_rules(
+        vfs: &mut Vfs,
+        file: MapSource,
+        make: live::MakeSetup<'_>,
+        local: Option<HouseId>,
+        cursor: &CursorPaletteKeep,
+        palettes: Option<glasnost_render::palette::PaletteState>,
+        colour_blind: bool,
+        watch: bool,
+        layers: Layers,
+        rule_files: &super::RuleFiles,
+    ) -> Result<Self, String> {
         let bytes = match file {
             MapSource::Installed(file) => vfs
                 .read(&file)
@@ -856,7 +885,7 @@ impl Session {
             }),
             ..Options::default()
         };
-        let mut loaded = load::load_with(
+        let mut loaded = load::load_with_rules(
             vfs,
             bytes,
             map_id.clone(),
@@ -866,6 +895,7 @@ impl Session {
             palettes,
             Some(make),
             layers,
+            rule_files,
         )
         .await;
         // spec: S-0111 claim 19a (one cursor palette for the cursor images, the wrench and the bomb icon: the session's kept copy with quirks.art_cache_never_invalidated on, this game's read with it off)
@@ -6333,7 +6363,16 @@ async fn read_icons(
     }
     for (i, t) in rules.superweapons.types.iter().enumerate() {
         // spec: S-0007 claim 31 (the sidebar icon name, the type name by default, ‖ .shp; no theater handling or generic fallback)
-        let name = t.sidebar_image.as_deref().unwrap_or(&t.name);
+        let name = t
+            .sidebar_image
+            .as_deref()
+            .or_else(|| {
+                loaded
+                    .import
+                    .superweapon_alias_icon(i)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+            })
+            .unwrap_or(&t.name);
         // spec: S-0007 claim 31 (cut to 24 bytes)
         let cut = &name.as_bytes()[..name.len().min(24)];
         let file = format!("{}.shp", String::from_utf8_lossy(cut));
