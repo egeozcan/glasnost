@@ -26,7 +26,7 @@ if mcv and not yard then
 end
 
 -- Choose from this faction's actual sidebar. No type IDs or fixed prices.
-local offers, placing, busy = {}, false, false
+local offers, placing, busy, committed = {}, false, false, 0
 for _, item in ipairs(game.icons) do
     if item.ready and item.kind == "building" and yard and not placing then
         order.place_near(item, yard)
@@ -37,6 +37,7 @@ for _, item in ipairs(game.icons) do
         busy = true
         order.build(item)
     elseif item.stage > 0 then
+        committed = committed + item.price
         if item.kind ~= "building" then busy = true end
         if item.on_hold and game.credits > 0 then order.build(item) end
     elseif item.available then
@@ -57,26 +58,30 @@ local next_building = missing("power") or missing("refinery") or missing("barrac
 if game.power < game.drain or (count.factory and game.power - game.drain < 10) then
     next_building = offers.power or next_building
 end
-if next_building and not placing and game.credits >= next_building.price then
-    order.build(next_building)
-end
 local miners = count.harvester or 0
 local army = count.army or 0
+local miner = miners < 2 and count.refinery and offers.harvester
+
+-- Construction and training draw from one balance. Before any miner
+-- earns money, allow for the full cost of unfinished purchases.
+local budget = game.credits
+if miners == 0 then budget = budget - committed end
+local function buy(item)
+    if not item or item.price > budget then return false end
+    order.build(item)
+    budget = budget - item.price
+    return true
+end
+
+-- Fund the first miner before expanding. If mining is unavailable,
+-- try to keep at least one scout in the field.
+if miners == 0 and not busy then
+    busy = buy(miner) or (army == 0 and buy(offers.army))
+end
+if not placing then buy(next_building) end
 if not busy then
-    local recruit
-    if miners < 2 and count.refinery and offers.harvester then
-        recruit = offers.harvester
-    elseif miners > 0 or not yard or not next_building or next_building.price > game.credits then
-        -- Some factions can train miners but have no refinery. If there
-        -- is no way to expand the base, use the remaining funds to fight.
-        recruit = (army % 3 ~= 0 and offers.tank) or offers.army
-    end
-    -- With no miners, waiting for a more expensive unit can last forever.
-    -- If a miner is working, keep saving for the preferred recruit.
-    if miners == 0 and recruit and recruit.price > game.credits then
-        recruit = offers.army
-    end
-    if recruit and game.credits >= recruit.price then order.build(recruit) end
+    local recruit = miner or (army % 3 ~= 0 and offers.tank) or offers.army
+    if not buy(recruit) and miners == 0 then buy(offers.army) end
 end
 
 local function distance(p)

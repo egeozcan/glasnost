@@ -267,6 +267,61 @@ fn tide_recruits_an_army_when_the_faction_has_no_refinery() {
     assert!(ordered, "Tide never recruited an available combat unit");
 }
 
+// spec: S-0404 and S-0411. Construction and training spend from the
+// same balance during production, even when both sidebar icons are lit.
+#[test]
+fn tide_finishes_its_first_miner_before_spending_the_same_funds_on_a_barracks() {
+    use glasnost_sim::{rules::SimRules, world::AiSeat};
+    let mut rules = fixture::ruleset();
+    let barracks = rules.sim.buildings.get_mut("PARADEGROUND").unwrap();
+    barracks.econ.prerequisite = Some(vec!["FOUNDRY".into()]);
+    let mut setup = fixture::setup(5);
+    // The synthetic power plant, refinery, vehicle factory and one miner.
+    setup.skirmish.credits = Some(4600);
+    setup.ai = vec![
+        AiSeat {
+            script: ID,
+            ..AiSeat::DEFAULT
+        },
+        AiSeat::DEFAULT,
+    ];
+    let mut g = Game::new(
+        Arc::new(SimRules::new(&rules, "tight-budget")),
+        &fixture::map(),
+        "test",
+        fixture::catalogue(),
+        setup,
+    )
+    .unwrap();
+    let mut had_choice = false;
+    let mut miner_arrived = false;
+    for _ in 0..6000 {
+        if crate::scripted::thinks_at(ME, g.world.tick) {
+            let (s, _) = observe(&View::new(&g.world, ME), AiDifficulty::Normal);
+            if s.own.iter().any(|p| p.label.role == "harvester") {
+                miner_arrived = true;
+                break;
+            }
+            let price = |role| {
+                s.icons
+                    .iter()
+                    .find(|i| i.available && i.state.is_none() && i.label.role == role)
+                    .map(|i| i.price)
+            };
+            if let (Some(miner), Some(barracks)) = (price("harvester"), price("barracks")) {
+                had_choice |= s.credits == miner && s.credits >= barracks;
+            }
+        }
+        g.step();
+        assert_eq!(g.lua_faults().next(), None);
+    }
+    assert!(had_choice, "each offer was affordable on its own");
+    assert!(
+        miner_arrived,
+        "the first miner must finish and leave the factory"
+    );
+}
+
 #[test]
 fn tide_spends_stranded_credits_on_affordable_troops() {
     use observation::{Icon, Label, Piece};
