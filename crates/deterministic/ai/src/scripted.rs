@@ -889,6 +889,45 @@ pub(crate) fn can_attack(w: &World, id: ObjectId, e: ObjectId) -> bool {
 }
 
 /// The squared distance between two cells.
+/// Minimum usable water cells in a `MovementZone::Water` reach region for a
+/// naval yard site, skipping tiny enclosed ponds where ships cannot maneuver.
+// nocite: design: own AI (a 3x3 dock is 9 cells; 48 leaves navigable water while staying below `tests/water.rs`'s 150-cell band)
+const MIN_NAVAL_WATER: usize = 48;
+
+/// Whether `c` lies in a `MovementZone::Water` reach region with at least
+/// [`MIN_NAVAL_WATER`] usable cells; returns that reach region id when so.
+fn naval_water_ok(w: &World, c: CellXY, cache: &mut BTreeMap<u32, bool>) -> Option<u32> {
+    let Reach::Region(reg) = regions::reach_in(w, c, MovementZone::Water) else {
+        return None;
+    };
+    let ok = *cache.entry(reg).or_insert_with(|| {
+        let mut seen = BTreeSet::new();
+        let mut queue = Vec::new();
+        if w.cells.usable(c) && seen.insert(c) {
+            queue.push(c);
+        }
+        let mut head = 0;
+        while head < queue.len() && seen.len() < MIN_NAVAL_WATER {
+            let cur = queue[head];
+            head += 1;
+            for &(dx, dy) in &regions::STEPS {
+                let n = CellXY::new(cur.x + dx, cur.y + dy);
+                if w.cells.usable(n)
+                    && regions::reach_in(w, n, MovementZone::Water) == Reach::Region(reg)
+                    && seen.insert(n)
+                {
+                    queue.push(n);
+                    if seen.len() >= MIN_NAVAL_WATER {
+                        break;
+                    }
+                }
+            }
+        }
+        seen.len() >= MIN_NAVAL_WATER
+    });
+    ok.then_some(reg)
+}
+
 /// Whether `t` is a naval building (S-0406 claim 3 d: it stands on water).
 fn naval_building(w: &World, t: TypeRef) -> bool {
     t.kind == Kind::Building
@@ -1479,6 +1518,11 @@ struct Kept {
     /// AI, #449, B12). Read from the difficulty the think is given, so it is
     /// no state.
     less_alone: bool,
+    /// Whether navy is suppressed on this tick (e.g. Siege Hard / Vanguard on
+    /// land-connected maps, or Raptor), so `water_goal` neither walks power
+    /// plants nor pulls building placement toward ponds. Read from the current
+    /// world and difficulty, so it is no state.
+    skip_navy: bool,
 }
 
 impl PlaceMemo {
@@ -1688,6 +1732,21 @@ impl Script {
         });
     }
 
+    /// Suppresses base walks toward water (`Script::water_goal`) and
+    /// naval-yard climbs during this think when the caller's script builds no
+    /// navy on this map (so `Brain::plant_first` never reacts to a doomed
+    /// naval yard order).
+    pub(crate) fn skip_navy(&self) {
+        if let Some(m) = self.placed.0.borrow_mut().as_mut() {
+            m.skip_navy = true;
+            m.water_goal = None;
+        }
+    }
+
+    fn skip_navy_active(&self) -> bool {
+        self.placed.0.borrow().as_ref().is_some_and(|m| m.skip_navy)
+    }
+
     /// Starts a think from `input`.
     pub(crate) fn begin_think_input(&self, input: ThinkInput) {
         match input {
@@ -1852,13 +1911,26 @@ impl Script {
             known: k.known,
             blocked: k.blocked,
             home: if same_home { k.home } else { None },
-            cells: if same_home { k.cells } else { BTreeMap::new() },
+            cells: if same_home && same_targets {
+                k.cells
+            } else if same_home {
+                k.cells
+                    .into_iter()
+                    .filter(|&(t, _)| !naval_building(w, t))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
             unblockers: if same_home {
                 k.unblockers
             } else {
                 BTreeMap::new()
             },
-            water_goal: if same_home { k.water_goal } else { None },
+            water_goal: if same_home && same_targets && !k.skip_navy {
+                k.water_goal
+            } else {
+                None
+            },
             roles: if same_names { k.roles } else { BTreeMap::new() },
             candidates: if same_names {
                 k.candidates
@@ -2575,12 +2647,29 @@ impl Script {
     }
 
     /// The next building of the tech climb: the cheapest building that
-    /// clears a blocker of an army type the house cannot build yet.
+    /// clears a blocker of an army type the house cannot build yet (skipping
+    /// naval buildings while [`Script::skip_navy`] is active for the think).
     pub(crate) fn climb(&self, w: &World) -> Option<TypeRef> {
+        if self.skip_navy_active() {
+            self.climb_excluding(w, naval_building)
+        } else {
+            self.climb_excluding(w, |_, _| false)
+        }
+    }
+
+    /// Like [`Script::climb`], skipping candidate buildings for which `skip`
+    /// returns true (e.g. naval yards or superweapon buildings on levels that
+    /// forbid them), so dropping one never stalls the rest of the tech climb.
+    pub(crate) fn climb_excluding(
+        &self,
+        w: &World,
+        skip: impl Fn(&World, TypeRef) -> bool,
+    ) -> Option<TypeRef> {
         all_types(w)
             .into_iter()
             .filter(|&t| self.allowed(w, t, Role::Army) && !self.buildable(w, t))
             .filter_map(|t| self.unblocker(w, t, CLIMB_DEPTH))
+            .filter(|&b| !skip(w, b))
             .map(|b| (production::cost_field(w, b), b.index, b))
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -3736,7 +3825,9 @@ impl Script {
             let at = o.pos.cell();
             // design: own AI (#28): only an enemy the unit can fire at from where it stands, or reaches (its reach region, or its weapon's range from a cell of it, S-0212 claim 4) as the wave asks; an attack it could not carry out pinned it where it stood
             let mut region: Option<Option<u32>> = None;
-            let zone = w.rules().unit(o.kind, o.type_index).map(|u| u.zone);
+            let unit_rules = w.rules().unit(o.kind, o.type_index);
+            let zone = unit_rules.map(|u| u.zone);
+            let water_bound = unit_rules.is_some_and(glasnost_sim::naval::water_only);
             let near = if enemies.is_empty() {
                 None
             } else {
@@ -3771,8 +3862,7 @@ impl Script {
                     let quick_reach = match (reg, zone) {
                         (None, _) | (_, None) => true,
                         (Some(r), Some(z)) => {
-                            z == MovementZone::Water
-                                || regions::reach_in(w, c, z) == Reach::Region(r)
+                            water_bound || regions::reach_in(w, c, z) == Reach::Region(r)
                         }
                     };
                     // spec: S-0215 claim 37 (b) (the range test of S-0307 with the weapon chosen for the target)
@@ -4041,16 +4131,11 @@ impl Script {
         c: CellXY,
     ) -> bool {
         let Some(r) = region else { return true };
-        let Some(zone) = w
-            .obj(id)
-            .and_then(|o| w.rules().unit(o.kind, o.type_index))
-            .map(|u| u.zone)
-        else {
+        let Some(u) = w.obj(id).and_then(|o| w.rules().unit(o.kind, o.type_index)) else {
             return true;
         };
-        if zone == glasnost_rules::sim::MovementZone::Water
-            || regions::reach_in(w, c, zone) == Reach::Region(r)
-        {
+        let zone = u.zone;
+        if glasnost_sim::naval::water_only(u) || regions::reach_in(w, c, zone) == Reach::Region(r) {
             return true;
         }
         // design: a ground unit whose weapon reaches an enemy on the land of another region from a usable cell of its own region goes for it, so that a long-range gun is not left at home on an island map (M8 AI seams: the launcher of the island tech climb sat 22 cells from enemies on the far shore while a shore cell had them at 10); an enemy on the water is not one (a person does not send a tank to stand at the shore by a ship)
@@ -4379,27 +4464,68 @@ impl Script {
     /// objects the house knows of, listed once for the search
     /// ([`Script::known_objects`]).
     fn search_place_cell(&self, w: &World, t: TypeRef) -> Option<CellXY> {
-        let rings = if naval_building(w, t) {
-            WIDE_RINGS
-        } else {
-            SPIRAL_RINGS
-        };
+        let is_naval = naval_building(w, t);
+        let rings = if is_naval { WIDE_RINGS } else { SPIRAL_RINGS };
         let cells: Vec<CellXY> = self.spiral(w, rings).collect();
         let mut legal: Vec<Option<bool>> = vec![None; cells.len()];
         let search = placement::PlaceSearch::new(w, self.house, t, &cells);
         let p = search.place_type();
         let free = self.free_footprint_test(w);
+        let mut water_ok: BTreeMap<u32, bool> = BTreeMap::new();
+        let mut region_dist: BTreeMap<u32, i64> = BTreeMap::new();
+        let starts = if is_naval {
+            Some(self.enemy_starts(w))
+        } else {
+            None
+        };
+        let mut region_score = |r: u32| -> i64 {
+            *region_dist.entry(r).or_insert_with(|| {
+                starts
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|&e| dist2(nearest_in_region(w, e, MovementZone::Water, r), e))
+                    .min()
+                    .unwrap_or(0)
+            })
+        };
         // A cramped base (a start in a small clearing) has no cell with the
         // usual gap: the gap narrows, as a person squeezes a building in
-        // when the room is short, down to none.
+        // when the room is short, down to none. For naval yards, skip tiny
+        // enclosed ponds and prefer the qualifying water body nearest an enemy.
         (0..=GAP).rev().find_map(|gap| {
-            cells.iter().zip(legal.iter_mut()).find_map(|(&c, l)| {
-                let ok = *l.get_or_insert_with(|| {
-                    // The cell test of `cell_fits` (an upgrade needs only the place order's conditions).
-                    (p.upgrade_of.is_some() || search.cell_test(w, c)) && search.place_legal(w, c)
-                });
-                (ok && free(p, c, gap)).then_some(c)
-            })
+            let mut best: Option<(i64, CellXY)> = None;
+            for (&c, l) in cells.iter().zip(legal.iter_mut()) {
+                if is_naval {
+                    let Some(r) = naval_water_ok(w, c, &mut water_ok) else {
+                        continue;
+                    };
+                    let score = region_score(r);
+                    if best.is_some_and(|(b, _)| score >= b) {
+                        continue;
+                    }
+                    let ok = *l.get_or_insert_with(|| {
+                        (p.upgrade_of.is_some() || search.cell_test(w, c))
+                            && search.place_legal(w, c)
+                    });
+                    if !ok || !free(p, c, gap) {
+                        continue;
+                    }
+                    best = Some((score, c));
+                    if starts.as_deref().is_none_or(<[CellXY]>::is_empty) {
+                        break;
+                    }
+                } else {
+                    let ok = *l.get_or_insert_with(|| {
+                        (p.upgrade_of.is_some() || search.cell_test(w, c))
+                            && search.place_legal(w, c)
+                    });
+                    if ok && free(p, c, gap) {
+                        return Some(c);
+                    }
+                }
+            }
+            best.map(|(_, c)| c)
         })
     }
 
@@ -4473,6 +4599,9 @@ impl Script {
     /// toward it and starved the economy).
     /// Kept for the rest of a think.
     pub(crate) fn water_goal(&self, w: &World) -> Option<CellXY> {
+        if self.skip_navy_active() {
+            return None;
+        }
         self.placed
             .keep(|m| &mut m.water_goal, || self.find_water_goal(w))
     }
@@ -4502,20 +4631,45 @@ impl Script {
             return None;
         }
         let test = placement::Test::order(self.house);
+        let starts = self.enemy_starts(w);
+        let mut water_ok: BTreeMap<u32, bool> = BTreeMap::new();
+        let mut region_dist: BTreeMap<u32, i64> = BTreeMap::new();
         let r = WIDE_RINGS;
-        (-r..=r)
-            .flat_map(|dy| (-r..=r).map(move |dx| CellXY::new(home.x + dx, home.y + dy)))
-            .filter(|&c| {
-                w.cells
+        let mut best: Option<((i64, i64, i32, i32), CellXY)> = None;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let c = CellXY::new(home.x + dx, home.y + dy);
+                if !w
+                    .cells
                     .grid
                     .get(c)
                     .is_some_and(|cell| cell.land == glasnost_map::terrain::land::WATER)
-                    && stuck.iter().any(|(t, p)| {
-                        explored_with(w, self.house, p, c)
-                            && placement::cell_test_with(w, *t, p, c, &test)
-                    })
-            })
-            .min_by_key(|&c| (dist2(c, home), c.y, c.x))
+                {
+                    continue;
+                }
+                let Some(reg) = naval_water_ok(w, c, &mut water_ok) else {
+                    continue;
+                };
+                if !stuck.iter().any(|(t, p)| {
+                    explored_with(w, self.house, p, c)
+                        && placement::cell_test_with(w, *t, p, c, &test)
+                }) {
+                    continue;
+                }
+                let score = *region_dist.entry(reg).or_insert_with(|| {
+                    starts
+                        .iter()
+                        .map(|&e| dist2(nearest_in_region(w, e, MovementZone::Water, reg), e))
+                        .min()
+                        .unwrap_or(0)
+                });
+                let key = (score, dist2(c, home), c.y, c.x);
+                if best.is_none_or(|(b, _)| key < b) {
+                    best = Some((key, c));
+                }
+            }
+        }
+        best.map(|(_, c)| c)
     }
 
     /// The legal cell for `t` in the wider spiral nearest to `goal`, when it

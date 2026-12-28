@@ -204,3 +204,77 @@ fn does_not_walk_toward_water_too_narrow_for_the_yard() {
 fn walks_toward_water_that_takes_the_yard() {
     assert_eq!(power_orders(6), 1);
 }
+
+// design: own AI: a tiny enclosed 4x4 pond (16 cells) fits a 3x3 yard's
+// foundation but has no navigable water, so the base neither walks power plants
+// toward it nor places a naval yard in it.
+#[test]
+fn does_not_walk_toward_a_tiny_enclosed_pond() {
+    let mut map = fixture::map();
+    for dx in -fixture::START_DX - 1..=-fixture::START_DX + 2 {
+        for dy in BAND_DY - 3..=BAND_DY {
+            if let Some(cell) = map.cells.get_mut(fixture::at(dx, dy)) {
+                cell.tile = fixture::WATER_TILE;
+                cell.overlay = glasnost_map::NO_OVERLAY;
+            }
+        }
+    }
+    let mut g = Game::new(
+        fixture::rules(),
+        &map,
+        "synthetic-pond",
+        fixture::catalogue(),
+        fixture::setup(5),
+    )
+    .expect("the pond skirmish loads");
+    let navy = g
+        .world
+        .rules()
+        .index_of(Kind::Building, "NAVY")
+        .map(|index| glasnost_sim::econ::TypeRef {
+            kind: Kind::Building,
+            index,
+        })
+        .expect("NAVY");
+    while g.world.tick < 8000
+        && !(tech::buildable(&g.world, HouseId(0), navy)
+            && ["POWERPLANT", "REFINERY", "PARADEGROUND", "FOUNDRY"]
+                .iter()
+                .all(|n| named(&g.world, 0, n) > 0)
+            && harvesters(&g.world) >= 2)
+    {
+        g.step();
+    }
+    let mut w = g.world.clone();
+    let shore = fixture::at(-fixture::START_DX, BAND_DY + 1);
+    testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, shore, 0);
+    testkit::run(&mut w, 1);
+    w.houses[0].credits = 100_000;
+    let lined: Vec<glasnost_sim::econ::TypeRef> = w
+        .econ
+        .lines
+        .lines
+        .iter()
+        .filter(|l| l.house == HouseId(0))
+        .filter_map(|l| l.item.as_ref().map(|i| i.t))
+        .filter(|t| t.kind == Kind::Building)
+        .collect();
+    for t in lined {
+        glasnost_sim::orders::issue(&mut w, HouseId(0), Order::CancelAll { what: t });
+    }
+    testkit::run(&mut w, 1);
+    while w.tick % 15 != 0 {
+        testkit::run(&mut w, 1);
+    }
+    let mut brain = Brain::with_plan(&w, &map, HouseId(0), fixture::plan());
+    let orders = brain.think(&w);
+    let powr = w.rules().index_of(Kind::Building, "POWERPLANT");
+    let plants = orders
+        .iter()
+        .filter(|o| {
+            matches!(o, Order::Build { what } if what.kind == Kind::Building && Some(what.index) == powr)
+        })
+        .count()
+        .saturating_sub(brain.special_uses().plants_first as usize);
+    assert_eq!(plants, 0, "base must not walk toward a tiny enclosed pond");
+}

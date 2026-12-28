@@ -320,7 +320,7 @@ impl Siege {
     /// it cannot build yet), so with one dropped the climb building is
     /// ordered instead, when its line is free and it gives no superweapon
     /// itself: the house still climbs to its better army types.
-    fn no_superweapons(&self, w: &World, out: &mut Vec<Order>) {
+    fn no_superweapons(&self, w: &World, drop_navy: bool, out: &mut Vec<Order>) {
         let before = out.len();
         // design: own AI (#449): a level without superweapons builds no building that gives one
         out.retain(|o| !matches!(o, Order::Build { what } if gives_superweapon(w, *what)));
@@ -330,40 +330,20 @@ impl Siege {
         let building = out
             .iter()
             .any(|o| matches!(o, Order::Build { what } if what.kind == Kind::Building));
-        if let Some(c) = self.eyes().climb(w)
-            && !building
-            && !gives_superweapon(w, c)
+        if let Some(c) = self.eyes().climb_excluding(w, |w, b| {
+            gives_superweapon(w, b) || (drop_navy && naval(w, b))
+        }) && !building
             && !self.eyes().busy(w, c)
         {
             out.push(Order::Build { what: c });
         }
     }
 
-    /// Whether every enemy start lies in the reach region (S-0212 claim 4)
-    /// of the house's first ground vehicle by object number: its army
-    /// reaches every enemy by land. False with no such vehicle, or no
-    /// enemy start.
+    /// Whether every enemy start lies in the land reach region (S-0212 claim 4)
+    /// of the house's first land-bound vehicle (or its home cell when it has
+    /// none yet): its army reaches every enemy by land.
     fn by_land(&self, w: &World) -> bool {
-        let eyes = self.eyes();
-        let ground = eyes.own(w).iter().find_map(|&id| {
-            let o = w.obj(id)?;
-            if o.kind != Kind::Vehicle {
-                return None;
-            }
-            let zone = w.rules().unit(o.kind, o.type_index)?.zone;
-            if zone == MovementZone::Water {
-                return None;
-            }
-            eyes.reach_region(w, id).map(|r| (zone, r))
-        });
-        let Some((zone, r)) = ground else {
-            return false;
-        };
-        let starts = eyes.enemy_starts(w);
-        !starts.is_empty()
-            && starts
-                .iter()
-                .all(|&c| regions::reach_in(w, c, zone) == Reach::Region(r))
+        reached_by_land(self.eyes(), w)
     }
 
     /// No navy while the enemy is reached by land (design: own AI, #449):
@@ -387,9 +367,9 @@ impl Siege {
         {
             return;
         }
-        if let Some(c) = self.eyes().climb(w)
-            && !naval(w, c)
-            && !gives_superweapon(w, c)
+        if let Some(c) = self
+            .eyes()
+            .climb_excluding(w, |w, b| naval(w, b) || gives_superweapon(w, b))
             && !self.eyes().busy(w, c)
         {
             out.push(Order::Build { what: c });
@@ -752,8 +732,55 @@ pub fn gives_superweapon(w: &World, t: TypeRef) -> bool {
             .is_some_and(|f| f.iter().any(Option::is_some))
 }
 
+/// Whether `zone` is a land-only ground vehicle movement zone (excluding
+/// water, amphibious, flying and subterranean zones that cross water).
+fn is_land_zone(zone: MovementZone) -> bool {
+    matches!(
+        zone,
+        MovementZone::Normal
+            | MovementZone::Crusher
+            | MovementZone::Destroyer
+            | MovementZone::CrusherAll
+    )
+}
+
+/// Whether every enemy start lies in the land reach region (S-0212 claim 4)
+/// of the house's first land-only ground vehicle by object number, or of its
+/// home cell (normal zone) when it owns no such vehicle yet.
+pub(crate) fn reached_by_land(eyes: &Script, w: &World) -> bool {
+    let ground = eyes
+        .own(w)
+        .iter()
+        .find_map(|&id| {
+            let o = w.obj(id)?;
+            if o.kind != Kind::Vehicle {
+                return None;
+            }
+            let u = w.rules().unit(o.kind, o.type_index)?;
+            if glasnost_sim::naval::water_only(u) || !is_land_zone(u.zone) {
+                return None;
+            }
+            eyes.reach_region(w, id).map(|r| (u.zone, r))
+        })
+        .or_else(|| {
+            let home = eyes.home(w)?;
+            match regions::reach_in(w, home, MovementZone::Normal) {
+                Reach::Region(r) => Some((MovementZone::Normal, r)),
+                _ => None,
+            }
+        });
+    let Some((zone, r)) = ground else {
+        return false;
+    };
+    let starts = eyes.enemy_starts(w);
+    !starts.is_empty()
+        && starts
+            .iter()
+            .all(|&c| regions::reach_in(w, c, zone) == Reach::Region(r))
+}
+
 /// Whether `t` belongs to a navy: a naval building (S-0406 claim 3 d: it
-/// stands on water) or a unit whose movement zone is water.
+/// stands on water) or a water-only unit (`glasnost_sim::naval::water_only`).
 pub fn naval(w: &World, t: TypeRef) -> bool {
     match t.kind {
         Kind::Building => w
@@ -764,7 +791,7 @@ pub fn naval(w: &World, t: TypeRef) -> bool {
         k => w
             .rules()
             .unit(k, t.index)
-            .is_some_and(|u| u.zone == MovementZone::Water),
+            .is_some_and(glasnost_sim::naval::water_only),
     }
 }
 
@@ -981,14 +1008,19 @@ impl Siege {
         p: &mut P,
     ) -> Vec<Order> {
         let w = view.world();
+        let t = tuning(level);
         // design: perf (#543): the brain's think, as `AiScript::think` runs it, handing on the answers it kept
-        let (mut out, handed) =
-            self.brain
-                .think_scheduled_handing(w, p, input.clone(), schedule.thinks, level);
+        let (mut out, handed) = self.brain.think_scheduled_handing(
+            w,
+            p,
+            input.clone(),
+            schedule.thinks,
+            level,
+            !t.navy,
+        );
         if !schedule.thinks {
             return out;
         }
-        let t = tuning(level);
         // design: own AI (#449): the army acts on the house's think ticks only, and at a level with `every` above one on one of every `every` of them, read from the tick alone
         let acts = w
             .tick
@@ -999,7 +1031,7 @@ impl Siege {
         self.eyes()
             .begin_think_handed(w, self.brain.script(), handed, input);
         if !t.superweapons {
-            self.no_superweapons(w, &mut out);
+            self.no_superweapons(w, !t.navy && self.by_land(w), &mut out);
         }
         if !t.navy {
             self.no_navy(w, &mut out);
@@ -1136,6 +1168,154 @@ mod tests {
         );
     }
 
+    // design: own AI (#449): by_land must ignore amphibious/flying vehicles
+    // (whose reach regions cross water) and fall back to home when no land
+    // vehicle exists yet; naval() must cover WaterBeach ships too.
+    #[test]
+    fn by_land_ignores_amphibious_vehicles_and_falls_back_to_home() {
+        // Land map with only a construction yard (no vehicles owned yet):
+        // falls back to home land reach.
+        let mut w = world();
+        let vehs: Vec<ObjectId> = w
+            .objects
+            .values()
+            .filter(|o| o.owner == Some(HouseId(0)) && o.kind == Kind::Vehicle)
+            .map(|o| o.id)
+            .collect();
+        for id in vehs {
+            glasnost_sim::objects::remove(&mut w, id);
+        }
+        let home = fixture::at(-fixture::START_DX, 0);
+        testkit::spawn(&mut w, Kind::Building, "YARD", 0, home, 0);
+        let s = Siege::start(&w, &fixture::map(), HouseId(0), AiDifficulty::Hard);
+        s.eyes().begin_think();
+        assert!(s.by_land(&w), "land map with only a yard is still by land");
+        s.eyes().end_think();
+
+        // Island map where house 0 owns only an amphibious hovercraft: must NOT
+        // treat the island map as land-connected.
+        let mut islands = crate::game::Game::new(
+            fixture::rules(),
+            &fixture::map_islands(),
+            "synthetic-islands",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .expect("islands game loads");
+        let wi = &mut islands.world;
+        let vehs: Vec<ObjectId> = wi
+            .objects
+            .values()
+            .filter(|o| o.owner == Some(HouseId(0)) && o.kind == Kind::Vehicle)
+            .map(|o| o.id)
+            .collect();
+        for id in vehs {
+            glasnost_sim::objects::remove(wi, id);
+        }
+        let home = fixture::at(-fixture::START_DX, 0);
+        testkit::spawn(wi, Kind::Vehicle, "HOVERCRAFT", 0, home, 0);
+        let si = Siege::start(wi, &fixture::map_islands(), HouseId(0), AiDifficulty::Hard);
+        si.eyes().begin_think();
+        assert!(
+            !si.by_land(wi),
+            "amphibious vehicle must not make an island map count as by_land"
+        );
+        si.eyes().end_think();
+
+        // naval() recognises WaterBeach / Ship vehicles too.
+        let mut rules = fixture::ruleset();
+        let boat = rules.sim.vehicles.get_mut("BOAT").unwrap();
+        boat.movement_zone = Some(MovementZone::WaterBeach);
+        let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(
+            &rules,
+            "synthetic-beach-ship",
+        ));
+        let wb = crate::game::Game::new(
+            rules,
+            &fixture::map_naval(),
+            "synthetic-beach-ship",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .expect("beach ship game loads")
+        .world;
+        let boat_ref = TypeRef {
+            kind: Kind::Vehicle,
+            index: wb.rules().index_of(Kind::Vehicle, "BOAT").expect("BOAT"),
+        };
+        assert!(naval(&wb, boat_ref));
+    }
+
+    // design: own AI (#449): when a naval yard is cheaper than the next tech
+    // building on a land-connected map with water, no_navy drops the naval yard
+    // and substitutes the next non-naval climb building instead of stalling.
+    #[test]
+    fn no_navy_substitutes_tech_building_when_dock_is_cheaper() {
+        let mut r = fixture::ruleset();
+        // Make NAVY cheaper than RADAR/TECH so unfiltered climb() picks NAVY first.
+        r.sim.buildings.get_mut("NAVY").unwrap().cost = Some(100);
+        let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(
+            &r,
+            "synthetic-cheap-navy",
+        ));
+        let mut w = new_game(
+            rules,
+            &fixture::map_naval(),
+            fixture::catalogue(),
+            &fixture::setup(5),
+        )
+        .expect("loads");
+        let home = fixture::at(-fixture::START_DX, 0);
+        for (b, dx, dy) in [
+            ("YARD", 0, 0),
+            ("POWERPLANT", 3, 0),
+            ("POWERPLANT", 0, fixture::SEA_DY + 3),
+            ("REFINERY", 0, 3),
+            ("PARADEGROUND", -3, 0),
+            ("FOUNDRY", 3, 3),
+        ] {
+            testkit::spawn(
+                &mut w,
+                Kind::Building,
+                b,
+                0,
+                CellXY::new(home.x + dx, home.y + dy),
+                0,
+            );
+        }
+        // Explore the sea north of home so NAVY is placeable.
+        for dx in -6..=6 {
+            glasnost_sim::econ::shroud::area_reveal(
+                &mut w,
+                HouseId(0),
+                Pos::centre(fixture::at(-fixture::START_DX + dx, fixture::SEA_DY), 0),
+                4,
+            );
+        }
+        testkit::run(&mut w, 1);
+        let navy = building(&w, "NAVY");
+        let s = Siege::start(&w, &fixture::map_naval(), HouseId(0), AiDifficulty::Hard);
+        s.eyes().begin_think();
+        assert_eq!(
+            s.eyes().climb(&w),
+            Some(navy),
+            "unfiltered climb picks NAVY"
+        );
+        let mut out = vec![Order::Build { what: navy }];
+        s.no_navy(&w, &mut out);
+        s.eyes().end_think();
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Order::Build { what } if naval(&w, *what))),
+            "no_navy must drop NAVY: {out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Order::Build { what } if what.kind == Kind::Building)),
+            "no_navy must substitute a non-naval climb building: {out:?}"
+        );
+    }
+
     // design: own AI (#449): at a level without superweapons the brain's order for a superweapon building is dropped, and its other orders are kept
     #[test]
     fn a_level_without_superweapons_orders_no_superweapon_building() {
@@ -1146,18 +1326,130 @@ mod tests {
         let s = Siege::start(&w, &fixture::map(), HouseId(0), AiDifficulty::Hard);
         s.eyes().begin_think();
         let mut out = vec![Order::Build { what: silo }, Order::Build { what: powr }];
-        s.no_superweapons(&w, &mut out);
+        s.no_superweapons(&w, true, &mut out);
         assert_eq!(
             format!("{out:?}"),
             format!("{:?}", vec![Order::Build { what: powr }])
         );
         let mut out = vec![Order::Build { what: silo }];
-        s.no_superweapons(&w, &mut out);
+        s.no_superweapons(&w, true, &mut out);
         s.eyes().end_think();
         assert!(
             !out.iter()
                 .any(|o| matches!(o, Order::Build { what } if gives_superweapon(&w, *what))),
             "{out:?}"
+        );
+    }
+
+    // design: own AI (#449): on a land-connected map with water, Siege Hard
+    // suppresses water walks on non-think `place_done` ticks too, placing a
+    // finished building in the normal base spiral rather than walking toward sea.
+    #[test]
+    fn hard_does_not_walk_finished_buildings_toward_water_on_non_think_ticks() {
+        let map = fixture::map_naval();
+        let mut s = fixture::setup(5);
+        s.ai = vec![glasnost_sim::world::AiSeat::DEFAULT; 2];
+        let mut g = crate::game::Game::new(
+            fixture::rules(),
+            &map,
+            "synthetic-siege-naval",
+            fixture::catalogue(),
+            s,
+        )
+        .expect("loads");
+        let yard = building(&g.world, "YARD");
+        let has_yard = |w: &World| {
+            w.objects
+                .values()
+                .any(|o| o.owner == Some(HouseId(0)) && o.on_map && tech::type_of(o) == yard)
+        };
+        while g.world.tick < 3000 && !has_yard(&g.world) {
+            g.step();
+        }
+        let mut w = g.world.clone();
+        assert!(has_yard(&w), "house 0's yard stands");
+        let home = fixture::at(-fixture::START_DX, 0);
+        for (b, dx, dy) in [
+            ("POWERPLANT", 3, 0),
+            ("POWERPLANT", -3, 3),
+            ("REFINERY", 0, 3),
+            ("PARADEGROUND", -3, 0),
+            ("FOUNDRY", 3, 3),
+        ] {
+            testkit::spawn(
+                &mut w,
+                Kind::Building,
+                b,
+                0,
+                CellXY::new(home.x + dx, home.y + dy),
+                0,
+            );
+        }
+        // Reveal the sea north of home so `water_goal` would trigger if not skipped.
+        for dx in -6..=6 {
+            glasnost_sim::econ::shroud::area_reveal(
+                &mut w,
+                HouseId(0),
+                Pos::centre(fixture::at(-fixture::START_DX + dx, fixture::SEA_DY), 0),
+                4,
+            );
+        }
+        testkit::run(&mut w, 1);
+        let powr = building(&w, "POWERPLANT");
+        w.houses[0].credits = 10_000;
+        glasnost_sim::orders::issue(&mut w, HouseId(0), Order::Build { what: powr });
+        let mut done = false;
+        for _ in 0..1200 {
+            testkit::run(&mut w, 1);
+            done = w.econ.lines.lines.iter().any(|l| {
+                l.house == HouseId(0)
+                    && l.item
+                        .as_ref()
+                        .is_some_and(|i| i.t == powr && i.done_tick.is_some())
+            });
+            if done {
+                break;
+            }
+        }
+        assert!(done, "POWERPLANT finished building");
+        let mut siege = Siege::start(&w, &map, HouseId(0), AiDifficulty::Hard);
+        let mut brain = Brain::with_plan(&w, &map, HouseId(0), fixture::plan());
+        let schedule = crate::scripts::Schedule {
+            tick: w.tick,
+            thinks: false,
+        };
+        let view = crate::scripts::View::new(&w, HouseId(0));
+        let siege_out = siege.think_input(
+            &view,
+            schedule,
+            AiDifficulty::Hard,
+            scripted::ThinkInput::None,
+            &mut (),
+        );
+        let (brain_out, _) = brain.think_scheduled_handing(
+            &w,
+            &mut (),
+            scripted::ThinkInput::None,
+            false,
+            AiDifficulty::Hard,
+            false,
+        );
+        let placed_cell = |orders: &[Order]| {
+            orders.iter().find_map(|o| match o {
+                Order::Place {
+                    what,
+                    cell: Some(cell),
+                    ..
+                } if *what == powr => Some(*cell),
+                _ => None,
+            })
+        };
+        let siege_cell = placed_cell(&siege_out).expect("Siege places finished power plant");
+        let brain_cell = placed_cell(&brain_out).expect("Brain places finished power plant");
+        // Brain without `no_navy_on_land` walks north toward SEA_DY; Siege Hard stays at home.
+        assert!(
+            siege_cell.y > brain_cell.y,
+            "Siege Hard placed at {siege_cell:?} vs Brain water-walk at {brain_cell:?}"
         );
     }
 

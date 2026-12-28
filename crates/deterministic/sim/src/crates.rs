@@ -919,6 +919,15 @@ fn unit(
         crate::objects::remove(w, id);
         return false;
     };
+    // design: C7-P7, S-0520 claim 13. A dry-land crate must not search across
+    // land and drop a water-only ship into a nearby pond with no dock.
+    if !r.quirks.unchecked_unit_placement
+        && crate::naval::water_only(u)
+        && !crate::passability::suitable_surface(w, u, cell, crate::world::Layer::Ground)
+    {
+        crate::objects::remove(w, id);
+        return false;
+    }
     crate::regions::ensure(w);
     // spec: S-0520 claim 13 (revision 3, Q-0987 answered: first a direct placement attempt at the crate cell centre at ground height, which is not the first candidate of the search; it accepts only the clear entry outcome of the awarded unit)
     if clear_for(w, id, cell) {
@@ -937,7 +946,29 @@ fn unit(
         no_bridges: false,
         no_overlay: false,
     };
-    let found = crate::path::nearby(w, cell, crate::path::NearbyUse::Settings(settings));
+    let found = if !r.quirks.unchecked_unit_placement && crate::naval::water_only(u) {
+        // design: C7-P7, S-0520 claim 13. Keep a water crate's fallback ship
+        // inside the crate's own water reach region so it never jumps across
+        // land into an unrelated dockless pond.
+        let water_zone = if u.zone == glasnost_rules::sim::MovementZone::WaterBeach {
+            glasnost_rules::sim::MovementZone::WaterBeach
+        } else {
+            glasnost_rules::sim::MovementZone::Water
+        };
+        let own = crate::regions::reach_in(w, cell, water_zone);
+        if matches!(own, crate::regions::Reach::Region(_)) {
+            crate::path::nearby_filtered(
+                w,
+                cell,
+                crate::path::NearbyUse::Settings(settings),
+                Some(&|w, c| crate::regions::reach_in(w, c, water_zone) == own),
+            )
+        } else {
+            None
+        }
+    } else {
+        crate::path::nearby(w, cell, crate::path::NearbyUse::Settings(settings))
+    };
     // spec: S-0520 claim 13 (a search result is offered the same direct placement test, once, at its cell centre; a refused result does not start another search)
     let Some(found) = found.filter(|&c| clear_for(w, id, c)) else {
         // spec: S-0520 claim 13 (no cell, or the placement fails: the unit is deleted, its creation draw stays taken)

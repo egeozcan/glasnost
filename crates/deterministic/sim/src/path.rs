@@ -772,19 +772,29 @@ fn counted_search(
                 });
                 // design: C7-P7, S-0209 claim 10. After a prolonged wait
                 // route around an obstructed first step and corners
-                // a parked unit would block later on the detour.
+                // a parked unit would block later on the detour. When a
+                // standing off-centre peer blocks the destination's centre
+                // itself, handle `c == to` as a blocked destination below
+                // rather than looping around it.
+                let detour = check_exit
+                    && v == Outcome::Clear
+                    && crate::drive::clearance::blocked_detour(
+                        w, req.unit, next.cell, d as u8, c, cl,
+                    );
+                let centre_shut =
+                    detour && crate::drive::clearance::cell_centre_blocked(w, req.unit, c, cl);
                 if check_exit
-                    && ((next.cell == from && v == Outcome::MovingBlocker)
-                        || (v == Outcome::Clear
-                            && crate::drive::clearance::blocked_detour(
-                                w, req.unit, next.cell, d as u8, c, cl,
-                            )))
+                    && !centre_shut
+                    && ((next.cell == from && v == Outcome::MovingBlocker) || detour)
                 {
                     continue;
                 }
                 // design: C7-P7. A detour cannot go through an idle
                 // guard. Approach from a neighbour for a blocked goal.
-                if v == Outcome::Blocked || (check_exit && v == Outcome::StationaryFriendly) {
+                if v == Outcome::Blocked
+                    || centre_shut
+                    || (check_exit && v == Outcome::StationaryFriendly)
+                {
                     // spec: S-0212 claim 15 (a blocked destination is approached from a neighbour whose search layer is within 1 level of the destination's; not for passive vehicles)
                     if c == to && !passive && (here_level - to_level).abs() <= 1 {
                         if next.cell == from {
@@ -2921,6 +2931,13 @@ fn refuge(
             _ => None,
         })
         .collect();
+    let hover_margin = o.hover.is_some() && !w.rules().quirks.crossing_tracks_unchecked;
+    let touches_lane = |n: CellXY| {
+        STEPS
+            .iter()
+            .any(|&(sx, sy)| lane.contains(&CellXY::new(n.x + sx, n.y + sy)))
+    };
+    let mut fallback = None;
     let mut seen: BTreeSet<CellXY> = BTreeSet::from([from]);
     let mut frontier = vec![from];
     for _ in 0..YIELD_RADIUS {
@@ -2945,7 +2962,16 @@ fn refuge(
                 match out {
                     Outcome::Clear => {
                         if !lane.contains(&n) && !reserved.contains(&n) && !taken.contains(&n) {
-                            return Some(n);
+                            // design: C7-P5 / C7-P7, S-0503 claim 7. A hovercraft
+                            // arrives without snap up to 104 leptons short of a
+                            // cell's centre, which leaves it within 2 * VEHICLE
+                            // (176) leptons of an adjacent lane cell's centre.
+                            // Prefer a refuge not touching the lane so the winner
+                            // can pass clear.
+                            if !hover_margin || !touches_lane(n) {
+                                return Some(n);
+                            }
+                            fallback.get_or_insert(n);
                         }
                         next.push(n);
                     }
@@ -2956,7 +2982,7 @@ fn refuge(
         }
         frontier = next;
     }
-    None
+    fallback
 }
 
 /// A unit giving way (C7 part 5, yield) resumes its order once every unit
@@ -3264,6 +3290,12 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
         && shut_in(w, id, u, &ring, goal)
         && give_way(w, id, &ring) == Some(true)
     {
+        // A yielding hovercraft may already have previewed and reserved its
+        // first step inside `start_yield -> assign_destination -> hover::take`.
+        // Clear that reservation before `compute_once` so the fresh search
+        // does not treat its own yield cell as a moving blocker and so the
+        // caller's `refuse` keeps the full un-popped path intact.
+        crate::hover::clear_heading_point(w, id);
         return compute_once(w, id, Mode::Fresh, start);
     }
     // spec: S-0212 claim 13b (the coarse end cells: the start's when the unit is on a bridge deck, the destination's when it is a bridge cell)

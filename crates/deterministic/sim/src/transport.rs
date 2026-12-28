@@ -1028,9 +1028,25 @@ fn settle(w: &mut World, t: ObjectId) -> i32 {
         .cell(o.pos.cell())
         .is_some_and(|c| c.land == land::WATER);
     if water && o.dest.is_none() {
-        // spec: S-0507 claim 8 and table U (on water with no destination: the nearby-cell search's cell as destination; wait 10 ticks)
-        // spec: S-0507 claim 8 and S-0212 claim 25 (with no result, the placeholder at map cell (0, 0) is still assigned, and the processing does not go on to claim 9)
-        let c = shore(w, t).unwrap_or(CellXY::new(0, 0));
+        let c = if !w.rules().quirks.unreachable_move_dropped {
+            // design: C7-P4, S-0507 claim 8. Require a shore cell in the
+            // transport's own reach region where unloading is not disqualified;
+            // if none exists, end unload cleanly instead of looping on (0, 0).
+            match shore_reachable(w, t) {
+                Some(c) => c,
+                None => {
+                    if let Some(ob) = w.obj_mut(t) {
+                        ob.beh.queue(Some(Behaviour::Guard));
+                    }
+                    return crate::process::standard_delay(w, t);
+                }
+            }
+        } else {
+            // spec: S-0507 claim 8 and table U (on water with no destination: the nearby-cell search's cell as destination; wait 10 ticks)
+            // spec: S-0507 claim 8 and S-0212 claim 25 (with no result, the placeholder at map cell (0, 0) is still assigned, and the processing does not go on to claim 9)
+            crate::regions::ensure(w);
+            shore(w, t).unwrap_or(CellXY::new(0, 0))
+        };
         // A new destination starts a new path search (S-0212 claim 20). The
         // old stored path is dropped before the assignment: a hovering
         // transport searches at the assignment itself (S-0503 claim 5) and
@@ -1076,8 +1092,7 @@ fn settle(w: &mut World, t: ObjectId) -> i32 {
 
 /// The shore search of claim 8: S-0212 claim 25's nearby-cell search from
 /// the transport's cell (its transport shore approach row).
-fn shore(w: &mut World, t: ObjectId) -> Option<CellXY> {
-    crate::regions::ensure(w);
+fn shore(w: &World, t: ObjectId) -> Option<CellXY> {
     let c = w.obj(t)?.pos.cell();
     crate::path::nearby(
         w,
@@ -1092,6 +1107,50 @@ fn shore(w: &mut World, t: ObjectId) -> Option<CellXY> {
             reference: None,
             no_bridges: false,
             no_overlay: false,
+        }),
+    )
+}
+
+/// Reachable shore search under `PLAY_FIXES`: keeps claim 8's wheel/normal
+/// shore search, but filters candidates to the transport's own reach region,
+/// ensures the transport can enter and settle on the cell, and excludes
+/// bridge-adjacent or tunnel cells where `may_unload` refuses.
+fn shore_reachable(w: &mut World, t: ObjectId) -> Option<CellXY> {
+    crate::regions::ensure(w);
+    let o = w.obj(t)?;
+    let u = w.rules().unit(o.kind, o.type_index)?;
+    let from = o.pos.cell();
+    let own = crate::regions::reach_read(w, from, u.zone, o.layer == Layer::Deck);
+    if !matches!(own, crate::regions::Reach::Region(_)) {
+        return None;
+    }
+    let class = u.class;
+    let zone = u.zone;
+    let restricted = u.restricted_to;
+    let check_centre = !w.rules().quirks.crossing_tracks_unchecked;
+    crate::path::nearby_filtered(
+        w,
+        from,
+        crate::path::NearbyUse::Settings(crate::path::NearbySettings {
+            class: Some(LocomotionClass::Wheel),
+            zone: MovementZone::Normal,
+            reach: None,
+            deck: false,
+            height: false,
+            reference: None,
+            no_bridges: false,
+            no_overlay: false,
+        }),
+        Some(&|w, c| {
+            crate::regions::reach_in(w, c, zone) == own
+                && crate::passability::enterable_by_class(w.rules(), w, c, class, zone, false)
+                && crate::passability::restricted_allows(w, c, restricted, false)
+                && (!check_centre
+                    || !crate::drive::clearance::cell_centre_blocked(w, t, c, Layer::Ground))
+                && !tunnel_cell(w, c)
+                && !std::iter::once((0, 0))
+                    .chain(STRAIGHT.iter().map(|&d| STEPS[d]))
+                    .any(|(dx, dy)| w.cells.is_bridge(CellXY::new(c.x + dx, c.y + dy)))
         }),
     )
 }

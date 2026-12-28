@@ -330,6 +330,375 @@ fn hovercraft_share_crossings_with_each_other_and_with_drivers() {
     hover_crossing("SLOW", [4, 4], true, -5);
 }
 
+// spec: S-0503 claims 5, 6, 7, 12 and 13, S-0212 claim 22.
+// design: C7-P7. An amphibious hovercraft on water must detour around a
+// stationary ship that obstructs an off-centre exit rather than repeating
+// the blocked exit indefinitely, and preserve hashes across save/load.
+#[test]
+fn hovercraft_on_water_detours_around_a_stationary_ship() {
+    use glasnost_map::terrain::land;
+    use glasnost_rules::sim::LandType;
+    use glasnost_sim::world::Pos;
+
+    let mut r = ruleset(Rules::Layer);
+    r.sim.land_types.entry(LandType::Water).or_default();
+    {
+        let h = r.sim.vehicles.get_mut("SLOW").unwrap();
+        h.speed = Some(7);
+        h.locomotor = Some(Locomotor::Hover);
+        h.locomotion_class = Some(LocomotionClass::Hover);
+        h.movement_zone = Some(MovementZone::Amphibious);
+    }
+    {
+        let s = r.sim.vehicles.get_mut("TANK").unwrap();
+        s.speed = Some(5);
+        s.locomotor = Some(Locomotor::Ship);
+        s.locomotion_class = Some(LocomotionClass::Float);
+        s.movement_zone = Some(MovementZone::Water);
+    }
+    let mut w = world(&r, 7, |_, _| Ground::Clear);
+    for dx in -6..=6 {
+        for dy in -6..=6 {
+            let c = at(dx, dy);
+            w.cells.grid.get_mut(c).unwrap().land = land::WATER;
+            glasnost_sim::regions::cell_changed(&mut w, c);
+        }
+    }
+    glasnost_sim::regions::ensure(&mut w);
+    let hover = testkit::spawn(&mut w, Kind::Vehicle, "SLOW", 0, at(0, 0), 0);
+    let ship = testkit::spawn(&mut w, Kind::Vehicle, "TANK", 0, at(1, 0), 0);
+    // Park the hovercraft off-centre near the SE corner of (0, 0) so the
+    // stationary ship at (1, 0) blocks the diagonal step to (1, 1) by clearance.
+    let origin = at(0, 0);
+    let z = w.obj(hover).unwrap().pos.z;
+    w.obj_mut(hover).unwrap().pos = Pos::new(origin.x * 256 + 240, origin.y * 256 + 240, z);
+    ready(&mut w);
+    send(&mut w, &[hover], at(3, 3));
+    let mut loaded = save::load(&save::save(&w), w.rules_arc(), w.catalogue_arc()).unwrap();
+    assert_eq!(save::state_hash(&w), save::state_hash(&loaded));
+    for world in [&mut w, &mut loaded] {
+        testkit::run(world, 600);
+        assert_eq!(world.obj(hover).unwrap().pos.cell(), at(3, 3));
+        assert_eq!(world.obj(ship).unwrap().pos.cell(), at(1, 0));
+    }
+    assert_eq!(save::state_hash(&w), save::state_hash(&loaded));
+}
+
+// spec: S-0503 claims 5, 6, 7, 12 and 13, S-0212 claim 22.
+// design: C7-P7. If a hovercraft's committed heading leg becomes blocked on
+// water (e.g. a peer sits within clearance of its heading point), braking in
+// travel must release the blocked point, restore the own-cell claim and
+// re-path around the blocker instead of freezing forever.
+#[test]
+fn hovercraft_on_water_recovers_when_committed_heading_becomes_blocked() {
+    use glasnost_map::terrain::land;
+    use glasnost_rules::sim::LandType;
+    use glasnost_sim::world::{Layer, Pos};
+
+    let mut r = ruleset(Rules::Layer);
+    r.sim.land_types.entry(LandType::Water).or_default();
+    for (name, loco, class, zone) in [
+        (
+            "SLOW",
+            Locomotor::Hover,
+            LocomotionClass::Hover,
+            MovementZone::Amphibious,
+        ),
+        (
+            "TANK",
+            Locomotor::Ship,
+            LocomotionClass::Float,
+            MovementZone::Water,
+        ),
+    ] {
+        let u = r.sim.vehicles.get_mut(name).unwrap();
+        u.speed = Some(7);
+        u.locomotor = Some(loco);
+        u.locomotion_class = Some(class);
+        u.movement_zone = Some(zone);
+    }
+    let mut w = world(&r, 7, |_, _| Ground::Clear);
+    for dx in -6..=6 {
+        for dy in -6..=6 {
+            let c = at(dx, dy);
+            w.cells.grid.get_mut(c).unwrap().land = land::WATER;
+            glasnost_sim::regions::cell_changed(&mut w, c);
+        }
+    }
+    glasnost_sim::regions::ensure(&mut w);
+    let hover = testkit::spawn(&mut w, Kind::Vehicle, "SLOW", 0, at(0, 0), 2);
+    ready(&mut w);
+    send(&mut w, &[hover], at(4, 0));
+    // Step until the hovercraft has committed a heading point to (1, 0).
+    let mut committed = None;
+    for _ in 0..40 {
+        tick::step(&mut w);
+        if let Some(p) = w.obj(hover).unwrap().hover.as_ref().unwrap().point
+            && p.cell() == at(1, 0)
+        {
+            committed = Some(p);
+            break;
+        }
+    }
+    assert!(committed.is_some(), "hover committed to (1, 0)");
+    // Place a stationary ship near the northern edge of (1, 1) so the hover's
+    // committed heading leg to (1, 0) is now obstructed by clearance.
+    let ship = testkit::spawn(&mut w, Kind::Vehicle, "TANK", 0, at(1, 1), 0);
+    let s_cell = at(1, 1);
+    let sz = w.obj(ship).unwrap().pos.z;
+    w.obj_mut(ship).unwrap().pos = Pos::new(s_cell.x * 256 + 128, s_cell.y * 256 + 10, sz);
+    let mut loaded = save::load(&save::save(&w), w.rules_arc(), w.catalogue_arc()).unwrap();
+    assert_eq!(save::state_hash(&w), save::state_hash(&loaded));
+    for world in [&mut w, &mut loaded] {
+        testkit::run(world, 600);
+        assert_eq!(world.obj(hover).unwrap().pos.cell(), at(4, 0));
+        // The abandoned heading cell (1, 0) must not keep a leaked vehicle claim.
+        assert_eq!(
+            world.cells.occ(at(1, 0), Layer::Ground).unwrap().vehicles,
+            0
+        );
+    }
+    assert_eq!(save::state_hash(&w), save::state_hash(&loaded));
+}
+
+// spec: S-0503 claims 5, 7 and 12, S-0212 claims 15 and 22.
+// design: C7-P7. A standing off-centre hovercraft in (2, 0) can lie within
+// clearance of (1, 0)'s centre. A mover sent to (1, 0) must not ping-pong
+// between (0, 0) and (0, -1) forever.
+#[test]
+fn hovercraft_does_not_ping_pong_when_an_off_centre_hover_blocks_a_goal_centre() {
+    use glasnost_map::terrain::land;
+    use glasnost_rules::sim::LandType;
+    use glasnost_sim::world::Pos;
+
+    let mut r = ruleset(Rules::Layer);
+    r.sim.land_types.entry(LandType::Water).or_default();
+    {
+        let h = r.sim.vehicles.get_mut("SLOW").unwrap();
+        h.speed = Some(7);
+        h.locomotor = Some(Locomotor::Hover);
+        h.locomotion_class = Some(LocomotionClass::Hover);
+        h.movement_zone = Some(MovementZone::Amphibious);
+    }
+    let mut w = world(&r, 7, |_, _| Ground::Clear);
+    for dx in -6..=6 {
+        for dy in -6..=6 {
+            let c = at(dx, dy);
+            w.cells.grid.get_mut(c).unwrap().land = land::WATER;
+            glasnost_sim::regions::cell_changed(&mut w, c);
+        }
+    }
+    glasnost_sim::regions::ensure(&mut w);
+    let mover = testkit::spawn(&mut w, Kind::Vehicle, "SLOW", 0, at(0, 0), 2);
+    let parked = testkit::spawn(&mut w, Kind::Vehicle, "SLOW", 0, at(2, 0), 0);
+    let p_cell = at(2, 0);
+    let pz = w.obj(parked).unwrap().pos.z;
+    w.obj_mut(parked).unwrap().pos = Pos::new(p_cell.x * 256 + 10, p_cell.y * 256 + 128, pz);
+    ready(&mut w);
+    send(&mut w, &[mover], at(1, 0));
+    testkit::run(&mut w, 400);
+    assert!(
+        w.obj(mover).unwrap().dest.is_none(),
+        "mover kept oscillating instead of settling beside centre-blocked (1, 0): {:?}",
+        w.obj(mover).unwrap().pos.cell()
+    );
+}
+
+// spec: S-0507 claim 8.
+// design: C7-P4. Under PLAY_FIXES, a loaded hover transport forced into Unload
+// on water with no reachable shore ends Unload cleanly into Guard instead of
+// repeating the placeholder (0, 0) shore search forever.
+#[test]
+fn hover_transport_unloading_with_no_shore_ends_unload_under_play_fixes() {
+    use glasnost_map::terrain::land;
+    use glasnost_rules::sim::{Decimal, LandType};
+    use glasnost_sim::rules::Behaviour;
+    use glasnost_sim::transport;
+
+    let mut r = ruleset(Rules::Layer);
+    r.sim.land_types.entry(LandType::Water).or_default();
+    {
+        let h = r.sim.vehicles.get_mut("SLOW").unwrap();
+        h.speed = Some(7);
+        h.locomotor = Some(Locomotor::Hover);
+        h.locomotion_class = Some(LocomotionClass::Hover);
+        h.movement_zone = Some(MovementZone::Amphibious);
+        h.passengers = Some(4);
+        h.size_limit = Some(Decimal("2".into()));
+    }
+    let mut w = world(&r, 7, |_, _| Ground::Clear);
+    // Turn the entire map into water so no reachable shore exists.
+    let all: Vec<_> = w.cells.grid.iter().map(|(c, _)| c).collect();
+    for c in all {
+        w.cells.grid.get_mut(c).unwrap().land = land::WATER;
+        glasnost_sim::regions::cell_changed(&mut w, c);
+    }
+    glasnost_sim::regions::ensure(&mut w);
+    let ferry = testkit::spawn(&mut w, Kind::Vehicle, "SLOW", 0, at(0, 0), 0);
+    let rider = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, at(0, 0), 0);
+    transport::board(&mut w, rider, ferry);
+    ready(&mut w);
+    let stale = w.rules().quirks.stale_suspended_revert;
+    let tick = w.tick;
+    w.obj_mut(ferry)
+        .unwrap()
+        .beh
+        .force(Behaviour::Unload, tick, stale);
+    testkit::run(&mut w, 120);
+    let o = w.obj(ferry).unwrap();
+    assert_eq!(o.beh.current, Some(Behaviour::Guard));
+    assert!(o.dest.is_none());
+}
+
+// spec: S-0503 claim 7, S-0507 claim 4.
+// design: C7-P7. An off-centre parked hover transport must not block its own
+// passenger's approach through the adjacent cell via `centre_blocked` / `corner_blocked`.
+#[test]
+fn vehicle_can_board_an_off_centre_hover_transport_through_a_neighbour_cell() {
+    use glasnost_rules::sim::Decimal;
+    use glasnost_sim::orders::{self, Order};
+    use glasnost_sim::rules::Behaviour;
+    use glasnost_sim::world::{HouseId, Pos, Target};
+
+    let mut r = ruleset(Rules::Layer);
+    {
+        let h = r.sim.vehicles.get_mut("SLOW").unwrap();
+        h.speed = Some(7);
+        h.locomotor = Some(Locomotor::Hover);
+        h.locomotion_class = Some(LocomotionClass::Hover);
+        h.movement_zone = Some(MovementZone::Amphibious);
+        h.passengers = Some(4);
+        h.size_limit = Some(Decimal("4".into()));
+    }
+    let mut w = world(&r, 7, |_, _| Ground::Clear);
+    let ferry = testkit::spawn(&mut w, Kind::Vehicle, "SLOW", 0, at(2, 0), 0);
+    let passenger = testkit::spawn(&mut w, Kind::Vehicle, "TANK", 0, at(0, 0), 2);
+    // Park the ferry off-centre near the west edge of (2, 0), within clearance
+    // of (1, 0)'s centre.
+    let f_cell = at(2, 0);
+    let fz = w.obj(ferry).unwrap().pos.z;
+    w.obj_mut(ferry).unwrap().pos = Pos::new(f_cell.x * 256 + 10, f_cell.y * 256 + 128, fz);
+    ready(&mut w);
+    orders::issue(
+        &mut w,
+        HouseId(0),
+        Order::Behaviour {
+            actor: passenger,
+            behaviour: Behaviour::Enter,
+            attack_move: false,
+            target: None,
+            dest: Some(Target::Object(ferry)),
+        },
+    );
+    testkit::run(&mut w, 300);
+    assert!(
+        w.obj(ferry)
+            .unwrap()
+            .transport
+            .passengers
+            .contains(&passenger),
+        "passenger failed to board off-centre hover transport"
+    );
+}
+
+// spec: S-0503 claims 5, 6 and 7, S-0212 claim 22.
+// design: C7-P7. A hovercraft starting inside the clearance radius of a parked
+// hovercraft must still be allowed to take a separating first step even if
+// `cell_centre_blocked` would consider the exit cell's centre close to the peer.
+#[test]
+fn separating_hovercraft_is_not_blocked_by_centre_shut_on_first_step() {
+    use glasnost_map::terrain::land;
+    use glasnost_rules::sim::LandType;
+    use glasnost_sim::world::Pos;
+
+    let mut r = ruleset(Rules::Layer);
+    r.sim.land_types.entry(LandType::Water).or_default();
+    {
+        let h = r.sim.vehicles.get_mut("SLOW").unwrap();
+        h.speed = Some(7);
+        h.locomotor = Some(Locomotor::Hover);
+        h.locomotion_class = Some(LocomotionClass::Hover);
+        h.movement_zone = Some(MovementZone::Amphibious);
+    }
+    let mut w = world(&r, 7, |_, _| Ground::Clear);
+    for dx in -6..=6 {
+        for dy in -6..=6 {
+            let c = at(dx, dy);
+            w.cells.grid.get_mut(c).unwrap().land = land::WATER;
+            glasnost_sim::regions::cell_changed(&mut w, c);
+        }
+    }
+    glasnost_sim::regions::ensure(&mut w);
+    let mover = testkit::spawn(&mut w, Kind::Vehicle, "SLOW", 0, at(1, 0), 6);
+    let parked = testkit::spawn(&mut w, Kind::Vehicle, "SLOW", 0, at(1, 0), 0);
+    // Place both near the west edge of (1, 0) so (0, 0)'s centre is within
+    // 2 * VEHICLE leptons of `parked`, yet stepping west to (0, 0) strictly
+    // increases separation.
+    let c = at(1, 0);
+    let z = w.obj(mover).unwrap().pos.z;
+    let p = Pos::new(c.x * 256 + 10, c.y * 256 + 128, z);
+    w.obj_mut(mover).unwrap().pos = p;
+    w.obj_mut(parked).unwrap().pos = p;
+    ready(&mut w);
+    send(&mut w, &[mover], at(-2, 0));
+    testkit::run(&mut w, 400);
+    assert_eq!(w.obj(mover).unwrap().pos.cell(), at(-2, 0));
+}
+
+// spec: S-0503 claims 5 and 12, S-0212 claim 22.
+// design: C7-P5 / C7-P7. Two hovercraft meeting head-on in a 1-wide water
+// channel with a single side pocket must yield cleanly without losing the
+// first yield step or stalling on a phantom self-reservation.
+#[test]
+fn opposing_hovercraft_in_a_narrow_water_channel_yield_and_both_arrive() {
+    use glasnost_rules::sim::LandType;
+
+    let mut r = ruleset(Rules::Layer);
+    r.sim.land_types.entry(LandType::Water).or_default();
+    {
+        let h = r.sim.vehicles.get_mut("SLOW").unwrap();
+        h.speed = Some(7);
+        h.locomotor = Some(Locomotor::Hover);
+        h.locomotion_class = Some(LocomotionClass::Hover);
+        h.movement_zone = Some(MovementZone::Amphibious);
+    }
+    // Two water basins connected by a 1-wide east-west water canal so opposing
+    // hovercraft are genuinely shut in and one must yield back into a basin,
+    // let the other pass, and then resume its trip. Goals lie deep in each
+    // basin (outside `close_enough` from the canal).
+    let mut w = world(&r, 7, |dx, dy| {
+        let basin = (4..=8).contains(&dx.abs()) && (-2..=2).contains(&dy);
+        let canal = dx.abs() < 4 && dy == 0;
+        if basin || canal {
+            Ground::Water
+        } else {
+            Ground::Rock
+        }
+    });
+
+    let a = testkit::spawn(&mut w, Kind::Vehicle, "SLOW", 0, at(-7, 0), 2);
+    let b = testkit::spawn(&mut w, Kind::Vehicle, "SLOW", 0, at(7, 0), 6);
+    ready(&mut w);
+    send(&mut w, &[a], at(7, 1));
+    send(&mut w, &[b], at(-7, -1));
+    let mut loaded = save::load(&save::save(&w), w.rules_arc(), w.catalogue_arc()).unwrap();
+    assert_eq!(save::state_hash(&w), save::state_hash(&loaded));
+    for world in [&mut w, &mut loaded] {
+        let mut yielded = false;
+        for _ in 0..1600 {
+            tick::step(world);
+            yielded |= world.obj(a).unwrap().path.yielding.is_some()
+                || world.obj(b).unwrap().path.yielding.is_some();
+        }
+        let oa = world.obj(a).unwrap();
+        let ob = world.obj(b).unwrap();
+        assert!(yielded, "one hovercraft must yield in the 1-wide canal");
+        assert_eq!(oa.pos.cell(), at(7, 1));
+        assert_eq!(ob.pos.cell(), at(-7, -1));
+    }
+    assert_eq!(save::state_hash(&w), save::state_hash(&loaded));
+}
+
 // design: C7-P7. Vary spawn order, approach speeds and starting delay.
 #[test]
 #[ignore = "plays 684 hover crossings"]
