@@ -1078,9 +1078,8 @@ fn art_files(import: &Import, kind: Kind, idx: usize, out: &mut BTreeSet<Vec<u8>
     }
 }
 
-/// The art files of every building, vehicle, infantry and aircraft type: a
-/// live game can create types the map does not hold (deploys, production,
-/// spawned aircraft and missiles).
+/// Art for types a live game can create even when the map starts without
+/// them, including the overlays used by walls and crates.
 pub fn game_files(import: &Import) -> BTreeSet<Vec<u8>> {
     let art = art_document(import);
     game_files_with_art(import, &art)
@@ -1104,10 +1103,26 @@ pub(crate) fn game_files_with_art(import: &Import, art: &Document) -> BTreeSet<V
         }
         if kind == Kind::Buildings {
             slot_files(import, art, idx, &mut out);
+            // spec: S-0406 claims 10 and 11 (a placed wall becomes its
+            // ToOverlay even when that overlay lacks the wall flag).
+            if rule_bool(import, kind, idx, b"Wall", false)
+                && let Some(name) = rule(import, kind, idx, b"ToOverlay")
+                && let Some(overlay) = find_type(
+                    import,
+                    Kind::Overlays,
+                    value::text(name, value::COMMON_TEXT_LIMIT),
+                )
+            {
+                art_files(import, Kind::Overlays, overlay, &mut out);
+            }
         }
-        // spec: S-0520 claim 3 (a crate placed during play is an overlay of its cell and is drawn:
-        // the crate types' sprites, which a skirmish map's own crates never bring, S-0009 claim 12)
-        if kind == Kind::Overlays && rule_bool(import, kind, idx, b"Crate", false) {
+        // spec: S-0406 claim 11, S-0112 claims 1 and 7 (new wall segments
+        // draw the overlay's sprite), S-0520 claim 3 (crates can also
+        // appear in play), S-0009 claim 12 (map crates are absent).
+        if kind == Kind::Overlays
+            && (rule_bool(import, kind, idx, b"Wall", false)
+                || rule_bool(import, kind, idx, b"Crate", false))
+        {
             art_files(import, kind, idx, &mut out);
         }
     }
