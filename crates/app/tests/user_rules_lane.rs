@@ -195,6 +195,21 @@ fn free_pack_examples_are_playable() {
     }
     shot(&mut c, "duel");
     let session = c.session.as_ref().unwrap();
+    // spec: S-0103 claims 10 and 15. Both houses use the same art.
+    // They must have different remaps in the world and on the radar.
+    let loaded = &session.loaded;
+    let colours = |index: usize| {
+        use glasnost_app::mapview::build::{owner_definition, owner_radar_colour};
+        let owner = &loaded.options.slots[index].0;
+        (
+            owner_definition(&loaded.import, &loaded.options, owner).0,
+            owner_radar_colour(&loaded.import, &loaded.options, owner, [5, 6, 5]),
+        )
+    };
+    let (a, radar_a) = colours(0);
+    let (b, radar_b) = colours(1);
+    assert_ne!(a, b);
+    assert_ne!(radar_a, radar_b);
     let game = &session.play.game;
     let replay = save::Replay::from_bytes(&game.replay().to_bytes()).unwrap();
     let play_back = |rules| {

@@ -4,6 +4,25 @@
   "schema": 1,
   "mode": "replace",
   // A mobile skirmish. The Free Pack supplies a map and the vehicle art.
+  // Lobby slots 0 through 7 use positions 1, 5, 10, 14, 6, 12, 8, 7
+  // in this list (S-0103). The two players share art but keep their tint.
+  "colours": [
+    { "name": "LightGrey", "hsv": [0, 0, 200] },
+    { "name": "Sun",       "hsv": [41, 222, 255] },
+    { "name": "Iron",      "hsv": [156, 37, 112] },
+    { "name": "Slate",     "hsv": [151, 59, 169] },
+    { "name": "Clay",      "hsv": [9, 175, 168] },
+    { "name": "Scarlet",   "hsv": [0, 249, 246] },
+    { "name": "Flame",     "hsv": [18, 245, 255] },
+    { "name": "Orchid",    "hsv": [225, 175, 248] },
+    { "name": "Violet",    "hsv": [192, 213, 230] },
+    { "name": "Olive",     "hsv": [51, 142, 142] },
+    { "name": "Cobalt",    "hsv": [157, 226, 249] },
+    { "name": "Pine",      "hsv": [108, 168, 139] },
+    { "name": "Ice",       "hsv": [129, 199, 254] },
+    { "name": "Dune",      "hsv": [29, 118, 182] },
+    { "name": "Emerald",   "hsv": [83, 212, 219] },
+  ],
   "sides": [
     { "name": "North", "members": ["Frost"] },
     { "name": "South", "members": ["Ember"] },

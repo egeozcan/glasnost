@@ -3274,6 +3274,7 @@ pub fn attach(tree: &mut Node, sim: Node) {
 
 #[path = "sim_combat.rs"]
 mod combat;
+pub(crate) use combat::SLOTS as WEAPON_SLOTS;
 pub use combat::converted_keys;
 
 #[path = "sim_econ.rs"]

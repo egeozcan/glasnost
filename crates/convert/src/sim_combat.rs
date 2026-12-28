@@ -1685,7 +1685,7 @@ const ABILITIES: [&str; 18] = [
 ];
 
 /// Weapon slots (S-0308 claim 1: `Weapon1` … `Weapon18`).
-const SLOTS: usize = 18; // spec: S-0308 claim 1, Import mapping (Weapon1 … Weapon18)
+pub(crate) const SLOTS: usize = 18; // spec: S-0308 claim 1, Import mapping (Weapon1 … Weapon18)
 
 /// Muzzle-position keys of the primary and secondary slots and their
 /// fields (S-0313 Import mapping).

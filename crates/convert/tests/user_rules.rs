@@ -234,6 +234,23 @@ fn a_new_weapon_is_not_a_pack_art_source() {
     );
 }
 
+// spec: S-0308 claim 1. Slot 18 is usable, a 19th would be discarded.
+#[test]
+fn reject_numbered_weapons_beyond_the_last_slot() {
+    for field in ["weapon_slots", "elite_weapon_slots"] {
+        let patch = |len| {
+            let mut names = vec![""; len];
+            names[len - 1] = "Beam";
+            format!(
+                r#"{{"schema":1,"mode":"patch","sim":{{"infantry":{{"Scout":{{"combat":{{"{field}":{names:?}}}}}}}}}}}"#
+            )
+        };
+        assert!(apply(&[&patch(18)]).is_ok());
+        let err = apply(&[&patch(19)]).expect_err("the 19th weapon would do nothing");
+        assert!(err.contains(field) && err.contains("18"), "{err}");
+    }
+}
+
 #[test]
 fn broken_projectile_and_death_weapon_links_are_errors() {
     for field in [

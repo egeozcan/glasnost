@@ -40,7 +40,7 @@ Glasnost reads `rulesmd.ini` through its usual archive lookup. It converts the g
 
 Both desktop tools prepare the menu and start a default two-player skirmish in memory. They use the first offered map, or the first map whose name contains `--map "NAME"`, ignoring case. A successful check prints the map number and simulation hash. A failure exits with an error. The check tests setup and loading. Play a match to check that the design works, including starting forces, movement and production.
 
-An export includes the chosen map’s **gameplay overrides** and the default play fixes. It does not contain the map itself, art, install paths or import history. You can also use `--rules` with `--export-rules` to combine several files into one replacement for the browser. The game verifies that the export reloads on the same map before writing it. The destination must be new.
+An export includes the chosen map’s **gameplay overrides** and the default play fixes. It does not contain the map itself, art, install paths or import history. You can also use `--rules` with `--export-rules` to combine several files into one replacement for the browser. The game verifies that the export reloads on the same map before writing it. The destination must be new. For a filename that starts with a dash, include its folder (for example, `./-trial.jsonc`).
 
 **Keep exports private.** They can contain rules from your installed game. Keep them out of source control, bug reports and shared examples.
 
@@ -83,7 +83,7 @@ Try the [working patch](../../data/synthetic/user-rules/free-pack.jsonc) togethe
 target/release/glasnost --game --game-dir free-pack --rules data/synthetic/user-rules/setup.jsonc --rules data/synthetic/user-rules/free-pack.jsonc
 ```
 
-**Weapon slots matter** (S-0308). Look for `secondary`, `elite_primary`, `elite_secondary`, `occupy_weapon` and `elite_occupy_weapon` as well. If a record has `combat.weapon_slots` or `combat.elite_weapon_slots`, edit the entire numbered array. Use `""` for an unused slot, preserving its position. An empty array clears those numbered slots. Removing the array with `null` lets named slots apply again. A separate elite or garrison attack can still work.
+**Weapon slots matter** (S-0308). Look for `secondary`, `elite_primary`, `elite_secondary`, `occupy_weapon` and `elite_occupy_weapon` as well. If a record has `combat.weapon_slots` or `combat.elite_weapon_slots`, edit the entire numbered array. Each array can have up to 18 slots. Use `""` for an unused slot, preserving its position. An empty array clears those numbered slots. Removing the array with `null` lets named slots apply again. A separate elite or garrison attack can still work.
 
 To keep a type out of normal production and starting pools while preserving its registry position, set `"tech_level": -1` and `"allowed_to_start_in_multiplayer": false` on a mobile unit. Map placements, base units, scripts and other grant mechanisms are separate.
 
@@ -96,6 +96,8 @@ target/release/glasnost --game --game-dir free-pack --rules data/synthetic/user-
 ```
 
 `"mode": "replace"` clears the imported gameplay tables, play fixes and earlier custom layers. The engine supplies its ordinary defaults for absent fields. The game still needs a compatible pack for maps, terrain and media. A replacement keeps its own gameplay rules when you select another map. Map coordinates, preplaced objects, triggers and numeric references such as overlay indices still come from that map. Preserve registry order when those references matter.
+
+Give players distinct colours on the battlefield and radar. The eight lobby slots use positions `1, 5, 10, 14, 6, 12, 8, 7` in the `colours` array, counting from zero (S-0103). Each `hsv` triple uses values from 0 to 255. Missing positions can make both armies appear grey even when the lobby swatches differ. Keep the order from an export or use the Duel example as a starting point.
 
 For a new skirmish, give at least two of the first ten countries `"econ": { "multiplay": true }` (S-0412). Set up country sides, units owned by each country, traversable land and an affordable starting pool. With bases enabled, list a suitable vehicle for each country under `sim.general.base_unit` (S-0009). A lobby choice such as starting credits still takes precedence over its default. Deathmatch also has [its own setup rules](deathmatch.md).
 

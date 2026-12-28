@@ -44,6 +44,14 @@ fn rules_require_an_explicit_game_install_and_exclude_the_benchmark() {
         &["--game", "--game-dir", ".", "--export-rules"],
         "needs a value",
     );
+    for flag in ["--rules", "--export-rules"] {
+        for next in ["--check-rules", "--map", "-h", ""] {
+            rejected(
+                &["--game", "--game-dir", ".", flag, next],
+                &format!("{flag} needs a value"),
+            );
+        }
+    }
     rejected(
         &["--game", "--game-dir", ".", "--rules", ".", "--check-rules"],
         "regular file",

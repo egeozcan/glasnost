@@ -53,6 +53,20 @@ pub(super) fn read(
         let span = m.key_span;
         let id = &m.key;
         let err = |why: &str| (span, format!("sim.{name}.{id}: {why}"));
+        // spec: S-0308 claim 1. The simulation has no 19th slot.
+        if let Some(combat) = m.value.get("combat") {
+            let limit = crate::sim::WEAPON_SLOTS;
+            for field in ["weapon_slots", "elite_weapon_slots"] {
+                if let Some(Value::Array(items)) = combat.get(field).map(|v| &v.value)
+                    && let Some(extra) = items.get(limit)
+                {
+                    return Err((
+                        extra.span,
+                        format!("sim.{name}.{id}.combat.{field}: expected at most {limit} slots"),
+                    ));
+                }
+            }
+        }
         let fields = object_mut(&mut m.value)
             .map_err(|_| err("expected a record. Disable individual fields instead"))?;
         let mut copy = None;

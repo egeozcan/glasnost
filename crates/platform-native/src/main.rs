@@ -81,7 +81,6 @@ fn main() -> std::process::ExitCode {
             "--game-dir" => value("--game-dir").map(|v| game_dir = Some(v)),
             "--lua-map" => value("--lua-map").map(|v| lua_map = Some(v)),
             "--lua-ai" => value("--lua-ai").map(|v| lua_ai = Some(v)),
-            "--rules" => value("--rules").map(|v| rules.push(v)),
             "--check-rules" => {
                 check = true;
                 Ok(())
@@ -89,7 +88,17 @@ fn main() -> std::process::ExitCode {
             "--export-rules" if export.is_some() => {
                 Err("choose one --export-rules destination".into())
             }
-            "--export-rules" => value("--export-rules").map(|v| export = Some(v)),
+            "--rules" | "--export-rules" => args
+                .next()
+                .filter(|path| !path.is_empty() && !path.starts_with('-'))
+                .ok_or_else(|| format!("{arg} needs a value"))
+                .map(|path| {
+                    if arg == "--rules" {
+                        rules.push(path);
+                    } else {
+                        export = Some(path);
+                    }
+                }),
             "--map" => value("--map").map(|v| open_map = Some(v)),
             "--relay" => value("--relay").map(|v| relay = Some(v)),
             "--relay-only" => {
