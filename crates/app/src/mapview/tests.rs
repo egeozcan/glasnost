@@ -2453,6 +2453,17 @@ fn game_files_hold_crate_sprites() {
     assert!(!files.contains(&b"FENCEX.SHP"[..]));
 }
 
+/// spec: S-0406 claims 10 and 11 (a wall becomes its ToOverlay even when
+/// the overlay itself lacks the wall flag and does not fill gaps).
+#[test]
+fn game_files_hold_the_wall_buildings_overlay_sprite() {
+    let rules = format!("{RULES}[HUTX]\nWall=yes\nToOverlay=fencex\n");
+    let (import, _, _) = context_with(&rules);
+    let files = super::build::game_files(&import);
+    assert!(files.contains(&b"FENCEX.SHP"[..]));
+    assert!(!files.contains(&b"OREX.SHP"[..]));
+}
+
 /// A reversed slot animation in a scene built with typed rules starts where
 /// the rules' `quirks.anim_reverse_raw_loop_end` says, as the simulation's
 /// clock does (render batch R13's seam).

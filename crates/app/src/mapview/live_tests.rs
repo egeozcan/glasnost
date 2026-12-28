@@ -1091,13 +1091,26 @@ fn drawing_leaves_the_game_alone() {
     assert_eq!(save::state_hash(&live.world), save::state_hash(&reference));
 }
 
-/// spec: S-0112 claims 1 and 6 (an overlay is drawn from its cell's overlay and data value: a
+/// spec: S-0112 claims 1 and 7 (an overlay is drawn from its cell's overlay and data value: a
 /// wall built, crushed or destroyed in play shows its new state), S-0210 claim 8, S-0406 claim 10
 #[test]
 fn overlays_changed_in_play_are_redrawn() {
-    let (mut live, mut scene) = synthetic_live();
-    let (import, catalogue, assets) = context();
+    use glasnost_render::scene::Group;
+
+    // Load only the files a skirmish requests. The empty map does not
+    // bring the wall sprite with it.
+    let rules = RULES.replace("[FENCEX]\n", "[FENCEX]\nWall=yes\n");
+    let (import, catalogue, pool) = context_with(&rules);
     let map = testkit::map();
+    let mut files = super::build::wanted_files(&map, &map.cells, &import, &catalogue, &|_| true);
+    files.extend(super::build::game_files(&import));
+    let mut assets = super::build::Assets::default();
+    for file in files {
+        if let Some(bytes) = pool.get(&file) {
+            assets.insert(&file, bytes.to_vec());
+        }
+    }
+    let (mut live, mut scene) = synthetic_live_on(&import, &catalogue, &assets);
     let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
     let options = Options::default();
     let inputs = Inputs {
@@ -1120,22 +1133,22 @@ fn overlays_changed_in_play_are_redrawn() {
         .find(|(_, x)| x.overlay == glasnost_map::NO_OVERLAY)
         .map(|(c, _)| c)
         .expect("an empty cell");
-    // FENCEX (the import's overlay 2, upright) with data value 1: frame 1 (pixel 2).
-    {
-        let cell = live.world.cells.grid.get_mut(c).unwrap();
-        cell.overlay = 2;
-        cell.overlay_data = 1;
-    }
-    live.redraw(&inputs, &mut scene);
-    assert!(scene.items.len() > before);
+    // The first wall starts at frame 0, then a connection changes its frame.
     let (qx, qy) = project_lifted(256 * c.x + 128, 256 * c.y + 128, 0);
-    let fence: Vec<_> = scene
-        .items
-        .iter()
-        .filter(|i| i.object.is_none() && scene.images[i.image as usize].pixels()[0] == 2)
-        .filter(|i| (i.x - qx).abs() < 16 && (i.y - qy).abs() < 32)
-        .collect();
-    assert!(!fence.is_empty(), "the new wall is drawn at its cell");
+    for data in [0, 1] {
+        put_wall(&mut live, c, data);
+        live.redraw(&inputs, &mut scene);
+        assert!(
+            scene.items.iter().any(|i| {
+                i.group == Group::Overlays
+                    && i.object.is_none()
+                    && (i.x - qx).abs() < 16
+                    && (i.y - qy).abs() < 32
+                    && scene.images[i.image as usize].pixels()[0] == data + 1
+            }),
+            "wall frame {data} must be visible at its cell"
+        );
+    }
     // Removed again: the picture is as it was.
     {
         let cell = live.world.cells.grid.get_mut(c).unwrap();
