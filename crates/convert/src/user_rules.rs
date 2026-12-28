@@ -103,8 +103,13 @@ fn check_shape(node: &Node, depth: usize, path: usize) -> Result<(), (Span, &'st
 impl File {
     fn parse(name: String, text: String, limit: usize) -> Result<(Self, usize), String> {
         let error = |span, msg: &str| at(&name, &text, span, msg);
-        let (mut patch, count) =
-            jsonc::parse_limited(&text, limit).map_err(|e| at(&name, &text, e.span, e))?;
+        let (mut patch, count) = jsonc::parse_limited(&text, limit).map_err(|e| {
+            if matches!(e.kind, jsonc::ErrorKind::BareDecimal) {
+                error(e.span, r#"quote decimal values, for example "1.5""#)
+            } else {
+                at(&name, &text, e.span, e)
+            }
+        })?;
         check_shape(&patch, 0, 0).map_err(|(span, why)| error(span, why))?;
         let root = patch
             .members()
@@ -245,8 +250,10 @@ impl RuleFiles {
         hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Resolve menu or map rules against the same immutable selection.
-    pub fn resolve(
+    /// Resolve gameplay for setup. Replacement snapshots can contain
+    /// map-only registrations and legacy references. Validate those
+    /// against the actual map in [`Self::resolve_import`].
+    pub fn resolve_menu(
         &self,
         base: (Node, Provenance),
         layers: Layers,
@@ -273,8 +280,8 @@ impl RuleFiles {
         }
         let resolved =
             glasnost_rules::finish_ruleset(resolver, options).map_err(|e| self.diagnostic(e))?;
-        for file in files {
-            records::check_references(&resolved.ruleset, file)?;
+        for file in files.iter().filter(|file| !file.replace) {
+            records::check_references(&resolved.ruleset, file, None)?;
         }
         Ok(resolved)
     }

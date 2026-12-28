@@ -205,6 +205,7 @@ fn broken_projectile_and_death_weapon_links_are_errors() {
         r#""projectiles":{"Arc":{"$new":true,"shrapnel_weapon":"Typo"}}"#,
         r#""infantry":{"Scout":{"combat":{"death_weapon":"Typo"}}}"#,
         r#""general":{"death_weapon":"Typo"}"#,
+        r#""superweapons":{"Device":{"$new":true,"weapon_type":"Typo"}}"#,
     ] {
         let patch = format!(r#"{{"schema":1,"mode":"patch","sim":{{{field}}}}}"#);
         let err = apply(&[&patch]).unwrap_err();
@@ -213,6 +214,24 @@ fn broken_projectile_and_death_weapon_links_are_errors() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn validate_explicit_starting_forces_and_country_lists() {
+    for fields in [
+        r#""general":{"base_unit":["Missing"]}"#,
+        r#""infantry":{"Scout":{"owner":["Missing"]}}"#,
+    ] {
+        let patch = format!(r#"{{"schema":1,"mode":"patch","sim":{{{fields}}}}}"#);
+        let err = apply(&[&patch]).unwrap_err();
+        assert!(err.contains("unknown") && err.contains("Missing"), "{err}");
+    }
+    let typo = r#"{"schema":1,"mode":"replace","sim":{"infantry":{"Scout":{"primary":"Beam"}}}}"#;
+    // The pack's Scout uses Beam. Omitting Beam from a replacement
+    // must not turn a formerly valid link into a silent dangling one.
+    assert!(apply(&[typo]).unwrap_err().contains("unknown weapon"));
+    let decimal = r#"{"schema":1,"mode":"patch","sim":{"weapons":{"Beam":{"range":1.5}}}}"#;
+    assert!(apply(&[decimal]).unwrap_err().contains("\"1.5\""));
 }
 
 #[test]
@@ -256,6 +275,14 @@ fn reject_invalid_and_ineffective_edits_without_falling_back() {
         (
             r#"{"schema":1,"mode":"patch","sim":{"infantry":{"scout":{"$copy":"Scout"}}}}"#,
             "already registered",
+        ),
+        (
+            r#"{"schema":1,"mode":"replace","sim":{"weapons":{"Blue":{},"blue":{}}}}"#,
+            "already registered",
+        ),
+        (
+            r#"{"schema":1,"mode":"patch","sim":{"infantry":{" Scout":{"$copy":"Scout"}}}}"#,
+            "type ID",
         ),
         (
             r#"{"schema":1,"mode":"patch","sim":{"infantry":{"New":{"$copy":"Missing"}}}}"#,
@@ -360,6 +387,10 @@ fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
 
     const ORIGINAL: &str = "[Sides]\nDuo=East,West\n[Countries]\n0=East\n1=West\n[East]\nSide=Duo\n[West]\nSide=Duo\n[InfantryTypes]\n1=Scout\n2=Pilot\n\
         [Scout]\nCost=221\nSight=7\nPrimary=Beam\nElitePrimary=Bright\n[Beam]\nDamage=17\n\
+        [Pilot]\nPrimary=ABCDEFGHIJKLMNOPQRSTUVWXY\n\
+        [BuildingTypes]\n1=Plant\n[Plant]\nDock=Ba, Bc\n\
+        [Warheads]\n1=Ink\n[Ink]\nAnimList=Spark , ,Ember\n\
+        [Tiberiums]\n0=Ore\n1=ORE\n\
         [VehicleTypes]\n1=Cart\n[Cart]\nTurretCount=2\nWeaponCount=2\nWeapon1=Torch\nWeapon2=Beam\n\
         [OverlayTypes]\n0=Stripe\n1=Arrow\n\
         [ParticleSystems]\n0=Mist\n[Mist]\nLifetime=8\n";
@@ -413,13 +444,38 @@ fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
             "{:?}",
             game.inputs.import.errors
         );
-        game.inputs.resolved.unwrap()
+        game.inputs.resolved
     };
-    let original = load(&RuleFiles::default());
+    let original = load(&RuleFiles::default()).unwrap();
+    // spec: S-0003 claim 12, S-0004 claims 8 and 13. List items keep
+    // their spaces, and a long weapon name can be kept as an unresolved
+    // reference to a type whose stored name was cut to 24 bytes.
+    // spec: S-0004 claim 10. Tiberium registration is by key.
+    assert_eq!(original.ruleset.registries["tiberiums"], ["Ore", "ORE"]);
+    assert_eq!(
+        original.ruleset.registries["buildings"],
+        ["Plant", "Ba", " Bc"]
+    );
+    assert!(
+        original.ruleset.registries["animations"]
+            .iter()
+            .any(|id| id == " ")
+    );
+    assert_eq!(
+        original.ruleset.sim.infantry["Pilot"].primary.as_deref(),
+        Some("ABCDEFGHIJKLMNOPQRSTUVWXY")
+    );
+    assert!(
+        !original
+            .ruleset
+            .sim
+            .weapons
+            .contains_key("ABCDEFGHIJKLMNOPQRSTUVWXY")
+    );
     let scout = &original.ruleset.sim.infantry["Scout"];
     assert_eq!((scout.cost, scout.sight), (Some(432), Some(11)));
     let edited = files(&[CHANGE, DISABLE, EXTEND]).unwrap();
-    let changed = load(&edited);
+    let changed = load(&edited).unwrap();
     let scout = &changed.ruleset.sim.infantry["Scout"];
     assert_eq!((scout.cost, scout.sight), (Some(333), Some(11)));
     assert_eq!(scout.primary, None);
@@ -441,16 +497,25 @@ fn yuris_revenge_archive_is_the_read_only_base_for_all_four_operations() {
             .any(String::is_empty)
     );
     let snapshot = edited.export(&changed);
-    let reload = load(&files(&[&snapshot]).unwrap());
+    let reload = load(&files(&[&snapshot]).unwrap()).unwrap();
+    for kind in ["buildings", "animations", "weapons", "tiberiums"] {
+        assert_eq!(
+            reload.ruleset.registries[kind],
+            changed.ruleset.registries[kind]
+        );
+    }
     assert_eq!(reload.ruleset.registries["overlays"], ["Stripe", "Arrow"]);
     assert_eq!(reload.ruleset.sim.weapons, changed.ruleset.sim.weapons);
     assert_eq!(reload.ruleset.sim.particles, changed.ruleset.sim.particles);
     assert_eq!(reload.ruleset.sim.infantry, changed.ruleset.sim.infantry);
-    let replaced = load(&files(&[EXTEND, REPLACE]).unwrap());
+    let typo = snapshot.replace("ABCDEFGHIJKLMNOPQRSTUVWXY", "ABCDEFGHIJKLMNOPQRSTUVWXZ");
+    let bad = files(&[&typo]).unwrap();
+    assert!(load(&bad).unwrap_err().contains("unknown weapon"));
+    let replaced = load(&files(&[EXTEND, REPLACE]).unwrap()).unwrap();
     assert_eq!(replaced.ruleset.registries["infantry"], ["Only"]);
     assert!(replaced.ruleset.sim.weapons.is_empty());
     assert_eq!(
-        load(&RuleFiles::default()).sim_rules_hash,
+        load(&RuleFiles::default()).unwrap().sim_rules_hash,
         original.sim_rules_hash
     );
     assert_eq!(

@@ -77,7 +77,9 @@ fn files_with_map_unit(count: usize) -> Vec<PickedFile> {
         count,
         "Tone",
         100,
-        "[InfantryTypes]\n0=Scout\n[Scout]\nVoiceMove=Hop\n",
+        "[InfantryTypes]\n0=Scout\n[Scout]\nVoiceMove=Hop\nPrimary=ABCDEFGHIJKLMNOPQRSTUVWXY\n\
+         [BuildingTypes]\n1=Plant\n[Plant]\nDock=Ba, Bc\n\
+         [SuperWeaponTypes]\n0=Pulse\n[Pulse]\nRechargeTime=3\n",
         "[InfantryTypes]\n1=Courier\n[Courier]\nVoiceMove=Rush\n",
     )
 }
@@ -137,6 +139,22 @@ fn fixture(
             glasnost_fmt::pcm::Pcm::synthetic_tone(8000, 1, frames, 40, 1000, 1).to_wav(),
         ),
     ];
+    if base.contains("[Pulse]") {
+        use glasnost_fmt::image::IndexedImage;
+        use glasnost_fmt::shp::{ShpWriter, WriteFrame};
+        let icon = ShpWriter {
+            width: 2,
+            height: 2,
+            frames: vec![WriteFrame {
+                x: 0,
+                y: 0,
+                image: IndexedImage::new(2, 2, vec![1, 2, 3, 4]).unwrap(),
+                compression: 1,
+            }],
+        }
+        .write();
+        entries.push((id_hash("Pulse.shp"), icon));
+    }
     use glasnost_convert::map::synth::{MapText, Record, record_bytes};
     let terrain = record_bytes(&[Record {
         x: 30,
@@ -534,14 +552,15 @@ fn user_rules_reach_the_worker_and_repeated_games_have_the_same_hash() {
 }
 
 #[test]
-fn user_rules_keep_the_voice_of_a_unit_added_after_a_map_registration() {
+fn user_rules_keep_voices_after_a_map_registration_and_the_default_superweapon_icon() {
     use glasnost_sim::rules::Kind;
     let mut files = crate::game::RuleFiles::default();
     files
         .push(
             "patch.jsonc",
             r#"{"schema":1,"mode":"patch","sim":{
-        "infantry":{"Zed":{"$copy":"Scout"}}
+        "infantry":{"Zed":{"$copy":"Scout"}},
+        "superweapons":{"Echo":{"$copy":"Pulse"}}
     }}"#
             .into(),
         )
@@ -554,7 +573,12 @@ fn user_rules_keep_the_voice_of_a_unit_added_after_a_map_registration() {
     start(&mut c);
     let job = c.job.take().unwrap();
     c.done(pollster::block_on(run_job(job)));
-    let game = &c.session.as_ref().unwrap().play.game;
+    let session = c.session.as_ref().unwrap();
+    // spec: S-0007 claim 31. Without an explicit image the copy
+    // should use its original type's sidebar icon.
+    assert!(session.sw_icon(0).is_some());
+    assert_eq!(session.sw_icon(0), session.sw_icon(1));
+    let game = &session.play.game;
     let sounds = c.audio.as_ref().unwrap().names();
     let ids = &game.world.rules().infantry;
     assert_eq!(

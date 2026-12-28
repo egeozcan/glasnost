@@ -6335,7 +6335,16 @@ async fn read_icons(
     }
     for (i, t) in rules.superweapons.types.iter().enumerate() {
         // spec: S-0007 claim 31 (the sidebar icon name, the type name by default, ‖ .shp; no theater handling or generic fallback)
-        let name = t.sidebar_image.as_deref().unwrap_or(&t.name);
+        let name = t
+            .sidebar_image
+            .as_deref()
+            .or_else(|| {
+                loaded
+                    .import
+                    .art_alias(Kind::Superweapons, i)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+            })
+            .unwrap_or(&t.name);
         // spec: S-0007 claim 31 (cut to 24 bytes)
         let cut = &name.as_bytes()[..name.len().min(24)];
         let file = format!("{}.shp", String::from_utf8_lossy(cut));

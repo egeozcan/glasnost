@@ -191,8 +191,9 @@ impl Registry {
             let unnamed = file.replace && kind == Kind::Particles;
             if (id.is_empty() && !unnamed)
                 || id.len() > 255
-                || id.trim() != id
-                || id.chars().any(char::is_control)
+                // spec: S-0003 claim 12, S-0004 claim 13. In a
+                // snapshot even a space can be a registered name.
+                || (!file.replace && (id.trim() != id || id.chars().any(char::is_control)))
                 || crate::names::decode(id).is_none()
             {
                 return Err(file.error(
@@ -200,7 +201,9 @@ impl Registry {
                     "expected a nonempty type ID in the pack's name encoding (at most 255 bytes)",
                 ));
             }
-            if ids.folded.contains(&id.to_ascii_lowercase()) {
+            // For a replacement, check against the actual map's
+            // original registrations when binding the pack.
+            if !file.replace && ids.folded.contains(&id.to_ascii_lowercase()) {
                 return Err(file.error(
                     record.span,
                     format!("sim.{}.{id} is already registered", kind.key()),
@@ -279,63 +282,122 @@ fn check_removals(file: &File, patch: &Node, before: Option<&Node>) -> Result<()
     Ok(())
 }
 
+// spec: S-0004 claim 8. An imported link can still have its full
+// spelling when the stored type name was truncated. Preserve such a
+// link only in the same field and slot of the same original (or copy).
+// Removing a previously valid target must still be an error.
+fn legacy_link(
+    sim: &Node,
+    file: &File,
+    path: &[&str],
+    slot: Option<usize>,
+    target: Kind,
+    id: &str,
+) -> bool {
+    if matches!(target, Kind::Countries | Kind::Vehicles)
+        || sim
+            .get(target.key())
+            .is_some_and(|group| group.get(id).is_some())
+    {
+        return false;
+    }
+    let alias = file
+        .records
+        .iter()
+        .find(|r| r.kind.key() == path[0] && r.id == path[1])
+        .and_then(|r| r.art.as_deref());
+    let Some(value) = path.iter().enumerate().try_fold(sim, |node, (i, key)| {
+        node.get(if i == 1 { alias.unwrap_or(key) } else { key })
+    }) else {
+        return false;
+    };
+    match (slot, &value.value) {
+        (Some(i), Value::Array(items)) => items.get(i).and_then(Node::as_str) == Some(id),
+        (None, _) => value.as_str() == Some(id),
+        _ => false,
+    }
+}
+
 /// Check the links explicitly provided by this file against the final
 /// tables. Forward references work without revalidating unrelated pack
 /// records when a player changes just a price.
-pub(super) fn check_references(r: &Ruleset, file: &File) -> Result<(), String> {
+pub(super) fn check_references(
+    r: &Ruleset,
+    file: &File,
+    original: Option<&Node>,
+) -> Result<(), String> {
     let Some(sim) = file.patch.get("sim") else {
         return Ok(());
     };
+    let check = |path: &[&str], value: &Node, target: Kind| {
+        let one = |v: &Node, slot: Option<usize>| {
+            let Some(id) = v.as_str() else { return Ok(()) };
+            let (label, valid) = match target {
+                Kind::Weapons => {
+                    // spec: S-0308 claim 1 (an empty string is an unused slot).
+                    (
+                        "weapon",
+                        slot.is_some() && id.is_empty() || r.sim.weapons.contains_key(id),
+                    )
+                }
+                Kind::Projectiles => ("projectile", r.sim.projectiles.contains_key(id)),
+                Kind::Warheads => ("warhead", r.sim.warheads.contains_key(id)),
+                Kind::Vehicles | Kind::Countries => (
+                    if target == Kind::Vehicles {
+                        "vehicle"
+                    } else {
+                        "country"
+                    },
+                    r.types
+                        .get(target.key())
+                        .is_some_and(|types| types.contains_key(id)),
+                ),
+                _ => unreachable!("only checked gameplay links"),
+            };
+            if valid || original.is_some_and(|s| legacy_link(s, file, path, slot, target, id)) {
+                return Ok(());
+            }
+            Err(file.error(
+                v.span,
+                format!("sim.{}: unknown {label} {id:?}", path.join(".")),
+            ))
+        };
+        if let Value::Array(entries) = &value.value {
+            for (i, v) in entries.iter().enumerate() {
+                one(v, Some(i))?;
+            }
+            Ok(())
+        } else {
+            one(value, None)
+        }
+    };
     for group in sim.members().unwrap_or_default() {
         for rec in group.value.members().unwrap_or_default() {
-            let check = |field: &str, value: &Node, target: &str, valid: bool| {
-                if valid {
-                    Ok(())
-                } else {
-                    let mut path = format!("sim.{}.{}", group.key, rec.key);
-                    if !field.is_empty() {
-                        path.push('.');
-                        path.push_str(field);
-                    }
-                    Err(file.error(
-                        value.span,
-                        format!(
-                            "{path}: unknown {target} {:?}",
-                            value.as_str().unwrap_or_default()
-                        ),
-                    ))
-                }
-            };
-            let named = |field: &str| rec.value.get(field).and_then(|v| Some((v, v.as_str()?)));
-            let weapon = |field: &str, value: &Node| {
-                if let Some(id) = value.as_str() {
-                    check(field, value, "weapon", r.sim.weapons.contains_key(id))?;
+            let g = group.key.as_str();
+            let name = rec.key.as_str();
+            let named = |field: &str, target| {
+                if let Some(v) = rec.value.get(field) {
+                    check(&[g, name, field], v, target)?;
                 }
                 Ok::<_, String>(())
             };
-            match group.key.as_str() {
-                "general" if rec.key == "death_weapon" => weapon("", &rec.value)?,
+            match g {
+                "general" if name == "death_weapon" => {
+                    check(&[g, name], &rec.value, Kind::Weapons)?
+                }
+                "general" if name == "base_unit" => check(&[g, name], &rec.value, Kind::Vehicles)?,
+                "superweapons" => named("weapon_type", Kind::Weapons)?,
                 "projectiles" => {
                     for field in ["airburst_weapon", "shrapnel_weapon"] {
-                        if let Some(v) = rec.value.get(field) {
-                            weapon(field, v)?;
-                        }
+                        named(field, Kind::Weapons)?;
                     }
                 }
                 "weapons" => {
-                    if let Some((v, id)) = named("projectile") {
-                        check(
-                            "projectile",
-                            v,
-                            "projectile",
-                            r.sim.projectiles.contains_key(id),
-                        )?;
-                    }
-                    if let Some((v, id)) = named("warhead") {
-                        check("warhead", v, "warhead", r.sim.warheads.contains_key(id))?;
-                    }
+                    named("projectile", Kind::Projectiles)?;
+                    named("warhead", Kind::Warheads)?;
                 }
                 "infantry" | "vehicles" | "aircraft" | "buildings" => {
+                    named("owner", Kind::Countries)?;
                     for field in [
                         "primary",
                         "secondary",
@@ -344,23 +406,12 @@ pub(super) fn check_references(r: &Ruleset, file: &File) -> Result<(), String> {
                         "occupy_weapon",
                         "elite_occupy_weapon",
                     ] {
-                        if let Some(v) = rec.value.get(field) {
-                            weapon(field, v)?;
-                        }
+                        named(field, Kind::Weapons)?;
                     }
-                    let Some(combat) = rec.value.get("combat") else {
-                        continue;
-                    };
-                    if let Some(v) = combat.get("death_weapon") {
-                        weapon("combat.death_weapon", v)?;
-                    }
-                    for field in ["weapon_slots", "elite_weapon_slots"] {
-                        if let Some(Value::Array(slots)) = combat.get(field).map(|v| &v.value) {
-                            // spec: S-0308 claim 1 (an empty string is an unused slot).
-                            for v in slots {
-                                if let Some(id) = v.as_str().filter(|s| !s.is_empty()) {
-                                    check(field, v, "weapon", r.sim.weapons.contains_key(id))?;
-                                }
+                    if let Some(combat) = rec.value.get("combat") {
+                        for field in ["death_weapon", "weapon_slots", "elite_weapon_slots"] {
+                            if let Some(v) = combat.get(field) {
+                                check(&[g, name, "combat", field], v, Kind::Weapons)?;
                             }
                         }
                     }

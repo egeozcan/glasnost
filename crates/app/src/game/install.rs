@@ -313,7 +313,7 @@ pub async fn prepare_with_rules(
         sim_rules_hash,
         ..
     } = files
-        .resolve((tree, provenance), layers, opts)
+        .resolve_menu((tree, provenance), layers, opts)
         .map_err(|e| format!("the rules did not resolve: {e}"))?;
     let setup = setup_rules(&ruleset, &SimRules::new(&ruleset, &sim_rules_hash));
     if setup.countries.len() < 2 {

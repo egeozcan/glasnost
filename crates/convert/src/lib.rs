@@ -183,10 +183,15 @@ pub struct Import {
 }
 
 impl Import {
+    /// The original type behind a custom ID, if it has a different name.
+    pub fn art_alias(&self, kind: kinds::Kind, index: usize) -> Option<&[u8]> {
+        self.art_sources.get(&(kind, index)).map(Vec::as_slice)
+    }
+
     /// The pack's own section name, which can differ from both the
     /// gameplay ID and the image name (S-0007, S-0105 and S-0108).
     pub fn art_name(&self, kind: kinds::Kind, index: usize) -> Option<&[u8]> {
-        if let Some(name) = self.art_sources.get(&(kind, index)) {
+        if let Some(name) = self.art_alias(kind, index) {
             return Some(name);
         }
         Some(&self.outcome.registries.get(&kind)?.get(index)?.name)

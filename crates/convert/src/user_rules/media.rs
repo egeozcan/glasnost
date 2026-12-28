@@ -35,8 +35,8 @@ impl RuleFiles {
     }
 
     /// Resolve a particular map and bind the selected pack's media.
-    /// Keep a diagnostic import intact when requested. A replacement has
-    /// no use for the converted tree except as a source of sound names.
+    /// A replacement uses the import only for checking legacy links
+    /// and looking up presentation data. Never merge its gameplay.
     pub fn resolve_import(
         &self,
         import: &mut Import,
@@ -44,11 +44,11 @@ impl RuleFiles {
         options: ResolveOptions,
         keep_tree: bool,
     ) -> Result<Resolved, String> {
-        let replacing = self.active().first().is_some_and(|f| f.replace);
+        let replacement = self.active().first().filter(|f| f.replace);
         let empty = || jsonc::object(std::iter::empty());
-        let base = if replacing {
+        let base = if replacement.is_some() {
             if !keep_tree && let jsonc::Value::Object(fields) = &mut import.tree.value {
-                fields.retain(|m| matches!(m.key.as_str(), "ini_globals" | "art_sections"));
+                fields.retain(|m| matches!(m.key.as_str(), "ini_globals" | "art_sections" | "sim"));
                 import.provenance = Default::default();
             }
             (empty(), Default::default())
@@ -60,7 +60,13 @@ impl RuleFiles {
                 std::mem::take(&mut import.provenance),
             )
         };
-        let r = self.resolve(base, layers, options)?;
+        let r = self.resolve_menu(base, layers, options)?;
+        if let Some(file) = replacement {
+            super::records::check_references(&r.ruleset, file, import.tree.get("sim"))?;
+            if !keep_tree && let jsonc::Value::Object(fields) = &mut import.tree.value {
+                fields.retain(|m| m.key != "sim");
+            }
+        }
         if !self.is_empty() {
             bind(import, &r.ruleset, &self.aliases()).map_err(|why| self.diagnostic_text(&why))?;
         }
@@ -115,10 +121,25 @@ fn bind(import: &mut Import, rules: &Ruleset, aliases: &Aliases) -> Result<(), S
             continue;
         }
         let indices: BTreeMap<_, _> = keys.into_iter().enumerate().map(|(i, k)| (k, i)).collect();
+        let mut folded = BTreeMap::new();
         let mut records = Vec::with_capacity(names.len());
         let mut arts = BTreeMap::new();
         let mut turrets = BTreeMap::new();
         for (i, id) in names.iter().enumerate() {
+            // spec: S-0004 claims 8 and 10. A pack can already have
+            // names differing only in ASCII case. Keep those exact IDs,
+            // but never introduce a new ambiguous pair.
+            if let Some(other) = folded.insert(id.to_ascii_lowercase(), id)
+                && !(indices.contains_key(other) && indices.contains_key(id))
+            {
+                return Err(format!(
+                    "sim.{}.{id} is already registered as {other:?}",
+                    kind.key()
+                ));
+            }
+            if !indices.contains_key(id) && (id.trim() != id || id.chars().any(char::is_control)) {
+                return Err(format!("invalid new type ID in sim.{}: {id:?}", kind.key()));
+            }
             let alias = aliases.get(&kind).and_then(|a| a.get(id));
             let original = alias.unwrap_or(id);
             let name = decode(id).ok_or_else(|| format!("unreadable {} ID", kind.key()))?;

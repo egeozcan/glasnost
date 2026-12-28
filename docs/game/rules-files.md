@@ -29,7 +29,7 @@ Glasnost reads `rulesmd.ini` through its usual archive lookup. It converts the g
    target/release/glasnost --game --game-dir "GAME_FOLDER" --export-rules local-data/mine.jsonc
    ```
 
-2. Find an ID under `sim.vehicles`, `sim.infantry` or `sim.buildings`. Follow its `primary` to `sim.weapons` and then follow `projectile` and `warhead` to their tables. Keep the exact spelling and case. A name in a menu may be a translated label.
+2. Find an ID under `sim.vehicles`, `sim.infantry` or `sim.buildings`. Follow its `primary` to `sim.weapons` and then follow `projectile` and `warhead` to their tables. Keep the exact spelling, case and spaces, even at the start of an ID. A name in a menu may be a translated label.
 3. For a full replacement, edit the snapshot. For a few changes, put just those fields in a separate `patch` file, as below. Check the result without opening a window.
 
    ```sh
@@ -124,6 +124,6 @@ For field names, units and defaults see [the resolved schema](../../data/schema/
 - Targets must exist both at menu load and on the chosen map. An ID introduced only by a specific map cannot be the target of an ordinary menu patch. An exported replacement includes that map’s definitions. The game checks media against the selected map when you start. If only that map supplies a type, play on that map or use a compatible `$art` alias. Use `--map` when checking the match you plan to play.
 - Selected files have a combined limit of 16 MiB, 32 files, 250,000 JSON values and 1,024 copies or aliases. The reader allows 32 levels of nesting. Keys are at most 255 UTF-8 bytes each and 512 bytes together along one path. Credit and unit defaults must fit their nonnegative ranges. The credit increment is positive and the maximum starting unit count is at most 1,024.
 
-**Troubleshooting.** Check the filename, line and field in the error. Compare the ID with a fresh export from the same folder and map. Unknown fields, invalid numbers and broken weapon links fail the load. Some fields represent one imported key twice, such as a building’s `naval` and `combat.naval`. Set both when the validator asks. Files load once at startup. No folder, map or multiplayer peer can select a rules file for you.
+**Troubleshooting.** Check the filename, line and field in the error. Compare the ID with a fresh export from the same folder and map. Unknown fields, invalid numbers and broken links to weapons, owners or base vehicles fail the load. A snapshot can preserve an unresolved weapon reference that was already present in the same slot of the imported data. For example, the importer can shorten a long type ID without shortening the link to it (S-0004). A new reference must resolve. Some fields represent one imported key twice, such as a building’s `naval` and `combat.naval`. Set both when the validator asks. Files load once at startup. No folder, map or multiplayer peer can select a rules file for you.
 
 **Multiplayer and saves.** Use the same game data and ordered files on every client. The lobby compares a fingerprint that ignores local filenames, whitespace and comments, but preserves key order. The match, replay and save use the resolved simulation hash. An exported replacement can play the same while having a different hash because the raw import records are absent. Keep the original file stack for existing saves and replays.
