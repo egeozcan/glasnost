@@ -417,6 +417,47 @@ fn deathmatch_keeps_its_own_tactics_with_a_local_opponent_loaded() {
 }
 
 #[test]
+fn compact_picker_opens_at_the_selected_mod_map_after_a_long_installed_list() {
+    use crate::game::native_jobs::tests::{Gate, files};
+    use glasnost_ui::mappick::Sort;
+
+    let mut c = Client::new();
+    c.resize((393, 852));
+    c.mount(files(&Gate::default(), 28));
+    finish(&mut c);
+    let manifest = br#"{"schema":1,"name":"Dawn","maps":[
+        {"name":"Amber","file":"a.map"},{"name":"Quartz","file":"b.map"}]}"#;
+    let map = tiny().text();
+    enter(
+        &mut c,
+        chosen(&[
+            ("mod.json", manifest),
+            ("a.map", map.as_bytes()),
+            ("b.map", map.as_bytes()),
+        ]),
+    );
+    assert_eq!(c.shell.setup.as_ref().unwrap().map, 28);
+    for (size, sort) in [
+        ((393, 852), Sort::Listed),
+        ((852, 393), Sort::Listed),
+        ((852, 393), Sort::Name),
+    ] {
+        c.resize(size);
+        c.shell.picker.query.sort = sort;
+        c.setup_press(SetupHit::OpenMaps);
+        let _ = c.frame();
+        for i in [28, 29] {
+            let r = c
+                .setup_targets
+                .rect_of(&SetupHit::PickMap(i))
+                .expect("mod map in view");
+            assert_eq!(c.setup_targets.hit(r.centre()), Some(SetupHit::PickMap(i)));
+        }
+        c.setup_press(SetupHit::MapsDone);
+    }
+}
+
+#[test]
 fn maps_and_designs_keep_independent_slots_and_temporary_search() {
     let mut c = base();
     let installed = c.install.as_ref().unwrap().map_hashes.clone();

@@ -150,6 +150,20 @@ impl Client {
             self.setup_focus = Focus::new();
             self.reset_scroll();
             self.shell.picker.scroll_px = 0;
+            // A packaged map can follow the entire installed catalogue.
+            // Open the compact list at the selected row in the filtered
+            // order. The picker clamps this offset to its actual viewport.
+            let size = self.ui_size();
+            if self.shell.picker.open
+                && glasnost_ui::geom::is_compact(size)
+                && let Some(s) = &self.shell.setup
+            {
+                let (_, _, shown) = self.map_list.rows(&self.shell.picker.query);
+                if let Some(row) = shown.iter().position(|&i| i == s.map) {
+                    let (_, row_h) = mappick::MapPicker::list_metrics(size);
+                    self.shell.picker.scroll_px = row as i32 * row_h;
+                }
+            }
             // On touch devices do not pop the soft keyboard immediately when
             // opening the map list; the user taps the search field if desired.
             if self.shell.picker.open && self.touch_seen {
