@@ -329,6 +329,10 @@ fn match_specific_rules_failure_returns_to_setup_and_allows_removal() {
             "night watch.jsonc".into(),
             format!("{}Kit", "West ".repeat(40)),
         ),
+        (
+            "x.jsonc".into(),
+            format!("{} {}", "W".repeat(22), "A".repeat(50)),
+        ),
     ] {
         let manifest = json!({"schema":1,"name":"Workshop","rules":[name]});
         let rules = json!({
@@ -521,10 +525,8 @@ fn deathmatch_keeps_its_own_tactics_with_a_local_opponent_loaded() {
     assert!(!g.replay().rules_hash.contains(":lua:"));
 }
 
-#[test]
-fn compact_picker_opens_at_the_selected_mod_map_after_a_long_installed_list() {
+fn compact_setup_with_packaged_maps() -> Client {
     use crate::game::native_jobs::tests::{Gate, files};
-    use glasnost_ui::mappick::Sort;
 
     let mut c = Client::new();
     c.resize((393, 852));
@@ -542,6 +544,59 @@ fn compact_picker_opens_at_the_selected_mod_map_after_a_long_installed_list() {
         ]),
     );
     assert_eq!(c.shell.setup.as_ref().unwrap().map, 28);
+    c
+}
+
+#[test]
+fn compact_search_keeps_a_visible_selection_through_keyboard_changes() {
+    use super::mobile_tests::tap_ui;
+
+    let mut c = compact_setup_with_packaged_maps();
+    c.touch_seen = true;
+    c.setup_press(SetupHit::OpenMaps);
+    let _ = c.frame();
+    let selected = SetupHit::PickMap(28);
+    for (time, inset) in [(100, 0), (500, 260)] {
+        let search = c.setup_targets.rect_of(&SetupHit::SearchField).unwrap();
+        tap_ui(&mut c, search, time);
+        assert!(c.typing_text());
+        // The layout can expand before the soft keyboard appears.
+        let _ = c.frame();
+        c.set_insets(SafeArea::ZERO, inset);
+        let _ = c.frame();
+        assert!(c.setup_targets.rect_of(&selected).is_some());
+        if inset == 0 {
+            c.key(Key::Enter, true);
+            c.key(Key::Enter, false);
+        } else {
+            let done = c.keyboard_done_rect().unwrap();
+            tap_ui(&mut c, done, time + 200);
+        }
+        assert!(!c.typing_text());
+        let _ = c.frame();
+        c.set_insets(SafeArea::ZERO, 0);
+        let _ = c.frame();
+        assert!(c.setup_targets.rect_of(&selected).is_some());
+    }
+
+    // Scrolling away deliberately while searching must stick.
+    let search = c.setup_targets.rect_of(&SetupHit::SearchField).unwrap();
+    tap_ui(&mut c, search, 1000);
+    let _ = c.frame();
+    c.scroll_picker_px(-2000);
+    let _ = c.frame();
+    c.key(Key::Enter, true);
+    c.key(Key::Enter, false);
+    let _ = c.frame();
+    assert_eq!(c.shell.picker.scroll_px, 0);
+    assert!(c.setup_targets.rect_of(&SetupHit::PickMap(0)).is_some());
+}
+
+#[test]
+fn compact_picker_opens_at_the_selected_mod_map_after_a_long_installed_list() {
+    use glasnost_ui::mappick::Sort;
+
+    let mut c = compact_setup_with_packaged_maps();
     for (size, sort) in [
         ((393, 852), Sort::Listed),
         ((852, 393), Sort::Listed),

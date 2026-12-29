@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 
 use glasnost_ui::draw::{DrawList, colour};
+use glasnost_ui::font;
 use glasnost_ui::geom::{Point, Rect};
 use glasnost_ui::mapgen::GenHit;
 use glasnost_ui::mappick::{self, PreviewShow, Shown};
@@ -366,22 +367,41 @@ impl Client {
                 .view(shown, self.shell.picker.typing, self.touch_seen)
                 .view(size, safe, hover, self.screen_scroll)
         } else if self.shell.picker.open {
-            let (rows, _) = mappick::MapPicker::list_metrics(size);
-            self.shell.picker.visible_rows = rows;
-            let keyboard_mode = self.touch_seen && self.shell.picker.typing;
-            let (d, t, metrics) = self.shell.picker.view_mobile(
-                size,
-                safe,
-                maps,
-                facts,
-                setup.map,
-                list,
-                &shown,
-                hover,
-                keyboard_mode,
-            );
-            self.shell.picker.scroll_px = metrics.clamp(self.shell.picker.scroll_px);
-            (d, t, metrics)
+            let (rows, pitch) = mappick::MapPicker::list_metrics(size);
+            let picker = &mut self.shell.picker;
+            picker.visible_rows = rows;
+            let keyboard_mode = self.touch_seen && picker.typing;
+            let draw = |p: &mappick::MapPicker| {
+                p.view_mobile(
+                    size,
+                    safe,
+                    maps,
+                    facts,
+                    setup.map,
+                    list,
+                    &shown,
+                    hover,
+                    keyboard_mode,
+                )
+            };
+            let mut view = draw(picker);
+            // Search, the keyboard and the preview can change the viewport
+            // independently. Keep a visible row in view when it shrinks,
+            // without undoing a deliberate scroll away from the selection.
+            let old_h = self.scroll_metrics.viewport.h;
+            let new_h = view.2.viewport.h;
+            if new_h > 0
+                && new_h < old_h
+                && let Some(row) = list.iter().position(|&i| i == setup.map)
+            {
+                let bottom = (row as i32 + 1) * pitch - picker.scroll_px;
+                if bottom > new_h && bottom <= old_h {
+                    picker.scroll_px += bottom - new_h;
+                    view = draw(picker);
+                }
+            }
+            picker.scroll_px = view.2.clamp(picker.scroll_px);
+            view
         } else {
             let listed = Listed {
                 any: !list.is_empty(),
@@ -416,7 +436,15 @@ impl Client {
         {
             // Use the heading area and keep the map chooser available.
             let w = (size.0 - safe.left - safe.right - 12).max(1);
-            let lines = glasnost_ui::font::wrap(reason, w);
+            let mut lines = font::wrap(reason, w);
+            // An ID can wrap over the entire heading. Keep its location on
+            // one line in that case, leaving the other two for the cause.
+            if lines.len() > 3
+                && let Some((location, cause)) = reason.rsplit_once(": ")
+            {
+                lines = vec![font::fit(location, w)];
+                lines.extend(font::wrap(cause, w));
+            }
             for (n, line) in lines.iter().take(3).enumerate() {
                 let row = Rect::new(safe.left + 6, safe.top + n as i32 * 13, w, 13);
                 d.fill(row, colour::PANEL);
