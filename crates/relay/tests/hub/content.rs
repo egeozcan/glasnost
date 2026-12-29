@@ -182,6 +182,46 @@ fn no_skipped_bytes_or_unbounded_windows() {
 }
 
 #[test]
+fn losing_the_last_seat_stops_an_outstanding_download_even_if_play_has_started() {
+    for playing in [false, true] {
+        let mut h = hub();
+        let (code, host, offer) = room(&mut h, CHUNK_BYTES + 1);
+        let waiting = h.connect(0).unwrap();
+        let seated = h.connect(0).unwrap();
+        h.receive(1, waiting, &fetch(&code, &offer, 0, None));
+        h.receive(2, host, &supply(waiting, &offer, 0));
+        assert!(lobby_out(&h.take_out()).iter().any(|(to, m)| {
+            *to == waiting && matches!(m, FromRelay::Content(c) if c.offset == 0)
+        }));
+
+        h.receive(3, seated, &confirmed(&code, &offer));
+        h.receive(4, seated, &ready());
+        if playing {
+            h.receive(5, host, &msg(&ToRelay::Start));
+        }
+        h.receive(6, host, &supply(waiting, &offer, CHUNK_BYTES));
+        if !playing {
+            h.receive(7, host, &msg(&ToRelay::Start));
+        }
+        let out = h.take_out();
+        assert!(matches!(&closes(&out)[..], [(to, _)] if *to == waiting));
+        let sent = lobby_out(&out);
+        assert!(sent.iter().all(|(to, m)| {
+            !matches!(m, FromRelay::Content(_))
+                && (*to != waiting || matches!(m, FromRelay::Closing(_)))
+        }));
+        for player in [host, seated] {
+            assert!(
+                sent.iter()
+                    .any(|(to, m)| *to == player && matches!(m, FromRelay::Begin(_)))
+            );
+        }
+        h.receive(8, host, &frames(0, 0, 1));
+        assert!(matches!(&game_out(&h.take_out())[..], [(to, _)] if *to == seated));
+    }
+}
+
+#[test]
 fn content_during_play_requires_a_dropped_slots_ticket() {
     let mut h = hub();
     let (code, host, offer) = room(&mut h, CHUNK_BYTES + 1);
