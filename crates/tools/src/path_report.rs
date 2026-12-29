@@ -159,6 +159,12 @@ pub struct Analysis {
 /// The inputs for a report: the synthetic fixture's when its rules are the
 /// report's, else the install's in `game_dir` (local only).
 pub fn inputs_for(b: &Bundle, game_dir: Option<&Path>) -> Result<Inputs, Refused> {
+    if Game::save_requires_gameplay(&b.snapshot) {
+        return Err(Refused(
+            "This report requires the original mod's gameplay scripts. The path-report command cannot load them."
+                .into(),
+        ));
+    }
     if let Some(i) = Inputs::synthetic(&b.rules_hash) {
         return Ok(i);
     }

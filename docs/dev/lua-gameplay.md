@@ -103,7 +103,7 @@ Only `memory` persists. Each script has its own table of up to 64 string keys wi
 
 Run [mod_tool check](../game/mod-authoring.md#run-the-checker) with a game folder to execute up to 90 ticks. A sampled script fault fails the check. The `scripts` count is separate from the `lua` opponent flag. Also play past the trigger and expiry of the ability, test several hits together and restart the match.
 
-Gameplay Lua is excluded from multiplayer, Deathmatch and the map viewer. Saves retain the ordered program identifiers, memory and fault state. Replays identify the inputs and rerun the match. Neither carries executable code. Keep the same build, resolved rules, map, exact script sources, order, options and any AI strategy. The engine APIs `Game::load_with_scripts` and `Game::run_replay_with_scripts` require those programs from an explicit local selection. Tools that cannot supply them reject the file.
+Gameplay Lua is excluded from multiplayer, Deathmatch and the map viewer. Saves retain the ordered program identifiers, memory and fault state. Replays identify the inputs and rerun the match. Neither carries executable code. Keep the same build, resolved rules, map, exact script sources, order, options and any AI strategy. The engine APIs `Game::load_with_scripts` and `Game::run_replay_with_scripts` require those programs from an explicit local selection. The headless replay and `path-report` commands cannot load a gameplay ZIP and reject these recordings. The `--lua-ai` option supplies only an opponent.
 
 ## Measure the cost
 

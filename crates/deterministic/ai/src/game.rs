@@ -181,17 +181,15 @@ impl Game {
 
     fn lua_inputs_match(&self) -> bool {
         let mut inputs = self.lua_inputs();
-        let Some(id) = inputs.next() else {
-            // A tagged replay cannot lose its last Lua seat.
-            return self.replay.rules_hash == self.replay_identity(None);
-        };
-        if inputs.any(|other| other != id)
-            || self.replay_identity(Some(id)) != self.replay.rules_hash
+        let id = inputs.next();
+        if inputs.any(|other| Some(&other) != id.as_ref())
+            || self.replay_identity(id) != self.replay.rules_hash
         {
             return false;
         }
         // The program and preview are shared, but each Lua seat has its
-        // own difficulty and memory. Match the replay's roster as well.
+        // own difficulty and memory. Check the roster even when no Lua
+        // seat was saved. The recorded setup might still request one.
         let expected = active_ai_seats(&self.world, &self.replay.setup)
             .filter(|(_, choice)| choice.script == crate::lua::ID);
         let saved = self
@@ -704,6 +702,13 @@ impl Game {
         )
         .expect("the game serializes");
         self.finish_save(bytes)
+    }
+
+    /// Does this save header request gameplay programs? Tools that cannot
+    /// supply them can explain this before looking for a mod's map or rules.
+    /// The full save is still validated by [`Game::load_with_scripts`].
+    pub fn save_requires_gameplay(bytes: &[u8]) -> bool {
+        postcard::take_from_bytes::<u32>(bytes).is_ok_and(|(version, _)| version == SCRIPTED_FORMAT)
     }
 
     /// Loads a game saved by [`Game::save`] under the same rules.
@@ -1319,6 +1324,36 @@ mod tests {
         assert_eq!(loaded.state_hash(), g.state_hash());
         loaded.step();
         assert_eq!(loaded.world.tick, 1);
+    }
+
+    #[test]
+    fn a_gameplay_save_cannot_gain_a_lua_seat_from_its_recorded_setup() {
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "synthetic",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .unwrap();
+        let scripts =
+            [gameplay::Program::compile("memory.n = 1", &["start"], None, false).unwrap()];
+        g.set_gameplay_scripts(&scripts).unwrap();
+        let load = |g: &Game| {
+            Game::load_with_scripts(
+                &g.save(),
+                fixture::rules(),
+                fixture::catalogue(),
+                None,
+                &scripts,
+            )
+        };
+        assert!(load(&g).is_ok());
+        g.replay.setup.ai = vec![AiSeat {
+            script: crate::lua::ID,
+            ..AiSeat::DEFAULT
+        }];
+        assert!(load(&g).is_err());
     }
 
     #[test]
