@@ -735,6 +735,31 @@ fn compact_picker_opens_at_the_selected_mod_map_after_a_long_installed_list() {
 }
 
 #[test]
+fn a_tall_picker_keeps_the_last_mod_map_visible_on_return_to_desktop() {
+    let mut c = compact_setup_with_packaged_maps();
+    c.resize((600, 1280));
+    c.setup_press(SetupHit::OpenMaps);
+    let _ = c.frame();
+    c.setup_press(SetupHit::Map(1));
+    let selected = SetupHit::PickMap(29);
+    let _ = c.frame();
+    assert!(c.setup_targets.rect_of(&selected).is_some());
+
+    // The tall touch list fits more rows than the fixed desktop panel.
+    c.resize((1280, 600));
+    let _ = c.frame();
+    assert_eq!(c.shell.setup.as_ref().unwrap().map, 29);
+    assert!(c.setup_targets.rect_of(&selected).is_some());
+    // A deliberate wheel scroll away from that selection must still stick.
+    c.wheel(1);
+    let _ = c.frame();
+    assert!(c.setup_targets.rect_of(&selected).is_none());
+    c.wheel(-1);
+    let _ = c.frame();
+    assert!(c.setup_targets.rect_of(&selected).is_some());
+}
+
+#[test]
 fn maps_and_designs_keep_independent_slots_and_temporary_search() {
     let mut c = base();
     let installed = c.install.as_ref().unwrap().map_hashes.clone();

@@ -367,9 +367,10 @@ impl Client {
                 .view(shown, self.shell.picker.typing, self.touch_seen)
                 .view(size, safe, hover, self.screen_scroll)
         } else if self.shell.picker.open {
-            let (rows, pitch) = mappick::MapPicker::list_metrics(size);
+            // The shell keeps the desktop row offset even in compact mode.
+            // Only the independent pixel offset uses the compact row height.
+            let (_, pitch) = mappick::MapPicker::list_metrics(size);
             let picker = &mut self.shell.picker;
-            picker.visible_rows = rows;
             let keyboard_mode = self.touch_seen && picker.typing;
             let draw = |p: &mappick::MapPicker| {
                 p.view_mobile(
