@@ -262,6 +262,47 @@ fn four_simultaneous_faults_retain_the_global_number_and_the_full_package_source
 }
 
 #[test]
+fn narrow_script_labels_finish_and_surviving_programs_can_send_notices_again() {
+    let name = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+    for width in [22, 45] {
+        let mut c = base();
+        stage(&mut c, scripts(name, "missing()", 1));
+        let survivor = zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"East","scripts":[{"file":"alive.lua","every":1}]}"#,
+            ),
+            ("alive.lua", b"game.notify('Alive')"),
+        ]);
+        stage(&mut c, Arc::new(ModPackage::parse(&survivor).unwrap()));
+        apply(&mut c);
+        c.menu_press(MenuHit::Skirmish);
+        start(&mut c);
+        let play = &mut c.session.as_mut().unwrap().play;
+        play.status_font = Some(idle_loop_tests::test_status_font());
+        play.status_view(width, false);
+        play.update_messages(0);
+        play.step();
+        let text =
+            |p: &crate::game::play::Play| p.messages.iter().map(|m| m.text()).collect::<String>();
+        let mut label = String::new();
+        for page in 1..=6 {
+            play.update_messages(8000 * page);
+            label.push_str(&text(play));
+        }
+        // spec: S-0213 claim 25. The first width cannot fit a glyph.
+        // The second needs more than six lines for the attribution.
+        if width == 45 {
+            assert!(label.contains(&format!("Script 1 / {name} #1")), "{label}");
+        }
+        play.status_view(320, true);
+        play.step();
+        assert!(text(play).contains("Mod / Alive"), "{}", text(play));
+        assert!(play.status_problems.iter().all(|msg| !msg.contains(name)));
+    }
+}
+
+#[test]
 fn gameplay_uses_load_order_and_separate_memory_across_packages() {
     let mut c = base();
     stage(&mut c, scripts("One", "memory.n = 1 game.notify('One')", 1));
@@ -376,6 +417,7 @@ fn gestures_stay_with_the_manager_and_focus_loss_cannot_confirm_pending_changes(
     c.pointer_up(Button::Left, apply, Modifiers::default());
     c.touch(Phase::Start, 1, toggle, 10, Modifiers::default());
     c.touch(Phase::End, 1, apply, 20, Modifiers::default());
+    assert!(!c.take_haptic_pulse(), "a drag must not confirm an edit");
     assert!(c.job.is_none() && c.editor.is_some());
     c.pointer_down(Button::Left, apply);
     c.focus(false);
@@ -391,6 +433,8 @@ fn gestures_stay_with_the_manager_and_focus_loss_cannot_confirm_pending_changes(
     assert!(c.job.is_none() && c.editor.is_some());
     c.touch(Phase::Start, 3, toggle, 80, Modifiers::default());
     c.touch(Phase::End, 3, toggle, 90, Modifiers::default());
+    assert!(c.take_haptic_pulse());
+    assert!(!c.take_haptic_pulse(), "one pulse per edit");
     assert!(!c.editor.as_ref().unwrap().draft.entries[0].enabled);
     c.menu_press(MenuHit::Skirmish);
     c.menu_press(MenuHit::Install);

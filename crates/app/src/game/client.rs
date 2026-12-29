@@ -281,6 +281,7 @@ pub struct FrameImages {
 #[derive(Clone, Copy)]
 struct PressOrigin {
     at: Point,
+    touch: bool,
     sharing: Option<NetHit>,
     manager: Option<MenuHit>,
 }
@@ -1013,8 +1014,8 @@ impl Client {
         }
     }
 
-    /// Takes a pending short haptic pulse (triggered when cameo long-press
-    /// activates on touch).
+    /// Takes a pending short haptic pulse for a cameo long-press or a
+    /// successful touch edit in the mod manager.
     pub fn take_haptic_pulse(&mut self) -> bool {
         std::mem::take(&mut self.haptic_pulse)
     }
@@ -2045,7 +2046,7 @@ impl Client {
                 self.touches.discard_gesture();
             }
             if first {
-                self.touch_start = Some((id, self.press_origin(p)));
+                self.touch_start = Some((id, self.press_origin(p, true)));
             }
             if on_key {
                 self.touches
@@ -2370,7 +2371,7 @@ impl Client {
         self.shell.screen == Screen::Multiplayer && self.sharing_stage().is_some()
     }
 
-    fn press_origin(&self, at: Point) -> PressOrigin {
+    fn press_origin(&self, at: Point, touch: bool) -> PressOrigin {
         let sharing = if self.sharing_dialog_open() {
             self.net_targets.hit(self.ui_scale().to_ui(at))
         } else {
@@ -2382,6 +2383,7 @@ impl Client {
             .and_then(|_| self.menu_targets.hit(self.ui_scale().to_ui(at)));
         PressOrigin {
             at,
+            touch,
             sharing,
             manager,
         }
@@ -2397,7 +2399,7 @@ impl Client {
         self.gesture();
         let p = super::band::limited(p, self.size);
         self.pointer = Some(p);
-        self.press = Some((b, self.press_origin(p)));
+        self.press = Some((b, self.press_origin(p, false)));
         // The pointer takes over from the keyboard: the focus marks go.
         self.menu_focus.shown = false;
         self.setup_focus.shown = false;
@@ -2476,6 +2478,12 @@ impl Client {
                         && !matches!(pressed, Some((Button::Left, origin)) if origin.manager == Some(hit))
                     {
                         return;
+                    }
+                    if !self.busy
+                        && matches!(pressed, Some((_, origin)) if origin.touch)
+                        && matches!(hit, MenuHit::Manage(a) if a.in_list() || a == glasnost_ui::mods::Action::AllOff)
+                    {
+                        self.haptic_pulse = true;
                     }
                     self.menu_focus.at = Some(hit);
                     self.menu_press(hit);

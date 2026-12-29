@@ -267,7 +267,7 @@ pub struct Play {
     /// Presentation only. The simulation, logs and reports use the global
     /// program number, independent of which ZIP provided it.
     pub(super) script_sources: Vec<(String, usize)>,
-    pending_sources: std::collections::VecDeque<String>,
+    pending_sources: std::collections::VecDeque<Vec<u16>>,
     // Keep a stream of mod notices from pushing a fault off the screen.
     gameplay_quiet_until: Option<i64>,
     /// The cheer command's rate limit (S-0213 claim 19).
@@ -498,7 +498,11 @@ impl Play {
                 self.status_width
             ));
         }
-        for units in split.lines {
+        self.append_status_lines(split.lines);
+    }
+
+    fn append_status_lines(&mut self, lines: Vec<Vec<u16>>) {
+        for units in lines {
             // spec: S-0213 claim 25 (each line's deadline = clock count when added + 480, exact integers)
             let until = self.status_clock + MESSAGE_CLOCKS;
             self.messages.push(Message { units, until });
@@ -653,7 +657,8 @@ impl Play {
             // Keep one initial line per stopped program. Display the full
             // attribution when enough lines are free, even for four faults
             // on the same tick and names differing only in the last letter.
-            self.pending_sources.push_back(source);
+            self.pending_sources
+                .push_back(source.encode_utf16().collect());
         }
         if fits(&full) {
             self.say(full);
@@ -679,17 +684,29 @@ impl Play {
     }
 
     fn show_script_sources(&mut self) {
-        while let Some(text) = self.pending_sources.front() {
+        while let Some(units) = self.pending_sources.front() {
             let Some(font) = self.status_font.as_ref() else {
+                self.pending_sources.clear();
                 return;
             };
-            let units: Vec<_> = text.encode_utf16().collect();
-            let split = status::split(&units, self.status_width, |c| font.width(c));
-            if split.unfittable || split.lines.len() + self.messages.len() > MESSAGES_SHOWN {
+            let mut split = status::split(units, self.status_width, |c| font.width(c));
+            if split.unfittable {
+                // spec: S-0213 claim 25. A single glyph cannot fit. Never
+                // let this private label suppress other scripts indefinitely.
+                self.pending_sources.pop_front();
+                continue;
+            }
+            if split.lines.len().min(MESSAGES_SHOWN) + self.messages.len() > MESSAGES_SHOWN {
                 return;
             }
-            let source = self.pending_sources.pop_front().unwrap();
-            self.status_text(&source, false);
+            self.pending_sources.pop_front();
+            if split.lines.len() > MESSAGES_SHOWN {
+                // A very narrow view can need more than a full display.
+                // Re-wrap only the remainder if the window changes size.
+                let rest = split.lines.split_off(MESSAGES_SHOWN);
+                self.pending_sources.push_front(rest.concat());
+            }
+            self.append_status_lines(split.lines);
             self.gameplay_quiet_until = Some(self.status_clock + MESSAGE_CLOCKS);
         }
     }

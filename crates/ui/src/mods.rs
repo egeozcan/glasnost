@@ -31,10 +31,14 @@ pub enum Action {
 impl Action {
     /// Whether this action scrolls with the mod list.
     pub fn in_list(self) -> bool {
-        matches!(
-            self,
-            Self::Toggle(_) | Self::Up(_) | Self::Down(_) | Self::Remove(_)
-        )
+        self.row().is_some()
+    }
+
+    fn row(self) -> Option<usize> {
+        match self {
+            Self::Toggle(i) | Self::Up(i) | Self::Down(i) | Self::Remove(i) => Some(i),
+            _ => None,
+        }
     }
 }
 
@@ -184,6 +188,40 @@ const BUTTON: i32 = 44;
 const GAP: i32 = 6;
 const RESET: &str = "Changing active mods resets setup and the generated map.";
 
+struct Row {
+    name: String,
+    description: String,
+    height: i32,
+}
+
+impl Row {
+    fn button_y(&self, wide: bool) -> i32 {
+        if wide {
+            (self.height - BUTTON) / 2
+        } else {
+            self.height - GAP - BUTTON
+        }
+    }
+
+    // Reveal the name and controls together. In a short landscape window
+    // the row itself may not fit, so give the controls priority.
+    fn reveal(&self, y: i32, wide: bool, viewport: i32, offset: i32) -> i32 {
+        let (top, h) = if self.height <= viewport {
+            (y, self.height)
+        } else {
+            (y + self.button_y(wide), BUTTON)
+        };
+        let margin = GAP.min((viewport - h).max(0) / 2);
+        if top < offset {
+            top - margin
+        } else if top + h > offset + viewport {
+            top + h + margin - viewport
+        } else {
+            offset
+        }
+    }
+}
+
 impl Manager<'_> {
     fn intro(&self, inline_reset: bool) -> Vec<(&str, Rgba)> {
         let count = self.items.len();
@@ -243,7 +281,7 @@ impl Manager<'_> {
         intro
     }
 
-    fn rows(&self, text_width: i32, wide: bool) -> Vec<(String, String, i32)> {
+    fn rows(&self, text_width: i32, wide: bool) -> Vec<Row> {
         let mut next = 1;
         self.items
             .iter()
@@ -265,7 +303,11 @@ impl Manager<'_> {
                     } else {
                         text_h + GAP + BUTTON
                     };
-                (name, description, height)
+                Row {
+                    name,
+                    description,
+                    height,
+                }
             })
             .collect()
     }
@@ -278,7 +320,8 @@ impl Manager<'_> {
         safe: SafeArea,
         hover: Option<Point>,
         scroll: i32,
-    ) -> (DrawList, Targets<MenuHit>, ScrollMetrics) {
+        reveal: Option<Action>,
+    ) -> (DrawList, Targets<MenuHit>, ScrollMetrics, i32) {
         let mut d = DrawList::new();
         d.fill(Rect::new(0, 0, size.0, size.1), colour::BACKDROP);
         let available = Rect::new(
@@ -407,9 +450,15 @@ impl Manager<'_> {
         let rows = self.rows(text_width, wide);
         let metrics = ScrollMetrics {
             viewport,
-            content_h: intro_h + rows.iter().map(|r| r.2 + GAP).sum::<i32>(),
+            content_h: intro_h + rows.iter().map(|r| r.height + GAP).sum::<i32>(),
         };
-        let scroll = metrics.clamp(scroll);
+        let mut scroll = metrics.clamp(scroll);
+        if let Some(i) = reveal.and_then(Action::row)
+            && let Some(row) = rows.get(i)
+        {
+            let y = intro_h + rows[..i].iter().map(|r| r.height + GAP).sum::<i32>();
+            scroll = metrics.clamp(row.reveal(y, wide, viewport.h, scroll));
+        }
         let mut body = DrawList::new();
         let mut y = start - scroll + GAP;
         for (line, ink) in lines {
@@ -417,7 +466,13 @@ impl Manager<'_> {
             y += LINE;
         }
         y += 2 * GAP;
-        for (i, (name, description, height)) in rows.into_iter().enumerate() {
+        for (i, row) in rows.into_iter().enumerate() {
+            let ay = y + row.button_y(wide);
+            let Row {
+                name,
+                description,
+                height,
+            } = row;
             let on = self.items[i].enabled;
             let ink = if on { colour::GOOD } else { colour::DIM };
             body.fill(Rect::new(x, y, inner, height), colour::BACKDROP);
@@ -430,11 +485,6 @@ impl Manager<'_> {
                 }
             }
             let mut ax = x + inner - actions_width - 5;
-            let ay = if wide {
-                y + (height - BUTTON) / 2
-            } else {
-                line_y + GAP
-            };
             let step = (actions_width - 3 * GAP - 16) / 4;
             for (action, label, enabled) in [
                 (Action::Toggle(i), if on { "On" } else { "Off" }, true),
@@ -487,7 +537,7 @@ impl Manager<'_> {
             "Apply",
             self.preview.is_ok(),
         );
-        (d, c.targets, metrics)
+        (d, c.targets, metrics, scroll)
     }
 }
 
@@ -561,7 +611,7 @@ mod tests {
             stage: Stage::Offer,
         };
         let size = (320, 480);
-        let (draw, _, metrics) = m.view(size, inset(), None, 0);
+        let (draw, _, metrics, _) = m.view(size, inset(), None, 0, None);
         let (dialog, _, scroll) = share.view(size, inset(), None, 0);
         let rows = draw.texts().concat();
         let offer = dialog.texts().concat();
@@ -588,13 +638,80 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_versions_differ_visibly_by_a_single_space_in_both_lists() {
+        use crate::draw::Prim;
+        // Check the position of the V glyph. Comparing the concatenated
+        // strings alone would also accept invisible trailing spaces.
+        fn suffix(draw: &DrawList) -> Option<(i32, i32)> {
+            draw.prims.iter().find_map(|p| match p {
+                Prim::TextMed { text, x, y, .. } => text.strip_suffix("V2").map(|before| {
+                    let offset: i32 = before.chars().map(font::advance_med).sum();
+                    (x + offset, *y)
+                }),
+                Prim::Clip { list, .. } | Prim::Layer { list, .. } => suffix(list),
+                _ => None,
+            })
+        }
+        let positions = |spaces| {
+            let names = [
+                format!("{}{}V2", "W".repeat(28), " ".repeat(spaces)),
+                "Next".into(),
+            ];
+            let manager = manager(&names);
+            let consent = Dialog {
+                mods: names
+                    .iter()
+                    .map(|name| ShareMod {
+                        name: name.clone(),
+                        zip: 88,
+                        ai: true,
+                        generators: false,
+                        gameplay: 0,
+                    })
+                    .collect(),
+                layout: 0,
+                stage: Stage::Offer,
+            };
+            let (draw, ..) = manager.view((320, 480), inset(), None, 0, None);
+            let (dialog, ..) = consent.view((320, 480), inset(), None, 0);
+            (suffix(&draw).unwrap(), suffix(&dialog).unwrap())
+        };
+        let (one, offered_one) = positions(1);
+        let (two, offered_two) = positions(2);
+        assert_ne!(one, two);
+        assert_ne!(offered_one, offered_two);
+    }
+
+    #[test]
+    fn revealing_a_row_includes_its_label_or_prioritises_the_controls_if_too_short() {
+        let names = vec!["One".into(), "Two".into(), "Three".into(), "Four".into()];
+        let m = manager(&names);
+        for size in [(320, 480), (320, 240)] {
+            for i in [3, 0] {
+                let action = Action::Toggle(i);
+                let initial = if i == 0 { i32::MAX } else { 0 };
+                let (_, targets, metrics, _) = m.view(size, inset(), None, initial, Some(action));
+                let button = targets.rect_of(&MenuHit::Manage(action)).unwrap();
+                assert_eq!(button.h, BUTTON);
+                let row = &m.rows(258, false)[i];
+                if metrics.viewport.h >= row.height {
+                    let top = button.y - row.button_y(false);
+                    assert!(
+                        top >= metrics.viewport.y && top + row.height <= metrics.viewport.bottom()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_scrolled_manager_keeps_the_override_count_and_disabled_scripts_get_no_number() {
         let names = vec!["Early".into(), "Disabled".into(), "Later".into()];
         let mut m = manager(&names);
         let changes = ["Later replaces the Lua opponent.".to_string()];
         m.preview = Ok(&changes);
         for size in [(320, 320), (960, 600)] {
-            let (draw, _, _) = m.view(size, inset(), None, i32::MAX);
+            let (draw, _, _, _) = m.view(size, inset(), None, i32::MAX, None);
             let copy = draw.texts().concat();
             assert!(copy.contains("1 override"), "{copy}");
             assert!(copy.contains(&changes[0]), "{copy}");
@@ -611,7 +728,7 @@ mod tests {
         let names = vec!["One".into(), "Two".into(), "Three".into()];
         let m = manager(&names);
         for size in [(320, 240), (320, 480), (480, 250), (720, 400), (960, 600)] {
-            let (_, initial, metrics) = m.view(size, inset(), None, 0);
+            let (_, initial, metrics, _) = m.view(size, inset(), None, 0, None);
             let safe = Rect::new(12, 21, size.0 - 24, size.1 - 53);
             assert!(initial.rect_of(&MenuHit::Manage(Action::Up(0))).is_none());
             assert!(initial.rect_of(&MenuHit::Manage(Action::Down(2))).is_none());
@@ -619,7 +736,7 @@ mod tests {
                 .step_by(5)
                 .chain([metrics.max_scroll()])
             {
-                let (_, targets, _) = m.view(size, inset(), None, scroll);
+                let (_, targets, _, _) = m.view(size, inset(), None, scroll, None);
                 for stop in &targets.stops {
                     let MenuHit::Manage(action) = stop.main else {
                         panic!()

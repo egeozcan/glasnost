@@ -135,8 +135,8 @@ impl Client {
             self.menu_focus.at = None;
         }
         let hit = self.menu_focus.nav(&self.menu_targets, nav);
-        if matches!(self.menu_focus.at, Some(MenuHit::Manage(a)) if a.in_list()) {
-            self.scroll_focus_into_view(self.menu_focus.rect(&self.menu_targets));
+        if let Some(editor) = &mut self.editor {
+            editor.reveal = matches!(self.menu_focus.at, Some(MenuHit::Manage(a)) if a.in_list());
         }
         if let Some(hit) = hit
             && self.menu_targets.rect_of(&hit).is_some()
@@ -145,15 +145,14 @@ impl Client {
         }
     }
 
-    fn draw_mods(
-        &self,
-        hover: Option<Point>,
-    ) -> (
-        DrawList,
-        glasnost_ui::widget::Targets<MenuHit>,
-        glasnost_ui::widget::ScrollMetrics,
-    ) {
-        let editor = self.editor.as_ref().unwrap();
+    pub(super) fn mod_manager_frame(&mut self, hover: Option<Point>) -> DrawList {
+        let size = self.ui_size();
+        let safe = self.effective_safe();
+        let editor = self.editor.as_mut().expect("open manager");
+        let reveal = match (std::mem::take(&mut editor.reveal), self.menu_focus.at) {
+            (true, Some(MenuHit::Manage(action))) => Some(action),
+            _ => None,
+        };
         let items = editor
             .draft
             .entries
@@ -170,7 +169,7 @@ impl Client {
             Ok(None) => Ok(&[][..]),
             Err(why) => Err(why.as_str()),
         };
-        Manager {
+        let (mut draw, targets, metrics, scroll) = Manager {
             items,
             capacity: MAX_MODS,
             pending: !editor.draft.same_list(&self.library),
@@ -179,33 +178,9 @@ impl Client {
             error: editor.error.as_deref(),
             busy: self.busy,
         }
-        .view(
-            self.ui_size(),
-            self.effective_safe(),
-            hover,
-            self.screen_scroll,
-        )
-    }
-
-    pub(super) fn mod_manager_frame(&mut self, hover: Option<Point>) -> DrawList {
-        let (mut draw, mut targets, metrics) = self.draw_mods(hover);
+        .view(size, safe, hover, self.screen_scroll, reveal);
+        self.screen_scroll = scroll;
         self.update_scroll_metrics(metrics);
-        if let Some(editor) = &mut self.editor
-            && std::mem::take(&mut editor.reveal)
-        {
-            let before = self.screen_scroll;
-            let rect = self.menu_focus.at.and_then(|hit| {
-                targets
-                    .stops
-                    .iter()
-                    .find(|stop| stop.main == hit)
-                    .map(|stop| stop.rect)
-            });
-            self.scroll_focus_into_view(rect);
-            if before != self.screen_scroll {
-                (draw, targets, _) = self.draw_mods(hover);
-            }
-        }
         if matches!(self.menu_focus.at, Some(MenuHit::Manage(a)) if a.in_list()) {
             let mut mark = DrawList::new();
             self.menu_focus.mark(&mut mark, &targets);

@@ -511,13 +511,15 @@ pub(crate) fn lines_med(mut text: &str, rect_width: i32) -> Vec<&str> {
         let mut end = text.len();
         let mut word = None;
         for (i, c) in text.char_indices() {
+            // Keep the entire separator with the following word. Spaces
+            // that trail a rendered line have no visible width.
+            if i > 0 && c == ' ' && !text[..i].ends_with(' ') {
+                word = Some(i);
+            }
             used += advance_med(c);
             if i > 0 && used - MED_SPACING > width {
                 end = word.unwrap_or(i);
                 break;
-            }
-            if c == ' ' {
-                word = Some(i + 1);
             }
         }
         lines.push(&text[..end]);
