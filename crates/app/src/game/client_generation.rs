@@ -85,7 +85,7 @@ pub(super) struct State {
     pub(super) seed: String,
     palettes: [Option<Palette>; THEATERS.len()],
     pending: Option<Arc<()>>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     pub(super) draft: Option<LocalMap>,
     pub(super) selected: Option<LocalMap>,
 }

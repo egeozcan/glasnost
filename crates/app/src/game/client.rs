@@ -3898,6 +3898,10 @@ pub use generation::{Generated, Generation};
 mod packages;
 pub use packages::ModChoice;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "client_mod_check.rs"]
+pub mod mod_check;
+
 #[path = "client_maps.rs"]
 mod maps;
 pub use maps::PREVIEW_IMAGE;
