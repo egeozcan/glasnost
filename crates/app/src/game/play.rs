@@ -483,6 +483,11 @@ impl Play {
         self.status_text(&text.into(), true);
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn visible_messages(&self) -> String {
+        self.messages.iter().map(Message::text).collect()
+    }
+
     fn status_text(&mut self, text: &str, log_text: bool) {
         // spec: S-0213 Import mapping (no status text without a loaded font: our engine omits the text)
         let Some(font) = self.status_font.as_ref() else {

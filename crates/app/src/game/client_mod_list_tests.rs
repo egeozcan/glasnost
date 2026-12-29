@@ -216,6 +216,7 @@ fn cli_combination_errors_do_not_commit_a_prefix_and_can_be_repaired_or_cancelle
     }
 }
 
+// spec: S-0213 claim 25 (display capacity and expiry).
 #[test]
 fn four_simultaneous_faults_retain_the_global_number_and_the_full_package_source() {
     let mut c = base();
@@ -234,9 +235,7 @@ fn four_simultaneous_faults_retain_the_global_number_and_the_full_package_source
     play.status_view(320, false);
     play.update_messages(0);
     play.step();
-    let visible =
-        |p: &crate::game::play::Play| p.messages.iter().map(|m| m.text()).collect::<String>();
-    let mut messages = visible(play);
+    let mut messages = play.visible_messages();
     for n in 1..=4 {
         assert!(
             messages.contains(&format!("Script {n} stopped")),
@@ -245,7 +244,7 @@ fn four_simultaneous_faults_retain_the_global_number_and_the_full_package_source
     }
     for t in 1..=4 {
         play.update_messages(t * 8000);
-        messages.push_str(&visible(play));
+        messages.push_str(&play.visible_messages());
     }
     for n in 0..4 {
         assert!(
@@ -283,12 +282,10 @@ fn narrow_script_labels_finish_and_surviving_programs_can_send_notices_again() {
         play.status_view(width, false);
         play.update_messages(0);
         play.step();
-        let text =
-            |p: &crate::game::play::Play| p.messages.iter().map(|m| m.text()).collect::<String>();
         let mut label = String::new();
         for page in 1..=6 {
             play.update_messages(8000 * page);
-            label.push_str(&text(play));
+            label.push_str(&play.visible_messages());
         }
         // spec: S-0213 claim 25. The first width cannot fit a glyph.
         // The second needs more than six lines for the attribution.
@@ -297,7 +294,11 @@ fn narrow_script_labels_finish_and_surviving_programs_can_send_notices_again() {
         }
         play.status_view(320, true);
         play.step();
-        assert!(text(play).contains("Mod / Alive"), "{}", text(play));
+        assert!(
+            play.visible_messages().contains("Mod / Alive"),
+            "{}",
+            play.visible_messages()
+        );
         assert!(play.status_problems.iter().all(|msg| !msg.contains(name)));
     }
 }

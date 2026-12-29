@@ -690,7 +690,7 @@ fn a_guest_sees_the_source_of_a_shared_script_fault_after_the_offer_closes() {
         check_order(c);
         let play = &c.session.as_ref().unwrap().play;
         assert_eq!(play.game.gameplay_faults().next().unwrap().0, 3);
-        let messages: String = play.messages.iter().map(|m| m.text()).collect();
+        let messages = play.visible_messages();
         assert!(messages.contains("Script 3 / Tide #1"), "{messages}");
         assert!(c.net_desync().is_none());
     }

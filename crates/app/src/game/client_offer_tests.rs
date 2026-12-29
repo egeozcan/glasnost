@@ -1011,6 +1011,17 @@ fn retrying_a_busy_rejoin_reuses_the_verified_download() {
 
 #[test]
 fn no_prefix_can_join_if_a_later_zip_or_its_claims_are_wrong() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        InvalidZip,
+        WrongName,
+        WrongScriptCount,
+        CorruptBytes,
+        SwappedBytes,
+        ReorderedPreview,
+    }
+    use Case::*;
+
     let (one, a) = example();
     let b = zip(&[
         (
@@ -1019,31 +1030,38 @@ fn no_prefix_can_join_if_a_later_zip_or_its_claims_are_wrong() {
         ),
         ("game.lua", b"memory.n = 1"),
     ]);
-    for case in 0..6 {
+    for case in [
+        InvalidZip,
+        WrongName,
+        WrongScriptCount,
+        CorruptBytes,
+        SwappedBytes,
+        ReorderedPreview,
+    ] {
         let (mut c, w) = guest();
-        let second = if case == 0 {
+        let second = if case == InvalidZip {
             b"incomplete".as_slice()
         } else {
             b.as_slice()
         };
         let mut mods = one.mods.clone();
         mods.push(ModInfo {
-            name: if case == 1 {
+            name: if case == WrongName {
                 "Other".into()
             } else {
                 "Dusk".into()
             },
             scripts: Scripts {
-                gameplay: if case == 2 { 2 } else { 1 },
+                gameplay: if case == WrongScriptCount { 2 } else { 1 },
                 ..Default::default()
             },
             zip: FileInfo::of(second),
         });
         let mut bytes = [a.as_slice(), second].concat();
-        if case == 3 {
+        if case == CorruptBytes {
             bytes[a.len()] ^= 1;
         }
-        if case == 4 {
+        if case == SwappedBytes {
             bytes.rotate_left(a.len());
         }
         let offer = Offer::new(mods.clone(), None).unwrap();
@@ -1051,17 +1069,24 @@ fn no_prefix_can_join_if_a_later_zip_or_its_claims_are_wrong() {
         tell(&w, &chunk(&offer, bytes));
         c.update(200);
         run_start(&mut c);
-        if case == 5 {
+        if case == ReorderedPreview {
             // The refreshed preview has a new valid ID, but the reverse order.
             assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
             mods.reverse();
             preview(&w, &Offer::new(mods, None).unwrap());
             c.update(300);
-        } else if case < 3 {
-            assert!(c.net_status.0.contains("ZIP 2"), "{:?}", c.net_status);
+        } else if matches!(case, InvalidZip | WrongName | WrongScriptCount) {
+            assert!(
+                c.net_status.0.contains("ZIP 2"),
+                "{case:?}: {:?}",
+                c.net_status
+            );
         }
         failed(&c);
-        assert!(c.rejoin_content.is_none() && take_sent(&w).0.is_empty());
+        assert!(
+            c.rejoin_content.is_none() && take_sent(&w).0.is_empty(),
+            "{case:?}"
+        );
     }
 }
 
