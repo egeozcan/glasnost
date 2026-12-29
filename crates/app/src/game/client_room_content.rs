@@ -559,6 +559,10 @@ impl Client {
         let content = n.sharing.id();
         let code = info.code;
         let message = if let Some(r) = rejoin {
+            // The relay readmits one player at a time. If another is
+            // ahead of us, keep the verified files with the ticket so
+            // retrying doesn't spend the grace period downloading twice.
+            self.rejoin_content = n.sharing.active.clone();
             ToRelay::Rejoin {
                 content,
                 code: r.code,

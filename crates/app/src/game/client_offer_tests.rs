@@ -487,3 +487,44 @@ fn a_surrender_during_the_download_removes_the_reconnect_option() {
     assert!(c.settings.rejoin.is_none());
     assert!(c.net_status.0.contains("surrendered"));
 }
+
+#[test]
+fn retrying_a_busy_rejoin_reuses_the_verified_download() {
+    use glasnost_net::lobby::Refusal;
+
+    // This cold client has finished its Fetch and asked to rejoin. A
+    // different returning player is already receiving the game snapshot.
+    let (mut c, w, _, _) = staged_game(true);
+    let saved = c.settings.rejoin.clone().unwrap();
+    tell(&w, &FromRelay::Refused(Refusal::Rejoining));
+    c.update(300);
+    failed(&c);
+    assert_eq!(c.settings.rejoin.as_ref(), Some(&saved));
+
+    c.net_menu(NetHit::Reconnect);
+    let retry = last_wire();
+    assert!(matches!(
+        take_sent(&retry).0.as_slice(),
+        [ToRelay::Peek { .. }]
+    ));
+    let mut playing = ready_room(&["A", "B"]).0.info();
+    playing.offer = Some(example().0);
+    playing.playing = true;
+    tell(&retry, &FromRelay::Info(playing.clone()));
+    c.update(400);
+    run_start(&mut c);
+    // Refresh the preview after staging the pinned files, without a Fetch.
+    assert!(matches!(
+        take_sent(&retry).0.as_slice(),
+        [ToRelay::Peek { .. }]
+    ));
+    tell(&retry, &FromRelay::Info(playing));
+    c.update(500);
+    assert!(matches!(take_sent(&retry).0.as_slice(),
+        [ToRelay::Rejoin {content, ticket, ..}] if *content == saved.content && *ticket == saved.ticket));
+
+    tell(&retry, &FromRelay::Refused(Refusal::Surrendered));
+    c.update(600);
+    failed(&c);
+    assert!(c.settings.rejoin.is_none() && c.rejoin_content.is_none());
+}
