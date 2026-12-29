@@ -95,14 +95,9 @@ fn run(
     for (i, design) in package.generators.iter().enumerate() {
         c.menu_press(MenuHit::Skirmish);
         c.setup_press(SetupHit::OpenMaps);
+        c.generation.select_mod_design(i)?;
         c.generate_press(GenHit::Open);
         finish(c);
-        // Reopening retains the previously accepted design.
-        if i > 0 {
-            c.generate_press(GenHit::Design(1));
-            c.generate_press(GenHit::Preview);
-            finish(c);
-        }
         let draft = c.generation.draft.as_ref().ok_or_else(|| {
             format!(
                 "{}: {}",

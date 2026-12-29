@@ -114,6 +114,17 @@ impl Default for State {
 }
 
 impl State {
+    /// The headless checker knows which design to preview before opening
+    /// the generator. Opening it immediately schedules a preview.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn select_mod_design(&mut self, index: usize) -> Result<(), &'static str> {
+        if self.open || index >= self.designs.len() {
+            return Err("Cannot select the requested mod design");
+        }
+        self.design = generators(self.pack).len() + index;
+        Ok(())
+    }
+
     /// Local indices start just after the installed catalogue. One extra
     /// slot at the end always holds the last accepted generated layout.
     pub(super) fn local(&self, offset: usize) -> Option<&LocalMap> {

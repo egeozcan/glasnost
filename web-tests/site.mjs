@@ -143,6 +143,7 @@ const checkDisclosuresAndClean = async (page, label, { requireImages = true, fre
   const footer = await page.locator("footer.site-footer").innerText();
   check(/clean room/i.test(footer) && /not been certified by lawyers/i.test(footer), `${label}: footer mentions clean-room (not lawyer-certified)`);
   check(/no affiliation/i.test(footer) && /game studios/i.test(footer), `${label}: footer mentions lack of game studio affiliation`);
+  check(/Free Pack and (?:the )?demo mods/i.test(footer), `${label}: footer credits the Free Pack and demo mods`);
   check(/llm agents/i.test(footer), `${label}: footer mentions mostly developed using LLM agents`);
   const imgs = await page.evaluate(async () => {
     const list = [...document.querySelectorAll("img")];

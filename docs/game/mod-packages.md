@@ -72,10 +72,10 @@ To use an individual component, keep just its line alongside `schema` and `name`
 | `maps` | Named skirmish layouts, such as `maps/breakwater.map` from the example ZIP | **Choose map** lists each with a **Mod** prefix alongside installed maps and the last accepted generated map. |
 | `art` | [Art pack](../art-packs.md) with its manifest, models, images and sidecars directly in `glasnost-art/` | For builders alone, keep the first three entries of the example `pack.json` and include `beacon.obj` and `beacon.mtl`. |
 
-For a combined ZIP, edit an unpacked copy of your own example and select all the files and folders inside it. From that directory the equivalent command is
+To rebuild Signal Reach, edit a copy of the [nine files in the example](mod-authoring.md#combine-the-components). From the folder containing `mod.json`, list the files explicitly to leave out backups and hidden metadata. Choose a new output name each time so old entries cannot carry over.
 
 ```sh
-zip -r ../my-reach.zip mod.json rules lookout.lua crosscurrent.lua maps glasnost-art
+zip -X ../My-Reach.zip mod.json rules/setup.jsonc rules/lantern.jsonc lookout.lua crosscurrent.lua maps/breakwater.map glasnost-art/pack.json glasnost-art/beacon.obj glasnost-art/beacon.mtl
 ```
 
 ### How the parts fit
