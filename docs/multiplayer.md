@@ -4,19 +4,20 @@ Every player runs the full simulation from the same start values. The clients ex
 
 ## Play with a mod
 
-Only the host needs to pick a [mod ZIP](game/mod-packages.md). Everyone needs the same game build and compatible base data. The [three demo mods](game/mod-packages.md) use the Free Pack.
+Only the host needs to pick [mod ZIPs](game/mod-packages.md). Everyone needs the same game build and compatible base data. The [demo mods](game/mod-packages.md) use the Free Pack.
 
-1. Choose **Load mod**, check the active name, then **Multiplayer → Host in browser** or **Host on relay** (**Host a room** on desktop). Choose **Share mod and host**. The first packaged map is selected when available. One guest seat opens automatically.
-2. Invite the other players as usual. Each guest sees the name, download size, any extra generated map and which Lua programs the ZIP declares. Choose **Download and join** once to use those files in this room. Gameplay Lua can inspect and change units on all sides. Only accept files from people you trust.
-3. Use the map arrows to move between the shared layouts and installed maps. Everyone must already have an installed map you choose. To use the package opponent, set a computer row to **Mod Lua**. Gameplay scripts run automatically with any opponent. The guests choose **Ready**, then the host chooses **Start game**.
+1. Choose **Mods → Add ZIP** for each file. Set the order, switch off anything you want to keep private, then **Apply**. For a two-mod example, combine Frost and Ember with [Second Wind Ability](../site/mods/Second-Wind-Ability.zip?raw=1).
+2. Choose **Multiplayer → Host in browser** or **Host on relay** (**Host a room** on desktop). Check the list and choose **Share mods and host** (**Share mod and host** for one ZIP). The first packaged map is selected when available. One guest seat opens automatically.
+3. Invite the other players. Each guest sees the load order, names, download sizes, any generated map and the Lua programs each ZIP declares. Choose **Download and join** once to use the whole list for this room. Gameplay Lua can inspect and change units on all sides. Only accept files from people you trust.
+4. Use the map arrows to move between shared layouts and installed maps. Everyone must already have an installed map you choose. To use the last enabled mod opponent, set a computer row to **Mod Lua**. Gameplay scripts run automatically with any opponent. The guests choose **Ready**, then the host chooses **Start game**.
 
-**Generated layouts.** Before hosting, use **Skirmish → Choose map → Generate map → Use map**, then go back. Choose **Share ZIP and map** to start with that layout, or **Share ZIP only** to keep it private. Without a mod, **Share map and host** shares just the finished map. The guests play the same bytes without running a generator. A generator included in a ZIP travels with the ZIP.
+**Generated layouts.** After applying mods, use **Skirmish → Choose map → Generate map → Use map**, then go back. Choose **Share ZIPs and map** to start with that layout or **Share ZIPs only** to keep it private. For one mod the buttons say **Share ZIP and map** and **Share ZIP only**. Without mods, **Share map and host** shares just the finished map. Guests play the same bytes without running a generator. A generator included in a ZIP travels with the ZIP.
 
-**What leaves your device.** Share only files you can distribute. Guests can receive the entire ZIP including unreferenced files, even before they take a seat. Keep private files and game assets out of the archive and share invitations and codes privately. Your game folder, loose rules or Lua overrides and unfinished map drafts stay on your machine. Browser rooms send files over WebRTC. A relay forwards the bytes without keeping a copy. Other players in that room can serve the files after a host change or for a reconnect.
+**What leaves your device.** Share only files you can distribute. Guests can receive every enabled ZIP in full, even before taking a seat. This includes unused files, replaced rules and overridden artwork. Keep private files and game assets out of the archives and share invitations and codes privately. Your game folder, disabled mods, loose overrides and unfinished map drafts stay on your machine. Browser rooms send files over WebRTC. A relay forwards the bytes without keeping a copy. Other players in that room can serve the files after a host change or for a reconnect.
 
-**Keeping content private.** Choose **Host without sharing** to play with the usual installed maps, matching local rules and bundled Lua opponent. Package gameplay scripts are off. With no mod or accepted layout selected, hosting works as usual.
+**Keeping content private.** Choose **Host without sharing** to play with the usual installed maps, matching local rules and bundled Lua opponent. Package gameplay scripts are off. With no mods or accepted layout selected, hosting works as usual.
 
-**If a download fails.** Declining, cancelling, losing the connection or leaving keeps your previous selection. A seat is taken only after verification, so it can fill up meanwhile. Ask the host for an open seat and a new invite if needed. The ZIP limit is 64 MiB with a separate 4 MiB limit for the finished layout. Use a smaller ZIP on slow connections, especially if you may need to reconnect.
+**If a download fails.** Declining, cancelling, losing the connection or leaving keeps your previous selection. A seat is taken only after verification, so it can fill up meanwhile. Ask the host for an open seat and a new invite if needed. The shared ZIPs together can be up to 64 MiB with a separate 4 MiB limit for the finished layout. Use a smaller selection on slow connections, especially if you may need to reconnect.
 
 ## Browser rooms
 
@@ -42,7 +43,7 @@ If both players have the same [signaling service](../signaling/README.md) config
 
 ## Relay rooms
 
-A **relay** (`glasnost-relay`) manages rooms and forwards messages for desktop and browser clients. It forwards any shared files and needs no install. Use a relay built with the same protocol as the players (version 15 for shared mods). Optional direct WebRTC links can deliver orders sooner. The relay continues to carry every message if a direct link fails.
+A **relay** (`glasnost-relay`) manages rooms and forwards messages for desktop and browser clients. It forwards any shared files and needs no install. Use a relay built with the same protocol as the players (version 16 for ordered mods). Optional direct WebRTC links can deliver orders sooner. The relay continues to carry every message if a direct link fails.
 
 What you need:
 

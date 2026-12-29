@@ -16,6 +16,8 @@ Deliver one loadable ZIP, the editable files outside it, the target game version
 4. **Pick the closest template.** [Frost and Ember](../../crates/app/examples/frost_and_ember/) is an army replacement, [Second Wind](../../crates/app/examples/second_wind/) adds a gameplay ability and [Signal Reach](../../crates/app/examples/signal_reach/) is a combined patch. [Opening Funds](mod-authoring.md#two-files-from-scratch) is the minimal patch. For one field only, follow [the standalone recipes](mod-authoring.md#six-independent-recipes).
 5. **Validate in layers.** Check the ZIP alone, then against the intended game. Exercise the specific change. A successful archive parse cannot prove that the patch resolves or the match runs. Read the actual command result before reporting success.
 
+For an add-on, also document the required [load order](mod-packages.md#combine-mods). Package its own referenced files, such as the two in [Second Wind Ability](../../crates/app/examples/second_wind/). The checker accepts one ZIP. Verify the combination in **Mods** or with repeated `--mod` arguments in the desktop game.
+
 ## Bootstrap
 
 Run `git rev-parse HEAD` and record it. Use the repository root, rustup with the [pinned Rust version](../../rust-toolchain.toml), and Python 3.9+ for the optional cross-platform script below. The checker uses the existing Cargo lockfile. On a first build allow time for toolchain and dependency installation. Use a matching existing Free Pack when available. Skip generation if `target/free-pack` already holds one. Never overwrite an unknown folder.

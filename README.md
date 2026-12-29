@@ -14,7 +14,9 @@ You can add an optional [local art pack](docs/art-packs.md) with glTF, GLB or OB
 
 ## Play a mod
 
-Download a ZIP, leave it zipped and [open the browser game](https://egeozcan.github.io/glasnost/play/) or [run this checkout locally](docs/game/mod-authoring.md#build-the-tools-and-the-demos). With the Free Pack ready, choose **Load mod**, select the file and check the **Active mod** name. Open **Skirmish** and keep the first computer on **Lua**. Choose **Remove mod** on the main menu to switch back.
+[Open the browser game](https://egeozcan.github.io/glasnost/play/) or [run this checkout locally](docs/game/mod-authoring.md#build-the-tools-and-the-demos). With the Free Pack ready, choose **Mods → Add ZIP**. Pick a download below and leave it zipped. Repeat **Add ZIP** to combine mods. Check the order, choose **Apply**, then open **Skirmish**.
+
+**Try two together.** Add Frost and Ember and the [Second Wind Ability add-on](site/mods/Second-Wind-Ability.zip?raw=1). This gives you the Second Wind duel below. Switch the add-on off to play without the ability. **Mods → Turn all off → Apply** restores the base game and keeps the list for this session. [How load order works](docs/game/mod-packages.md#combine-mods).
 
 | Download | First match | Editable source |
 | --- | --- | --- |
@@ -22,7 +24,7 @@ Download a ZIP, leave it zipped and [open the browser game](https://egeozcan.git
 | [Second Wind ZIP](site/mods/Second-Wind.zip?raw=1) | Play the same duel with a one-time repair and a temporary firepower boost when a vehicle survives a hit below half health. | [Gameplay Lua ability](crates/app/examples/second_wind/) |
 | [Signal Reach ZIP](site/mods/Signal-Reach.zip?raw=1) | Start on **Mod Breakwater** with 14,500 credits and a twin-mast builder. Try **Choose map → Generate map** for **Mod Crosscurrent**. | [Base building, maps, graphics and AI](crates/app/examples/signal_reach/) |
 
-**Play a mod together.** Only the host needs the ZIP. Choose **Load mod → Multiplayer**, host a browser or relay room and choose **Share mod and host**. Guests review the name, size and Lua notice, then choose **Download and join**. The room uses the mod temporarily. Everyone still needs the same build and compatible game data. [Sharing maps, scripts and files safely](docs/multiplayer.md#play-with-a-mod).
+**Play a mod together.** Only the host needs the ZIPs. Apply your selection, open **Multiplayer**, host a browser or relay room and choose to share your mods. Guests review the ordered list, sizes and Lua notices, then choose **Download and join**. The room uses these files temporarily. Everyone still needs the same build and compatible game data. [Sharing maps, scripts and files safely](docs/multiplayer.md#play-with-a-mod).
 
 **Make your own.** [Edit your first mod](docs/game/mod-authoring.md#your-first-edit), [add a third country and army](docs/game/mod-authoring.md#add-a-third-country-and-army), [script an ability in Lua](docs/dev/lua-gameplay.md) or [build one component at a time](docs/game/mod-authoring.md#six-independent-recipes). The [package reference](docs/game/mod-packages.md) covers the manifest, limits and multiplayer.
 

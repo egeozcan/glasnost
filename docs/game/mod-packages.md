@@ -5,15 +5,38 @@ A Glasnost mod is one local ZIP. It can change just one thing, such as the compu
 [Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [Second Wind ZIP](../../site/mods/Second-Wind.zip?raw=1) · [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [Author guide](mod-authoring.md) · [Agent instructions](mods-for-agents.md) · [Manifest schema](../../data/schema/mod.schema.json)
 
 1. Open the game on [desktop](../../README.md#play-on-your-desktop) or [web](../../README.md#play-in-your-browser). Wait for the Free Pack or choose your own **Game folder**.
-2. Select **Load mod** on the main menu and choose the ZIP. Leave it zipped. Check the **Active mod** name and the types of content underneath it.
-3. Choose **Skirmish**. If the mod includes maps, the first is selected. If it has an opponent, the first computer starts on **Lua**. **Gameplay Lua** runs automatically in local regular matches, including Watch, with any opponent. Choose **Start game** or adjust the setup as usual.
-4. After playing, return to the menu to play again or **Remove mod**. Removing the mod restores the original rules, maps, graphics and saved map filters. No gameplay scripts carry over. Now you can load a different ZIP.
+2. Choose **Mods → Add ZIP**, pick the file and leave it zipped. Repeat **Add ZIP** to combine mods. Read the names, sizes, content types and any overrides. Choose **Apply**.
+3. Choose **Skirmish**. If the selection includes maps, the first is selected. If it has an opponent, the first computer starts on **Lua**. **Gameplay Lua** runs automatically in regular local matches, including Watch, with any opponent. Choose **Start game** or adjust the setup as usual.
+4. To play the original game again, return to **Mods → Turn all off → Apply**. Your list stays available. **Remove** forgets a ZIP in memory and leaves the file on your device.
 
-The game reads the selection once, on your device. It keeps the ZIP in memory and leaves the game folder alone. Only explicit room sharing transfers the ZIP to other players. Reloading the page, quitting, or successfully loading another game folder clears the mod. Loading or removing a mod resets skirmish setup and the generated map. Canceling the picker or choosing a broken package keeps the current game available.
+## Combine mods
+
+Try [Frost and Ember](../../site/mods/Frost-and-Ember.zip?raw=1) and the [Second Wind Ability add-on](../../site/mods/Second-Wind-Ability.zip?raw=1) together. Enable both and choose **Apply**. The result plays like standalone Second Wind. To try the same duel without the boost, switch the add-on from **On** to **Off** and apply again. Use either the standalone version or the pair. Enabling both copies of the ability runs two scripts.
+
+The manager reads enabled ZIPs from top to bottom. **Up** loads a mod earlier. **Down** loads it later. The order also applies on desktop when you repeat `--mod`.
+
+```sh
+cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack \
+  --mod site/mods/Frost-and-Ember.zip --mod site/mods/Second-Wind-Ability.zip
+```
+
+| Content | What takes effect |
+| --- | --- |
+| Rules | Apply each ZIP’s files in manifest order. Later patches win on the fields they set. A replacement discards all earlier rule layers. Put a patch after the mod that adds the IDs it uses. |
+| Gameplay Lua | All enabled scripts run in order, each with its own memory. Numbers start at 1 across the list. The manager and the room offer show the numbers for each ZIP. |
+| Lua opponent | The last enabled mod declaring an opponent supplies the Lua seats. |
+| Art | The last enabled art pack supplies the entire set of overrides. Its targets can refer to types from other mods. |
+| Maps and designs | Each category keeps the last entry with a given title, ignoring ASCII case. Other entries keep their relative order. |
+
+Each file path, including a model’s textures, refers only to the ZIP that declared it. Two ZIPs can both contain `setup.jsonc`. Give each mod a distinct manifest name, ignoring ASCII case. To update a mod, remove its old entry, add the new ZIP, restore its position and choose **Apply**.
+
+Use Tab or the arrow keys to move, Enter or Space to activate and Page Up or Page Down to read a long list. **Cancel** or Escape discards pending changes. A failed import keeps the draft intact. If Apply fails, fix the order or switch off the incompatible entries and try again. Your previous game stays available.
+
+The game reads each selection once and keeps it in memory. Applying a change to the enabled files or their order resets skirmish setup and the generated map. Editing only disabled entries preserves them. Reloading the page, quitting or successfully loading another game folder clears the list.
 
 ## Play together
 
-Choose **Multiplayer** after loading the ZIP. Host a browser or relay room and choose **Share mod and host**. Each guest reviews the offer and chooses **Download and join**. The game checks the received ZIP and runs it for this room, keeping the guest’s local choices intact. Share only distributable files. All files in the ZIP travel together, including unused extras. See the [multiplayer guide](../multiplayer.md#play-with-a-mod) for generated maps, private rooms and reconnects.
+Choose **Multiplayer** after applying your selection. In a browser or relay room choose **Share mods and host** (**Share mod and host** for one ZIP). Each guest reviews the offer and chooses **Download and join**. The game checks every ZIP and uses the list for this room, keeping each guest’s local choices intact. Share only distributable files. All files in every enabled ZIP travel together, including unused extras and overridden content. Disabled ZIPs stay local. See the [multiplayer guide](../multiplayer.md#play-with-a-mod) for generated maps, private rooms and reconnects.
 
 ## Play Frost and Ember
 
@@ -23,7 +46,7 @@ The [source](../../crates/app/examples/frost_and_ember/) contains a complete rep
 
 ## Play Second Wind
 
-[Download Second Wind](../../site/mods/Second-Wind.zip?raw=1) and choose **Load mod** with the Free Pack ready. Look for **Gameplay Lua** on the menu. Start **Frost** against **Ember** on **Mod Narrows**. For a hands-off match, switch **You** to **AI**, choose **Lua** for both computers and select **Watch game**.
+[Download Second Wind](../../site/mods/Second-Wind.zip?raw=1) and choose **Mods → Add ZIP → Apply** with the Free Pack ready. Look for **Gameplay Lua** on the menu. Start **Frost** against **Ember** on **Mod Narrows**. For a hands-off match, switch **You** to **AI**, choose **Lua** for both computers and select **Watch game**.
 
 The opening message explains the ability. The first time a vehicle survives a hit below half health, it regains a quarter of its maximum HP and hits 50% harder. The bonus ends on the first 15-tick timer pulse at least 90 ticks later. A vehicle gets one activation per match. The [gameplay script](../../crates/app/examples/second_wind/content/wind.lua) controls the ability for both sides. The [Charge opponent](../../crates/app/examples/frost_and_ember/content/charge.lua) independently orders its own vehicles.
 
@@ -38,7 +61,7 @@ cargo run --release -p glasnost-freepack -- free-pack
 cargo run -p glasnost-app --example signal_reach -- free-pack signal-reach.zip
 ```
 
-Choose **Load mod** on the hosted Free Pack or run the desktop game with the ZIP already selected.
+Choose **Mods → Add ZIP → Apply** on the hosted Free Pack or run the desktop game with the ZIP already selected.
 
 ```sh
 cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack --mod signal-reach.zip
@@ -58,7 +81,7 @@ Start small. For a rules-only mod, put `setup.jsonc` and a text file named `mod.
 {"schema":1,"name":"Opening Funds","rules":["setup.jsonc"]}
 ```
 
-Select both files and create a ZIP, or run `zip ../funds.zip mod.json setup.jsonc` from that folder. Open the ZIP and check that `mod.json` is at the top level. Choose **Load mod → Skirmish** and look for **13,500** credits. To try an edit, remove the mod, change the patch, make a fresh ZIP and load it again.
+Select both files and create a ZIP, or run `zip ../funds.zip mod.json setup.jsonc` from that folder. Open the ZIP and check that `mod.json` is at the top level. Choose **Mods → Add ZIP → Apply → Skirmish** and look for **13,500** credits. To try an edit, remove the mod, change the patch, make a fresh ZIP and load it again.
 
 Here is the full Signal Reach manifest. Use UTF-8 JSON with no comments, trailing commas, duplicate keys or extra fields. Keep `schema`, `name` and any one or more content fields. Omit unused fields.
 
@@ -95,28 +118,29 @@ zip -X ../My-Reach.zip mod.json rules/setup.jsonc rules/lantern.jsonc lookout.lu
 
 **Rules** follow the same patch and replacement semantics as `--rules`. A replacement discards earlier layers. Use a private `--export-rules` snapshot to find gameplay IDs and `--check-rules` on the separate files to diagnose errors. Targets must resolve at menu time and on the chosen map. Generation uses the game folder’s terrain palette. The match uses your final rules. Keep numeric references, especially overlay registry positions, compatible with the layouts you supply or generate.
 
-**Graphics** use the final IDs, so models and icons can name a new type from your rules. Sprites use the resolved SHP filename. The ZIP’s `glasnost-art/pack.json` selects the entire local art pack for the session. Include all textures, buffers and materials beside it. Files from an installed art pack cannot fill gaps. Omit `art` to keep using the installed pack.
+**Graphics** use the final IDs, so models and icons can name a new type from your rules. Sprites use the resolved SHP filename. The winning ZIP’s `glasnost-art/pack.json` selects the entire local art pack for the session. Include all textures, buffers and materials beside it. Files from an installed art pack cannot fill gaps. The installed pack is used when no enabled ZIP declares `art`.
 
 An invalid declaration or missing primary file stops the load. A missing sidecar, bad model or unknown target at match load skips that entry and falls back to game graphics. A model can also turn out to be invisible at a particular angle during play. When you return to the menu, the game shows one warning explaining any such fallback.
 
-**Scripts** compile at selection. They run in the existing integer Lua hosts with instruction and memory limits and no file or network access. A generator runs once per preview and can request 2–8 starts. An invalid recipe leaves the generator open to adjust the inputs or change design. A runtime fault in an opponent disables the affected seat’s program. A gameplay script runs once per matching event batch. Its `events` can include `start`, `entered`, `captured`, `damaged` and `destroyed`. A positive `every` adds a timer. Supply an interval or at least one event. Use `units: true` for a roster. A faulty batch is discarded and that script stops for the match. The message names its position in `scripts`. Deathmatch uses its own tactics. Only the selected or explicitly accepted ZIP supplies package scripts. Maps, replays and snapshots cannot supply code.
+**Scripts** compile at selection. They run in the existing integer Lua hosts with instruction and memory limits and no file or network access. A generator runs once per preview and can request 2–8 starts. An invalid recipe leaves the generator open to adjust the inputs or change design. A runtime fault in an opponent disables the affected seat’s program. A gameplay script runs once per matching event batch. Its `events` can include `start`, `entered`, `captured`, `damaged` and `destroyed`. A positive `every` adds a timer. Supply an interval or at least one event. Use `units: true` for a roster. A faulty batch is discarded and that script stops for the match. A fault identifies its global script number. With multiple mods the game also shows its mod name and position inside that manifest. Deathmatch uses its own tactics. Only selected or explicitly accepted ZIPs supply package scripts. Maps, replays and snapshots cannot supply code.
 
-**Multiplayer** checks the ordered rule inputs in the room and the resolved rules, setup and map at game start. A shared room also checks the exact ZIP and optional generated map, plus the active Lua programs and settings. Everyone loads the same packaged art. In an unshared room, players provide compatible local rules and installed maps. Local artwork can differ and Lua seats use the bundled strategy. Gameplay scripts stay off in unshared rooms, Deathmatch and the viewer. For saves and replays, keep the exact game, rules, map and Lua sources used for that match.
+**Multiplayer** checks the ordered rule inputs in the room and the resolved rules, setup and map at game start. A shared room also checks the exact ZIPs in order and any generated map, plus the active Lua programs and settings. Everyone loads the same packaged art. In an unshared room, players provide compatible local rules and installed maps. Local artwork can differ and Lua seats use the bundled strategy. Gameplay scripts stay off in unshared rooms, Deathmatch and the viewer. For saves and replays, keep the exact game, rules, map and Lua sources used for that match.
 
-**Desktop startup** requires `--game --game-dir DIR` with a single `--mod FILE.zip`. Pick your map in Skirmish. Combining `--mod` with `--map`, the viewer, benchmarks, `--check-rules`, `--export-rules` or standalone `--rules`, `--lua-ai` or `--lua-map` is unsupported. Start without standalone rules or scripts to use **Load mod**. On Linux the chooser uses the desktop file portal.
+**Desktop startup** requires `--game --game-dir DIR` with one `--mod FILE.zip` per archive. An unreadable, malformed, duplicate or over-budget archive stops startup and identifies the argument by its position. If the files are valid but the combination cannot be played, the manager opens with the proposed order. Edit it or cancel to use the base game. Pick your map in Skirmish. Combining `--mod` with `--map`, the viewer, benchmarks, `--check-rules`, `--export-rules` or standalone `--rules`, `--lua-ai` or `--lua-map` is unsupported. Start without standalone rules or scripts to use **Mods**. On Linux the chooser uses the desktop file portal.
 
 ## Package limits
 
-* Use Store or Deflate compression. The ZIP and its total expanded data are each limited to 64 MiB. Include at most 512 regular files and directory entries combined. Each file is limited to 16 MiB and `mod.json` to 64 KiB. Encryption and links are unsupported.
+* Keep up to eight ZIPs in the list. Disabled entries count. Use Store or Deflate compression. The original ZIPs together and their combined expanded data each have a 64 MiB limit. Include at most 512 regular files and directory entries across the list. Each file is limited to 16 MiB and `mod.json` to 64 KiB. Encryption and links are unsupported.
 * Paths are relative to the ZIP root, ASCII case-insensitive, up to 192 bytes and eight components separated by `/`. Each component is 1–128 characters with letters, digits, spaces, hyphens, underscores and dots. No leading or trailing spaces or dots. Avoid hidden system files. Duplicate paths, case collisions, file/folder conflicts and repeated declarations of the same input fail the load. Safe extra files such as a README count toward limits. They never enter game data lookup.
 * Use 1–32 ASCII characters for the mod name and 1–24 for each map or design title. Letters, digits, spaces and `_ - . ' ( )` are accepted. Trim the ends. Titles must be unique within each list, ignoring case.
-* Use at most 32 `.jsonc` files totaling 16 MiB, one `.lua` opponent, four `.lua` gameplay scripts, 16 `.lua` generators and 16 `.map` layouts. Each script is UTF-8 and at most 64 KiB. The [rules limits](rules-files.md) and [art limits](../art-packs.md) still apply. The art manifest allows 1–256 entries and 128 KiB. Recognized art files count toward the 32 MiB input budget with a maximum of 8 MiB each.
+* Across the library, use at most 32 `.jsonc` files totaling 16 MiB, including disabled mods and replaced rules. The same combined limits apply to rules values and aliases.
+* Each ZIP can declare one `.lua` opponent. The enabled selection can include up to four `.lua` gameplay scripts, 16 `.lua` generators and 16 `.map` layouts. Count even maps and generators replaced by later entries. Each script is UTF-8 and at most 64 KiB. The [rules limits](rules-files.md) and [art limits](../art-packs.md) still apply. The art manifest allows 1–256 entries and 128 KiB. Recognized art files count toward the 32 MiB input budget with a maximum of 8 MiB each.
 
 ### Extra skirmish maps
 
 The [map writer](../../crates/mapgen/src/writer.rs) and Breakwater show the accepted layout. Make a generator if you want to draw terrain in Lua. To ship one particular result, put the writer’s bytes in the ZIP and declare it under `maps`. Use the same game and terrain tiles as your players. The reader accepts a layout only. Missions, triggers, placed units and embedded rules are outside this format.
 
-* Use printable ASCII, LF or CRLF and a final newline. No comments, repeated sections or duplicate keys. Allow up to 511 bytes per line, 65,536 lines and 4 MiB per map, with 32 MiB total map text and a separate 32 MiB total for decoded packed blocks.
+* Use printable ASCII, LF or CRLF and a final newline. No comments, repeated sections or duplicate keys. Allow up to 511 bytes per line, 65,536 lines and 4 MiB per map, with 32 MiB total map text and a separate 32 MiB total for decoded packed blocks across enabled ZIPs.
 * Supply `[Map]` with `Size=0,0,width,height`, `LocalSize=left,top,width,height` inside that area and a supported `Theater`. Dimensions must be 2–160. Supply `[Waypoints]` with consecutive keys starting at `0` for 2–8 distinct playable cells encoded as `1000*y+x`. Use unsigned decimal coordinates of up to six digits. Keep each coordinate list within 63 bytes and place commas immediately after the digits.
 * Supply a complete `[IsoMapPack5]` with one 11-byte record per legal cell and an optional zero end record. `[OverlayPack]` and `[OverlayDataPack]` are optional together, each decoding to 512 × 512 bytes. For overlays, set `NewINIFormat=4` in `[Basic]` (minimum 2). `[Preview]` with `Size=0,0,width,height` and `[PreviewPack]` are optional together, with exactly three bytes per pixel, at most 1,024 on either side and 524,288 pixels. Use padded base64 in consecutive keys starting at `1` with at most 127 characters per value. Each packed chunk expands to at most 8,192 bytes.
 * Optional `[Header]` gives `NumberStartingPoints`, `StartX`, `StartY`, `Width`, `Height` and matching `Waypoint1` through `WaypointN` distinct marker pairs within that extent, including the edges. Width and height must be positive. Both `StartX + Width` and `StartY + Height` must be at most 1,024. Optional `[Basic]` accepts `Name`, `NewINIFormat`, `MinPlayers`, `MaxPlayers`, `GameMode`, `MultiplayerOnly` and `TiberiumGrowthEnabled`. Use the spelling shown here.
@@ -134,6 +158,7 @@ cargo xtask web --release
 node web-tests/mods.mjs --free-pack free-pack --mod signal-reach.zip --native mod-test.log
 node web-tests/mods.mjs --free-pack free-pack --duel --mod site/mods/Frost-and-Ember.zip --native mod-test.log
 node web-tests/mods.mjs --free-pack free-pack --gameplay --mod site/mods/Second-Wind.zip --native mod-test.log
+node web-tests/mods.mjs --free-pack free-pack --gameplay --mod site/mods/Frost-and-Ember.zip --add-on site/mods/Second-Wind-Ability.zip --native mod-test.log
 ```
 
 The test executable runs from the app crate, so the three environment variables use absolute paths. See [browser test setup](../web.md) for Chromium. After `cargo xtask site`, replace `--free-pack free-pack` with `--site` to check the hosted build. The browser test compares native map and game hashes at the start and after 16 ticks, removes the mod, reloads the same ZIP, then plays a base skirmish. Signal Reach also exercises a generated layout. The `--duel` and `--gameplay` runs select Frost and Ember on Narrows. The latter also checks rejection of a ZIP with invalid gameplay Lua. The native Second Wind test follows a Watch match through combat and expiry.
@@ -146,7 +171,10 @@ Build the release site and install the [Chromium test prerequisites](../web.md).
 cargo xtask site
 node web-tests/browser-rooms.mjs --mods
 GLASNOST_FREE_PACK="$PWD/target/free-pack" cargo test --locked -p glasnost-app --lib \
+  mod_tests::free_pack::ordered_mods -- --ignored --nocapture > ordered.log
+node web-tests/browser-rooms.mjs --ordered ordered.log
+GLASNOST_FREE_PACK="$PWD/target/free-pack" cargo test --locked -p glasnost-app --lib \
   net_tests::content::demos -- --ignored --nocapture --test-threads=1
 ```
 
-The browser test joins a manual WebRTC room with a fresh guest, declines once, then accepts Second Wind at phone width and compares the opening game and two checkpoints. The relay tests use two native clients to check both armies on Narrows, a Second Wind activation and reconnect, and Signal Reach’s maps, models and Lua opponent. The mixed test adds 60 MiB of synthetic files to an in-memory copy of Second Wind and starts a Chromium guest against a native host and loopback relay. The browser test profile permits that local connection. The distribution ZIPs are unchanged.
+The browser test joins a manual WebRTC room with a fresh guest, declines once, then accepts Second Wind at phone width and compares the opening game and two checkpoints. The relay tests use two native clients to check both armies on Narrows, a Second Wind activation and reconnect, and Signal Reach’s maps, models and Lua opponent. The ordered test moves two competing patches in the host manager and checks the winning rules against the native result on both peers. The mixed test adds 60 MiB of synthetic files to an in-memory copy of Frost and Ember and shares it with the ability add-on. A Chromium guest with its own local mods cancels during preparation, retries on a loopback relay and compares checkpoints with the native host. The browser test profile permits that local connection. The distribution ZIPs are unchanged.

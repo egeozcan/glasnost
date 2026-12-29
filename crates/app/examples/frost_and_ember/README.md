@@ -2,7 +2,7 @@
 
 [Download ZIP](../../../../site/mods/Frost-and-Ember.zip?raw=1) · [Play](../../../../docs/game/mod-packages.md#play-frost-and-ember) · [Edit the armies](../../../../docs/game/mod-authoring.md#add-a-third-country-and-army) · [Agent instructions](../../../../docs/game/mods-for-agents.md)
 
-Use the Free Pack. Choose **Load mod → Skirmish**, set your country to Frost and the Lua opponent to Ember, and start on **Mod Narrows**. Each country brings four vehicles with a distinct weapon. No bases.
+Use the Free Pack. Choose **Mods → Add ZIP → Apply → Skirmish**, set your country to Frost and the Lua opponent to Ember, and start on **Mod Narrows**. Each country brings four vehicles with a distinct weapon. No bases.
 
 ![Rimes and Kilns meeting on the causeway](../../../../site/mods/narrows.png)
 
