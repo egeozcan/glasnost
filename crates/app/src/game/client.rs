@@ -1217,7 +1217,7 @@ impl Client {
                         "load"
                     };
                     self.status =
-                        format!("Could not {action} mod. {}", mod_package::diagnostic(&e));
+                        format!("Could not {action} mod / {}", mod_package::diagnostic(&e));
                 }
             },
             Done::Generated(reply) => self.generated(reply),

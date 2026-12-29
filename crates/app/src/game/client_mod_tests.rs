@@ -200,7 +200,7 @@ fn a_long_rules_id_leaves_the_layer_and_the_reason_on_screen() {
     ]));
     finish(&mut c);
     assert!(c.active_mod().is_none() && c.offer_mod());
-    for size in [(640, 480), (393, 852), (852, 393)] {
+    for size in [(640, 480), (320, 450), (320, 480), (393, 852), (852, 393)] {
         c.resize(size);
         let text = c.frame().0.texts().join(" ");
         assert!(

@@ -47,10 +47,16 @@ elseif owned.harvester and #army < 18 then
     buy(want.army)
 end
 
--- Contacts are visible enemy pieces only. In the fog, use the public
--- preview markers and move on after twelve decisions at each objective.
+-- Allies and neutral pieces are contacts too. When no enemy is visible,
+-- patrol the public starts for twelve decisions at each objective.
 local marks = game.map.starts
-local target = game.contacts[1]
+local target
+for _, contact in ipairs(game.contacts) do
+    if contact.relation == "enemy" then
+        target = contact
+        break
+    end
+end
 local goal
 if #marks > 0 then
     goal = marks[1 + (memory.turn // 12) % #marks]

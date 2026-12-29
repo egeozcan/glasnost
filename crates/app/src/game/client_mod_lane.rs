@@ -12,13 +12,20 @@ fn path(var: &str) -> std::path::PathBuf {
         .into()
 }
 
-fn client(var: &str) -> Client {
-    let mut c = Client::new();
-    c.resize((960, 600));
-    c.begin_job(Job::Folder(path(var)));
-    finish(&mut c);
-    assert!(c.offer_mod(), "{}", c.status);
-    c
+fn with_client(var: &'static str, check: impl FnOnce(Client) + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let mut c = Client::new();
+            c.resize((960, 600));
+            c.begin_job(Job::Folder(path(var)));
+            finish(&mut c);
+            assert!(c.offer_mod(), "{}", c.status);
+            check(c);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 fn art_ok(s: &Session) {
@@ -68,26 +75,68 @@ fn play(c: &mut Client, id: &str) -> String {
 #[test]
 #[ignore = "uses the generated Free Pack and Signal Reach ZIP"]
 fn signal_reach() {
-    std::thread::Builder::new()
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
-            let mut c = client("GLASNOST_FREE_PACK");
-            enter(&mut c, ModChoice::File(path("GLASNOST_MOD_ZIP")));
-            let id = content_hash(&c.active_mod().unwrap().maps[0].bytes);
-            let hash = play(&mut c, &id);
-            c.menu_press(MenuHit::Skirmish);
-            assert_eq!(play(&mut c, &id), hash);
-            c.menu_press(MenuHit::Skirmish);
-            c.setup_press(SetupHit::OpenMaps);
-            press(&mut c, GenHit::Open);
-            let preview = content_hash(&c.generation.draft.as_ref().unwrap().bytes);
-            assert_ne!(id, preview);
-            press(&mut c, GenHit::Use);
-            play(&mut c, &preview);
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    with_client("GLASNOST_FREE_PACK", |mut c| {
+        enter(&mut c, ModChoice::File(path("GLASNOST_MOD_ZIP")));
+        let id = content_hash(&c.active_mod().unwrap().maps[0].bytes);
+        let hash = play(&mut c, &id);
+        c.menu_press(MenuHit::Skirmish);
+        assert_eq!(play(&mut c, &id), hash);
+        c.menu_press(MenuHit::Skirmish);
+        c.setup_press(SetupHit::OpenMaps);
+        press(&mut c, GenHit::Open);
+        let preview = content_hash(&c.generation.draft.as_ref().unwrap().bytes);
+        assert_ne!(id, preview);
+        press(&mut c, GenHit::Use);
+        play(&mut c, &preview);
+    });
+}
+
+// spec: S-0412 claim 8 (teams), S-0409 (visibility), S-0214 claim 11 (orders).
+#[test]
+#[ignore = "uses the generated Free Pack and Signal Reach ZIP"]
+fn lookout_patrols_when_only_an_ally_is_visible() {
+    use glasnost_sim::{orders::Order, rules::Behaviour};
+
+    with_client("GLASNOST_FREE_PACK", |mut c| {
+        enter(&mut c, ModChoice::File(path("GLASNOST_MOD_ZIP")));
+        let setup = c.shell.setup.as_mut().unwrap();
+        setup.slots[0].team = Some(1);
+        setup.slots[1].team = Some(1);
+        setup.slots[2].kind = ui_setup::SlotKind::Ai;
+        start(&mut c);
+        let play = &mut c.session.as_mut().unwrap().play;
+        let ally = play.me();
+        let g = &mut play.game;
+        let lookout = g.ai_houses()[0];
+        let at = g
+            .world
+            .objects
+            .values()
+            .find(|o| o.owner == Some(ally) && o.on_map)
+            .unwrap()
+            .pos;
+        glasnost_sim::econ::shroud::area_reveal(&mut g.world, lookout, at, 8);
+        let mut patrolled = false;
+        for _ in 0..90 {
+            g.step_observing(|w| {
+                patrolled |= w.houses[usize::from(lookout.0)].pending.iter().any(|o| {
+                    matches!(
+                        o,
+                        Order::Behaviour {
+                            behaviour: Behaviour::Move,
+                            attack_move: true,
+                            ..
+                        }
+                    )
+                });
+            });
+        }
+        assert!(g.lua_faults().next().is_none());
+        assert!(
+            patrolled,
+            "Lookout should keep patrolling past friendly contacts"
+        );
+    });
 }
 
 struct Sample {
@@ -141,107 +190,101 @@ fn sample(c: &mut Client) -> Sample {
 #[test]
 #[ignore = "uses the generated Free Pack with a local art pack"]
 fn only_the_pixels_change_and_removing_the_package_restores_local_art() {
-    std::thread::Builder::new()
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
-            let mut c = client("GLASNOST_MODERN_PACK");
-            let before = sample(&mut c);
-            let mut art: serde_json::Value = serde_json::from_slice(include_bytes!(
-                "../../examples/signal_reach/content/glasnost-art/pack.json"
-            ))
-            .unwrap();
-            // Keep only the three Free Pack builders. No new rules needed.
-            art["entries"].as_array_mut().unwrap().pop();
-            c.select_mod(chosen(&[
-                (
-                    "mod.json",
-                    br#"{"schema":1,"name":"Beacons","art":"glasnost-art/pack.json"}"#,
-                ),
-                ("glasnost-art/pack.json", art.to_string().as_bytes()),
-                (
-                    "glasnost-art/beacon.obj",
-                    include_bytes!("../../examples/signal_reach/content/glasnost-art/beacon.obj"),
-                ),
-                (
-                    "glasnost-art/beacon.mtl",
-                    include_bytes!("../../examples/signal_reach/content/glasnost-art/beacon.mtl"),
-                ),
-            ]));
-            finish(&mut c);
-            assert!(c.active_mod().is_some(), "{}", c.status);
-            let during = sample(&mut c);
-            c.select_mod(ModChoice::Remove);
-            finish(&mut c);
-            assert!(c.active_mod().is_none());
-            let after = sample(&mut c);
-            assert!(before.pixels != during.pixels);
-            assert!(before.pixels == after.pixels);
-            for other in [&during, &after] {
-                assert_eq!(before.start.mismatch(&other.start), None);
-                assert_eq!(before.hash, other.hash);
-                assert!(before.save == other.save);
-                assert!(before.replay == other.replay);
-            }
-            // pincer.mtl exists in the installed art folder. A packaged
-            // model referencing it must fall back, without using that copy.
-            enter(
-                &mut c,
-                chosen(&[
-                    (
-                        "mod.json",
-                        br#"{"schema":1,"name":"Missing sidecar","art":"glasnost-art/pack.json"}"#,
-                    ),
-                    (
-                        "glasnost-art/pack.json",
-                        br#"{"version":1,"entries":[{"model":"MEFOUND","file":"beam.obj"}]}"#,
-                    ),
-                    (
-                        "glasnost-art/beam.obj",
-                        b"mtllib pincer.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl gold\nf 1 2 3\n",
-                    ),
-                ]),
-            );
-            start(&mut c);
-            assert!(
-                c.session
-                    .as_ref()
-                    .unwrap()
-                    .loaded
-                    .assets
-                    .modern
-                    .models
-                    .is_empty()
-            );
-            leave(&mut c);
-            let menu = c.frame().0.texts().join(" ");
-            assert!(
-                menu.contains("Missing sidecar") && menu.contains("skipped"),
-                "{menu}"
-            );
-
-            // This model imports successfully. Its lack of visible pixels
-            // only becomes apparent when the builder is drawn in the game.
-            c.select_mod(ModChoice::Remove);
-            finish(&mut c);
-            c.select_mod(chosen(&[
-                (
-                    "mod.json",
-                    br#"{"schema":1,"name":"Glass","art":"glasnost-art/pack.json"}"#,
-                ),
-                ("glasnost-art/pack.json", art.to_string().as_bytes()),
-                (
-                    "glasnost-art/beacon.obj",
-                    b"mtllib zero.mtl\nusemtl glass\nv 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n",
-                ),
-                ("glasnost-art/zero.mtl", b"newmtl glass\nd 0\n"),
-            ]));
-            finish(&mut c);
-            let glass = sample(&mut c);
-            assert!(glass.pixels == before.pixels);
-            let menu = c.frame().0.texts().join(" ");
-            assert!(menu.contains("could not draw facing"), "{menu}");
-        })
-        .unwrap()
-        .join()
+    with_client("GLASNOST_MODERN_PACK", |mut c| {
+        let before = sample(&mut c);
+        let mut art: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../examples/signal_reach/content/glasnost-art/pack.json"
+        ))
         .unwrap();
+        // Keep only the three Free Pack builders. No new rules needed.
+        art["entries"].as_array_mut().unwrap().pop();
+        c.select_mod(chosen(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Beacons","art":"glasnost-art/pack.json"}"#,
+            ),
+            ("glasnost-art/pack.json", art.to_string().as_bytes()),
+            (
+                "glasnost-art/beacon.obj",
+                include_bytes!("../../examples/signal_reach/content/glasnost-art/beacon.obj"),
+            ),
+            (
+                "glasnost-art/beacon.mtl",
+                include_bytes!("../../examples/signal_reach/content/glasnost-art/beacon.mtl"),
+            ),
+        ]));
+        finish(&mut c);
+        assert!(c.active_mod().is_some(), "{}", c.status);
+        let during = sample(&mut c);
+        c.select_mod(ModChoice::Remove);
+        finish(&mut c);
+        assert!(c.active_mod().is_none());
+        let after = sample(&mut c);
+        assert!(before.pixels != during.pixels);
+        assert!(before.pixels == after.pixels);
+        for other in [&during, &after] {
+            assert_eq!(before.start.mismatch(&other.start), None);
+            assert_eq!(before.hash, other.hash);
+            assert!(before.save == other.save);
+            assert!(before.replay == other.replay);
+        }
+        // pincer.mtl exists in the installed art folder. A packaged
+        // model referencing it must fall back, without using that copy.
+        enter(
+            &mut c,
+            chosen(&[
+                (
+                    "mod.json",
+                    br#"{"schema":1,"name":"Missing sidecar","art":"glasnost-art/pack.json"}"#,
+                ),
+                (
+                    "glasnost-art/pack.json",
+                    br#"{"version":1,"entries":[{"model":"MEFOUND","file":"beam.obj"}]}"#,
+                ),
+                (
+                    "glasnost-art/beam.obj",
+                    b"mtllib pincer.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl gold\nf 1 2 3\n",
+                ),
+            ]),
+        );
+        start(&mut c);
+        assert!(
+            c.session
+                .as_ref()
+                .unwrap()
+                .loaded
+                .assets
+                .modern
+                .models
+                .is_empty()
+        );
+        leave(&mut c);
+        let menu = c.frame().0.texts().join(" ");
+        assert!(
+            menu.contains("Missing sidecar") && menu.contains("skipped"),
+            "{menu}"
+        );
+
+        // This model imports successfully. Its lack of visible pixels
+        // only becomes apparent when the builder is drawn in the game.
+        c.select_mod(ModChoice::Remove);
+        finish(&mut c);
+        c.select_mod(chosen(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Glass","art":"glasnost-art/pack.json"}"#,
+            ),
+            ("glasnost-art/pack.json", art.to_string().as_bytes()),
+            (
+                "glasnost-art/beacon.obj",
+                b"mtllib zero.mtl\nusemtl glass\nv 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n",
+            ),
+            ("glasnost-art/zero.mtl", b"newmtl glass\nd 0\n"),
+        ]));
+        finish(&mut c);
+        let glass = sample(&mut c);
+        assert!(glass.pixels == before.pixels);
+        let menu = c.frame().0.texts().join(" ");
+        assert!(menu.contains("could not draw facing"), "{menu}");
+    });
 }

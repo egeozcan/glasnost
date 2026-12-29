@@ -187,12 +187,15 @@ fn view_compact(
     let portrait = geom::is_portrait(size) && inner.h >= 450;
     let short = inner.h < 300;
 
-    let band_y = if portrait {
+    // On a short portrait screen keep the full-width buttons but use the
+    // smaller title band to leave four lines for the cause of an error.
+    let tall = portrait && inner.h >= 500;
+    let band_y = if tall {
         safe.top + ((inner.h / 14).clamp(8, 36))
     } else {
         safe.top
     };
-    let band_h = if portrait {
+    let band_h = if tall {
         52
     } else if short {
         26
