@@ -227,6 +227,126 @@ fn interrupted_sharing_drops_the_press_even_if_multiplayer_has_redrawn() {
     }
 }
 
+fn contact(c: &mut Client, touch: bool, down: bool, p: Point) {
+    use crate::game::client::touch::Phase;
+    let mods = Modifiers::default();
+    match (touch, down) {
+        (true, true) => c.touch(Phase::Start, 2, p, 200, mods),
+        (true, false) => c.touch(Phase::End, 2, p, 230, mods),
+        (false, true) => c.pointer_down(Button::Left, p),
+        (false, false) => c.pointer_up(Button::Left, p, mods),
+    }
+}
+
+fn sharing_dialog(host: bool) -> (Client, NetHit, NetHit) {
+    let (offer, bytes) = example();
+    let mut c = if host {
+        let mut c = mounted_guest();
+        c.package = Some(Arc::new(ModPackage::parse(&bytes).unwrap()));
+        c.net_menu(NetHit::Host);
+        c
+    } else {
+        let (mut c, w) = guest();
+        preview(&w, &offer);
+        assert!(c.background_pump(100));
+        c
+    };
+    c.resize((480, 208));
+    if host {
+        (c, NetHit::Private, NetHit::Share { layout: false })
+    } else {
+        (c, NetHit::Back, NetHit::Accept)
+    }
+}
+
+#[test]
+fn sharing_requires_the_same_visible_button_at_press_and_release() {
+    for host in [true, false] {
+        for touch in [false, true] {
+            let (mut c, negative, positive) = sharing_dialog(host);
+            let _ = c.frame();
+            assert!(c.scroll_metrics.overflows());
+            c.scroll_screen(c.scroll_metrics.max_scroll());
+            let _ = c.frame();
+            let at = c.net_targets.rect_of(&negative).unwrap().centre();
+            contact(&mut c, touch, true, at);
+            c.wheel(1);
+            let _ = c.frame();
+            assert_eq!(c.net_targets.hit(at), Some(positive));
+            contact(&mut c, touch, false, at);
+            let stage = if host { Stage::Host } else { Stage::Offer };
+            assert!(
+                c.sharing_stage() == Some(stage),
+                "host={host} touch={touch}"
+            );
+
+            // A drag from the other choice also cannot confirm the transfer.
+            let from = c.net_targets.rect_of(&negative).unwrap().centre();
+            contact(&mut c, touch, true, from);
+            contact(&mut c, touch, false, at);
+            assert!(c.sharing_stage() == Some(stage));
+
+            // Even two pixels of drift (within the tap tolerance) can
+            // cross the edge. Both endpoints must be inside the button.
+            let r = c.net_targets.rect_of(&positive).unwrap();
+            let inside = Point::new(r.x + 1, r.centre().y);
+            let outside = Point::new(r.x - 1, r.centre().y);
+            for (down, up) in [(inside, outside), (outside, inside)] {
+                contact(&mut c, touch, true, down);
+                contact(&mut c, touch, false, up);
+                assert!(c.sharing_stage() == Some(stage));
+            }
+            if !touch {
+                c.pointer_down(Button::Right, at);
+                c.pointer_up(Button::Left, at, Modifiers::default());
+                assert!(c.sharing_stage() == Some(stage));
+            }
+            if host {
+                assert!(c.net.is_none());
+            } else {
+                assert!(take_sent(&last_wire()).0.is_empty());
+            }
+            contact(&mut c, touch, true, at);
+            contact(&mut c, touch, false, at);
+            let sent = take_sent(&last_wire()).0;
+            if host {
+                assert!(matches!(
+                    sent.as_slice(),
+                    [ToRelay::Create { offer: Some(_), .. }]
+                ));
+            } else {
+                assert!(matches!(sent.as_slice(), [ToRelay::Fetch { .. }]));
+            }
+        }
+    }
+}
+
+#[test]
+fn no_consent_before_the_dialog_is_drawn() {
+    for host in [true, false] {
+        for touch in [false, true] {
+            let (mut layout, _, choice) = sharing_dialog(host);
+            layout.resize((960, 600));
+            let _ = layout.frame();
+            let at = layout.net_targets.rect_of(&choice).unwrap().centre();
+            let (mut c, _, _) = sharing_dialog(host);
+            c.resize((960, 600));
+            assert!(c.net_targets.hit(at).is_none());
+            contact(&mut c, touch, true, at);
+            let _ = c.frame();
+            assert_eq!(c.net_targets.hit(at), Some(choice));
+            contact(&mut c, touch, false, at);
+            if host {
+                assert!(!c.networked());
+                assert!(c.sharing_stage() == Some(Stage::Host));
+            } else {
+                assert!(take_sent(&last_wire()).0.is_empty());
+                assert!(c.sharing_stage() == Some(Stage::Offer));
+            }
+        }
+    }
+}
+
 #[test]
 fn rejects_unsolicited_incorrect_or_unverified_data_before_loading() {
     let (o, z) = example();

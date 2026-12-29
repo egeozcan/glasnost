@@ -266,6 +266,14 @@ pub struct FrameImages {
     pub changed: Vec<(u32, u32, u32, Vec<u8>)>,
 }
 
+/// Remember the control the player actually saw. A wheel step or a
+/// relayout can put a different sharing choice at the same pixel.
+#[derive(Clone, Copy)]
+struct PressOrigin {
+    at: Point,
+    sharing: Option<NetHit>,
+}
+
 /// A touch belongs to the build entry under the finger when it went down.
 /// Only an active entry arms a long press. Idle icons stay ordinary taps.
 #[derive(Clone, Copy, Debug)]
@@ -416,7 +424,7 @@ pub struct Client {
     tick_wait: Option<i64>,
     unsync: Rng,
     pointer: Option<Point>,
-    press: Option<(Button, Point)>,
+    press: Option<(Button, PressOrigin)>,
     held: [bool; 4],
     /// The main menu's targets of the last frame.
     pub menu_targets: Targets<MenuHit>,
@@ -554,7 +562,7 @@ pub struct Client {
     /// The floating keyboard controls of the last frame.
     keyboard: Option<KeyboardBar>,
     /// Origin of the first contact, including direct radar and box drags.
-    touch_start: Option<(u64, Point)>,
+    touch_start: Option<(u64, PressOrigin)>,
     /// Whether desktop keyboard controls are expanded on compact Settings.
     pub(super) settings_show_keys: bool,
     /// Vertical scroll offset (logical pixels) for compact scrollable menus.
@@ -978,8 +986,10 @@ impl Client {
                 || next.as_ref().is_some_and(|k| k.button(p).is_some())
         };
         if self.keyboard != next
-            && (self.press.is_some_and(|(_, p)| covered(p))
-                || self.touch_start.is_some_and(|(_, p)| covered(p)))
+            && (self.press.is_some_and(|(_, origin)| covered(origin.at))
+                || self
+                    .touch_start
+                    .is_some_and(|(_, origin)| covered(origin.at)))
         {
             self.cancel_game_gesture();
         }
@@ -1943,6 +1953,7 @@ impl Client {
             touches.event(contact_phase, id, p, now_ms, touch::Region::Other, 1);
             touches.discard_gesture();
         };
+        let mut lifted = None;
         if phase == touch::Phase::Start {
             self.gesture();
             self.touch_seen = true;
@@ -1966,12 +1977,12 @@ impl Client {
                 self.cancel_game_gesture();
             } else if self
                 .touch_start
-                .is_some_and(|(_, at)| self.keyboard_button(at).is_some())
+                .is_some_and(|(_, origin)| self.keyboard_button(origin.at).is_some())
             {
                 self.touches.discard_gesture();
             }
             if first {
-                self.touch_start = Some((id, p));
+                self.touch_start = Some((id, self.press_origin(p)));
             }
             if on_key {
                 self.touches
@@ -1981,11 +1992,12 @@ impl Client {
                 }
                 return;
             }
-        } else if let Some((owner, at)) = self.touch_start {
+        } else if let Some((owner, origin)) = self.touch_start {
             if id == owner && contact_phase == touch::Phase::End {
+                lifted = Some(origin);
                 self.touch_start = None;
             }
-            if let Some(button) = self.keyboard_button(at) {
+            if let Some(button) = self.keyboard_button(origin.at) {
                 if id == owner && self.keyboard_button(p) != Some(button) {
                     self.touches.discard_gesture();
                 }
@@ -2255,6 +2267,14 @@ impl Client {
                     self.pointer_left();
                     return;
                 }
+                // Ordinary taps click the starting pixel. For the sharing
+                // dialog use the real contact and lift, just like a mouse.
+                if self.sharing_dialog_open() {
+                    self.press = lifted.map(|origin| (b, origin));
+                    self.pointer_up(b, p, mods);
+                    self.pointer_left();
+                    return;
+                }
                 self.pointer_moved(at);
                 self.pointer_down(b, at);
                 self.pointer_up(b, at, mods);
@@ -2283,6 +2303,19 @@ impl Client {
         Some((s.centre(), s.play.selection.len()))
     }
 
+    fn sharing_dialog_open(&self) -> bool {
+        self.shell.screen == Screen::Multiplayer && self.sharing_stage().is_some()
+    }
+
+    fn press_origin(&self, at: Point) -> PressOrigin {
+        let sharing = if self.sharing_dialog_open() {
+            self.net_targets.hit(self.ui_scale().to_ui(at))
+        } else {
+            None
+        };
+        PressOrigin { at, sharing }
+    }
+
     /// A button went down at screen pixel `p`, limited to the window (a
     /// press of another button while one is held may come with the pointer
     /// outside it).
@@ -2293,7 +2326,7 @@ impl Client {
         self.gesture();
         let p = super::band::limited(p, self.size);
         self.pointer = Some(p);
-        self.press = Some((b, p));
+        self.press = Some((b, self.press_origin(p)));
         // The pointer takes over from the keyboard: the focus marks go.
         self.menu_focus.shown = false;
         self.setup_focus.shown = false;
@@ -2326,7 +2359,8 @@ impl Client {
         // The screens outside the game are laid out in the interface's
         // logical pixels.
         let q = self.ui_scale().to_ui(at);
-        let from = pressed.and_then(|(b, start)| self.keyboard_button(start).map(|key| (b, key)));
+        let from =
+            pressed.and_then(|(b, start)| self.keyboard_button(start.at).map(|key| (b, key)));
         let to = self.keyboard_button(at);
         if from.is_some() || to.is_some() {
             if let Some(s) = self.session.as_mut() {
@@ -2390,6 +2424,11 @@ impl Client {
             }
             Screen::Multiplayer => {
                 if let Some(hit) = self.net_targets.hit(q) {
+                    if self.sharing_dialog_open()
+                        && !matches!(pressed, Some((Button::Left, origin)) if origin.sharing == Some(hit))
+                    {
+                        return;
+                    }
                     self.net_focus.at = Some(hit);
                     self.net_menu(hit);
                 } else {
