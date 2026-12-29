@@ -1429,7 +1429,7 @@ impl Client {
                         // design: net (#512): a network game's load stays on the multiplayer screen also when its link went while the map loaded; the setup screen may have no skirmish to show
                         if net_start || self.net.is_some() {
                             self.net_leave();
-                            self.net_status = (format!("The game did not start: {e}"), true);
+                            self.net_error(format!("The game did not start: {e}"));
                             self.shell.screen = Screen::Multiplayer;
                         } else {
                             if !self.rule_files.is_empty() || self.active_mod().is_some() {

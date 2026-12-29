@@ -438,7 +438,7 @@ impl Client {
         self.net_focus = Default::default();
         self.net_targets = Default::default();
         self.netform.focus = None;
-        self.screen_scroll = 0;
+        self.reset_scroll();
     }
 
     pub(super) fn host_choice(&mut self, intent: Intent) {
@@ -504,9 +504,8 @@ impl Client {
             return self.net_lost(&mod_package::diagnostic(&why));
         }
         self.net_leave();
-        self.reset_net_controls();
         self.shell.screen = Screen::Multiplayer;
-        self.net_status = (mod_package::diagnostic(&why), true);
+        self.net_error(mod_package::diagnostic(&why));
     }
 
     /// Check the room again after download. A map edit must not cause a stale
@@ -657,6 +656,10 @@ impl Client {
         Ok(())
     }
 
+    fn shared_files_error(&mut self, reason: String) {
+        self.content_error(format!("Cannot use the shared files. {reason}"));
+    }
+
     pub(in crate::game::client) fn imported_room(&mut self, ticket: Arc<()>, result: ReadResult) {
         let Some(n) = self.net.as_ref() else { return };
         let Phase::Preparing {
@@ -677,7 +680,7 @@ impl Client {
             self.prepare_content(code, offer, layout, choice)
         });
         if let Err(why) = next {
-            self.content_error(format!("Cannot use this mod. {why}"));
+            self.shared_files_error(why);
         }
     }
 
@@ -748,7 +751,7 @@ impl Client {
             Err(why) => {
                 // A failed ZIP parse returned no package. Keep its diagnostic.
                 let why = menu.err().unwrap_or(why);
-                return self.content_error(format!("Cannot use this mod. {why}"));
+                return self.shared_files_error(why);
             }
         };
         let i = match menu {
@@ -762,7 +765,7 @@ impl Client {
                     "Restore the original game folder and reconnect. {why}"
                 ));
             }
-            Err(why) => return self.content_error(format!("Cannot use this mod. {why}")),
+            Err(why) => return self.shared_files_error(why),
         };
         let mut blind = i.setup.clone();
         blind.colours = install::colour_blind_swatches();

@@ -131,7 +131,9 @@ impl Import {
         }
         let layout = if offer.layout.is_some() {
             work.pause().await?;
-            Some(Arc::new(mod_package::shared_layout(bytes[at..].to_vec())?))
+            let map = mod_package::shared_layout(bytes[at..].to_vec())
+                .map_err(|why| format!("Generated map: {why}"))?;
+            Some(Arc::new(map))
         } else {
             None
         };

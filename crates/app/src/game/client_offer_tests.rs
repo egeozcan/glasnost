@@ -149,12 +149,63 @@ fn failed(c: &Client) {
 }
 
 #[test]
+fn a_failed_join_reveals_the_error_after_scrolling_to_the_submit_button() {
+    use glasnost_net::lobby::Refusal;
+    for code in ["AB", "12345678"] {
+        let mut c = mounted_guest();
+        c.resize((320, 240));
+        c.netform.code = code.into();
+        let _ = c.frame();
+        c.scroll_screen(i32::MAX);
+        let _ = c.frame();
+        assert!(c.screen_scroll > 0);
+        let join = c.net_targets.rect_of(&NetHit::Join).unwrap();
+        crate::game::client::access_tests::click(&mut c, join);
+        if code.len() == 8 {
+            c.update(0);
+            let wire = last_wire();
+            tell(&wire, &FromRelay::Refused(Refusal::NoRoom));
+            c.update(100);
+        }
+        failed(&c);
+        assert!(c.net_targets.list.is_empty(), "{code}");
+        let rendered = c.frame().0.texts().concat();
+        assert!(rendered.contains(&c.net_status.0), "{rendered}");
+        assert_eq!(c.screen_scroll, 0, "{code}");
+    }
+}
+
+#[test]
+fn an_invalid_generated_map_is_identified_with_or_without_shared_mods() {
+    for include_mods in [false, true] {
+        let (mut c, w) = guest();
+        let (single, zip) = example();
+        let (mods, mut bytes) = if include_mods {
+            (single.mods, zip)
+        } else {
+            (vec![], vec![])
+        };
+        let invalid = b"no layout";
+        let offer = Offer::new(mods, Some(FileInfo::of(invalid))).unwrap();
+        bytes.extend_from_slice(invalid);
+        consent(&mut c, &w, &offer);
+        tell(&w, &chunk(&offer, bytes));
+        c.update(200);
+        run_start(&mut c);
+        failed(&c);
+        let reason = &c.net_status.0;
+        assert!(reason.contains("Generated map"), "{reason}");
+        assert!(!reason.contains("this mod"), "{reason}");
+    }
+}
+
+#[test]
 fn a_long_room_diagnostic_is_readable_with_only_the_keyboard() {
     use crate::game::client::access_tests::key;
     let (mut client, _) = guest();
     client.resize((320, 240));
     let reason = format!(
-        "Cannot use this mod. {} - Rules 1 setup.jsonc: unknown ID {}",
+        "Cannot use the shared files. {} - Rules 1 setup.jsonc: unknown ID {}",
         "W".repeat(32),
         "Q".repeat(87)
     );
