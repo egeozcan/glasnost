@@ -211,6 +211,27 @@ fn a_long_rules_id_leaves_the_layer_and_the_reason_on_screen() {
 }
 
 #[test]
+fn wrapping_a_multiword_filename_preserves_the_rules_error() {
+    let mut c = base();
+    let path = "BlueFactionBalanceAndEconomyForWeekends 2026.jsonc";
+    let manifest = json!({"schema":1,"name":"Balance","rules":[path]});
+    let patch = br#"{"schema":1,"mode":"patch","sim":{"infantry":{"unknown-infantry-of-the-northern-republic":{"cost":42}}}}"#;
+    c.select_mod(chosen(&[
+        ("mod.json", manifest.to_string().as_bytes()),
+        (path, patch),
+    ]));
+    finish(&mut c);
+    for size in [(320, 480), (320, 240)] {
+        c.resize(size);
+        let text = c.frame().0.texts().join(" ");
+        assert!(
+            text.contains("Rules 1") && text.contains("unknown ID"),
+            "{size:?} {text}"
+        );
+    }
+}
+
+#[test]
 fn rejected_or_superseded_changes_keep_one_consistent_install() {
     let mut c = base();
     let hash = c.install.as_ref().unwrap().rules_hash.clone();

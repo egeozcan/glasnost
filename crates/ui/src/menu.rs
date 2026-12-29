@@ -157,9 +157,9 @@ pub fn view_safe(
     }
     // Keep the diagnostic visible even when a long local filename takes
     // up the first line. Four lines fit below Quit at the minimum size.
-    let lines = font::wrap(status, w - 2);
-    let count = lines.len().min(4) as i32;
-    for (i, line) in lines.iter().take(4).enumerate() {
+    let lines = status_lines(status, w - 2, 4);
+    let count = lines.len() as i32;
+    for (i, line) in lines.iter().enumerate() {
         d.text_centred(
             Rect::new(0, h - 30 - 14 * (count - 1 - i as i32), w, 14),
             line,
@@ -167,6 +167,20 @@ pub fn view_safe(
         );
     }
     (d, t)
+}
+
+// File names and IDs can wrap across several lines. Keep the action and
+// the cause at opposite ends of a long diagnostic, marking any omission.
+fn status_lines(status: &str, width: i32, room: i32) -> Vec<String> {
+    let limit = room.clamp(1, 6) as usize;
+    let mut lines = font::wrap(status, width);
+    if lines.len() > limit {
+        let head = limit.div_ceil(2);
+        lines.drain(head..lines.len() - limit / 2);
+        let last = &mut lines[head - 1];
+        *last = font::fit(&format!("{last} ..."), width);
+    }
+    lines
 }
 
 fn view_compact(
@@ -232,9 +246,8 @@ fn view_compact(
     let cols = if portrait { 1 } else { 2 };
     let rows = buttons.len().div_ceil(cols) as i32;
     let min_buttons = rows * 36 + (rows - 1) * gap + 12;
-    let mut status_lines = font::wrap(status, disc_w);
     let room = (inner.bottom() - top - min_buttons - 8) / 13;
-    status_lines.truncate(room.clamp(1, 4) as usize);
+    let status_lines = status_lines(status, disc_w, room);
     let status_h = (status_lines.len().max(1) as i32) * 13 + 8;
     let status_top = inner.bottom() - status_h;
     let avail_h = (status_top - top - 12).max(40);

@@ -71,7 +71,7 @@ A model replaces the entire body. It turns as one piece through the game's 32 he
 
 For an installed art folder, search for `glasnost-art` in the desktop log or the browser console. The map viewer also lists import warnings. An entry number, target or file and a short reason identify a skipped replacement. The first 24 entry failures are reported individually. A damaged JSON document, unsupported version or oversized manifest disables the optional pack. A missing, ambiguous, unsupported or oversized asset skips its mapping. If a model has no visible pixels or exceeds the drawing budget at a heading, the original drawing is used there. Failures are cached for the scene.
 
-For a [mod ZIP](game/mod-packages.md), check the menu when you load it and again after you play. The game checks declarations and primary files on selection. A missing sidecar, bad model or unresolved target can still skip an entry at match load. The first such warning appears on return to the menu. The game keeps these package warnings out of the log.
+For a [mod ZIP](game/mod-packages.md), check the menu when you load it and again after you play. The game checks declarations and primary files on selection. A missing sidecar, bad model or unresolved target can still skip an entry at match load. The first import warning appears on return to the menu. Import warnings stay out of the log. If an icon fails to register or a replacement cannot be drawn during play, the renderer also logs the entry number or icon identifier and a short reason.
 
 | Resource | Limit |
 | --- | --- |
