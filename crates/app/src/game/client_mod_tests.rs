@@ -190,6 +190,27 @@ fn menu_keyboard_cancel_threaded_zip_repeated_play_and_restore() {
 }
 
 #[test]
+fn a_long_rules_id_leaves_the_layer_and_the_reason_on_screen() {
+    let mut c = base();
+    let id = format!("Ghost{}", "X".repeat(195));
+    let invalid = json!({"schema":1,"mode":"patch","sim":{"infantry":{(id):{"cost":42}}}});
+    c.select_mod(chosen(&[
+        ("mod.json", RULE_MANIFEST),
+        ("setup.jsonc", invalid.to_string().as_bytes()),
+    ]));
+    finish(&mut c);
+    assert!(c.active_mod().is_none() && c.offer_mod());
+    for size in [(640, 480), (393, 852), (852, 393)] {
+        c.resize(size);
+        let text = c.frame().0.texts().join(" ");
+        assert!(
+            text.contains("Rules 1 setup.jsonc") && text.contains("unknown ID"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn rejected_or_superseded_changes_keep_one_consistent_install() {
     let mut c = base();
     let hash = c.install.as_ref().unwrap().rules_hash.clone();
@@ -233,6 +254,42 @@ fn rejected_or_superseded_changes_keep_one_consistent_install() {
     finish(&mut c);
     assert!(c.active_mod().is_none() && c.rule_files.is_empty());
     assert_eq!(c.install.as_ref().unwrap().rules_hash, hash);
+}
+
+#[test]
+fn failed_removal_keeps_the_mod_playable_until_a_successful_retry() {
+    let mut c = base();
+    let base_hash = c.install.as_ref().unwrap().rules_hash.clone();
+    c.select_mod(chosen(&[
+        ("mod.json", RULE_MANIFEST),
+        ("setup.jsonc", SETUP),
+    ]));
+    finish(&mut c);
+    let mod_hash = c.install.as_ref().unwrap().rules_hash.clone();
+    assert_ne!(base_hash, mod_hash);
+
+    click_mod(&mut c);
+    // Simulate an unreadable installation on the loader's private mount.
+    let Some(Job::Mod { vfs, .. }) = &mut c.job else {
+        panic!("no removal")
+    };
+    *vfs = Vfs::default();
+    finish(&mut c);
+    assert!(c.status.contains("Could not remove mod"), "{}", c.status);
+    assert_eq!(c.active_mod().unwrap().name(), "Dawn");
+    assert_eq!(c.install.as_ref().unwrap().rules_hash, mod_hash);
+    c.menu_press(MenuHit::Skirmish);
+    start(&mut c);
+    assert_eq!(
+        c.session.as_ref().unwrap().play.game.world.houses[0].credits,
+        13500
+    );
+    leave(&mut c);
+
+    click_mod(&mut c);
+    finish(&mut c);
+    assert!(c.active_mod().is_none() && c.rule_files.is_empty());
+    assert_eq!(c.install.as_ref().unwrap().rules_hash, base_hash);
 }
 
 #[test]
@@ -467,6 +524,15 @@ fn compact_picker_opens_at_the_selected_mod_map_after_a_long_installed_list() {
             let _ = c.frame();
             assert!(c.setup_targets.rect_of(&SetupHit::PickMap(29)).is_some());
             c.setup_press(SetupHit::Map(-1));
+            let _ = c.frame();
+            // Rotate the phone with the list still open.
+            c.resize((size.1, size.0));
+            let _ = c.frame();
+            let r = c
+                .setup_targets
+                .rect_of(&SetupHit::PickMap(28))
+                .expect("selection after rotation");
+            assert_eq!(c.setup_targets.hit(r.centre()), Some(SetupHit::PickMap(28)));
         }
         c.setup_press(SetupHit::MapsDone);
     }
@@ -545,6 +611,45 @@ fn maps_and_designs_keep_independent_slots_and_temporary_search() {
     assert_eq!(c.map_list.entries().len(), 1);
     assert_eq!(c.previews.kept(), 0);
     assert!(c.generation.selected.is_none());
+}
+
+#[test]
+fn mod_countries_do_not_change_the_map_pack_or_builtin_design_order() {
+    use glasnost_mapgen::{Pack, generators};
+
+    let mut c = base();
+    let countries = |c: &Client| Pack::from_countries(&c.install.as_ref().unwrap().setup.countries);
+    assert_eq!(countries(&c), Pack::Yuri);
+    // spec: S-0412 claim 15. Add three playable countries with the names
+    // used to recognise the Free Pack, leaving the actual terrain alone.
+    let patch = br#"{"schema":1,"mode":"patch","sim":{"countries":{
+        "Averne":{"$copy":"East"},"Dravik":{"$copy":"East"},"Lithe":{"$copy":"West"}
+    }}}"#;
+    let manifest = br#"{"schema":1,"name":"Dawn","rules":["setup.jsonc"],
+        "generators":[{"name":"Reef","file":"reef.lua"}]}"#;
+    let script = concat!(
+        "if map.pack ~= 'yr' then return end\n",
+        include_str!("../../examples/signal_reach/content/crosscurrent.lua")
+    );
+    enter(
+        &mut c,
+        chosen(&[
+            ("mod.json", manifest),
+            ("setup.jsonc", patch),
+            ("reef.lua", script.as_bytes()),
+        ]),
+    );
+    assert_eq!(countries(&c), Pack::Free);
+    c.setup_press(SetupHit::OpenMaps);
+    press(&mut c, GenHit::Open);
+    assert!(c.generation.draft.is_some(), "{:?}", c.frame().0.texts());
+    press(&mut c, GenHit::Design(1));
+    assert!(
+        c.frame()
+            .0
+            .texts()
+            .contains(&generators(Pack::Yuri)[0].name)
+    );
 }
 
 #[test]

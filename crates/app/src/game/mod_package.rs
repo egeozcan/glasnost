@@ -140,11 +140,17 @@ fn text(files: &mut Files, path: &str, extension: &str) -> Result<String, String
 
 /// Keep the menu diagnostic short and single-line even for parser errors.
 pub(super) fn diagnostic(message: &str) -> String {
-    message
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(200)
-        .collect()
+    let clean = message.chars().filter(|c| !c.is_control());
+    if clean.clone().nth(200).is_none() {
+        return clean.collect();
+    }
+    // Rules diagnostics put the layer and location first and the reason
+    // after the ID. A single ID can be longer than the message budget.
+    let mut result: String = clean.clone().take(100).collect();
+    result.push_str("...");
+    let tail: Vec<_> = clean.rev().take(97).collect();
+    result.extend(tail.into_iter().rev());
+    result
 }
 
 impl ModPackage {

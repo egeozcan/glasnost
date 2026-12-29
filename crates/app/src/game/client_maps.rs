@@ -120,7 +120,7 @@ impl Client {
     /// Packaged maps can follow the entire installed catalogue. Use the
     /// filtered order and the actual compact row height, including when a
     /// keyboard selection follows a partial touch scroll.
-    fn reveal_picker_selection(&mut self) {
+    pub(super) fn reveal_picker_selection(&mut self) {
         let size = self.ui_size();
         if !self.picker_scrolls() || !glasnost_ui::geom::is_compact(size) {
             return;

@@ -1556,10 +1556,16 @@ impl Client {
 
     fn resize_view(&mut self, size: (i32, i32)) {
         let size = (size.0.max(64), size.1.max(64));
-        if self.cameo_press.is_some() && self.size != size {
+        let resized = self.size != size;
+        if self.cameo_press.is_some() && resized {
             self.cancel_game_gesture();
         }
         self.size = size;
+        if resized && self.picker_scrolls() {
+            // A rotation can change both row height and visible row count.
+            self.reset_scroll();
+            self.reveal_picker_selection();
+        }
         self.check_keyboard_gesture();
         let scale = self.ui_scale();
         if let Some(s) = self.session.as_mut() {
