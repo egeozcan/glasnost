@@ -59,26 +59,34 @@ impl ModMenu<'_> {
         buttons
     }
 
-    fn badge(self, d: &mut DrawList, area: Rect, top: i32, pad: i32) -> i32 {
+    fn badge(self, d: &mut DrawList, area: Rect, top: i32, dense: bool) -> i32 {
         let Self::Active { name, summary } = self else {
             return top;
         };
         let w = (area.w - 8).clamp(1, 352);
-        let title = format!("Active  /  {name}");
+        let mut title = format!("Active  /  {name}");
+        if font::text_width(&title) > w - 8 {
+            title = format!("On  /  {name}");
+        }
         // Try shorter separators first. On a particularly narrow screen
         // give the badge another line instead of dropping a content kind.
         let compact = (font::text_width(summary) > w - 8).then(|| summary.replace(" / ", ", "));
         let title = font::lines_small(&title, w - 4);
         let kinds = font::lines_small(compact.as_deref().unwrap_or(summary), w - 4);
-        let height = 13 * (title.len() + kinds.len()) as i32 + 2 * pad;
+        let (pitch, pad) = if dense {
+            (font::LINE_HEIGHT, 0)
+        } else {
+            (13, 3)
+        };
+        let height = pitch * (title.len() + kinds.len()) as i32 + 2 * pad;
         let r = Rect::new(area.x + (area.w - w) / 2, top, w, height);
         d.fill(r, colour::PANEL);
         d.fill(Rect::new(r.x, top, 2, r.h), colour::GOOD);
         let mut y = top + pad;
         for (lines, ink) in [(title, colour::GOOD), (kinds, colour::TEXT)] {
             for line in lines {
-                d.text_centred(Rect::new(r.x, y, w, 13), line, ink);
-                y += 13;
+                d.text_centred(Rect::new(r.x, y, w, pitch), line, ink);
+                y += pitch;
             }
         }
         r.bottom()
@@ -154,7 +162,7 @@ pub fn view_safe(
     let x = (w - bw) / 2;
     let mut y = h / 2 - 40;
     let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
-    package.badge(&mut d, band, y - 44, 3);
+    package.badge(&mut d, band, y - 44, false);
     for (hit, label, enabled) in package.buttons(ready, can_quit) {
         let r = Rect::new(x, y, bw, 24);
         widget::button(&mut d, r, label, hot(r), enabled);
@@ -257,7 +265,15 @@ fn view_compact(
     }
 
     let disc_w = (inner.w - 24).max(80);
-    let disc_lines = font::wrap(DISCLAIMER, disc_w);
+    // When the title band is gone, leave a full line for the disclaimer
+    // and up to three for the badge before shrinking any buttons.
+    let disclaimer = if band.h == 0 && font::text_width(DISCLAIMER) > disc_w {
+        "No publisher affiliation or endorsement."
+    } else {
+        DISCLAIMER
+    };
+    let disc_lines = font::wrap(disclaimer, disc_w);
+    let pitch = if dense { font::LINE_HEIGHT } else { 13 };
     let mut disc_y = band.bottom()
         + if dense {
             0
@@ -268,16 +284,16 @@ fn view_compact(
         };
     for line in &disc_lines {
         d.text_centred(
-            Rect::new(inner.x + 12, disc_y, disc_w, 12),
+            Rect::new(inner.x + 12, disc_y, disc_w, pitch),
             line,
             colour::DIM,
         );
-        disc_y += if dense { 12 } else { 13 };
+        disc_y += pitch;
     }
 
     let buttons = package.buttons(ready, can_quit);
     let header = disc_y + if dense { 0 } else { 4 };
-    let top = package.badge(&mut d, inner, header, if dense { 0 } else { 3 });
+    let top = package.badge(&mut d, inner, header, dense);
     let gap = if short { 4 } else { 10 };
     let cols = if portrait {
         1
@@ -410,6 +426,8 @@ mod tests {
 
     #[test]
     fn all_active_content_kinds_fit_the_badge_on_an_inset_phone() {
+        let name = "W".repeat(32);
+        let summary = "Rules / Gameplay Lua / Lua AI / Maps / Generators / Art";
         for side in [12, 24, 40] {
             let safe = SafeArea {
                 left: side,
@@ -417,15 +435,29 @@ mod tests {
                 top: 21,
                 bottom: 32,
             };
-            let summary = "Rules / Gameplay Lua / Lua AI / Maps / Generators / Art";
-            let package = ModMenu::Active {
-                name: "2 mods",
-                summary,
-            };
-            let (draw, _) = view_safe((320, 480), safe, "", true, true, None, package);
-            let copy = draw.texts().join(" ");
-            for part in summary.split(" / ") {
-                assert!(copy.contains(part), "{part} missing in {copy}");
+            for size in [(320, 480), (320, 208)] {
+                for title in ["2 mods", &name] {
+                    let package = ModMenu::Active {
+                        name: title,
+                        summary,
+                    };
+                    let (draw, targets) = view_safe(size, safe, "Ready", true, true, None, package);
+                    let copy = draw.texts().join(" ");
+                    for part in summary.split(" / ").chain([
+                        title,
+                        "Mods",
+                        "Multiplayer",
+                        "Game folder",
+                        "Ready",
+                    ]) {
+                        assert!(copy.contains(part), "{part} missing in {copy}");
+                    }
+                    let area = safe.inset_rect(Rect::new(0, 0, size.0, size.1));
+                    for (rect, hit) in &targets.list {
+                        assert_eq!(*rect, rect.intersect(&area), "{hit:?}");
+                        assert!(rect.h >= 44, "{size:?} {side} {hit:?} {rect:?} {copy}");
+                    }
+                }
             }
         }
     }
