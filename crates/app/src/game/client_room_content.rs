@@ -702,21 +702,35 @@ impl Client {
         else {
             unreachable!()
         };
-        let staged = menu.and_then(|m| Shared::new(offer, package, layout).map(|s| (m, s)));
-        match staged {
-            Ok((i, s)) => {
-                let mut blind = i.setup.clone();
-                blind.colours = install::colour_blind_swatches();
-                n.sharing.rules = Some(Box::new(Rules {
-                    setup: i.setup,
-                    blind,
-                    names: i.names,
-                    hash: i.rules_hash,
-                }));
-                n.refresh(code, s, self.clock.max(0) as u64);
+        let shared = match Shared::new(offer, package, layout) {
+            Ok(s) => s,
+            Err(why) => {
+                // A failed ZIP parse returned no package. Keep its diagnostic.
+                let why = menu.err().unwrap_or(why);
+                return self.content_error(format!("Cannot use this mod. {why}"));
             }
-            Err(why) => self.content_error(format!("Cannot use this mod. {why}")),
-        }
+        };
+        let i = match menu {
+            Ok(i) => i,
+            Err(why) if matches!(n.intent, Intent::Rejoin(_)) => {
+                // The verified patch may reference a unit missing from this
+                // install. Keep the files for the ticket, never the failed rules.
+                self.rejoin_content = Some(shared);
+                return self.content_error(format!(
+                    "Restore the original game folder and reconnect. {why}"
+                ));
+            }
+            Err(why) => return self.content_error(format!("Cannot use this mod. {why}")),
+        };
+        let mut blind = i.setup.clone();
+        blind.colours = install::colour_blind_swatches();
+        n.sharing.rules = Some(Box::new(Rules {
+            setup: i.setup,
+            blind,
+            names: i.names,
+            hash: i.rules_hash,
+        }));
+        n.refresh(code, shared, self.clock.max(0) as u64);
     }
 
     pub(in crate::game::client) fn prepare_room_game(

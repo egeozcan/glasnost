@@ -41,7 +41,10 @@ fn example() -> Vec<u8> {
         ),
         (
             "patch.jsonc",
-            br#"{"schema":1,"mode":"patch","sim":{"weapons":{"Flare":{"$new":true,"damage":47}}}}"#,
+            br#"{"schema":1,"mode":"patch","sim":{
+                "vehicles":{"Cart":{"cost":101}},
+                "weapons":{"Flare":{"$new":true,"damage":47}}
+            }}"#,
         ),
         ("bot.lua", b"memory.decisions = (memory.decisions or 0) + 1"),
         ("effect.lua", b"unit.set_health(game.units[1], 40)"),
@@ -262,6 +265,17 @@ fn a_new_guest_plays_the_generated_layout_with_mod_ai_and_gameplay_then_serves_a
 
 #[test]
 fn correcting_the_install_after_a_cold_reconnect_keeps_the_ticket_and_zip() {
+    // The ZIP loads on this base, but its patch leaves different unit rules.
+    retry_with_original_folder(&BASE.replace("Strength=50", "Strength=51"), "Rules differ");
+}
+
+#[test]
+fn a_missing_unit_in_the_patch_base_does_not_cost_another_download() {
+    // The ZIP is intact, but the patch references a unit missing from this base.
+    retry_with_original_folder(&BASE.replace("Cart", "Wagon"), "unknown ID");
+}
+
+fn retry_with_original_folder(other: &str, expected: &str) {
     let (_rt, relay) = relay(329);
     let clock = Clock::new();
     let mut a = player(&relay, "Ann", Some(&example()));
@@ -276,11 +290,8 @@ fn correcting_the_install_after_a_cold_reconnect_keeps_the_ticket_and_zip() {
         notice(c[0], |s| s.starts_with("Bea left the game"))
     });
 
-    // The ZIP loads on this base, but its patch leaves different unit rules.
     let mut b = player(&relay, "Bea", None);
-    b.mount(files_with_rules(
-        &BASE.replace("Strength=50", "Strength=51"),
-    ));
+    b.mount(files_with_rules(other));
     finish(&mut b);
     b.settings.rejoin = Some(saved.clone());
     press_menu(&mut b, MenuHit::Multiplayer);
@@ -295,8 +306,9 @@ fn correcting_the_install_after_a_cold_reconnect_keeps_the_ticket_and_zip() {
         "{:?}",
         b.net_status
     );
-    assert!(b.rejoin_content.is_some());
-    assert!(b.net_status.0.contains("game folder"));
+    assert!(b.net_status.0.contains(expected), "{:?}", b.net_status);
+    assert!(b.rejoin_content.is_some(), "{:?}", b.net_status);
+    assert!(b.net_status.0.contains("game folder"), "{:?}", b.net_status);
 
     press_net(&mut b, NetHit::Back);
     b.mount(files_with_rules(BASE));

@@ -740,6 +740,39 @@ fn a_surrender_during_the_download_removes_the_reconnect_option() {
 }
 
 #[test]
+fn reconnect_does_not_cache_a_broken_or_mislabelled_zip() {
+    // Even when the bytes match the ticket, both ZIP parsing and the
+    // comparison of declared scripts have to succeed before a retry.
+    let (_, zip) = example(); // Contains a Lua opponent.
+    for bytes in [b"invalid".to_vec(), zip] {
+        let o = Offer::new("Dawn", Scripts::default(), &bytes, &[]).unwrap();
+        let mut c = mounted_guest();
+        let mut saved = rejoin_entry(1);
+        saved.content = Some(o.id);
+        c.settings.rejoin = Some(saved);
+        c.net_menu(NetHit::Reconnect);
+        let w = last_wire();
+        take_sent(&w);
+        let mut playing = ready_room(&["A", "B"]).0.info();
+        playing.offer = Some(o.clone());
+        playing.playing = true;
+        tell(&w, &FromRelay::Info(playing));
+        c.update(100);
+        assert!(matches!(
+            take_sent(&w).0.as_slice(),
+            [ToRelay::Fetch { .. }]
+        ));
+        tell(&w, &chunk(&o, bytes));
+        c.update(200);
+        let done = pollster::block_on(run_job(c.job.take().unwrap()));
+        c.done(done);
+        failed(&c);
+        assert!(take_sent(&w).0.is_empty());
+        assert!(c.rejoin_content.is_none());
+    }
+}
+
+#[test]
 fn retrying_a_busy_rejoin_reuses_the_verified_download() {
     use glasnost_net::lobby::Refusal;
 
