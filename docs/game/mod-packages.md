@@ -1,13 +1,13 @@
 # Load a mod package
 
-A Glasnost mod is one local ZIP. It can change just one thing, such as the computer opponent, or bring its own rules, maps, map generators and art together. You still need the [Free Pack](../free-pack.md) or a compatible installation of Yuri’s Revenge. Ask the author which game and version they used.
+A Glasnost mod is one local ZIP. It can change just one thing, such as the computer opponent, or bring its own rules, gameplay scripts, opponents, maps, generators and art together. You still need the [Free Pack](../free-pack.md) or a compatible installation of Yuri’s Revenge. Ask the author which game and version they used.
 
-[Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [Author guide](mod-authoring.md) · [Agent instructions](mods-for-agents.md) · [Manifest schema](../../data/schema/mod.schema.json)
+[Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [Second Wind ZIP](../../site/mods/Second-Wind.zip?raw=1) · [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [Author guide](mod-authoring.md) · [Agent instructions](mods-for-agents.md) · [Manifest schema](../../data/schema/mod.schema.json)
 
 1. Open the game on [desktop](../../README.md#play-on-your-desktop) or [web](../../README.md#play-in-your-browser). Wait for the Free Pack or choose your own **Game folder**.
 2. Select **Load mod** on the main menu and choose the ZIP. Leave it zipped. Check the **Active mod** name and the types of content underneath it.
-3. Choose **Skirmish**. If the mod includes maps, the first is selected. If it has an opponent, the first computer starts on **Lua**. Choose **Start game** or adjust the setup as usual.
-4. After playing, return to the menu to play again or **Remove mod**. Removing the mod restores the original rules, maps, graphics and saved map filters. Now you can load a different ZIP.
+3. Choose **Skirmish**. If the mod includes maps, the first is selected. If it has an opponent, the first computer starts on **Lua**. **Gameplay Lua** runs automatically in local regular matches, including Watch, with any opponent. Choose **Start game** or adjust the setup as usual.
+4. After playing, return to the menu to play again or **Remove mod**. Removing the mod restores the original rules, maps, graphics and saved map filters. No gameplay scripts carry over. Now you can load a different ZIP.
 
 The game reads the selection once, on your device. It never unpacks files into your game folder or uploads the ZIP. Reloading the page, quitting, or successfully loading another game folder clears the mod. Loading or removing a mod resets skirmish setup and the generated map. Canceling the picker or choosing a broken package keeps the current game available.
 
@@ -16,6 +16,14 @@ The game reads the selection once, on your device. It never unpacks files into y
 Choose **Frost** for yourself and **Ember** for the computer. Leave **Mod Narrows** selected and choose **Start game**. Each army gets four vehicles. Frost’s Rimes have the reach and speed to keep moving, while Ember’s Kilns have the advantage at close range. The Charge opponent uses the public start markers and visible contacts.
 
 The [source](../../crates/app/examples/frost_and_ember/) contains a complete replacement with two countries, two sides, new units and weapons, a Lua opponent and the script that produced the fixed map. Use the [author guide](mod-authoring.md#build-the-tools-and-the-demos) to reproduce the ZIP, [change the starting army](mod-authoring.md#your-first-edit) or [add a third country](mod-authoring.md#add-a-third-country-and-army).
+
+## Play Second Wind
+
+[Download Second Wind](../../site/mods/Second-Wind.zip?raw=1) and choose **Load mod** with the Free Pack ready. Look for **Gameplay Lua** on the menu. Start **Frost** against **Ember** on **Mod Narrows**. For a hands-off match, switch **You** to **AI**, choose **Lua** for both computers and select **Watch game**.
+
+The opening message explains the ability. The first time a vehicle survives a hit below half health, it regains a quarter of its maximum HP and hits 50% harder. The bonus ends on the first 15-tick timer pulse at least 90 ticks later. A vehicle gets one activation per match. The [gameplay script](../../crates/app/examples/second_wind/content/wind.lua) controls the ability for both sides. The [Charge opponent](../../crates/app/examples/frost_and_ember/content/charge.lua) independently orders its own vehicles.
+
+To [build and check this ZIP](../../crates/app/examples/second_wind/), use the same commands as for Frost and Ember with the `second_wind` example. See the [gameplay API](../dev/lua-gameplay.md) for a two-file mod without an opponent or a custom map.
 
 ## Play Signal Reach
 
@@ -67,6 +75,7 @@ To use an individual component, keep just its line alongside `schema` and `name`
 | Field | What to include | Where to try it |
 | --- | --- | --- |
 | `rules` | One or more [JSONC rules files](rules-files.md) in application order | Skirmish defaults, unit properties and production |
+| `scripts` | Up to four [gameplay Lua programs](../dev/lua-gameplay.md), for example `"scripts":[{"file":"wind.lua","events":["start","damaged","destroyed"],"every":15,"units":true}]` | Local regular skirmishes and Watch. Programs run in list order for all sides. |
 | `ai` | One [Lua opponent](../dev/lua-ai.md), such as `lookout.lua` | Choose **Lua** on any computer row. Each seat has private memory. |
 | `generators` | Named [Lua map designs](../dev/lua-mapgen.md), such as `crosscurrent.lua` | **Choose map → Generate map** opens on your first design. Cycle designs with the arrows. |
 | `maps` | Named skirmish layouts, such as `maps/breakwater.map` from the example ZIP | **Choose map** lists each with a **Mod** prefix alongside installed maps and the last accepted generated map. |
@@ -86,9 +95,9 @@ zip -X ../My-Reach.zip mod.json rules/setup.jsonc rules/lantern.jsonc lookout.lu
 
 An invalid declaration or missing primary file stops the load. A missing sidecar, bad model or unknown target at match load skips that entry and falls back to game graphics. A model can also turn out to be invisible at a particular angle during play. When you return to the menu, the game shows one warning explaining any such fallback.
 
-**Scripts** compile at selection. They run in the existing integer Lua hosts with instruction and memory limits and no file or network access. A generator runs once per preview and can request 2–8 starts. An invalid recipe leaves the generator open to adjust the inputs or change design. A runtime fault in an opponent disables the affected seat’s program. Deathmatch uses its own tactics. Maps, replays and other players cannot choose scripts.
+**Scripts** compile at selection. They run in the existing integer Lua hosts with instruction and memory limits and no file or network access. A generator runs once per preview and can request 2–8 starts. An invalid recipe leaves the generator open to adjust the inputs or change design. A runtime fault in an opponent disables the affected seat’s program. A gameplay script runs once per matching event batch. Its `events` can include `start`, `entered`, `captured`, `damaged` and `destroyed`. A positive `every` adds a timer. Supply an interval or at least one event. Use `units: true` for a roster. A faulty batch is discarded and that script stops for the match. The message names its position in `scripts`. Deathmatch uses its own tactics. Maps, replays and other players cannot choose scripts.
 
-**Multiplayer** uses the installation’s map list and the bundled Lua strategy. Players choose their own local files. The room checks the ordered rule inputs, and the match checks the resolved rules and map. The same rules supplied separately can match. Package name, graphics and local scripts do not enter these checks. For saves and replays, keep the exact game, rules, map and any local Lua source used for that skirmish.
+**Multiplayer** uses the installation’s map list and the bundled Lua strategy. Gameplay scripts remain disabled in multiplayer, Deathmatch and the viewer. Players choose their own local files. The room checks the ordered rule inputs, and the match checks the resolved rules and map. The same rules supplied separately can match. Package name, graphics and local scripts do not enter these checks. For saves and replays, keep the exact game, rules, map and any local Lua source used for that skirmish.
 
 **Desktop startup** requires `--game --game-dir DIR` with a single `--mod FILE.zip`. Pick your map in Skirmish. Combining `--mod` with `--map`, the viewer, benchmarks, `--check-rules`, `--export-rules` or standalone `--rules`, `--lua-ai` or `--lua-map` is unsupported. Start without standalone rules or scripts to use **Load mod**. On Linux the chooser uses the desktop file portal.
 
@@ -97,7 +106,7 @@ An invalid declaration or missing primary file stops the load. A missing sidecar
 * Use Store or Deflate compression. The ZIP and its total expanded data are each limited to 64 MiB. Include at most 512 regular files and directory entries combined. Each file is limited to 16 MiB and `mod.json` to 64 KiB. Encryption and links are unsupported.
 * Paths are relative to the ZIP root, ASCII case-insensitive, up to 192 bytes and eight components separated by `/`. Each component is 1–128 characters with letters, digits, spaces, hyphens, underscores and dots. No leading or trailing spaces or dots. Avoid hidden system files. Duplicate paths, case collisions, file/folder conflicts and repeated declarations of the same input fail the load. Safe extra files such as a README count toward limits. They never enter game data lookup.
 * Use 1–32 ASCII characters for the mod name and 1–24 for each map or design title. Letters, digits, spaces and `_ - . ' ( )` are accepted. Trim the ends. Titles must be unique within each list, ignoring case.
-* Use at most 32 `.jsonc` files totaling 16 MiB, one `.lua` opponent, 16 `.lua` generators and 16 `.map` layouts. Each script is UTF-8 and at most 64 KiB. The [rules limits](rules-files.md) and [art limits](../art-packs.md) still apply. The art manifest allows 1–256 entries and 128 KiB. Recognized art files count toward the 32 MiB input budget with a maximum of 8 MiB each.
+* Use at most 32 `.jsonc` files totaling 16 MiB, one `.lua` opponent, four `.lua` gameplay scripts, 16 `.lua` generators and 16 `.map` layouts. Each script is UTF-8 and at most 64 KiB. The [rules limits](rules-files.md) and [art limits](../art-packs.md) still apply. The art manifest allows 1–256 entries and 128 KiB. Recognized art files count toward the 32 MiB input budget with a maximum of 8 MiB each.
 
 ### Extra skirmish maps
 
@@ -120,6 +129,7 @@ GLASNOST_FREE_PACK="$PWD/free-pack" GLASNOST_MODERN_PACK="$PWD/art-base" GLASNOS
 cargo xtask web --release
 node web-tests/mods.mjs --free-pack free-pack --mod signal-reach.zip --native mod-test.log
 node web-tests/mods.mjs --free-pack free-pack --duel --mod site/mods/Frost-and-Ember.zip --native mod-test.log
+node web-tests/mods.mjs --free-pack free-pack --gameplay --mod site/mods/Second-Wind.zip --native mod-test.log
 ```
 
-The test executable runs from the app crate, so the three environment variables use absolute paths. See [browser test setup](../web.md) for Chromium. After `cargo xtask site`, replace `--free-pack free-pack` with `--site` to check the hosted build. The browser test compares native map and game hashes at the start and after 16 ticks, removes the mod, reloads the same ZIP, then plays a base skirmish. Signal Reach also exercises a generated layout. The `--duel` run selects Frost and Ember on Narrows.
+The test executable runs from the app crate, so the three environment variables use absolute paths. See [browser test setup](../web.md) for Chromium. After `cargo xtask site`, replace `--free-pack free-pack` with `--site` to check the hosted build. The browser test compares native map and game hashes at the start and after 16 ticks, removes the mod, reloads the same ZIP, then plays a base skirmish. Signal Reach also exercises a generated layout. The `--duel` and `--gameplay` runs select Frost and Ember on Narrows. The latter also checks rejection of a ZIP with invalid gameplay Lua. The native Second Wind test follows a Watch match through combat and expiry.

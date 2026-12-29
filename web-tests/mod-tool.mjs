@@ -43,10 +43,22 @@ try {
   assert.equal(match.map, layout.map);
   assert.deepEqual(match.starting_units, [4, 4]);
   assert.equal(match.lua, true);
+  assert.equal(match.scripts, 0);
   assert.equal(match.seed, 193);
   assert.equal(match.ticks, 90);
   assert.match(match.start, /^[0-9a-f]{64}$/);
   assert.match(match.state, /^[0-9a-f]{64}$/);
+
+  const wind = run(["check", "dist/site/mods/Second-Wind.zip", base, "Frost", "Ember"]);
+  assert.equal(wind.name, "Second Wind");
+  assert.equal(wind.matches.length, 1);
+  const [scripted] = wind.matches;
+  assert.equal(scripted.map, match.map);
+  assert.equal(scripted.lua, true);
+  assert.equal(scripted.scripts, 1);
+  assert.equal(scripted.ticks, 90);
+  assert.notEqual(scripted.start, match.start);
+  assert.notEqual(scripted.state, match.state);
 
   fs.writeFileSync(out, "author edits");
   assert.match(run(recipe, 1).error, /new filename/);
@@ -59,4 +71,4 @@ const reach = run(["check", "dist/site/mods/Signal-Reach.zip", base]);
 assert.equal(reach.scope, "skirmish");
 assert.equal(reach.name, "Signal Reach");
 assert.deepEqual(reach.matches.map((m) => m.source), ["maps", "generators"]);
-console.log("Verified both mod reports, the Narrows layout and preservation of existing files.");
+console.log("Verified three mod reports, the Narrows layout and preservation of existing files.");

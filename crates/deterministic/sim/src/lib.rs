@@ -41,6 +41,7 @@ pub mod drive;
 pub mod econ;
 pub mod emitters;
 pub mod fall;
+pub mod gameplay;
 pub mod gas;
 pub mod gattling;
 pub mod hover;

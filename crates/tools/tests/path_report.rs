@@ -139,6 +139,22 @@ fn played() -> (Play, Bundle) {
 }
 
 #[test]
+fn a_gameplay_report_explains_the_missing_programs_before_map_lookup() {
+    let mut game = start().game.into_inner();
+    let program =
+        glasnost_ai::gameplay::Program::compile("memory.n = 1", &["start"], None, false).unwrap();
+    game.set_gameplay_scripts(&[program]).unwrap();
+    let mut p = Play::new(game, None);
+    step(&mut p, 60);
+    let mut b = p.capture.bundle(&p.game, false, Look::default()).unwrap();
+    // Neither the packaged map nor the patched rules are in an installation.
+    b.rules_hash = "from-a-mod".into();
+    b.map_hash = "packaged-map".into();
+    let error = path_report::inputs_for(&b, None).err().unwrap();
+    assert!(error.0.contains("gameplay scripts"), "{error}");
+}
+
+#[test]
 fn local_lua_path_report_requires_the_explicit_matching_file() {
     use glasnost_ai::lua::{self, Program};
     use glasnost_sim::world::AiSeat;

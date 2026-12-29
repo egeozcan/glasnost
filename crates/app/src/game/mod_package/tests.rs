@@ -41,6 +41,7 @@ const ART: &[u8] = br#"{"version":1,"entries":[{"model":"BEAM","file":"beam.obj"
 fn one_snapshot_preserves_order_and_ignores_undeclared_members() {
     let manifest = json!({
         "schema":1, "name":"Signal Reach", "ai":"ai/first.lua",
+        "scripts":[{"file":"game.lua","events":["start"]}],
         "rules":["base/patch.jsonc", "extra/patch.jsonc"],
         "generators":[{"name":"Two","file":"b.lua"},{"name":"One","file":"a.lua"}],
         "maps":[{"name":"Pearl","file":"c.map"}],
@@ -54,6 +55,7 @@ fn one_snapshot_preserves_order_and_ignores_undeclared_members() {
         ("base/patch.jsonc", RULE),
         ("AI/", b""),
         ("ai/FIRST.lua", SIMPLE),
+        ("game.lua", b"memory.started = true"),
         ("GLASNOST-ART/PACK.json", ART),
         ("glasnost-art/Beam.OBJ", b"v 0 0 0"),
         ("a.lua", b"map.require_version(1)"),
@@ -64,6 +66,11 @@ fn one_snapshot_preserves_order_and_ignores_undeclared_members() {
     ]);
     let m = ModPackage::parse(&bytes).unwrap();
     assert_eq!(m.name(), "Signal Reach");
+    assert_eq!(m.scripts.len(), 1);
+    assert_eq!(
+        m.summary,
+        "Rules / Gameplay Lua / Lua AI / Maps / Generators / Art"
+    );
     let mut standalone = RuleFiles::default();
     for file in [RULE, second] {
         standalone
@@ -443,4 +450,86 @@ fn layouts_exclude_rules_ambiguous_entries_and_unusable_starts() {
     }
     valid.terrain.as_mut().unwrap()[..ISO_TILE_LEN].fill(0);
     assert!(!check(valid.text()));
+}
+
+#[test]
+fn gameplay_only_packages_compile_declared_scripts_without_running_them() {
+    let manifest = br#"{"schema":1,"name":"Rain","scripts":[
+        {"file":"first.lua","events":["start","entered","captured","damaged","destroyed"],"units":true},
+        {"file":"second.lua","every":1}]}"#;
+    let m = ModPackage::parse(&zip(&[
+        ("mod.json", manifest),
+        ("FIRST.LUA", b"missing()"),
+        ("second.lua", b"while true do end"),
+        ("ignored.lua", b"@"),
+    ]))
+    .unwrap();
+    assert_eq!(m.summary, "Gameplay Lua");
+    assert_eq!(m.scripts.len(), 2);
+    assert!(m.ai.is_none());
+    for (source, reason) in [
+        (b"\nlocal x = 1/2".as_slice(), "Lua line 2"),
+        (&[0xff], "UTF-8"),
+        (&vec![b' '; 65537], "65536"),
+    ] {
+        let why = error(&[
+            ("mod.json", manifest),
+            ("first.lua", SIMPLE),
+            ("second.lua", source),
+        ]);
+        assert!(
+            why.contains("Script 2") && why.contains("second.lua") && why.contains(reason),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn gameplay_options_are_typed_and_members_cannot_be_shared() {
+    for scripts in [
+        r#"null"#,
+        r#"[]"#,
+        r#"["a.lua"]"#,
+        r#"[["a.lua",["start"]]]"#,
+        r#"[{"file":"a.lua"}]"#,
+        r#"[{"file":"a.lua","events":[]}]"#,
+        r#"[{"file":"a.lua","events":["timer"]}]"#,
+        r#"[{"file":"a.lua","events":["start","start"]}]"#,
+        r#"[{"file":"a.lua","every":0}]"#,
+        r#"[{"file":"a.lua","every":1000001}]"#,
+        r#"[{"file":"a.lua","every":1.5}]"#,
+        r#"[{"file":"a.lua","every":null,"events":["entered"]}]"#,
+        r#"[{"file":"a.lua","every":12,"events":null}]"#,
+        r#"[{"file":"a.lua","every":1,"units":1}]"#,
+        r#"[{"file":"a.lua","every":1,"every":2}]"#,
+        r#"[{"file":"a.lua","every":1,"extra":false}]"#,
+        r#"[{"file":"../a.lua","every":1}]"#,
+        r#"[{"file":"a.jsonc","every":1}]"#,
+        r#"[{"file":"a.lua","every":1},{"file":"A.lua","every":2}]"#,
+    ] {
+        let manifest = format!(r#"{{"schema":1,"name":"Rain","scripts":{scripts}}}"#);
+        error(&[
+            ("mod.json", manifest.as_bytes()),
+            ("a.lua", SIMPLE),
+            ("a.jsonc", SIMPLE),
+        ]);
+    }
+    let script = json!({"file":"A.lua","every":3});
+    let too_many = json!({"schema":1,"name":"Rain","scripts":vec![script.clone(); 5]});
+    assert!(error(&[("mod.json", too_many.to_string().as_bytes())]).contains("at most 4"));
+    for mut manifest in [
+        json!({"ai":"a.lua"}),
+        json!({"generators":[{"name":"Sky","file":"a.lua"}]}),
+    ] {
+        manifest["schema"] = json!(1);
+        manifest["name"] = json!("Rain");
+        manifest["scripts"] = json!([script]);
+        assert!(
+            error(&[
+                ("mod.json", manifest.to_string().as_bytes()),
+                ("a.lua", SIMPLE)
+            ])
+            .contains("already used")
+        );
+    }
 }

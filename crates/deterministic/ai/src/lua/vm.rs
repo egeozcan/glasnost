@@ -6,37 +6,16 @@ use std::fmt;
 
 use glasnost_map::{CellXY, Theater};
 use glasnost_sim::targeting::KeyCommand;
-use moonseed::{
-    CompiledChunk, Config, Journal, MemoryErrorPolicy, Runtime, StepOutcome, Table,
-    TerminationReason, Value,
-};
+use moonseed::{Runtime, Table, Value};
 use serde::{Deserialize, Serialize};
+
+use crate::lua_host::{Invocation, Memory, VmFault};
 
 use super::observation::{Label, Piece, Snapshot};
 use super::preview::Summary;
 use super::program::{PRELUDE, Program};
 
-const FUEL: u64 = 200_000; // nocite: design: own AI, work per decision
 pub(super) const REQUESTS: usize = 64; // nocite: design: own AI, host work per decision
-const FIELDS: usize = 64; // nocite: design: own AI, persistent state bound
-const TEXT: usize = 128; // nocite: design: own AI, byte limit per key or value
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Scalar {
-    Int(i64),
-    Bool(bool),
-    Text(String),
-}
-
-pub(super) type Memory = BTreeMap<String, Scalar>;
-
-/// Recheck the per-decision limits when memory comes from a saved game.
-pub(super) fn valid_memory(memory: &Memory) -> bool {
-    memory.len() <= FIELDS
-        && memory
-            .iter()
-            .all(|(k, v)| k.len() <= TEXT && !matches!(v, Scalar::Text(s) if s.len() > TEXT))
-}
 
 /// A failed decision. Its output is discarded and this seat stops thinking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,91 +78,22 @@ pub(super) fn decide(
     snapshot: &Snapshot,
     memory: &Memory,
 ) -> Result<(Vec<Intent>, Memory), Fault> {
-    // nocite: design: own AI, independent VM quotas per think, no libraries or host callbacks
-    let mut config = Config::default();
-    config.fuel_limit = Some(FUEL);
-    config.max_objects = 32_768; // nocite: design: own AI, per-decision Lua budget
-    config.max_stack_slots = 4096; // nocite: design: own AI, per-decision Lua budget
-    config.max_logical_heap = 8 * 1024 * 1024; // nocite: design: own AI, per-decision Lua budget
-    config.max_string_bytes = 16 * 1024; // nocite: design: own AI, per-decision Lua budget
-    let mut rt = Runtime::builder()
-        .config(config)
-        .memory_error_policy(MemoryErrorPolicy::Terminal)
-        .build()?;
-    let globals = rt.globals();
-    let queue = rt.create_table()?;
-    globals.raw_set(&mut rt, "_orders", queue.clone())?;
-    run(&mut rt, &PRELUDE)?;
-
-    let state = rt.create_table()?;
-    for (key, value) in memory {
-        match value {
-            Scalar::Int(n) => state.raw_set(&mut rt, key.as_str(), *n)?,
-            Scalar::Bool(b) => state.raw_set(&mut rt, key.as_str(), *b)?,
-            Scalar::Text(s) => state.raw_set(&mut rt, key.as_str(), s.as_str())?,
-        }
-    }
-    globals.raw_set(&mut rt, "memory", state.clone())?;
-    let handles = install(&mut rt, map, snapshot)?;
-    run(&mut rt, &program.chunk)?;
-    // Raw, non-recursive reads. No guest code runs after this point.
-    let saved: Table = globals
-        .raw_get(&mut rt, "memory")
-        .map_err(|_| Fault::State)?;
-    if saved.id() != state.id() {
-        return Err(Fault::State);
-    }
-    let intents = read_queue(&mut rt, &queue, &handles)?;
-    Ok((intents, read_memory(&mut rt, &state)?))
+    let mut vm = Invocation::new(&PRELUDE, "_orders", memory)?;
+    let handles = install(&mut vm.rt, map, snapshot)?;
+    vm.execute(&program.chunk, "strategy:")?;
+    let intents = read_queue(&mut vm.rt, &vm.queue, &handles)?;
+    Ok((intents, vm.memory()?))
 }
 
-fn run(rt: &mut Runtime, chunk: &CompiledChunk) -> Result<(), Fault> {
-    rt.load_main(chunk)?;
-    match rt.run(FUEL, &mut Journal::new()) {
-        Ok(StepOutcome::Completed) => Ok(()),
-        Ok(
-            StepOutcome::Paused(_) | StepOutcome::Terminated(TerminationReason::FuelLimitExceeded),
-        ) => Err(Fault::Fuel),
-        Ok(StepOutcome::Terminated(_)) => Err(Fault::Memory),
-        _ => {
-            // No guest-supplied values, strings or paths enter the diagnostic.
-            let line = rt
-                .lua_traceback()
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .and_then(|s| s.split_once("strategy:"))
-                .and_then(|(_, s)| s.split(':').next()?.parse().ok());
-            Err(Fault::Runtime(line))
+impl From<VmFault> for Fault {
+    fn from(error: VmFault) -> Self {
+        match error {
+            VmFault::Fuel => Self::Fuel,
+            VmFault::Memory => Self::Memory,
+            VmFault::State => Self::State,
+            VmFault::Runtime(line) => Self::Runtime(line),
         }
     }
-}
-
-fn read_memory(rt: &mut Runtime, state: &Table) -> Result<Memory, Fault> {
-    let mut memory = Memory::new();
-    let mut prev = None;
-    while let Some((key, value)) = state.next(rt, prev.as_ref())? {
-        if memory.len() >= FIELDS {
-            return Err(Fault::State);
-        }
-        let text = |v: &Value| {
-            let Value::String(s) = v else {
-                return Err(Fault::State);
-            };
-            let s = s.to_str(rt).map_err(|_| Fault::State)?;
-            if s.len() > TEXT {
-                return Err(Fault::State);
-            }
-            Ok(s.to_owned())
-        };
-        let v = match value {
-            Value::Integer(n) => Scalar::Int(n),
-            Value::Boolean(b) => Scalar::Bool(b),
-            Value::String(_) => Scalar::Text(text(&value)?),
-            _ => return Err(Fault::State),
-        };
-        memory.insert(text(&key)?, v);
-        prev = Some(key);
-    }
-    Ok(memory)
 }
 
 // Moonseed table identities are never reused. Even changing all the fields

@@ -6455,6 +6455,7 @@ fn placeholder(w: &glasnost_sim::world::World) -> glasnost_sim::world::World {
         census: None,
         after_turn_pass: false,
         trace: Default::default(),
+        gameplay_events: None,
         houses: Default::default(),
         objects: Default::default(),
         update: Default::default(),

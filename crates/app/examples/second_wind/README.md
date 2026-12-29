@@ -1,0 +1,18 @@
+# Second Wind
+
+[Download ZIP](../../../../site/mods/Second-Wind.zip?raw=1) · [Play](../../../../docs/game/mod-packages.md#play-second-wind) · [Gameplay Lua API](../../../../docs/dev/lua-gameplay.md)
+
+The first time a vehicle survives a hit below half health, it repairs a quarter of its maximum HP and gains 50% firepower. The boost lasts 90 to 104 simulation ticks. Both squads get the ability.
+
+Use the Free Pack and **Load mod → Skirmish**. Choose Frost against Ember on **Mod Narrows**. Keep the computer on **Lua** for the Charge opponent. To see the ability without giving orders, change **You** to **AI**, choose **Lua** for both rows and select **Watch game**. Look for the activation notice during the fight.
+
+Edit [wind.lua](content/wind.lua) for the ability and [mod.json](content/mod.json) for the subscriptions. The [builder](main.rs) reuses the [Frost and Ember sources](../frost_and_ember/) for the two squads, opponent and layout. The ZIP contains `mod.json`, `wind.lua`, `duel.jsonc`, `charge.lua` and `narrows.map` at the root.
+
+From the repository root with a [generated Free Pack](../../../../docs/game/mod-authoring.md#build-the-tools-and-the-demos), choose a new output filename and run
+
+```sh
+cargo run --locked -p glasnost-app --example second_wind -- target/free-pack target/Second-Wind.zip
+cargo run --locked -q -p glasnost-app --example mod_tool -- check target/Second-Wind.zip target/free-pack Frost Ember
+```
+
+Expect `scripts: 1` and `lua: true` in the sample. This checks the first 90 ticks. For a longer test, the native [Free Pack lane](../../src/game/client_mod_lane.rs) plays the checked-in download through combat and verifies the repair, bonus and expiry.

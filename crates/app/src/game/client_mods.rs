@@ -86,7 +86,11 @@ pub(super) fn ready(install: &Install, package: Option<&ModPackage>) -> String {
     let Some(m) = package else {
         return format!("Install ready: {}.", install.summary);
     };
-    let mut hint = String::from("Ready for Skirmish.");
+    let mut hint = if m.scripts.is_empty() {
+        String::from("Ready for Skirmish.")
+    } else {
+        String::from("Gameplay Lua runs automatically in local Skirmish with Deathmatch off.")
+    };
     if m.ai.is_some() {
         hint.push_str(" Choose Lua for the mod opponent.");
     }
@@ -100,6 +104,37 @@ pub(super) fn ready(install: &Install, package: Option<&ModPackage>) -> String {
 }
 
 impl Client {
+    // Called only for a local start, before the first tick. Refresh the
+    // report's opening checkpoint once, with all selected inputs bound.
+    pub(super) fn install_local_scripts(
+        &self,
+        session: &mut super::Session,
+    ) -> Result<(), glasnost_sim::save::SaveError> {
+        let game = &mut session.play.game;
+        if game.replay().setup.sandbox || glasnost_sim::deathmatch::active(&game.world) {
+            return Ok(());
+        }
+        let package = self.active_mod();
+        let ai = package
+            .and_then(|m| m.ai.as_ref())
+            .or(self.lua_ai.as_ref())
+            .filter(|_| {
+                game.seats()
+                    .iter()
+                    .any(|s| s.choice().script == glasnost_ai::lua::ID)
+            });
+        if let Some(program) = ai {
+            game.set_lua_program(program)?;
+        }
+        if let Some(m) = package.filter(|m| !m.scripts.is_empty()) {
+            game.set_gameplay_scripts(&m.scripts)?;
+        }
+        if ai.is_some() || game.gameplay_script_count() != 0 {
+            session.play.capture.refresh_start(game);
+        }
+        Ok(())
+    }
+
     /// The current local selection, including while a removal is in flight.
     pub fn active_mod(&self) -> Option<&ModPackage> {
         self.package.as_deref()

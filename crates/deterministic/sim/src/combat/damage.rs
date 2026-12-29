@@ -390,6 +390,9 @@ pub(crate) struct ApplyRest {
     pos: crate::world::Pos,
     /// Its health before the hit.
     health: i32,
+    /// Eligibility before death handling can remove the object or leave a
+    /// wreck in its place. Retained across suspended death weapon chains.
+    gameplay_unit: bool,
     share: AngerShare,
 }
 
@@ -400,6 +403,33 @@ pub(crate) fn apply_rest(w: &mut World, rest: ApplyRest) {
 
 /// The end of a hit: the hit event, then the reactions.
 fn hit_done(w: &mut World, r: &ApplyRest, result: HitResult) {
+    let after = w.obj(r.target).map_or(0, |o| o.health);
+    if r.gameplay_unit
+        && let Some(events) = &mut w.gameplay_events
+    {
+        use crate::gameplay::{Event, EventKind};
+        // spec: S-0302 claims 12 and 15, S-0312 claim 10. A lethal hit
+        // can leave a sinking vessel with 1 HP. A crippled survivor is
+        // damaged only if it actually lost health.
+        let lethal = result == HitResult::NowDead;
+        if lethal || (r.share.dealt > 0 && after > 0 && after < r.health) {
+            events.record(Event {
+                kind: if lethal {
+                    EventKind::Destroyed
+                } else {
+                    EventKind::Damaged
+                },
+                id: r.target,
+                of: r.of,
+                owner: r.owner,
+                pos: r.pos,
+                health: if lethal { 0 } else { after },
+                before: Some(r.health),
+                attacker: r.hit.attacker,
+                previous_owner: None,
+            });
+        }
+    }
     // A presentation event for the sound reactions (S-0701 claim 20); no state, no draw.
     w.effects.push(crate::combat::effects::Effect::Hit {
         id: r.target,
@@ -409,7 +439,7 @@ fn hit_done(w: &mut World, r: &ApplyRest, result: HitResult) {
         result,
         attacker: r.hit.attacker,
         warhead: r.hit.warhead,
-        health: (r.health, w.obj(r.target).map_or(0, |o| o.health)),
+        health: (r.health, after),
     });
     reactions(w, r.target, &r.hit, r.health, result, r.share);
 }
@@ -422,6 +452,11 @@ fn apply_hit(w: &mut World, target: ObjectId, hit: Hit, chain: bool) -> Flow<Hit
     // The target as the hit reaches it.
     let (o_kind, o_type_index, o_owner, o_health, o_pos) =
         (o.kind, o.type_index, o.owner, o.health, o.pos);
+    let gameplay_unit = w
+        .gameplay_events
+        .as_ref()
+        .is_some_and(|events| events.wants_hits())
+        && crate::gameplay::live_unit(w, target).is_some();
     let o_prone = o.infantry.as_ref().is_some_and(|s| s.prone);
     if o_kind == Kind::Terrain {
         return Flow::Done(terrain_hit(w, target, hit));
@@ -600,6 +635,7 @@ fn apply_hit(w: &mut World, target: ObjectId, hit: Hit, chain: bool) -> Flow<Hit
         owner: o_owner,
         pos: o_pos,
         health: h,
+        gameplay_unit,
         share,
     };
     let result = if result == HitResult::NowDead {

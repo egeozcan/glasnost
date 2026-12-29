@@ -12,6 +12,9 @@ use crate::world::{HouseId, ObjectId, World};
 /// unloaded). `by_order`: a building put on the map by a place order
 /// (S-0407 claim 10).
 pub fn entered_map(w: &mut World, id: ObjectId, by_order: bool) {
+    if w.gameplay_events.is_some() {
+        crate::gameplay::placed_or_captured(w, id, crate::gameplay::EventKind::Entered, None);
+    }
     let Some(o) = w.obj(id) else { return };
     let (kind, owner) = (o.kind, o.owner);
     if kind == Kind::Building
@@ -123,6 +126,9 @@ pub fn leaving_map(w: &mut World, id: ObjectId, for_good: bool) {
 pub fn owner_changed(w: &mut World, id: ObjectId, old: Option<HouseId>) {
     let Some(o) = w.obj(id) else { return };
     let (kind, new) = (o.kind, o.owner);
+    if old != new && w.gameplay_events.is_some() {
+        crate::gameplay::placed_or_captured(w, id, crate::gameplay::EventKind::Captured, old);
+    }
     if old != new
         && let Some(ob) = w.obj_mut(id)
     {

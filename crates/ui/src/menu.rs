@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn a_package_keeps_its_identity_and_control_through_errors_and_small_layouts() {
         let name = "W".repeat(32);
-        let summary = "Rules / Lua AI / Maps / Generate map / Art";
+        let summary = "Rules / Gameplay Lua / Lua AI / Maps / Generators / Art";
         let package = ModMenu::Active {
             name: &name,
             summary,

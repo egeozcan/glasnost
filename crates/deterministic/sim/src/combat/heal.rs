@@ -87,7 +87,7 @@ const SMOKE_MARK_DEPTH: i32 = -10; // spec: S-0616 Constants (damage-smoke heali
 /// when the health ratio is strictly above the yellow ratio or the object
 /// is below −10 leptons above the surface. The object keeps it in its
 /// place until it leaves play.
-fn smoke_heal_mark(w: &mut World, id: ObjectId, h: i32, s: i32) {
+pub(crate) fn smoke_heal_mark(w: &mut World, id: ObjectId, h: i32, s: i32) {
     let Some(sys) = w.obj(id).and_then(|o| o.combat.damage_smoke) else {
         return;
     };

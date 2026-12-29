@@ -63,6 +63,7 @@ pub fn run_gate() -> Result<(), String> {
         "duel-m7a",
         "duel-m7b",
         "lua",
+        "gameplay",
     ]
     .iter()
     .enumerate()

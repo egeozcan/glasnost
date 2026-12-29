@@ -8,6 +8,8 @@ a draft. You can keep one generated map at a time until you switch folders,
 load or remove a mod, or quit. Use the map picker to switch between layouts.
 No files are added to the game folder. Network rooms use installed maps.
 
+For scripts that react to events during a match, see [gameplay Lua](lua-gameplay.md).
+
 ## Four starting points
 
 The mounted pack's pair appears first. Try the same seed with each design.

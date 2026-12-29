@@ -17,6 +17,7 @@ pub struct Sample {
     map: String,
     seed: u32,
     lua: bool,
+    scripts: usize,
     starting_units: [usize; 2],
     start: String,
     ticks: i32,
@@ -137,11 +138,15 @@ fn play(
     finish(c);
     let package = c.active_mod().ok_or("Mod lost during start")?;
     let (lua, art) = (package.ai.is_some(), package.art.is_some());
+    let scripts = package.scripts.len();
     let session = c.session.as_mut().ok_or_else(|| c.status.clone())?;
     if session.map_id != expected {
         return Err("The selected layout did not reach the match".into());
     }
     let game = &session.play.game;
+    if game.gameplay_script_count() != scripts {
+        return Err("Gameplay scripts missing from the skirmish".into());
+    }
     if lua
         && !game
             .seats()
@@ -187,6 +192,7 @@ fn play(
         map: session.map_id.clone(),
         seed: game.replay().setup.seed,
         lua,
+        scripts,
         starting_units,
         start,
         ticks: game.replay().ticks,
@@ -211,6 +217,9 @@ fn sample_ticks(session: &mut Session) -> Result<(), String> {
         }
         if let Some((_, fault)) = session.play.game.lua_faults().next() {
             return Err(format!("Lua AI: {fault}"));
+        }
+        if let Some((index, at, fault)) = session.play.game.gameplay_faults().next() {
+            return Err(format!("Gameplay script {index} at tick {at}: {fault}"));
         }
     }
     Ok(())
@@ -306,9 +315,38 @@ mod tests {
     }
 
     #[test]
+    fn gameplay_programs_are_counted_separately_and_reach_live_units() {
+        let report = sample(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Tide","scripts":[
+                {"file":"a.lua","events":["start"],"units":true},
+                {"file":"b.lua","every":1,"units":true}]}"#,
+            ),
+            ("a.lua", b"unit.set_health(game.units[1], 40)"),
+            ("b.lua", b"if game.units[1].health ~= 40 then missing() end"),
+        ])
+        .unwrap();
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].scripts, 2);
+        assert!(!report[0].lua);
+        assert_eq!(report[0].ticks, 90);
+    }
+
+    #[test]
     fn a_valid_archive_can_fail_during_preview_or_play() {
         for (field, input, expected) in [
             (json!({"ai":"a.lua"}), "memory.x = {}", "Lua AI"),
+            (
+                json!({"scripts":[{"file":"a.lua","events":["start"],"every":1}]}),
+                "missing()",
+                "Gameplay script 1 at tick 0: Lua runtime error at line 1",
+            ),
+            (
+                json!({"scripts":[{"file":"a.lua","every":90}]}),
+                "missing()",
+                "Gameplay script 1 at tick 90: Lua runtime error at line 1",
+            ),
             (
                 json!({"generators":[{"name":"Bay","file":"a.lua"}]}),
                 "return",

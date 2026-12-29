@@ -10,6 +10,8 @@
 //! - [`skirmish`]: the headless skirmish runner that records a replay.
 //! - [`game`]: a game with its AI houses (world and AI state stepped, saved
 //!   and hashed together); [`brain`]: one AI house's state and thinking.
+//! - [`gameplay`]: optional local mod programs. These observe the match
+//!   across all houses, separately from the player's view given to an AI.
 //! - [`scripts`]: the contract of a pluggable AI script, the registry of
 //!   the scripts compiled in and each AI house's seat (#449).
 //! - [`special`]: garrisoning, engineers capturing and spies infiltrating
@@ -51,6 +53,7 @@ pub mod fixture_m6c;
 pub mod fixture_m7a;
 pub mod fixture_m7b;
 pub mod game;
+pub mod gameplay;
 pub mod gattling;
 pub mod grinder;
 pub mod gunner;
@@ -58,6 +61,7 @@ pub mod jumpjets;
 pub mod lifter;
 pub mod linked;
 pub mod lua;
+mod lua_host;
 pub mod memory;
 pub mod mind;
 pub mod mutator;

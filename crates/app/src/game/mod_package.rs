@@ -6,7 +6,7 @@ mod layout;
 
 use std::sync::Arc;
 
-use glasnost_ai::lua::Program;
+use glasnost_ai::{gameplay, lua::Program};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
@@ -26,6 +26,8 @@ struct Manifest {
     #[serde(default, deserialize_with = "present")]
     ai: Option<String>,
     #[serde(default)]
+    scripts: Vec<Box<RawValue>>,
+    #[serde(default)]
     generators: Vec<Box<RawValue>>,
     #[serde(default)]
     maps: Vec<Box<RawValue>>,
@@ -33,9 +35,23 @@ struct Manifest {
     art: Option<String>,
 }
 
-// Optional fields can be omitted. An explicit null isn't a file name.
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(d).map(Some)
+// Optional fields can be omitted. An explicit null is never valid.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Script {
+    file: String,
+    #[serde(default)]
+    events: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    every: Option<u32>,
+    #[serde(default)]
+    units: bool,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +78,7 @@ pub struct ModPackage {
     pub(super) summary: String,
     pub(super) rules: RuleFiles,
     pub(super) ai: Option<Program>,
+    pub(super) scripts: Vec<gameplay::Program>,
     pub(super) generators: Arc<[Design]>,
     pub(super) maps: Arc<[LocalMap]>,
     pub(super) art: Option<Arc<art::Bundle>>,
@@ -225,11 +242,12 @@ impl ModPackage {
         label(&m.name, 32).map_err(|why| format!("mod.json: {why}"))?;
         if m.rules.is_empty()
             && m.ai.is_none()
+            && m.scripts.is_empty()
             && m.generators.is_empty()
             && m.maps.is_empty()
             && m.art.is_none()
         {
-            return Err("mod.json: declare rules, ai, generators, maps or art".into());
+            return Err("mod.json: declare rules, ai, scripts, generators, maps or art".into());
         }
         let mut rules = RuleFiles::default();
         for (i, path) in m.rules.iter().enumerate() {
@@ -244,6 +262,25 @@ impl ModPackage {
                 Program::compile(&source).map_err(|why| format!("AI: {why}"))
             })
             .transpose()?;
+        if m.scripts.len() > gameplay::MAX_SCRIPTS {
+            return Err(format!(
+                "Use at most {} gameplay scripts",
+                gameplay::MAX_SCRIPTS
+            ));
+        }
+        let mut scripts = Vec::new();
+        for (i, value) in m.scripts.iter().enumerate() {
+            let n = i + 1;
+            let script: Script = object(value.get().as_bytes())
+                .map_err(|why| format!("mod.json script {n}: {why}"))?;
+            let source = text(&mut files, &script.file, ".lua")
+                .map_err(|why| format!("Script {n}: {why}"))?;
+            let events: Vec<_> = script.events.iter().map(String::as_str).collect();
+            scripts.push(
+                gameplay::Program::compile(&source, &events, script.every, script.units)
+                    .map_err(|why| format!("Script {n} {}: {why}", script.file))?,
+            );
+        }
         let mut generators = Vec::new();
         for Named { name, file } in named(m.generators, "generator")? {
             let source = text(&mut files, &file, ".lua").map_err(|why| format!("{name}: {why}"))?;
@@ -275,9 +312,10 @@ impl ModPackage {
         };
         let summary = [
             (!rules.is_empty(), "Rules"),
+            (!scripts.is_empty(), "Gameplay Lua"),
             (ai.is_some(), "Lua AI"),
             (!maps.is_empty(), "Maps"),
-            (!generators.is_empty(), "Generate map"),
+            (!generators.is_empty(), "Generators"),
             (art.is_some(), "Art"),
         ]
         .into_iter()
@@ -289,6 +327,7 @@ impl ModPackage {
             summary,
             rules,
             ai,
+            scripts,
             generators: generators.into(),
             maps: maps.into(),
             art,

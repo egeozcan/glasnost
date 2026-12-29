@@ -23,4 +23,4 @@ cargo run --locked -p glasnost-app --example signal_reach -- target/free-pack ta
 cargo run --locked -q -p glasnost-app --example mod_tool -- check target/Signal-Reach.zip target/free-pack
 ```
 
-Choose a fresh output filename each time. For a smaller ZIP, follow [the separate recipes](../../../../docs/game/mod-authoring.md#five-independent-recipes). The standalone graphics example drops the Lantern entry because its target comes from a rules patch.
+Choose a fresh output filename each time. For a smaller ZIP, follow [the separate recipes](../../../../docs/game/mod-authoring.md#six-independent-recipes). The standalone graphics example drops the Lantern entry because its target comes from a rules patch.
