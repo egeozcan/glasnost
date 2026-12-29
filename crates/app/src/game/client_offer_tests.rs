@@ -322,6 +322,104 @@ fn sharing_requires_the_same_visible_button_at_press_and_release() {
 }
 
 #[test]
+fn returning_with_an_activation_key_held_cannot_accept_a_sharing_choice() {
+    for host in [true, false] {
+        for key in [Key::Enter, Key::Space] {
+            let (mut c, _, choice) = sharing_dialog(host);
+            c.resize((960, 600));
+            let _ = c.frame();
+            let at = c.net_targets.rect_of(&choice).unwrap().centre();
+            c.key(Key::Tab, true);
+            c.key(Key::Tab, false);
+            assert_eq!(c.net_focus.at, Some(choice));
+
+            // A focus change can arrive between any two input events.
+            c.focus(false);
+            c.focus(true);
+            c.key(key, true);
+            c.key(key, false);
+            assert!(c.sharing_stage().is_some(), "host={host} key={key:?}");
+            assert_eq!(c.net_focus.at, Some(choice));
+            c.focus(false);
+            assert_eq!(c.net_focus.at, None);
+            c.key(Key::Tab, true);
+            c.key(Key::Tab, false);
+            c.key(key, true);
+            c.key(key, false);
+            contact(&mut c, false, true, at);
+            contact(&mut c, false, false, at);
+            contact(&mut c, true, true, at);
+            contact(&mut c, true, false, at);
+            assert_eq!(c.net_focus.at, None);
+            assert!(c.sharing_stage().is_some());
+            c.focus(true);
+            c.key(Key::Tab, true);
+            c.key(Key::Tab, false);
+            assert_eq!(c.net_focus.at, Some(choice));
+            // Replay can arrive after focus and even after another key.
+            c.key_event(key, true, true);
+            c.key_event(key, false, true);
+            assert!(c.sharing_stage().is_some());
+            // Hiding the mark with a mouse press must not leave the
+            // affirmative control armed for an unseen key activation.
+            let blank = Point::new(1, 1);
+            contact(&mut c, false, true, blank);
+            contact(&mut c, false, false, blank);
+            assert!(!c.net_focus.shown);
+            c.key(key, true);
+            c.key(key, false);
+            assert!(c.net_focus.shown && c.net_focus.at == Some(choice));
+            if host {
+                assert!(c.net.is_none());
+            } else {
+                assert!(take_sent(&last_wire()).0.is_empty());
+            }
+            c.key(key, true);
+            c.key(key, false);
+            let sent = take_sent(&last_wire()).0;
+            if host {
+                assert!(matches!(
+                    sent.as_slice(),
+                    [ToRelay::Create { offer: Some(_), .. }]
+                ));
+            } else {
+                assert!(matches!(sent.as_slice(), [ToRelay::Fetch { .. }]));
+            }
+        }
+    }
+}
+
+#[test]
+fn keyboard_confirmation_first_reveals_a_choice_scrolled_offscreen() {
+    for host in [true, false] {
+        let (mut c, _, choice) = sharing_dialog(host);
+        c.resize((360, 165));
+        let _ = c.frame();
+        c.key(Key::Tab, true);
+        c.key(Key::Tab, false);
+        let _ = c.frame();
+        assert_eq!(c.net_focus.at, Some(choice));
+        assert!(c.net_targets.rect_of(&choice).is_some());
+
+        c.scroll_screen(-c.scroll_metrics.max_scroll());
+        let _ = c.frame();
+        assert!(c.net_targets.rect_of(&choice).is_none());
+        c.key(Key::Enter, true);
+        c.key(Key::Enter, false);
+        assert!(c.sharing_stage().is_some());
+        let _ = c.frame();
+        assert_eq!(c.net_targets.rect_of(&choice).unwrap().h, 44);
+        c.key(Key::Enter, true);
+        c.key(Key::Enter, false);
+        let sent = take_sent(&last_wire()).0;
+        assert!(matches!(
+            sent.as_slice(),
+            [ToRelay::Create { offer: Some(_), .. }] | [ToRelay::Fetch { .. }]
+        ));
+    }
+}
+
+#[test]
 fn no_consent_before_the_dialog_is_drawn() {
     for host in [true, false] {
         for touch in [false, true] {

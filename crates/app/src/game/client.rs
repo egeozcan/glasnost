@@ -736,11 +736,11 @@ impl Client {
         self.typing()
     }
 
-    /// A blurred game still receives some captured and delayed events.
+    /// A blurred window still receives some captured and delayed events.
     /// Keep processing genuine pointer positions and key releases.
     pub(super) fn game_input_blocked(&self) -> bool {
         // spec: S-0201 claims 9 and 16.
-        !self.focused && self.shell.screen == Screen::Game
+        !self.focused && (self.shell.screen == Screen::Game || self.sharing_dialog_open())
     }
 
     /// Text delivered by the window's keyboard event.
@@ -2574,8 +2574,14 @@ impl Client {
 
     /// A key went down or up.
     pub fn key(&mut self, k: Key, down: bool) {
+        self.key_event(k, down, false);
+    }
+
+    /// A window can replay held keys as fresh presses when it regains
+    /// focus. They must never select or confirm a sharing choice.
+    pub(super) fn key_event(&mut self, k: Key, down: bool, synthetic: bool) {
         if down {
-            if self.game_input_blocked() {
+            if self.game_input_blocked() || (synthetic && self.sharing_dialog_open()) {
                 return;
             }
             self.gesture();
@@ -2842,6 +2848,12 @@ impl Client {
                 }
             }
             Screen::Multiplayer => {
+                // A pointer press hides the mark. The next keyboard action
+                // should reveal a choice before it can activate one.
+                let sharing = self.sharing_dialog_open();
+                if sharing && !self.net_focus.shown {
+                    self.net_focus.at = None;
+                }
                 let hit = self.net_focus.nav(&self.net_targets, nav);
                 // A text field takes the typing while it has the focus.
                 self.netform.focus = match self.net_focus.target(&self.net_targets) {
@@ -2850,8 +2862,14 @@ impl Client {
                 };
                 // Pointer targets are clipped to the viewport. The keyboard
                 // needs the full rectangle, even for an offscreen control.
-                self.scroll_focus_into_view(self.net_focus.rect(&self.net_targets));
-                if let Some(hit) = hit {
+                let rect = self.net_focus.rect(&self.net_targets);
+                self.scroll_focus_into_view(rect);
+                // A manual scroll can hide the focused label. In that case
+                // reveal it first, then wait for a fresh activation.
+                if let Some(hit) = hit
+                    && (!sharing
+                        || rect.is_some_and(|r| self.scroll_metrics.viewport.contains(r.centre())))
+                {
                     self.net_menu(hit);
                 }
             }
@@ -2898,6 +2916,9 @@ impl Client {
             s.focused = on;
         }
         if !on {
+            if self.sharing_dialog_open() {
+                self.net_focus = Focus::new();
+            }
             self.tick_wait = None;
             self.held = [false; 4];
             self.group_held = false;
