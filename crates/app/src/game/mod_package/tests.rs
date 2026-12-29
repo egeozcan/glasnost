@@ -172,6 +172,15 @@ fn disallow_encryption_unsupported_methods_and_false_sizes_even_on_unused_files(
         }
         assert!(ModPackage::parse(&bad).is_err(), "offset {local_offset}");
     }
+    // The first stream and checksum are intact, but its advertised range
+    // includes the first byte of the next file's local header.
+    let mut overlap = bytes;
+    let size = u32::from_le_bytes(overlap[18..22].try_into().unwrap()) + 1;
+    for at in [18, central + 20] {
+        overlap[at..at + 4].copy_from_slice(&size.to_le_bytes());
+    }
+    let why = ModPackage::parse(&overlap).unwrap_err();
+    assert!(why.contains("Overlapping"), "{why}");
 }
 
 #[test]
