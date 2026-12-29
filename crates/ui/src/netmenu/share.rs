@@ -202,20 +202,27 @@ impl Dialog {
         y += 10;
         for (i, (hit, label)) in actions.drain(..).enumerate() {
             let r = Rect::new(x, y, inner, 44);
-            let hot = hover.is_some_and(|p| viewport.contains(p) && r.contains(p));
+            // Keep the focus stop so Tab can reveal the action. An exposed
+            // strip at either edge must not accept a click without its label.
+            let label_area = r.inset(10);
+            let enabled = label_area.intersect(&viewport) == label_area;
+            t.push_focus(r, hit);
+            if enabled {
+                t.push_hit_clipped(r, viewport, hit);
+            }
+            let hot = enabled && hover.is_some_and(|p| viewport.contains(p) && r.contains(p));
             let scale = if font::text_width(label) * 2 + 16 <= inner {
                 2
             } else {
                 1
             };
             if i == 0 && hit != NetHit::Back {
-                widget::button_primary(&mut body, r, label, hot, true, scale);
+                widget::button_primary(&mut body, r, label, hot, enabled, scale);
             } else if hit == NetHit::Back {
-                widget::button_quiet(&mut body, r, label, hot, true);
+                widget::button_quiet(&mut body, r, label, hot, enabled);
             } else {
-                widget::button_scaled(&mut body, r, label, hot, true, scale);
+                widget::button_scaled(&mut body, r, label, hot, enabled, scale);
             }
-            t.push_scrolled(r, viewport, hit);
             y += 50;
         }
         d.clipped(viewport, body);

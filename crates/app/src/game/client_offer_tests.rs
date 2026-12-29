@@ -260,6 +260,56 @@ fn sharing_dialog(host: bool) -> (Client, NetHit, NetHit) {
 }
 
 #[test]
+fn clipped_edge_cannot_authorise_a_transfer() {
+    for host in [true, false] {
+        for touch in [false, true] {
+            let (mut c, _, choice) = sharing_dialog(host);
+            c.resize((360, 165));
+            let _ = c.frame();
+            let button = c
+                .net_targets
+                .stops
+                .iter()
+                .find(|s| s.main == choice)
+                .unwrap()
+                .rect;
+            let bottom = c.scroll_metrics.viewport.bottom();
+            c.scroll_screen(button.y - bottom + 4);
+            let _ = c.frame();
+            let edge = Point::new(button.centre().x, bottom - 2);
+            assert!(
+                c.net_targets
+                    .stops
+                    .iter()
+                    .any(|s| s.main == choice && s.rect.contains(edge))
+            );
+            contact(&mut c, touch, true, edge);
+            contact(&mut c, touch, false, edge);
+            assert!(c.sharing_stage().is_some(), "host={host} touch={touch}");
+            assert!(c.net_targets.rect_of(&choice).is_none());
+            if host {
+                assert!(c.net.is_none());
+            } else {
+                assert!(take_sent(&last_wire()).0.is_empty());
+            }
+
+            // Keyboard navigation can still reveal the button for a fresh tap.
+            c.key(Key::Tab, true);
+            c.key(Key::Tab, false);
+            let _ = c.frame();
+            let at = c.net_targets.rect_of(&choice).unwrap().centre();
+            contact(&mut c, touch, true, at);
+            contact(&mut c, touch, false, at);
+            let sent = take_sent(&last_wire()).0;
+            assert!(matches!(
+                sent.as_slice(),
+                [ToRelay::Create { offer: Some(_), .. }] | [ToRelay::Fetch { .. }]
+            ));
+        }
+    }
+}
+
+#[test]
 fn sharing_requires_the_same_visible_button_at_press_and_release() {
     for host in [true, false] {
         for touch in [false, true] {
@@ -280,7 +330,11 @@ fn sharing_requires_the_same_visible_button_at_press_and_release() {
                 "host={host} touch={touch}"
             );
 
-            // A drag from the other choice also cannot confirm the transfer.
+            // Reveal both labels again. Dragging between the two visible
+            // choices also cannot confirm the transfer.
+            c.scroll_screen(c.scroll_metrics.max_scroll());
+            let _ = c.frame();
+            let at = c.net_targets.rect_of(&positive).unwrap().centre();
             let from = c.net_targets.rect_of(&negative).unwrap().centre();
             contact(&mut c, touch, true, from);
             contact(&mut c, touch, false, at);
@@ -621,9 +675,9 @@ fn keyboard_reveals_offscreen_consent_controls_on_short_screens() {
     assert!(take_sent(&w).0.is_empty());
 }
 
-fn staged_game(reconnect: bool) -> (Client, Shared, glasnost_net::lobby::RoomView, Begin) {
+fn awaiting_refresh(reconnect: bool) -> (Client, Shared, glasnost_net::lobby::RoomInfo, Begin) {
     let (o, z) = example();
-    let mut b = begins(&["A", "B"], 5).remove(1);
+    let b = begins(&["A", "B"], 5).remove(1);
     let mut playing = ready_room(&["A", "B"]).0.info();
     playing.offer = Some(o.clone());
     playing.playing = true;
@@ -655,6 +709,12 @@ fn staged_game(reconnect: bool) -> (Client, Shared, glasnost_net::lobby::RoomVie
     c.update(200);
     run_start(&mut c);
     assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
+    (c, w, playing, b)
+}
+
+fn staged_game(reconnect: bool) -> (Client, Shared, glasnost_net::lobby::RoomView, Begin) {
+    let (mut c, w, mut playing, mut b) = awaiting_refresh(reconnect);
+    let o = playing.offer.clone().unwrap();
     if reconnect {
         playing
             .rules_hash
@@ -868,6 +928,30 @@ fn reconnect_does_not_cache_a_broken_or_mislabelled_zip() {
         assert!(take_sent(&w).0.is_empty());
         assert!(c.rejoin_content.is_none());
     }
+}
+
+#[test]
+fn interrupted_refresh_reuses_the_verified_download() {
+    let (mut c, w, playing, _) = awaiting_refresh(true);
+    let saved = c.settings.rejoin.clone().unwrap();
+    w.borrow_mut().closed = Some("lost connection".into());
+    c.update(250);
+    failed(&c);
+    assert_eq!(c.settings.rejoin.as_ref(), Some(&saved));
+
+    c.net_menu(NetHit::Reconnect);
+    let retry = last_wire();
+    assert!(matches!(
+        take_sent(&retry).0.as_slice(),
+        [ToRelay::Peek { .. }]
+    ));
+    tell(&retry, &FromRelay::Info(playing));
+    c.update(300);
+    run_start(&mut c);
+    assert!(
+        matches!(take_sent(&retry).0.as_slice(), [ToRelay::Peek { .. }]),
+        "restarting a verified download can exhaust the reconnect grace period"
+    );
 }
 
 #[test]

@@ -386,15 +386,24 @@ impl Net {
         self.send(&d.request(&self.intent));
         self.sharing.phase = Phase::Receiving(d);
     }
-
-    fn refresh(&mut self, code: String, shared: Arc<Shared>, now: u64) {
-        self.sharing.active = Some(shared);
-        self.send(&ToRelay::Peek { code: code.clone() });
-        self.sharing.phase = Phase::Refreshing { code, since: now };
-    }
 }
 
 impl Client {
+    fn refresh_content(&mut self, code: String, shared: Arc<Shared>) {
+        let Some(n) = self.net.as_mut() else { return };
+        // Keep verified files with the ticket before the next network round
+        // trip. A dropped link or busy rejoin must not cost a second download.
+        if matches!(n.intent, Intent::Rejoin(_)) {
+            self.rejoin_content = Some(shared.clone());
+        }
+        n.sharing.active = Some(shared);
+        n.send(&ToRelay::Peek { code: code.clone() });
+        n.sharing.phase = Phase::Refreshing {
+            code,
+            since: self.clock.max(0) as u64,
+        };
+    }
+
     /// The accepted ZIP replaces local mod inputs for this match only.
     /// A shared layout on its own keeps the usual local rules and graphics.
     pub(in crate::game::client) fn match_package(&self) -> Option<&ModPackage> {
@@ -562,10 +571,6 @@ impl Client {
         let content = n.sharing.id();
         let code = info.code;
         let message = if let Some(r) = rejoin {
-            // The relay readmits one player at a time. If another is
-            // ahead of us, keep the verified files with the ticket so
-            // retrying doesn't spend the grace period downloading twice.
-            self.rejoin_content = n.sharing.active.clone();
             // The same mod can resolve differently on another base. Give
             // the player a chance to correct it without losing the ticket.
             if rules_hash != info.rules_hash {
@@ -647,11 +652,7 @@ impl Client {
     ) -> Result<(), String> {
         let n = self.net.as_mut().ok_or(INTERRUPTED)?;
         let Some(choice) = choice else {
-            n.refresh(
-                code,
-                Shared::new(offer, None, layout)?,
-                self.clock.max(0) as u64,
-            );
+            self.refresh_content(code, Shared::new(offer, None, layout)?);
             return Ok(());
         };
         let vfs = self.vfs.clone().ok_or("The install is busy.")?;
@@ -731,7 +732,7 @@ impl Client {
             names: i.names,
             hash: i.rules_hash,
         }));
-        n.refresh(code, shared, self.clock.max(0) as u64);
+        self.refresh_content(code, shared);
     }
 
     pub(in crate::game::client) fn prepare_room_game(

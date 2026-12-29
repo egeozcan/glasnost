@@ -2867,8 +2867,7 @@ impl Client {
                 // A manual scroll can hide the focused label. In that case
                 // reveal it first, then wait for a fresh activation.
                 if let Some(hit) = hit
-                    && (!sharing
-                        || rect.is_some_and(|r| self.scroll_metrics.viewport.contains(r.centre())))
+                    && (!sharing || self.net_targets.rect_of(&hit).is_some())
                 {
                     self.net_menu(hit);
                 }

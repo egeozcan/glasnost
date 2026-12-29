@@ -39,6 +39,11 @@ impl<T: Clone> Targets<T> {
     /// Adds a target that is also a focus stop.
     pub fn push(&mut self, rect: Rect, t: T) {
         self.list.push((rect, t.clone()));
+        self.push_focus(rect, t);
+    }
+
+    /// Keeps a full keyboard stop even when its pointer target is hidden.
+    pub(crate) fn push_focus(&mut self, rect: Rect, t: T) {
         self.stops.push(Stop {
             rect,
             main: t,
@@ -68,11 +73,7 @@ impl<T: Clone> Targets<T> {
         if !vis.is_empty() {
             self.list.push((vis, t.clone()));
         }
-        self.stops.push(Stop {
-            rect,
-            main: t,
-            sides: None,
-        });
+        self.push_focus(rect, t);
     }
 
     /// Adds a choice box's two halves inside a scrollable `viewport`.
