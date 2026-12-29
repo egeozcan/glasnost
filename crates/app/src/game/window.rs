@@ -880,7 +880,11 @@ impl ApplicationHandler<GameEvent> for GameApp {
                         let state = if self.client.active_mod().is_some() {
                             "active"
                         } else if self.client.status.starts_with("Could not load mod") {
-                            "rejected"
+                            if self.client.status.contains(": Lua line ") {
+                                "rejected-lua"
+                            } else {
+                                "rejected"
+                            }
                         } else {
                             "base"
                         };

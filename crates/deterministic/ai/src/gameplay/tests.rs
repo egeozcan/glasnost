@@ -730,6 +730,8 @@ fn gameplay_and_ai_inputs_are_bound_together_in_either_install_order() {
 
 #[test]
 fn only_local_regular_matches_can_install_and_restore_gameplay_scripts() {
+    use glasnost_sim::deathmatch::Mode;
+
     let p = program("");
     let scripts = std::slice::from_ref(&p);
     let mut normal = game();
@@ -740,15 +742,25 @@ fn only_local_regular_matches_can_install_and_restore_gameplay_scripts() {
             .is_err()
     );
     normal.set_gameplay_scripts(scripts).unwrap();
-    normal.world.econ.settings.network = true;
-    assert!(load(&normal.save(), scripts).is_err());
-    for case in 0..3 {
+    // Both sides of a save must describe a regular, local skirmish.
+    for (sandbox, network, mode) in [
+        (true, false, Mode::Standard),
+        (false, true, Mode::Standard),
+        (false, false, Mode::AllBaseUnits),
+        (false, false, Mode::Deathmatch(vec![])),
+    ] {
+        let mut mismatched = load(&normal.save(), scripts).unwrap();
+        let world = &mut mismatched.world.econ;
+        world.end.active = !sandbox;
+        world.settings.network = network;
+        world.settings.mode = mode.clone();
+        assert!(load(&mismatched.save(), scripts).is_err());
+        assert!(mismatched.set_gameplay_scripts(scripts).is_err());
+
         let mut setup = fixture::setup(193);
-        match case {
-            0 => setup.sandbox = true,
-            1 => setup.skirmish.network = true,
-            _ => setup.skirmish.mode = glasnost_sim::deathmatch::Mode::Deathmatch(vec![]),
-        }
+        setup.sandbox = sandbox;
+        setup.skirmish.network = network;
+        setup.skirmish.mode = mode;
         let mut g = Game::from_start(game().world, &fixture::map(), "duel", setup);
         assert!(g.set_gameplay_scripts(scripts).is_err());
         assert_eq!(g.gameplay_script_count(), 0);

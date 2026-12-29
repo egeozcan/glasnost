@@ -48,7 +48,9 @@ fn cases() -> Vec<Case> {
         if #game.units ~= 256 or not game.units_truncated or #game.events ~= 128
             or game.dropped ~= 32 then missing() end
         memory.n = (memory.n or 0) + #game.events
-        for _, e in ipairs(game.events) do unit.set_firepower(e.unit, 100 + game.tick % 2) end
+        -- Each script must see the previous script's committed change.
+        local delta = 2 * (game.tick % 2) - 1
+        for _, e in ipairs(game.events) do unit.set_firepower(e.unit, e.unit.firepower + delta) end
     "#,
         true,
     );
@@ -128,14 +130,13 @@ fn sample(case: &Case, times: &mut Vec<u64>) -> String {
             } = effect
                 && a > b
             {
-                let boosted = hits < case.write_targets && tick % 2 == 0;
+                let boost = if hits < case.write_targets && tick % 2 == 0 {
+                    case.scripts.len() as i32
+                } else {
+                    0
+                };
                 let actual = percent(w.obj(*id).unwrap().combat.firepower_mult, w.rules().mode);
-                assert_eq!(
-                    actual,
-                    100 + i32::from(boosted),
-                    "{} at tick {tick}",
-                    case.name
-                );
+                assert_eq!(actual, 100 + boost, "{} at tick {tick}", case.name);
                 hits += 1;
             }
         }

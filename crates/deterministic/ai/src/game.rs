@@ -217,14 +217,18 @@ impl Game {
     }
 
     fn check_local(&self) -> Result<(), SaveError> {
-        if self.replay.setup.sandbox
-            || self.replay.setup.skirmish.network
-            || matches!(
-                self.replay.setup.skirmish.mode,
-                glasnost_sim::deathmatch::Mode::Deathmatch(_)
-            )
-            || self.world.econ.settings.network
-            || glasnost_sim::deathmatch::active(&self.world)
+        use glasnost_sim::deathmatch::Mode;
+
+        // spec: S-0414 claim 1. Only a skirmish activates house testing.
+        // Check the saved world as well as the replay's setup.
+        let setup = &self.replay.setup;
+        let econ = &self.world.econ;
+        if setup.sandbox
+            || setup.skirmish.network
+            || setup.skirmish.mode != Mode::Standard
+            || !econ.end.active
+            || econ.settings.network
+            || econ.settings.mode != Mode::Standard
         {
             return Err(SaveError::Format(
                 "custom Lua requires a local regular skirmish".into(),

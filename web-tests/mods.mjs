@@ -170,7 +170,7 @@ try {
   const broken = { name: "sample.zip", mimeType: "application/zip",
     buffer: values.gameplay ? invalidScript() : Buffer.from("broken") };
   await (await pick()).setFiles(broken);
-  await waitMod("rejected");
+  await waitMod(values.gameplay ? "rejected-lua" : "rejected");
   assert.equal(await input.inputValue(), "");
   await shot("rejected");
   // Rejecting a script must leave a playable, unmodified game. Compare
