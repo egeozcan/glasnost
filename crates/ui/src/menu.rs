@@ -223,59 +223,45 @@ fn view_compact(
     }
 
     let buttons = package.buttons(ready, can_quit);
-    disc_y = package.badge(&mut d, inner, disc_y + 4);
+    let header = disc_y + 4;
+    let top = package.badge(&mut d, inner, header);
     let gap = if short { 4 } else { 10 };
     let cols = if portrait { 1 } else { 2 };
     let rows = buttons.len().div_ceil(cols) as i32;
     let min_buttons = rows * 36 + (rows - 1) * gap + 12;
     let mut status_lines = font::wrap(status, disc_w);
-    let room = (inner.bottom() - disc_y - min_buttons - 8) / 13;
+    let room = (inner.bottom() - top - min_buttons - 8) / 13;
     status_lines.truncate(room.clamp(1, 4) as usize);
     let status_h = (status_lines.len().max(1) as i32) * 13 + 8;
     let status_top = inner.bottom() - status_h;
-    let avail_h = (status_top - disc_y - 12).max(40);
-
-    if portrait {
-        let bw = (inner.w - 32).clamp(160, 340);
-        let x = inner.x + (inner.w - bw) / 2;
-        let count = buttons.len() as i32;
-        let bh = ((avail_h - gap * (count - 1)) / count).clamp(36, 48);
-        let total = count * bh + (count - 1) * gap;
-        let mut y = disc_y + 8 + ((avail_h - total) / 2).max(0);
-        let scale = if bh >= 38 && bw >= 180 { 2 } else { 1 };
-        for (hit, label, enabled) in buttons {
-            let r = Rect::new(x, y, bw, bh);
-            if hit == MenuHit::Skirmish && enabled {
-                widget::button_primary(&mut d, r, label, hot(r), true, scale);
-            } else {
-                widget::button_scaled(&mut d, r, label, hot(r), enabled, scale);
-            }
-            if enabled {
-                t.push(r, hit);
-            }
-            y += bh + gap;
-        }
+    let avail_h = (status_top - top - 12).max(40);
+    let (bw, max_h) = if portrait {
+        ((inner.w - 32).clamp(160, 340), 48)
     } else {
-        // Landscape compact: 2-column touch grid inside safe area.
-        let bw = ((inner.w - 16 - gap) / 2).clamp(1, 240);
-        let bh = ((avail_h - gap * (rows - 1)) / rows).clamp(1, 44);
-        let grid_w = bw * 2 + gap;
-        let gx = inner.x + (inner.w - grid_w) / 2;
-        let total_h = rows * bh + (rows - 1) * gap;
-        let gy = disc_y + 6 + ((avail_h - total_h) / 2).max(0);
-        let scale = if bh >= 36 && bw >= 160 { 2 } else { 1 };
-        for (i, (hit, label, enabled)) in buttons.into_iter().enumerate() {
-            let col = (i % cols) as i32;
-            let row = (i / cols) as i32;
-            let r = Rect::new(gx + col * (bw + gap), gy + row * (bh + gap), bw, bh);
-            if hit == MenuHit::Skirmish && enabled {
-                widget::button_primary(&mut d, r, label, hot(r), true, scale);
-            } else {
-                widget::button_scaled(&mut d, r, label, hot(r), enabled, scale);
-            }
-            if enabled {
-                t.push(r, hit);
-            }
+        (((inner.w - 16 - gap) / 2).clamp(1, 240), 44)
+    };
+    let bh = ((avail_h - gap * (rows - 1)) / rows).clamp(1, max_h);
+    let grid_w = cols as i32 * (bw + gap) - gap;
+    let gx = inner.x + (inner.w - grid_w) / 2;
+    // Centre the four permanent actions and append Mod and Quit below.
+    // Keep touch targets still as the folder loads or the status wraps,
+    // moving the grid only when the badge or extra rows need the space.
+    let height = |n: i32| n * (bh + gap) - gap;
+    let footer = inner.bottom() - (13 + 8); // One status line.
+    let preferred = (header + footer - height(4 / cols as i32)) / 2;
+    let gy = preferred.clamp(top + 6, (status_top - height(rows) - 6).max(top + 6));
+    let scale = if bh >= 36 && bw >= 160 { 2 } else { 1 };
+    for (i, (hit, label, enabled)) in buttons.into_iter().enumerate() {
+        let col = (i % cols) as i32;
+        let row = (i / cols) as i32;
+        let r = Rect::new(gx + col * (bw + gap), gy + row * (bh + gap), bw, bh);
+        if hit == MenuHit::Skirmish && enabled {
+            widget::button_primary(&mut d, r, label, hot(r), true, scale);
+        } else {
+            widget::button_scaled(&mut d, r, label, hot(r), enabled, scale);
+        }
+        if enabled {
+            t.push(r, hit);
         }
     }
 
@@ -346,6 +332,42 @@ mod tests {
                 assert!(m.h >= 36, "{size:?} {m:?}");
                 assert!(bottom <= size.1 - safe.bottom);
             }
+        }
+    }
+
+    #[test]
+    fn primary_touch_targets_stay_put_when_the_mod_picker_appears() {
+        for size in [(393, 852), (852, 393)] {
+            let targets = |package, status| {
+                view_safe(size, SafeArea::ZERO, status, true, false, None, package).1
+            };
+            let before = targets(ModMenu::Hidden, "Choose a folder");
+            let ready = targets(ModMenu::Load, "Ready");
+            let active = targets(
+                ModMenu::Active {
+                    name: "Dawn",
+                    summary: "Rules / Lua AI",
+                },
+                "Ready for Skirmish. Choose Lua for the mod opponent. Extra maps start with Mod.",
+            );
+            for hit in [
+                MenuHit::Skirmish,
+                MenuHit::Multiplayer,
+                MenuHit::Install,
+                MenuHit::Settings,
+            ] {
+                assert_eq!(
+                    before.rect_of(&hit),
+                    ready.rect_of(&hit),
+                    "{size:?} {hit:?}"
+                );
+                assert_eq!(
+                    ready.rect_of(&hit),
+                    active.rect_of(&hit),
+                    "{size:?} {hit:?}"
+                );
+            }
+            assert_eq!(ready.rect_of(&MenuHit::Mod), active.rect_of(&MenuHit::Mod));
         }
     }
 
