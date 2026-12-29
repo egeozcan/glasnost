@@ -88,7 +88,9 @@ async function play(name, preview) {
 
 try {
   // All HTTP responses are local build outputs. A ZIP never goes on the wire.
-  await page.route("**/*", (route) => {
+  let resumeDownload;
+  const download = new Promise((resolve) => { resumeDownload = resolve; });
+  await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
     const rel = url.pathname.endsWith("/") ? url.pathname + "index.html" : url.pathname;
     const file = path.resolve(root, "." + rel);
@@ -96,6 +98,7 @@ try {
       errors.push("unexpected request");
       return route.abort();
     }
+    if (values.site && rel.startsWith("/pack/")) await download;
     return fs.statSync(file, { throwIfNoEntry: false })?.isFile()
       ? route.fulfill({ path: file })
       : route.fulfill({ status: 404 });
@@ -105,7 +108,15 @@ try {
   const pathName = values.site ? "/play/" : "/";
   await page.goto("http://127.0.0.1" + pathName + "?mode=game&backend=webgl2&probe=1");
   await page.waitForFunction(() => document.body.dataset.glasnostStatus === "presented");
-  if (!values.site) {
+  if (values.site) {
+    // Let the client start before the Free Pack arrives. With the covered
+    // canvas focused, these keys would open Settings and lose the mount.
+    await page.locator("canvas").focus();
+    for (const key of ["ArrowDown", "ArrowDown", "Enter"]) await page.keyboard.press(key);
+    const covered = await page.evaluate(() => document.activeElement.tagName);
+    resumeDownload();
+    assert.notEqual(covered, "CANVAS");
+  } else {
     await page.locator("#glasnost-folder").setInputFiles(path.resolve(values["free-pack"]));
   }
   await waitMod("base");
