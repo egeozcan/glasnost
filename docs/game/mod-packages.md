@@ -2,12 +2,20 @@
 
 A Glasnost mod is one local ZIP. It can change just one thing, such as the computer opponent, or bring its own rules, maps, map generators and art together. You still need the [Free Pack](../free-pack.md) or a compatible installation of Yuri’s Revenge. Ask the author which game and version they used.
 
+[Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [Author guide](mod-authoring.md) · [Agent instructions](mods-for-agents.md) · [Manifest schema](../../data/schema/mod.schema.json)
+
 1. Open the game on [desktop](../../README.md#play-on-your-desktop) or [web](../../README.md#play-in-your-browser). Wait for the Free Pack or choose your own **Game folder**.
 2. Select **Load mod** on the main menu and choose the ZIP. Leave it zipped. Check the **Active mod** name and the types of content underneath it.
 3. Choose **Skirmish**. If the mod includes maps, the first is selected. If it has an opponent, the first computer starts on **Lua**. Choose **Start game** or adjust the setup as usual.
 4. After playing, return to the menu to play again or **Remove mod**. Removing the mod restores the original rules, maps, graphics and saved map filters. Now you can load a different ZIP.
 
 The game reads the selection once, on your device. It never unpacks files into your game folder or uploads the ZIP. Reloading the page, quitting, or successfully loading another game folder clears the mod. Loading or removing a mod resets skirmish setup and the generated map. Canceling the picker or choosing a broken package keeps the current game available.
+
+## Play Frost and Ember
+
+Choose **Frost** for yourself and **Ember** for the computer. Leave **Mod Narrows** selected and choose **Start game**. Each army gets four vehicles. Frost’s Rimes have the reach and speed to keep moving, while Ember’s Kilns have the advantage at close range. The Charge opponent uses the public start markers and visible contacts.
+
+The [source](../../crates/app/examples/frost_and_ember/) contains a complete replacement with two countries, two sides, new units and weapons, a Lua opponent and the script that produced the fixed map. Use the [author guide](mod-authoring.md#build-the-tools-and-the-demos) to reproduce the ZIP, [change the starting army](mod-authoring.md#your-first-edit) or [add a third country](mod-authoring.md#add-a-third-country-and-army).
 
 ## Play Signal Reach
 
@@ -98,19 +106,20 @@ The [map writer](../../crates/mapgen/src/writer.rs) and Breakwater show the acce
 * Use printable ASCII, LF or CRLF and a final newline. No comments, repeated sections or duplicate keys. Allow up to 511 bytes per line, 65,536 lines and 4 MiB per map, with 32 MiB total map text and a separate 32 MiB total for decoded packed blocks.
 * Supply `[Map]` with `Size=0,0,width,height`, `LocalSize=left,top,width,height` inside that area and a supported `Theater`. Dimensions must be 2–160. Supply `[Waypoints]` with consecutive keys starting at `0` for 2–8 distinct playable cells encoded as `1000*y+x`. Use unsigned decimal coordinates of up to six digits. Keep each coordinate list within 63 bytes and place commas immediately after the digits.
 * Supply a complete `[IsoMapPack5]` with one 11-byte record per legal cell and an optional zero end record. `[OverlayPack]` and `[OverlayDataPack]` are optional together, each decoding to 512 × 512 bytes. For overlays, set `NewINIFormat=4` in `[Basic]` (minimum 2). `[Preview]` with `Size=0,0,width,height` and `[PreviewPack]` are optional together, with exactly three bytes per pixel, at most 1,024 on either side and 524,288 pixels. Use padded base64 in consecutive keys starting at `1` with at most 127 characters per value. Each packed chunk expands to at most 8,192 bytes.
-* Optional `[Header]` gives `NumberStartingPoints`, `StartX`, `StartY`, `Width`, `Height` and matching `Waypoint1` through `WaypointN` distinct marker pairs within that extent. Optional `[Basic]` accepts `Name`, `NewINIFormat`, `MinPlayers`, `MaxPlayers`, `GameMode`, `MultiplayerOnly` and `TiberiumGrowthEnabled`. Use the spelling shown here.
+* Optional `[Header]` gives `NumberStartingPoints`, `StartX`, `StartY`, `Width`, `Height` and matching `Waypoint1` through `WaypointN` distinct marker pairs within that extent, including the edges. Width and height must be positive. Both `StartX + Width` and `StartY + Height` must be at most 1,024. Optional `[Basic]` accepts `Name`, `NewINIFormat`, `MinPlayers`, `MaxPlayers`, `GameMode`, `MultiplayerOnly` and `TiberiumGrowthEnabled`. Use the spelling shown here.
 
 ## Check a package
 
 If a ZIP fails to load, read the menu message and check the root manifest, referenced filename or rules layer. If a match fails to start, check the selected map and whether your target IDs, terrain and media exist in that game. Go back to the menu to remove the mod. Share only content you are allowed to distribute. Keep game archives, extracted assets and private rules exports out of shared ZIPs.
 
-For a reproducible check, build Signal Reach as above, make a second Free Pack with the [local art example](../art-packs.md#try-it-with-the-free-pack) in `art-base`, and run
+For quick checks of your own ZIP, [run mod_tool](mod-authoring.md#run-the-checker). Use the [diagnostic table](mod-authoring.md#diagnose-the-first-failure) for common failures. To compare the demos across platforms, build Signal Reach as above, make a second Free Pack with the [local art example](../art-packs.md#try-it-with-the-free-pack) in `art-base`, and run
 
 ```sh
 GLASNOST_FREE_PACK="$PWD/free-pack" GLASNOST_MODERN_PACK="$PWD/art-base" GLASNOST_MOD_ZIP="$PWD/signal-reach.zip" \
   cargo test -p glasnost-app --lib mod_tests -- --include-ignored --nocapture > mod-test.log
 cargo xtask web --release
 node web-tests/mods.mjs --free-pack free-pack --mod signal-reach.zip --native mod-test.log
+node web-tests/mods.mjs --free-pack free-pack --duel --mod site/mods/Frost-and-Ember.zip --native mod-test.log
 ```
 
-The test executable runs from the app crate, so the three environment variables use absolute paths. See [browser test setup](../web.md) for Chromium. After `cargo xtask site`, replace `--free-pack free-pack` with `--site` to check the hosted build. The browser test compares the native map and game hashes at the start and after 16 ticks, plays the fixed and generated layouts, removes the mod, reloads the same ZIP, then plays a base skirmish.
+The test executable runs from the app crate, so the three environment variables use absolute paths. See [browser test setup](../web.md) for Chromium. After `cargo xtask site`, replace `--free-pack free-pack` with `--site` to check the hosted build. The browser test compares native map and game hashes at the start and after 16 ticks, removes the mod, reloads the same ZIP, then plays a base skirmish. Signal Reach also exercises a generated layout. The `--duel` run selects Frost and Ember on Narrows.

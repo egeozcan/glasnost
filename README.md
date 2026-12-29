@@ -4,13 +4,30 @@ Glasnost is a free, open-source game engine that plays **Command & Conquer: Yuri
 
 It comes with its own computer opponent that plays all three sides, multiplayer over the internet, optional fixes for units that get stuck, and touch and touchpad controls. Glasnost is still in development. The campaign is not playable yet, and some things are rough (see [What works and what doesn't yet](#what-works-and-what-doesnt-yet)).
 
-## You need the original game
+## Choose your game files
 
-Glasnost contains none of the game: no graphics, sounds, maps, rules or programs. You need your own installed copy of Yuri's Revenge. Without one, you can play with our own [free pack](docs/free-pack.md), an original set of sides, units, sounds and maps that a program in this repository writes for you.
+The [Free Pack](docs/free-pack.md) has its own sides, units, sounds and maps. It's built into the browser game and you can generate it on desktop. Both mod demos below use it. To play Yuri's Revenge, use your own installed copy. Glasnost includes none of that game's files.
 
 You point Glasnost at your game folder, the one with the game's `.mix` archive files directly inside it. Glasnost reads those archives and nothing is uploaded anywhere. It never changes your game folder.
 
 You can add an optional [local art pack](docs/art-packs.md) with glTF, GLB or OBJ vehicles and aircraft, or PNG, WebP and JPEG sprites and sidebar icons. The desktop and browser builds use the same folder layout. Existing installs work as they are.
+
+## Play a mod
+
+Download a ZIP, leave it zipped and [open the browser game](https://egeozcan.github.io/glasnost/play/) or [run this checkout locally](docs/game/mod-authoring.md#build-the-tools-and-the-demos). With the Free Pack ready, choose **Load mod**, select the file and check the **Active mod** name. Open **Skirmish** and keep the first computer on **Lua**. Choose **Remove mod** on the main menu to switch back.
+
+| Download | First match | Editable source |
+| --- | --- | --- |
+| [Frost and Ember ZIP](site/mods/Frost-and-Ember.zip?raw=1) | Choose **Frost** against **Ember** on **Mod Narrows**. Four vehicles each, different weapons, no bases. | [Two new armies and Charge AI](crates/app/examples/frost_and_ember/) |
+| [Signal Reach ZIP](site/mods/Signal-Reach.zip?raw=1) | Start on **Mod Breakwater** with 14,500 credits and a twin-mast builder. Try **Choose map → Generate map** for **Mod Crosscurrent**. | [All five content types](crates/app/examples/signal_reach/) |
+
+**Make your own.** [Edit your first mod](docs/game/mod-authoring.md#your-first-edit), [add a third country and army](docs/game/mod-authoring.md#add-a-third-country-and-army) or [build one component at a time](docs/game/mod-authoring.md#five-independent-recipes). The [package reference](docs/game/mod-packages.md) covers the manifest, limits and multiplayer.
+
+**Using a coding agent?** Give it [the agent instructions](docs/game/mods-for-agents.md) for a copyable task, cross-platform build script, [manifest schema](data/schema/mod.schema.json) and automated skirmish checks. For a quick ZIP check from the repository root with Rust installed, run
+
+```sh
+cargo run --locked -q -p glasnost-app --example mod_tool -- check site/mods/Frost-and-Ember.zip
+```
 
 ## Play in your browser
 
@@ -71,8 +88,6 @@ Sound starts with your first click or key press, since browsers only allow sound
 **What is tested.** The desktop version is built and played on Linux, with sound and music on the system's default output device. Windows and macOS builds are untested. They should work, sound included, but nobody has tried them yet. If no sound device can be opened, the game runs silent, says why in its log, and, once a game has started, marks the volume rows in **Settings** "(no sound)". To build without sound, and without the sound library, add `--no-default-features` after `-p glasnost-platform-native`.
 
 ## Playing
-
-**[Load a mod](docs/game/mod-packages.md).** Once the game folder or Free Pack is ready, choose **Load mod** and pick one local ZIP. A package can supply rules, a Lua opponent, map generators, skirmish maps or graphics in any combination. **Remove mod** returns you to the base game. Try all five together in [Signal Reach](docs/game/mod-packages.md#play-signal-reach).
 
 **[Custom game rules](docs/game/rules-files.md).** Change a price, disable an attack, add a unit or replace all the gameplay rules. This works with your own Yuri's Revenge install and with the Free Pack. Add `--rules FILE.jsonc` to the desktop command or open the play page with `?rules=pick`. Use `--export-rules FILE.jsonc` on desktop to see the IDs and fields in your own game. Keep exports private.
 

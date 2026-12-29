@@ -77,6 +77,7 @@ The command always generates the pack itself and takes no folder, so that nobody
 | `play/index.html` | the browser game canvas and loader, from `site/play/` |
 | `factions/index.html` | the Free Pack faction dossiers, visual tech trees, armor counters, and unit field manual, from `site/factions/` |
 | `battlefields/index.html` | the 28-map battlefields atlas and playable original soundtrack previews, from `site/battlefields/` |
+| `mods/index.html` | [mod downloads and author instructions](game/mod-authoring.md), in-game screenshots and reproducible Free Pack ZIPs from `site/mods/` |
 | `docs/index.html` | the player and technical documentation hub, from `site/docs/` |
 | `404.html` | static fallback page with navigation back to overview, factions, battlefields, docs, and play |
 | `assets/` | shared styles, scripts, `catalog.json`, ray-traced Free Pack posters, HD hero art, in-engine gameplay scenes, battlefield previews, and audio clips |
@@ -89,7 +90,7 @@ The landing page links to `play/`, which downloads the archives, keeps them in t
 
 The hosted faction manual and battlefields showcase present only the original [free pack](free-pack.md), while the landing page and documentation also note local compatibility with your own installed Command & Conquer: Red Alert 2 – Yuri's Revenge game files (never uploaded, with clear non-affiliation and trademark notices). On `play/`, **Game folder** opens a notice first, which says which game's files the engine can read, that they stay on the computer, and that the project has no affiliation. The query parameters above work on `play/` too, except `mode`: `play/` is always the game (links to `/?mode=game`, `/?relay=` or `/?bench=` forward to `play/`). Network games need a `wss://` relay of your own (`?relay=`).
 
-`node web-tests/site.mjs` checks all of this in Chromium after `cargo xtask site`.
+`node web-tests/site.mjs` checks the hosted site in Chromium after `cargo xtask site`, including ZIP downloads with JavaScript disabled under a project subpath. The Site workflow rebuilds each demo from its source, compares the ZIP bytes, runs [the checker](game/mod-authoring.md#run-the-checker) and compares the opening game hashes of native and browser matches. Use [the same cross-platform checks](game/mod-packages.md#check-a-package) locally.
 
 ## Native demo
 

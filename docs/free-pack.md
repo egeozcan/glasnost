@@ -11,7 +11,7 @@ Writing the pack takes about three minutes on four cores. The repository holds t
 
 The hosted game ([web.md](web.md), "Hosted site") comes with the pack built in.
 
-Try [Signal Reach](game/mod-packages.md#play-signal-reach) to play with a new Lua opponent, map design, skirmish map, vehicle and artwork from one local ZIP. Choose **Remove mod** to play the original pack again.
+Try [Frost and Ember](game/mod-packages.md#play-frost-and-ember) to duel with two replacement armies, or [Signal Reach](game/mod-packages.md#play-signal-reach) for a new Lua opponent, map design, skirmish map, vehicle and artwork in one ZIP. Choose **Remove mod** to play the original pack again. [Make your own mod](game/mod-authoring.md) with the same files.
 
 Try [custom game rules](game/rules-files.md) to change a unit, give a new variant its own weapon, or play a mobile skirmish with a complete replacement ruleset.
 
