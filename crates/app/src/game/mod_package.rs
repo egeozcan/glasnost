@@ -139,7 +139,11 @@ fn object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
 
 const MAX_NAMED: usize = 16;
 
-fn named(raw: Vec<Box<RawValue>>, role: &str, prior: usize) -> Result<Vec<Named>, String> {
+fn parse_named_entries(
+    raw: Vec<Box<RawValue>>,
+    role: &str,
+    prior: usize,
+) -> Result<Vec<Named>, String> {
     if raw.len() + prior > MAX_NAMED {
         return Err(format!("Use at most 16 {role}s"));
     }
@@ -469,7 +473,7 @@ impl ModPackage {
             );
         }
         let mut generators = Vec::new();
-        for Named { name, file } in named(m.generators, "generator", prior.designs)? {
+        for Named { name, file } in parse_named_entries(m.generators, "generator", prior.designs)? {
             let source = text(&mut files, &file, ".lua").map_err(|why| format!("{name}: {why}"))?;
             work.checkpoint(source.len().max(128 * 1024)).await?;
             glasnost_mapgen::check_script(&source).map_err(|why| format!("{name}: {why}"))?;
@@ -480,7 +484,7 @@ impl ModPackage {
         }
         let mut maps = Vec::new();
         let mut budget = prior.layouts;
-        for Named { name, file } in named(m.maps, "map", prior.maps)? {
+        for Named { name, file } in parse_named_entries(m.maps, "map", prior.maps)? {
             let bytes = files
                 .take(&file, ".map")
                 .map_err(|why| format!("{name}: {why}"))?;

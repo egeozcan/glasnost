@@ -198,7 +198,7 @@ pub struct ModSet {
 
 /// Retain the last occurrence in its own position. File names never
 /// participate in this comparison. Each ZIP has its own file namespace.
-fn named<T>(
+fn resolve_named_overrides<T>(
     packages: &[Arc<ModPackage>],
     entries: impl Fn(&ModPackage) -> &[Arc<T>],
     title: impl Fn(&T) -> &str,
@@ -285,14 +285,14 @@ impl ModSet {
                 overrides.push(format!("{} replaces the whole art pack.", package.name));
             }
         }
-        let maps = named(
+        let maps = resolve_named_overrides(
             &packages,
             |p| &p.maps,
             |m| &m.entry.label,
             "map",
             &mut overrides,
         )?;
-        let generators = named(
+        let generators = resolve_named_overrides(
             &packages,
             |p| &p.generators,
             |m| &m.name,
