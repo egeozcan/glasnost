@@ -716,6 +716,7 @@ impl Client {
                 // The verified patch may reference a unit missing from this
                 // install. Keep the files for the ticket, never the failed rules.
                 self.rejoin_content = Some(shared);
+                let why = mod_package::diagnostic(&why);
                 return self.content_error(format!(
                     "Restore the original game folder and reconnect. {why}"
                 ));
