@@ -281,6 +281,8 @@ a:hover {
   display: none;
   position: fixed;
   inset: var(--header-h) 0 auto 0;
+  max-height: calc(100dvh - var(--header-h));
+  overflow-y: auto;
   z-index: 95;
   background: rgba(16, 19, 25, 0.98);
   border-bottom: 1px solid var(--border-strong);
@@ -1407,6 +1409,97 @@ kbd {
 .subnav-pills a:hover {
   color: var(--amber-bright);
   border-color: var(--border-accent);
+}
+
+/* Mods and downloads */
+
+.mods {
+  color: var(--ink-secondary);
+}
+
+.mods h1,
+.mods h2,
+.mods strong {
+  color: var(--ink-primary);
+}
+
+.mod-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 410px), 1fr));
+  gap: 24px;
+  padding-block: 32px 24px;
+}
+
+.mod-demo {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-card);
+}
+
+.mod-demo img {
+  width: 100%;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  border-bottom: 1px solid var(--border-subtle);
+  image-rendering: pixelated;
+}
+
+.mod-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  padding: clamp(16px, 2.4vw, 26px);
+}
+
+.mod-body h2 {
+  margin: 4px 0 10px;
+  font-size: clamp(24px, 2.8vw, 32px);
+  letter-spacing: -0.02em;
+}
+
+.mod-body p {
+  margin: 0 0 12px;
+}
+
+.mod-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px 20px;
+  margin-top: auto;
+  padding-top: 12px;
+  font-size: 14px;
+}
+
+.mod-local {
+  margin-bottom: 32px;
+  border-left: 3px solid var(--amber);
+  padding: 4px 18px;
+}
+
+.mod-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 275px), 1fr));
+  gap: 22px;
+  padding: 0;
+  margin-bottom: 28px;
+  list-style-position: inside;
+}
+
+.mod-steps li::marker {
+  font: bold 16px var(--font-mono);
+  color: var(--amber);
+}
+
+.mods pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.mods .section-tight p:last-child {
+  margin-bottom: 0;
 }
 
 /* ── Factions Page: Dossiers & Tech Tree ────────────────────────────────────── */
@@ -2656,11 +2749,7 @@ dialog.unit-dialog::backdrop {
   }
 }
 
-@media (max-width: 760px) {
-  .container {
-    width: calc(100% - 28px);
-  }
-
+@media (max-width: 930px) {
   .nav-links,
   .nav-actions {
     display: none;
@@ -2668,6 +2757,12 @@ dialog.unit-dialog::backdrop {
 
   .nav-toggle {
     display: inline-flex;
+  }
+}
+
+@media (max-width: 760px) {
+  .container {
+    width: calc(100% - 28px);
   }
 
   .hero {

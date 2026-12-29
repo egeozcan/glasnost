@@ -33,6 +33,7 @@
         <a href="../">Overview</a>
         <a href="../factions/">Factions</a>
         <a href="../battlefields/">Battlefields</a>
+        <a href="../mods/">Mods</a>
         <a href="./" aria-current="page">Docs</a>
       </nav>
 
@@ -59,6 +60,7 @@
       <a href="../">Overview</a>
       <a href="../factions/">Factions &amp; Units</a>
       <a href="../battlefields/">Battlefields &amp; Soundtrack</a>
+      <a href="../mods/">Mods &amp; Downloads</a>
       <a href="./" aria-current="page">Documentation</a>
       <a data-source-commit data-repo-url="https://github.com/egeozcan/glasnost" href="https://github.com/egeozcan/glasnost" target="_blank" rel="noopener">GitHub Repository</a>
       <a class="btn btn-primary" href="../play/">Play in Browser</a>
@@ -99,6 +101,7 @@
             <li><a href="#getting-started">Getting Started</a></li>
             <li><a href="#first-match">Your First 10 Minutes</a></li>
             <li><a href="#game-modes">Skirmish &amp; Settings</a></li>
+            <li><a href="#mods">Mods &amp; Downloads</a></li>
             <li><a href="#deathmatch">Deathmatch Mode</a></li>
             <li><a href="#watch-mode">Watch Mode (Spectator)</a></li>
             <li><a href="#controls">Controls &amp; Accessibility</a></li>
@@ -145,7 +148,7 @@
             <li><strong>Browsers:</strong> Requires WebGL2 (WebGPU is used automatically where available, falling back cleanly to WebGL2). Chromium-based browsers and Firefox are actively supported.</li>
             <li><strong>Audio:</strong> Sound and stereo music unlock on your first click or key press, following browser autoplay policy.</li>
             <li><strong>Backend query overrides:</strong> Append <code>?backend=webgl2</code> or <code>?backend=webgpu</code> to the game URL to force a specific graphics backend.</li>
-            <li>Choose <strong>Load mod</strong> on the main menu to play a local ZIP with rules, Lua opponents, map generators, skirmish maps or graphics. <strong>Remove mod</strong> restores the base game. See <a href="https://github.com/egeozcan/glasnost/blob/main/docs/game/mod-packages.md">mod packages and the Signal Reach example</a>.</li>
+            <li>Choose <strong>Load mod</strong> on the main menu to play a local ZIP with rules, Lua opponents, map generators, skirmish maps or graphics. <strong>Remove mod</strong> restores the base game. See <a href="../mods/">mod downloads and author guides</a>.</li>
             <li><a href="../play/?rules=pick">Play with a local rules file</a> to change the Free Pack or your own installed game. A JSONC patch can change a price, disable an attack or add a new unit. A replacement supplies a complete ruleset. See the <a href="https://github.com/egeozcan/glasnost/blob/main/docs/game/rules-files.md">rules guide and examples</a>.</li>
             <li><strong>Use your own Red Alert 2: Yuri’s Revenge game files:</strong> Clicking <strong>Game folder</strong> on the main menu lets you select your installed <strong>Command &amp; Conquer: Red Alert 2 – Yuri’s Revenge</strong> directory (the folder containing its <code>.mix</code> archives). Files are read lazily on your machine via <code>File.slice</code>, are never uploaded, and are never modified. Reload the page to return to the built-in Free Pack.</li>
           </ul>
@@ -355,6 +358,18 @@ cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack</
             <li><strong>Display scale:</strong> Keeps pixel rendering razor-sharp on 2×/HiDPI screens (Auto, 1×, 2×, or 3×).</li>
             <li><strong>Settings persistence:</strong> Saved automatically in browser storage on the web, or <code>~/.config/glasnost/settings.txt</code> on Linux.</li>
           </ul>
+        </section>
+
+        <section class="doc-section" id="mods" data-keywords="modding zip generator mod.json replacement custom factions units scripting graphics agents">
+          <span class="section-kicker">Skirmish · Mods</span>
+          <h2>Load or create a mod</h2>
+          <p>Try <a href="../mods/#frost-and-ember">Frost and Ember</a> for two new armies without bases or <a href="../mods/#signal-reach">Signal Reach</a> for rules, a Lua AI, a generator, a map and a model. Both use the Free Pack. Keep the download zipped.</p>
+          <ol>
+            <li>Wait for the game to load, choose <strong>Load mod</strong> and pick the ZIP. Check the <strong>Active mod</strong> name and content list.</li>
+            <li>Open <strong>Skirmish</strong>. Keep the first computer on <strong>Lua</strong> for the mod opponent. Choose <strong>Start game</strong>.</li>
+            <li>Return to the menu and choose <strong>Remove mod</strong> to restore the original game. The mod stays local. Network rooms use installed maps and the bundled Lua opponent.</li>
+          </ol>
+          <p>Start with a <a href="../mods/#make">four-file edit</a> or use the <a href="../mods/#agents">agent workflow and command-line checks</a>.</p>
         </section>
 
         <!-- ── 4. Deathmatch ─────────────────────────────────────────────────── -->
@@ -788,6 +803,7 @@ cargo xtask check</code></pre>
             <li><a href="../play/">Play in Browser</a></li>
             <li><a href="../factions/">Factions &amp; Field Manual</a></li>
             <li><a href="../battlefields/">Battlefields &amp; Soundtrack</a></li>
+            <li><a href="../mods/">Mods &amp; Downloads</a></li>
             <li><a href="./">Documentation</a></li>
           </ul>
         </div>

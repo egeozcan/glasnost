@@ -84,6 +84,7 @@
 
   // Copy buttons for CLI code panels
   document.querySelectorAll("[data-copy-target]").forEach((btn) => {
+    btn.hidden = false;
     btn.addEventListener("click", async () => {
       const pre = btn.closest(".code-panel")?.querySelector("pre");
       if (!pre) return;
@@ -109,7 +110,9 @@
         const shortSha = site.commit.slice(0, 9);
         document.querySelectorAll("[data-source-commit]").forEach((a) => {
           const base = a.dataset.repoUrl || "https://github.com/egeozcan/glasnost";
-          a.href = `${base}/tree/${site.commit}`;
+          const path = a.dataset.sourcePath || "";
+          const view = path && !path.endsWith("/") ? "blob" : "tree";
+          a.href = `${base}/${view}/${site.commit}${path ? "/" + path : ""}`;
           if (a.dataset.showSha === "true") {
             a.textContent = `Source (${shortSha})`;
           }
