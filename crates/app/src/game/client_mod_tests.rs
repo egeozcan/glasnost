@@ -192,21 +192,25 @@ fn menu_keyboard_cancel_threaded_zip_repeated_play_and_restore() {
 #[test]
 fn a_long_rules_id_leaves_the_layer_and_the_reason_on_screen() {
     let mut c = base();
-    let id = format!("Ghost{}", "X".repeat(195));
-    let invalid = json!({"schema":1,"mode":"patch","sim":{"infantry":{(id):{"cost":42}}}});
-    c.select_mod(chosen(&[
-        ("mod.json", RULE_MANIFEST),
-        ("setup.jsonc", invalid.to_string().as_bytes()),
-    ]));
-    finish(&mut c);
-    assert!(c.active_mod().is_none() && c.offer_mod());
-    for size in [(640, 480), (320, 450), (320, 480), (393, 852), (852, 393)] {
-        c.resize(size);
-        let text = c.frame().0.texts().join(" ");
-        assert!(
-            text.contains("Rules 1 setup.jsonc") && text.contains("unknown ID"),
-            "{text}"
-        );
+    for id in [
+        format!("Ghost{}", "X".repeat(195)),
+        format!("{}Scout", "North Ridge ".repeat(17)),
+    ] {
+        let invalid = json!({"schema":1,"mode":"patch","sim":{"infantry":{(id):{"cost":42}}}});
+        c.select_mod(chosen(&[
+            ("mod.json", RULE_MANIFEST),
+            ("setup.jsonc", invalid.to_string().as_bytes()),
+        ]));
+        finish(&mut c);
+        assert!(c.active_mod().is_none() && c.offer_mod());
+        for size in [(640, 480), (320, 450), (320, 480), (393, 852), (852, 393)] {
+            c.resize(size);
+            let text = c.frame().0.texts().join(" ");
+            assert!(
+                text.contains("Rules 1 setup.jsonc") && text.contains("unknown ID"),
+                "{size:?} {text}"
+            );
+        }
     }
 }
 
@@ -321,6 +325,10 @@ fn match_specific_rules_failure_returns_to_setup_and_allows_removal() {
     for (name, id) in [
         ("setup.jsonc".to_owned(), "Kit".to_owned()),
         (format!("{}.jsonc", "A".repeat(90)), "X".repeat(150)),
+        (
+            "night watch.jsonc".into(),
+            format!("{}Kit", "West ".repeat(40)),
+        ),
     ] {
         let manifest = json!({"schema":1,"name":"Workshop","rules":[name]});
         let rules = json!({
@@ -690,6 +698,31 @@ fn mod_countries_do_not_change_the_map_pack_or_builtin_design_order() {
             .texts()
             .contains(&generators(Pack::Yuri)[0].name)
     );
+}
+
+#[test]
+fn a_missing_theater_reports_a_skirmish_error_and_allows_another_map() {
+    let mut c = base();
+    // The test installation has temperate and snow tiles only.
+    let map = tiny().text().replace("TEMPERATE", "URBAN");
+    let manifest = br#"{"schema":1,"name":"Dawn","maps":[{"name":"City","file":"city.map"}]}"#;
+    enter(
+        &mut c,
+        chosen(&[("mod.json", manifest), ("city.map", map.as_bytes())]),
+    );
+    c.setup_press(SetupHit::Start_);
+    finish(&mut c);
+    assert_eq!(c.shell.screen, Screen::Setup, "{}", c.status);
+    let text = c.frame().0.texts().join(" ");
+    assert!(
+        text.contains("URBAN tile catalogue") && !text.contains("sandbox"),
+        "{text}"
+    );
+    c.setup_press(SetupHit::OpenMaps);
+    c.setup_press(SetupHit::PickMap(0));
+    c.setup_press(SetupHit::MapsDone);
+    assert!(!c.frame().0.texts().join(" ").contains("tile catalogue"));
+    start(&mut c);
 }
 
 #[test]

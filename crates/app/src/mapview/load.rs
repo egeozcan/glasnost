@@ -450,7 +450,10 @@ pub(crate) async fn load_with_content(
     let mut started = if play {
         match (&resolved, tiles) {
             (Err(e), _) => Err(format!("the rules did not resolve: {e}")),
-            (Ok(_), None) => Err("no tile catalogue for the simulation".into()),
+            (Ok(_), None) => Err(format!(
+                "cannot load the {} tile catalogue",
+                theater.identifier()
+            )),
             (Ok(r), Some(t)) => live::start_with(&map, r, t, options.game, make),
         }
     } else {
@@ -604,11 +607,13 @@ pub(crate) async fn load_with_content(
         Ok(s) => Some(Live::new(&inputs, &mut built, painter, s)),
         Err(e) => {
             if play {
-                problems.push(if rule_files.is_empty() {
-                    format!("the sandbox game did not start: {e}")
-                } else {
-                    e
-                });
+                problems.push(
+                    if options.game == build::GameMode::Sandbox && rule_files.is_empty() {
+                        format!("the sandbox game did not start: {e}")
+                    } else {
+                        e
+                    },
+                );
             }
             canvas = painter.canvas().clone();
             None

@@ -275,6 +275,24 @@ fn undeclared_missing_ambiguous_and_invalid_components_are_errors() {
 }
 
 #[test]
+fn malformed_record_diagnostics_keep_the_reason_after_a_long_key() {
+    let manifest = br#"{"schema":1,"name":"Dawn","rules":["setup.jsonc"]}"#;
+    for id in ["North Ridge ".repeat(17), "北: 東 ".repeat(24)] {
+        let invalid = json!({"schema":1,"mode":"patch","sim":{"infantry":{(id):42}}});
+        let why = error(&[
+            ("mod.json", manifest),
+            ("setup.jsonc", invalid.to_string().as_bytes()),
+        ]);
+        assert!(
+            why.len() <= 200
+                && why.contains("Rules 1 setup.jsonc")
+                && why.contains("expected a record"),
+            "{why}"
+        );
+    }
+}
+
+#[test]
 fn packaged_art_declarations_are_checked_even_without_a_game_folder() {
     let art = br#"{"schema":1,"name":"Test","art":"glasnost-art/pack.json"}"#;
     for entry in [

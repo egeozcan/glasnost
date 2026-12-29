@@ -141,25 +141,27 @@ fn text(files: &mut Files, path: &str, extension: &str) -> Result<String, String
 /// Keep the menu diagnostic short and single-line even for parser errors.
 pub(super) fn diagnostic(message: &str) -> String {
     const LIMIT: usize = 200;
-    // A rules error may put a layer before the ID or list all layers
-    // after the reason. Shorten long IDs and filenames individually so
-    // neither can displace the actual explanation between them.
+    // Rules diagnostics end in "field: reason". The location may include
+    // both a layer name and an ID, each containing spaces. Reserve half the
+    // message for the reason even if the ID itself contains a separator.
     let mut result = String::new();
-    for word in message.split_inclusive(char::is_whitespace) {
-        let clean = word.chars().filter(|c| !c.is_control());
-        if message.len() > LIMIT && clean.clone().nth(48).is_some() {
-            result.extend(clean.clone().take(30));
-            result.push_str("...");
-            let tail: Vec<_> = clean.rev().take(15).collect();
-            result.extend(tail.into_iter().rev());
-        } else {
-            result.extend(clean);
-        }
-        if result.len() > LIMIT {
-            result.truncate(result.floor_char_boundary(LIMIT - 3));
-            result.push_str("...");
-            break;
-        }
+    let body = if message.len() > LIMIT
+        && let Some((location, reason)) = message.rsplit_once(": ")
+        && location.len() > LIMIT / 2
+    {
+        result.push_str(&location[..location.floor_char_boundary(72)]);
+        result.push_str("...");
+        result.push_str(&location[location.ceil_char_boundary(location.len() - 20)..]);
+        result.push_str(": ");
+        reason
+    } else {
+        message
+    };
+    result.extend(body.chars().take(LIMIT + 1));
+    result.retain(|c| !c.is_control());
+    if result.len() > LIMIT {
+        result.truncate(result.floor_char_boundary(LIMIT - 3));
+        result.push_str("...");
     }
     result
 }
