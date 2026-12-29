@@ -318,6 +318,92 @@ fn local_strategy_owns_the_lua_seat_and_its_replay() {
     assert_eq!(replay(Some(&program)).unwrap().state_hash(), g.state_hash());
 }
 
+fn rules_and_opponent() -> ModChoice {
+    let manifest = br#"{"schema":1,"name":"Dawn","ai":"scout.lua","rules":["setup.jsonc"]}"#;
+    chosen(&[
+        ("mod.json", manifest),
+        ("scout.lua", SCRIPT),
+        ("setup.jsonc", SETUP),
+    ])
+}
+
+#[test]
+fn each_content_change_starts_a_regular_skirmish_and_keeps_dummy_mode() {
+    let mut c = base();
+    c.shell.dummy = true;
+    c.menu_press(MenuHit::Skirmish);
+    c.setup_press(SetupHit::Deathmatch);
+    c.setup_press(SetupHit::Back);
+    assert!(c.shell.deathmatch);
+    enter(&mut c, rules_and_opponent());
+    assert!(!c.shell.deathmatch && c.shell.dummy);
+    let setup = c.shell.setup.as_ref().unwrap();
+    assert_eq!(setup.credits, 13500);
+    assert_eq!(setup.slots[1].ai.script, glasnost_ai::lua::ID);
+    c.setup_press(SetupHit::Deathmatch);
+    c.setup_press(SetupHit::Back);
+    assert!(c.shell.deathmatch);
+    c.select_mod(ModChoice::Remove);
+    finish(&mut c);
+    assert!(c.active_mod().is_none());
+    assert!(!c.shell.deathmatch && c.shell.dummy);
+}
+
+#[test]
+fn lost_start_job_drops_package_defaults_and_temporary_map_filters() {
+    let mut c = base();
+    c.menu_press(MenuHit::Skirmish);
+    let credits = c.shell.setup.as_ref().unwrap().credits;
+    c.setup_press(SetupHit::Back);
+    c.settings.maps.search = "North".into();
+    enter(&mut c, rules_and_opponent());
+    c.shell.picker.query.search.clear();
+    assert_ne!(credits, c.shell.setup.as_ref().unwrap().credits);
+    c.setup_press(SetupHit::Start_);
+    assert!(matches!(c.job.take(), Some(Job::Start { .. })));
+    assert!(c.vfs.is_none());
+    c.loader_failed();
+    assert!(c.active_mod().is_none() && c.install.is_none());
+    c.mount(files());
+    finish(&mut c);
+    assert!(c.idle_menu() && c.offer_mod());
+    c.menu_press(MenuHit::Skirmish);
+    let setup = c.shell.setup.as_ref().unwrap();
+    assert_eq!(setup.credits, credits);
+    assert_ne!(setup.slots[1].ai.script, glasnost_ai::lua::ID);
+    assert_eq!(c.shell.picker.query.search, "North");
+}
+
+#[test]
+fn the_art_fallback_reason_fits_even_with_long_labels() {
+    let mut c = base();
+    let file = format!("{}.obj", "x".repeat(124));
+    let art = json!({"version":1,"entries":[{"model":"W".repeat(128), "file":file}]});
+    enter(
+        &mut c,
+        chosen(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Dawn","art":"glasnost-art/pack.json"}"#,
+            ),
+            ("glasnost-art/pack.json", art.to_string().as_bytes()),
+            (&format!("glasnost-art/{file}"), b"v 0 0 0"),
+        ]),
+    );
+    start(&mut c);
+    leave(&mut c);
+    assert!(
+        c.status.contains("entry 1") && c.status.contains("skipped"),
+        "{}",
+        c.status
+    );
+    assert!(
+        c.status.contains("unknown vehicle or aircraft type"),
+        "{}",
+        c.status
+    );
+}
+
 #[test]
 fn deathmatch_keeps_its_own_tactics_with_a_local_opponent_loaded() {
     let mut c = base();

@@ -135,7 +135,14 @@ impl Entry {
         } else {
             "invalid file name"
         };
-        format!("{kind} {target}, {file}")
+        // Leave room for both labels beside the reason on a small menu.
+        fn short(s: &str) -> String {
+            match s.get(..36) {
+                Some(prefix) if prefix != s => format!("{prefix}..."),
+                _ => s.into(),
+            }
+        }
+        format!("{kind} {}, {}", short(target), short(file))
     }
 }
 
@@ -438,7 +445,7 @@ pub(crate) async fn load(
             bad += 1;
             if bad <= MAX_WARNINGS {
                 warn(format!(
-                    "{DIRECTORY} entry {} ({label}) skipped, keeping existing art ({e})",
+                    "{DIRECTORY} entry {} skipped ({e}), keeping existing art ({label})",
                     i + 1
                 ));
             }

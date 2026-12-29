@@ -163,24 +163,34 @@ impl Client {
         });
     }
 
+    /// Also used when the native worker loses the mounted game. The next
+    /// setup must never inherit the old mod's seats, credits or map search.
+    pub(super) fn replace_package(&mut self, package: Option<Arc<ModPackage>>) {
+        if self.package.is_none() && package.is_none() {
+            return; // Keep standalone overrides and ordinary remounts intact.
+        }
+        self.rule_files = package
+            .as_ref()
+            .map(|p| p.rules.clone())
+            .unwrap_or_default();
+        self.package = package;
+        self.shell.setup = None;
+        // Deathmatch supplies its own credits and opponents. Leave the
+        // independent --dummy choice alone.
+        self.shell.deathmatch = false;
+        self.shell.picker = Default::default();
+        self.shell.picker.query = self.settings.maps.clone();
+        self.setup_focus = Focus::new();
+        self.audio = None;
+        self.captions.clear();
+    }
+
     pub(super) fn installed(&mut self, vfs: Vfs, i: Install, package: Option<Arc<ModPackage>>) {
         crate::status::publish_mount(Some(vfs.archives().len()));
         self.vfs = Some(vfs);
         self.rules_error = None;
         self.status = ready(&i, package.as_deref());
-        if self.active_mod().is_some() || package.is_some() {
-            self.rule_files = package
-                .as_ref()
-                .map(|p| p.rules.clone())
-                .unwrap_or_default();
-            self.shell.setup = None;
-            self.shell.picker = Default::default();
-            self.shell.picker.query = self.settings.maps.clone();
-            self.setup_focus = Focus::new();
-            self.audio = None;
-            self.captions.clear();
-        }
-        self.package = package;
+        self.replace_package(package);
         self.reset_generator(&i);
         let mut blind = i.setup.clone();
         blind.colours = install::colour_blind_swatches();

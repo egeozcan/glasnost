@@ -1174,9 +1174,7 @@ impl Client {
         self.mount_failed = true;
         self.status = "Loading failed. Pick the install again.".into();
         if self.vfs.is_none() {
-            if self.package.take().is_some() {
-                self.rule_files = Default::default();
-            }
+            self.replace_package(None);
             self.install = None;
             self.generation = Default::default();
             self.map_list = Default::default();
