@@ -169,7 +169,8 @@ impl Dialog {
         let mut y = top + 10 - scroll;
         let mut body = DrawList::new();
         let name = Rect::new(x, y, inner, 24);
-        if font::text_width(&self.name) * 2 + 6 <= inner {
+        // At 2×, text_left_scaled keeps 8 px on the left and 2 px on the right.
+        if font::text_width(&self.name) * 2 + 10 <= inner {
             body.text_left_scaled(name, &self.name, colour::TEXT, 2);
         } else {
             body.text_left_med(name, &self.name, colour::TEXT);
@@ -240,6 +241,26 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_suffixes_survive_the_switch_to_double_size() {
+        for name in [
+            "Signal Reach Multiplayer Pack v2",
+            "Signal Reach Multiplayer Pack v3",
+        ] {
+            let dialog = Dialog {
+                name: name.into(),
+                zip: 1024,
+                layout: 0,
+                scripts: "AI".into(),
+                stage: Stage::Offer,
+            };
+            for width in 320..=390 {
+                let (draw, _, _) = dialog.view((width, 640), SafeArea::default(), None, 0);
+                assert!(draw.texts().contains(&name), "{name} at width {width}");
+            }
+        }
+    }
 
     #[test]
     fn only_the_current_actions_are_tappable_inside_the_safe_area() {
