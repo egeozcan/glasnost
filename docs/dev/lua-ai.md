@@ -7,6 +7,9 @@ sends scouts to likely bases and attacks visible enemies. It works with the game
 rules loader. No original AI files are required. Tide is a starting point for authors.
 It has no naval transport plan or special-ability controls.
 
+Use [gameplay Lua](lua-gameplay.md) to add abilities that can affect both sides
+of a local match. They run independently of the selected opponents.
+
 ## Try a change
 
 From the repository root, copy Tide and run a short tournament on the synthetic map.
@@ -171,6 +174,10 @@ Engine hosts can call `Game::set_lua_program` before the first local skirmish ti
 then supply the same `Program` to `Game::load_with_lua` and
 `Game::run_replay_with_lua`. The ordinary entry points use Tide. For network
 games the setup fingerprint includes the bundled program when a Lua seat is present.
+
+For a mod that also includes [gameplay scripts](lua-gameplay.md#check-and-reproduce),
+the engine needs those programs too. The standalone AI command line cannot
+restore a gameplay mod.
 
 When extending the API, update the projection, order translation and tests together.
 Keep the VM independent of the world. Check the [Lua tests](../../crates/deterministic/ai/src/lua/tests.rs)

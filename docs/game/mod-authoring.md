@@ -9,18 +9,19 @@ Start with a working ZIP, change one thing, then play it. You can make a new arm
 | I want to… | Start here |
 | --- | --- |
 | Change army size, add countries or replace the combat rules | [Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [sources](../../crates/app/examples/frost_and_ember/) |
+| Add a conditional ability with a timed bonus | [Second Wind ZIP](../../site/mods/Second-Wind.zip?raw=1) · [sources](../../crates/app/examples/second_wind/) · [gameplay API](../dev/lua-gameplay.md) |
 | Mix a rules patch, new unit, map, generator, model and computer opponent | [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [sources](../../crates/app/examples/signal_reach/) |
 | Make a small mod from scratch | [Opening Funds](#two-files-from-scratch) |
-| Write only one component | [Five independent recipes](#five-independent-recipes) |
+| Write only one component | [Six independent recipes](#six-independent-recipes) |
 | Automate a build | [Run the checker](#run-the-checker) · [Agent workflow](mods-for-agents.md) |
 
-On GitHub, if clicking a ZIP shows a file page, choose **Download raw file**. Both demos run on the [Free Pack](../free-pack.md). Keep a clean copy of each original ZIP.
+On GitHub, if clicking a ZIP shows a file page, choose **Download raw file**. All three demos run on the [Free Pack](../free-pack.md). Keep a clean copy of each original ZIP.
 
 ## Play before you edit
 
 1. Open the [browser game](https://egeozcan.github.io/glasnost/play/) with the Free Pack or [start the desktop game](../../README.md#play-on-your-desktop) with a generated pack. If the hosted version predates this checkout, [run this revision locally](#build-the-tools-and-the-demos).
 2. Choose **Load mod**. Select the unopened ZIP. Read the name and content summary under **Active mod**. Choose **Skirmish** and keep Deathmatch off.
-3. For Frost and Ember, leave **Mod Narrows** selected. Change the **Country** in row one from Random to **Frost** and row two to **Ember**. Leave the second row on **AI** with **Script → Lua**. For a blue vs red match like the picture, pick colour slots 3 and 2. Colours are player choices, independent of countries.
+3. For Frost and Ember or Second Wind, leave **Mod Narrows** selected. Change the **Country** in row one from Random to **Frost** and row two to **Ember**. Leave the second row on **AI** with **Script → Lua**. For a blue vs red match like the picture, pick colour slots 3 and 2. Colours are player choices, independent of countries.
 4. Choose **Start game**. Select your four Rimes and keep moving. Ember’s Kilns have more health and a shorter reach. For a hands-off test, switch the first player to **AI** too, set both scripts to **Lua** and choose **Watch game**.
 5. Press **Esc**, return to the menu and choose **Remove mod**. Check that the ordinary countries and maps are back. A ZIP is read once per selection. Remove and reload it after every edit.
 
@@ -96,10 +97,11 @@ Skip the second command if you have a matching generated pack there. Use an empt
 
 ```sh
 cargo run --locked -p glasnost-app --example frost_and_ember -- target/free-pack target/Frost-and-Ember.zip
+cargo run --locked -p glasnost-app --example second_wind -- target/free-pack target/Second-Wind.zip
 cargo run --locked -p glasnost-app --example signal_reach -- target/free-pack target/Signal-Reach.zip
 ```
 
-The builders use fixed seeds and an explicit file list. Each verifies its ZIP in memory and refuses an existing output. The [site workflow](../../.github/workflows/site.yml) compares both files byte for byte with the downloads. If you change a demo, rebuild it with the matching Free Pack and update the download from the verified output. Editing the ZIP alone will fail that check.
+The builders use fixed seeds and an explicit file list. Each verifies its ZIP in memory and refuses an existing output. The [site workflow](../../.github/workflows/site.yml) compares all three files byte for byte with the downloads. If you change a demo, rebuild it with the matching Free Pack and update the download from the verified output. Editing the ZIP alone will fail that check.
 
 Play the version from your checkout, even before a Pages update, with
 
@@ -109,7 +111,7 @@ cargo run --locked --release -p glasnost-platform-native -- --game --game-dir ta
 
 For the local browser game, follow [hosted site setup](../web.md#hosted-site) and run `cargo xtask site --serve`. Open the printed address, go to **Mods**, download the ZIP and click **Play Now**. The page never opens a mod automatically. A pull request builds and tests the site. Publication follows a push to `main` when Pages is enabled.
 
-## Five independent recipes
+## Six independent recipes
 
 Start each in a separate empty staging folder. The archive has exactly one top-level `mod.json`. File paths below are relative to that root. Keep the two required header fields and just the content fields you want. Refer to a file only once. `schema` is the format version, independent of the mod’s release number.
 
@@ -155,7 +157,7 @@ end
 
 The host runs the file from the top once per decision, every 15 simulation ticks. There is no `tick()` callback. Reacquire handles from `game.own`, `game.icons` and `game.contacts` each time. Use `contact.relation == "enemy"` before attacking. Only public map markers, your own information and visible contacts are available. For persistent state use up to 64 short string keys in `memory` with integer, boolean or string values. Save coordinates, never a unit table. Each seat has separate memory.
 
-Both script hosts use restricted integer Lua. Use `//` for division, `ipairs` for arrays and `for i in range(1, 4) do` for a loop including 4. Avoid floats, numeric `for`, `require`, `math`, `print` and filesystem calls. A runtime fault discards that decision and stops that seat. Check [the AI API, limits and tournament commands](../dev/lua-ai.md) before writing an economy or combat bot. [Charge](../../crates/app/examples/frost_and_ember/content/charge.lua) is a short combat example.
+All three Lua hosts use restricted integer Lua. Use `//` for division, `ipairs` for arrays and `for i in range(1, 4) do` for a loop including 4. Avoid floats, numeric `for`, `require`, `math`, `print` and filesystem calls. A runtime fault discards that decision and stops that seat. Check [the AI API, limits and tournament commands](../dev/lua-ai.md) before writing an economy or combat bot. [Charge](../../crates/app/examples/frost_and_ember/content/charge.lua) is a short combat example.
 
 ### 3. Map generator only
 
@@ -225,6 +227,29 @@ Zip `mod.json` and the `glasnost-art` folder together. Look for two masts on you
 Models (OBJ, glTF or GLB) target vehicle or aircraft IDs. Icons target the final unit or building ID. Sprites target the resolved SHP filename. For images use PNG, WebP or JPEG. Keep all models, textures, material files and buffers directly next to `pack.json`. External paths and URLs cannot supply missing pieces. A packaged art manifest takes over the whole selected art pack. Omit `art` to keep any locally installed art pack. Check [the graphics guide](../art-packs.md) for sheet coordinates, orientation, size and budgets.
 
 ![Signal Reach with the pink twin mast builder standing between its escorts](../../site/mods/breakwater.png)
+
+### 6. Gameplay Lua only
+
+Create `mod.json` with this manifest. Put `rally.lua` beside it and zip the two files at the root.
+
+```json
+{"schema":1,"name":"Rally","scripts":[{"file":"rally.lua","events":["start"],"units":true}]}
+```
+
+In `rally.lua`, give the first mobile unit belonging to each of the first two players extra armour and announce the change. The roster arrives in object ID order.
+
+```lua
+local seen = {}
+for _, u in ipairs(game.units) do
+    if (u.owner == 0 or u.owner == 1) and not seen[u.owner] then
+        unit.set_armour(u, 150)
+        seen[u.owner] = true
+    end
+end
+game.notify("Rally! The first unit on each side has extra armour.")
+```
+
+Choose **Load mod → Skirmish**. Check **Gameplay Lua** on the menu and the Rally message in the match. The ability is active even with a non-Lua opponent. To check a change during battle, [try Field Repairs](../dev/lua-gameplay.md#try-it-with-two-files). For a timer, events and per-vehicle memory together, edit [Second Wind](../../crates/app/examples/second_wind/content/wind.lua). Increase `game.tick + 90` to `game.tick + 180` for a longer boost. Rebuild the ZIP and use **Watch game** to observe it. The [API reference](../dev/lua-gameplay.md) explains how to work within the event, command, roster and memory limits.
 
 ## Combine the components
 
@@ -336,6 +361,7 @@ Pass a folder to exercise the mod with the game’s installer, setup, Lua hosts,
 | `map`, `seed` | Layout content ID and **match** seed 193. Compare the ID to `mod_tool map` for the same layout. |
 | `starting_units` | Counts of on-map vehicles, infantry and aircraft per seat at spawn. Buildings are separate. A seat with neither mobiles nor buildings fails the sample. |
 | `lua` | The mod supplied an AI and a Lua seat was selected. Check the actual tactics in play. |
+| `scripts` | Number of installed gameplay programs, independent of the AI seat. A script that faults during sampling fails the command. Verify later triggers and expiry in play. |
 | `start`, `ticks`, `state` | Simulation hash at launch, ticks run (up to 90 or earlier game end), then the simulation hash at that point. Repeat with identical inputs. |
 
 A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an OS failure before the tool starts can give no report. A valid archive can still refer to the wrong game or fail in a match. The checker reports failed simulation ticks, sampled script errors and observed packaged-art fallbacks. One short test cannot cover every seed, country, camera angle, long-game strategy or production chain. If a design deliberately requires two starts, test with `mod_tool map` using two starts and play the result. The default four-start preview will still fail. To ship just that result, use `maps` like Narrows.
@@ -352,6 +378,7 @@ A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an 
 | Country missing or wrong army | Check registration order, `econ.multiplay`, side membership and owners. Set the country on each row explicitly. |
 | Match exits immediately or a seat is empty | Inspect starting forces, base units, costs, clear ground, passability and Short game. A no-base duel needs a viable mobile pool. |
 | Generator compiles but has no preview | Check `map.require_version(1)`, requested starts, clear squares, paths and Lua limits. Try the same seed with `mod_tool map`. |
+| Gameplay Lua fails to load or stops in play | Find the numbered entry in `scripts`. For compilation errors, check the file and line. For runtime faults, check handle availability, integer ranges and `memory` limits. See [gameplay diagnostics](../dev/lua-gameplay.md#keep-state-and-stay-within-budget). |
 | AI loads but stands still | Look for **Lua AI stopped** during play or in the console. Run `mod_tool check` with the game folder. Verify **Lua**, regular Skirmish, compatible units, vision and available icons. Avoid storing tables in `memory`. Test in Watch mode. |
 | Missing MTL, wrong model or original sprite | Inspect the first `glasnost-art` warning after leaving. Check IDs, target kinds, sibling files, orientation, frame ranges and size. Ensure the object is actually on screen. |
 | Edits have no effect | Close the match, **Remove mod**, build a new ZIP and reload. Check the displayed name and defaults. Files are held in memory during play. |
@@ -360,6 +387,6 @@ For a successful change, try both desktop and web, return to the menu, remove th
 
 ## Sharing and multiplayer
 
-A player chooses one local package. Combine layers in one manifest. The game never uploads the ZIP. A room uses installed maps and the bundled Lua strategy. Players supply matching rule inputs locally. The room checks their order and the match checks the resolved rules and map. The mod title, local art and local scripts do not establish multiplayer compatibility. Keep the exact game, base, map, ordered rules and Lua sources for a saved game or replay.
+A player chooses one local package. Combine layers in one manifest. The game never uploads the ZIP. Gameplay scripts run only in local regular skirmishes, including Watch. A room uses installed maps and the bundled Lua strategy. Players supply matching rule inputs locally. The room checks their order and the match checks the resolved rules and map. The mod title, local art and local scripts do not establish multiplayer compatibility. Keep the exact game, base, map, ordered rules and Lua sources for a saved game or replay.
 
 Ship only your own or permitted files. Exclude local exports, archives and extracted assets. Keep source scripts for any frozen layout, along with the map seed, size, theater, starts and intended base. A package can change the armies and how they fight within the engine’s existing mechanics. There is no hook for a custom simulation loop, native code, campaigns, audio packs or arbitrary loose game data in this format.

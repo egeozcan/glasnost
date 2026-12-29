@@ -44,7 +44,7 @@ The viewer lists archives (nested ones included) and their entries, previews spr
 
 ## Game client
 
-Once the Free Pack or your own game folder is ready, choose **Load mod** for a local [mod package](game/mod-packages.md). The browser reads the ZIP on your device. **Remove mod** or reloading the page clears the selection.
+Once the Free Pack or your own game folder is ready, choose **Load mod** for a local [mod package](game/mod-packages.md). The browser reads the ZIP on your device. [Gameplay Lua](dev/lua-gameplay.md) runs automatically in regular local skirmishes, including Watch. Try [Second Wind](game/mod-packages.md#play-second-wind) with the Free Pack. **Remove mod** or reloading the page clears the selection.
 
 Open `/?mode=game&rules=pick` for a local JSONC rules file. On the hosted play page, use `?rules=pick` and choose the Free Pack or your own game folder. See [custom game rules](game/rules-files.md) for examples and the desktop export tool.
 
@@ -118,7 +118,7 @@ node smoke.mjs --browser chromium --backend webgl2 --game     # game client: its
 node smoke.mjs --game --rules --install ../free-pack          # local file picker, errors and mount
 ```
 
-For [mod packages](game/mod-packages.md#check-a-package), build Signal Reach and run `node mods.mjs --free-pack ../free-pack --mod ../signal-reach.zip` from `web-tests`. Add `--browser firefox --headed` for Firefox or `--browser webkit` for WebKit. Use `--site` in place of `--free-pack ../free-pack` to test the hosted build.
+For [mod packages](game/mod-packages.md#check-a-package), build Signal Reach and run `node mods.mjs --free-pack ../free-pack --mod ../signal-reach.zip` from `web-tests`. For gameplay scripts, use Node 22 or later and run `node mods.mjs --free-pack ../free-pack --gameplay --mod ../site/mods/Second-Wind.zip`. The test compares base-game hashes after rejecting invalid Lua and after removing the mod. Add `--browser firefox --headed` for Firefox or `--browser webkit` for WebKit. Use `--site` in place of `--free-pack ../free-pack` to test the hosted build.
 
 `--viewer` loads `?mode=viewer`, gives the folder input the synthetic MIX fixtures with `setInputFiles` and waits for the viewer to report the mount on `<body>` (`data-glasnost-mount`).
 

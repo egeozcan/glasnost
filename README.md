@@ -6,7 +6,7 @@ It comes with its own computer opponent that plays all three sides, multiplayer 
 
 ## Choose your game files
 
-The [Free Pack](docs/free-pack.md) has its own sides, units, sounds and maps. It's built into the browser game and you can generate it on desktop. Both mod demos below use it. To play Yuri's Revenge, use your own installed copy. Glasnost includes none of that game's files.
+The [Free Pack](docs/free-pack.md) has its own sides, units, sounds and maps. It's built into the browser game and you can generate it on desktop. The mod demos below use it. To play Yuri's Revenge, use your own installed copy. Glasnost includes none of that game's files.
 
 You point Glasnost at your game folder, the one with the game's `.mix` archive files directly inside it. Glasnost reads those archives and nothing is uploaded anywhere. It never changes your game folder.
 
@@ -19,9 +19,10 @@ Download a ZIP, leave it zipped and [open the browser game](https://egeozcan.git
 | Download | First match | Editable source |
 | --- | --- | --- |
 | [Frost and Ember ZIP](site/mods/Frost-and-Ember.zip?raw=1) | Choose **Frost** against **Ember** on **Mod Narrows**. Four vehicles each, different weapons, no bases. | [Two new armies and Charge AI](crates/app/examples/frost_and_ember/) |
-| [Signal Reach ZIP](site/mods/Signal-Reach.zip?raw=1) | Start on **Mod Breakwater** with 14,500 credits and a twin-mast builder. Try **Choose map → Generate map** for **Mod Crosscurrent**. | [All five content types](crates/app/examples/signal_reach/) |
+| [Second Wind ZIP](site/mods/Second-Wind.zip?raw=1) | Play the same duel with a one-time repair and a temporary firepower boost when a vehicle survives a hit below half health. | [Gameplay Lua ability](crates/app/examples/second_wind/) |
+| [Signal Reach ZIP](site/mods/Signal-Reach.zip?raw=1) | Start on **Mod Breakwater** with 14,500 credits and a twin-mast builder. Try **Choose map → Generate map** for **Mod Crosscurrent**. | [Base building, maps, graphics and AI](crates/app/examples/signal_reach/) |
 
-**Make your own.** [Edit your first mod](docs/game/mod-authoring.md#your-first-edit), [add a third country and army](docs/game/mod-authoring.md#add-a-third-country-and-army) or [build one component at a time](docs/game/mod-authoring.md#five-independent-recipes). The [package reference](docs/game/mod-packages.md) covers the manifest, limits and multiplayer.
+**Make your own.** [Edit your first mod](docs/game/mod-authoring.md#your-first-edit), [add a third country and army](docs/game/mod-authoring.md#add-a-third-country-and-army), [script an ability in Lua](docs/dev/lua-gameplay.md) or [build one component at a time](docs/game/mod-authoring.md#six-independent-recipes). The [package reference](docs/game/mod-packages.md) covers the manifest, limits and multiplayer.
 
 **Using a coding agent?** Give it [the agent instructions](docs/game/mods-for-agents.md) for a copyable task, cross-platform build script, [manifest schema](data/schema/mod.schema.json) and automated skirmish checks. For a quick ZIP check from the repository root with Rust installed, run
 
