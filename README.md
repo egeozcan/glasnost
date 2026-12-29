@@ -185,7 +185,15 @@ Every menu and the sidebar also work from the keyboard alone (Tab, the arrows, E
 
 ## Multiplayer
 
-Every player runs the game on their own machine, and the players meet through a **relay**, a small server program that one of you runs. The relay needs no copy of the game.
+### Browser rooms
+
+Open **Multiplayer → Host in browser → Create invite** and send the link privately to a friend. They open it, choose **Join by invite → Create reply**, and send the reply back. Paste it and choose **Connect**. Once everyone is **Ready**, choose **Start game**. No server setup is needed.
+
+Keep the host tab open and active. Leaving ends the room, and browser rooms have no reconnect. On different networks, both players can opt into STUN before making the invite and reply. Some networks need TURN or a relay. See [browser rooms](docs/multiplayer.md#browser-rooms) for additional players, privacy and optional short codes.
+
+### Relay rooms
+
+A relay supports desktop players and reconnects. One person runs a small server program, which needs no copy of the game.
 
 1. **Everyone uses the same version.** Build from the same commit of the source, with no local changes. Use the same game files too. The lobby turns away a player whose version, rules or map differ, and tells you why.
 2. **One person runs the relay:**

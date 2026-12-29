@@ -13,7 +13,9 @@ on:
   pull_request:
     paths:
       - site/**
+      - web/**
       - web-tests/**
+      - signaling/**
       - xtask/**
       - crates/app/**
       - crates/freepack/**
@@ -23,6 +25,8 @@ on:
       - docs/game/mod*.md
       - README.md
       - crates/platform-web/**
+      - crates/net/**
+      - crates/ui/**
       - crates/vfs/**
       - Cargo.lock
       - .github/workflows/site.yml
@@ -89,6 +93,13 @@ jobs:
       - working-directory: web-tests
         timeout-minutes: 15
         run: npx playwright install --with-deps chromium
+      - name: Play a browser-hosted match and check one-time room codes locally
+        working-directory: web-tests
+        timeout-minutes: 12
+        run: |
+          node invites.mjs
+          node signaling.mjs
+          node browser-rooms.mjs
       - working-directory: web-tests
         timeout-minutes: 15
         run: |

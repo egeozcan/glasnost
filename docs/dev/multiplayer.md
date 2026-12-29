@@ -97,6 +97,14 @@ Bytes that are no message of ours (a text message, another magic, a body that do
 - N5 (rejoin, surrender): a rejoin enters at `Room::join`, which refuses a room that is `Playing`; N5 lets a dropped member back into its own slot by slot identity (the slot of the `Dropped` it was reported in), not into an open row, and must decide how the relay replays the frames since `kept`. A peer that was told `Dropped { kept }` but lacks some of that slot's frames below `kept` waits for them; with honest peers this cannot happen (N1's frame window keeps every frame a peer can be sent), but a hostile client that sends frames far beyond the window and then leaves can stall the others this way, which N5's surrender and N3's waiting notice must cover.
 - N7 (WebRTC): peer-to-peer data channels carry no relay in between, so anyone can send `from = 255` there. A `Dropped` must be accepted only from the relay's channel (the signalling WebSocket), never from a data channel.
 
+### Browser-hosted rooms
+
+`crates/platform-web/src/browser.rs` drives the same hub in a host tab. It limits the hub to one room with up to eight connections, including the host's local connection. The host tracks one ordered, reliable data channel per guest. Opening a channel supplies the guest with the usual room preview. The ordinary lobby checks the build, rules and map, then the same link carries chat, ready changes and lockstep messages. A zero-length message is a transport keepalive. There is no secondary WebRTC mesh or rejoin grace period in this mode.
+
+The JavaScript modules in `web/browser-*.js` handle ICE gathering, invitations and bounded data channel queues. The host and guest exchange one complete offer and answer per connection. The default is a [manual exchange](../multiplayer.md#browser-rooms). An optional [one-time code service](../../signaling/README.md) can forward the descriptions and then disconnect. Both web builds include the modules next to the wasm-bindgen script. The site includes their contents in its client version.
+
+After `cargo xtask site`, run `node web-tests/browser-rooms.mjs` with the [browser test prerequisites](../web.md). Pass `--three-players` to mix an invite link and a short code in one game and drop a guest. The `?probe=1` test reads counts of members, ready players and chat lines in the lobby and agreed simulation checkpoints during play. It exposes no invite, room code, chat contents or rejoin ticket.
+
 ### The client (N3)
 
 The game client plays network games through the relay (`crates/app/src/game/client_net.rs` and `link.rs`, the UI in `crates/ui/src/netmenu.rs` and `chat.rs`). Everything here is our own netcode or our own layout. The only rules of the original it touches are the setup's house order (S-0009 claim 19, as in N2) and the options menu, focus, speed and active-clock rules of S-0201 claims 15 to 19 (Q-1806, answered).

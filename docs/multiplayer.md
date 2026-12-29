@@ -1,10 +1,32 @@
 # Playing Glasnost over the network
 
-This guide is for whoever sets up and runs a network game: build and run the relay, open it to the internet, host and join a 2v2, and collect evidence when something goes wrong. It assumes you know the game and Linux, not our network code. The design behind it is in [development.md](development.md), "Multiplayer (M9)"; each section below names the part that holds the details.
+Every player runs the full simulation from the same start values. The clients exchange orders and periodically compare state hashes. A mismatch is a *desync* and each player writes a report. Use the same build, rules and map on every machine. The lobby checks them before play.
 
-## How a network game works, in one paragraph
+## Browser rooms
 
-Every player runs the whole game on their own machine, from the same start values, and the players send each other only their orders. Every few ticks they compare a hash of the game state; if two hashes differ, the games have gone apart (a *desync*) and each player writes a report. All players meet through a **relay**, a small server program (`glasnost-relay`) that makes rooms, hands out room codes and passes each player's messages on to the others. The relay never runs the game and never sees your game files. Optionally the players also open **direct links** (WebRTC) between themselves, which only make orders arrive sooner; the relay always carries every message too, so a direct link that fails changes nothing about the game.
+Two or more players can play straight from [the hosted game](https://egeozcan.github.io/glasnost/play/). The host tab manages the lobby and forwards orders between guests. No one needs to run a separate server or open a port.
+
+1. Choose **Multiplayer**, enter your name and select **Host in browser**. One guest seat opens automatically.
+2. Select **Create invite**, then **Copy invite**. Send the link privately to one player. **Back to room** keeps that invite available under **Invite player**.
+3. The guest opens the link, enters their name and chooses **Join by invite**. They can also paste the link there. **Create reply** starts the connection attempt. The guest chooses **Copy reply** and sends that text to the host.
+4. Paste the reply into the host dialog and choose **Connect**. If a link expired or the wrong person got it, use **Start over** and send a fresh one.
+5. For each additional guest, set another row to **Open** and choose **Invite player**. Each link works for one guest. Close unused rows. After everyone chooses **Ready**, the host chooses **Start game**.
+
+Keep the host tab open and active for the whole game. A background tab can be suspended. Leaving as host ends the room. A guest who drops during a game surrenders without a reconnect window. Use a relay for mixed desktop and browser play or if you need to reconnect.
+
+### Networks and privacy
+
+On the same network, try the default settings first. For different networks, both players can select **Use Google STUN for internet play** before creating the invite and reply. This contacts Google's STUN service to discover a public address. You can instead provide your own ICE servers with the [web client's ICE option](web.md). If a connection still fails, try a TURN server or a relay. A room code alone cannot get through a restrictive firewall.
+
+Share links and replies only with trusted players. They carry WebRTC connection details including potential network addresses. The invite is in the link fragment, outside the HTTP request to the site. Opening a link takes you to the multiplayer menu and waits for confirmation. The link leaves out your relay, signaling and ICE settings. The guest must configure their own network options.
+
+### Optional browser room codes
+
+If both players have the same [signaling service](../signaling/README.md) configured, the host can choose **Create room code** instead of exchanging a link and reply. Send the eight characters privately. The guest selects **Join by invite**, enters the code there and chooses **Join**. The service exchanges the two connection descriptions and disconnects. The code is good for one guest and expires after three minutes. The separate **Room code** field on the multiplayer screen belongs to the native relay.
+
+## Relay rooms
+
+A **relay** (`glasnost-relay`) manages rooms and forwards messages for desktop and browser clients. It never runs the game or reads game files. Optional direct WebRTC links can deliver orders sooner. The relay continues to carry every message if a direct link fails.
 
 What you need:
 
