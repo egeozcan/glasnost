@@ -620,6 +620,11 @@ pub enum FromRelay {
         /// Start of the requested window.
         offset: u32,
     },
+    /// Release a queued window when its receiver goes away.
+    CancelSupply {
+        /// The connection named in the earlier request.
+        to: MemberId,
+    },
     /// An ordered piece of a requested window.
     Content(Chunk),
     /// A request was refused.

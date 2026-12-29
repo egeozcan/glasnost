@@ -318,6 +318,10 @@ impl Sharing {
         Some(window)
     }
 
+    pub(super) fn cancel_supply(&mut self, to: MemberId) {
+        self.windows.retain(|w| w.to != to);
+    }
+
     pub(super) fn requested(&mut self, to: MemberId, id: ContentId, offset: u32) {
         let Some(s) = &self.active else { return };
         if s.offer.id != id

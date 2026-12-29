@@ -3,7 +3,7 @@
 //! connections, in the same room and phase. A fresh request acknowledges it.
 
 use super::{ConnId, Entry, Field, FromRelay, Hub, MAX_SLOTS, Refusal, RoomId, Ticket};
-use crate::lobby::content::{Chunk, ContentId, Offer};
+use crate::lobby::content::{Chunk, ContentId, Offer, WINDOW_BYTES};
 
 #[derive(Clone, Debug)]
 pub(super) struct Fetch {
@@ -133,6 +133,18 @@ impl Hub {
         });
         self.send_lobby(now, source, &FromRelay::Requested { to, id, offset });
         Ok(())
+    }
+
+    /// Free the sender's queue entry before we can grant this capacity
+    /// to another connection. Once a chunk arrives the sender has already
+    /// dequeued the entire window. The lobby link preserves this ordering.
+    pub(super) fn cancel_fetch(&mut self, now: u64, to: ConnId) {
+        if let Some(f) = self.conns.get_mut(&to).and_then(|c| c.fetch.take())
+            && f.next < f.end
+            && f.next.is_multiple_of(WINDOW_BYTES)
+        {
+            self.send_lobby(now, f.source, &FromRelay::CancelSupply { to });
+        }
     }
 
     /// A dropped sender can be retried. A seat past its grace period

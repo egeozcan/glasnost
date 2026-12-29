@@ -254,12 +254,18 @@ fn content_during_play_requires_a_dropped_slots_ticket() {
     h.receive(8, asking, &request);
     assert_eq!(
         lobby_out(&h.take_out()),
-        [(asking, FromRelay::Refused(Refusal::Surrendered))]
+        [
+            (asking, FromRelay::Refused(Refusal::Surrendered)),
+            (guest, FromRelay::CancelSupply { to: asking }),
+        ]
     );
     h.tick(9);
     assert_eq!(
         lobby_out(&h.take_out()),
-        [(stalled, FromRelay::Refused(Refusal::Surrendered))]
+        [
+            (stalled, FromRelay::Refused(Refusal::Surrendered)),
+            (guest, FromRelay::CancelSupply { to: stalled }),
+        ]
     );
     h.receive(10, guest, &supply(back, &offer, CHUNK_BYTES));
     h.receive(10, guest, &supply(stalled, &offer, 0));
@@ -308,6 +314,15 @@ fn the_room_limits_active_downloads_and_reclaims_stalled_windows() {
             .iter()
             .all(|c| closed.iter().any(|(id, _)| id == c))
     );
+    // Only the first receiver's window was already served. The rest
+    // must release their queue entries before the next request.
+    let notices = lobby_out(&out);
+    for &to in &receivers {
+        assert_eq!(
+            notices.contains(&(host, FromRelay::CancelSupply { to })),
+            to != receivers[0]
+        );
+    }
     h.receive(30_005, waiting, &fetch(&code, &offer, 0, None));
     assert!(matches!(
         lobby_out(&h.take_out()).as_slice(),

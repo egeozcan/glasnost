@@ -783,6 +783,7 @@ impl Hub {
 
     /// Removes `conn` and takes it out of its room or game.
     fn forget(&mut self, now_ms: u64, conn: ConnId) {
+        self.cancel_fetch(now_ms, conn);
         let Some(c) = self.conns.remove(&conn) else {
             return;
         };
@@ -915,14 +916,14 @@ impl Hub {
 
     fn refuse(&mut self, now_ms: u64, conn: ConnId, why: Refusal) {
         self.send_lobby(now_ms, conn, &FromRelay::Refused(why));
-        let Some(c) = self.conns.get_mut(&conn) else {
-            return;
-        };
         // A request can discover the surrender before expire_fetches
         // does. End the transfer here so we only report it once.
         if why == Refusal::Surrendered {
-            c.fetch = None;
+            self.cancel_fetch(now_ms, conn);
         }
+        let Some(c) = self.conns.get_mut(&conn) else {
+            return;
+        };
         c.refusals += 1;
         if c.refusals > self.limits.max_refusals {
             self.stats.closed_refusals += 1;
@@ -1320,7 +1321,7 @@ impl Hub {
                 match Room::create(code, conn, &msg) {
                     Ok(room) => {
                         self.rooms.insert(id, Entry { room, game: None });
-                        self.enter(conn, id);
+                        self.enter(now_ms, conn, id);
                         self.broadcast(now_ms, id);
                     }
                     Err(r) => self.refuse(now_ms, conn, r),
@@ -1343,7 +1344,7 @@ impl Hub {
                 let e = self.rooms.get_mut(&id).expect("the room exists");
                 match e.room.join(conn, &msg) {
                     Ok(_) => {
-                        self.enter(conn, id);
+                        self.enter(now_ms, conn, id);
                         self.broadcast(now_ms, id);
                     }
                     Err(r) => self.refuse(now_ms, conn, r),
@@ -1527,7 +1528,7 @@ impl Hub {
         });
         let _ = e.room.rejoin(conn, row, &name);
         self.stats.rejoins += 1;
-        self.enter(conn, room);
+        self.enter(now_ms, conn, room);
         self.send_lobby(now_ms, conn, &FromRelay::Rejoined(begin));
         // The ask's number goes just before the ask, on the same queue.
         self.send_lobby(now_ms, donor_conn, &FromRelay::Serving { slot, serve });
@@ -1693,9 +1694,9 @@ impl Hub {
         }
     }
 
-    fn enter(&mut self, conn: ConnId, room: RoomId) {
+    fn enter(&mut self, now_ms: u64, conn: ConnId, room: RoomId) {
+        self.cancel_fetch(now_ms, conn);
         if let Some(c) = self.conns.get_mut(&conn) {
-            c.fetch = None;
             c.room = Some(room);
             c.idle_since = None;
         }

@@ -1134,6 +1134,7 @@ impl Client {
                     net.sharing.requested(to, id, offset);
                 }
             }
+            FromRelay::CancelSupply { to } => net.sharing.cancel_supply(to),
             FromRelay::Content(chunk) => {
                 if let Err(why) = self.content_part(chunk, now_ms.max(0) as u64) {
                     self.content_error(why);

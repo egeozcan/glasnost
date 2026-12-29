@@ -6,6 +6,63 @@ use crate::game::mod_package::tests::zip;
 use glasnost_net::lobby::content::{CHUNK_BYTES, Chunk, Offer, Scripts};
 use glasnost_ui::netmenu::share::Stage;
 
+#[test]
+fn cancelled_downloads_make_room_for_replacements_before_the_host_pumps() {
+    use glasnost_net::hub::{Hub, Out};
+    use glasnost_ui::setup::MAX_SLOTS;
+
+    let mut hub = Hub::new(Limits::default(), Box::new(Fake(27)));
+    let host = hub.connect(0).unwrap();
+    let mut c = scripted_client("Host");
+    let (offer, bytes) = example();
+    c.package = Some(Arc::new(ModPackage::parse(&bytes).unwrap()));
+    c.shell.screen = Screen::Multiplayer;
+    c.net_menu(NetHit::Host);
+    c.net_menu(NetHit::Share { layout: false });
+    let wire = last_wire();
+    let deliver = |hub: &mut Hub| {
+        for out in hub.take_out() {
+            if let Out::Send { to, bytes } = out {
+                assert_eq!(to, host);
+                wire.borrow_mut().inbox.push_back(bytes.to_vec());
+            }
+        }
+    };
+    hub.receive(0, host, &wire.borrow_mut().sent.pop_front().unwrap());
+    deliver(&mut hub);
+    c.update(0);
+    let request = lobby_wire::encode(&ToRelay::Fetch {
+        code: c.room_code().unwrap().to_owned(),
+        id: offer.id,
+        offset: 0,
+        resume: None,
+    });
+
+    // A full set of guests cancels and two new ones arrive before a
+    // single frame. Deliver the hub's actual ordered messages as one batch.
+    let first: Vec<_> = (1..MAX_SLOTS).map(|_| hub.connect(1).unwrap()).collect();
+    for &to in &first {
+        hub.receive(1, to, &request);
+    }
+    for to in first {
+        hub.closed(2, to);
+    }
+    let replacements = [hub.connect(3).unwrap(), hub.connect(3).unwrap()];
+    for to in replacements {
+        hub.receive(3, to, &request);
+    }
+    deliver(&mut hub);
+    for (time, guest) in [100, 140].into_iter().zip(replacements) {
+        c.update(time);
+        let sent = take_sent(&wire).0;
+        assert!(
+            matches!(sent.as_slice(), [ToRelay::Supply { to, chunk }]
+            if *to == guest && chunk.bytes == bytes),
+            "missing supply for {guest}"
+        );
+    }
+}
+
 fn mounted_guest() -> Client {
     let mut c = scripted_client("B");
     c.mount(files());
