@@ -30,7 +30,7 @@ pub const VERSION: i32 = 1; // nocite: design: own AI, scripting interface
 pub struct Lua {
     house: HouseId,
     map: preview::Summary,
-    memory: vm::Memory,
+    memory: crate::lua_host::Memory,
     fault: Option<Fault>,
     digest: [u8; 32], // nocite: SHA-256
     #[serde(skip, default = "Program::bundled")]
@@ -43,7 +43,7 @@ impl Lua {
         Self {
             house,
             map: preview::Summary::new(map),
-            memory: vm::Memory::new(),
+            memory: crate::lua_host::Memory::new(),
             fault: None,
             digest: *program.digest(),
             program,
@@ -65,7 +65,7 @@ impl Lua {
         program: Option<&Program>,
         world: &glasnost_sim::world::World,
     ) -> Result<(), Fault> {
-        if !vm::valid_memory(&self.memory) {
+        if !crate::lua_host::valid_memory(&self.memory) {
             return Err(Fault::State);
         }
         if !self.map.valid(world.cells.footprint(), world.theater) {

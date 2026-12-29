@@ -224,11 +224,13 @@ pub enum Scenario {
     DuelM7b,
     /// Two independent Tide seats, with a synthetic thumbnail and a checkpoint.
     Lua,
+    /// The same seats with an event-driven gameplay mod, saved and replayed.
+    Gameplay,
 }
 
 impl Scenario {
     /// Every scenario, in gate order.
-    pub const ALL: [Scenario; 10] = [
+    pub const ALL: [Scenario; 11] = [
         Scenario::Scripted,
         Scenario::Combat,
         Scenario::Skirmish,
@@ -239,6 +241,7 @@ impl Scenario {
         Scenario::DuelM7a,
         Scenario::DuelM7b,
         Scenario::Lua,
+        Scenario::Gameplay,
     ];
 
     /// The scenario's name, also its golden file's stem.
@@ -254,6 +257,7 @@ impl Scenario {
             Scenario::DuelM7a => "duel-m7a",
             Scenario::DuelM7b => "duel-m7b",
             Scenario::Lua => "lua",
+            Scenario::Gameplay => "gameplay",
         }
     }
 
@@ -271,6 +275,7 @@ impl Scenario {
             Scenario::DuelM6c => M6C_TICKS,
             Scenario::DuelM7a => M7A_TICKS,
             Scenario::DuelM7b => M7B_TICKS,
+            Scenario::Gameplay => DEBUG_TICKS,
             _ => TICKS,
         }
     }
@@ -325,7 +330,7 @@ pub fn layered(mut ruleset: Ruleset, name: &str, layers: Layers) -> std::sync::A
     std::sync::Arc::new(SimRules::new(&ruleset, &format!("{name}+play-fixes")))
 }
 
-fn lua_duel(ticks: i32) -> Vec<String> {
+fn lua_duel(ticks: i32, scripts: &[glasnost_ai::gameplay::Program]) -> Vec<String> {
     use glasnost_ai::{game::Game, lua};
     use glasnost_sim::world::{AiDifficulty, AiSeat};
 
@@ -349,6 +354,9 @@ fn lua_duel(ticks: i32) -> Vec<String> {
         })
         .to_vec();
     let mut game = Game::new(fixture::rules(), &map, "lua", fixture::catalogue(), setup).unwrap();
+    if !scripts.is_empty() {
+        game.set_gameplay_scripts(scripts).unwrap();
+    }
     let mut out = Vec::new();
     for i in 0..ticks {
         if game.outcome().is_some() {
@@ -357,18 +365,28 @@ fn lua_duel(ticks: i32) -> Vec<String> {
         game.step();
         game.world.effects.clear();
         assert_eq!(game.lua_faults().next(), None);
+        assert_eq!(game.gameplay_faults().next(), None);
         out.push(game.state_hash());
         if i + 1 == DEBUG_TICKS / 2 {
             let (save, hash) = game.save_and_state_hash();
-            game = Game::load(&save, fixture::rules(), fixture::catalogue()).unwrap();
+            game = Game::load_with_scripts(
+                &save,
+                fixture::rules(),
+                fixture::catalogue(),
+                None,
+                scripts,
+            )
+            .unwrap();
             assert_eq!(game.state_hash(), hash);
         }
     }
-    let rerun = Game::run_replay(
+    let rerun = Game::run_replay_with_scripts(
         game.replay(),
         fixture::rules(),
         &map,
         fixture::catalogue(),
+        None,
+        scripts,
         |_| {},
     )
     .unwrap();
@@ -380,7 +398,32 @@ fn lua_duel(ticks: i32) -> Vec<String> {
 /// skirmish and the duels stop earlier when their game is over).
 pub fn hashes(scenario: Scenario, ticks: i32) -> Vec<String> {
     match scenario {
-        Scenario::Lua => return lua_duel(ticks),
+        Scenario::Lua => return lua_duel(ticks, &[]),
+        Scenario::Gameplay => {
+            let script = glasnost_ai::gameplay::Program::compile(
+                r#"
+                for _, e in ipairs(game.events) do
+                    if e.kind == "start" then
+                        memory.pulses = 0
+                        unit.set_armour(game.units[1], 125)
+                    elseif e.kind == "timer" then
+                        memory.pulses = memory.pulses + 1
+                        if memory.pulses * 15 ~= game.tick then missing() end
+                        for _, u in ipairs(game.units) do
+                            unit.set_firepower(u, 100 + memory.pulses % 20)
+                        end
+                    elseif e.unit then
+                        unit.repair(e.unit, 5)
+                    end
+                end
+                "#,
+                &["start", "entered", "damaged"],
+                Some(15),
+                true,
+            )
+            .unwrap();
+            return lua_duel(ticks, &[script]);
+        }
         // Since the M6b2 spec revisions (S-0215 revision 45: a falling infantry unit is not
         // ready to change; S-0513 and S-0207 timing) the straight duel's full run no longer
         // reaches a launcher shot either, like the naval duel; rocket flights are covered by
@@ -476,7 +519,8 @@ pub fn hashes(scenario: Scenario, ticks: i32) -> Vec<String> {
         | Scenario::DuelM6c
         | Scenario::DuelM7a
         | Scenario::DuelM7b
-        | Scenario::Lua => {
+        | Scenario::Lua
+        | Scenario::Gameplay => {
             unreachable!("handled above")
         }
     };

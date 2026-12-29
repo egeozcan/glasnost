@@ -11,6 +11,10 @@
 //! hash, so a save in mid-game, loaded and continued, plays on alike, and
 //! a replay holds only the setup and the person's orders: replaying it runs
 //! the AI again.
+//!
+//! A local mod can also supply [`gameplay`] programs. The start batch runs
+//! before the first AI decision. Other batches run after simulation ticks.
+//! Saves and replays identify the programs, which the caller must resupply.
 
 use std::sync::Arc;
 
@@ -28,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::brain::Brain;
+use crate::gameplay::{self, Scripts};
 use crate::lua::{Fault, Program};
 use crate::scripts::{ScriptState, Seat};
 
@@ -35,6 +40,9 @@ use crate::scripts::{ScriptState, Seat};
 /// the simulation's version).
 // nocite: version number of our own save format
 pub const GAME_FORMAT_VERSION: u32 = 212;
+// nocite: design: gameplay saves have an ordered state suffix. An older
+// reader must reject the prefix rather than silently dropping the suffix.
+const SCRIPTED_FORMAT: u32 = GAME_FORMAT_VERSION | (1 << 31);
 
 /// Bytes reserved beyond the world's save for the rest of a game save: a
 /// first guess at the brains and the replay, not a limit.
@@ -50,6 +58,8 @@ pub struct Game {
     seats: Vec<Seat>,
     /// The setup and the person's orders.
     replay: Replay,
+    /// Only for a locally supplied gameplay mod. Kept apart from AI seats.
+    gameplay: Option<Box<Scripts>>,
 }
 
 /// The saved form of the AI's part.
@@ -133,6 +143,7 @@ impl Game {
             world,
             seats,
             replay,
+            gameplay: None,
         };
         game.record_lua_inputs();
         game
@@ -149,15 +160,22 @@ impl Game {
         })
     }
 
-    // The existing replay envelope only stores the setup and human
-    // orders. Bind a Lua replay to its other inputs without changing
-    // the simulation rules hash, wire format or any non-Lua replay.
+    // Keep the existing AI tag and bind any gameplay programs independently.
+    fn replay_identity(&self, ai: Option<String>) -> String {
+        let mut id = ai.unwrap_or_else(|| self.world.rules().hash.clone());
+        if let Some(scripts) = &self.gameplay {
+            id.push_str(":gameplay:");
+            id.push_str(&hex(&scripts.identity()));
+        }
+        id
+    }
+
     fn record_lua_inputs(&mut self) {
         // All seats start with the same map summary and program. On load,
         // check every saved seat against this single identifier.
         let id = self.lua_inputs().next();
-        if let Some(hash) = id {
-            self.replay.rules_hash = hash;
+        if id.is_some() || self.gameplay.is_some() {
+            self.replay.rules_hash = self.replay_identity(id);
         }
     }
 
@@ -165,9 +183,11 @@ impl Game {
         let mut inputs = self.lua_inputs();
         let Some(id) = inputs.next() else {
             // A tagged replay cannot lose its last Lua seat.
-            return self.replay.rules_hash == self.world.rules().hash;
+            return self.replay.rules_hash == self.replay_identity(None);
         };
-        if id != self.replay.rules_hash || inputs.any(|other| other != id) {
+        if inputs.any(|other| other != id)
+            || self.replay_identity(Some(id)) != self.replay.rules_hash
+        {
             return false;
         }
         // The program and preview are shared, but each Lua seat has its
@@ -184,6 +204,11 @@ impl Game {
 
     fn check_local(&self) -> Result<(), SaveError> {
         if self.replay.setup.sandbox
+            || self.replay.setup.skirmish.network
+            || matches!(
+                self.replay.setup.skirmish.mode,
+                glasnost_sim::deathmatch::Mode::Deathmatch(_)
+            )
             || self.world.econ.settings.network
             || glasnost_sim::deathmatch::active(&self.world)
         {
@@ -218,6 +243,40 @@ impl Game {
         })
     }
 
+    /// Install the selection's ordered gameplay programs before tick zero.
+    /// Unlike a strategy these require no AI seats.
+    pub fn set_gameplay_scripts(
+        &mut self,
+        programs: &[gameplay::Program],
+    ) -> Result<(), SaveError> {
+        self.check_local()?;
+        if tick::ticks_run(&self.world) != 0 {
+            return Err(SaveError::Format(
+                "gameplay scripts changed after game start".into(),
+            ));
+        }
+        self.gameplay = Some(Box::new(Scripts::new(programs)?));
+        self.record_lua_inputs();
+        Ok(())
+    }
+
+    /// Number installed, including any programs stopped by faults.
+    pub fn gameplay_script_count(&self) -> usize {
+        self.gameplay.as_ref().map_or(0, |scripts| scripts.len())
+    }
+
+    /// One-based manifest positions and the reasons those scripts stopped.
+    pub fn gameplay_faults(&self) -> impl Iterator<Item = (usize, gameplay::Fault)> + '_ {
+        self.gameplay.iter().flat_map(|scripts| scripts.faults())
+    }
+
+    /// Short presentation-only messages from the most recent tick.
+    pub fn gameplay_notices(&self) -> &[String] {
+        self.gameplay
+            .as_ref()
+            .map_or(&[], |scripts| scripts.notices.as_slice())
+    }
+
     /// Issues a person's order in the current tick; it is recorded in the
     /// replay when the simulation takes it. A game that is over (S-0414)
     /// takes none.
@@ -234,7 +293,8 @@ impl Game {
         taken
     }
 
-    /// Runs one tick: the AI houses think, then the simulation steps.
+    /// Runs one tick. The AI houses think, then the simulation steps and
+    /// local gameplay scripts receive their subscribed events.
     pub fn step(&mut self) {
         self.step_with(&mut ());
     }
@@ -260,6 +320,9 @@ impl Game {
         // again, while the replay's tick count stays put
         if self.outcome().is_some() {
             return;
+        }
+        if let Some(scripts) = &mut self.gameplay {
+            scripts.before_tick(&mut self.world);
         }
         let on = p.on();
         // design: own AI (AP1's seam): one pass over the objects builds a
@@ -326,6 +389,9 @@ impl Game {
         // spec: S-0213 claims 1 and 2 (pending orders, including their limit)
         observe(&self.world);
         tick::step_with(&mut self.world, p);
+        if let Some(scripts) = &mut self.gameplay {
+            scripts.after_tick(&mut self.world);
+        }
         self.replay.ticks = tick::ticks_run(&self.world);
     }
 
@@ -436,7 +502,7 @@ impl Game {
         &self.replay
     }
 
-    /// The state hash of the world and the AI's state together.
+    /// The state hash of the world, AI seats and any gameplay scripts.
     pub fn state_hash(&self) -> String {
         self.hash_with(&save::state_hash(&self.world))
     }
@@ -446,7 +512,26 @@ impl Game {
         let mut h = Sha256::new();
         h.update(world_hash.as_bytes());
         h.update(self.ai_state_bytes());
+        if let Some(scripts) = &self.gameplay {
+            h.update(b"\0gameplay\0");
+            h.update(scripts.encode(Vec::new()));
+        }
         hex(&h.finalize())
+    }
+
+    fn format_version(&self) -> u32 {
+        if self.gameplay.is_some() {
+            SCRIPTED_FORMAT
+        } else {
+            GAME_FORMAT_VERSION
+        }
+    }
+
+    fn finish_save(&self, bytes: Vec<u8>) -> Vec<u8> {
+        match &self.gameplay {
+            Some(scripts) => scripts.encode(bytes),
+            None => bytes,
+        }
     }
 
     /// [`Game::save`] and [`Game::state_hash`] together, the world
@@ -550,7 +635,7 @@ impl Game {
 
         let mut hdr_buf = [0u8; MAX_HEADER];
         let est_hdr_len =
-            postcard::to_slice(&(GAME_FORMAT_VERSION, world_hint as u64), &mut hdr_buf)
+            postcard::to_slice(&(self.format_version(), world_hint as u64), &mut hdr_buf)
                 .expect("the game header serializes")
                 .len();
 
@@ -573,7 +658,7 @@ impl Game {
             .expect("the game state serializes");
 
         let world_len = out.len() - est_hdr_len;
-        let hdr = postcard::to_slice(&(GAME_FORMAT_VERSION, world_len as u64), &mut hdr_buf)
+        let hdr = postcard::to_slice(&(self.format_version(), world_len as u64), &mut hdr_buf)
             .expect("the game header serializes");
         let actual_hdr_len = hdr.len();
         if actual_hdr_len < est_hdr_len {
@@ -586,6 +671,7 @@ impl Game {
         out[..actual_hdr_len].copy_from_slice(hdr);
 
         out = postcard::to_extend(&(&self.seats, &self.replay), out).expect("the game serializes");
+        out = self.finish_save(out);
         // Evidence retains this allocation. A small underestimate can double
         // it on the final append. Leave normally sized buffers untouched.
         if out.capacity() - out.len() > SAVE_ROOM {
@@ -606,16 +692,17 @@ impl Game {
         // The world's bytes and room for the rest, so the output grows
         // rarely (#131).
         let room = world.len() + SAVE_ROOM;
-        postcard::to_extend(
+        let bytes = postcard::to_extend(
             &SavedGameRef {
-                version: GAME_FORMAT_VERSION,
+                version: self.format_version(),
                 world: Bytes(world),
                 seats: &self.seats,
                 replay: &self.replay,
             },
             Vec::with_capacity(room),
         )
-        .expect("the game serializes")
+        .expect("the game serializes");
+        self.finish_save(bytes)
     }
 
     /// Loads a game saved by [`Game::save`] under the same rules.
@@ -635,14 +722,37 @@ impl Game {
         catalogue: Arc<TileCatalogue>,
         program: Option<&Program>,
     ) -> Result<Self, SaveError> {
-        let s: SavedGame =
-            postcard::from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
-        if s.version != GAME_FORMAT_VERSION {
-            return Err(SaveError::Format(format!(
-                "game format version {}",
-                s.version
-            )));
-        }
+        Self::load_with_scripts(bytes, rules, catalogue, program, &[])
+    }
+
+    /// Restore a local game with the exact selected AI strategy and ordered
+    /// gameplay programs. A save supplies neither code nor filenames.
+    pub fn load_with_scripts(
+        bytes: &[u8],
+        rules: Arc<SimRules>,
+        catalogue: Arc<TileCatalogue>,
+        program: Option<&Program>,
+        scripts: &[gameplay::Program],
+    ) -> Result<Self, SaveError> {
+        let (s, tail): (SavedGame, _) =
+            postcard::take_from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
+        let gameplay = match s.version {
+            GAME_FORMAT_VERSION if scripts.is_empty() && tail.is_empty() => None,
+            SCRIPTED_FORMAT if !scripts.is_empty() => {
+                Some(Box::new(Scripts::restore(scripts, tail)?))
+            }
+            GAME_FORMAT_VERSION | SCRIPTED_FORMAT => {
+                return Err(SaveError::Format(
+                    "expected the original gameplay scripts and save data".into(),
+                ));
+            }
+            _ => {
+                return Err(SaveError::Format(format!(
+                    "game format version {}",
+                    s.version
+                )));
+            }
+        };
         let world = save::load(&s.world, rules, catalogue)?;
         for seat in &s.seats {
             // ai_state_bytes uses the declared choice to preserve the
@@ -663,8 +773,9 @@ impl Game {
             world,
             seats: s.seats,
             replay: s.replay,
+            gameplay,
         };
-        if program.is_some() {
+        if program.is_some() || game.gameplay.is_some() {
             game.check_local()?;
         }
         for l in game.seats.iter_mut().filter_map(Seat::lua_mut) {
@@ -702,11 +813,29 @@ impl Game {
         map: &Map,
         catalogue: Arc<TileCatalogue>,
         program: Option<&Program>,
+        each: impl FnMut(&Game),
+    ) -> Result<Self, SaveError> {
+        Self::run_replay_with_scripts(replay, rules, map, catalogue, program, &[], each)
+    }
+
+    /// Replay with the same locally supplied programs, verifying identity
+    /// before running the first tick. Replays never choose programs.
+    pub fn run_replay_with_scripts(
+        replay: &Replay,
+        rules: Arc<SimRules>,
+        map: &Map,
+        catalogue: Arc<TileCatalogue>,
+        program: Option<&Program>,
+        scripts: &[gameplay::Program],
         mut each: impl FnMut(&Game),
     ) -> Result<Self, SaveError> {
+        let base = replay
+            .rules_hash
+            .rsplit_once(":gameplay:")
+            .map_or(replay.rules_hash.as_str(), |(id, _)| id);
         if replay.rules_hash != rules.hash
-            && !replay
-                .rules_hash
+            && base != rules.hash
+            && !base
                 .rsplit_once(":lua:")
                 .is_some_and(|(base, _)| base == rules.hash)
         {
@@ -720,9 +849,12 @@ impl Game {
         if let Some(program) = program {
             g.set_lua_program(program)?;
         }
+        if !scripts.is_empty() {
+            g.set_gameplay_scripts(scripts)?;
+        }
         if g.replay.rules_hash != replay.rules_hash {
             return Err(SaveError::Format(
-                "Lua strategy or map preview mismatch".into(),
+                "Lua strategy, gameplay scripts or map preview mismatch".into(),
             ));
         }
         // spec: S-0201 claim 1 and S-0414 claim 8 (the final tick leaves the tick number at itself: count the ticks run; no tick runs after it, #463)

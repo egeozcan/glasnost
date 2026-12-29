@@ -273,6 +273,29 @@ fn claim_1_death_weapon_kills_within_the_same_hit() {
     assert!(w.obj(b).is_none());
 }
 
+// spec: S-0312 claims 1 and 33. A nested detonation completes before
+// the suspended hit resumes. Only live victims produce gameplay events.
+#[test]
+fn gameplay_death_weapon_reports_each_victim_once_in_completion_order() {
+    use glasnost_sim::gameplay::{EventKind, Events, Interests};
+    let mut r = rules();
+    let v = r.sim.vehicles.get_mut("VICTIM").unwrap();
+    v.combat.explodes = Some(true);
+    v.combat.death_weapon = Some("Boom".into());
+    let mut w = game(&r);
+    let a = spawn(&mut w, Kind::Vehicle, "VICTIM", 0, 0, 0);
+    let b = spawn(&mut w, Kind::Vehicle, "NEIGH", 1, 1, 0);
+    let mut interests = Interests::default();
+    interests.add(EventKind::Destroyed);
+    let mut events = Events::default();
+    events.begin(interests);
+    w.gameplay_events = Some(Box::new(events));
+    assert_eq!(kill(&mut w, a), HitResult::NowDead);
+    let events = w.gameplay_events.unwrap();
+    let victims: Vec<_> = events.matching(interests).map(|e| e.id).collect();
+    assert_eq!(victims, [b, a]);
+}
+
 // ---------------------------------------------------------------- claim 2
 
 fn cyborg_rules(strength: i32) -> Ruleset {

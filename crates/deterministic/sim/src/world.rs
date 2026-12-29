@@ -657,6 +657,10 @@ pub struct World {
     /// switched on, never saved, hashed, cloned or read by the simulation.
     #[serde(skip)]
     pub trace: crate::trace::Slot,
+    /// Gameplay mod subscriptions and events during a single tick. The game
+    /// drains these before any checkpoint. Absent outside a subscribed tick.
+    #[serde(skip)]
+    pub gameplay_events: Option<Box<crate::gameplay::Events>>,
 }
 
 impl World {

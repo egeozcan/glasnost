@@ -1,5 +1,5 @@
-//! The integer Lua source profile shared by map authors and AI opponents.
-//! Both hosts supply their own isolated VM, fuel limits and capabilities.
+//! The integer Lua source profile shared by maps, AI and gameplay mods.
+//! Each host supplies its own isolated VM, fuel limits and capabilities.
 
 use moonseed::{CompileLimits, CompiledChunk};
 

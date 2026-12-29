@@ -95,6 +95,31 @@ fn he(w: &World) -> u32 {
         .unwrap() as u32
 }
 
+// spec: S-0504 claim 10, S-0312 claim 10. Only the first killing hit
+// destroys a live unit for gameplay scripts, even when it retains 1 HP.
+#[test]
+fn gameplay_does_not_offer_a_sinking_ship_for_repair_or_count_it_twice() {
+    use glasnost_sim::gameplay::{Change, EventKind, Events, Interests, live_unit};
+    let mut w = world();
+    let skiff = testkit::spawn(&mut w, Kind::Vehicle, "SKIFF", 0, cell(0, 0), 0);
+    let mut interests = Interests::default();
+    interests.add(EventKind::Damaged);
+    interests.add(EventKind::Destroyed);
+    let mut events = Events::default();
+    events.begin(interests);
+    w.gameplay_events = Some(Box::new(events));
+    assert_eq!(damage::apply(&mut w, skiff, lethal()), HitResult::NowDead);
+    assert_eq!(w.obj(skiff).unwrap().health, 1);
+    assert!(live_unit(&w, skiff).is_none());
+    assert!(!Change::Repair(50).valid(&w, skiff));
+    damage::apply(&mut w, skiff, lethal());
+    let events = w.gameplay_events.unwrap();
+    assert_eq!(events.count(interests), 1);
+    let event = events.matching(interests).next().unwrap();
+    assert_eq!(event.kind, EventKind::Destroyed);
+    assert_eq!(event.health, 0);
+}
+
 /// Starts a vessel sinking (by a killing hit, or without one) and lets it
 /// descend 30 ticks, self-healing above 1 health.
 fn sinking(by_killing_hit: bool) -> (World, ObjectId) {

@@ -1,8 +1,9 @@
 //! Synthetic skirmishes and Lua boundary tests.
 use super::observation::observe;
 use super::preview::Summary;
-use super::vm::{Intent, Memory, Scalar, decide};
+use super::vm::{Intent, decide};
 use super::*;
+use crate::lua_host::{Memory, Scalar};
 use crate::{fixture, game::Game, scripts::View};
 use glasnost_sim::world::{AiDifficulty, HouseId};
 
