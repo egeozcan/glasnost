@@ -69,8 +69,6 @@ jobs:
           target/debug/examples/signal_reach target/free-pack "$RUNNER_TEMP/reach.zip"
           cmp "$RUNNER_TEMP/frost.zip" "$demos/Frost-and-Ember.zip"
           cmp "$RUNNER_TEMP/reach.zip" "$demos/Signal-Reach.zip"
-          target/debug/examples/mod_tool check "$demos/Frost-and-Ember.zip" target/free-pack Frost Ember
-          target/debug/examples/mod_tool check "$demos/Signal-Reach.zip" target/free-pack
           export GLASNOST_FREE_PACK="$PWD/target/free-pack"
           export GLASNOST_MOD_ZIP="$PWD/$demos/Signal-Reach.zip"
           cargo test --locked -p glasnost-app --lib -- --ignored --nocapture \
@@ -81,6 +79,8 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: web-tests/package-lock.json
+      - name: Check the mod authoring commands and JSON reports
+        run: node web-tests/mod-tool.mjs
       - working-directory: web-tests
         run: npm ci
       - working-directory: web-tests
