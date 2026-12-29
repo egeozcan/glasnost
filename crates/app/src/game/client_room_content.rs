@@ -408,7 +408,7 @@ impl Client {
         self.match_package().map_or(&self.rule_files, |m| &m.rules)
     }
 
-    fn reset_net_controls(&mut self) {
+    pub(in crate::game::client) fn reset_net_controls(&mut self) {
         self.cancel_game_gesture();
         self.net_focus = Default::default();
         self.net_targets = Default::default();
@@ -549,7 +549,6 @@ impl Client {
                             offer,
                         };
                     }
-                    self.reset_net_controls();
                     return Ok(());
                 }
             }

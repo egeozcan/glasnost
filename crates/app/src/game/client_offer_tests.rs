@@ -168,6 +168,66 @@ fn no_fetch_on_an_invite_or_an_old_press_and_no_seat_on_timeout() {
 }
 
 #[test]
+fn interrupted_sharing_drops_the_press_even_if_multiplayer_has_redrawn() {
+    use crate::game::client::touch::Phase;
+    use glasnost_net::lobby::Refusal;
+
+    for downloading in [false, true] {
+        for drawn in [true, false] {
+            for touch in [false, true] {
+                let (mut c, w) = guest();
+                let offer = example().0;
+                if downloading {
+                    consent(&mut c, &w, &offer);
+                } else {
+                    preview(&w, &offer);
+                    c.update(100);
+                }
+                let _ = c.frame();
+                // Either the form's Host button or the old dialog's Back
+                // target could take the release, depending on redraw timing.
+                let at = if drawn {
+                    let (_, form) = c.netform.view(c.ui_size(), "", false, false, None);
+                    form.rect_of(&NetHit::HostBrowser).unwrap().centre()
+                } else {
+                    c.net_targets.rect_of(&NetHit::Back).unwrap().centre()
+                };
+                let mods = Modifiers::default();
+                if touch {
+                    c.touch(Phase::Start, 1, at, 160, mods);
+                    assert!(c.touches.active());
+                } else {
+                    c.pointer_down(Button::Left, at);
+                }
+                match (downloading, touch) {
+                    (false, false) => w.borrow_mut().closed = Some("gone".into()),
+                    (false, true) => w.borrow_mut().cancelled = true,
+                    (true, false) => tell(&w, &FromRelay::Refused(Refusal::NoRoom)),
+                    (true, true) => tell(&w, &FromRelay::Closing("gone".into())),
+                }
+                assert!(c.background_pump(170));
+                if drawn {
+                    let _ = c.frame();
+                    assert_eq!(c.net_targets.hit(at), Some(NetHit::HostBrowser));
+                }
+                if touch {
+                    c.touch(Phase::End, 1, at, 180, mods);
+                } else {
+                    c.pointer_up(Button::Left, at, mods);
+                }
+                assert_eq!(c.shell.screen, Screen::Multiplayer);
+                assert!(c.net.is_none());
+                press_net(&mut c, NetHit::HostBrowser);
+                assert!(matches!(
+                    take_sent(&last_wire()).0.as_slice(),
+                    [ToRelay::Create { .. }]
+                ));
+            }
+        }
+    }
+}
+
+#[test]
 fn rejects_unsolicited_incorrect_or_unverified_data_before_loading() {
     let (o, z) = example();
     for case in 0..6 {

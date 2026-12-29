@@ -3055,12 +3055,17 @@ impl Client {
 
     fn pump_network(&mut self, now_ms: i64) {
         let screen = std::mem::discriminant(&self.shell.screen);
+        let sharing = self.sharing_stage().is_some();
         self.net_pump(now_ms);
         if screen != std::mem::discriminant(&self.shell.screen) {
             // A disconnect can replace the game or room before layout.
             // No release belongs to the new screen, even on old targets.
             self.held = [false; 4];
             self.cancel_game_gesture();
+        } else if sharing != self.sharing_stage().is_some() {
+            // Offers and transfers replace the form within Multiplayer.
+            // A press on either side must not carry across a redraw.
+            self.reset_net_controls();
         }
         self.last_net_pump = Some(now_ms);
     }
