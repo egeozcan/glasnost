@@ -453,6 +453,21 @@ fn compact_picker_opens_at_the_selected_mod_map_after_a_long_installed_list() {
                 .expect("mod map in view");
             assert_eq!(c.setup_targets.hit(r.centre()), Some(SetupHit::PickMap(i)));
         }
+        if sort == Sort::Listed {
+            let bottom = c.shell.picker.scroll_px;
+            assert_eq!(bottom, c.scroll_metrics.max_scroll());
+            c.wheel(-1);
+            let _ = c.frame();
+            assert_eq!(c.shell.picker.scroll_px, bottom);
+            c.wheel(1);
+            let _ = c.frame();
+            let (_, pitch) = glasnost_ui::mappick::MapPicker::list_metrics(size);
+            assert_eq!(c.shell.picker.scroll_px, bottom - 3 * pitch);
+            c.setup_press(SetupHit::Map(1));
+            let _ = c.frame();
+            assert!(c.setup_targets.rect_of(&SetupHit::PickMap(29)).is_some());
+            c.setup_press(SetupHit::Map(-1));
+        }
         c.setup_press(SetupHit::MapsDone);
     }
 }

@@ -114,6 +114,28 @@ impl Client {
     /// skirmish screen opens with a kept search and filters).
     pub(super) fn refilter_maps(&mut self) {
         self.shell.refilter_list(&mut self.map_list);
+        self.reveal_picker_selection();
+    }
+
+    /// Packaged maps can follow the entire installed catalogue. Use the
+    /// filtered order and the actual compact row height, including when a
+    /// keyboard selection follows a partial touch scroll.
+    fn reveal_picker_selection(&mut self) {
+        let size = self.ui_size();
+        if !self.picker_scrolls() || !glasnost_ui::geom::is_compact(size) {
+            return;
+        }
+        let Some(s) = &self.shell.setup else { return };
+        let (_, _, shown) = self.map_list.rows(&self.shell.picker.query);
+        if let Some(row) = shown.iter().position(|&i| i == s.map) {
+            let (_, h) = mappick::MapPicker::list_metrics(size);
+            let top = row as i32 * h;
+            // Until the first layout the viewport is empty. Start on the
+            // selection and let the view clamp to the end of the list.
+            let space = (self.scroll_metrics.viewport.h - h).max(0);
+            let offset = &mut self.shell.picker.scroll_px;
+            *offset = (*offset).clamp((top - space).max(0), top);
+        }
     }
 
     /// Keeps the picker's search and filters in the settings when they
@@ -140,6 +162,14 @@ impl Client {
         if self.generation.open {
             return;
         }
+        if let SetupHit::ScrollMaps(rows) = hit
+            && self.picker_scrolls()
+            && glasnost_ui::geom::is_compact(self.ui_size())
+        {
+            let (_, row_h) = mappick::MapPicker::list_metrics(self.ui_size());
+            self.scroll_picker_px(rows.saturating_mul(row_h));
+            return;
+        }
         let Some(i) = self.install.as_ref() else {
             return;
         };
@@ -150,26 +180,13 @@ impl Client {
             self.setup_focus = Focus::new();
             self.reset_scroll();
             self.shell.picker.scroll_px = 0;
-            // A packaged map can follow the entire installed catalogue.
-            // Open the compact list at the selected row in the filtered
-            // order. The picker clamps this offset to its actual viewport.
-            let size = self.ui_size();
-            if self.shell.picker.open
-                && glasnost_ui::geom::is_compact(size)
-                && let Some(s) = &self.shell.setup
-            {
-                let (_, _, shown) = self.map_list.rows(&self.shell.picker.query);
-                if let Some(row) = shown.iter().position(|&i| i == s.map) {
-                    let (_, row_h) = mappick::MapPicker::list_metrics(size);
-                    self.shell.picker.scroll_px = row as i32 * row_h;
-                }
-            }
             // On touch devices do not pop the soft keyboard immediately when
             // opening the map list; the user taps the search field if desired.
             if self.shell.picker.open && self.touch_seen {
                 self.shell.picker.typing = false;
             }
         }
+        self.reveal_picker_selection();
         self.keep_map_query();
         self.event(e);
     }
