@@ -77,6 +77,7 @@ pub(super) struct State {
     maps: Arc<[LocalMap]>,
     designs: Arc<[Design]>,
     pub(super) open: bool,
+    picker_size: (i32, i32),
     pack: Pack,
     design: usize,
     players: u8,
@@ -96,6 +97,7 @@ impl Default for State {
             maps: Default::default(),
             designs: Default::default(),
             open: false,
+            picker_size: (0, 0),
             pack: Pack::Yuri,
             design: 0,
             players: 4,
@@ -403,6 +405,11 @@ impl Client {
         self.generation.invalidate();
         self.shell.picker.typing = false;
         self.reset_scroll();
+        // The covered picker missed resize events. Restore its selection
+        // in a new layout, but preserve manual scrolling at the same size.
+        if self.size != self.generation.picker_size {
+            self.reveal_picker_selection();
+        }
         self.setup_focus = Focus::new();
     }
 
@@ -414,6 +421,7 @@ impl Client {
         if !g.open {
             if hit == GenHit::Open {
                 g.open = true;
+                g.picker_size = self.size;
                 self.setup_focus = Focus::new();
                 self.preview_map();
             }

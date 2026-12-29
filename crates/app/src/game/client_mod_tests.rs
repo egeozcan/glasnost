@@ -735,6 +735,33 @@ fn compact_picker_opens_at_the_selected_mod_map_after_a_long_installed_list() {
 }
 
 #[test]
+fn returning_from_a_resized_generator_keeps_the_mod_map_in_view() {
+    let mut c = compact_setup_with_packaged_maps();
+    c.resize((960, 600));
+    c.setup_press(SetupHit::OpenMaps);
+    let selected = SetupHit::PickMap(28);
+    let _ = c.frame();
+    assert!(c.setup_targets.rect_of(&selected).is_some());
+
+    press(&mut c, GenHit::Open);
+    c.resize((393, 852));
+    let _ = c.frame();
+    press(&mut c, GenHit::Back);
+    let _ = c.frame();
+    assert_eq!(c.shell.setup.as_ref().unwrap().map, 28);
+    assert!(c.setup_targets.rect_of(&selected).is_some());
+
+    // At the same size, preserve a deliberate scroll away from that map.
+    c.scroll_picker_px(-2000);
+    let _ = c.frame();
+    press(&mut c, GenHit::Open);
+    press(&mut c, GenHit::Back);
+    let _ = c.frame();
+    assert_eq!(c.shell.picker.scroll_px, 0);
+    assert!(c.setup_targets.rect_of(&SetupHit::PickMap(0)).is_some());
+}
+
+#[test]
 fn a_tall_picker_keeps_the_last_mod_map_visible_on_return_to_desktop() {
     let mut c = compact_setup_with_packaged_maps();
     c.resize((600, 1280));
