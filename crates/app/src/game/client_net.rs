@@ -766,8 +766,7 @@ impl Client {
         };
         log::warn!("{text}");
         self.net_leave();
-        self.session = None;
-        self.captions.clear();
+        self.close_session();
         self.settings_from_game = false;
         self.rebinding = None;
         self.net_status = (text, true);

@@ -1494,7 +1494,7 @@ fn a_generated_skirmish_map_stays_out_of_the_room() {
 
 #[test]
 fn a_package_uses_only_installed_room_maps_and_bundled_lua() {
-    let (_rt, relay) = relay(123);
+    let (rt, relay) = relay(123);
     let clock = Clock::new();
     let (mut host, mut guest) = rules_peers(&relay, &clock, true, true);
     pump(&clock, &mut [&mut host, &mut guest], "join", |c| {
@@ -1544,7 +1544,21 @@ fn a_package_uses_only_installed_room_maps_and_bundled_lua() {
         .state_hash()
     });
     assert_eq!(a, b);
+    // The local model has no matching target. A dropped connection must
+    // preserve that warning for the menu without hiding the rejoin offer.
     relay.stop();
+    drop(rt);
+    pump(&clock, &mut [&mut host], "the lost connection", |c| {
+        c[0].shell.screen == Screen::Multiplayer
+    });
+    assert!(host.net_status.0.contains("Reconnect"));
+    press_net(&mut host, NetHit::Back);
+    assert!(host.idle_menu() && host.active_mod().is_some());
+    let text = host.frame().0.texts().join(" ");
+    assert!(
+        text.contains("keeping existing art") && text.contains("local.obj"),
+        "{text}"
+    );
 }
 
 #[test]
