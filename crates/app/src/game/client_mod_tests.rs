@@ -1108,7 +1108,8 @@ fn all_gameplay_faults_are_reported_once_and_take_precedence_over_guest_notices(
             assert_eq!(
                 messages
                     .iter()
-                    .filter(|s| s.starts_with(&format!("Gameplay script {n} stopped")))
+                    .filter(|s| s
+                        .starts_with(&format!("Gameplay script {n} stopped at tick {}", n - 1)))
                     .count(),
                 1
             );

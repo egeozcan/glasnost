@@ -491,6 +491,7 @@ pub fn replay_with_lua(
     program: Option<&Program>,
 ) -> Result<String, String> {
     let rep = glasnost_sim::save::Replay::from_bytes(bytes).map_err(|e| e.to_string())?;
+    crate::headless::check_replay_scripts(&rep)?;
     if !rep.setup.houses.iter().any(|h| h.ai) {
         return Err("the replay has no AI house: play it with glasnost-headless replay".into());
     }

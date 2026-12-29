@@ -8,7 +8,7 @@ mod vm;
 use std::sync::{Arc, LazyLock};
 
 use glasnost_sim::gameplay::{EventKind, Events, Interests};
-use glasnost_sim::save::SaveError;
+use glasnost_sim::save::{Replay, SaveError};
 use glasnost_sim::tick::ticks_run;
 use glasnost_sim::world::World;
 use moonseed::CompiledChunk;
@@ -23,6 +23,15 @@ pub use vm::Fault;
 pub const MAX_SCRIPTS: usize = 4; // nocite: design: gameplay budget per match
 /// Gameplay API version.
 pub const VERSION: i32 = 1; // nocite: design: gameplay interface
+// nocite: design: gameplay program identity in local replays
+pub(crate) const REPLAY_TAG: &str = ":gameplay:";
+
+/// Whether replay tools must have the original local gameplay programs.
+/// The game verifies the full identity before executing any program.
+pub fn required_by(replay: &Replay) -> bool {
+    replay.rules_hash.contains(REPLAY_TAG)
+}
+
 const API: &str = include_str!("api.lua"); // nocite: design: gameplay helpers
 // nocite: design: immutable helper bytecode
 static PRELUDE: LazyLock<CompiledChunk> =
@@ -99,7 +108,9 @@ impl Program {
 struct State {
     digest: [u8; 32], // nocite: SHA-256
     memory: Memory,
-    fault: Option<Fault>,
+    /// The batch's game.tick and the reason it stopped. A start fault
+    /// belongs to tick zero even though the client sees it after step 1.
+    fault: Option<(i32, Fault)>,
 }
 
 /// The executable and transient parts are always reconstructed locally.
@@ -146,7 +157,7 @@ impl Scripts {
         postcard::to_extend(&self.states, out).expect("gameplay state serializes")
     }
 
-    pub fn restore(programs: &[Program], bytes: &[u8]) -> Result<Self, SaveError> {
+    pub fn restore(programs: &[Program], bytes: &[u8], ticks: i32) -> Result<Self, SaveError> {
         let mut scripts = Self::new(programs)?;
         let invalid = || SaveError::Format("missing, changed or invalid gameplay scripts".into());
         // nocite: design: 64 pairs of 128-byte strings plus tags, lengths and digest
@@ -155,11 +166,13 @@ impl Scripts {
         }
         scripts.states = postcard::from_bytes(bytes).map_err(|_| invalid())?;
         if scripts.states.len() != programs.len()
-            || scripts
-                .states
-                .iter()
-                .zip(programs)
-                .any(|(s, p)| s.digest != p.digest || !valid_memory(&s.memory))
+            || scripts.states.iter().zip(programs).any(|(s, p)| {
+                s.digest != p.digest
+                    || !valid_memory(&s.memory)
+                    || s.fault.is_some_and(|(tick, _)| {
+                        !(0..=ticks).contains(&tick) || (tick == 0 && !p.start)
+                    })
+            })
             || scripts.encode(Vec::new()) != bytes
         {
             return Err(invalid());
@@ -167,11 +180,11 @@ impl Scripts {
         Ok(scripts)
     }
 
-    pub fn faults(&self) -> impl Iterator<Item = (usize, Fault)> + '_ {
+    pub fn faults(&self) -> impl Iterator<Item = (usize, i32, Fault)> + '_ {
         self.states
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| s.fault.map(|fault| (i + 1, fault)))
+            .filter_map(|(i, s)| s.fault.map(|(tick, fault)| (i + 1, tick, fault)))
     }
 
     pub fn len(&self) -> usize {
@@ -235,7 +248,7 @@ impl Scripts {
                         self.notices.push(text);
                     }
                 }
-                Err(fault) => state.fault = Some(fault),
+                Err(fault) => state.fault = Some((tick, fault)),
             }
         }
     }

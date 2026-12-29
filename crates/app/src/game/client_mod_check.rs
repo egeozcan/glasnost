@@ -218,8 +218,8 @@ fn sample_ticks(session: &mut Session) -> Result<(), String> {
         if let Some((_, fault)) = session.play.game.lua_faults().next() {
             return Err(format!("Lua AI: {fault}"));
         }
-        if let Some((index, fault)) = session.play.game.gameplay_faults().next() {
-            return Err(format!("Gameplay script {index} at tick {tick}: {fault}"));
+        if let Some((index, at, fault)) = session.play.game.gameplay_faults().next() {
+            return Err(format!("Gameplay script {index} at tick {at}: {fault}"));
         }
     }
     Ok(())
@@ -337,6 +337,11 @@ mod tests {
     fn a_valid_archive_can_fail_during_preview_or_play() {
         for (field, input, expected) in [
             (json!({"ai":"a.lua"}), "memory.x = {}", "Lua AI"),
+            (
+                json!({"scripts":[{"file":"a.lua","events":["start"],"every":1}]}),
+                "missing()",
+                "Gameplay script 1 at tick 0: Lua runtime error at line 1",
+            ),
             (
                 json!({"scripts":[{"file":"a.lua","every":90}]}),
                 "missing()",

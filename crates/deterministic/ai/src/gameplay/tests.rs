@@ -143,8 +143,10 @@ fn entry_capture_and_hits_are_a_single_ordered_batch_with_live_handles() {
         local names = ""
         for _, e in ipairs(game.events) do names = names .. e.kind .. " " end
         memory.names = names
-        local a, b, c, d = game.events[1], game.events[2], game.events[3], game.events[4]
+        local a, b, back = game.events[1], game.events[2], game.events[3]
+        local c, d = game.events[4], game.events[5]
         memory.owners = a.owner == 0 and b.previous_owner == 0 and b.owner == 1
+            and back.id == a.id and back.previous_owner == 1 and back.owner == 0
         memory.facts = c.unit == nil and c.before - c.health == 7 and c.attacker.id == c.attacker_id
             and d.id == a.id and d.unit == nil and d.name == "BUGGY" and d.health == 0
             and d.unit_kind == "vehicle" and d.before == c.health and d.attacker == c.attacker
@@ -162,6 +164,8 @@ fn entry_capture_and_hits_are_a_single_ordered_batch_with_live_handles() {
     w.obj_mut(id).unwrap().owner = Some(HouseId(1));
     econ::events::owner_changed(&mut w, id, Some(HouseId(0)));
     econ::events::owner_changed(&mut w, id, Some(HouseId(1)));
+    w.obj_mut(id).unwrap().owner = Some(HouseId(0));
+    econ::events::owner_changed(&mut w, id, Some(HouseId(1)));
     hit(&mut w, id, Some(source), 7);
     hit(&mut w, id, Some(source), 500);
     w.effects.clear();
@@ -172,7 +176,7 @@ fn entry_capture_and_hits_are_a_single_ordered_batch_with_live_handles() {
     let m = &scripts.states[0].memory;
     assert_eq!(
         m["names"],
-        Scalar::Text("entered captured damaged destroyed timer ".into())
+        Scalar::Text("entered captured captured damaged destroyed timer ".into())
     );
     assert_eq!(m["calls"], Scalar::Int(1));
     assert_eq!(m["owners"], Scalar::Bool(true));
@@ -202,7 +206,7 @@ fn quiet_ticks_and_unsubscribed_events_do_not_invoke_lua() {
     scripts.after_tick(&mut w);
     assert_eq!(
         scripts.faults().next(),
-        Some((1, Fault::Vm(VmFault::Runtime(Some(1)))))
+        Some((1, 6, Fault::Vm(VmFault::Runtime(Some(1)))))
     );
     scripts.before_tick(&mut w);
     assert!(w.gameplay_events.is_none());
@@ -300,7 +304,7 @@ fn rejected_batches_commit_neither_early_commands_notices_nor_memory() {
         scripts.before_tick(&mut w);
         assert_eq!(
             scripts.faults().collect::<Vec<_>>(),
-            [(1, fault)],
+            [(1, 0, fault)],
             "{source}"
         );
         assert!(scripts.states[0].memory.is_empty());
@@ -315,7 +319,11 @@ fn notices_are_bounded_and_unsupported_movement_has_no_speed_handle() {
     for text in ["''", "'\\n'", "'é'", "42", &format!("'{}'", "x".repeat(97))] {
         let mut scripts = Scripts::new(&[program(&format!("game.notify({text})"))]).unwrap();
         scripts.before_tick(&mut w);
-        assert_eq!(scripts.faults().next(), Some((1, Fault::Message)), "{text}");
+        assert_eq!(
+            scripts.faults().next(),
+            Some((1, 0, Fault::Message)),
+            "{text}"
+        );
         assert!(scripts.notices.is_empty());
     }
 
@@ -333,7 +341,7 @@ fn notices_are_bounded_and_unsupported_movement_has_no_speed_handle() {
     ))])
     .unwrap();
     scripts.before_tick(&mut w);
-    assert_eq!(scripts.faults().next(), Some((1, Fault::Value)));
+    assert_eq!(scripts.faults().next(), Some((1, 0, Fault::Value)));
 }
 
 // spec: S-0201 claim 1, S-0414 claim 8. The final tick does not advance
@@ -369,7 +377,7 @@ fn the_final_timer_and_fault_are_delivered_once() {
     assert_eq!(g.gameplay_notices(), ["last"]);
     assert_eq!(
         g.gameplay_faults().collect::<Vec<_>>(),
-        [(2, Fault::Vm(VmFault::Runtime(Some(1))))]
+        [(2, 4, Fault::Vm(VmFault::Runtime(Some(1))))]
     );
     let bytes = g.save();
     g.step();
@@ -550,7 +558,7 @@ fn runs_observation_saves_and_replay_agree_even_with_a_faulted_sibling() {
             assert_eq!(c.save(), save);
             assert_eq!(
                 c.gameplay_faults().next(),
-                Some((2, Fault::Vm(VmFault::Runtime(Some(1)))))
+                Some((2, 5, Fault::Vm(VmFault::Runtime(Some(1)))))
             );
         }
     }
@@ -613,8 +621,11 @@ fn program_inputs_and_saved_memory_are_checked_before_execution() {
     assert!(load(&extra, &scripts).is_err());
     let mut bad = Scripts::new(&scripts).unwrap();
     bad.states[0].memory.insert("a".repeat(129), Scalar::Int(1));
-    assert!(Scripts::restore(&scripts, &bad.encode(Vec::new())).is_err());
-    assert!(Scripts::restore(&scripts, &[0; 40000]).is_err());
+    assert!(Scripts::restore(&scripts, &bad.encode(Vec::new()), 1).is_err());
+    bad.states[0].memory.clear();
+    bad.states[0].fault = Some((2, Fault::TooMany));
+    assert!(Scripts::restore(&scripts, &bad.encode(Vec::new()), 1).is_err());
+    assert!(Scripts::restore(&scripts, &[0; 40000], 1).is_err());
 }
 
 #[test]

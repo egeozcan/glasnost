@@ -126,6 +126,38 @@ fn click_board_and_deploy_unload() {
     assert_eq!(transport::count(&w, t), 0);
 }
 
+// spec: S-0507 claims 6 and 8 to 10. Unloading places the same passenger
+// back on the map. The re-entry has its own gameplay event.
+#[test]
+fn gameplay_reports_the_passenger_returning_to_the_map() {
+    use glasnost_sim::gameplay::{EventKind, Events, Interests, live_unit};
+    let mut w = game(&ruleset());
+    let t = at(&mut w, Kind::Vehicle, "HAULER", 0, 0, 0);
+    let p = at(&mut w, Kind::Infantry, "WALKER", 0, 3, 0);
+    testkit::run(&mut w, 5);
+    transport::board(&mut w, p, t);
+    assert_eq!(transport::riding(&w, p), Some(t));
+    assert!(live_unit(&w, p).is_none());
+    let mut interests = Interests::default();
+    interests.add(EventKind::Entered);
+    let mut events = Box::<Events>::default();
+    click(&mut w, &[t], ClickOn::Object(t));
+    for _ in 0..600 {
+        events.begin(interests);
+        w.gameplay_events = Some(events);
+        tick::step(&mut w);
+        events = w.gameplay_events.take().unwrap();
+        if transport::riding(&w, p).is_none() {
+            let passenger = live_unit(&w, p).unwrap();
+            let entered: Vec<_> = events.matching(interests).map(|e| (e.id, e.pos)).collect();
+            assert_eq!(entered, [(p, passenger.pos)]);
+            return;
+        }
+        assert_eq!(events.count(interests), 0);
+    }
+    panic!("passenger never unloaded");
+}
+
 // spec: S-0507 claim 3 (boarding goes to position 1; leaving is from position 1)
 // spec: S-0507 claims 6 and 10
 #[test]

@@ -164,7 +164,7 @@ impl Game {
     fn replay_identity(&self, ai: Option<String>) -> String {
         let mut id = ai.unwrap_or_else(|| self.world.rules().hash.clone());
         if let Some(scripts) = &self.gameplay {
-            id.push_str(":gameplay:");
+            id.push_str(gameplay::REPLAY_TAG);
             id.push_str(&hex(&scripts.identity()));
         }
         id
@@ -265,8 +265,9 @@ impl Game {
         self.gameplay.as_ref().map_or(0, |scripts| scripts.len())
     }
 
-    /// One-based manifest positions and the reasons those scripts stopped.
-    pub fn gameplay_faults(&self) -> impl Iterator<Item = (usize, gameplay::Fault)> + '_ {
+    /// One-based manifest position, batch tick (zero at start) and reason
+    /// for each stopped script.
+    pub fn gameplay_faults(&self) -> impl Iterator<Item = (usize, i32, gameplay::Fault)> + '_ {
         self.gameplay.iter().flat_map(|scripts| scripts.faults())
     }
 
@@ -739,7 +740,7 @@ impl Game {
         let gameplay = match s.version {
             GAME_FORMAT_VERSION if scripts.is_empty() && tail.is_empty() => None,
             SCRIPTED_FORMAT if !scripts.is_empty() => {
-                Some(Box::new(Scripts::restore(scripts, tail)?))
+                Some(Box::new(Scripts::restore(scripts, tail, s.replay.ticks)?))
             }
             GAME_FORMAT_VERSION | SCRIPTED_FORMAT => {
                 return Err(SaveError::Format(
@@ -831,7 +832,7 @@ impl Game {
     ) -> Result<Self, SaveError> {
         let base = replay
             .rules_hash
-            .rsplit_once(":gameplay:")
+            .rsplit_once(gameplay::REPLAY_TAG)
             .map_or(replay.rules_hash.as_str(), |(id, _)| id);
         if replay.rules_hash != rules.hash
             && base != rules.hash

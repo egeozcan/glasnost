@@ -26,10 +26,23 @@ pub fn run_synthetic(seed: u32, ticks: i32) -> Vec<String> {
     replay(&rep).unwrap_or_default()
 }
 
+/// Neither replay command can supply a mod's gameplay programs. Check this
+/// before suggesting the other command or trying a tournament map lookup.
+pub(crate) fn check_replay_scripts(rep: &Replay) -> Result<(), String> {
+    if glasnost_ai::gameplay::required_by(rep) {
+        return Err(
+            "This replay requires the original mod's gameplay scripts. The headless replay commands cannot load them."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Per-tick state hashes of a replay over the synthetic scenario. A replay
 /// with AI houses (an AI tournament's) is refused with the command that
 /// plays it (#466): its AI has to play again.
 pub fn replay(rep: &Replay) -> Result<Vec<String>, String> {
+    check_replay_scripts(rep)?;
     if rep.setup.houses.iter().any(|h| h.ai) {
         return Err(format!(
             "the replay has AI houses: play it with {} FILE",

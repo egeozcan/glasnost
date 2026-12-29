@@ -75,6 +75,37 @@ fn report_hashes(report: &str) -> std::collections::BTreeMap<usize, String> {
         .collect()
 }
 
+#[test]
+fn both_replay_commands_explain_the_missing_gameplay_programs() {
+    use glasnost_ai::{fixture, gameplay};
+
+    for with_ai in [false, true] {
+        let mut setup = fixture::setup(193);
+        for house in &mut setup.houses {
+            house.ai = with_ai;
+        }
+        let mut game = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "map-0123456789abcdef",
+            fixture::catalogue(),
+            setup,
+        )
+        .unwrap();
+        let program =
+            gameplay::Program::compile("memory.started = true", &["start"], None, false).unwrap();
+        game.set_gameplay_scripts(&[program]).unwrap();
+        game.step();
+        let rep = game.replay();
+        let error = glasnost_tools::headless::replay(rep).unwrap_err();
+        assert!(error.contains("original mod's gameplay scripts"), "{error}");
+        assert_eq!(
+            ai_tournament::replay(&rep.to_bytes(), None).unwrap_err(),
+            error
+        );
+    }
+}
+
 /// `glasnost-headless ai-replay FILE`, without a game dir: its exit code
 /// and its standard output.
 fn ai_replay(file: &std::path::Path) -> (Option<i32>, String) {

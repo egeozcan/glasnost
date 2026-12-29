@@ -598,7 +598,7 @@ impl Play {
         let faults: Vec<_> = self
             .game
             .gameplay_faults()
-            .filter(|&(i, _)| !self.reported_gameplay[i - 1])
+            .filter(|&(i, _, _)| !self.reported_gameplay[i - 1])
             .collect();
         if ai_fault || !faults.is_empty() {
             self.gameplay_quiet_until = Some(self.status_clock + MESSAGE_CLOCKS);
@@ -613,9 +613,9 @@ impl Play {
                 self.status_text(&text, false);
             }
         }
-        for (i, reason) in faults {
+        for (i, tick, reason) in faults {
             self.reported_gameplay[i - 1] = true;
-            let message = format!("Gameplay script {i} stopped: {reason}");
+            let message = format!("Gameplay script {i} stopped at tick {tick}: {reason}");
             log::warn!("{message}");
             self.say(message);
         }
