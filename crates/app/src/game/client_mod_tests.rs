@@ -318,26 +318,45 @@ fn match_specific_rules_failure_returns_to_setup_and_allows_removal() {
     let mut c = base();
     // The setup can offer the new unit. Only the match loader binds its
     // presentation, which refers to a type the pack doesn't have.
-    let rules = br#"{"schema":1,"mode":"patch","sim":{"vehicles":{
-        "Kit":{"$new":true,"$art":"Ghost","cost":750}
-    }}}"#;
-    enter(
-        &mut c,
-        chosen(&[("mod.json", RULE_MANIFEST), ("setup.jsonc", rules)]),
-    );
-    c.setup_press(SetupHit::Start_);
-    finish(&mut c);
-    assert_eq!(c.shell.screen, Screen::Setup, "{}", c.status);
-    assert!(
-        c.frame().0.texts().join(" ").contains("Ghost"),
-        "{}",
-        c.status
-    );
-    assert!(c.active_mod().is_some() && c.vfs.is_some());
-    c.key(Key::Escape, true);
-    click_mod(&mut c);
-    finish(&mut c);
-    assert!(c.active_mod().is_none() && c.rules_error.is_none());
+    for (name, id) in [
+        ("setup.jsonc".to_owned(), "Kit".to_owned()),
+        (format!("{}.jsonc", "A".repeat(90)), "X".repeat(150)),
+    ] {
+        let manifest = json!({"schema":1,"name":"Workshop","rules":[name]});
+        let rules = json!({
+            "schema":1,"mode":"patch","sim":{"vehicles":{
+                (id):{"$new":true,"$art":"Ghost","cost":750}
+            }}
+        });
+        enter(
+            &mut c,
+            chosen(&[
+                ("mod.json", manifest.to_string().as_bytes()),
+                (&name, rules.to_string().as_bytes()),
+            ]),
+        );
+        c.setup_press(SetupHit::Start_);
+        finish(&mut c);
+        assert_eq!(c.shell.screen, Screen::Setup, "{}", c.status);
+        assert!(c.active_mod().is_some() && c.vfs.is_some());
+        for size in [(960, 600), (320, 480)] {
+            c.resize(size);
+            let text = c.frame().0.texts().join(" ");
+            assert!(
+                text.contains("Ghost") && text.contains("$art"),
+                "{size:?} {text}"
+            );
+        }
+        c.key(Key::Escape, true);
+        assert!(
+            c.frame().0.texts().join(" ").contains("Ghost"),
+            "{}",
+            c.status
+        );
+        click_mod(&mut c);
+        finish(&mut c);
+        assert!(c.active_mod().is_none() && c.rules_error.is_none());
+    }
     c.menu_press(MenuHit::Skirmish);
     start(&mut c);
 }

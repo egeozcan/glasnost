@@ -140,16 +140,27 @@ fn text(files: &mut Files, path: &str, extension: &str) -> Result<String, String
 
 /// Keep the menu diagnostic short and single-line even for parser errors.
 pub(super) fn diagnostic(message: &str) -> String {
-    let clean = message.chars().filter(|c| !c.is_control());
-    if clean.clone().nth(200).is_none() {
-        return clean.collect();
+    const LIMIT: usize = 200;
+    // A rules error may put a layer before the ID or list all layers
+    // after the reason. Shorten long IDs and filenames individually so
+    // neither can displace the actual explanation between them.
+    let mut result = String::new();
+    for word in message.split_inclusive(char::is_whitespace) {
+        let clean = word.chars().filter(|c| !c.is_control());
+        if message.len() > LIMIT && clean.clone().nth(48).is_some() {
+            result.extend(clean.clone().take(30));
+            result.push_str("...");
+            let tail: Vec<_> = clean.rev().take(15).collect();
+            result.extend(tail.into_iter().rev());
+        } else {
+            result.extend(clean);
+        }
+        if result.len() > LIMIT {
+            result.truncate(result.floor_char_boundary(LIMIT - 3));
+            result.push_str("...");
+            break;
+        }
     }
-    // Rules diagnostics put the layer and location first and the reason
-    // after the ID. A single ID can be longer than the message budget.
-    let mut result: String = clean.clone().take(100).collect();
-    result.push_str("...");
-    let tail: Vec<_> = clean.rev().take(97).collect();
-    result.extend(tail.into_iter().rev());
     result
 }
 
