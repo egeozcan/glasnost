@@ -107,9 +107,14 @@ async function agreed(players) {
 // the game, through manual invites without any signaling or file server.
 async function sharedMod() {
   await load(host);
+  // Wait for the install to reach the menu and arm the picker before
+  // sending the keyboard gestures, even on a busy browser runner.
+  await host.waitForFunction(() => document.body.dataset.glasnostMod === "base");
+  const chooser = host.waitForEvent("filechooser");
   await host.keyboard.press("ArrowUp");
   await frames(host);
-  const [dialog] = await Promise.all([host.waitForEvent("filechooser"), host.keyboard.press("Enter")]);
+  await host.keyboard.press("Enter");
+  const dialog = await chooser;
   await dialog.setFiles(path.join(dist, "mods", "Second-Wind.zip"));
   await host.waitForFunction(() => document.body.dataset.glasnostMod === "active");
   await frames(host);

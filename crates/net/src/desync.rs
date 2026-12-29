@@ -673,10 +673,7 @@ impl Evidence {
         if ticks.iter().all(|t| t.hash.is_some()) {
             return;
         }
-        let Some(catalogue) = g.world.catalogue.clone() else {
-            return;
-        };
-        let Ok(mut r) = Game::load(&base.bytes, g.world.rules_arc(), catalogue) else {
+        let Ok(mut r) = crate::sim::load_snapshot(g, &base.bytes) else {
             return;
         };
         for t in ticks.iter_mut() {

@@ -296,6 +296,28 @@ impl Sharing {
         matches!(self.phase, Phase::Preparing { .. })
     }
 
+    /// Budget all downloads together. On the fastest setting, a resend and
+    /// a fresh frame per tick can use 125 of the relay's 200 messages/s.
+    /// A snapshot can use another 40. Leave space for pings and controls.
+    fn next_window(&mut self, now: u64, playing: bool, sending_save: bool) -> Option<Window> {
+        let interval = if !playing {
+            40 // lobby, 100 chunks/s
+        } else if sending_save {
+            160 // 25 chunks/s
+        } else {
+            64 // 62.5 chunks/s
+        };
+        if self
+            .last_window
+            .is_some_and(|t| now.saturating_sub(t) < interval)
+        {
+            return None;
+        }
+        let window = self.windows.pop_front()?;
+        self.last_window = Some(now);
+        Some(window)
+    }
+
     pub(super) fn requested(&mut self, to: MemberId, id: ContentId, offset: u32) {
         let Some(s) = &self.active else { return };
         if s.offer.id != id
@@ -320,8 +342,7 @@ impl Net {
         self.sharing.rules.as_ref().map(|r| &r.names)
     }
 
-    /// At most one four-message window per 40 ms, across all guests. Leave
-    /// space in the hub's rate limit for frames and other room messages.
+    /// Forward one bounded window when it is this sender's turn.
     pub(super) fn pump_content(&mut self, now: u64) -> Result<(), String> {
         let waiting = match &self.sharing.phase {
             Phase::Receiving(d) => Some(d.progress),
@@ -336,17 +357,11 @@ impl Net {
         if waiting.is_some_and(|t| now.saturating_sub(t) >= 30_000) {
             return Err(INTERRUPTED.into());
         }
-        if self
-            .sharing
-            .last_window
-            .is_some_and(|t| now.saturating_sub(t) < 40)
-        {
-            return Ok(());
-        }
-        if let Some(mut w) = self.sharing.windows.pop_front()
+        if let Some(mut w) =
+            self.sharing
+                .next_window(now, self.lockstep.is_some(), !self.serving.is_empty())
             && let Some(s) = self.sharing.active.clone()
         {
-            self.sharing.last_window = Some(now);
             while w.offset < w.end {
                 let chunk = s.chunk(w.offset);
                 w.offset += chunk.bytes.len() as u32;
@@ -776,4 +791,61 @@ impl Client {
             stage,
         })
     }
+}
+
+#[test]
+fn two_cold_downloads_leave_room_for_fast_frames_and_snapshot_parts() {
+    use glasnost_net::hub::{Entropy, Hub, Limits};
+    use glasnost_net::lobby::content::{MAX_LAYOUT, MAX_ZIP};
+
+    struct Unused;
+    impl Entropy for Unused {
+        fn fill(&mut self, _: &mut [u8]) {
+            unreachable!()
+        }
+    }
+
+    let limits = Limits::default();
+    let mut hub = Hub::new(limits, Box::new(Unused));
+    let sender = hub.connect(0).unwrap();
+    // The hub charges one token per message regardless of its contents.
+    // Send pings to exercise its actual rate limiter without copying 136 MiB.
+    let msg = glasnost_net::lobby::wire::encode(&ToRelay::Ping { stamp: 0 });
+    let mut sharing = Sharing::default();
+    for to in [0, 1] {
+        sharing.windows.push_back(Window {
+            to,
+            offset: 0,
+            end: WINDOW_BYTES,
+        });
+    }
+    let period = super::net_period_ms(0) as u64;
+    let mut next_part = 0;
+    for now in (0..limits.grace_ms).step_by(8) {
+        // A due resend before stepping and a new frame immediately after.
+        let mut messages = 2 * u32::from(now.is_multiple_of(period));
+        messages += u32::from(now.is_multiple_of(super::RELAY_PING_MS));
+        let saving = now < 10_000;
+        if saving && now >= next_part {
+            messages += 1;
+            next_part = now + super::PART_EVERY_MS;
+        }
+        if let Some(mut w) = sharing.next_window(now, true, saving) {
+            messages += (w.end - w.offset).div_ceil(CHUNK_BYTES);
+            if w.end < MAX_ZIP + MAX_LAYOUT {
+                w.offset = w.end;
+                w.end = (w.offset + WINDOW_BYTES).min(MAX_ZIP + MAX_LAYOUT);
+                sharing.windows.push_back(w);
+            }
+        }
+        for _ in 0..messages {
+            hub.receive(now, sender, &msg);
+        }
+        hub.take_out();
+        assert_eq!(hub.stats().closed_rate, 0, "donor dropped at {now} ms");
+    }
+    assert!(
+        sharing.windows.is_empty(),
+        "both transfers fit in the grace period"
+    );
 }
