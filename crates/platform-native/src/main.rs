@@ -280,6 +280,7 @@ fn main() -> std::process::ExitCode {
             exit_after_frames: options.exit_after_frames,
             relay,
             connect: None,
+            browser_rooms: None,
             direct: None,
             relay_only,
             ice: Some(ice.join(" ")).filter(|i| !i.is_empty()),

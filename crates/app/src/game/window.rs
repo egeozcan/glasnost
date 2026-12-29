@@ -70,6 +70,8 @@ pub struct GameOptions {
     /// How the client opens a link to a relay, when the platform gives one
     /// (the web shell's WebSocket); `None`: the built-in native link.
     pub connect: Option<super::link::Connect>,
+    /// Browser-hosted rooms and invitations, when the platform offers them.
+    pub browser_rooms: Option<super::link::BrowserRooms>,
     /// How the client opens direct links to its game's peers, when the
     /// platform gives one (the web shell's RTCPeerConnection, M9 N7);
     /// `None`: the built-in one ([`super::direct::platform_direct`]).
@@ -165,6 +167,9 @@ pub fn run_game(mut options: GameOptions) -> Result<(), winit::error::EventLoopE
     if let Some(c) = options.connect {
         client.connect = Some(c);
     }
+    if let Some(rooms) = options.browser_rooms {
+        client.browser_connect = Some(rooms.connect);
+    }
     if let Some(d) = options.direct {
         client.direct = Some(std::rc::Rc::new(d));
     }
@@ -224,6 +229,8 @@ pub fn run_game(mut options: GameOptions) -> Result<(), winit::error::EventLoopE
         text_probed: String::new(),
         #[cfg(target_arch = "wasm32")]
         map_probed: String::new(),
+        #[cfg(target_arch = "wasm32")]
+        room_probed: String::new(),
         hidden: Hidden::default(),
         redraw_requested: false,
         recovery: Recovery::default(),
@@ -287,6 +294,8 @@ struct GameApp {
     text_probed: String,
     #[cfg(target_arch = "wasm32")]
     map_probed: String,
+    #[cfg(target_arch = "wasm32")]
+    room_probed: String,
     /// Whether the window is hidden, so that it asks for no redraw (#99).
     hidden: Hidden,
     /// Whether a redraw has already been requested and has not yet started.
@@ -868,7 +877,14 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 self.options.sync_event_clock(&mut self.client, now_ms());
                 let changed = matches!(*d, Done::Mod { .. } | Done::Prepared(..));
                 let started = matches!(*d, Done::Started(..));
+                let mounted = matches!(*d, Done::Prepared(_, Ok(_)));
                 self.client.done(*d);
+                if mounted
+                    && let Some(rooms) = self.options.browser_rooms.as_mut()
+                    && std::mem::take(&mut rooms.invited)
+                {
+                    self.client.show_browser_invite();
+                }
                 // Test-only observations. No package names or source text
                 // go to the page. Compare base matches across mod changes.
                 if self.options.probe
@@ -1164,6 +1180,18 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     {
                         self.map_probed = self.client.generator_probe().to_owned();
                         let _ = body.dataset().set("glasnostMap", &self.map_probed);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let room = self.client.room_probe();
+                        if room != self.room_probed
+                            && let Some(body) = web_sys::window()
+                                .and_then(|w| w.document())
+                                .and_then(|d| d.body())
+                        {
+                            let _ = body.dataset().set("glasnostRoom", &room);
+                            self.room_probed = room;
+                        }
                     }
                     // A second observation after the first Lua decisions.
                     #[cfg(target_arch = "wasm32")]

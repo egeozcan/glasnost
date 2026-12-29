@@ -251,7 +251,8 @@ async function runCase(label, size, ratio) {
       await tap(sx, 450);
       await page.screenshot({ path: path.join(outDir, `mobile-${label}-multiplayer.png`) });
       // Tap "Room code" field to trigger `#glasnost-text` mobile keyboard bridge.
-      await tap(sx, 210);
+      const hasWebRTC = await page.evaluate(() => typeof RTCPeerConnection === "function");
+      await tap(sx, hasWebRTC ? 290 : 210);
       const focused = await page.evaluate(() => document.activeElement?.id === "glasnost-text");
       check(focused, `${label}: tapping canvas text field via touch focuses #glasnost-text`);
       // Compose live characters WITHOUT firing compositionend yet — canvas text must mirror live!

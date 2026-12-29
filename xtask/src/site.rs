@@ -66,14 +66,34 @@ fn build(reuse_pack: bool) -> Result<PathBuf, String> {
     let dist = root.join("dist");
     let site_stage = web::StagingDir::new(&dist, "site-stage")?;
 
-    let js = read(&client_stage.path().join(web::JS_NAME))?;
-    let wasm = read(&client_stage.path().join(web::BOUND_WASM_NAME))?;
+    // Keep every module imported by the wasm glue alongside it. A change
+    // to any one of them must give Pages a fresh client directory.
+    let mut client = vec![
+        (web::JS_NAME, read(&client_stage.path().join(web::JS_NAME))?),
+        (
+            web::BOUND_WASM_NAME,
+            read(&client_stage.path().join(web::BOUND_WASM_NAME))?,
+        ),
+    ];
     drop(client_stage);
-    let client_version = client_version(&js, &wasm);
+    for name in [
+        "browser-room.js",
+        "browser-peer.js",
+        "browser-invite.js",
+        "browser-signal.js",
+    ] {
+        client.push((name, read(&root.join("web").join(name))?));
+    }
+    let parts: Vec<_> = client
+        .iter()
+        .map(|(_, contents)| contents.as_slice())
+        .collect();
+    let client_version = short_hash(&parts);
     let client_out = site_stage.path().join("client").join(&client_version);
     create(&client_out)?;
-    write(&client_out.join(web::JS_NAME), &js)?;
-    write(&client_out.join(web::BOUND_WASM_NAME), &wasm)?;
+    for (name, contents) in client {
+        write(&client_out.join(name), &contents)?;
+    }
 
     let pack_lock = web::ArtifactLock::acquire(&target_dir.join(".free-pack.lock"))?;
     let pack = free_pack(&root, &target_dir, reuse_pack)?;
@@ -319,12 +339,6 @@ fn short_hash(parts: &[&[u8]]) -> String {
         let _ = write!(s, "{b:02x}");
         s
     })
-}
-
-/// The folder name of the client: one for the script and its wasm, so that
-/// a cached script never meets another build's wasm.
-fn client_version(js: &[u8], wasm: &[u8]) -> String {
-    short_hash(&[js, wasm])
 }
 
 /// The commit the site is built from, for its link to the source.

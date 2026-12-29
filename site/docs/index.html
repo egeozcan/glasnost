@@ -565,12 +565,34 @@ cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack</
           <span class="section-kicker">08 · Networking</span>
           <h2>Multiplayer &amp; Relay Hosting</h2>
           <p>
-            Glasnost uses deterministic lockstep networking: every player runs the full simulation locally and exchanges
-            only compact player orders. Periodic state hashes detect any divergence immediately. Players meet through
-            <code>glasnost-relay</code>—a tiny native server that manages rooms and forwards messages without needing
-            any game files. Optional peer-to-peer WebRTC links automatically reduce input delay alongside the relay.
+            All players need the same build, rules and map. Each player runs the simulation locally.
+            The clients exchange orders and compare state hashes as the game runs.
           </p>
-
+          <h3>Host in your browser</h3>
+          <p>For a quick invite, choose <strong>Multiplayer → Host in browser → Create room code</strong>
+            when available. Send the eight characters privately to one guest. They have three minutes to choose
+            <strong>Join by invite</strong>, enter the code and select <strong>Join</strong>.
+            The code service disconnects before the game starts.</p>
+          <p>To play without a code service, exchange a link and reply.</p>
+          <ol>
+            <li>On the <a href="../play/">play page</a>, open <strong>Multiplayer</strong>, set your name and choose
+              <strong>Host in browser</strong>. Select <strong>Create invite</strong> and send the link privately to one guest.</li>
+            <li>The guest opens the link, chooses <strong>Join by invite</strong>, then <strong>Create reply</strong>
+              and sends the reply back to the host.</li>
+            <li>Paste the reply and choose <strong>Connect</strong>. To add another guest, set another row to
+              <strong>Open</strong> and choose <strong>Invite player</strong>.</li>
+            <li>When every guest is <strong>Ready</strong>, choose <strong>Start game</strong>.</li>
+          </ol>
+          <p>
+            Keep the host tab open and active. Closing it ends the room. Browser rooms have no reconnect.
+            On different networks, both players can opt into Google STUN before creating the invite and reply.
+            Some networks need TURN or a relay. Only exchange invites with people you trust, as WebRTC can reveal network addresses.
+          </p>
+          <h3>Use a relay for desktop players or reconnects</h3>
+          <p>
+            The native <code>glasnost-relay</code> server manages rooms and forwards messages without needing any game files.
+            Optional direct WebRTC links can deliver orders sooner.
+          </p>
           <h3>1. Build &amp; Run the Relay</h3>
           <div class="code-panel" style="margin: 12px 0;">
             <div class="code-head">
@@ -598,7 +620,7 @@ target/release/glasnost-relay --listen 0.0.0.0:8787</code></pre>
 
           <h3>2. TLS Proxy for HTTPS Browser Players (<code>wss://</code>)</h3>
           <p>
-            Pages served over <code>https://</code> (including GitHub Pages) require a <code>wss://</code> WebSocket
+            For a relay room on an HTTPS page, use a <code>wss://</code> WebSocket
             relay. Put Caddy or nginx in front of a localhost relay—both native and browser clients work with the same
             <code>wss://</code> URL:
           </p>

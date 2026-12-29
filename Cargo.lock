@@ -1779,6 +1779,7 @@ dependencies = [
 name = "glasnost-net"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "glasnost-ai",
  "glasnost-map",
  "glasnost-sim",

@@ -352,6 +352,7 @@
         : `The game could not run in this browser. It needs WebGL2. Details: ${data.glasnostDetail}`));
     try {
       const site = await (await get(new URL("site.json", siteRoot), { cache: "no-cache" })).json();
+      if (site.signal) data.glasnostSignal = site.signal;
       $("source").href += `/tree/${site.commit}`;
       // A local rules file can target the player's own installation.
       // Let them choose it without fetching or trying the built-in pack.

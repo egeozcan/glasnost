@@ -1133,10 +1133,18 @@ impl Setup {
             }
             (None, None) => None,
         };
+        let note_width = if room.is_some_and(|f| f.invite) {
+            let invite = Rect::new(outer.right() - 350, by, 110, 20);
+            widget::button_primary(&mut d, invite, "Invite player", hot(invite), true, 1);
+            t.push(invite, SetupHit::Invite);
+            248
+        } else {
+            360
+        };
         if let Some((text, bad)) = note {
             let ink = if bad { colour::BAD } else { colour::TEXT };
-            let text = crate::font::fit(&text, 360);
-            d.text_left(Rect::new(x0, by, 360, 20), &text, ink);
+            let text = crate::font::fit(&text, note_width);
+            d.text_left(Rect::new(x0, by, note_width, 20), &text, ink);
         }
         let back = Rect::new(outer.right() - 230, by, 100, 20);
         let go = Rect::new(outer.right() - 120, by, 110, 20);
@@ -1229,6 +1237,10 @@ impl Setup {
             10 + inner_rows * field_h + (inner_rows - 1) * gap
         };
         let mut content_h = 8; // top padding
+        let invite = room.is_some_and(|f| f.invite);
+        if invite {
+            content_h += 44 + gap;
+        }
         // Map section: label + choice + optional preview/buttons row
         content_h += 14 + row_h + gap;
         if list.is_some() {
@@ -1316,6 +1328,12 @@ impl Setup {
 
         let mut body = DrawList::new();
         let mut y = viewport.y + 8 - scroll;
+        if invite {
+            let button = Rect::new(x0, y, inner_w, 44);
+            widget::button_primary(&mut body, button, "Invite player", hot_in(button), true, 1);
+            t.push_scrolled(button, viewport, SetupHit::Invite);
+            y += button.h + gap;
+        }
 
         // 1. Map section
         body.text_left(Rect::new(x0, y, inner_w, 12), "MAP", colour::ACCENT);
@@ -2090,6 +2108,8 @@ pub struct RoomFrame {
     pub mine: Option<usize>,
     /// Whether this member is the host.
     pub host: bool,
+    /// The browser host can open the invitation dialog.
+    pub invite: bool,
     /// The go button's label ("Start game", "Ready", "Not ready").
     pub go: String,
     /// Whether the go button may be pressed.
@@ -2121,6 +2141,8 @@ type Cell = (i32, i32, String, fn(usize, i32) -> SetupHit);
 /// A target of the setup screen; the `i32` is the step (−1 or +1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupHit {
+    /// Open the browser host's invitation dialog.
+    Invite,
     /// The map choice.
     Map(i32),
     /// Who plays slot `.0`.
@@ -2721,6 +2743,7 @@ mod tests {
         s.slots[3].kind = SlotKind::Human;
         let mut f = RoomFrame {
             title: "ROOM AB12CD34".into(),
+            invite: false,
             names: [const { None }; MAX_SLOTS],
             ready: [false; MAX_SLOTS],
             host_row: Some(0),
@@ -2757,6 +2780,7 @@ mod tests {
             assert!(t.rect_of(&want).is_some(), "{want:?} missing");
         }
         for not in [
+            SetupHit::Invite,
             SetupHit::Map(1),
             SetupHit::Kind(3, 1),
             SetupHit::Kind(2, 1),
@@ -2771,10 +2795,12 @@ mod tests {
         }
         // The host: the map, the game, the untaken and computer rows.
         f.host = true;
+        f.invite = true;
         f.mine = Some(0);
         f.go = "Start game".into();
         let (_, t) = s.view_framed((800, 600), &r, &maps(), None, Some(&f));
         for want in [
+            SetupHit::Invite,
             SetupHit::Map(1),
             SetupHit::Kind(3, 1),
             SetupHit::Kind(2, 1),

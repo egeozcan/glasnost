@@ -1,0 +1,12 @@
+{
+  "name": "glasnost-room-codes",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-04-07",
+  "vars": {
+    "ALLOWED_ORIGINS": "https://egeozcan.github.io"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }]
+}
