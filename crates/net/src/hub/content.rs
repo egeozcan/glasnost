@@ -20,6 +20,10 @@ const MISMATCH: Refusal = Refusal::Mismatch(Field::Content);
 const INTERRUPTED: &str = "shared content transfer interrupted";
 
 impl Fetch {
+    fn surrendered(&self, entry: &Entry) -> bool {
+        matches!((&entry.game, self.slot), (Some(g), Some(slot)) if g.human(slot) && g.surrendered(slot))
+    }
+
     // A window stays with the same live peer even if a lower-numbered
     // slot is readmitted while this guest is still downloading.
     fn has_source(&self, entry: &Entry) -> bool {
@@ -131,6 +135,19 @@ impl Hub {
         Ok(())
     }
 
+    /// A dropped sender can be retried. A seat past its grace period
+    /// cannot, so report the same refusal as a new Fetch would receive.
+    fn stop_fetch(&mut self, now: u64, to: ConnId) {
+        let Some(f) = self.conns.get(&to).and_then(|c| c.fetch.as_ref()) else {
+            return;
+        };
+        if self.rooms.get(&f.room).is_some_and(|e| f.surrendered(e)) {
+            self.refuse(now, to, Refusal::Surrendered);
+        } else {
+            self.close(now, to, INTERRUPTED);
+        }
+    }
+
     pub(super) fn supply(&mut self, now: u64, source: ConnId, to: ConnId, chunk: Chunk) {
         let Some(receiver) = self.conns.get_mut(&to) else {
             return;
@@ -152,7 +169,7 @@ impl Hub {
             _ => false,
         };
         if !allowed || !f.has_source(entry) || !chunk.fits(&f.id, f.next, f.end) {
-            return self.close(now, to, INTERRUPTED);
+            return self.stop_fetch(now, to);
         }
         f.next += chunk.bytes.len() as u32;
         f.progress = now;
@@ -172,7 +189,7 @@ impl Hub {
                 let Some(entry) = self.rooms.get(&f.room) else {
                     return Some(to);
                 };
-                let gone = !f.has_source(entry);
+                let gone = !f.has_source(entry) || f.surrendered(entry);
                 // Include gaps between windows. A receiver must not be able
                 // to retain a stream indefinitely by sending only pings.
                 let pending = entry.room.offer().is_some_and(|o| f.next < o.size());
@@ -180,7 +197,7 @@ impl Hub {
             })
             .collect();
         for to in expired {
-            self.close(now, to, INTERRUPTED);
+            self.stop_fetch(now, to);
         }
     }
 }

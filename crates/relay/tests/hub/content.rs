@@ -184,7 +184,7 @@ fn no_skipped_bytes_or_unbounded_windows() {
 #[test]
 fn content_during_play_requires_a_dropped_slots_ticket() {
     let mut h = hub();
-    let (code, host, offer) = room(&mut h, 7);
+    let (code, host, offer) = room(&mut h, CHUNK_BYTES + 1);
     let guest = h.connect(0).unwrap();
     h.receive(0, guest, &confirmed(&code, &offer));
     h.receive(0, guest, &ready());
@@ -229,6 +229,42 @@ fn content_during_play_requires_a_dropped_slots_ticket() {
         lobby_out(&h.take_out()).as_slice(),
         [(_, FromRelay::Content(_))]
     ));
+
+    // Cover a quiet connection and a receiver that asks again before
+    // the hub's next tick as well as a transfer with a chunk in flight.
+    let stalled = h.connect(5).unwrap();
+    let asking = h.connect(5).unwrap();
+    let request = fetch(&code, &offer, 0, Some((b.you, b.ticket)));
+    for to in [stalled, asking] {
+        h.receive(5, to, &request);
+        assert!(matches!(lobby_out(&h.take_out()).as_slice(),
+            [(_, FromRelay::Requested { to: client, .. })] if *client == to));
+    }
+
+    // The guest plays past the surrender tick before sending the last
+    // chunk. The host must forget this ticket instead of retrying.
+    let grace = b.params.grace_ticks;
+    h.receive(6, guest, &frames_ran(1, grace, 1, grace + 1));
+    h.take_out();
+    h.receive(7, guest, &supply(back, &offer, CHUNK_BYTES));
+    assert_eq!(
+        lobby_out(&h.take_out()),
+        [(back, FromRelay::Refused(Refusal::Surrendered))]
+    );
+    h.receive(8, asking, &request);
+    assert_eq!(
+        lobby_out(&h.take_out()),
+        [(asking, FromRelay::Refused(Refusal::Surrendered))]
+    );
+    h.tick(9);
+    assert_eq!(
+        lobby_out(&h.take_out()),
+        [(stalled, FromRelay::Refused(Refusal::Surrendered))]
+    );
+    h.receive(10, guest, &supply(back, &offer, CHUNK_BYTES));
+    h.receive(10, guest, &supply(stalled, &offer, 0));
+    h.tick(11);
+    assert!(h.take_out().is_empty());
 }
 
 /// A full window with no request for the next one is still a stalled

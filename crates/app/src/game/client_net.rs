@@ -285,7 +285,7 @@ impl Net {
 
     /// Takes what arrived: the lobby's messages are returned, the
     /// lockstep's go to the session (or are kept until it exists).
-    fn receive(&mut self, now: u64) -> Vec<FromRelay> {
+    fn receive(&mut self, now: u64) -> Result<Vec<FromRelay>, u8> {
         let mut out = Vec::new();
         // design: net (#507): the lockstep's messages behind the game's start in the same batch are kept too, though the start is taken only after the batch
         let mut began = self.begin.is_some();
@@ -296,6 +296,9 @@ impl Net {
                         began |= matches!(m, FromRelay::Begin(_) | FromRelay::Rejoined(_));
                         out.push(m);
                     }
+                    // A browser guest waits for the host's first preview.
+                    // An incompatible version cannot lead to another one.
+                    Err(lobby_wire::Error::Version(version)) if !began => return Err(version),
                     Err(e) => log::warn!("a lobby message the client cannot read: {e:?}"),
                 }
             } else if let Some(ls) = self.lockstep.as_mut() {
@@ -309,7 +312,7 @@ impl Net {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// What a rejoin is doing, while this client is not yet readmitted to
@@ -763,7 +766,19 @@ impl Client {
         let Some(net) = self.net.as_mut() else {
             return;
         };
-        let msgs = net.receive(now);
+        let msgs = match net.receive(now) {
+            Ok(msgs) => msgs,
+            Err(version) => {
+                let action = if net.relay.is_some() {
+                    "Update the game and relay to matching builds."
+                } else {
+                    "Both players should refresh the game and try again."
+                };
+                return self.content_error(format!(
+                    "Incompatible multiplayer version {version}. {action}"
+                ));
+            }
+        };
         for m in msgs {
             self.net_message(m, now_ms);
         }

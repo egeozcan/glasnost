@@ -918,6 +918,11 @@ impl Hub {
         let Some(c) = self.conns.get_mut(&conn) else {
             return;
         };
+        // A request can discover the surrender before expire_fetches
+        // does. End the transfer here so we only report it once.
+        if why == Refusal::Surrendered {
+            c.fetch = None;
+        }
         c.refusals += 1;
         if c.refusals > self.limits.max_refusals {
             self.stats.closed_refusals += 1;

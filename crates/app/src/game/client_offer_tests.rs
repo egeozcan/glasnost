@@ -442,3 +442,48 @@ fn map_arrows_skip_maps_that_would_remove_an_occupied_row() {
     c.room_press(SetupHit::Map(1));
     assert!(take_sent(&w).0.is_empty());
 }
+
+#[test]
+fn an_old_browser_room_reports_the_version_before_consent() {
+    let (mut c, w) = guest();
+    let mut bytes = lobby_wire::encode(&FromRelay::Info(ready_room(&["A"]).0.info()));
+    bytes[2] -= 1;
+    w.borrow_mut().inbox.push_back(bytes);
+    c.update(50);
+    failed(&c);
+    assert!(
+        c.net_status.0.contains("version") && c.net_status.0.contains("refresh"),
+        "{:?}",
+        c.net_status
+    );
+    assert!(take_sent(&w).0.is_empty());
+}
+
+#[test]
+fn a_surrender_during_the_download_removes_the_reconnect_option() {
+    let (o, _) = example();
+    let mut c = mounted_guest();
+    let mut saved = rejoin_entry(1);
+    saved.content = Some(o.id);
+    c.settings.rejoin = Some(saved);
+    c.net_menu(NetHit::Reconnect);
+    let w = last_wire();
+    take_sent(&w);
+    let mut playing = ready_room(&["A", "B"]).0.info();
+    playing.offer = Some(o);
+    playing.playing = true;
+    tell(&w, &FromRelay::Info(playing));
+    c.update(100);
+    assert!(matches!(
+        take_sent(&w).0.as_slice(),
+        [ToRelay::Fetch { .. }]
+    ));
+    tell(
+        &w,
+        &FromRelay::Refused(glasnost_net::lobby::Refusal::Surrendered),
+    );
+    c.update(120);
+    failed(&c);
+    assert!(c.settings.rejoin.is_none());
+    assert!(c.net_status.0.contains("surrendered"));
+}

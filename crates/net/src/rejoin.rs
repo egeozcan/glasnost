@@ -136,7 +136,7 @@ impl Transfer {
 
     /// Loads the game under the rejoining peer's own rules and tile
     /// catalogue, those of `like` (its own copy of the game at the start),
-    /// and checks its state hash against the sender's.
+    /// and checks that its tick and state hash match the sender's session.
     pub fn load(&self, like: &Game) -> Result<Game, RejoinError> {
         let catalogue = like
             .world
@@ -153,6 +153,15 @@ impl Transfer {
         // as the rules. Check against the rejoining peer's own game.
         if g.replay().rules_hash != like.replay().rules_hash {
             return Err(RejoinError::Load("replay inputs differ".into()));
+        }
+        // spec: S-0201 claim 1. Count the final tick too. The game hash
+        // does not cover the session's separate frame cursor.
+        let ran = glasnost_sim::tick::ticks_run(&g.world) as u32;
+        if ran != self.catchup.ran {
+            return Err(RejoinError::Load(format!(
+                "the save ran {ran} ticks but the session ran {}",
+                self.catchup.ran
+            )));
         }
         let loaded = g.state_hash();
         if hash_from_hex(&loaded) != Some(self.hash) {
@@ -387,6 +396,12 @@ mod tests {
         for wrong in [make(strategy, 6), make("memory.turn = 0", 5)] {
             assert!(transfer.load(&wrong).is_err());
         }
+        let mut off_by_one = transfer.clone();
+        off_by_one.catchup.ran += 1;
+        assert!(matches!(
+            off_by_one.load(&make(strategy, 5)),
+            Err(RejoinError::Load(_))
+        ));
         let mut resumed = transfer.load(&make(strategy, 5)).unwrap();
         for _ in 0..100 {
             game.step();
