@@ -2840,9 +2840,25 @@ impl Session {
                     (id, img.width() as i32, img.height() as i32),
                 );
             } else {
-                log::warn!("glasnost-art icon for {ty:?} did not fit, keeping existing art");
+                let warning =
+                    format!("glasnost-art icon for {ty:?} did not fit, keeping existing art");
+                log::warn!("{warning}");
+                if let Some(live) = &mut self.resources.loaded.live {
+                    live.notes.insert(warning);
+                }
             }
         }
+    }
+
+    /// Art can fall back at import, during icon registration or on a live
+    /// draw. Keep the menu message independent of the number of frames.
+    pub(super) fn art_warning(&self) -> Option<&str> {
+        self.loaded
+            .map_warnings
+            .iter()
+            .chain(self.loaded.live.iter().flat_map(|live| &live.notes))
+            .find(|w| w.starts_with(crate::art::DIRECTORY))
+            .map(String::as_str)
     }
 
     fn world_point(&self, p: Point) -> (i32, i32) {

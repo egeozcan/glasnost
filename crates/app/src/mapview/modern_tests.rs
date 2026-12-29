@@ -633,8 +633,12 @@ fn invisible_models_fall_back_to_the_whole_legacy_vehicle() {
             let (built, mut painter) = build_parts(inputs, true);
             let mut scene = built.scene;
             let mut last = None;
-            for _ in 0..3 {
-                let (entries, _) = painter.mobiles(inputs, &mut scene, &[unit(Kind::Vehicles)]);
+            for frame in 0..3 {
+                let (entries, notes) = painter.mobiles(inputs, &mut scene, &[unit(Kind::Vehicles)]);
+                assert_eq!(
+                    notes.iter().any(|n| n.contains("could not draw facing")),
+                    frame == 0
+                );
                 let items = &entries[0].items;
                 assert_eq!(items.len(), 2);
                 assert!(!scene.is_rgba(items[0].image));

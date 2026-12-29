@@ -218,6 +218,28 @@ fn only_the_pixels_change_and_removing_the_package_restores_local_art() {
                 menu.contains("Missing sidecar") && menu.contains("skipped"),
                 "{menu}"
             );
+
+            // This model imports successfully. Its lack of visible pixels
+            // only becomes apparent when the builder is drawn in the game.
+            c.select_mod(ModChoice::Remove);
+            finish(&mut c);
+            c.select_mod(chosen(&[
+                (
+                    "mod.json",
+                    br#"{"schema":1,"name":"Glass","art":"glasnost-art/pack.json"}"#,
+                ),
+                ("glasnost-art/pack.json", art.to_string().as_bytes()),
+                (
+                    "glasnost-art/beacon.obj",
+                    b"mtllib zero.mtl\nusemtl glass\nv 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n",
+                ),
+                ("glasnost-art/zero.mtl", b"newmtl glass\nd 0\n"),
+            ]));
+            finish(&mut c);
+            let glass = sample(&mut c);
+            assert!(glass.pixels == before.pixels);
+            let menu = c.frame().0.texts().join(" ");
+            assert!(menu.contains("could not draw facing"), "{menu}");
         })
         .unwrap()
         .join()

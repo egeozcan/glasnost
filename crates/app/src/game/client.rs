@@ -1281,15 +1281,6 @@ impl Client {
                         } else if let Some(i) = &self.install {
                             self.status = packages::ready(i, self.active_mod());
                         }
-                        if self.active_mod().is_some_and(|m| m.art.is_some())
-                            && let Some(warning) = s
-                                .loaded
-                                .map_warnings
-                                .iter()
-                                .find(|w| w.starts_with(crate::art::DIRECTORY))
-                        {
-                            self.status = mod_package::diagnostic(warning);
-                        }
                         // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
                         self.palettes = Some(s.loaded.palettes.clone());
                         s.resize(self.size, self.ui_scale());
@@ -2397,6 +2388,17 @@ impl Client {
         }
     }
 
+    /// Check for art fallbacks on return, after the last live draw.
+    fn close_session(&mut self) {
+        if let Some(s) = self.session.take()
+            && self.active_mod().is_some_and(|m| m.art.is_some())
+            && let Some(warning) = s.art_warning()
+        {
+            self.status = mod_package::diagnostic(warning);
+        }
+        self.captions.clear();
+    }
+
     /// What the client does after a gesture in the game.
     fn session_event(&mut self, e: SessionEvent) {
         if !matches!(e, SessionEvent::None) {
@@ -2406,8 +2408,7 @@ impl Client {
         }
         match e {
             SessionEvent::Leave => {
-                self.session = None;
-                self.captions.clear();
+                self.close_session();
                 if self.net.is_some() {
                     // Left on purpose: no rejoin (M9 N5).
                     self.keep_rejoin(None);
@@ -2468,8 +2469,7 @@ impl Client {
 
     /// The end screen's control pressed.
     fn end_press(&mut self) {
-        self.session = None;
-        self.captions.clear();
+        self.close_session();
         self.net_leave();
         self.shell.end_done();
         if let Some(a) = self.audio.as_mut() {

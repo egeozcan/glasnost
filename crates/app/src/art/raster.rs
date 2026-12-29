@@ -26,6 +26,8 @@ pub(crate) struct Pose {
 pub(crate) struct Poses {
     cache: BTreeMap<(usize, u8), Option<Pose>>,
     warned: BTreeSet<usize>,
+    /// One representative fallback for the current drawing's notes.
+    pub(crate) warning: Option<String>,
 }
 
 impl Poses {
@@ -45,11 +47,13 @@ impl Poses {
                 Ok(pose) => Some(pose),
                 Err(e) => {
                     if self.warned.insert(model.id) {
-                        log::warn!(
+                        let warning = format!(
                             "glasnost-art entry {} could not draw facing {} ({e}), keeping original art",
                             model.id + 1,
                             key.1
                         );
+                        log::warn!("{warning}");
+                        self.warning.get_or_insert(warning);
                     }
                     None
                 }

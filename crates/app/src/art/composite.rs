@@ -28,9 +28,23 @@ pub(crate) struct Composites {
     free: Vec<u32>,
     pixels: usize,
     warned: BTreeSet<usize>,
+    /// One representative fallback for the current drawing's notes.
+    pub(crate) warning: Option<String>,
 }
 
 impl Composites {
+    fn fallback(&mut self, entry: usize, reason: &str) -> Composite {
+        if self.warned.insert(entry) {
+            let warning = format!(
+                "glasnost-art entry {} could not combine turret sprites ({reason}), keeping original art",
+                entry + 1
+            );
+            log::warn!("{warning}");
+            self.warning.get_or_insert(warning);
+        }
+        Composite::Fallback
+    }
+
     pub(crate) fn get(
         &mut self,
         scene: &mut Scene,
@@ -80,13 +94,7 @@ impl Composites {
             None
         };
         if let Some(reason) = limit {
-            if self.warned.insert(entry) {
-                log::warn!(
-                    "glasnost-art entry {} could not combine turret sprites ({reason}), keeping original art",
-                    entry + 1
-                );
-            }
-            return Fallback;
+            return self.fallback(entry, reason);
         }
         // Check the limits before culling. An oversized composition can
         // fall back to an original body that extends into the view.
@@ -94,7 +102,7 @@ impl Composites {
             return Culled;
         }
         let Some(palette) = scene.rows.get(neutral) else {
-            return Fallback;
+            return self.fallback(entry, "missing palette row");
         };
         let mut pixels = RgbaImage::new(w, h);
         let mut indices = vec![0; (w * h) as usize];
@@ -145,7 +153,7 @@ impl Composites {
         }
         let Some(id) = scene.put_rgba(self.free.pop(), w, h, pixels.into_raw(), Some(&indices))
         else {
-            return Fallback;
+            return self.fallback(entry, "could not store the image");
         };
         let part = (id, [l, t]);
         self.cache.insert(key, (part, now));
@@ -174,6 +182,28 @@ impl Composites {
 mod tests {
     use super::*;
     use glasnost_fmt::image::IndexedImage;
+
+    #[test]
+    fn oversized_combination_reports_its_entry_once() {
+        let mut scene = Scene::default();
+        let id = scene.add_rgba(1, 1, vec![255; 4], None).unwrap();
+        let parts = [(id, [0, 0]), (id, [512, 0])];
+        let mut cache = Composites::default();
+        let row = Shade::new(0, 1, 1000);
+        for frame in 0..2 {
+            assert_eq!(
+                cache.get(&mut scene, &parts, row, frame, 2, true),
+                Composite::Fallback
+            );
+            assert_eq!(
+                cache
+                    .warning
+                    .take()
+                    .is_some_and(|s| s.contains("entry 3") && s.contains("512")),
+                frame == 0
+            );
+        }
+    }
 
     /// spec: S-0104 claim 15. Even palette entry 1 must take the same
     /// shade row when the other part of the vehicle is custom art.
