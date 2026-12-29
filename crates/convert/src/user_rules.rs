@@ -209,18 +209,30 @@ impl File {
 impl RuleFiles {
     /// Add one explicitly selected file. The name is for diagnostics only.
     pub fn push(&mut self, name: &str, text: String) -> Result<(), String> {
-        if self.files.len() >= MAX_FILES || text.len() > self.remaining() {
+        self.push_after(&Self::default(), name, text)
+    }
+
+    /// Parse an independent package while charging the budget already held
+    /// by the rest of the library, before allocating the JSON tree.
+    pub fn push_after(&mut self, prior: &Self, name: &str, text: String) -> Result<(), String> {
+        if self.files.len() + prior.files.len() >= MAX_FILES
+            || self
+                .remaining()
+                .checked_sub(prior.bytes)
+                .is_none_or(|left| text.len() > left)
+        {
             return Err("select at most 32 rules files totalling at most 16 MiB".into());
         }
         let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
         let name = name.chars().filter(|c| !c.is_control()).take(96).collect();
-        let (file, count) = File::parse(name, text, MAX_VALUES - self.values)?;
+        let remaining = MAX_VALUES.saturating_sub(self.values + prior.values);
+        let (file, count) = File::parse(name, text, remaining)?;
         let aliases = file
             .records
             .iter()
             .filter(|r| r.art.is_some() || r.copy.is_some() || r.legacy.is_some())
             .count();
-        if self.aliases + aliases > MAX_ALIASES {
+        if self.aliases + prior.aliases + aliases > MAX_ALIASES {
             return Err(format!(
                 "{}: at most {MAX_ALIASES} copied or aliased records per run",
                 file.name
@@ -231,6 +243,32 @@ impl RuleFiles {
         self.bytes += file.text.len();
         self.files.push(Arc::new(file));
         Ok(())
+    }
+
+    /// Append already checked inputs in order. Even layers superseded by a
+    /// replacement count against the limits. No source or syntax tree is copied.
+    pub fn append(&mut self, other: &Self) -> Result<(), String> {
+        if self.files.len() + other.files.len() > MAX_FILES || other.bytes > self.remaining() {
+            return Err("select at most 32 rules files totalling at most 16 MiB".into());
+        }
+        if self.values + other.values > MAX_VALUES {
+            return Err(format!("select at most {MAX_VALUES} rules values"));
+        }
+        if self.aliases + other.aliases > MAX_ALIASES {
+            return Err(format!(
+                "select at most {MAX_ALIASES} copied or aliased records"
+            ));
+        }
+        self.files.extend(other.files.iter().cloned());
+        self.bytes += other.bytes;
+        self.values += other.values;
+        self.aliases += other.aliases;
+        Ok(())
+    }
+
+    /// Whether this selection discards preceding rule layers.
+    pub fn replaces_base(&self) -> bool {
+        self.files.iter().any(|f| f.replace)
     }
 
     /// Byte budget left for the host's next bounded read.
@@ -515,5 +553,51 @@ impl crate::Import {
             "// Local rules snapshot. Keep imported game data private.\n{}",
             jsonc::write(&jsonc::object(root))
         )
+    }
+}
+
+#[cfg(test)]
+mod composition {
+    use super::*;
+
+    #[test]
+    fn appended_files_share_inputs_and_start_at_the_last_replacement() {
+        let patch = r#"{"schema":1,"mode":"patch","sim":{}}"#;
+        let mut early = RuleFiles::default();
+        early.push("old", patch.into()).unwrap();
+        let mut late = RuleFiles::default();
+        late.push_after(&early, "snapshot", patch.replace("patch", "replace"))
+            .unwrap();
+        late.push_after(&early, "tail", patch.into()).unwrap();
+        assert!(late.replaces_base());
+        let hash = late.lobby_hash("base".into());
+        early.append(&late).unwrap();
+        assert_eq!(early.lobby_hash("base".into()), hash);
+        assert!(Arc::ptr_eq(&early.files[1], &late.files[0]));
+        assert_eq!(early.files.len(), 3);
+        assert_eq!(early.active().len(), 2);
+    }
+
+    #[test]
+    fn all_cumulative_budgets_are_inclusive_and_reject_without_mutating_the_inputs() {
+        let text = r#"{"schema":1,"mode":"patch","sim":{"vehicles":{"Copy":{"$copy":"Base"}}}}"#;
+        let mut tail = RuleFiles::default();
+        tail.push("copy", text.into()).unwrap();
+        assert_eq!(tail.aliases, 1);
+        for field in 0..3 {
+            let mut prior = RuleFiles::default();
+            match field {
+                0 => prior.bytes = MAX_BYTES - tail.bytes,
+                1 => prior.values = MAX_VALUES - tail.values,
+                _ => prior.aliases = MAX_ALIASES - tail.aliases,
+            }
+            let mut parsed = RuleFiles::default();
+            parsed.push_after(&prior, "copy", text.into()).unwrap();
+            assert!(parsed.push_after(&prior, "copy", text.into()).is_err());
+            assert_eq!(parsed.files.len(), 1);
+            prior.append(&tail).unwrap();
+            assert!(prior.append(&tail).is_err());
+            assert_eq!(prior.files.len(), 1);
+        }
     }
 }
