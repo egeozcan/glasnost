@@ -318,13 +318,7 @@ impl ModPackage {
     /// Read one standalone ZIP for the authoring tools.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(path: &std::path::Path) -> Result<Self, String> {
-        let bytes = Self::read_file(path, MAX_BYTES)?;
-        pollster::block_on(Box::pin(Self::parse_buffer(
-            bytes,
-            &Budget::default(),
-            None,
-            &mut Work::default(),
-        )))
+        Self::standalone(Self::read_file(path, MAX_BYTES)?)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -354,8 +348,13 @@ impl ModPackage {
         if bytes.len() > MAX_BYTES {
             return Err("Choose a ZIP no larger than 64 MiB".into());
         }
+        Self::standalone(Bytes::copy_from_slice(bytes))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn standalone(bytes: Bytes) -> Result<Self, String> {
         pollster::block_on(Box::pin(Self::parse_buffer(
-            Bytes::copy_from_slice(bytes),
+            bytes,
             &Budget::default(),
             None,
             &mut Work::default(),
