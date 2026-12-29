@@ -60,6 +60,38 @@ fn click_mod(c: &mut Client) {
 }
 
 #[test]
+fn late_dialog_replies_do_not_change_a_different_menu_or_consume_a_new_pick() {
+    let mut c = base();
+    let choice = || {
+        Some(chosen(&[
+            ("mod.json", RULE_MANIFEST),
+            ("setup.jsonc", SETUP),
+        ]))
+    };
+    click_mod(&mut c);
+    let first = c.take_mod_picker().unwrap();
+    c.mount(files());
+    finish(&mut c);
+    c.mod_picked(first, choice());
+    assert!(c.idle_menu() && c.active_mod().is_none());
+    click_mod(&mut c);
+    let second = c.take_mod_picker().unwrap();
+    c.menu_press(MenuHit::Skirmish);
+    c.key(Key::Escape, true);
+    c.mod_picked(second, choice());
+    assert!(c.idle_menu() && c.active_mod().is_none());
+    click_mod(&mut c);
+    let old = c.take_mod_picker().unwrap();
+    click_mod(&mut c);
+    let current = c.take_mod_picker().unwrap();
+    c.mod_picked(old, choice());
+    assert!(c.idle_menu() && c.active_mod().is_none());
+    c.mod_picked(current, choice());
+    finish(&mut c);
+    assert_eq!(c.active_mod().unwrap().name(), "Dawn");
+}
+
+#[test]
 fn menu_keyboard_cancel_threaded_zip_repeated_play_and_restore() {
     let mut c = base();
     let base_hash = c.install.as_ref().unwrap().rules_hash.clone();
@@ -72,17 +104,18 @@ fn menu_keyboard_cancel_threaded_zip_repeated_play_and_restore() {
     }
     assert_eq!(c.menu_focus.at, Some(MenuHit::Mod));
     c.key(Key::Enter, true);
-    assert!(std::mem::take(&mut c.pick_mod));
+    let dialog = c.take_mod_picker().unwrap();
     // Cancellation supplies no file. The same control can be used again.
+    c.mod_picked(dialog, None);
     assert!(c.idle_menu() && c.active_mod().is_none());
-    click_mod(&mut c);
-    assert!(std::mem::take(&mut c.pick_mod));
     let dir = std::env::temp_dir().join(format!("glasnost-package-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("choice.zip");
     let (mut loader, rx) = crate::game::native_jobs::tests::loader();
     let mut read = |c: &mut Client| {
-        c.select_mod(ModChoice::File(path.clone()));
+        click_mod(c);
+        let dialog = c.take_mod_picker().unwrap();
+        c.mod_picked(dialog, Some(ModChoice::File(path.clone())));
         loader.dispatch(c);
         assert!(c.busy() && c.vfs.is_some());
         loader.finish(
@@ -95,6 +128,23 @@ fn menu_keyboard_cancel_threaded_zip_repeated_play_and_restore() {
     read(&mut c);
     assert!(c.status.contains("ZIP") && !c.status.contains("choice.zip"));
     assert!(c.active_mod().is_none());
+    assert_eq!(c.install.as_ref().unwrap().rules_hash, base_hash);
+    // A structurally invalid art entry fails before displacing this menu.
+    let bad_art = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Broken","art":"glasnost-art/pack.json"}"#,
+        ),
+        (
+            "glasnost-art/pack.json",
+            br#"{"version":1,"entries":[{"model":"Kit","file":"a.obj","size":0}]}"#,
+        ),
+        ("glasnost-art/a.obj", b"v 0 0 0"),
+    ]);
+    std::fs::write(&path, bad_art).unwrap();
+    read(&mut c);
+    assert!(c.status.contains("pack.json entry 1"), "{}", c.status);
+    assert!(c.active_mod().is_none() && c.offer_mod());
     assert_eq!(c.install.as_ref().unwrap().rules_hash, base_hash);
     std::fs::write(
         &path,

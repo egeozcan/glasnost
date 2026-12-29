@@ -265,6 +265,33 @@ fn undeclared_missing_ambiguous_and_invalid_components_are_errors() {
     }
 }
 
+#[test]
+fn packaged_art_declarations_are_checked_even_without_a_game_folder() {
+    let art = br#"{"schema":1,"name":"Test","art":"glasnost-art/pack.json"}"#;
+    for entry in [
+        json!({"model":"Other","file":"a.obj","size":0}),
+        json!({"model":"Other","file":"a.obj","yaw":400}),
+        json!({"model":"Other","file":"a.obj","kind":"building"}),
+        json!({"icon":"Other","file":"a.png","kind":"invalid"}),
+        json!({"icon":"","file":"a.png"}),
+        json!({"sprite":"Other.shp","file":"a.png","columns":0}),
+        json!({"sprite":"Other.shp","file":"a.png","rows":0}),
+        json!({"sprite":"Other.shp","file":"a.png","offset":[20,-513]}),
+        json!({"sprite":"Other.shp","file":"a.png","columns":1073741824,"rows":4}),
+        json!({"sprite":"Other.shp","file":"a.png","first":65535}),
+    ] {
+        let pack = json!({"version":1,"entries":[entry]});
+        let why = error(&[
+            ("mod.json", art),
+            ("glasnost-art/pack.json", pack.to_string().as_bytes()),
+            ("glasnost-art/a.obj", b"v 0 0 0"),
+            ("glasnost-art/a.png", b""),
+        ]);
+        assert!(why.contains("pack.json entry 1"), "{entry}: {why}");
+    }
+}
+
+// spec: S-0009 claims 1, 2, 15, 23–25, S-0012. A complete skirmish layout.
 pub(crate) fn tiny() -> MapText {
     let cells = Footprint::new(12, 12, [0, 0, 12, 12]).visiting_order(false);
     let records = cells
@@ -289,7 +316,31 @@ pub(crate) fn tiny() -> MapText {
 }
 
 #[test]
+fn map_numbers_must_survive_the_importers_tuple_reader() {
+    // spec: S-0003 claims 9 and 10, S-0009 claims 25 and 30. A space
+    // before a comma or truncation can make the game use fallback values.
+    let map = tiny().text();
+    let load = |text: String| layout::Budget::default().map("Dawn", text.into_bytes());
+    let valid = load(map.replace(",12,12", ", 12, 12")).unwrap();
+    assert_eq!(valid.info.facts.size, (12, 12));
+    assert!(valid.info.preview.is_some());
+    for (from, to) in [
+        ("Size=0,0,12,12", "Size=0 ,0,12,12"),
+        ("LocalSize=0,0,12,12", "LocalSize=0,0,12 ,12"),
+        ("Size=0,0,2,2", "Size=0,0,2 ,2"),
+        ("Waypoint2=13,17", "Waypoint2=13 ,17"),
+    ] {
+        assert!(load(map.replacen(from, to, 1)).is_err(), "{to}");
+    }
+    let long = format!("Size=0,0,{}12,12", " ".repeat(64));
+    assert!(load(map.replacen("Size=0,0,12,12", &long, 1)).is_err());
+}
+
+#[test]
 fn layouts_exclude_rules_ambiguous_entries_and_unusable_starts() {
+    // spec: S-0001, S-0002 (readable, distinct sections and keys),
+    // S-0009 claims 1–7, 11–15 and 23–25 (terrain, overlays and starts),
+    // S-0012 claims 1–5, 9 and 10 (numbered, complete map blocks).
     let mut valid = tiny();
     valid.overlay = Some(vec![255; 512 * 512]);
     valid.overlay_data = Some(vec![0; 512 * 512]);

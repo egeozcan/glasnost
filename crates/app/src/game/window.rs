@@ -142,7 +142,7 @@ enum GameEvent {
     #[cfg(target_arch = "wasm32")]
     Picked(Vec<PickedFile>),
     #[cfg(target_arch = "wasm32")]
-    ModPicked(web_sys::File),
+    ModPicked(Arc<()>, Option<web_sys::File>),
     #[cfg(target_arch = "wasm32")]
     Mobile(u8, MobileInput),
     #[cfg(target_arch = "wasm32")]
@@ -719,16 +719,21 @@ impl GameApp {
             #[cfg(not(target_arch = "wasm32"))]
             self.native_mount();
         }
-        if std::mem::take(&mut self.client.pick_mod) {
+        if let Some(ticket) = self.client.take_mod_picker() {
             #[cfg(target_arch = "wasm32")]
-            crate::files::open_mod_picker();
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Load a Glasnost mod")
-                .add_filter("Mod package", &["zip"])
-                .pick_file()
             {
-                self.client.select_mod(ModChoice::File(path));
+                let proxy = self.proxy.clone();
+                crate::files::open_mod_picker(move |file| {
+                    let _ = proxy.send_event(GameEvent::ModPicked(ticket, file));
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let path = rfd::FileDialog::new()
+                    .set_title("Load a Glasnost mod")
+                    .add_filter("Mod package", &["zip"])
+                    .pick_file();
+                self.client.mod_picked(ticket, path.map(ModChoice::File));
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -798,10 +803,6 @@ impl ApplicationHandler<GameEvent> for GameApp {
             let picked = proxy.clone();
             crate::viewer::web::on_folder_picked(move |files| {
                 let _ = picked.send_event(GameEvent::Picked(files));
-            });
-            let picked = proxy.clone();
-            crate::files::on_mod_picked(move |file| {
-                let _ = picked.send_event(GameEvent::ModPicked(file));
             });
             install_mobile_text(proxy.clone(), self.mobile_bridge.clone());
             install_web_insets(proxy.clone());
@@ -908,8 +909,8 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 self.request_redraw_if_shown();
             }
             #[cfg(target_arch = "wasm32")]
-            GameEvent::ModPicked(file) => {
-                self.client.select_mod(ModChoice::File(file));
+            GameEvent::ModPicked(ticket, file) => {
+                self.client.mod_picked(ticket, file.map(ModChoice::File));
                 self.request_redraw_if_shown();
             }
             #[cfg(target_arch = "wasm32")]

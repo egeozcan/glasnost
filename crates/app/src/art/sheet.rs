@@ -22,6 +22,25 @@ pub(super) struct Grid {
     team_color: Option<[u8; 3]>,
 }
 
+impl Grid {
+    /// Validate what we know before opening the image or the target SHP.
+    pub(super) fn dimensions(&self) -> Result<(u32, u32)> {
+        let (columns, rows) = (self.columns.unwrap_or(1), self.rows.unwrap_or(1));
+        if columns == 0 || rows == 0 {
+            return Err("grid must have positive columns and rows");
+        }
+        if self.offset.iter().any(|v| v.unsigned_abs() > 512) {
+            return Err("sprite frame or offset exceeds 512 pixels");
+        }
+        // The SHP header stores a 16-bit frame count.
+        let cells = u64::from(columns) * u64::from(rows);
+        if cells > 1024 || self.first.unwrap_or(0) > u16::MAX as usize - cells as usize {
+            return Err("invalid sheet frame range");
+        }
+        Ok((columns, rows))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Sheet {
     pub(crate) id: usize,
@@ -44,18 +63,18 @@ impl Sheet {
         remaining: &mut u64,
     ) -> Result<Self> {
         let (w, h) = image.dimensions();
-        let (columns, rows) = (grid.columns.unwrap_or(1), grid.rows.unwrap_or(1));
-        if columns == 0 || rows == 0 || !w.is_multiple_of(columns) || !h.is_multiple_of(rows) {
+        let (columns, rows) = grid.dimensions()?;
+        if !w.is_multiple_of(columns) || !h.is_multiple_of(rows) {
             return Err("grid must divide image dimensions exactly");
         }
         let (cw, ch) = (w / columns, h / rows);
-        if cw > 512 || ch > 512 || grid.offset.iter().any(|v| v.unsigned_abs() > 512) {
+        if cw > 512 || ch > 512 {
             return Err("sprite frame or offset exceeds 512 pixels");
         }
         let cells = (columns * rows) as usize;
         let repeat = cells == 1 && grid.first.is_none();
         let start = grid.first.unwrap_or(0);
-        if frames == 0 || cells > 1024 || start >= frames || cells > frames - start {
+        if start >= frames || cells > frames - start {
             return Err("invalid sheet frame range");
         }
         *remaining = remaining

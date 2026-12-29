@@ -31,6 +31,10 @@ const browser = values.browser === "firefox"
 const page = await browser.newPage({ viewport: { width: 960, height: 600 }, hasTouch: true });
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message));
+// Keep interception enabled across the whole run, including the first
+// keyboard gesture. Each deliberate action should open exactly one picker.
+let choosers = 0;
+page.on("filechooser", () => choosers++);
 page.setDefaultTimeout(30_000);
 const frames = () =>
   page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
@@ -104,11 +108,13 @@ try {
     await page.locator("#glasnost-folder").setInputFiles(path.resolve(values["free-pack"]));
   }
   await waitMod("base");
+  if (values.site) await page.locator("#loader").waitFor({ state: "hidden" });
   await page.locator("canvas").focus();
   await shot("base");
   const input = page.locator("#glasnost-mod");
   // The last keyboard stop on the web is Load mod.
   await page.keyboard.press("ArrowUp");
+  await frames();
   await pick(() => page.keyboard.press("Enter"));
   await input.dispatchEvent("cancel");
   assert.equal(await page.evaluate(() => document.activeElement.tagName), "CANVAS");
@@ -152,6 +158,7 @@ try {
   await click(723, 500);
   await page.waitForFunction(() => !!document.body.dataset.glasnostView);
   await shot("base-game");
+  assert.equal(choosers, 4);
   assert.deepEqual(errors, []);
   console.log("Loaded, played, removed and played the base game.");
 } catch (e) {

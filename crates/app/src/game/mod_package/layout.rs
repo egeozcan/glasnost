@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use glasnost_fmt::mappack::{ISO_TILE_LEN, PackCodec, iso_tiles, unpack_prefix_limited};
-use glasnost_ini::{Document, Section};
+use glasnost_ini::{Document, Section, value};
 use glasnost_map::{
     CellXY, Footprint,
     geometry::{CELL_NUMBER_BASE, decode_cell_number},
@@ -37,10 +37,10 @@ impl Budget {
             return Err("Use at most 4 MiB per map and 32 MiB of maps".into());
         }
         let doc = layout(&bytes)?;
-        let fp = footprint(&doc)?;
-        let homes = waypoints(&doc, &fp)?;
+        let fp = footprint(&doc).map_err(|e| format!("[Map] {e}"))?;
+        let homes = waypoints(&doc, &fp).map_err(|e| format!("[Waypoints] {e}"))?;
         let starts = homes.len() as u32;
-        markers(&doc, starts)?;
+        markers(&doc, starts).map_err(|e| format!("[Header] {e}"))?;
         self.terrain(&doc, &fp, &homes)
             .map_err(|e| format!("IsoMapPack5: {e}"))?;
         // spec: S-0009 claims 12, 13 and 24. Require complete, paired
@@ -57,7 +57,8 @@ impl Budget {
             }
         }
         if doc.section(b"Preview").is_some() || doc.section(b"PreviewPack").is_some() {
-            let [x, y, w, h] = numbers(doc.value(b"Preview", b"Size"))?;
+            let [x, y, w, h] = numbers(doc.value(b"Preview", b"Size"))
+                .map_err(|e| format!("[Preview] Size: {e}"))?;
             if (x, y) != (0, 0)
                 || !(1..=1024).contains(&w)
                 || !(1..=1024).contains(&h)
@@ -206,19 +207,22 @@ fn layout(bytes: &[u8]) -> Result<Document> {
     Ok(doc)
 }
 
-fn numbers<const N: usize>(value: Option<&[u8]>) -> Result<[i32; N]> {
-    let bad = "Missing or invalid map coordinate";
-    let mut parts = value.ok_or(bad)?.split(|&b| b == b',');
+fn numbers<const N: usize>(stored: Option<&[u8]>) -> Result<[i32; N]> {
+    // spec: S-0003 claims 9 and 10. Use the importer's actual tuple
+    // reader, refusing truncation, fallback components and partial numbers.
+    let stored = stored.ok_or("Missing map coordinate")?;
+    if stored.len() > value::TUPLE_TEXT_LIMIT {
+        return Err("Use at most 63 bytes per coordinate list");
+    }
+    let bad = "Use decimal coordinates without spaces before commas";
+    let mut parts = stored.split(|&b| b == b',');
     let mut out = [0; N];
-    for n in &mut out {
+    for (n, parsed) in out.iter_mut().zip(value::int_tuple::<N>(stored)) {
         let part = parts.next().ok_or(bad)?.trim_ascii();
-        if part.len() > 6 || !part.iter().all(u8::is_ascii_digit) {
+        if part.is_empty() || part.len() > 6 || !part.iter().all(u8::is_ascii_digit) {
             return Err(bad);
         }
-        *n = std::str::from_utf8(part)
-            .map_err(|_| bad)?
-            .parse()
-            .map_err(|_| bad)?;
+        *n = parsed.ok_or(bad)?;
     }
     if parts.next().is_some() {
         return Err(bad);

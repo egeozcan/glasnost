@@ -206,21 +206,17 @@ pub(crate) fn on_folder_picked(mut f: impl FnMut(Vec<PickedFile>) + 'static) {
 
 /// Must run in the event that the player used to press Load mod.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn open_mod_picker() {
-    if let Some(input) = picker("glasnost-mod") {
-        input.click();
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn on_mod_picked(mut f: impl FnMut(web_sys::File) + 'static) {
+pub(crate) fn open_mod_picker(f: impl FnOnce(Option<web_sys::File>) + 'static) {
     use wasm_bindgen::{JsCast, closure::Closure};
 
     let Some(input) = picker("glasnost-mod") else {
+        f(None);
         return;
     };
     let target = input.clone();
-    let done = Closure::<dyn FnMut()>::new(move || {
+    let done = Closure::once_into_js(move || {
+        target.set_onchange(None);
+        target.set_oncancel(None);
         let file = target.files().and_then(|list| list.get(0));
         // Release the browser's copy and permit retrying the very same file.
         target.set_value("");
@@ -231,11 +227,9 @@ pub(crate) fn on_mod_picked(mut f: impl FnMut(web_sys::File) + 'static) {
         {
             let _ = canvas.focus();
         }
-        if let Some(file) = file {
-            f(file);
-        }
+        f(file);
     });
-    input.set_onchange(Some(done.as_ref().unchecked_ref()));
-    input.set_oncancel(Some(done.as_ref().unchecked_ref()));
-    done.forget();
+    input.set_onchange(Some(done.unchecked_ref()));
+    input.set_oncancel(Some(done.unchecked_ref()));
+    input.click();
 }

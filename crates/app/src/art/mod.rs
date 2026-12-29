@@ -82,6 +82,46 @@ enum Entry {
 }
 
 impl Entry {
+    /// Validate a package declaration without making assumptions about
+    /// which type IDs or sprites the player's chosen map will resolve.
+    fn primary_file(&self) -> Result<&str> {
+        let (target, file) = match self {
+            Self::Model {
+                model,
+                file,
+                size,
+                yaw,
+                kind,
+            } => {
+                mesh::model_extension(file)?;
+                model_size(*size, *yaw)?;
+                if let Some(k) = kind {
+                    named_kind(MODEL_KINDS, k)?;
+                }
+                (model, file)
+            }
+            Self::Icon { icon, file, kind } => {
+                resources::image_format(file)?;
+                if let Some(k) = kind {
+                    named_kind(ICON_KINDS, k)?;
+                }
+                (icon, file)
+            }
+            Self::Sprite(grid) => {
+                resources::image_format(&grid.file)?;
+                grid.dimensions()?;
+                (&grid.sprite, &grid.file)
+            }
+        };
+        if target.trim().is_empty() || target.chars().any(char::is_control) {
+            return Err("invalid art target");
+        }
+        if !valid_name(file) {
+            return Err("invalid file name");
+        }
+        Ok(file)
+    }
+
     fn label(&self) -> String {
         let (kind, target, file) = match self {
             Self::Icon { icon, file, .. } => ("icon", icon, file),
@@ -99,6 +139,33 @@ impl Entry {
     }
 }
 
+const MODEL_KINDS: &[(&str, ArtKind)] = &[
+    ("vehicle", ArtKind::Vehicles),
+    ("aircraft", ArtKind::Aircraft),
+];
+const ICON_KINDS: &[(&str, Kind)] = &[
+    ("building", Kind::Building),
+    ("vehicle", Kind::Vehicle),
+    ("infantry", Kind::Infantry),
+    ("aircraft", Kind::Aircraft),
+];
+
+fn model_size(size: Option<u32>, yaw: f32) -> Result<u32> {
+    let size = size.unwrap_or(64);
+    if !(4..=128).contains(&size) || !yaw.is_finite() || yaw.abs() > 360.0 {
+        return Err("model size or yaw out of range");
+    }
+    Ok(size)
+}
+
+fn named_kind<K: Copy>(kinds: &[(&str, K)], requested: &str) -> Result<K> {
+    kinds
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(requested))
+        .map(|&(_, kind)| kind)
+        .ok_or("unsupported kind for this target")
+}
+
 // Different type registries may use the same name (S-0007 A22(e)).
 // Never infer the kind from iteration order.
 fn resolve_type<K: Copy, T>(
@@ -108,10 +175,7 @@ fn resolve_type<K: Copy, T>(
     unknown: &'static str,
 ) -> Result<T> {
     if let Some(requested) = requested {
-        let &(_, kind) = kinds
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(requested))
-            .ok_or("unsupported kind for this target")?;
+        let kind = named_kind(kinds, requested)?;
         return lookup(kind).ok_or("unknown type ID for requested kind");
     }
     let mut matches = kinds.iter().filter_map(|&(_, kind)| lookup(kind));
@@ -125,12 +189,7 @@ fn resolve_type<K: Copy, T>(
 fn icon_type(rules: &SimRules, name: &str, requested: Option<&str>) -> Result<TypeRef> {
     let folded = name.as_bytes().to_ascii_lowercase();
     resolve_type(
-        &[
-            ("building", Kind::Building),
-            ("vehicle", Kind::Vehicle),
-            ("infantry", Kind::Infantry),
-            ("aircraft", Kind::Aircraft),
-        ],
+        ICON_KINDS,
         requested,
         |kind| {
             rules
@@ -215,10 +274,7 @@ impl Loader<'_> {
                 yaw,
             } => {
                 let (kind, idx) = resolve_type(
-                    &[
-                        ("vehicle", ArtKind::Vehicles),
-                        ("aircraft", ArtKind::Aircraft),
-                    ],
+                    MODEL_KINDS,
                     kind.as_deref(),
                     |k| find_type(self.import, k, model.as_bytes()).map(|i| (k, i)),
                     "unknown vehicle or aircraft type",
@@ -226,10 +282,7 @@ impl Loader<'_> {
                 if self.pack.models.contains_key(&(kind, idx)) {
                     return Err("duplicate model");
                 }
-                let size = size.unwrap_or(64);
-                if !(4..=128).contains(&size) || !yaw.is_finite() || yaw.abs() > 360.0 {
-                    return Err("model size or yaw out of range");
-                }
+                let size = model_size(size, yaw)?;
                 // Reserve the worst-case cropped rectangles of all headings
                 // at load time. Turning a unit can never evict another model.
                 let cost = 32 * u64::from(size + 2).pow(2);
@@ -323,16 +376,10 @@ impl Bundle {
             }
             let entry: Entry = serde_json::from_str(raw.get())
                 .map_err(|_| format!("pack.json: invalid art entry {}", i + 1))?;
-            let file = match entry {
-                Entry::Model { file, .. } => mesh::model_extension(&file).map(|_| file),
-                Entry::Icon { file, .. } => resources::image_format(&file).map(|_| file),
-                Entry::Sprite(grid) => resources::image_format(&grid.file).map(|_| grid.file),
-            }
-            .map_err(|why| format!("pack.json entry {}: {why}", i + 1))?;
-            if !valid_name(&file) {
-                return Err(format!("pack.json: invalid file for entry {}", i + 1));
-            }
-            if self.get(&file).is_none() {
+            let file = entry
+                .primary_file()
+                .map_err(|why| format!("pack.json entry {}: {why}", i + 1))?;
+            if self.get(file).is_none() {
                 return Err(format!("Missing art file: {file}"));
             }
         }

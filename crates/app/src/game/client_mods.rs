@@ -6,6 +6,16 @@ use std::sync::Arc;
 use super::{Client, Done, Install, Job, Screen, Vfs, install, mod_package::ModPackage};
 use glasnost_ui::widget::Focus;
 
+/// Dialog lifetime is separate from the asynchronous loader's ticket.
+/// A selection made on one menu must not apply after changing folders.
+#[derive(Default)]
+pub(super) enum Picker {
+    #[default]
+    Closed,
+    Requested,
+    Open(Arc<()>),
+}
+
 /// A player action. The pre-read variant is for desktop startup.
 pub enum ModChoice {
     /// A native file chosen in the open dialog.
@@ -110,6 +120,24 @@ impl Client {
             && self.session.is_none()
             && !self.busy
             && self.job.is_none()
+    }
+
+    pub(in crate::game) fn take_mod_picker(&mut self) -> Option<Arc<()>> {
+        if !matches!(self.mod_picker, Picker::Requested) {
+            return None;
+        }
+        let ticket = Arc::new(());
+        self.mod_picker = Picker::Open(ticket.clone());
+        Some(ticket)
+    }
+
+    pub(in crate::game) fn mod_picked(&mut self, ticket: Arc<()>, choice: Option<ModChoice>) {
+        if matches!(&self.mod_picker, Picker::Open(t) if Arc::ptr_eq(t, &ticket)) {
+            self.mod_picker = Picker::Closed;
+            if let Some(choice) = choice {
+                self.select_mod(choice);
+            }
+        }
     }
 
     /// Accept a local selection only from the same idle menu where it

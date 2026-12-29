@@ -362,7 +362,7 @@ pub struct Client {
     pub(super) startup_mod: Option<Arc<ModPackage>>,
     pub(super) benchmark: bool,
     mod_ticket: Option<Arc<()>>,
-    pub(super) pick_mod: bool,
+    mod_picker: packages::Picker,
     /// A file may apply to the menu and conflict with a particular map.
     rules_error: Option<(usize, String)>,
     /// Explicit native strategy. Never used when joining or hosting a lobby.
@@ -581,7 +581,7 @@ impl Client {
             startup_mod: None,
             benchmark: false,
             mod_ticket: None,
-            pick_mod: false,
+            mod_picker: Default::default(),
             rules_error: None,
             shell: Shell::new(),
             install: None,
@@ -1141,6 +1141,7 @@ impl Client {
     /// Hands `job` to the host's runner; the client is busy until it is
     /// done.
     pub fn begin_job(&mut self, job: Job) {
+        self.mod_picker = Default::default();
         self.mod_ticket = match &job {
             Job::Mod { ticket, .. } => Some(ticket.clone()),
             _ => None,
@@ -2427,12 +2428,14 @@ impl Client {
 
     /// A main-menu control pressed (a click or the keyboard).
     fn menu_press(&mut self, hit: MenuHit) {
+        // A new choice or leaving the menu retires any outstanding dialog.
+        self.mod_picker = Default::default();
         if hit == MenuHit::Mod {
             if self.offer_mod() && self.idle_menu() {
                 if self.active_mod().is_some() {
                     self.select_mod(ModChoice::Remove);
                 } else {
-                    self.pick_mod = true;
+                    self.mod_picker = packages::Picker::Requested;
                 }
             }
             return;
