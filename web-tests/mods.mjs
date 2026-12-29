@@ -1,5 +1,5 @@
 // Run after cargo xtask web --release or cargo xtask site.
-// node web-tests/mods.mjs --mod FILE.zip [--free-pack DIR | --site] [--native TEST_LOG] [--out DIR]
+// node web-tests/mods.mjs --mod FILE.zip [--free-pack DIR | --site] [--native TEST_LOG] [--duel] [--out DIR]
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,6 +12,7 @@ const { values } = parseArgs({
     "free-pack": { type: "string" },
     site: { type: "boolean" },
     mod: { type: "string" },
+    duel: { type: "boolean" },
     out: { type: "string" },
     native: { type: "string" },
     browser: { type: "string", default: "chromium" },
@@ -141,24 +142,32 @@ try {
   await shot("mod");
   await click(480, 272);
   await page.waitForFunction(() => document.body.dataset.glasnostMap === "setup");
+  if (values.duel) {
+    // Frost and Ember. Move right from Random, once for Frost, twice for Ember.
+    await click(366, 150);
+    await click(366, 168);
+    await click(366, 168);
+  }
   await shot("setup");
   const map = await play("play");
   await shot("returned");
-  await click(480, 272);
-  await click(735, 111);
-  await page.waitForFunction(() => document.body.dataset.glasnostMap === "picker");
-  await click(609, 500);
-  await page.waitForFunction(() => document.body.dataset.glasnostMap?.startsWith("map-"));
-  const preview = await page.evaluate(() => document.body.dataset.glasnostMap);
-  assert.notEqual(map, preview);
-  await shot("design");
-  // Follow the rest of the flow with the same input device. The client
-  // intentionally suppresses synthetic mouse clicks just after a touch.
+  if (!values.duel) {
+    await click(480, 272);
+    await click(735, 111);
+    await page.waitForFunction(() => document.body.dataset.glasnostMap === "picker");
+    await click(609, 500);
+    await page.waitForFunction(() => document.body.dataset.glasnostMap?.startsWith("map-"));
+    const preview = await page.evaluate(() => document.body.dataset.glasnostMap);
+    assert.notEqual(map, preview);
+    await shot("design");
+    touch = true;
+    await click(831, 492);
+    await page.waitForFunction(() => document.body.dataset.glasnostMap === "setup");
+    await frames();
+    await play("generated", preview);
+  }
+  // Suppress synthetic mouse clicks after using the touchscreen.
   touch = true;
-  await click(831, 492);
-  await page.waitForFunction(() => document.body.dataset.glasnostMap === "setup");
-  await frames();
-  await play("generated", preview);
   await click(480, 400);
   await waitMod("base");
   await shot("restored");

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "name": "Frost and Ember",
+  "rules": ["duel.jsonc"],
+  "ai": "charge.lua",
+  "maps": [{"name": "Narrows", "file": "narrows.map"}]
+}

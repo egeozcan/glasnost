@@ -288,3 +288,68 @@ fn only_the_pixels_change_and_removing_the_package_restores_local_art() {
         assert!(menu.contains("could not draw facing"), "{menu}");
     });
 }
+
+// spec: S-0412 (starting armies), S-0308 (weapons), S-0214 (orders).
+#[test]
+#[ignore = "uses the generated Free Pack"]
+fn frost_and_ember() {
+    with_client("GLASNOST_FREE_PACK", |mut c| {
+        let download = include_bytes!("../../../../site/mods/Frost-and-Ember.zip");
+        let package = ModPackage::parse(download).unwrap();
+        let id = content_hash(&package.maps[0].bytes);
+        enter(&mut c, ModChoice::Loaded(Arc::new(package)));
+        assert_eq!(
+            c.install.as_ref().unwrap().setup.countries,
+            ["Frost", "Ember"]
+        );
+        for first in 0..2 {
+            let slots = &mut c.shell.setup.as_mut().unwrap().slots;
+            slots[0].country = Some(first);
+            slots[1].country = Some(1 - first);
+            start(&mut c);
+            let session = c.session.as_mut().unwrap();
+            assert_eq!(session.map_id, id);
+            let g = &mut session.play.game;
+            let world = &g.world;
+            let mut counts = [0; 2];
+            for o in world
+                .objects
+                .values()
+                .filter(|o| o.on_map && o.kind == Kind::Vehicle)
+            {
+                let owner = usize::from(o.owner.unwrap().0);
+                let army = (first + owner) % 2;
+                let unit = &world.rules().vehicles[o.type_index as usize];
+                assert_eq!(unit.name, ["Rime", "Kiln"][army]);
+                assert_eq!(unit.primary.as_deref(), Some(["IceNeedle", "Flare"][army]));
+                counts[owner] += 1;
+            }
+            assert_eq!(counts, [4, 4]);
+            let cpu = g.ai_houses()[0];
+            let positions = |g: &Game| {
+                g.world
+                    .objects
+                    .values()
+                    .filter(|o| o.on_map && o.owner == Some(cpu) && o.kind == Kind::Vehicle)
+                    .map(|o| o.pos)
+                    .collect::<Vec<_>>()
+            };
+            let before = positions(g);
+            println!("seed 193 {id} start {}", g.state_hash());
+            for t in 1..=90 {
+                g.step();
+                if t == 16 {
+                    println!("seed 193 {id} tick {t} {}", g.state_hash());
+                }
+            }
+            assert!(g.lua_faults().next().is_none());
+            assert_ne!(
+                positions(g),
+                before,
+                "Charge should move the computer squad"
+            );
+            leave(&mut c);
+            c.menu_press(MenuHit::Skirmish);
+        }
+    });
+}
