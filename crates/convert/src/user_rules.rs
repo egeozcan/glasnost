@@ -586,19 +586,38 @@ mod composition {
         let mut tail = RuleFiles::default();
         tail.push("copy", text.into()).unwrap();
         assert_eq!(tail.aliases, 1);
-        for field in 0..3 {
-            let mut prior = RuleFiles::default();
-            match field {
-                0 => prior.bytes = MAX_BYTES - tail.bytes,
-                1 => prior.values = MAX_VALUES - tail.values,
-                _ => prior.aliases = MAX_ALIASES - tail.aliases,
-            }
+        for (limit, mut prior) in [
+            (
+                "bytes",
+                RuleFiles {
+                    bytes: MAX_BYTES - tail.bytes,
+                    ..Default::default()
+                },
+            ),
+            (
+                "values",
+                RuleFiles {
+                    values: MAX_VALUES - tail.values,
+                    ..Default::default()
+                },
+            ),
+            (
+                "aliases",
+                RuleFiles {
+                    aliases: MAX_ALIASES - tail.aliases,
+                    ..Default::default()
+                },
+            ),
+        ] {
             let mut parsed = RuleFiles::default();
             parsed.push_after(&prior, "copy", text.into()).unwrap();
-            assert!(parsed.push_after(&prior, "copy", text.into()).is_err());
+            assert!(
+                parsed.push_after(&prior, "copy", text.into()).is_err(),
+                "{limit}"
+            );
             assert_eq!(parsed.files.len(), 1);
             prior.append(&tail).unwrap();
-            assert!(prior.append(&tail).is_err());
+            assert!(prior.append(&tail).is_err(), "{limit}");
             assert_eq!(prior.files.len(), 1);
         }
     }
