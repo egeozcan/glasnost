@@ -53,7 +53,7 @@ enum Source {
     Room(Offer, Bytes, Work),
 }
 
-type ReadResult = Result<(ModLibrary, Option<Arc<install::LocalMap>>), String>;
+pub(super) type ReadResult = Result<(ModLibrary, Option<Arc<install::LocalMap>>), String>;
 
 /// A validated draft or a complete private room selection.
 pub struct Imported {

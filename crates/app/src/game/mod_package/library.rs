@@ -255,7 +255,9 @@ impl ModSet {
         let mut overrides = Vec::new();
         let mut ai = None;
         let mut art = None;
+        let mut contents = Contents::default();
         for package in &packages {
+            contents.include(package.contents());
             if package.rules.replaces_base() && !rules.is_empty() {
                 overrides.push(format!("{} replaces all earlier rules.", package.name));
             }
@@ -301,19 +303,10 @@ impl ModSet {
             [p] => p.name.clone(),
             _ => format!("{} mods", packages.len()),
         };
-        let summary = Contents {
-            rules: !rules.is_empty(),
-            gameplay: scripts.len(),
-            ai: ai.is_some(),
-            maps: !maps.is_empty(),
-            generators: !generators.is_empty(),
-            art: art.is_some(),
-        }
-        .summary(None);
         Ok(Self {
             packages,
             title,
-            summary,
+            summary: contents.summary(None),
             overrides,
             rules,
             ai,

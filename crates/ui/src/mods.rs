@@ -60,6 +60,16 @@ pub struct Contents {
 }
 
 impl Contents {
+    /// Update the menu badge with one more enabled row.
+    pub fn include(&mut self, row: Self) {
+        self.rules |= row.rules;
+        self.gameplay += row.gameplay;
+        self.ai |= row.ai;
+        self.maps |= row.maps;
+        self.generators |= row.generators;
+        self.art |= row.art;
+    }
+
     /// Only enabled rows get global gameplay script numbers.
     pub fn summary(self, first: Option<usize>) -> String {
         let gameplay = first

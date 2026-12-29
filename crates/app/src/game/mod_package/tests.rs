@@ -557,6 +557,18 @@ fn packed(name: &str, title: &str, script: &[u8]) -> Arc<ModPackage> {
 }
 
 #[test]
+fn the_menu_badge_combines_only_the_enabled_rows() {
+    let ai = ModPackage::parse(&zip(&[("mod.json", AI), ("ai/first.lua", SIMPLE)])).unwrap();
+    let rules = br#"{"schema":1,"name":"Dusk","rules":["setup.jsonc"]}"#;
+    let patch = ModPackage::parse(&zip(&[("mod.json", rules), ("setup.jsonc", RULE)])).unwrap();
+    let mut list = ModLibrary::single(Arc::new(ai));
+    list.add(Arc::new(patch)).unwrap();
+    assert_eq!(list.resolve().unwrap().unwrap().summary, "Rules / Lua AI");
+    list.entries[0].enabled = false;
+    assert_eq!(list.resolve().unwrap().unwrap().summary, "Rules");
+}
+
+#[test]
 fn same_paths_stay_private_and_each_last_provider_wins_in_its_own_category() {
     let a = packed("Day", "Dawn", b"memory.n = 1");
     let b = packed("Night", "dAWn", b"memory.n = 2");

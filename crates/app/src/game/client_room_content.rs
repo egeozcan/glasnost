@@ -17,9 +17,9 @@ use glasnost_ui::setup::{MAX_SLOTS, SetupRules};
 use glasnost_ui::shell::Screen;
 
 use super::{Client, Intent, Job, Net};
-use crate::game::client::{Import, ModChoice};
+use crate::game::client::{Import, ModChoice, packages::ReadResult};
 use crate::game::install::{self, Install, LocalMap};
-use crate::game::mod_package::{self, ModLibrary, ModSet};
+use crate::game::mod_package::{self, ModSet};
 use crate::game::session::MapSource;
 
 const CHANGED: &str = "The shared mod or map changed. Join again.";
@@ -657,11 +657,7 @@ impl Client {
         Ok(())
     }
 
-    pub(in crate::game::client) fn imported_room(
-        &mut self,
-        ticket: Arc<()>,
-        result: Result<(ModLibrary, Option<Arc<LocalMap>>), String>,
-    ) {
+    pub(in crate::game::client) fn imported_room(&mut self, ticket: Arc<()>, result: ReadResult) {
         let Some(n) = self.net.as_ref() else { return };
         let Phase::Preparing {
             code,
