@@ -151,6 +151,7 @@ fn failed(c: &Client) {
 #[test]
 fn a_failed_join_reveals_the_error_after_scrolling_to_the_submit_button() {
     use glasnost_net::lobby::Refusal;
+    use glasnost_ui::{draw::Prim, font};
     for code in ["AB", "12345678"] {
         let mut c = mounted_guest();
         c.resize((320, 240));
@@ -161,17 +162,52 @@ fn a_failed_join_reveals_the_error_after_scrolling_to_the_submit_button() {
         assert!(c.screen_scroll > 0);
         let join = c.net_targets.rect_of(&NetHit::Join).unwrap();
         crate::game::client::access_tests::click(&mut c, join);
-        if code.len() == 8 {
+        let held = if code.len() == 8 {
             c.update(0);
+            let _ = c.frame();
+            let back = c.net_targets.rect_of(&NetHit::Back).unwrap().centre();
+            c.pointer_down(Button::Left, back);
             let wire = last_wire();
             tell(&wire, &FromRelay::Refused(Refusal::NoRoom));
             c.update(100);
-        }
+            Some(back)
+        } else {
+            None
+        };
         failed(&c);
         assert!(c.net_targets.list.is_empty(), "{code}");
-        let rendered = c.frame().0.texts().concat();
-        assert!(rendered.contains(&c.net_status.0), "{rendered}");
+        let draw = c.frame().0;
+        let viewport = c.scroll_metrics.viewport;
+        let reason = &c.net_status.0;
+        assert!(draw.texts().concat().contains(reason));
+        let first = draw
+            .prims
+            .iter()
+            .find_map(|p| {
+                let Prim::Clip { rect, list } = p else {
+                    return None;
+                };
+                if *rect != viewport {
+                    return None;
+                }
+                list.prims.iter().find_map(|line| match line {
+                    Prim::Text { text, y, .. } if !text.is_empty() && reason.starts_with(text) => {
+                        Some(*y)
+                    }
+                    _ => None,
+                })
+            })
+            .expect("first error line in the scrolling form");
+        assert!(
+            first >= viewport.y && first + font::GLYPH_ROWS <= viewport.bottom(),
+            "{code} y={first} {viewport:?}"
+        );
         assert_eq!(c.screen_scroll, 0, "{code}");
+        if let Some(back) = held {
+            assert_eq!(c.net_targets.hit(back), Some(NetHit::Back));
+            c.pointer_up(Button::Left, back, Modifiers::default());
+            failed(&c);
+        }
     }
 }
 

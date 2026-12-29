@@ -276,14 +276,14 @@ pub struct FrameImages {
     pub changed: Vec<(u32, u32, u32, Vec<u8>)>,
 }
 
-/// Remember the control the player actually saw. A wheel step or a
-/// relayout can put a different sharing choice at the same pixel.
+/// Remember the control the player actually saw. Scrolling, loading a
+/// folder or resizing can put a different action under a held pointer.
 #[derive(Clone, Copy)]
 struct PressOrigin {
     at: Point,
     touch: bool,
-    sharing: Option<NetHit>,
-    manager: Option<MenuHit>,
+    net: Option<NetHit>,
+    menu: Option<MenuHit>,
 }
 
 /// A touch belongs to the build entry under the finger when it went down.
@@ -1660,13 +1660,18 @@ impl Client {
     }
 
     fn invalidate_list_layout(&mut self) {
-        if self.cameo_press.is_some() || self.editor.is_some() || self.sharing_dialog_open() {
+        if self.cameo_press.is_some()
+            || self.shell.screen == Screen::Menu
+            || self.sharing_dialog_open()
+        {
             self.cancel_game_gesture();
         }
-        if let Some(editor) = &mut self.editor {
+        if self.shell.screen == Screen::Menu {
             self.menu_targets = Default::default();
-            editor.reveal = self.menu_focus.shown
-                && matches!(self.menu_focus.at, Some(MenuHit::Manage(a)) if a.in_list());
+            if let Some(editor) = &mut self.editor {
+                editor.reveal = self.menu_focus.shown
+                    && matches!(self.menu_focus.at, Some(MenuHit::Manage(a)) if a.in_list());
+            }
         } else if self.sharing_dialog_open() {
             self.net_targets = Default::default();
         }
@@ -2342,9 +2347,11 @@ impl Client {
                     self.pointer_left();
                     return;
                 }
-                // Ordinary taps click the starting pixel. For the sharing
-                // dialog and manager use the real contact and lift.
-                if self.sharing_dialog_open() || self.editor.is_some() {
+                // These menus can change while a finger is down. Check
+                // the real contact and lift against their respective frames.
+                if matches!(self.shell.screen, Screen::Menu | Screen::Multiplayer) {
+                    self.menu_focus.shown = false;
+                    self.net_focus.shown = false;
                     self.press = lifted.map(|origin| (b, origin));
                     self.pointer_up(b, p, mods);
                     self.pointer_left();
@@ -2383,20 +2390,16 @@ impl Client {
     }
 
     fn press_origin(&self, at: Point, touch: bool) -> PressOrigin {
-        let sharing = if self.sharing_dialog_open() {
-            self.net_targets.hit(self.ui_scale().to_ui(at))
-        } else {
-            None
+        let (menu, net) = match self.shell.screen {
+            Screen::Menu => (self.menu_targets.hit(self.ui_scale().to_ui(at)), None),
+            Screen::Multiplayer => (None, self.net_targets.hit(self.ui_scale().to_ui(at))),
+            _ => (None, None),
         };
-        let manager = self
-            .editor
-            .as_ref()
-            .and_then(|_| self.menu_targets.hit(self.ui_scale().to_ui(at)));
         PressOrigin {
             at,
             touch,
-            sharing,
-            manager,
+            net,
+            menu,
         }
     }
 
@@ -2485,8 +2488,7 @@ impl Client {
             }
             Screen::Menu => {
                 if let Some(hit) = self.menu_targets.hit(q) {
-                    if self.editor.is_some()
-                        && !matches!(pressed, Some((Button::Left, origin)) if origin.manager == Some(hit))
+                    if !matches!(pressed, Some((Button::Left, origin)) if origin.menu == Some(hit))
                     {
                         return;
                     }
@@ -2520,9 +2522,7 @@ impl Client {
             }
             Screen::Multiplayer => {
                 if let Some(hit) = self.net_targets.hit(q) {
-                    if self.sharing_dialog_open()
-                        && !matches!(pressed, Some((Button::Left, origin)) if origin.sharing == Some(hit))
-                    {
+                    if !matches!(pressed, Some((Button::Left, origin)) if origin.net == Some(hit)) {
                         return;
                     }
                     self.net_focus.at = Some(hit);
@@ -6985,8 +6985,8 @@ pub(super) mod idle_loop_tests {
         assert!(!c.redraw_due(11001), "the expiry has been drawn");
     }
 
-    // Both the previous Multiplayer targets and a new Reconnect button
-    // can be live at release time. Only a fresh press may use them.
+    // Disconnect must clear the old Multiplayer targets immediately.
+    // Even after the next draw, only a fresh press may use the new ones.
     fn disconnect_during_press(mut c: Client, action: NetHit, drawn: bool, touch: bool) {
         use crate::game::link::LinkState;
         use glasnost_net::lobby::{ToRelay, wire};
@@ -7013,7 +7013,7 @@ pub(super) mod idle_loop_tests {
         if drawn {
             let _ = c.frame();
         }
-        assert_eq!(c.net_targets.hit(at), Some(target));
+        assert_eq!(c.net_targets.hit(at), drawn.then_some(target));
         if touch {
             c.touch(touch::Phase::End, 1, at, 20, mods);
         } else {
