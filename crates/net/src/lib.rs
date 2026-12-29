@@ -18,6 +18,8 @@
 //! - [`simnet`]: a seeded in-memory network for tests.
 //! - [`lobby`]: the network lobby's protocol and room state machine (N2),
 //!   which the relay keeps and the client drives.
+//! - [`hub`]: room management and message routing, shared by the native
+//!   WebSocket server and a player hosting a room in a browser.
 //! - [`desync`]: the evidence every peer keeps and the desync report it
 //!   makes on a mismatch (N4).
 //! - [`rejoin`]: the game a live peer sends a rejoining peer (its session's
@@ -32,6 +34,7 @@
 
 pub mod delay;
 pub mod desync;
+pub mod hub;
 pub mod lobby;
 pub mod rejoin;
 pub mod session;

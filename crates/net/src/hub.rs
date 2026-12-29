@@ -1,7 +1,7 @@
 //! The relay's core, with no I/O: connections, rooms, forwarding, drops and
 //! the limits on hostile input.
 //!
-//! The server ([`crate::server`]) hands the hub what happens on its sockets
+//! A native server or browser host hands the hub connection events
 //! ([`Hub::connect`], [`Hub::receive`], [`Hub::heard`], [`Hub::closed`])
 //! and its clock ([`Hub::tick`]), and carries out what the hub asks for
 //! ([`Hub::take_out`]: send bytes, send a keepalive, close a connection).
@@ -9,8 +9,8 @@
 //! (room codes and seeds) comes from the [`Entropy`] the hub is given.
 //!
 //! **Messages.** A connection sends lobby messages (`GL`,
-//! [`glasnost_net::lobby::wire`]) and, once its room's game has begun,
-//! lockstep messages (`GN`, [`glasnost_net::wire`]). The hub answers lobby
+//! [`crate::lobby::wire`]) and, once its room's game has begun,
+//! lockstep messages (`GN`, [`crate::wire`]). The hub answers lobby
 //! messages itself and forwards lockstep messages, byte for byte, to every
 //! other live person of the room, in the order they came.
 //!
@@ -72,8 +72,8 @@
 //! [`Limits::answer_ms`], closes a peer that has not answered by then, and
 //! sends everyone the frames put together, then the `Dropped` whose `kept`
 //! counts them. Every live peer then holds every frame of the slot that any
-//! live peer ran. The hub stays the only authority on drops: a data channel
-//! carries frames, and nothing else.
+//! live peer ran. A direct link carries only extra copies of frames. A browser host uses
+//! separate, reliable channels to carry the hub protocol itself.
 //!
 //! The limits and the protocol are our own design (docs/development.md,
 //! *The relay and lobby (N2)*, *Reconnect and surrender (N5)*, *WebRTC
@@ -81,16 +81,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use glasnost_net::lobby::{
+use crate::lobby::{
     self, CODE_LEN, ChatLine, FromRelay, MemberId, Part, Refusal, Room, Signal, Started, Ticket,
     ToRelay, Value, normalise_code,
 };
-use glasnost_net::wire::{
+use crate::wire::{
     self, Body, Envelope, Frame, MAGIC as GAME_MAGIC, RELAY, RelayBody, RelayResumes, WireError,
 };
-use glasnost_net::{Field, Params};
+use crate::{Field, Params};
+use bytes::Bytes;
 use glasnost_ui::setup::{MAX_SLOTS, net_period_ms};
-use tokio_tungstenite::tungstenite::Bytes;
 
 /// A connection, by the hub's number (also its member id in a room).
 pub type ConnId = MemberId;
@@ -171,7 +171,7 @@ impl Default for Limits {
             chat_burst: 5, // nocite: our own netcode
             params: Params::default(),
             grace_ms: 60_000, // nocite: our own netcode
-            max_snapshot: glasnost_net::rejoin::MAX_TRANSFER,
+            max_snapshot: crate::rejoin::MAX_TRANSFER,
             signal_every_ms: 50, // nocite: our own netcode (twenty a second on average)
             signal_burst: 64, // nocite: our own netcode (an offer, an answer and their candidates, several times over)
             answer_ms: 10_000, // nocite: our own netcode (well past a stalled path's few seconds, below silent_ms)
@@ -669,7 +669,7 @@ impl Hub {
     /// Swaps the next batch into an empty dispatch buffer. A kick while
     /// dispatching can queue more work. The final empty poll leaves the
     /// larger allocation here for the next event, even after an idle tick.
-    pub(crate) fn drain_out(&mut self, into: &mut Vec<Out>) -> bool {
+    pub fn drain_out(&mut self, into: &mut Vec<Out>) -> bool {
         debug_assert!(into.is_empty());
         if !self.out.is_empty() || into.capacity() > self.out.capacity() {
             std::mem::swap(&mut self.out, into);
@@ -1097,7 +1097,7 @@ impl Hub {
                 frames,
                 last,
             } => {
-                let cap = glasnost_net::session::lead(&game.started.begin.params);
+                let cap = crate::session::lead(&game.started.begin.params);
                 let taken = game.rounds.iter_mut().find(|r| r.slot == of).and_then(|r| {
                     let n = r.waiting.get_mut(&slot)?;
                     let at = r.forwarded.saturating_add(*n);
@@ -1164,7 +1164,7 @@ impl Hub {
                 // that frame came through the hub, or on a direct link at
                 // most a lead past the relay frontier (N7).
                 let slack = if game.signalled.iter().any(|&(a, b)| a == slot || b == slot) {
-                    glasnost_net::session::lead(&game.started.begin.params)
+                    crate::session::lead(&game.started.begin.params)
                 } else {
                     0
                 };
@@ -1647,7 +1647,7 @@ impl Hub {
             }
             let kept = r.forwarded.saturating_add(r.merged.len() as u32);
             g.kept[usize::from(r.slot)] = kept;
-            let mut out = glasnost_net::session::held_parts(RELAY, r.slot, r.forwarded, r.merged);
+            let mut out = crate::session::held_parts(RELAY, r.slot, r.forwarded, r.merged);
             out.push(relay_message(Body::Dropped { slot: r.slot, kept }));
             self.stats.drops += 1;
             let to: Vec<ConnId> = g
@@ -1809,8 +1809,8 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glasnost_net::lobby::{MapChoice, Offered};
-    use glasnost_net::wire::Frames;
+    use crate::lobby::{MapChoice, Offered};
+    use crate::wire::Frames;
     use glasnost_ui::setup::{Setup, Slot, SlotKind};
 
     struct Seed(u64);
@@ -2040,7 +2040,7 @@ mod tests {
     }
 
     fn populated_frames(from: u8, tick: u32, persons: u8) -> Frames {
-        use glasnost_net::wire::Echo;
+        use crate::wire::Echo;
         use glasnost_sim::orders::Order;
         use glasnost_sim::rules::Behaviour;
         use glasnost_sim::world::{ObjectId, Target};
@@ -2092,6 +2092,7 @@ mod tests {
     /// The populated case also exercises order, echo, ack and hash validation.
     #[test]
     #[ignore = "a bench: run it by hand in release"]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
     fn bench_relay_forward_bytes() {
         const ROOMS: usize = 2;
         const PERSONS: usize = 4;

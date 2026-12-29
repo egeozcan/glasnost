@@ -3,13 +3,13 @@
 //! and the limits are our own netcode (docs/development.md, *The relay and
 //! lobby (N2)*); the room's choice rules are tested in glasnost-net.
 
+use glasnost_net::hub::{ConnId, Entropy, Hub, Limits, Out};
 use glasnost_net::lobby::{
     self, CHAT_CHARS, CODE_ALPHABET, CODE_LEN, ChatLine, FromRelay, MapChoice, Offered, Refusal,
     Signal, ToRelay, Value,
 };
 use glasnost_net::wire::{self, Body, Envelope, Frame, Frames, RELAY};
 use glasnost_net::{Field, StartInfo};
-use glasnost_relay::{ConnId, Entropy, Hub, Limits, Out};
 use glasnost_ui::setup::{Setup, Slot, SlotKind};
 
 /// A seeded stand-in for the operating system's randomness.

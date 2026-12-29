@@ -14,7 +14,7 @@
 //!
 //! See docs/development.md, *The relay and lobby (N2)*.
 
-pub mod hub;
+pub use glasnost_net::hub;
 pub mod server;
 
 pub use hub::{ConnId, Entropy, Hub, Limits, Out, Stats, stats_line};

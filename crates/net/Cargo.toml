@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes = "1"
 glasnost-ai.workspace = true
 glasnost-sim.workspace = true
 glasnost-ui.workspace = true
