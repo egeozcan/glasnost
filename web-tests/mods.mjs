@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { chromium, firefox } from "playwright";
+import { chromium, firefox, webkit } from "playwright";
 
 const { values } = parseArgs({
   options: {
@@ -21,13 +21,14 @@ const { values } = parseArgs({
 if (!values.mod || (!values.site && !values["free-pack"])) throw new Error("Pass --mod and --free-pack or --site");
 const native = values.native ? fs.readFileSync(values.native, "utf8") : null;
 const root = fileURLToPath(new URL(values.site ? "../dist/site/" : "../dist/web/", import.meta.url));
-assert.ok(["chromium", "firefox"].includes(values.browser));
-const browser = values.browser === "firefox"
-  ? await firefox.launch({ headless: !values.headed, firefoxUserPrefs: { "webgl.force-enabled": true } })
-  : await chromium.launch({
-      headless: !values.headed,
-      args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"],
-    });
+const engines = { chromium, firefox, webkit };
+assert.ok(Object.hasOwn(engines, values.browser), "Choose chromium, firefox or webkit");
+const options = {
+  chromium: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] },
+  firefox: { firefoxUserPrefs: { "webgl.force-enabled": true } },
+  webkit: {},
+};
+const browser = await engines[values.browser].launch({ headless: !values.headed, ...options[values.browser] });
 const page = await browser.newPage({ viewport: { width: 960, height: 600 }, hasTouch: true });
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message));

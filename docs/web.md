@@ -117,7 +117,7 @@ node smoke.mjs --browser chromium --backend webgl2 --game     # game client: its
 node smoke.mjs --game --rules --install ../free-pack          # local file picker, errors and mount
 ```
 
-For [mod packages](game/mod-packages.md#check-a-package), build Signal Reach and run `node mods.mjs --free-pack ../free-pack --mod ../signal-reach.zip` from `web-tests`. Add `--browser firefox --headed` for Firefox. Use `--site` in place of `--free-pack ../free-pack` to test the hosted build.
+For [mod packages](game/mod-packages.md#check-a-package), build Signal Reach and run `node mods.mjs --free-pack ../free-pack --mod ../signal-reach.zip` from `web-tests`. Add `--browser firefox --headed` for Firefox or `--browser webkit` for WebKit. Use `--site` in place of `--free-pack ../free-pack` to test the hosted build.
 
 `--viewer` loads `?mode=viewer`, gives the folder input the synthetic MIX fixtures with `setInputFiles` and waits for the viewer to report the mount on `<body>` (`data-glasnost-mount`).
 
