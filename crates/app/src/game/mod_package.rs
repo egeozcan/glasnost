@@ -141,28 +141,33 @@ fn text(files: &mut Files, path: &str, extension: &str) -> Result<String, String
 /// Keep the menu diagnostic short and single-line even for parser errors.
 pub(super) fn diagnostic(message: &str) -> String {
     const LIMIT: usize = 200;
-    // Rules diagnostics end in "field: reason". The location may include
-    // both a layer name and an ID, each containing spaces. Reserve half the
-    // message for the reason even if the ID itself contains a separator.
-    let mut result = String::new();
-    let body = if message.len() > LIMIT
-        && let Some((location, reason)) = message.rsplit_once(": ")
-        && location.len() > LIMIT / 2
-    {
-        result.push_str(&location[..location.floor_char_boundary(72)]);
-        result.push_str("...");
-        result.push_str(&location[location.ceil_char_boundary(location.len() - 20)..]);
-        result.push_str(": ");
-        reason
-    } else {
-        message
-    };
-    result.extend(body.chars().take(LIMIT + 1));
-    result.retain(|c| !c.is_control());
-    if result.len() > LIMIT {
-        result.truncate(result.floor_char_boundary(LIMIT - 3));
-        result.push_str("...");
+
+    // An ID can occur on either side of the final separator. Preserve
+    // both ends of each part so a long name cannot push a trailing
+    // explanation ("is already registered") out of the message.
+    fn append(out: &mut String, text: &str, budget: usize, tail: usize) {
+        if text.len() <= budget {
+            out.push_str(text);
+        } else {
+            out.push_str(&text[..text.floor_char_boundary(budget - tail - 3)]);
+            out.push_str("...");
+            out.push_str(&text[text.ceil_char_boundary(text.len() - tail)..]);
+        }
     }
+
+    let mut result = String::new();
+    let mut body = message;
+    if message.len() > LIMIT
+        && let Some((location, reason)) = message.rsplit_once(": ")
+    {
+        // Prefer the start of the location with the file, line and column.
+        append(&mut result, location, LIMIT / 2 - 2, 20);
+        result.push_str(": ");
+        body = reason;
+    }
+    let remaining = LIMIT - result.len();
+    append(&mut result, body, remaining, remaining / 2);
+    result.retain(|c| !c.is_control());
     result
 }
 

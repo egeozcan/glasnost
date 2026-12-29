@@ -207,7 +207,34 @@ fn a_long_rules_id_leaves_the_layer_and_the_reason_on_screen() {
             c.resize(size);
             let text = c.frame().0.texts().join(" ");
             assert!(
-                text.contains("Rules 1 setup.jsonc") && text.contains("unknown ID"),
+                text.contains("Rules 1 setup.jsonc:1:") && text.contains("unknown ID"),
+                "{size:?} {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_duplicate_registration_keeps_the_layer_and_the_reason_after_a_long_id() {
+    let mut c = base();
+    let manifest = br#"{"schema":1,"name":"Dawn","rules":["a.jsonc","b.jsonc"]}"#;
+    for id in ["A".repeat(220), format!("{}Kit", "West ".repeat(40))] {
+        let patch = json!({"schema":1,"mode":"patch","sim":{"vehicles":{
+            (id):{"$new":true,"cost":750}
+        }}})
+        .to_string();
+        c.select_mod(chosen(&[
+            ("mod.json", manifest),
+            ("a.jsonc", patch.as_bytes()),
+            ("b.jsonc", patch.as_bytes()),
+        ]));
+        finish(&mut c);
+        assert!(c.active_mod().is_none() && c.offer_mod());
+        for size in [(960, 600), (320, 480), (320, 240)] {
+            c.resize(size);
+            let text = c.frame().0.texts().join(" ");
+            assert!(
+                text.contains("Rules 2 b.jsonc") && text.contains("already registered"),
                 "{size:?} {text}"
             );
         }
