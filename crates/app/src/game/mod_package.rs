@@ -435,15 +435,17 @@ impl ModPackage {
         }
         let mut rules = RuleFiles::default();
         for (i, path) in m.rules.iter().enumerate() {
-            let source = text(&mut files, path, ".jsonc")
-                .map_err(|why| format!("Rules {}: {why}", i + 1))?;
-            let base = path.rsplit('/').next().unwrap_or(path);
+            let file = path
+                .rsplit('/')
+                .next()
+                .filter(|s| crate::art::valid_name(s))
+                .unwrap_or("(invalid name)");
+            let layer = format!("{} - Rules {} {file:.48}", m.name, i + 1);
+            let source = files
+                .take_rule(path)
+                .map_err(|why| format!("{layer}: {why}"))?;
             work.checkpoint(source.len()).await?;
-            rules.push_after(
-                &prior.rules,
-                &format!("{} - Rules {} {base}", m.name, i + 1),
-                source,
-            )?;
+            rules.push_after(&prior.rules, &layer, source)?;
         }
         work.checkpoint(64 * 1024).await?;
         let ai =

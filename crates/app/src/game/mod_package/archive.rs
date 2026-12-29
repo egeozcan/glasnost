@@ -234,12 +234,23 @@ impl Files {
 
     pub(super) fn take(&mut self, name: &str, extension: &str) -> Result<Vec<u8>, String> {
         let path = key(name)?;
+        self.take_key(&path, extension)
+            .map_err(|why| format!("{why}: {path}"))
+    }
+
+    // The rules loader supplies a package, layer and short file label.
+    pub(super) fn take_rule(&mut self, name: &str) -> Result<String, String> {
+        let data = self.take_key(&key(name)?, ".jsonc")?;
+        String::from_utf8(data).map_err(|_| "Expected UTF-8".into())
+    }
+
+    fn take_key(&mut self, path: &str, extension: &str) -> Result<Vec<u8>, String> {
         if !path.ends_with(extension) {
-            return Err(format!("Expected a {extension} file: {path}"));
+            return Err(format!("Expected a {extension} file"));
         }
         self.0
-            .remove(&path)
-            .ok_or_else(|| format!("Missing or already used: {path}"))
+            .remove(path)
+            .ok_or_else(|| "Missing or already used".into())
     }
 
     pub(super) fn art(self) -> impl Iterator<Item = (String, Vec<u8>)> {

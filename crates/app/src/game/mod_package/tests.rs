@@ -660,6 +660,21 @@ fn actual_import_charges_every_extra_entry_before_inflating_the_next_archive() {
 }
 
 #[test]
+fn rule_read_failures_identify_the_package_and_layer_without_a_directory() {
+    let manifest = br#"{"schema":1,"name":"Dawn","rules":["patches/setup.jsonc"]}"#;
+    for (why, reason) in [
+        (error(&[("mod.json", manifest)]), "Missing"),
+        (
+            error(&[("mod.json", manifest), ("patches/setup.jsonc", b"\xff")]),
+            "UTF-8",
+        ),
+    ] {
+        assert!(why.contains("Dawn - Rules 1 setup.jsonc"), "{why}");
+        assert!(why.contains(reason) && !why.contains("patches/"), "{why}");
+    }
+}
+
+#[test]
 fn the_aggregate_rules_budget_is_checked_during_import_even_for_disabled_mods() {
     let make = |name: &str, n: usize| {
         let paths = (0..n).map(|i| format!("p{i}.jsonc")).collect::<Vec<_>>();
@@ -677,7 +692,9 @@ fn the_aggregate_rules_budget_is_checked_during_import_even_for_disabled_mods() 
             &mut Work::default(),
         )));
         if n == 13 {
-            assert!(result.unwrap_err().contains("32 rules"));
+            let why = result.unwrap_err();
+            assert!(why.contains("B - Rules 13 p12.jsonc"), "{why}");
+            assert!(why.contains("32 rules"), "{why}");
         } else {
             result.unwrap();
         }

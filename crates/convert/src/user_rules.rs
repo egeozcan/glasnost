@@ -215,16 +215,18 @@ impl RuleFiles {
     /// Parse an independent package while charging the budget already held
     /// by the rest of the library, before allocating the JSON tree.
     pub fn push_after(&mut self, prior: &Self, name: &str, text: String) -> Result<(), String> {
+        let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let name: String = name.chars().filter(|c| !c.is_control()).take(96).collect();
         if self.files.len() + prior.files.len() >= MAX_FILES
             || self
                 .remaining()
                 .checked_sub(prior.bytes)
                 .is_none_or(|left| text.len() > left)
         {
-            return Err("select at most 32 rules files totalling at most 16 MiB".into());
+            return Err(format!(
+                "{name}: select at most 32 rules files totalling at most 16 MiB"
+            ));
         }
-        let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
-        let name = name.chars().filter(|c| !c.is_control()).take(96).collect();
         let remaining = MAX_VALUES.saturating_sub(self.values + prior.values);
         let (file, count) = File::parse(name, text, remaining)?;
         let aliases = file
