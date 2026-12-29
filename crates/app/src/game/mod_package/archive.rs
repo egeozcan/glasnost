@@ -42,21 +42,24 @@ impl Files {
         let mut central = bytes.len() as u64;
         let mut remaining = MAX_BYTES as u64;
         for (index, entry) in zip.files().map_err(|_| BAD_ZIP)?.enumerate() {
-            let entry = entry.map_err(|_| BAD_ZIP)?;
-            let raw = std::str::from_utf8(entry.name_raw()).map_err(|_| "Use ASCII ZIP names")?;
-            if raw != entry.name().map_err(|_| BAD_ZIP)? {
-                return Err("Ambiguous ZIP name. Use plain ASCII names".into());
+            // Until the name is validated, identify the file by position only.
+            let at = |why: &str| format!("ZIP entry {}: {why}", index + 1);
+            let entry = entry.map_err(|_| at(BAD_ZIP))?;
+            let raw =
+                std::str::from_utf8(entry.name_raw()).map_err(|_| at("Use ASCII ZIP names"))?;
+            if raw != entry.name().map_err(|_| at(BAD_ZIP))? {
+                return Err(at("Ambiguous ZIP name. Use plain ASCII names"));
             }
             let dir = raw.ends_with('/');
             let name = key(raw.strip_suffix('/').unwrap_or(raw))
-                .map_err(|why| format!("ZIP entry {}: {why}. Omit hidden files.", index + 1))?;
+                .map_err(|why| at(&format!("{why}. Omit hidden files.")))?;
             let kind = entry.unix_mode().unwrap_or_default() & 0o170000;
             if entry.is_symlink()
                 || (kind != 0 && kind != if dir { 0o040000 } else { 0o100000 })
                 || dir != entry.is_dir()
                 || (dir && entry.size() != 0)
             {
-                return Err("Include only regular files and folders in the ZIP".into());
+                return Err(at("Include only regular files and folders in the ZIP"));
             }
             if entry.encrypted()
                 || !matches!(
@@ -64,11 +67,13 @@ impl Files {
                     CompressionMethod::Stored | CompressionMethod::Deflated
                 )
             {
-                return Err("Use unencrypted ZIP files with Store or Deflate compression".into());
+                return Err(at(
+                    "Use unencrypted ZIP files with Store or Deflate compression",
+                ));
             }
             for (i, _) in name.match_indices('/') {
                 if files.0.contains_key(&name[..i]) {
-                    return Err("A ZIP file also names a folder".into());
+                    return Err(at("A ZIP file also names a folder"));
                 }
                 dirs.insert(name[..i].to_owned());
             }
@@ -84,21 +89,21 @@ impl Files {
             }
             remaining = remaining
                 .checked_sub(size)
-                .ok_or("ZIP expands beyond 64 MiB")?;
+                .ok_or_else(|| at("ZIP expands beyond 64 MiB"))?;
             // The archive offset and each range come from the same verified
             // headers as the reader. Include the local header in the range.
             central = central.min(entry.central_header_start());
             let mut reader = Cursor::new(bytes);
             let file = entry
                 .with_reader(&mut reader, Default::default())
-                .map_err(|_| BAD_ZIP)?;
+                .map_err(|_| at(BAD_ZIP))?;
             let start = file.header_start();
             let end = file
                 .data_start()
                 .and_then(|n| n.checked_add(file.compressed_size()))
-                .ok_or(BAD_ZIP)?;
+                .ok_or_else(|| at(BAD_ZIP))?;
             if start >= end || end > central || ranges.iter().any(|&(a, b)| a < end && b > start) {
-                return Err("Overlapping or truncated ZIP entries".into());
+                return Err(at("Overlapping or truncated ZIP entries"));
             }
             ranges.push((start, end));
             // Read through EOF for CRC verification, even for an unused file.

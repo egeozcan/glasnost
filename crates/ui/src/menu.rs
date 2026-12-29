@@ -174,9 +174,23 @@ pub fn view_safe(
 fn status_lines(status: &str, width: i32, room: i32) -> Vec<String> {
     let limit = room.clamp(1, 6) as usize;
     let mut lines = font::wrap(status, width);
+    // A rules error may need several lines for the cause alone. Reserve
+    // them before shortening the location so we keep the explanation
+    // as well as the name of the missing record.
+    let mut tail = limit / 2;
+    if lines.len() > limit
+        && let Some((location, cause)) = status.rsplit_once(": ")
+    {
+        let reason = font::wrap(cause, width);
+        if reason.len() > tail && reason.len() < limit {
+            tail = reason.len();
+            lines = font::wrap(location, width);
+            lines.extend(reason);
+        }
+    }
     if lines.len() > limit {
-        let head = limit.div_ceil(2);
-        lines.drain(head..lines.len() - limit / 2);
+        let head = limit - tail;
+        lines.drain(head..lines.len() - tail);
         let last = &mut lines[head - 1];
         *last = font::fit(&format!("{last} ..."), width);
     }

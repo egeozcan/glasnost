@@ -142,6 +142,13 @@ fn text(files: &mut Files, path: &str, extension: &str) -> Result<String, String
 pub(super) fn diagnostic(message: &str) -> String {
     const LIMIT: usize = 200;
 
+    // A package layer already identifies the rules. Leave room for its
+    // filename and line number on the first line of a compact menu.
+    let message = message
+        .strip_prefix("the rules did not resolve: ")
+        .filter(|s| s.starts_with("Rules "))
+        .unwrap_or(message);
+
     // An ID can occur on either side of the final separator. Preserve
     // both ends of each part so a long name cannot push a trailing
     // explanation ("is already registered") out of the message.

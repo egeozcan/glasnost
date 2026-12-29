@@ -98,10 +98,15 @@ fn archive_names_types_and_checksums_are_checked_before_use() {
     let mut link = ZipWriter::new(Cursor::new(Vec::new()));
     link.add_symlink("x", "something", SimpleFileOptions::default())
         .unwrap();
+    let why = ModPackage::parse(&link.finish().unwrap().into_inner()).unwrap_err();
     assert!(
-        ModPackage::parse(&link.finish().unwrap().into_inner())
-            .unwrap_err()
-            .contains("regular")
+        why.contains("ZIP entry 1") && why.contains("regular"),
+        "{why}"
+    );
+    let conflict = error(&[("a", b""), ("a/t", b"")]);
+    assert!(
+        conflict.contains("ZIP entry 2") && conflict.contains("folder"),
+        "{conflict}"
     );
     let mut valid = zip(&[
         ("mod.json", AI),
@@ -170,7 +175,11 @@ fn disallow_encryption_unsupported_methods_and_false_sizes_even_on_unused_files(
         for at in [local_offset, central + central_offset] {
             bad[at..at + field.len()].copy_from_slice(&field);
         }
-        assert!(ModPackage::parse(&bad).is_err(), "offset {local_offset}");
+        let why = ModPackage::parse(&bad).unwrap_err();
+        assert!(
+            why.contains("ZIP entry 1") || why.contains("notes"),
+            "offset {local_offset}: {why}"
+        );
     }
     // The first stream and checksum are intact, but its advertised range
     // includes the first byte of the next file's local header.
@@ -180,7 +189,10 @@ fn disallow_encryption_unsupported_methods_and_false_sizes_even_on_unused_files(
         overlap[at..at + 4].copy_from_slice(&size.to_le_bytes());
     }
     let why = ModPackage::parse(&overlap).unwrap_err();
-    assert!(why.contains("Overlapping"), "{why}");
+    assert!(
+        why.contains("ZIP entry 2") && why.contains("Overlapping"),
+        "{why}"
+    );
 }
 
 #[test]

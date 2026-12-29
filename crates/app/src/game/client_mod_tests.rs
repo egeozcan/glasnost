@@ -60,6 +60,36 @@ fn click_mod(c: &mut Client) {
 }
 
 #[test]
+fn benchmarks_and_standalone_content_exclude_the_mod_picker() {
+    let modes: [fn(&mut Client); 4] = [
+        |c| c.benchmark = true,
+        |c| c.lua_ai = Some(glasnost_ai::lua::Program::compile("order.stop({})").unwrap()),
+        |c| c.lua_map = Some(Ok("map.ring()".into())),
+        |c| {
+            c.rule_files
+                .push("setup.jsonc", String::from_utf8(SETUP.to_vec()).unwrap())
+                .unwrap()
+        },
+    ];
+    for configure in modes {
+        let mut c = Client::new();
+        configure(&mut c);
+        c.mount(files());
+        finish(&mut c);
+        assert!(c.idle_menu() && c.install.is_some(), "{}", c.status);
+        assert!(!c.frame().0.texts().contains(&"Load mod"));
+        assert!(c.menu_targets.rect_of(&MenuHit::Mod).is_none());
+        c.menu_press(MenuHit::Mod);
+        assert!(c.take_mod_picker().is_none());
+        c.select_mod(chosen(&[
+            ("mod.json", RULE_MANIFEST),
+            ("setup.jsonc", SETUP),
+        ]));
+        assert!(c.idle_menu() && c.active_mod().is_none());
+    }
+}
+
+#[test]
 fn late_dialog_replies_do_not_change_a_different_menu_or_consume_a_new_pick() {
     let mut c = base();
     let choice = || {
@@ -238,6 +268,42 @@ fn a_duplicate_registration_keeps_the_layer_and_the_reason_after_a_long_id() {
                 "{size:?} {text}"
             );
         }
+    }
+}
+
+#[test]
+fn a_short_menu_preserves_the_reason_and_missing_copy_source() {
+    let mut c = base();
+    let manifest = br#"{"schema":1,"name":"Dawn","rules":["test.jsonc"]}"#;
+    c.resize((320, 280));
+    c.set_insets(
+        SafeArea {
+            top: 10,
+            bottom: 12,
+            left: 6,
+            right: 6,
+        },
+        0,
+    );
+    for id in [
+        "EastReconnaissanceVehicle",
+        "EastReconnaissanceVehicleFromNorthernFleet",
+    ] {
+        let rules = json!({"schema":1,"mode":"patch","sim":{"vehicles":{
+            (id):{"$copy":"NorthRegionArmoredSentryScoutVehicle","cost":750}
+        }}});
+        c.select_mod(chosen(&[
+            ("mod.json", manifest),
+            ("test.jsonc", rules.to_string().as_bytes()),
+        ]));
+        finish(&mut c);
+        let text = c.frame().0.texts().join(" ");
+        assert!(
+            text.contains("Rules 1 test.jsonc:1:")
+                && text.contains("unknown $copy source")
+                && text.contains("NorthRegionArmoredSentryScoutVehicle"),
+            "{text}"
+        );
     }
 }
 
