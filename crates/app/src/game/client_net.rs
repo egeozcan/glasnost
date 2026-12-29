@@ -486,6 +486,23 @@ impl Net {
     }
 }
 
+/// The relay requires a player on every human row and every guest ready.
+/// Reading an offer or downloading room files does not yet take a seat.
+fn host_wait_reason(v: &RoomView) -> Option<&'static str> {
+    let seats = v
+        .setup
+        .players()
+        .filter(|(_, s)| s.kind == SlotKind::Human)
+        .count();
+    if v.members.len() < seats {
+        Some("Invite a player for each open seat.")
+    } else if v.members.iter().any(|m| m.id != v.host && !m.ready) {
+        Some("Waiting for everyone to be ready.")
+    } else {
+        None
+    }
+}
+
 /// The room's map as the room screen lists it: the one map of the room.
 fn room_maps(v: &RoomView, have: bool) -> Vec<MapEntry> {
     let label = if have {
@@ -1769,7 +1786,9 @@ impl Client {
         let maps = room_maps(v, local.is_some());
         Some(match hit {
             // design: net (#514): no start from a host without the room's map
-            SetupHit::Start_ if host && local.is_none() => return None,
+            SetupHit::Start_ if host && (local.is_none() || host_wait_reason(v).is_some()) => {
+                return None;
+            }
             SetupHit::Start_ if host => ToRelay::Start,
             SetupHit::Start_ => ToRelay::Ready {
                 ready: !net.me().is_some_and(|m| m.ready),
@@ -1884,20 +1903,11 @@ impl Client {
                 }
             }
         }
-        let others_ready = v.members.iter().all(|m| m.id == v.host || m.ready);
-        let awaiting_guest = frame.invite
-            && v.members.len()
-                < setup
-                    .players()
-                    .filter(|(_, s)| s.kind == SlotKind::Human)
-                    .count();
+        let waiting = if host { host_wait_reason(v) } else { None };
         let me_ready = net.me().is_some_and(|m| m.ready);
         (frame.go, frame.go_enabled) = if host {
             // design: net (#514): a host whose install lacks the room's map (made host when the one before left) cannot start a game it could not load, as a guest cannot say it is ready
-            (
-                "Start game".into(),
-                others_ready && local.is_some() && !awaiting_guest,
-            )
+            ("Start game".into(), local.is_some() && waiting.is_none())
         } else if me_ready {
             ("Not ready".into(), true)
         } else {
@@ -1906,10 +1916,8 @@ impl Client {
         frame.note = net.note.clone().or_else(|| {
             if local.is_none() {
                 Some(("You do not have this room's map.".into(), true))
-            } else if awaiting_guest {
-                Some(("Invite a player for each open seat.".into(), false))
-            } else if host && !others_ready {
-                Some(("Waiting for everyone to be ready.".into(), false))
+            } else if let Some(reason) = waiting {
+                Some((reason.into(), false))
             } else if !host && !me_ready {
                 Some(("Say ready when the setup suits you.".into(), false))
             } else {

@@ -90,6 +90,20 @@ fn ask(a: &mut Client, b: &mut Client, clock: &Clock) {
     let _ = b.frame();
     assert!(b.net_targets.rect_of(&NetHit::Accept).is_some());
     assert_eq!(a.room().unwrap().members.len(), 1);
+    check_host_start(a, false);
+}
+
+fn check_host_start(a: &mut Client, enabled: bool) {
+    let original = a.size;
+    for size in [(360, 700), original] {
+        a.resize(size);
+        let _ = a.frame();
+        assert_eq!(
+            a.setup_targets.rect_of(&SetupHit::Start_).is_some(),
+            enabled,
+            "host Start at {size:?}"
+        );
+    }
 }
 
 fn accept(a: &mut Client, b: &mut Client, clock: &Clock) {
@@ -101,6 +115,7 @@ fn accept(a: &mut Client, b: &mut Client, clock: &Clock) {
     });
     assert!(a.room().unwrap().content.is_some());
     assert_eq!(a.room().unwrap().content, b.room().unwrap().content);
+    check_host_start(a, false);
 }
 
 fn begin(a: &mut Client, b: &mut Client, clock: &Clock) {
@@ -109,6 +124,7 @@ fn begin(a: &mut Client, b: &mut Client, clock: &Clock) {
         let r = c[0].room().unwrap();
         r.members.iter().all(|m| m.ready || m.id == r.host)
     });
+    check_host_start(a, true);
     press_room(a, SetupHit::Start_);
     pump(clock, &mut [a, b], "lockstep", |c| {
         for p in c {
