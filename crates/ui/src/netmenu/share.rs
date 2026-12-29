@@ -148,11 +148,7 @@ impl Dialog {
             width,
             h,
         );
-        let scale = if font::text_width(heading) * 2 + 12 <= width {
-            2
-        } else {
-            1
-        };
+        let scale = DrawList::left_text_scale(width - 2, heading);
         let top = widget::panel_scaled(&mut d, outer, Some(heading), scale);
         let viewport = Rect::new(
             outer.x + 1,
@@ -169,8 +165,7 @@ impl Dialog {
         let mut y = top + 10 - scroll;
         let mut body = DrawList::new();
         let name = Rect::new(x, y, inner, 24);
-        // At 2×, text_left_scaled keeps 8 px on the left and 2 px on the right.
-        if font::text_width(&self.name) * 2 + 10 <= inner {
+        if DrawList::left_text_scale(inner, &self.name) == 2 {
             body.text_left_scaled(name, &self.name, colour::TEXT, 2);
         } else {
             body.text_left_med(name, &self.name, colour::TEXT);

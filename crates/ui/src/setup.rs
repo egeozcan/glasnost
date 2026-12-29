@@ -1194,11 +1194,7 @@ impl Setup {
         let vp_x = 1 + safe.left;
         let vp_w = (w - 2 - safe.left - safe.right).max(120);
         let wide = vp_w >= 540;
-        let scale = if font::text_width(title) * 2 + 8 <= vp_w {
-            2
-        } else {
-            1
-        };
+        let scale = DrawList::left_text_scale(vp_w, title);
         let header_bottom = widget::panel_safe(&mut d, outer, safe, Some(title), scale);
         let chat_typing = room.and_then(|r| r.chat.as_ref()).is_some_and(|c| c.typing);
         let footer_h = if chat_typing {
@@ -2714,6 +2710,26 @@ mod tests {
             teams.push(s.slots[0].team);
         }
         assert_eq!(teams, [Some(1), Some(2), Some(3), Some(4), None]);
+    }
+
+    #[test]
+    fn compact_room_keeps_the_mod_name_across_title_scales() {
+        let r = rules();
+        let s = Setup::new(&r);
+        let maps = maps();
+        for title in [
+            "BROWSER ROOM / Frost and Ember",
+            "ROOM AB12CD34 / Second Wind v2",
+        ] {
+            let frame = RoomFrame {
+                title: title.into(),
+                ..RoomFrame::default()
+            };
+            for width in 320..=390 {
+                let (d, _) = s.view_framed((width, 640), &r, &maps, None, Some(&frame));
+                assert!(d.texts().contains(&title), "{title} at width {width}");
+            }
+        }
     }
 
     #[test]
