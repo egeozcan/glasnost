@@ -217,6 +217,7 @@ pub fn map_choice(hash: &str, starts: u32) -> MapChoice {
 /// A room of these rows on map `hash`.
 pub fn create(rows: &[SlotKind], hash: &str, starts: u32) -> ToRelay {
     ToRelay::Create {
+        offer: None,
         name: "Host".into(),
         build: "build-1".into(),
         rules_hash: "rules-1".into(),
@@ -233,6 +234,7 @@ pub fn create(rows: &[SlotKind], hash: &str, starts: u32) -> ToRelay {
 /// A join of room `code` with this build and map.
 pub fn join(code: &str, name: &str, build: &str, map_hash: &str) -> ToRelay {
     ToRelay::Join {
+        content: None,
         code: code.into(),
         name: name.into(),
         build: build.into(),

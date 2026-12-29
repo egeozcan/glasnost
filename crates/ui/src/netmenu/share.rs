@@ -1,0 +1,292 @@
+//! Explicit consent for sharing or accepting content, in the same keyboard,
+//! pointer and touch target system as the multiplayer form.
+use super::{
+    DrawList, NetHit, Point, Rect, SafeArea, ScrollMetrics, Targets, colour, font, widget,
+};
+
+/// Only the actions for the current stage are available.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Host decision.
+    Host,
+    /// Guest decision.
+    Offer,
+    /// Percentage received on this connection.
+    Receiving(u8),
+    /// ZIP validation and room preparation.
+    Preparing,
+}
+
+/// Everything disclosed before a transfer. ZIP and generated layout sizes are
+/// separate because a host may choose to leave out the last generated layout.
+pub struct Dialog {
+    /// Name from the manifest or generated map.
+    pub name: String,
+    /// ZIP size in bytes.
+    pub zip: u32,
+    /// Optional accepted map size in bytes.
+    pub layout: u32,
+    /// Readable list of Lua uses, empty when there are none.
+    pub scripts: String,
+    /// Current step.
+    pub stage: Stage,
+}
+
+fn file_size(bytes: u32) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", f64::from(bytes) / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", f64::from(bytes) / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+impl Dialog {
+    fn actions(&self) -> Vec<(NetHit, &'static str)> {
+        let mut actions = Vec::new();
+        match self.stage {
+            Stage::Host => {
+                if self.zip > 0 {
+                    actions.push((
+                        NetHit::Share { layout: false },
+                        if self.layout > 0 {
+                            "Share ZIP only"
+                        } else {
+                            "Share mod and host"
+                        },
+                    ));
+                }
+                if self.layout > 0 {
+                    actions.push((
+                        NetHit::Share { layout: true },
+                        if self.zip > 0 {
+                            "Share ZIP and map"
+                        } else {
+                            "Share map and host"
+                        },
+                    ));
+                }
+                actions.push((NetHit::Private, "Host without sharing"));
+            }
+            Stage::Offer => actions.push((NetHit::Accept, "Download and join")),
+            _ => {}
+        }
+        actions.push((
+            NetHit::Back,
+            if self.stage == Stage::Offer {
+                "Decline"
+            } else {
+                "Cancel"
+            },
+        ));
+        actions
+    }
+
+    /// Show only the current decision. A short viewport scrolls the complete
+    /// panel so a long name or the extra host choice cannot hide a button.
+    pub fn view(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        hover: Option<Point>,
+        scroll: i32,
+    ) -> (DrawList, Targets<NetHit>, ScrollMetrics) {
+        let mut d = DrawList::new();
+        let mut t = Targets::new();
+        d.fill(Rect::new(0, 0, size.0, size.1), colour::BACKDROP);
+        let width = (size.0 - safe.left - safe.right).clamp(1, 484);
+        let inner = (width - 36).max(1);
+        let mut actions = self.actions();
+        let (heading, copy) = match self.stage {
+            Stage::Host if self.zip > 0 => (
+                "HOST A MODDED ROOM",
+                "Share only files you can distribute. Guests receive the entire ZIP, including extra files. Without sharing, everyone needs matching local rules and only installed maps are available.",
+            ),
+            Stage::Host => (
+                "SHARE A MAP",
+                "Share the last layout you accepted in Skirmish. The generator stays on this device. Without sharing, the room uses installed maps.",
+            ),
+            Stage::Offer => (
+                "JOIN A SHARED ROOM",
+                "Only accept files from a host you trust. Your game uses them for this room and can send them to other players here. Your local selection stays unchanged.",
+            ),
+            Stage::Receiving(_) => (
+                "DOWNLOADING",
+                "Getting the room files. You can cancel without changing your local selection.",
+            ),
+            Stage::Preparing => (
+                "PREPARING ROOM",
+                "Checking the shared files against your game.",
+            ),
+        };
+        let lines = font::wrap(copy, inner * 7 / 10);
+        let details = if self.scripts.is_empty() {
+            "No Lua scripts".to_string()
+        } else {
+            format!("Lua / {}", self.scripts)
+        };
+        let mut meta = Vec::new();
+        if self.zip > 0 {
+            meta.push(format!("ZIP  {}", file_size(self.zip)))
+        }
+        if self.layout > 0 {
+            meta.push(format!("Generated map  {}", file_size(self.layout)))
+        }
+        let mut details_lines = font::wrap(&meta.join("   +   "), inner * 7 / 10);
+        details_lines.extend(font::wrap(&details, inner * 7 / 10));
+        let progress = matches!(self.stage, Stage::Receiving(_) | Stage::Preparing);
+        let height = 74
+            + 18 * (details_lines.len() + lines.len()) as i32
+            + if progress { 40 } else { 0 }
+            + 50 * actions.len() as i32;
+        let area_h = (size.1 - safe.top - safe.bottom).max(1);
+        let h = (height + 36).min(area_h);
+        let outer = Rect::new(
+            safe.left + (size.0 - safe.left - safe.right - width) / 2,
+            safe.top + (area_h - h) / 2,
+            width,
+            h,
+        );
+        let scale = if font::text_width(heading) * 2 + 12 <= width {
+            2
+        } else {
+            1
+        };
+        let top = widget::panel_scaled(&mut d, outer, Some(heading), scale);
+        let viewport = Rect::new(
+            outer.x + 1,
+            top,
+            width - 2,
+            (outer.bottom() - top - 1).max(1),
+        );
+        let metrics = ScrollMetrics {
+            viewport,
+            content_h: height,
+        };
+        let scroll = metrics.clamp(scroll);
+        let x = outer.x + 16;
+        let mut y = top + 10 - scroll;
+        let mut body = DrawList::new();
+        let name = Rect::new(x, y, inner, 24);
+        if font::text_width(&self.name) * 2 + 6 <= inner {
+            body.text_left_scaled(name, &self.name, colour::TEXT, 2);
+        } else {
+            body.text_left_med(name, &self.name, colour::TEXT);
+        }
+        y += 30;
+        for line in details_lines {
+            body.text_left_med(Rect::new(x, y, inner, 18), &line, colour::ACCENT);
+            y += 18;
+        }
+        y += 8;
+        body.fill(Rect::new(x, y, inner, 1), colour::EDGE);
+        y += 9;
+        for line in lines {
+            body.text_left_med(Rect::new(x, y, inner, 18), &line, colour::TEXT);
+            y += 18;
+        }
+        if progress {
+            let percent = match self.stage {
+                Stage::Receiving(percent) => i32::from(percent.min(100)),
+                _ => 100,
+            };
+            body.text_right_med(
+                Rect::new(x, y, inner, 18),
+                &format!("{percent}%"),
+                colour::TEXT,
+            );
+            body.fill(Rect::new(x, y + 21, inner, 6), colour::RAISED);
+            body.fill(
+                Rect::new(x, y + 21, inner * percent / 100, 6),
+                colour::ACCENT,
+            );
+            y += 40;
+        }
+        y += 10;
+        for (i, (hit, label)) in actions.drain(..).enumerate() {
+            let r = Rect::new(x, y, inner, 44);
+            let hot = hover.is_some_and(|p| viewport.contains(p) && r.contains(p));
+            let scale = if font::text_width(label) * 2 + 16 <= inner {
+                2
+            } else {
+                1
+            };
+            if i == 0 && hit != NetHit::Back {
+                widget::button_primary(&mut body, r, label, hot, true, scale);
+            } else if hit == NetHit::Back {
+                widget::button_quiet(&mut body, r, label, hot, true);
+            } else {
+                widget::button_scaled(&mut body, r, label, hot, true, scale);
+            }
+            t.push_scrolled(r, viewport, hit);
+            y += 50;
+        }
+        d.clipped(viewport, body);
+        widget::scroll_fades(&mut d, metrics, scroll);
+        if metrics.overflows() {
+            widget::scrollbar(
+                &mut d,
+                Rect::new(viewport.right() - 7, top + 2, 6, viewport.h - 4),
+                scroll,
+                viewport.h,
+                height,
+            );
+        }
+        (d, t, metrics)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_current_actions_are_tappable_inside_the_safe_area() {
+        let safe = SafeArea {
+            top: 21,
+            right: 12,
+            bottom: 32,
+            left: 12,
+        };
+        let mut d = Dialog {
+            name: "W".repeat(32),
+            zip: 64 * 1024 * 1024,
+            layout: 4 * 1024 * 1024,
+            scripts: "gameplay for all sides, AI, map designs".into(),
+            stage: Stage::Host,
+        };
+        let zip = NetHit::Share { layout: false };
+        let both = NetHit::Share { layout: true };
+        let actions = [zip, both, NetHit::Private, NetHit::Accept, NetHit::Back];
+        for (stage, expected) in [
+            (Stage::Host, vec![zip, both, NetHit::Private, NetHit::Back]),
+            (Stage::Offer, vec![NetHit::Accept, NetHit::Back]),
+            (Stage::Receiving(50), vec![NetHit::Back]),
+            (Stage::Preparing, vec![NetHit::Back]),
+        ] {
+            d.stage = stage;
+            let (_, targets, metrics) = d.view((320, 680), safe, None, 0);
+            assert!(!metrics.overflows());
+            for hit in actions {
+                let rect = targets.rect_of(&hit);
+                assert_eq!(rect.is_some(), expected.contains(&hit));
+                if let Some(r) = rect {
+                    assert!(r.x >= safe.left && r.right() <= 320 - safe.right);
+                    assert!(r.y >= safe.top && r.bottom() <= 680 - safe.bottom);
+                    assert_eq!(r.h, 44);
+                    assert_eq!(targets.hit(r.centre()), Some(hit));
+                }
+            }
+        }
+        d.stage = Stage::Host;
+        d.scripts.clear();
+        d.zip = 0;
+        let (_, targets, _) = d.view((320, 680), safe, None, 0);
+        assert!(targets.rect_of(&zip).is_none());
+        assert!(targets.rect_of(&both).is_some());
+        assert_eq!(file_size(42), "42 B");
+        assert_eq!(file_size(1536), "1.5 KiB");
+        assert_eq!(file_size(64 * 1024 * 1024), "64.0 MiB");
+    }
+}

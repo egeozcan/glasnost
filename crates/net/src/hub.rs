@@ -79,6 +79,8 @@
 //! *The relay and lobby (N2)*, *Reconnect and surrender (N5)*, *WebRTC
 //! (N7)*).
 
+mod content;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::lobby::{
@@ -368,6 +370,7 @@ impl Incoming<'_> {
 
 #[derive(Clone, Debug)]
 struct Conn {
+    fetch: Option<content::Fetch>,
     last_heard: u64,
     last_sent: u64,
     /// Since when it is in no room.
@@ -689,6 +692,7 @@ impl Hub {
         self.conns.insert(
             id,
             Conn {
+                fetch: None,
                 last_heard: now_ms,
                 last_sent: now_ms,
                 idle_since: Some(now_ms),
@@ -1286,7 +1290,18 @@ impl Hub {
     }
 
     fn on_lobby(&mut self, now_ms: u64, conn: ConnId, in_room: Option<RoomId>, msg: ToRelay) {
-        match &msg {
+        match msg {
+            ToRelay::Fetch {
+                code,
+                id,
+                offset,
+                resume,
+            } => {
+                if let Err(why) = self.fetch(now_ms, conn, &code, id, offset, resume) {
+                    self.refuse(now_ms, conn, why);
+                }
+            }
+            ToRelay::Supply { to, chunk } => self.supply(now_ms, conn, to, chunk),
             ToRelay::Create { .. } => {
                 if in_room.is_some() {
                     return self.refuse(now_ms, conn, Refusal::InRoom);
@@ -1306,14 +1321,14 @@ impl Hub {
                     Err(r) => self.refuse(now_ms, conn, r),
                 }
             }
-            ToRelay::Peek { code } => match normalise_code(code).and_then(|c| self.room(&c)) {
+            ToRelay::Peek { ref code } => match normalise_code(code).and_then(|c| self.room(&c)) {
                 Some(room) => {
                     let info = FromRelay::Info(room.info());
                     self.send_lobby(now_ms, conn, &info);
                 }
                 None => self.refuse(now_ms, conn, Refusal::NoRoom),
             },
-            ToRelay::Join { code, .. } => {
+            ToRelay::Join { ref code, .. } => {
                 if in_room.is_some() {
                     return self.refuse(now_ms, conn, Refusal::InRoom);
                 }
@@ -1339,7 +1354,7 @@ impl Hub {
                 }
                 self.leave_room(now_ms, conn, id);
             }
-            ToRelay::Edit(edit) => {
+            ToRelay::Edit(ref edit) => {
                 let Some(id) = in_room else {
                     return self.refuse(now_ms, conn, Refusal::NotInRoom);
                 };
@@ -1354,12 +1369,12 @@ impl Hub {
                     return self.refuse(now_ms, conn, Refusal::NotInRoom);
                 };
                 let e = self.rooms.get_mut(&id).expect("the room exists");
-                match e.room.set_ready(conn, *ready, map_hash) {
+                match e.room.set_ready(conn, ready, &map_hash) {
                     Ok(()) => self.broadcast(now_ms, id),
                     Err(r) => self.refuse(now_ms, conn, r),
                 }
             }
-            ToRelay::Chat { text } => self.on_chat(now_ms, conn, in_room, text),
+            ToRelay::Chat { text } => self.on_chat(now_ms, conn, in_room, &text),
             ToRelay::Start => {
                 let Some(id) = in_room else {
                     return self.refuse(now_ms, conn, Refusal::NotInRoom);
@@ -1377,6 +1392,7 @@ impl Hub {
                 }
             }
             ToRelay::Rejoin {
+                content,
                 code,
                 slot,
                 ticket,
@@ -1386,12 +1402,15 @@ impl Hub {
                 if in_room.is_some() {
                     return self.refuse(now_ms, conn, Refusal::InRoom);
                 }
-                let Some(id) = self.typed_room(code) else {
+                let Some(id) = self.typed_room(&code) else {
                     return self.refuse(now_ms, conn, Refusal::NoRoom);
                 };
-                self.rejoin(now_ms, conn, id, *slot, ticket, build, rules_hash);
+                if content != self.rooms[&id].room.offer().map(|o| o.id) {
+                    return self.refuse(now_ms, conn, Refusal::Mismatch(Field::Content));
+                }
+                self.rejoin(now_ms, conn, id, slot, &ticket, &build, &rules_hash);
             }
-            ToRelay::Snapshot(part) => self.on_snapshot(now_ms, conn, in_room, part),
+            ToRelay::Snapshot(part) => self.on_snapshot(now_ms, conn, in_room, &part),
             ToRelay::CaughtUp => {
                 let Some(g) = in_room
                     .and_then(|id| self.rooms.get_mut(&id))
@@ -1414,10 +1433,8 @@ impl Hub {
                 to,
                 attempt,
                 signal,
-            } => self.on_signal(now_ms, conn, in_room, *to, *attempt, signal),
-            ToRelay::Ping { stamp } => {
-                self.send_lobby(now_ms, conn, &FromRelay::Pong { stamp: *stamp })
-            }
+            } => self.on_signal(now_ms, conn, in_room, to, attempt, &signal),
+            ToRelay::Ping { stamp } => self.send_lobby(now_ms, conn, &FromRelay::Pong { stamp }),
         }
     }
 
@@ -1673,6 +1690,7 @@ impl Hub {
 
     fn enter(&mut self, conn: ConnId, room: RoomId) {
         if let Some(c) = self.conns.get_mut(&conn) {
+            c.fetch = None;
             c.room = Some(room);
             c.idle_since = None;
         }
@@ -1738,6 +1756,7 @@ impl Hub {
     /// The clock at `now_ms`: closes the silent and idle connections and
     /// sends keepalives. Call it a few times a second.
     pub fn tick(&mut self, now_ms: u64) {
+        self.expire_fetches(now_ms);
         let mut silent = Vec::new();
         let mut idle = Vec::new();
         let mut keep = Vec::new();
@@ -1832,6 +1851,7 @@ mod tests {
             s.colour = Some(i as u8);
         }
         let create = lobby::wire::encode(&ToRelay::Create {
+            offer: None,
             name: "Host".into(),
             build: "b1".into(),
             rules_hash: "r1".into(),
@@ -1867,6 +1887,7 @@ mod tests {
         for i in 1..persons {
             let c = h.connect(0).unwrap();
             let j = lobby::wire::encode(&ToRelay::Join {
+                content: None,
                 code: code.clone(),
                 name: format!("P{i}"),
                 build: "b1".into(),

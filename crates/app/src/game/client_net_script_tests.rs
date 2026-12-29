@@ -22,6 +22,9 @@ use glasnost_net::wire::{self as game_wire, Body, Envelope, RELAY};
 use glasnost_ui::netmenu::NetHit;
 use glasnost_ui::setup::Setup;
 
+#[path = "client_offer_tests.rs"]
+mod offers;
+
 /// The relay address the scripted clients name.
 const SCRIPTED: &str = "ws://scripted/";
 
@@ -219,6 +222,7 @@ fn ready_room(persons: &[&str]) -> (Room, MemberId) {
     let rules = install().setup;
     let rules_hash = fixture::rules().hash.clone();
     let create = ToRelay::Create {
+        offer: None,
         name: persons[0].into(),
         build: BUILD.into(),
         rules_hash: rules_hash.clone(),
@@ -255,6 +259,7 @@ fn ready_room(persons: &[&str]) -> (Room, MemberId) {
     }
     for (k, name) in persons.iter().enumerate().skip(1) {
         let join = ToRelay::Join {
+            content: None,
             code: CODE.into(),
             name: (*name).into(),
             build: BUILD.into(),
@@ -341,6 +346,7 @@ fn a_game_put_in_place_has_no_surrender_pending() {
 /// The game a client could rejoin: slot `slot` of the scripted room.
 fn rejoin_entry(slot: u8) -> Rejoin {
     Rejoin {
+        content: None,
         relay: SCRIPTED.into(),
         code: CODE.into(),
         slot,
@@ -978,6 +984,7 @@ fn the_pump_runs_while_a_native_start_waits_for_io() {
         );
     }
     let mut begin = begins(&["Ann"], 5).remove(0);
+    begin.map.starts = c.install.as_ref().unwrap().maps[0].1.starts;
     begin
         .map
         .hash

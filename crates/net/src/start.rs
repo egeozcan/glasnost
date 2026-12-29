@@ -90,8 +90,8 @@ pub struct StartInfo {
     /// The map's content hash (`game::session::content_hash` in the
     /// client).
     pub map_hash: String,
-    /// SHA-256 of the saved setup and, for a Lua computer slot, the
-    /// identity of the bundled program every peer will run.
+    /// SHA-256 of the saved setup and relevant program identities. A
+    /// shared room also binds the agreed ZIP and layout in this field.
     pub setup_hash: String,
     /// The game seed (the setup's).
     pub seed: u32,
@@ -110,6 +110,8 @@ pub enum Field {
     Build,
     /// The rules hash.
     RulesHash,
+    /// The shared ZIP or generated layout.
+    Content,
     /// The map hash.
     MapHash,
     /// The game seed.
@@ -132,6 +134,7 @@ impl Field {
             Field::Protocol => "protocol version",
             Field::Build => "build",
             Field::RulesHash => "rules hash",
+            Field::Content => "shared mod or layout",
             Field::MapHash => "map hash",
             Field::Seed => "seed",
             Field::Slots => "slot table",
@@ -224,6 +227,36 @@ impl StartInfo {
             slots,
             params: params.sane(),
         }
+    }
+
+    /// The handshake for a loaded game. An accepted room binds the exact
+    /// content and the actual replay identity (including any Lua opponent,
+    /// its map summary and the ordered gameplay programs and subscriptions).
+    /// Ordinary games keep their existing setup fingerprint.
+    pub fn for_game(
+        build: &str,
+        game: &glasnost_ai::game::Game,
+        map_hash: &str,
+        params: Params,
+        content: Option<crate::lobby::content::ContentId>,
+    ) -> Self {
+        let replay = game.replay();
+        let mut info = Self::new(
+            build,
+            &game.world.rules().hash,
+            map_hash,
+            &replay.setup,
+            params,
+        );
+        if let Some(id) = content {
+            let mut hash = Sha256::new();
+            hash.update(b"glasnost shared setup v1");
+            hash.update(id);
+            hash.update(postcard::to_allocvec(&replay.setup).expect("a setup serializes"));
+            hash.update(&replay.rules_hash);
+            info.setup_hash = crate::sim::hex(&hash.finalize().into());
+        }
+        info
     }
 
     /// The first field in which `other` differs from these values, in the

@@ -1,0 +1,383 @@
+//! Two full clients and a real relay. Exercise the same package and job
+//! paths as the desktop menus, with a tiny synthetic install.
+
+use super::super::generation_tests::{files_with_rules, finish, press};
+use super::*;
+use crate::game::mod_package::tests::{tiny, zip};
+use crate::game::session::content_hash;
+
+#[path = "client_room_demo_tests.rs"]
+mod demos;
+
+fn player(relay: &Relay, name: &str, package: Option<&[u8]>) -> Client {
+    let mut c = Client::new();
+    c.direct = None;
+    c.cpu_map = false;
+    c.resize((960, 600));
+    // spec: S-0009, S-0412. A base vehicle keeps every seat in play.
+    c.mount(files_with_rules(
+        "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nOwner=East,West\nStrength=50\nCost=100\n[MultiplayerDialogSettings]\nBases=yes\n",
+    ));
+    c.startup_mod = package.map(|z| Arc::new(ModPackage::parse(z).unwrap()));
+    finish(&mut c);
+    assert_eq!(c.active_mod().is_some(), package.is_some(), "{}", c.status);
+    c.netform.relay = format!("ws://{}/", relay.addr);
+    c.netform.name = name.into();
+    c
+}
+
+fn example() -> Vec<u8> {
+    let mut extra = vec![0; 320_000];
+    Fake(321).fill(&mut extra);
+    let z = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"High Water","ai":"bot.lua",
+            "maps":[{"name":"Lagoon","file":"a.map"}],
+            "rules":["patch.jsonc"],
+            "scripts":[{"file":"effect.lua","events":["start"],"units":true},
+                       {"file":"check.lua","every":1,"units":true}]}"#,
+        ),
+        (
+            "patch.jsonc",
+            br#"{"schema":1,"mode":"patch","sim":{"weapons":{"Flare":{"$new":true,"damage":47}}}}"#,
+        ),
+        ("bot.lua", b"memory.decisions = (memory.decisions or 0) + 1"),
+        ("effect.lua", b"unit.set_health(game.units[1], 40)"),
+        (
+            "check.lua",
+            b"if game.units[1].health ~= 40 then missing() end",
+        ),
+        ("a.map", tiny().text().as_bytes()),
+        ("extra.bin", &extra),
+    ]);
+    assert!(z.len() > glasnost_net::lobby::content::WINDOW_BYTES as usize);
+    z
+}
+
+fn generate(c: &mut Client) -> String {
+    c.menu_press(MenuHit::Skirmish);
+    c.setup_press(SetupHit::OpenMaps);
+    press(c, GenHit::Open);
+    press(c, GenHit::Use);
+    let hash = content_hash(&c.generation.selected.as_ref().expect("map").bytes);
+    c.setup_press(SetupHit::Back);
+    hash
+}
+
+fn host(c: &mut Client, clock: &Clock, layout: bool) {
+    press_menu(c, MenuHit::Multiplayer);
+    press_net(c, NetHit::Host);
+    assert!(!c.networked());
+    press_net(c, NetHit::Share { layout });
+    assert!(c.networked(), "{:?}", c.net_status);
+    pump(clock, &mut [c], "the shared room", |c| {
+        c[0].room_code().is_some()
+    });
+}
+
+fn ask(a: &mut Client, b: &mut Client, clock: &Clock) {
+    if b.shell.screen == Screen::Menu {
+        press_menu(b, MenuHit::Multiplayer);
+    }
+    b.netform.code = a.room_code().unwrap().to_owned();
+    press_net(b, NetHit::Join);
+    pump(clock, &mut [a, b], "the offer", |c| {
+        assert!(c[1].networked(), "{:?}", c[1].net_status);
+        c[1].sharing_stage().is_some()
+    });
+    let _ = b.frame();
+    assert!(b.net_targets.rect_of(&NetHit::Accept).is_some());
+    assert_eq!(a.room().unwrap().members.len(), 1);
+}
+
+fn accept(a: &mut Client, b: &mut Client, clock: &Clock) {
+    press_net(b, NetHit::Accept);
+    pump(clock, &mut [a, b], "a verified guest", |c| {
+        assert!(c[1].networked(), "{:?}", c[1].net_status);
+        c.iter()
+            .all(|c| c.room().is_some_and(|r| r.members.len() == 2))
+    });
+    assert!(a.room().unwrap().content.is_some());
+    assert_eq!(a.room().unwrap().content, b.room().unwrap().content);
+}
+
+fn begin(a: &mut Client, b: &mut Client, clock: &Clock) {
+    press_room(b, SetupHit::Start_);
+    pump(clock, &mut [a, b], "ready", |c| {
+        let r = c[0].room().unwrap();
+        r.members.iter().all(|m| m.ready || m.id == r.host)
+    });
+    press_room(a, SetupHit::Start_);
+    pump(clock, &mut [a, b], "lockstep", |c| {
+        for p in c {
+            assert!(p.networked(), "{:?} {}", p.net_status, p.status);
+        }
+        c.iter()
+            .all(|p| p.lockstep().is_some_and(|ls| ls.phase() == Phase::Running))
+    });
+}
+
+fn agree(a: &mut Client, b: &mut Client, clock: &Clock, after: i32) {
+    let mut states = [BTreeMap::new(), BTreeMap::new()];
+    pump_seen(
+        clock,
+        &mut [a, b],
+        "matching scripted games",
+        |k, c| {
+            assert!(
+                c.networked() && c.net_desync().is_none(),
+                "{:?} {:?}",
+                c.net_banner(),
+                c.net_status
+            );
+            let g = &c.session.as_ref().unwrap().play.game;
+            assert_eq!(g.lua_faults().count(), 0);
+            assert_eq!(g.gameplay_faults().count(), 0);
+            if g.world.tick >= after {
+                states[k]
+                    .entry(g.world.tick)
+                    .or_insert_with(|| g.state_hash());
+            }
+        },
+        |cs| cs.iter().all(|c| tick_of(c) >= after + 12),
+    );
+    let mut n = 0;
+    for (tick, hash) in &states[0] {
+        if let Some(other) = states[1].get(tick) {
+            assert_eq!(hash, other, "tick {tick}");
+            n += 1;
+        }
+    }
+    assert!(n > 0);
+}
+
+#[test]
+fn a_new_guest_plays_the_generated_layout_with_mod_ai_and_gameplay_then_serves_a_cold_host() {
+    let (_rt, relay) = relay(310);
+    let clock = Clock::new();
+    let mut a = player(&relay, "Ann", Some(&example()));
+    let mut b = player(&relay, "Bea", None);
+    let layout = generate(&mut a);
+    host(&mut a, &clock, true);
+    assert_eq!(a.room().unwrap().map.hash, layout);
+    ask(&mut a, &mut b, &clock);
+    let text = b.frame().0.texts().join(" ");
+    assert!(
+        text.contains("High Water")
+            && text.contains("gameplay")
+            && text.contains("AI")
+            && text.contains("Generated map"),
+        "{text}"
+    );
+    accept(&mut a, &mut b, &clock);
+    assert!(b.active_mod().is_none() && b.generation.selected.is_none());
+    a.room_press(SetupHit::Kind(2, -1));
+    pump(&clock, &mut [&mut a, &mut b], "computer", |c| {
+        c[1].room().unwrap().setup.slots[2].kind == SlotKind::Ai
+    });
+    a.room_press(SetupHit::Script(2, -1));
+    pump(&clock, &mut [&mut a, &mut b], "Lua", |c| {
+        c.iter()
+            .all(|p| p.room().unwrap().setup.slots[2].ai.script == glasnost_ai::lua::ID)
+    });
+    for c in [&mut a, &mut b] {
+        let text = c.frame().0.texts().join(" ");
+        assert!(
+            text.contains("Mod Lua") && text.contains("High Water"),
+            "{text}"
+        );
+    }
+    begin(&mut a, &mut b, &clock);
+    for p in [&a, &b] {
+        let s = p.session.as_ref().unwrap();
+        assert_eq!(s.map_id, layout);
+        let g = &s.play.game;
+        assert_eq!(g.world.rules().weapons["Flare"].damage, Some(47));
+        assert!(g.replay().rules_hash.contains(":lua:"));
+        assert_eq!(g.gameplay_script_count(), 2);
+    }
+    agree(&mut a, &mut b, &clock, 10);
+    let kept = a.settings.rejoin.clone().unwrap();
+    assert!(kept.content.is_some());
+    drop(a);
+    pump(&clock, &mut [&mut b], "disconnect", |c| {
+        notice(c[0], |s| s.starts_with("Ann left the game"))
+    });
+    let mut a = player(&relay, "Ann", None);
+    a.settings.rejoin = Some(kept);
+    press_menu(&mut a, MenuHit::Multiplayer);
+    press_net(&mut a, NetHit::Reconnect);
+    pump(&clock, &mut [&mut a, &mut b], "reconnected host", |c| {
+        assert!(c[0].networked(), "{:?} {}", c[0].net_status, c[0].status);
+        notice(c[0], |s| s == "You are back in the game.")
+    });
+    assert_eq!(
+        a.session
+            .as_ref()
+            .unwrap()
+            .play
+            .game
+            .gameplay_script_count(),
+        2
+    );
+    let after = tick_of(&a) + 5;
+    agree(&mut a, &mut b, &clock, after);
+    assert!(a.active_mod().is_none());
+}
+
+#[test]
+fn decline_cancel_leave_and_host_succession_do_not_replace_local_content() {
+    let (_rt, relay) = relay(311);
+    let clock = Clock::new();
+    let mut a = player(&relay, "Ann", Some(&example()));
+    let mut b = player(
+        &relay,
+        "Bea",
+        Some(&zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Local","ai":"private.lua"}"#,
+            ),
+            ("private.lua", b"missing()"),
+        ])),
+    );
+    let local = b.package.clone().unwrap();
+    let before = b.install.as_ref().unwrap().rules_hash.clone();
+    let prior = generate(&mut b);
+    let unchanged = |b: &Client| {
+        assert!(Arc::ptr_eq(&local, b.package.as_ref().unwrap()));
+        assert_eq!(b.install.as_ref().unwrap().rules_hash, before);
+        assert_eq!(
+            content_hash(&b.generation.selected.as_ref().unwrap().bytes),
+            prior
+        );
+    };
+    host(&mut a, &clock, false);
+    assert!(a.room().unwrap().map.label.contains("Lagoon"));
+    ask(&mut a, &mut b, &clock);
+    press_net(&mut b, NetHit::Back);
+    unchanged(&b);
+    ask(&mut a, &mut b, &clock);
+    press_net(&mut b, NetHit::Accept);
+    press_net(&mut b, NetHit::Back);
+    unchanged(&b);
+    ask(&mut a, &mut b, &clock);
+    accept(&mut a, &mut b, &clock);
+    unchanged(&b);
+    press_room(&mut b, SetupHit::Back);
+    unchanged(&b);
+    pump(&clock, &mut [&mut a], "open seat", |c| {
+        c[0].room().unwrap().members.len() == 1
+    });
+    ask(&mut a, &mut b, &clock);
+    accept(&mut a, &mut b, &clock);
+    a.room_press(SetupHit::Back);
+    pump(&clock, &mut [&mut b], "promotion", |c| {
+        let r = c[0].room().unwrap();
+        r.host == r.you
+    });
+    let mut c = player(&relay, "Cal", None);
+    ask(&mut b, &mut c, &clock);
+    accept(&mut b, &mut c, &clock);
+    begin(&mut b, &mut c, &clock);
+    assert_eq!(
+        b.session
+            .as_ref()
+            .unwrap()
+            .play
+            .game
+            .gameplay_script_count(),
+        2
+    );
+    agree(&mut b, &mut c, &clock, 5);
+    unchanged(&b);
+
+    // Return on the same client. Its local ZIP and last generated map
+    // are different from the room files it just served as promoted host.
+    b.net.as_mut().unwrap().close();
+    pump(&clock, &mut [&mut b, &mut c], "lost host", |cs| {
+        !cs[0].networked() && notice(cs[1], |s| s.starts_with("Bea left the game"))
+    });
+    unchanged(&b);
+    assert!(b.rejoin_content.is_some());
+    press_net(&mut b, NetHit::Reconnect);
+    pump(&clock, &mut [&mut b, &mut c], "warm reconnect", |cs| {
+        assert!(cs[0].networked(), "{:?}", cs[0].net_status);
+        assert!(!matches!(
+            cs[0].sharing_stage(),
+            Some(glasnost_ui::netmenu::share::Stage::Receiving(_))
+        ));
+        notice(cs[0], |s| s == "You are back in the game.")
+    });
+    let after = tick_of(&b) + 5;
+    agree(&mut b, &mut c, &clock, after);
+    b.session_event(SessionEvent::Leave);
+    assert!(b.rejoin_content.is_none() && b.settings.rejoin.is_none());
+    assert!(b.idle_menu());
+    unchanged(&b);
+}
+
+#[test]
+fn share_just_a_finished_layout_and_leave_without_changing_the_map_list() {
+    let (_rt, relay) = relay(312);
+    let clock = Clock::new();
+    let mut a = player(&relay, "Ann", None);
+    let mut b = player(&relay, "Bea", None);
+    let layout = generate(&mut a);
+    host(&mut a, &clock, true);
+    ask(&mut a, &mut b, &clock);
+    let shown = b.frame().0.texts().join(" ");
+    assert!(
+        shown.contains("No Lua scripts") && !shown.contains("ZIP"),
+        "{shown}"
+    );
+    // The host can still edit the lobby while a guest reviews the offer.
+    // The subsequent Join must use the latest map, not the initial preview.
+    let installed = a.install.as_ref().unwrap().map_hashes[0].clone();
+    a.room_press(SetupHit::Map(1));
+    pump(&clock, &mut [&mut a], "the installed map", |c| {
+        c[0].room().unwrap().map.hash == installed
+    });
+    accept(&mut a, &mut b, &clock);
+    assert_eq!(b.room().unwrap().map.hash, installed);
+    a.room_press(SetupHit::Map(-1));
+    pump(&clock, &mut [&mut a, &mut b], "the generated map", |c| {
+        c.iter().all(|p| p.room().unwrap().map.hash == layout)
+    });
+    assert_eq!(b.map_list.entries().len(), 1);
+    begin(&mut a, &mut b, &clock);
+    assert_eq!(b.session.as_ref().unwrap().map_id, layout);
+    agree(&mut a, &mut b, &clock, 5);
+    b.session_event(SessionEvent::Leave);
+    assert!(b.generation.selected.is_none() && b.vfs.is_some());
+    assert_eq!(b.map_list.entries().len(), 1);
+}
+
+#[test]
+fn map_arrows_step_past_a_duplicate_layout_in_both_directions() {
+    let (_rt, relay) = relay(313);
+    let clock = Clock::new();
+    let mut second = tiny();
+    second.preview = Some(vec![122; 12]);
+    let z = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Tide","maps":[
+            {"name":"North","file":"a.map"},
+            {"name":"Copy","file":"b.map"},
+            {"name":"South","file":"c.map"}]}"#,
+        ),
+        ("a.map", tiny().text().as_bytes()),
+        ("b.map", tiny().text().as_bytes()),
+        ("c.map", second.text().as_bytes()),
+    ]);
+    let mut a = player(&relay, "Ann", Some(&z));
+    host(&mut a, &clock, false);
+    for (step, map) in [(1, "Mod South"), (-1, "Mod North")] {
+        a.room_press(SetupHit::Map(step));
+        pump(&clock, &mut [&mut a], "a distinct layout", |c| {
+            c[0].room().unwrap().map.label == map
+        });
+    }
+}

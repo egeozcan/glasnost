@@ -50,6 +50,7 @@ fn first_setup() -> Setup {
 
 fn create() -> ToRelay {
     ToRelay::Create {
+        offer: None,
         name: "Host".into(),
         build: "build-1".into(),
         rules_hash: "rules-1".into(),
@@ -61,6 +62,7 @@ fn create() -> ToRelay {
 
 fn join(name: &str) -> ToRelay {
     ToRelay::Join {
+        content: None,
         code: "CODE0000".into(),
         name: name.into(),
         build: "build-1".into(),
@@ -108,6 +110,7 @@ fn a_join_with_another_build_rules_or_map_is_refused_naming_the_field() {
         (
             Field::Build,
             ToRelay::Join {
+                content: None,
                 code: "CODE0000".into(),
                 name: "B".into(),
                 build: "build-2".into(),
@@ -118,6 +121,7 @@ fn a_join_with_another_build_rules_or_map_is_refused_naming_the_field() {
         (
             Field::RulesHash,
             ToRelay::Join {
+                content: None,
                 code: "CODE0000".into(),
                 name: "B".into(),
                 build: "build-1".into(),
@@ -128,6 +132,7 @@ fn a_join_with_another_build_rules_or_map_is_refused_naming_the_field() {
         (
             Field::MapHash,
             ToRelay::Join {
+                content: None,
                 code: "CODE0000".into(),
                 name: "B".into(),
                 build: "build-1".into(),
@@ -533,6 +538,7 @@ fn a_create_with_a_bad_setup_is_refused() {
             "CODE0000".into(),
             HOST,
             &ToRelay::Create {
+                offer: None,
                 name: "Host".into(),
                 build: "build-1".into(),
                 rules_hash: "rules-1".into(),
@@ -573,6 +579,7 @@ fn a_create_with_a_bad_setup_is_refused() {
         "CODE0000".into(),
         HOST,
         &ToRelay::Create {
+            offer: None,
             name: "Host".into(),
             build: "build-1".into(),
             rules_hash: "rules-1".into(),
@@ -701,6 +708,9 @@ fn begin_checks_the_game_setup_built_from_it() {
     let info = begin.start_info(&g).expect("the room's slots and seed");
     assert_eq!(info.map_hash, "m4");
     assert_eq!(info.slots, begin.slots);
+    let mut shared = begin;
+    shared.content = Some([7; 32]);
+    assert_eq!(shared.start_info(&g), Err(Field::Content));
 }
 
 #[test]

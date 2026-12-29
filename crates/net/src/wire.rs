@@ -68,9 +68,10 @@ pub const MAGIC: [u8; 2] = *b"GN";
 /// carries its order's place. Version 13 (#449): a setup row and the
 /// choices edit carry a computer row's AI script and difficulty. Version
 /// 14 (#490): a snapshot part carries the number of the relay's ask to
-/// serve, which the relay sends in `FromRelay::Serving`.
+/// serve, which the relay sends in `FromRelay::Serving`. Version 15 adds
+/// room content offers, explicit download requests and pinned rejoin content.
 // nocite: our own netcode
-pub const WIRE_VERSION: u8 = 14;
+pub const WIRE_VERSION: u8 = 15;
 
 /// The sender byte of the relay's own messages. No slot table has this many
 /// slots (a game has at most eight players), so no peer has this slot.

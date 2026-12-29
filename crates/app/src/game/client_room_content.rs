@@ -1,0 +1,746 @@
+//! An accepted offer lives on one connection. It never replaces the menu's
+//! install, selected package, standalone rules, or generator state. A relay
+//! ticket can pin the same bytes across a reconnect.
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use glasnost_net::lobby::content::{CHUNK_BYTES, Chunk, ContentId, Offer, Scripts, WINDOW_BYTES};
+use glasnost_net::lobby::{MapChoice, MemberId, RoomInfo, ToRelay};
+use glasnost_ui::netmenu::{
+    NetHit,
+    share::{Dialog, Stage},
+};
+use glasnost_ui::setup::{MAX_SLOTS, SetupRules};
+use glasnost_ui::shell::Screen;
+
+use super::{Client, Intent, Job, Net};
+use crate::game::client::ModChoice;
+use crate::game::install::{self, Install, LocalMap};
+use crate::game::mod_package::{self, ModPackage};
+use crate::game::session::{MapSource, content_hash};
+
+const CHANGED: &str = "The shared mod or map changed. Join again.";
+const INTERRUPTED: &str = "The download stopped. Check the connection and join again.";
+
+fn scripts(p: &ModPackage) -> Scripts {
+    Scripts {
+        ai: p.ai.is_some(),
+        gameplay: !p.scripts.is_empty(),
+        generators: !p.generators.is_empty(),
+    }
+}
+
+/// Immutable files approved for one room. No references to the local game folder.
+pub(in crate::game::client) struct Shared {
+    pub(super) offer: Offer,
+    pub(super) package: Option<Arc<ModPackage>>,
+    generated: Option<Arc<LocalMap>>,
+    maps: Vec<MapChoice>,
+}
+
+impl Shared {
+    fn new(
+        offer: Offer,
+        package: Option<Arc<ModPackage>>,
+        generated: Option<Arc<LocalMap>>,
+    ) -> Result<Arc<Self>, String> {
+        if package.is_some() != (offer.zip_len > 0)
+            || generated.is_some() != (offer.layout_len > 0)
+            || package
+                .as_ref()
+                .is_some_and(|p| p.name() != offer.name || scripts(p) != offer.scripts)
+        {
+            return Err("The received mod does not match its description.".into());
+        }
+        let maps = package
+            .iter()
+            .flat_map(|p| p.maps.iter())
+            .chain(generated.as_deref())
+            .map(|m| MapChoice {
+                hash: content_hash(&m.bytes),
+                label: m.entry.label.clone(),
+                starts: m.entry.starts,
+            })
+            .collect();
+        Ok(Arc::new(Self {
+            offer,
+            package,
+            generated,
+            maps,
+        }))
+    }
+
+    pub(super) fn initial_map(&self) -> Option<MapChoice> {
+        if self.generated.is_some() {
+            self.maps.last()
+        } else {
+            self.maps.first()
+        }
+        .cloned()
+    }
+
+    fn source(&self, index: usize) -> Option<MapSource> {
+        let maps = self.package.as_ref().map_or(&[][..], |p| &p.maps[..]);
+        let m = if index == maps.len() {
+            self.generated.as_deref()?
+        } else {
+            maps.get(index)?
+        };
+        Some(MapSource::Generated(m.bytes.clone()))
+    }
+
+    fn chunk(&self, offset: u32) -> Chunk {
+        let start = offset as usize;
+        let end = (offset + CHUNK_BYTES).min(self.offer.size()) as usize;
+        let mut bytes = Vec::with_capacity(end - start);
+        let boundary = self.offer.zip_len as usize;
+        if let Some(p) = &self.package {
+            bytes.extend_from_slice(&p.archive[start.min(boundary)..end.min(boundary)]);
+        }
+        if let Some(m) = &self.generated {
+            bytes.extend_from_slice(
+                &m.bytes[start.saturating_sub(boundary)..end.saturating_sub(boundary)],
+            );
+        }
+        Chunk {
+            id: self.offer.id,
+            offset,
+            bytes,
+        }
+    }
+}
+
+struct Download {
+    code: String,
+    offer: Offer,
+    bytes: Vec<u8>,
+    end: u32,
+    progress: u64,
+}
+
+impl Download {
+    fn request(&mut self, intent: &Intent) -> ToRelay {
+        let offset = self.bytes.len() as u32;
+        self.end = self.offer.window_end(offset);
+        let resume = match intent {
+            Intent::Rejoin(r) => Some((r.slot, r.ticket)),
+            _ => None,
+        };
+        ToRelay::Fetch {
+            code: self.code.clone(),
+            id: self.offer.id,
+            offset,
+            resume,
+        }
+    }
+
+    fn add(&mut self, chunk: Chunk, now: u64) -> Result<(), String> {
+        if !chunk.fits(&self.offer.id, self.bytes.len() as u32, self.end) {
+            return Err("Received an invalid part of the shared mod or map.".into());
+        }
+        self.bytes.extend_from_slice(&chunk.bytes);
+        self.progress = now;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Initial,
+    Consent {
+        code: String,
+        offer: Offer,
+    },
+    Receiving(Download),
+    Preparing {
+        code: String,
+        offer: Offer,
+        layout: Option<Arc<LocalMap>>,
+        ticket: Arc<()>,
+    },
+    Refreshing {
+        code: String,
+        since: u64,
+    },
+    Sent {
+        code: String,
+        since: u64,
+    },
+}
+
+struct Window {
+    to: MemberId,
+    offset: u32,
+    end: u32,
+}
+
+struct Rules {
+    setup: SetupRules,
+    blind: SetupRules,
+    hash: String,
+}
+
+#[derive(Default)]
+pub(super) struct Sharing {
+    phase: Phase,
+    pub(super) active: Option<Arc<Shared>>,
+    rules: Option<Box<Rules>>,
+    windows: VecDeque<Window>,
+    last_window: Option<u64>,
+}
+
+impl Sharing {
+    pub(super) fn id(&self) -> Option<ContentId> {
+        self.active.as_ref().map(|s| s.offer.id)
+    }
+
+    /// Only a host and an ordinary direct rejoin can start without a
+    /// preview. A pinned rejoin must finish verifying the original offer.
+    pub(super) fn matches(
+        &self,
+        intent: &Intent,
+        id: Option<ContentId>,
+        room: Option<&str>,
+    ) -> bool {
+        if self.id() != id {
+            return false;
+        }
+        match (&self.phase, intent) {
+            (Phase::Initial, Intent::Host | Intent::Browser(super::BrowserRole::Host)) => true,
+            (Phase::Initial, Intent::Rejoin(r)) => room.is_none() && r.content.is_none(),
+            (Phase::Sent { code, .. }, Intent::Rejoin(r)) => {
+                room.is_none() && r.code == *code && r.content == id
+            }
+            (Phase::Sent { code, .. }, _) => room.is_none_or(|name| name == code),
+            _ => false,
+        }
+    }
+
+    pub(super) fn package(&self) -> Option<&ModPackage> {
+        self.active.as_ref()?.package.as_deref()
+    }
+
+    pub(super) fn rules<'a>(&'a self, install: &'a Install) -> &'a SetupRules {
+        self.rules.as_ref().map_or(&install.setup, |r| &r.setup)
+    }
+
+    pub(super) fn shown<'a>(&'a self, fallback: &'a SetupRules, blind: bool) -> &'a SetupRules {
+        self.rules
+            .as_ref()
+            .map_or(fallback, |r| if blind { &r.blind } else { &r.setup })
+    }
+
+    pub(super) fn hash<'a>(&'a self, install: &'a Install) -> &'a str {
+        self.rules.as_ref().map_or(&install.rules_hash, |r| &r.hash)
+    }
+
+    fn extras(&self) -> &[MapChoice] {
+        self.active.as_ref().map_or(&[], |s| s.maps.as_slice())
+    }
+
+    pub(super) fn index(&self, i: &Install, hash: &str) -> Option<usize> {
+        // Prefer the immutable bytes if the same map is installed as well.
+        self.extras()
+            .iter()
+            .position(|m| m.hash == hash)
+            .map(|extra| i.maps.len() + extra)
+            .or_else(|| i.map_hashes.iter().position(|h| h == hash))
+    }
+
+    /// The room identifies maps by content. Skip aliases so selecting one
+    /// cannot keep moving the cursor back to the same entry indefinitely.
+    pub(super) fn next_map(&self, i: &Install, at: Option<usize>, step: i32) -> Option<MapChoice> {
+        let n = (i.maps.len() + self.extras().len()) as i32;
+        let first = at.map_or(0, |index| index as i32 + step);
+        (0..n).find_map(|k| {
+            let j = (first + k * step.signum()).rem_euclid(n) as usize;
+            let map = self.choice(i, j)?;
+            (self.index(i, &map.hash) == Some(j)).then_some(map)
+        })
+    }
+
+    pub(super) fn choice(&self, i: &Install, index: usize) -> Option<MapChoice> {
+        if let Some((_, entry)) = i.maps.get(index) {
+            Some(MapChoice {
+                hash: i.map_hashes.get(index)?.clone(),
+                label: entry.label.clone(),
+                starts: entry.starts,
+            })
+        } else {
+            self.extras().get(index - i.maps.len()).cloned()
+        }
+    }
+
+    pub(super) fn source(&self, i: &Install, index: usize) -> Option<MapSource> {
+        if let Some((listing, _)) = i.maps.get(index) {
+            Some(listing.file.into())
+        } else {
+            self.active.as_ref()?.source(index - i.maps.len())
+        }
+    }
+
+    pub(super) fn preparing(&self) -> bool {
+        matches!(self.phase, Phase::Preparing { .. })
+    }
+
+    pub(super) fn requested(&mut self, to: MemberId, id: ContentId, offset: u32) {
+        let Some(s) = &self.active else { return };
+        if s.offer.id != id
+            || offset >= s.offer.size()
+            || !offset.is_multiple_of(WINDOW_BYTES)
+            || self.windows.len() >= MAX_SLOTS
+            || self.windows.iter().any(|w| w.to == to)
+        {
+            return;
+        }
+        self.windows.push_back(Window {
+            to,
+            offset,
+            end: s.offer.window_end(offset),
+        });
+    }
+}
+
+impl Net {
+    /// At most one four-message window per 40 ms, across all guests. Leave
+    /// space in the hub's rate limit for frames and other room messages.
+    pub(super) fn pump_content(&mut self, now: u64) -> Result<(), String> {
+        let waiting = match &self.sharing.phase {
+            Phase::Receiving(d) => Some(d.progress),
+            Phase::Refreshing { since, .. } => Some(*since),
+            Phase::Sent { since, .. }
+                if self.sharing.active.is_some() && self.room.is_none() && self.begin.is_none() =>
+            {
+                Some(*since)
+            }
+            _ => None,
+        };
+        if waiting.is_some_and(|t| now.saturating_sub(t) >= 30_000) {
+            return Err(INTERRUPTED.into());
+        }
+        if self
+            .sharing
+            .last_window
+            .is_some_and(|t| now.saturating_sub(t) < 40)
+        {
+            return Ok(());
+        }
+        if let Some(mut w) = self.sharing.windows.pop_front()
+            && let Some(s) = self.sharing.active.clone()
+        {
+            self.sharing.last_window = Some(now);
+            while w.offset < w.end {
+                let chunk = s.chunk(w.offset);
+                w.offset += chunk.bytes.len() as u32;
+                self.send(&ToRelay::Supply { to: w.to, chunk });
+            }
+        }
+        Ok(())
+    }
+
+    fn download(&mut self, code: String, offer: Offer, now: u64) {
+        let mut d = Download {
+            code,
+            offer,
+            bytes: Vec::new(),
+            end: 0,
+            progress: now,
+        };
+        self.send(&d.request(&self.intent));
+        self.sharing.phase = Phase::Receiving(d);
+    }
+
+    fn refresh(&mut self, code: String, shared: Arc<Shared>, now: u64) {
+        self.sharing.active = Some(shared);
+        self.send(&ToRelay::Peek { code: code.clone() });
+        self.sharing.phase = Phase::Refreshing { code, since: now };
+    }
+}
+
+impl Client {
+    fn reset_net_controls(&mut self) {
+        self.cancel_game_gesture();
+        self.net_focus = Default::default();
+        self.net_targets = Default::default();
+        self.netform.focus = None;
+        self.screen_scroll = 0;
+    }
+
+    pub(super) fn host_choice(&mut self, intent: Intent) {
+        if self.package.is_none() && self.generation.selected.is_none() {
+            return self.net_open(intent);
+        }
+        self.reset_net_controls();
+        self.share_host = Some(intent);
+    }
+
+    fn share_selection(&self, with_layout: bool) -> Result<Arc<Shared>, String> {
+        let generated = if with_layout {
+            let map = self
+                .generation
+                .selected
+                .as_ref()
+                .ok_or("Generate a map first.")?;
+            Some(Arc::new(mod_package::shared_layout(map.bytes.clone())?))
+        } else {
+            None
+        };
+        let (name, flags, zip) = match &self.package {
+            Some(p) => (p.name(), scripts(p), &p.archive[..]),
+            None => ("Generated map", Scripts::default(), &[][..]),
+        };
+        let layout = generated.as_ref().map_or(&[][..], |m| &m.bytes[..]);
+        let offer = Offer::new(name, flags, zip, layout).ok_or("Cannot share this mod or map.")?;
+        Shared::new(offer, self.package.clone(), generated)
+    }
+
+    pub(super) fn sharing_action(&mut self, hit: NetHit) {
+        if let Some(intent) = self.share_host.take() {
+            self.reset_net_controls();
+            match hit {
+                NetHit::Share { layout } => match self.share_selection(layout) {
+                    Ok(s) => self.open_room(intent, Some(s)),
+                    Err(why) => self.net_status = (mod_package::diagnostic(&why), true),
+                },
+                NetHit::Private => self.net_open(intent),
+                _ => {}
+            }
+            return;
+        }
+        if hit == NetHit::Back {
+            self.net_leave();
+            self.reset_net_controls();
+            self.net_status = ("Join cancelled.".into(), false);
+            return;
+        }
+        if hit != NetHit::Accept {
+            return;
+        }
+        let Some(n) = self.net.as_mut() else { return };
+        if !matches!(n.sharing.phase, Phase::Consent { .. }) {
+            return;
+        }
+        if let Phase::Consent { code, offer } = std::mem::take(&mut n.sharing.phase) {
+            n.download(code, offer, self.clock.max(0) as u64);
+            self.reset_net_controls();
+        }
+    }
+
+    pub(in crate::game::client) fn content_error(&mut self, why: String) {
+        if self.session.is_some() {
+            return self.net_lost(&mod_package::diagnostic(&why));
+        }
+        self.net_leave();
+        self.reset_net_controls();
+        self.shell.screen = Screen::Multiplayer;
+        self.net_status = (mod_package::diagnostic(&why), true);
+    }
+
+    /// Check the room again after download. A map edit must not cause a stale
+    /// Join, and a changed offer must never silently replace the accepted one.
+    pub(super) fn room_info(&mut self, info: RoomInfo, now: u64) -> Result<(), String> {
+        let Some(n) = self.net.as_mut() else {
+            return Ok(());
+        };
+        if n.room.is_some() || n.begin.is_some() {
+            return Ok(());
+        }
+        let rejoin = match &n.intent {
+            Intent::Join(code) if code == &info.code => None,
+            Intent::Browser(super::BrowserRole::Guest) => None,
+            Intent::Rejoin(r) if r.code == info.code && r.content.is_some() => Some(r.clone()),
+            Intent::Rejoin(_) | Intent::Join(_) => return Err(CHANGED.into()),
+            _ => return Ok(()),
+        };
+        if info.build != self.build {
+            return Err(format!(
+                "That room runs {}; this is {}. Everybody must run the same build.",
+                info.build, self.build
+            ));
+        }
+        if rejoin.is_some() != info.playing {
+            return Err(if info.playing {
+                "That room's game has begun."
+            } else {
+                "That game has ended."
+            }
+            .into());
+        }
+        if info.offer.as_ref().is_some_and(|o| !o.valid()) {
+            return Err("That room offered an invalid mod or layout.".into());
+        }
+        if let Some(r) = &rejoin
+            && r.content != info.offer.as_ref().map(|o| o.id)
+        {
+            return Err(CHANGED.into());
+        }
+        match &n.sharing.phase {
+            Phase::Initial => {
+                if let Some(offer) = info.offer {
+                    if rejoin.is_some() {
+                        if let Some(s) = &self.rejoin_content
+                            && s.offer == offer
+                        {
+                            let choice = s.package.as_ref().map(|p| ModChoice::Loaded(p.clone()));
+                            return self.prepare_content(
+                                info.code,
+                                offer,
+                                s.generated.clone(),
+                                choice,
+                            );
+                        }
+                        n.download(info.code, offer, now);
+                    } else {
+                        if info.open == 0 {
+                            return Err("That room has no open seat.".into());
+                        }
+                        n.sharing.phase = Phase::Consent {
+                            code: info.code,
+                            offer,
+                        };
+                    }
+                    self.reset_net_controls();
+                    return Ok(());
+                }
+            }
+            Phase::Refreshing { code, .. }
+                if *code == info.code
+                    && n.sharing.active.as_ref().map(|s| &s.offer) == info.offer.as_ref() => {}
+            _ => return Err(CHANGED.into()),
+        }
+        let i = self.install.as_ref().ok_or("Load a game folder first.")?;
+        let rules_hash = n.sharing.hash(i).to_owned();
+        let content = n.sharing.id();
+        let code = info.code;
+        let message = if let Some(r) = rejoin {
+            ToRelay::Rejoin {
+                content,
+                code: r.code,
+                slot: r.slot,
+                ticket: r.ticket,
+                build: self.build.clone(),
+                rules_hash,
+            }
+        } else {
+            let map_hash = n
+                .sharing
+                .index(i, &info.map.hash)
+                .and_then(|index| n.sharing.choice(i, index))
+                .filter(|m| m.starts == info.map.starts)
+                .map_or_else(|| "-".into(), |m| m.hash);
+            ToRelay::Join {
+                content,
+                code: code.clone(),
+                name: self.netform.name.trim().to_owned(),
+                build: self.build.clone(),
+                rules_hash,
+                map_hash,
+            }
+        };
+        n.sharing.phase = Phase::Sent { code, since: now };
+        n.send(&message);
+        Ok(())
+    }
+
+    pub(super) fn content_part(&mut self, chunk: Chunk, now: u64) -> Result<(), String> {
+        let Some(n) = self.net.as_mut() else {
+            return Ok(());
+        };
+        let Phase::Receiving(d) = &mut n.sharing.phase else {
+            return Err("Received unexpected room content.".into());
+        };
+        d.add(chunk, now)?;
+        if d.bytes.len() < d.end as usize {
+            return Ok(());
+        }
+        if d.end < d.offer.size() {
+            let request = d.request(&n.intent);
+            n.send(&request);
+            return Ok(());
+        }
+        let Phase::Receiving(mut d) = std::mem::take(&mut n.sharing.phase) else {
+            unreachable!()
+        };
+        let offer = d.offer;
+        let (zip, layout) = d.bytes.split_at(offer.zip_len as usize);
+        if Offer::new(&offer.name, offer.scripts, zip, layout).as_ref() != Some(&offer) {
+            return Err("The shared files failed verification. Ask the host to try again.".into());
+        }
+        let layout = if layout.is_empty() {
+            None
+        } else {
+            Some(Arc::new(mod_package::shared_layout(
+                d.bytes.split_off(offer.zip_len as usize),
+            )?))
+        };
+        let choice = (offer.zip_len > 0).then_some(ModChoice::Archive(d.bytes));
+        self.prepare_content(d.code, offer, layout, choice)
+    }
+
+    fn prepare_content(
+        &mut self,
+        code: String,
+        offer: Offer,
+        layout: Option<Arc<LocalMap>>,
+        choice: Option<ModChoice>,
+    ) -> Result<(), String> {
+        let n = self.net.as_mut().ok_or(INTERRUPTED)?;
+        let Some(choice) = choice else {
+            n.refresh(
+                code,
+                Shared::new(offer, None, layout)?,
+                self.clock.max(0) as u64,
+            );
+            return Ok(());
+        };
+        let vfs = self.vfs.clone().ok_or("The install is busy.")?;
+        let ticket = Arc::new(());
+        n.sharing.phase = Phase::Preparing {
+            code,
+            offer,
+            layout,
+            ticket: ticket.clone(),
+        };
+        self.begin_job(Job::Mod {
+            choice,
+            vfs,
+            ticket,
+        });
+        // The private copy is never committed to the local menu. Keep Cancel
+        // live while it loads and invalidate the ticket if the link drops.
+        self.busy = false;
+        Ok(())
+    }
+
+    pub(in crate::game::client) fn preparing_content(&self) -> bool {
+        self.net.as_ref().is_some_and(|n| n.sharing.preparing())
+    }
+
+    pub(in crate::game::client) fn prepared_content(
+        &mut self,
+        ticket: Arc<()>,
+        package: Option<Arc<ModPackage>>,
+        menu: Result<Box<Install>, String>,
+    ) {
+        let Some(n) = self.net.as_mut() else { return };
+        let Phase::Preparing {
+            ticket: expected, ..
+        } = &n.sharing.phase
+        else {
+            return;
+        };
+        if !Arc::ptr_eq(expected, &ticket) {
+            return;
+        }
+        let Phase::Preparing {
+            code,
+            offer,
+            layout,
+            ..
+        } = std::mem::take(&mut n.sharing.phase)
+        else {
+            unreachable!()
+        };
+        let staged = menu.and_then(|m| Shared::new(offer, package, layout).map(|s| (m, s)));
+        match staged {
+            Ok((i, s)) => {
+                let mut blind = i.setup.clone();
+                blind.colours = install::colour_blind_swatches();
+                n.sharing.rules = Some(Box::new(Rules {
+                    setup: i.setup,
+                    blind,
+                    hash: i.rules_hash,
+                }));
+                n.refresh(code, s, self.clock.max(0) as u64);
+            }
+            Err(why) => self.content_error(format!("Cannot use this mod. {why}")),
+        }
+    }
+
+    pub(in crate::game::client) fn install_room_scripts(
+        &self,
+        s: &mut crate::game::session::Session,
+    ) -> Result<(), String> {
+        let Some(n) = self.net.as_ref() else {
+            return Ok(());
+        };
+        let Some(shared) = &n.sharing.active else {
+            return Ok(());
+        };
+        let b = n.begin.as_ref().ok_or(CHANGED)?;
+        if s.map_id != b.map.hash || Some(shared.offer.id) != b.content {
+            return Err(CHANGED.into());
+        }
+        if let Some(p) = &shared.package
+            && (p.ai.is_some() || !p.scripts.is_empty())
+        {
+            s.play
+                .game
+                .install_room_scripts(p.ai.as_ref(), &p.scripts)
+                .map_err(|e| format!("Cannot start the shared scripts. {e:?}"))?;
+            s.play.capture.refresh_start(&s.play.game);
+        }
+        Ok(())
+    }
+}
+
+impl Client {
+    fn room_offer(&self) -> Option<(&Offer, Stage)> {
+        let sharing = &self.net.as_ref()?.sharing;
+        Some(match &sharing.phase {
+            Phase::Consent { offer, .. } => (offer, Stage::Offer),
+            Phase::Receiving(d) => {
+                let percent = d.bytes.len() as u64 * 100 / u64::from(d.offer.size());
+                (&d.offer, Stage::Receiving(percent as u8))
+            }
+            Phase::Preparing { offer, .. } => (offer, Stage::Preparing),
+            Phase::Refreshing { .. } => (&sharing.active.as_ref()?.offer, Stage::Preparing),
+            _ => return None,
+        })
+    }
+
+    pub(in crate::game::client) fn sharing_stage(&self) -> Option<Stage> {
+        if self.share_host.is_some() {
+            Some(Stage::Host)
+        } else {
+            self.room_offer().map(|(_, stage)| stage)
+        }
+    }
+
+    pub(super) fn content_dialog(&self) -> Option<Dialog> {
+        let describe = |flags: Scripts| {
+            [
+                (flags.gameplay, "gameplay for all sides"),
+                (flags.ai, "AI"),
+                (flags.generators, "map designs"),
+            ]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+        };
+        if self.share_host.is_some() {
+            let p = self.active_mod();
+            return Some(Dialog {
+                name: p.map_or("Generated map", ModPackage::name).to_owned(),
+                zip: p.map_or(0, |p| p.archive.len() as u32),
+                layout: self
+                    .generation
+                    .selected
+                    .as_ref()
+                    .map_or(0, |m| m.bytes.len() as u32),
+                scripts: describe(p.map(scripts).unwrap_or_default()),
+                stage: Stage::Host,
+            });
+        }
+        let (offer, stage) = self.room_offer()?;
+        Some(Dialog {
+            name: offer.name.clone(),
+            zip: offer.zip_len,
+            layout: offer.layout_len,
+            scripts: describe(offer.scripts),
+            stage,
+        })
+    }
+}

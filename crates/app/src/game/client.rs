@@ -475,6 +475,12 @@ pub struct Client {
     settings_from_game: bool,
     store: Option<Box<dyn Store>>,
     net: Option<net::Net>,
+    /// Pending explicit decision to share the selected ZIP or generated map.
+    share_host: Option<net::Intent>,
+    /// One verified snapshot retained only for an interrupted relay game.
+    rejoin_content: Option<Arc<net::Shared>>,
+    /// The connection whose private map load may finish later.
+    room_start: Option<std::sync::Weak<()>>,
     net_status: (String, bool),
     /// The map of a network game is loading: its start is dropped if the
     /// game's link went meanwhile (M9 N5).
@@ -643,6 +649,9 @@ impl Client {
             settings_from_game: false,
             store: None,
             net: None,
+            share_host: None,
+            rejoin_content: None,
+            room_start: None,
             net_status: (String::new(), false),
             net_loading: false,
             lua_ai: None,
@@ -1162,16 +1171,34 @@ impl Client {
         self.begin_job(Job::Mount(files));
     }
 
+    /// A shared start only borrowed the local install. Finish its loading
+    /// notice even if the original connection disappeared during the job.
+    fn finish_room_start(&mut self) -> Option<std::sync::Weak<()>> {
+        let room = self.room_start.take()?;
+        if let Some(i) = &self.install {
+            self.status = packages::ready(i, self.active_mod());
+        }
+        Some(room)
+    }
+
     /// An unwinding loader lost its in-flight mount. Never reuse its
     /// menu entries with another file system. A new mount can retry.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn loader_failed(&mut self) {
-        self.busy = false;
+        let was_busy = std::mem::take(&mut self.busy);
+        if self.preparing_content() || self.finish_room_start().is_some() {
+            self.net_loading = false;
+            return self.content_error(
+                "The room loader failed. Your local selection is unchanged.".into(),
+            );
+        }
         if self.mod_ticket.take().is_some() {
             self.status = "Mod change failed. The previous game is still available.".into();
             return;
         }
-        if self.generation_failed() {
+        // The worker can also finish after the player cancelled a room
+        // download. A discarded private job cannot invalidate a mount.
+        if self.generation_failed() || !was_busy {
             return;
         }
         self.mount_failed = true;
@@ -1210,6 +1237,14 @@ impl Client {
         }
         match d {
             Done::Mod {
+                ticket,
+                package,
+                menu,
+                ..
+            } if self.preparing_content() => {
+                self.prepared_content(ticket, package, menu);
+            }
+            Done::Mod {
                 vfs, package, menu, ..
             } => match menu {
                 Ok(i) => self.installed(vfs, *i, package),
@@ -1247,13 +1282,23 @@ impl Client {
                 self.status = e;
             }
             Done::Started(vfs, r, voices) => {
-                self.vfs = Some(vfs);
                 let net_start = std::mem::take(&mut self.net_loading);
+                let shared = self.finish_room_start();
+                if let Some(lifetime) = &shared {
+                    if lifetime.upgrade().is_none() {
+                        return;
+                    }
+                } else {
+                    self.vfs = Some(vfs);
+                }
                 match *r {
                     // The network game's link went while its map loaded
                     // (the multiplayer screen says so): no game.
                     Ok(_) if net_start && self.net.is_none() => {}
                     Ok(mut s) => {
+                        if net_start && let Err(why) = self.install_room_scripts(&mut s) {
+                            return self.content_error(why);
+                        }
                         if !net_start && let Err(e) = self.install_local_scripts(&mut s) {
                             self.status = e.to_string();
                             self.shell.start_failed();
@@ -1263,11 +1308,16 @@ impl Client {
                         if s.strings.is_none() {
                             s.set_strings(self.install.as_ref().and_then(|i| i.strings.clone()));
                         }
-                        if self.rule_files.is_empty() && self.active_mod().is_none() {
+                        if shared.is_none()
+                            && self.rule_files.is_empty()
+                            && self.active_mod().is_none()
+                        {
                             for p in &s.problems {
                                 log::info!("game load: {p}");
                             }
-                        } else if let Some(i) = &self.install {
+                        } else if shared.is_none()
+                            && let Some(i) = &self.install
+                        {
                             self.status = packages::ready(i, self.active_mod());
                         }
                         // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
@@ -1302,13 +1352,18 @@ impl Client {
                         }
                     }
                     Err(e) => {
-                        let e = if self.active_mod().is_some() {
+                        let e = if shared.is_some() || self.active_mod().is_some() {
                             mod_package::diagnostic(&e)
                         } else {
                             e
                         };
-                        self.status = e.clone();
-                        if self.rule_files.is_empty() && self.active_mod().is_none() {
+                        if shared.is_none() {
+                            self.status = e.clone();
+                        }
+                        if shared.is_none()
+                            && self.rule_files.is_empty()
+                            && self.active_mod().is_none()
+                        {
                             log::warn!("the game did not start: {e}");
                         }
                         // design: net (#512): a network game's load stays on the multiplayer screen also when its link went while the map loaded; the setup screen may have no skirmish to show
@@ -2753,11 +2808,9 @@ impl Client {
                     Some(NetHit::Field(f)) => Some(f),
                     _ => None,
                 };
-                self.scroll_focus_into_view(
-                    self.net_focus
-                        .target(&self.net_targets)
-                        .and_then(|h| self.net_targets.rect_of(&h)),
-                );
+                // Pointer targets are clipped to the viewport. The keyboard
+                // needs the full rectangle, even for an offscreen control.
+                self.scroll_focus_into_view(self.net_focus.rect(&self.net_targets));
                 if let Some(hit) = hit {
                     self.net_menu(hit);
                 }
@@ -3319,10 +3372,12 @@ impl Client {
         } else {
             None
         };
+        let sharing = self.sharing_stage();
         let mut changed = self.network_view.is_none();
         let seen = self.network_view.get_or_insert_with(Default::default);
         changed |= remember(&mut seen.connecting, &n.connecting());
         changed |= remember(&mut seen.status, &self.net_status);
+        changed |= remember(&mut seen.sharing, &sharing);
         changed |= remember(&mut seen.started, &n.begin.is_some());
         if self.shell.screen == Screen::Room {
             changed |= remember(&mut seen.room, &n.room);
@@ -3790,6 +3845,7 @@ fn remember<T: Clone + Eq>(previous: &mut T, current: &T) -> bool {
 
 #[derive(Default)]
 struct NetworkView {
+    sharing: Option<glasnost_ui::netmenu::share::Stage>,
     connecting: bool,
     status: (String, bool),
     started: bool,
@@ -6681,6 +6737,7 @@ pub(super) mod idle_loop_tests {
         c.shell.screen = Screen::Room;
         let net = c.net.as_mut().unwrap();
         net.room = Some(RoomView {
+            content: None,
             code: "SYNTH".into(),
             you: 1,
             host: 1,

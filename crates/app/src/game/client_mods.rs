@@ -26,6 +26,8 @@ pub enum ModChoice {
     File(web_sys::File),
     /// A checked ZIP snapshot.
     Loaded(Arc<ModPackage>),
+    /// In-memory package accepted from a room. Validate on the usual loader.
+    Archive(Vec<u8>),
     /// Restore the unmodified installation.
     Remove,
 }
@@ -34,6 +36,7 @@ impl ModChoice {
     async fn read(self) -> Result<Option<Arc<ModPackage>>, String> {
         match self {
             Self::Remove => Ok(None),
+            Self::Archive(bytes) => ModPackage::parse(&bytes).map(Arc::new).map(Some),
             Self::Loaded(m) => Ok(Some(m)),
             #[cfg(not(target_arch = "wasm32"))]
             Self::File(path) => ModPackage::read(&path).map(Arc::new).map(Some),
@@ -87,9 +90,11 @@ pub(super) fn ready(install: &Install, package: Option<&ModPackage>) -> String {
         return format!("Install ready: {}.", install.summary);
     };
     let mut hint = if m.scripts.is_empty() {
-        String::from("Ready for Skirmish.")
+        String::from("Ready for Skirmish or a shared room.")
     } else {
-        String::from("Gameplay Lua runs automatically in local Skirmish with Deathmatch off.")
+        String::from(
+            "Gameplay Lua runs automatically in shared rooms and in Skirmish with Deathmatch off.",
+        )
     };
     if m.ai.is_some() {
         hint.push_str(" Choose Lua for the mod opponent.");

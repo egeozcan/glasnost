@@ -798,11 +798,11 @@ pub enum SessionEvent {
     Settings,
 }
 
-/// The exact map selected at setup. Network play always uses an install file.
+/// The exact map selected at setup, including a room's verified layouts.
 pub enum MapSource {
     /// A file in the install's map list.
     Installed(FileRef),
-    /// A finished, validated local map, including its preview.
+    /// A finished, validated generated or packaged map, including its preview.
     Generated(Vec<u8>),
 }
 

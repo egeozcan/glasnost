@@ -143,8 +143,12 @@ impl Transfer {
             .catalogue
             .clone()
             .ok_or_else(|| RejoinError::Load("no tile catalogue".into()))?;
-        let g = Game::load(&self.save, like.world.rules_arc(), catalogue)
-            .map_err(|e| RejoinError::Load(format!("{e:?}")))?;
+        let g = if like.replay().setup.skirmish.network {
+            like.restore_room(&self.save, catalogue)
+        } else {
+            Game::load(&self.save, like.world.rules_arc(), catalogue)
+        }
+        .map_err(|e| RejoinError::Load(format!("{e:?}")))?;
         // A Lua replay binds the strategy and public map summary as well
         // as the rules. Check against the rejoining peer's own game.
         if g.replay().rules_hash != like.replay().rules_hash {
@@ -324,6 +328,74 @@ mod tests {
             .unwrap();
         transfer.save[pos] ^= 1;
         assert!(matches!(transfer.load(&make()), Err(RejoinError::Load(_))));
+    }
+
+    #[test]
+    fn agreed_room_scripts_survive_rejoin_and_changed_inputs_fail_before_play() {
+        use crate::{Config, Field, Params, StartInfo};
+        use glasnost_ai::{fixture, gameplay, lua};
+        use glasnost_sim::world::AiSeat;
+
+        let mut setup = fixture::setup(5);
+        setup.skirmish.network = true;
+        setup.houses[0].ai = false;
+        setup.ai = vec![
+            AiSeat::DEFAULT,
+            AiSeat {
+                script: lua::ID,
+                ..AiSeat::DEFAULT
+            },
+        ];
+        let make = |strategy: &str, interval: u32| {
+            let mut g = Game::new(
+                fixture::rules(),
+                &fixture::map(),
+                "fixture",
+                fixture::catalogue(),
+                setup.clone(),
+            )
+            .unwrap();
+            let script = gameplay::Program::compile(
+                "memory.n = (memory.n or 0) + 1",
+                &["start"],
+                Some(interval),
+                true,
+            )
+            .unwrap();
+            let ai = lua::Program::compile(strategy).unwrap();
+            g.install_room_scripts(Some(&ai), &[script]).unwrap();
+            g
+        };
+        let strategy = "memory.turn = (memory.turn or 0) + 1";
+        let info =
+            |g: &Game, id| StartInfo::for_game("test", g, "fixture", Params::default(), Some(id));
+        let mut game = make(strategy, 5);
+        let start = info(&game, [1; 32]);
+        for other in [
+            info(&game, [2; 32]),
+            info(&make(strategy, 6), [1; 32]),
+            info(&make("memory.turn = 0", 5), [1; 32]),
+        ] {
+            assert_eq!(start.mismatch(&other), Some(Field::Setup));
+        }
+        let mut session = Session::new(Config::new(30), start, 0, 0).unwrap();
+        for i in 0..100 {
+            session.step(i, &mut game).unwrap();
+        }
+        assert!(game.install_room_scripts(None, &[]).is_err());
+        let transfer = Transfer::of(&session, &game).unwrap();
+        for wrong in [make(strategy, 6), make("memory.turn = 0", 5)] {
+            assert!(transfer.load(&wrong).is_err());
+        }
+        let mut resumed = transfer.load(&make(strategy, 5)).unwrap();
+        for _ in 0..100 {
+            game.step();
+            resumed.step();
+        }
+        assert_eq!(game.gameplay_faults().count(), 0);
+        assert_eq!(game.lua_faults().count(), 0);
+        assert_eq!(resumed.state_hash(), game.state_hash());
+        assert_eq!(resumed.save(), game.save());
     }
 
     #[test]

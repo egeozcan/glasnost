@@ -74,6 +74,8 @@ pub(crate) struct Content<'a> {
 
 /// A checked, immutable snapshot. No VM, handles or host file names.
 pub struct ModPackage {
+    /// Original validated bytes, never reopened by path when sharing.
+    pub(super) archive: Arc<[u8]>,
     name: String,
     pub(super) summary: String,
     pub(super) rules: RuleFiles,
@@ -195,6 +197,13 @@ pub(super) fn diagnostic(message: &str) -> String {
     result
 }
 
+/// Only the bounded layout grammar is allowed for shared generator results.
+pub(super) fn shared_layout(bytes: Vec<u8>) -> Result<LocalMap, String> {
+    let mut map = layout::Budget::default().map("Generated", bytes)?;
+    map.entry.label = "Generated map".into();
+    Ok(map)
+}
+
 impl ModPackage {
     /// Name displayed on the main menu.
     pub fn name(&self) -> &str {
@@ -227,11 +236,11 @@ impl ModPackage {
     /// Rules and media resolve later against the actual install and map.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         Files::read(bytes)
-            .and_then(Self::load)
+            .and_then(|files| Self::load(files, bytes))
             .map_err(|e| diagnostic(&e))
     }
 
-    fn load(mut files: Files) -> Result<Self, String> {
+    fn load(mut files: Files, bytes: &[u8]) -> Result<Self, String> {
         let manifest = files
             .take("mod.json", ".json")
             .map_err(|_| "Put mod.json at the root of the ZIP")?;
@@ -323,6 +332,7 @@ impl ModPackage {
         .collect::<Vec<_>>()
         .join(" / ");
         Ok(Self {
+            archive: Arc::from(bytes),
             name: m.name,
             summary,
             rules,

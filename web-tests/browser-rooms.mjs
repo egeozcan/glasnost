@@ -2,6 +2,8 @@
 // project subpath. No relay or external signaling service is needed.
 // --codes-only skips the first match. --three-players adds a mixed-invite
 // game and checks that two peers can continue after the third drops.
+// --mods exercises a shared Second Wind ZIP over WebRTC with a fresh guest.
+// --relay-guest PORT CODE is launched by the native mixed_room test.
 // --live uses the built site's real signaling URL with local Pages assets.
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -13,10 +15,12 @@ import { localCodes } from "./signal-fixture.mjs";
 const dist = fileURLToPath(new URL("../dist/site/", import.meta.url));
 const out = fileURLToPath(new URL("./out/", import.meta.url));
 const live = process.argv.includes("--live");
+const mixed = process.argv.includes("--relay-guest");
+assert(!mixed || !live);
 const { signal } = JSON.parse(fs.readFileSync(path.join(dist, "site.json"), "utf8"));
 if (live) assert(signal, "Configure dist/site with node xtask/site-signal.mjs before using --live");
 const endpoint = signal ?? "wss://rooms.invalid/";
-const root = live ? "https://egeozcan.github.io/glasnost/" : "https://example.invalid/project/";
+const root = mixed ? "http://127.0.0.1/project/" : live ? "https://egeozcan.github.io/glasnost/" : "https://example.invalid/project/";
 const play = root + "play/";
 fs.mkdirSync(out, { recursive: true });
 const browser = await chromium.launch({
@@ -34,7 +38,7 @@ async function player() {
     sockets.push(ws);
     ws.on("socketerror", error => console.error("Signaling error:", error.replace(/v1\/[^/]+/g, "v1/[code]")));
   });
-  if (!live) await page.routeWebSocket("**", ws => {
+  if (!live && !mixed) await page.routeWebSocket("**", ws => {
     if (service) return service.route(ws);
     errors.push("An unexpected WebSocket opened during a manual invite");
     return ws.close();
@@ -95,8 +99,105 @@ async function agreed(players) {
   }));
   assert.match(games[0], /^[0-9a-f]{64}$/);
   for (const start of games) assert.equal(start, games[0]);
-  console.log(games.length + " peers agreed on two checkpoints");
+  console.log(games.length === 1
+    ? "Browser agreed with the native host on two checkpoints"
+    : games.length + " peers agreed on two checkpoints");
 }
+// Only the host chooses a local ZIP. Serve the whole room, including
+// the game, through manual invites without any signaling or file server.
+async function sharedMod() {
+  await load(host);
+  await host.keyboard.press("ArrowUp");
+  await frames(host);
+  const [dialog] = await Promise.all([host.waitForEvent("filechooser"), host.keyboard.press("Enter")]);
+  await dialog.setFiles(path.join(dist, "mods", "Second-Wind.zip"));
+  await host.waitForFunction(() => document.body.dataset.glasnostMod === "active");
+  await frames(host);
+  await multiplayer(host);
+  await host.mouse.click(375, 295);
+  await waitState(host, "sharing");
+  await shot(host, "mod-host");
+  assert(await host.locator("#browser-invite").isHidden());
+  await host.keyboard.press("ArrowDown");
+  await host.keyboard.press("Enter");
+  await host.locator("#browser-invite").waitFor();
+  await load(guest);
+  await multiplayer(guest);
+  for (const decline of [true, false]) {
+    await button(host, "Create invite");
+    const invite = await output(host);
+    await guest.mouse.click(660, 295);
+    await guest.locator("#br-in").fill(invite);
+    await button(guest, "Create reply");
+    await host.locator("#br-in").fill(await output(guest));
+    await button(host, "Connect");
+    await Promise.all([host, guest].map(page => page.locator("#browser-invite").waitFor({ state: "hidden" })));
+    console.log("Channels open");
+    await waitState(guest, "offer");
+    await waitState(host, "lobby 1 0 0");
+    assert.equal(await guest.evaluate(() => document.body.dataset.glasnostMod), "base");
+    if (decline) {
+      await shot(guest, "mod-offer");
+      await guest.keyboard.press("Escape");
+      await waitState(guest, "multiplayer");
+      assert.equal(await guest.evaluate(() => document.body.dataset.glasnostMod), "base");
+      await host.mouse.click(540, 630);
+      await host.locator("#browser-invite").waitFor();
+      console.log("Declined without taking a seat");
+    }
+  }
+  await guest.setViewportSize({ width: 320, height: 600 });
+  await shot(guest, "mod-phone");
+  await guest.keyboard.press("ArrowDown");
+  await frames(guest);
+  await guest.keyboard.press("Enter");
+  await Promise.all([host, guest].map(page => waitState(page, "lobby 2 0 0")));
+  await guest.setViewportSize({ width: 1040, height: 760 });
+  await shot(guest, "mod-lobby");
+  await guest.mouse.click(825, 630);
+  await waitState(host, "lobby 2 1 0");
+  console.log("Guest accepted the room ZIP and is ready");
+  await host.mouse.click(825, 630);
+  await agreed([host, guest]);
+  await shot(guest, "mod-game");
+  await host.close();
+  await waitState(guest, "multiplayer");
+  assert.equal(await guest.evaluate(() => document.body.dataset.glasnostMod), "base");
+  assert.equal(sockets.length, 0);
+}
+
+// Connect the release web game to the native test's loopback relay.
+// The test has its own Free Pack but no local ZIP.
+async function relayGuest() {
+  const [port, code] = process.argv.slice(process.argv.indexOf("--relay-guest") + 1);
+  assert.match(port, /^[0-9]{1,5}$/);
+  assert.match(code, /^[0-9A-Z]{8}$/);
+  const relay = "ws://127.0.0.1:" + port + "/";
+  // This fresh test context serves synthetic HTTP responses. Grant the
+  // local test origin permission to reach its loopback WebSocket.
+  await guest.context().grantPermissions(["local-network-access"], { origin: new URL(root).origin });
+  await load(guest, play + "?relay=" + encodeURIComponent(relay));
+  await multiplayer(guest);
+  await guest.mouse.click(600, 377);
+  await guest.keyboard.type(code);
+  await frames(guest);
+  await guest.mouse.click(516, 438);
+  await waitState(guest, "offer");
+  await guest.keyboard.press("ArrowDown");
+  await guest.keyboard.press("Enter");
+  await guest.waitForFunction(() => {
+    const state = document.body.dataset.glasnostRoom || "";
+    return state.startsWith("downloading ") && Number(state.split(" ")[1]) >= 30;
+  }, null, { timeout: 90000 });
+  await shot(guest, "mod-transfer");
+  await guest.waitForFunction(() => document.body.dataset.glasnostRoom === "lobby 2 0 0", null, { timeout: 150000 });
+  await frames(guest);
+  await guest.mouse.click(825, 630);
+  await agreed([guest]);
+  assert.equal(await guest.evaluate(() => document.body.dataset.glasnostMod), "base");
+  assert.deepEqual(sockets.map(socket => socket.url()), [relay]);
+}
+
 async function manual() {
   await load(host);
   await multiplayer(host);
@@ -232,11 +333,17 @@ async function shortCodes() {
 }
 
 try {
-  if (!process.argv.includes("--codes-only")) {
-    await manual();
-    host = await player();
+  if (mixed) {
+    await relayGuest();
+  } else if (process.argv.includes("--mods")) {
+    await sharedMod();
+  } else {
+    if (!process.argv.includes("--codes-only")) {
+      await manual();
+      host = await player();
+    }
+    await shortCodes();
   }
-  await shortCodes();
   assert.deepEqual(errors, []);
 } catch (error) {
   for (const [page, name] of [[host, "host"], [guest, "guest"]]) {

@@ -69,6 +69,7 @@ fn setup(rows: &[SlotKind]) -> Setup {
 
 fn create(rows: &[SlotKind]) -> Vec<u8> {
     lobby::wire::encode(&ToRelay::Create {
+        offer: None,
         name: "Host".into(),
         build: "build-1".into(),
         rules_hash: "rules-1".into(),
@@ -88,6 +89,7 @@ fn create(rows: &[SlotKind]) -> Vec<u8> {
 
 fn join(code: &str, name: &str, build: &str) -> Vec<u8> {
     lobby::wire::encode(&ToRelay::Join {
+        content: None,
         code: code.into(),
         name: name.into(),
         build: build.into(),
@@ -521,6 +523,7 @@ fn a_lone_person_s_frames_count_past_a_gap() {
         107,
         back,
         &msg(&ToRelay::Rejoin {
+            content: None,
             code: code.clone(),
             slot: 1,
             ticket: tickets[1],
@@ -1131,6 +1134,7 @@ fn a_drop_of_a_slot_with_direct_links_waits_for_its_peers_frames() {
         4,
         r,
         &msg(&ToRelay::Rejoin {
+            content: None,
             code: code.clone(),
             slot: 2,
             ticket: tickets[2],
@@ -1191,6 +1195,7 @@ fn a_drop_of_a_slot_with_direct_links_waits_for_its_peers_frames() {
 
 fn rejoin(code: &str, slot: u8, ticket: [u8; 16]) -> Vec<u8> {
     msg(&ToRelay::Rejoin {
+        content: None,
         code: code.into(),
         slot,
         ticket,
@@ -1808,3 +1813,6 @@ fn bench_relay_forward() {
     );
     assert_eq!(h.stats().forwarded, sent);
 }
+
+#[path = "hub/content.rs"]
+mod content;

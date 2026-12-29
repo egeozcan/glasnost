@@ -271,6 +271,8 @@ pub struct Settings {
 /// slot of that room's running game.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rejoin {
+    /// Exact room content accepted by this player. No downloaded data is saved.
+    pub content: Option<glasnost_net::lobby::content::ContentId>,
     /// The relay's address.
     pub relay: String,
     /// The room code.
@@ -284,7 +286,11 @@ pub struct Rejoin {
 impl Rejoin {
     /// The kept text: code, slot, ticket in hex and relay, by spaces.
     fn to_text(&self) -> String {
-        let hex: String = self.ticket.iter().map(|b| format!("{b:02x}")).collect();
+        let mut hex: String = self.ticket.iter().map(|b| format!("{b:02x}")).collect();
+        if let Some(id) = self.content {
+            hex.push(':');
+            hex.push_str(&glasnost_net::sim::hex(&id));
+        }
         let relay: String = self.relay.chars().filter(|c| !c.is_control()).collect();
         format!("{} {} {hex} {relay}", self.code, self.slot)
     }
@@ -294,7 +300,11 @@ impl Rejoin {
         let mut it = v.trim().splitn(4, ' ');
         let code = it.next()?.to_owned();
         let slot = it.next()?.parse().ok()?;
-        let hex = it.next()?;
+        let field = it.next()?;
+        let (hex, content) = match field.split_once(':') {
+            Some((ticket, digest)) => (ticket, Some(glasnost_net::sim::hash_from_hex(digest)?)),
+            None => (field, None),
+        };
         let relay: String = it.next()?.chars().take(RELAY_CHARS).collect();
         if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric()) || hex.len() != 32 {
             return None;
@@ -304,6 +314,7 @@ impl Rejoin {
             *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
         }
         Some(Self {
+            content,
             relay,
             code,
             slot,

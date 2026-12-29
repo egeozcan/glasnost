@@ -1,0 +1,328 @@
+//! The connection and job boundaries of a shared room. The peer deliberately
+//! stops, sends bad data, or changes the advertised files during a join.
+use super::*;
+use crate::game::client::generation_tests::{files, finish};
+use crate::game::mod_package::tests::zip;
+use glasnost_net::lobby::content::{CHUNK_BYTES, Chunk, Offer, Scripts};
+use glasnost_ui::netmenu::share::Stage;
+
+fn guest() -> (Client, Shared) {
+    let mut c = scripted_client("B");
+    c.mount(files());
+    finish(&mut c);
+    c.shell.screen = Screen::Multiplayer;
+    c.browser_connect = Some(|_, _| Ok(scripted("guest")));
+    c.net_menu(NetHit::JoinBrowser);
+    c.update(0);
+    let _ = c.frame();
+    (c, last_wire())
+}
+
+fn preview(w: &Shared, offer: &Offer) {
+    let mut info = ready_room(&["A"]).0.info();
+    info.offer = Some(offer.clone());
+    info.open = 1;
+    tell(w, &FromRelay::Info(info));
+}
+
+fn chunk(offer: &Offer, bytes: Vec<u8>) -> FromRelay {
+    FromRelay::Content(Chunk {
+        id: offer.id,
+        offset: 0,
+        bytes,
+    })
+}
+
+fn example() -> (Offer, Vec<u8>) {
+    let z = zip(&[
+        ("mod.json", br#"{"schema":1,"name":"Dawn","ai":"bot.lua"}"#),
+        ("bot.lua", b"memory.decisions = (memory.decisions or 0) + 1"),
+    ]);
+    let o = Offer::new(
+        "Dawn",
+        Scripts {
+            ai: true,
+            ..Default::default()
+        },
+        &z,
+        &[],
+    )
+    .unwrap();
+    (o, z)
+}
+
+fn consent(c: &mut Client, w: &Shared, offer: &Offer) {
+    preview(w, offer);
+    assert!(
+        c.background_pump(100),
+        "an idle screen must redraw the offer"
+    );
+    assert!(matches!(c.sharing_stage(), Some(Stage::Offer)));
+    let _ = c.frame();
+    assert!(!c.background_pump(150));
+    assert!(take_sent(w).0.is_empty());
+    press_net(c, NetHit::Accept);
+    assert!(
+        matches!(take_sent(w).0.as_slice(), [ToRelay::Fetch {id, offset:0, resume:None,..}] if id == &offer.id)
+    );
+}
+
+fn failed(c: &Client) {
+    assert!(!c.networked() && c.net_status.1, "{:?}", c.net_status);
+    assert!(c.vfs.is_some() && c.install.is_some());
+    assert!(c.session.is_none() && c.active_mod().is_none());
+    assert_eq!(c.shell.screen, Screen::Multiplayer);
+    assert!(!c.busy() && c.job.is_none());
+}
+
+#[test]
+fn no_fetch_on_an_invite_or_an_old_press_and_no_seat_on_timeout() {
+    let (mut c, w) = guest();
+    let z = vec![2; CHUNK_BYTES as usize + 1];
+    let offer = Offer::new("Dawn", Scripts::default(), &z, &[]).unwrap();
+    c.pointer_down(Button::Left, Point::new(500, 400));
+    preview(&w, &offer);
+    assert!(c.background_pump(10));
+    let _ = c.frame();
+    let r = c.net_targets.rect_of(&NetHit::Accept).unwrap();
+    c.pointer_up(Button::Left, r.centre(), Modifiers::default());
+    c.key(Key::Enter, true);
+    c.key(Key::Enter, false);
+    assert!(take_sent(&w).0.is_empty());
+    press_net(&mut c, NetHit::Accept);
+    assert!(matches!(
+        take_sent(&w).0.as_slice(),
+        [ToRelay::Fetch { .. }]
+    ));
+    let _ = c.frame();
+    tell(&w, &chunk(&offer, z[..CHUNK_BYTES as usize].to_vec()));
+    assert!(c.background_pump(250));
+    assert!(matches!(c.sharing_stage(), Some(Stage::Receiving(99))));
+    assert!(!c.background_pump(251));
+    c.update(30_250);
+    failed(&c);
+    assert!(c.net_status.0.contains("stopped"));
+    assert!(take_sent(&w).0.is_empty());
+}
+
+#[test]
+fn rejects_unsolicited_incorrect_or_unverified_data_before_loading() {
+    let (o, z) = example();
+    for case in 0..6 {
+        let (mut c, w) = guest();
+        let mut bad = z.clone();
+        let mut offer = o.clone();
+        if case == 0 {
+            offer.zip_len = u32::MAX;
+            preview(&w, &offer);
+        } else {
+            if case != 1 {
+                consent(&mut c, &w, &offer);
+            }
+            match case {
+                2 => bad[0] ^= 1,
+                3 => {
+                    bad.pop();
+                }
+                4 => offer.id[0] ^= 1,
+                5 => bad.push(0),
+                _ => {}
+            }
+            tell(&w, &chunk(&offer, bad));
+        }
+        c.update(200);
+        failed(&c);
+        assert!(take_sent(&w).0.is_empty());
+    }
+}
+
+#[test]
+fn parse_failure_misleading_script_notice_and_changed_preview_never_join() {
+    let (o, z) = example();
+    for (scripts, bytes) in [
+        (o.scripts, b"broken zip".to_vec()),
+        (Scripts::default(), z.clone()),
+        (o.scripts, z),
+    ] {
+        let (mut c, w) = guest();
+        let mut offer = Offer::new("Dawn", scripts, &bytes, &[]).unwrap();
+        consent(&mut c, &w, &offer);
+        tell(&w, &chunk(&offer, bytes));
+        c.update(250);
+        let done = pollster::block_on(run_job(c.job.take().unwrap()));
+        c.done(done);
+        if offer.id == o.id {
+            assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
+            offer.id[0] ^= 1;
+            preview(&w, &offer);
+            c.update(300);
+        }
+        failed(&c);
+        assert!(take_sent(&w).0.is_empty());
+    }
+}
+
+#[test]
+fn a_cancelled_loader_cannot_install_or_join_even_during_another_acceptance() {
+    let (o, z) = example();
+    let (mut c, w) = guest();
+    consent(&mut c, &w, &o);
+    tell(&w, &chunk(&o, z.clone()));
+    c.update(200);
+    let late = pollster::block_on(run_job(c.job.take().unwrap()));
+    press_net(&mut c, NetHit::Back);
+    assert!(!c.networked());
+    c.net_menu(NetHit::JoinBrowser);
+    let w = last_wire();
+    let _ = c.frame();
+    consent(&mut c, &w, &o);
+    tell(&w, &chunk(&o, z));
+    c.update(200);
+    let current = c.job.take().unwrap();
+    c.done(late);
+    assert!(c.preparing_content() && c.active_mod().is_none());
+    assert!(take_sent(&w).0.is_empty());
+    c.done(pollster::block_on(run_job(current)));
+    assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
+    preview(&w, &o);
+    c.update(250);
+    assert!(
+        matches!(take_sent(&w).0.as_slice(), [ToRelay::Join {content:Some(id), ..}] if id == &o.id)
+    );
+    let mut v = room_view(&["A", "B"], 1);
+    v.content = None;
+    tell(&w, &FromRelay::Room(v));
+    c.update(300);
+    failed(&c);
+}
+
+#[test]
+fn a_false_start_count_is_blocked_before_loading_the_game() {
+    let mut c = scripted_client("Ann");
+    c.shell.screen = Screen::Multiplayer;
+    c.net_menu(NetHit::Host);
+    let w = last_wire();
+    tell(&w, &FromRelay::Room(room_view(&["Ann"], 0)));
+    let mut b = begins(&["Ann"], 5).remove(0);
+    b.map.starts = 2;
+    tell(&w, &FromRelay::Begin(b));
+    c.update(0);
+    failed(&c);
+    assert!(c.net_status.0.contains("starting positions"));
+}
+
+#[test]
+fn reconnect_cannot_skip_the_pinned_package_or_swap_it() {
+    let (o, _) = example();
+    for skip in [false, true] {
+        let mut c = scripted_client("Ann");
+        let mut saved = rejoin_entry(0);
+        saved.content = Some(o.id);
+        c.settings.rejoin = Some(saved.clone());
+        c.shell.screen = Screen::Multiplayer;
+        c.net_menu(NetHit::Reconnect);
+        let w = last_wire();
+        assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
+        if skip {
+            let b = begins(&["Ann"], 5).remove(0);
+            tell(&w, &FromRelay::Rejoined(b));
+        } else {
+            let mut info = ready_room(&["Ann"]).0.info();
+            info.playing = true;
+            info.offer = Some(Offer {
+                id: [3; 32],
+                ..o.clone()
+            });
+            tell(&w, &FromRelay::Info(info));
+        }
+        c.update(50);
+        failed(&c);
+        assert!(take_sent(&w).0.is_empty());
+        assert_eq!(c.settings.rejoin, Some(saved));
+    }
+}
+
+#[test]
+fn a_stall_after_verification_still_allows_retry() {
+    let (o, z) = example();
+    let (mut c, w) = guest();
+    consent(&mut c, &w, &o);
+    tell(&w, &chunk(&o, z));
+    c.update(200);
+    let job = c.job.take().unwrap();
+    c.done(pollster::block_on(run_job(job)));
+    assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
+    c.update(30_200);
+    failed(&c);
+    assert!(c.net_status.0.contains("stopped"));
+}
+
+#[test]
+fn keyboard_reveals_offscreen_consent_controls_on_short_screens() {
+    let (mut c, w) = guest();
+    c.resize((480, 208));
+    preview(&w, &example().0);
+    c.update(1);
+    let _ = c.frame();
+    assert!(c.scroll_metrics.overflows());
+    assert!(c.net_targets.rect_of(&NetHit::Back).is_none());
+    for hit in [NetHit::Accept, NetHit::Back] {
+        c.key(Key::Tab, true);
+        c.key(Key::Tab, false);
+        let _ = c.frame();
+        assert_eq!(c.net_focus.target(&c.net_targets), Some(hit));
+        let rect = c.net_targets.rect_of(&hit).unwrap();
+        assert_eq!(rect.h, 44);
+        assert!(c.scroll_metrics.viewport.contains(rect.centre()));
+    }
+    c.key(Key::Enter, true);
+    c.key(Key::Enter, false);
+    assert!(!c.networked());
+    assert!(take_sent(&w).0.is_empty());
+}
+
+#[test]
+fn a_link_lost_while_loading_a_shared_map_cannot_commit_the_late_result() {
+    let (o, z) = example();
+    let (mut c, w) = guest();
+    let before = c.status.clone();
+    consent(&mut c, &w, &o);
+    tell(&w, &chunk(&o, z));
+    c.update(200);
+    run_start(&mut c);
+    assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
+    preview(&w, &o);
+    c.update(250);
+    let sent = take_sent(&w).0;
+    let [ToRelay::Join { rules_hash, .. }] = sent.as_slice() else {
+        panic!("no verified join")
+    };
+    let mut v = room_view(&["B"], 0);
+    v.content = Some(o.id);
+    v.rules_hash.clone_from(rules_hash);
+    let i = c.install.as_ref().unwrap();
+    v.map.hash.clone_from(&i.map_hashes[0]);
+    v.map.starts = i.maps[0].1.starts;
+    let mut b = begins(&["B"], 5).remove(0);
+    b.content = v.content;
+    b.map = v.map.clone();
+    b.rules_hash.clone_from(rules_hash);
+    tell(&w, &FromRelay::Room(v));
+    tell(&w, &FromRelay::Begin(b));
+    c.update(300);
+    assert!(
+        matches!(c.job, Some(Job::Start { .. })),
+        "{:?}",
+        c.net_status
+    );
+    assert!(c.vfs.is_some(), "the local install is still available");
+    w.borrow_mut().closed = Some("host left".into());
+    c.update(350);
+    assert!(!c.networked());
+    run_start(&mut c);
+    failed(&c);
+    assert_eq!(c.status, before);
+    assert!(c.settings.rejoin.is_none());
+    assert!(c.palettes.is_none());
+    assert!(c.room_start.is_none());
+}

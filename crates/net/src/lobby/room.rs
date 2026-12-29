@@ -46,6 +46,7 @@ use std::collections::BTreeMap;
 use glasnost_ui::setup::{self, MAX_SLOTS, MapEntry, Problem, Setup, Slot as Row, SlotKind, TEAMS};
 
 use super::MemberId;
+use super::content::Offer;
 use super::wire::{
     Begin, Edit, MapChoice, MemberView, Offered, Refusal, RoomInfo, RoomView, ToRelay, Value,
 };
@@ -79,6 +80,7 @@ pub struct Room {
     code: String,
     build: String,
     rules_hash: String,
+    offer: Option<Offer>,
     offered: Offered,
     map: MapChoice,
     setup: Setup,
@@ -159,6 +161,7 @@ impl Room {
     /// A room made by `host`'s [`ToRelay::Create`].
     pub fn create(code: String, host: MemberId, create: &ToRelay) -> Result<Room, Refusal> {
         let ToRelay::Create {
+            offer,
             name,
             build,
             rules_hash,
@@ -173,6 +176,9 @@ impl Room {
         if !text_ok(build) || !text_ok(rules_hash) {
             return Err(Refusal::Bad(Value::Text));
         }
+        if offer.as_ref().is_some_and(|o| !o.valid()) {
+            return Err(Refusal::Mismatch(Field::Content));
+        }
         check_map(map)?;
         let (lo, hi) = offered.credits;
         let (ulo, uhi) = offered.units;
@@ -183,6 +189,7 @@ impl Room {
             code,
             build: build.clone(),
             rules_hash: rules_hash.clone(),
+            offer: offer.clone(),
             offered: *offered,
             map: map.clone(),
             setup: Setup {
@@ -222,6 +229,11 @@ impl Room {
     /// The room code.
     pub fn code(&self) -> &str {
         &self.code
+    }
+
+    /// The immutable offer for this room, including during play.
+    pub fn offer(&self) -> Option<&Offer> {
+        self.offer.as_ref()
     }
 
     /// The host.
@@ -350,6 +362,7 @@ impl Room {
     pub fn info(&self) -> RoomInfo {
         let rows = self.rows();
         RoomInfo {
+            offer: self.offer.clone(),
             code: self.code.clone(),
             build: self.build.clone(),
             rules_hash: self.rules_hash.clone(),
@@ -376,6 +389,7 @@ impl Room {
             .collect();
         members.sort_by_key(|m| m.row);
         RoomView {
+            content: self.offer.as_ref().map(|o| o.id),
             code: self.code.clone(),
             you,
             host: self.host,
@@ -393,6 +407,7 @@ impl Room {
     /// free. Returns the row taken.
     pub fn join(&mut self, id: MemberId, join: &ToRelay) -> Result<u8, Refusal> {
         let ToRelay::Join {
+            content,
             name,
             build,
             rules_hash,
@@ -412,6 +427,9 @@ impl Room {
         }
         if *build != self.build {
             return Err(Refusal::Mismatch(Field::Build));
+        }
+        if *content != self.offer.as_ref().map(|o| o.id) {
+            return Err(Refusal::Mismatch(Field::Content));
         }
         if *rules_hash != self.rules_hash {
             return Err(Refusal::Mismatch(Field::RulesHash));
@@ -641,6 +659,7 @@ impl Room {
         self.playing = true;
         Ok(Started {
             begin: Begin {
+                content: self.offer.as_ref().map(|o| o.id),
                 build: self.build.clone(),
                 rules_hash: self.rules_hash.clone(),
                 map: self.map.clone(),

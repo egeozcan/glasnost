@@ -981,7 +981,7 @@ impl Setup {
                         );
                     }
                 } else if s.kind == SlotKind::Ai {
-                    let script = scripts::entry(s.ai.script).map_or("Default", |e| e.name);
+                    let script = script_label(s.ai.script, room);
                     cells.push((446, 76, script.to_owned(), SetupHit::Script));
                     cells.push((
                         526,
@@ -1194,7 +1194,12 @@ impl Setup {
         let vp_x = 1 + safe.left;
         let vp_w = (w - 2 - safe.left - safe.right).max(120);
         let wide = vp_w >= 540;
-        let header_bottom = widget::panel_safe(&mut d, outer, safe, Some(title), 2);
+        let scale = if font::text_width(title) * 2 + 8 <= vp_w {
+            2
+        } else {
+            1
+        };
+        let header_bottom = widget::panel_safe(&mut d, outer, safe, Some(title), scale);
         let chat_typing = room.and_then(|r| r.chat.as_ref()).is_some_and(|c| c.typing);
         let footer_h = if chat_typing {
             safe.bottom
@@ -1569,7 +1574,7 @@ impl Setup {
                     }
                 } else if s.kind == SlotKind::Ai {
                     let w4 = (cw - 3 * gap) / 4;
-                    let script = scripts::entry(s.ai.script).map_or("Default", |e| e.name);
+                    let script = script_label(s.ai.script, room);
                     push_cell(
                         &mut body,
                         &mut t,
@@ -1716,7 +1721,7 @@ impl Setup {
 
                 // Row 3 (and Row 4 for standard AI): Start | Script / Difficulty
                 if s.kind == SlotKind::Ai && !dm {
-                    let script = scripts::entry(s.ai.script).map_or("Default", |e| e.name);
+                    let script = script_label(s.ai.script, room);
                     push_cell(
                         &mut body,
                         &mut t,
@@ -2098,6 +2103,8 @@ pub struct RoomChat {
 pub struct RoomFrame {
     /// The panel's title (the room code).
     pub title: String,
+    /// Lua seats use the shared mod's strategy.
+    pub mod_ai: bool,
     /// The name of the member on each person's row; `None` while open.
     pub names: [Option<String>; MAX_SLOTS],
     /// Each row's member's ready mark.
@@ -2119,6 +2126,14 @@ pub struct RoomFrame {
     pub note: Option<(String, bool)>,
     /// Chat shown inside a compact room view (ignored on desktop).
     pub chat: Option<RoomChat>,
+}
+
+fn script_label(id: u8, room: Option<&RoomFrame>) -> &'static str {
+    if id == glasnost_ai::lua::ID && room.is_some_and(|r| r.mod_ai) {
+        "Mod Lua"
+    } else {
+        scripts::entry(id).map_or("Default", |e| e.name)
+    }
 }
 
 /// What the skirmish screen shows of the map picker ([`Setup::view_listed`]).
@@ -2743,6 +2758,7 @@ mod tests {
         s.slots[3].kind = SlotKind::Human;
         let mut f = RoomFrame {
             title: "ROOM AB12CD34".into(),
+            mod_ai: false,
             invite: false,
             names: [const { None }; MAX_SLOTS],
             ready: [false; MAX_SLOTS],

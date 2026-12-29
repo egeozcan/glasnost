@@ -24,6 +24,9 @@ use glasnost_ui::hud::PauseHit;
 use glasnost_ui::setup::{MapEntry, SetupRules, SlotKind};
 use glasnost_vfs::ArchiveId;
 
+#[path = "client_room_content_tests.rs"]
+mod content;
+
 /// The ticks both games run and compare.
 const TICKS: i32 = 300;
 
@@ -173,7 +176,10 @@ fn run_start(c: &mut Client) {
     }
     // Rules tests mount synthetic archives. Run their jobs on the desktop
     // loader: debug map builders can exceed a test thread's stack.
-    if !c.rule_files.is_empty() {
+    if c.install
+        .as_ref()
+        .is_none_or(|i| i.map_hashes.first().is_none_or(|h| h != MAP_HASH))
+    {
         let (mut loader, rx) = crate::game::native_jobs::tests::loader();
         while c.job.is_some() {
             loader.dispatch(c);
@@ -1393,6 +1399,9 @@ fn rules_peers(relay: &Relay, clock: &Clock, same: bool, packaged: bool) -> (Cli
     let mut b = make("Bea", if same { 47 } else { 48 }, false);
     press_menu(&mut a, MenuHit::Multiplayer);
     press_net(&mut a, NetHit::Host);
+    if packaged {
+        press_net(&mut a, NetHit::Private);
+    }
     pump(clock, &mut [&mut a], "the room", |c| {
         c[0].room_code().is_some()
     });
@@ -1457,7 +1466,7 @@ fn different_user_rules_prevent_joining() {
 }
 
 #[test]
-fn a_generated_skirmish_map_stays_out_of_the_room() {
+fn an_unshared_generated_skirmish_map_stays_out_of_the_room() {
     use super::generation_tests;
     use glasnost_ui::setup::Flag;
     let (_rt, relay) = relay(71);
@@ -1475,6 +1484,7 @@ fn a_generated_skirmish_map_stays_out_of_the_room() {
     c.netform.name = "Kai".into();
     press_menu(&mut c, MenuHit::Multiplayer);
     press_net(&mut c, NetHit::Host);
+    press_net(&mut c, NetHit::Private);
     pump(&clock, &mut [&mut c], "the room", |c| c[0].room().is_some());
     let _ = c.frame();
     assert!(
@@ -1495,7 +1505,7 @@ fn a_generated_skirmish_map_stays_out_of_the_room() {
 }
 
 #[test]
-fn a_package_uses_only_installed_room_maps_and_bundled_lua() {
+fn an_unshared_package_uses_only_installed_room_maps_and_bundled_lua() {
     let (rt, relay) = relay(123);
     let clock = Clock::new();
     let (mut host, mut guest) = rules_peers(&relay, &clock, true, true);

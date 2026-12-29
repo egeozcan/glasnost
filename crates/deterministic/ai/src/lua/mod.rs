@@ -55,6 +55,10 @@ impl Lua {
         self.fault
     }
 
+    pub(crate) fn program(&self) -> &Program {
+        &self.program
+    }
+
     pub(crate) fn set_program(&mut self, program: &Program) {
         self.digest = *program.digest();
         self.program = program.clone();
