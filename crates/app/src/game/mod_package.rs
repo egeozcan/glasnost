@@ -105,13 +105,7 @@ impl std::fmt::Debug for ModPackage {
 }
 
 fn label(name: &str, max: usize) -> Result<(), String> {
-    if name.is_empty()
-        || name.trim() != name
-        || name.len() > max
-        || !name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b" _-.'()".contains(&c))
-    {
+    if !glasnost_net::lobby::content::valid_label(name, max) {
         return Err(format!(
             "Use a name of 1-{max} letters, digits, spaces or simple punctuation"
         ));
@@ -222,19 +216,29 @@ pub(super) fn shared_layout(bytes: Vec<u8>) -> Result<LocalMap, String> {
     Ok(map)
 }
 
+/// Browser test milestones for the first ZIP of a room transfer.
+#[cfg(target_arch = "wasm32")]
+pub(super) enum Expansion {
+    Yielded,
+    Cancelled,
+    Complete,
+}
+
 /// A room or manager can close while a loader is expanding an archive.
 /// Limit uninterrupted browser work even for one large compressed member.
 #[derive(Default)]
 pub(super) struct Work {
     lifetime: Option<Weak<()>>,
     processed: usize,
+    #[cfg(target_arch = "wasm32")]
+    pub(super) on_expand: Option<Box<dyn Fn(Expansion)>>,
 }
 
 impl Work {
     pub(super) fn until_cancelled(lifetime: Weak<()>) -> Self {
         Self {
             lifetime: Some(lifetime),
-            processed: 0,
+            ..Self::default()
         }
     }
 
@@ -249,12 +253,15 @@ impl Work {
         Ok(())
     }
 
-    async fn checkpoint(&mut self, bytes: usize) -> Result<(), String> {
+    /// Return whether this call reached a yield point.
+    async fn checkpoint(&mut self, bytes: usize) -> Result<bool, String> {
         self.processed += bytes;
         if self.processed >= 2 * 1024 * 1024 {
             self.pause().await?;
+            return Ok(true);
         }
-        self.check()
+        self.check()?;
+        Ok(false)
     }
 
     pub(super) async fn pause(&mut self) -> Result<(), String> {
@@ -356,15 +363,15 @@ impl ModPackage {
     async fn parse_buffer(
         bytes: Bytes,
         prior: &Budget,
-        verified: Option<FileInfo>,
+        verified: Option<&ModInfo>,
         work: &mut Work,
     ) -> Result<Self, String> {
         work.check()?;
         if bytes.len() > prior.remaining() {
             return Err("Use at most 64 MiB of ZIPs. Remove an unused mod.".into());
         }
-        let file = if let Some(file) = verified {
-            file
+        let file = if let Some(info) = verified {
+            info.zip
         } else {
             let mut hash = Sha256::new();
             for chunk in bytes.chunks(512 * 1024) {
@@ -379,7 +386,7 @@ impl ModPackage {
         let (files, usage) = Files::read(&bytes, prior.zip, work)
             .await
             .map_err(|e| diagnostic(&e))?;
-        Self::load(files, bytes, file, usage, prior, work)
+        Self::load(files, bytes, file, usage, prior, verified, work)
             .await
             .map_err(|e| diagnostic(&e))
     }
@@ -390,6 +397,7 @@ impl ModPackage {
         file: FileInfo,
         usage: archive::Usage,
         prior: &Budget,
+        verified: Option<&ModInfo>,
         work: &mut Work,
     ) -> Result<Self, String> {
         let manifest = files
@@ -400,6 +408,22 @@ impl ModPackage {
             return Err("mod.json: expected schema 1".into());
         }
         label(&m.name, 32).map_err(|why| format!("mod.json: {why}"))?;
+        // A validated offer bounds the combined script count. Compare
+        // declarations before parsing rules, compiling code or decoding maps.
+        if verified.is_some_and(|info| {
+            m.name != info.name
+                || m.ai.is_some() != info.scripts.ai
+                || m.scripts.len() != usize::from(info.scripts.gameplay)
+                || m.generators.is_empty() == info.scripts.generators
+        }) {
+            return Err("The received mod does not match its description.".into());
+        }
+        if m.scripts.len() > gameplay::MAX_SCRIPTS {
+            return Err(format!(
+                "Use at most {} gameplay scripts",
+                gameplay::MAX_SCRIPTS
+            ));
+        }
         if m.rules.is_empty()
             && m.ai.is_none()
             && m.scripts.is_empty()
@@ -428,12 +452,6 @@ impl ModPackage {
                 Program::compile(&source).map_err(|why| format!("AI: {why}"))
             })
             .transpose()?;
-        if m.scripts.len() > gameplay::MAX_SCRIPTS {
-            return Err(format!(
-                "Use at most {} gameplay scripts",
-                gameplay::MAX_SCRIPTS
-            ));
-        }
         let mut scripts = Vec::new();
         for (i, value) in m.scripts.iter().enumerate() {
             work.checkpoint(64 * 1024).await?;

@@ -115,11 +115,7 @@ impl ModLibrary {
                 budget.designs += p.generators.len();
             }
         }
-        let package =
-            ModPackage::parse_buffer(bytes, &budget, verified.map(|m| m.zip), work).await?;
-        if verified.is_some_and(|info| package.info() != *info) {
-            return Err("The received mod does not match its description.".into());
-        }
+        let package = ModPackage::parse_buffer(bytes, &budget, verified, work).await?;
         self.add(Arc::new(package))
     }
 

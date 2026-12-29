@@ -19,6 +19,15 @@ pub const MAX_ZIP: u32 = 64 * 1024 * 1024;
 /// An accepted generator result has the same limit as one package layout.
 pub const MAX_LAYOUT: u32 = 4 * 1024 * 1024;
 
+/// Common label grammar for names in manifests and room offers.
+pub fn valid_label(name: &str, max: usize) -> bool {
+    (1..=max).contains(&name.len())
+        && name.trim() == name
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b" _-.'()".contains(&c))
+}
+
 /// Lua capabilities disclosed before accepting a room. Checked again after parsing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scripts {
@@ -113,12 +122,7 @@ impl Offer {
         for (i, m) in self.mods.iter().enumerate() {
             if !(1..=remaining).contains(&m.zip.len)
                 || usize::from(m.scripts.gameplay) > programs
-                || !(1..=32).contains(&m.name.len())
-                || m.name.trim() != m.name
-                || !m
-                    .name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b" _-.'()".contains(&c))
+                || !valid_label(&m.name, 32)
                 || self.mods[..i]
                     .iter()
                     .any(|other| other.name.eq_ignore_ascii_case(&m.name))

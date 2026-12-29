@@ -50,7 +50,7 @@ enum Source {
         choice: ModChoice,
         lifetime: Weak<()>,
     },
-    Room(Offer, Bytes, Weak<()>),
+    Room(Offer, Bytes, Work),
 }
 
 type ReadResult = Result<(ModLibrary, Option<Arc<install::LocalMap>>), String>;
@@ -65,7 +65,17 @@ impl Import {
     pub(super) fn room(offer: Offer, bytes: Vec<u8>, lifetime: Weak<()>, ticket: Arc<()>) -> Self {
         Self {
             ticket,
-            source: Source::Room(offer, bytes.into(), lifetime),
+            source: Source::Room(offer, bytes.into(), Work::until_cancelled(lifetime)),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::game) fn observe_room_expansion(
+        &mut self,
+        notify: impl Fn(mod_package::Expansion) + 'static,
+    ) {
+        if let Source::Room(_, _, work) = &mut self.source {
+            work.on_expand = Some(Box::new(notify));
         }
     }
 
@@ -91,7 +101,7 @@ impl Import {
                     (draft, None)
                 })
             }
-            Source::Room(offer, bytes, lifetime) => Self::receive(offer, bytes, lifetime).await,
+            Source::Room(offer, bytes, work) => Self::receive(offer, bytes, work).await,
         };
         Imported {
             ticket: self.ticket,
@@ -99,8 +109,7 @@ impl Import {
         }
     }
 
-    async fn receive(offer: Offer, bytes: Bytes, lifetime: Weak<()>) -> ReadResult {
-        let mut work = Work::until_cancelled(lifetime);
+    async fn receive(offer: Offer, bytes: Bytes, mut work: Work) -> ReadResult {
         work.check()?;
         if !offer.valid() || offer.size() as usize != bytes.len() {
             return Err("The received files do not match the room offer.".into());
@@ -148,6 +157,7 @@ impl ModChoice {
                 let data = wasm_bindgen_futures::JsFuture::from(file.array_buffer())
                     .await
                     .map_err(|_| "Cannot read the selected mod ZIP")?;
+                work.check()?;
                 Bytes::from(js_sys::Uint8Array::new(&data).to_vec())
             }
         };

@@ -655,7 +655,7 @@ impl GameApp {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = now;
-            spawn_web_job(&self.proxy, &mut self.client);
+            spawn_web_job(&self.proxy, &mut self.client, self.options.probe);
             false
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1330,7 +1330,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
             |client| {
                 #[cfg(target_arch = "wasm32")]
                 {
-                    spawn_web_job(proxy, client);
+                    spawn_web_job(proxy, client, self.options.probe);
                     false
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1366,8 +1366,26 @@ async fn next_animation_frame() {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn spawn_web_job(proxy: &EventLoopProxy<GameEvent>, client: &mut Client) {
-    if let Some(job) = client.job.take() {
+fn spawn_web_job(proxy: &EventLoopProxy<GameEvent>, client: &mut Client, probe: bool) {
+    if let Some(mut job) = client.job.take() {
+        if probe
+            && let super::client::Job::Import(request) = &mut job
+            && let Some(body) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.body())
+        {
+            // A preparation screen alone does not prove that the loader
+            // yielded within a ZIP member or observed a subsequent cancel.
+            request.observe_room_expansion(move |event| {
+                use super::mod_package::Expansion;
+                let state = match event {
+                    Expansion::Yielded => "expanding",
+                    Expansion::Cancelled => "cancelled",
+                    Expansion::Complete => "complete",
+                };
+                let _ = body.dataset().set("glasnostExpansion", state);
+            });
+        }
         let proxy = proxy.clone();
         wasm_bindgen_futures::spawn_local(async move {
             // A cached generator can finish without ever awaiting I/O.

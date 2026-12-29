@@ -717,3 +717,36 @@ fn overridden_maps_and_designs_count_towards_the_active_limits() {
         assert!(list.resolve().is_ok());
     }
 }
+
+#[test]
+fn an_unannounced_script_is_rejected_before_it_can_compile() {
+    let bad = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Extra","scripts":[{"file":"bad.lua","every":1}]}"#,
+        ),
+        ("bad.lua", b"local x = 1/2"),
+    ]);
+    assert!(ModPackage::parse(&bad).unwrap_err().contains("Lua line"));
+    let advertised = ModInfo {
+        name: "Extra".to_string(),
+        zip: FileInfo::of(&bad),
+        scripts: Scripts::default(),
+    };
+    let mut list = ModLibrary::default();
+    for i in 0..4 {
+        list.add(packed(&format!("Set {i}"), "Dawn", SIMPLE))
+            .unwrap();
+    }
+    let outcome = pollster::block_on(Box::pin(list.import(
+        bad.into(),
+        Some(&advertised),
+        &mut Work::default(),
+    )));
+    assert!(
+        outcome
+            .unwrap_err()
+            .contains("does not match its description")
+    );
+    assert_eq!(list.resolve().unwrap().unwrap().scripts.len(), 4);
+}

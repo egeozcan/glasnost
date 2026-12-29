@@ -5,7 +5,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use glasnost_audio::names::SoundNames;
-use glasnost_net::lobby::content::{CHUNK_BYTES, Chunk, ContentId, Offer, Verifier, WINDOW_BYTES};
+use glasnost_net::lobby::content::{
+    CHUNK_BYTES, Chunk, ContentId, ModInfo, Offer, Verifier, WINDOW_BYTES,
+};
 use glasnost_net::lobby::{MapChoice, MemberId, RoomInfo, ToRelay};
 use glasnost_ui::netmenu::{
     NetHit,
@@ -23,6 +25,11 @@ use crate::game::session::MapSource;
 const CHANGED: &str = "The shared mod or map changed. Join again.";
 const INTERRUPTED: &str = "The download stopped. Check the connection and join again.";
 
+/// The disclosed list is exactly the one checked against the parsed files.
+fn descriptions(set: Option<&ModSet>) -> impl Iterator<Item = ModInfo> {
+    set.into_iter().flat_map(|p| &p.packages).map(|p| p.info())
+}
+
 /// Immutable files approved for one room. No references to the local game folder.
 pub(in crate::game::client) struct Shared {
     pub(super) offer: Offer,
@@ -37,8 +44,7 @@ impl Shared {
         package: Option<Arc<ModSet>>,
         generated: Option<Arc<LocalMap>>,
     ) -> Result<Arc<Self>, String> {
-        let files = package.iter().flat_map(|p| &p.packages).map(|p| p.info());
-        if files.ne(offer.mods.iter().cloned())
+        if descriptions(package.as_deref()).ne(offer.mods.iter().cloned())
             || generated.as_ref().map(|m| m.bytes.len()) != offer.layout.map(|m| m.len as usize)
         {
             return Err("The received mod does not match its description.".into());
@@ -445,21 +451,16 @@ impl Client {
 
     fn share_selection(&self, with_layout: bool) -> Result<Arc<Shared>, String> {
         let (generated, layout) = if with_layout {
-            let map = self
+            let preview = self
                 .generation
                 .selected
                 .as_ref()
                 .ok_or("Generate a map first.")?;
-            (Some(map.map.clone()), Some(map.sharing.clone()?))
+            (Some(preview.map.clone()), Some(preview.sharing.clone()?))
         } else {
             (None, None)
         };
-        let mods = self
-            .package
-            .iter()
-            .flat_map(|p| &p.packages)
-            .map(|p| p.info())
-            .collect();
+        let mods = descriptions(self.active_mod()).collect();
         let offer = Offer::new(mods, layout).ok_or("Cannot share these mods or map.")?;
         Shared::new(offer, self.package.clone(), generated)
     }
@@ -832,12 +833,7 @@ impl Client {
 
     pub(super) fn content_dialog(&self) -> Option<Dialog> {
         let (mods, layout, stage) = if self.share_host.is_some() {
-            let mods = self
-                .package
-                .iter()
-                .flat_map(|p| &p.packages)
-                .map(|p| p.info())
-                .collect();
+            let mods = descriptions(self.active_mod()).collect();
             let layout = self
                 .generation
                 .selected

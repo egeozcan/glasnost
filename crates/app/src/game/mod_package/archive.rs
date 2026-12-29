@@ -204,7 +204,16 @@ impl Files {
                     .take(256 * 1024)
                     .read_to_end(&mut data)
                     .map_err(|_| format!("Damaged ZIP data or checksum: {name}"))?;
-                work.checkpoint(read + 1).await?;
+                let progress = work.checkpoint(read + 1).await;
+                #[cfg(target_arch = "wasm32")]
+                if let Some(notify) = &work.on_expand {
+                    match progress {
+                        Ok(true) if data.len() < size as usize => notify(super::Expansion::Yielded),
+                        Err(_) => notify(super::Expansion::Cancelled),
+                        _ => {}
+                    }
+                }
+                progress?;
                 if read == 0 {
                     break;
                 }
@@ -215,6 +224,10 @@ impl Files {
             if !dir {
                 files.0.insert(name, data);
             }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(notify) = work.on_expand.take() {
+            notify(super::Expansion::Complete);
         }
         Ok((files, usage))
     }

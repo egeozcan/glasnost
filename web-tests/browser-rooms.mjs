@@ -240,17 +240,18 @@ async function relayGuest() {
     }, null, { timeout: 90000 });
     if (cancel) {
       await shot(guest, "mod-transfer");
-      // The dominant first ZIP has four 15 MiB members. Give verification
-      // a frame to start and cancel while the loader is yielding.
-      await guest.waitForFunction(() => document.body.dataset.glasnostRoom === "preparing", null, { timeout: 90000 });
-      await guest.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+      // Wait until the first ZIP actually yielded in a 15 MiB member.
+      // The preparation screen also appears before dispatch and after parsing.
+      await guest.waitForFunction(() => document.body.dataset.glasnostExpansion === "expanding", null, { timeout: 90000 });
       await guest.keyboard.press("Escape");
       await waitState(guest, "multiplayer");
+      await guest.waitForFunction(() => document.body.dataset.glasnostExpansion === "cancelled");
       assert.equal(await guest.evaluate(() => document.body.dataset.glasnostMods), "closed/2");
-      console.log("Cancelled while preparing the large ZIP. Retrying with the local library intact.");
+      console.log("Cancelled during expansion of the first ZIP. Retrying with the local library intact.");
     }
   }
   await guest.waitForFunction(() => document.body.dataset.glasnostRoom === "lobby 2 0 0", null, { timeout: 150000 });
+  assert.equal(await guest.evaluate(() => document.body.dataset.glasnostExpansion), "complete");
   await frames(guest);
   await guest.mouse.click(825, 630);
   await agreed([guest]);
