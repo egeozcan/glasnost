@@ -86,7 +86,7 @@ fn files_with_map_unit(count: usize) -> Vec<PickedFile> {
     )
 }
 
-fn fixture(
+pub(in crate::game) fn fixture(
     gate: &Gate,
     count: usize,
     theme: &str,

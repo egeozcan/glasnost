@@ -94,7 +94,14 @@ impl GeneratorView<'_> {
         let row_h = if wide && room.h < 400 { 34 } else { 40 };
         let controls_h = 6 * row_h + 5 * 6;
         let lines = font::wrap(self.description, (right_w - 12) * 2 / 3);
-        let caption_h = 26 + 24 + 16 * lines.len() as i32;
+        let summary = format!("{} starts   /   {}", self.starts, self.theater);
+        let title_h =
+            if font::text_width_med(self.name) + font::text_width_med(&summary) + 16 > right_w {
+                46
+            } else {
+                26
+            };
+        let caption_h = title_h + 24 + 16 * lines.len() as i32;
         // On wide but short phones fit the full map with narrower margins
         // inside its box before resorting to scrolling.
         let mut image_h = right_w / 2 + 4;
@@ -155,7 +162,13 @@ impl GeneratorView<'_> {
         let row = |i: i32| Rect::new(x, cy + (row_h + 6) * i, left_w, row_h);
         self.controls(&mut body, &mut t, row, vp, hover);
         let py = top + if wide { (content_h - preview_h) / 2 } else { 0 };
-        let image = Rect::new(px, py + 26, right_w, image_h);
+        let image = Rect::new(px, py + title_h, right_w, image_h);
+        body.text_left_med(Rect::new(px, py, right_w, 20), self.name, colour::ACCENT);
+        body.text_right_med(
+            Rect::new(px, image.y - 26, right_w, 20),
+            &summary,
+            colour::DIM,
+        );
         self.preview(&mut body, image, &lines, error.as_deref());
         d.clipped(vp, body);
         widget::scroll_fades(&mut d, metrics, scroll);
@@ -248,14 +261,7 @@ impl GeneratorView<'_> {
         lines: &[String],
         error: Option<&[String]>,
     ) {
-        let (px, py, right_w) = (image.x, image.y - 26, image.w);
-        body.text_left_med(Rect::new(px, py, right_w, 20), self.name, colour::ACCENT);
-        let summary = format!("{} starts   /   {}", self.starts, self.theater);
-        body.text_right_med(
-            Rect::new(px + right_w / 3, py, right_w * 2 / 3, 20),
-            &summary,
-            colour::DIM,
-        );
+        let (px, right_w) = (image.x, image.w);
         if let Some(lines) = error {
             body.fill(image, colour::BACKDROP);
             body.frame(image, colour::BAD);
@@ -356,6 +362,32 @@ mod tests {
                 }
             }
             assert!(bottom.rect_of(&hit(GenHit::Reroll)).is_some());
+        }
+    }
+
+    #[test]
+    fn long_mod_designs_leave_room_for_the_preview_summary() {
+        use crate::draw::Prim;
+
+        let mut v = panel();
+        v.name = "Mod WWWWWWWWWWWWWWWWWWWWWWWW";
+        for size in [(320, 480), (640, 480)] {
+            let (d, _, _) = v.view(size, SafeArea::ZERO, None, 0);
+            let top = |label: &str| {
+                d.prims
+                    .iter()
+                    .find_map(|p| {
+                        let Prim::Clip { list, .. } = p else {
+                            return None;
+                        };
+                        list.prims.iter().find_map(|p| match p {
+                            Prim::TextMed { text, y, .. } if text == label => Some(*y),
+                            _ => None,
+                        })
+                    })
+                    .expect("full preview label")
+            };
+            assert!(top(v.name) + font::MED_CAP_HEIGHT <= top("8 starts   /   Temperate"));
         }
     }
 

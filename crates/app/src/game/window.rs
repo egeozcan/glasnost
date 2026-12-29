@@ -20,7 +20,7 @@ use winit::keyboard::{self, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 use super::bench::{self, Bench, FrameEnd};
-use super::client::{Client, Key};
+use super::client::{Client, Key, ModChoice};
 #[cfg(target_arch = "wasm32")]
 use super::client::{Done, run_job};
 #[cfg(not(target_arch = "wasm32"))]
@@ -104,6 +104,8 @@ pub struct GameOptions {
     pub lua_ai: Option<glasnost_ai::lua::Program>,
     /// Explicit local skirmish generator or a recoverable file error.
     pub lua_map: Option<Result<String, String>>,
+    /// Desktop mod snapshot to apply once the install is ready.
+    pub mod_package: Option<Arc<super::mod_package::ModPackage>>,
 }
 
 impl GameOptions {
@@ -140,6 +142,8 @@ enum GameEvent {
     #[cfg(target_arch = "wasm32")]
     Picked(Vec<PickedFile>),
     #[cfg(target_arch = "wasm32")]
+    ModPicked(Arc<()>, Option<web_sys::File>),
+    #[cfg(target_arch = "wasm32")]
     Mobile(u8, MobileInput),
     #[cfg(target_arch = "wasm32")]
     InsetsChanged,
@@ -147,7 +151,7 @@ enum GameEvent {
 
 /// Opens the game window. Native: blocks until it closes. Web: starts the
 /// loop on the browser's and returns.
-pub fn run_game(options: GameOptions) -> Result<(), winit::error::EventLoopError> {
+pub fn run_game(mut options: GameOptions) -> Result<(), winit::error::EventLoopError> {
     let event_loop = EventLoop::<GameEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let mut client = Client::with_rules(options.rule_files.clone());
@@ -181,6 +185,8 @@ pub fn run_game(options: GameOptions) -> Result<(), winit::error::EventLoopError
     client.shell.dummy = options.dummy;
     client.lua_ai = options.lua_ai.clone();
     client.lua_map = options.lua_map.clone();
+    client.startup_mod = options.mod_package.take();
+    client.benchmark = options.bench.is_some();
     if cfg!(not(target_arch = "wasm32")) && options.game_dir.is_none() {
         client.status = "Start with --game-dir DIR to read an install.".into();
     }
@@ -713,6 +719,23 @@ impl GameApp {
             #[cfg(not(target_arch = "wasm32"))]
             self.native_mount();
         }
+        if let Some(ticket) = self.client.take_mod_picker() {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let proxy = self.proxy.clone();
+                crate::files::open_mod_picker(move |file| {
+                    let _ = proxy.send_event(GameEvent::ModPicked(ticket, file));
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let path = rfd::FileDialog::new()
+                    .set_title("Load a Glasnost mod")
+                    .add_filter("Mod package", &["zip"])
+                    .pick_file();
+                self.client.mod_picked(ticket, path.map(ModChoice::File));
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         {
             // Input can move browser focus independently of the last field
@@ -843,12 +866,51 @@ impl ApplicationHandler<GameEvent> for GameApp {
             #[cfg(target_arch = "wasm32")]
             GameEvent::Done(d) => {
                 self.options.sync_event_clock(&mut self.client, now_ms());
+                let changed = matches!(*d, Done::Mod { .. } | Done::Prepared(..));
+                let started = matches!(*d, Done::Started(..));
                 self.client.done(*d);
+                // Test-only observations. No package names or source text
+                // go to the page. Hash after installing the local strategy.
+                if self.options.probe
+                    && let Some(body) = web_sys::window()
+                        .and_then(|w| w.document())
+                        .and_then(|d| d.body())
+                {
+                    if changed {
+                        let state = if self.client.active_mod().is_some() {
+                            "active"
+                        } else if self.client.status.starts_with("Could not load mod") {
+                            "rejected"
+                        } else {
+                            "base"
+                        };
+                        let _ = body.dataset().set("glasnostMod", state);
+                    }
+                    if started {
+                        let data = body.dataset();
+                        let _ = data.set("glasnostTick16", "");
+                        let start = self
+                            .client
+                            .session
+                            .as_ref()
+                            .filter(|_| self.client.active_mod().is_some())
+                            .map(|s| s.play.game.state_hash())
+                            .unwrap_or_default();
+                        let _ = data.set("glasnostStart", &start);
+                    }
+                }
                 self.request_redraw_if_shown();
             }
             #[cfg(target_arch = "wasm32")]
             GameEvent::Picked(files) => {
-                self.client.mount(files);
+                if self.client.idle_menu() {
+                    self.client.mount(files);
+                }
+                self.request_redraw_if_shown();
+            }
+            #[cfg(target_arch = "wasm32")]
+            GameEvent::ModPicked(ticket, file) => {
+                self.client.mod_picked(ticket, file.map(ModChoice::File));
                 self.request_redraw_if_shown();
             }
             #[cfg(target_arch = "wasm32")]
@@ -1100,6 +1162,23 @@ impl ApplicationHandler<GameEvent> for GameApp {
                         self.map_probed = self.client.generator_probe().to_owned();
                         let _ = body.dataset().set("glasnostMap", &self.map_probed);
                     }
+                    // A second observation after the first Lua decisions.
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(s) = &self.client.session
+                        && s.play.game.world.tick == 16
+                        && self.client.active_mod().is_some()
+                        && let Some(body) = web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.body())
+                        && body
+                            .dataset()
+                            .get("glasnostTick16")
+                            .is_none_or(|v| v.is_empty())
+                    {
+                        let _ = body
+                            .dataset()
+                            .set("glasnostTick16", &s.play.game.state_hash());
+                    }
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
@@ -1246,7 +1325,10 @@ fn spawn_web_job(proxy: &EventLoopProxy<GameEvent>, client: &mut Client) {
         wasm_bindgen_futures::spawn_local(async move {
             // A cached generator can finish without ever awaiting I/O.
             // Let the browser draw the busy state before taking the CPU.
-            if matches!(job, super::client::Job::Generate { .. }) {
+            if matches!(
+                job,
+                super::client::Job::Generate { .. } | super::client::Job::Mod { .. }
+            ) {
                 next_animation_frame().await;
                 next_animation_frame().await;
             }

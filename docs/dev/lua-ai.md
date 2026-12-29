@@ -28,7 +28,9 @@ to keep the first report. The executable can stay the same.
 For a desktop match, add `--lua-ai my-bot.lua` to your usual `glasnost --game`
 command. The native client reads one UTF-8 file at launch. Restart it after editing.
 All Lua seats in a local regular skirmish use that program with separate memory.
-The browser and network games always use the bundled strategy. Deathmatch retains
+For desktop or browser play, put the same file in a [mod package](../game/mod-packages.md)
+as `ai`. Choose **Load mod** and the first computer starts on **Lua**.
+Network games always use the bundled strategy for Lua seats. Deathmatch retains
 its own tactics. Maps, asset folders and replays never select or load script files.
 
 ## One decision

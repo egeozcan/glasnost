@@ -9,9 +9,10 @@ use std::sync::{Arc, Weak, mpsc};
 use glasnost_audio::bank::SoundBank;
 use glasnost_audio::music::{Load, Music, TrackSource};
 use glasnost_audio::music_files::{InstallMusic, VfsTracks, serve_loading_track};
-use glasnost_vfs::PickedFile;
+use glasnost_vfs::{PickedFile, SharedVfs, Vfs};
 
 use super::client::{Client, Done, Job, run_job};
+use super::install::Install;
 
 /// The loading screen starts its track before the window dispatches the
 /// match job (S-0703 claim 11). Read it independently so neither a slow
@@ -100,6 +101,25 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
                 .map_err(|vfs| Box::new(Done::Prepared(*vfs, Err(LOCAL.into()))))?;
             Box::new(move || Job::Prepare(vfs.into_local(), rule_files))
         }
+        Job::Mod {
+            choice,
+            vfs,
+            ticket,
+        } => {
+            let vfs = vfs.into_shared().map_err(|vfs| {
+                Box::new(Done::Mod {
+                    ticket: ticket.clone(),
+                    vfs: *vfs,
+                    package: None,
+                    menu: Err(LOCAL.into()),
+                })
+            })?;
+            Box::new(move || Job::Mod {
+                vfs: vfs.into_local(),
+                choice,
+                ticket,
+            })
+        }
         Job::Generate { request, vfs } => {
             let mount = match vfs.map(|v| v.into_shared()).transpose() {
                 Ok(shared) => shared,
@@ -113,6 +133,7 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
         Job::Start {
             vfs,
             rule_files,
+            package_art,
             file,
             lobby,
             offered,
@@ -134,6 +155,7 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
             Box::new(move || Job::Start {
                 vfs: vfs.into_local(),
                 rule_files,
+                package_art,
                 file,
                 lobby,
                 offered,
@@ -149,34 +171,56 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
     })
 }
 
+// All incoming sources were shared above or opened by native_files.
+// Mounting game archives only adds locations within those sources.
+fn share(vfs: Vfs) -> SharedVfs {
+    vfs.into_shared()
+        .unwrap_or_else(|_| panic!("native source lost its shared handle"))
+}
+
+type Menu = Result<Box<Install>, String>;
+
+// Both kinds of menu preparation rebuild the local music handles on the
+// main thread, against the same snapshot used for the rest of the menu.
+fn prepared(
+    vfs: Vfs,
+    menu: Menu,
+    finish: impl FnOnce(Vfs, Menu) -> Done + Send + 'static,
+) -> ResultOnMain {
+    let vfs = share(vfs);
+    let menu = menu.map(|i| i.map_music(|m| (m.db, m.settings, m.warnings)));
+    Box::new(move || {
+        let vfs = vfs.into_local();
+        let menu = menu.map(|i| {
+            Box::new(i.map_music(|(db, settings, warnings)| InstallMusic {
+                files: VfsTracks::find(&vfs, &db),
+                db,
+                settings,
+                warnings,
+            }))
+        });
+        finish(vfs, menu)
+    })
+}
+
 fn result(done: Done) -> ResultOnMain {
-    // All incoming sources were shared above or opened by native_files.
-    // Mounting game archives only adds locations within those sources.
-    let share = |vfs: glasnost_vfs::Vfs| {
-        vfs.into_shared()
-            .unwrap_or_else(|_| panic!("native source lost its shared handle"))
-    };
     match done {
         Done::Mounted(r) => {
             let r = r.map(share);
             Box::new(move || Done::Mounted(r.map(|v| v.into_local())))
         }
-        Done::Prepared(vfs, r) => {
-            let vfs = share(vfs);
-            let r = r.map(|i| i.map_music(|m| (m.db, m.settings, m.warnings)));
-            Box::new(move || {
-                let vfs = vfs.into_local();
-                let r = r.map(|i| {
-                    Box::new(i.map_music(|(db, settings, warnings)| InstallMusic {
-                        files: VfsTracks::find(&vfs, &db),
-                        db,
-                        settings,
-                        warnings,
-                    }))
-                });
-                Done::Prepared(vfs, r)
-            })
-        }
+        Done::Prepared(vfs, r) => prepared(vfs, r, Done::Prepared),
+        Done::Mod {
+            vfs,
+            ticket,
+            package,
+            menu,
+        } => prepared(vfs, menu, move |vfs, menu| Done::Mod {
+            vfs,
+            ticket,
+            package,
+            menu,
+        }),
         Done::Generated(reply) => Box::new(move || Done::Generated(reply)),
         Done::Started(vfs, session, voices) => {
             let vfs = share(vfs);
@@ -249,6 +293,12 @@ impl Loader {
             client.done(match (e.0.work)() {
                 Job::Folder(_) | Job::Mount(_) => Done::Mounted(Err(why)),
                 Job::Prepare(vfs, _) => Done::Prepared(vfs, Err(why)),
+                Job::Mod { vfs, ticket, .. } => Done::Mod {
+                    vfs,
+                    ticket,
+                    package: None,
+                    menu: Err(why),
+                },
                 Job::Generate { request, .. } => Done::Generated(request.failed(why)),
                 Job::Start { vfs, .. } => Done::Started(vfs, Box::new(Err(why)), SoundBank::new()),
             });

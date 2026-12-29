@@ -3,7 +3,7 @@
 // Serves dist/site under a project subpath (/project/) and also serves a root
 // preview server to test custom 404 recovery at both hosting bases, checking
 // in Chromium that:
-//   - landing, factions, battlefields, docs, and 404 pages load cleanly with
+//   - landing, factions, battlefields, mods, docs, and 404 pages load cleanly with
 //     zero console/page errors, zero broken images, zero horizontal overflow
 //     (at 1440px, 390px, and 320px), zero "untested" wording, explicit local
 //     Red Alert 2: Yuri's Revenge game-file support on landing/docs, strictly
@@ -53,6 +53,7 @@ const types = {
   ".png": "image/png",
   ".svg": "image/svg+xml",
   ".wav": "audio/wav",
+  ".zip": "application/zip",
 };
 const requests = [];
 const failed404 = [];
@@ -142,6 +143,7 @@ const checkDisclosuresAndClean = async (page, label, { requireImages = true, fre
   const footer = await page.locator("footer.site-footer").innerText();
   check(/clean room/i.test(footer) && /not been certified by lawyers/i.test(footer), `${label}: footer mentions clean-room (not lawyer-certified)`);
   check(/no affiliation/i.test(footer) && /game studios/i.test(footer), `${label}: footer mentions lack of game studio affiliation`);
+  check(/Free Pack and (?:the )?demo mods/i.test(footer), `${label}: footer credits the Free Pack and demo mods`);
   check(/llm agents/i.test(footer), `${label}: footer mentions mostly developed using LLM agents`);
   const imgs = await page.evaluate(async () => {
     const list = [...document.querySelectorAll("img")];
@@ -186,6 +188,9 @@ try {
   const bfHref = await page.locator("header nav a", { hasText: "Battlefields" }).getAttribute("href");
   check(bfHref === "battlefields/", `landing: Battlefields nav targets dedicated page (${bfHref})`);
   await page.screenshot({ path: path.join(outDir, "site-landing.png") });
+
+  check((await page.locator("header nav a", { hasText: "Mods" }).getAttribute("href")) === "mods/"
+    && await page.locator("main a[href='mods/']").isVisible(), "landing: mod downloads and guide are discoverable");
 
   // 2. Factions Field Manual checks + deep links + URL round-trip + target-aware combat stats
   await page.goto(`${rootUrl}factions/#kiln`, { waitUntil: "networkidle" });
@@ -443,6 +448,60 @@ try {
   await page.locator("#docs-filter-clear").click();
   check((await page.locator("#docs-filter").inputValue()) === "", "docs: clear button resets filter");
   await page.screenshot({ path: path.join(outDir, "site-docs.png") });
+
+  // Follow the public path under /project/. These are the files the game
+  // will receive, including when a reader downloads with scripting disabled.
+  await page.fill("#docs-filter", "mod factions");
+  check(await page.locator("#mods").isVisible(), "docs: mod author instructions are searchable");
+  await page.locator("#mods a[href='../mods/#agents']").click();
+  await page.waitForURL(`${rootUrl}mods/#agents`);
+  await page.waitForLoadState("networkidle");
+  await checkDisclosuresAndClean(page, "mods", { freePackOnlyMain: true });
+  const links = await page.locator("main [data-source-path]").evaluateAll((as) =>
+    as.map((a) => ({ path: a.dataset.sourcePath, href: a.href })));
+  check(links.length >= 5 && links.every((link) => {
+    const view = link.path.endsWith("/") ? "tree" : "blob";
+    return link.href === `https://github.com/egeozcan/glasnost/${view}/${site.commit}/${link.path}`
+      && fs.existsSync(path.resolve(here, "..", link.path));
+  }), "mods: guides, sources and schema refer to this build");
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+  await page.locator("#agents [data-copy-target]").first().click();
+  const prompt = await page.evaluate(() => navigator.clipboard.readText());
+  check(prompt.includes("docs/game/mods-for-agents.md") && prompt.includes("[6, 6]"), "mods: copy the agent task");
+  await page.goto(`${rootUrl}mods/`);
+  for (const width of [1440, 932, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    const fits = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth
+      && [...document.querySelectorAll("main [download], main pre, .site-header .btn")]
+        .every((el) => el.getBoundingClientRect().right <= window.innerWidth && el.scrollWidth <= el.clientWidth + 1));
+    check(fits, `mods: buttons and code fit at ${width}px`);
+    if (width === 1440 || width === 390) {
+      await page.screenshot({ path: path.join(outDir, `site-mods-${width}.png`), fullPage: true });
+    }
+  }
+  await page.locator("[data-nav-toggle]").click();
+  check(await page.locator("#mobile-drawer [aria-current]").isVisible(), "mods: current page in mobile navigation");
+  await page.setViewportSize({ width: 844, height: 390 });
+  const mobilePlay = page.locator("#mobile-drawer a[href='../play/']");
+  await mobilePlay.scrollIntoViewIfNeeded();
+  check(await mobilePlay.evaluate((a) => a.getBoundingClientRect().bottom <= innerHeight),
+    "mods: the last navigation link is reachable on a short screen");
+  await page.keyboard.press("Escape");
+  const noJs = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 390, height: 844 } });
+  await noJs.goto(`${rootUrl}mods/`);
+  check(await noJs.locator("#make").isVisible() && await noJs.locator("#agents pre").first().isVisible()
+    && !(await noJs.locator("#agents button").first().isVisible()), "mods: instructions usable without JavaScript");
+  for (const name of ["Frost-and-Ember.zip", "Signal-Reach.zip"]) {
+    const [download] = await Promise.all([
+      noJs.waitForEvent("download"),
+      noJs.locator(`[download][href="${name}"]`).click(),
+    ]);
+    const received = fs.readFileSync(await download.path());
+    check(download.suggestedFilename() === name && received.equals(fs.readFileSync(path.resolve(here, "../site/mods", name))),
+      `mods: download ${name} unchanged without JavaScript`);
+  }
+  await noJs.close();
+  await page.setViewportSize(size);
 
   // 5. Custom 404 recovery checks at BOTH root-hosted and project-subpath deployments (P1.6)
   const root404Origin = `http://127.0.0.1:${root404Server.address().port}`;

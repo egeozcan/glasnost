@@ -10,6 +10,7 @@ mod writer;
 
 pub use glasnost_lua::SOURCE_LIMIT;
 use glasnost_map::Theater;
+pub use lua::check_script;
 pub use palette::Palette;
 
 /// Public Lua contract, independent of AI scripts and saved games.

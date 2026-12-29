@@ -1,0 +1,59 @@
+//! Shared Free Pack demo writer. The member list is explicit so a private
+//! file next to the example never makes its way into a download.
+
+use glasnost_app::game::{
+    client::{Done, Job, run_job},
+    mod_package::ModPackage,
+};
+use glasnost_map::Theater;
+use glasnost_mapgen::{Pack, Palette, Recipe, generate};
+use std::fs::File;
+use std::io::{Cursor, Write};
+use std::path::PathBuf;
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+pub fn layout(
+    script: &str,
+    seed: u32,
+    players: u8,
+    size: i32,
+) -> Result<(PathBuf, Vec<u8>), String> {
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let [base, out] = args.as_slice() else {
+        return Err("expected FREE_PACK_FOLDER OUTPUT.zip".into());
+    };
+    let Done::Mounted(mount) = pollster::block_on(Box::pin(run_job(Job::Folder(base.clone()))))
+    else {
+        unreachable!()
+    };
+    let mut vfs = mount?;
+    let recipe = Recipe {
+        pack: Pack::Free,
+        seed,
+        players,
+        size,
+        theater: Theater::Temperate,
+    };
+    let palette = pollster::block_on(Palette::load(&mut vfs, recipe.theater))?;
+    let map = generate(recipe, script, &palette)?;
+    Ok((out.clone(), map))
+}
+
+pub fn write(out: PathBuf, files: &[(&str, &[u8])]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for &(path, bytes) in files {
+        zip.start_file(
+            path,
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+        )?;
+        zip.write_all(bytes)?;
+    }
+    let bytes = zip.finish()?.into_inner();
+    let package = ModPackage::parse(&bytes)?;
+    File::create_new(out)?.write_all(&bytes)?;
+    println!(
+        "Built {}. Choose Load mod in the Free Pack menu.",
+        package.name()
+    );
+    Ok(())
+}

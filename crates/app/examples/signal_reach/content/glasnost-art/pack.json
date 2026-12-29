@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "entries": [
+    { "model": "MEFOUND",  "file": "beacon.obj", "size": 95 },
+    { "model": "KIWORKS",  "file": "beacon.obj", "size": 95 },
+    { "model": "VCMOTHER", "file": "beacon.obj", "size": 95 },
+    { "model": "LANTERN",  "file": "beacon.obj", "size": 70 }
+  ]
+}

@@ -40,6 +40,9 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 # Optional art packs. Decode picked files in memory on both desktop and wasm.
 serde_json = { version = "1", features = ["raw_value"] }
+# Read a bounded number of mod files without indexing an untrusted ZIP
+# up front. ZipIterable requires an exact version (zip::unstable::read).
+zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 base64 = "0.23"
 glam = "0.30"
 image = { version = "0.25.10", default-features = false, features = ["png", "webp", "jpeg"] }
@@ -48,6 +51,8 @@ winit = "0.30.13"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "0.4"
+# Native mod picker. On Linux use the desktop portal without a GTK build dependency.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 # The native client's WebSocket to the relay, on its own thread (M9 N3);
 # ws:// and wss:// (TLS by rustls with the ring provider and the system's
 # trusted roots, M9 N8b). The browser uses its own WebSocket

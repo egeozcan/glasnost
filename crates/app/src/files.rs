@@ -145,12 +145,12 @@ fn art_files(dir: &std::path::Path, files: &mut Vec<PickedFile>) {
 pub(crate) const PICKER_ID: &str = "glasnost-folder";
 
 #[cfg(target_arch = "wasm32")]
-fn picker() -> Option<web_sys::HtmlInputElement> {
+fn picker(id: &str) -> Option<web_sys::HtmlInputElement> {
     use wasm_bindgen::JsCast;
 
     web_sys::window()?
         .document()?
-        .get_element_by_id(PICKER_ID)?
+        .get_element_by_id(id)?
         .dyn_into()
         .ok()
 }
@@ -158,7 +158,7 @@ fn picker() -> Option<web_sys::HtmlInputElement> {
 /// Opens the browser's folder dialog.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn open_folder_picker() {
-    if let Some(input) = picker() {
+    if let Some(input) = picker(PICKER_ID) {
         input.click();
     }
 }
@@ -172,7 +172,7 @@ pub(crate) fn on_folder_picked(mut f: impl FnMut(Vec<PickedFile>) + 'static) {
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
 
-    let Some(input) = picker() else {
+    let Some(input) = picker(PICKER_ID) else {
         log::warn!("the page has no #{PICKER_ID} input; folder picking is unavailable");
         return;
     };
@@ -202,4 +202,34 @@ pub(crate) fn on_folder_picked(mut f: impl FnMut(Vec<PickedFile>) + 'static) {
     });
     input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
     on_change.forget();
+}
+
+/// Must run in the event that the player used to press Load mod.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn open_mod_picker(f: impl FnOnce(Option<web_sys::File>) + 'static) {
+    use wasm_bindgen::{JsCast, closure::Closure};
+
+    let Some(input) = picker("glasnost-mod") else {
+        f(None);
+        return;
+    };
+    let target = input.clone();
+    let done = Closure::once_into_js(move || {
+        target.set_onchange(None);
+        target.set_oncancel(None);
+        let file = target.files().and_then(|list| list.get(0));
+        // Release the browser's copy and permit retrying the very same file.
+        target.set_value("");
+        if let Some(canvas) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.query_selector("canvas").ok().flatten())
+            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            let _ = canvas.focus();
+        }
+        f(file);
+    });
+    input.set_onchange(Some(done.unchecked_ref()));
+    input.set_oncancel(Some(done.unchecked_ref()));
+    input.click();
 }

@@ -95,6 +95,7 @@ impl Shell {
                 None
             }
             MenuHit::Install => Some(Event::PickInstall),
+            MenuHit::Mod => None, // The client owns the local file selection.
             MenuHit::Quit => Some(Event::Quit),
         }
     }

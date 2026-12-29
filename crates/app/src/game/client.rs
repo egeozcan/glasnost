@@ -13,6 +13,7 @@
 //! [`super::link::Link`], the lockstep-paced game and chat.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use glasnost_audio::bank::SoundBank;
 use glasnost_audio::catalog::SoundCatalog;
@@ -44,6 +45,7 @@ use super::direct::{Ice, OpenPair, Shape, Timeouts, platform_direct};
 use super::display::Display;
 use super::install::{self, Install};
 use super::link::{Connect, DEFAULT_RELAY, platform_connect};
+use super::mod_package::{self, ModPackage, PackageArt};
 use super::paint::Painter;
 use super::play::Button;
 use super::report::{SaveReport, platform_save};
@@ -66,6 +68,15 @@ pub enum Job {
     Mount(Vec<PickedFile>),
     /// Read the menus' data from the mounted install.
     Prepare(Vfs, super::RuleFiles),
+    /// Validate a local selection and rebuild setup on a private mount.
+    Mod {
+        /// Explicit selection.
+        choice: ModChoice,
+        /// Private search order with the same install files.
+        vfs: Vfs,
+        /// Identifies this request if a later job supersedes it.
+        ticket: Arc<()>,
+    },
     /// Generate a local preview using a cached palette or a private mount.
     Generate {
         /// Owned source and recipe.
@@ -79,6 +90,8 @@ pub enum Job {
         vfs: Vfs,
         /// The same local files used to prepare the menu.
         rule_files: super::RuleFiles,
+        /// Optional local renderer inputs, separate from gameplay lookup.
+        package_art: Option<Arc<PackageArt>>,
         /// The map file.
         file: MapSource,
         /// The setup screen's choices.
@@ -113,6 +126,17 @@ pub enum Done {
     Mounted(Result<Vfs, String>),
     /// The menus' data, with the file system back.
     Prepared(Vfs, Result<Box<Install>, String>),
+    /// Commit the returned snapshot only together with a successful menu.
+    Mod {
+        /// Private search order.
+        vfs: Vfs,
+        /// Request identity.
+        ticket: Arc<()>,
+        /// The proposed selection, empty on removal.
+        package: Option<Arc<ModPackage>>,
+        /// Menu or the reason the selection could not be applied.
+        menu: Result<Box<Install>, String>,
+    },
     /// A preview or its diagnostic.
     Generated(Generated),
     /// The game started, or why not, with the file system back and the
@@ -133,6 +157,11 @@ pub async fn run_job(job: Job) -> Done {
             Err(e) => Done::Mounted(Err(e)),
         },
         Job::Mount(files) => mount(files).await,
+        Job::Mod {
+            choice,
+            vfs,
+            ticket,
+        } => Box::pin(choice.run(vfs, ticket)).await,
         Job::Prepare(mut vfs, rule_files) => {
             let r = install::prepare_with_rules(&mut vfs, &rule_files)
                 .await
@@ -143,6 +172,7 @@ pub async fn run_job(job: Job) -> Done {
         Job::Start {
             mut vfs,
             rule_files,
+            package_art,
             file,
             lobby,
             offered,
@@ -159,7 +189,9 @@ pub async fn run_job(job: Job) -> Done {
                 // takes it too (S-0412 claims 6 and 7)
                 ui_setup::game_setup(&lobby, rules, &offered, seed, seed).map_err(|e| e.to_string())
             };
-            let r = Session::start_with_rules(
+            // The import holds large temporary maps across await points.
+            // Keep its future off callers' stacks, including on the web.
+            let r = Box::pin(Session::start_with_content(
                 &mut vfs,
                 file,
                 &make,
@@ -169,8 +201,11 @@ pub async fn run_job(job: Job) -> Done {
                 colour_blind,
                 watch,
                 lobby.layers,
-                &rule_files,
-            )
+                mod_package::Content {
+                    rules: &rule_files,
+                    art: package_art.as_deref(),
+                },
+            ))
             .await;
             let mut voices = SoundBank::new();
             if let Ok(s) = &r {
@@ -322,6 +357,12 @@ pub struct Client {
     /// The running game.
     pub session: Option<Session>,
     rule_files: super::RuleFiles,
+    /// Live snapshot. Replaced together with the menu and local map list.
+    package: Option<Arc<ModPackage>>,
+    pub(super) startup_mod: Option<Arc<ModPackage>>,
+    pub(super) benchmark: bool,
+    mod_ticket: Option<Arc<()>>,
+    mod_picker: packages::Picker,
     /// A file may apply to the menu and conflict with a particular map.
     rules_error: Option<(usize, String)>,
     /// Explicit native strategy. Never used when joining or hosting a lobby.
@@ -536,6 +577,11 @@ impl Client {
     pub fn with_rules(rule_files: super::RuleFiles) -> Self {
         Self {
             rule_files,
+            package: None,
+            startup_mod: None,
+            benchmark: false,
+            mod_ticket: None,
+            mod_picker: Default::default(),
             rules_error: None,
             shell: Shell::new(),
             install: None,
@@ -1095,6 +1141,11 @@ impl Client {
     /// Hands `job` to the host's runner; the client is busy until it is
     /// done.
     pub fn begin_job(&mut self, job: Job) {
+        self.mod_picker = Default::default();
+        self.mod_ticket = match &job {
+            Job::Mod { ticket, .. } => Some(ticket.clone()),
+            _ => None,
+        };
         if !matches!(job, Job::Generate { .. }) {
             self.generation.cancel_pending();
         }
@@ -1113,12 +1164,17 @@ impl Client {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn loader_failed(&mut self) {
         self.busy = false;
+        if self.mod_ticket.take().is_some() {
+            self.status = "Mod change failed. The previous game is still available.".into();
+            return;
+        }
         if self.generation_failed() {
             return;
         }
         self.mount_failed = true;
         self.status = "Loading failed. Pick the install again.".into();
         if self.vfs.is_none() {
+            self.replace_package(None);
             self.install = None;
             self.generation = Default::default();
             self.map_list = Default::default();
@@ -1133,6 +1189,16 @@ impl Client {
 
     /// The result of a job.
     pub fn done(&mut self, d: Done) {
+        if let Done::Mod { ticket, .. } = &d {
+            if !self
+                .mod_ticket
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(t, ticket))
+            {
+                return;
+            }
+            self.mod_ticket = None;
+        }
         // A generation completion can be stale. Let its ticket decide
         // whether it finishes the current job.
         if !matches!(d, Done::Generated(_)) {
@@ -1140,42 +1206,42 @@ impl Client {
             self.mount_failed = matches!(d, Done::Mounted(Err(_)));
         }
         match d {
+            Done::Mod {
+                vfs, package, menu, ..
+            } => match menu {
+                Ok(i) => self.installed(vfs, *i, package),
+                Err(e) => {
+                    let action = if self.active_mod().is_some() {
+                        "remove"
+                    } else {
+                        "load"
+                    };
+                    self.status =
+                        format!("Could not {action} mod / {}", mod_package::diagnostic(&e));
+                }
+            },
             Done::Generated(reply) => self.generated(reply),
             Done::Mounted(Ok(vfs)) => {
                 self.status = "Reading the rules and maps...".into();
                 self.busy = true;
-                self.job = Some(Job::Prepare(vfs, self.rule_files.clone()));
+                let base = if self.active_mod().is_some() {
+                    Default::default()
+                } else {
+                    self.rule_files.clone()
+                };
+                self.job = Some(Job::Prepare(vfs, base));
             }
             Done::Mounted(Err(e)) => {
                 crate::status::publish_mount(None);
                 self.status = e;
             }
-            Done::Prepared(vfs, r) => {
-                crate::status::publish_mount(r.is_ok().then(|| vfs.archives().len()));
-                // Keep an existing install and its file references together
-                // if loading a replacement fails.
-                if r.is_ok() || self.install.is_none() {
+            Done::Prepared(vfs, Ok(i)) => self.installed(vfs, *i, None),
+            Done::Prepared(vfs, Err(e)) => {
+                crate::status::publish_mount(None);
+                if self.install.is_none() {
                     self.vfs = Some(vfs);
                 }
-                match r {
-                    Ok(i) => {
-                        self.rules_error = None;
-                        self.status = format!("Install ready: {}.", i.summary);
-                        self.reset_generator(&i);
-                        let mut blind = i.setup.clone();
-                        blind.colours = install::colour_blind_swatches();
-                        self.blind_rules = Some(blind);
-                        self.install = Some(*i);
-                        if self.shell.screen == Screen::Setup {
-                            self.refilter_maps();
-                        }
-                        // Another install's maps: its previews are not these.
-                        self.previews = maps::Previews::default();
-                        // Another install: its first game reads the palettes as at program start.
-                        self.palettes = None;
-                    }
-                    Err(e) => self.status = e,
-                }
+                self.status = e;
             }
             Done::Started(vfs, r, voices) => {
                 self.vfs = Some(vfs);
@@ -1187,7 +1253,10 @@ impl Client {
                     Ok(mut s) => {
                         if !net_start
                             && !glasnost_sim::deathmatch::active(&s.play.game.world)
-                            && let Some(program) = &self.lua_ai
+                            && let Some(program) = self
+                                .active_mod()
+                                .and_then(|m| m.ai.as_ref())
+                                .or(self.lua_ai.as_ref())
                             && s.play
                                 .game
                                 .seats()
@@ -1205,12 +1274,12 @@ impl Client {
                         if s.strings.is_none() {
                             s.set_strings(self.install.as_ref().and_then(|i| i.strings.clone()));
                         }
-                        if self.rule_files.is_empty() {
+                        if self.rule_files.is_empty() && self.active_mod().is_none() {
                             for p in &s.problems {
                                 log::info!("game load: {p}");
                             }
                         } else if let Some(i) = &self.install {
-                            self.status = format!("Install ready: {}.", i.summary);
+                            self.status = packages::ready(i, self.active_mod());
                         }
                         // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
                         self.palettes = Some(s.loaded.palettes.clone());
@@ -1244,8 +1313,13 @@ impl Client {
                         }
                     }
                     Err(e) => {
+                        let e = if self.active_mod().is_some() {
+                            mod_package::diagnostic(&e)
+                        } else {
+                            e
+                        };
                         self.status = e.clone();
-                        if self.rule_files.is_empty() {
+                        if self.rule_files.is_empty() && self.active_mod().is_none() {
                             log::warn!("the game did not start: {e}");
                         }
                         // design: net (#512): a network game's load stays on the multiplayer screen also when its link went while the map loaded; the setup screen may have no skirmish to show
@@ -1254,7 +1328,7 @@ impl Client {
                             self.net_status = (format!("The game did not start: {e}"), true);
                             self.shell.screen = Screen::Multiplayer;
                         } else {
-                            if !self.rule_files.is_empty() {
+                            if !self.rule_files.is_empty() || self.active_mod().is_some() {
                                 self.rules_error = self.shell.setup.as_ref().map(|s| (s.map, e));
                             }
                             self.shell.start_failed();
@@ -1400,10 +1474,9 @@ impl Client {
             self.shell.start_failed();
             return;
         };
-        let file = if lobby.map == install.maps.len() {
+        let file = if lobby.map >= install.maps.len() {
             self.generation
-                .selected
-                .as_ref()
+                .local(lobby.map - install.maps.len())
                 .map(|m| MapSource::Generated(m.bytes.clone()))
         } else {
             install
@@ -1423,6 +1496,7 @@ impl Client {
         self.job = Some(Job::Start {
             vfs,
             rule_files: self.rule_files.clone(),
+            package_art: self.active_mod().and_then(|m| m.art.clone()),
             file,
             lobby,
             offered: install.setup.countries.clone(),
@@ -1482,10 +1556,16 @@ impl Client {
 
     fn resize_view(&mut self, size: (i32, i32)) {
         let size = (size.0.max(64), size.1.max(64));
-        if self.cameo_press.is_some() && self.size != size {
+        let resized = self.size != size;
+        if self.cameo_press.is_some() && resized {
             self.cancel_game_gesture();
         }
         self.size = size;
+        if resized && self.picker_scrolls() {
+            // A rotation can change both row height and visible row count.
+            self.reset_scroll();
+            self.reveal_picker_selection();
+        }
         self.check_keyboard_gesture();
         let scale = self.ui_scale();
         if let Some(s) = self.session.as_mut() {
@@ -2314,6 +2394,17 @@ impl Client {
         }
     }
 
+    /// Check for art fallbacks on return, after the last live draw.
+    fn close_session(&mut self) {
+        if let Some(s) = self.session.take()
+            && self.active_mod().is_some_and(|m| m.art.is_some())
+            && let Some(warning) = s.art_warning()
+        {
+            self.status = mod_package::diagnostic(warning);
+        }
+        self.captions.clear();
+    }
+
     /// What the client does after a gesture in the game.
     fn session_event(&mut self, e: SessionEvent) {
         if !matches!(e, SessionEvent::None) {
@@ -2323,8 +2414,7 @@ impl Client {
         }
         match e {
             SessionEvent::Leave => {
-                self.session = None;
-                self.captions.clear();
+                self.close_session();
                 if self.net.is_some() {
                     // Left on purpose: no rejoin (M9 N5).
                     self.keep_rejoin(None);
@@ -2343,6 +2433,18 @@ impl Client {
 
     /// A main-menu control pressed (a click or the keyboard).
     fn menu_press(&mut self, hit: MenuHit) {
+        // A new choice or leaving the menu retires any outstanding dialog.
+        self.mod_picker = Default::default();
+        if hit == MenuHit::Mod {
+            if self.offer_mod() && self.idle_menu() {
+                if self.active_mod().is_some() {
+                    self.select_mod(ModChoice::Remove);
+                } else {
+                    self.mod_picker = packages::Picker::Requested;
+                }
+            }
+            return;
+        }
         let ready = self.install.is_some();
         if hit == MenuHit::Skirmish && !ready {
             return;
@@ -2354,8 +2456,12 @@ impl Client {
         let rules = self.install.as_ref().map(|i| &i.setup);
         match rules {
             Some(r) => {
+                let new_setup = self.shell.setup.is_none();
                 let e = self.shell.menu(hit, r);
                 if hit == MenuHit::Skirmish {
+                    if new_setup {
+                        self.skirmish_defaults();
+                    }
                     // A kept search and filters may leave out the map chosen.
                     self.refilter_maps();
                 }
@@ -2369,8 +2475,7 @@ impl Client {
 
     /// The end screen's control pressed.
     fn end_press(&mut self) {
-        self.session = None;
-        self.captions.clear();
+        self.close_session();
         self.net_leave();
         self.shell.end_done();
         if let Some(a) = self.audio.as_mut() {
@@ -3387,6 +3492,14 @@ impl Client {
                     self.install.is_some(),
                     self.can_quit,
                     hover,
+                    match self.active_mod() {
+                        Some(m) => menu::ModMenu::Active {
+                            name: m.name(),
+                            summary: &m.summary,
+                        },
+                        None if self.offer_mod() => menu::ModMenu::Load,
+                        None => menu::ModMenu::Hidden,
+                    },
                 );
                 self.menu_focus.mark(&mut d, &t);
                 self.menu_targets = t;
@@ -3781,6 +3894,14 @@ pub(super) const MAP_SEED_FIELD: u8 = 7;
 mod generation;
 pub use generation::{Generated, Generation};
 
+#[path = "client_mods.rs"]
+mod packages;
+pub use packages::ModChoice;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "client_mod_check.rs"]
+pub mod mod_check;
+
 #[path = "client_maps.rs"]
 mod maps;
 pub use maps::PREVIEW_IMAGE;
@@ -3802,6 +3923,10 @@ mod access_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "client_generation_tests.rs"]
 mod generation_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "client_mod_tests.rs"]
+mod mod_tests;
 
 #[cfg(test)]
 #[path = "client_maps_tests.rs"]

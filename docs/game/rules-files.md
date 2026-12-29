@@ -4,6 +4,8 @@ A rules file changes the game you load. You can patch your own **Red Alert 2: Yu
 
 ## Try a change
 
+To share one or several files for desktop and web, list them in order in a [mod package](mod-packages.md). **Load mod** and **Remove mod** switch the rules on the main menu. The standalone tools below work with the individual JSONC files.
+
 [setup.jsonc](../../data/synthetic/user-rules/setup.jsonc) works with either game folder. It sets the default credits to 13,500 and starts with **Crates** unchecked. Both are still choices on the skirmish screen.
 
 From the repository root, [build the desktop game](../../README.md#play-on-your-desktop). Replace `GAME_FOLDER` with your installation folder.

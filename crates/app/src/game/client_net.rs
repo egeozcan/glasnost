@@ -766,8 +766,7 @@ impl Client {
         };
         log::warn!("{text}");
         self.net_leave();
-        self.session = None;
-        self.captions.clear();
+        self.close_session();
         self.settings_from_game = false;
         self.rebinding = None;
         self.net_status = (text, true);
@@ -1101,6 +1100,7 @@ impl Client {
         let job = Job::Start {
             vfs,
             rule_files: self.rule_files.clone(),
+            package_art: self.active_mod().and_then(|m| m.art.clone()),
             file: install.maps[index].0.file.into(),
             lobby,
             offered: install.setup.countries.clone(),

@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 
 use glasnost_ui::draw::{DrawList, colour};
+use glasnost_ui::font;
 use glasnost_ui::geom::{Point, Rect};
 use glasnost_ui::mapgen::GenHit;
 use glasnost_ui::mappick::{self, PreviewShow, Shown};
@@ -32,8 +33,8 @@ fn preview_info<'a>(
 ) -> (usize, Option<&'a MapInfo>) {
     if g.open {
         (DRAFT, g.draft.as_ref().map(|m| &m.info))
-    } else if at == install.maps.len() {
-        (at, g.selected.as_ref().map(|m| &m.info))
+    } else if at >= install.maps.len() {
+        (at, g.local(at - install.maps.len()).map(|m| &m.info))
     } else {
         (at, install.map_info.get(at))
     }
@@ -114,12 +115,36 @@ impl Client {
     /// skirmish screen opens with a kept search and filters).
     pub(super) fn refilter_maps(&mut self) {
         self.shell.refilter_list(&mut self.map_list);
+        self.reveal_picker_selection();
+    }
+
+    /// Packaged maps can follow the entire installed catalogue. Use the
+    /// filtered order and the actual compact row height, including when a
+    /// keyboard selection follows a partial touch scroll.
+    pub(super) fn reveal_picker_selection(&mut self) {
+        let size = self.ui_size();
+        if !self.picker_scrolls() || !glasnost_ui::geom::is_compact(size) {
+            return;
+        }
+        let Some(s) = &self.shell.setup else { return };
+        let (_, _, shown) = self.map_list.rows(&self.shell.picker.query);
+        if let Some(row) = shown.iter().position(|&i| i == s.map) {
+            let (_, h) = mappick::MapPicker::list_metrics(size);
+            let top = row as i32 * h;
+            // Until the first layout the viewport is empty. Start on the
+            // selection and let the view clamp to the end of the list.
+            let space = (self.scroll_metrics.viewport.h - h).max(0);
+            let offset = &mut self.shell.picker.scroll_px;
+            *offset = (*offset).clamp((top - space).max(0), top);
+        }
     }
 
     /// Keeps the picker's search and filters in the settings when they
     /// changed (only the store is written: nothing else follows them).
     pub(super) fn keep_map_query(&mut self) {
-        if self.settings.maps == self.shell.picker.query {
+        // The mod can temporarily clear a saved filter to reveal its maps.
+        // Keep searches in this catalogue local to the mod session.
+        if self.active_mod().is_some() || self.settings.maps == self.shell.picker.query {
             return;
         }
         self.settings.maps = self.shell.picker.query.clone();
@@ -138,6 +163,14 @@ impl Client {
         if self.generation.open {
             return;
         }
+        if let SetupHit::ScrollMaps(rows) = hit
+            && self.picker_scrolls()
+            && glasnost_ui::geom::is_compact(self.ui_size())
+        {
+            let (_, row_h) = mappick::MapPicker::list_metrics(self.ui_size());
+            self.scroll_picker_px(rows.saturating_mul(row_h));
+            return;
+        }
         let Some(i) = self.install.as_ref() else {
             return;
         };
@@ -154,6 +187,7 @@ impl Client {
                 self.shell.picker.typing = false;
             }
         }
+        self.reveal_picker_selection();
         self.keep_map_query();
         self.event(e);
     }
@@ -333,22 +367,42 @@ impl Client {
                 .view(shown, self.shell.picker.typing, self.touch_seen)
                 .view(size, safe, hover, self.screen_scroll)
         } else if self.shell.picker.open {
-            let (rows, _) = mappick::MapPicker::list_metrics(size);
-            self.shell.picker.visible_rows = rows;
-            let keyboard_mode = self.touch_seen && self.shell.picker.typing;
-            let (d, t, metrics) = self.shell.picker.view_mobile(
-                size,
-                safe,
-                maps,
-                facts,
-                setup.map,
-                list,
-                &shown,
-                hover,
-                keyboard_mode,
-            );
-            self.shell.picker.scroll_px = metrics.clamp(self.shell.picker.scroll_px);
-            (d, t, metrics)
+            // The shell keeps the desktop row offset even in compact mode.
+            // Only the independent pixel offset uses the compact row height.
+            let (_, pitch) = mappick::MapPicker::list_metrics(size);
+            let picker = &mut self.shell.picker;
+            let keyboard_mode = self.touch_seen && picker.typing;
+            let draw = |p: &mappick::MapPicker| {
+                p.view_mobile(
+                    size,
+                    safe,
+                    maps,
+                    facts,
+                    setup.map,
+                    list,
+                    &shown,
+                    hover,
+                    keyboard_mode,
+                )
+            };
+            let mut view = draw(picker);
+            // Search, the keyboard and the preview can change the viewport
+            // independently. Keep a visible row in view when it shrinks,
+            // without undoing a deliberate scroll away from the selection.
+            let old_h = self.scroll_metrics.viewport.h;
+            let new_h = view.2.viewport.h;
+            if new_h > 0
+                && new_h < old_h
+                && let Some(row) = list.iter().position(|&i| i == setup.map)
+            {
+                let bottom = (row as i32 + 1) * pitch - picker.scroll_px;
+                if bottom > new_h && bottom <= old_h {
+                    picker.scroll_px += bottom - new_h;
+                    view = draw(picker);
+                }
+            }
+            picker.scroll_px = view.2.clamp(picker.scroll_px);
+            view
         } else {
             let listed = Listed {
                 any: !list.is_empty(),
@@ -383,7 +437,15 @@ impl Client {
         {
             // Use the heading area and keep the map chooser available.
             let w = (size.0 - safe.left - safe.right - 12).max(1);
-            let lines = glasnost_ui::font::wrap(reason, w);
+            let mut lines = font::wrap(reason, w);
+            // An ID can wrap over the entire heading. Keep its location on
+            // one line in that case, leaving the other two for the cause.
+            if lines.len() > 3
+                && let Some((location, cause)) = reason.rsplit_once(": ")
+            {
+                lines = vec![font::fit(location, w)];
+                lines.extend(font::wrap(cause, w));
+            }
             for (n, line) in lines.iter().take(3).enumerate() {
                 let row = Rect::new(safe.left + 6, safe.top + n as i32 * 13, w, 13);
                 d.fill(row, colour::PANEL);

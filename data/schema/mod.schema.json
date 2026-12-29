@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Glasnost mod.json, version 1",
+  "description": "ZIP-root manifest only. Use mod_tool check for archive, references, case collisions, content budgets and skirmishes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "name"],
+  "properties": {
+    "schema": { "type": "integer", "const": 1 },
+    "name": { "$ref": "#/$defs/label", "maxLength": 32 },
+    "rules": {
+      "description": "Apply these rules files in order.",
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/path", "pattern": "\\.[jJ][sS][oO][nN][cC]$" }
+    },
+    "ai": { "$ref": "#/$defs/lua" },
+    "generators": {
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/named",
+        "properties": { "file": { "$ref": "#/$defs/lua" } }
+      }
+    },
+    "maps": {
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/named",
+        "properties": { "file": { "$ref": "#/$defs/path", "pattern": "\\.[mM][aA][pP]$" } }
+      }
+    },
+    "art": {
+      "$ref": "#/$defs/path",
+      "pattern": "^[gG][lL][aA][sS][nN][oO][sS][tT]-[aA][rR][tT]/[pP][aA][cC][kK]\\.[jJ][sS][oO][nN]$",
+      "examples": ["glasnost-art/pack.json"]
+    }
+  },
+  "anyOf": [
+    { "required": ["rules"], "properties": { "rules": { "minItems": 1 } } },
+    { "required": ["ai"] },
+    { "required": ["generators"], "properties": { "generators": { "minItems": 1 } } },
+    { "required": ["maps"], "properties": { "maps": { "minItems": 1 } } },
+    { "required": ["art"] }
+  ],
+  "$defs": {
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.'()-]([A-Za-z0-9_.'() -]*[A-Za-z0-9_.'()-])?$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "path": {
+      "type": "string",
+      "description": "Relative ZIP path, up to 8 parts of 1–128 ASCII characters each. Use forward slashes.",
+      "maxLength": 192,
+      "pattern": "^([A-Za-z0-9_-]([A-Za-z0-9_. -]{0,126}[A-Za-z0-9_-])?/){0,7}[A-Za-z0-9_-]([A-Za-z0-9_. -]{0,126}[A-Za-z0-9_-])?$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "lua": { "$ref": "#/$defs/path", "pattern": "\\.[lL][uU][aA]$" },
+    "named": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "file"],
+      "properties": {
+        "name": { "$ref": "#/$defs/label", "maxLength": 24 },
+        "file": { "type": "string" }
+      }
+    }
+  }
+}

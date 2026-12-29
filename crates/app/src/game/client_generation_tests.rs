@@ -11,7 +11,11 @@ use glasnost_ui::setup::SlotKind;
 use glasnost_vfs::MemSource;
 use std::rc::Rc;
 
-fn files() -> Vec<PickedFile> {
+pub(super) fn files() -> Vec<PickedFile> {
+    files_with_rules("")
+}
+
+pub(super) fn files_with_rules(extra: &str) -> Vec<PickedFile> {
     use std::fmt::Write as _;
     fn tile(terrain_type: u8) -> Vec<u8> {
         TmpWriter {
@@ -73,6 +77,7 @@ fn files() -> Vec<PickedFile> {
         }])),
         ..Default::default()
     };
+    rules.push_str(extra);
     let mut entries = vec![
         (id_hash("rulesmd.ini"), rules.into_bytes()),
         (id_hash("north.map"), installed.text().into_bytes()),
@@ -124,7 +129,7 @@ fn files() -> Vec<PickedFile> {
     ]
 }
 
-fn finish(c: &mut Client) {
+pub(super) fn finish(c: &mut Client) {
     while let Some(job) = c.job.take() {
         c.done(pollster::block_on(run_job(job)));
     }
@@ -156,7 +161,7 @@ pub(super) fn press(c: &mut Client, hit: GenHit) {
     finish(c);
 }
 
-fn upload(c: &mut Client) -> Vec<u8> {
+pub(super) fn upload(c: &mut Client) -> Vec<u8> {
     let (frame, images) = c.frame();
     images
         .changed

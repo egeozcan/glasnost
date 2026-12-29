@@ -36,6 +36,9 @@
 
     #loader { position: fixed; inset: 0; z-index: 1; background: var(--ground); text-align: center; }
     #loader[hidden] { display: none; }
+    /* Keep the canvas sized, but prevent keys from opening a hidden
+       menu while the first Free Pack selection is still downloading. */
+    #loader:not([hidden]) ~ canvas { visibility: hidden; }
     #loader h1 { margin: 16vh 0 0; padding: 12px; font: 600 15px/1.4 ui-monospace, monospace;
                  letter-spacing: .35em; text-indent: .35em; color: var(--amber);
                  border-bottom: 1px solid #a9a99c;
@@ -91,6 +94,7 @@
 
   <!-- The game's folder input: its Game folder button clicks this. -->
   <input type="file" id="glasnost-folder" webkitdirectory multiple hidden>
+  <input type="file" id="glasnost-mod" accept=".zip,application/zip" hidden>
   <!-- Mobile virtual keyboard bridge for canvas text fields (multiplayer, map search, chat). -->
   <input id="glasnost-text" type="text" inputmode="text" enterkeyhint="done" autocomplete="off"
          autocorrect="off" autocapitalize="off" spellcheck="false" aria-hidden="true" tabindex="-1">

@@ -98,3 +98,29 @@ fn reports_invalid_inputs_by_name_without_exposing_the_directory() {
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn one_local_mod_requires_gameplay_and_its_own_selection() {
+    rejected(&["--game", "--mod", "m.zip"], "--game-dir");
+    rejected(&["--viewer", "--game-dir", ".", "--mod", "m.zip"], "--game");
+    rejected(&["--mod", "--game"], "--mod needs a value");
+    rejected(&["--mod", "a.zip", "--mod", "b.zip"], "choose one");
+    for extra in [
+        &["--rules", "a.jsonc"][..],
+        &["--check-rules"],
+        &["--export-rules", "a.jsonc"],
+        &["--map", "test"],
+        &["--lua-map", "a.lua"],
+        &["--lua-ai", "b.lua"],
+        &["--bench", "default"],
+        &["--viewer"],
+        &["--offscreen"],
+    ] {
+        rejected(
+            &[&["--game", "--game-dir", ".", "--mod", "m.zip"][..], extra].concat(),
+            "--mod",
+        );
+    }
+    rejected(&["--game", "--game-dir", ".", "--mod", "."], "regular ZIP");
+    rejected(&["--game", "--game-dir", ".", "--mod", file!()], "ZIP");
+}

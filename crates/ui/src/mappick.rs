@@ -603,7 +603,8 @@ pub struct MapPicker {
     pub open: bool,
     /// The search, filters and sort (kept in the settings).
     pub query: MapQuery,
-    /// The first list row shown.
+    /// The first list row shown on desktop. Compact lists use `scroll_px`
+    /// because row height and the visible fraction of a row vary.
     pub scroll: usize,
     /// Whether typing goes to the search.
     pub typing: bool,
@@ -660,16 +661,12 @@ impl MapPicker {
     /// `visible` rows shown at once.
     pub fn reveal_rows(&mut self, at: usize, len: usize, visible: usize) {
         let visible = visible.max(1);
-        let old = self.scroll;
         if at < self.scroll {
             self.scroll = at;
         } else if at >= self.scroll + visible {
             self.scroll = at + 1 - visible;
         }
         self.scroll = self.scroll.min(len.saturating_sub(visible));
-        if self.scroll != old {
-            self.scroll_px = (self.scroll as i32) * 40;
-        }
     }
 
     /// Scrolls the list by `d` rows within `len` rows.
@@ -687,7 +684,6 @@ impl MapPicker {
         let visible = visible.max(1);
         let s = (self.scroll as i64 + i64::from(d)).max(0) as usize;
         self.scroll = s.min(len.saturating_sub(visible));
-        self.scroll_px = (self.scroll as i32) * 40;
     }
 
     /// Draws the picker over a window of `size` and lays out its targets.

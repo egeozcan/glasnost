@@ -1,0 +1,365 @@
+# Make a Glasnost mod
+
+Start with a working ZIP, change one thing, then play it. You can make a new army with a text editor. For fixed maps, automated tests and repeatable builds, use the tools in this checkout.
+
+[Play a mod](mod-packages.md) · [Instructions for agents](mods-for-agents.md) · [Manifest and limits](mod-packages.md#package-limits) · [JSON Schema](../../data/schema/mod.schema.json)
+
+## Pick a starting point
+
+| I want to… | Start here |
+| --- | --- |
+| Change army size, add countries or replace the combat rules | [Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [sources](../../crates/app/examples/frost_and_ember/) |
+| Mix a rules patch, new unit, map, generator, model and computer opponent | [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [sources](../../crates/app/examples/signal_reach/) |
+| Make a small mod from scratch | [Opening Funds](#two-files-from-scratch) |
+| Write only one component | [Five independent recipes](#five-independent-recipes) |
+| Automate a build | [Run the checker](#run-the-checker) · [Agent workflow](mods-for-agents.md) |
+
+On GitHub, if clicking a ZIP shows a file page, choose **Download raw file**. Both demos run on the [Free Pack](../free-pack.md). Keep a clean copy of each original ZIP.
+
+## Play before you edit
+
+1. Open the [browser game](https://egeozcan.github.io/glasnost/play/) with the Free Pack or [start the desktop game](../../README.md#play-on-your-desktop) with a generated pack. If the hosted version predates this checkout, [run this revision locally](#build-the-tools-and-the-demos).
+2. Choose **Load mod**. Select the unopened ZIP. Read the name and content summary under **Active mod**. Choose **Skirmish** and keep Deathmatch off.
+3. For Frost and Ember, leave **Mod Narrows** selected. Change the **Country** in row one from Random to **Frost** and row two to **Ember**. Leave the second row on **AI** with **Script → Lua**. For a blue vs red match like the picture, pick colour slots 3 and 2. Colours are player choices, independent of countries.
+4. Choose **Start game**. Select your four Rimes and keep moving. Ember’s Kilns have more health and a shorter reach. For a hands-off test, switch the first player to **AI** too, set both scripts to **Lua** and choose **Watch game**.
+5. Press **Esc**, return to the menu and choose **Remove mod**. Check that the ordinary countries and maps are back. A ZIP is read once per selection. Remove and reload it after every edit.
+
+![Frost and Ember vehicles fighting on the causeway on Narrows](../../site/mods/narrows.png)
+
+## Your first edit
+
+Make a copy called **Six a Side**. No compiler is needed for this edit.
+
+1. Extract the **Frost and Ember** example into a new empty folder. Keep the download. Use an editor that saves plain UTF-8 without a byte order mark. Show filename extensions, especially on Windows.
+2. Open `duel.jsonc`. Change `"unit_count": 4` to `"unit_count": 6`. Keep the comma. In `mod.json`, change only `"Frost and Ember"` to `"Six a Side"`.
+3. [Zip these four files](#pack-the-files) at the root of a **new** ZIP. It should open like this.
+
+```text
+Six-a-Side.zip
+├── mod.json
+├── duel.jsonc
+├── charge.lua
+└── narrows.map
+```
+
+4. Load the new ZIP. Check the name **Six a Side**, the **Units** setting of 6 and six mobile units per player on Narrows. Switch countries and play again. If you see four, check the active name, the Units control and which ZIP you selected.
+5. Try one more change. Give Kiln a `strength` of `325` in `sim.vehicles.Kiln`, leave Rime alone, and compare the same matchup. For a weapon change, follow `primary` to `sim.weapons.Flare`. Reducing `rof` shortens the delay between shots.
+
+## Two files from scratch
+
+Make an empty folder called `funds`. Put this in `mod.json`. This file is strict JSON. Keep the keys exactly as written. Comments, extra fields (including `$schema`), duplicate keys, explicit `null` and trailing commas fail.
+
+```json
+{"schema":1,"name":"Opening Funds","rules":["setup.jsonc"]}
+```
+
+Save the following as `setup.jsonc`. A rules file allows comments and trailing commas. It has its own schema number and a required merge mode.
+
+```jsonc
+{
+  "schema": 1,
+  "mode": "patch",
+  "sim": {
+    "general": {
+      "economy": {
+        "min_money": 2000, "max_money": 26000,
+        "money": 13500, "money_increment": 500,
+        "crates": false
+      }
+    }
+  }
+}
+```
+
+Zip those two files together. Choose **Load mod → Skirmish**. Expect 13,500 credits and Crates off. Both remain editable, since they are defaults. If a custom amount fails validation, check the minimum, maximum and positive increment together.
+
+## Pack the files
+
+Select the **contents** of the staging folder. Opening the ZIP must reveal `mod.json` immediately. Put the output outside that folder. Use a fresh name each time. Updating an old ZIP can keep deleted files. For safety use only regular files you chose, with no links, backups, game archives or exported rules.
+
+* **Windows**. In File Explorer, select the files and any required subfolders together and use **Compress to ZIP file**. For the two-file example, run `Compress-Archive -LiteralPath mod.json,setup.jsonc -DestinationPath ..\Opening-Funds.zip` in PowerShell from inside `funds`. Check that you saved `mod.json`, without a hidden `.txt`.
+* **macOS or Linux**. From inside `funds` run `zip -X ../Opening-Funds.zip mod.json setup.jsonc`. From inside the edited duel folder run `zip -X ../Six-a-Side.zip mod.json duel.jsonc charge.lua narrows.map`. On macOS, Finder can add hidden metadata. Use the explicit command to leave it out.
+* **Any system with Python 3**. The [agent workflow](mods-for-agents.md#pack-only-the-files-you-mean-to-ship) includes a ready-to-run, explicit file list for nested directories. This also avoids backslashes and hidden files. On Windows use `py -3` in place of `python3`.
+
+Use Store or Deflate, no encryption. Use `/` inside the ZIP and the manifest. Choose short ASCII names, unique even ignoring case. Skip dotfiles, `__MACOSX`, parent directories and absolute paths. The [complete limits](mod-packages.md#package-limits) apply even to unused members. To inspect the final member list without extracting anything, run `python3 -m zipfile -l PATH.zip`.
+
+## Build the tools and the demos
+
+Run these commands from the root of a Glasnost source checkout. [Install Rust through rustup](../../README.md#play-on-your-desktop). Cargo selects the [pinned toolchain](../../rust-toolchain.toml). The first build needs the dependencies and can take several minutes. The native checker needs neither a window nor a running game.
+
+```sh
+cargo build --locked -p glasnost-app --example mod_tool
+cargo run --locked --release -p glasnost-freepack -- target/free-pack
+```
+
+Skip the second command if you have a matching generated pack there. Use an empty, fresh location for a new pack. The folder should hold the generated `.mix` files directly. The browser cache is separate. To reproduce the downloads locally, choose new output paths and run
+
+```sh
+cargo run --locked -p glasnost-app --example frost_and_ember -- target/free-pack target/Frost-and-Ember.zip
+cargo run --locked -p glasnost-app --example signal_reach -- target/free-pack target/Signal-Reach.zip
+```
+
+The builders use fixed seeds and an explicit file list. Each verifies its ZIP in memory and refuses an existing output. The [site workflow](../../.github/workflows/site.yml) compares both files byte for byte with the downloads. If you change a demo, rebuild it with the matching Free Pack and update the download from the verified output. Editing the ZIP alone will fail that check.
+
+Play the version from your checkout, even before a Pages update, with
+
+```sh
+cargo run --locked --release -p glasnost-platform-native -- --game --game-dir target/free-pack --mod site/mods/Frost-and-Ember.zip
+```
+
+For the local browser game, follow [hosted site setup](../web.md#hosted-site) and run `cargo xtask site --serve`. Open the printed address, go to **Mods**, download the ZIP and click **Play Now**. The page never opens a mod automatically. A pull request builds and tests the site. Publication follows a push to `main` when Pages is enabled.
+
+## Five independent recipes
+
+Start each in a separate empty staging folder. The archive has exactly one top-level `mod.json`. File paths below are relative to that root. Keep the two required header fields and just the content fields you want. Refer to a file only once. `schema` is the format version, independent of the mod’s release number.
+
+### 1. Rules only
+
+Use [Opening Funds](#two-files-from-scratch), or start from its two files and use this version of `setup.jsonc` to add a new vehicle to an existing army.
+
+```jsonc
+{
+  "schema": 1,
+  "mode": "patch",
+  "sim": {
+    "vehicles": {
+      "LANTERN": { "$copy": "MESKIFF", "cost": 875, "primary": "PulseLight" }
+    },
+    "weapons": {
+      "PulseLight": { "$copy": "SkiffBolt", "damage": 66 }
+    }
+  }
+}
+```
+
+Rename the mod to `Lantern Trial`. Choose **Averne**, deploy your builder and work up to the Meridian vehicle factory (`MEFACT`). Look for a new 875-credit vehicle. The copy keeps the Skiff’s owners, prerequisites, movement and appearance. The weapon copy lets you tune its hit independently. See [production](#enable-production) for a fuller test.
+
+### 2. Lua opponent only
+
+Put [lookout.lua](../../crates/app/examples/signal_reach/content/lookout.lua) next to this `mod.json`. When copying from GitHub use the raw file.
+
+```json
+{"schema":1,"name":"Lookout","ai":"lookout.lua"}
+```
+
+On an ordinary Free Pack skirmish, select **Lua** and watch the computer deploy its builder. For a first script of your own, replace the contents of `lookout.lua` with this one-purpose bot. It deploys and stops there.
+
+```lua
+if game.version ~= 1 then return end
+for _, unit in ipairs(game.own) do
+    if unit.role == "mcv" and unit.resting then
+        order.deploy(unit)
+    end
+end
+```
+
+The host runs the file from the top once per decision, every 15 simulation ticks. There is no `tick()` callback. Reacquire handles from `game.own`, `game.icons` and `game.contacts` each time. Use `contact.relation == "enemy"` before attacking. Only public map markers, your own information and visible contacts are available. For persistent state use up to 64 short string keys in `memory` with integer, boolean or string values. Save coordinates, never a unit table. Each seat has separate memory.
+
+Both script hosts use restricted integer Lua. Use `//` for division, `ipairs` for arrays and `for i in range(1, 4) do` for a loop including 4. Avoid floats, numeric `for`, `require`, `math`, `print` and filesystem calls. A runtime fault discards that decision and stops that seat. Check [the AI API, limits and tournament commands](../dev/lua-ai.md) before writing an economy or combat bot. [Charge](../../crates/app/examples/frost_and_ember/content/charge.lua) is a short combat example.
+
+### 3. Map generator only
+
+Create `mod.json` and `basin.lua`.
+
+```json
+{"schema":1,"name":"Basin","generators":[{"name":"Basin","file":"basin.lua"}]}
+```
+
+```lua
+map.require_version(1)
+local radius = map.rand(5, 11)
+map.disc(0, 0, radius + 3, "sand")
+map.disc(0, 0, radius, "water")
+local homes = map.ring(map.radius - 20)
+local mines = map.ring(map.radius - 38)
+for i, p in ipairs(homes) do
+    map.base(p.x, p.y, mines[i].x, mines[i].y)
+end
+```
+
+Choose **Skirmish → Choose map → Generate map**. Expect **Mod Basin**. Enter seed 42, four starts, size 80, temperate, then **Preview → Use map**. Look for an inland lake. Reroll to change its radius. Changing the map recipe changes the layout independently of the match seed.
+
+A preview runs the file once. Begin with `map.require_version(1)` exactly once. Draw on the diamond `abs(x) + abs(y) <= map.radius` around the origin. Supply exactly the requested number of starts (2–8), each with an 11 × 11 clear area, at least 18 cells apart and connected over land by edges. Leave room for armies and factories. Test both 80 and 104, temperate and snow, several seeds and all promised start counts. See [the map API](../dev/lua-mapgen.md) and [Crosscurrent](../../crates/app/examples/signal_reach/content/crosscurrent.lua) for roads, resources and rotations.
+
+### 4. Fixed map only
+
+For a fixed result, use the map writer once. This command uses [narrows.lua](../../crates/app/examples/frost_and_ember/narrows.lua). It draws **exactly two** starts.
+
+```sh
+cargo run --locked -q -p glasnost-app --example mod_tool -- map target/free-pack crates/app/examples/frost_and_ember/narrows.lua target/narrows.map 2 80 temperate 10
+```
+
+Arguments after `map` are the base folder, input script, new output file, start count, size, theater and seed (0–4294967295). Create the parent folder first. To freeze Basin, substitute your path to `basin.lua`, a fresh output and `4 80 temperate 42`. A successful command prints the map ID and byte count. It refuses to overwrite an existing file.
+
+Copy the new `narrows.map` beside this `mod.json`. The script stays with your editable sources. The two-file ZIP needs no generator.
+
+```json
+{"schema":1,"name":"Narrows","maps":[{"name":"Narrows","file":"narrows.map"}]}
+```
+
+The first map is selected as **Mod Narrows**. Play against one opponent. This layout was made for a quick duel without bases and has no ore. For a base-building game use Basin or [Breakwater](#combine-the-components). Map files supply terrain, overlays, starts and optional preview data. [Layout restrictions](mod-packages.md#extra-skirmish-maps) exclude map scripts, embedded rules, missions, triggers and placed units.
+
+### 5. Graphics only
+
+Start a folder with this `mod.json` and a subfolder named `glasnost-art`.
+
+```json
+{"schema":1,"name":"Beacon Builders","art":"glasnost-art/pack.json"}
+```
+
+Inside `glasnost-art/` put [beacon.obj](../../crates/app/examples/signal_reach/content/glasnost-art/beacon.obj), [beacon.mtl](../../crates/app/examples/signal_reach/content/glasnost-art/beacon.mtl) and this `pack.json`. Its three targets cover the Free Pack’s starting builders.
+
+```json
+{
+  "version": 1,
+  "entries": [
+    {"model":"MEFOUND",  "file":"beacon.obj","size":95},
+    {"model":"KIWORKS",  "file":"beacon.obj","size":95},
+    {"model":"VCMOTHER","file":"beacon.obj","size":95}
+  ]
+}
+```
+
+Zip `mod.json` and the `glasnost-art` folder together. Look for two masts on your builder before you deploy. For another colour, edit the `turquoise` material’s `Kd` in the MTL. The `team` material follows the player colour. The full Signal Reach manifest also names `LANTERN`, which only exists when its patch is present. Adding that fourth target to this standalone version will cause a fallback warning.
+
+Models (OBJ, glTF or GLB) target vehicle or aircraft IDs. Icons target the final unit or building ID. Sprites target the resolved SHP filename. For images use PNG, WebP or JPEG. Keep all models, textures, material files and buffers directly next to `pack.json`. External paths and URLs cannot supply missing pieces. A packaged art manifest takes over the whole selected art pack. Omit `art` to keep any locally installed art pack. Check [the graphics guide](../art-packs.md) for sheet coordinates, orientation, size and budgets.
+
+![Signal Reach with the pink twin mast builder standing between its escorts](../../site/mods/breakwater.png)
+
+## Combine the components
+
+Start with the contents of the [Signal Reach download](../../site/mods/Signal-Reach.zip?raw=1). This is its complete file tree. The [builder](../../crates/app/examples/signal_reach/main.rs) adds [setup.jsonc](../../data/synthetic/user-rules/setup.jsonc) and writes Breakwater from Crosscurrent with `4 104 temperate 71`. The [other files](../../crates/app/examples/signal_reach/content/) already have the right names.
+
+```text
+mod.json
+rules/setup.jsonc
+rules/lantern.jsonc
+lookout.lua
+crosscurrent.lua
+maps/breakwater.map
+glasnost-art/pack.json
+glasnost-art/beacon.obj
+glasnost-art/beacon.mtl
+```
+
+Use the [complete manifest](mod-packages.md#make-your-own-zip). To rebuild manually, start in the staging folder with exactly those nine files.
+
+```sh
+zip -X ../My-Reach.zip mod.json rules/setup.jsonc rules/lantern.jsonc lookout.lua crosscurrent.lua maps/breakwater.map glasnost-art/pack.json glasnost-art/beacon.obj glasnost-art/beacon.mtl
+```
+
+Expect 14,500 credits, Crates off, a Lua seat, **Mod Breakwater**, **Mod Crosscurrent** and the replacement builder. Change the second patch to `"money": 15500`. If you see 13,500 instead, check the layer order. To omit a component, remove its field and its files. If you drop the Lantern patch, also drop its model mapping. One opponent can serve multiple seats. Multiple designs and fixed maps each need a unique title within their list.
+
+## Add a third country and army
+
+A country is the player’s lobby choice. A side groups countries. A distinct army comes from the units, buildings and weapons those countries own. A new side label alone supplies none of them.
+
+* The Free Pack groups ten countries under three sides. The lobby examines the **first ten registrations total** and offers the ones with `econ.multiplay` true. A hidden country still occupies one of those positions. Appending country eleven to the Free Pack will not make it selectable. A skirmish has up to eight seats, subject to the map’s start count.
+* A replacement can give each of those ten countries its own side, or let several share one. Some mechanics still have three defaults. For a fourth or later side, [crew survivors](../../crates/deterministic/sim/src/combat/survivors.rs) use the technician, [ordinary paradrops](../../crates/deterministic/sim/src/superweapons/planes.rs) use the second payload group and [default disguises](../../crates/deterministic/sim/src/cloak/disguise.rs) use the third default. Check these mechanics before promising fully independent behavior for every side.
+* Start with a **fresh copy** of Frost and Ember. Its [duel.jsonc](../../crates/app/examples/frost_and_ember/content/duel.jsonc) replaces the gameplay tables. `North` and `South` are sides. `Frost` and `Ember` are the countries that own `Rime` and `Kiln`. Their weapons link to the `Flash` projectile and `Impact` warhead. The aliases `MESKIFF` and `KIANVIL` supply Free Pack media.
+
+Add this file as `gale.jsonc` next to `duel.jsonc`.
+
+```jsonc
+{
+  "schema": 1,
+  "mode": "patch",
+  "sides": [
+    {"name":"North","members":["Frost"]},
+    {"name":"South","members":["Ember"]},
+    {"name":"West","members":["Gale"]}
+  ],
+  "sim": {
+    "countries": {
+      "Gale": {"$new":true,"econ":{"multiplay":true,"side":"West"}}
+    },
+    "vehicles": {
+      "Squall": {
+        "$copy":"Rime","owner":["Gale"],"primary":"Gust",
+        "strength":300,"speed":9
+      }
+    },
+    "weapons": {
+      "Gust": {"$copy":"IceNeedle","range":"7","rof":27,"damage":47}
+    }
+  }
+}
+```
+
+Change the name in `mod.json` to `Three Winds` and its rules line to `"rules": ["duel.jsonc", "gale.jsonc"],`. Keep `charge.lua` and `narrows.map`. Zip the five files. Pick **Gale** against **Frost**, then **Ember** against **Gale**. Expect four Squalls in Gale’s squad. The new vehicle looks like Rime because its copy also inherits the art alias. Give it a model targeting `Squall` to distinguish it visually. Narrows still has two starts. For three simultaneous players include a connected map with at least three starts.
+
+### Understand the layers
+
+1. **Start from the right base.** Gameplay IDs, terrain, overlays and art bindings depend on the pack. Our examples target the Free Pack. For your own installed Red Alert 2 with Yuri’s Revenge, use the [local export and check commands](rules-files.md#start-with-your-own-installation) to inspect that installation privately. State which base a player needs. A ZIP never supplies the whole game.
+2. **Choose the scope.** `patch` merges into the prior result. Objects merge recursively. Later scalar values and complete arrays win. That is why `gale.jsonc` lists all three sides. `null` removes an existing field outside an array. A boolean `false` can differ from an absent field. `replace` clears the imported gameplay tables, play fixes and earlier layers and starts with engine defaults for absent fields. Place a replacement first.
+3. **Choose a template.** In a patch, plain IDs must exist. Use `"$new":true` for a new record or `"$copy":"ID"` for a template of the same kind from the preceding result. Copies are independent. Same-layer references work, such as `Squall.primary` naming `Gust`. A same-layer copy of a newly created template needs another file. In a replacement, declarations are implicit. Omit `$new` and `$copy`.
+4. **Wire the definitions.** Use exact gameplay IDs. Keep records in registration order. A weapon generally needs a projectile and warhead. Verify normal, elite, secondary, garrison and numbered slots. For a new mobile type choose compatible `$art` of the same kind, ownership, movement, health, speed, sight, price, tech level, and the fields for each weapon. `$art` supplies media only. An optional model override in `pack.json` still targets the new ID. Supply passable `sim.land_types` for each movement class.
+5. **Keep the data types.** Use integers for costs, delays and damage. Use strings for decimal distances (`"8.5"`) and terrain speeds (`"85%"`). Warhead `verses` uses strings like `"1"`. Avoid floating-point JSON numbers. Use the [rules guide](rules-files.md#format-reference) for directives and the [resolved schema](../../data/schema/ruleset.schema.json) to find field types under `SimData`. That schema describes the result after merging. Feeding it an authored patch will give misleading errors.
+6. **Check starts.** Give at least two countries a valid side, `econ.multiplay` and an affordable starting pool with `allowed_to_start_in_multiplayer`, a compatible owner and passable ground. Preserve available space around starts. The **Units** control is a requested count. Costs, available types and placement affect the result. For colours, keep all 15 positions in the example. Eight lobby choices read array indices `1, 5, 10, 14, 6, 12, 8, 7`.
+
+### Enable production
+
+For an economy game, start from a patch on the Free Pack. Enabling `bases` on a duel does not create missing buildings. Trace one working production path before adding a new one.
+
+| Step | Free Pack example | Check in play |
+| --- | --- | --- |
+| Spawn | `sim.general.base_unit` includes `MEFOUND`. Its owners include Averne. | Start as Averne and find the builder. |
+| Deploy | `MEFOUND.deploys_into` leads to `MEYARD`. The yard has `construction_yard`, `factory: "building"` and `undeploys_into`. | Select the builder on clear land, press **D**, and check the sidebar. |
+| Build | Power, refinery and barracks lead to `MEFACT`. Its `econ.prerequisite` uses `PROC` and `BARRACKS`. | Check power, resources and build space. Place a factory with a clear exit. |
+| Produce | `MEFACT` has `factory: "vehicle"`. `MESKIFF.econ.prerequisite` contains `MEFACT`. Lantern copies that gate. | Queue a Lantern and make sure it emerges, moves and fires. |
+
+If the button never appears, check owners, prerequisites, production category and tech level. If a builder cannot deploy, check both IDs, the target building’s foundation and nearby obstacles. A parser cannot decide whether a build order is reachable. When adding a whole faction, walk that path for each country and make sure the AI can follow it too.
+
+## Run the checker
+
+These commands print one JSON object each. Run them with UTF-8 paths, from the repository root. The first inspects a ZIP alone. The others mount the named base in memory and play short skirmishes.
+
+```sh
+cargo run --locked -q -p glasnost-app --example mod_tool -- check site/mods/Frost-and-Ember.zip
+cargo run --locked -q -p glasnost-app --example mod_tool -- check site/mods/Frost-and-Ember.zip target/free-pack Frost Ember
+cargo run --locked -q -p glasnost-app --example mod_tool -- check site/mods/Signal-Reach.zip target/free-pack
+```
+
+An archive-only success looks like this.
+
+```json
+{"matches":[],"name":"Frost and Ember","ok":true,"scope":"archive"}
+```
+
+Pass a folder to exercise the mod with the game’s installer, setup, Lua hosts, loader, drawing and simulation. Two optional, exact country IDs follow the folder, human first and CPU second. Omit both to use the usual Random choices with the fixed seed. The checker loads a fresh client, plays the samples, leaves each match and removes the package. It does not open a window or change saved settings.
+
+| Field | What to assert |
+| --- | --- |
+| `ok`, `scope`, `name` | Exit 0, `true`, `"skirmish"` and your expected mod name for a successful game check. |
+| `matches` | One sample for every fixed map, or the first installed map if none were included. Then one per generator. Signal Reach gives two samples. |
+| `source`, `index` | `maps`, `installed` or `generators` and the one-based position in that group. Generators use four starts, size 80, temperate, map seed 42. |
+| `map`, `seed` | Layout content ID and **match** seed 193. Compare the ID to `mod_tool map` for the same layout. |
+| `starting_units` | Counts of on-map vehicles, infantry and aircraft per seat at spawn. Buildings are separate. A seat with neither mobiles nor buildings fails the sample. |
+| `lua` | The mod supplied an AI and a Lua seat was selected. Check the actual tactics in play. |
+| `start`, `ticks`, `state` | Simulation hash at launch, ticks run (up to 90 or earlier game end), then the simulation hash at that point. Repeat with identical inputs. |
+
+A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an OS failure before the tool starts can give no report. A valid archive can still refer to the wrong game or fail in a match. The checker reports failed simulation ticks, sampled script errors and observed packaged-art fallbacks. One short test cannot cover every seed, country, camera angle, long-game strategy or production chain. If a design deliberately requires two starts, test with `mod_tool map` using two starts and play the result. The default four-start preview will still fail. To ship just that result, use `maps` like Narrows.
+
+### Diagnose the first failure
+
+| Symptom | Next step |
+| --- | --- |
+| No **Load mod** button | Wait for the base game. Start a regular game without separate `--rules`, `--lua-ai` or `--lua-map` overrides or a benchmark. Check that the build contains mod support. |
+| Missing `mod.json` or invalid ZIP entry | Inspect the ZIP root and the reported entry. Rezip only the needed files, with no outer directory, hidden files, links or backslashes. Check the [byte and count limits](mod-packages.md#package-limits). |
+| `mod.json` line and column, wrong field or type | Validate strict UTF-8 JSON. Use arrays for `rules`, `maps` and `generators`. `ai` and `art` are single strings. Omit unused fields. |
+| Missing or already used | Compare the manifest against the actual member list. Give each declaration its own file. Check spelling and extensions. |
+| `Rules 2`, unknown ID, invalid copy or field | Check the second file in the ordered array. Find the exact ID in this base and the preceding layers. Look for an unexpected replacement, a decimal without quotes or a missing `$new`. |
+| Country missing or wrong army | Check registration order, `econ.multiplay`, side membership and owners. Set the country on each row explicitly. |
+| Match exits immediately or a seat is empty | Inspect starting forces, base units, costs, clear ground, passability and Short game. A no-base duel needs a viable mobile pool. |
+| Generator compiles but has no preview | Check `map.require_version(1)`, requested starts, clear squares, paths and Lua limits. Try the same seed with `mod_tool map`. |
+| AI loads but stands still | Look for **Lua AI stopped** during play or in the console. Run `mod_tool check` with the game folder. Verify **Lua**, regular Skirmish, compatible units, vision and available icons. Avoid storing tables in `memory`. Test in Watch mode. |
+| Missing MTL, wrong model or original sprite | Inspect the first `glasnost-art` warning after leaving. Check IDs, target kinds, sibling files, orientation, frame ranges and size. Ensure the object is actually on screen. |
+| Edits have no effect | Close the match, **Remove mod**, build a new ZIP and reload. Check the displayed name and defaults. Files are held in memory during play. |
+
+For a successful change, try both desktop and web, return to the menu, remove the mod and start a base skirmish. If a selection fails, the current game stays usable. If only a particular map fails, try another or return to the menu and remove the mod. Tell players which build and base you used and how to reproduce a working matchup.
+
+## Sharing and multiplayer
+
+A player chooses one local package. Combine layers in one manifest. The game never uploads the ZIP. A room uses installed maps and the bundled Lua strategy. Players supply matching rule inputs locally. The room checks their order and the match checks the resolved rules and map. The mod title, local art and local scripts do not establish multiplayer compatibility. Keep the exact game, base, map, ordered rules and Lua sources for a saved game or replay.
+
+Ship only your own or permitted files. Exclude local exports, archives and extracted assets. Keep source scripts for any frozen layout, along with the map seed, size, theater, starts and intended base. A package can change the armies and how they fight within the engine’s existing mechanics. There is no hook for a custom simulation loop, native code, campaigns, audio packs or arbitrary loose game data in this format.

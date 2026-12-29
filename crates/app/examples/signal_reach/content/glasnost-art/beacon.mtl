@@ -1,0 +1,12 @@
+newmtl rubber
+Kd 0.06 0.09 0.14
+newmtl porcelain
+Kd 0.86 0.97 1
+newmtl turquoise
+Kd 0 0.77 0.78
+newmtl glass
+Kd 0.06 0.27 0.45
+newmtl lamp
+Kd 1 0.84 0.16
+newmtl team
+Kd 1 1 1

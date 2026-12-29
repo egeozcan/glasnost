@@ -19,7 +19,7 @@ pub(crate) fn rgba_pixels(scene: &Scene, id: u32) -> Vec<[u8; 4]> {
         .collect()
 }
 
-pub(super) fn picked(entries: Vec<(&str, Vec<u8>)>) -> Vfs {
+pub(crate) fn picked(entries: Vec<(&str, Vec<u8>)>) -> Vfs {
     let mut vfs = Vfs::default();
     let mut files = vec![PickedFile {
         path: "glasnost-art/PACK.JSON".into(),

@@ -7759,6 +7759,10 @@ impl Painter {
             })
             .collect();
         b.p.object_view = previous;
+        // A valid model can fail only when a particular facing is drawn.
+        // Surface these late replacements alongside the other live notes.
+        b.built.notes.extend(b.p.poses.warning.take());
+        b.built.notes.extend(b.p.mixed.warning.take());
         *self = b.p;
         *scene = b.built.scene;
         (entries, b.built.notes)

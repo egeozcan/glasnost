@@ -30,6 +30,15 @@ pub(super) fn extension(name: &str) -> String {
         .map_or(String::new(), |(_, ext)| ext.to_ascii_lowercase())
 }
 
+pub(super) fn image_format(name: &str) -> Result<ImageFormat> {
+    match extension(name).as_str() {
+        "png" => Ok(ImageFormat::Png),
+        "jpg" | "jpeg" => Ok(ImageFormat::Jpeg),
+        "webp" => Ok(ImageFormat::WebP),
+        _ => Err("expected a PNG, JPEG or WebP image"),
+    }
+}
+
 pub(crate) fn resource_name(name: &str) -> bool {
     valid_name(name)
         && (name.eq_ignore_ascii_case(MANIFEST)
@@ -37,6 +46,42 @@ pub(crate) fn resource_name(name: &str) -> bool {
                 extension(name).as_str(),
                 "glb" | "gltf" | "bin" | "obj" | "mtl" | "png" | "webp" | "jpg" | "jpeg"
             ))
+}
+
+/// A mod's entire art directory. Even an external model buffer or texture
+/// must be a member of this snapshot.
+pub struct Bundle(BTreeMap<String, Arc<Vec<u8>>>);
+
+impl Bundle {
+    pub(crate) fn new(
+        files: impl Iterator<Item = (String, Vec<u8>)>,
+    ) -> std::result::Result<Self, String> {
+        let mut remaining = INPUT_BYTES;
+        let mut all = BTreeMap::new();
+        for (name, data) in files.filter(|(n, _)| resource_name(n)) {
+            let limit = if name == MANIFEST {
+                MANIFEST_BYTES
+            } else {
+                FILE_BYTES
+            };
+            if data.len() as u64 > limit {
+                return Err(format!(
+                    "{name} exceeds the art file limit of {limit} bytes"
+                ));
+            }
+            remaining = remaining
+                .checked_sub(data.len() as u64)
+                .ok_or("Art exceeds 32 MiB")?;
+            all.insert(name, Arc::new(data));
+        }
+        let bundle = Self(all);
+        bundle.check()?;
+        Ok(bundle)
+    }
+
+    pub(super) fn get(&self, name: &str) -> Option<&Arc<Vec<u8>>> {
+        self.0.get(&name.to_ascii_lowercase())
+    }
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -53,8 +98,7 @@ pub(super) enum ImageKey {
 }
 
 pub(super) struct Resources<'a> {
-    vfs: &'a Vfs,
-    files: BTreeMap<String, Option<Resolved>>,
+    folder: Option<(&'a Vfs, BTreeMap<String, Option<Resolved>>)>,
     bytes: BTreeMap<String, Result<Arc<Vec<u8>>>>,
     images: BTreeMap<ImageKey, Result<Arc<RgbaImage>>>,
     pub(super) libraries: BTreeMap<String, Result<Arc<super::mesh::Library>>>,
@@ -64,6 +108,18 @@ pub(super) struct Resources<'a> {
 }
 
 impl<'a> Resources<'a> {
+    pub(super) fn bundled(bundle: &Bundle) -> Self {
+        let mut resources = Self::empty();
+        // All of these files have already been charged against the input
+        // budget. There is deliberately no folder to fall back to.
+        resources.bytes = bundle
+            .0
+            .iter()
+            .map(|(k, v)| (k.clone(), Ok(v.clone())))
+            .collect();
+        resources
+    }
+
     pub(super) fn picked(vfs: &'a Vfs) -> Option<Self> {
         // The browser can return every sibling directory on a case-sensitive
         // volume. Only the exact directory owning the manifest contributes
@@ -97,16 +153,21 @@ impl<'a> Resources<'a> {
         if manifests.next().is_some() {
             files.insert(MANIFEST.into(), None);
         }
-        Some(Self {
-            vfs,
-            files,
+        let mut resources = Self::empty();
+        resources.folder = Some((vfs, files));
+        Some(resources)
+    }
+
+    fn empty() -> Self {
+        Self {
+            folder: None,
             bytes: BTreeMap::new(),
             images: BTreeMap::new(),
             libraries: BTreeMap::new(),
             remaining: INPUT_BYTES,
             pixels: PACK_PIXELS,
             triangles: 131_072,
-        })
+        }
     }
 
     pub(super) async fn read(&mut self, name: &str) -> Result<Arc<Vec<u8>>> {
@@ -117,8 +178,8 @@ impl<'a> Resources<'a> {
         if let Some(result) = self.bytes.get(&key) {
             return result.clone();
         }
-        let file = self
-            .files
+        let (vfs, files) = self.folder.as_ref().ok_or("file missing from the mod")?;
+        let file = files
             .get(&key)
             .ok_or("file missing from the art folder")?
             .as_ref()
@@ -135,8 +196,7 @@ impl<'a> Resources<'a> {
             .remaining
             .checked_sub(file.len())
             .ok_or("pack input limit exceeded")?;
-        let result = self
-            .vfs
+        let result = vfs
             .read_resolved(file)
             .await
             .map_err(|_| "file could not be read")
@@ -146,12 +206,7 @@ impl<'a> Resources<'a> {
     }
 
     pub(super) async fn image(&mut self, name: &str) -> Result<Arc<RgbaImage>> {
-        let format = match extension(name).as_str() {
-            "png" => ImageFormat::Png,
-            "jpg" | "jpeg" => ImageFormat::Jpeg,
-            "webp" => ImageFormat::WebP,
-            _ => return Err("expected a PNG, JPEG or WebP image"),
-        };
+        let format = image_format(name)?;
         let bytes = self.read(name).await?;
         self.cached_image(ImageKey::File(name.to_ascii_lowercase()), &bytes, format)
     }

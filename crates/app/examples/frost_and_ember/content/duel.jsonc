@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: CC0-1.0
+// glasnost-synthetic: original example for the Glasnost rules format.
+{
+  "schema": 1,
+  "mode": "replace",
+  // Frost and Ember. The Free Pack supplies terrain and the two vehicle models.
+  // Lobby slots 0 through 7 use positions 1, 5, 10, 14, 6, 12, 8, 7
+  // in this list (S-0103). Each side has its own vehicle, weapon and tint.
+  "colours": [
+    { "name": "LightGrey", "hsv": [0, 0, 200] },
+    { "name": "Sun",       "hsv": [41, 222, 255] },
+    { "name": "Iron",      "hsv": [156, 37, 112] },
+    { "name": "Slate",     "hsv": [151, 59, 169] },
+    { "name": "Clay",      "hsv": [9, 175, 168] },
+    { "name": "Scarlet",   "hsv": [0, 249, 246] },
+    { "name": "Flame",     "hsv": [18, 245, 255] },
+    { "name": "Orchid",    "hsv": [225, 175, 248] },
+    { "name": "Violet",    "hsv": [192, 213, 230] },
+    { "name": "Olive",     "hsv": [51, 142, 142] },
+    { "name": "Cobalt",    "hsv": [157, 226, 249] },
+    { "name": "Pine",      "hsv": [108, 168, 139] },
+    { "name": "Ice",       "hsv": [129, 199, 254] },
+    { "name": "Dune",      "hsv": [29, 118, 182] },
+    { "name": "Emerald",   "hsv": [83, 212, 219] },
+  ],
+  "sides": [
+    { "name": "North", "members": ["Frost"] },
+    { "name": "South", "members": ["Ember"] },
+  ],
+  "sim": {
+    "general": {
+      "economy": {
+        "bases": false, "crates": false, "short_game": false,
+        "unit_count": 4, "super_weapons_allowed": false,
+      },
+    },
+    "countries": {
+      "Frost": { "econ": { "multiplay": true, "side": "North" } },
+      "Ember": { "econ": { "multiplay": true, "side": "South" } },
+    },
+    "land_types": {
+      "clear": { "track": "100%" },
+      "road": { "track": "115%" },
+      "rough": { "track": "85%" },
+      "tiberium": { "track": "95%" },
+      "beach": { "track": "90%" },
+    },
+    // Each player starts with a mobile squad. Frost should keep its distance.
+    // Ember can withstand incoming shots and wins a close firefight.
+    "vehicles": {
+      "Rime": {
+        "$art": "MESKIFF", "owner": ["Frost"],
+        "allowed_to_start_in_multiplayer": true,
+        "tech_level": 1, "cost": 200, "strength": 250, "sight": 12,
+        "locomotor": "drive", "locomotion_class": "track",
+        "movement_zone": "crusher", "speed": 10, "rot": 10,
+        "primary": "IceNeedle"
+      },
+      "Kiln": {
+        "$art": "KIANVIL", "owner": ["Ember"],
+        "allowed_to_start_in_multiplayer": true,
+        "tech_level": 1, "cost": 200, "strength": 400, "sight": 11,
+        "locomotor": "drive", "locomotion_class": "track",
+        "movement_zone": "crusher", "speed": 7, "rot": 8,
+        "primary": "Flare"
+      }
+    },
+    "weapons": {
+      "IceNeedle": {
+        "projectile": "Flash", "warhead": "Impact",
+        "range": "8.5", "speed": 100, "damage": 55, "rof": 36,
+        "is_laser": true, "laser_duration": 8,
+        "laser_inner_color": [100, 235, 255]
+      },
+      "Flare": {
+        "projectile": "Flash", "warhead": "Impact",
+        "range": "5.5", "speed": 100, "damage": 38, "rof": 20,
+        "is_laser": true, "laser_duration": 8,
+        "laser_inner_color": [255, 104, 35]
+      }
+    },
+    "projectiles": { "Flash": { "inviso": true } },
+    "warheads": { "Impact": { "verses": ["1"] } }
+  }
+}

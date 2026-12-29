@@ -352,13 +352,14 @@ fn keyboard_reaches_every_control_of_the_screens() {
     let mut c = client((1024, 768), 100);
     // The main menu: Tab visits every control once, then wraps.
     let stops = c.menu_targets.stops.len();
-    assert_eq!(stops, 5);
+    assert_eq!(stops, 6);
     let mut seen = Vec::new();
     for _ in 0..stops {
         key(&mut c, Key::Tab);
         seen.push(c.menu_focus.target(&c.menu_targets).unwrap());
     }
     seen.dedup();
+    assert!(seen.contains(&MenuHit::Mod));
     assert_eq!(seen.len(), stops);
     key(&mut c, Key::Tab);
     assert_eq!(c.menu_focus.target(&c.menu_targets), Some(seen[0]));

@@ -12,8 +12,8 @@ use glasnost_ui::shell::Screen;
 use glasnost_ui::widget::Focus;
 use glasnost_vfs::Vfs;
 
-use super::install::{Install, MapInfo, map_info_of, theater_label};
-use super::{Client, Job, Key};
+use super::install::{Install, LocalMap, map_info_of, theater_label};
+use super::{Client, Job, Key, mod_package::Design};
 
 pub(super) const SEED_LEN: usize = 10;
 
@@ -21,7 +21,7 @@ pub(super) const SEED_LEN: usize = 10;
 pub struct Generation {
     ticket: Arc<()>,
     recipe: Recipe,
-    name: &'static str,
+    name: String,
     source: String,
     palette: Option<Palette>,
 }
@@ -73,16 +73,11 @@ impl Generation {
     }
 }
 
-pub(super) struct LocalMap {
-    #[cfg(target_arch = "wasm32")]
-    probe_id: std::sync::OnceLock<String>,
-    pub(super) bytes: Vec<u8>,
-    pub(super) info: MapInfo,
-    entry: MapEntry,
-}
-
 pub(super) struct State {
+    maps: Arc<[LocalMap]>,
+    designs: Arc<[Design]>,
     pub(super) open: bool,
+    picker_size: (i32, i32),
     pack: Pack,
     design: usize,
     players: u8,
@@ -91,7 +86,7 @@ pub(super) struct State {
     pub(super) seed: String,
     palettes: [Option<Palette>; THEATERS.len()],
     pending: Option<Arc<()>>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     pub(super) draft: Option<LocalMap>,
     pub(super) selected: Option<LocalMap>,
 }
@@ -99,7 +94,10 @@ pub(super) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            maps: Default::default(),
+            designs: Default::default(),
             open: false,
+            picker_size: (0, 0),
             pack: Pack::Yuri,
             design: 0,
             players: 4,
@@ -116,8 +114,39 @@ impl Default for State {
 }
 
 impl State {
-    fn script(&self) -> (&'static str, &'static str, Option<&'static str>) {
-        match generators(self.pack).get(self.design) {
+    /// The headless checker knows which design to preview before opening
+    /// the generator. Opening it immediately schedules a preview.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn select_mod_design(&mut self, index: usize) -> Result<(), &'static str> {
+        if self.open || index >= self.designs.len() {
+            return Err("Cannot select the requested mod design");
+        }
+        self.design = generators(self.pack).len() + index;
+        Ok(())
+    }
+
+    /// Local indices start just after the installed catalogue. One extra
+    /// slot at the end always holds the last accepted generated layout.
+    pub(super) fn local(&self, offset: usize) -> Option<&LocalMap> {
+        if offset == self.maps.len() {
+            self.selected.as_ref()
+        } else {
+            self.maps.get(offset)
+        }
+    }
+
+    fn script(&self) -> (&str, &str, Option<&str>) {
+        let builtins = generators(self.pack);
+        if let Some(i) = self.design.checked_sub(builtins.len())
+            && let Some(g) = self.designs.get(i)
+        {
+            return (
+                &g.name,
+                "From your mod. Choose 2 to 8 starts.",
+                Some(&g.source),
+            );
+        }
+        match builtins.get(self.design) {
             Some(g) => (g.name, g.description, Some(g.source)),
             None => (
                 "Custom",
@@ -189,6 +218,7 @@ impl State {
             .parse::<u32>()
             .map_err(|_| "Enter a seed from 0 to 4294967295")?;
         let (name, _, source) = self.script();
+        let name = name.to_owned();
         let source = match source {
             Some(s) => s.to_owned(),
             None => custom.ok_or("Choose a Lua file with --lua-map")?.clone()?,
@@ -216,10 +246,10 @@ fn step(index: usize, delta: i32, len: usize) -> usize {
     (index as i32 + delta).rem_euclid(len as i32) as usize
 }
 
-fn local_maps(install: &Install, selected: Option<&LocalMap>) -> MapList<'static> {
+fn local_maps(install: &Install, g: &State) -> MapList<'static> {
     let mut entries: Vec<_> = install.maps.iter().map(|(_, m)| m.clone()).collect();
     let mut facts: Vec<_> = install.map_info.iter().map(|m| m.facts.clone()).collect();
-    if let Some(m) = selected {
+    for m in g.maps.iter().chain(g.selected.iter()) {
         facts.resize(entries.len(), Default::default());
         entries.push(m.entry.clone());
         facts.push(m.info.facts.clone());
@@ -248,7 +278,7 @@ impl Client {
             }
             Screen::Setup if self.shell.picker.open => "picker",
             Screen::Setup => "setup",
-            Screen::Game if g.selected.is_some() => {
+            Screen::Game if g.selected.is_some() || self.active_mod().is_some() => {
                 self.session.as_ref().map_or("loading", |s| &s.map_id)
             }
             _ => "",
@@ -264,18 +294,26 @@ impl Client {
                 .install
                 .as_ref()
                 .zip(self.shell.setup.as_ref())
-                .is_some_and(|(previous, setup)| setup.map == previous.maps.len());
-        let pack = Pack::from_countries(&install.setup.countries);
+                .is_some_and(|(previous, setup)| {
+                    setup.map == previous.maps.len() + self.generation.maps.len()
+                });
+        // A rules replacement can rename countries. The script's pack
+        // and tile palette still belong to the unmodified installation.
+        let package = self.active_mod();
+        let pack = if package.is_some() {
+            self.generation.pack
+        } else {
+            Pack::from_countries(&install.setup.countries)
+        };
+        let custom = self.lua_map.is_some() || package.is_some_and(|p| !p.generators.is_empty());
         self.generation = State {
+            maps: package.map(|m| m.maps.clone()).unwrap_or_default(),
+            designs: package.map(|m| m.generators.clone()).unwrap_or_default(),
             pack,
-            design: if self.lua_map.is_some() {
-                generators(pack).len()
-            } else {
-                0
-            },
+            design: if custom { generators(pack).len() } else { 0 },
             ..Default::default()
         };
-        self.map_list = local_maps(install, None);
+        self.map_list = local_maps(install, &self.generation);
         if let Some(s) = &mut self.shell.setup
             && (was_generated || s.map >= install.maps.len())
         {
@@ -345,7 +383,7 @@ impl Client {
         let Some(m) = self.generation.draft.take() else {
             return;
         };
-        let index = install.maps.len();
+        let index = install.maps.len() + self.generation.maps.len();
         // Every generated map shares this slot. A previous map's rules
         // error doesn't apply to the newly accepted bytes.
         if self
@@ -356,7 +394,7 @@ impl Client {
             self.rules_error = None;
         }
         self.generation.selected = Some(m);
-        self.map_list = local_maps(install, self.generation.selected.as_ref());
+        self.map_list = local_maps(install, &self.generation);
         self.previews.forget(index);
         self.previews.forget(super::maps::DRAFT);
         setup.choose_map(index, self.map_list.entries());
@@ -378,6 +416,11 @@ impl Client {
         self.generation.invalidate();
         self.shell.picker.typing = false;
         self.reset_scroll();
+        // The covered picker missed resize events. Restore its selection
+        // in a new layout, but preserve manual scrolling at the same size.
+        if self.size != self.generation.picker_size {
+            self.reveal_picker_selection();
+        }
         self.setup_focus = Focus::new();
     }
 
@@ -389,6 +432,7 @@ impl Client {
         if !g.open {
             if hit == GenHit::Open {
                 g.open = true;
+                g.picker_size = self.size;
                 self.setup_focus = Focus::new();
                 self.preview_map();
             }
@@ -424,14 +468,14 @@ impl Client {
                 g.design = step(
                     g.design,
                     delta,
-                    presets + usize::from(self.lua_map.is_some()),
+                    presets + usize::from(self.lua_map.is_some()) + g.designs.len(),
                 );
                 if g.design < presets && !STARTS.contains(&g.players) {
                     g.players = 4;
                 }
             }
             GenHit::Starts(delta) => {
-                g.players = if g.design == presets {
+                g.players = if g.design >= presets {
                     2 + step(usize::from(g.players - 2), delta, 7) as u8
                 } else {
                     let i = STARTS

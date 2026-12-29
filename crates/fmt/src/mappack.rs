@@ -220,6 +220,17 @@ pub const MAX_CHUNK: usize = 8192; // spec: S-0012 claim 10 (supported chunks ha
 /// first problem, and that problem: the block stops at an incomplete or
 /// rejected chunk, keeping the earlier chunks' bytes.
 pub fn unpack_prefix(data: &[u8], codec: PackCodec) -> (Vec<u8>, Option<ChunkProblem>) {
+    unpack_prefix_limited(data, codec, MAX_DECOMPRESSED)
+}
+
+/// Like [`unpack_prefix`], with a tighter caller-supplied budget for the
+/// specific stream being decoded (for example the exact size of a preview).
+pub fn unpack_prefix_limited(
+    data: &[u8],
+    codec: PackCodec,
+    limit: usize,
+) -> (Vec<u8>, Option<ChunkProblem>) {
+    let limit = limit.min(MAX_DECOMPRESSED);
     let mut out = Vec::new();
     // One buffer for every chunk's expansion (#580).
     let mut scratch = Vec::new();
@@ -243,7 +254,7 @@ pub fn unpack_prefix(data: &[u8], codec: PackCodec) -> (Vec<u8>, Option<ChunkPro
         if packed == 0 || size == 0 || size > MAX_CHUNK {
             return (out, fail(chunk, "unsupported chunk size"));
         }
-        if out.len().saturating_add(size) > MAX_DECOMPRESSED {
+        if out.len().saturating_add(size) > limit {
             return (out, fail(chunk, "over our decoding limit"));
         }
         // spec: S-0012 claim 3 (each chunk starts with empty copy history)
