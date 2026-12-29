@@ -90,6 +90,7 @@ fn install(
     let mut warnings = Vec::new();
     assets.modern = block_on(crate::art::load(
         &vfs,
+        None,
         import,
         assets,
         Some(&rules),
@@ -323,6 +324,48 @@ fn icons_cover_every_type_and_format() {
             }
         );
     }
+}
+
+#[test]
+fn package_models_sheets_and_icons_use_only_the_packaged_resources() {
+    let (import, _, assets) = context_with(&format!("{RULES}\n[AircraftTypes]\n1=JETX\n"));
+    let manifest = json!({"version":1,"entries":[
+        {"sprite":"MANX.shp","file":"PAINT.PNG","first":3},
+        {"icon":"carx","file":"paint.png"},
+        {"model":"CARX","file":"body.obj"},
+        {"model":"JETX","file":"plane.obj"}
+    ]});
+    let bundle = crate::art::Bundle::new(
+        [
+            ("pack.json".into(), manifest.to_string().into_bytes()),
+            ("paint.png".into(), picture(ImageFormat::Png)),
+            ("body.obj".into(), WEDGE.to_vec()),
+            (
+                "plane.obj".into(),
+                [b"mtllib local.mtl\n".as_slice(), WEDGE].concat(),
+            ),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    let vfs = crate::art::tests::picked(vec![("local.mtl", b"newmtl gold\nKd 1 1 0".to_vec())]);
+    let mut r = glasnost_rules::schema::Ruleset::default();
+    r.registries.insert("vehicles".into(), vec!["CARX".into()]);
+    let mut warnings = Vec::new();
+    let pack = block_on(crate::art::load(
+        &vfs,
+        Some(&bundle),
+        &import,
+        &assets,
+        Some(&SimRules::new(&r, "test")),
+        &mut warnings,
+    ));
+    assert_eq!(pack.icons.len(), 1);
+    assert!(pack.sprites.contains_key(b"MANX.SHP".as_slice()));
+    assert!(pack.models.contains_key(&(Kind::Vehicles, 0)));
+    assert!(!pack.models.contains_key(&(Kind::Aircraft, 0)));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("missing from the mod"), "{warnings:?}");
 }
 
 /// Resolved terrain, smudge and overlay art can be absent from the map's

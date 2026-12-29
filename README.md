@@ -72,6 +72,8 @@ Sound starts with your first click or key press, since browsers only allow sound
 
 ## Playing
 
+**[Load a mod](docs/game/mod-packages.md).** Once the game folder or Free Pack is ready, choose **Load mod** and pick one local ZIP. A package can supply rules, a Lua opponent, map generators, skirmish maps or graphics in any combination. **Remove mod** returns you to the base game. Try all five together in [Signal Reach](docs/game/mod-packages.md#play-signal-reach).
+
 **[Custom game rules](docs/game/rules-files.md).** Change a price, disable an attack, add a unit or replace all the gameplay rules. This works with your own Yuri's Revenge install and with the Free Pack. Add `--rules FILE.jsonc` to the desktop command or open the play page with `?rules=pick`. Use `--export-rules FILE.jsonc` on desktop to see the IDs and fields in your own game. Keep exports private.
 
 **Skirmish.** From the main menu, **Skirmish** opens the setup screen:
@@ -224,7 +226,7 @@ When you report a bug, say what you did and what you expected. Also give the **b
 
 **Can I play against people using the original game?** No. Glasnost's multiplayer only connects Glasnost players.
 
-**Do mods work?** Not yet. Glasnost reads the game's archives and ignores loose data files in your game folder. Mods are untested.
+**Do mods work?** Desktop and web support [Glasnost mod packages](docs/game/mod-packages.md). Make one with a `mod.json` manifest at the root of a ZIP. Loose game data, replacement MIX archives and native extensions from other engines are outside this format.
 
 **Is it on phones and tablets?** Touch controls work in the browser, but no tablet or phone has been tried.
 

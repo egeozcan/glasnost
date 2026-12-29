@@ -16,8 +16,65 @@ pub enum MenuHit {
     Install,
     /// Open the settings screen.
     Settings,
+    /// Choose a local package or remove the active one.
+    Mod,
     /// Leave the program.
     Quit,
+}
+
+/// Availability and identity of local content on the main menu.
+#[derive(Clone, Copy, Default)]
+pub enum ModMenu<'a> {
+    /// No install, or a run with explicit standalone overrides.
+    #[default]
+    Hidden,
+    /// A ZIP may be chosen.
+    Load,
+    /// The package remains active until the user removes it.
+    Active {
+        /// Display name from the selected package.
+        name: &'a str,
+        /// The kinds of content it supplies.
+        summary: &'a str,
+    },
+}
+
+impl ModMenu<'_> {
+    fn buttons(self, ready: bool, can_quit: bool) -> Vec<(MenuHit, &'static str, bool)> {
+        let mut buttons = vec![
+            (MenuHit::Skirmish, "Skirmish", ready),
+            (MenuHit::Multiplayer, "Multiplayer", ready),
+            (MenuHit::Install, "Game folder", true),
+            (MenuHit::Settings, "Settings", true),
+        ];
+        match self {
+            Self::Hidden => {}
+            Self::Load => buttons.push((MenuHit::Mod, "Load mod", true)),
+            Self::Active { .. } => buttons.push((MenuHit::Mod, "Remove mod", true)),
+        }
+        if can_quit {
+            buttons.push((MenuHit::Quit, "Quit", true));
+        }
+        buttons
+    }
+
+    fn badge(self, d: &mut DrawList, area: Rect, top: i32) -> i32 {
+        let Self::Active { name, summary } = self else {
+            return top;
+        };
+        let w = (area.w - 16).clamp(1, 352);
+        let r = Rect::new(area.x + (area.w - w) / 2, top, w, 32);
+        d.fill(r, colour::PANEL);
+        d.fill(Rect::new(r.x, top, 2, r.h), colour::GOOD);
+        let title = font::fit(&format!("Active mod  /  {name}"), w - 8);
+        d.text_centred(Rect::new(r.x, top + 2, w, 14), &title, colour::GOOD);
+        d.text_centred(
+            Rect::new(r.x, top + 16, w, 14),
+            &font::fit(summary, w - 8),
+            colour::TEXT,
+        );
+        r.bottom()
+    }
 }
 
 /// The line under the title.
@@ -33,7 +90,15 @@ pub fn view(
     can_quit: bool,
     hover: Option<Point>,
 ) -> (DrawList, Targets<MenuHit>) {
-    view_safe(size, SafeArea::ZERO, status, ready, can_quit, hover)
+    view_safe(
+        size,
+        SafeArea::ZERO,
+        status,
+        ready,
+        can_quit,
+        hover,
+        ModMenu::Hidden,
+    )
 }
 
 /// Draws the main menu respecting device `safe` insets on compact viewports.
@@ -44,9 +109,18 @@ pub fn view_safe(
     ready: bool,
     can_quit: bool,
     hover: Option<Point>,
+    package: ModMenu<'_>,
 ) -> (DrawList, Targets<MenuHit>) {
     if geom::is_compact(size) {
-        return view_compact(size, safe.clamp_to(size), status, ready, can_quit, hover);
+        return view_compact(
+            size,
+            safe.clamp_to(size),
+            status,
+            ready,
+            can_quit,
+            hover,
+            package,
+        );
     }
     let (w, h) = size;
     let mut d = DrawList::new();
@@ -72,16 +146,8 @@ pub fn view_safe(
     let x = (w - bw) / 2;
     let mut y = h / 2 - 40;
     let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
-    let mut buttons = vec![
-        (MenuHit::Skirmish, "Skirmish", ready),
-        (MenuHit::Multiplayer, "Multiplayer", ready),
-        (MenuHit::Install, "Game folder", true),
-        (MenuHit::Settings, "Settings", true),
-    ];
-    if can_quit {
-        buttons.push((MenuHit::Quit, "Quit", true));
-    }
-    for (hit, label, enabled) in buttons {
+    package.badge(&mut d, band, y - 44);
+    for (hit, label, enabled) in package.buttons(ready, can_quit) {
         let r = Rect::new(x, y, bw, 24);
         widget::button(&mut d, r, label, hot(r), enabled);
         if enabled {
@@ -110,21 +176,29 @@ fn view_compact(
     ready: bool,
     can_quit: bool,
     hover: Option<Point>,
+    package: ModMenu<'_>,
 ) -> (DrawList, Targets<MenuHit>) {
     let (w, h) = size;
     let mut d = DrawList::new();
     let mut t = Targets::new();
     d.fill(Rect::new(0, 0, w, h), colour::BACKDROP);
     let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
-    let portrait = geom::is_portrait(size);
     let inner = safe.inset_rect(Rect::new(0, 0, w, h));
+    let portrait = geom::is_portrait(size) && inner.h >= 450;
+    let short = inner.h < 300;
 
     let band_y = if portrait {
         safe.top + ((inner.h / 14).clamp(8, 36))
     } else {
         safe.top
     };
-    let band_h = if portrait { 52 } else { 38 };
+    let band_h = if portrait {
+        52
+    } else if short {
+        26
+    } else {
+        38
+    };
     let band = Rect::new(0, band_y, w, band_h);
     d.fill(band, colour::PANEL);
     d.hatch(band, 12, 11, colour::RAISED);
@@ -138,7 +212,7 @@ fn view_compact(
 
     let disc_w = (inner.w - 24).max(80);
     let disc_lines = font::wrap(DISCLAIMER, disc_w);
-    let mut disc_y = band.bottom() + 8;
+    let mut disc_y = band.bottom() + if short { 3 } else { 8 };
     for line in &disc_lines {
         d.text_centred(
             Rect::new(inner.x + 12, disc_y, disc_w, 12),
@@ -148,33 +222,30 @@ fn view_compact(
         disc_y += 13;
     }
 
-    let mut buttons = vec![
-        (MenuHit::Skirmish, "Skirmish", ready, true),
-        (MenuHit::Multiplayer, "Multiplayer", ready, false),
-        (MenuHit::Install, "Game folder", true, false),
-        (MenuHit::Settings, "Settings", true, false),
-    ];
-    if can_quit {
-        buttons.push((MenuHit::Quit, "Quit", true, false));
-    }
-
-    let status_lines = font::wrap(status, disc_w);
-    let status_h = (status_lines.len().max(1) as i32) * 13 + 12;
-    let status_top = (inner.bottom() - status_h).max(disc_y + 20);
+    let buttons = package.buttons(ready, can_quit);
+    disc_y = package.badge(&mut d, inner, disc_y + 4);
+    let gap = if short { 4 } else { 10 };
+    let cols = if portrait { 1 } else { 2 };
+    let rows = buttons.len().div_ceil(cols) as i32;
+    let min_buttons = rows * 36 + (rows - 1) * gap + 12;
+    let mut status_lines = font::wrap(status, disc_w);
+    let room = (inner.bottom() - disc_y - min_buttons - 8) / 13;
+    status_lines.truncate(room.clamp(1, 4) as usize);
+    let status_h = (status_lines.len().max(1) as i32) * 13 + 8;
+    let status_top = inner.bottom() - status_h;
     let avail_h = (status_top - disc_y - 12).max(40);
 
     if portrait {
         let bw = (inner.w - 32).clamp(160, 340);
         let x = inner.x + (inner.w - bw) / 2;
         let count = buttons.len() as i32;
-        let gap = 10;
         let bh = ((avail_h - gap * (count - 1)) / count).clamp(36, 48);
         let total = count * bh + (count - 1) * gap;
         let mut y = disc_y + 8 + ((avail_h - total) / 2).max(0);
         let scale = if bh >= 38 && bw >= 180 { 2 } else { 1 };
-        for (hit, label, enabled, primary) in buttons {
+        for (hit, label, enabled) in buttons {
             let r = Rect::new(x, y, bw, bh);
-            if primary && enabled {
+            if hit == MenuHit::Skirmish && enabled {
                 widget::button_primary(&mut d, r, label, hot(r), true, scale);
             } else {
                 widget::button_scaled(&mut d, r, label, hot(r), enabled, scale);
@@ -186,21 +257,18 @@ fn view_compact(
         }
     } else {
         // Landscape compact: 2-column touch grid inside safe area.
-        let cols = 2;
-        let rows = buttons.len().div_ceil(cols) as i32;
-        let gap = 10;
-        let bw = ((inner.w - 32 - gap) / 2).clamp(140, 240);
-        let bh = ((avail_h - gap * (rows - 1)) / rows).clamp(36, 44);
+        let bw = ((inner.w - 16 - gap) / 2).clamp(1, 240);
+        let bh = ((avail_h - gap * (rows - 1)) / rows).clamp(1, 44);
         let grid_w = bw * 2 + gap;
         let gx = inner.x + (inner.w - grid_w) / 2;
         let total_h = rows * bh + (rows - 1) * gap;
         let gy = disc_y + 6 + ((avail_h - total_h) / 2).max(0);
         let scale = if bh >= 36 && bw >= 160 { 2 } else { 1 };
-        for (i, (hit, label, enabled, primary)) in buttons.into_iter().enumerate() {
+        for (i, (hit, label, enabled)) in buttons.into_iter().enumerate() {
             let col = (i % cols) as i32;
             let row = (i / cols) as i32;
             let r = Rect::new(gx + col * (bw + gap), gy + row * (bh + gap), bw, bh);
-            if primary && enabled {
+            if hit == MenuHit::Skirmish && enabled {
                 widget::button_primary(&mut d, r, label, hot(r), true, scale);
             } else {
                 widget::button_scaled(&mut d, r, label, hot(r), enabled, scale);
@@ -225,6 +293,61 @@ fn view_compact(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_package_keeps_its_identity_and_control_through_errors_and_small_layouts() {
+        let name = "W".repeat(32);
+        let summary = "Rules / Lua AI / Maps / Generate map / Art";
+        let package = ModMenu::Active {
+            name: &name,
+            summary,
+        };
+        let status = "Could not remove mod. Please try again. ".repeat(8);
+        for size in [
+            (640, 480),
+            (960, 600),
+            (320, 280),
+            (360, 480),
+            (393, 733),
+            (667, 320),
+            (852, 333),
+        ] {
+            let safe = if geom::is_compact(size) {
+                SafeArea {
+                    top: 10,
+                    bottom: 12,
+                    left: 6,
+                    right: 6,
+                }
+            } else {
+                SafeArea::ZERO
+            };
+            let (d, t) = view_safe(size, safe, &status, true, true, None, package);
+            let texts = d.texts();
+            assert!(
+                texts.iter().any(|t| t.contains(&name)),
+                "{size:?} {texts:?}"
+            );
+            assert!(texts.contains(&summary) && texts.contains(&"Remove mod"));
+            let m = t.rect_of(&MenuHit::Mod).unwrap();
+            assert_eq!(t.hit(m.centre()), Some(MenuHit::Mod));
+            let bottom = t.rect_of(&MenuHit::Quit).unwrap().bottom();
+            for primitive in &d.prims {
+                if let crate::draw::Prim::Text { text, y, .. } = primitive {
+                    if text.starts_with("Could") {
+                        assert!(*y >= bottom, "{size:?} {bottom} {y}");
+                    }
+                    if text == summary {
+                        assert!(*y + 10 <= t.rect_of(&MenuHit::Skirmish).unwrap().y);
+                    }
+                }
+            }
+            if geom::is_compact(size) {
+                assert!(m.h >= 36, "{size:?} {m:?}");
+                assert!(bottom <= size.1 - safe.bottom);
+            }
+        }
+    }
 
     #[test]
     fn a_long_rules_filename_still_leaves_room_for_the_error() {

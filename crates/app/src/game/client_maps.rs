@@ -32,8 +32,8 @@ fn preview_info<'a>(
 ) -> (usize, Option<&'a MapInfo>) {
     if g.open {
         (DRAFT, g.draft.as_ref().map(|m| &m.info))
-    } else if at == install.maps.len() {
-        (at, g.selected.as_ref().map(|m| &m.info))
+    } else if at >= install.maps.len() {
+        (at, g.local(at - install.maps.len()).map(|m| &m.info))
     } else {
         (at, install.map_info.get(at))
     }
@@ -119,7 +119,9 @@ impl Client {
     /// Keeps the picker's search and filters in the settings when they
     /// changed (only the store is written: nothing else follows them).
     pub(super) fn keep_map_query(&mut self) {
-        if self.settings.maps == self.shell.picker.query {
+        // The mod can temporarily clear a saved filter to reveal its maps.
+        // Keep searches in this catalogue local to the mod session.
+        if self.active_mod().is_some() || self.settings.maps == self.shell.picker.query {
             return;
         }
         self.settings.maps = self.shell.picker.query.clone();

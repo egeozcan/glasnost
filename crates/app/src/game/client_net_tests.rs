@@ -1341,26 +1341,54 @@ mod script;
 
 // spec: S-0005, S-0009, S-0301. Give each peer an independent
 // installation and selection, including different local filenames.
-fn rules_peers(relay: &Relay, clock: &Clock, same: bool) -> (Client, Client) {
-    use crate::game::native_jobs::tests::{Gate, files};
-    let make = |name: &str, damage: i32| {
+fn rules_peers(relay: &Relay, clock: &Clock, same: bool, packaged: bool) -> (Client, Client) {
+    use crate::game::mod_package::tests::{tiny, zip};
+    use crate::game::native_jobs::tests::{Gate, fixture};
+    let make = |name: &str, damage: i32, with_mod: bool| {
         let mut rules = crate::game::RuleFiles::default();
         let patch = format!(
             r#"{{"schema":1,"mode":"patch","sim":{{"weapons":{{"Flare":{{"$new":true,"damage":{damage}}}}}}}}}"#
         );
-        rules.push(&format!("private-{name}.jsonc"), patch).unwrap();
+        if !with_mod {
+            rules
+                .push(&format!("private-{name}.jsonc"), patch.clone())
+                .unwrap();
+        }
         let mut c = Client::with_rules(rules);
         c.direct = None;
         c.cpu_map = false;
-        c.mount(files(&Gate::default(), 1));
-        run_start(&mut c);
+        c.mount(fixture(&Gate::default(), 1, "Tone", 100, "", "2=30050\n"));
+        if with_mod {
+            let bytes = zip(&[
+                (
+                    "mod.json",
+                    br#"{"schema":1,"name":"Private","rules":["private.jsonc"],
+                    "ai":"bot.lua","maps":[{"name":"Private","file":"a.map"}],
+                    "art":"glasnost-art/pack.json"}"#,
+                ),
+                ("private.jsonc", patch.as_bytes()),
+                ("bot.lua", b"order.stop({})"),
+                ("a.map", tiny().text().as_bytes()),
+                (
+                    "glasnost-art/pack.json",
+                    br#"{"version":1,"entries":[{"model":"Local","file":"local.obj"}]}"#,
+                ),
+                ("glasnost-art/local.obj", b"v 0 0 0"),
+            ]);
+            c.startup_mod = Some(Arc::new(ModPackage::parse(&bytes).unwrap()));
+            super::generation_tests::finish(&mut c);
+            assert!(c.active_mod().is_some(), "{}", c.status);
+            assert_eq!(c.map_list.entries().len(), 2);
+        } else {
+            run_start(&mut c);
+        }
         assert!(c.install.is_some(), "{}", c.status);
         c.netform.relay = format!("ws://{}/", relay.addr);
         c.netform.name = name.into();
         c
     };
-    let mut a = make("Ann", 47);
-    let mut b = make("Bea", if same { 47 } else { 48 });
+    let mut a = make("Ann", 47, packaged);
+    let mut b = make("Bea", if same { 47 } else { 48 }, false);
     press_menu(&mut a, MenuHit::Multiplayer);
     press_net(&mut a, NetHit::Host);
     pump(clock, &mut [&mut a], "the room", |c| {
@@ -1380,7 +1408,7 @@ fn rules_peers(relay: &Relay, clock: &Clock, same: bool) -> (Client, Client) {
 fn matching_user_rules_reach_both_network_games() {
     let (_rt, relay) = relay(6);
     let clock = Clock::new();
-    let (mut a, mut b) = rules_peers(&relay, &clock, true);
+    let (mut a, mut b) = rules_peers(&relay, &clock, true, false);
     pump(&clock, &mut [&mut a, &mut b], "join", |c| {
         c[1].shell.screen == Screen::Room
     });
@@ -1413,7 +1441,7 @@ fn matching_user_rules_reach_both_network_games() {
 fn different_user_rules_prevent_joining() {
     let (_rt, relay) = relay(7);
     let clock = Clock::new();
-    let (mut a, mut b) = rules_peers(&relay, &clock, false);
+    let (mut a, mut b) = rules_peers(&relay, &clock, false, false);
     pump(&clock, &mut [&mut a, &mut b], "the rules refusal", |c| {
         !c[1].networked()
     });
@@ -1462,4 +1490,79 @@ fn a_generated_skirmish_map_stays_out_of_the_room() {
     });
     assert_eq!(c.room().unwrap().map.hash, installed);
     assert!(!c.generation.open);
+}
+
+#[test]
+fn a_package_uses_only_installed_room_maps_and_bundled_lua() {
+    let (_rt, relay) = relay(123);
+    let clock = Clock::new();
+    let (mut host, mut guest) = rules_peers(&relay, &clock, true, true);
+    pump(&clock, &mut [&mut host, &mut guest], "join", |c| {
+        c[1].shell.screen == Screen::Room
+    });
+    let installed = host.install.as_ref().unwrap().map_hashes[0].clone();
+    assert_eq!(host.room().unwrap().map.hash, installed);
+    host.select_mod(ModChoice::Remove);
+    assert!(host.job.is_none());
+    host.room_press(SetupHit::Map(1));
+    host.room_press(SetupHit::Kind(2, -1));
+    pump(&clock, &mut [&mut host, &mut guest], "computer", |c| {
+        c[1].room().unwrap().setup.slots[2].kind == SlotKind::Ai
+    });
+    assert_eq!(host.room().unwrap().map.hash, installed);
+    host.room_press(SetupHit::Script(2, -1));
+    pump(&clock, &mut [&mut host, &mut guest], "Lua", |c| {
+        c[1].room().unwrap().setup.slots[2].ai.script == glasnost_ai::lua::ID
+    });
+    press_room(&mut guest, SetupHit::Start_);
+    pump(&clock, &mut [&mut host, &mut guest], "ready", |c| {
+        c[0].room()
+            .unwrap()
+            .members
+            .iter()
+            .all(|m| m.ready || m.row == 0)
+    });
+    press_room(&mut host, SetupHit::Start_);
+    pump(&clock, &mut [&mut host, &mut guest], "both games", |c| {
+        c.iter().all(|c| c.session.is_some())
+    });
+    let [a, b] = [&host, &guest].map(|c| {
+        let s = c.session.as_ref().unwrap();
+        assert_eq!(s.map_id, installed);
+        let g = &s.play.game;
+        assert_eq!(g.world.rules().weapons["Flare"].damage, Some(47));
+        assert!(g.replay().rules_hash.contains(":lua:"));
+        // No local program supplied to load. A private strategy would
+        // change the capture identity and make this fail.
+        let initial = s.play.capture.snapshots().next().unwrap();
+        glasnost_ai::game::Game::load(
+            &initial.bytes,
+            g.world.rules_arc(),
+            g.world.catalogue.clone().unwrap(),
+        )
+        .unwrap()
+        .state_hash()
+    });
+    assert_eq!(a, b);
+    relay.stop();
+}
+
+#[test]
+fn a_packaged_rule_mismatch_is_refused_by_the_room() {
+    let (_rt, relay) = relay(124);
+    let clock = Clock::new();
+    let (mut host, mut guest) = rules_peers(&relay, &clock, false, true);
+    pump(
+        &clock,
+        &mut [&mut host, &mut guest],
+        "the rules refusal",
+        |c| !c[1].networked(),
+    );
+    assert!(
+        guest.net_status.1 && guest.net_status.0.contains("rules"),
+        "{:?}",
+        guest.net_status
+    );
+    assert!(!guest.net_status.0.to_lowercase().contains("private"));
+    relay.stop();
 }

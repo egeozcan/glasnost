@@ -381,6 +381,38 @@ pub async fn load_with_rules(
     layers: Layers,
     rule_files: &crate::game::RuleFiles,
 ) -> Loaded {
+    load_with_content(
+        vfs,
+        bytes,
+        origin,
+        options,
+        play,
+        canvas,
+        kept,
+        make,
+        layers,
+        crate::game::mod_package::Content {
+            rules: rule_files,
+            art: None,
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_with_content(
+    vfs: &mut Vfs,
+    bytes: Vec<u8>,
+    origin: String,
+    options: &Options,
+    play: bool,
+    canvas: VoxelCanvas,
+    kept: Option<PaletteState>,
+    make: Option<live::MakeSetup<'_>>,
+    layers: Layers,
+    content: crate::game::mod_package::Content<'_>,
+) -> Loaded {
+    let rule_files = content.rules;
     let diagnostics = make.is_none();
     let LoadedGame {
         inputs:
@@ -547,8 +579,15 @@ pub async fn load_with_rules(
         options.unresolved_owners = owners.unresolved;
         map_warnings.extend(owners.warnings);
     }
-    assets.modern =
-        crate::art::load(vfs, &import, &assets, rules.as_deref(), &mut map_warnings).await;
+    assets.modern = crate::art::load(
+        vfs,
+        content.art,
+        &import,
+        &assets,
+        rules.as_deref(),
+        &mut map_warnings,
+    )
+    .await;
     let inputs = Inputs {
         map: &map,
         import: &import,
@@ -1151,6 +1190,7 @@ mod session_palette_tests {
         invalid.reads.borrow_mut().clear();
         let done = pollster::block_on(crate::game::client::run_job(
             crate::game::client::Job::Start {
+                package_art: None,
                 vfs: vfs_start,
                 rule_files: Default::default(),
                 file: file.into(),

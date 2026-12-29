@@ -1,0 +1,225 @@
+//! Optional end-to-end checks with the Free Pack and the example from
+//! docs/game/mod-packages.md. No installed game data is needed.
+
+use super::*;
+use glasnost_convert::kinds::Kind as ArtKind;
+use glasnost_net::start::StartInfo;
+use glasnost_sim::rules::Kind;
+
+fn path(var: &str) -> std::path::PathBuf {
+    std::env::var_os(var)
+        .expect("see docs/game/mod-packages.md")
+        .into()
+}
+
+fn client(var: &str) -> Client {
+    let mut c = Client::new();
+    c.resize((960, 600));
+    c.begin_job(Job::Folder(path(var)));
+    finish(&mut c);
+    assert!(c.offer_mod(), "{}", c.status);
+    c
+}
+
+fn art_ok(s: &Session) {
+    for w in &s.loaded.map_warnings {
+        assert!(!w.contains("glasnost-art"), "{w}");
+    }
+}
+
+fn play(c: &mut Client, id: &str) -> String {
+    start(c);
+    let s = c.session.as_mut().unwrap();
+    assert_eq!(s.map_id, id);
+    art_ok(s);
+    let g = &s.play.game;
+    println!("seed 193 {id} start {}", g.state_hash());
+    let index = g.world.rules().index_of(Kind::Vehicle, "LANTERN").unwrap();
+    assert!(
+        s.loaded
+            .assets
+            .modern
+            .models
+            .contains_key(&(ArtKind::Vehicles, index as usize))
+    );
+    let g = &mut s.play.game;
+    assert_eq!(g.world.houses[0].credits, 14500);
+    let computer = g.ai_houses()[0];
+    let deployed = |g: &Game| {
+        g.world
+            .objects
+            .values()
+            .any(|o| o.on_map && o.owner == Some(computer) && o.kind == Kind::Building)
+    };
+    assert!(!deployed(g));
+    for t in 1..=90 {
+        g.step();
+        if t == 16 {
+            println!("seed 193 {id} tick {t} {}", g.state_hash());
+        }
+    }
+    assert!(g.lua_faults().next().is_none());
+    assert!(deployed(g), "Lookout should deploy the computer's builder");
+    let end = g.state_hash();
+    leave(c);
+    end
+}
+
+#[test]
+#[ignore = "uses the generated Free Pack and Signal Reach ZIP"]
+fn signal_reach() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let mut c = client("GLASNOST_FREE_PACK");
+            enter(&mut c, ModChoice::File(path("GLASNOST_MOD_ZIP")));
+            let id = content_hash(&c.active_mod().unwrap().maps[0].bytes);
+            let hash = play(&mut c, &id);
+            c.menu_press(MenuHit::Skirmish);
+            assert_eq!(play(&mut c, &id), hash);
+            c.menu_press(MenuHit::Skirmish);
+            c.setup_press(SetupHit::OpenMaps);
+            press(&mut c, GenHit::Open);
+            let preview = content_hash(&c.generation.draft.as_ref().unwrap().bytes);
+            assert_ne!(id, preview);
+            press(&mut c, GenHit::Use);
+            play(&mut c, &preview);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+struct Sample {
+    start: StartInfo,
+    hash: String,
+    save: Vec<u8>,
+    replay: Vec<u8>,
+    pixels: Vec<u8>,
+}
+
+fn sample(c: &mut Client) -> Sample {
+    let base_art = c.active_mod().is_none();
+    c.menu_press(MenuHit::Skirmish);
+    start(c);
+    let s = c.session.as_mut().unwrap();
+    art_ok(s);
+    // Let the opening reveal around the local builder run and draw the
+    // live objects before comparing battlefield pixels.
+    for _ in 0..30 {
+        s.step();
+    }
+    let pixels = s.map_rgba();
+    let g = &s.play.game;
+    let beetle = g.world.rules().index_of(Kind::Vehicle, "VCBEETLE").unwrap();
+    assert_eq!(
+        s.loaded
+            .assets
+            .modern
+            .models
+            .contains_key(&(ArtKind::Vehicles, beetle as usize)),
+        base_art
+    );
+    let start = StartInfo::new(
+        "mod check",
+        &g.world.rules().hash,
+        &s.map_id,
+        &g.replay().setup,
+        Default::default(),
+    );
+    let sample = Sample {
+        start,
+        hash: g.state_hash(),
+        save: g.save(),
+        replay: g.replay().to_bytes(),
+        pixels,
+    };
+    leave(c);
+    sample
+}
+
+#[test]
+#[ignore = "uses the generated Free Pack with a local art pack"]
+fn only_the_pixels_change_and_removing_the_package_restores_local_art() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let mut c = client("GLASNOST_MODERN_PACK");
+            let before = sample(&mut c);
+            let mut art: serde_json::Value = serde_json::from_slice(include_bytes!(
+                "../../examples/signal_reach/content/glasnost-art/pack.json"
+            ))
+            .unwrap();
+            // Keep only the three Free Pack builders. No new rules needed.
+            art["entries"].as_array_mut().unwrap().pop();
+            c.select_mod(chosen(&[
+                (
+                    "mod.json",
+                    br#"{"schema":1,"name":"Beacons","art":"glasnost-art/pack.json"}"#,
+                ),
+                ("glasnost-art/pack.json", art.to_string().as_bytes()),
+                (
+                    "glasnost-art/beacon.obj",
+                    include_bytes!("../../examples/signal_reach/content/glasnost-art/beacon.obj"),
+                ),
+                (
+                    "glasnost-art/beacon.mtl",
+                    include_bytes!("../../examples/signal_reach/content/glasnost-art/beacon.mtl"),
+                ),
+            ]));
+            finish(&mut c);
+            assert!(c.active_mod().is_some(), "{}", c.status);
+            let during = sample(&mut c);
+            c.select_mod(ModChoice::Remove);
+            finish(&mut c);
+            assert!(c.active_mod().is_none());
+            let after = sample(&mut c);
+            assert!(before.pixels != during.pixels);
+            assert!(before.pixels == after.pixels);
+            for other in [&during, &after] {
+                assert_eq!(before.start.mismatch(&other.start), None);
+                assert_eq!(before.hash, other.hash);
+                assert!(before.save == other.save);
+                assert!(before.replay == other.replay);
+            }
+            // pincer.mtl exists in the installed art folder. A packaged
+            // model referencing it must fall back, without using that copy.
+            enter(
+                &mut c,
+                chosen(&[
+                    (
+                        "mod.json",
+                        br#"{"schema":1,"name":"Missing sidecar","art":"glasnost-art/pack.json"}"#,
+                    ),
+                    (
+                        "glasnost-art/pack.json",
+                        br#"{"version":1,"entries":[{"model":"MEFOUND","file":"beam.obj"}]}"#,
+                    ),
+                    (
+                        "glasnost-art/beam.obj",
+                        b"mtllib pincer.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl gold\nf 1 2 3\n",
+                    ),
+                ]),
+            );
+            start(&mut c);
+            assert!(
+                c.session
+                    .as_ref()
+                    .unwrap()
+                    .loaded
+                    .assets
+                    .modern
+                    .models
+                    .is_empty()
+            );
+            leave(&mut c);
+            let menu = c.frame().0.texts().join(" ");
+            assert!(
+                menu.contains("Missing sidecar") && menu.contains("skipped"),
+                "{menu}"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

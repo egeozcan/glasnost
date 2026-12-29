@@ -867,6 +867,37 @@ impl Session {
         layers: Layers,
         rule_files: &super::RuleFiles,
     ) -> Result<Self, String> {
+        Self::start_with_content(
+            vfs,
+            file,
+            make,
+            local,
+            cursor,
+            palettes,
+            colour_blind,
+            watch,
+            layers,
+            crate::game::mod_package::Content {
+                rules: rule_files,
+                art: None,
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_with_content(
+        vfs: &mut Vfs,
+        file: MapSource,
+        make: live::MakeSetup<'_>,
+        local: Option<HouseId>,
+        cursor: &CursorPaletteKeep,
+        palettes: Option<glasnost_render::palette::PaletteState>,
+        colour_blind: bool,
+        watch: bool,
+        layers: Layers,
+        content: crate::game::mod_package::Content<'_>,
+    ) -> Result<Self, String> {
         let bytes = match file {
             MapSource::Installed(file) => vfs
                 .read(&file)
@@ -885,7 +916,7 @@ impl Session {
             }),
             ..Options::default()
         };
-        let mut loaded = load::load_with_rules(
+        let mut loaded = load::load_with_content(
             vfs,
             bytes,
             map_id.clone(),
@@ -895,7 +926,7 @@ impl Session {
             palettes,
             Some(make),
             layers,
-            rule_files,
+            content,
         )
         .await;
         // spec: S-0111 claim 19a (one cursor palette for the cursor images, the wrench and the bomb icon: the session's kept copy with quirks.art_cache_never_invalidated on, this game's read with it off)

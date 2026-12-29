@@ -1,0 +1,114 @@
+# Load a mod package
+
+A Glasnost mod is one local ZIP. It can change just one thing, such as the computer opponent, or bring its own rules, maps, map generators and art together. You still need the [Free Pack](../free-pack.md) or a compatible installation of Yuri’s Revenge. Ask the author which game and version they used.
+
+1. Open the game on [desktop](../../README.md#play-on-your-desktop) or [web](../../README.md#play-in-your-browser). Wait for the Free Pack or choose your own **Game folder**.
+2. Select **Load mod** on the main menu and choose the ZIP. Leave it zipped. Check the **Active mod** name and the types of content underneath it.
+3. Choose **Skirmish**. If the mod includes maps, the first is selected. If it has an opponent, the first computer starts on **Lua**. Choose **Start game** or adjust the setup as usual.
+4. After playing, return to the menu to play again or **Remove mod**. Removing the mod restores the original rules, maps, graphics and saved map filters. Now you can load a different ZIP.
+
+The game reads the selection once, on your device. It never unpacks files into your game folder or uploads the ZIP. Reloading the page, quitting, or successfully loading another game folder clears the mod. Loading or removing a mod resets skirmish setup and the generated map. Canceling the picker or choosing a broken package keeps the current game available.
+
+## Play Signal Reach
+
+[Signal Reach](../../crates/app/examples/signal_reach/) is a complete example for the Free Pack. Run these commands from the repository root. Skip the first command if you have already generated the pack. Choose a new output filename each time.
+
+```sh
+cargo run --release -p glasnost-freepack -- free-pack
+cargo run -p glasnost-app --example signal_reach -- free-pack signal-reach.zip
+```
+
+Choose **Load mod** on the hosted Free Pack or run the desktop game with the ZIP already selected.
+
+```sh
+cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack --mod signal-reach.zip
+```
+
+* **Breakwater** offers four starting positions around a reservoir. Its layout was made with Crosscurrent, seed 71, size 104, temperate terrain. Try **Choose map → Generate map** for a fresh **Mod Crosscurrent** preview. Change the seed or number of starts, then choose **Preview → Use map**.
+* **Lookout** deploys its builder, develops a base and sends patrols toward the other start markers. To watch it, change **You** to **AI**, select **Lua** and choose **Watch game**.
+* Start with **14,500 credits** and **Crates** off. The second rules file changes the first file’s credit default and adds a `LANTERN` vehicle with a `PulseLight` weapon. Look for the twin masts on your starting builder. The same model in a smaller size targets the new vehicle.
+
+The example [builder](../../crates/app/examples/signal_reach/main.rs) reads the Free Pack terrain palette, runs the design, writes the finished layout to the ZIP and validates the package. It includes the [setup patch](../../data/synthetic/user-rules/setup.jsonc) and these [editable sources](../../crates/app/examples/signal_reach/content/). It copies no game archives.
+
+## Make your own ZIP
+
+Start small. For a rules-only mod, put `setup.jsonc` and a text file named `mod.json` in an empty folder. Copy the setup patch linked above and use this manifest.
+
+```json
+{"schema":1,"name":"Opening Funds","rules":["setup.jsonc"]}
+```
+
+Select both files and create a ZIP, or run `zip ../funds.zip mod.json setup.jsonc` from that folder. Open the ZIP and check that `mod.json` is at the top level. Choose **Load mod → Skirmish** and look for **13,500** credits. To try an edit, remove the mod, change the patch, make a fresh ZIP and load it again.
+
+Here is the full Signal Reach manifest. Use UTF-8 JSON with no comments, trailing commas, duplicate keys or extra fields. Keep `schema`, `name` and any one or more content fields. Omit unused fields.
+
+```json
+{
+  "schema": 1,
+  "name": "Signal Reach",
+  "rules": ["rules/setup.jsonc", "rules/lantern.jsonc"],
+  "ai": "lookout.lua",
+  "generators": [{ "name": "Crosscurrent", "file": "crosscurrent.lua" }],
+  "maps": [{ "name": "Breakwater", "file": "maps/breakwater.map" }],
+  "art": "glasnost-art/pack.json"
+}
+```
+
+To use an individual component, keep just its line alongside `schema` and `name` and remove any trailing comma. Put every referenced file inside the ZIP. For example, an opponent needs just `lookout.lua` beside `{"schema":1,"name":"Lookout","ai":"lookout.lua"}` in `mod.json`. For the other components, these are the files and choices to try.
+
+| Field | What to include | Where to try it |
+| --- | --- | --- |
+| `rules` | One or more [JSONC rules files](rules-files.md) in application order | Skirmish defaults, unit properties and production |
+| `ai` | One [Lua opponent](../dev/lua-ai.md), such as `lookout.lua` | Choose **Lua** on any computer row. Each seat has private memory. |
+| `generators` | Named [Lua map designs](../dev/lua-mapgen.md), such as `crosscurrent.lua` | **Choose map → Generate map** opens on your first design. Cycle designs with the arrows. |
+| `maps` | Named skirmish layouts, such as `maps/breakwater.map` from the example ZIP | **Choose map** lists each with a **Mod** prefix alongside installed maps and the last accepted generated map. |
+| `art` | [Art pack](../art-packs.md) with its manifest, models, images and sidecars directly in `glasnost-art/` | For builders alone, keep the first three entries of the example `pack.json` and include `beacon.obj` and `beacon.mtl`. |
+
+For a combined ZIP, edit an unpacked copy of your own example and select all the files and folders inside it. From that directory the equivalent command is
+
+```sh
+zip -r ../my-reach.zip mod.json rules lookout.lua crosscurrent.lua maps glasnost-art
+```
+
+### How the parts fit
+
+**Rules** follow the same patch and replacement semantics as `--rules`. A replacement discards earlier layers. Use a private `--export-rules` snapshot to find gameplay IDs and `--check-rules` on the separate files to diagnose errors. Targets must resolve at menu time and on the chosen map. Generation uses the game folder’s terrain palette. The match uses your final rules. Keep numeric references, especially overlay registry positions, compatible with the layouts you supply or generate.
+
+**Graphics** use the final IDs, so models and icons can name a new type from your rules. Sprites use the resolved SHP filename. The ZIP’s `glasnost-art/pack.json` selects the entire local art pack for the session. Include all textures, buffers and materials beside it. Files from an installed art pack cannot fill gaps. Omit `art` to keep using the installed pack. An invalid declaration or missing primary file stops the load. A missing sidecar, bad model or unknown target at match load skips that entry, falls back to game graphics and leaves a warning on return to the menu.
+
+**Scripts** compile at selection. They run in the existing integer Lua hosts with instruction and memory limits and no file or network access. A generator runs once per preview and can request 2–8 starts. An invalid recipe leaves the generator open to adjust the inputs or change design. A runtime fault in an opponent disables the affected seat’s program. Deathmatch uses its own tactics. Maps, replays and other players cannot choose scripts.
+
+**Multiplayer** uses the installation’s map list and the bundled Lua strategy. Players choose their own local files. The room checks the ordered rule inputs, and the match checks the resolved rules and map. The same rules supplied separately can match. Package name, graphics and local scripts do not enter these checks. For saves and replays, keep the exact game, rules, map and any local Lua source used for that skirmish.
+
+**Desktop startup** requires `--game --game-dir DIR` with a single `--mod FILE.zip`. Pick your map in Skirmish. Combining `--mod` with `--map`, the viewer, benchmarks, `--check-rules`, `--export-rules` or standalone `--rules`, `--lua-ai` or `--lua-map` is unsupported. Start without standalone rules or scripts to use **Load mod**. On Linux the chooser uses the desktop file portal.
+
+## Package limits
+
+* Use Store or Deflate compression. The ZIP and its total expanded data are each limited to 64 MiB. Include at most 512 regular files and directory entries combined. Each file is limited to 16 MiB and `mod.json` to 64 KiB. Encryption and links are unsupported.
+* Paths are relative to the ZIP root, ASCII case-insensitive, up to 192 bytes and eight components separated by `/`. Each component is 1–128 characters with letters, digits, spaces, hyphens, underscores and dots. No leading or trailing spaces or dots. Avoid hidden system files. Duplicate paths, case collisions, file/folder conflicts and repeated declarations of the same input fail the load. Safe extra files such as a README count toward limits. They never enter game data lookup.
+* Use 1–32 ASCII characters for the mod name and 1–24 for each map or design title. Letters, digits, spaces and `_ - . ' ( )` are accepted. Trim the ends. Titles must be unique within each list, ignoring case.
+* Use at most 32 `.jsonc` files totaling 16 MiB, one `.lua` opponent, 16 `.lua` generators and 16 `.map` layouts. Each script is UTF-8 and at most 64 KiB. The [rules limits](rules-files.md) and [art limits](../art-packs.md) still apply. The art manifest allows 1–256 entries and 128 KiB. Recognized art files count toward the 32 MiB input budget with a maximum of 8 MiB each.
+
+### Extra skirmish maps
+
+The [map writer](../../crates/mapgen/src/writer.rs) and Breakwater show the accepted layout. Make a generator if you want to draw terrain in Lua. To ship one particular result, put the writer’s bytes in the ZIP and declare it under `maps`. Use the same game and terrain tiles as your players. The reader accepts a layout only. Missions, triggers, placed units and embedded rules are outside this format.
+
+* Use printable ASCII, LF or CRLF and a final newline. No comments, repeated sections or duplicate keys. Allow up to 511 bytes per line, 65,536 lines and 4 MiB per map, with 32 MiB total map text and a separate 32 MiB total for decoded packed blocks.
+* Supply `[Map]` with `Size=0,0,width,height`, `LocalSize=left,top,width,height` inside that area and a supported `Theater`. Dimensions must be 2–160. Supply `[Waypoints]` with consecutive keys starting at `0` for 2–8 distinct playable cells encoded as `1000*y+x`. Use decimal coordinates.
+* Supply a complete `[IsoMapPack5]` with one 11-byte record per legal cell and an optional zero end record. `[OverlayPack]` and `[OverlayDataPack]` are optional together, each decoding to 512 × 512 bytes. For overlays, set `NewINIFormat=4` in `[Basic]` (minimum 2). `[Preview]` with `Size=0,0,width,height` and `[PreviewPack]` are optional together, with exactly three bytes per pixel, at most 1,024 on either side and 524,288 pixels. Use padded base64 in consecutive keys starting at `1` with at most 127 characters per value. Each packed chunk expands to at most 8,192 bytes.
+* Optional `[Header]` gives `NumberStartingPoints`, `StartX`, `StartY`, `Width`, `Height` and matching `Waypoint1` through `WaypointN` distinct marker pairs within that extent. Optional `[Basic]` accepts `Name`, `NewINIFormat`, `MinPlayers`, `MaxPlayers`, `GameMode`, `MultiplayerOnly` and `TiberiumGrowthEnabled`. Use the spelling shown here.
+
+## Check a package
+
+If a ZIP fails to load, read the menu message and check the root manifest, referenced filename or rules layer. If a match fails to start, check the selected map and whether your target IDs, terrain and media exist in that game. Go back to the menu to remove the mod. Share only content you are allowed to distribute. Keep game archives, extracted assets and private rules exports out of shared ZIPs.
+
+For a reproducible check, build Signal Reach as above, make a second Free Pack with the [local art example](../art-packs.md#try-it-with-the-free-pack) in `art-base`, and run
+
+```sh
+GLASNOST_FREE_PACK="$PWD/free-pack" GLASNOST_MODERN_PACK="$PWD/art-base" GLASNOST_MOD_ZIP="$PWD/signal-reach.zip" \
+  cargo test -p glasnost-app --lib mod_tests -- --include-ignored --nocapture > mod-test.log
+cargo xtask web --release
+node web-tests/mods.mjs --free-pack free-pack --mod signal-reach.zip --native mod-test.log
+```
+
+The test executable runs from the app crate, so the three environment variables use absolute paths. See [browser test setup](../web.md) for Chromium. After `cargo xtask site`, replace `--free-pack free-pack` with `--site` to check the hosted build. The browser test compares the native map and game hashes at the start and after 16 ticks, plays the fixed and generated layouts, removes the mod, reloads the same ZIP, then plays a base skirmish.

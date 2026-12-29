@@ -197,6 +197,16 @@ pub struct MapInfo {
     pub marks: Option<Marks>,
 }
 
+/// A playable layout outside the install and network catalogue. The picker
+/// facts and the actual match always describe the same snapshot.
+pub(super) struct LocalMap {
+    #[cfg(target_arch = "wasm32")]
+    pub(super) probe_id: std::sync::OnceLock<String>,
+    pub(super) bytes: Vec<u8>,
+    pub(super) info: MapInfo,
+    pub(super) entry: MapEntry,
+}
+
 /// The theater's name as the map picker shows it.
 // design: map picker (lead's request 2026-11-13)
 pub fn theater_label(t: Theater) -> &'static str {

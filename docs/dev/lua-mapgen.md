@@ -4,8 +4,8 @@ Choose **Skirmish → Choose map → Generate map** on desktop or web. Pick a de
 number of starts, size and theater. Type a seed and press **Preview**, or use
 **Reroll** to try another seed. **Use map** puts that exact preview into the
 local map list and selects it. Play or watch a game as usual. **Back** discards
-a draft. You can keep one generated map at a time until you change folders or
-quit. Use the map picker to switch between that layout and installed maps.
+a draft. You can keep one generated map at a time until you switch folders,
+load or remove a mod, or quit. Use the map picker to switch between layouts.
 No files are added to the game folder. Network rooms use installed maps.
 
 ## Four starting points
@@ -60,7 +60,12 @@ give each arm a different width. Save the file and restart the same executable.
 The desktop client reads only the file you name at launch. If the file needs
 a particular number of starts, choose that number and press **Preview**.
 A file error appears under **Custom**. Use the Design arrows to switch back
-to a bundled script. The browser includes the bundled scripts.
+to a bundled script.
+
+To share one or more designs for the browser and desktop, list the same Lua
+files in the `generators` array of a [mod package](../game/mod-packages.md).
+**Generate map** starts on the first mod design. Use the arrows to switch
+between your designs and the built-ins.
 
 ## API version 1
 
@@ -80,7 +85,7 @@ the chosen recipe, reset the random stream or extend the map.
 | `map.pack` | `"yr"` or `"free"` |
 | `map.theater` | `"temperate"` or `"snow"` |
 | `map.seed` | A decimal integer from 0 through 4294967295 |
-| `map.players` | Requested start positions, 2 through 8 for Custom, 2, 4 or 8 for the presets |
+| `map.players` | Requested start positions, 2 through 8 for Custom and mod designs, 2, 4 or 8 for the presets |
 | `map.size` | Width and height of the square map, 80 or 104 |
 | `map.radius` | 68 or 92, respectively |
 

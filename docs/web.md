@@ -44,6 +44,8 @@ The viewer lists archives (nested ones included) and their entries, previews spr
 
 ## Game client
 
+Once the Free Pack or your own game folder is ready, choose **Load mod** for a local [mod package](game/mod-packages.md). The browser reads the ZIP on your device. **Remove mod** or reloading the page clears the selection.
+
 Open `/?mode=game&rules=pick` for a local JSONC rules file. On the hosted play page, use `?rules=pick` and choose the Free Pack or your own game folder. See [custom game rules](game/rules-files.md) for examples and the desktop export tool.
 
 `/?mode=game` opens the game client (M5b): main menu, skirmish setup, a game against our AI, and the end screen (docs/development.md, "Game client (M5b)"). **Game folder** on the main menu opens the same folder dialog as the viewer. The install is mounted lazily as above, then the rules, maps and samples are read. **Skirmish** is offered once that is done. Sound starts on the first click or key press (browsers only allow audio after a gesture). Music (M8 C1) plays in a skirmish; each track read is kept in the browser's origin-private file system (the music share, folder `glasnost-music`) and read from there on later visits, with the picked file as the fallback when storage is refused, full or evicted (docs/development.md, "Music (M8 step C1 part 1)"). The battlefield is drawn on the GPU into a texture that the 2D batch shows. Everything stays within the WebGL2 core. There is no Quit button on the web.
@@ -114,6 +116,8 @@ node smoke.mjs --browser chromium --backend webgl2 --viewer   # viewer: imports 
 node smoke.mjs --browser chromium --backend webgl2 --game     # game client: its main menu draws
 node smoke.mjs --game --rules --install ../free-pack          # local file picker, errors and mount
 ```
+
+For [mod packages](game/mod-packages.md#check-a-package), build Signal Reach and run `node mods.mjs --free-pack ../free-pack --mod ../signal-reach.zip` from `web-tests`. Add `--browser firefox --headed` for Firefox. Use `--site` in place of `--free-pack ../free-pack` to test the hosted build.
 
 `--viewer` loads `?mode=viewer`, gives the folder input the synthetic MIX fixtures with `setInputFiles` and waits for the viewer to report the mount on `<body>` (`data-glasnost-mount`).
 

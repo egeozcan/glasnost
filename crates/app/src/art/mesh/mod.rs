@@ -161,11 +161,16 @@ impl Mesh {
     }
 }
 
-pub(super) async fn load(files: &mut Resources<'_>, name: &str) -> Result<Arc<Mesh>> {
+pub(super) fn model_extension(name: &str) -> Result<String> {
     let ext = extension(name);
     if !matches!(ext.as_str(), "gltf" | "glb" | "obj") {
         return Err("expected a glTF, GLB or OBJ model");
     }
+    Ok(ext)
+}
+
+pub(super) async fn load(files: &mut Resources<'_>, name: &str) -> Result<Arc<Mesh>> {
+    let ext = model_extension(name)?;
     let bytes = files.read(name).await?;
     let mut mesh = if ext == "obj" {
         obj::load(files, &bytes).await?

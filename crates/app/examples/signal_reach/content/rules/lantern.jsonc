@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: CC0-1.0
+// glasnost-synthetic: a relay rover for the Free Pack.
+{
+  "schema": 1,
+  "mode": "patch",
+  "sim": {
+    // Change the first file's default, keeping its range and increment.
+    "general": { "economy": { "money": 14500 } },
+    "vehicles": {
+      "LANTERN": { "$copy": "MESKIFF", "cost": 875, "primary": "PulseLight" }
+    },
+    "weapons": {
+      "PulseLight": { "$copy": "SkiffBolt", "damage": 66 }
+    }
+  }
+}

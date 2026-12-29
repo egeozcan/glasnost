@@ -24,10 +24,11 @@ use serde::Deserialize;
 use crate::mapview::build::{Assets, find_type, rule_bool};
 pub(crate) use composite::{Composite, Composites};
 pub(crate) use raster::Poses;
-pub(crate) use resources::MANIFEST;
+pub use resources::Bundle;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use resources::resource_name;
-use resources::{Resources, Result, valid_name};
+pub(crate) use resources::{MANIFEST, valid_name};
+use resources::{Resources, Result};
 pub(crate) use sheet::Frames;
 use sheet::Sheet;
 
@@ -304,18 +305,60 @@ fn manifest(bytes: &[u8]) -> Result<Manifest> {
     Ok(m)
 }
 
+impl Bundle {
+    /// Validate declarations before enabling a mod. Type lookup and decoding
+    /// still happen per entry, against the final rules of the selected map.
+    pub(crate) fn check(&self) -> std::result::Result<(), String> {
+        let bytes = self.get(MANIFEST).ok_or("Missing glasnost-art/pack.json")?;
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return Err("pack.json: expected a JSON object".into());
+        }
+        let manifest = manifest(bytes).map_err(|why| format!("pack.json: {why}"))?;
+        if manifest.entries.is_empty() {
+            return Err("pack.json needs at least one entry".into());
+        }
+        for (i, raw) in manifest.entries.iter().enumerate() {
+            if !raw.get().starts_with('{') {
+                return Err(format!("pack.json: expected an object at entry {}", i + 1));
+            }
+            let entry: Entry = serde_json::from_str(raw.get())
+                .map_err(|_| format!("pack.json: invalid art entry {}", i + 1))?;
+            let file = match entry {
+                Entry::Model { file, .. } => mesh::model_extension(&file).map(|_| file),
+                Entry::Icon { file, .. } => resources::image_format(&file).map(|_| file),
+                Entry::Sprite(grid) => resources::image_format(&grid.file).map(|_| grid.file),
+            }
+            .map_err(|why| format!("pack.json entry {}: {why}", i + 1))?;
+            if !valid_name(&file) {
+                return Err(format!("pack.json: invalid file for entry {}", i + 1));
+            }
+            if self.get(&file).is_none() {
+                return Err(format!("Missing art file: {file}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn load(
     vfs: &Vfs,
+    bundle: Option<&Bundle>,
     import: &Import,
     assets: &Assets,
     rules: Option<&SimRules>,
     warnings: &mut Vec<String>,
 ) -> Pack {
-    let Some(mut files) = Resources::picked(vfs) else {
-        return Pack::default();
+    let mut files = match bundle {
+        Some(b) => Resources::bundled(b),
+        None => match Resources::picked(vfs) {
+            Some(picked) => picked,
+            None => return Pack::default(),
+        },
     };
     let mut warn = |message: String| {
-        log::warn!("{message}");
+        if bundle.is_none() {
+            log::warn!("{message}");
+        }
         warnings.push(message);
     };
     let manifest = match files.read(MANIFEST).await.and_then(|b| manifest(&b)) {

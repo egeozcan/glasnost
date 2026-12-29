@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "name": "Signal Reach",
+  "rules": ["rules/setup.jsonc", "rules/lantern.jsonc"],
+  "ai": "lookout.lua",
+  "generators": [{ "name": "Crosscurrent", "file": "crosscurrent.lua" }],
+  "maps": [{ "name": "Breakwater", "file": "maps/breakwater.map" }],
+  "art": "glasnost-art/pack.json"
+}

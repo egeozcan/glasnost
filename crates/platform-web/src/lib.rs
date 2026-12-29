@@ -131,6 +131,7 @@ mod web {
                 rule_files: Default::default(),
                 lua_ai: None,
                 lua_map: None,
+                mod_package: None,
             };
             if rules == "pick" {
                 wasm_bindgen_futures::spawn_local(crate::rules::launch(options));

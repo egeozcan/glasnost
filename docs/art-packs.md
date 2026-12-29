@@ -1,5 +1,7 @@
 # Optional art packs
 
+To share the same art in a ZIP or play it with the hosted Free Pack, put `glasnost-art` beside `mod.json` in a [mod package](game/mod-packages.md). Choose **Load mod** in the game. The mod supplies the entire art directory until you remove it.
+
 Add a folder named `glasnost-art` beside the game's `.mix` archives. Put a `pack.json` manifest and any replacement files inside it. Use the same game folder on desktop and in the browser. The browser's **Game folder** picker needs the **parent** folder with the archives.
 
 Each player can choose their own art. Replacements stay local and affect drawing only. The game still uses the original rules, object positions, animation timing, orders, save format and multiplayer checks. To turn the pack off, rename or remove `glasnost-art` and reload the game folder. Pick it again in the browser after editing any files.
@@ -67,7 +69,9 @@ A model replaces the entire body. It turns as one piece through the game's 32 he
 
 ## Troubleshooting
 
-Search for `glasnost-art` in the desktop log or the browser console. The map viewer also lists import warnings. An entry number, target or file and a short reason identify a skipped replacement. The first 24 entry failures are reported individually. A damaged JSON document, unsupported version or oversized manifest disables the optional pack. A missing, ambiguous, unsupported or oversized asset skips its mapping. If a model has no visible pixels or exceeds the drawing budget at a heading, the original drawing is used there. Failures are cached for the scene.
+For an installed art folder, search for `glasnost-art` in the desktop log or the browser console. The map viewer also lists import warnings. An entry number, target or file and a short reason identify a skipped replacement. The first 24 entry failures are reported individually. A damaged JSON document, unsupported version or oversized manifest disables the optional pack. A missing, ambiguous, unsupported or oversized asset skips its mapping. If a model has no visible pixels or exceeds the drawing budget at a heading, the original drawing is used there. Failures are cached for the scene.
+
+For a [mod ZIP](game/mod-packages.md), check the menu when you load it and again after you play. The game checks declarations and primary files on selection. A missing sidecar, bad model or unresolved target can still skip an entry at match load. The first such warning appears on return to the menu. The game keeps these package warnings out of the log.
 
 | Resource | Limit |
 | --- | --- |

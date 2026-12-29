@@ -1,0 +1,405 @@
+//! Play through the real menu, picker, loader, local AI and removal using
+//! the generated-map tests' tiny original installation.
+use super::generation_tests::{files, finish, press, upload};
+use super::*;
+use crate::game::{
+    mod_package::tests::{tiny, zip},
+    session::content_hash,
+};
+use glasnost_ai::game::Game;
+use serde_json::json;
+
+const SETUP: &[u8] = include_bytes!("../../../../data/synthetic/user-rules/setup.jsonc");
+const SCRIPT: &[u8] = b"memory.decisions = (memory.decisions or 0) + 1";
+const RULE_MANIFEST: &[u8] = br#"{"schema":1,"name":"Dawn","rules":["setup.jsonc"]}"#;
+
+fn base() -> Client {
+    let mut c = Client::new();
+    c.resize((960, 720));
+    c.mount(files());
+    finish(&mut c);
+    assert!(c.idle_menu() && c.offer_mod(), "{}", c.status);
+    c
+}
+
+fn chosen(files: &[(&str, &[u8])]) -> ModChoice {
+    ModChoice::Loaded(Arc::new(ModPackage::parse(&zip(files)).unwrap()))
+}
+
+fn enter(c: &mut Client, choice: ModChoice) {
+    c.select_mod(choice);
+    finish(c);
+    assert!(c.active_mod().is_some(), "{}", c.status);
+    c.menu_press(MenuHit::Skirmish);
+    c.update(0);
+}
+
+fn start(c: &mut Client) {
+    c.next_seed = 193;
+    c.setup_press(SetupHit::Start_);
+    // Observe the start before the first pacing update can advance a tick.
+    while let Some(job) = c.job.take() {
+        complete(c, job);
+    }
+    assert_eq!(c.shell.screen, Screen::Game, "{}", c.status);
+}
+
+fn complete(c: &mut Client, job: Job) {
+    c.done(pollster::block_on(Box::pin(run_job(job))));
+}
+
+fn leave(c: &mut Client) {
+    c.session_event(SessionEvent::Leave);
+    assert!(c.idle_menu());
+}
+
+fn click_mod(c: &mut Client) {
+    let _ = c.frame();
+    let r = c.menu_targets.rect_of(&MenuHit::Mod).unwrap();
+    access_tests::click(c, r);
+}
+
+#[test]
+fn menu_keyboard_cancel_threaded_zip_repeated_play_and_restore() {
+    let mut c = base();
+    let base_hash = c.install.as_ref().unwrap().rules_hash.clone();
+    for _ in 0..6 {
+        let _ = c.frame();
+        c.key(Key::Tab, true);
+        if c.menu_focus.at == Some(MenuHit::Mod) {
+            break;
+        }
+    }
+    assert_eq!(c.menu_focus.at, Some(MenuHit::Mod));
+    c.key(Key::Enter, true);
+    assert!(std::mem::take(&mut c.pick_mod));
+    // Cancellation supplies no file. The same control can be used again.
+    assert!(c.idle_menu() && c.active_mod().is_none());
+    click_mod(&mut c);
+    assert!(std::mem::take(&mut c.pick_mod));
+    let dir = std::env::temp_dir().join(format!("glasnost-package-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("choice.zip");
+    let (mut loader, rx) = crate::game::native_jobs::tests::loader();
+    let mut read = |c: &mut Client| {
+        c.select_mod(ModChoice::File(path.clone()));
+        loader.dispatch(c);
+        assert!(c.busy() && c.vfs.is_some());
+        loader.finish(
+            c,
+            rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap(),
+        );
+        assert!(!c.busy());
+    };
+    std::fs::write(&path, b"incomplete").unwrap();
+    read(&mut c);
+    assert!(c.status.contains("ZIP") && !c.status.contains("choice.zip"));
+    assert!(c.active_mod().is_none());
+    assert_eq!(c.install.as_ref().unwrap().rules_hash, base_hash);
+    std::fs::write(
+        &path,
+        zip(&[("mod.json", RULE_MANIFEST), ("setup.jsonc", SETUP)]),
+    )
+    .unwrap();
+    read(&mut c);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    let labels = c.frame().0.texts().join(" ");
+    assert!(
+        labels.contains("Dawn") && labels.contains("Remove mod"),
+        "{labels}"
+    );
+    let mut hashes = Vec::new();
+    for _ in 0..2 {
+        c.menu_press(MenuHit::Skirmish);
+        assert_eq!(c.shell.setup.as_ref().unwrap().credits, 13500);
+        c.select_mod(ModChoice::Remove);
+        assert!(c.job.is_none());
+        start(&mut c);
+        let g = &c.session.as_ref().unwrap().play.game;
+        assert_eq!(g.world.houses[0].credits, 13500);
+        hashes.push(g.state_hash());
+        c.select_mod(ModChoice::Remove);
+        assert!(c.job.is_none());
+        leave(&mut c);
+        assert!(c.frame().0.texts().join(" ").contains("Dawn"));
+    }
+    assert_eq!(hashes[0], hashes[1]);
+    click_mod(&mut c);
+    assert!(c.active_mod().is_some());
+    finish(&mut c);
+    assert!(c.active_mod().is_none() && c.palettes.is_none() && c.shell.setup.is_none());
+    assert_eq!(c.install.as_ref().unwrap().rules_hash, base_hash);
+    assert!(c.frame().0.texts().contains(&"Load mod"));
+    c.menu_press(MenuHit::Skirmish);
+    start(&mut c);
+    assert_ne!(
+        c.session.as_ref().unwrap().play.game.state_hash(),
+        hashes[0]
+    );
+}
+
+#[test]
+fn rejected_or_superseded_changes_keep_one_consistent_install() {
+    let mut c = base();
+    let hash = c.install.as_ref().unwrap().rules_hash.clone();
+    let invalid = br#"{"schema":1,"mode":"patch","sim":{"infantry":{"Ghost":{"cost":42}}}}"#;
+    c.select_mod(chosen(&[
+        ("mod.json", RULE_MANIFEST),
+        ("setup.jsonc", invalid),
+    ]));
+    finish(&mut c);
+    assert!(c.status.contains("Ghost"), "{}", c.status);
+    assert!(c.active_mod().is_none() && c.vfs.is_some());
+    assert_eq!(c.install.as_ref().unwrap().rules_hash, hash);
+    let load = || chosen(&[("mod.json", RULE_MANIFEST), ("setup.jsonc", SETUP)]);
+    c.select_mod(load());
+    let first = c.job.take().unwrap();
+    c.select_mod(load());
+    assert!(c.job.is_none());
+    c.loader_failed();
+    c.select_mod(load());
+    complete(&mut c, first);
+    assert!(c.busy() && c.active_mod().is_none());
+    finish(&mut c);
+    let installed = c.install.as_ref().unwrap().rules_hash.clone();
+    assert_ne!(hash, installed);
+    c.mount(Vec::new());
+    finish(&mut c);
+    assert_eq!(c.active_mod().unwrap().name(), "Dawn");
+    assert_eq!(c.install.as_ref().unwrap().rules_hash, installed);
+    c.done(Done::Prepared(
+        Vfs::default(),
+        Err("bad replacement".into()),
+    ));
+    c.menu_press(MenuHit::Skirmish);
+    start(&mut c);
+    assert_eq!(
+        c.session.as_ref().unwrap().play.game.world.houses[0].credits,
+        13500
+    );
+    leave(&mut c);
+    c.mount(files());
+    finish(&mut c);
+    assert!(c.active_mod().is_none() && c.rule_files.is_empty());
+    assert_eq!(c.install.as_ref().unwrap().rules_hash, hash);
+}
+
+#[test]
+fn match_specific_rules_failure_returns_to_setup_and_allows_removal() {
+    let mut c = base();
+    // The setup can offer the new unit. Only the match loader binds its
+    // presentation, which refers to a type the pack doesn't have.
+    let rules = br#"{"schema":1,"mode":"patch","sim":{"vehicles":{
+        "Kit":{"$new":true,"$art":"Ghost","cost":750}
+    }}}"#;
+    enter(
+        &mut c,
+        chosen(&[("mod.json", RULE_MANIFEST), ("setup.jsonc", rules)]),
+    );
+    c.setup_press(SetupHit::Start_);
+    finish(&mut c);
+    assert_eq!(c.shell.screen, Screen::Setup, "{}", c.status);
+    assert!(
+        c.frame().0.texts().join(" ").contains("Ghost"),
+        "{}",
+        c.status
+    );
+    assert!(c.active_mod().is_some() && c.vfs.is_some());
+    c.key(Key::Escape, true);
+    click_mod(&mut c);
+    finish(&mut c);
+    assert!(c.active_mod().is_none() && c.rules_error.is_none());
+    c.menu_press(MenuHit::Skirmish);
+    start(&mut c);
+}
+
+#[test]
+fn local_strategy_owns_the_lua_seat_and_its_replay() {
+    let mut c = base();
+    let ai = br#"{"schema":1,"name":"Scout","ai":"scout.lua"}"#;
+    enter(&mut c, chosen(&[("mod.json", ai), ("scout.lua", SCRIPT)]));
+    let program = c.active_mod().unwrap().ai.clone().unwrap();
+    assert_eq!(
+        c.shell.setup.as_ref().unwrap().slots[1].ai.script,
+        glasnost_ai::lua::ID
+    );
+    c.setup_press(SetupHit::Script(1, 1));
+    assert_ne!(
+        c.shell.setup.as_ref().unwrap().slots[1].ai.script,
+        glasnost_ai::lua::ID
+    );
+    c.setup_press(SetupHit::Script(1, -1));
+    c.setup_press(SetupHit::Kind(0, 1));
+    c.shell.setup.as_mut().unwrap().slots[0].ai.script = glasnost_ai::lua::ID;
+    start(&mut c);
+    let s = c.session.as_mut().unwrap();
+    let initial = s.play.capture.snapshots().next().unwrap();
+    let g = &mut s.play.game;
+    assert_eq!(g.ai_houses().len(), 2);
+    let rules = g.world.rules_arc();
+    let catalog = g.world.catalogue.clone().unwrap();
+    let captured = Game::load_with_lua(
+        &initial.bytes,
+        rules.clone(),
+        catalog.clone(),
+        Some(&program),
+    )
+    .unwrap();
+    assert_eq!(g.state_hash(), captured.state_hash());
+    assert!(Game::load(&initial.bytes, rules.clone(), catalog.clone()).is_err());
+    for _ in 0..30 {
+        g.step();
+    }
+    assert!(g.lua_faults().next().is_none());
+    let g = &s.play.game;
+    let bundled = glasnost_ai::lua::Program::bundled();
+    let replay = |p| {
+        Game::run_replay_with_lua(
+            g.replay(),
+            rules.clone(),
+            &s.loaded.map,
+            catalog.clone(),
+            p,
+            |_| {},
+        )
+    };
+    assert!(replay(Some(&bundled)).is_err());
+    assert_eq!(replay(Some(&program)).unwrap().state_hash(), g.state_hash());
+}
+
+#[test]
+fn deathmatch_keeps_its_own_tactics_with_a_local_opponent_loaded() {
+    let mut c = base();
+    let ai = br#"{"schema":1,"name":"Scout","ai":"scout.lua"}"#;
+    enter(&mut c, chosen(&[("mod.json", ai), ("scout.lua", SCRIPT)]));
+    c.setup_press(SetupHit::Deathmatch);
+    start(&mut c);
+    let g = &c.session.as_ref().unwrap().play.game;
+    assert!(glasnost_sim::deathmatch::active(&g.world));
+    assert!(!g.replay().rules_hash.contains(":lua:"));
+}
+
+#[test]
+fn maps_and_designs_keep_independent_slots_and_temporary_search() {
+    let mut c = base();
+    let installed = c.install.as_ref().unwrap().map_hashes.clone();
+    c.settings.maps.search = "North".into();
+    c.shell.picker.query = c.settings.maps.clone();
+    let manifest = json!({"schema":1,"name":"Lake",
+        "maps":[{"name":"Quartz","file":"a.map"},{"name":"Amber","file":"b.map"}],
+        "generators":[{"name":"Broken","file":"x.lua"},{"name":"Rings","file":"y.lua"}]});
+    let source = include_str!("../../../../docs/dev/lua-mapgen.md")
+        .split_once("```lua")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let a = tiny().text();
+    let mut b = tiny();
+    b.preview = Some(vec![40; 12]);
+    let b = b.text();
+    enter(
+        &mut c,
+        chosen(&[
+            ("mod.json", manifest.to_string().as_bytes()),
+            ("a.map", a.as_bytes()),
+            ("b.map", b.as_bytes()),
+            ("x.lua", b"return"),
+            ("y.lua", source.as_bytes()),
+        ]),
+    );
+    assert_eq!(c.shell.setup.as_ref().unwrap().map, 1);
+    assert!(c.shell.picker.query.search.is_empty());
+    let quartz = upload(&mut c);
+    c.setup_press(SetupHit::OpenMaps);
+    c.setup_press(SetupHit::PickMap(2));
+    c.update(0);
+    let amber = upload(&mut c);
+    assert_ne!(quartz, amber);
+    press(&mut c, GenHit::Open);
+    assert!(c.generation.draft.is_none());
+    assert!(c.frame().0.texts().contains(&"Mod Broken"));
+    press(&mut c, GenHit::Design(1));
+    press(&mut c, GenHit::Starts(1));
+    press(&mut c, GenHit::Preview);
+    let draft = content_hash(&c.generation.draft.as_ref().unwrap().bytes);
+    let preview = upload(&mut c);
+    assert!(c.frame().0.texts().contains(&"Mod Rings"));
+    press(&mut c, GenHit::Use);
+    assert_eq!(upload(&mut c), preview);
+    assert_eq!(c.shell.setup.as_ref().unwrap().map, 3);
+    assert_eq!(c.map_list.entries()[3].starts, 5);
+    assert_eq!(c.install.as_ref().unwrap().map_hashes, installed);
+    for (at, id) in [
+        (3, draft),
+        (2, content_hash(b.as_bytes())),
+        (1, content_hash(a.as_bytes())),
+        (0, installed[0].clone()),
+    ] {
+        c.menu_press(MenuHit::Skirmish);
+        c.setup_press(SetupHit::OpenMaps);
+        c.setup_press(SetupHit::PickMap(at));
+        c.setup_press(SetupHit::MapsDone);
+        start(&mut c);
+        assert_eq!(c.session.as_ref().unwrap().map_id, id);
+        leave(&mut c);
+    }
+    assert_eq!(c.settings.maps.search, "North");
+    c.select_mod(ModChoice::Remove);
+    finish(&mut c);
+    assert_eq!(c.shell.picker.query.search, "North");
+    assert_eq!(c.map_list.entries().len(), 1);
+    assert_eq!(c.previews.kept(), 0);
+    assert!(c.generation.selected.is_none());
+}
+
+#[test]
+fn map_and_generator_also_play_independently() {
+    let mut c = base();
+    let rules = c.install.as_ref().unwrap().rules_hash.clone();
+    let map = tiny().text();
+    enter(
+        &mut c,
+        chosen(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Dawn","maps":[{"name":"Quartz","file":"x.map"}]}"#,
+            ),
+            ("x.map", map.as_bytes()),
+        ]),
+    );
+    start(&mut c);
+    assert_eq!(
+        c.session.as_ref().unwrap().map_id,
+        content_hash(map.as_bytes())
+    );
+    leave(&mut c);
+    c.select_mod(ModChoice::Remove);
+    finish(&mut c);
+    enter(
+        &mut c,
+        chosen(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Dawn","generators":[{"name":"Reef","file":"reef.lua"}]}"#,
+            ),
+            (
+                "reef.lua",
+                include_bytes!("../../examples/signal_reach/content/crosscurrent.lua"),
+            ),
+        ]),
+    );
+    assert_eq!(c.shell.setup.as_ref().unwrap().map, 0);
+    c.setup_press(SetupHit::OpenMaps);
+    press(&mut c, GenHit::Open);
+    let id = content_hash(&c.generation.draft.as_ref().unwrap().bytes);
+    press(&mut c, GenHit::Use);
+    start(&mut c);
+    assert_eq!(c.session.as_ref().unwrap().map_id, id);
+    assert_eq!(c.install.as_ref().unwrap().rules_hash, rules);
+}
+
+#[path = "client_mod_lane.rs"]
+mod free_pack;

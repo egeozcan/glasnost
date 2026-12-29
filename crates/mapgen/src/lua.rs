@@ -58,13 +58,22 @@ fn install(rt: &mut Runtime, recipe: Recipe) -> moonseed::Result<Table> {
     Ok(queue)
 }
 
-pub(super) fn draw(recipe: Recipe, source: &str) -> Result<Field, String> {
-    let chunk = compile(source, b"=generator").map_err(|why| {
+fn script(source: &str) -> Result<CompiledChunk, String> {
+    compile(source, b"=generator").map_err(|why| {
         why.chars()
             .filter(|c| !c.is_control())
             .take(160)
             .collect::<String>()
-    })?;
+    })
+}
+
+/// Check a chosen script without running it or needing a mounted palette.
+pub fn check_script(source: &str) -> Result<(), String> {
+    script(source).map(drop)
+}
+
+pub(super) fn draw(recipe: Recipe, source: &str) -> Result<Field, String> {
+    let chunk = script(source)?;
     let mut config = Config::default();
     config.fuel_limit = Some(FUEL);
     config.max_objects = 65_536;

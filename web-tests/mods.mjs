@@ -1,0 +1,163 @@
+// Run after cargo xtask web --release or cargo xtask site.
+// node web-tests/mods.mjs --mod FILE.zip [--free-pack DIR | --site] [--native TEST_LOG] [--out DIR]
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { chromium, firefox } from "playwright";
+
+const { values } = parseArgs({
+  options: {
+    "free-pack": { type: "string" },
+    site: { type: "boolean" },
+    mod: { type: "string" },
+    out: { type: "string" },
+    native: { type: "string" },
+    browser: { type: "string", default: "chromium" },
+    headed: { type: "boolean" },
+  },
+});
+if (!values.mod || (!values.site && !values["free-pack"])) throw new Error("Pass --mod and --free-pack or --site");
+const native = values.native ? fs.readFileSync(values.native, "utf8") : null;
+const root = fileURLToPath(new URL(values.site ? "../dist/site/" : "../dist/web/", import.meta.url));
+assert.ok(["chromium", "firefox"].includes(values.browser));
+const browser = values.browser === "firefox"
+  ? await firefox.launch({ headless: !values.headed, firefoxUserPrefs: { "webgl.force-enabled": true } })
+  : await chromium.launch({
+      headless: !values.headed,
+      args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"],
+    });
+const page = await browser.newPage({ viewport: { width: 960, height: 600 }, hasTouch: true });
+const errors = [];
+page.on("pageerror", (e) => errors.push(e.message));
+page.setDefaultTimeout(30_000);
+const frames = () =>
+  page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+async function shot(name) {
+  if (!values.out) return;
+  fs.mkdirSync(values.out, { recursive: true });
+  await page.screenshot({ path: path.join(values.out, name + ".png") });
+}
+async function waitMod(state) {
+  await page.waitForFunction((s) => document.body.dataset.glasnostMod === s, state);
+  await frames();
+}
+async function pick(action = () => page.mouse.click(480, 400)) {
+  const [dialog] = await Promise.all([page.waitForEvent("filechooser"), action()]);
+  assert.equal(await dialog.element().getAttribute("id"), "glasnost-mod");
+  assert.equal(dialog.isMultiple(), false);
+  return dialog;
+}
+let touch = false;
+const click = async (x, y) => {
+  if (touch) await page.touchscreen.tap(x, y);
+  else await page.mouse.click(x, y);
+  await frames();
+};
+async function leave() {
+  await page.keyboard.press("Escape");
+  await frames();
+  await click(480, 345);
+  await page.waitForFunction(() => !document.body.dataset.glasnostView);
+  await frames();
+}
+async function play(name, preview) {
+  await click(723, 500);
+  await page.waitForFunction(() => !!document.body.dataset.glasnostView && !!document.body.dataset.glasnostTick16);
+  const { glasnostMap: map, glasnostStart: start, glasnostTick16: tick16 } =
+    await page.evaluate(() => ({ ...document.body.dataset }));
+  assert.match(map, /^map-[0-9a-f]{16}$/);
+  if (preview) assert.equal(map, preview);
+  for (const [phase, hash] of [["start", start], ["tick 16", tick16]]) {
+    assert.match(hash, /^[0-9a-f]{64}$/);
+    const result = ["seed 193", map, phase, hash].join(" ");
+    console.log(result);
+    if (native !== null) assert.ok(native.includes(result), "Missing native result for " + result);
+  }
+  await shot(name);
+  await leave();
+  await waitMod("active");
+  return map;
+}
+
+try {
+  // All HTTP responses are local build outputs. A ZIP never goes on the wire.
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    const rel = url.pathname.endsWith("/") ? url.pathname + "index.html" : url.pathname;
+    const file = path.resolve(root, "." + rel);
+    if (url.hostname !== "127.0.0.1" || !file.startsWith(root) || route.request().method() !== "GET") {
+      errors.push("unexpected request");
+      return route.abort();
+    }
+    return fs.statSync(file, { throwIfNoEntry: false })?.isFile()
+      ? route.fulfill({ path: file })
+      : route.fulfill({ status: 404 });
+  });
+  // Skirmish host_seed reads the low 32 bits and sets bit 0.
+  await page.clock.setFixedTime(new Date(400 * 2 ** 32 + 193));
+  const pathName = values.site ? "/play/" : "/";
+  await page.goto("http://127.0.0.1" + pathName + "?mode=game&backend=webgl2&probe=1");
+  await page.waitForFunction(() => document.body.dataset.glasnostStatus === "presented");
+  if (!values.site) {
+    await page.locator("#glasnost-folder").setInputFiles(path.resolve(values["free-pack"]));
+  }
+  await waitMod("base");
+  await page.locator("canvas").focus();
+  await shot("base");
+  const input = page.locator("#glasnost-mod");
+  // The last keyboard stop on the web is Load mod.
+  await page.keyboard.press("ArrowUp");
+  await pick(() => page.keyboard.press("Enter"));
+  await input.dispatchEvent("cancel");
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), "CANVAS");
+  const broken = { name: "sample.zip", mimeType: "application/zip", buffer: Buffer.from("broken") };
+  await (await pick()).setFiles(broken);
+  await waitMod("rejected");
+  assert.equal(await input.inputValue(), "");
+  await shot("rejected");
+  await (await pick()).setFiles(path.resolve(values.mod));
+  await waitMod("active");
+  assert.equal(await input.inputValue(), "");
+  await shot("mod");
+  await click(480, 272);
+  await page.waitForFunction(() => document.body.dataset.glasnostMap === "setup");
+  await shot("setup");
+  const map = await play("play");
+  await shot("returned");
+  await click(480, 272);
+  await click(735, 111);
+  await page.waitForFunction(() => document.body.dataset.glasnostMap === "picker");
+  await click(609, 500);
+  await page.waitForFunction(() => document.body.dataset.glasnostMap?.startsWith("map-"));
+  const preview = await page.evaluate(() => document.body.dataset.glasnostMap);
+  assert.notEqual(map, preview);
+  await shot("design");
+  // Follow the rest of the flow with the same input device. The client
+  // intentionally suppresses synthetic mouse clicks just after a touch.
+  touch = true;
+  await click(831, 492);
+  await page.waitForFunction(() => document.body.dataset.glasnostMap === "setup");
+  await frames();
+  await play("generated", preview);
+  await click(480, 400);
+  await waitMod("base");
+  await shot("restored");
+  await (await pick(() => page.touchscreen.tap(480, 400))).setFiles(path.resolve(values.mod));
+  await waitMod("active");
+  await click(480, 400);
+  await waitMod("base");
+  await click(480, 272);
+  await click(723, 500);
+  await page.waitForFunction(() => !!document.body.dataset.glasnostView);
+  await shot("base-game");
+  assert.deepEqual(errors, []);
+  console.log("Loaded, played, removed and played the base game.");
+} catch (e) {
+  await shot("failure");
+  console.error("Last state", await page.evaluate(() => ({ ...document.body.dataset })), errors);
+  throw e;
+} finally {
+  await browser.close();
+}

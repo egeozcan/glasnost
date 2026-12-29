@@ -332,6 +332,7 @@ fn landscapes_after_terrain_and_region_passes() {
                     )
                     .unwrap();
                 let job = Job::Start {
+                    package_art: None,
                     vfs: mount.clone(),
                     rule_files: Default::default(),
                     file: MapSource::Generated(bytes),
