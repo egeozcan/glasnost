@@ -9,16 +9,16 @@ use crate::game::session::content_hash;
 #[path = "client_room_demo_tests.rs"]
 mod demos;
 
+// spec: S-0009, S-0412, S-0701. A base vehicle keeps every seat in play.
+// The base sound table has a known cue that can be checked after a join.
+const BASE: &str = "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nOwner=East,West\nStrength=50\nCost=100\n[AudioVisual]\nSellSound=TestChime\n[MultiplayerDialogSettings]\nBases=yes\n";
+
 fn player(relay: &Relay, name: &str, package: Option<&[u8]>) -> Client {
     let mut c = Client::new();
     c.direct = None;
     c.cpu_map = false;
     c.resize((960, 600));
-    // spec: S-0009, S-0412, S-0701. A base vehicle keeps every seat in play.
-    // The base sound table has a known cue that can be checked after a join.
-    c.mount(files_with_rules(
-        "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nOwner=East,West\nStrength=50\nCost=100\n[AudioVisual]\nSellSound=TestChime\n[MultiplayerDialogSettings]\nBases=yes\n",
-    ));
+    c.mount(files_with_rules(BASE));
     c.startup_mod = package.map(|z| Arc::new(ModPackage::parse(z).unwrap()));
     finish(&mut c);
     assert_eq!(c.active_mod().is_some(), package.is_some(), "{}", c.status);
@@ -244,6 +244,61 @@ fn a_new_guest_plays_the_generated_layout_with_mod_ai_and_gameplay_then_serves_a
     let after = tick_of(&a) + 5;
     agree(&mut a, &mut b, &clock, after);
     assert!(a.active_mod().is_none());
+}
+
+#[test]
+fn correcting_the_install_after_a_cold_reconnect_keeps_the_ticket_and_zip() {
+    let (_rt, relay) = relay(329);
+    let clock = Clock::new();
+    let mut a = player(&relay, "Ann", Some(&example()));
+    let mut b = player(&relay, "Bea", None);
+    host(&mut a, &clock, false);
+    ask(&mut a, &mut b, &clock);
+    accept(&mut a, &mut b, &clock);
+    begin(&mut a, &mut b, &clock);
+    let saved = b.settings.rejoin.clone().unwrap();
+    drop(b);
+    pump(&clock, &mut [&mut a], "guest disconnected", |c| {
+        notice(c[0], |s| s.starts_with("Bea left the game"))
+    });
+
+    // The ZIP loads on this base, but its patch leaves different unit rules.
+    let mut b = player(&relay, "Bea", None);
+    b.mount(files_with_rules(
+        &BASE.replace("Strength=50", "Strength=51"),
+    ));
+    finish(&mut b);
+    b.settings.rejoin = Some(saved.clone());
+    press_menu(&mut b, MenuHit::Multiplayer);
+    press_net(&mut b, NetHit::Reconnect);
+    pump(&clock, &mut [&mut a, &mut b], "wrong base", |c| {
+        assert!(c[1].session.is_none());
+        !c[1].networked()
+    });
+    assert_eq!(
+        b.settings.rejoin.as_ref(),
+        Some(&saved),
+        "{:?}",
+        b.net_status
+    );
+    assert!(b.rejoin_content.is_some());
+    assert!(b.net_status.0.contains("game folder"));
+
+    press_net(&mut b, NetHit::Back);
+    b.mount(files_with_rules(BASE));
+    finish(&mut b);
+    press_menu(&mut b, MenuHit::Multiplayer);
+    press_net(&mut b, NetHit::Reconnect);
+    pump(&clock, &mut [&mut a, &mut b], "corrected base", |c| {
+        assert!(c[1].networked(), "{:?}", c[1].net_status);
+        assert!(!matches!(
+            c[1].sharing_stage(),
+            Some(glasnost_ui::netmenu::share::Stage::Receiving(_))
+        ));
+        notice(c[1], |s| s == "You are back in the game.")
+    });
+    let after = tick_of(&b) + 5;
+    agree(&mut a, &mut b, &clock, after);
 }
 
 #[test]

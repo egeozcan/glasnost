@@ -566,6 +566,14 @@ impl Client {
             // ahead of us, keep the verified files with the ticket so
             // retrying doesn't spend the grace period downloading twice.
             self.rejoin_content = n.sharing.active.clone();
+            // The same mod can resolve differently on another base. Give
+            // the player a chance to correct it without losing the ticket.
+            if rules_hash != info.rules_hash {
+                return Err(
+                    "Rules differ. Restore the original game folder and rules, then reconnect."
+                        .into(),
+                );
+            }
             ToRelay::Rejoin {
                 content,
                 code: r.code,

@@ -438,6 +438,9 @@ fn staged_game(reconnect: bool) -> (Client, Shared, glasnost_net::lobby::RoomVie
     run_start(&mut c);
     assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
     if reconnect {
+        playing
+            .rules_hash
+            .clone_from(&c.install.as_ref().unwrap().rules_hash);
         tell(&w, &FromRelay::Info(playing));
     } else {
         preview(&w, &o);
@@ -627,6 +630,9 @@ fn retrying_a_busy_rejoin_reuses_the_verified_download() {
     let mut playing = ready_room(&["A", "B"]).0.info();
     playing.offer = Some(example().0);
     playing.playing = true;
+    playing
+        .rules_hash
+        .clone_from(&c.install.as_ref().unwrap().rules_hash);
     tell(&retry, &FromRelay::Info(playing.clone()));
     c.update(400);
     run_start(&mut c);
