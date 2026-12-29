@@ -103,9 +103,18 @@ async function leave() {
   await page.waitForFunction(() => !document.body.dataset.glasnostView);
   await frames();
 }
-async function baseGame() {
+async function openSetup(pickFrostAndEmber = false) {
   await click(480, 272);
   await page.waitForFunction(() => document.body.dataset.glasnostMap === "setup");
+  if (pickFrostAndEmber) {
+    // Frost and Ember. Move right from Random, once for Frost, twice for Ember.
+    await click(366, 150);
+    await click(366, 168);
+    await click(366, 168);
+  }
+}
+async function baseGame() {
+  await openSetup();
   await click(723, 500);
   await page.waitForFunction(() => !!document.body.dataset.glasnostView && !!document.body.dataset.glasnostTick16);
   const { glasnostStart, glasnostTick16 } = await page.evaluate(() => ({ ...document.body.dataset }));
@@ -219,14 +228,7 @@ try {
   }
   assert.equal(await input.inputValue(), "");
   await shot("mod");
-  await click(480, 272);
-  await page.waitForFunction(() => document.body.dataset.glasnostMap === "setup");
-  if (duel) {
-    // Frost and Ember. Move right from Random, once for Frost, twice for Ember.
-    await click(366, 150);
-    await click(366, 168);
-    await click(366, 168);
-  }
+  await openSetup(duel);
   await shot("setup");
   const map = await play("play");
   if (!duel) {
@@ -261,11 +263,7 @@ try {
       await shot("load-order-" + damage);
       await click(780, 570);
       await waitList("closed/4");
-      await click(480, 272);
-      await page.waitForFunction(() => document.body.dataset.glasnostMap === "setup");
-      await click(366, 150);
-      await click(366, 168);
-      await click(366, 168);
+      await openSetup(true);
       await play("ordered-" + damage, map, damage);
     }
   }
