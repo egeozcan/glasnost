@@ -86,6 +86,10 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: web-tests/package-lock.json
+      - name: Configure the optional browser room service
+        env:
+          GLASNOST_SIGNAL_URL: ${{ vars.GLASNOST_SIGNAL_URL }}
+        run: node xtask/site-signal.mjs
       - name: Check the mod authoring commands and JSON reports
         run: node web-tests/mod-tool.mjs
       - working-directory: web-tests

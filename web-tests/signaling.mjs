@@ -2,6 +2,22 @@
 import assert from "node:assert/strict";
 import { connections } from "./signal-fixture.mjs";
 import { admit, forward, finish, pathOf } from "../signaling/exchange.mjs";
+import { endpoint } from "../web/browser-signal.js";
+
+const page = new URL("https://example.org/project/play/");
+const service = "wss://rooms.example.org/pair";
+assert.equal(endpoint(page, undefined), null);
+assert.equal(endpoint(page, service).href, service + "/");
+assert.equal(endpoint(new URL("?signal=wss://other.example.org", page), service).host, "other.example.org");
+for (const value of ["", "off", "bad", "https://example.org", "ws://localhost:8787",
+  "wss://name:password@example.org/", service + "?token=private", service + "#room"]) {
+  const override = new URL(page);
+  override.searchParams.set("signal", value);
+  assert.equal(endpoint(override, service), null, "an explicit override never falls back to the site");
+  assert.equal(endpoint(page, value), null);
+}
+assert.equal(endpoint(new URL("http://localhost/?signal=ws://127.0.0.1:8787"), undefined).port, "8787");
+assert.equal(endpoint(new URL("http://localhost/?signal=ws://example.org"), undefined), null);
 
 class Socket {
   sent = [];

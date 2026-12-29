@@ -187,7 +187,9 @@ Every menu and the sidebar also work from the keyboard alone (Tab, the arrows, E
 
 ### Browser rooms
 
-Open **Multiplayer → Host in browser → Create invite** and send the link privately to a friend. They open it, choose **Join by invite → Create reply**, and send the reply back. Paste it and choose **Connect**. Once everyone is **Ready**, choose **Start game**. No server setup is needed.
+Open **Multiplayer → Host in browser**. If **Create room code** is available, share the eight characters privately with one friend. They choose **Join by invite**, enter the code and select **Join**. The code expires after three minutes.
+
+You can always choose **Create invite** and send the link privately. Your friend opens it, chooses **Join by invite → Create reply**, and sends the reply back. Paste it and choose **Connect**. Once everyone is **Ready**, choose **Start game**. No server setup is needed.
 
 Keep the host tab open and active. Leaving ends the room, and browser rooms have no reconnect. On different networks, both players can opt into STUN before making the invite and reply. Some networks need TURN or a relay. See [browser rooms](docs/multiplayer.md#browser-rooms) for additional players, privacy and optional short codes.
 

@@ -81,6 +81,7 @@ export class Invite {
     el("reset").onclick = () => room.reset();
     el("short").onclick = () => room.start(true);
     el("accept").onclick = () => room.start(false);
+    if (!host) el("in").oninput = () => this.guestAction();
     el("out").onclick = () => el("out").select();
     el("copy").onclick = async () => {
       const field = el("out");
@@ -109,6 +110,11 @@ export class Invite {
 
   get input() { return this.el("in").value.trim(); }
   get stun() { return this.el("stun").checked; }
+
+  guestAction() {
+    const manual = !this.endpoint || this.input.startsWith("GL1.") || this.input.includes("#invite=GL1.");
+    this.el("accept").textContent = manual ? "Create reply" : "Join";
+  }
 
   show() {
     if (!this.dialog.open) this.dialog.showModal();
@@ -147,7 +153,8 @@ export class Invite {
     if (host) el("in").value = "";
     el("input").hidden = host;
     el("settings").hidden = el("accept").hidden = full;
-    el("accept").textContent = host ? "Create invite" : this.endpoint ? "Join" : "Create reply";
+    if (host) el("accept").textContent = "Create invite";
+    else this.guestAction();
     el("short").hidden = !host || !this.endpoint || full;
     this.status(full ? "No open seats. Set another slot to Open in the room first." : "");
   }

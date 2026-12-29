@@ -2,9 +2,9 @@
 // project subpath. No relay or external signaling service is needed.
 // --codes-only skips the first match. --three-players adds a mixed-invite
 // game and checks that two peers can continue after the third drops.
+// --live uses the built site's real signaling URL with local Pages assets.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
@@ -12,20 +12,13 @@ import { localCodes } from "./signal-fixture.mjs";
 
 const dist = fileURLToPath(new URL("../dist/site/", import.meta.url));
 const out = fileURLToPath(new URL("./out/", import.meta.url));
+const live = process.argv.includes("--live");
+const { signal } = JSON.parse(fs.readFileSync(path.join(dist, "site.json"), "utf8"));
+if (live) assert(signal, "Configure dist/site with node xtask/site-signal.mjs before using --live");
+const endpoint = signal ?? "wss://rooms.invalid/";
+const root = live ? "https://egeozcan.github.io/glasnost/" : "https://example.invalid/project/";
+const play = root + "play/";
 fs.mkdirSync(out, { recursive: true });
-const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json" };
-const server = http.createServer((request, response) => {
-  const url = new URL(request.url, "http://localhost");
-  const file = path.join(dist, url.pathname.slice("/project/".length) + (url.pathname.endsWith("/") ? "index.html" : ""));
-  if (!url.pathname.startsWith("/project/") || !file.startsWith(dist) || !fs.existsSync(file)) {
-    response.writeHead(404).end();
-    return;
-  }
-  response.writeHead(200, { "Content-Type": types[path.extname(file)] ?? "application/octet-stream" });
-  fs.createReadStream(file).pipe(response);
-});
-await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-const play = `http://127.0.0.1:${server.address().port}/project/play/`;
 const browser = await chromium.launch({
   // As in rtc.mjs, a headless runner may have no mDNS resolver.
   args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist",
@@ -33,10 +26,29 @@ const browser = await chromium.launch({
 });
 const errors = [];
 const sockets = [];
+let service;
 async function player() {
   const page = await browser.newPage({ viewport: { width: 1040, height: 760 } });
   page.on("pageerror", error => { console.error(error.message); errors.push(error.message); });
-  page.on("websocket", ws => sockets.push(ws.url()));
+  page.on("websocket", ws => {
+    sockets.push(ws);
+    ws.on("socketerror", error => console.error("Signaling error:", error.replace(/v1\/[^/]+/g, "v1/[code]")));
+  });
+  if (!live) await page.routeWebSocket("**", ws => {
+    if (service) return service.route(ws);
+    errors.push("An unexpected WebSocket opened during a manual invite");
+    return ws.close();
+  });
+  // Serve the unmerged build in a fresh context at its intended origin.
+  // Only an explicit --live run can send a WebSocket to the Worker.
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (!url.href.startsWith(root)) return route.abort();
+    const relative = url.pathname.slice(new URL(root).pathname.length);
+    const file = path.join(dist, relative, relative.endsWith("/") ? "index.html" : "");
+    if (!file.startsWith(dist) || !fs.existsSync(file)) return route.fulfill({ status: 404 });
+    return route.fulfill({ path: file });
+  });
   page.setDefaultTimeout(45000);
   return page;
 }
@@ -90,6 +102,8 @@ async function manual() {
   await multiplayer(host);
   await shot(host, "menu");
   await host.mouse.click(375, 295);
+  await host.locator("#browser-invite").waitFor();
+  assert.equal(await host.locator("#br-short").isVisible(), Boolean(signal));
   await host.setViewportSize({ width: 320, height: 600 });
   await shot(host, "phone");
   assert(await host.locator("#browser-invite").evaluate(el => el.scrollWidth <= el.clientWidth));
@@ -135,20 +149,20 @@ async function manual() {
   await shot(guest, "ended");
   console.log("Host exit returned the guest to multiplayer");
   assert.deepEqual(errors, []);
-  assert.deepEqual(sockets, []);
+  assert.equal(sockets.length, 0, "manual invites never open signaling sockets");
 }
 
 async function shortCodes() {
-  const service = localCodes();
-  const endpoint = "wss://rooms.invalid/";
+  if (!live) service = localCodes(endpoint);
   for (const page of [host, guest]) {
-    await page.routeWebSocket(endpoint + "**", service.route);
-    await load(page, play + "?signal=" + encodeURIComponent(endpoint));
+    await load(page, signal ? play : play + "?signal=" + encodeURIComponent(endpoint));
     await multiplayer(page);
   }
   await host.mouse.click(375, 295);
+  assert((await host.locator("#br-service").innerText()).includes(new URL(endpoint).host));
   await button(host, "Create room code");
-  await host.locator("#br-code").waitFor();
+  await host.locator("#br-code:visible, #br-status.error").waitFor();
+  assert(await host.locator("#br-code").isVisible(), await host.locator("#br-status").innerText());
   const code = await host.locator("#br-code").innerText();
   assert.match(code, /^[0-9A-HJKMNP-TV-Z]{8}$/);
   await guest.mouse.click(660, 295);
@@ -161,8 +175,17 @@ async function shortCodes() {
   await guest.locator("#br-in").fill(code.toLowerCase());
   await button(guest, "Join");
   await Promise.all([host, guest].map(page => waitState(page, "lobby 2 0 0")));
-  assert.deepEqual(service.messages, ["host", "guest"]);
-  assert(service.closed(), "signaling ends once the reply has been forwarded");
+  if (service) {
+    assert.deepEqual(service.messages, ["host", "guest"]);
+    assert(service.closed(), "signaling ends once the reply has been forwarded");
+  } else {
+    assert.equal(sockets.length, 2);
+    for (const ws of sockets) {
+      assert(ws.url().startsWith(endpoint), "the match used the configured Worker");
+      if (!ws.isClosed()) await ws.waitForEvent("close", { timeout: 10000 });
+    }
+    console.log("Both live signaling sockets closed before gameplay");
+  }
   await guest.mouse.click(825, 630);
   await waitState(host, "lobby 2 1 0");
   if (process.argv.includes("--three-players")) {
@@ -193,6 +216,13 @@ async function shortCodes() {
       }, null, { timeout: 90000 });
     }
     console.log("The remaining peers agreed after the new guest dropped");
+    if (live) assert.equal(sockets.length, 2, "the additional manual invite did not use signaling");
+    return;
+  }
+  if (live) {
+    await host.mouse.click(825, 630);
+    await agreed([host, guest]);
+    assert.equal(sockets.length, 2, "gameplay did not reconnect to signaling");
     return;
   }
   await guest.mouse.click(680, 630);
@@ -221,5 +251,4 @@ try {
   throw error;
 } finally {
   await browser.close();
-  server.close();
 }

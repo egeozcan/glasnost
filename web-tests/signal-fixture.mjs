@@ -10,12 +10,13 @@ export function connections() {
   };
 }
 
-export function localCodes() {
+export function localCodes(endpoint) {
   const ctx = connections();
   const messages = [];
   let code;
   const route = ws => {
-    const [value, role] = pathOf(new URL(ws.url()).pathname);
+    if (!ws.url().startsWith(endpoint)) return ws.close();
+    const [value, role] = pathOf("/" + ws.url().slice(endpoint.length));
     if (role === "host") code = value;
     const socket = {
       readyState: 1,

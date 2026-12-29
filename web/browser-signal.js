@@ -1,12 +1,17 @@
 // Short codes are optional. Manual invites need no signaling endpoint.
-export function endpoint() {
-  const value = new URLSearchParams(location.search).get("signal");
+export function endpoint(page, siteDefault) {
+  // An explicit choice, including ?signal=off, always wins over the site.
+  const value = new URLSearchParams(page.search).get("signal") ?? siteDefault;
+  return signalBase(value, page.protocol);
+}
+
+export function signalBase(value, protocol = "https:") {
   if (!value) return null;
   try {
     const url = new URL(value);
     const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-    if (url.protocol !== "wss:" && !(loopback && url.protocol === "ws:" && location.protocol === "http:")) return null;
-    if (url.search || url.hash || url.username || url.password) return null;
+    if (url.protocol !== "wss:" && !(loopback && url.protocol === "ws:" && protocol === "http:")) return null;
+    if (url.href.includes("?") || url.href.includes("#") || url.username || url.password) return null;
     if (!url.pathname.endsWith("/")) url.pathname += "/";
     return url;
   } catch {

@@ -14,6 +14,24 @@ The [Worker configuration](wrangler.jsonc) is separate from the site workflow. R
 
 With a Cloudflare account and Wrangler configured, run `npx wrangler deploy` in this directory. The configuration creates the SQLite-backed Durable Object binding. For a local Worker, use `npx wrangler dev --var ALLOWED_ORIGINS:http://127.0.0.1:8000` and serve the site at that same origin. Check the actual ports printed by both tools.
 
-Open the play page on both devices with the same signaling base, for example `/glasnost/play/?signal=wss://rooms.example.org/`. The only plain `ws://` option is a loopback service from an HTTP page for local development. On the host, select **Create room code**. On the guest, enter the code under **Join by invite**. Once the guest has joined, shutting down signaling must leave the match running. No endpoint or GitHub Actions variable is required by the build.
+### GitHub Pages
+
+To offer room codes at the regular play URL, add a repository **variable** named `GLASNOST_SIGNAL_URL` under **Settings → Secrets and variables → Actions → Variables**. Use the Worker address with the `wss://` scheme, for example `wss://glasnost-room-codes.example.workers.dev/`. The Site workflow writes this public base URL into `site.json`. Leave out credentials, query parameters, fragments and the per-room path. Publish the site again after changing or deleting the variable. No Cloudflare credentials go into GitHub.
+
+To try a different service on both devices, open `/glasnost/play/?signal=wss://rooms.example.org/`. The only plain `ws://` option is a loopback service from an HTTP page for local development. Use `?signal=off` to hide codes. An unconfigured build still supports manual invites.
+
+On the host, select **Create room code**. On the guest, enter the code under **Join by invite**. The browser only contacts the service when a player creates or joins a code. Once the guest has joined, shutting down signaling must leave the match running.
+
+### Test a deployed Worker before publishing Pages
+
+From the repository root, with the [browser test prerequisites](../docs/web.md#browser-lane-tests) installed, substitute your Worker address and run
+
+```sh
+cargo xtask site
+GLASNOST_SIGNAL_URL=wss://glasnost-room-codes.example.workers.dev/ node xtask/site-signal.mjs
+node web-tests/browser-rooms.mjs --codes-only --live
+```
+
+The test loads local build files at the project's Pages origin in two fresh Chromium contexts. It sends real connection details to the configured Worker, waits for both WebSockets to close, then plays a WebRTC match. CI uses an in-memory service and never passes `--live`.
 
 If the service cannot be reached, exchange a manual link and reply. If WebRTC cannot connect, check the players' ICE settings. The Worker does not relay game traffic or provide STUN or TURN.

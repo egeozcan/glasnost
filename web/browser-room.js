@@ -14,7 +14,7 @@ export class BrowserRoom {
     this.read = 0;
     this.queued = 0;
     this.seats = null;
-    this.ui = new Invite(this, config.iceServers, endpoint());
+    this.ui = new Invite(this, config.iceServers, endpoint(location, document.body.dataset.glasnostSignal));
   }
 
   lobby(open) {
