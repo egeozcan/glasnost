@@ -1077,6 +1077,39 @@ fn gameplay_only_mod_starts_afresh_without_a_lua_seat_and_removes_cleanly() {
 }
 
 #[test]
+fn four_start_faults_remain_visible_on_a_compact_battlefield() {
+    let mut c = base();
+    let manifest = br#"{"schema":1,"name":"Wind","scripts":[
+        {"file":"one.lua","events":["start"]},
+        {"file":"two.lua","events":["start"]},
+        {"file":"three.lua","events":["start"]},
+        {"file":"four.lua","events":["start"]}]}"#;
+    enter(
+        &mut c,
+        chosen(&[
+            ("mod.json", manifest),
+            ("one.lua", b"missing()"),
+            ("two.lua", b"\nmissing()"),
+            ("three.lua", b"\n\nmissing()"),
+            ("four.lua", b"\n\n\nmissing()"),
+        ]),
+    );
+    start(&mut c);
+    let play = &mut c.session.as_mut().unwrap().play;
+    play.status_font = Some(idle_loop_tests::test_status_font());
+    play.status_view(320, false);
+    play.step();
+    assert_eq!(play.game.gameplay_faults().count(), 4);
+    let messages: Vec<_> = play.messages.iter().map(|m| m.text()).collect();
+    for i in 1..=4 {
+        assert!(
+            messages.contains(&format!("Script {i} stopped (tick 0, line {i})")),
+            "{messages:?}"
+        );
+    }
+}
+
+#[test]
 fn all_gameplay_faults_are_reported_once_and_take_precedence_over_guest_notices() {
     let mut c = base();
     let manifest = br#"{"schema":1,"name":"Wind","scripts":[

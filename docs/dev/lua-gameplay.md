@@ -97,7 +97,7 @@ Only `memory` persists. Each script has its own table of up to 64 string keys wi
 * Each file is limited to 64 KiB, 16,384 compiled instructions, 2,048 constants and 128 functions. The compiler also bounds nesting.
 * Each invocation has 200,000 units of VM fuel, 8 MiB of logical Lua heap, 32,768 objects, 4,096 stack slots and a 16 KiB string limit. These limits bound work and allocations. They do not guarantee a frame time.
 * At most 128 commands per batch, including a notice. When reacting to many units, limit the number of changes, especially when making several calls per unit. Prefer event handles and infrequent timers. Request a roster only when needed.
-* A runtime error, exhausted limit, invalid command or invalid memory discards the **entire batch**, including its message and memory edits. Earlier batches remain committed. That script stops for the match and reports its one-based manifest position, batch tick and reason. Tick zero means the start batch. Other scripts keep running. Script messages are suppressed while a new fault is displayed. Messages never enter the game hash.
+* A runtime error, exhausted limit, invalid command or invalid memory discards the **entire batch**, including its message and memory edits. Earlier batches remain committed. That script stops for the match and reports its one-based manifest position, batch tick and reason. Tick zero means the start batch. Narrow screens shorten the message to keep simultaneous errors visible. Check the game log for the full diagnostic. Other scripts keep running. Script messages are suppressed while a new fault is displayed. Messages never enter the game hash.
 
 ## Check and reproduce
 

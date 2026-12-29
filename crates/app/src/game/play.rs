@@ -615,9 +615,45 @@ impl Play {
         }
         for (i, tick, reason) in faults {
             self.reported_gameplay[i - 1] = true;
-            let message = format!("Gameplay script {i} stopped at tick {tick}: {reason}");
-            log::warn!("{message}");
-            self.say(message);
+            self.gameplay_fault(i, tick, reason);
+        }
+    }
+
+    fn gameplay_fault(&mut self, i: usize, tick: i32, reason: glasnost_ai::gameplay::Fault) {
+        use glasnost_ai::gameplay::{Fault, VmFault};
+
+        let full = format!("Gameplay script {i} stopped at tick {tick}: {reason}");
+        log::warn!("{full}");
+        let Some(font) = self.status_font.as_ref() else {
+            return;
+        };
+        // spec: S-0213 claim 25. Four wrapping diagnostics can evict the
+        // first one before a frame is drawn. Prefer one line per script.
+        let fits = |text: &str| {
+            let units: Vec<_> = text.encode_utf16().collect();
+            let split = status::split(&units, self.status_width, |c| font.width(c));
+            !split.unfittable && split.lines.len() == 1
+        };
+        if fits(&full) {
+            self.say(full);
+            return;
+        }
+        let detail = match reason {
+            Fault::Vm(VmFault::Runtime(Some(line))) => format!("line {line}"),
+            Fault::Vm(VmFault::Runtime(None)) => "Lua error".into(),
+            Fault::Vm(VmFault::Fuel) => "instruction limit".into(),
+            Fault::Vm(VmFault::Memory) => "VM memory limit".into(),
+            Fault::Vm(VmFault::State) => "invalid memory".into(),
+            Fault::Target => "invalid unit".into(),
+            Fault::Value => "invalid change".into(),
+            Fault::TooMany => "command limit".into(),
+            Fault::Message => "invalid notice".into(),
+        };
+        let brief = format!("Script {i} stopped (tick {tick}, {detail})");
+        if fits(&brief) {
+            self.say(brief);
+        } else {
+            self.say(format!("Script {i} stopped (tick {tick})"));
         }
     }
 

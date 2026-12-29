@@ -190,6 +190,9 @@ impl Game {
         // Gameplay programs run with any opponent. The entire roster must
         // agree with what Seat::start would create from the replay. Retain
         // the legacy format's check of just the Lua players otherwise.
+        if self.gameplay.is_some() && self.world.houses.len() != self.replay.setup.houses.len() {
+            return false;
+        }
         let expected = active_ai_seats(&self.world, &self.replay.setup)
             .map(|(house, choice)| (house, crate::scripts::known(choice)));
         let saved = self.seats.iter().map(|s| (s.house(), s.choice()));
@@ -1359,6 +1362,11 @@ mod tests {
             assert!(load(&g).is_err(), "opponent {id}");
         }
         g.replay.setup.ai.clear();
+        let extra = g.replay.setup.houses[0].clone();
+        g.replay.setup.houses.push(extra);
+        assert!(load(&g).is_err());
+        g.replay.setup.houses.pop();
+        assert!(load(&g).is_ok());
         g.seats.pop();
         assert!(load(&g).is_err());
     }
