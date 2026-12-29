@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "name": "Second Wind Ability",
+  "scripts": [
+    {
+      "file": "wind.lua",
+      "events": ["start", "damaged", "destroyed"],
+      "every": 15,
+      "units": true
+    }
+  ]
+}
