@@ -2,7 +2,7 @@
 //! actions and real client jobs, including the private mount, sidecars,
 //! generated-map handoff and Lua seat, without a window or settings store.
 
-use super::{Client, GenHit, Job, MenuHit, ModChoice, SessionEvent, SetupHit, run_job};
+use super::{Client, GenHit, Job, MenuHit, ModChoice, Session, SessionEvent, SetupHit, run_job};
 use crate::game::{mod_package::ModPackage, session::content_hash};
 use glasnost_sim::rules::Kind;
 use serde::Serialize;
@@ -181,15 +181,7 @@ fn play(
             ));
         }
     }
-    for _ in 0..90 {
-        if session.play.game.outcome().is_some() {
-            break;
-        }
-        session.step();
-        if let Some((_, fault)) = session.play.game.lua_faults().next() {
-            return Err(format!("Lua AI: {fault}"));
-        }
-    }
+    sample_ticks(session)?;
     if art && let Some(why) = session.art_warning() {
         return Err(why.to_owned());
     }
@@ -209,6 +201,26 @@ fn play(
     Ok(sample)
 }
 
+fn sample_ticks(session: &mut Session) -> Result<(), String> {
+    for tick in 1..=90 {
+        if session.play.game.outcome().is_some() {
+            break;
+        }
+        session.step();
+        // A guarded tick can stop play without ending the match. Keep the
+        // underlying error private, as it may include installed game data.
+        if session.play.failed.is_some() {
+            return Err(format!(
+                "Simulation failed at tick {tick}. Check the rules and map."
+            ));
+        }
+        if let Some((_, fault)) = session.play.game.lua_faults().next() {
+            return Err(format!("Lua AI: {fault}"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,8 +230,7 @@ mod tests {
     };
     use serde_json::json;
 
-    fn sample(files_in_zip: &[(&str, &[u8])]) -> Result<Vec<Sample>, String> {
-        let package = ModPackage::parse(&zip(files_in_zip)).unwrap();
+    fn client() -> Client {
         let mut c = Client::new();
         c.resize((960, 600));
         // spec: S-0009, S-0412. A base vehicle keeps both seats in the game.
@@ -227,9 +238,28 @@ mod tests {
             "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nOwner=East,West\nStrength=50\nCost=100\n[MultiplayerDialogSettings]\nBases=yes\n",
         ));
         finish(&mut c);
+        c
+    }
+
+    fn sample(files_in_zip: &[(&str, &[u8])]) -> Result<Vec<Sample>, String> {
+        let package = ModPackage::parse(&zip(files_in_zip)).unwrap();
+        let mut c = client();
         let samples = run(&mut c, Arc::new(package), Some(["West", "East"]))?;
         assert!(c.idle_menu() && c.active_mod().is_none());
         Ok(samples)
+    }
+
+    #[test]
+    fn a_failed_tick_cannot_pass_as_a_short_match() {
+        let mut c = client();
+        c.menu_press(MenuHit::Skirmish);
+        c.setup_press(SetupHit::Start_);
+        finish(&mut c);
+        let session = c.session.as_mut().unwrap();
+        session.play.failed = Some("private failure detail".into());
+        let error = sample_ticks(session).unwrap_err();
+        assert!(error.contains("Simulation failed"), "{error}");
+        assert!(!error.contains("private"));
     }
 
     #[test]

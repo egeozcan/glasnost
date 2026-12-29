@@ -77,7 +77,8 @@ async function play(name, preview) {
   if (preview) assert.equal(map, preview);
   for (const [phase, hash] of [["start", start], ["tick 16", tick16]]) {
     assert.match(hash, /^[0-9a-f]{64}$/);
-    const result = ["seed 193", map, phase, hash].join(" ");
+    const seed = values.duel ? "Frost vs Ember seed 193" : "seed 193";
+    const result = [seed, map, phase, hash].join(" ");
     console.log(result);
     if (native !== null) assert.ok(native.includes(result), "Missing native result for " + result);
   }

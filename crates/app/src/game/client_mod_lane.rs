@@ -335,11 +335,12 @@ fn frost_and_ember() {
                     .collect::<Vec<_>>()
             };
             let before = positions(g);
-            println!("seed 193 {id} start {}", g.state_hash());
+            let matchup = ["Frost vs Ember", "Ember vs Frost"][first];
+            println!("{matchup} seed 193 {id} start {}", g.state_hash());
             for t in 1..=90 {
                 g.step();
                 if t == 16 {
-                    println!("seed 193 {id} tick {t} {}", g.state_hash());
+                    println!("{matchup} seed 193 {id} tick {t} {}", g.state_hash());
                 }
             }
             assert!(g.lua_faults().next().is_none());

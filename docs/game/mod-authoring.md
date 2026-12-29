@@ -338,7 +338,7 @@ Pass a folder to exercise the mod with the game’s installer, setup, Lua hosts,
 | `lua` | The mod supplied an AI and a Lua seat was selected. Check the actual tactics in play. |
 | `start`, `ticks`, `state` | Simulation hash at launch, ticks run (up to 90 or earlier game end), then the simulation hash at that point. Repeat with identical inputs. |
 
-A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an OS failure before the tool starts can give no report. A valid archive can still refer to the wrong game or fail in a match. The checker reports sampled script errors and observed packaged-art fallbacks. One short test cannot cover every seed, country, camera angle, long-game strategy or production chain. If a design deliberately requires two starts, test with `mod_tool map` using two starts and play the result. The default four-start preview will still fail. To ship just that result, use `maps` like Narrows.
+A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an OS failure before the tool starts can give no report. A valid archive can still refer to the wrong game or fail in a match. The checker reports failed simulation ticks, sampled script errors and observed packaged-art fallbacks. One short test cannot cover every seed, country, camera angle, long-game strategy or production chain. If a design deliberately requires two starts, test with `mod_tool map` using two starts and play the result. The default four-start preview will still fail. To ship just that result, use `maps` like Narrows.
 
 ### Diagnose the first failure
 
@@ -352,7 +352,7 @@ A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an 
 | Country missing or wrong army | Check registration order, `econ.multiplay`, side membership and owners. Set the country on each row explicitly. |
 | Match exits immediately or a seat is empty | Inspect starting forces, base units, costs, clear ground, passability and Short game. A no-base duel needs a viable mobile pool. |
 | Generator compiles but has no preview | Check `map.require_version(1)`, requested starts, clear squares, paths and Lua limits. Try the same seed with `mod_tool map`. |
-| AI loads but stands still | Verify **Lua**, regular Skirmish, compatible units, vision, available icons and the return-to-menu diagnostics. Avoid storing tables in `memory`. Test in Watch mode. |
+| AI loads but stands still | Look for **Lua AI stopped** during play or in the console. Run `mod_tool check` with the game folder. Verify **Lua**, regular Skirmish, compatible units, vision and available icons. Avoid storing tables in `memory`. Test in Watch mode. |
 | Missing MTL, wrong model or original sprite | Inspect the first `glasnost-art` warning after leaving. Check IDs, target kinds, sibling files, orientation, frame ranges and size. Ensure the object is actually on screen. |
 | Edits have no effect | Close the match, **Remove mod**, build a new ZIP and reload. Check the displayed name and defaults. Files are held in memory during play. |
 
