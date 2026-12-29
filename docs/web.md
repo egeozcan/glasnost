@@ -44,7 +44,7 @@ The viewer lists archives (nested ones included) and their entries, previews spr
 
 ## Game client
 
-Once the Free Pack or your own game folder is ready, choose **Load mod** for a local [mod package](game/mod-packages.md). The browser reads the ZIP on your device. [Gameplay Lua](dev/lua-gameplay.md) runs automatically in regular local skirmishes, including Watch. Try [Second Wind](game/mod-packages.md#play-second-wind) with the Free Pack. **Remove mod** or reloading the page clears the selection.
+Once the Free Pack or your own game folder is ready, choose **Load mod** for a local [mod package](game/mod-packages.md). The browser reads the ZIP on your device. [Gameplay Lua](dev/lua-gameplay.md) runs automatically in regular local skirmishes, Watch and [rooms sharing the ZIP](multiplayer.md#play-with-a-mod). Only the host needs to select the file. The game asks guests before downloading it over WebRTC or the relay. The browser keeps the room files in memory. Try [Second Wind](game/mod-packages.md#play-second-wind) with the Free Pack. **Remove mod** or reloading the page clears the selection.
 
 Open `/?mode=game&rules=pick` for a local JSONC rules file. On the hosted play page, use `?rules=pick` and choose the Free Pack or your own game folder. See [custom game rules](game/rules-files.md) for examples and the desktop export tool.
 

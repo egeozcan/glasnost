@@ -9,7 +9,11 @@ A Glasnost mod is one local ZIP. It can change just one thing, such as the compu
 3. Choose **Skirmish**. If the mod includes maps, the first is selected. If it has an opponent, the first computer starts on **Lua**. **Gameplay Lua** runs automatically in local regular matches, including Watch, with any opponent. Choose **Start game** or adjust the setup as usual.
 4. After playing, return to the menu to play again or **Remove mod**. Removing the mod restores the original rules, maps, graphics and saved map filters. No gameplay scripts carry over. Now you can load a different ZIP.
 
-The game reads the selection once, on your device. It never unpacks files into your game folder or uploads the ZIP. Reloading the page, quitting, or successfully loading another game folder clears the mod. Loading or removing a mod resets skirmish setup and the generated map. Canceling the picker or choosing a broken package keeps the current game available.
+The game reads the selection once, on your device. It keeps the ZIP in memory and leaves the game folder alone. Only explicit room sharing transfers the ZIP to other players. Reloading the page, quitting, or successfully loading another game folder clears the mod. Loading or removing a mod resets skirmish setup and the generated map. Canceling the picker or choosing a broken package keeps the current game available.
+
+## Play together
+
+Choose **Multiplayer** after loading the ZIP. Host a browser or relay room and choose **Share mod and host**. Each guest reviews the offer and chooses **Download and join**. The game checks the received ZIP and runs it for this room, keeping the guest’s local choices intact. Share only distributable files. All files in the ZIP travel together, including unused extras. See the [multiplayer guide](../multiplayer.md#play-with-a-mod) for generated maps, private rooms and reconnects.
 
 ## Play Frost and Ember
 
@@ -75,8 +79,8 @@ To use an individual component, keep just its line alongside `schema` and `name`
 | Field | What to include | Where to try it |
 | --- | --- | --- |
 | `rules` | One or more [JSONC rules files](rules-files.md) in application order | Skirmish defaults, unit properties and production |
-| `scripts` | Up to four [gameplay Lua programs](../dev/lua-gameplay.md), for example `"scripts":[{"file":"wind.lua","events":["start","damaged","destroyed"],"every":15,"units":true}]` | Local regular skirmishes and Watch. Programs run in list order for all sides. |
-| `ai` | One [Lua opponent](../dev/lua-ai.md), such as `lookout.lua` | Choose **Lua** on any computer row. Each seat has private memory. |
+| `scripts` | Up to four [gameplay Lua programs](../dev/lua-gameplay.md), for example `"scripts":[{"file":"wind.lua","events":["start","damaged","destroyed"],"every":15,"units":true}]` | Shared rooms, local regular skirmishes and Watch. Programs run in list order for all sides. |
+| `ai` | One [Lua opponent](../dev/lua-ai.md), such as `lookout.lua` | Choose **Lua** in Skirmish or **Mod Lua** in a shared room on any computer row. Each seat has private memory. |
 | `generators` | Named [Lua map designs](../dev/lua-mapgen.md), such as `crosscurrent.lua` | **Choose map → Generate map** opens on your first design. Cycle designs with the arrows. |
 | `maps` | Named skirmish layouts, such as `maps/breakwater.map` from the example ZIP | **Choose map** lists each with a **Mod** prefix alongside installed maps and the last accepted generated map. |
 | `art` | [Art pack](../art-packs.md) with its manifest, models, images and sidecars directly in `glasnost-art/` | For builders alone, keep the first three entries of the example `pack.json` and include `beacon.obj` and `beacon.mtl`. |
@@ -95,9 +99,9 @@ zip -X ../My-Reach.zip mod.json rules/setup.jsonc rules/lantern.jsonc lookout.lu
 
 An invalid declaration or missing primary file stops the load. A missing sidecar, bad model or unknown target at match load skips that entry and falls back to game graphics. A model can also turn out to be invisible at a particular angle during play. When you return to the menu, the game shows one warning explaining any such fallback.
 
-**Scripts** compile at selection. They run in the existing integer Lua hosts with instruction and memory limits and no file or network access. A generator runs once per preview and can request 2–8 starts. An invalid recipe leaves the generator open to adjust the inputs or change design. A runtime fault in an opponent disables the affected seat’s program. A gameplay script runs once per matching event batch. Its `events` can include `start`, `entered`, `captured`, `damaged` and `destroyed`. A positive `every` adds a timer. Supply an interval or at least one event. Use `units: true` for a roster. A faulty batch is discarded and that script stops for the match. The message names its position in `scripts`. Deathmatch uses its own tactics. Maps, replays and other players cannot choose scripts.
+**Scripts** compile at selection. They run in the existing integer Lua hosts with instruction and memory limits and no file or network access. A generator runs once per preview and can request 2–8 starts. An invalid recipe leaves the generator open to adjust the inputs or change design. A runtime fault in an opponent disables the affected seat’s program. A gameplay script runs once per matching event batch. Its `events` can include `start`, `entered`, `captured`, `damaged` and `destroyed`. A positive `every` adds a timer. Supply an interval or at least one event. Use `units: true` for a roster. A faulty batch is discarded and that script stops for the match. The message names its position in `scripts`. Deathmatch uses its own tactics. Only the selected or explicitly accepted ZIP supplies package scripts. Maps, replays and snapshots cannot supply code.
 
-**Multiplayer** uses the installation’s map list and the bundled Lua strategy. Gameplay scripts remain disabled in multiplayer, Deathmatch and the viewer. Players choose their own local files. The room checks the ordered rule inputs, and the match checks the resolved rules and map. The same rules supplied separately can match. Package name, graphics and local scripts do not enter these checks. For saves and replays, keep the exact game, rules, map and any local Lua source used for that skirmish.
+**Multiplayer** checks the ordered rule inputs in the room and the resolved rules, setup and map at game start. A shared room also checks the exact ZIP and optional generated map, plus the active Lua programs and settings. Everyone loads the same packaged art. In an unshared room, players provide compatible local rules and installed maps. Local artwork can differ and Lua seats use the bundled strategy. Gameplay scripts stay off in unshared rooms, Deathmatch and the viewer. For saves and replays, keep the exact game, rules, map and Lua sources used for that match.
 
 **Desktop startup** requires `--game --game-dir DIR` with a single `--mod FILE.zip`. Pick your map in Skirmish. Combining `--mod` with `--map`, the viewer, benchmarks, `--check-rules`, `--export-rules` or standalone `--rules`, `--lua-ai` or `--lua-map` is unsupported. Start without standalone rules or scripts to use **Load mod**. On Linux the chooser uses the desktop file portal.
 
@@ -133,3 +137,16 @@ node web-tests/mods.mjs --free-pack free-pack --gameplay --mod site/mods/Second-
 ```
 
 The test executable runs from the app crate, so the three environment variables use absolute paths. See [browser test setup](../web.md) for Chromium. After `cargo xtask site`, replace `--free-pack free-pack` with `--site` to check the hosted build. The browser test compares native map and game hashes at the start and after 16 ticks, removes the mod, reloads the same ZIP, then plays a base skirmish. Signal Reach also exercises a generated layout. The `--duel` and `--gameplay` runs select Frost and Ember on Narrows. The latter also checks rejection of a ZIP with invalid gameplay Lua. The native Second Wind test follows a Watch match through combat and expiry.
+
+## Check shared rooms
+
+Build the release site and install the [Chromium test prerequisites](../web.md). Run from the repository root with the same checkout for both builds.
+
+```sh
+cargo xtask site
+node web-tests/browser-rooms.mjs --mods
+GLASNOST_FREE_PACK="$PWD/target/free-pack" cargo test --locked -p glasnost-app --lib \
+  net_tests::content::demos -- --ignored --nocapture --test-threads=1
+```
+
+The browser test joins a manual WebRTC room with a fresh guest, declines once, then accepts Second Wind at phone width and compares the opening game and two checkpoints. The relay tests use two native clients to check both armies on Narrows, a Second Wind activation and reconnect, and Signal Reach’s maps, models and Lua opponent. The mixed test adds 60 MiB of synthetic files to an in-memory copy of Second Wind and starts a Chromium guest against a native host and loopback relay. The browser test profile permits that local connection. The distribution ZIPs are unchanged.
