@@ -149,6 +149,27 @@ fn failed(c: &Client) {
 }
 
 #[test]
+fn a_long_room_diagnostic_is_readable_with_only_the_keyboard() {
+    use crate::game::client::access_tests::key;
+    let (mut client, _) = guest();
+    client.resize((320, 240));
+    let reason = format!(
+        "Cannot use this mod. {} - Rules 1 setup.jsonc: unknown ID {}",
+        "W".repeat(32),
+        "Q".repeat(87)
+    );
+    client.content_error(reason.clone());
+    let text = client.frame().0.texts().concat();
+    assert!(text.contains(&reason), "{text:?}");
+    assert!(client.scroll_metrics.overflows());
+    let first = client.screen_scroll;
+    key(&mut client, Key::PageDown);
+    assert!(client.screen_scroll > first);
+    key(&mut client, Key::PageUp);
+    assert_eq!(client.screen_scroll, first);
+}
+
+#[test]
 fn no_fetch_on_an_invite_or_an_old_press_and_no_seat_on_timeout() {
     let (mut c, w) = guest();
     let z = vec![2; CHUNK_BYTES as usize + 1];

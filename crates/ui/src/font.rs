@@ -503,8 +503,17 @@ pub fn text_width_med(s: &str) -> i32 {
 
 /// Wrap medium text in a left-aligned text rectangle without losing
 /// characters. Two package names may differ only by a space or a suffix.
-pub(crate) fn lines_med(mut text: &str, rect_width: i32) -> Vec<&str> {
-    let width = (rect_width - 6).max(1);
+pub(crate) fn lines_med(text: &str, rect_width: i32) -> Vec<&str> {
+    split_lines(text, rect_width - 6, advance_med, MED_SPACING)
+}
+
+/// Wrap a diagnostic for DrawList::text_left, including long IDs.
+pub(crate) fn lines_small(text: &str, rect_width: i32) -> Vec<&str> {
+    split_lines(text, rect_width - 4, advance, SPACING)
+}
+
+fn split_lines(mut text: &str, width: i32, advance: fn(char) -> i32, spacing: i32) -> Vec<&str> {
+    let width = width.max(1);
     let mut lines = Vec::new();
     while !text.is_empty() {
         let mut used = 0;
@@ -516,8 +525,8 @@ pub(crate) fn lines_med(mut text: &str, rect_width: i32) -> Vec<&str> {
             if i > 0 && c == ' ' && !text[..i].ends_with(' ') {
                 word = Some(i);
             }
-            used += advance_med(c);
-            if i > 0 && used - MED_SPACING > width {
+            used += advance(c);
+            if i > 0 && used - spacing > width {
                 end = word.unwrap_or(i);
                 break;
             }

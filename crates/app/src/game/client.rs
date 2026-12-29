@@ -1761,6 +1761,10 @@ impl Client {
                     );
                 } else if self.sharing_dialog_open() {
                     self.net_targets.list.clear();
+                } else if self.shell.screen == Screen::Multiplayer {
+                    self.net_targets
+                        .list
+                        .retain(|(_, hit)| *hit == NetHit::Back);
                 }
             }
         }
@@ -2902,7 +2906,7 @@ impl Client {
             self.menu_back();
             return;
         }
-        if (self.editor.is_some() || self.sharing_dialog_open())
+        if (self.editor.is_some() || self.shell.screen == Screen::Multiplayer)
             && matches!(k, Key::PageUp | Key::PageDown)
         {
             self.fling = None;
@@ -2966,7 +2970,7 @@ impl Client {
                 // A manual scroll can hide the focused label. In that case
                 // reveal it first, then wait for a fresh activation.
                 if let Some(hit) = hit
-                    && (!sharing || self.net_targets.rect_of(&hit).is_some())
+                    && self.net_targets.rect_of(&hit).is_some()
                 {
                     self.net_menu(hit);
                 }

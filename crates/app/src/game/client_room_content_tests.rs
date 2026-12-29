@@ -361,6 +361,9 @@ fn retry_with_original_folder(other: &str, expected: &str) {
         b.net_status
     );
     assert!(b.net_status.0.contains(expected), "{:?}", b.net_status);
+    let reason = b.net_status.0.clone();
+    let rendered = b.frame().0.texts().concat();
+    assert!(rendered.contains(&reason), "{rendered:?} lacks {reason:?}");
     assert!(b.rejoin_content.is_some(), "{:?}", b.net_status);
     assert!(b.net_status.0.contains("game folder"), "{:?}", b.net_status);
 

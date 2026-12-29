@@ -221,7 +221,15 @@ impl NetForm {
         scroll: i32,
         hide_footer: bool,
     ) -> (DrawList, Targets<NetHit>, ScrollMetrics) {
-        if geom::is_compact(size) {
+        // A shared rules error includes both the layer and the cause.
+        // Four lines fit below the buttons without moving any targets.
+        // nocite: our own layout (a row more for the reconnect button).
+        let lines = font::lines_small(status, 440);
+        let browser_h = if self.browser_rooms { 60 } else { 0 };
+        let tall = if self.rejoin.is_some() { 274 } else { 244 }
+            + browser_h
+            + lines.len().saturating_sub(4) as i32 * 13;
+        if geom::is_compact(size) || tall > size.1 {
             return self.view_compact(
                 size,
                 safe.clamp_to(size),
@@ -237,9 +245,6 @@ impl NetForm {
         let mut t = Targets::new();
         let (w, h) = size;
         d.fill(Rect::new(0, 0, w, h), colour::BACKDROP);
-        // nocite: our own layout (a row more for the reconnect button)
-        let browser_h = if self.browser_rooms { 60 } else { 0 };
-        let tall = if self.rejoin.is_some() { 274 } else { 244 } + browser_h;
         let outer = Rect::new(
             (w - 460).max(0) / 2,
             (h - tall).max(0) / 2,
@@ -300,11 +305,15 @@ impl NetForm {
                 t.push(r, NetHit::Reconnect);
             }
         }
-        d.text_left(
-            Rect::new(x0, outer.bottom() - 26, 440, 14),
-            status,
-            if bad { colour::BAD } else { colour::TEXT },
-        );
+        let status_ink = if bad { colour::BAD } else { colour::TEXT };
+        let top = outer.bottom() - 13 * (lines.len() as i32 + 1);
+        for (i, line) in lines.into_iter().enumerate() {
+            d.text_left(
+                Rect::new(x0, top + i as i32 * 13, 440, 13),
+                line,
+                status_ink,
+            );
+        }
         if !self.build.is_empty() {
             d.text_left(
                 Rect::new(x0, outer.bottom() - 13, 440, 12),
@@ -370,10 +379,11 @@ impl NetForm {
         let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
 
         let hint_lines = font::wrap(self.relay_hint(), inner_w);
-        let status_lines = if status.is_empty() {
-            Vec::new()
+        let status_lines = font::lines_small(status, inner_w);
+        let status_h = if status_lines.is_empty() {
+            0
         } else {
-            font::wrap(status, inner_w)
+            status_lines.len() as i32 * 13 + 8
         };
         let field_h = 58;
         let field_gap = 10;
@@ -389,9 +399,7 @@ impl NetForm {
         if self.rejoin.is_some() {
             content_h += btn_h + 10;
         }
-        if !status_lines.is_empty() {
-            content_h += (status_lines.len() as i32) * 13 + 8;
-        }
+        content_h += status_h;
         if !self.build.is_empty() {
             content_h += 18;
         }
@@ -402,7 +410,10 @@ impl NetForm {
         let scroll = metrics.clamp(scroll);
 
         let mut body = DrawList::new();
-        let mut y = viewport.y + 10 - scroll;
+        // An unsuccessful join returns here at scroll offset zero. Put the
+        // diagnostic before the fields so its first line is already visible.
+        let start = viewport.y + 10 - scroll;
+        let mut y = start + if bad { status_h } else { 0 };
         for (f, label, value) in [
             (NetField::Name, "Your name", &self.name),
             (NetField::Relay, "Relay address", &self.relay),
@@ -491,12 +502,16 @@ impl NetForm {
             y += btn_h + 10;
         }
         let status_ink = if bad { colour::BAD } else { colour::TEXT };
-        for line in &status_lines {
-            body.text_left(Rect::new(x0, y, inner_w, 12), line, status_ink);
-            y += 13;
+        let status_y = if bad { start } else { y };
+        for (i, line) in status_lines.into_iter().enumerate() {
+            body.text_left(
+                Rect::new(x0, status_y + i as i32 * 13, inner_w, 12),
+                line,
+                status_ink,
+            );
         }
-        if !status_lines.is_empty() {
-            y += 6;
+        if !bad {
+            y += status_h;
         }
         if !self.build.is_empty() {
             body.text_left(
