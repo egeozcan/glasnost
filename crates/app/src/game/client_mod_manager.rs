@@ -68,6 +68,7 @@ impl Client {
         let Some(editor) = &mut self.editor else {
             return;
         };
+        let was_valid = editor.preview.is_ok();
         editor.preview = editor.draft.resolve();
         editor.error = None;
         let next = match (at, editor.draft.entries.len()) {
@@ -76,10 +77,10 @@ impl Client {
             (None, MAX_MODS) => Action::Toggle(0),
             (None, _) => Action::Add,
         };
-        // Keep the keyboard on the same mod after a move. A new combination
-        // error takes priority over scrolling to the last row.
+        // Show a new combination error once. Further edits to an invalid
+        // draft keep the current row on screen while the player repairs it.
         self.menu_focus.at = Some(MenuHit::Manage(next));
-        editor.reveal = next.in_list() && editor.preview.is_ok();
+        editor.reveal = next.in_list() && (!was_valid || editor.preview.is_ok());
         if !editor.reveal {
             self.screen_scroll = 0;
         }

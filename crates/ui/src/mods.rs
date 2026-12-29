@@ -402,7 +402,11 @@ impl Manager<'_> {
             Vec::new()
         };
         let bottom = footer - GAP - warnings.len() as i32 * LINE;
-        let start = top + BUTTON + 2 * GAP;
+        // On short screens share one toolbar so that even a landscape
+        // phone with large insets can reveal a full row of touch targets.
+        let toolbar = BUTTON + 2 * GAP;
+        let compact = bottom - top - toolbar < 2 * BUTTON;
+        let start = if compact { top } else { top + toolbar };
         let viewport = Rect::new(panel.x + 1, start, w - 2, (bottom - start).max(1));
         let mut c = Controls {
             targets: Targets::new(),
@@ -412,24 +416,29 @@ impl Manager<'_> {
         };
 
         let half = ((inner - GAP) / 2).min(186);
-        let left = |y| Rect::new(x, y, half, BUTTON);
-        let right = |y| Rect::new(x + inner - half, y, half, BUTTON);
+        let pair = |x, y, span: i32| {
+            let width = ((span - GAP) / 2).min(half);
+            [
+                Rect::new(x, y, width, BUTTON),
+                Rect::new(x + span - width, y, width, BUTTON),
+            ]
+        };
+        let ([add, off], [cancel, apply]) = if compact {
+            let span = (inner - GAP) / 2;
+            (pair(x, footer, span), pair(x + inner - span, footer, span))
+        } else {
+            (pair(x, top + GAP, inner), pair(x, footer, inner))
+        };
         let active = self.items.iter().filter(|m| m.enabled).count();
+        c.button(&mut d, add, Action::Add, "Add ZIP", count < self.capacity);
         c.button(
             &mut d,
-            left(top + GAP),
-            Action::Add,
-            "Add ZIP",
-            count < self.capacity,
-        );
-        c.button(
-            &mut d,
-            right(top + GAP),
+            off,
             Action::AllOff,
-            "Turn all off",
+            if compact { "All off" } else { "Turn all off" },
             active > 0,
         );
-        if wide {
+        if wide && !compact {
             d.text_centred_med(
                 Rect::new(x + half, top + GAP, inner - 2 * half, BUTTON),
                 &format!("{active} enabled"),
@@ -529,14 +538,8 @@ impl Manager<'_> {
                 colour::ACCENT,
             );
         }
-        c.button(&mut d, left(footer), Action::Cancel, "Cancel", true);
-        c.button(
-            &mut d,
-            right(footer),
-            Action::Apply,
-            "Apply",
-            self.preview.is_ok(),
-        );
+        c.button(&mut d, cancel, Action::Cancel, "Cancel", true);
+        c.button(&mut d, apply, Action::Apply, "Apply", self.preview.is_ok());
         (d, c.targets, metrics, scroll)
     }
 }
@@ -727,8 +730,18 @@ mod tests {
     fn controls_stay_clear_of_sticky_bars_and_invisible_labels_never_accept_clicks() {
         let names = vec!["One".into(), "Two".into(), "Three".into()];
         let m = manager(&names);
-        for size in [(320, 240), (320, 480), (480, 250), (720, 400), (960, 600)] {
+        for size in [
+            (320, 195),
+            (320, 240),
+            (320, 480),
+            (480, 208),
+            (480, 250),
+            (720, 210),
+            (720, 400),
+            (960, 600),
+        ] {
             let (_, initial, metrics, _) = m.view(size, inset(), None, 0, None);
+            assert!(metrics.viewport.h >= BUTTON);
             let safe = Rect::new(12, 21, size.0 - 24, size.1 - 53);
             assert!(initial.rect_of(&MenuHit::Manage(Action::Up(0))).is_none());
             assert!(initial.rect_of(&MenuHit::Manage(Action::Down(2))).is_none());

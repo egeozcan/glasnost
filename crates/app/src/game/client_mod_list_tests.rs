@@ -332,6 +332,13 @@ fn gameplay_uses_load_order_and_separate_memory_across_packages() {
     assert_ne!(hashes[0], hashes[1]);
 }
 
+const INSET: SafeArea = SafeArea {
+    top: 21,
+    bottom: 32,
+    left: 12,
+    right: 12,
+};
+
 fn full(c: &mut Client) {
     let mut list = ModLibrary::default();
     for i in 0..8 {
@@ -339,17 +346,64 @@ fn full(c: &mut Client) {
             .unwrap();
     }
     c.resize((320, 480));
-    c.set_insets(
-        SafeArea {
-            top: 21,
-            bottom: 32,
-            left: 12,
-            right: 12,
-        },
-        0,
-    );
+    c.set_insets(INSET, 0);
     c.open_mod_manager(list);
     let _ = c.frame();
+}
+
+#[test]
+fn keyboard_and_pointer_can_edit_the_list_in_short_landscape_windows() {
+    use access_tests::key;
+    for (size, safe) in [((480, 208), INSET), ((360, 165), SafeArea::ZERO)] {
+        let mut c = base();
+        c.resize(size);
+        c.set_insets(safe, 0);
+        c.open_mod_manager(ModLibrary::single(money("West", 12000)));
+        let _ = c.frame();
+        for action in [Action::Add, Action::AllOff, Action::Toggle(0)] {
+            key(&mut c, Key::Tab);
+            assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(action)));
+            let rect = c.menu_targets.rect_of(&c.menu_focus.at.unwrap()).unwrap();
+            assert_eq!(rect.h, 44);
+            assert!(rect.y >= safe.top && rect.bottom() <= size.1 - safe.bottom);
+        }
+        key(&mut c, Key::Enter);
+        assert!(!c.editor.as_ref().unwrap().draft.entries[0].enabled);
+        click(&mut c, Action::Toggle(0));
+        assert!(c.editor.as_ref().unwrap().draft.entries[0].enabled);
+        click(&mut c, Action::Remove(0));
+        assert!(c.editor.as_ref().unwrap().draft.entries.is_empty());
+    }
+}
+
+#[test]
+fn moving_or_removing_a_row_keeps_focus_visible_while_over_the_script_limit() {
+    use access_tests::key;
+    let mut list = ModLibrary::default();
+    for i in 0..7 {
+        list.add(scripts(&format!("Entry {i}"), "memory.n = 1", 1))
+            .unwrap();
+    }
+    let mut c = base();
+    c.resize((320, 480));
+    c.set_insets(INSET, 0);
+    c.open_mod_manager(list);
+    let _ = c.frame();
+    for action in [Action::Up(6), Action::Remove(5)] {
+        let at = MenuHit::Manage(action);
+        for _ in 0..c.menu_targets.stops.len() {
+            key(&mut c, Key::Tab);
+            if c.menu_focus.at == Some(at) {
+                break;
+            }
+        }
+        assert_eq!(c.menu_focus.at, Some(at));
+        key(&mut c, Key::Enter);
+        let toggled = MenuHit::Manage(Action::Toggle(5));
+        assert!(c.editor.as_ref().unwrap().preview.is_err());
+        assert_eq!(c.menu_focus.at, Some(toggled));
+        assert_eq!(c.menu_targets.rect_of(&toggled).unwrap().h, 44);
+    }
 }
 
 #[test]
