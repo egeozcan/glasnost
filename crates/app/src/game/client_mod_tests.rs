@@ -1030,6 +1030,7 @@ fn gameplay_only_mod_starts_afresh_without_a_lua_seat_and_removes_cleanly() {
     finish(&mut c);
     assert!(c.frame().0.texts().join(" ").contains("Gameplay Lua"));
     assert!(c.status.contains("automatically"), "{}", c.status);
+    assert!(c.status.contains("Deathmatch off"), "{}", c.status);
     let scripts = c.active_mod().unwrap().scripts.clone();
     for _ in 0..2 {
         c.menu_press(MenuHit::Skirmish);

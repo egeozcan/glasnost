@@ -86,10 +86,11 @@ pub(super) fn ready(install: &Install, package: Option<&ModPackage>) -> String {
     let Some(m) = package else {
         return format!("Install ready: {}.", install.summary);
     };
-    let mut hint = String::from("Ready for Skirmish.");
-    if !m.scripts.is_empty() {
-        hint.push_str(" Gameplay Lua runs automatically in local matches.");
-    }
+    let mut hint = if m.scripts.is_empty() {
+        String::from("Ready for Skirmish.")
+    } else {
+        String::from("Gameplay Lua runs automatically in local Skirmish with Deathmatch off.")
+    };
     if m.ai.is_some() {
         hint.push_str(" Choose Lua for the mod opponent.");
     }

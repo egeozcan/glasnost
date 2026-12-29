@@ -187,17 +187,16 @@ impl Game {
         {
             return false;
         }
-        // The program and preview are shared, but each Lua seat has its
-        // own difficulty and memory. Check the roster even when no Lua
-        // seat was saved. The recorded setup might still request one.
+        // Gameplay programs run with any opponent. The entire roster must
+        // agree with what Seat::start would create from the replay. Retain
+        // the legacy format's check of just the Lua players otherwise.
         let expected = active_ai_seats(&self.world, &self.replay.setup)
-            .filter(|(_, choice)| choice.script == crate::lua::ID);
-        let saved = self
-            .seats
-            .iter()
-            .filter(|s| s.choice().script == crate::lua::ID)
-            .map(|s| (s.house(), s.choice()));
-        expected.eq(saved)
+            .map(|(house, choice)| (house, crate::scripts::known(choice)));
+        let saved = self.seats.iter().map(|s| (s.house(), s.choice()));
+        let relevant = |(_, choice): &(HouseId, AiSeat)| {
+            self.gameplay.is_some() || choice.script == crate::lua::ID
+        };
+        expected.filter(relevant).eq(saved.filter(relevant))
     }
 
     fn check_local(&self) -> Result<(), SaveError> {
@@ -1327,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gameplay_save_cannot_gain_a_lua_seat_from_its_recorded_setup() {
+    fn a_gameplay_save_must_match_every_opponent_in_the_recorded_setup() {
         let mut g = Game::new(
             fixture::rules(),
             &fixture::map(),
@@ -1349,10 +1348,18 @@ mod tests {
             )
         };
         assert!(load(&g).is_ok());
+        // Unknown strategies fall back to the default on initial setup.
         g.replay.setup.ai = vec![AiSeat {
-            script: crate::lua::ID,
+            script: u8::MAX,
             ..AiSeat::DEFAULT
         }];
+        assert!(load(&g).is_ok());
+        for id in [crate::lua::ID, crate::siege::ID] {
+            g.replay.setup.ai[0].script = id;
+            assert!(load(&g).is_err(), "opponent {id}");
+        }
+        g.replay.setup.ai.clear();
+        g.seats.pop();
         assert!(load(&g).is_err());
     }
 
