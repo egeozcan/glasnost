@@ -65,10 +65,10 @@ page.on("filechooser", () => choosers++);
 page.setDefaultTimeout(30_000);
 const frames = () =>
   page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
-async function shot(name) {
+async function shot(name, timeout) {
   if (!values.out) return;
   fs.mkdirSync(values.out, { recursive: true });
-  await page.screenshot({ path: path.join(values.out, name + ".png") });
+  await page.screenshot({ path: path.join(values.out, name + ".png"), timeout });
 }
 async function waitMod(state) {
   await page.waitForFunction((s) => document.body.dataset.glasnostMod === s, state);
@@ -120,6 +120,10 @@ async function play(name, preview) {
   await shot(name);
   await leave();
   await waitMod("active");
+  // On SwiftShader the menu probe can be ready long before Chromium
+  // finishes drawing the queued match frames. Allow the capture to catch
+  // up after either map, keeping the 30-second limit on game interactions.
+  await shot(preview ? "returned-generated" : "returned", 120_000);
   return map;
 }
 
@@ -194,7 +198,6 @@ try {
   }
   await shot("setup");
   const map = await play("play");
-  await shot("returned");
   if (!duel) {
     await click(480, 272);
     await click(735, 111);
@@ -226,7 +229,7 @@ try {
   assert.deepEqual(errors, []);
   console.log("Loaded, played, removed and played the base game.");
 } catch (e) {
-  await shot("failure");
+  await shot("failure").catch((error) => console.error("Could not capture failure", error));
   console.error("Last state", await page.evaluate(() => ({ ...document.body.dataset })), errors);
   throw e;
 } finally {
