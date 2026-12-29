@@ -20,7 +20,7 @@
 //! client can tell its path through the relay from a direct one (N7). This
 //! is our own protocol.
 
-use glasnost_ui::setup::{Problem, Setup, SlotKind};
+use glasnost_ui::setup::{Problem, Setup, SetupRules, SlotKind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +63,22 @@ pub struct Offered {
     pub credits: (i32, i32),
     /// The unit-count slider's smallest and largest value.
     pub units: (i32, i32),
+    /// Imported starting credits, which can fall outside the slider.
+    pub default_credits: i32,
+    /// Imported starting unit count, also independent of the slider.
+    pub default_units: i32,
+}
+
+impl From<&SetupRules> for Offered {
+    fn from(rules: &SetupRules) -> Self {
+        Self {
+            countries: rules.countries.len().min(255) as u8,
+            credits: (rules.money_range.0, rules.money_range.1),
+            units: rules.units_range,
+            default_credits: rules.money,
+            default_units: rules.units,
+        }
+    }
 }
 
 /// A change to the room's setup.

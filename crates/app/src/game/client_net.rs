@@ -666,11 +666,7 @@ impl Client {
                     name: self.netform.name.trim().to_owned(),
                     build: self.build.clone(),
                     rules_hash: install.rules_hash.clone(),
-                    offered: Offered {
-                        countries: rules.countries.len().min(255) as u8,
-                        credits: (rules.money_range.0, rules.money_range.1),
-                        units: rules.units_range,
-                    },
+                    offered: Offered::from(rules),
                     map: shared
                         .as_ref()
                         .and_then(|s| s.initial_map())
@@ -1107,10 +1103,10 @@ impl Client {
                 if !net.sharing.matches(&net.intent, v.content, Some(&v.code))
                     || (v.content.is_some()
                         && (v.build != self.build
-                            || self
-                                .install
-                                .as_ref()
-                                .is_none_or(|i| net.sharing.hash(i) != v.rules_hash)))
+                            || self.install.as_ref().is_none_or(|i| {
+                                net.sharing.hash(i) != v.rules_hash
+                                    || Offered::from(net.sharing.rules(i)) != v.offered
+                            })))
                 {
                     return self
                         .content_error("The room content differs from the accepted offer.".into());

@@ -6757,6 +6757,8 @@ pub(super) mod idle_loop_tests {
                 countries: 2,
                 credits: (1000, 5000),
                 units: (1, 9),
+                default_credits: 2000,
+                default_units: 3,
             },
             map: MapChoice {
                 hash: "map-synthetic".into(),

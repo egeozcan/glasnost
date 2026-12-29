@@ -52,7 +52,7 @@ The relay is the native server players meet through: they make or join a room by
 
 **Messages.** One WebSocket binary message is one of our messages, told apart by its magic. Lobby messages (`lobby::wire`) have a 3-byte header (`GL` and `WIRE_VERSION`, shared with the lockstep wire) and a postcard body; lockstep messages are N1's (`GN`). A client sends `ToRelay`:
 
-- `Create { offer, name, build, rules_hash, offered, map, setup }`: a new room with the host's build, rules hash, the values its sliders offer (`Offered`: countries, credit and unit ranges), its map (`MapChoice`: hash, label, start positions) and its setup (the setup screen's `Setup`).
+- `Create { offer, name, build, rules_hash, offered, map, setup }`: a new room with the host's build, rules hash, the allowed countries, credit and unit ranges and imported defaults (`Offered`), its map (`MapChoice`: hash, label, start positions) and its setup (the setup screen's `Setup`). A default outside a slider survives unrelated edits. Once the host changes that setting, the relay accepts only values within the slider range. Clients in shared rooms compare the offered limits and defaults with the resolved rules.
 - `Peek { code }`: the room's `RoomInfo` (optional offer, build, rules hash, map, persons, open rows, playing), before joining.
 - `Join { content, code, name, build, rules_hash, map_hash }`, `Leave`.
 - `Fetch { code, id, offset, resume }` and `Supply { to, chunk }` carry the shared files described below.

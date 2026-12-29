@@ -27,6 +27,8 @@ fn offered() -> Offered {
         countries: 3,
         credits: (1000, 5000),
         units: (1, 9),
+        default_credits: 2000,
+        default_units: 3,
     }
 }
 
@@ -101,6 +103,42 @@ fn create_and_join_take_the_persons_rows_in_order() {
     assert_eq!(v.host, HOST);
     let rows: Vec<(u8, &str)> = v.members.iter().map(|m| (m.row, m.name.as_str())).collect();
     assert_eq!(rows, [(0, "Host"), (1, "Bea"), (3, "Cy")]);
+}
+
+// spec: S-0412 claim 1 and Import mapping. A default is not an
+// additional slider position, nor does it extend the range between them.
+#[test]
+fn edits_cannot_reintroduce_an_inherited_default_outside_a_slider() {
+    let mut msg = create();
+    let ToRelay::Create { setup, offered, .. } = &mut msg else {
+        unreachable!()
+    };
+    offered.default_credits = 7000;
+    offered.default_units = 0;
+    setup.credits = 7000;
+    setup.units = 0;
+    let mut room = Room::create("CODE0000".into(), HOST, &msg).unwrap();
+    let edit = |credits, units| Edit::Game {
+        credits,
+        units,
+        speed: 4,
+        flags: [false; 5],
+        fixes: false,
+    };
+    assert_eq!(
+        room.edit(HOST, &edit(6000, 0)),
+        Err(Refusal::Bad(Value::Credits))
+    );
+    room.edit(HOST, &edit(7000, 1)).unwrap();
+    assert_eq!(
+        room.edit(HOST, &edit(7000, 0)),
+        Err(Refusal::Bad(Value::Units))
+    );
+    room.edit(HOST, &edit(5000, 1)).unwrap();
+    assert_eq!(
+        room.edit(HOST, &edit(7000, 1)),
+        Err(Refusal::Bad(Value::Credits))
+    );
 }
 
 #[test]

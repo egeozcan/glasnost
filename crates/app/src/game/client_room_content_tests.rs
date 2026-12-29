@@ -301,6 +301,48 @@ fn correcting_the_install_after_a_cold_reconnect_keeps_the_ticket_and_zip() {
     agree(&mut a, &mut b, &clock, after);
 }
 
+// spec: S-0412. An unrelated mod can inherit a valid starting value
+// outside the slider. Keep that value until the host edits the slider.
+#[test]
+fn a_shared_room_preserves_inherited_defaults_outside_the_sliders() {
+    let (_rt, relay) = relay(330);
+    let clock = Clock::new();
+    let mut a = player(&relay, "Ann", None);
+    a.mount(files_with_rules(&format!(
+        "{BASE}UnitCount=0\nMinUnitCount=1\nMoney=12000\nMaxMoney=10000\n"
+    )));
+    a.startup_mod = Some(Arc::new(ModPackage::parse(&example()).unwrap()));
+    finish(&mut a);
+    let rules = &a.install.as_ref().unwrap().setup;
+    assert_eq!((rules.money, rules.units), (12000, 0));
+    assert_eq!((rules.money_range.1, rules.units_range.0), (10000, 1));
+    press_menu(&mut a, MenuHit::Multiplayer);
+    press_net(&mut a, NetHit::Host);
+    press_net(&mut a, NetHit::Share { layout: false });
+    pump(&clock, &mut [&mut a], "inherited defaults", |c| {
+        assert!(c[0].networked(), "{:?}", c[0].net_status);
+        c[0].room().is_some()
+    });
+    let view = a.room().unwrap();
+    assert_eq!((view.setup.credits, view.setup.units), (12000, 0));
+    assert_eq!((view.offered.credits.1, view.offered.units.0), (10000, 1));
+    let fixes = view.setup.fixes;
+    a.room_press(SetupHit::Fixes);
+    pump(&clock, &mut [&mut a], "unrelated edit", |c| {
+        c[0].room().unwrap().setup.fixes != fixes
+    });
+    let s = &a.room().unwrap().setup;
+    assert_eq!((s.credits, s.units), (12000, 0));
+    a.room_press(SetupHit::Units(1));
+    pump(&clock, &mut [&mut a], "unit slider", |c| {
+        c[0].room().unwrap().setup.units == 1
+    });
+    a.room_press(SetupHit::Credits(-1));
+    pump(&clock, &mut [&mut a], "money slider", |c| {
+        c[0].room().unwrap().setup.credits == 10000
+    });
+}
+
 #[test]
 fn decline_cancel_leave_and_host_succession_do_not_replace_local_content() {
     let (_rt, relay) = relay(311);

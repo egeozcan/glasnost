@@ -226,11 +226,7 @@ fn ready_room(persons: &[&str]) -> (Room, MemberId) {
         name: persons[0].into(),
         build: BUILD.into(),
         rules_hash: rules_hash.clone(),
-        offered: Offered {
-            countries: rules.countries.len() as u8,
-            credits: (rules.money_range.0, rules.money_range.1),
-            units: rules.units_range,
-        },
+        offered: Offered::from(&rules),
         map: MapChoice {
             hash: MAP_HASH.into(),
             label: "synthetic-8".into(),

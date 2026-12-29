@@ -456,6 +456,7 @@ fn staged_game(reconnect: bool) -> (Client, Shared, glasnost_net::lobby::RoomVie
     v.content = Some(o.id);
     v.rules_hash.clone_from(rules_hash);
     let i = c.install.as_ref().unwrap();
+    v.offered = Offered::from(&i.setup);
     v.map.hash.clone_from(&i.map_hashes[0]);
     v.map.starts = i.maps[0].1.starts;
     b.content = v.content;
@@ -469,6 +470,16 @@ fn staged_game(reconnect: bool) -> (Client, Shared, glasnost_net::lobby::RoomVie
     b.names.truncate(2);
     b.rows.truncate(2);
     (c, w, v, b)
+}
+
+#[test]
+fn a_shared_room_cannot_substitute_other_setup_defaults() {
+    let (mut c, w, mut view, _) = staged_game(false);
+    view.offered.default_units += 1;
+    tell(&w, &FromRelay::Room(view));
+    c.update(300);
+    failed(&c);
+    assert!(c.net_status.0.contains("differs"));
 }
 
 #[test]

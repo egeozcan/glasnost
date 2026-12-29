@@ -308,12 +308,16 @@ impl Room {
 
     fn check_game(&self, credits: i32, units: i32, speed: u8) -> Result<(), Refusal> {
         let (lo, hi) = self.offered.credits;
-        // spec: S-0412 claim 1 (the credits and unit-count settings come from the lobby's sliders; their ranges from the rules, Import mapping)
-        if !(lo..=hi).contains(&credits) {
+        // spec: S-0412 claim 1 and Import mapping. A pack may start
+        // outside a slider. Unrelated edits repeat that value. Once the
+        // host changes it, only the slider's range is available.
+        let inherited = credits == self.setup.credits && credits == self.offered.default_credits;
+        if !inherited && !(lo..=hi).contains(&credits) {
             return Err(Refusal::Bad(Value::Credits));
         }
         let (lo, hi) = self.offered.units;
-        if !(lo..=hi).contains(&units) {
+        let inherited = units == self.setup.units && units == self.offered.default_units;
+        if !inherited && !(lo..=hi).contains(&units) {
             return Err(Refusal::Bad(Value::Units));
         }
         if speed >= SPEEDS {
