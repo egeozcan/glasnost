@@ -196,11 +196,25 @@ fn a_new_guest_plays_the_generated_layout_with_mod_ai_and_gameplay_then_serves_a
     pump(&clock, &mut [&mut a, &mut b], "computer", |c| {
         c[1].room().unwrap().setup.slots[2].kind == SlotKind::Ai
     });
-    a.room_press(SetupHit::Script(2, -1));
+    // On a phone the script selector starts below the visible controls.
+    // Reach it by keyboard, then actually use the selected Lua opponent.
+    let original = a.size;
+    a.resize((360, 600));
+    let _ = a.frame();
+    let script = SetupHit::Script(2, 1);
+    assert!(a.setup_targets.rect_of(&script).is_none());
+    assert!(a.setup_focus.set(&a.setup_targets, &SetupHit::Start(2, 1)));
+    access_tests::key(&mut a, Key::Tab);
+    assert_eq!(a.setup_focus.target(&a.setup_targets), Some(script));
+    let rect = a.setup_focus.rect(&a.setup_targets).unwrap();
+    assert_eq!(rect.intersect(&a.scroll_metrics.viewport), rect);
+    access_tests::key(&mut a, Key::Left);
     pump(&clock, &mut [&mut a, &mut b], "Lua", |c| {
         c.iter()
             .all(|p| p.room().unwrap().setup.slots[2].ai.script == glasnost_ai::lua::ID)
     });
+    assert!(a.frame().0.texts().contains(&"Mod Lua"));
+    a.resize(original);
     for c in [&mut a, &mut b] {
         let text = c.frame().0.texts().join(" ");
         assert!(

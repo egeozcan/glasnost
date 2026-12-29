@@ -2797,11 +2797,7 @@ impl Client {
                     n.typing = false;
                 }
                 let hit = self.setup_focus.nav(&self.setup_targets, nav);
-                self.scroll_focus_into_view(
-                    self.setup_focus
-                        .target(&self.setup_targets)
-                        .and_then(|h| self.setup_targets.rect_of(&h)),
-                );
+                self.scroll_focus_into_view(self.setup_focus.rect(&self.setup_targets));
                 if let Some(hit) = hit {
                     self.room_press(hit);
                 }
