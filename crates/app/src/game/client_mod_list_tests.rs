@@ -359,7 +359,15 @@ fn keyboard_and_pointer_can_edit_the_list_in_short_landscape_windows() {
         let mut c = base();
         c.resize(size);
         c.set_insets(safe, 0);
-        c.open_mod_manager(ModLibrary::single(money("West", 12000)));
+        stage(&mut c, money("West", 12000));
+        apply(&mut c);
+        let _ = c.frame();
+        let entry = c.menu_targets.rect_of(&MenuHit::Mod).unwrap();
+        assert!(entry.h >= 44 && entry.w >= 44, "{size:?} {entry:?}");
+        let at = c.ui_scale().rect(entry).centre();
+        c.touch(touch::Phase::Start, 1, at, 10, Modifiers::default());
+        c.touch(touch::Phase::End, 1, at, 30, Modifiers::default());
+        assert!(c.editor.is_some());
         let _ = c.frame();
         for action in [Action::Add, Action::AllOff, Action::Toggle(0)] {
             key(&mut c, Key::Tab);
