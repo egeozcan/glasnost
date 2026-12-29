@@ -353,6 +353,36 @@ fn full(c: &mut Client) {
 }
 
 #[test]
+fn a_press_held_across_the_folder_load_cannot_quit_the_game() {
+    for touch in [false, true] {
+        let mut c = Client::new();
+        c.resize((480, 208));
+        c.mount(files());
+        let job = c.job.take().unwrap();
+        complete(&mut c, job);
+        let _ = c.frame();
+        assert!(c.busy());
+        let at = Point::new(356, 123);
+        assert_eq!(c.menu_targets.hit(at), Some(MenuHit::Settings));
+        let m = Modifiers::default();
+        if touch {
+            c.touch(touch::Phase::Start, 1, at, 10, m);
+        } else {
+            c.pointer_down(Button::Left, at);
+        }
+        finish(&mut c);
+        let _ = c.frame();
+        assert_eq!(c.menu_targets.hit(at), Some(MenuHit::Quit));
+        if touch {
+            c.touch(touch::Phase::End, 1, at, 30, m);
+        } else {
+            c.pointer_up(Button::Left, at, m);
+        }
+        assert!(!c.quit && c.idle_menu(), "touch={touch}");
+    }
+}
+
+#[test]
 fn keyboard_and_pointer_can_edit_the_list_in_short_landscape_windows() {
     use access_tests::key;
     for (size, safe) in [((480, 208), INSET), ((360, 165), SafeArea::ZERO)] {

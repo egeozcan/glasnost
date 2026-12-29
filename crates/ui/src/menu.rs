@@ -63,21 +63,24 @@ impl ModMenu<'_> {
         let Self::Active { name, summary } = self else {
             return top;
         };
-        let w = (area.w - 16).clamp(1, 352);
-        let r = Rect::new(area.x + (area.w - w) / 2, top, w, 26 + 2 * pad);
+        let w = (area.w - 8).clamp(1, 352);
+        let title = format!("Active  /  {name}");
+        // Try shorter separators first. On a particularly narrow screen
+        // give the badge another line instead of dropping a content kind.
+        let compact = (font::text_width(summary) > w - 8).then(|| summary.replace(" / ", ", "));
+        let title = font::lines_small(&title, w - 4);
+        let kinds = font::lines_small(compact.as_deref().unwrap_or(summary), w - 4);
+        let height = 13 * (title.len() + kinds.len()) as i32 + 2 * pad;
+        let r = Rect::new(area.x + (area.w - w) / 2, top, w, height);
         d.fill(r, colour::PANEL);
         d.fill(Rect::new(r.x, top, 2, r.h), colour::GOOD);
-        let title = font::fit(&format!("Active  /  {name}"), w - 8);
-        d.text_centred(Rect::new(r.x, top + pad, w, 13), &title, colour::GOOD);
-        // Keep the last content kind visible alongside the other five on
-        // narrow phones. The shorter separator also fits the side insets.
-        let compact = (font::text_width(summary) > w - 8).then(|| summary.replace(" / ", ", "));
-        let summary = compact.as_deref().unwrap_or(summary);
-        d.text_centred(
-            Rect::new(r.x, top + pad + 13, w, 13),
-            &font::fit(summary, w - 8),
-            colour::TEXT,
-        );
+        let mut y = top + pad;
+        for (lines, ink) in [(title, colour::GOOD), (kinds, colour::TEXT)] {
+            for line in lines {
+                d.text_centred(Rect::new(r.x, y, w, 13), line, ink);
+                y += 13;
+            }
+        }
         r.bottom()
     }
 }
@@ -407,21 +410,23 @@ mod tests {
 
     #[test]
     fn all_active_content_kinds_fit_the_badge_on_an_inset_phone() {
-        let safe = SafeArea {
-            left: 12,
-            right: 12,
-            top: 21,
-            bottom: 32,
-        };
-        let summary = "Rules / Gameplay Lua / Lua AI / Maps / Generators / Art";
-        let package = ModMenu::Active {
-            name: "2 mods",
-            summary,
-        };
-        let (draw, _) = view_safe((320, 480), safe, "", true, true, None, package);
-        let copy = draw.texts().join(" ");
-        for part in summary.split(" / ") {
-            assert!(copy.contains(part), "{part} missing in {copy}");
+        for side in [12, 24, 40] {
+            let safe = SafeArea {
+                left: side,
+                right: side,
+                top: 21,
+                bottom: 32,
+            };
+            let summary = "Rules / Gameplay Lua / Lua AI / Maps / Generators / Art";
+            let package = ModMenu::Active {
+                name: "2 mods",
+                summary,
+            };
+            let (draw, _) = view_safe((320, 480), safe, "", true, true, None, package);
+            let copy = draw.texts().join(" ");
+            for part in summary.split(" / ") {
+                assert!(copy.contains(part), "{part} missing in {copy}");
+            }
         }
     }
 

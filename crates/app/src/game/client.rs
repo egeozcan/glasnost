@@ -1259,6 +1259,13 @@ impl Client {
             }
             self.mod_ticket = None;
         }
+        // A folder result can change the grid, even putting Quit where
+        // Settings was. Drop the gesture and its targets before redrawing.
+        if self.shell.screen == Screen::Menu
+            && matches!(d, Done::Prepared(..) | Done::Mounted(Err(_)))
+        {
+            self.reset_mod_controls();
+        }
         // A generation completion can be stale. Let its ticket decide
         // whether it finishes the current job.
         if !matches!(d, Done::Generated(_)) {
