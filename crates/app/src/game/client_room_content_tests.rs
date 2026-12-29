@@ -14,9 +14,10 @@ fn player(relay: &Relay, name: &str, package: Option<&[u8]>) -> Client {
     c.direct = None;
     c.cpu_map = false;
     c.resize((960, 600));
-    // spec: S-0009, S-0412. A base vehicle keeps every seat in play.
+    // spec: S-0009, S-0412, S-0701. A base vehicle keeps every seat in play.
+    // The base sound table has a known cue that can be checked after a join.
     c.mount(files_with_rules(
-        "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nOwner=East,West\nStrength=50\nCost=100\n[MultiplayerDialogSettings]\nBases=yes\n",
+        "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nOwner=East,West\nStrength=50\nCost=100\n[AudioVisual]\nSellSound=TestChime\n[MultiplayerDialogSettings]\nBases=yes\n",
     ));
     c.startup_mod = package.map(|z| Arc::new(ModPackage::parse(z).unwrap()));
     finish(&mut c);
@@ -380,4 +381,36 @@ fn map_arrows_step_past_a_duplicate_layout_in_both_directions() {
             c[0].room().unwrap().map.label == map
         });
     }
+}
+
+/// spec: S-0701, S-0408. A rules-free ZIP uses the base sound table even
+/// when the guest's local custom rules normally build a map-specific one.
+#[test]
+fn a_guest_with_custom_local_rules_hears_the_shared_games_base_sounds() {
+    let (_rt, relay) = relay(314);
+    let clock = Clock::new();
+    let z = zip(&[
+        ("mod.json", br#"{"schema":1,"name":"Dawn","ai":"bot.lua"}"#),
+        ("bot.lua", b"order.stop({})"),
+    ]);
+    let mut a = player(&relay, "Ann", Some(&z));
+    let mut b = player(&relay, "Bea", Some(&example()));
+    assert_eq!(
+        a.install.as_ref().unwrap().names.sell.as_deref(),
+        Some("TestChime")
+    );
+    assert!(b.install.as_ref().unwrap().names.sell.is_none());
+    host(&mut a, &clock, false);
+    ask(&mut a, &mut b, &clock);
+    accept(&mut a, &mut b, &clock);
+    begin(&mut a, &mut b, &clock);
+    for c in [&a, &b] {
+        assert_eq!(
+            c.audio.as_ref().unwrap().names().sell.as_deref(),
+            Some("TestChime")
+        );
+    }
+    b.session_event(SessionEvent::Leave);
+    assert!(b.install.as_ref().unwrap().names.sell.is_none());
+    assert_eq!(b.active_mod().unwrap().name(), "High Water");
 }

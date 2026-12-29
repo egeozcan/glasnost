@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use glasnost_audio::names::SoundNames;
 use glasnost_net::lobby::content::{CHUNK_BYTES, Chunk, ContentId, Offer, Scripts, WINDOW_BYTES};
 use glasnost_net::lobby::{MapChoice, MemberId, RoomInfo, ToRelay};
 use glasnost_ui::netmenu::{
@@ -178,6 +179,7 @@ struct Window {
 struct Rules {
     setup: SetupRules,
     blind: SetupRules,
+    names: SoundNames,
     hash: String,
 }
 
@@ -303,6 +305,11 @@ impl Sharing {
 }
 
 impl Net {
+    // spec: S-0701, S-0408 (the base sound names when this room has no rule overrides)
+    pub(in crate::game::client) fn room_sound_names(&self) -> Option<&SoundNames> {
+        self.sharing.rules.as_ref().map(|r| &r.names)
+    }
+
     /// At most one four-message window per 40 ms, across all guests. Leave
     /// space in the hub's rate limit for frames and other room messages.
     pub(super) fn pump_content(&mut self, now: u64) -> Result<(), String> {
@@ -650,6 +657,7 @@ impl Client {
                 n.sharing.rules = Some(Box::new(Rules {
                     setup: i.setup,
                     blind,
+                    names: i.names,
                     hash: i.rules_hash,
                 }));
                 n.refresh(code, s, self.clock.max(0) as u64);
@@ -658,7 +666,7 @@ impl Client {
         }
     }
 
-    pub(in crate::game::client) fn install_room_scripts(
+    pub(in crate::game::client) fn prepare_room_game(
         &self,
         s: &mut crate::game::session::Session,
     ) -> Result<(), String> {
@@ -672,6 +680,8 @@ impl Client {
         if s.map_id != b.map.hash || Some(shared.offer.id) != b.content {
             return Err(CHANGED.into());
         }
+        b.check_setup(&s.play.game.replay().setup)
+            .map_err(|field| format!("The loaded game's {field} differs from the room."))?;
         if let Some(p) = &shared.package
             && (p.ai.is_some() || !p.scripts.is_empty())
         {

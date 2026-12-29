@@ -2,7 +2,7 @@
 //! There is no archive cache. A window is valid only on its original two
 //! connections, in the same room and phase. A fresh request acknowledges it.
 
-use super::{ConnId, Field, FromRelay, Hub, MAX_SLOTS, Refusal, RoomId, Ticket};
+use super::{ConnId, Entry, Field, FromRelay, Hub, MAX_SLOTS, Refusal, RoomId, Ticket};
 use crate::lobby::content::{Chunk, ContentId, Offer};
 
 #[derive(Clone, Debug)]
@@ -17,6 +17,19 @@ pub(super) struct Fetch {
 }
 
 const MISMATCH: Refusal = Refusal::Mismatch(Field::Content);
+const INTERRUPTED: &str = "shared content transfer interrupted";
+
+impl Fetch {
+    // A window stays with the same live peer even if a lower-numbered
+    // slot is readmitted while this guest is still downloading.
+    fn has_source(&self, entry: &Entry) -> bool {
+        match (&entry.game, self.slot) {
+            (None, None) => entry.room.host() == self.source,
+            (Some(game), Some(_)) => game.slot_of(self.source).is_some(),
+            _ => false,
+        }
+    }
+}
 
 impl Hub {
     /// Ordinary downloads are only for a lobby with an open seat. In a game,
@@ -66,7 +79,7 @@ impl Hub {
         resume: Option<(u8, Ticket)>,
     ) -> Result<(), Refusal> {
         let room = self.typed_room(code).ok_or(Refusal::NoRoom)?;
-        let (offer, source) = self.provider(room, resume)?;
+        let (offer, first_source) = self.provider(room, resume)?;
         if id != offer.id || offset >= offer.size() {
             return Err(MISMATCH);
         }
@@ -75,7 +88,7 @@ impl Hub {
             return Err(Refusal::InRoom);
         }
         let slot = resume.map(|r| r.0);
-        match &receiver.fetch {
+        let source = match &receiver.fetch {
             None if offset == 0 => {
                 let active = self
                     .conns
@@ -85,16 +98,25 @@ impl Hub {
                 if active.count() >= MAX_SLOTS - 1 {
                     return Err(Refusal::RoomFull);
                 }
+                first_source
             }
             Some(f)
                 if f.room == room
-                    && f.source == source
                     && f.id == id
                     && f.slot == slot
                     && f.next == offset
-                    && f.end == offset => {}
+                    && f.end == offset =>
+            {
+                if !f.has_source(&self.rooms[&room]) {
+                    // A disconnect is retryable. A content refusal would
+                    // tell a returning player to forget their valid ticket.
+                    self.close(now, to, INTERRUPTED);
+                    return Ok(());
+                }
+                f.source
+            }
             _ => return Err(MISMATCH),
-        }
+        };
         let end = offer.window_end(offset);
         self.conns.get_mut(&to).expect("receiver").fetch = Some(Fetch {
             room,
@@ -120,18 +142,17 @@ impl Hub {
             return;
         };
         let allowed = match (&entry.game, f.slot) {
-            (None, None) => entry.room.host() == source && entry.room.info().open > 0,
+            (None, None) => entry.room.info().open > 0,
             (Some(game), Some(slot)) => {
-                game.slot_of(source).is_some()
-                    && game.human(slot)
+                game.human(slot)
                     && game.conns[usize::from(slot)].is_none()
                     && !game.surrendered(slot)
                     && game.rejoin.as_ref().is_none_or(|r| r.slot != slot)
             }
             _ => false,
         };
-        if !allowed || !chunk.fits(&f.id, f.next, f.end) {
-            return self.close(now, to, "shared content transfer interrupted");
+        if !allowed || !f.has_source(entry) || !chunk.fits(&f.id, f.next, f.end) {
+            return self.close(now, to, INTERRUPTED);
         }
         f.next += chunk.bytes.len() as u32;
         f.progress = now;
@@ -151,8 +172,7 @@ impl Hub {
                 let Some(entry) = self.rooms.get(&f.room) else {
                     return Some(to);
                 };
-                let gone = self.conns.get(&f.source).and_then(|c| c.room) != Some(f.room)
-                    || entry.game.is_some() != f.slot.is_some();
+                let gone = !f.has_source(entry);
                 // Include gaps between windows. A receiver must not be able
                 // to retain a stream indefinitely by sending only pings.
                 let pending = entry.room.offer().is_some_and(|o| f.next < o.size());
@@ -160,7 +180,7 @@ impl Hub {
             })
             .collect();
         for to in expired {
-            self.close(now, to, "shared content transfer interrupted");
+            self.close(now, to, INTERRUPTED);
         }
     }
 }

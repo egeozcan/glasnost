@@ -1296,7 +1296,7 @@ impl Client {
                     // (the multiplayer screen says so): no game.
                     Ok(_) if net_start && self.net.is_none() => {}
                     Ok(mut s) => {
-                        if net_start && let Err(why) = self.install_room_scripts(&mut s) {
+                        if net_start && let Err(why) = self.prepare_room_game(&mut s) {
                             return self.content_error(why);
                         }
                         if !net_start && let Err(e) = self.install_local_scripts(&mut s) {
@@ -1406,6 +1406,7 @@ impl Client {
             s.loaded
                 .rule_sounds
                 .as_deref()
+                .or_else(|| self.net.as_ref().and_then(net::Net::room_sound_names))
                 .unwrap_or(&install.names)
                 .clone(),
         );

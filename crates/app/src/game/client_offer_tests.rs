@@ -6,11 +6,16 @@ use crate::game::mod_package::tests::zip;
 use glasnost_net::lobby::content::{CHUNK_BYTES, Chunk, Offer, Scripts};
 use glasnost_ui::netmenu::share::Stage;
 
-fn guest() -> (Client, Shared) {
+fn mounted_guest() -> Client {
     let mut c = scripted_client("B");
     c.mount(files());
     finish(&mut c);
     c.shell.screen = Screen::Multiplayer;
+    c
+}
+
+fn guest() -> (Client, Shared) {
+    let mut c = mounted_guest();
     c.browser_connect = Some(|_, _| Ok(scripted("guest")));
     c.net_menu(NetHit::JoinBrowser);
     c.update(0);
@@ -281,32 +286,105 @@ fn keyboard_reveals_offscreen_consent_controls_on_short_screens() {
     assert!(take_sent(&w).0.is_empty());
 }
 
-#[test]
-fn a_link_lost_while_loading_a_shared_map_cannot_commit_the_late_result() {
+fn staged_game(reconnect: bool) -> (Client, Shared, glasnost_net::lobby::RoomView, Begin) {
     let (o, z) = example();
-    let (mut c, w) = guest();
-    let before = c.status.clone();
-    consent(&mut c, &w, &o);
+    let mut b = begins(&["A", "B"], 5).remove(1);
+    let mut playing = ready_room(&["A", "B"]).0.info();
+    playing.offer = Some(o.clone());
+    playing.playing = true;
+    let (mut c, w) = if reconnect {
+        let mut c = mounted_guest();
+        let mut saved = rejoin_entry(1);
+        saved.content = Some(o.id);
+        saved.ticket = b.ticket;
+        c.settings.rejoin = Some(saved);
+        c.net_menu(NetHit::Reconnect);
+        let w = last_wire();
+        assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
+        tell(&w, &FromRelay::Info(playing.clone()));
+        c.update(100);
+        assert!(matches!(
+            take_sent(&w).0.as_slice(),
+            [ToRelay::Fetch {
+                resume: Some((1, _)),
+                ..
+            }]
+        ));
+        (c, w)
+    } else {
+        let (mut c, w) = guest();
+        consent(&mut c, &w, &o);
+        (c, w)
+    };
     tell(&w, &chunk(&o, z));
     c.update(200);
     run_start(&mut c);
     assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
-    preview(&w, &o);
+    if reconnect {
+        tell(&w, &FromRelay::Info(playing));
+    } else {
+        preview(&w, &o);
+    }
     c.update(250);
     let sent = take_sent(&w).0;
-    let [ToRelay::Join { rules_hash, .. }] = sent.as_slice() else {
-        panic!("no verified join")
+    let rules_hash = match sent.as_slice() {
+        [ToRelay::Join { rules_hash, .. }] if !reconnect => rules_hash,
+        [ToRelay::Rejoin { rules_hash, .. }] if reconnect => rules_hash,
+        _ => panic!("no verified join"),
     };
-    let mut v = room_view(&["B"], 0);
+    let mut v = room_view(&["A", "B"], 1);
     v.content = Some(o.id);
     v.rules_hash.clone_from(rules_hash);
     let i = c.install.as_ref().unwrap();
     v.map.hash.clone_from(&i.map_hashes[0]);
     v.map.starts = i.maps[0].1.starts;
-    let mut b = begins(&["B"], 5).remove(0);
     b.content = v.content;
     b.map = v.map.clone();
     b.rules_hash.clone_from(rules_hash);
+    // This fixture has two starts. Keep both people and close the AI row.
+    v.setup.slots[2].kind = SlotKind::Closed;
+    b.setup = v.setup.clone();
+    b.setup.resolve_colours(b.seed);
+    b.slots.truncate(2);
+    b.names.truncate(2);
+    b.rows.truncate(2);
+    (c, w, v, b)
+}
+
+#[test]
+fn shared_start_cannot_reassign_the_guests_seat() {
+    let (mut c, w, v, mut b) = staged_game(false);
+    b.you ^= 1;
+    tell(&w, &FromRelay::Room(v));
+    tell(&w, &FromRelay::Begin(b));
+    c.update(300);
+    failed(&c);
+    assert!(c.net_status.0.contains("slot"), "{:?}", c.net_status);
+}
+
+#[test]
+fn shared_start_refuses_swapped_human_houses_before_play() {
+    for reconnect in [false, true] {
+        let (mut c, w, v, mut b) = staged_game(reconnect);
+        assert_eq!(b.slots.len(), 2);
+        b.slots.swap(0, 1);
+        if reconnect {
+            tell(&w, &FromRelay::Rejoined(b));
+        } else {
+            tell(&w, &FromRelay::Room(v));
+            tell(&w, &FromRelay::Begin(b));
+        }
+        c.update(300);
+        run_start(&mut c);
+        failed(&c);
+        assert!(c.net_status.0.contains("slot table"), "{:?}", c.net_status);
+    }
+}
+
+#[test]
+fn a_link_lost_while_loading_a_shared_map_cannot_commit_the_late_result() {
+    let (mut c, w, v, b) = staged_game(false);
+    let before = c.status.clone();
     tell(&w, &FromRelay::Room(v));
     tell(&w, &FromRelay::Begin(b));
     c.update(300);

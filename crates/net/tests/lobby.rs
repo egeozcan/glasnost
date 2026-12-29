@@ -681,6 +681,16 @@ fn begin_checks_the_game_setup_built_from_it() {
         .begin_for(B)
         .unwrap();
     assert_eq!(begin.local_setup(7).map, 7);
+    let room = r.view(B);
+    assert_eq!(begin.check_room(&room), Ok(()));
+    assert_eq!(begin.check_room(&r.view(HOST)), Err(Field::Slot));
+    let mut changed = begin.clone();
+    changed.rows.swap(0, 1);
+    assert_eq!(changed.check_room(&room), Err(Field::Slots));
+    changed.setup.credits += 1;
+    assert_eq!(changed.check_room(&room), Err(Field::Setup));
+    changed.map.hash.push('x');
+    assert_eq!(changed.check_room(&room), Err(Field::MapHash));
     // A game setup whose slots differ is refused on the slot table.
     let sim = glasnost_ai::fixture::rules();
     let players: Vec<glasnost_sim::econ::setup::Player> = (0..3)
@@ -711,6 +721,12 @@ fn begin_checks_the_game_setup_built_from_it() {
     let mut shared = begin;
     shared.content = Some([7; 32]);
     assert_eq!(shared.start_info(&g), Err(Field::Content));
+    assert_eq!(shared.check_setup(&g), Ok(()));
+    shared.slots.swap(0, 1);
+    assert_eq!(shared.check_setup(&g), Err(Field::Slots));
+    shared.slots.swap(0, 1);
+    shared.seed ^= 1;
+    assert_eq!(shared.check_setup(&g), Err(Field::Seed));
 }
 
 #[test]

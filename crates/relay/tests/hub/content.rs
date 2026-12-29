@@ -281,3 +281,107 @@ fn the_room_limits_active_downloads_and_reclaims_stalled_windows() {
     h.tick(30_007);
     assert_eq!(closes(&h.take_out())[0].0, waiting);
 }
+
+/// Another readmission may change the first live slot between two windows.
+/// The original sender stays responsible until its link goes away.
+#[test]
+fn overlapping_reconnects_keep_the_download_on_its_live_sender() {
+    for lose_sender in [false, true] {
+        let mut h = hub();
+        let (code, host, offer) = room(&mut h, WINDOW_BYTES + 1);
+        h.receive(
+            0,
+            host,
+            &msg(&ToRelay::Edit(lobby::Edit::Row {
+                row: 2,
+                kind: SlotKind::Human,
+            })),
+        );
+        let guest = h.connect(0).unwrap();
+        let source = h.connect(0).unwrap();
+        for c in [guest, source] {
+            h.receive(0, c, &confirmed(&code, &offer));
+        }
+        for c in [guest, source] {
+            h.receive(0, c, &ready());
+        }
+        h.receive(0, host, &msg(&ToRelay::Start));
+        let mut tickets = [[0; 16]; 3];
+        for (c, m) in lobby_out(&h.take_out()) {
+            if let FromRelay::Begin(b) = m {
+                assert_eq!([host, guest, source][b.you as usize], c);
+                tickets[b.you as usize] = b.ticket;
+            }
+        }
+        h.closed(1, host);
+        h.closed(1, guest);
+        h.take_out();
+
+        // Slot 1 is downloading from slot 2. Slot 0 already has the files.
+        let cold = h.connect(2).unwrap();
+        let resume = Some((1, tickets[1]));
+        h.receive(2, cold, &fetch(&code, &offer, 0, resume));
+        assert!(
+            matches!(lobby_out(&h.take_out()).as_slice(), [(c, FromRelay::Requested { .. })] if *c == source)
+        );
+        for offset in (0..WINDOW_BYTES).step_by(CHUNK_BYTES as usize) {
+            h.receive(3, source, &supply(cold, &offer, offset));
+        }
+        let warm = h.connect(4).unwrap();
+        let reconnect = |slot: u8| {
+            let mut m: ToRelay =
+                lobby::wire::decode(&rejoin(&code, slot, tickets[slot as usize])).unwrap();
+            let ToRelay::Rejoin { content, .. } = &mut m else {
+                unreachable!()
+            };
+            *content = Some(offer.id);
+            msg(&m)
+        };
+        h.receive(4, warm, &reconnect(0));
+        h.receive(5, warm, &msg(&ToRelay::CaughtUp));
+        h.receive(6, source, &marker(2, 0, 0));
+        assert_eq!(h.stats().readmitted, 1);
+        h.take_out();
+
+        if lose_sender {
+            h.closed(7, source);
+            h.take_out();
+        }
+        h.receive(8, cold, &fetch(&code, &offer, WINDOW_BYTES, resume));
+        let out = h.take_out();
+        if lose_sender {
+            // A retryable closing notice, never a permanent content mismatch.
+            assert!(
+                matches!(lobby_out(&out).as_slice(), [(to, FromRelay::Closing(_))] if *to == cold),
+                "{:?}",
+                lobby_out(&out)
+            );
+            let retry = h.connect(9).unwrap();
+            h.receive(9, retry, &fetch(&code, &offer, 0, resume));
+            assert!(
+                matches!(lobby_out(&h.take_out()).as_slice(), [(c, FromRelay::Requested { .. })] if *c == warm)
+            );
+        } else {
+            assert_eq!(
+                lobby_out(&out),
+                [(
+                    source,
+                    FromRelay::Requested {
+                        to: cold,
+                        id: offer.id,
+                        offset: WINDOW_BYTES
+                    }
+                )]
+            );
+            h.receive(9, source, &supply(cold, &offer, WINDOW_BYTES));
+            assert!(
+                matches!(lobby_out(&h.take_out()).as_slice(), [(to, FromRelay::Content(_))] if *to == cold)
+            );
+            h.receive(10, cold, &reconnect(1));
+            assert_eq!(h.rejoining(&code), Some(1));
+            h.receive(11, cold, &msg(&ToRelay::CaughtUp));
+            h.receive(12, warm, &marker(0, h.kept(&code, 0).unwrap(), 1));
+            assert_eq!(h.stats().readmitted, 2);
+        }
+    }
+}

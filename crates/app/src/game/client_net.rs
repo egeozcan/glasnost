@@ -1149,9 +1149,6 @@ impl Client {
                 if !net.sharing.matches(&net.intent, b.content, None)
                     || matches!(&net.intent, Intent::Rejoin(r) if r.content.is_some() && (r.slot != b.you || r.ticket != b.ticket))
                     || (b.content.is_some()
-                        && !matches!(net.intent, Intent::Rejoin(_))
-                        && net.room.as_ref().is_none_or(|v| v.map != b.map))
-                    || (b.content.is_some()
                         && (b.build != self.build
                             || self
                                 .install
@@ -1163,6 +1160,14 @@ impl Client {
                 }
                 if matches!(net.intent, Intent::Rejoin(_)) {
                     net.rejoin = Some(Assembler::default());
+                } else if b.content.is_some() {
+                    let Some(room) = &net.room else {
+                        return self.content_error("Missing the shared room's setup.".into());
+                    };
+                    if let Err(field) = b.check_room(room) {
+                        return self
+                            .content_error(format!("The game's {field} differs from the room."));
+                    }
                 }
                 net.begin = Some(b);
                 net.typing = false;
@@ -1248,8 +1253,12 @@ impl Client {
             }
             Err(p) => return fail(self, format!("The room's setup cannot start here: {p}")),
         };
-        let Some(slot) = b.slots.get(usize::from(b.you)) else {
-            return fail(self, "The room gave this client no slot.".into());
+        let Some(slot) = b
+            .slots
+            .get(usize::from(b.you))
+            .filter(|s| s.kind == StartKind::Human)
+        else {
+            return fail(self, "The room gave this client no human slot.".into());
         };
         let package = sharing.package();
         let rule_files = package.map_or_else(|| self.rule_files.clone(), |p| p.rules.clone());

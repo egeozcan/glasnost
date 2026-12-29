@@ -541,6 +541,49 @@ impl Begin {
         s
     }
 
+    /// Check a start against the last setup this player saw in the room.
+    /// The lobby identifies a person by row, the game by slot. Random
+    /// colours must be resolved before comparing the two (S-0009 claim 19).
+    pub fn check_room(&self, room: &RoomView) -> Result<(), Field> {
+        if self.map != room.map {
+            return Err(Field::MapHash);
+        }
+        let mut setup = room.setup.clone();
+        setup.resolve_colours(self.seed);
+        if self.setup != setup {
+            return Err(Field::Setup);
+        }
+        let order = setup.house_order();
+        if order
+            .iter()
+            .copied()
+            .ne(self.rows.iter().copied().map(usize::from))
+        {
+            return Err(Field::Slots);
+        }
+        let me = room
+            .members
+            .iter()
+            .find(|m| m.id == room.you)
+            .ok_or(Field::Slot)?;
+        if self.rows.get(usize::from(self.you)) != Some(&me.row) {
+            return Err(Field::Slot);
+        }
+        Ok(())
+    }
+
+    /// Check the seed and player assignments used to load a game against
+    /// the room's, including for a shared start or a reconnect.
+    pub fn check_setup(&self, game: &GameSetup) -> Result<(), Field> {
+        if crate::start::slots_of(game) != self.slots {
+            return Err(Field::Slots);
+        }
+        if game.seed != self.seed {
+            return Err(Field::Seed);
+        }
+        Ok(())
+    }
+
     /// The start values of the lockstep session for `game`, the game setup
     /// the member built from [`Begin::setup`]. A setup whose slot table or
     /// seed is not the room's is refused on that field. Shared content
@@ -549,20 +592,14 @@ impl Begin {
         if self.content.is_some() {
             return Err(Field::Content);
         }
-        let info = StartInfo::new(
+        self.check_setup(game)?;
+        Ok(StartInfo::new(
             &self.build,
             &self.rules_hash,
             &self.map.hash,
             game,
             self.params,
-        );
-        if info.slots != self.slots {
-            return Err(Field::Slots);
-        }
-        if info.seed != self.seed {
-            return Err(Field::Seed);
-        }
-        Ok(info)
+        ))
     }
 }
 
