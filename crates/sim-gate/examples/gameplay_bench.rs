@@ -7,6 +7,7 @@ use std::{sync::Arc, time::Instant};
 
 use glasnost_ai::{fixture, game::Game, gameplay::Program};
 use glasnost_sim::combat::{effects::Effect, projectile};
+use glasnost_sim::gameplay::percent;
 use glasnost_sim::rules::{Kind, SimRules};
 use glasnost_sim::testkit;
 use glasnost_sim::world::{ObjectId, Target};
@@ -20,6 +21,7 @@ struct Case {
     name: &'static str,
     targets: usize,
     shots: usize,
+    write_targets: usize,
     scripts: Vec<Program>,
 }
 
@@ -50,22 +52,23 @@ fn cases() -> Vec<Case> {
     "#,
         true,
     );
-    let case = |name, targets, shots, scripts| Case {
+    let case = |name, targets, shots, write_targets, scripts| Case {
         name,
         targets,
         shots,
+        write_targets,
         scripts,
     };
     vec![
-        case("quiet / base", 16, 0, vec![]),
-        case("quiet / idle", 16, 0, vec![idle]),
-        case("quiet / timer", 16, 0, vec![timer]),
-        case("16 hits / base", 16, 16, vec![]),
-        case("16 hits / no-op", 16, 16, vec![damage("", false)]),
-        case("16 hits / writes", 16, 16, vec![busy]),
-        case("160 hits / base", 260, 160, vec![]),
-        case("160 hits / 4 no-op", 260, 160, vec![damage("", true); 4]),
-        case("160 hits / 4 writes", 260, 160, vec![storm; 4]),
+        case("quiet / base", 16, 0, 0, vec![]),
+        case("quiet / idle", 16, 0, 0, vec![idle]),
+        case("quiet / timer", 16, 0, 0, vec![timer]),
+        case("16 hits / base", 16, 16, 0, vec![]),
+        case("16 hits / no-op", 16, 16, 0, vec![damage("", false)]),
+        case("16 hits / writes", 16, 16, 16, vec![busy]),
+        case("160 hits / base", 260, 160, 0, vec![]),
+        case("160 hits / 4 no-op", 260, 160, 0, vec![damage("", true); 4]),
+        case("160 hits / 4 writes", 260, 160, 128, vec![storm; 4]),
     ]
 }
 
@@ -115,12 +118,27 @@ fn sample(case: &Case, times: &mut Vec<u64>) -> String {
             times.push(ns);
         }
         assert_eq!(game.gameplay_faults().next(), None, "{}", case.name);
-        let hits = game
-            .world
-            .effects
-            .iter()
-            .filter(|e| matches!(e, Effect::Hit { health: (a, b), .. } if a > b))
-            .count();
+        // Check the committed writes independently of the Lua assertions.
+        // Those alone would silently pass if a whole batch went missing.
+        let w = &game.world;
+        let mut hits = 0;
+        for effect in &w.effects {
+            if let Effect::Hit {
+                id, health: (a, b), ..
+            } = effect
+                && a > b
+            {
+                let boosted = hits < case.write_targets && tick % 2 == 0;
+                let actual = percent(w.obj(*id).unwrap().combat.firepower_mult, w.rules().mode);
+                assert_eq!(
+                    actual,
+                    100 + i32::from(boosted),
+                    "{} at tick {tick}",
+                    case.name
+                );
+                hits += 1;
+            }
+        }
         assert_eq!(hits, case.shots, "{} at tick {tick}", case.name);
         assert!(game.outcome().is_none());
     }

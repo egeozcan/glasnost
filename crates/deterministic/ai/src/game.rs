@@ -190,8 +190,22 @@ impl Game {
         // Gameplay programs run with any opponent. The entire roster must
         // agree with what Seat::start would create from the replay. Retain
         // the legacy format's check of just the Lua players otherwise.
-        if self.gameplay.is_some() && self.world.houses.len() != self.replay.setup.houses.len() {
-            return false;
+        if self.gameplay.is_some() {
+            let setup = &self.replay.setup.houses;
+            // spec: S-0009 claim 28 and S-0412 claim 12. A computer slot
+            // prevents unused-house cleanup. A saved removal must never
+            // let a missing AI seat agree with the recorded setup.
+            let has_ai = setup.iter().any(|h| h.ai);
+            if self.world.houses.len() != setup.len()
+                || self.world.houses.iter().zip(setup).any(|(house, h)| {
+                    house.role != h.role
+                        || house.human != h.human
+                        || house.econ.setup.ai != h.ai
+                        || (has_ai && house.removed)
+                })
+            {
+                return false;
+            }
         }
         let expected = active_ai_seats(&self.world, &self.replay.setup)
             .map(|(house, choice)| (house, crate::scripts::known(choice)));
@@ -1367,7 +1381,20 @@ mod tests {
         assert!(load(&g).is_err());
         g.replay.setup.houses.pop();
         assert!(load(&g).is_ok());
+        g.world.houses[0].econ.setup.ai = false;
+        assert!(load(&g).is_err());
+        g.world.houses[0].econ.setup.ai = true;
+        g.world.houses[0].role = HouseRole::Neutral;
+        assert!(load(&g).is_err());
+        g.world.houses[0].role = HouseRole::Player;
+        g.world.houses[0].human = !g.world.houses[0].human;
+        assert!(load(&g).is_err());
+        g.world.houses[0].human = !g.world.houses[0].human;
+        assert!(load(&g).is_ok());
         g.seats.pop();
+        assert!(load(&g).is_err());
+        // Even a matching omission cannot hide the loss of an opponent.
+        g.world.houses[1].removed = true;
         assert!(load(&g).is_err());
     }
 
