@@ -263,6 +263,9 @@ pub struct Play {
     /// Why the game stopped, when a tick failed.
     pub failed: Option<String>,
     reported_lua: Vec<HouseId>,
+    reported_gameplay: [bool; glasnost_ai::gameplay::MAX_SCRIPTS],
+    // Keep a stream of mod notices from pushing a fault off the screen.
+    gameplay_quiet_until: Option<i64>,
     /// The cheer command's rate limit (S-0213 claim 19).
     pub cheer: CheerMemory,
     /// The last tick's presentation events, for sound.
@@ -360,6 +363,8 @@ impl Play {
             status_font: None,
             failed: None,
             reported_lua: Vec::new(),
+            reported_gameplay: [false; glasnost_ai::gameplay::MAX_SCRIPTS],
+            gameplay_quiet_until: None,
             cheer,
             effects: Vec::new(),
             cues: Vec::new(),
@@ -469,7 +474,10 @@ impl Play {
     /// at capacity removes the oldest. Without a loaded game font the text
     /// is omitted (the session reported the missing font when it started).
     pub fn say(&mut self, text: impl Into<String>) {
-        let text = text.into();
+        self.status_text(&text.into(), true);
+    }
+
+    fn status_text(&mut self, text: &str, log_text: bool) {
         // spec: S-0213 Import mapping (no status text without a loaded font: our engine omits the text)
         let Some(font) = self.status_font.as_ref() else {
             return;
@@ -477,7 +485,7 @@ impl Play {
         let units: Vec<u16> = text.encode_utf16().collect();
         // spec: S-0213 claim 25 (Line splitting and font: the imported game font's glyph widths)
         let split = status::split(&units, self.status_width, |c| font.width(c));
-        if split.unfittable {
+        if split.unfittable && log_text {
             // spec: S-0213 Edge cases (Unfittable status text: the remainder is omitted with a warning for the offending text or font)
             self.status_problems.push(format!(
                 "status text {text:?} has a remainder that cannot fit {} pixels in the game font; it is left out",
@@ -511,6 +519,9 @@ impl Play {
             self.clock_started = true;
             for m in &mut self.messages {
                 m.until += clock;
+            }
+            if let Some(deadline) = &mut self.gameplay_quiet_until {
+                *deadline += clock;
             }
         }
         // spec: S-0213 claim 25 (removed when the count is strictly greater than the deadline, not at equality)
@@ -560,6 +571,9 @@ impl Play {
             .game
             .lua_faults()
             .find(|(h, _)| !self.reported_lua.contains(h));
+        if self.game.gameplay_script_count() != 0 {
+            self.gameplay_messages(fault.is_some());
+        }
         if let Some((house, reason)) = fault {
             self.reported_lua.push(house);
             let message = format!(
@@ -578,6 +592,33 @@ impl Play {
         }
         self.follow_world();
         true
+    }
+
+    fn gameplay_messages(&mut self, ai_fault: bool) {
+        let faults: Vec<_> = self
+            .game
+            .gameplay_faults()
+            .filter(|&(i, _)| !self.reported_gameplay[i - 1])
+            .collect();
+        if ai_fault || !faults.is_empty() {
+            self.gameplay_quiet_until = Some(self.status_clock + MESSAGE_CLOCKS);
+        }
+        if self
+            .gameplay_quiet_until
+            .is_none_or(|t| self.status_clock > t)
+        {
+            for i in 0..self.game.gameplay_notices().len() {
+                let text = format!("Mod / {}", self.game.gameplay_notices()[i]);
+                // Guest text is presentation only, even when it cannot fit.
+                self.status_text(&text, false);
+            }
+        }
+        for (i, reason) in faults {
+            self.reported_gameplay[i - 1] = true;
+            let message = format!("Gameplay script {i} stopped: {reason}");
+            log::warn!("{message}");
+            self.say(message);
+        }
     }
 
     /// The played house's interface follows the tick: its credit counter,

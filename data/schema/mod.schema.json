@@ -16,6 +16,37 @@
       "items": { "$ref": "#/$defs/path", "pattern": "\\.[jJ][sS][oO][nN][cC]$" }
     },
     "ai": { "$ref": "#/$defs/lua" },
+    "scripts": {
+      "description": "Gameplay Lua programs for local skirmishes, in execution order.",
+      "type": "array",
+      "maxItems": 4,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file"],
+        "properties": {
+          "file": { "$ref": "#/$defs/lua" },
+          "events": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": { "enum": ["start", "entered", "captured", "damaged", "destroyed"] }
+          },
+          "every": {
+            "description": "Append a timer event at each multiple of this many completed ticks.",
+            "type": "integer", "minimum": 1, "maximum": 1000000
+          },
+          "units": {
+            "description": "Include a bounded roster of both sides in each batch.",
+            "type": "boolean", "default": false
+          }
+        },
+        "anyOf": [
+          { "required": ["events"], "properties": { "events": { "minItems": 1 } } },
+          { "required": ["every"] }
+        ]
+      }
+    },
     "generators": {
       "type": "array",
       "maxItems": 16,
@@ -43,6 +74,7 @@
   "anyOf": [
     { "required": ["rules"], "properties": { "rules": { "minItems": 1 } } },
     { "required": ["ai"] },
+    { "required": ["scripts"], "properties": { "scripts": { "minItems": 1 } } },
     { "required": ["generators"], "properties": { "generators": { "minItems": 1 } } },
     { "required": ["maps"], "properties": { "maps": { "minItems": 1 } } },
     { "required": ["art"] }

@@ -1364,10 +1364,12 @@ fn rules_peers(relay: &Relay, clock: &Clock, same: bool, packaged: bool) -> (Cli
                     "mod.json",
                     br#"{"schema":1,"name":"Private","rules":["private.jsonc"],
                     "ai":"bot.lua","maps":[{"name":"Private","file":"a.map"}],
+                    "scripts":[{"file":"local.lua","events":["start"]}],
                     "art":"glasnost-art/pack.json"}"#,
                 ),
                 ("private.jsonc", patch.as_bytes()),
                 ("bot.lua", b"order.stop({})"),
+                ("local.lua", b"missing()"),
                 ("a.map", tiny().text().as_bytes()),
                 (
                     "glasnost-art/pack.json",
@@ -1532,6 +1534,7 @@ fn a_package_uses_only_installed_room_maps_and_bundled_lua() {
         let g = &s.play.game;
         assert_eq!(g.world.rules().weapons["Flare"].damage, Some(47));
         assert!(g.replay().rules_hash.contains(":lua:"));
+        assert_eq!(g.gameplay_script_count(), 0);
         // No local program supplied to load. A private strategy would
         // change the capture identity and make this fail.
         let initial = s.play.capture.snapshots().next().unwrap();

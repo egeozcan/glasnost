@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "name": "Second Wind",
+  "rules": ["duel.jsonc"],
+  "ai": "charge.lua",
+  "maps": [{"name": "Narrows", "file": "narrows.map"}],
+  "scripts": [
+    {
+      "file": "wind.lua",
+      "events": ["start", "damaged", "destroyed"],
+      "every": 15,
+      "units": true
+    }
+  ]
+}

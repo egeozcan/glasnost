@@ -1,4 +1,4 @@
-//! Optional end-to-end checks with the Free Pack and the example from
+//! Optional end-to-end checks with the Free Pack and the examples from
 //! docs/game/mod-packages.md. No installed game data is needed.
 
 use super::*;
@@ -352,5 +352,144 @@ fn frost_and_ember() {
             leave(&mut c);
             c.menu_press(MenuHit::Skirmish);
         }
+    });
+}
+
+// spec: S-0302, S-0308, S-0412. Real fire in the eight-vehicle sample.
+#[test]
+#[ignore = "uses the generated Free Pack"]
+fn second_wind() {
+    use glasnost_sim::combat::{damage, effects::Effect};
+    use glasnost_sim::gameplay::{live_unit, percent};
+    use std::collections::BTreeMap;
+
+    with_client("GLASNOST_FREE_PACK", |mut c| {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../site/mods/Second-Wind.zip");
+        enter(&mut c, ModChoice::File(zip));
+        let package = c.package.clone().unwrap();
+        let id = content_hash(&package.maps[0].bytes);
+        let countries = |c: &mut Client| {
+            let slots = &mut c.shell.setup.as_mut().unwrap().slots;
+            slots[0].country = Some(0);
+            slots[1].country = Some(1);
+        };
+        countries(&mut c);
+        start(&mut c);
+        let s = c.session.as_mut().unwrap();
+        assert_eq!(s.map_id, id);
+        let g = &mut s.play.game;
+        assert_eq!(g.gameplay_script_count(), 1);
+        println!("Second Wind seed 193 {id} start {}", g.state_hash());
+        for _ in 0..16 {
+            g.step();
+        }
+        println!("Second Wind seed 193 {id} tick 16 {}", g.state_hash());
+        assert_eq!(g.gameplay_faults().next(), None);
+        leave(&mut c);
+
+        c.menu_press(MenuHit::Skirmish);
+        c.setup_press(SetupHit::Kind(0, 1));
+        c.shell.setup.as_mut().unwrap().slots[0].ai.script = glasnost_ai::lua::ID;
+        countries(&mut c);
+        start(&mut c);
+        let s = c.session.as_mut().unwrap();
+        assert!(s.play.local.is_none());
+        let g = &mut s.play.game;
+        let mut activations = BTreeMap::new();
+        let mut expired = false;
+        let mut reloaded = false;
+        for tick in 1..=6000 {
+            if g.outcome().is_some() {
+                break;
+            }
+            g.step();
+            assert_eq!(g.gameplay_faults().next(), None);
+            assert_eq!(g.lua_faults().next(), None);
+            if tick == 1 {
+                assert!(g.gameplay_notices()[0].starts_with("Second Wind"));
+            }
+            let w = &g.world;
+            for o in w.objects.values().filter(|o| live_unit(w, o.id).is_some()) {
+                let power = percent(o.combat.firepower_mult, w.rules().mode);
+                if let Some(&start) = activations.get(&o.id) {
+                    if tick / 15 * 15 >= start + 90 {
+                        expired = true;
+                        assert_eq!(power, 100, "boost expired and cannot retrigger");
+                    } else {
+                        assert_eq!(power, 150);
+                    }
+                } else if power == 150 {
+                    let hp = w
+                        .effects
+                        .iter()
+                        .rev()
+                        .find_map(|e| match e {
+                            Effect::Hit { id, health, .. } if *id == o.id => Some(health.1),
+                            _ => None,
+                        })
+                        .expect("triggered by a hit this tick");
+                    let max = damage::strength(w, o.id);
+                    assert!(hp * 2 < max);
+                    assert_eq!(o.health, hp + max / 4);
+                    assert!(g.gameplay_notices()[0].contains("+50%"));
+                    activations.insert(o.id, tick);
+                }
+            }
+            g.world.effects.clear();
+            if !reloaded && !activations.is_empty() {
+                let (save, hash) = g.save_and_state_hash();
+                **g = Game::load_with_scripts(
+                    &save,
+                    g.world.rules_arc(),
+                    g.world.catalogue.clone().unwrap(),
+                    package.ai.as_ref(),
+                    &package.scripts,
+                )
+                .unwrap();
+                assert_eq!(g.state_hash(), hash);
+                reloaded = true;
+            }
+        }
+        println!(
+            "Second Wind Watch activations {activations:?}, expired {expired}, ticks {}",
+            g.replay().ticks
+        );
+        assert!(reloaded && activations.len() >= 2 && expired);
+        assert!(g.outcome().is_some());
+        let replay = g.replay().clone();
+        let hash = g.state_hash();
+        let rules = g.world.rules_arc();
+        let catalogue = g.world.catalogue.clone().unwrap();
+        let rerun = Game::run_replay_with_scripts(
+            &replay,
+            rules,
+            &s.loaded.map,
+            catalogue,
+            package.ai.as_ref(),
+            &package.scripts,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            rerun.state_hash(),
+            hash,
+            "uninterrupted replay of the Watch match"
+        );
+        leave(&mut c);
+        c.select_mod(ModChoice::Remove);
+        finish(&mut c);
+        assert!(c.active_mod().is_none());
+        c.menu_press(MenuHit::Skirmish);
+        start(&mut c);
+        assert_eq!(
+            c.session
+                .as_ref()
+                .unwrap()
+                .play
+                .game
+                .gameplay_script_count(),
+            0
+        );
     });
 }

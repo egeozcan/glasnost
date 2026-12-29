@@ -1251,24 +1251,10 @@ impl Client {
                     // (the multiplayer screen says so): no game.
                     Ok(_) if net_start && self.net.is_none() => {}
                     Ok(mut s) => {
-                        if !net_start
-                            && !glasnost_sim::deathmatch::active(&s.play.game.world)
-                            && let Some(program) = self
-                                .active_mod()
-                                .and_then(|m| m.ai.as_ref())
-                                .or(self.lua_ai.as_ref())
-                            && s.play
-                                .game
-                                .seats()
-                                .iter()
-                                .any(|s| s.choice().script == glasnost_ai::lua::ID)
-                        {
-                            if let Err(e) = s.play.game.set_lua_program(program) {
-                                self.status = e.to_string();
-                                self.shell.start_failed();
-                                return;
-                            }
-                            s.play.capture.refresh_start(&s.play.game);
+                        if !net_start && let Err(e) = self.install_local_scripts(&mut s) {
+                            self.status = e.to_string();
+                            self.shell.start_failed();
+                            return;
                         }
                         // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)
                         if s.strings.is_none() {
@@ -4153,7 +4139,7 @@ pub(super) mod idle_loop_tests {
         }
     }
 
-    fn test_status_font() -> StatusFont {
+    pub(super) fn test_status_font() -> StatusFont {
         let mut f = glasnost_fmt::fnt::Font::empty(2, 7, 9);
         for c in 32u16..=126 {
             let j = f.push_glyph(4, &["#########", "#", "#"]);

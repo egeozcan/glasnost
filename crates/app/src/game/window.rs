@@ -870,7 +870,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 let started = matches!(*d, Done::Started(..));
                 self.client.done(*d);
                 // Test-only observations. No package names or source text
-                // go to the page. Hash after installing the local strategy.
+                // go to the page. Compare base matches across mod changes.
                 if self.options.probe
                     && let Some(body) = web_sys::window()
                         .and_then(|w| w.document())
@@ -893,7 +893,6 @@ impl ApplicationHandler<GameEvent> for GameApp {
                             .client
                             .session
                             .as_ref()
-                            .filter(|_| self.client.active_mod().is_some())
                             .map(|s| s.play.game.state_hash())
                             .unwrap_or_default();
                         let _ = data.set("glasnostStart", &start);
@@ -1166,7 +1165,6 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     #[cfg(target_arch = "wasm32")]
                     if let Some(s) = &self.client.session
                         && s.play.game.world.tick == 16
-                        && self.client.active_mod().is_some()
                         && let Some(body) = web_sys::window()
                             .and_then(|w| w.document())
                             .and_then(|d| d.body())

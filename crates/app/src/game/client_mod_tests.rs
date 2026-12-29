@@ -159,6 +159,22 @@ fn menu_keyboard_cancel_threaded_zip_repeated_play_and_restore() {
     assert!(c.status.contains("ZIP") && !c.status.contains("choice.zip"));
     assert!(c.active_mod().is_none());
     assert_eq!(c.install.as_ref().unwrap().rules_hash, base_hash);
+    let bad_script = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Wind","scripts":[{"file":"wind.lua","every":1}]}"#,
+        ),
+        ("wind.lua", b"\nlocal x = 1/2"),
+    ]);
+    std::fs::write(&path, bad_script).unwrap();
+    read(&mut c);
+    assert!(
+        c.status.contains("Script 1 wind.lua: Lua line 2"),
+        "{}",
+        c.status
+    );
+    assert!(c.active_mod().is_none() && c.offer_mod());
+    assert_eq!(c.install.as_ref().unwrap().rules_hash, base_hash);
     // A structurally invalid art entry fails before displacing this menu.
     let bad_art = zip(&[
         (
@@ -609,13 +625,22 @@ fn the_art_fallback_reason_fits_even_with_long_labels() {
 #[test]
 fn deathmatch_keeps_its_own_tactics_with_a_local_opponent_loaded() {
     let mut c = base();
-    let ai = br#"{"schema":1,"name":"Scout","ai":"scout.lua"}"#;
-    enter(&mut c, chosen(&[("mod.json", ai), ("scout.lua", SCRIPT)]));
+    let ai = br#"{"schema":1,"name":"Scout","ai":"scout.lua",
+        "scripts":[{"file":"local.lua","every":1}]}"#;
+    enter(
+        &mut c,
+        chosen(&[
+            ("mod.json", ai),
+            ("scout.lua", SCRIPT),
+            ("local.lua", b"missing()"),
+        ]),
+    );
     c.setup_press(SetupHit::Deathmatch);
     start(&mut c);
     let g = &c.session.as_ref().unwrap().play.game;
     assert!(glasnost_sim::deathmatch::active(&g.world));
     assert!(!g.replay().rules_hash.contains(":lua:"));
+    assert_eq!(g.gameplay_script_count(), 0);
 }
 
 fn compact_setup_with_packaged_maps() -> Client {
@@ -973,3 +998,126 @@ fn map_and_generator_also_play_independently() {
 
 #[path = "client_mod_lane.rs"]
 mod free_pack;
+
+#[test]
+fn gameplay_only_mod_starts_afresh_without_a_lua_seat_and_removes_cleanly() {
+    let mut c = base();
+    let plain = |c: &mut Client| {
+        c.menu_press(MenuHit::Skirmish);
+        start(c);
+        let g = &mut c.session.as_mut().unwrap().play.game;
+        assert_eq!(g.gameplay_script_count(), 0);
+        g.step();
+        let bytes = g.save();
+        leave(c);
+        bytes
+    };
+    let before = plain(&mut c);
+    let manifest = br#"{"schema":1,"name":"Wind","scripts":[
+        {"file":"start.lua","events":["start"]},
+        {"file":"timer.lua","every":1}]}"#;
+    c.select_mod(chosen(&[
+        ("mod.json", manifest),
+        (
+            "start.lua",
+            b"if memory.once then missing() end memory.once = true game.notify('Begin')",
+        ),
+        (
+            "timer.lua",
+            b"if memory.once then missing() end game.notify('Guest')",
+        ),
+    ]));
+    finish(&mut c);
+    assert!(c.frame().0.texts().join(" ").contains("Gameplay Lua"));
+    assert!(c.status.contains("automatically"), "{}", c.status);
+    let scripts = c.active_mod().unwrap().scripts.clone();
+    for _ in 0..2 {
+        c.menu_press(MenuHit::Skirmish);
+        start(&mut c);
+        let play = &mut c.session.as_mut().unwrap().play;
+        assert_eq!(play.game.gameplay_script_count(), 2);
+        assert!(
+            play.game
+                .seats()
+                .iter()
+                .all(|s| s.choice().script != glasnost_ai::lua::ID)
+        );
+        let initial = play.capture.snapshots().next().unwrap();
+        let g = &play.game;
+        let captured = Game::load_with_scripts(
+            &initial.bytes,
+            g.world.rules_arc(),
+            g.world.catalogue.clone().unwrap(),
+            None,
+            &scripts,
+        )
+        .unwrap();
+        assert_eq!(captured.state_hash(), g.state_hash());
+        play.status_font = Some(idle_loop_tests::test_status_font());
+        play.status_width = 600;
+        play.step();
+        assert_eq!(play.game.gameplay_faults().count(), 0);
+        assert_eq!(play.game.gameplay_notices(), ["Begin", "Guest"]);
+        assert!(play.messages.iter().any(|m| m.text() == "Mod / Begin"));
+        play.status_width = 1;
+        play.step();
+        assert!(
+            !play
+                .status_problems
+                .iter()
+                .any(|message| message.contains("Guest"))
+        );
+        leave(&mut c);
+    }
+    c.select_mod(ModChoice::Remove);
+    finish(&mut c);
+    assert!(c.active_mod().is_none());
+    assert_eq!(plain(&mut c), before);
+}
+
+#[test]
+fn all_gameplay_faults_are_reported_once_and_take_precedence_over_guest_notices() {
+    let mut c = base();
+    let manifest = br#"{"schema":1,"name":"Wind","scripts":[
+        {"file":"one.lua","events":["start"]},
+        {"file":"two.lua","every":1},
+        {"file":"three.lua","every":1}]}"#;
+    enter(
+        &mut c,
+        chosen(&[
+            ("mod.json", manifest),
+            ("one.lua", b"missing()"),
+            ("two.lua", b"memory.bad = {}"),
+            ("three.lua", b"game.notify('Guest')"),
+        ]),
+    );
+    start(&mut c);
+    let play = &mut c.session.as_mut().unwrap().play;
+    play.status_font = Some(idle_loop_tests::test_status_font());
+    play.status_width = 1000;
+    for tick in 0..10 {
+        if tick == 1 {
+            // The first update sets the clock origin for the initial errors.
+            play.update_messages(60_000);
+        }
+        play.step();
+        assert_eq!(play.game.gameplay_notices(), ["Guest"]);
+        assert_eq!(play.game.gameplay_faults().count(), 2);
+        let messages: Vec<_> = play.messages.iter().map(|m| m.text()).collect();
+        for n in 1..=2 {
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|s| s.starts_with(&format!("Gameplay script {n} stopped")))
+                    .count(),
+                1
+            );
+        }
+        assert!(!messages.iter().any(|s| s.contains("Guest")));
+    }
+    play.update_messages(70_000);
+    play.step();
+    assert!(play.messages.iter().any(|m| m.text() == "Mod / Guest"));
+    assert!(!play.messages.iter().any(|m| m.text().contains("stopped")));
+    assert!(play.failed.is_none());
+}
