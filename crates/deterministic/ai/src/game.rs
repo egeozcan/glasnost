@@ -755,6 +755,13 @@ impl Game {
             }
         };
         let world = save::load(&s.world, rules, catalogue)?;
+        // Start and the timer phase follow the simulation's completed ticks.
+        // The script states above were validated against the replay's count.
+        if gameplay.is_some() && s.replay.ticks != tick::ticks_run(&world) {
+            return Err(SaveError::Format(
+                "gameplay replay and saved world disagree on completed ticks".into(),
+            ));
+        }
         for seat in &s.seats {
             // ai_state_bytes uses the declared choice to preserve the
             // original default-only hash. It must match what will run.

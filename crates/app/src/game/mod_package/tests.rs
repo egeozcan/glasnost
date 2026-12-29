@@ -41,6 +41,7 @@ const ART: &[u8] = br#"{"version":1,"entries":[{"model":"BEAM","file":"beam.obj"
 fn one_snapshot_preserves_order_and_ignores_undeclared_members() {
     let manifest = json!({
         "schema":1, "name":"Signal Reach", "ai":"ai/first.lua",
+        "scripts":[{"file":"game.lua","events":["start"]}],
         "rules":["base/patch.jsonc", "extra/patch.jsonc"],
         "generators":[{"name":"Two","file":"b.lua"},{"name":"One","file":"a.lua"}],
         "maps":[{"name":"Pearl","file":"c.map"}],
@@ -54,6 +55,7 @@ fn one_snapshot_preserves_order_and_ignores_undeclared_members() {
         ("base/patch.jsonc", RULE),
         ("AI/", b""),
         ("ai/FIRST.lua", SIMPLE),
+        ("game.lua", b"memory.started = true"),
         ("GLASNOST-ART/PACK.json", ART),
         ("glasnost-art/Beam.OBJ", b"v 0 0 0"),
         ("a.lua", b"map.require_version(1)"),
@@ -64,6 +66,11 @@ fn one_snapshot_preserves_order_and_ignores_undeclared_members() {
     ]);
     let m = ModPackage::parse(&bytes).unwrap();
     assert_eq!(m.name(), "Signal Reach");
+    assert_eq!(m.scripts.len(), 1);
+    assert_eq!(
+        m.summary,
+        "Rules / Gameplay Lua / Lua AI / Maps / Generators / Art"
+    );
     let mut standalone = RuleFiles::default();
     for file in [RULE, second] {
         standalone

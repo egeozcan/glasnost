@@ -100,6 +100,10 @@ impl Program {
             digest: hash.finalize().into(),
         })
     }
+
+    fn timer_due(&self, tick: i32) -> bool {
+        tick > 0 && self.every.is_some_and(|n| (tick as u32).is_multiple_of(n))
+    }
 }
 
 /// Only these values enter saves or hashes. The timer phase and whether
@@ -111,6 +115,35 @@ struct State {
     /// The batch's game.tick and the reason it stopped. A start fault
     /// belongs to tick zero even though the client sees it after step 1.
     fault: Option<(i32, Fault)>,
+}
+
+impl State {
+    /// Only a successful invocation can commit memory. We cannot infer
+    /// which unit events occurred, but we know when a batch was possible.
+    fn valid_at(&self, p: &Program, ticks: i32) -> bool {
+        if self.digest != p.digest || !valid_memory(&self.memory) || ticks < 0 {
+            return false;
+        }
+        if ticks == 0 {
+            // Start runs inside the first step, never before it.
+            return self.memory.is_empty() && self.fault.is_none();
+        }
+        let listens = !p.interests.is_empty();
+        let committed_through = match self.fault {
+            Some((0, _)) => return p.start && self.memory.is_empty(),
+            Some((tick, _)) => {
+                if !(1..=ticks).contains(&tick) || (!listens && !p.timer_due(tick)) {
+                    return false;
+                }
+                tick - 1
+            }
+            None => ticks,
+        };
+        self.memory.is_empty()
+            || p.start
+            || (listens && committed_through > 0)
+            || p.every.is_some_and(|n| n <= committed_through as u32)
+    }
 }
 
 /// The executable and transient parts are always reconstructed locally.
@@ -166,13 +199,11 @@ impl Scripts {
         }
         scripts.states = postcard::from_bytes(bytes).map_err(|_| invalid())?;
         if scripts.states.len() != programs.len()
-            || scripts.states.iter().zip(programs).any(|(s, p)| {
-                s.digest != p.digest
-                    || !valid_memory(&s.memory)
-                    || s.fault.is_some_and(|(tick, _)| {
-                        !(0..=ticks).contains(&tick) || (tick == 0 && !p.start)
-                    })
-            })
+            || scripts
+                .states
+                .iter()
+                .zip(programs)
+                .any(|(s, p)| !s.valid_at(p, ticks))
             || scripts.encode(Vec::new()) != bytes
         {
             return Err(invalid());
@@ -221,10 +252,7 @@ impl Scripts {
             if state.fault.is_some() {
                 continue;
             }
-            let timed = !start
-                && program
-                    .every
-                    .is_some_and(|n| (tick as u32).is_multiple_of(n));
+            let timed = program.timer_due(tick);
             let count = facts.map_or(0, |f| f.count(program.interests));
             if !(start && program.start || timed || count > 0) {
                 continue;

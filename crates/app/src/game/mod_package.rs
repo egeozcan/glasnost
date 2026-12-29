@@ -315,7 +315,7 @@ impl ModPackage {
             (!scripts.is_empty(), "Gameplay Lua"),
             (ai.is_some(), "Lua AI"),
             (!maps.is_empty(), "Maps"),
-            (!generators.is_empty(), "Generate map"),
+            (!generators.is_empty(), "Generators"),
             (art.is_some(), "Art"),
         ]
         .into_iter()

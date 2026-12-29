@@ -629,6 +629,49 @@ fn program_inputs_and_saved_memory_are_checked_before_execution() {
 }
 
 #[test]
+fn restored_batches_must_be_possible_at_the_saved_tick() {
+    let start = [program("memory.started = true")];
+    let mut g = game();
+    g.set_gameplay_scripts(&start).unwrap();
+    g.world.tick = 1; // The replay still records zero completed ticks.
+    assert!(load(&g.save(), &start).is_err());
+    g.world.tick = 0;
+    g.step();
+    g.world.tick = 0; // A restored game must not repeat its start batch.
+    assert!(load(&g.save_and_state_hash().0, &start).is_err());
+
+    let valid = |scripts: &Scripts, ticks| {
+        Scripts::restore(&scripts.programs, &scripts.encode(Vec::new()), ticks).is_ok()
+    };
+    let mut scripts = Scripts::new(&start).unwrap();
+    assert!(valid(&scripts, 0));
+    scripts.states[0]
+        .memory
+        .insert("started".into(), Scalar::Int(1));
+    assert!(!valid(&scripts, 0));
+    assert!(valid(&scripts, 1));
+    scripts.states[0].fault = Some((0, Fault::Value));
+    assert!(!valid(&scripts, 1)); // A failed start cannot commit memory.
+    scripts.states[0].memory.clear();
+    assert!(!valid(&scripts, 0));
+    assert!(valid(&scripts, 1));
+    scripts.states[0].fault = Some((1, Fault::Value));
+    assert!(!valid(&scripts, 1)); // There is no post-tick subscription.
+
+    let timer = Program::compile("memory.n = game.tick", &[], Some(5), false).unwrap();
+    let mut scripts = Scripts::new(&[timer]).unwrap();
+    scripts.states[0].memory.insert("n".into(), Scalar::Int(5));
+    assert!(!valid(&scripts, 4));
+    assert!(valid(&scripts, 5));
+    scripts.states[0].fault = Some((5, Fault::TooMany));
+    assert!(!valid(&scripts, 10)); // No successful timer before the fault.
+    scripts.states[0].fault = Some((9, Fault::TooMany));
+    assert!(!valid(&scripts, 10));
+    scripts.states[0].fault = Some((10, Fault::TooMany));
+    assert!(valid(&scripts, 10));
+}
+
+#[test]
 fn gameplay_and_ai_inputs_are_bound_together_in_either_install_order() {
     use crate::lua;
     use glasnost_sim::world::AiSeat;
