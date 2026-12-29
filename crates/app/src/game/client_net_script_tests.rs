@@ -37,6 +37,7 @@ struct Wire {
     sent: VecDeque<Vec<u8>>,
     /// Why the link closed, once it did.
     closed: Option<String>,
+    cancelled: bool,
     /// The address the client opened it to.
     url: String,
 }
@@ -64,6 +65,9 @@ impl Link for Scripted {
     }
 
     fn state(&self) -> LinkState {
+        if self.0.borrow().cancelled {
+            return LinkState::Cancelled;
+        }
         match &self.0.borrow().closed {
             Some(why) => LinkState::Closed(why.clone()),
             None => LinkState::Open,
@@ -122,6 +126,68 @@ fn scripted_client(name: &str) -> Client {
     c.netform.name = name.into();
     c.connect = Some(scripted);
     c
+}
+
+#[test]
+fn a_browser_host_opens_a_guest_seat_without_contacting_or_remembering_a_relay() {
+    let mut c = scripted_client("Host");
+    c.shell.screen = Screen::Multiplayer;
+    c.connect = None;
+    c.browser_connect = Some(|role, _| {
+        assert_eq!(role, crate::game::link::BrowserRole::Host);
+        Ok(scripted("local"))
+    });
+    c.net_menu(NetHit::HostBrowser);
+    let w = last_wire();
+    let (messages, _) = take_sent(&w);
+    let [ToRelay::Create { setup, .. }] = messages.as_slice() else {
+        panic!("one room request")
+    };
+    assert_eq!(setup.slots[1].kind, glasnost_ui::setup::SlotKind::Human);
+    assert_eq!(c.settings.relay, "");
+    tell(&w, &FromRelay::Room(room_view(&["Host"], 0)));
+    c.update(0);
+    assert_eq!(c.shell.screen, Screen::Room);
+    c.frame();
+    assert!(c.setup_targets.rect_of(&SetupHit::Invite).is_some());
+}
+
+#[test]
+fn cancelling_an_invite_returns_to_the_menu_without_an_error() {
+    let mut c = scripted_client("B");
+    c.shell.screen = Screen::Multiplayer;
+    c.browser_connect = Some(|_, _| Ok(scripted("guest")));
+    c.net_menu(NetHit::JoinBrowser);
+    last_wire().borrow_mut().cancelled = true;
+    c.update(0);
+    assert_eq!(c.shell.screen, Screen::Multiplayer);
+    assert!(c.net.is_none());
+    assert_eq!(c.net_status(), ("Join cancelled.", false));
+}
+
+#[test]
+fn a_browser_guest_joins_only_after_the_host_introduces_the_room() {
+    let mut c = scripted_client("B");
+    c.shell.screen = Screen::Multiplayer;
+    c.browser_connect = Some(|role, _| {
+        assert_eq!(role, crate::game::link::BrowserRole::Guest);
+        Ok(scripted("guest"))
+    });
+    c.net_menu(NetHit::JoinBrowser);
+    let w = last_wire();
+    assert!(take_sent(&w).0.is_empty());
+    tell(&w, &FromRelay::Info(ready_room(&["A"]).0.info()));
+    c.update(0);
+    assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Join { code, .. }] if code == CODE));
+    tell(&w, &FromRelay::Room(room_view(&["A", "B"], 1)));
+    tell(&w, &FromRelay::Begin(begins(&["A", "B"], 0).remove(1)));
+    c.update(10);
+    assert!(c.settings.rejoin.is_none());
+    w.borrow_mut().closed = Some("The host left.".into());
+    c.update(20);
+    assert_eq!(c.shell.screen, Screen::Multiplayer);
+    assert!(c.net_status().0.contains("host left"));
+    assert!(!c.net_status().0.contains("Reconnect"));
 }
 
 /// The member id of person `k` of a scripted room.

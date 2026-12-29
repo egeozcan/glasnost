@@ -1,7 +1,6 @@
-//! The multiplayer screen (our own layout): the person's name, the relay's
-//! address and a room code, then host a room or join one. What the relay
-//! answers is the client's (`glasnost-app`); this screen only edits the
-//! three fields and reports the buttons.
+//! The multiplayer screen (our own layout). Browser rooms need only a
+//! name. Relay rooms also have an address and a room code. The client
+//! (`glasnost-app`) owns the connections and reports their status.
 
 use crate::draw::{DrawList, colour};
 use crate::font;
@@ -28,6 +27,10 @@ pub enum NetHit {
     Host,
     /// Join the room of the code.
     Join,
+    /// Run the room on this page and invite guests over WebRTC.
+    HostBrowser,
+    /// Enter another browser's room using an invitation.
+    JoinBrowser,
     /// Rejoin the network game this client was in (M9 N5).
     Reconnect,
     /// Back to the main menu.
@@ -47,6 +50,8 @@ pub const CODE_CHARS: usize = 12;
 /// The screen's fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetForm {
+    /// The platform can host and join browser rooms.
+    pub browser_rooms: bool,
     /// The person's name.
     pub name: String,
     /// The relay's address.
@@ -67,6 +72,7 @@ impl NetForm {
     /// The fields at their start: a plain name, `relay`, no code.
     pub fn new(relay: &str) -> Self {
         Self {
+            browser_rooms: false,
             name: "Player".into(),
             relay: relay.into(),
             code: String::new(),
@@ -103,6 +109,46 @@ impl NetForm {
         if let Some(f) = self.focus {
             self.field(f).0.pop();
         }
+    }
+
+    /// The browser path needs only a name. Keep the two actions together
+    /// above the separate relay address and room code.
+    fn browser_row(
+        &self,
+        d: &mut DrawList,
+        t: &mut Targets<NetHit>,
+        area: Rect,
+        viewport: Rect,
+        hover: Option<Point>,
+        busy: bool,
+    ) {
+        let enabled = !busy && !self.name.trim().is_empty();
+        let width = (area.w - 10) / 2;
+        d.text_left(
+            Rect::new(area.x, area.y, area.w, 14),
+            "Direct play with WebRTC",
+            colour::ACCENT,
+        );
+        for (x, label, hit) in [
+            (area.x, "Host in browser", NetHit::HostBrowser),
+            (area.x + width + 10, "Join by invite", NetHit::JoinBrowser),
+        ] {
+            let r = Rect::new(x, area.y + 18, width, area.h - 36);
+            let hot = hover.is_some_and(|p| viewport.contains(p) && r.contains(p));
+            let scale = if r.h >= 44 && width >= 2 * font::text_width("Host in browser") + 12 {
+                2
+            } else {
+                1
+            };
+            widget::button_primary(d, r, label, hot, enabled, scale);
+            if enabled {
+                t.push_scrolled(r, viewport, hit);
+            }
+        }
+        d.fill(
+            Rect::new(area.x, area.bottom() - 9, area.w, 1),
+            colour::EDGE,
+        );
     }
 
     /// Draws the screen and lays out its targets. `status` is a line about
@@ -181,7 +227,8 @@ impl NetForm {
         let (w, h) = size;
         d.fill(Rect::new(0, 0, w, h), colour::BACKDROP);
         // nocite: our own layout (a row more for the reconnect button)
-        let tall = if self.rejoin.is_some() { 274 } else { 244 };
+        let browser_h = if self.browser_rooms { 60 } else { 0 };
+        let tall = if self.rejoin.is_some() { 274 } else { 244 } + browser_h;
         let outer = Rect::new(
             (w - 460).max(0) / 2,
             (h - tall).max(0) / 2,
@@ -201,12 +248,19 @@ impl NetForm {
             let b = widget::text_field(&mut d, r, label, value, self.focus == Some(f), hot(r));
             t.push(b, NetHit::Field(f));
             y += 26;
+            if f == NetField::Name && self.browser_rooms {
+                self.browser_row(
+                    &mut d,
+                    &mut t,
+                    Rect::new(x0, y, 440, browser_h),
+                    outer,
+                    hover,
+                    busy,
+                );
+                y += browser_h;
+            }
         }
-        d.text_left(
-            Rect::new(x0, y, 440, 12),
-            "Host a room and give its code to the others, or type a code and join.",
-            colour::DIM,
-        );
+        d.text_left(Rect::new(x0, y, 440, 12), self.relay_hint(), colour::DIM);
         y += 22;
         let named = !self.name.trim().is_empty() && !self.relay.trim().is_empty();
         let host = Rect::new(x0, y, 140, 22);
@@ -214,8 +268,9 @@ impl NetForm {
         let back = Rect::new(outer.right() - 110, y, 100, 22);
         let can_host = named && !busy;
         let can_join = can_host && !self.code.trim().is_empty();
-        widget::button(&mut d, host, "Host a room", hot(host), can_host);
-        widget::button(&mut d, join, "Join", hot(join), can_join);
+        let (host_label, join_label) = self.relay_labels();
+        widget::button(&mut d, host, host_label, hot(host), can_host);
+        widget::button(&mut d, join, join_label, hot(join), can_join);
         widget::button(&mut d, back, "Back", hot(back), true);
         if can_host {
             t.push(host, NetHit::Host);
@@ -247,6 +302,22 @@ impl NetForm {
             );
         }
         (d, t, ScrollMetrics::default())
+    }
+
+    fn relay_hint(&self) -> &'static str {
+        if self.browser_rooms {
+            "Use this code field only for rooms on a relay."
+        } else {
+            "Host a room and give its code to the others, or type a code and join."
+        }
+    }
+
+    fn relay_labels(&self) -> (&'static str, &'static str) {
+        if self.browser_rooms {
+            ("Host on relay", "Join on relay")
+        } else {
+            ("Host a room", "Join")
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -287,8 +358,7 @@ impl NetForm {
         let hot_in = |r: Rect| hover.is_some_and(|p| viewport.contains(p) && r.contains(p));
         let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
 
-        let hint = "Host a room and give its code to the others, or type a code and join.";
-        let hint_lines = font::wrap(hint, inner_w);
+        let hint_lines = font::wrap(self.relay_hint(), inner_w);
         let status_lines = if status.is_empty() {
             Vec::new()
         } else {
@@ -297,8 +367,14 @@ impl NetForm {
         let field_h = 58;
         let field_gap = 10;
         let btn_h = 44;
-        let mut content_h =
-            10 + 3 * (field_h + field_gap) + (hint_lines.len() as i32) * 13 + 12 + btn_h + 12;
+        let browser_h = if self.browser_rooms { btn_h + 36 } else { 0 };
+        let mut content_h = 10
+            + 3 * (field_h + field_gap)
+            + (hint_lines.len() as i32) * 13
+            + 12
+            + btn_h
+            + 12
+            + browser_h;
         if self.rejoin.is_some() {
             content_h += btn_h + 10;
         }
@@ -333,6 +409,17 @@ impl NetForm {
             );
             t.push_scrolled(b, viewport, NetHit::Field(f));
             y += field_h + field_gap;
+            if f == NetField::Name && self.browser_rooms {
+                self.browser_row(
+                    &mut body,
+                    &mut t,
+                    Rect::new(x0, y, inner_w, browser_h),
+                    viewport,
+                    hover,
+                    busy,
+                );
+                y += browser_h;
+            }
         }
         for line in &hint_lines {
             body.text_left(Rect::new(x0, y, inner_w, 12), line, colour::DIM);
@@ -345,16 +432,30 @@ impl NetForm {
         let half = (inner_w - 10) / 2;
         let host = Rect::new(x0, y, half, btn_h);
         let join = Rect::new(x0 + half + 10, y, inner_w - half - 10, btn_h);
-        let host_scale = if half >= 140 { 2 } else { 1 };
+        let (host_label, join_label) = self.relay_labels();
+        let host_scale = if half >= 2 * font::text_width("Host in browser") + 12
+            || (!self.browser_rooms && half >= 140)
+        {
+            2
+        } else {
+            1
+        };
         widget::button_primary(
             &mut body,
             host,
-            "Host a room",
+            host_label,
             hot_in(host),
             can_host,
             host_scale,
         );
-        widget::button_scaled(&mut body, join, "Join", hot_in(join), can_join, host_scale);
+        widget::button_scaled(
+            &mut body,
+            join,
+            join_label,
+            hot_in(join),
+            can_join,
+            host_scale,
+        );
         if can_host {
             t.push_scrolled(host, viewport, NetHit::Host);
         }
@@ -429,6 +530,38 @@ impl NetForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_rooms_only_need_a_name_and_a_browser_transport() {
+        let mut f = NetForm::new("");
+        for size in [(800, 600), (360, 700)] {
+            let (_, t) = f.view(size, "", false, false, None);
+            assert!(t.rect_of(&NetHit::HostBrowser).is_none());
+            f.browser_rooms = true;
+            let (_, t) = f.view(size, "", false, false, None);
+            for hit in [NetHit::HostBrowser, NetHit::JoinBrowser] {
+                let button = t.rect_of(&hit).unwrap();
+                assert_eq!(t.hit(button.centre()), Some(hit));
+                assert!(button.x >= 0 && button.right() <= size.0);
+                assert!(t.rect_of(&NetHit::Host).is_none());
+                assert!(
+                    f.view(size, "", false, true, None)
+                        .1
+                        .rect_of(&hit)
+                        .is_none()
+                );
+                f.name.clear();
+                assert!(
+                    f.view(size, "", false, false, None)
+                        .1
+                        .rect_of(&hit)
+                        .is_none()
+                );
+                f.name = "Player".into();
+            }
+            f.browser_rooms = false;
+        }
+    }
 
     #[test]
     fn fields_take_typing_and_buttons_need_their_values() {

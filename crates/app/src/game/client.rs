@@ -44,7 +44,7 @@ use super::captions::Captions;
 use super::direct::{Ice, OpenPair, Shape, Timeouts, platform_direct};
 use super::display::Display;
 use super::install::{self, Install};
-use super::link::{Connect, DEFAULT_RELAY, platform_connect};
+use super::link::{BrowserConnect, Connect, DEFAULT_RELAY, platform_connect};
 use super::mod_package::{self, ModPackage, PackageArt};
 use super::paint::Painter;
 use super::play::Button;
@@ -438,6 +438,8 @@ pub struct Client {
     pub netform: NetForm,
     /// How the client opens a link to a relay (`None`: no network here).
     pub connect: Option<Connect>,
+    /// An alternative to the relay when the platform supports hosting.
+    pub browser_connect: Option<BrowserConnect>,
     /// How the client opens a direct link to another peer of its game
     /// (M9 N7; `None`: the relay carries everything).
     pub direct: Option<OpenPair>,
@@ -624,6 +626,7 @@ impl Client {
                 ..NetForm::new(DEFAULT_RELAY)
             },
             connect: platform_connect(),
+            browser_connect: None,
             direct: platform_direct(),
             ice: Ice::default(),
             direct_shape: None,

@@ -101,17 +101,17 @@ pub fn available() -> bool {
 }
 
 /// The configuration: the named ICE servers, else none at all.
-fn configuration(info: &PairInfo) -> RtcConfiguration {
+pub(crate) fn configuration(ice: &glasnost_app::game::direct::Ice) -> RtcConfiguration {
     let config = RtcConfiguration::new();
     let servers = js_sys::Array::new();
-    if !info.ice.urls.is_empty() {
+    if !ice.urls.is_empty() {
         let server = js_sys::Object::new();
-        let urls: js_sys::Array = info.ice.urls.iter().map(|u| JsValue::from_str(u)).collect();
+        let urls: js_sys::Array = ice.urls.iter().map(|u| JsValue::from_str(u)).collect();
         let _ = js_sys::Reflect::set(&server, &"urls".into(), &urls);
-        if let Some(u) = info.ice.username.as_deref() {
+        if let Some(u) = ice.username.as_deref() {
             let _ = js_sys::Reflect::set(&server, &"username".into(), &u.into());
         }
-        if let Some(c) = info.ice.credential.as_deref() {
+        if let Some(c) = ice.credential.as_deref() {
             let _ = js_sys::Reflect::set(&server, &"credential".into(), &c.into());
         }
         servers.push(&server);
@@ -148,7 +148,7 @@ pub fn open(info: &PairInfo) -> Box<dyn PairLink> {
             .fail("this browser has no WebRTC (RTCPeerConnection)".into());
         return Box::new(link);
     }
-    let pc = match RtcPeerConnection::new_with_configuration(&configuration(info)) {
+    let pc = match RtcPeerConnection::new_with_configuration(&configuration(&info.ice)) {
         Ok(pc) => pc,
         Err(e) => {
             shared

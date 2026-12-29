@@ -1,27 +1,29 @@
-//! The client's connection to the relay: whole binary WebSocket messages,
+//! The client's connection to the room: reliable binary messages,
 //! in order, both ways. The lobby's messages (`glasnost_net::lobby::wire`,
 //! magic `GL`) and the lockstep's (`glasnost_net::wire`, magic `GN`) share
 //! one link; the client tells them apart by the magic.
 //!
 //! A link never blocks the caller: [`Link::send`] queues, [`Link::recv`]
 //! takes what has arrived. Natively ([`native`]) a tungstenite socket runs
-//! on its own thread; in the browser `glasnost-platform-web` gives the
-//! client a `web-sys` WebSocket through a [`Connect`] function. Neither
-//! reaches the simulation: the client moves bytes between a link and its
-//! `glasnost_net::Session`, which has no I/O of its own. Our own netcode.
+//! on its own thread. The web platform offers a WebSocket through
+//! [`Connect`] and WebRTC browser rooms through [`BrowserConnect`]. The
+//! client moves bytes between a link and its `glasnost_net::Session`,
+//! which has no I/O of its own. Our own netcode.
 
 /// Where a link is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkState {
-    /// Opening (the TCP connection and the WebSocket handshake).
+    /// Opening a socket or exchanging an invitation.
     Connecting,
+    /// The player dismissed the connection dialog before joining.
+    Cancelled,
     /// Messages flow.
     Open,
     /// Closed, and why (the relay's close reason, or the error).
     Closed(String),
 }
 
-/// A message connection to the relay.
+/// A message connection to a relay or browser host.
 pub trait Link {
     /// Queues one message. Messages queued while connecting leave once the
     /// link is open; on a closed link they are lost.
@@ -32,6 +34,31 @@ pub trait Link {
     fn state(&self) -> LinkState;
     /// Closes the link (the relay then sees the connection go).
     fn close(&mut self);
+    /// Reopen the host's invitation dialog, if this link owns one.
+    fn invite(&mut self) {}
+}
+
+/// A browser room runs a single hub in the host tab. Guests need only
+/// the host's data channel, even in a game with several players.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserRole {
+    /// Create a room and accept guests.
+    Host,
+    /// Wait for a WebRTC invitation and the host's room information.
+    Guest,
+}
+
+/// Opens the platform's browser-room transport, using the player's ICE settings.
+pub type BrowserConnect = fn(BrowserRole, &super::direct::Ice) -> Result<Box<dyn Link>, String>;
+
+/// Browser facilities passed to the game window. Following an invite
+/// opens the multiplayer menu but never initiates a connection on its own.
+#[derive(Clone, Copy, Debug)]
+pub struct BrowserRooms {
+    /// Opens a browser room.
+    pub connect: BrowserConnect,
+    /// A one-time hint that the player opened an invitation link.
+    pub invited: bool,
 }
 
 /// Opens a link to a relay address such as `ws://127.0.0.1:8787/`.

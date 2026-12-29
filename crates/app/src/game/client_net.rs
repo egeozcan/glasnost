@@ -1,5 +1,5 @@
-//! The client's network side (M9 N3): the multiplayer screen, a room on a
-//! relay, the lockstep-paced game and chat. Our own netcode; no spec
+//! The client's network side (M9 N3): the multiplayer screen, a relay or
+//! browser room, the lockstep-paced game and chat. Our own netcode; no spec
 //! applies beyond the setup rules the room shares with a skirmish.
 //!
 //! One [`Link`] carries both protocols: the lobby's messages (magic `GL`,
@@ -19,7 +19,7 @@
 //! in the browser), tells the other peers its digest and says where it
 //! went.
 //!
-//! A person whose link goes mid-game can come back (M9 N5): the client
+//! In a relay room, a person whose link goes mid-game can come back (M9 N5). The client
 //! keeps the game's relay, room, slot and ticket in the settings store
 //! while the game runs, so that the multiplayer screen offers
 //! **Reconnect**, also after a restart. A rejoin loads the map as at the
@@ -51,7 +51,7 @@ use glasnost_ui::shell::Screen;
 
 use super::{Client, Job};
 use crate::game::direct::{Direct, Ice, Mesh, PairStats};
-use crate::game::link::{Link, LinkState};
+use crate::game::link::{BrowserRole, Link, LinkState};
 use crate::mapview::live::net_period_ms;
 use crate::settings::Rejoin;
 
@@ -145,16 +145,19 @@ pub(super) enum Intent {
     Host,
     /// Join the room of this code.
     Join(String),
+    /// Host a hub in this browser or join one via its invitation.
+    Browser(BrowserRole),
     /// Rejoin this game (N5).
     Rejoin(Rejoin),
 }
 
-/// A connection to a relay and what came of it.
+/// One room connection, including the lobby and the game it starts.
 pub(super) struct Net {
     link: Box<dyn Link>,
     /// The relay address the link went to (design: net (#516): the game
     /// kept for a rejoin names it, whatever the relay field says later).
-    relay: String,
+    /// Browser rooms have no relay address or rejoin route.
+    relay: Option<String>,
     pub(super) intent: Intent,
     /// The room, once in one.
     pub(super) room: Option<RoomView>,
@@ -225,7 +228,7 @@ pub(super) struct Net {
 }
 
 impl Net {
-    fn new(link: Box<dyn Link>, relay: String, intent: Intent) -> Self {
+    fn new(link: Box<dyn Link>, relay: Option<String>, intent: Intent) -> Self {
         Self {
             link,
             relay,
@@ -360,6 +363,11 @@ impl Net {
             self.next_relay_ping = now + RELAY_PING_MS;
             self.send(&ToRelay::Ping { stamp: now as u32 });
         }
+        // A browser room already uses reliable WebRTC channels. No
+        // second, unreliable mesh or guest-to-guest signaling is needed.
+        if self.relay.is_none() {
+            return;
+        }
         let Some(ls) = self.lockstep.as_mut() else {
             return;
         };
@@ -479,6 +487,40 @@ fn room_maps(v: &RoomView, have: bool) -> Vec<MapEntry> {
 }
 
 impl Client {
+    /// Opening a link is only an invitation. Wait for the player to choose
+    /// their name and confirm before exchanging any connection details.
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::game) fn show_browser_invite(&mut self) {
+        if self.idle_menu() && self.browser_connect.is_some() && !self.benchmark {
+            self.shell.screen = Screen::Multiplayer;
+            self.net_status = (
+                "Invite received. Set your name and choose Join by invite.".into(),
+                false,
+            );
+        }
+    }
+
+    /// Browser test observations. No names, chat text, codes or tickets.
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::game) fn room_probe(&self) -> String {
+        if let Some(session) = self.lockstep() {
+            if self.net_desync().is_some() {
+                return "desync".into();
+            }
+            return format!("game {}", session.agreed());
+        }
+        if let Some(n) = self.net.as_ref()
+            && let Some(room) = n.room.as_ref()
+        {
+            let ready = room.members.iter().filter(|m| m.ready).count();
+            return format!("lobby {} {ready} {}", room.members.len(), n.chat.len());
+        }
+        if self.shell.screen == Screen::Multiplayer && self.net.is_none() {
+            return "multiplayer".into();
+        }
+        String::new()
+    }
+
     /// The local install's index of a map by its content hash.
     fn map_index(&self, hash: &str) -> Option<usize> {
         self.install
@@ -503,6 +545,8 @@ impl Client {
                 self.shell.screen = Screen::Menu;
             }
             NetHit::Host => self.net_open(Intent::Host),
+            NetHit::HostBrowser => self.net_open(Intent::Browser(BrowserRole::Host)),
+            NetHit::JoinBrowser => self.net_open(Intent::Browser(BrowserRole::Guest)),
             NetHit::Join => match normalise_code(&self.netform.code) {
                 Some(code) => self.net_open(Intent::Join(code)),
                 None => {
@@ -537,14 +581,16 @@ impl Client {
         let (Some(b), Some(code)) = (n.begin.as_ref(), n.code()) else {
             return;
         };
-        let r = Rejoin {
+        // Browser rooms last only as long as their WebRTC connections.
+        // Never save their tickets or offer to reconnect via a different relay.
+        let r = n.relay.as_ref().map(|relay| Rejoin {
             // design: net (#516): the relay connected to, not the field's text now
-            relay: n.relay.clone(),
+            relay: relay.clone(),
             code,
             slot: b.you,
             ticket: b.ticket,
-        };
-        self.keep_rejoin(Some(r));
+        });
+        self.keep_rejoin(r);
     }
 
     /// Connects to the relay and asks for a room (host) or about one (join).
@@ -553,18 +599,19 @@ impl Client {
         let Some(install) = self.install.as_ref() else {
             return;
         };
-        let Some(connect) = self.connect else {
-            self.net_status = ("This client cannot open a network connection.".into(), true);
-            return;
-        };
         let first = match &intent {
-            Intent::Host => {
+            Intent::Host | Intent::Browser(BrowserRole::Host) => {
                 let Some(((_, entry), hash)) = install.maps.first().zip(install.map_hashes.first())
                 else {
                     return;
                 };
                 let rules = &install.setup;
-                ToRelay::Create {
+                let mut setup = Setup::new(rules);
+                if matches!(intent, Intent::Browser(_)) {
+                    // A host can share the first invite immediately.
+                    setup.slots[1].kind = SlotKind::Human;
+                }
+                Some(ToRelay::Create {
                     name: self.netform.name.trim().to_owned(),
                     build: self.build.clone(),
                     rules_hash: install.rules_hash.clone(),
@@ -578,32 +625,59 @@ impl Client {
                         label: entry.label.clone(),
                         starts: entry.starts,
                     },
-                    setup: Setup::new(rules),
-                }
+                    setup,
+                })
             }
-            Intent::Join(code) => ToRelay::Peek { code: code.clone() },
-            Intent::Rejoin(r) => ToRelay::Rejoin {
+            // The browser host introduces its only room when the channel opens.
+            Intent::Browser(BrowserRole::Guest) => None,
+            Intent::Join(code) => Some(ToRelay::Peek { code: code.clone() }),
+            Intent::Rejoin(r) => Some(ToRelay::Rejoin {
                 code: r.code.clone(),
                 slot: r.slot,
                 ticket: r.ticket,
                 build: self.build.clone(),
                 rules_hash: install.rules_hash.clone(),
-            },
+            }),
         };
-        let relay = match &intent {
-            Intent::Rejoin(r) => r.relay.clone(),
-            _ => {
+        let mut net = if let Intent::Browser(role) = intent {
+            let Some(connect) = self.browser_connect else {
+                self.net_status = ("This browser cannot open WebRTC rooms.".into(), true);
+                return;
+            };
+            let link = match connect(role, &self.direct_setup().ice) {
+                Ok(link) => link,
+                Err(why) => {
+                    self.net_status = (why, true);
+                    return;
+                }
+            };
+            Net::new(link, None, intent)
+        } else {
+            let Some(connect) = self.connect else {
+                self.net_status = ("This client cannot open a network connection.".into(), true);
+                return;
+            };
+            let relay = if let Intent::Rejoin(r) = &intent {
+                r.relay.clone()
+            } else {
                 self.remember_relay();
                 self.netform.relay.trim().to_owned()
-            }
+            };
+            let mut net = Net::new(connect(&relay), Some(relay), intent);
+            net.direct = Some(self.direct_setup());
+            net
         };
-        let link = connect(&relay);
-        let mut net = Net::new(link, relay, intent);
-        net.direct = Some(self.direct_setup());
-        net.send(&first);
+        if let Some(first) = first {
+            net.send(&first);
+        }
+        let status = if net.relay.is_some() {
+            "Connecting to the relay..."
+        } else {
+            "Waiting for a browser connection..."
+        };
         self.net = Some(net);
         self.netform.focus = None;
-        self.net_status = ("Connecting to the relay...".into(), false);
+        self.net_status = (status.into(), false);
     }
 
     /// How this client's next game makes direct links (N7): the settings'
@@ -653,27 +727,31 @@ impl Client {
         let Some(net) = self.net.as_mut() else {
             return;
         };
-        if let LinkState::Closed(why) = net.link.state()
+        let state = net.link.state();
+        if state == LinkState::Cancelled {
+            self.net = None;
+            self.net_status = ("Join cancelled.".into(), false);
+            return;
+        }
+        if let LinkState::Closed(why) = state
             && net.closed.is_none()
         {
             net.closed = Some(why.clone());
-            match self.shell.screen {
-                Screen::Multiplayer | Screen::Room => {
-                    self.net_status = (format!("The connection closed: {why}"), true);
-                    self.net = None;
-                    self.shell.screen = Screen::Multiplayer;
-                    return;
-                }
-                _ if lost => {
-                    return self.net_lost(&format!("The connection to the relay closed: {why}"));
-                }
-                _ => net.line(
-                    now_ms,
-                    "",
-                    &format!("The connection to the relay closed: {why}"),
-                    true,
-                ),
+            if matches!(self.shell.screen, Screen::Multiplayer | Screen::Room) {
+                self.net_status = (format!("The connection closed: {why}"), true);
+                self.net = None;
+                self.shell.screen = Screen::Multiplayer;
+                return;
             }
+            let message = if net.relay.is_some() {
+                format!("The connection to the relay closed: {why}")
+            } else {
+                why
+            };
+            if lost {
+                return self.net_lost(&message);
+            }
+            net.line(now_ms, "", &message, true);
         }
         if let Some(net) = self.net.as_mut() {
             net.pump_direct(now);
@@ -738,8 +816,9 @@ impl Client {
             _ => false,
         };
         in_game
-            && self.settings.rejoin.is_some()
-            && self.net.as_ref().is_some_and(|n| n.begin.is_some())
+            && self.net.as_ref().is_some_and(|n| {
+                n.begin.is_some() && (n.relay.is_none() || self.settings.rejoin.is_some())
+            })
             && self.session.as_ref().is_none_or(|s| s.play.end().is_none())
     }
 
@@ -759,6 +838,7 @@ impl Client {
             )
         });
         let text = match grace_s {
+            _ if self.net.as_ref().is_some_and(|n| n.relay.is_none()) => why.to_owned(),
             Some(s) => format!(
                 "{why}. Reconnect within about {s} seconds to play on, or your house surrenders."
             ),
@@ -830,6 +910,7 @@ impl Client {
                     let who = net.slot_name(slot);
                     let left = ls.surrender_at(slot).map(|at| at.saturating_sub(ls.ran()));
                     let text = match left {
+                        _ if net.relay.is_none() => format!("{who} left the game."),
                         Some(left) => {
                             let ms = u64::from(left) * period;
                             format!(
@@ -948,7 +1029,12 @@ impl Client {
                 net.room = Some(v);
             }
             FromRelay::Info(info) => {
-                if net.room.is_some() || net.intent == Intent::Host {
+                if net.room.is_some()
+                    || !matches!(
+                        net.intent,
+                        Intent::Join(_) | Intent::Browser(BrowserRole::Guest)
+                    )
+                {
                     return;
                 }
                 if info.playing {
@@ -1002,10 +1088,15 @@ impl Client {
                             | Refusal::NoRoom
                             | Refusal::Mismatch(_)
                     );
+                    let why = if net.relay.is_some() {
+                        format!("The relay refused: {text}.")
+                    } else {
+                        format!("Could not join: {text}.")
+                    };
                     if matches!(net.intent, Intent::Rejoin(_)) && gone {
                         self.keep_rejoin(None);
                     }
-                    self.net_status = (format!("The relay refused: {text}."), true);
+                    self.net_status = (why, true);
                     self.net_leave();
                 } else if self.shell.screen == Screen::Room {
                     net.note = Some((format!("Refused: {text}"), true));
@@ -1024,20 +1115,20 @@ impl Client {
             }
             FromRelay::Snapshot(part) => self.net_part(&part),
             FromRelay::Closing(why) => {
-                net.closed = Some(why.clone());
+                let message = if net.relay.is_some() {
+                    format!("The relay closed the connection: {why}")
+                } else {
+                    format!("The browser host closed the connection: {why}")
+                };
+                net.closed = Some(why);
                 if matches!(self.shell.screen, Screen::Multiplayer | Screen::Room) {
-                    self.net_status = (format!("The relay closed the connection: {why}"), true);
+                    self.net_status = (message, true);
                     self.net_leave();
                     self.shell.screen = Screen::Multiplayer;
                 } else if lost {
-                    self.net_lost(&format!("The relay closed the connection: {why}"));
+                    self.net_lost(&message);
                 } else {
-                    net.line(
-                        now_ms,
-                        "",
-                        &format!("The relay closed the connection: {why}"),
-                        true,
-                    );
+                    net.line(now_ms, "", &message, true);
                 }
             }
             FromRelay::Chat(c) => net.line(now_ms, &c.name, &c.text, false),
@@ -1552,6 +1643,14 @@ impl Client {
     /// A room control pressed (a click or the keyboard), turned into a
     /// request to the relay.
     pub(super) fn room_press(&mut self, hit: SetupHit) {
+        if hit == SetupHit::Invite {
+            if let Some(n) = self.net.as_mut()
+                && n.intent == Intent::Browser(BrowserRole::Host)
+            {
+                n.link.invite();
+            }
+            return;
+        }
         if hit == SetupHit::Back {
             self.net_leave();
             self.net_status = ("You left the room.".into(), false);
@@ -1641,7 +1740,7 @@ impl Client {
                     fixes: setup.fixes,
                 })
             }
-            SetupHit::Back => return None,
+            SetupHit::Back | SetupHit::Invite => return None,
             // The map picker is the skirmish screen's (design: map picker
             // (lead's request 2026-11-13)); the room never offers it, nor
             // dummy mode (design: #439).
@@ -1674,7 +1773,12 @@ impl Client {
         setup.map = 0;
         let maps = room_maps(v, local.is_some());
         let mut frame = RoomFrame {
-            title: format!("ROOM {}", v.code),
+            title: if net.relay.is_none() {
+                "BROWSER ROOM".into()
+            } else {
+                format!("ROOM {}", v.code)
+            },
+            invite: net.intent == Intent::Browser(BrowserRole::Host),
             host,
             ..RoomFrame::default()
         };
@@ -1692,10 +1796,19 @@ impl Client {
             }
         }
         let others_ready = v.members.iter().all(|m| m.id == v.host || m.ready);
+        let awaiting_guest = frame.invite
+            && v.members.len()
+                < setup
+                    .players()
+                    .filter(|(_, s)| s.kind == SlotKind::Human)
+                    .count();
         let me_ready = net.me().is_some_and(|m| m.ready);
         (frame.go, frame.go_enabled) = if host {
             // design: net (#514): a host whose install lacks the room's map (made host when the one before left) cannot start a game it could not load, as a guest cannot say it is ready
-            ("Start game".into(), others_ready && local.is_some())
+            (
+                "Start game".into(),
+                others_ready && local.is_some() && !awaiting_guest,
+            )
         } else if me_ready {
             ("Not ready".into(), true)
         } else {
@@ -1704,6 +1817,8 @@ impl Client {
         frame.note = net.note.clone().or_else(|| {
             if local.is_none() {
                 Some(("You do not have this room's map.".into(), true))
+            } else if awaiting_guest {
+                Some(("Invite a player for each open seat.".into(), false))
             } else if host && !others_ready {
                 Some(("Waiting for everyone to be ready.".into(), false))
             } else if !host && !me_ready {
@@ -1831,9 +1946,12 @@ impl Client {
 
     /// The multiplayer screen.
     pub(super) fn net_menu_frame(&mut self, hover: Option<Point>) -> DrawList {
+        self.netform.browser_rooms = self.browser_connect.is_some();
         self.netform.rejoin = self.settings.rejoin.as_ref().map(|r| r.code.clone());
         let busy = self.net.as_ref().is_some_and(|n| n.room.is_none());
-        let (status, bad) = if busy && self.net.as_ref().is_some_and(Net::connecting) {
+        let (status, bad) = if busy && self.net.as_ref().is_some_and(|n| n.relay.is_none()) {
+            ("Waiting for a browser connection...".to_owned(), false)
+        } else if busy && self.net.as_ref().is_some_and(Net::connecting) {
             ("Connecting to the relay...".to_owned(), false)
         } else if busy {
             ("Waiting for the relay...".to_owned(), false)

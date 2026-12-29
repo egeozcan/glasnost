@@ -22,6 +22,8 @@
 //! ([`described`], [`queue`]), so that the whole workspace builds and tests with plain
 //! `cargo`.
 
+#[cfg(all(target_arch = "wasm32", feature = "start"))]
+mod browser;
 pub mod described;
 #[cfg(target_arch = "wasm32")]
 pub mod download;
@@ -115,6 +117,14 @@ mod web {
                 exit_after_frames: None,
                 relay: Some(param("relay")).filter(|r| !r.is_empty()),
                 connect: Some(crate::socket::connect),
+                browser_rooms: (param("direct") != "off" && crate::rtc::available()).then(|| {
+                    glasnost_app::game::link::BrowserRooms {
+                        connect: crate::browser::connect,
+                        invited: web_sys::window()
+                            .and_then(|w| w.location().hash().ok())
+                            .is_some_and(|h| h.starts_with("#invite=")),
+                    }
+                }),
                 direct: crate::direct_links::<glasnost_app::game::direct::OpenPairFn>(
                     crate::rtc::available(),
                     crate::rtc::open,
