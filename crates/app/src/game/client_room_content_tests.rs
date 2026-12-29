@@ -19,7 +19,7 @@ fn player(relay: &Relay, name: &str, package: Option<&[u8]>) -> Client {
     c.cpu_map = false;
     c.resize((960, 600));
     c.mount(files_with_rules(BASE));
-    c.startup_mod = package.map(|z| Arc::new(ModPackage::parse(z).unwrap()));
+    c.startup_mod = package.map(|z| ModLibrary::single(Arc::new(ModPackage::parse(z).unwrap())));
     finish(&mut c);
     assert_eq!(c.active_mod().is_some(), package.is_some(), "{}", c.status);
     c.netform.relay = format!("ws://{}/", relay.addr);
@@ -59,12 +59,61 @@ fn example() -> Vec<u8> {
     z
 }
 
+// A later patch depends on the first ZIP and has a fresh script sharing
+// both a filename and a memory key with other programs. A disabled archive
+// sits between them in the host's list and must never reach the room.
+fn add_tide(c: &mut Client, program: &[u8]) {
+    let private = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Private","ai":"bot.lua"}"#,
+        ),
+        ("bot.lua", b"missing()"),
+        ("notes", b"keep local"),
+    ]);
+    let tide = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Tide","rules":["patch.jsonc"],
+            "scripts":[{"file":"effect.lua","every":1}]}"#,
+        ),
+        (
+            "patch.jsonc",
+            br#"{"schema":1,"mode":"patch","sim":{"weapons":{"Flare":{"damage":71}}}}"#,
+        ),
+        ("effect.lua", program),
+    ]);
+    let mut list = c.library.clone();
+    list.add(Arc::new(ModPackage::parse(&private).unwrap()))
+        .unwrap();
+    list.entries[1].enabled = false;
+    list.add(Arc::new(ModPackage::parse(&tide).unwrap()))
+        .unwrap();
+    c.open_mod_manager(list);
+    c.apply_mods();
+    finish(c);
+    assert_eq!(c.library.entries.len(), 3);
+    assert_eq!(c.active_mod().unwrap().packages.len(), 2);
+}
+
+fn check_order(c: &Client) {
+    let links = &c.match_package().unwrap().packages;
+    assert_eq!(
+        links.iter().map(|p| p.name()).collect::<Vec<_>>(),
+        ["High Water", "Tide"]
+    );
+    let play = &c.session.as_ref().unwrap().play;
+    assert_eq!(play.game.world.rules().weapons["Flare"].damage, Some(71));
+    assert_eq!(play.script_sources[2], ("Tide".to_owned(), 1));
+    assert_eq!(play.game.gameplay_script_count(), 3);
+}
+
 fn generate(c: &mut Client) -> String {
     c.menu_press(MenuHit::Skirmish);
     c.setup_press(SetupHit::OpenMaps);
     press(c, GenHit::Open);
     press(c, GenHit::Use);
-    let hash = content_hash(&c.generation.selected.as_ref().expect("map").bytes);
+    let hash = content_hash(&c.generation.selected.as_ref().expect("map").map.bytes);
     c.setup_press(SetupHit::Back);
     hash
 }
@@ -177,6 +226,7 @@ fn a_new_guest_plays_the_generated_layout_with_mod_ai_and_gameplay_then_serves_a
     let (_rt, relay) = relay(310);
     let clock = Clock::new();
     let mut a = player(&relay, "Ann", Some(&example()));
+    add_tide(&mut a, b"memory.decisions = (memory.decisions or 0) + 1");
     let mut b = player(&relay, "Bea", None);
     let layout = generate(&mut a);
     host(&mut a, &clock, true);
@@ -184,8 +234,12 @@ fn a_new_guest_plays_the_generated_layout_with_mod_ai_and_gameplay_then_serves_a
     ask(&mut a, &mut b, &clock);
     let text = b.frame().0.texts().join(" ");
     assert!(
-        text.contains("High Water")
-            && text.contains("gameplay")
+        text.contains("1. High Water")
+            && text.contains("2. Tide")
+            && !text.contains("Private")
+            && text.contains("Gameplay #3")
+            && text.contains("Gameplay #1-2")
+            && text.contains("all sides")
             && text.contains("AI")
             && text.contains("Generated map"),
         "{text}"
@@ -221,7 +275,7 @@ fn a_new_guest_plays_the_generated_layout_with_mod_ai_and_gameplay_then_serves_a
     for c in [&mut a, &mut b] {
         let text = c.frame().0.texts().join(" ");
         assert!(
-            text.contains("Mod Lua") && text.contains("High Water"),
+            text.contains("Mod Lua") && text.contains("2 mods"),
             "{text}"
         );
     }
@@ -230,9 +284,8 @@ fn a_new_guest_plays_the_generated_layout_with_mod_ai_and_gameplay_then_serves_a
         let s = p.session.as_ref().unwrap();
         assert_eq!(s.map_id, layout);
         let g = &s.play.game;
-        assert_eq!(g.world.rules().weapons["Flare"].damage, Some(47));
+        check_order(p);
         assert!(g.replay().rules_hash.contains(":lua:"));
-        assert_eq!(g.gameplay_script_count(), 2);
     }
     agree(&mut a, &mut b, &clock, 10);
     let kept = a.settings.rejoin.clone().unwrap();
@@ -256,8 +309,9 @@ fn a_new_guest_plays_the_generated_layout_with_mod_ai_and_gameplay_then_serves_a
             .play
             .game
             .gameplay_script_count(),
-        2
+        3
     );
+    check_order(&a);
     let after = tick_of(&a) + 5;
     agree(&mut a, &mut b, &clock, after);
     assert!(a.active_mod().is_none());
@@ -337,7 +391,9 @@ fn a_shared_room_preserves_inherited_defaults_outside_the_sliders() {
     a.mount(files_with_rules(&format!(
         "{BASE}UnitCount=0\nMinUnitCount=1\nMoney=12000\nMaxMoney=10000\n"
     )));
-    a.startup_mod = Some(Arc::new(ModPackage::parse(&example()).unwrap()));
+    a.startup_mod = Some(ModLibrary::single(Arc::new(
+        ModPackage::parse(&example()).unwrap(),
+    )));
     finish(&mut a);
     let rules = &a.install.as_ref().unwrap().setup;
     assert_eq!((rules.money, rules.units), (12000, 0));
@@ -374,6 +430,7 @@ fn decline_cancel_leave_and_host_succession_do_not_replace_local_content() {
     let (_rt, relay) = relay(311);
     let clock = Clock::new();
     let mut a = player(&relay, "Ann", Some(&example()));
+    add_tide(&mut a, b"memory.decisions = (memory.decisions or 0) + 1");
     let mut b = player(
         &relay,
         "Bea",
@@ -392,7 +449,7 @@ fn decline_cancel_leave_and_host_succession_do_not_replace_local_content() {
         assert!(Arc::ptr_eq(&local, b.package.as_ref().unwrap()));
         assert_eq!(b.install.as_ref().unwrap().rules_hash, before);
         assert_eq!(
-            content_hash(&b.generation.selected.as_ref().unwrap().bytes),
+            content_hash(&b.generation.selected.as_ref().unwrap().map.bytes),
             prior
         );
     };
@@ -431,7 +488,7 @@ fn decline_cancel_leave_and_host_succession_do_not_replace_local_content() {
             .play
             .game
             .gameplay_script_count(),
-        2
+        3
     );
     agree(&mut b, &mut c, &clock, 5);
     unchanged(&b);
@@ -453,6 +510,8 @@ fn decline_cancel_leave_and_host_succession_do_not_replace_local_content() {
         ));
         notice(cs[0], |s| s == "You are back in the game.")
     });
+    check_order(&b);
+    check_order(&c);
     let after = tick_of(&b) + 5;
     agree(&mut b, &mut c, &clock, after);
     b.session_event(SessionEvent::Leave);
@@ -580,7 +639,14 @@ fn shared_art_fallback_names_its_own_package_on_return() {
     for prior in [None, Some(local.as_slice())] {
         let (_rt, relay) = relay(315);
         let clock = Clock::new();
-        let mut a = player(&relay, "Ann", Some(&art("Dawn")));
+        let mut a = player(&relay, "Ann", Some(&art("Night")));
+        let mut list = a.library.clone();
+        list.add(Arc::new(ModPackage::parse(&art("Dawn")).unwrap()))
+            .unwrap();
+        a.open_mod_manager(list);
+        a.apply_mods();
+        finish(&mut a);
+        assert_eq!(a.active_mod().unwrap().art_provider(), Some("Dawn"));
         let mut b = player(&relay, "Bea", prior);
         host(&mut a, &clock, false);
         ask(&mut a, &mut b, &clock);
@@ -595,4 +661,38 @@ fn shared_art_fallback_names_its_own_package_on_return() {
         );
         assert_eq!(b.active_mod().map(|m| m.name()), prior.map(|_| "Local"));
     }
+}
+
+#[test]
+fn a_guest_sees_the_source_of_a_shared_script_fault_after_the_offer_closes() {
+    let (_rt, relay) = relay(358);
+    let clock = Clock::new();
+    let mut a = player(&relay, "Ann", Some(&example()));
+    add_tide(&mut a, b"if game.tick >= 18 then missing() end");
+    let mut b = player(&relay, "Bea", Some(&example()));
+    let local = b.package.as_ref().unwrap().clone();
+    host(&mut a, &clock, false);
+    ask(&mut a, &mut b, &clock);
+    accept(&mut a, &mut b, &clock);
+    begin(&mut a, &mut b, &clock);
+    for c in [&mut a, &mut b] {
+        let play = &mut c.session.as_mut().unwrap().play;
+        play.status_font = Some(super::super::idle_loop_tests::test_status_font());
+        play.status_view(320, false);
+    }
+    pump(
+        &clock,
+        &mut [&mut a, &mut b],
+        "fault in the second ZIP",
+        |cs| cs.iter().all(|c| tick_of(c) >= 21),
+    );
+    for c in [&a, &b] {
+        check_order(c);
+        let play = &c.session.as_ref().unwrap().play;
+        assert_eq!(play.game.gameplay_faults().next().unwrap().0, 3);
+        let messages: String = play.messages.iter().map(|m| m.text()).collect();
+        assert!(messages.contains("Script 3 / Tide #1"), "{messages}");
+        assert!(c.net_desync().is_none());
+    }
+    assert!(Arc::ptr_eq(&local, b.package.as_ref().unwrap()));
 }

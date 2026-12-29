@@ -1884,8 +1884,13 @@ impl Client {
         };
         if let Some(shared) = &net.sharing.active {
             frame.title.push_str(" / ");
-            frame.title.push_str(&shared.offer.name);
-            frame.mod_ai = shared.offer.scripts.ai;
+            frame.title.push_str(
+                shared
+                    .package
+                    .as_ref()
+                    .map_or("Generated map", |p| p.name()),
+            );
+            frame.mod_ai = shared.package.as_ref().is_some_and(|p| p.ai.is_some());
         }
         for m in &v.members {
             let row = usize::from(m.row);

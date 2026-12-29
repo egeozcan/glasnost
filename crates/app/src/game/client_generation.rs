@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use glasnost_ini::Document;
 use glasnost_mapgen::{Pack, Palette, Recipe, SIZES, STARTS, THEATERS, generate, generators};
+use glasnost_net::lobby::content::FileInfo;
 use glasnost_ui::mapgen::{GenHit, GeneratorView};
 use glasnost_ui::mappick::{MapList, MapQuery, Shown};
 use glasnost_ui::setup::{MapEntry, SetupHit};
@@ -30,7 +31,14 @@ pub struct Generation {
 pub struct Generated {
     ticket: Arc<()>,
     palette: Option<Palette>,
-    result: Result<LocalMap, String>,
+    result: Result<Preview, String>,
+}
+
+/// Keep sharing eligibility with the immutable bytes it describes. A local
+/// generator preview can still be played if it exceeds the room limits.
+pub(super) struct Preview {
+    pub(super) map: Arc<LocalMap>,
+    pub(super) sharing: Result<FileInfo, String>,
 }
 
 impl Generation {
@@ -53,17 +61,23 @@ impl Generation {
             return self.failed("Load a game folder first".into());
         };
         let result = generate(self.recipe, &self.source, palette).map(|bytes| {
-            let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
-            LocalMap {
-                #[cfg(target_arch = "wasm32")]
-                probe_id: Default::default(),
-                info: map_info_of(&doc),
+            let (info, starts, sharing) = match super::mod_package::check_layout(&bytes) {
+                Ok((info, starts)) => (info, starts, Ok(FileInfo::of(&bytes))),
+                Err(why) => {
+                    let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
+                    (map_info_of(&doc), u32::from(self.recipe.players), Err(why))
+                }
+            };
+            let map = Arc::new(LocalMap {
+                hash: glasnost_net::start::content_hash(&bytes),
+                info,
                 entry: MapEntry {
                     label: format!("{} #{}", self.name, self.recipe.seed),
-                    starts: u32::from(self.recipe.players),
+                    starts,
                 },
                 bytes,
-            }
+            });
+            Preview { map, sharing }
         });
         Generated {
             ticket: self.ticket,
@@ -74,8 +88,8 @@ impl Generation {
 }
 
 pub(super) struct State {
-    maps: Arc<[LocalMap]>,
-    designs: Arc<[Design]>,
+    maps: Arc<[Arc<LocalMap>]>,
+    designs: Arc<[Arc<Design>]>,
     pub(super) open: bool,
     picker_size: (i32, i32),
     pack: Pack,
@@ -87,8 +101,8 @@ pub(super) struct State {
     palettes: [Option<Palette>; THEATERS.len()],
     pending: Option<Arc<()>>,
     pub(super) error: Option<String>,
-    pub(super) draft: Option<LocalMap>,
-    pub(super) selected: Option<LocalMap>,
+    pub(super) draft: Option<Preview>,
+    pub(super) selected: Option<Preview>,
 }
 
 impl Default for State {
@@ -129,9 +143,9 @@ impl State {
     /// slot at the end always holds the last accepted generated layout.
     pub(super) fn local(&self, offset: usize) -> Option<&LocalMap> {
         if offset == self.maps.len() {
-            self.selected.as_ref()
+            self.selected.as_ref().map(|p| p.map.as_ref())
         } else {
-            self.maps.get(offset)
+            self.maps.get(offset).map(Arc::as_ref)
         }
     }
 
@@ -249,7 +263,12 @@ fn step(index: usize, delta: i32, len: usize) -> usize {
 fn local_maps(install: &Install, g: &State) -> MapList<'static> {
     let mut entries: Vec<_> = install.maps.iter().map(|(_, m)| m.clone()).collect();
     let mut facts: Vec<_> = install.map_info.iter().map(|m| m.facts.clone()).collect();
-    for m in g.maps.iter().chain(g.selected.iter()) {
+    for m in g
+        .maps
+        .iter()
+        .map(Arc::as_ref)
+        .chain(g.selected.iter().map(|p| p.map.as_ref()))
+    {
         facts.resize(entries.len(), Default::default());
         entries.push(m.entry.clone());
         facts.push(m.info.facts.clone());
@@ -258,8 +277,7 @@ fn local_maps(install: &Install, g: &State) -> MapList<'static> {
 }
 
 impl Client {
-    /// Browser test probe. Calculate the draft's content identifier only
-    /// on request. The play identifier comes from the actual session.
+    /// Browser test probe. The play identifier comes from the actual session.
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn generator_probe(&self) -> &str {
         let g = &self.generation;
@@ -270,8 +288,7 @@ impl Client {
                 } else if g.error.is_some() {
                     "error"
                 } else if let Some(m) = &g.draft {
-                    m.probe_id
-                        .get_or_init(|| crate::game::session::content_hash(&m.bytes))
+                    &m.map.hash
                 } else {
                     "edited"
                 }

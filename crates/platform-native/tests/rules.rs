@@ -100,11 +100,19 @@ fn reports_invalid_inputs_by_name_without_exposing_the_directory() {
 }
 
 #[test]
-fn one_local_mod_requires_gameplay_and_its_own_selection() {
+fn local_mods_require_gameplay_and_report_failures_in_argument_order() {
     rejected(&["--game", "--mod", "m.zip"], "--game-dir");
     rejected(&["--viewer", "--game-dir", ".", "--mod", "m.zip"], "--game");
     rejected(&["--mod", "--game"], "--mod needs a value");
-    rejected(&["--mod", "a.zip", "--mod", "b.zip"], "choose one");
+    rejected(&["--mod", "a.zip", "--mod", "b.zip"], "--game");
+    let demo = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../site/mods/Frost-and-Ember.zip"
+    );
+    let ordered = |first, second| ["--game", "--game-dir", ".", "--mod", first, "--mod", second];
+    rejected(&ordered(demo, "."), "ZIP 2: Choose a regular ZIP");
+    rejected(&ordered(".", demo), "ZIP 1: Choose a regular ZIP");
+    rejected(&ordered(demo, demo), "already in the list");
     for extra in [
         &["--rules", "a.jsonc"][..],
         &["--check-rules"],

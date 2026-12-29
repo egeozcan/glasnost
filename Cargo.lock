@@ -1627,6 +1627,7 @@ name = "glasnost-app"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "egui",
  "egui-wgpu",
  "glam",

@@ -9,7 +9,7 @@ use zip::{CompressionMethod, unstable::read::ZipIterable};
 use crate::art::valid_name;
 
 /// Byte limit for the picked ZIP and for its expanded contents.
-pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BYTES: usize = glasnost_net::lobby::content::MAX_ZIP as usize;
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 512;
 const BAD_ZIP: &str = "Invalid ZIP. Check the headers and try zipping the files again.";
@@ -21,27 +21,113 @@ pub(super) fn key(name: &str) -> Result<String, String> {
     Ok(name.to_ascii_lowercase())
 }
 
+/// Retain the cost of unused entries too. Parsing a later ZIP only gets
+/// the budget left after every package still in the library.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Usage {
+    pub compressed: usize,
+    expanded: u64,
+    entries: usize,
+}
+
+impl Usage {
+    pub fn add(&mut self, other: Self) -> Result<(), String> {
+        if other.compressed > MAX_BYTES - self.compressed {
+            return Err("Use at most 64 MiB of ZIPs. Remove an unused mod.".into());
+        }
+        if other.expanded > MAX_BYTES as u64 - self.expanded {
+            return Err("The combined ZIPs expand beyond 64 MiB. Remove an unused mod.".into());
+        }
+        if other.entries > MAX_ENTRIES - self.entries {
+            return Err(format!(
+                "Use at most {MAX_ENTRIES} ZIP entries across all mods."
+            ));
+        }
+        self.compressed += other.compressed;
+        self.expanded += other.expanded;
+        self.entries += other.entries;
+        Ok(())
+    }
+}
+
+#[test]
+fn each_library_limit_is_inclusive_and_failed_charges_leave_the_rest_available() {
+    let mut usage = Usage {
+        compressed: MAX_BYTES - 1,
+        expanded: MAX_BYTES as u64 - 1,
+        entries: MAX_ENTRIES - 1,
+    };
+    let last = Usage {
+        compressed: 1,
+        expanded: 1,
+        entries: 1,
+    };
+    for other in [
+        Usage {
+            compressed: usize::MAX,
+            ..last
+        },
+        Usage {
+            expanded: u64::MAX,
+            ..last
+        },
+        Usage {
+            entries: usize::MAX,
+            ..last
+        },
+    ] {
+        assert!(usage.add(other).is_err());
+    }
+    usage.add(last).unwrap();
+    assert!(usage.add(Usage::default()).is_ok());
+    for extra in [
+        Usage {
+            compressed: 1,
+            ..Usage::default()
+        },
+        Usage {
+            expanded: 1,
+            ..Usage::default()
+        },
+        Usage {
+            entries: 1,
+            ..Usage::default()
+        },
+    ] {
+        assert!(usage.add(extra).is_err());
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Files(BTreeMap<String, Vec<u8>>);
 
 impl Files {
-    pub(super) fn read(bytes: &[u8]) -> Result<Self, String> {
+    pub(super) async fn read(
+        bytes: &[u8],
+        used: Usage,
+        work: &mut super::Work,
+    ) -> Result<(Self, Usage), String> {
         if bytes.len() > MAX_BYTES {
             return Err("Choose a ZIP no larger than 64 MiB".into());
         }
         let mut zip = ZipIterable::try_new(Cursor::new(bytes), Default::default())
             .map_err(|_| BAD_ZIP)?
             .enforce_header_consistency(true);
-        if zip.len() > MAX_ENTRIES {
-            return Err(format!("Use at most {MAX_ENTRIES} ZIP entries"));
-        }
+        let mut usage = Usage {
+            compressed: bytes.len(),
+            entries: zip.len(),
+            expanded: 0,
+        };
+        let mut total = used;
+        total.add(usage)?;
         let mut files = Self::default();
         let mut dirs = BTreeSet::new();
         let mut names = BTreeSet::new();
         let mut ranges = Vec::new();
         let mut central = bytes.len() as u64;
-        let mut remaining = MAX_BYTES as u64;
         for (index, entry) in zip.files().map_err(|_| BAD_ZIP)?.enumerate() {
+            // Also yield across many tiny entries with little or no data.
+            work.checkpoint(8192).await?;
             // Until the name is validated, identify the file by position only.
             let at = |why: &str| format!("ZIP entry {}: {why}", index + 1);
             let entry = entry.map_err(|_| at(BAD_ZIP))?;
@@ -87,9 +173,10 @@ impl Files {
             if name == "mod.json" && size > 64 * 1024 {
                 return Err("mod.json exceeds 64 KiB".into());
             }
-            remaining = remaining
-                .checked_sub(size)
-                .ok_or_else(|| at("ZIP expands beyond 64 MiB"))?;
+            usage.expanded += size;
+            if used.expanded + usage.expanded > MAX_BYTES as u64 {
+                return Err(at("ZIPs expand beyond 64 MiB. Remove an unused mod."));
+            }
             // The archive offset and each range come from the same verified
             // headers as the reader. Include the local header in the range.
             central = central.min(entry.central_header_start());
@@ -108,9 +195,20 @@ impl Files {
             ranges.push((start, end));
             // Read through EOF for CRC verification, even for an unused file.
             let mut data = Vec::with_capacity(size as usize);
-            file.take(size + 1)
-                .read_to_end(&mut data)
-                .map_err(|_| format!("Damaged ZIP data or checksum: {name}"))?;
+            let mut reader = file.take(size + 1);
+            // Keep Cancel usable even when the first ZIP contains one
+            // dominant member. Never inflate more than the declared size + 1.
+            loop {
+                let read = reader
+                    .by_ref()
+                    .take(256 * 1024)
+                    .read_to_end(&mut data)
+                    .map_err(|_| format!("Damaged ZIP data or checksum: {name}"))?;
+                work.checkpoint(read + 1).await?;
+                if read == 0 {
+                    break;
+                }
+            }
             if data.len() as u64 != size {
                 return Err(format!("Wrong expanded size: {name}"));
             }
@@ -118,7 +216,7 @@ impl Files {
                 files.0.insert(name, data);
             }
         }
-        Ok(files)
+        Ok((files, usage))
     }
 
     pub(super) fn take(&mut self, name: &str, extension: &str) -> Result<Vec<u8>, String> {

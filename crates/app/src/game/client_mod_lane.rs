@@ -84,7 +84,7 @@ fn signal_reach() {
         c.menu_press(MenuHit::Skirmish);
         c.setup_press(SetupHit::OpenMaps);
         press(&mut c, GenHit::Open);
-        let preview = content_hash(&c.generation.draft.as_ref().unwrap().bytes);
+        let preview = content_hash(&c.generation.draft.as_ref().unwrap().map.bytes);
         assert_ne!(id, preview);
         press(&mut c, GenHit::Use);
         play(&mut c, &preview);
@@ -491,5 +491,86 @@ fn second_wind() {
                 .gameplay_script_count(),
             0
         );
+    });
+}
+
+// spec: S-0308, S-0412. Ordered ZIPs use the same weapon registry and
+// starting armies as one manifest. Also emit real native rules and game
+// hashes for the browser checks, independent of network lobby entropy.
+#[test]
+#[ignore = "uses the generated Free Pack and the two forms of Second Wind"]
+fn ordered_mods() {
+    use glasnost_net::lobby::content::Offer;
+
+    with_client("GLASNOST_FREE_PACK", |mut c| {
+        let read = |names: &[&str]| {
+            let paths = names
+                .iter()
+                .map(|name| {
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../site/mods")
+                        .join(name)
+                        .to_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>();
+            ModLibrary::read_files(&paths).unwrap()
+        };
+        let single = read(&["Second-Wind.zip"]);
+        let mut pair = read(&["Frost-and-Ember.zip", "Second-Wind-Ability.zip"]);
+        let offer = |list: &ModLibrary| {
+            Offer::new(list.active().map(|p| p.info()).collect(), None)
+                .unwrap()
+                .id
+        };
+        assert_ne!(offer(&single), offer(&pair));
+        let game = |c: &mut Client, list: ModLibrary, damage| {
+            c.open_mod_manager(list);
+            c.apply_mods();
+            finish(c);
+            assert!(c.idle_menu(), "{}", c.status);
+            c.menu_press(MenuHit::Skirmish);
+            let slots = &mut c.shell.setup.as_mut().unwrap().slots;
+            slots[0].country = Some(0);
+            slots[1].country = Some(1);
+            start(c);
+            let s = c.session.as_mut().unwrap();
+            let id = &s.map_id;
+            let g = &mut s.play.game;
+            assert_eq!(g.world.rules().weapons["IceNeedle"].damage, Some(damage));
+            assert_eq!(g.gameplay_script_count(), 1);
+            let hash = g.world.rules().hash.clone();
+            let opening = g.state_hash();
+            for _ in 0..16 {
+                g.step();
+            }
+            let running = g.state_hash();
+            println!("damage {damage} rules {hash}");
+            println!("damage {damage} seed 193 {id} start {opening}");
+            println!("damage {damage} seed 193 {id} tick 16 {running}");
+            leave(c);
+            (hash, opening, running)
+        };
+        assert_eq!(game(&mut c, single, 55), game(&mut c, pair.clone(), 55));
+        for n in [57, 61] {
+            let manifest = json!({"schema":1,"name":format!("Needle {n}"),"rules":["patch.jsonc"]});
+            // Vary health too. Damage alone has no effect on a state hash until combat.
+            let patch = json!({"schema":1,"mode":"patch","sim":{
+                "weapons":{"IceNeedle":{"damage":n}}, "vehicles":{"Rime":{"strength":n*5}}
+            }});
+            let files = zip(&[
+                ("mod.json", manifest.to_string().as_bytes()),
+                ("patch.jsonc", patch.to_string().as_bytes()),
+            ]);
+            pair.add(Arc::new(ModPackage::parse(&files).unwrap()))
+                .unwrap();
+        }
+        let first = game(&mut c, pair.clone(), 61);
+        pair.entries.swap(2, 3);
+        let reversed = game(&mut c, pair, 57);
+        assert_ne!(first.0, reversed.0);
+        assert_ne!(first.1, reversed.1);
+        assert_ne!(first.2, reversed.2);
     });
 }

@@ -257,7 +257,7 @@ fn mixed_room_large_zip() {
 
     with_relay(|relay, clock| {
         let mut a = player(relay, "Ann", None);
-        let z = include_bytes!("../../../../site/mods/Second-Wind.zip");
+        let z = include_bytes!("../../../../site/mods/Frost-and-Ember.zip");
         let mut writer = zip::ZipWriter::new_append(Cursor::new(z.to_vec())).unwrap();
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
@@ -269,9 +269,13 @@ fn mixed_room_large_zip() {
             writer.write_all(&data).unwrap();
         }
         let bytes = writer.finish().unwrap().into_inner();
-        a.select_mod(ModChoice::Loaded(Arc::new(
-            ModPackage::parse(&bytes).unwrap(),
-        )));
+        let add_on = include_bytes!("../../../../site/mods/Second-Wind-Ability.zip");
+        let mut list = ModLibrary::single(Arc::new(ModPackage::parse(&bytes).unwrap()));
+        list.add(Arc::new(ModPackage::parse(add_on).unwrap()))
+            .unwrap();
+        drop(bytes);
+        a.open_mod_manager(list);
+        a.apply_mods();
         finish(&mut a);
         host(&mut a, clock, false);
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -282,7 +286,7 @@ fn mixed_room_large_zip() {
             .arg(a.room_code().unwrap())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(240);
+        let deadline = Instant::now() + Duration::from_secs(300);
         let mut started = false;
         loop {
             if let Some(result) = web.try_wait().unwrap() {

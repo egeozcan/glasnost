@@ -7,6 +7,7 @@ use crate::game::{
     session::content_hash,
 };
 use glasnost_ai::game::Game;
+use glasnost_ui::mods::Action;
 use serde_json::json;
 
 const SETUP: &[u8] = include_bytes!("../../../../data/synthetic/user-rules/setup.jsonc");
@@ -53,10 +54,36 @@ fn leave(c: &mut Client) {
     assert!(c.idle_menu());
 }
 
-fn click_mod(c: &mut Client) {
+fn open_manager(c: &mut Client) {
     let _ = c.frame();
     let r = c.menu_targets.rect_of(&MenuHit::Mod).unwrap();
     access_tests::click(c, r);
+}
+
+fn click(c: &mut Client, action: Action) {
+    let _ = c.frame();
+    let r = c
+        .menu_targets
+        .rect_of(&MenuHit::Manage(action))
+        .unwrap_or_else(|| panic!("{action:?} unavailable"));
+    access_tests::click(c, r);
+}
+
+fn pick_mod(c: &mut Client) {
+    if c.editor.is_none() {
+        open_manager(c);
+    }
+    click(c, Action::Add);
+}
+
+fn remove_mod(c: &mut Client) {
+    open_manager(c);
+    click(c, Action::Remove(0));
+    click(c, Action::Apply);
+}
+
+fn problem(c: &Client) -> &str {
+    c.editor.as_ref().unwrap().error.as_deref().unwrap()
 }
 
 #[test]
@@ -77,7 +104,7 @@ fn benchmarks_and_standalone_content_exclude_the_mod_picker() {
         c.mount(files());
         finish(&mut c);
         assert!(c.idle_menu() && c.install.is_some(), "{}", c.status);
-        assert!(!c.frame().0.texts().contains(&"Load mod"));
+        assert!(!c.frame().0.texts().contains(&"Mods"));
         assert!(c.menu_targets.rect_of(&MenuHit::Mod).is_none());
         c.menu_press(MenuHit::Mod);
         assert!(c.take_mod_picker().is_none());
@@ -98,25 +125,27 @@ fn late_dialog_replies_do_not_change_a_different_menu_or_consume_a_new_pick() {
             ("setup.jsonc", SETUP),
         ]))
     };
-    click_mod(&mut c);
+    pick_mod(&mut c);
     let first = c.take_mod_picker().unwrap();
     c.mount(files());
     finish(&mut c);
     c.mod_picked(first, choice());
     assert!(c.idle_menu() && c.active_mod().is_none());
-    click_mod(&mut c);
+    pick_mod(&mut c);
     let second = c.take_mod_picker().unwrap();
     c.menu_press(MenuHit::Skirmish);
     c.key(Key::Escape, true);
     c.mod_picked(second, choice());
     assert!(c.idle_menu() && c.active_mod().is_none());
-    click_mod(&mut c);
+    pick_mod(&mut c);
     let old = c.take_mod_picker().unwrap();
-    click_mod(&mut c);
+    pick_mod(&mut c);
     let current = c.take_mod_picker().unwrap();
     c.mod_picked(old, choice());
-    assert!(c.idle_menu() && c.active_mod().is_none());
+    assert!(c.editor.is_some() && c.active_mod().is_none() && c.job.is_none());
     c.mod_picked(current, choice());
+    finish(&mut c);
+    click(&mut c, Action::Apply);
     finish(&mut c);
     assert_eq!(c.active_mod().unwrap().name(), "Dawn");
 }
@@ -134,16 +163,20 @@ fn menu_keyboard_cancel_threaded_zip_repeated_play_and_restore() {
     }
     assert_eq!(c.menu_focus.at, Some(MenuHit::Mod));
     c.key(Key::Enter, true);
+    let _ = c.frame();
+    c.key(Key::Tab, true);
+    assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(Action::Add)));
+    c.key(Key::Enter, true);
     let dialog = c.take_mod_picker().unwrap();
     // Cancellation supplies no file. The same control can be used again.
     c.mod_picked(dialog, None);
-    assert!(c.idle_menu() && c.active_mod().is_none());
+    assert!(c.editor.is_some() && c.active_mod().is_none());
     let dir = std::env::temp_dir().join(format!("glasnost-package-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("choice.zip");
     let (mut loader, rx) = crate::game::native_jobs::tests::loader();
     let mut read = |c: &mut Client| {
-        click_mod(c);
+        pick_mod(c);
         let dialog = c.take_mod_picker().unwrap();
         c.mod_picked(dialog, Some(ModChoice::File(path.clone())));
         loader.dispatch(c);
@@ -156,7 +189,7 @@ fn menu_keyboard_cancel_threaded_zip_repeated_play_and_restore() {
     };
     std::fs::write(&path, b"incomplete").unwrap();
     read(&mut c);
-    assert!(c.status.contains("ZIP") && !c.status.contains("choice.zip"));
+    assert!(problem(&c).contains("ZIP") && !problem(&c).contains("choice.zip"));
     assert!(c.active_mod().is_none());
     assert_eq!(c.install.as_ref().unwrap().rules_hash, base_hash);
     let bad_script = zip(&[
@@ -169,9 +202,9 @@ fn menu_keyboard_cancel_threaded_zip_repeated_play_and_restore() {
     std::fs::write(&path, bad_script).unwrap();
     read(&mut c);
     assert!(
-        c.status.contains("Script 1 wind.lua: Lua line 2"),
+        problem(&c).contains("Script 1 wind.lua: Lua line 2"),
         "{}",
-        c.status
+        problem(&c)
     );
     assert!(c.active_mod().is_none() && c.offer_mod());
     assert_eq!(c.install.as_ref().unwrap().rules_hash, base_hash);
@@ -189,7 +222,7 @@ fn menu_keyboard_cancel_threaded_zip_repeated_play_and_restore() {
     ]);
     std::fs::write(&path, bad_art).unwrap();
     read(&mut c);
-    assert!(c.status.contains("pack.json entry 1"), "{}", c.status);
+    assert!(problem(&c).contains("pack.json entry 1"), "{}", problem(&c));
     assert!(c.active_mod().is_none() && c.offer_mod());
     assert_eq!(c.install.as_ref().unwrap().rules_hash, base_hash);
     std::fs::write(
@@ -198,11 +231,18 @@ fn menu_keyboard_cancel_threaded_zip_repeated_play_and_restore() {
     )
     .unwrap();
     read(&mut c);
+    assert!(c.active_mod().is_none());
+    click(&mut c, Action::Apply);
+    loader.dispatch(&mut c);
+    loader.finish(
+        &mut c,
+        rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap(),
+    );
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
     let labels = c.frame().0.texts().join(" ");
     assert!(
-        labels.contains("Dawn") && labels.contains("Remove mod"),
+        labels.contains("Dawn") && labels.contains("Mods"),
         "{labels}"
     );
     let mut hashes = Vec::new();
@@ -221,12 +261,12 @@ fn menu_keyboard_cancel_threaded_zip_repeated_play_and_restore() {
         assert!(c.frame().0.texts().join(" ").contains("Dawn"));
     }
     assert_eq!(hashes[0], hashes[1]);
-    click_mod(&mut c);
+    remove_mod(&mut c);
     assert!(c.active_mod().is_some());
     finish(&mut c);
     assert!(c.active_mod().is_none() && c.palettes.is_none() && c.shell.setup.is_none());
     assert_eq!(c.install.as_ref().unwrap().rules_hash, base_hash);
-    assert!(c.frame().0.texts().contains(&"Load mod"));
+    assert!(c.frame().0.texts().contains(&"Mods"));
     c.menu_press(MenuHit::Skirmish);
     start(&mut c);
     assert_ne!(
@@ -402,14 +442,15 @@ fn failed_removal_keeps_the_mod_playable_until_a_successful_retry() {
     let mod_hash = c.install.as_ref().unwrap().rules_hash.clone();
     assert_ne!(base_hash, mod_hash);
 
-    click_mod(&mut c);
+    remove_mod(&mut c);
     // Simulate an unreadable installation on the loader's private mount.
     let Some(Job::Mod { vfs, .. }) = &mut c.job else {
         panic!("no removal")
     };
     *vfs = Vfs::default();
     finish(&mut c);
-    assert!(c.status.contains("Could not remove mod"), "{}", c.status);
+    assert!(!problem(&c).is_empty());
+    click(&mut c, Action::Cancel);
     assert_eq!(c.active_mod().unwrap().name(), "Dawn");
     assert_eq!(c.install.as_ref().unwrap().rules_hash, mod_hash);
     c.menu_press(MenuHit::Skirmish);
@@ -420,7 +461,7 @@ fn failed_removal_keeps_the_mod_playable_until_a_successful_retry() {
     );
     leave(&mut c);
 
-    click_mod(&mut c);
+    remove_mod(&mut c);
     finish(&mut c);
     assert!(c.active_mod().is_none() && c.rule_files.is_empty());
     assert_eq!(c.install.as_ref().unwrap().rules_hash, base_hash);
@@ -474,7 +515,7 @@ fn match_specific_rules_failure_returns_to_setup_and_allows_removal() {
             "{}",
             c.status
         );
-        click_mod(&mut c);
+        remove_mod(&mut c);
         finish(&mut c);
         assert!(c.active_mod().is_none() && c.rules_error.is_none());
     }
@@ -855,7 +896,7 @@ fn maps_and_designs_keep_independent_slots_and_temporary_search() {
     press(&mut c, GenHit::Design(1));
     press(&mut c, GenHit::Starts(1));
     press(&mut c, GenHit::Preview);
-    let draft = content_hash(&c.generation.draft.as_ref().unwrap().bytes);
+    let draft = content_hash(&c.generation.draft.as_ref().unwrap().map.bytes);
     let preview = upload(&mut c);
     assert!(c.frame().0.texts().contains(&"Mod Rings"));
     press(&mut c, GenHit::Use);
@@ -989,7 +1030,7 @@ fn map_and_generator_also_play_independently() {
     assert_eq!(c.shell.setup.as_ref().unwrap().map, 0);
     c.setup_press(SetupHit::OpenMaps);
     press(&mut c, GenHit::Open);
-    let id = content_hash(&c.generation.draft.as_ref().unwrap().bytes);
+    let id = content_hash(&c.generation.draft.as_ref().unwrap().map.bytes);
     press(&mut c, GenHit::Use);
     start(&mut c);
     assert_eq!(c.session.as_ref().unwrap().map_id, id);
@@ -1156,3 +1197,6 @@ fn all_gameplay_faults_are_reported_once_and_take_precedence_over_guest_notices(
     assert!(!play.messages.iter().any(|m| m.text().contains("stopped")));
     assert!(play.failed.is_none());
 }
+
+#[path = "client_mod_list_tests.rs"]
+mod list;

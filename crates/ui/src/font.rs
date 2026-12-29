@@ -501,6 +501,31 @@ pub fn text_width_med(s: &str) -> i32 {
     if w > 0 { w - MED_SPACING } else { 0 }
 }
 
+/// Wrap medium text in a left-aligned text rectangle without losing
+/// characters. Two package names may differ only by a space or a suffix.
+pub(crate) fn lines_med(mut text: &str, rect_width: i32) -> Vec<&str> {
+    let width = (rect_width - 6).max(1);
+    let mut lines = Vec::new();
+    while !text.is_empty() {
+        let mut used = 0;
+        let mut end = text.len();
+        let mut word = None;
+        for (i, c) in text.char_indices() {
+            used += advance_med(c);
+            if i > 0 && used - MED_SPACING > width {
+                end = word.unwrap_or(i);
+                break;
+            }
+            if c == ' ' {
+                word = Some(i + 1);
+            }
+        }
+        lines.push(&text[..end]);
+        text = &text[end..];
+    }
+    lines
+}
+
 /// Cuts `s` to fit in `width` logical pixels in the medium bitmap face,
 /// ending with `".."` when cut.
 pub fn fit_med(s: &str, width: i32) -> String {

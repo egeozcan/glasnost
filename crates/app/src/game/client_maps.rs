@@ -32,7 +32,7 @@ fn preview_info<'a>(
     at: usize,
 ) -> (usize, Option<&'a MapInfo>) {
     if g.open {
-        (DRAFT, g.draft.as_ref().map(|m| &m.info))
+        (DRAFT, g.draft.as_ref().map(|p| &p.map.info))
     } else if at >= install.maps.len() {
         (at, g.local(at - install.maps.len()).map(|m| &m.info))
     } else {

@@ -16,8 +16,10 @@ pub enum MenuHit {
     Install,
     /// Open the settings screen.
     Settings,
-    /// Choose a local package or remove the active one.
+    /// Open the local mod manager.
     Mod,
+    /// Edit the list, cancel the draft or apply it.
+    Manage(crate::mods::Action),
     /// Leave the program.
     Quit,
 }
@@ -28,11 +30,11 @@ pub enum ModMenu<'a> {
     /// No install, or a run with explicit standalone overrides.
     #[default]
     Hidden,
-    /// A ZIP may be chosen.
+    /// The manager is available with no active mods.
     Load,
-    /// The package remains active until the user removes it.
+    /// One or more mods are in use.
     Active {
-        /// Display name from the selected package.
+        /// Manifest name for one package, otherwise the enabled count.
         name: &'a str,
         /// The kinds of content it supplies.
         summary: &'a str,
@@ -49,8 +51,7 @@ impl ModMenu<'_> {
         ];
         match self {
             Self::Hidden => {}
-            Self::Load => buttons.push((MenuHit::Mod, "Load mod", true)),
-            Self::Active { .. } => buttons.push((MenuHit::Mod, "Remove mod", true)),
+            Self::Load | Self::Active { .. } => buttons.push((MenuHit::Mod, "Mods", true)),
         }
         if can_quit {
             buttons.push((MenuHit::Quit, "Quit", true));
@@ -66,7 +67,7 @@ impl ModMenu<'_> {
         let r = Rect::new(area.x + (area.w - w) / 2, top, w, 32);
         d.fill(r, colour::PANEL);
         d.fill(Rect::new(r.x, top, 2, r.h), colour::GOOD);
-        let title = font::fit(&format!("Active mod  /  {name}"), w - 8);
+        let title = font::fit(&format!("Active  /  {name}"), w - 8);
         d.text_centred(Rect::new(r.x, top + 2, w, 14), &title, colour::GOOD);
         d.text_centred(
             Rect::new(r.x, top + 16, w, 14),
@@ -344,7 +345,7 @@ mod tests {
                 texts.iter().any(|t| t.contains(&name)),
                 "{size:?} {texts:?}"
             );
-            assert!(texts.contains(&summary) && texts.contains(&"Remove mod"));
+            assert!(texts.contains(&summary) && texts.contains(&"Mods"));
             let m = t.rect_of(&MenuHit::Mod).unwrap();
             assert_eq!(t.hit(m.centre()), Some(MenuHit::Mod));
             let bottom = t.rect_of(&MenuHit::Quit).unwrap().bottom();

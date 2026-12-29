@@ -1,0 +1,644 @@
+//! Local ZIP library. Only the list scrolls. A draft can be abandoned, even
+//! when a combination is invalid or the last attempt to apply it failed.
+
+use crate::draw::{DrawList, Rgba, colour};
+use crate::font;
+use crate::geom::{Point, Rect, SafeArea};
+use crate::menu::MenuHit;
+use crate::widget::{self, ScrollMetrics, Targets};
+
+/// An edit to one draft. Row indices are in display order, including disabled mods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Choose a file on this device.
+    Add,
+    /// Keep all the ZIPs, use the base game.
+    AllOff,
+    /// Enable or disable a row.
+    Toggle(usize),
+    /// Load this row earlier.
+    Up(usize),
+    /// Load this row later.
+    Down(usize),
+    /// Forget the in-memory copy.
+    Remove(usize),
+    /// Commit the current list.
+    Apply,
+    /// Abandon changes.
+    Cancel,
+}
+
+impl Action {
+    /// Whether this action scrolls with the mod list.
+    pub fn in_list(self) -> bool {
+        matches!(
+            self,
+            Self::Toggle(_) | Self::Up(_) | Self::Down(_) | Self::Remove(_)
+        )
+    }
+}
+
+/// The same content labels appear on the menu and in the load order.
+#[derive(Clone, Copy, Default)]
+pub struct Contents {
+    /// One or more rule changes.
+    pub rules: bool,
+    /// Number of gameplay programs.
+    pub gameplay: usize,
+    /// A Lua opponent.
+    pub ai: bool,
+    /// Playable layouts.
+    pub maps: bool,
+    /// Map generators.
+    pub generators: bool,
+    /// An art pack.
+    pub art: bool,
+}
+
+impl Contents {
+    /// Only enabled rows get global gameplay script numbers.
+    pub fn summary(self, first: Option<usize>) -> String {
+        let gameplay = first
+            .filter(|_| self.gameplay > 0)
+            .map(|n| script_range(n, self.gameplay));
+        [
+            ("Rules", self.rules),
+            (
+                gameplay.as_deref().unwrap_or("Gameplay Lua"),
+                self.gameplay > 0,
+            ),
+            ("Lua AI", self.ai),
+            ("Maps", self.maps),
+            ("Generators", self.generators),
+            ("Art", self.art),
+        ]
+        .into_iter()
+        .filter_map(|(label, has)| has.then_some(label))
+        .collect::<Vec<_>>()
+        .join(" / ")
+    }
+}
+
+/// One local archive. Its script numbers depend on the enabled rows above it.
+pub struct Item<'a> {
+    /// Full manifest label.
+    pub name: &'a str,
+    /// Original byte length.
+    pub bytes: u32,
+    /// Content types present in the archive.
+    pub contents: Contents,
+    /// Whether it participates in play and sharing.
+    pub enabled: bool,
+}
+
+/// The view of an uncommitted local selection.
+pub struct Manager<'a> {
+    /// Top to bottom, including disabled ZIPs.
+    pub items: Vec<Item<'a>>,
+    /// Maximum number of ZIPs retained.
+    pub capacity: usize,
+    /// Does Apply change the list?
+    pub pending: bool,
+    /// Does Apply change the game?
+    pub reset: bool,
+    /// Description of each override, or an active limit blocking Apply.
+    pub preview: Result<&'a [String], &'a str>,
+    /// Last import or preparation problem. The player can edit or retry.
+    pub error: Option<&'a str>,
+    /// A ZIP is being read or an install is being prepared.
+    pub busy: bool,
+}
+
+pub(crate) fn file_size(bytes: u32) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", f64::from(bytes) / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", f64::from(bytes) / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(crate) fn script_range(first: usize, count: usize) -> String {
+    if count == 1 {
+        format!("Gameplay #{first}")
+    } else {
+        format!("Gameplay #{first}-{}", first + count - 1)
+    }
+}
+
+struct Controls {
+    targets: Targets<MenuHit>,
+    hover: Option<Point>,
+    viewport: Rect,
+    busy: bool,
+}
+
+impl Controls {
+    fn button(
+        &mut self,
+        draw: &mut DrawList,
+        rect: Rect,
+        action: Action,
+        label: &str,
+        enabled: bool,
+    ) {
+        let hit = MenuHit::Manage(action);
+        let clip = if action.in_list() {
+            self.viewport
+        } else {
+            rect
+        };
+        let enabled = enabled && (!self.busy || action == Action::Cancel);
+        let label_area = rect.inset(10);
+        let visible = label_area.intersect(&clip) == label_area;
+        if enabled {
+            self.targets.push_focus(rect, hit);
+            if visible {
+                self.targets.push_hit_clipped(rect, clip, hit);
+            }
+        }
+        let hot = visible
+            && self
+                .hover
+                .is_some_and(|p| clip.contains(p) && rect.contains(p));
+        match action {
+            Action::Apply | Action::Add => {
+                let scale = if font::text_width(label) * 2 + 16 <= rect.w {
+                    2
+                } else {
+                    1
+                };
+                widget::button_primary(draw, rect, label, hot, enabled && visible, scale);
+            }
+            Action::Cancel | Action::Remove(_) | Action::AllOff => {
+                widget::button_quiet(draw, rect, label, hot, enabled && visible)
+            }
+            _ => widget::button(draw, rect, label, hot, enabled && visible),
+        }
+    }
+}
+
+const LINE: i32 = 18;
+const BUTTON: i32 = 44;
+const GAP: i32 = 6;
+const RESET: &str = "Changing active mods resets setup and the generated map.";
+
+impl Manager<'_> {
+    fn intro(&self, inline_reset: bool) -> Vec<(&str, Rgba)> {
+        let count = self.items.len();
+        let mut intro = Vec::<(&str, Rgba)>::new();
+        if let Some(message) = self.error {
+            intro.push(("Change failed. Your game is unchanged.", colour::BAD));
+            intro.push((message, colour::TEXT));
+        }
+        if let Err(message) = self.preview {
+            intro.push(("Cannot apply this combination", colour::BAD));
+            intro.push((message, colour::TEXT));
+        }
+        if count == 0 {
+            intro.push(("YOUR MOD LIST IS EMPTY", colour::ACCENT));
+            intro.push((
+                "Choose Add ZIP for each mod you want to use. Leave the files zipped.",
+                colour::TEXT,
+            ));
+            intro.push((
+                "Move a mod down to give its rules priority. Choose Apply when you are ready.",
+                colour::TEXT,
+            ));
+            intro.push((
+                "Your list lasts until you change game folders or close the game.",
+                colour::DIM,
+            ));
+        } else {
+            intro.push(("LOAD ORDER", colour::ACCENT));
+            intro.push((
+                "Mods load from top to bottom. Later rule changes win.",
+                colour::TEXT,
+            ));
+            if self
+                .items
+                .iter()
+                .any(|m| m.enabled && m.contents.gameplay > 0)
+            {
+                intro.push(("Gameplay Lua affects all sides.", colour::ACCENT));
+            }
+            if count == self.capacity {
+                intro.push(("List full. Remove a mod to add another.", colour::ACCENT));
+            }
+        }
+        if inline_reset {
+            intro.push((RESET, colour::ACCENT));
+        }
+        if let Ok(changes) = self.preview
+            && !changes.is_empty()
+        {
+            intro.push(("OVERRIDES", colour::ACCENT));
+            intro.extend(
+                changes
+                    .iter()
+                    .map(|message| (message.as_str(), colour::TEXT)),
+            );
+        }
+        intro
+    }
+
+    fn rows(&self, text_width: i32, wide: bool) -> Vec<(String, String, i32)> {
+        let mut next = 1;
+        self.items
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let name = format!("{}. {}", i + 1, m.name);
+                let kinds = m.contents.summary(m.enabled.then_some(next));
+                let description = format!("{}   /   {kinds}", file_size(m.bytes));
+                if m.enabled {
+                    next += m.contents.gameplay;
+                }
+                let text_h = LINE
+                    * (font::lines_med(&name, text_width).len()
+                        + font::lines_med(&description, text_width).len())
+                        as i32;
+                let height = 2 * GAP
+                    + if wide {
+                        text_h.max(BUTTON)
+                    } else {
+                        text_h + GAP + BUTTON
+                    };
+                (name, description, height)
+            })
+            .collect()
+    }
+
+    /// Draw a draft with persistent file and commit controls. The middle
+    /// pane has a single column on phones and inline actions on desktop.
+    pub fn view(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        hover: Option<Point>,
+        scroll: i32,
+    ) -> (DrawList, Targets<MenuHit>, ScrollMetrics) {
+        let mut d = DrawList::new();
+        d.fill(Rect::new(0, 0, size.0, size.1), colour::BACKDROP);
+        let available = Rect::new(
+            safe.left,
+            safe.top,
+            (size.0 - safe.left - safe.right).max(1),
+            (size.1 - safe.top - safe.bottom).max(1),
+        );
+        let w = available.w.min(824);
+        let h = available.h.min(718);
+        let panel = Rect::new(
+            available.x + (available.w - w) / 2,
+            available.y + (available.h - h) / 2,
+            w,
+            h,
+        );
+        let scale = if w >= 420 && h >= 300 { 2 } else { 1 };
+        let top = widget::panel_scaled(&mut d, panel, Some("MOD MANAGER"), scale);
+        let count = self.items.len();
+        let state = if self.busy {
+            "Working..."
+        } else if self.preview.is_err() {
+            "Cannot apply"
+        } else if self.pending {
+            "Pending"
+        } else if count == 0 {
+            "Base game"
+        } else {
+            "Applied"
+        };
+        // A newly added or moved row may scroll its override details
+        // above the viewport. Keep a reminder in the title bar.
+        let title_width = font::text_width("MOD MANAGER") * scale + 16;
+        let status_width = w - title_width - 6;
+        let mut status = format!("{count}/{}   {state}", self.capacity);
+        let mut ink = colour::TEXT;
+        if let Ok(changes) = self.preview
+            && !changes.is_empty()
+        {
+            let suffix = if changes.len() == 1 {
+                "override"
+            } else {
+                "overrides"
+            };
+            let full = format!("{status}   /   {} {suffix}", changes.len());
+            status = if font::text_width_med(&full) <= status_width {
+                full
+            } else {
+                format!("{state}   /   {} {suffix}", changes.len())
+            };
+            ink = colour::ACCENT;
+        }
+        d.text_right_med(
+            Rect::new(
+                panel.x + title_width,
+                panel.y + 1,
+                status_width,
+                top - panel.y - 2,
+            ),
+            &status,
+            ink,
+        );
+
+        let margin = if w >= 420 { 16 } else { 9 };
+        let x = panel.x + margin;
+        let inner = (w - 2 * margin).max(1);
+        let wide = inner >= 602;
+        let actions_width = if wide { 272 } else { inner - 10 };
+        let text_width = if wide {
+            inner - actions_width - 30
+        } else {
+            inner - 20
+        };
+        let footer = panel.bottom() - BUTTON - GAP;
+        let warnings = if self.reset && h >= 360 {
+            font::lines_med(RESET, inner)
+        } else {
+            Vec::new()
+        };
+        let bottom = footer - GAP - warnings.len() as i32 * LINE;
+        let start = top + BUTTON + 2 * GAP;
+        let viewport = Rect::new(panel.x + 1, start, w - 2, (bottom - start).max(1));
+        let mut c = Controls {
+            targets: Targets::new(),
+            hover,
+            viewport,
+            busy: self.busy,
+        };
+
+        let half = ((inner - GAP) / 2).min(186);
+        let left = |y| Rect::new(x, y, half, BUTTON);
+        let right = |y| Rect::new(x + inner - half, y, half, BUTTON);
+        let active = self.items.iter().filter(|m| m.enabled).count();
+        c.button(
+            &mut d,
+            left(top + GAP),
+            Action::Add,
+            "Add ZIP",
+            count < self.capacity,
+        );
+        c.button(
+            &mut d,
+            right(top + GAP),
+            Action::AllOff,
+            "Turn all off",
+            active > 0,
+        );
+        if wide {
+            d.text_centred_med(
+                Rect::new(x + half, top + GAP, inner - 2 * half, BUTTON),
+                &format!("{active} enabled"),
+                colour::TEXT,
+            );
+        }
+
+        let lines: Vec<_> = self
+            .intro(self.reset && warnings.is_empty())
+            .into_iter()
+            .flat_map(|(text, ink)| {
+                font::lines_med(text, inner - 6)
+                    .into_iter()
+                    .map(move |line| (line, ink))
+            })
+            .collect();
+        let intro_h = lines.len() as i32 * LINE + GAP * 3;
+        let rows = self.rows(text_width, wide);
+        let metrics = ScrollMetrics {
+            viewport,
+            content_h: intro_h + rows.iter().map(|r| r.2 + GAP).sum::<i32>(),
+        };
+        let scroll = metrics.clamp(scroll);
+        let mut body = DrawList::new();
+        let mut y = start - scroll + GAP;
+        for (line, ink) in lines {
+            body.text_left_med(Rect::new(x, y, inner - 6, LINE), line, ink);
+            y += LINE;
+        }
+        y += 2 * GAP;
+        for (i, (name, description, height)) in rows.into_iter().enumerate() {
+            let on = self.items[i].enabled;
+            let ink = if on { colour::GOOD } else { colour::DIM };
+            body.fill(Rect::new(x, y, inner, height), colour::BACKDROP);
+            body.fill(Rect::new(x, y, 3, height), ink);
+            let mut line_y = y + GAP;
+            for (text, colour) in [(&name, colour::TEXT), (&description, colour::DIM)] {
+                for line in font::lines_med(text, text_width) {
+                    body.text_left_med(Rect::new(x + 6, line_y, text_width, LINE), line, colour);
+                    line_y += LINE;
+                }
+            }
+            let mut ax = x + inner - actions_width - 5;
+            let ay = if wide {
+                y + (height - BUTTON) / 2
+            } else {
+                line_y + GAP
+            };
+            let step = (actions_width - 3 * GAP - 16) / 4;
+            for (action, label, enabled) in [
+                (Action::Toggle(i), if on { "On" } else { "Off" }, true),
+                (Action::Up(i), "Up", i > 0),
+                (Action::Down(i), "Down", i + 1 < count),
+                (Action::Remove(i), "Remove", true),
+            ] {
+                let bw = if matches!(action, Action::Remove(_)) {
+                    x + inner - 5 - ax
+                } else {
+                    step
+                };
+                c.button(
+                    &mut body,
+                    Rect::new(ax, ay, bw, BUTTON),
+                    action,
+                    label,
+                    enabled,
+                );
+                if matches!(action, Action::Toggle(_)) {
+                    body.fill(Rect::new(ax + 5, ay + BUTTON - 5, bw - 10, 2), ink);
+                }
+                ax += bw + GAP;
+            }
+            y += height + GAP;
+        }
+        d.clipped(viewport, body);
+        widget::scroll_fades(&mut d, metrics, scroll);
+        if metrics.overflows() {
+            widget::scrollbar(
+                &mut d,
+                Rect::new(viewport.right() - 7, start + 2, 6, viewport.h - 4),
+                scroll,
+                viewport.h,
+                metrics.content_h,
+            );
+        }
+        for (i, text) in warnings.iter().enumerate() {
+            d.text_left_med(
+                Rect::new(x, bottom + i as i32 * LINE, inner, LINE),
+                text,
+                colour::ACCENT,
+            );
+        }
+        c.button(&mut d, left(footer), Action::Cancel, "Cancel", true);
+        c.button(
+            &mut d,
+            right(footer),
+            Action::Apply,
+            "Apply",
+            self.preview.is_ok(),
+        );
+        (d, c.targets, metrics)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netmenu::{
+        NetHit,
+        share::{Dialog, ShareMod, Stage},
+    };
+
+    fn inset() -> SafeArea {
+        SafeArea {
+            left: 12,
+            right: 12,
+            top: 21,
+            bottom: 32,
+        }
+    }
+
+    fn manager(names: &[String]) -> Manager<'_> {
+        Manager {
+            items: names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| Item {
+                    name,
+                    contents: Contents {
+                        rules: true,
+                        gameplay: 1,
+                        ai: true,
+                        maps: true,
+                        generators: true,
+                        art: true,
+                    },
+                    bytes: 42,
+                    enabled: i % 2 == 0,
+                })
+                .collect(),
+            capacity: 8,
+            pending: true,
+            reset: true,
+            preview: Ok(&[]),
+            error: None,
+            busy: false,
+        }
+    }
+
+    #[test]
+    fn full_names_ranges_and_diagnostics_survive_on_an_inset_phone() {
+        let names = (1..=8)
+            .map(|i| format!("{}  V{i}", "W".repeat(28)))
+            .collect::<Vec<_>>();
+        let mut m = manager(&names);
+        let reason = format!("unknown ID {}  v2. Remove an unused mod.", "X".repeat(140));
+        m.error = Some(&reason);
+        let share = Dialog {
+            mods: m
+                .items
+                .iter()
+                .filter(|m| m.enabled)
+                .map(|m| ShareMod {
+                    name: m.name.into(),
+                    zip: m.bytes,
+                    gameplay: 1,
+                    ai: true,
+                    generators: true,
+                })
+                .collect(),
+            layout: 100,
+            stage: Stage::Offer,
+        };
+        let size = (320, 480);
+        let (draw, _, metrics) = m.view(size, inset(), None, 0);
+        let (dialog, _, scroll) = share.view(size, inset(), None, 0);
+        let rows = draw.texts().concat();
+        let offer = dialog.texts().concat();
+        assert!(rows.contains(&reason), "{rows}");
+        assert!(metrics.overflows() && scroll.overflows());
+        for (i, name) in names.iter().enumerate() {
+            assert!(rows.contains(name), "{rows}");
+            assert_eq!(offer.contains(name), i % 2 == 0, "{offer}");
+        }
+        for i in 1..=4 {
+            let number = format!("Gameplay #{i}");
+            assert!(
+                rows.contains(&number) && offer.contains(&number),
+                "{rows} {offer}"
+            );
+        }
+        assert!(offer.contains("Total  268 B") && offer.contains("Generated map  100 B"));
+        let (_, targets, _) = share.view(size, inset(), None, scroll.max_scroll());
+        for hit in [NetHit::Accept, NetHit::Back] {
+            let r = targets.rect_of(&hit).unwrap();
+            assert_eq!(r.h, BUTTON);
+            assert_eq!(r.intersect(&scroll.viewport), r);
+        }
+    }
+
+    #[test]
+    fn a_scrolled_manager_keeps_the_override_count_and_disabled_scripts_get_no_number() {
+        let names = vec!["Early".into(), "Disabled".into(), "Later".into()];
+        let mut m = manager(&names);
+        let changes = ["Later replaces the Lua opponent.".to_string()];
+        m.preview = Ok(&changes);
+        for size in [(320, 320), (960, 600)] {
+            let (draw, _, _) = m.view(size, inset(), None, i32::MAX);
+            let copy = draw.texts().concat();
+            assert!(copy.contains("1 override"), "{copy}");
+            assert!(copy.contains(&changes[0]), "{copy}");
+            assert!(
+                copy.contains("Gameplay #2") && !copy.contains("Gameplay #3"),
+                "{copy}"
+            );
+            assert!(copy.contains("Gameplay Lua / Lua AI"), "{copy}");
+        }
+    }
+
+    #[test]
+    fn controls_stay_clear_of_sticky_bars_and_invisible_labels_never_accept_clicks() {
+        let names = vec!["One".into(), "Two".into(), "Three".into()];
+        let m = manager(&names);
+        for size in [(320, 240), (320, 480), (480, 250), (720, 400), (960, 600)] {
+            let (_, initial, metrics) = m.view(size, inset(), None, 0);
+            let safe = Rect::new(12, 21, size.0 - 24, size.1 - 53);
+            assert!(initial.rect_of(&MenuHit::Manage(Action::Up(0))).is_none());
+            assert!(initial.rect_of(&MenuHit::Manage(Action::Down(2))).is_none());
+            for scroll in (0..=metrics.max_scroll())
+                .step_by(5)
+                .chain([metrics.max_scroll()])
+            {
+                let (_, targets, _) = m.view(size, inset(), None, scroll);
+                for stop in &targets.stops {
+                    let MenuHit::Manage(action) = stop.main else {
+                        panic!()
+                    };
+                    let r = targets.rect_of(&stop.main);
+                    let label = stop.rect.inset(10);
+                    if action.in_list() {
+                        assert_eq!(r.is_some(), label.intersect(&metrics.viewport) == label);
+                    } else {
+                        assert_eq!(r, initial.rect_of(&stop.main));
+                        assert!(!metrics.viewport.contains(r.unwrap().centre()));
+                    }
+                    if let Some(r) = r {
+                        assert_eq!(r.intersect(&safe), r);
+                        assert_eq!(targets.hit(r.centre()), Some(stop.main));
+                        assert!(r.w >= BUTTON && stop.rect.h >= BUTTON);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -14,29 +14,62 @@ use glasnost_map::{
 use glasnost_ui::setup::MapEntry;
 use glasnost_vfs::theater::Theater;
 
-use crate::game::install::{LocalMap, map_info_of, start_count_of};
+use crate::game::install::{LocalMap, MapInfo, map_info_of, start_count_of};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
 const MAP_BUDGET: usize = 32 * 1024 * 1024;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Budget {
     text: usize,
     decoded: usize,
 }
 
 impl Budget {
+    /// Record just this archive's cost, so a later resolution never
+    /// double-counts maps already charged by the room importer.
+    pub(super) fn since(self, prior: Self) -> Self {
+        Self {
+            text: self.text - prior.text,
+            decoded: self.decoded - prior.decoded,
+        }
+    }
+
+    pub(super) fn include(&mut self, other: Self) -> std::result::Result<(), String> {
+        self.text += other.text;
+        self.decoded += other.decoded;
+        if self.text > MAP_BUDGET || self.decoded > MAP_BUDGET {
+            return Err(
+                "Use at most 32 MiB of map text and 32 MiB of decoded maps in total.".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn map(
         &mut self,
         name: &str,
         bytes: Vec<u8>,
     ) -> std::result::Result<LocalMap, String> {
+        let (info, starts) = self.check(&bytes)?;
+        Ok(LocalMap {
+            hash: glasnost_net::start::content_hash(&bytes),
+            bytes,
+            info,
+            entry: MapEntry {
+                label: format!("Mod {name}"),
+                starts,
+            },
+        })
+    }
+
+    pub(super) fn check(&mut self, bytes: &[u8]) -> std::result::Result<(MapInfo, u32), String> {
         self.text += bytes.len();
         if bytes.len() > 4 * 1024 * 1024 || self.text > MAP_BUDGET {
             return Err("Use at most 4 MiB per map and 32 MiB of maps".into());
         }
-        let doc = layout(&bytes)?;
+        let doc = layout(bytes)?;
         let fp = footprint(&doc).map_err(|e| format!("[Map] {e}"))?;
         let homes = waypoints(&doc, &fp).map_err(|e| format!("[Waypoints] {e}"))?;
         let starts = homes.len() as u32;
@@ -69,16 +102,7 @@ impl Budget {
             self.unpack(&doc, b"PreviewPack", PackCodec::Lzo, (w * h * 3) as usize)
                 .map_err(|e| format!("PreviewPack: {e}"))?;
         }
-        Ok(LocalMap {
-            #[cfg(target_arch = "wasm32")]
-            probe_id: Default::default(),
-            bytes,
-            info: map_info_of(&doc),
-            entry: MapEntry {
-                label: format!("Mod {name}"),
-                starts,
-            },
-        })
+        Ok((map_info_of(&doc), starts))
     }
 
     fn unpack(
@@ -315,8 +339,14 @@ fn map_text_and_inner_streams_have_separate_package_limits() {
         text: MAP_BUDGET - bytes.len(),
         decoded: MAP_BUDGET - m.terrain.as_ref().unwrap().len() - m.preview.as_ref().unwrap().len(),
     };
+    let prior = budget;
     assert!(budget.map("Last", bytes.clone()).is_ok());
     assert_eq!((budget.text, budget.decoded), (MAP_BUDGET, MAP_BUDGET));
+    let current = budget.since(prior);
+    let mut combined = prior;
+    combined.include(current).unwrap();
+    assert_eq!((combined.text, combined.decoded), (MAP_BUDGET, MAP_BUDGET));
+    assert!(combined.include(current).is_err());
     assert!(budget.map("Next", bytes.clone()).is_err());
     budget.text = 0;
     budget.decoded -= m.terrain.as_ref().unwrap().len();

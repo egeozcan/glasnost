@@ -1,4 +1,4 @@
-//! A room can offer one immutable ZIP and/or the exact bytes of a generated
+//! A room can offer an ordered list of ZIPs and/or the bytes of a generated
 //! layout. The hub knows their sizes and identity, never their file paths.
 //! Receivers pull one small window at a time over the reliable lobby link.
 
@@ -12,7 +12,9 @@ pub type ContentId = [u8; 32];
 pub const CHUNK_BYTES: u32 = 48 * 1024;
 /// At most 192 KiB in flight per guest. Another request acknowledges the window.
 pub const WINDOW_BYTES: u32 = CHUNK_BYTES * 4;
-/// As in the mod loader. Independent of the additional layout limit.
+/// Space in a load order and a room offer. A player's disabled files stay local.
+pub const MAX_MODS: usize = 8;
+/// Combined ZIP size, independent of the additional layout limit.
 pub const MAX_ZIP: u32 = 64 * 1024 * 1024;
 /// An accepted generator result has the same limit as one package layout.
 pub const MAX_LAYOUT: u32 = 4 * 1024 * 1024;
@@ -22,68 +24,125 @@ pub const MAX_LAYOUT: u32 = 4 * 1024 * 1024;
 pub struct Scripts {
     /// A custom opponent for Lua seats.
     pub ai: bool,
-    /// Event programs that can affect all sides.
-    pub gameplay: bool,
+    /// Number of event programs that can affect all sides.
+    pub gameplay: u8,
     /// The archive contains designs. Only the finished layout enters play.
     pub generators: bool,
 }
 
-/// Small enough for the normal room preview. The content is frozen until the
-/// last member leaves, independent of which member currently hosts the room.
+/// A file's transfer boundary and identity. The hash is over the original
+/// bytes, including ZIP members that are never used by the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileInfo {
+    /// Byte count on the lobby link.
+    pub len: u32,
+    /// SHA-256 of exactly these bytes.
+    pub digest: ContentId,
+}
+
+impl FileInfo {
+    /// For an already bounded file.
+    pub fn of(bytes: &[u8]) -> Self {
+        Self {
+            len: bytes.len().try_into().expect("bounded room file"),
+            digest: Sha256::digest(bytes).into(),
+        }
+    }
+}
+
+/// One enabled package, in load order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModInfo {
+    /// Display name from mod.json.
+    pub name: String,
+    /// Original archive, never a reconstructed ZIP.
+    pub zip: FileInfo,
+    /// Programs declared in this ZIP, including an overridden opponent.
+    pub scripts: Scripts,
+}
+
+/// Small enough for the normal room preview. The content is frozen until
+/// the last member leaves, independent of which member currently hosts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
-    /// Name from mod.json or the label of a standalone generated layout.
-    pub name: String,
-    /// Exact ZIP length, zero for a standalone layout.
-    pub zip_len: u32,
-    /// Length of the optional generated layout after the ZIP.
-    pub layout_len: u32,
-    /// Code carried in the ZIP.
-    pub scripts: Scripts,
-    /// The identity every member must confirm.
+    /// Enabled ZIPs only. Empty for a standalone generated map.
+    pub mods: Vec<ModInfo>,
+    /// Optional accepted map at the end of the stream.
+    pub layout: Option<FileInfo>,
+    /// Identity every member must confirm.
     pub id: ContentId,
 }
 
 impl Offer {
-    /// Make a description directly from the immutable selected files.
-    pub fn new(name: &str, scripts: Scripts, zip: &[u8], layout: &[u8]) -> Option<Self> {
+    /// Bind order, names, script capabilities, lengths and file digests.
+    /// The host has already hashed its files during validation. No ZIP
+    /// hashing or copying is needed on the input event that grants consent.
+    pub fn new(mods: Vec<ModInfo>, layout: Option<FileInfo>) -> Option<Self> {
         let mut offer = Self {
-            name: name.into(),
-            zip_len: zip.len().try_into().ok()?,
-            layout_len: layout.len().try_into().ok()?,
-            scripts,
+            mods,
+            layout,
             id: [0; 32],
         };
-        if !offer.valid() {
+        if !offer.valid_files() {
             return None;
         }
-        let mut hash = Sha256::new();
-        hash.update(b"glasnost room content v1");
-        hash.update(postcard::to_allocvec(&offer).expect("an offer serializes"));
-        hash.update(zip);
-        hash.update(layout);
-        offer.id = hash.finalize().into();
+        offer.id = offer.identity();
         Some(offer)
+    }
+
+    fn identity(&self) -> ContentId {
+        let mut hash = Sha256::new();
+        hash.update(b"glasnost room content v2");
+        hash.update(
+            postcard::to_allocvec(&(&self.mods, self.layout)).expect("an offer serializes"),
+        );
+        hash.finalize().into()
+    }
+
+    fn valid_files(&self) -> bool {
+        if self.mods.len() > MAX_MODS
+            || self
+                .layout
+                .is_some_and(|m| !(1..=MAX_LAYOUT).contains(&m.len))
+            || self.mods.is_empty() && self.layout.is_none()
+        {
+            return false;
+        }
+        let mut remaining = MAX_ZIP;
+        let mut programs = glasnost_ai::gameplay::MAX_SCRIPTS;
+        for (i, m) in self.mods.iter().enumerate() {
+            if !(1..=remaining).contains(&m.zip.len)
+                || usize::from(m.scripts.gameplay) > programs
+                || !(1..=32).contains(&m.name.len())
+                || m.name.trim() != m.name
+                || !m
+                    .name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b" _-.'()".contains(&c))
+                || self.mods[..i]
+                    .iter()
+                    .any(|other| other.name.eq_ignore_ascii_case(&m.name))
+            {
+                return false;
+            }
+            programs -= usize::from(m.scripts.gameplay);
+            remaining -= m.zip.len;
+        }
+        true
     }
 
     /// Check untrusted metadata before displaying it or accepting any bytes.
     pub fn valid(&self) -> bool {
-        self.zip_len <= MAX_ZIP
-            && self.layout_len <= MAX_LAYOUT
-            && self.size() > 0
-            && (self.zip_len > 0
-                || (self.scripts == Scripts::default() && self.name == "Generated map"))
-            && (1..=32).contains(&self.name.len())
-            && self.name.trim() == self.name
-            && self
-                .name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b" _-.'()".contains(&c))
+        self.valid_files() && self.id == self.identity()
     }
 
     /// Total bytes on the link, excluding framing.
     pub fn size(&self) -> u32 {
-        self.zip_len.saturating_add(self.layout_len)
+        self.files().fold(0, |sum, f| sum.saturating_add(f.len))
+    }
+
+    fn files(&self) -> impl Iterator<Item = FileInfo> + '_ {
+        self.mods.iter().map(|m| m.zip).chain(self.layout)
     }
 
     /// End of the requested window, clipped to the content.
@@ -92,7 +151,48 @@ impl Offer {
     }
 }
 
-/// One piece of the ZIP followed by the optional generated layout.
+/// Hash validated chunks as they arrive, even when one chunk straddles
+/// several small files. A ready transfer ends exactly on the last digest.
+#[derive(Default)]
+pub struct Verifier {
+    file: usize,
+    offset: u32,
+    hash: Sha256,
+}
+
+impl Verifier {
+    /// Feed the next bytes for a previously validated offer.
+    pub fn push(&mut self, offer: &Offer, mut bytes: &[u8]) -> bool {
+        while !bytes.is_empty() {
+            let Some(file) = offer.files().nth(self.file) else {
+                return false;
+            };
+            if self.offset >= file.len {
+                return false;
+            }
+            let take = bytes.len().min((file.len - self.offset) as usize);
+            self.hash.update(&bytes[..take]);
+            self.offset += take as u32;
+            bytes = &bytes[take..];
+            if self.offset == file.len {
+                let digest: ContentId = self.hash.finalize_reset().into();
+                if digest != file.digest {
+                    return false;
+                }
+                self.offset = 0;
+                self.file += 1;
+            }
+        }
+        true
+    }
+
+    /// No missing or partial file.
+    pub fn complete(&self, offer: &Offer) -> bool {
+        self.offset == 0 && self.file == offer.files().count()
+    }
+}
+
+/// One piece of the ordered ZIPs followed by the optional generated layout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chunk {
     /// Offer being served.
@@ -110,5 +210,100 @@ impl Chunk {
             && self.offset == next
             && next < end
             && self.bytes.len() == (end - next).min(CHUNK_BYTES) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lobby::wire;
+
+    fn package(name: &str, data: &[u8]) -> ModInfo {
+        ModInfo {
+            name: name.into(),
+            zip: FileInfo::of(data),
+            scripts: Scripts::default(),
+        }
+    }
+
+    #[test]
+    fn one_chunk_can_finish_two_archives_and_begin_a_layout() {
+        let a = package("Left", b"abc");
+        let b = package("Right", b"de");
+        let layout = Some(FileInfo::of(b"fg"));
+        let offer = Offer::new(vec![a.clone(), b.clone()], layout).unwrap();
+        assert_eq!(offer.size(), 7);
+        let mut verifier = Verifier::default();
+        for part in [b"a".as_slice(), b"bcdef", b"g"] {
+            assert!(!verifier.complete(&offer));
+            assert!(verifier.push(&offer, part));
+        }
+        assert!(verifier.complete(&offer));
+        assert!(!verifier.push(&offer, b"h"));
+        for bad in [b"deabcfg", b"abcDxfg", b"abcdefG"] {
+            assert!(!Verifier::default().push(&offer, bad));
+        }
+        let reversed = Offer::new(vec![b, a], layout).unwrap();
+        assert_ne!(offer.id, reversed.id);
+        let split = Offer::new(
+            vec![package("Left", b"ab"), package("Right", b"cde")],
+            layout,
+        )
+        .unwrap();
+        assert_ne!(offer.id, split.id, "same stream, different boundaries");
+        let mut changed = offer.clone();
+        changed.mods[1].scripts.ai = true;
+        assert!(!changed.valid());
+        changed.mods[1].scripts.ai = false;
+        changed.mods[1].name.push('2');
+        assert!(!changed.valid());
+        let mut encoded = wire::encode(&offer);
+        assert!(encoded.len() < 1024);
+        assert_eq!(wire::decode::<Offer>(&encoded).unwrap(), offer);
+        encoded[2] = 15;
+        assert!(matches!(
+            wire::decode::<Offer>(&encoded),
+            Err(wire::Error::Version(15))
+        ));
+    }
+
+    #[test]
+    fn preview_bounds_apply_to_the_whole_selection() {
+        let a = package("Alpha", b"a");
+        let mut b = package("Beta", b"b");
+        assert!(Offer::new(vec![], None).is_none());
+        assert!(
+            Offer::new(vec![], Some(FileInfo::of(b"map")))
+                .unwrap()
+                .valid()
+        );
+        for name in ["alpha", " ", "No/paths", "Ambiguous ", &"W".repeat(33)] {
+            assert!(Offer::new(vec![a.clone(), package(name, b"b")], None).is_none());
+        }
+        let mut many = (0..MAX_MODS)
+            .map(|i| package(&format!("Zip {i}"), b"x"))
+            .collect::<Vec<_>>();
+        assert!(Offer::new(many.clone(), None).unwrap().valid());
+        many.push(a.clone());
+        assert!(Offer::new(many, None).is_none());
+        for n in [0, MAX_ZIP, u32::MAX] {
+            b.zip.len = n;
+            assert!(Offer::new(vec![a.clone(), b.clone()], None).is_none());
+        }
+        b.zip.len = MAX_ZIP - 1;
+        b.scripts.gameplay = 4;
+        let mut layout = FileInfo::of(b"map");
+        layout.len = MAX_LAYOUT;
+        assert_eq!(
+            Offer::new(vec![a.clone(), b.clone()], Some(layout))
+                .unwrap()
+                .size(),
+            MAX_ZIP + MAX_LAYOUT
+        );
+        layout.len += 1;
+        assert!(Offer::new(vec![a.clone()], Some(layout)).is_none());
+        let mut a = a;
+        a.scripts.gameplay = 1;
+        assert!(Offer::new(vec![a, b], None).is_none());
     }
 }

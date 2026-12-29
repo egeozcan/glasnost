@@ -204,7 +204,7 @@ pub(crate) fn on_folder_picked(mut f: impl FnMut(Vec<PickedFile>) + 'static) {
     on_change.forget();
 }
 
-/// Must run in the event that the player used to press Load mod.
+/// Must run in the event that the player used to press Add ZIP.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn open_mod_picker(f: impl FnOnce(Option<web_sys::File>) + 'static) {
     use wasm_bindgen::{JsCast, closure::Closure};

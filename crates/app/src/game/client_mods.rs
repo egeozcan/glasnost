@@ -1,10 +1,14 @@
 //! Change content on an idle menu. The currently playable install, VFS and
 //! local maps stay together until all the replacement's menu data is ready.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use super::{Client, Done, Install, Job, Screen, Vfs, install, mod_package::ModPackage};
+use bytes::Bytes;
+use glasnost_net::lobby::content::Offer;
+
+use super::{Client, Done, Install, Job, Screen, Vfs, install, mod_package};
 use glasnost_ui::widget::Focus;
+use mod_package::{ModLibrary, ModPackage, ModSet, Work};
 
 /// Dialog lifetime is separate from the asynchronous loader's ticket.
 /// A selection made on one menu must not apply after changing folders.
@@ -26,36 +30,151 @@ pub enum ModChoice {
     File(web_sys::File),
     /// A checked ZIP snapshot.
     Loaded(Arc<ModPackage>),
-    /// In-memory package accepted from a room. Validate on the usual loader.
-    Archive(Vec<u8>),
+    /// Prepared, ordered inputs from the manager or the room.
+    Apply(Arc<ModSet>),
     /// Restore the unmodified installation.
     Remove,
 }
 
+/// A single library edit and a room transfer both parse every archive
+/// before attempting to resolve the rules against an installation.
+pub struct Import {
+    pub(super) ticket: Arc<()>,
+    source: Source,
+}
+
+enum Source {
+    Local {
+        draft: ModLibrary,
+        committed: ModLibrary,
+        choice: ModChoice,
+        lifetime: Weak<()>,
+    },
+    Room(Offer, Bytes, Weak<()>),
+}
+
+type ReadResult = Result<(ModLibrary, Option<Arc<install::LocalMap>>), String>;
+
+/// A validated draft or a complete private room selection.
+pub struct Imported {
+    pub(super) ticket: Arc<()>,
+    result: ReadResult,
+}
+
+impl Import {
+    pub(super) fn room(offer: Offer, bytes: Vec<u8>, lifetime: Weak<()>, ticket: Arc<()>) -> Self {
+        Self {
+            ticket,
+            source: Source::Room(offer, bytes.into(), lifetime),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::game) fn failed(self, reason: String) -> Imported {
+        Imported {
+            ticket: self.ticket,
+            result: Err(reason),
+        }
+    }
+
+    pub(super) async fn run(self) -> Imported {
+        let result = match self.source {
+            Source::Local {
+                mut draft,
+                committed,
+                choice,
+                lifetime,
+            } => {
+                let mut work = Work::until_cancelled(lifetime);
+                choice.add_to(&mut draft, &mut work).await.map(|()| {
+                    draft.reuse(&committed);
+                    (draft, None)
+                })
+            }
+            Source::Room(offer, bytes, lifetime) => Self::receive(offer, bytes, lifetime).await,
+        };
+        Imported {
+            ticket: self.ticket,
+            result,
+        }
+    }
+
+    async fn receive(offer: Offer, bytes: Bytes, lifetime: Weak<()>) -> ReadResult {
+        let mut work = Work::until_cancelled(lifetime);
+        work.check()?;
+        if !offer.valid() || offer.size() as usize != bytes.len() {
+            return Err("The received files do not match the room offer.".into());
+        }
+        let mut library = ModLibrary::default();
+        let mut at = 0;
+        // The verifier already checked the metadata, length and each digest.
+        // Slices share one allocation across preparation, serving and rejoin.
+        for (i, info) in offer.mods.iter().enumerate() {
+            if i != 0 {
+                work.pause().await?;
+            }
+            let end = at + info.zip.len as usize;
+            library
+                .import(bytes.slice(at..end), Some(info), &mut work)
+                .await
+                .map_err(|why| format!("ZIP {} / {} / {why}", i + 1, info.name))?;
+            at = end;
+        }
+        let layout = if offer.layout.is_some() {
+            work.pause().await?;
+            Some(Arc::new(mod_package::shared_layout(bytes[at..].to_vec())?))
+        } else {
+            None
+        };
+        work.check()?;
+        Ok((library, layout))
+    }
+}
+
 impl ModChoice {
-    async fn read(self) -> Result<Option<Arc<ModPackage>>, String> {
-        match self {
-            Self::Remove => Ok(None),
-            Self::Archive(bytes) => ModPackage::parse(&bytes).map(Arc::new).map(Some),
-            Self::Loaded(m) => Ok(Some(m)),
+    async fn add_to(self, library: &mut ModLibrary, work: &mut Work) -> Result<(), String> {
+        work.check()?;
+        let limit = library.remaining()?;
+        let bytes = match self {
+            Self::Loaded(m) => return library.add(m),
+            Self::Apply(_) | Self::Remove => return Err("Choose a mod ZIP.".into()),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::File(path) => ModPackage::read(&path).map(Arc::new).map(Some),
+            Self::File(path) => ModPackage::read_file(&path, limit)?,
             #[cfg(target_arch = "wasm32")]
             Self::File(file) => {
-                if file.size() > super::mod_package::MAX_BYTES as f64 {
-                    return Err("Choose a ZIP no larger than 64 MiB".into());
+                if file.size() > limit as f64 {
+                    return Err("Use at most 64 MiB of ZIPs. Remove an unused mod.".into());
                 }
                 let data = wasm_bindgen_futures::JsFuture::from(file.array_buffer())
                     .await
                     .map_err(|_| "Cannot read the selected mod ZIP")?;
-                let bytes = js_sys::Uint8Array::new(&data).to_vec();
-                ModPackage::parse(&bytes).map(Arc::new).map(Some)
+                Bytes::from(js_sys::Uint8Array::new(&data).to_vec())
+            }
+        };
+        library.import(bytes, None, work).await
+    }
+
+    async fn read(self, work: &mut Work) -> Result<Option<Arc<ModSet>>, String> {
+        work.check()?;
+        match self {
+            Self::Remove => Ok(None),
+            Self::Apply(set) => Ok(Some(set)),
+            choice => {
+                let mut library = ModLibrary::default();
+                choice.add_to(&mut library, work).await?;
+                library.resolve()
             }
         }
     }
 
-    pub(super) async fn run(self, mut vfs: Vfs, ticket: Arc<()>) -> Done {
-        let package = match self.read().await {
+    pub(super) async fn run(
+        self,
+        mut vfs: Vfs,
+        ticket: Arc<()>,
+        lifetime: Option<Weak<()>>,
+    ) -> Done {
+        let mut work = lifetime.map(Work::until_cancelled).unwrap_or_default();
+        let package = match self.read(&mut work).await {
             Ok(m) => m,
             Err(e) => {
                 return Done::Mod {
@@ -73,9 +192,12 @@ impl ModChoice {
             .as_ref()
             .map(|p| p.rules.clone())
             .unwrap_or_default();
-        let menu = install::prepare_with_rules(&mut vfs, &rules)
-            .await
-            .map(Box::new);
+        let menu = match work.check() {
+            Ok(()) => install::prepare_with_rules(&mut vfs, &rules)
+                .await
+                .map(Box::new),
+            Err(why) => Err(why),
+        };
         Done::Mod {
             vfs,
             ticket,
@@ -85,7 +207,7 @@ impl ModChoice {
     }
 }
 
-pub(super) fn ready(install: &Install, package: Option<&ModPackage>) -> String {
+pub(super) fn ready(install: &Install, package: Option<&ModSet>) -> String {
     let Some(m) = package else {
         return format!("Install ready: {}.", install.summary);
     };
@@ -108,7 +230,46 @@ pub(super) fn ready(install: &Install, package: Option<&ModPackage>) -> String {
     hint
 }
 
+/// Only a successful Apply can replace the mounted set and library.
+/// A failed import affects neither the draft nor the mounted selection.
+pub(super) struct Editor {
+    lifetime: Arc<()>,
+    pub(super) draft: ModLibrary,
+    pub(super) preview: Result<Option<Arc<ModSet>>, String>,
+    pub(super) error: Option<String>,
+    pub(super) reveal: bool,
+}
+
+impl Editor {
+    pub(super) fn new(draft: ModLibrary) -> Self {
+        Self {
+            lifetime: Arc::new(()),
+            preview: draft.resolve(),
+            draft,
+            error: None,
+            reveal: false,
+        }
+    }
+}
+
 impl Client {
+    pub(super) fn imported(&mut self, done: Imported) {
+        if self.preparing_content() {
+            return self.imported_room(done.ticket, done.result);
+        }
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        match done.result {
+            Ok((draft, _)) => {
+                let last = draft.entries.len() - 1;
+                editor.draft = draft;
+                self.edited_mods(Some(last));
+            }
+            Err(why) => self.mod_error(why),
+        }
+    }
+
     // Called only for a local start, before the first tick. Refresh the
     // report's opening checkpoint once, with all selected inputs bound.
     pub(super) fn install_local_scripts(
@@ -141,7 +302,7 @@ impl Client {
     }
 
     /// The current local selection, including while a removal is in flight.
-    pub fn active_mod(&self) -> Option<&ModPackage> {
+    pub fn active_mod(&self) -> Option<&ModSet> {
         self.package.as_deref()
     }
 
@@ -156,6 +317,7 @@ impl Client {
 
     pub(in crate::game) fn idle_menu(&self) -> bool {
         self.shell.screen == Screen::Menu
+            && self.editor.is_none()
             && self.net.is_none()
             && self.session.is_none()
             && !self.busy
@@ -174,8 +336,19 @@ impl Client {
     pub(in crate::game) fn mod_picked(&mut self, ticket: Arc<()>, choice: Option<ModChoice>) {
         if matches!(&self.mod_picker, Picker::Open(t) if Arc::ptr_eq(t, &ticket)) {
             self.mod_picker = Picker::Closed;
-            if let Some(choice) = choice {
-                self.select_mod(choice);
+            if let Some(choice) = choice
+                && let Some(editor) = &self.editor
+                && !self.busy
+            {
+                self.begin_job(Job::Import(Import {
+                    ticket: Arc::new(()),
+                    source: Source::Local {
+                        draft: editor.draft.clone(),
+                        committed: self.library.clone(),
+                        choice,
+                        lifetime: Arc::downgrade(&editor.lifetime),
+                    },
+                }));
             }
         }
     }
@@ -189,23 +362,35 @@ impl Client {
         {
             return;
         }
+        self.apply_selection(choice);
+    }
+
+    pub(super) fn apply_selection(&mut self, choice: ModChoice) {
         let Some(vfs) = self.vfs.clone() else { return };
-        self.status = if matches!(choice, ModChoice::Remove) {
-            "Restoring the base game..."
-        } else {
-            "Reading the mod package..."
+        if self.editor.is_none() {
+            self.status = if matches!(choice, ModChoice::Remove) {
+                "Restoring the base game..."
+            } else {
+                "Reading the mod package..."
+            }
+            .into();
         }
-        .into();
         self.begin_job(Job::Mod {
             choice,
             vfs,
             ticket: Arc::new(()),
+            lifetime: self.editor.as_ref().map(|e| Arc::downgrade(&e.lifetime)),
         });
     }
 
     /// Also used when the native worker loses the mounted game. The next
     /// setup must never inherit the old mod's seats, credits or map search.
-    pub(super) fn replace_package(&mut self, package: Option<Arc<ModPackage>>) {
+    pub(super) fn replace_package(&mut self, package: Option<Arc<ModSet>>) {
+        self.library = self
+            .editor
+            .take()
+            .map(|e| e.draft)
+            .unwrap_or_else(|| ModLibrary::from_active(package.as_deref()));
         if self.package.is_none() && package.is_none() {
             return; // Keep standalone overrides and ordinary remounts intact.
         }
@@ -225,7 +410,7 @@ impl Client {
         self.captions.clear();
     }
 
-    pub(super) fn installed(&mut self, vfs: Vfs, i: Install, package: Option<Arc<ModPackage>>) {
+    pub(super) fn installed(&mut self, vfs: Vfs, i: Install, package: Option<Arc<ModSet>>) {
         crate::status::publish_mount(Some(vfs.archives().len()));
         self.vfs = Some(vfs);
         self.rules_error = None;
@@ -241,8 +426,9 @@ impl Client {
         }
         self.previews = Default::default();
         self.palettes = None;
-        if let Some(m) = self.startup_mod.take() {
-            self.select_mod(ModChoice::Loaded(m));
+        if let Some(library) = self.startup_mod.take() {
+            self.open_mod_manager(library);
+            self.apply_mods();
         }
     }
 

@@ -1383,7 +1383,9 @@ fn rules_peers(relay: &Relay, clock: &Clock, same: bool, packaged: bool) -> (Cli
                 ),
                 ("glasnost-art/local.obj", b"v 0 0 0"),
             ]);
-            c.startup_mod = Some(Arc::new(ModPackage::parse(&bytes).unwrap()));
+            c.startup_mod = Some(ModLibrary::single(Arc::new(
+                ModPackage::parse(&bytes).unwrap(),
+            )));
             super::generation_tests::finish(&mut c);
             assert!(c.active_mod().is_some(), "{}", c.status);
             assert_eq!(c.map_list.entries().len(), 2);

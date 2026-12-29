@@ -264,6 +264,10 @@ pub struct Play {
     pub failed: Option<String>,
     reported_lua: Vec<HouseId>,
     reported_gameplay: [bool; glasnost_ai::gameplay::MAX_SCRIPTS],
+    /// Presentation only. The simulation, logs and reports use the global
+    /// program number, independent of which ZIP provided it.
+    pub(super) script_sources: Vec<(String, usize)>,
+    pending_sources: std::collections::VecDeque<String>,
     // Keep a stream of mod notices from pushing a fault off the screen.
     gameplay_quiet_until: Option<i64>,
     /// The cheer command's rate limit (S-0213 claim 19).
@@ -365,6 +369,8 @@ impl Play {
             reported_lua: Vec::new(),
             reported_gameplay: [false; glasnost_ai::gameplay::MAX_SCRIPTS],
             gameplay_quiet_until: None,
+            script_sources: Vec::new(),
+            pending_sources: Default::default(),
             cheer,
             effects: Vec::new(),
             cues: Vec::new(),
@@ -526,6 +532,7 @@ impl Play {
         }
         // spec: S-0213 claim 25 (removed when the count is strictly greater than the deadline, not at equality)
         self.messages.retain(|m| clock <= m.until);
+        self.show_script_sources();
     }
 
     /// Refreshes the presentation clock to host time `now_ms` before an input
@@ -583,6 +590,7 @@ impl Play {
             log::warn!("{message}");
             self.say(message);
         }
+        self.show_script_sources();
         // The pathing report's ring (M8 A4) after the tick, before any
         // order of the next.
         self.capture.after_tick(&self.game);
@@ -603,9 +611,10 @@ impl Play {
         if ai_fault || !faults.is_empty() {
             self.gameplay_quiet_until = Some(self.status_clock + MESSAGE_CLOCKS);
         }
-        if self
-            .gameplay_quiet_until
-            .is_none_or(|t| self.status_clock > t)
+        if self.pending_sources.is_empty()
+            && self
+                .gameplay_quiet_until
+                .is_none_or(|t| self.status_clock > t)
         {
             for i in 0..self.game.gameplay_notices().len() {
                 let text = format!("Mod / {}", self.game.gameplay_notices()[i]);
@@ -634,6 +643,18 @@ impl Play {
             let split = status::split(&units, self.status_width, |c| font.width(c));
             !split.unfittable && split.lines.len() == 1
         };
+        if let Some((name, local)) = self.script_sources.get(i - 1) {
+            let source = format!("Script {i} / {name} #{local}");
+            let message = format!("{source} stopped at tick {tick}: {reason}");
+            if fits(&message) {
+                self.status_text(&message, false);
+                return;
+            }
+            // Keep one initial line per stopped program. Display the full
+            // attribution when enough lines are free, even for four faults
+            // on the same tick and names differing only in the last letter.
+            self.pending_sources.push_back(source);
+        }
         if fits(&full) {
             self.say(full);
             return;
@@ -654,6 +675,22 @@ impl Play {
             self.say(brief);
         } else {
             self.say(format!("Script {i} stopped (tick {tick})"));
+        }
+    }
+
+    fn show_script_sources(&mut self) {
+        while let Some(text) = self.pending_sources.front() {
+            let Some(font) = self.status_font.as_ref() else {
+                return;
+            };
+            let units: Vec<_> = text.encode_utf16().collect();
+            let split = status::split(&units, self.status_width, |c| font.width(c));
+            if split.unfittable || split.lines.len() + self.messages.len() > MESSAGES_SHOWN {
+                return;
+            }
+            let source = self.pending_sources.pop_front().unwrap();
+            self.status_text(&source, false);
+            self.gameplay_quiet_until = Some(self.status_clock + MESSAGE_CLOCKS);
         }
     }
 
