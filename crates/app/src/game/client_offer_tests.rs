@@ -404,3 +404,41 @@ fn a_link_lost_while_loading_a_shared_map_cannot_commit_the_late_result() {
     assert!(c.palettes.is_none());
     assert!(c.room_start.is_none());
 }
+
+/// spec: S-0412 claim 15. Three people occupy rows 1, 2 and 4. The
+/// three-start map would still evict the last person from their row.
+#[test]
+fn map_arrows_skip_maps_that_would_remove_an_occupied_row() {
+    let (mut c, w, mut v, _) = staged_game(false);
+    let mut group = room_view(&["A", "B", "C"], 1);
+    group.members[2].row = 3;
+    group.setup.slots.swap(2, 3);
+    v.setup = group.setup;
+    v.members = group.members;
+    v.host = v.you;
+    let i = c.install.as_mut().unwrap();
+    i.maps = vec![i.maps[0].clone(); 4];
+    i.map_hashes = ["north", "small", "south", "medium"]
+        .map(String::from)
+        .to_vec();
+    for ((_, map), starts) in i.maps.iter_mut().zip([4, 2, 4, 3]) {
+        map.starts = starts;
+    }
+    v.map.hash = "north".into();
+    v.map.starts = 4;
+    tell(&w, &FromRelay::Room(v));
+    c.update(300);
+    for step in [1, -1] {
+        c.room_press(SetupHit::Map(step));
+        let sent = take_sent(&w).0;
+        assert!(
+            matches!(sent.as_slice(), [ToRelay::Edit(Edit::Map(m))] if m.hash == "south"),
+            "{sent:?}"
+        );
+    }
+
+    // If only the current map fits, no repeated Edit should unready the room.
+    c.install.as_mut().unwrap().maps[2].1.starts = 3;
+    c.room_press(SetupHit::Map(1));
+    assert!(take_sent(&w).0.is_empty());
+}

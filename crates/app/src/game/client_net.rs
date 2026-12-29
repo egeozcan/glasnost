@@ -1260,11 +1260,8 @@ impl Client {
         else {
             return fail(self, "The room gave this client no human slot.".into());
         };
-        let package = sharing.package();
-        let rule_files = package.map_or_else(|| self.rule_files.clone(), |p| p.rules.clone());
-        let package_art = package
-            .or(self.package.as_deref())
-            .and_then(|m| m.art.clone());
+        let rule_files = self.match_rules().clone();
+        let package_art = self.match_package().and_then(|m| m.art.clone());
         let vfs = if sharing.active.is_some() {
             // A room load must never take the player's mounted install with it.
             self.room_start = Some(Arc::downgrade(&net.lifetime));
@@ -1763,7 +1760,12 @@ impl Client {
                 ready: !net.me().is_some_and(|m| m.ready),
                 map_hash: map_hash(),
             },
-            SetupHit::Map(d) => ToRelay::Edit(Edit::Map(net.sharing.next_map(install, local, d)?)),
+            SetupHit::Map(d) => {
+                let last_seat = v.members.iter().map(|m| m.row).max()?;
+                ToRelay::Edit(Edit::Map(
+                    net.sharing.next_map(install, local, d, last_seat)?,
+                ))
+            }
             SetupHit::Kind(i, d) => {
                 let order = [SlotKind::Human, SlotKind::Ai, SlotKind::Closed];
                 let k = order

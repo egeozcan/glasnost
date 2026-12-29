@@ -219,7 +219,7 @@ impl Sharing {
         }
     }
 
-    pub(super) fn package(&self) -> Option<&ModPackage> {
+    fn package(&self) -> Option<&ModPackage> {
         self.active.as_ref()?.package.as_deref()
     }
 
@@ -252,13 +252,23 @@ impl Sharing {
 
     /// The room identifies maps by content. Skip aliases so selecting one
     /// cannot keep moving the cursor back to the same entry indefinitely.
-    pub(super) fn next_map(&self, i: &Install, at: Option<usize>, step: i32) -> Option<MapChoice> {
+    /// A smaller map must still include every occupied row (S-0412 claim 15).
+    pub(super) fn next_map(
+        &self,
+        i: &Install,
+        at: Option<usize>,
+        step: i32,
+        last_seat: u8,
+    ) -> Option<MapChoice> {
         let n = (i.maps.len() + self.extras().len()) as i32;
         let first = at.map_or(0, |index| index as i32 + step);
         (0..n).find_map(|k| {
             let j = (first + k * step.signum()).rem_euclid(n) as usize;
             let map = self.choice(i, j)?;
-            (self.index(i, &map.hash) == Some(j)).then_some(map)
+            (map.starts > u32::from(last_seat)
+                && Some(j) != at
+                && self.index(i, &map.hash) == Some(j))
+            .then_some(map)
         })
     }
 
@@ -366,6 +376,19 @@ impl Net {
 }
 
 impl Client {
+    /// The accepted ZIP replaces local mod inputs for this match only.
+    /// A shared layout on its own keeps the usual local rules and graphics.
+    pub(in crate::game::client) fn match_package(&self) -> Option<&ModPackage> {
+        self.net
+            .as_ref()
+            .and_then(|n| n.sharing.package())
+            .or_else(|| self.active_mod())
+    }
+
+    pub(in crate::game::client) fn match_rules(&self) -> &crate::game::RuleFiles {
+        self.match_package().map_or(&self.rule_files, |m| &m.rules)
+    }
+
     fn reset_net_controls(&mut self) {
         self.cancel_game_gesture();
         self.net_focus = Default::default();

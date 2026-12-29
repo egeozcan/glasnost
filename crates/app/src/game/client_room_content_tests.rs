@@ -173,6 +173,9 @@ fn a_new_guest_plays_the_generated_layout_with_mod_ai_and_gameplay_then_serves_a
     );
     accept(&mut a, &mut b, &clock);
     assert!(b.active_mod().is_none() && b.generation.selected.is_none());
+    // spec: S-0703 Edge cases. Music diagnostics must hide imported
+    // identifiers for a shared rules patch on an otherwise stock install.
+    assert!(b.rule_files.is_empty() && !b.match_rules().is_empty());
     a.room_press(SetupHit::Kind(2, -1));
     pump(&clock, &mut [&mut a, &mut b], "computer", |c| {
         c[1].room().unwrap().setup.slots[2].kind == SlotKind::Ai
@@ -404,6 +407,7 @@ fn a_guest_with_custom_local_rules_hears_the_shared_games_base_sounds() {
     ask(&mut a, &mut b, &clock);
     accept(&mut a, &mut b, &clock);
     begin(&mut a, &mut b, &clock);
+    assert!(!b.rule_files.is_empty() && b.match_rules().is_empty());
     for c in [&a, &b] {
         assert_eq!(
             c.audio.as_ref().unwrap().names().sell.as_deref(),
@@ -413,4 +417,43 @@ fn a_guest_with_custom_local_rules_hears_the_shared_games_base_sounds() {
     b.session_event(SessionEvent::Leave);
     assert!(b.install.as_ref().unwrap().names.sell.is_none());
     assert_eq!(b.active_mod().unwrap().name(), "High Water");
+}
+
+/// The source of a fallback is the ZIP that supplied the art for this
+/// session, even if the local menu has no package or a different one.
+#[test]
+fn shared_art_fallback_names_its_own_package_on_return() {
+    let art = |name| {
+        zip(&[
+            (
+                "mod.json",
+                format!(r#"{{"schema":1,"name":"{name}","art":"glasnost-art/pack.json"}}"#)
+                    .as_bytes(),
+            ),
+            (
+                "glasnost-art/pack.json",
+                br#"{"version":1,"entries":[{"model":"Cart","file":"a.obj"}]}"#,
+            ),
+            ("glasnost-art/a.obj", b"mtllib missing.mtl"),
+        ])
+    };
+    let local = art("Local");
+    for prior in [None, Some(local.as_slice())] {
+        let (_rt, relay) = relay(315);
+        let clock = Clock::new();
+        let mut a = player(&relay, "Ann", Some(&art("Dawn")));
+        let mut b = player(&relay, "Bea", prior);
+        host(&mut a, &clock, false);
+        ask(&mut a, &mut b, &clock);
+        accept(&mut a, &mut b, &clock);
+        begin(&mut a, &mut b, &clock);
+        assert!(b.session.as_ref().unwrap().art_warning().is_some());
+        b.session_event(SessionEvent::Leave);
+        assert!(
+            b.status.contains("Dawn") && b.status.contains("glasnost-art entry 1"),
+            "{}",
+            b.status
+        );
+        assert_eq!(b.active_mod().map(|m| m.name()), prior.map(|_| "Local"));
+    }
 }

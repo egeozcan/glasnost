@@ -241,6 +241,9 @@ pub struct Session {
     shadow: Option<Shadow>,
     /// The map's content hash.
     pub map_id: String,
+    /// Which ZIP supplied this game's graphics. The room can already have
+    /// closed when the menu reports a fallback from the last live frame.
+    pub(super) art_mod: Option<String>,
     /// The paced game-speed index (S-0201 claims 7, 8 and 17): in a
     /// single-player game the index the options menu last set, from the
     /// next cycle on; in a network game the index in force, which follows
@@ -1116,6 +1119,7 @@ impl Session {
             radar_changes: 0,
             shadow: None,
             map_id,
+            art_mod: None,
             speed,
             menu_speed: None,
             resigned: false,

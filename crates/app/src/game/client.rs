@@ -1333,6 +1333,10 @@ impl Client {
                         self.captions.clear();
                         // A fresh atlas per game: the icons of the last one go.
                         self.painter = Painter::with_side(self.atlas_side);
+                        s.art_mod = self
+                            .match_package()
+                            .filter(|m| m.art.is_some())
+                            .map(|m| m.name().to_owned());
                         s.register_art(&mut self.painter);
                         // spec: S-0202 claim 8 (the unsynchronised stream takes the game's seed)
                         self.unsync = Rng::new(s.play.game.replay().setup.seed);
@@ -1426,8 +1430,8 @@ impl Client {
         // spec: S-0703 claim 11 (the map theme names the first track)
         audio.set_theme(s.loaded.theme.clone());
         audio.start(w, s.play.local);
-        if let Some(m) = audio.music() {
-            install::music_warnings(&self.rule_files, m.warnings());
+        if let Some(m) = self.audio.as_ref().and_then(|a| a.music()) {
+            install::music_warnings(self.match_rules(), m.warnings());
         }
         self.apply_settings();
     }
@@ -2442,10 +2446,10 @@ impl Client {
     /// Check for art fallbacks on return, after the last live draw.
     fn close_session(&mut self) {
         if let Some(s) = self.session.take()
-            && self.active_mod().is_some_and(|m| m.art.is_some())
+            && let Some(name) = &s.art_mod
             && let Some(warning) = s.art_warning()
         {
-            self.status = mod_package::diagnostic(warning);
+            self.status = mod_package::diagnostic(&format!("{name}: {warning}"));
         }
         self.captions.clear();
     }
