@@ -600,6 +600,67 @@ fn claim_30_destroyed_masters() {
     }
 }
 
+// spec: S-0312 claims 30 and 31, S-0408 claim 10a. Only a killing hit
+// with an attacker destroys the hidden group for upgrade credit.
+#[test]
+fn upgrade_xp_counts_hidden_casualties_but_not_sales_removals_or_transfers() {
+    use glasnost_sim::upgrades::{self, Effect, UpgradeOffer, Upgrades};
+    let mut r = rules();
+    r.sim.general.upgrades = Some(Upgrades {
+        tanks: vec![],
+        xp_per_kill: 10,
+        offers: vec![UpgradeOffer {
+            effect: Effect::InfantryDiscount,
+            cost: 10,
+            percent: 5,
+        }],
+    });
+    let start = |w: &mut World| {
+        let attacker = place_vehicle(w, "HARVESTER", 1, at(-8, -8), 0);
+        place_vehicle(w, "HARVESTER", 0, at(-8, 8), 0);
+        w.econ.settings.short_game = Some(false);
+        glasnost_sim::econ::setup::start_game(w);
+        Hit {
+            amount: 100_000,
+            warhead: None,
+            distance: 0,
+            attacker: Some(attacker),
+            house: None,
+            ignore_defences: true,
+            no_escape: false,
+        }
+    };
+    let xp = |w: &World| upgrades::account(w, HouseId(1)).unwrap().xp;
+    for how in ["kill", "sell", "remove"] {
+        let (w, hidden, _, _) = hidden_group_ends(&r, |w, b| {
+            let hit = start(w);
+            match how {
+                "kill" => {
+                    damage::apply(w, b, hit);
+                }
+                "sell" => {
+                    assert!(orders::issue(w, HouseId(0), Order::Sell { actor: b }));
+                    until(w, 300, |w| w.obj(b).is_none()).expect("sold");
+                }
+                _ => glasnost_sim::objects::remove(w, b),
+            }
+        });
+        assert!(hidden.iter().all(|&s| w.obj(s).is_none()));
+        assert_eq!(xp(&w), if how == "kill" { 10 * SLAVES as u32 } else { 0 });
+        assert_eq!(upgrades::account(&w, HouseId(0)).unwrap().xp, 0);
+    }
+    let mut w = game_on(&r, &field(5, -1, 5), false);
+    let b = working_building(&mut w);
+    let out = on_map(&w, b);
+    let hit = start(&mut w);
+    damage::apply(&mut w, b, hit);
+    assert!(
+        out.iter()
+            .all(|&s| w.obj(s).unwrap().owner == Some(HouseId(1)))
+    );
+    assert_eq!(xp(&w), 0);
+}
+
 /// A working SLAVEHOUSE with its slaves out, and the slaves.
 fn sold(civilian: bool) -> (World, Vec<ObjectId>) {
     sold_on(&rules(), civilian)
