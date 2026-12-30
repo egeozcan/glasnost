@@ -106,6 +106,7 @@ fn msg(m: &ToRelay) -> Vec<u8> {
 
 fn ready() -> Vec<u8> {
     msg(&ToRelay::Ready {
+        seat_revision: 0,
         ready: true,
         map_hash: "m4".into(),
     })
@@ -178,7 +179,7 @@ fn game(h: &mut Hub, persons: usize) -> (String, Vec<ConnId>) {
     for &c in &conns[1..] {
         h.receive(0, c, &ready());
     }
-    h.receive(0, host, &msg(&ToRelay::Start));
+    h.receive(0, host, &msg(&ToRelay::Start { seat_revision: 0 }));
     let all = h.take_out();
     let begins: Vec<(ConnId, u8)> = lobby_out(&all)
         .into_iter()
@@ -240,19 +241,19 @@ fn create_peek_join_ready_and_start() {
         assert_eq!(v.members.len(), 2);
     }
 
-    h.receive(30, host, &msg(&ToRelay::Start));
+    h.receive(30, host, &msg(&ToRelay::Start { seat_revision: 0 }));
     assert!(matches!(
         &lobby_out(&h.take_out())[..],
         [(_, FromRelay::Refused(Refusal::NotReady(1)))]
     ));
     h.receive(40, b, &ready());
     h.take_out();
-    h.receive(50, b, &msg(&ToRelay::Start));
+    h.receive(50, b, &msg(&ToRelay::Start { seat_revision: 0 }));
     assert!(matches!(
         &lobby_out(&h.take_out())[..],
         [(_, FromRelay::Refused(Refusal::NotHost))]
     ));
-    h.receive(60, host, &msg(&ToRelay::Start));
+    h.receive(60, host, &msg(&ToRelay::Start { seat_revision: 0 }));
     let out = lobby_out(&h.take_out());
     let begins: Vec<_> = out
         .iter()
@@ -976,7 +977,7 @@ fn game_tickets(h: &mut Hub, persons: usize) -> (String, Vec<ConnId>, Vec<[u8; 1
     for &c in &conns[1..] {
         h.receive(0, c, &ready());
     }
-    h.receive(0, host, &msg(&ToRelay::Start));
+    h.receive(0, host, &msg(&ToRelay::Start { seat_revision: 0 }));
     let mut by_slot = vec![0; persons];
     let mut tickets = vec![[0; 16]; persons];
     for (to, m) in lobby_out(&h.take_out()) {

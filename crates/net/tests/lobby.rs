@@ -342,9 +342,9 @@ fn the_host_sets_a_computer_rows_script_and_difficulty() {
         },
     )
     .unwrap();
-    r.set_ready(B, true, "m4").unwrap();
+    r.set_ready(B, true, "m4", 0).unwrap();
     let begin = r
-        .start(HOST, 5, Params::default())
+        .start(HOST, 5, Params::default(), 0)
         .unwrap()
         .begin_for(B)
         .unwrap();
@@ -390,26 +390,26 @@ fn ready_needs_the_rooms_map_and_every_change_clears_it() {
     let mut r = room();
     r.join(B, &join("Bea")).unwrap();
     assert_eq!(
-        r.set_ready(B, true, "other"),
+        r.set_ready(B, true, "other", 0),
         Err(Refusal::Mismatch(Field::MapHash))
     );
-    r.set_ready(B, true, "m4").unwrap();
+    r.set_ready(B, true, "m4", 0).unwrap();
     assert!(r.ready(B));
     r.edit(HOST, &choices(2, Some(1), None)).unwrap();
     assert!(!r.ready(B), "an edit clears it");
-    r.set_ready(B, true, "m4").unwrap();
+    r.set_ready(B, true, "m4", 0).unwrap();
     r.join(C, &join("Cy")).unwrap();
     assert!(!r.ready(B), "a join clears it");
-    r.set_ready(B, true, "m4").unwrap();
+    r.set_ready(B, true, "m4", 0).unwrap();
     // After the host changes the map, ready needs the new map's hash.
     r.leave(C);
     r.edit(HOST, &Edit::Map(map("m8", 8))).unwrap();
     assert!(!r.ready(B));
     assert_eq!(
-        r.set_ready(B, true, "m4"),
+        r.set_ready(B, true, "m4", 0),
         Err(Refusal::Mismatch(Field::MapHash))
     );
-    r.set_ready(B, true, "m8").unwrap();
+    r.set_ready(B, true, "m8", 0).unwrap();
 }
 
 #[test]
@@ -439,8 +439,8 @@ fn the_start_needs_every_row_taken_every_person_ready_and_a_sound_setup() {
     let mut r = room();
     r.join(B, &join("Bea")).unwrap();
     let params = Params::default();
-    assert_eq!(r.start(B, 1, params), Err(Refusal::NotHost));
-    assert_eq!(r.start(HOST, 1, params), Err(Refusal::Open(3)));
+    assert_eq!(r.start(B, 1, params, 0), Err(Refusal::NotHost));
+    assert_eq!(r.start(HOST, 1, params, 0), Err(Refusal::Open(3)));
     r.edit(
         HOST,
         &Edit::Row {
@@ -449,11 +449,11 @@ fn the_start_needs_every_row_taken_every_person_ready_and_a_sound_setup() {
         },
     )
     .unwrap();
-    assert_eq!(r.start(HOST, 1, params), Err(Refusal::NotReady(1)));
-    r.set_ready(B, true, "m4").unwrap();
-    let started = r.start(HOST, 77, params).expect("starts");
+    assert_eq!(r.start(HOST, 1, params, 0), Err(Refusal::NotReady(1)));
+    r.set_ready(B, true, "m4", 0).unwrap();
+    let started = r.start(HOST, 77, params, 0).expect("starts");
     assert!(r.playing());
-    assert_eq!(r.start(HOST, 1, params), Err(Refusal::Playing));
+    assert_eq!(r.start(HOST, 1, params, 0), Err(Refusal::Playing));
     assert_eq!(r.join(C, &join("Cy")), Err(Refusal::Playing));
     assert_eq!(r.edit(HOST, &choices(0, None, None)), Err(Refusal::Playing));
     let b = &started.begin;
@@ -510,9 +510,9 @@ fn started_four(seed: u32) -> (Room, lobby::Started) {
     r.join(C, &join("Cy")).unwrap();
     r.edit(HOST, &choices(0, Some(5), None)).unwrap();
     r.edit(C, &choices(3, Some(1), None)).unwrap();
-    r.set_ready(B, true, "m4").unwrap();
-    r.set_ready(C, true, "m4").unwrap();
-    let s = r.start(HOST, seed, Params::default()).unwrap();
+    r.set_ready(B, true, "m4", 0).unwrap();
+    r.set_ready(C, true, "m4", 0).unwrap();
+    let s = r.start(HOST, seed, Params::default(), 0).unwrap();
     (r, s)
 }
 
@@ -641,10 +641,11 @@ fn lobby_messages_round_trip_and_hostile_bytes_never_panic() {
         ToRelay::Leave,
         ToRelay::Edit(choices(1, Some(3), None)),
         ToRelay::Ready {
+            seat_revision: 0,
             ready: true,
             map_hash: "m4".into(),
         },
-        ToRelay::Start,
+        ToRelay::Start { seat_revision: 0 },
     ];
     for m in &msgs {
         let bytes = lobby::wire::encode(m);
@@ -664,7 +665,7 @@ fn lobby_messages_round_trip_and_hostile_bytes_never_panic() {
         assert_eq!(lobby::wire::decode::<FromRelay>(&bytes).as_ref(), Ok(m));
     }
     // Another version, short, foreign or trailing bytes are errors.
-    let mut bytes = lobby::wire::encode(&ToRelay::Start);
+    let mut bytes = lobby::wire::encode(&ToRelay::Start { seat_revision: 0 });
     bytes[2] += 1;
     assert_eq!(
         lobby::wire::decode::<ToRelay>(&bytes),
@@ -678,7 +679,7 @@ fn lobby_messages_round_trip_and_hostile_bytes_never_panic() {
         lobby::wire::decode::<ToRelay>(b"GN\x02\x00"),
         Err(lobby::wire::Error::Magic)
     );
-    let mut bytes = lobby::wire::encode(&ToRelay::Start);
+    let mut bytes = lobby::wire::encode(&ToRelay::Start { seat_revision: 0 });
     bytes.push(0);
     assert!(lobby::wire::decode::<ToRelay>(&bytes).is_err());
     // Every truncation and random bytes after a valid header.
@@ -712,9 +713,9 @@ fn begin_checks_the_game_setup_built_from_it() {
         },
     )
     .unwrap();
-    r.set_ready(B, true, "m4").unwrap();
+    r.set_ready(B, true, "m4", 0).unwrap();
     let begin: Begin = r
-        .start(HOST, 5, Params::default())
+        .start(HOST, 5, Params::default(), 0)
         .unwrap()
         .begin_for(B)
         .unwrap();
@@ -848,13 +849,24 @@ fn saved_room_keeps_house_order_and_resolves_vacant_armies_explicitly() {
     };
     *rows = setup.clone();
     let mut r = Room::create("NEWROOM0".into(), HOST, &message).unwrap();
+    let seats = |r: &Room| r.view(HOST).seat_revision;
+    let assign = |revision, from, to| Edit::Seat { revision, from, to };
+    let idle = |revision, row| Edit::Idle {
+        revision,
+        row,
+        idle: true,
+    };
+    assert_ne!(seats(&r), 0);
     assert_eq!(r.row_of(HOST), Some(3));
     assert_eq!(r.starting_speed(), 5);
     assert!(r.edit(HOST, &Edit::Map(map("other", 4))).is_err());
     assert!(r.edit(HOST, &choices(3, Some(3), None)).is_err());
-    assert!(r.edit(HOST, &Edit::Seat { from: 3, to: 2 }).is_err());
-    assert!(r.edit(HOST, &Edit::Idle { row: 3, idle: true }).is_err());
-    assert_eq!(r.start(HOST, 999, Params::default()), Err(Refusal::Open(0)));
+    assert!(r.edit(HOST, &assign(seats(&r), 3, 2)).is_err());
+    assert!(r.edit(HOST, &idle(seats(&r), 3)).is_err());
+    assert_eq!(
+        r.start(HOST, 999, Params::default(), seats(&r)),
+        Err(Refusal::Open(0))
+    );
     let guest = |name| {
         let mut msg = join(name);
         let ToRelay::Join { content, .. } = &mut msg else {
@@ -865,26 +877,63 @@ fn saved_room_keeps_house_order_and_resolves_vacant_armies_explicitly() {
     };
     assert!(r.join(B, &join("Bea")).is_err());
     assert_eq!(r.join(B, &guest("Bea")), Ok(1));
-    assert!(r.edit(B, &Edit::Idle { row: 0, idle: true }).is_err());
-    assert!(r.edit(B, &Edit::Seat { from: 1, to: 3 }).is_err());
-    r.edit(B, &Edit::Seat { from: 1, to: 0 }).unwrap();
-    r.set_ready(B, true, "m4").unwrap();
-    r.edit(HOST, &Edit::Seat { from: 3, to: 0 }).unwrap();
+    assert!(r.edit(B, &idle(seats(&r), 0)).is_err());
+    assert!(r.edit(B, &assign(seats(&r), 1, 3)).is_err());
+    r.edit(B, &assign(seats(&r), 1, 0)).unwrap();
+    let before_swap = seats(&r);
+    r.set_ready(B, true, "m4", before_swap).unwrap();
+    r.edit(HOST, &assign(seats(&r), 3, 0)).unwrap();
     assert!(!r.ready(B));
+    assert_ne!(seats(&r), before_swap);
+    assert_eq!(
+        r.set_ready(B, true, "m4", before_swap),
+        Err(Refusal::SeatsChanged)
+    );
+    assert_eq!(
+        r.edit(HOST, &assign(before_swap, 3, 0)),
+        Err(Refusal::SeatsChanged)
+    );
+    assert_eq!(
+        r.edit(HOST, &idle(before_swap, 1)),
+        Err(Refusal::SeatsChanged)
+    );
+    assert!(!r.ready(B) && !r.view(HOST).idle[1]);
+    r.set_ready(B, true, "m4", seats(&r)).unwrap();
+    let before_idle = seats(&r);
     assert_eq!((r.row_of(HOST), r.row_of(B)), (Some(0), Some(3)));
-    r.edit(HOST, &Edit::Idle { row: 1, idle: true }).unwrap();
+    r.edit(HOST, &idle(seats(&r), 1)).unwrap();
+    assert!(!r.ready(B));
+    r.set_ready(B, true, "m4", seats(&r)).unwrap();
+    assert_eq!(
+        r.start(HOST, 999, Params::default(), before_idle),
+        Err(Refusal::SeatsChanged)
+    );
+    let before_join = seats(&r);
     assert_eq!(r.join(C, &guest("Replacement")), Ok(1));
+    assert!(!r.ready(B));
+    assert_eq!(
+        r.set_ready(B, true, "m4", before_join),
+        Err(Refusal::SeatsChanged)
+    );
+    let before_leave = seats(&r);
     assert!(!r.view(HOST).idle[1]);
     assert!(r.leave(HOST));
     assert_eq!(r.host(), C);
+    assert_eq!(
+        r.set_ready(B, true, "m4", before_leave),
+        Err(Refusal::SeatsChanged)
+    );
     assert_eq!(r.setup(), &setup);
     assert!(r.leave(B));
-    assert_eq!(r.start(C, 999, Params::default()), Err(Refusal::Open(0)));
+    assert_eq!(
+        r.start(C, 999, Params::default(), seats(&r)),
+        Err(Refusal::Open(0))
+    );
     for row in [0, 3] {
-        r.edit(C, &Edit::Idle { row, idle: true }).unwrap();
+        r.edit(C, &idle(seats(&r), row)).unwrap();
     }
     let before = r.view(C);
-    let begun = r.start(C, 999, Params::default()).unwrap();
+    let begun = r.start(C, 999, Params::default(), seats(&r)).unwrap();
     assert_eq!(begun.persons, [(C, 1)]);
     let b = begun.begin_for(C).unwrap();
     assert_eq!(b.check_room(&before), Ok(()));
@@ -905,10 +954,6 @@ fn saved_room_keeps_house_order_and_resolves_vacant_armies_explicitly() {
     wrong.slots[2].kind = NetKind::Human;
     assert_eq!(wrong.check_room(&before), Err(Field::Slots));
     let mut normal = room();
-    assert!(
-        normal
-            .edit(HOST, &Edit::Idle { row: 1, idle: true })
-            .is_err()
-    );
-    assert!(normal.edit(HOST, &Edit::Seat { from: 0, to: 1 }).is_err());
+    assert!(normal.edit(HOST, &idle(0, 1)).is_err());
+    assert!(normal.edit(HOST, &assign(0, 0, 1)).is_err());
 }

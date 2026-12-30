@@ -1901,12 +1901,14 @@ impl Client {
             match hit {
                 SetupHit::Seat(from, to) => {
                     return Some(ToRelay::Edit(Edit::Seat {
+                        revision: v.seat_revision,
                         from: from.try_into().ok()?,
                         to: to.try_into().ok()?,
                     }));
                 }
                 SetupHit::Idle(row, idle) if host => {
                     return Some(ToRelay::Edit(Edit::Idle {
+                        revision: v.seat_revision,
                         row: row.try_into().ok()?,
                         idle,
                     }));
@@ -1923,8 +1925,11 @@ impl Client {
             SetupHit::Start_ if host && (local.is_none() || host_wait_reason(v).is_some()) => {
                 return None;
             }
-            SetupHit::Start_ if host => ToRelay::Start,
+            SetupHit::Start_ if host => ToRelay::Start {
+                seat_revision: v.seat_revision,
+            },
             SetupHit::Start_ => ToRelay::Ready {
+                seat_revision: v.seat_revision,
                 ready: !net.me().is_some_and(|m| m.ready),
                 map_hash: map_hash(),
             },

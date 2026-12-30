@@ -457,7 +457,7 @@ fn meet(net: &mut Net, rows: &[SlotKind]) -> (String, Vec<(ConnId, Begin)>) {
     for &c in &conns[1..] {
         net.lobby(c, &ready("synthetic-8"));
     }
-    net.lobby(host, &ToRelay::Start);
+    net.lobby(host, &ToRelay::Start { seat_revision: 0 });
     net.t += LATENCY;
     let mut out = Vec::new();
     for c in conns {

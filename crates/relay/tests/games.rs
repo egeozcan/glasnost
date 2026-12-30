@@ -133,7 +133,7 @@ async fn meet(addr: std::net::SocketAddr) -> Vec<(Client, Begin)> {
             break;
         }
     }
-    clients[0].lobby(&ToRelay::Start);
+    clients[0].lobby(&ToRelay::Start { seat_revision: 0 });
     let mut out = Vec::new();
     for mut c in clients {
         let begin = loop {

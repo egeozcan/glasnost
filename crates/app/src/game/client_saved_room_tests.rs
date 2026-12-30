@@ -98,9 +98,32 @@ fn resume_after_shutdown_with_replacement_swap_recold_rejoin_and_idle_rehost() {
         accept(&mut a, &mut b, &clock);
         press_room(&mut a, SetupHit::Assign(1));
         press_room(&mut a, SetupHit::Seat(1, 0));
-        pump(&clock, &mut [&mut a, &mut b], "seat exchange", |c| {
-            c.iter().all(|p| p.room().unwrap().members[0].name == "Bea")
+        // Let the relay finish the swap before Cy hears of it. His Ready
+        // click is still for the old army, even though the map is unchanged.
+        pump(&clock, &mut [&mut a], "host sees swap", |c| {
+            c[0].room().unwrap().members[0].name == "Bea"
         });
+        assert_eq!(b.room().unwrap().members[0].name, "Cy");
+        press_room(&mut b, SetupHit::Start_);
+        pump(&clock, &mut [&mut a, &mut b], "stale Ready answered", |c| {
+            let guest = &c[1];
+            guest.net.as_ref().unwrap().note.is_some()
+                || guest.room().unwrap().members.iter().any(|m| m.ready)
+        });
+        assert_eq!(b.room().unwrap().members[0].name, "Bea");
+        assert!(!b.room().unwrap().members.iter().any(|m| m.ready));
+        assert!(
+            b.net
+                .as_ref()
+                .unwrap()
+                .note
+                .as_ref()
+                .unwrap()
+                .0
+                .contains("seats changed")
+        );
+        check_host_start(&mut a, false);
+        screen(&mut b, "saved-ready-again");
         screen(&mut a, "saved-swap");
         begin(&mut a, &mut b, &clock);
         for c in [&a, &b] {

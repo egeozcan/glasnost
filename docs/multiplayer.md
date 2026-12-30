@@ -28,7 +28,7 @@ Any connected player can open **Options → Save & replay → Save game** during
 3. Invite guests normally. Each reviews the offer and chooses **Download and join**. Everyone needs the same current build and compatible game files. The room keeps its original map, teams, colours, computer players and seed.
 4. Check the original and current names. A matching name is a seat preference. Guests can **Claim** an empty human seat. The host can choose **Move**, then **Move here** or **Swap**. A replacement can play any available human army.
 5. For each absent player, wait or choose **Set idle**. Idle armies remain in the world and receive no new player orders. **Wait** reverses this choice before play. A player can claim that army before the start, or when hosting a later save. You can resume alone this way.
-6. Guests choose **Ready**, then the host chooses **Resume**. Changes require fresh readiness. Every client verifies the original start and saved state before advancing. Use a matching original build or watch the recording if the game cannot verify the save.
+6. Guests choose **Ready**, then the host chooses **Resume**. Any seat change, arrival or departure clears readiness. If the seats change while your click is in transit, check your army and confirm again. Every client verifies the original start and saved state before advancing. Use a matching original build or watch the recording if the game cannot verify the save.
 
 The new room has its own invitation, network frames and reconnect tickets. The simulation continues at the saved tick and speed. **Reconnect** still applies to a running relay game. Loading a file creates a new room and works after a relay restart or a browser host leaving. Saves contain no reconnect ticket or chat.
 

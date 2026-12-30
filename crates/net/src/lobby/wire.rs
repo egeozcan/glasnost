@@ -86,6 +86,8 @@ impl From<&SetupRules> for Offered {
 pub enum Edit {
     /// Claim a free saved row, or as host assign/swap players.
     Seat {
+        /// Seat assignment the sender is looking at.
+        revision: u64,
         /// Occupied source row.
         from: u8,
         /// Another saved human row.
@@ -93,6 +95,8 @@ pub enum Edit {
     },
     /// The host explicitly leaves a vacant saved army idle, or waits again.
     Idle {
+        /// Seat assignment the sender is looking at.
+        revision: u64,
         /// Vacant human row.
         row: u8,
         /// Whether this army may start without a player.
@@ -209,13 +213,18 @@ pub enum ToRelay {
     /// Say ready, or not, for the current setup, with the content hash of
     /// the client's copy of the room's map.
     Ready {
+        /// Saved seats as shown to the guest, zero in an ordinary room.
+        seat_revision: u64,
         /// Ready or not.
         ready: bool,
         /// The client's map hash.
         map_hash: String,
     },
     /// The host starts the game.
-    Start,
+    Start {
+        /// Saved seats as shown to the host, zero in an ordinary room.
+        seat_revision: u64,
+    },
     /// A chat line to everyone in the room, before or during its game. It
     /// never reaches a simulation.
     Chat {
@@ -421,6 +430,8 @@ pub enum Refusal {
     /// The setup has a problem (two players share a colour or a start, too
     /// many or too few players, an unknown country, no map).
     Setup(Problem),
+    /// An action refers to an earlier saved seat assignment.
+    SeatsChanged,
     /// A person's row has nobody on it.
     Open(u8),
     /// The person on that row is not ready.
@@ -454,6 +465,9 @@ impl std::fmt::Display for Refusal {
             Refusal::NoRow(r) => write!(f, "this map has no row {}", r + 1),
             Refusal::Bad(v) => write!(f, "bad {}", v.name()),
             Refusal::Setup(p) => write!(f, "{p}"),
+            Refusal::SeatsChanged => {
+                f.write_str("the seats changed. Check your army and try again.")
+            }
             Refusal::Open(r) => write!(f, "nobody is on row {}", r + 1),
             Refusal::NotReady(r) => write!(f, "the person on row {} is not ready", r + 1),
             Refusal::ChatTooFast => f.write_str("chat lines too fast; that one was not sent"),
@@ -485,6 +499,8 @@ pub struct MemberView {
 /// The room as a member sees it, sent after every change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomView {
+    /// Changes on every saved seat edit, join and departure. Zero for a new game.
+    pub seat_revision: u64,
     /// Vacant saved rows the host explicitly allowed to stay idle.
     pub idle: [bool; glasnost_ui::setup::MAX_SLOTS],
     /// The room's shared content, if any.

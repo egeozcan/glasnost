@@ -5519,7 +5519,7 @@ pub(super) mod idle_loop_tests {
         let mut room = Room::create("SYNTH001".into(), 1, &create).unwrap();
         c.net.as_mut().unwrap().room = Some(room.view(1));
         let mut begin = room
-            .start(1, 7, Default::default())
+            .start(1, 7, Default::default(), 0)
             .unwrap()
             .begin_for(1)
             .unwrap();
@@ -7017,6 +7017,7 @@ pub(super) mod idle_loop_tests {
         c.shell.screen = Screen::Room;
         let net = c.net.as_mut().unwrap();
         net.room = Some(RoomView {
+            seat_revision: 0,
             idle: Default::default(),
             content: None,
             code: "SYNTH".into(),

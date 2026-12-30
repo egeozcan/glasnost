@@ -85,6 +85,7 @@ pub struct Room {
     map: MapChoice,
     setup: Setup,
     seats: [Option<MemberId>; MAX_SLOTS],
+    seat_revision: u64,
     idle: [bool; MAX_SLOTS],
     members: BTreeMap<MemberId, Member>,
     host: MemberId,
@@ -198,6 +199,7 @@ impl Room {
                 ..setup.clone()
             },
             seats: [None; MAX_SLOTS],
+            seat_revision: u64::from(offer.as_ref().is_some_and(|o| o.resume.is_some())),
             idle: [false; MAX_SLOTS],
             members: BTreeMap::new(),
             host,
@@ -326,7 +328,19 @@ impl Room {
             })
     }
 
+    fn check_seats(&self, revision: u64) -> Result<(), Refusal> {
+        if self.seat_revision != revision {
+            return Err(Refusal::SeatsChanged);
+        }
+        Ok(())
+    }
+
     fn unready_all(&mut self) {
+        // A Ready sent before the swap may arrive after it. Even moving
+        // back to the same seat needs fresh consent for the new roster.
+        if self.resume().is_some() {
+            self.seat_revision += 1;
+        }
         for m in self.members.values_mut() {
             m.ready = false;
         }
@@ -419,6 +433,7 @@ impl Room {
             .collect();
         members.sort_by_key(|m| m.row);
         RoomView {
+            seat_revision: self.seat_revision,
             idle: self.idle,
             content: self.offer.as_ref().map(|o| o.id),
             code: self.code.clone(),
@@ -531,7 +546,8 @@ impl Room {
                 }
             };
             match *edit {
-                Edit::Seat { from, to } => {
+                Edit::Seat { from, to, revision } => {
+                    self.check_seats(revision)?;
                     let a = human(from)?;
                     let b = human(to)?;
                     if a == b || self.seats[a].is_none() {
@@ -551,7 +567,12 @@ impl Room {
                         }
                     }
                 }
-                Edit::Idle { row, idle } => {
+                Edit::Idle {
+                    row,
+                    idle,
+                    revision,
+                } => {
+                    self.check_seats(revision)?;
                     if !host {
                         return Err(Refusal::NotHost);
                     }
@@ -663,11 +684,18 @@ impl Room {
         Ok(())
     }
 
-    /// `id` says ready or not for the current setup, with its map hash.
-    pub fn set_ready(&mut self, id: MemberId, ready: bool, map_hash: &str) -> Result<(), Refusal> {
+    /// `id` confirms the map and the saved seats it saw, or retracts readiness.
+    pub fn set_ready(
+        &mut self,
+        id: MemberId,
+        ready: bool,
+        map_hash: &str,
+        seat_revision: u64,
+    ) -> Result<(), Refusal> {
         if self.playing {
             return Err(Refusal::Playing);
         }
+        self.check_seats(seat_revision)?;
         if ready && map_hash != self.map.hash {
             return Err(Refusal::Mismatch(Field::MapHash));
         }
@@ -678,7 +706,13 @@ impl Room {
 
     /// The host `id` starts the game with `seed` (the relay's host
     /// randomness) and the lockstep parameters `params`.
-    pub fn start(&mut self, id: MemberId, seed: u32, params: Params) -> Result<Started, Refusal> {
+    pub fn start(
+        &mut self,
+        id: MemberId,
+        seed: u32,
+        params: Params,
+        seat_revision: u64,
+    ) -> Result<Started, Refusal> {
         if !self.members.contains_key(&id) {
             return Err(Refusal::NotInRoom);
         }
@@ -688,6 +722,7 @@ impl Room {
         if id != self.host {
             return Err(Refusal::NotHost);
         }
+        self.check_seats(seat_revision)?;
         if let Some(p) = self
             .setup
             .check(usize::from(self.offered.countries), Some(&self.entry()))

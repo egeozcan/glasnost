@@ -204,11 +204,11 @@ fn losing_the_last_seat_stops_an_outstanding_download_even_if_play_has_started()
         h.receive(3, seated, &confirmed(&code, &offer));
         h.receive(4, seated, &ready());
         if playing {
-            h.receive(5, host, &msg(&ToRelay::Start));
+            h.receive(5, host, &msg(&ToRelay::Start { seat_revision: 0 }));
         }
         h.receive(6, host, &supply(waiting, &offer, CHUNK_BYTES));
         if !playing {
-            h.receive(7, host, &msg(&ToRelay::Start));
+            h.receive(7, host, &msg(&ToRelay::Start { seat_revision: 0 }));
         }
         let out = h.take_out();
         assert!(matches!(&closes(&out)[..], [(to, _)] if *to == waiting));
@@ -235,7 +235,7 @@ fn content_during_play_requires_a_dropped_slots_ticket() {
     let guest = h.connect(0).unwrap();
     h.receive(0, guest, &confirmed(&code, &offer));
     h.receive(0, guest, &ready());
-    h.receive(0, host, &msg(&ToRelay::Start));
+    h.receive(0, host, &msg(&ToRelay::Start { seat_revision: 0 }));
     let b = lobby_out(&h.take_out())
         .into_iter()
         .find_map(|(to, m)| match m {
@@ -403,7 +403,7 @@ fn overlapping_reconnects_keep_the_download_on_its_live_sender() {
         for c in [guest, source] {
             h.receive(0, c, &ready());
         }
-        h.receive(0, host, &msg(&ToRelay::Start));
+        h.receive(0, host, &msg(&ToRelay::Start { seat_revision: 0 }));
         let mut tickets = [[0; 16]; 3];
         for (c, m) in lobby_out(&h.take_out()) {
             if let FromRelay::Begin(b) = m {
