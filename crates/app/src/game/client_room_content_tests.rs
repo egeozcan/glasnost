@@ -251,7 +251,9 @@ fn a_new_guest_plays_the_generated_layout_with_mod_ai_and_gameplay_then_serves_a
     assert!(b.rule_files.is_empty() && !b.match_rules().is_empty());
     a.room_press(SetupHit::Kind(2, -1));
     pump(&clock, &mut [&mut a, &mut b], "computer", |c| {
-        c[1].room().unwrap().setup.slots[2].kind == SlotKind::Ai
+        // The guest can see the AI while the host still sees a closed slot.
+        c.iter()
+            .all(|p| p.room().unwrap().setup.slots[2].kind == SlotKind::Ai)
     });
     // On a phone the script selector starts below the visible controls.
     // Reach it by keyboard, then actually use the selected Lua opponent.
