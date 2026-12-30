@@ -125,9 +125,13 @@ impl SavedSeats<'_> {
         let scroll = metrics.clamp(scroll);
         let mut y = top + 8 - scroll;
         let mut body = DrawList::new();
+        // A long map title must leave the saved tick visible even when
+        // text_left_med falls back to the small face.
+        let tick = format!("   /   Tick {}", self.tick);
+        let map = font::fit(self.map, w - 6 - font::text_width(&tick) - font::SPACING);
         body.text_left_med(
             Rect::new(x, y, w, 22),
-            &format!("{}   /   Tick {}", self.map, self.tick),
+            &format!("{map}{tick}"),
             colour::TEXT,
         );
         y += 25;
@@ -190,11 +194,17 @@ impl SavedSeats<'_> {
             let team = s
                 .team
                 .map_or_else(|| "Solo".into(), |n| format!("Team {n}"));
-            body.text_left(
-                Rect::new(x + 12, y + 26, text_w, 18),
-                &format!("Army {}   /   Saved as {saved}   /   {team}", i + 1),
-                colour::TEXT,
-            );
+            let army = format!("Army {}   /   {team}", i + 1);
+            let owner = format!("Saved as {saved}");
+            let detail = format!("{army}   /   {owner}");
+            if font::text_width(&detail) <= text_w - 4 {
+                body.text_left(Rect::new(x + 12, y + 26, text_w, 18), &detail, colour::TEXT);
+            } else {
+                // Both names matter when reclaiming an army. Use the space
+                // above the action buttons for a second line.
+                body.text_left(Rect::new(x + 12, y + 22, text_w, 12), &army, colour::TEXT);
+                body.text_left(Rect::new(x + 12, y + 34, text_w, 12), &owner, colour::TEXT);
+            }
             if !ai {
                 let actions = self.actions(i);
                 let bw = if narrow { (w - 30) / 2 } else { 86 };

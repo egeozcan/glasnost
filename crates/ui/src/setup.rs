@@ -2771,6 +2771,49 @@ mod tests {
     }
 
     #[test]
+    fn saved_seats_keep_the_tick_team_and_both_names_on_small_screens() {
+        let r = rules();
+        let mut s = Setup::new(&r);
+        s.slots[0].team = Some(1);
+        let mut f = RoomFrame {
+            host: true,
+            host_row: Some(0),
+            mine: Some(0),
+            go: "Resume".into(),
+            ..Default::default()
+        };
+        let current = "M".repeat(24);
+        let old = "W".repeat(24);
+        let map = "Very long map title ".repeat(10);
+        f.names[0] = Some(current.clone());
+        let seats = resume::SavedSeats {
+            room: &f,
+            setup: &s,
+            rules: &r,
+            map: &map,
+            tick: 1234567,
+            original: [Some(&old); MAX_SLOTS],
+            idle: [false; MAX_SLOTS],
+            selected: None,
+        };
+        for width in [320, 490, 1024] {
+            let (screen, ..) = seats.view((width, 460), SafeArea::default(), None, 0);
+            let text = screen.texts().join(" ");
+            for detail in [
+                "Very long",
+                "Tick 1234567",
+                "Army 1",
+                "Team 1",
+                "Host",
+                &current,
+                &old,
+            ] {
+                assert!(text.contains(detail), "lost {detail} at {width} in {text}");
+            }
+        }
+    }
+
+    #[test]
     fn saved_seats_stay_reachable_by_keyboard_and_touch_above_the_footer() {
         let r = rules();
         let mut s = Setup::new(&r);
