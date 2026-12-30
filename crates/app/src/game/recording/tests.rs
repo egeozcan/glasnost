@@ -102,6 +102,43 @@ fn portable_receipt_survives_a_scripted_resave() {
 }
 
 #[test]
+fn mod_repairs_only_retain_a_combined_library_within_budget() {
+    use crate::game::mod_package::{ModLibrary, ModPackage, tests::zip};
+    use std::sync::Arc;
+    let package = |name: &str, count: usize| {
+        let manifest = format!(r#"{{"schema":1,"name":"{name}","ai":"test.lua"}}"#);
+        let names = (0..count).map(|i| format!("extra{i}")).collect::<Vec<_>>();
+        let mut entries = vec![
+            ("mod.json", manifest.as_bytes()),
+            ("test.lua", &b"return 1"[..]),
+        ];
+        entries.extend(names.iter().map(|s| (s.as_str(), &b"x"[..])));
+        Arc::new(ModPackage::parse(&zip(&entries)).unwrap())
+    };
+    let g = opening();
+    let mut f = capture(&g, &capture::Ring::new(&g), Kind::Save);
+    f.core.mods.push(package("First", 1).info());
+    f.zips.push(None);
+    let mut d = Dependencies::new(&f, &ModLibrary::default(), None);
+    let first = package("First", 254);
+    let second = package("Second", 254);
+    d.accept(&f, first.clone(), false).unwrap();
+    d.accept(&f, second.clone(), true).unwrap();
+    // Exactly 512 entries fit. Neither an extra nor a replacement that
+    // would exceed the joint budget can displace an accepted archive.
+    for name in ["First", "Second", "Third"] {
+        let err = d.accept(&f, package(name, 255), true).unwrap_err();
+        assert!(err.contains("512"), "{err}");
+        assert_eq!(d.extra.len(), 1);
+        assert!(Arc::ptr_eq(&d.extra[0], &second));
+        assert!(matches!(&d.rows[0], inputs::Source::Changed(p) if Arc::ptr_eq(p, &first)));
+    }
+    d.accept(&f, package("First", 1), false).unwrap();
+    assert!(d.rows[0].exact());
+    d.accept(&f, package("Third", 2), true).unwrap();
+}
+
+#[test]
 fn save_restores_a_pending_order_and_replays_both_sides_of_the_boundary() {
     let mut g = opening();
     let mut ring = capture::Ring::new(&g);

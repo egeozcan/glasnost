@@ -130,6 +130,39 @@ impl Dependencies {
         package: Arc<ModPackage>,
         extra: bool,
     ) -> Result<(), String> {
+        // A single repair may fit on its own but exceed the joint ZIP
+        // or rule budget. Keep the prior selection intact in that case.
+        let mut next = self.clone();
+        next.replace(file, package, extra)?;
+        let mut picked = ModLibrary::default();
+        let mut included = 0;
+        for (i, source) in next.rows.iter().enumerate() {
+            match source {
+                Source::Missing => {}
+                // Leave included archives sealed until consent. Their
+                // expanded sizes are checked by import during prepare.
+                Source::Included => included += file.core.mods[i].zip.len as usize,
+                Source::Library(p) | Source::InUse(p) | Source::Changed(p) | Source::Located(p) => {
+                    picked.add(p.clone())?;
+                }
+            }
+        }
+        for p in &next.extra {
+            picked.add(p.clone())?;
+        }
+        if included != 0 && included > picked.remaining()? {
+            return Err("Use at most 64 MiB of ZIPs including the bundled mods.".into());
+        }
+        *self = next;
+        Ok(())
+    }
+
+    fn replace(
+        &mut self,
+        file: &MatchFile,
+        package: Arc<ModPackage>,
+        extra: bool,
+    ) -> Result<(), String> {
         let same = |name: &str| name.eq_ignore_ascii_case(package.name());
         if let Some(i) = file.core.mods.iter().position(|m| same(&m.name)) {
             if file.core.mods[i] == package.info() {
