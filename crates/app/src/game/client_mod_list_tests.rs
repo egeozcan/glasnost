@@ -304,6 +304,40 @@ fn narrow_script_labels_finish_and_surviving_programs_can_send_notices_again() {
 }
 
 #[test]
+fn cli_duplicates_show_a_menu_notice_and_keep_both_gameplay_scripts_active() {
+    let mut c = Client::new();
+    let mut list = ModLibrary::single(scripts("West", "game.notify('Echo')", 1));
+    list.add(scripts("East", "game.notify('Echo')", 1)).unwrap();
+    c.startup_mod = Some(list);
+    c.resize((960, 600));
+    c.mount(files());
+    finish(&mut c);
+    assert!(c.idle_menu());
+    for size in [(320, 240), (960, 600)] {
+        c.resize(size);
+        let text = c.frame().0.texts().join(" ");
+        assert!(text.contains("Duplicate Gameplay Lua"), "{text}");
+    }
+    c.menu_press(MenuHit::Skirmish);
+    start(&mut c);
+    let play = &mut c.session.as_mut().unwrap().play;
+    play.step();
+    assert_eq!(play.game.gameplay_notices(), ["Echo", "Echo"]);
+    assert_eq!(play.game.gameplay_activations(), [1, 1]);
+    leave(&mut c);
+    open_manager(&mut c);
+    let text = c.frame().0.texts().join(" ");
+    assert!(text.contains("#1 (West) and #2 (East)"), "{text}");
+    click(&mut c, Action::Toggle(1));
+    apply(&mut c);
+    let text = c.frame().0.texts().join(" ");
+    assert!(
+        text.contains("Gameplay Lua") && !text.contains("Duplicate"),
+        "{text}"
+    );
+}
+
+#[test]
 fn gameplay_uses_load_order_and_separate_memory_across_packages() {
     let mut c = base();
     stage(&mut c, scripts("One", "memory.n = 1 game.notify('One')", 1));

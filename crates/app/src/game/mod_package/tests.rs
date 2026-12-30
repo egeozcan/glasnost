@@ -569,6 +569,72 @@ fn the_menu_badge_combines_only_the_enabled_rows() {
 }
 
 #[test]
+fn matching_gameplay_programs_warn_but_still_run_in_order() {
+    let standalone = include_bytes!("../../../../../site/mods/Second-Wind.zip");
+    let addon = include_bytes!("../../../../../site/mods/Second-Wind-Ability.zip");
+    let mut list = ModLibrary::single(Arc::new(ModPackage::parse(standalone).unwrap()));
+    list.add(Arc::new(ModPackage::parse(addon).unwrap()))
+        .unwrap();
+    for _ in 0..2 {
+        let set = list.resolve().unwrap().unwrap();
+        assert_eq!(set.scripts.len(), 2);
+        assert_eq!(set.overrides.len(), 1);
+        let message = &set.overrides[0];
+        for expected in [
+            "Duplicate gameplay",
+            &format!("#1 ({})", set.packages[0].name()),
+            &format!("#2 ({})", set.packages[1].name()),
+            "Both run",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        list.entries[0].enabled = false;
+        let single = list.resolve().unwrap().unwrap();
+        assert_eq!(single.scripts.len(), 1);
+        assert!(single.overrides.is_empty());
+        list.entries[0].enabled = true;
+        list.entries.reverse();
+    }
+}
+
+#[test]
+fn duplicate_notices_compare_the_entire_program_and_use_global_script_numbers() {
+    let make = |name: &str, events: &[&str], every: u32, units: bool, source: &[u8]| {
+        let file = format!("{name}.lua");
+        let manifest = json!({"schema":1,"name":name,
+            "scripts":[{"file":file,"events":events,"every":every,"units":units}]});
+        let bytes = zip(&[
+            ("mod.json", manifest.to_string().as_bytes()),
+            (&file, source),
+        ]);
+        Arc::new(ModPackage::parse(&bytes).unwrap())
+    };
+    let events = &["start", "damaged"];
+    let mut list = ModLibrary::single(make("First", events, 3, true, SIMPLE));
+    for different in [
+        make("Timer", events, 4, true, SIMPLE),
+        make("Roster", events, 3, false, SIMPLE),
+        make("Events", &["damaged"], 3, true, SIMPLE),
+        make("Source", events, 3, true, b"return"),
+    ] {
+        list.add(different).unwrap();
+        assert!(list.resolve().unwrap().unwrap().overrides.is_empty());
+        list.entries.pop();
+    }
+    list.add(make("Middle", events, 3, true, b"return"))
+        .unwrap();
+    list.add(make("Later", &["damaged", "start"], 3, true, SIMPLE))
+        .unwrap();
+    list.add(make("Last", events, 3, true, SIMPLE)).unwrap();
+    let set = list.resolve().unwrap().unwrap();
+    assert_eq!(set.scripts.len(), 4);
+    assert_eq!(set.overrides.len(), 2);
+    assert!(set.overrides[0].contains("#3 (Later)"));
+    assert!(set.overrides[1].contains("#4 (Last)"));
+    assert!(set.overrides.iter().all(|s| s.contains("#1 (First)")));
+}
+
+#[test]
 fn same_paths_stay_private_and_each_last_provider_wins_in_its_own_category() {
     let a = packed("Day", "Dawn", b"memory.n = 1");
     let b = packed("Night", "dAWn", b"memory.n = 2");

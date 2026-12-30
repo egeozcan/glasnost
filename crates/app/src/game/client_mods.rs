@@ -225,6 +225,11 @@ pub(super) fn ready(install: &Install, package: Option<&ModSet>) -> String {
     };
     let mut hint = if m.scripts.is_empty() {
         String::from("Ready for Skirmish or a shared room.")
+    } else if m.duplicate_scripts {
+        // Desktop startup can apply valid ZIPs without showing the manager.
+        String::from(
+            "Duplicate Gameplay Lua. Check Mods. Scripts run in shared rooms and regular Skirmish.",
+        )
     } else {
         String::from(
             "Gameplay Lua runs automatically in shared rooms and in Skirmish with Deathmatch off.",

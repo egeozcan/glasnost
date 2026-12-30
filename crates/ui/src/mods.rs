@@ -115,7 +115,7 @@ pub struct Manager<'a> {
     pub pending: bool,
     /// Does Apply change the game?
     pub reset: bool,
-    /// Description of each override, or an active limit blocking Apply.
+    /// Load order notices, or an active limit blocking Apply.
     pub preview: Result<&'a [String], &'a str>,
     /// Last import or preparation problem. The player can edit or retry.
     pub error: Option<&'a str>,
@@ -281,7 +281,7 @@ impl Manager<'_> {
         if let Ok(changes) = self.preview
             && !changes.is_empty()
         {
-            intro.push(("OVERRIDES", colour::ACCENT));
+            intro.push(("LOAD ORDER NOTICES", colour::ACCENT));
             intro.extend(
                 changes
                     .iter()
@@ -362,7 +362,7 @@ impl Manager<'_> {
         } else {
             "Applied"
         };
-        // A newly added or moved row may scroll its override details
+        // A newly added or moved row may scroll load order notices
         // above the viewport. Keep a reminder in the title bar.
         let title_width = font::text_width("MOD MANAGER") * scale + 16;
         let status_width = w - title_width - 6;
@@ -372,9 +372,9 @@ impl Manager<'_> {
             && !changes.is_empty()
         {
             let suffix = if changes.len() == 1 {
-                "override"
+                "notice"
             } else {
-                "overrides"
+                "notices"
             };
             let full = format!("{status}   /   {} {suffix}", changes.len());
             status = if font::text_width_med(&full) <= status_width {
@@ -718,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scrolled_manager_keeps_the_override_count_and_disabled_scripts_get_no_number() {
+    fn a_scrolled_manager_keeps_the_notice_count_and_disabled_scripts_get_no_number() {
         let names = vec!["Early".into(), "Disabled".into(), "Later".into()];
         let mut m = manager(&names);
         let changes = ["Later replaces the Lua opponent.".to_string()];
@@ -726,7 +726,7 @@ mod tests {
         for size in [(320, 320), (960, 600)] {
             let (draw, _, _, _) = m.view(size, inset(), None, i32::MAX, None);
             let copy = draw.texts().concat();
-            assert!(copy.contains("1 override"), "{copy}");
+            assert!(copy.contains("1 notice"), "{copy}");
             assert!(copy.contains(&changes[0]), "{copy}");
             assert!(
                 copy.contains("Gameplay #2") && !copy.contains("Gameplay #3"),

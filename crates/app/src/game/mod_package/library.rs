@@ -191,6 +191,7 @@ pub struct ModSet {
     pub(in crate::game) rules: RuleFiles,
     pub(in crate::game) ai: Option<Program>,
     pub(in crate::game) scripts: Vec<gameplay::Program>,
+    pub(in crate::game) duplicate_scripts: bool,
     pub(in crate::game) generators: Arc<[Arc<Design>]>,
     pub(in crate::game) maps: Arc<[Arc<LocalMap>]>,
     pub(in crate::game) art: Option<Arc<PackageArt>>,
@@ -251,6 +252,7 @@ impl ModSet {
     fn compose(packages: Vec<Arc<ModPackage>>) -> Result<Self, String> {
         let mut rules = RuleFiles::default();
         let mut scripts = Vec::new();
+        let mut first_script = std::collections::BTreeMap::new();
         let mut layouts = layout::Budget::default();
         let mut overrides = Vec::new();
         let mut ai = None;
@@ -262,7 +264,21 @@ impl ModSet {
                 overrides.push(format!("{} replaces all earlier rules.", package.name));
             }
             rules.append(&package.rules)?;
-            scripts.extend_from_slice(&package.scripts);
+            // Copies have independent memory and still count toward the
+            // budget. Point each duplicate at the first active instance.
+            for script in &package.scripts {
+                let number = scripts.len() + 1;
+                let (first, name) = *first_script
+                    .entry(script.digest())
+                    .or_insert((number, package.name()));
+                if number != first {
+                    overrides.push(format!(
+                        "Duplicate gameplay scripts #{first} ({name}) and #{number} ({}). Both run.",
+                        package.name
+                    ));
+                }
+                scripts.push(script.clone());
+            }
             if scripts.len() > gameplay::MAX_SCRIPTS {
                 return Err(format!(
                     "{} brings the total to {} gameplay scripts. Disable a mod to use at most {}.",
@@ -303,6 +319,7 @@ impl ModSet {
             [p] => p.name.clone(),
             _ => format!("{} mods", packages.len()),
         };
+        let duplicate_scripts = first_script.len() != scripts.len();
         Ok(Self {
             packages,
             title,
@@ -311,6 +328,7 @@ impl ModSet {
             rules,
             ai,
             scripts,
+            duplicate_scripts,
             generators,
             maps,
             art,
