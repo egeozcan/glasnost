@@ -162,7 +162,6 @@ const BUILDING_ECON: &[Row] = &[
     ),
     ("place_anywhere", "PlaceAnywhere", Bool, "S-0406"),
     ("wall", "Wall", Bool, "S-0403, S-0406"),
-    ("to_overlay", "ToOverlay", Ref(Kind::Overlays), "S-0406"),
     ("nuke_silo", "NukeSilo", Bool, "S-0513"),
     (
         "psychic_detection_radius",
@@ -1230,6 +1229,8 @@ pub fn converted_keys() -> Vec<(&'static str, String, &'static str)> {
     out.push(("buildings", "Owner".to_owned(), "S-0407"));
     out.push(("buildings", "ExitCoord".to_owned(), "S-0404"));
     out.push(("buildings", "WaterBound".to_owned(), "S-0406"));
+    out.push(("buildings", "ToOverlay".to_owned(), "S-0406"));
+    out.push(("art", "ToOverlay".to_owned(), "S-0004, S-0007, S-0406"));
     out.push(("buildings", "SpeedType".to_owned(), "S-0406"));
     for k in NO_EFFECT_FACTORS {
         out.push(("countries", k.to_owned(), "S-0413"));
@@ -1640,10 +1641,45 @@ impl Builder<'_> {
         Some(out)
     }
 
-    /// The art fields of a building type's image section (S-0402 Import
-    /// mapping).
+    /// The wall overlay selected when registering the building's art.
+    fn building_overlay(&mut self, index: usize, t: &TypeRec) -> Option<Node> {
+        // spec: S-0004 claim 14, S-0406 claims 10 and 11. Use the exact
+        // registered overlay for wall conversion and gap filling.
+        let target = self.i.outcome.building_overlays.get(&index);
+        if let Some(Some(i)) = target {
+            return Some(jsonc::string(self.keys[&Kind::Overlays].keys[*i].clone()));
+        }
+        // spec: S-0406 claim 10. A wall with no overlay is an ordinary building.
+        if let Some((true, layer, line)) = fold(t.keys.get(&b"Wall"[..]), None, |v, e| {
+            value::boolean(v).map(|b| (b, e.layer, e.line))
+        }) {
+            self.warn(
+                layer,
+                line,
+                format!(
+                    "building {} has no usable ToOverlay. Wall is ignored (S-0406 claim 10)",
+                    show(&t.name)
+                ),
+            );
+        }
+        // Preserve unresolved rules-only names for user edits, just
+        // like other Ref fields. An explicit clear in art takes priority.
+        if target.is_some() {
+            return None;
+        }
+        self.field(
+            t.keys.get(&b"ToOverlay"[..]),
+            Ref(Kind::Overlays),
+            "ToOverlay",
+        )
+    }
+
+    /// The art fields of a building type's image section.
     fn building_art_econ(&mut self, econ: &mut Rec, index: usize, t: &TypeRec) {
         let kind = Kind::Buildings;
+        if let Some(overlay) = self.building_overlay(index, t) {
+            econ.put("to_overlay", overlay);
+        }
         // spec: S-0402 Import mapping (art NumberOfDocks: an integer)
         if let Some(v) = self.art_int(kind, index, t, "NumberOfDocks") {
             econ.put("art_number_of_docks", int_node(v));

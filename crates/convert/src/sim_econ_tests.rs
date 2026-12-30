@@ -24,6 +24,15 @@ fn import_with_map(base: &str, map: &str) -> (SimData, Vec<String>) {
 }
 
 fn import_full(base: &str, map: &str, art: &str) -> (SimData, Vec<String>) {
+    import_with_options(base, map, art, &ImportOptions::default())
+}
+
+fn import_with_options(
+    base: &str,
+    map: &str,
+    art: &str,
+    options: &ImportOptions,
+) -> (SimData, Vec<String>) {
     let inputs = Inputs {
         base: Some(file("rules.ini", base)),
         mode: Some(file("mode.ini", "")),
@@ -31,7 +40,7 @@ fn import_full(base: &str, map: &str, art: &str) -> (SimData, Vec<String>) {
         art: Some(file("art.ini", art)),
         ..Inputs::default()
     };
-    let import = convert(&inputs, &ImportOptions::default());
+    let import = convert(&inputs, options);
     let r = glasnost_rules::resolve_ruleset(Some((import.tree, import.provenance)), &[])
         .unwrap_or_else(|e| panic!("{e}"));
     let w = import.warnings.iter().map(|w| w.message.clone()).collect();
@@ -87,6 +96,71 @@ fn building_econ_fields_are_converted() {
     assert!(
         w.iter()
             .any(|m| m.contains("Factory") && m.contains("claim 21"))
+    );
+}
+
+// spec: S-0004 claim 14, S-0007 claim 33, S-0406 claims 10 and 11. The
+// overlay registered from the selected image must also reach placement.
+#[test]
+fn wall_overlay_follows_the_image_at_each_read() {
+    let base = "[BuildingTypes]\n1=POST\n[POST]\nWall=yes\nImage=Fence\nToOverlay=Old\n\
+                [OverlayTypes]\n0=Panels\n1=Old\n[Panels]\nWall=yes\n";
+    let art = "[POST]\nToOverlay=Wrong\n[Fence]\nToOverlay=panels\n\
+               [New]\nToOverlay=Blocks\n[Empty]\nToOverlay=\n[Off]\nToOverlay=<none>\n";
+    for (map, expected) in [
+        ("", Some("Panels")),
+        ("[POST]\nImage=Missing\n", Some("Panels")),
+        ("[POST]\nImage=Empty\n", Some("Panels")),
+        ("[POST]\nImage=New\n", Some("Blocks")),
+        ("[POST]\nImage=Off\n", None),
+    ] {
+        let (s, warnings) = import_full(base, map, art);
+        assert_eq!(
+            s.buildings["POST"].econ.to_overlay.as_deref(),
+            expected,
+            "{map}"
+        );
+        assert_eq!(
+            warnings.iter().any(|w| w.contains("ToOverlay")),
+            expected.is_none(),
+            "{map}"
+        );
+    }
+    // The existing Free Pack mapping remains usable without an art reference.
+    let (s, _) = import(base, "");
+    assert_eq!(s.buildings["POST"].econ.to_overlay.as_deref(), Some("Old"));
+}
+
+// spec: S-0406 claim 10. A missing wall target is diagnosed at import.
+// Keep an unresolved rules-only name available for a later user edit.
+#[test]
+fn wall_overlay_warns_if_the_target_is_missing() {
+    let base = "[BuildingTypes]\n1=POST\n[POST]\nWall=yes\n";
+    for (extra, expected) in [("", None), ("ToOverlay=Absent\n", Some("Absent"))] {
+        let (s, warnings) = import(&format!("{base}{extra}"), "");
+        assert_eq!(s.buildings["POST"].econ.to_overlay.as_deref(), expected);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("POST") && w.contains("ToOverlay"))
+        );
+    }
+}
+
+// spec: S-0004 claim 14, S-0007 claims 9, 10 and 33. A later image
+// without a reference keeps the overlay selected on the first, snowy read.
+#[test]
+fn wall_overlay_keeps_the_snow_reference_across_layers() {
+    let base = "[BuildingTypes]\n1=POST\n[POST]\nWall=yes\nImage=Fence\nAlternateArcticArt=yes\n";
+    let art = "[Fence]\nToOverlay=Plain\n[FenceA]\nToOverlay=Frost\n";
+    let options = ImportOptions {
+        theater: Some(glasnost_vfs::theater::Theater::Snow),
+        ..Default::default()
+    };
+    let (s, _) = import_with_options(base, "[POST]\nImage=Later\n", art, &options);
+    assert_eq!(
+        s.buildings["POST"].econ.to_overlay.as_deref(),
+        Some("Frost")
     );
 }
 

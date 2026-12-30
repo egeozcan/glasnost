@@ -122,6 +122,23 @@ fn bind(import: &mut Import, rules: &Ruleset, aliases: &Aliases) -> Result<(), S
             .registries
             .get(kind.key())
             .map_or(&[][..], Vec::as_slice);
+        // spec: S-0406 claims 10 and 11. Copies, replacements and edits
+        // must preload the overlay the resolved building actually places.
+        if kind == Kind::Buildings {
+            let overlays = rules
+                .registries
+                .get("overlays")
+                .map_or(&[][..], Vec::as_slice);
+            outcome.building_overlays = names
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| {
+                    let name = rules.sim.buildings.get(id)?.econ.to_overlay.as_deref()?;
+                    let target = overlays.iter().position(|o| o.eq_ignore_ascii_case(name))?;
+                    Some((i, Some(target)))
+                })
+                .collect();
+        }
         // spec: S-0112 claims 4, 10 and 12. The pack's Image history
         // doesn't include player edits. Preload and draw the same runs
         // as the simulation, including a cleared run or a copied type.

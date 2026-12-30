@@ -2608,6 +2608,38 @@ fn game_files_hold_the_wall_buildings_overlay_sprite() {
     assert!(!files.contains(&b"OREX.SHP"[..]));
 }
 
+/// spec: S-0004 claim 14, S-0406 claims 10 and 11. Preload the sprite
+/// chosen by the building image, then the one selected by a user edit.
+#[test]
+fn game_files_follow_the_effective_wall_overlay() {
+    let rules = format!("{RULES}[HUTX]\nWall=yes\nImage=Post\nToOverlay=OREX\n");
+    let (mut import, _, _) = context_full(&rules, "[Post]\nToOverlay=fencex\n");
+    // The building can be placed even if it has no sprite of its own.
+    import.arts.remove(&(Kind::Buildings, 0));
+    let files = super::build::game_files(&import);
+    assert!(files.contains(&b"FENCEX.SHP"[..]));
+    assert!(!files.contains(&b"OREX.SHP"[..]));
+
+    let mut edits = crate::game::RuleFiles::default();
+    edits
+        .push(
+            "wall.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{"buildings":{"HUTX":{"econ":{"to_overlay":"OREX"}}}}}"#.into(),
+        )
+        .unwrap();
+    edits
+        .resolve_import(
+            &mut import,
+            glasnost_rules::layers::Layers::REFERENCE,
+            Default::default(),
+            false,
+        )
+        .unwrap();
+    let files = super::build::game_files(&import);
+    assert!(files.contains(&b"OREX.SHP"[..]));
+    assert!(!files.contains(&b"FENCEX.SHP"[..]));
+}
+
 /// A reversed slot animation in a scene built with typed rules starts where
 /// the rules' `quirks.anim_reverse_raw_loop_end` says, as the simulation's
 /// clock does (render batch R13's seam).

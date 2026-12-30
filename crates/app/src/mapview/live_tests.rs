@@ -1091,17 +1091,30 @@ fn drawing_leaves_the_game_alone() {
     assert_eq!(save::state_hash(&live.world), save::state_hash(&reference));
 }
 
-/// spec: S-0112 claims 1 and 7 (an overlay is drawn from its cell's overlay and data value: a
-/// wall built, crushed or destroyed in play shows its new state), S-0210 claim 8, S-0406 claim 10
+/// spec: S-0004 claim 14, S-0007 claim 33, S-0406 claims 10 and 11,
+/// S-0112 claims 1 and 7, S-0408 claim 12. Import, place, join and sell
+/// walls on a map without any initial wall sprites.
 #[test]
 fn overlays_changed_in_play_are_redrawn() {
+    use glasnost_render::projection::cell_centre;
     use glasnost_render::scene::Group;
+    use glasnost_sim::econ::{TypeRef, placement, sell};
+    use glasnost_sim::rules::Kind::Building;
 
-    // Load only the files a skirmish requests. The empty map does not
-    // bring the wall sprite with it.
-    let rules = RULES.replace("[FENCEX]\n", "[FENCEX]\nWall=yes\n");
-    let (import, catalogue, pool) = context_with(&rules);
-    let map = testkit::map();
+    let rules = "[Countries]\n0=Alphaland\n1=Betaland\n[Clear]\nBuildable=yes\n\
+                 [BuildingTypes]\n0=HUTX\n1=YARD\n[YARD]\nOwner=Alphaland\nFactory=BuildingType\nStrength=200\n\
+                 [HUTX]\nOwner=Alphaland\nWall=yes\nGuardRange=4\nImage=Post\n\
+                 [OverlayTypes]\n0=OREX\n1=CRATEX\n2=FENCEX\n[FENCEX]\nWall=yes\n";
+    let (import, catalogue, mut pool) =
+        super::tests::context_full(rules, "[Post]\nFoundation=1x1\nToOverlay=fencex\n");
+    pool.insert(b"fencex.shp", shp((10, 10), 32, (2, 2), (4, 4)));
+    let resolved = glasnost_rules::resolve_ruleset(
+        Some((import.tree.clone(), import.provenance.clone())),
+        &[],
+    )
+    .unwrap();
+    let map = testkit::empty_map(24);
+    // Load only the files a skirmish requests.
     let mut files = super::build::wanted_files(&map, &map.cells, &import, &catalogue, &|_| true);
     files.extend(super::build::game_files(&import));
     let mut assets = super::build::Assets::default();
@@ -1110,9 +1123,16 @@ fn overlays_changed_in_play_are_redrawn() {
             assets.insert(&file, bytes.to_vec());
         }
     }
-    let (mut live, mut scene) = synthetic_live_on(&import, &catalogue, &assets);
     let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
     let options = Options::default();
+    let mut world = testkit::game_with(&resolved.ruleset, 24, 5);
+    let cell = |x, y| testkit::mid(24, x, y);
+    testkit::spawn(&mut world, Building, "YARD", 0, cell(-3, -3), 0);
+    let rules = world.rules_arc();
+    let wall = TypeRef {
+        kind: Building,
+        index: rules.index_of(Building, "HUTX").unwrap(),
+    };
     let inputs = Inputs {
         map: &map,
         import: &import,
@@ -1120,40 +1140,76 @@ fn overlays_changed_in_play_are_redrawn() {
         palettes: &palettes,
         assets: &assets,
         options: &options,
-        rules: None,
+        rules: Some(&rules),
         cells: None,
     };
+    let (mut built, painter) = build_parts(&inputs, true);
+    let mut live = Live::new(
+        &inputs,
+        &mut built,
+        painter,
+        (world, rules.clone(), testkit::setup(5), Vec::new()),
+    );
+    let mut scene = built.scene;
     live.redraw(&inputs, &mut scene);
     let before = scene.items.len();
-    let c = live
-        .world
-        .cells
-        .grid
-        .iter()
-        .find(|(_, x)| x.overlay == glasnost_map::NO_OVERLAY)
-        .map(|(c, _)| c)
-        .expect("an empty cell");
-    // The first wall starts at frame 0, then a connection changes its frame.
-    let (qx, qy) = project_lifted(256 * c.x + 128, 256 * c.y + 128, 0);
-    for data in [0, 1] {
-        put_wall(&mut live, c, data);
-        live.redraw(&inputs, &mut scene);
+    let me = HouseId(0);
+    let place = |live: &mut Live, scene: &mut Scene, x, y| {
+        assert!(placement::place_building(
+            &mut live.world,
+            me,
+            wall,
+            cell(x, y)
+        ));
+        live.redraw(&inputs, scene);
+    };
+    let check = |live: &Live, scene: &Scene, x, y, data| {
+        let c = cell(x, y);
+        let tile = live.world.cells.cell(c).unwrap();
+        assert_eq!((tile.overlay, tile.overlay_data), (2, data), "at {x},{y}");
+        assert_eq!(
+            live.world.cells.wall_owner[live.world.cells.idx(c).unwrap()],
+            Some(me)
+        );
+        let (cx, cy) = cell_centre(c.x, c.y);
+        let (qx, qy) = project_lifted(cx, cy, 0);
         assert!(
             scene.items.iter().any(|i| {
                 i.group == Group::Overlays
                     && i.object.is_none()
-                    && (i.x - qx).abs() < 16
-                    && (i.y - qy).abs() < 32
+                    // spec: S-0102 claim 24 and F6. Wall shifted up 12,
+                    // synthetic 2 by 2 image centred on its draw point.
+                    && (i.x, i.y) == (qx - 1, qy - 13)
                     && scene.images[i.image as usize].pixels()[0] == data + 1
             }),
-            "wall frame {data} must be visible at its cell"
+            "wall frame {data} must be visible at {x},{y}"
         );
+    };
+    place(&mut live, &mut scene, 0, 0);
+    check(&live, &scene, 0, 0, 0);
+    place(&mut live, &mut scene, 4, 0);
+    for (x, frame) in [2, 10, 10, 10, 8].into_iter().enumerate() {
+        check(&live, &scene, x as i32, 0, frame);
     }
-    // Removed again: the picture is as it was.
-    {
-        let cell = live.world.cells.grid.get_mut(c).unwrap();
-        cell.overlay = glasnost_map::NO_OVERLAY;
-        cell.overlay_data = 0;
+    // Turn the far end into a corner, then sell the new run.
+    place(&mut live, &mut scene, 4, 2);
+    for (y, frame) in [(0, 12), (1, 5), (2, 1)] {
+        check(&live, &scene, 4, y, frame);
+    }
+    let restored = save::load(
+        &save::save(&live.world),
+        rules.clone(),
+        testkit::catalogue(),
+    )
+    .unwrap();
+    assert_eq!(save::state_hash(&restored), save::state_hash(&live.world));
+    for y in [2, 1] {
+        sell::sell_wall(&mut live.world, me, cell(4, y));
+    }
+    live.redraw(&inputs, &mut scene);
+    check(&live, &scene, 4, 0, 8);
+    for x in 0..=4 {
+        sell::sell_wall(&mut live.world, me, cell(x, 0));
     }
     live.redraw(&inputs, &mut scene);
     assert_eq!(scene.items.len(), before);

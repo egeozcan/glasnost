@@ -1136,18 +1136,6 @@ pub(crate) fn game_files_with_art(import: &Import, art: &Document) -> BTreeSet<V
         }
         if kind == Kind::Buildings {
             slot_files(import, art, idx, &mut out);
-            // spec: S-0406 claims 10 and 11 (a placed wall becomes its
-            // ToOverlay even when that overlay lacks the wall flag).
-            if rule_bool(import, kind, idx, b"Wall", false)
-                && let Some(name) = rule(import, kind, idx, b"ToOverlay")
-                && let Some(overlay) = find_type(
-                    import,
-                    Kind::Overlays,
-                    value::text(name, value::COMMON_TEXT_LIMIT),
-                )
-            {
-                art_files(import, Kind::Overlays, overlay, &mut out);
-            }
         }
         // spec: S-0406 claim 11, S-0112 claims 1 and 7 (new wall segments
         // draw the overlay's sprite), S-0520 claim 3 (crates can also
@@ -1158,6 +1146,12 @@ pub(crate) fn game_files_with_art(import: &Import, art: &Document) -> BTreeSet<V
                 art_files(import, kind, idx, &mut out);
             }
         }
+    }
+    // spec: S-0004 claim 14, S-0406 claims 10 and 11. A placed wall
+    // becomes its overlay even if the overlay lacks the wall flag or
+    // the building itself has no sprite.
+    for &overlay in import.outcome.building_overlays.values().flatten() {
+        art_files(import, Kind::Overlays, overlay, &mut out);
     }
     // spec: S-0102 claim 31 (the shared building companion depth image)
     out.insert(upper(COMPANION_FILE));

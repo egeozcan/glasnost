@@ -164,6 +164,7 @@ fn same_import(actual: &Import, expected: &Import) {
     let (a, b) = (&actual.outcome, &expected.outcome);
     assert_eq!(a.files, b.files);
     assert_eq!(a.registries, b.registries);
+    assert_eq!(a.building_overlays, b.building_overlays);
     assert_eq!(a.sides, b.sides);
     assert_eq!(a.globals, b.globals);
     assert_eq!(a.colour_add, b.colour_add);

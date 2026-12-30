@@ -362,6 +362,9 @@ pub struct Outcome {
     pub files: Vec<(String, String)>,
     /// Registries per kind, in registration order.
     pub registries: BTreeMap<Kind, Vec<TypeRec>>,
+    /// Building index to its overlay index (S-0004 claim 14). A no-type
+    /// name in art explicitly clears the selection, blocking any fallback.
+    pub building_overlays: BTreeMap<usize, Option<usize>>,
     /// Sides in index order.
     pub sides: Vec<SideRec>,
     /// Game-wide sections, layered.
@@ -1334,6 +1337,20 @@ impl<'a> Run<'a> {
             if name.is_empty() {
                 continue;
             }
+            // spec: S-0004 claim 14, S-0007 claim 33. Retain the reference
+            // selected at this read, after Image and its snow suffix. Missing
+            // and empty values keep it, a no-type name clears it.
+            if let Some((Kind::Buildings, index)) = from
+                && f.key == "ToOverlay"
+            {
+                let overlay = if value::is_no_type(name) {
+                    None
+                } else {
+                    self.reference(f.kind, name, hist, line, how.clone(), from)
+                };
+                self.out.building_overlays.insert(index, overlay);
+                continue;
+            }
             match f.names {
                 refs::Names::Standard => {
                     // spec: S-0004 claims 2 and 13 (`none` and `<none>` mean no type)
@@ -1456,7 +1473,8 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Finds or creates a type by reference (S-0004 claims 6 and 13).
+    /// The registration index found or created by a reference (S-0004
+    /// claims 6 and 13), or none if the recursion guard stopped it.
     fn reference(
         &mut self,
         target: Kind,
@@ -1465,9 +1483,9 @@ impl<'a> Run<'a> {
         line: u32,
         how: How,
         from: Option<(Kind, usize)>,
-    ) {
-        if self.find(target, name).is_some() {
-            return;
+    ) -> Option<usize> {
+        if let Some(i) = self.find(target, name) {
+            return Some(i);
         }
         // spec: S-0004 claims 4 and 6 (row 2 is read in the layer; row 3 only if created no later than its kind's pass; rows 4 to 6 not)
         let read_here = match self.phase {
@@ -1488,7 +1506,7 @@ impl<'a> Run<'a> {
                     target.key()
                 ),
             );
-            return;
+            return None;
         }
         let li = self.layer_now;
         let i = self.create(target, name, li, how);
@@ -1496,6 +1514,7 @@ impl<'a> Run<'a> {
         if !read_here && !self.quirks.unlisted_reference_unread {
             self.pending.push((target, i));
         }
+        Some(i)
     }
 
     /// Whether creating a type of `target` by `name` from `from` repeats a
@@ -1928,6 +1947,27 @@ impl<'a> Run<'a> {
     }
 
     fn finish(&mut self) {
+        // spec: S-0004 claim 14, S-0406 Import mapping. The Free Pack's
+        // rules-only mapping can name an existing overlay. It cannot
+        // create one or override an art reference, including a clear.
+        if let Some(buildings) = self.out.registries.get(&Kind::Buildings) {
+            for (i, t) in buildings.iter().enumerate() {
+                let Some(name) = t
+                    .keys
+                    .get(&b"ToOverlay"[..])
+                    .and_then(|k| k.value.as_deref())
+                else {
+                    continue;
+                };
+                let name = value::text(name, value::COMMON_TEXT_LIMIT);
+                if !name.is_empty()
+                    && !value::is_no_type(name)
+                    && let Some(overlay) = self.find(Kind::Overlays, name)
+                {
+                    self.out.building_overlays.entry(i).or_insert(Some(overlay));
+                }
+            }
+        }
         // spec: S-0004 claim 3 (at game start the fixed particle system is created if missing; it reads no section)
         // spec: S-0613 claim 1 and Edge cases (a missing shared gas system type is created, not rejected and not warned about)
         if self
