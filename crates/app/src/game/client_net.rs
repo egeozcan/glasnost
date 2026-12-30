@@ -2220,19 +2220,23 @@ impl Client {
         }
         d
     }
+}
 
-    /// The network game's notices over the battlefield: chat, whom the game
-    /// waits for, why it cannot start.
-    pub(super) fn net_overlay(&self, d: &mut DrawList, map: Rect) {
-        let Some(net) = self.net.as_ref() else {
-            return;
-        };
-        let (w, h) = self.ui_size();
-        let compact = glasnost_ui::geom::is_compact((w, h));
-        let recent: Vec<Line> = net
+impl Net {
+    /// Chat, whom the game waits for and why it cannot start.
+    pub(super) fn overlay(
+        &self,
+        d: &mut DrawList,
+        map: Rect,
+        (w, h): (i32, i32),
+        clock: i64,
+        constrained: bool,
+    ) {
+        let compact = constrained || glasnost_ui::geom::is_compact((w, h));
+        let recent: Vec<Line> = self
             .chat
             .iter()
-            .filter(|(at, _)| self.clock - at < CHAT_SHOWN_MS)
+            .filter(|(at, _)| clock - at < CHAT_SHOWN_MS)
             .map(|(_, l)| l.clone())
             .collect();
         let r = if compact {
@@ -2246,18 +2250,18 @@ impl Client {
         } else {
             Rect::new(8, (h - 200).max(0), (w - 220).clamp(100, 520), 150)
         };
-        glasnost_ui::chat::overlay(d, r, &recent, net.typing.then_some(net.input.as_str()));
-        let banner = net
+        glasnost_ui::chat::overlay(d, r, &recent, self.typing.then_some(self.input.as_str()));
+        let banner = self
             .refused
             .clone()
             .or_else(|| {
-                net.waiting
+                self.waiting
                     .as_ref()
                     .map(|names| format!("Waiting for {names}..."))
             })
-            .or_else(|| net.rejoin_banner())
+            .or_else(|| self.rejoin_banner())
             .or_else(|| {
-                net.lockstep
+                self.lockstep
                     .as_ref()
                     .filter(|ls| ls.phase() == Phase::Handshake)
                     .map(|_| "Waiting for the other players to load...".into())
@@ -2274,7 +2278,9 @@ impl Client {
             d.text_centred_outlined(r, &text, colour::ACCENT);
         }
     }
+}
 
+impl Client {
     /// The multiplayer screen.
     pub(super) fn net_menu_frame(&mut self, hover: Option<Point>) -> DrawList {
         if let Some(dialog) = self.content_dialog() {

@@ -3894,8 +3894,6 @@ impl Client {
                     || glasnost_ui::hud::Layout::new(size).map,
                     Session::overlay_map,
                 );
-                self.net_overlay(&mut overlay, map);
-                self.captions.draw(&mut overlay, map);
                 if let Some(KeyboardBar {
                     bar,
                     done: br,
@@ -3989,7 +3987,21 @@ impl Client {
                         self.painter
                             .set_image_size(RADAR_IMAGE, glasnost_ui::hud::RADAR);
                         // The session scales its own interface layer.
-                        let list = s.draw(overlay);
+                        let list = s.draw_with_notices(overlay, |ui, space| {
+                            let area = space.unwrap_or(map);
+                            let strip = space.is_some() && area.h < 320;
+                            let chat = if strip {
+                                self.captions.draw_in_strip(ui, area)
+                            } else {
+                                area
+                            };
+                            if let Some(net) = &self.net {
+                                net.overlay(ui, chat, size, self.clock, space.is_some());
+                            }
+                            if !strip {
+                                self.captions.draw(ui, area);
+                            }
+                        });
                         s.end_frame();
                         self.pending_typing_scroll = false;
                         return (list, FrameImages { changed }, radar_changed);

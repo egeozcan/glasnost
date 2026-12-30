@@ -357,6 +357,88 @@ fn a_large_balance_and_a_custom_reward_fit_in_the_narrow_panel() {
 }
 
 #[test]
+fn the_current_frame_keeps_chat_input_history_and_captions_clear_of_upgrades() {
+    use glasnost_ui::chat::Line;
+    use glasnost_ui::draw::Prim;
+    for size in [(640, 480), (390, 844), (844, 390), (320, 280)] {
+        let mut c = game(size);
+        if let Some(drawer) = session(&c)
+            .hud_targets()
+            .rect_of(&HudHit::Touch(TouchAction::ToggleDrawer))
+            && session(&c)
+                .hud_targets()
+                .rect_of(&HudHit::Upgrade(Action::Toggle))
+                .is_none()
+        {
+            tap_ui(&mut c, drawer, 10);
+        }
+        c.net = super::idle_loop_tests::network_game().net;
+        let net = c.net.as_mut().unwrap();
+        net.typing = size != (320, 280);
+        net.input = "Go".to_owned();
+        net.chat = (0..15)
+            .map(|i| {
+                (
+                    c.clock,
+                    Line {
+                        who: "A".to_owned(),
+                        text: format!("Message {i}"),
+                        notice: false,
+                    },
+                )
+            })
+            .collect();
+        c.captions.push("READY", c.clock);
+        let _ = c.frame();
+        for open in [false, true] {
+            if open {
+                let badge = target(&c, Action::Toggle);
+                click(&mut c, badge);
+            }
+            let frame = c.frame().0;
+            let controls = &session(&c).hud_targets().list;
+            assert_eq!(
+                controls
+                    .iter()
+                    .any(|(_, h)| *h == HudHit::Upgrade(Action::Panel)),
+                open
+            );
+            let mut shown = vec![];
+            let mut notices: Vec<Rect> = vec![];
+            for prim in &frame.prims {
+                if let Prim::Text { text, clip, .. } = prim
+                    && (text.starts_with("A: ") || text.starts_with("Say: ") || text == "READY")
+                {
+                    shown.push(text.as_str());
+                    assert!(
+                        notices.iter().all(|other| other.intersect(clip).is_empty()),
+                        "{size:?} {text} overlaps earlier notices"
+                    );
+                    notices.push(*clip);
+                    for (rect, hit) in controls {
+                        if matches!(hit, HudHit::Upgrade(_)) {
+                            assert!(
+                                rect.intersect(clip).is_empty(),
+                                "{size:?} {text} {clip:?} overlaps {hit:?} {rect:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            if size != (320, 280) {
+                assert!(shown.contains(&"Say: Go_"));
+            }
+            for label in ["A: Message 14", "READY"] {
+                assert!(
+                    shown.contains(&label),
+                    "{size:?} missing {label} in {shown:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn upgrades_fit_around_touch_controls_insets_and_the_radar() {
     use glasnost_ui::geom::SafeArea;
     let mut c = game((1280, 720));

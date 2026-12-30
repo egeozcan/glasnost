@@ -25,14 +25,24 @@ const GOLD: Rgba = [249, 196, 88, 255];
 const INK: Rgba = [17, 22, 28, 248];
 const BORDER: Rgba = [99, 110, 117, 255];
 
+fn beside(map: Rect, right: i32) -> Option<Rect> {
+    let x = right + 4;
+    (map.right() - x >= 280).then(|| Rect::new(x, map.y, map.right() - x, map.h))
+}
+
 /// Remaining vertical space between touch banners or radar at the top
 /// and command pills at the bottom. Use their actual hit rectangles, which
 /// already account for insets, orientation, groups and the More row.
 fn available(map: Rect, targets: &Targets<HudHit>) -> Rect {
     let area = map.inset(7);
-    let mut top = area.y;
-    let mut bottom = area.bottom();
     let width = area.w.min(314);
+    // Keep room for two chat lines above the offers on a narrow map.
+    let mut top = if beside(map, area.x + width).is_none() {
+        map.y + 36
+    } else {
+        area.y
+    };
+    let mut bottom = area.bottom();
     for &(r, hit) in &targets.list {
         if matches!(hit, HudHit::Touch(_) | HudHit::Radar)
             && !r
@@ -47,6 +57,18 @@ fn available(map: Rect, targets: &Targets<HudHit>) -> Rect {
         }
     }
     Rect::new(area.x, top, width, bottom - top)
+}
+
+/// Leave chat and announcements beside the panel on wide battlefields
+/// and above it on narrower ones. Use the same targets as pointer input.
+pub fn notice_area(map: Rect, targets: &Targets<HudHit>) -> Option<Rect> {
+    let occupied = targets
+        .rect_of(&HudHit::Upgrade(Action::Panel))
+        .or_else(|| targets.rect_of(&HudHit::Upgrade(Action::Toggle)))?;
+    Some(
+        beside(map, occupied.right())
+            .unwrap_or_else(|| Rect::new(map.x, map.y, map.w, occupied.y - map.y - 4)),
+    )
 }
 
 fn chevron(d: &mut DrawList, x: i32, y: i32, up: bool, ink: Rgba) {

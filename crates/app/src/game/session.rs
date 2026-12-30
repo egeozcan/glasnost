@@ -5743,6 +5743,16 @@ impl Session {
     /// sidebar, the options menu and the client's `overlay` (notices in the
     /// interface's logical pixels, drawn with the sidebar at its scale).
     pub fn draw(&mut self, overlay: DrawList) -> DrawList {
+        self.draw_with_notices(overlay, |_, _| {})
+    }
+
+    /// Place notices using this frame's HUD, including a panel that just
+    /// opened, resized or moved to accommodate touch controls.
+    pub(super) fn draw_with_notices(
+        &mut self,
+        overlay: DrawList,
+        notices: impl FnOnce(&mut DrawList, Option<Rect>),
+    ) -> DrawList {
         let size = self.screen;
         let m = self.map_rect();
         let mut d = DrawList::new();
@@ -6231,6 +6241,11 @@ impl Session {
         } else {
             self.hud_focus.mark(&mut ui, &self.targets);
         }
+        let space = world
+            .upgrades
+            .as_ref()
+            .and_then(|_| glasnost_ui::upgrades::notice_area(lm, &self.targets));
+        notices(&mut ui, space);
         ui.extend(overlay);
         d.scaled(self.ui, ui);
         // spec: S-0111 claim 25 (the name tip on top of everything else on the battlefield view, never over the sidebar: kept inside the view) and claim 20 (Options menu: no tip shows while the menu is open); S-0411 claim 21 (a sidebar tip drawn over the sidebar, on top of everything drawn there, cut at the sidebar's edges)
