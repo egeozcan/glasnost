@@ -20,7 +20,7 @@ A local **Load game** opens paused. Choose **Resume** to play. The game restores
 
 **Include current mods** applies to both file types. It starts off. A reference records the name, size, script declarations and fingerprint of each enabled mod in order. With the box checked, the file also contains the complete ZIPs used by that match. That includes extra files, scripts and overridden content. This works even when the mods came from a room you joined.
 
-Only share files you have permission to distribute. Match files reveal the full battlefield, player names and orders. Keep them private during competitive play. A finished generated layout travels with the game. An installed map needs the matching game folder. A packaged map comes from its mod. The game never bundles the base install, disabled packages, standalone rules or AI source, room code, reconnect ticket or chat.
+Only share files you have permission to distribute. Match files reveal the full battlefield, player names and orders. A local save can also include your camera, selection and groups. Replay exports and new rooms omit these private controls. Keep them private during competitive play. A finished generated layout travels with the game. An installed map needs the matching game folder. A packaged map comes from its mod. The game never bundles the base install, disabled packages, standalone rules or AI source, room code, reconnect ticket or chat.
 
 Read the list and the Lua notices before continuing. Opening a match uses a temporary selection. When you return to the menu your own mod list, order and enabled flags are unchanged.
 

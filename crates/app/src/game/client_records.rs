@@ -173,13 +173,6 @@ impl Files {
     }
 
     fn fail(&mut self, message: impl Into<String>) {
-        // Put a failed opening back beside its repair controls. Failure
-        // to write a Save first backup stays on the replacement prompt.
-        if self.writing.is_none()
-            && matches!(self.page, Some(Page::Replace(_) | Page::SavedFirst(_)))
-        {
-            self.set(Some(Page::Review));
-        }
         self.note(mod_package::diagnostic(&message.into()));
         self.error = true;
         self.staged = None;
@@ -521,6 +514,7 @@ impl Client {
             }
             let mut file = viewer.file.clone();
             file.core.kind = Kind::Replay;
+            file.core.view = View::clock_only(file.core.view.clock_units);
             file.core.mods = inputs.mods();
             file.core.loose_ai = inputs.loose_ai;
             file.core.loose_rules = inputs.loose_rules;
@@ -543,10 +537,7 @@ impl Client {
                     clock_units: s.play.clock_units,
                 }
             } else {
-                View {
-                    clock_units: s.play.clock_units,
-                    ..View::default()
-                }
+                View::clock_only(s.play.clock_units)
             };
             MatchFile::capture(&s.play.game, &s.play.capture, inputs, kind, view, s.speed)
         };
@@ -574,6 +565,9 @@ impl Client {
         }
         let trial = !review.deps.exact();
         let open = Open::new(self, i, review, mode, trial);
+        // Only a confirmed opening returns to the repair controls on
+        // failure. A failed Save first write stays on the retry prompt.
+        self.files.set(Some(Page::Review));
         self.file_job(Task::Open(Box::new(open)));
     }
 
@@ -661,10 +655,7 @@ impl Client {
                 &session.play.capture,
                 &inputs,
                 Kind::Save,
-                View {
-                    clock_units,
-                    ..View::default()
-                },
+                View::clock_only(clock_units),
                 session.speed,
             );
             let shared = match super::net::Shared::host(snapshot, inputs) {

@@ -304,6 +304,37 @@ fn portable_mod_after_restart() {
 }
 
 #[test]
+fn exporting_a_watched_save_keeps_time_and_bookmarks_but_drops_the_private_view() {
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 80);
+        panel(&mut c);
+        let mut source = MatchFile::decode(export(&mut c, Hit::Save)).unwrap();
+        source.core.view.selection = vec![3, 4];
+        source.core.view.groups = vec![(3, 1, glasnost_sim::world::HouseId(0))];
+        assert!(source.core.view.centre.is_some());
+        let tick_clock = source.core.view.clock_units;
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, source.encode(false, false).unwrap().into());
+        hit(&mut c, Hit::Watch);
+        hit(&mut c, Hit::Timeline);
+        let marked = c.session.as_ref().unwrap().play.game.replay().ticks;
+        key(&mut c, Key::Char('b'));
+        panel(&mut c);
+        let replay = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+        assert_eq!(replay.core.kind, Kind::Replay);
+        assert!(replay.snapshot.is_none());
+        assert_eq!(replay.core.journal, source.core.journal);
+        assert_eq!(replay.core.bookmarks, [marked]);
+        assert_eq!(replay.core.view.clock_units, tick_clock);
+        assert!(replay.core.view.centre.is_none());
+        assert!(replay.core.view.selection.is_empty());
+        assert!(replay.core.view.groups.is_empty());
+    });
+}
+
+#[test]
 fn errors_cancellation_and_stale_dialog_answers_preserve_live_game() {
     on_stack(|| {
         let mut c = player(false);
@@ -334,6 +365,14 @@ fn errors_cancellation_and_stale_dialog_answers_preserve_live_game() {
         let write = c.take_file_request().unwrap();
         c.file_answer(write.ticket, Ok(Answer::Cancelled));
         assert!(c.files.page == Some(Page::Replace(OpenAs::Load)));
+        hit(&mut c, Hit::SaveFirst);
+        let retry = c.take_file_request().unwrap();
+        c.file_answer(retry.ticket, Err("Destination is full.".into()));
+        assert!(c.files.error && c.files.note.contains("full"));
+        assert!(c.files.page == Some(Page::Replace(OpenAs::Load)));
+        let backup = export(&mut c, Hit::SaveFirst);
+        assert!(MatchFile::decode(backup).is_ok());
+        assert!(c.files.page == Some(Page::SavedFirst(OpenAs::Load)));
         key(&mut c, Key::Escape);
         assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), before);
         assert!(c.session.as_ref().unwrap().paused);

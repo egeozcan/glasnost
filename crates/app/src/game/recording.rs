@@ -63,6 +63,16 @@ pub(super) struct View {
     pub clock_units: i64,
 }
 
+impl View {
+    /// Replays and room transfers never carry private camera or group state.
+    pub fn clock_only(clock_units: i64) -> Self {
+        Self {
+            clock_units,
+            ..Self::default()
+        }
+    }
+}
+
 /// Only public information about the match, never a Begin or RoomView.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Roster {

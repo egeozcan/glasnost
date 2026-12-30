@@ -215,10 +215,7 @@ impl MatchFile {
         let room_core;
         if room {
             room_core = Core {
-                view: View {
-                    clock_units: self.core.view.clock_units,
-                    ..View::default()
-                },
+                view: View::clock_only(self.core.view.clock_units),
                 bookmarks: Vec::new(),
                 ..self.core.clone()
             };
