@@ -329,8 +329,11 @@ try {
   await key("m");
   await wait("paused",{ tick:mid });
   await page.setViewportSize({width:390,height:780});
-  await frames();
+  // The old layout also has More. Wait for the game to present the phone
+  // layout before reading its tap target, then for the expanded controls.
+  await page.waitForFunction(() => document.body.dataset.glasnostDisplay?.startsWith("390x780 "));
   await button("More",true);
+  await page.waitForFunction(() => JSON.parse(document.body.dataset.glasnostFiles).buttons["Edge(false)"]);
   await shot("phone");
   await button("Edge(false)",true);
   await wait("paused",{tick:0});
