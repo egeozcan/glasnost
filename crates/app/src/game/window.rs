@@ -991,7 +991,10 @@ impl ApplicationHandler<GameEvent> for GameApp {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.client.request_window_close();
+                self.request_redraw_if_shown();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(g) = &mut self.gfx {
                     g.resize(size.width, size.height);

@@ -2653,7 +2653,7 @@ impl Client {
         }
         match e {
             SessionEvent::Files => self.match_panel(),
-            SessionEvent::Leave if self.annotation_warning() => {}
+            SessionEvent::Leave if self.annotation_warning(false) => {}
             SessionEvent::Leave => {
                 self.close_session();
                 if self.net.is_some() {

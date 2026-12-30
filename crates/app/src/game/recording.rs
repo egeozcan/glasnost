@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use super::capture::{self, Index};
 
 const LAYOUT: (u32, u32) = (FORMAT_VERSION, GAME_FORMAT_VERSION);
+const MAX_BOOKMARKS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -61,6 +62,8 @@ pub(super) struct View {
     pub selection: Vec<u32>,
     pub groups: Vec<(u32, u8, HouseId)>,
     pub clock_units: i64,
+    #[serde(flatten, skip_serializing, deserialize_with = "file::extra_metadata")]
+    pub(super) skipped_metadata: bool,
 }
 
 impl View {

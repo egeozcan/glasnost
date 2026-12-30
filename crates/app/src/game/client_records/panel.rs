@@ -92,9 +92,10 @@ impl Client {
                 p.button(Hit::Open, "Open file");
                 p
             }
-            Page::Files | Page::Leave => {
+            Page::Files | Page::Leave | Page::Quit => {
                 let replay = f.viewer.is_some();
-                let leave = f.page == Some(Page::Leave);
+                let quit = f.page == Some(Page::Quit);
+                let leave = quit || f.page == Some(Page::Leave);
                 let unsaved = leave && f.viewer.as_ref().is_some_and(|v| v.dirty);
                 let finished = matches!(self.shell.screen, Screen::End(_));
                 let mut p = Panel::new(if unsaved {
@@ -145,10 +146,11 @@ impl Client {
                     if leave {
                         p.button(
                             Hit::Leave,
-                            if unsaved {
-                                "Discard & exit"
-                            } else {
-                                "Exit replay"
+                            match (quit, unsaved) {
+                                (true, true) => "Discard & quit",
+                                (true, false) => "Quit game",
+                                (false, true) => "Discard & exit",
+                                (false, false) => "Exit replay",
                             },
                         );
                     }
@@ -328,7 +330,7 @@ impl Client {
                     ),
                     colour::DIM,
                 );
-                for warning in file.warnings.iter().take(3) {
+                for warning in &file.warnings {
                     p.note(warning, colour::ACCENT);
                 }
                 if c.origin != Origin::Exact {

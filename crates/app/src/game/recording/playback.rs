@@ -241,7 +241,7 @@ impl Playback {
                 marks.remove(i);
                 self.message = "Bookmark removed".into();
             }
-            Err(i) if marks.len() < 128 => {
+            Err(i) if marks.len() < super::MAX_BOOKMARKS => {
                 marks.insert(i, tick);
                 self.message = "Bookmark added".into();
             }

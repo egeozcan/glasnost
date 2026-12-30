@@ -59,9 +59,13 @@ Playback starts paused. Click **Play**, drag or tap the timeline, or open **More
 | **Tab**, **Shift+Tab**, **Enter** | Navigate and activate Watch sidebar controls |
 | **H**, **Esc** | Show help, go back, cancel a seek or open Options |
 
+On a short screen the player **List** can leave room only for play or pause and the current status. Choose **Hide** to bring back the full controls.
+
 You can also pan by holding the right mouse button and dragging, or by moving the pointer to a screen edge. Camera controls work while paused. Zoom with the wheel or sidebar. **Follow** tracks activity. **Home** in the sidebar returns to the selected base. **All** shows the map, **Player** shows the selected player's exploration and **Fog** limits current vision. You can inspect units and compare production and resources. A seek rebuilds the simulation and refreshes the map. Cosmetic trails and earlier sound effects are skipped.
 
-A recording of the opening alone shows its verification result immediately. You can inspect and export it. The viewer stays on the final frame of a longer recording. **Again** plays from the opening. Use **More → Export** to keep up to 128 bookmarks in a new copy of the full recording. Exit warns about unexported changes.
+A recording of the opening alone shows its verification result immediately. You can inspect and export it. The viewer stays on the final frame of a longer recording. **Again** plays from the opening. Use **More → Export** to keep up to 128 bookmarks in a new copy of the full recording. The preview warns if a file has more bookmarks than this reader can keep. The first 128 distinct positions in time order are retained.
+
+**Exit replay** and a normal desktop window close warn about unexported bookmarks. You can export, discard changes or go back to the replay. On the web, export changes before closing or reloading the browser tab.
 
 ## Which files will open?
 
@@ -76,7 +80,7 @@ A recording of the opening alone shows its verification result immediately. You 
 
 Both extensions use the same envelope. An eight-byte `GLASMCH\0` magic and a little-endian 32-bit JSON length precede a 32-byte SHA-256 of that JSON, the JSON itself and the listed binary parts in order. Parts have their own sizes and SHA-256 digests. These checks detect damage. They do not authenticate the author.
 
-The manifest carries the writer format, minimum reader, required features, core and parts. The v2 writer declares `journal-v1`. Its contract includes named setup and order fields, the opening seed, map identity, layers, ordered input identifiers, completed ticks, order sequence, speed and verification evidence. Keep those names stable across engine changes. When evolving a required field, add an explicit migration or require a new reader. Add a frozen fixture independently of the current writer. The v1 draft fixture exercises the old `recording` and `setup.speed` names and missing optional fields. Additive metadata and unknown optional parts can be skipped. The preview warns about unrecognized manifest or core fields. Saving a new copy drops them.
+The manifest carries the writer format, minimum reader, required features, core and parts. The v2 writer declares `journal-v1`. Its contract includes named setup and order fields, the opening seed, map identity, layers, ordered input identifiers, completed ticks, order sequence, speed and verification evidence. Keep those names stable across engine changes. When evolving a required field, add an explicit migration or require a new reader. Add a frozen fixture independently of the current writer. The v1 draft fixture exercises the old `recording` and `setup.speed` names and missing optional fields. Additive metadata and unknown optional parts can be skipped. The preview lists each distinct warning, including unrecognized fields in the manifest, core and saved view. Saving a new copy drops those fields.
 
 A snapshot is a complete engine save. A checkpoint omits the growing order history and records a tick and exact order prefix length. Restoring it attaches that prefix to the single checked journal. This handles pending orders and additional orders accepted at the same tick after a load. An end-of-game tick can freeze the world clock one tick short of the count of completed steps. The score calculation runs once. Each compressed binary frame is a little-endian 32-bit plain length followed by a single zlib stream. Uncompressed frames remain readable. Mod ZIPs travel unchanged.
 

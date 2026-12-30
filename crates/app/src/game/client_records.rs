@@ -80,6 +80,7 @@ enum Page {
     Recovery,
     Help,
     Leave,
+    Quit,
 }
 
 pub(in crate::game) enum FileDialog {
@@ -154,7 +155,10 @@ impl Files {
     fn set(&mut self, page: Option<Page>) {
         // A new export, backup or bookmark prompt needs its own consent
         // to disclose whole archives. Retrying in the same prompt keeps it.
-        if matches!(page, Some(Page::Files | Page::Replace(_) | Page::Leave)) {
+        if matches!(
+            page,
+            Some(Page::Files | Page::Replace(_) | Page::Leave | Page::Quit)
+        ) {
             self.include = false;
         }
         self.page = page;
@@ -347,13 +351,27 @@ impl Client {
         }
     }
 
-    pub(super) fn annotation_warning(&mut self) -> bool {
-        if self.files.viewer.as_ref().is_some_and(|v| v.dirty) {
-            self.held = [false; 4];
-            self.files.set(Some(Page::Leave));
+    pub(in crate::game) fn request_window_close(&mut self) {
+        if !self.annotation_warning(true) {
+            self.quit = true;
+        }
+    }
+
+    pub(super) fn annotation_warning(&mut self, quit: bool) -> bool {
+        let Some(viewer) = self.files.viewer.as_mut().filter(|v| v.dirty) else {
+            return false;
+        };
+        viewer.pause();
+        // Keep the current export or an existing quit confirmation intact
+        // when the window manager sends another close request.
+        if self.files.waiting() || self.files.page == Some(Page::Quit) {
             return true;
         }
-        false
+        self.cancel_game_gesture();
+        self.held = [false; 4];
+        self.files
+            .set(Some(if quit { Page::Quit } else { Page::Leave }));
+        true
     }
 
     /// A relay disconnect can close the session while an export is
@@ -596,7 +614,7 @@ impl Client {
                         .iter()
                         .map(|(id, m)| (id.0, m.group, m.by))
                         .collect(),
-                    clock_units: s.play.clock_units,
+                    ..View::clock_only(s.play.clock_units)
                 }
             } else {
                 View::clock_only(s.play.clock_units)
@@ -831,6 +849,7 @@ impl Client {
                 Some(Page::Recovery) => self.adopt_match(),
                 _ => {}
             },
+            Hit::Leave if self.files.page == Some(Page::Quit) => self.quit = true,
             Hit::Leave => {
                 if self.files.page == Some(Page::Leave)
                     && let Some(viewer) = self.files.viewer.as_mut()
@@ -868,7 +887,7 @@ impl Client {
             Some(Page::Replace(_)) => "replace",
             Some(Page::SavedFirst(_)) => "saved",
             Some(Page::Help) => "help",
-            Some(Page::Leave) => "leave",
+            Some(Page::Leave | Page::Quit) => "leave",
             Some(Page::Recovery) => "recover",
             None if s.is_some_and(|s| s.paused) => "options",
             None if viewer.is_some_and(|v| v.seek.is_some()) => "seeking",

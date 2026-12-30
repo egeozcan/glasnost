@@ -406,7 +406,7 @@ fn unknown_metadata_alone_warns_before_reexport_without_changing_the_replay() {
         MatchFile::decode(wrap(&serde_json::to_vec(m).unwrap(), &[])).unwrap()
     };
     assert!(read(&m).warnings.is_empty());
-    for place in ["", "/core"] {
+    for place in ["", "/core", "/core/view"] {
         let extra = serde_json::json!({"future_name":[true,31,null]});
         m.pointer_mut(place).unwrap()["future"] = extra;
         let found = read(&m);
@@ -424,6 +424,24 @@ fn unknown_metadata_alone_warns_before_reexport_without_changing_the_replay() {
             .unwrap()
             .remove("future");
     }
+}
+
+#[test]
+fn older_reader_discloses_bookmark_limits_and_keeps_the_earliest_positions() {
+    let mut g = opening();
+    for _ in 0..160 {
+        g.step();
+    }
+    let mut f = capture(&g, &capture::Ring::new(&g), Kind::Replay);
+    f.core.bookmarks = (0..129).rev().chain([-2, 1, 200]).collect();
+    let copy = decoded(&f);
+    assert_eq!(copy.core.verify(&g), Origin::Exact);
+    assert_eq!(copy.core.bookmarks, (0..128).collect::<Vec<_>>());
+    assert!(copy.warnings.iter().any(|w| w.contains("128 bookmarks")));
+    assert!(copy.warnings.iter().any(|w| w.contains("outside")));
+    let next = decoded(&copy);
+    assert!(next.warnings.is_empty());
+    assert_eq!(next.core.bookmarks, copy.core.bookmarks);
 }
 
 #[test]

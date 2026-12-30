@@ -370,6 +370,52 @@ impl Transport<'_> {
             }
             row
         };
+        let rate = ["0.25x", "0.5x", "1x", "2x", "4x", "8x"][self.rate];
+        // An open observer list can leave only a strip between the drawer
+        // and the menu. Keep the primary action and verification available.
+        // Closing the list restores the expanded controls as they were.
+        let expanded_rows = if tiny {
+            5
+        } else if narrow {
+            4
+        } else {
+            3
+        };
+        let reserved = 52 + 22; // bar header, timeline, margins and a separate notice
+        if area.h < reserved + expanded_rows * (15 + gap) {
+            let bar = Rect::new(area.x + (area.w - w) / 2, area.bottom() - 49, w, 46);
+            d.fill(bar, [20, 24, 29, 245]);
+            t.push_hit(bar, Hit::Bar);
+            let action = Rect::new(bar.x + 4, bar.y + 4, 68, 38);
+            let (hit, label) = main[0];
+            let label = if hit == Hit::CancelSeek {
+                "Cancel"
+            } else {
+                label
+            };
+            let hot = hover.is_some_and(|p| action.contains(p));
+            widget::button_primary(&mut d, action, label, hot, true, 1);
+            t.push(action, hit);
+            let x = action.right() + 4;
+            let info = Rect::new(x, bar.y + 4, bar.right() - x - 4, 18);
+            let time = format!(
+                "{}   Tick {}   {rate}",
+                elapsed(self.tick, self.period),
+                self.tick
+            );
+            let notice = if self.verification.is_empty() {
+                self.message
+            } else {
+                self.verification
+            };
+            d.text_left(info, &font::fit(&time, info.w - 6), colour::ACCENT);
+            d.text_left(
+                Rect::new(x, info.bottom(), info.w, 18),
+                &font::fit(notice, info.w - 6),
+                colour::TEXT,
+            );
+            return (d, t);
+        }
         let mut rows = vec![main];
         if self.expanded && self.seeking.is_none() && self.end > 0 {
             if narrow {
@@ -399,7 +445,7 @@ impl Transport<'_> {
             rows.push(vec![(Hit::Export, "Export"), (Hit::Leave, "Exit replay")]);
         }
         let rows_n = rows.len() as i32;
-        let row_h = row_h.min(((area.h - 52) / rows_n - gap).max(15));
+        let row_h = row_h.min((area.h - reserved) / rows_n - gap);
         let height = 46 + (row_h + gap) * rows_n;
         let bar = Rect::new(
             area.x + (area.w - w) / 2,
@@ -410,7 +456,6 @@ impl Transport<'_> {
         d.fill(bar, [20, 24, 29, 245]);
         d.frame(bar, colour::EDGE);
         t.push_hit(bar, Hit::Bar);
-        let rate = ["0.25x", "0.5x", "1x", "2x", "4x", "8x"][self.rate];
         let track = Rect::new(bar.x + 10, bar.y + 18, bar.w - 20, 23);
         let pointer = hover
             .filter(|&p| self.end > 0 && track.contains(p))
@@ -578,6 +623,38 @@ mod tests {
                 assert_eq!(*r, r.intersect(&area), "{hit:?}");
                 if hit != &Hit::Bar {
                     assert_eq!(t.hit(r.centre()), Some(*hit));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_observer_drawer_keeps_the_menu_and_verification_in_reach() {
+        for size in [(360, 400), (360, 450), (360, 510), (400, 610), (390, 780)] {
+            let compact = crate::hud::CompactHud {
+                drawer_open: true,
+                ..Default::default()
+            };
+            let (_, area, _, _) = crate::watch::compact_layout(size, compact);
+            for expanded in [false, true] {
+                let (d, t) = Transport {
+                    tick: 772,
+                    end: 772,
+                    period: 16,
+                    rate: 2,
+                    playing: false,
+                    expanded,
+                    preview: None,
+                    seeking: None,
+                    bookmarks: &[348],
+                    verification: "State verified",
+                    message: "End of replay",
+                }
+                .view(area, true, None);
+                assert!(d.texts().join(" ").contains("State verified"));
+                assert!(t.rect_of(&Hit::Play).is_some());
+                for (rect, hit) in &t.list {
+                    assert_eq!(*rect, rect.intersect(&area), "{size:?} {hit:?}");
                 }
             }
         }

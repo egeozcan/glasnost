@@ -360,6 +360,81 @@ fn command_bar_orders_survive_a_save_and_stay_read_only_in_the_viewer() {
 }
 
 #[test]
+fn native_close_preserves_dirty_bookmarks_across_cancel_retry_and_quit() {
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 80);
+        panel(&mut c);
+        let replay = export(&mut c, Hit::Export);
+        c.request_window_close();
+        assert!(c.quit);
+        let open = || {
+            let mut c = player(false);
+            panel(&mut c);
+            read(&mut c, replay.clone());
+            hit(&mut c, Hit::Watch);
+            key(&mut c, Key::Char('b'));
+            key(&mut c, Key::Space);
+            c.request_window_close();
+            assert!(!c.quit && c.files.page == Some(Page::Quit));
+            assert!(!c.files.viewer.as_ref().unwrap().playing);
+            assert!(c.frame().0.texts().join(" ").contains("Discard & quit"));
+            c
+        };
+        let mut c = open();
+        screen(&mut c, "close-unsaved");
+        hit(&mut c, Hit::Back);
+        assert!(c.files.page.is_none() && !c.quit);
+        assert!(c.files.viewer.as_ref().unwrap().dirty);
+        c.request_window_close();
+        hit(&mut c, Hit::Export);
+        let req = c.take_file_request().unwrap();
+        c.request_window_close();
+        assert!(c.files.owns(&req.ticket) && !c.quit);
+        c.file_answer(req.ticket, Ok(Answer::Cancelled));
+        c.request_window_close();
+        assert!(c.files.viewer.as_ref().unwrap().dirty && !c.quit);
+        let copy = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+        assert_eq!(copy.core.bookmarks, [0]);
+        assert!(!c.quit);
+        assert!(c.frame().0.texts().join(" ").contains("Quit game"));
+        screen(&mut c, "close-saved");
+        hit(&mut c, Hit::Leave);
+        assert!(c.quit);
+        let mut discard = open();
+        hit(&mut discard, Hit::Leave);
+        assert!(discard.quit);
+    });
+}
+
+#[test]
+fn all_compatibility_warnings_are_available_in_the_scrolling_review() {
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 80);
+        panel(&mut c);
+        let save = export(&mut c, Hit::Save);
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, save);
+        let file = &mut c.files.review.as_mut().unwrap().file;
+        Arc::make_mut(file).warnings = (1..=5).map(|i| format!("Warning {i}")).collect();
+        let text = c.frame().0.texts().join(" ");
+        for i in 1..=5 {
+            assert!(text.contains(&format!("Warning {i}")), "{text}");
+        }
+        c.resize((360, 320));
+        for _ in 0..5 {
+            let _ = c.frame();
+            key(&mut c, Key::PageDown);
+        }
+        assert!(c.frame().0.texts().join(" ").contains("Warning 5"));
+        hit(&mut c, Hit::Load);
+        assert!(c.session.as_ref().unwrap().paused);
+    });
+}
+
+#[test]
 fn save_after_restart_and_watch_from_a_paused_game() {
     on_stack(|| round_trip(false));
 }

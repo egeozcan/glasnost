@@ -2,7 +2,7 @@
 //! have separate checksums so an unusable accelerator or ZIP need not
 //! prevent recovery from the remaining data.
 
-use super::{Core, Kind, MatchFile, Origin, View};
+use super::{Core, Kind, MAX_BOOKMARKS, MatchFile, Origin, View};
 use crate::game::capture::{self, Index, Snapshot};
 use crate::game::mod_package::Work;
 use bytes::Bytes;
@@ -336,10 +336,16 @@ impl MatchFile {
             }
             let data = bytes.slice(start..offset);
             if work.file_info(&data).await? != part.file {
-                warnings.push(format!(
-                    "Damaged {} skipped.",
-                    part.kind.chars().take(24).collect::<String>()
-                ));
+                // Keep one warning per category, even if a large seek
+                // index has many broken entries or unknown part names.
+                let label = match part.kind.as_str() {
+                    "checkpoint" | "checkpoint-zlib" => "seek point",
+                    "snapshot" | "snapshot-zlib" => "snapshot",
+                    "layout" => "map layout",
+                    "zip" => "mod ZIP",
+                    _ => "attachment",
+                };
+                warnings.push(format!("Damaged {label} skipped."));
                 continue;
             }
             match part.kind.as_str() {
@@ -401,18 +407,28 @@ impl MatchFile {
         if core.hash.is_empty() && core.receipt_v1.is_none() {
             core.origin = Origin::Unverified;
         }
+        let original_count = core.bookmarks.len();
         core.bookmarks
             .retain(|t| (0..=core.journal.ticks).contains(t));
+        if original_count != core.bookmarks.len() {
+            warnings.push("Bookmarks outside the recorded match were skipped.".into());
+        }
         core.bookmarks.sort_unstable();
         core.bookmarks.dedup();
-        core.bookmarks.truncate(128);
+        if core.bookmarks.len() > MAX_BOOKMARKS {
+            warnings.push(format!(
+                "Only the first {MAX_BOOKMARKS} bookmarks will open or carry over to a new copy."
+            ));
+            core.bookmarks.truncate(MAX_BOOKMARKS);
+        }
         if core.view.groups.len() + core.view.selection.len() > 32768
             || !(0..=i64::from(i32::MAX)).contains(&core.view.clock_units)
         {
             core.view = View::default();
             warnings.push("Unavailable camera or selection ignored.".into());
         }
-        warnings.dedup();
+        let mut seen = std::collections::BTreeSet::new();
+        warnings.retain(|warning| seen.insert(warning.clone()));
         Ok(Self {
             core,
             snapshot,
@@ -530,13 +546,19 @@ fn read_manifest(header: &[u8], warnings: &mut Vec<String>) -> Result<Manifest<C
                 };
                 if !usable {
                     fields.remove(name);
-                    warnings.push(format!("Unsupported {name} skipped."));
+                    let label = match name {
+                        "receipt_v1" => "extra state check",
+                        "checkpoint_formats" => "seek point format",
+                        "formats" => "snapshot format",
+                        _ => name,
+                    };
+                    warnings.push(format!("Unsupported {label} skipped."));
                 }
             }
         }
         serde_json::from_value(v).map_err(bad)?
     };
-    if m.skipped_metadata || core.skipped_metadata {
+    if m.skipped_metadata || core.skipped_metadata || core.view.skipped_metadata {
         warnings.push("Unknown optional metadata skipped. New copies leave it out.".into());
     }
     Ok(Manifest {
