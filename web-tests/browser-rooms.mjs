@@ -108,9 +108,20 @@ async function agreed(players) {
     : games.length + " peers agreed on two checkpoints");
 }
 async function selectMods(page, files, reorder = false) {
+  // Keep Chromium's picker interception active from before the first
+  // gesture through Replace ZIP. A per-click waiter alone can race the
+  // browser enabling interception, especially on a busy runner.
+  let choosers = 0;
+  const countChooser = () => choosers++;
+  page.on("filechooser", countChooser);
   async function list(state) {
     await page.waitForFunction(value => document.body.dataset.glasnostMods === value, state);
     await frames(page);
+  }
+  async function pick(x, y, file) {
+    const [dialog] = await Promise.all([page.waitForEvent("filechooser"), page.mouse.click(x, y)]);
+    assert.equal(await dialog.element().getAttribute("id"), "glasnost-mod");
+    await dialog.setFiles(typeof file === "string" ? path.join(dist, "mods", file) : file);
   }
   await page.waitForFunction(() => document.body.dataset.glasnostMod === "base");
   await page.keyboard.press("ArrowUp");
@@ -118,18 +129,13 @@ async function selectMods(page, files, reorder = false) {
   await page.keyboard.press("Enter");
   await list("draft/0/0/0");
   for (const [i, file] of files.entries()) {
-    const chooser = page.waitForEvent("filechooser");
-    await page.mouse.click(215, 80);
-    const dialog = await chooser;
-    await dialog.setFiles(typeof file === "string" ? path.join(dist, "mods", file) : file);
+    await pick(215, 80, file);
     await list("draft/0/" + (i+1) + "/" + (i+1));
   }
   if (reorder) {
     // Replace the third ZIP before sharing. Only the new bytes in the
     // correct slot can give both peers the expected hash after the move.
-    const chooser = page.waitForEvent("filechooser");
-    await page.mouse.click(850, 390);
-    await (await chooser).setFiles(needle(57));
+    await pick(850, 390, needle(57));
     await frames(page);
     await list("draft/0/4/4");
     // Move Needle 57 below Needle 61. The result is checked in both games.
@@ -149,6 +155,8 @@ async function selectMods(page, files, reorder = false) {
   await page.mouse.click(820, 710);
   await list("closed/" + files.length);
   await page.waitForFunction(() => document.body.dataset.glasnostMod === "active");
+  page.off("filechooser", countChooser);
+  assert.equal(choosers, files.length + Number(reorder), "one picker per Add or Replace ZIP");
 }
 
 // Serve the whole room, including the game, through manual invites
