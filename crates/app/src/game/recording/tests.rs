@@ -541,6 +541,57 @@ fn production_in_progress_survives_restore_and_keeps_the_ai_in_sync() {
 }
 
 #[test]
+fn reconnect_points_require_the_same_orders_through_the_last_checkpoint() {
+    fn history(extra: bool) -> Game {
+        let mut game = opening();
+        for _ in 0..96 {
+            game.step();
+        }
+        assert!(game.issue(HouseId(0), Order::Cheer));
+        if extra {
+            assert!(game.issue(HouseId(0), Order::Cheer));
+        }
+        game.step();
+        game
+    }
+    let before = history(false);
+    let mut index = capture::Index::default();
+    let mut remember = || {
+        index.insert(capture::Snapshot::take(&before));
+        capture::Interrupted::take(&mut index, &before).unwrap()
+    };
+    let mut joined = capture::Index::default();
+    remember().restore(&mut joined, &opening());
+    assert!(joined.points().is_empty(), "older than the checkpoint");
+    remember().restore(&mut joined, &history(true));
+    assert!(joined.points().is_empty(), "extra order in an earlier tick");
+    let mut different = opening();
+    for _ in 0..97 {
+        different.step();
+    }
+    assert!(different.issue(HouseId(0), Order::Cheer));
+    remember().restore(&mut joined, &different);
+    assert!(
+        joined.points().is_empty(),
+        "same count but a different order tick"
+    );
+    let mut later = history(false);
+    assert!(later.issue(HouseId(0), Order::Cheer));
+    later.step();
+    joined.insert(capture::Snapshot::take(&later));
+    remember().restore(&mut joined, &later);
+    assert_eq!(
+        joined
+            .points()
+            .iter()
+            .map(|p| p.ticks_run)
+            .collect::<Vec<_>>(),
+        [97, 98]
+    );
+    assert!(index.points().is_empty());
+}
+
+#[test]
 fn a_long_journal_seeks_across_a_reload_with_room_for_only_a_few_points() {
     // Scale the byte budget to our small synthetic battlefield. Keep the
     // real checkpoints, journalling, disk format, restore and seek code.

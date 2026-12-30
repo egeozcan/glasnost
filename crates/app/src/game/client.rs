@@ -514,6 +514,8 @@ pub struct Client {
     share_host: Option<net::Intent>,
     /// One verified snapshot retained only for an interrupted relay game.
     rejoin_content: Option<Arc<net::Shared>>,
+    /// Local seek points for the same interrupted relay match.
+    rejoin_index: Option<super::capture::Interrupted>,
     /// The connection whose private map load may finish later.
     room_start: Option<std::sync::Weak<()>>,
     net_status: (String, bool),
@@ -689,6 +691,7 @@ impl Client {
             net: None,
             share_host: None,
             rejoin_content: None,
+            rejoin_index: None,
             room_start: None,
             net_status: (String::new(), false),
             net_loading: false,

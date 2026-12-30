@@ -652,6 +652,7 @@ impl Client {
     pub(super) fn keep_rejoin(&mut self, r: Option<Rejoin>) {
         if r.is_none() || self.settings.rejoin != r {
             self.rejoin_content = None;
+            self.rejoin_index = None;
         }
         if self.settings.rejoin != r {
             self.settings.rejoin = r;
@@ -978,6 +979,20 @@ impl Client {
         log::warn!("{text}");
         if self.settings.rejoin.is_some() {
             self.rejoin_content = self.net.as_ref().and_then(|n| n.sharing.active.clone());
+            // A retry can itself disconnect while a fresh map loads.
+            // Replace the retained points only after actual lockstep play.
+            if self
+                .net
+                .as_ref()
+                .is_some_and(|n| n.lockstep.is_some() && n.desynced.is_none())
+                && let Some(s) = &mut self.session
+                && s.network
+            {
+                self.rejoin_index = crate::game::capture::Interrupted::take(
+                    &mut s.play.capture.index,
+                    &s.play.game,
+                );
+            }
         }
         self.net_leave();
         self.close_session();
@@ -1560,6 +1575,9 @@ impl Client {
             bytes.len()
         );
         s.replace_game(game);
+        if let Some(history) = self.rejoin_index.take() {
+            history.restore(&mut s.play.capture.index, &s.play.game);
+        }
         net.evidence = Some(
             Evidence::resume(&self.build, &info, me, &s.play.game, ran)
                 .with_perturb(self.perturb)

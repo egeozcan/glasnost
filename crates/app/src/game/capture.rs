@@ -241,6 +241,54 @@ impl Index {
     }
 }
 
+/// Pause the local seek index across a relay interruption. The reconnect
+/// ticket stays in the normal settings store. Neither this cache nor the
+/// fingerprint is sent to another player or put in settings.
+pub(super) struct Interrupted {
+    index: Index,
+    prefix: [u8; 32],
+}
+
+impl Interrupted {
+    /// Bind the latest local point to its exact journal prefix. A valid
+    /// transfer can still be older, or contain different commands.
+    fn fingerprint(g: &Game, last: &Snapshot) -> Option<[u8; 32]> {
+        let r = g.replay();
+        if last.ticks_run > r.ticks || r.orders.get(last.orders).is_some_and(|o| o.0 < last.tick) {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(postcard::to_allocvec(&(r.version, &r.map, &r.rules_hash, &r.setup)).ok()?);
+        // Keep the temporary buffer small even for hours of commands.
+        for batch in r.orders.get(..last.orders)?.chunks(1024) {
+            hash.update(postcard::to_allocvec(batch).ok()?);
+        }
+        Some(hash.finalize().into())
+    }
+
+    pub(super) fn take(index: &mut Index, g: &Game) -> Option<Self> {
+        let prefix = Self::fingerprint(g, index.points.last()?)?;
+        Some(Self {
+            index: std::mem::take(index),
+            prefix,
+        })
+    }
+
+    pub(super) fn restore(self, index: &mut Index, g: &Game) {
+        if self
+            .index
+            .points
+            .last()
+            .and_then(|last| Self::fingerprint(g, last))
+            == Some(self.prefix)
+        {
+            for frame in self.index.points {
+                index.insert(frame);
+            }
+        }
+    }
+}
+
 /// A battlefield click the person made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Click {
