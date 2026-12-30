@@ -284,6 +284,8 @@ impl Client {
             }
             Hit::Help => {
                 v.pause();
+                self.held = [false; 4];
+                self.cancel_game_gesture();
                 self.files.set(Some(Page::Help));
                 return;
             }

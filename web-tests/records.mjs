@@ -256,6 +256,13 @@ try {
   await wait("files");
   const after = await download("Save","gsave");
   assert.equal(after.core.hash,save.core.hash);
+  // A temporary package belongs to the current game. Its exact bytes
+  // are available to another load without a second import.
+  assert(!after.parts.some(p=>p.kind === "zip"));
+  await read(after.file);
+  assert(!(await info()).buttons.Locate);
+  await shot("reuse");
+  await button("Back");
   await read(replay.file);
   await button("Watch");
   await wait("replace");
@@ -290,11 +297,16 @@ try {
   await wait("paused",{ tick:mid+1 });
   await key("a");
   await wait("paused",{ tick:mid });
+  await page.keyboard.down("ArrowRight");
   await key("h");
   await wait("help");
+  await page.keyboard.up("ArrowRight");
   await shot("help");
   await key("Escape");
   await wait("paused");
+  const stopped = await page.evaluate(() => document.body.dataset.glasnostView);
+  for (let i=0;i<4;i++) await frames();
+  assert.equal(await page.evaluate(() => document.body.dataset.glasnostView), stopped);
   await key("PageUp");
   await wait("paused",{ tick:0 });
   await openingControls();

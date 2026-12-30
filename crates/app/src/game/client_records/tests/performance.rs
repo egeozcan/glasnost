@@ -96,7 +96,7 @@ fn jump(c: &mut Client, target: i32) -> i32 {
     let v = c.files.viewer.as_mut().unwrap();
     let s = c.session.as_mut().unwrap();
     v.seek_to(&s.play.game, target).unwrap();
-    let n = target - v.seek.as_ref().unwrap().start;
+    let n = target - v.seek.as_ref().unwrap().progress().0;
     while v.seek.is_some() {
         v.update(s, 0).unwrap();
     }

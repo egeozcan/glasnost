@@ -117,11 +117,27 @@ impl Seek {
     }
 }
 
+/// One restore per input/update cycle keeps even a run of unreadable
+/// checkpoints cancellable. The snapshots share their backing buffers.
+pub(in crate::game) enum Jump {
+    Restore { target: i32, points: Vec<Snapshot> },
+    Run(Box<Seek>),
+}
+
+impl Jump {
+    pub fn progress(&self) -> (i32, i32) {
+        match self {
+            Self::Restore { target, .. } => (0, *target),
+            Self::Run(s) => (s.game.replay().ticks, s.target),
+        }
+    }
+}
+
 pub(in crate::game) struct Playback {
     pub file: MatchFile,
     opening: Snapshot,
     hot: VecDeque<Snapshot>,
-    pub seek: Option<Box<Seek>>,
+    pub seek: Option<Jump>,
     pub playing: bool,
     pub rate: usize,
     pub dirty: bool,
@@ -253,20 +269,27 @@ impl Playback {
         {
             points.push(Snapshot::take(current));
         }
-        points.sort_by_key(|p| std::cmp::Reverse(p.ticks_run));
-        // A series of unreadable frames must not monopolize an input
-        // event. The opening is trusted local state, always available.
-        for (i, point) in points.into_iter().enumerate() {
-            if i >= 2 && point.ticks_run != 0 {
-                continue;
-            }
-            if let Some(game) = point.restore(current, replay) {
-                self.seek = Some(Box::new(Seek::new(game, target)));
-                return Ok(());
-            }
+        points.sort_by_key(|p| p.ticks_run);
+        self.seek = Some(Jump::Restore { target, points });
+        self.restore_point(current)
+    }
+
+    pub(super) fn restore_point(&mut self, current: &Game) -> Result<(), String> {
+        let Some(Jump::Restore { target, points }) = &mut self.seek else {
+            return Ok(());
+        };
+        let point = points.pop().expect("the opening is always a candidate");
+        if let Some(game) = point.restore(current, &self.file.core.journal) {
+            self.seek = Some(Jump::Run(Box::new(Seek::new(game, *target))));
+        } else if points.is_empty() {
+            self.seek = None;
+            return Err("Could not restore the opening match. Reopen this replay.".into());
+        } else {
+            self.file.index.discard(point.ticks_run);
+            self.hot.retain(|p| p.ticks_run != point.ticks_run);
             self.message = "Skipped an unreadable checkpoint".into();
         }
-        Err("Could not restore the opening match. Reopen this replay.".into())
+        Ok(())
     }
 
     fn at_end(&mut self, game: &Game) {
@@ -276,6 +299,11 @@ impl Playback {
         self.message = match origin {
             Origin::Exact => "End of replay   /   State verified",
             Origin::Recovered => "End of replay   /   Recovered copy",
+            Origin::Unverified
+                if self.file.core.hash.is_empty() && self.file.core.receipt_v1.is_none() =>
+            {
+                "Unverified   /   No original state hash"
+            }
             Origin::Unverified => "Unverified ending   /   Try the original build",
         }
         .into();
@@ -331,9 +359,12 @@ impl Playback {
     /// Seeking leaves the old game visible. No audio or radar-history
     /// catchup is requested on a discontinuity.
     pub fn update(&mut self, s: &mut Session, now: i64) -> Result<bool, String> {
-        if let Some(seek) = &mut self.seek {
+        if matches!(self.seek, Some(Jump::Restore { .. })) {
+            self.restore_point(&s.play.game)?;
+            return Ok(false);
+        }
+        if let Some(Jump::Run(mut seek)) = self.seek.take() {
             if seek.advance(&self.file.core.journal)? {
-                let seek = self.seek.take().unwrap();
                 for point in seek.index.points() {
                     self.file.index.insert(point.clone());
                 }
@@ -347,6 +378,8 @@ impl Playback {
                 if s.play.game.replay().ticks == self.end() {
                     self.at_end(&s.play.game);
                 }
+            } else {
+                self.seek = Some(Jump::Run(seek));
             }
             return Ok(false);
         }

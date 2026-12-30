@@ -167,6 +167,13 @@ impl Files {
     }
 
     fn fail(&mut self, message: impl Into<String>) {
+        // Put a failed opening back beside its repair controls. Failure
+        // to write a Save first backup stays on the replacement prompt.
+        if self.writing.is_none()
+            && matches!(self.page, Some(Page::Replace(_) | Page::SavedFirst(_)))
+        {
+            self.set(Some(Page::Review));
+        }
         self.note(mod_package::diagnostic(&message.into()));
         self.error = true;
         self.staged = None;
@@ -308,6 +315,7 @@ impl Client {
 
     pub(super) fn annotation_warning(&mut self) -> bool {
         if self.files.viewer.as_ref().is_some_and(|v| v.dirty) {
+            self.held = [false; 4];
             self.files.set(Some(Page::Leave));
             return true;
         }
@@ -417,7 +425,6 @@ impl Client {
             return false;
         }
         self.files.ticket = None;
-        self.files.writing = None;
         self.busy = false;
         self.files
             .fail("The file could not be opened. The current game is unchanged.");
@@ -430,10 +437,7 @@ impl Client {
         }
         self.busy = false;
         match done.result {
-            Err(why) => {
-                self.files.writing = None;
-                self.files.fail(why);
-            }
+            Err(why) => self.files.fail(why),
             Ok(Finished::Read(mut file, legacy_map)) => {
                 if file.core.origin == Origin::Unverified
                     && file.core.map.label == file.core.map.hash
@@ -444,7 +448,12 @@ impl Client {
                     map.label.clone_from(&i.maps[row].1.label);
                     map.starts = i.maps[row].1.starts;
                 }
-                let deps = Dependencies::new(&file, &self.library);
+                let active = self
+                    .files
+                    .active
+                    .as_ref()
+                    .and_then(|i| i.package.as_deref());
+                let deps = Dependencies::new(&file, &self.library, active);
                 self.files.review = Some(Review {
                     file,
                     deps,

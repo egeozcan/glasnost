@@ -246,6 +246,12 @@ fn round_trip(pack: bool) {
     assert!(s.play.watching());
     assert_eq!(s.play.game.replay().ticks, 0);
     opening_controls(&mut c);
+    c.key(Key::Right, true);
+    assert!(c.held.contains(&true));
+    key(&mut c, Key::Char('h'));
+    c.key(Key::Right, false);
+    key(&mut c, Key::Escape);
+    assert!(!c.held.contains(&true), "Help swallowed the arrow release");
     hit(&mut c, Hit::Timeline);
     let mid = c.session.as_ref().unwrap().play.game.replay().ticks;
     assert!((1..ticks).contains(&mid));
@@ -390,6 +396,17 @@ fn watch_and_deathmatch_keep_their_roles_on_load_and_are_read_only_in_replays() 
                 session.step();
             }
             let hash = session.play.game.state_hash();
+            if watch {
+                let unit = session
+                    .play
+                    .world()
+                    .objects
+                    .values()
+                    .find(|o| o.owner.is_some() && o.on_map)
+                    .expect("starting unit");
+                session.play.selection = vec![unit.id];
+            }
+            let selected = session.play.selection.clone();
             panel(&mut c);
             let data = export(&mut c, Hit::Save);
             read(&mut c, data.clone());
@@ -397,6 +414,7 @@ fn watch_and_deathmatch_keep_their_roles_on_load_and_are_read_only_in_replays() 
             hit(&mut c, Hit::Continue);
             let session = c.session.as_ref().unwrap();
             assert!(session.paused);
+            assert_eq!(session.play.selection, selected);
             assert_eq!(session.play.watching(), watch);
             assert_eq!(session.play.game.state_hash(), hash);
             panel(&mut c);
@@ -423,7 +441,7 @@ fn watch_and_deathmatch_keep_their_roles_on_load_and_are_read_only_in_replays() 
                     .as_ref()
                     .unwrap()
                     .message
-                    .contains("verified")
+                    .contains("State verified")
             );
         }
     });
@@ -470,7 +488,7 @@ fn results_export_reaches_the_final_score_and_stays_in_the_viewer() {
         assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
         let viewer = c.files.viewer.as_ref().unwrap();
         assert!(
-            !viewer.playing && viewer.message.contains("verified"),
+            !viewer.playing && viewer.message.contains("State verified"),
             "{}",
             viewer.message
         );
@@ -646,6 +664,19 @@ fn repair_a_missing_map_and_changed_script_with_explicit_consent() {
         assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
         assert!(c.active_mod().is_none());
 
+        // A temporary package is already in use, even though this
+        // profile has no library entries. A new reference can reuse it
+        // with consent while replacing the game.
+        panel(&mut c);
+        let temp_reference = export(&mut c, Hit::Save);
+        read(&mut c, temp_reference.clone());
+        assert!(c.files.review.as_ref().unwrap().deps.exact());
+        assert!(c.frame().0.texts().join(" ").contains("In use"));
+        hit(&mut c, Hit::Load);
+        hit(&mut c, Hit::Continue);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+        assert!(c.library.entries.is_empty() && c.active_mod().is_none());
+
         // Repacking without changing any input may be used explicitly.
         let mut c = player(false);
         panel(&mut c);
@@ -659,6 +690,23 @@ fn repair_a_missing_map_and_changed_script_with_explicit_consent() {
         hit(&mut c, Hit::Include);
         let again = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
         assert_eq!(again.zips[0].as_ref(), Some(&newer));
+
+        // Trying a file over an existing game must leave the fix for
+        // missing inputs next to the error, and retain the old match.
+        let mut c = player(false);
+        start(&mut c, 51);
+        panel(&mut c);
+        let kept = c.session.as_ref().unwrap().play.game.state_hash();
+        read(&mut c, temp_reference);
+        hit(&mut c, Hit::Load);
+        hit(&mut c, Hit::Continue);
+        assert!(c.files.page == Some(Page::Review));
+        assert!(c.files.error && c.files.note.contains("Missing map"));
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), kept);
+        locate(&mut c, Hit::Locate, zip);
+        hit(&mut c, Hit::Load);
+        hit(&mut c, Hit::Continue);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
 
         // Embedded mod maps work without installing anything in the menu.
         let mut c = player(false);
@@ -799,7 +847,8 @@ fn coalesce_touch_drags_and_cancel_a_seek_with_the_original_frame_visible() {
                 .seek
                 .as_ref()
                 .unwrap()
-                .target,
+                .progress()
+                .1,
             540
         );
         key(&mut c, Key::Escape);
@@ -807,5 +856,68 @@ fn coalesce_touch_drags_and_cancel_a_seek_with_the_original_frame_visible() {
         assert!(c.files.viewer.as_ref().unwrap().seek.is_none());
         assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), start);
         assert!(c.frame().0.texts().join(" ").contains("cancelled"));
+    });
+}
+
+#[test]
+fn legacy_lua_uses_a_matching_local_strategy_only_when_needed() {
+    use glasnost_ai::lua::{ID, Program};
+    on_stack(|| {
+        let custom = Program::compile("memory.calls = (memory.calls or 0) + 1").unwrap();
+        for supplied in [false, true] {
+            let mut source = player(false);
+            source.lua_ai = supplied.then(|| custom.clone());
+            source.menu_press(MenuHit::Skirmish);
+            source.update(0);
+            source.shell.setup.as_mut().unwrap().slots[1].ai.script = ID;
+            source.setup_press(SetupHit::Start_);
+            settle(&mut source);
+            let session = source.session.as_mut().unwrap();
+            for _ in 0..101 {
+                session.step();
+            }
+            let game = &session.play.game;
+            let bytes = game.replay().to_bytes();
+            let wanted = game.state_hash();
+            drop(source);
+
+            let mut c = player(false);
+            panel(&mut c);
+            read(&mut c, bytes.into());
+            if supplied {
+                hit(&mut c, Hit::Watch);
+                assert!(
+                    c.files.error && c.files.note.contains("--lua-ai"),
+                    "{}",
+                    c.files.note
+                );
+                assert!(c.session.is_none());
+            }
+            // A custom --lua-ai must not override a match played by
+            // the bundled strategy, even with a Lua seat on the map.
+            c.lua_ai = Some(custom.clone());
+            hit(&mut c, Hit::Watch);
+            assert!(c.files.viewer.is_some(), "{}", c.files.note);
+            key(&mut c, Key::PageDown);
+            settle(&mut c);
+            assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), wanted);
+            panel(&mut c);
+            let copy = export(&mut c, Hit::Export);
+            let viewer = c.files.viewer.as_deref().unwrap();
+            assert!(viewer.message.contains("No original state hash"));
+            let core = MatchFile::decode(copy.clone()).unwrap().core;
+            assert_eq!(core.origin, Origin::Unverified);
+            assert_eq!(core.loose_ai, supplied);
+            drop(c);
+            let mut c = player(false);
+            c.lua_ai = Some(custom.clone());
+            panel(&mut c);
+            read(&mut c, copy);
+            hit(&mut c, Hit::Watch);
+            assert!(c.files.viewer.is_some(), "{}", c.files.note);
+            key(&mut c, Key::PageDown);
+            settle(&mut c);
+            assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), wanted);
+        }
     });
 }

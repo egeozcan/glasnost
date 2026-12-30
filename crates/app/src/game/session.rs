@@ -1473,10 +1473,7 @@ impl Session {
             .iter()
             .copied()
             .map(ObjectId)
-            .filter(|&id| {
-                w.obj(id)
-                    .is_some_and(|o| o.on_map && o.health > 0 && o.owner == self.play.local)
-            })
+            .filter(|&id| targeting::selectable_by(w, id, self.play.eye(id)))
             .collect();
         for &(id, group, by) in &view.groups {
             if usize::from(group) < GROUPS

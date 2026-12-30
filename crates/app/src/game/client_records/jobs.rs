@@ -97,7 +97,7 @@ impl Open {
             } else {
                 RuleFiles::default()
             },
-            strategy: if c.loose_ai {
+            strategy: if c.loose_ai || c.legacy_lua() {
                 client.lua_ai.clone()
             } else {
                 None
@@ -214,14 +214,23 @@ impl Open {
                 session.play.capture.refresh_start(&session.play.game);
             }
         } else {
-            Client::bind_local_scripts(&mut session, package, self.strategy.as_ref())
+            // A legacy Lua seat may already match the built-in strategy.
+            // Only try the explicitly supplied program if it does not.
+            // Gameplay script identities can follow the Lua identifier.
+            let builtin = core.legacy_lua()
+                && core
+                    .journal
+                    .rules_hash
+                    .starts_with(&session.play.game.replay().rules_hash);
+            let strategy = self.strategy.as_ref().filter(|_| !builtin);
+            Client::bind_local_scripts(&mut session, package, strategy)
                 .map_err(|why| why.to_string())?;
+            inputs.loose_ai = strategy.is_some() && package.is_none_or(|p| p.ai.is_none());
         }
         core.check_start(&session.play.game)?;
         // An explicitly picked ZIP can provide an identical copy of
         // previously loose inputs. Keep the actual source for re-export.
         inputs.loose_rules = package.is_none() && !rules.is_empty();
-        inputs.loose_ai &= package.is_none_or(|p| p.ai.is_none());
         if self.opening == OpenAs::Load && core.journal.setup.skirmish.network {
             return Err("Host this multiplayer save or watch it as a replay.".into());
         }

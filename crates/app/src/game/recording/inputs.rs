@@ -50,6 +50,7 @@ impl Inputs {
 #[derive(Clone)]
 pub(in crate::game) enum Source {
     Library(Arc<ModPackage>),
+    InUse(Arc<ModPackage>),
     Included,
     Located(Arc<ModPackage>),
     Changed(Arc<ModPackage>),
@@ -71,7 +72,7 @@ pub(in crate::game) struct Dependencies {
 }
 
 impl Dependencies {
-    pub fn new(file: &MatchFile, library: &ModLibrary) -> Self {
+    pub fn new(file: &MatchFile, library: &ModLibrary, active: Option<&ModSet>) -> Self {
         let local = |name: &str| {
             library
                 .entries
@@ -90,6 +91,12 @@ impl Dependencies {
                     && p.info() == *m
                 {
                     Source::Library(p.clone())
+                } else if let Some(p) =
+                    active.and_then(|set| set.packages.iter().find(|p| p.info() == *m))
+                {
+                    // A previous file or a manual repair may have supplied
+                    // this exact package for the still-open game only.
+                    Source::InUse(p.clone())
                 } else if file.zips[i].is_some() {
                     Source::Included
                 } else if let Some(p) = found {
@@ -163,7 +170,7 @@ impl Dependencies {
             work.check()?;
             match source {
                 Source::Missing => continue,
-                Source::Library(p) | Source::Changed(p) | Source::Located(p) => {
+                Source::Library(p) | Source::InUse(p) | Source::Changed(p) | Source::Located(p) => {
                     library.add(p.clone())?
                 }
                 Source::Included => {

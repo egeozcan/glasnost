@@ -27,6 +27,7 @@ Read the list and the Lua notices before continuing. Opening a match uses a temp
 | What the review shows | What to do |
 | --- | --- |
 | **Local** | The exact ZIP is already in your library. It can be disabled or in another position. |
+| **In use** | Your open game already has this exact ZIP. A new load can reuse it without installing it. |
 | **Included** | The ZIP is in the file. Only allow scripts from sources you trust. |
 | **Missing** or **Changed** | Use **Locate ZIP** for each missing item. A wrong pick leaves the previously matched items in place. |
 | The original ZIP is unavailable | **Try load**, **Try replay** or **Try host** with the files shown. A repack or cosmetic change may work if the actual map, simulation rules and programs still agree. |
@@ -63,7 +64,7 @@ The viewer stays on the final frame. **Again** plays from the opening. Use **Mor
 - If the snapshot is missing, damaged or from an older layout, the client tries to rebuild from the initial setup and ordered inputs. This takes longer. You can cancel it. A matching full game hash allows exact continuation.
 - A different binary layout can change the full hash. A match on the portable checks alone offers a **recovered local copy**. Some details, including hidden AI memory, cannot be confirmed. Re-saving keeps that distinction. Only an exact multiplayer save can start a room. Everyone in the new room must use the same current build.
 - When the state cannot be verified, try **Watch replay** or use the originating build. Playback can end early if simulation behavior has changed. Unknown required features or incompatible rules and scripts need a compatible reader or the original inputs.
-- The previous headless `.replay` format (228) works for compatible setups on a resolvable installed map. Check the map name before continuing. An old `install map N` points into the complete original listing, including maps hidden in the skirmish picker. These recordings lack a final state hash and remain unverified on re-export. Synthetic tool scenarios still need the headless tools.
+- The previous headless `.replay` format (228) works for compatible setups on a resolvable installed map. Check the map name before continuing. An old `install map N` points into the complete original listing, including maps hidden in the skirmish picker. These recordings lack a final state hash and remain unverified on re-export. For a custom Lua tournament opponent, supply its original `--lua-ai` on desktop or add a mod with the matching program. The viewer checks the built-in strategy first. Synthetic tool scenarios still need the headless tools.
 - Diagnostic reports (`.gpath` and `.gdsync`) and other games' files have their own formats. This is the first player-facing Glasnost match file format.
 
 ## Maintenance notes

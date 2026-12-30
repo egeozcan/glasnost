@@ -180,7 +180,7 @@ impl Client {
                         if f.include {
                             p.note("Includes complete ZIPs, including scripts and unused files. Share only with permission.",colour::ACCENT);
                         } else {
-                            p.line("References only. Other players will need their own copies of these ZIPs.");
+                            p.line("References only. You will need these ZIPs to reopen the file after leaving.");
                         }
                     } else {
                         p.note("No active mod ZIPs.", colour::DIM);
@@ -281,6 +281,7 @@ impl Client {
                     let name = match source {
                         Source::Included => "Included",
                         Source::Library(_) => "Local",
+                        Source::InUse(_) => "In use",
                         Source::Located(_) => "Located",
                         Source::Missing => "Missing",
                         Source::Changed(_) => "Changed",
@@ -309,6 +310,9 @@ impl Client {
                     p.note("No mod ZIPs required.", colour::GOOD);
                 }
                 loose(&mut p, c.loose_rules, c.loose_ai);
+                if c.legacy_lua() && !c.loose_ai {
+                    p.note("Lua strategy. For a custom opponent, supply its mod or start with the original --lua-ai.", colour::ACCENT);
+                }
                 if save && !net && c.origin != Origin::Unverified {
                     p.button(Hit::Load, if trial { "Try load" } else { "Load game" });
                 }
@@ -405,7 +409,7 @@ impl Client {
                 playing: v.playing,
                 expanded: f.expanded,
                 preview: f.preview,
-                seeking: v.seek.as_ref().map(|q| (q.game.replay().ticks, q.target)),
+                seeking: v.seek.as_ref().map(|q| q.progress()),
                 bookmarks: &v.file.core.bookmarks,
                 message: &v.message,
             }

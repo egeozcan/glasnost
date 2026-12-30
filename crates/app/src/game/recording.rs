@@ -112,6 +112,15 @@ pub(super) fn period_ms(setup: &glasnost_sim::world::GameSetup) -> i64 {
 }
 
 impl Core {
+    /// Headless recordings identify the program and map preview, but
+    /// don't say if the Lua strategy was bundled or supplied by the user.
+    pub fn legacy_lua(&self) -> bool {
+        self.formats.is_none()
+            && self.origin == Origin::Unverified
+            && !self.journal.setup.skirmish.network
+            && self.journal.rules_hash.contains(":lua:")
+    }
+
     pub fn current_layout(&self) -> bool {
         self.formats == Some((FORMAT_VERSION, GAME_FORMAT_VERSION))
     }
@@ -134,7 +143,11 @@ impl Core {
                 } else {
                     ""
                 },
-                if self.loose_ai { " and --lua-ai" } else { "" }
+                if self.loose_ai || self.legacy_lua() {
+                    " and --lua-ai"
+                } else {
+                    ""
+                }
             ));
         }
         Ok(())

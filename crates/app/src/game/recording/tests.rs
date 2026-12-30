@@ -2,6 +2,13 @@ use super::*;
 use glasnost_ai::fixture;
 use glasnost_sim::{orders::Order, world::HouseId};
 
+fn selected_point(v: &mut Playback) -> Box<Seek> {
+    let Some(playback::Jump::Run(seek)) = v.seek.take() else {
+        panic!("no checkpoint restored");
+    };
+    seek
+}
+
 fn opening() -> Game {
     let mut setup = fixture::setup(5);
     setup.houses[0].ai = false;
@@ -71,13 +78,13 @@ fn save_restores_a_pending_order_and_replays_both_sides_of_the_boundary() {
     let mut start = opening();
     let mut player = Playback::new(file, &mut start).unwrap();
     player.seek_to(&start, player.end()).unwrap();
-    let mut seek = player.seek.take().unwrap();
+    let mut seek = selected_point(&mut player);
     assert_eq!(seek.start, saved);
     while !seek.advance(&player.file.core.journal).unwrap() {}
     assert_eq!(seek.game.save(), loaded.save());
     assert_eq!(player.file.core.verify(&seek.game), Origin::Exact);
     player.seek_to(&seek.game, saved).unwrap();
-    let mut back = player.seek.take().unwrap();
+    let mut back = selected_point(&mut player);
     while !back.advance(&player.file.core.journal).unwrap() {}
     assert_eq!(back.game.replay().ticks, saved);
     assert!(back.game.replay().orders.is_empty());
@@ -234,17 +241,26 @@ fn repair_in_file_order_without_enabling_or_installing_mods_globally() {
         (&included, &local),
         (&references, &local),
     ] {
-        let d = Dependencies::new(file, library);
+        let d = Dependencies::new(file, library, None);
         assert!(d.exact());
         assert_eq!(using(&d, file, false).unwrap(), inputs.mods());
     }
+    let in_use = Dependencies::new(&references, &empty, inputs.package.as_deref());
+    assert!(in_use.exact());
+    assert_eq!(using(&in_use, &references, false).unwrap(), inputs.mods());
+    let other = ModLibrary::single(package("East", b"unrelated"))
+        .resolve()
+        .unwrap();
+    let mismatch = Dependencies::new(&references, &empty, other.as_deref());
+    assert!(!mismatch.exact());
+    assert!(using(&mismatch, &references, true).unwrap().is_empty());
     assert!(!local.entries[0].enabled);
     assert_eq!(local.entries[0].package.name(), "West");
     let mut bad = f.encode(true, false).unwrap();
     *bad.last_mut().unwrap() ^= 1;
     let damaged = MatchFile::decode(bad.into()).unwrap();
-    assert!(Dependencies::new(&damaged, &local).exact());
-    let mut d = Dependencies::new(&damaged, &empty);
+    assert!(Dependencies::new(&damaged, &local, None).exact());
+    let mut d = Dependencies::new(&damaged, &empty, None);
     assert!(!d.exact());
     assert!(using(&d, &damaged, false).is_err());
     assert!(d.accept(&damaged, package("Wrong", b""), false).is_err());
@@ -313,9 +329,9 @@ fn bad_frame_falls_back_to_an_earlier_point_and_seeks_are_cancellable() {
     let mut ring = capture::Ring::new(&g);
     for _ in 0..420 {
         g.step();
-        if matches!(g.replay().ticks, 80 | 240) {
+        if matches!(g.replay().ticks, 80 | 240 | 270 | 300) {
             let mut point = capture::Snapshot::take(&g);
-            if point.ticks_run == 240 {
+            if point.ticks_run >= 240 {
                 // Checksummed bytes with an incompatible internal layout.
                 point.bytes = Bytes::from_static(b"obsolete");
             }
@@ -327,18 +343,29 @@ fn bad_frame_falls_back_to_an_earlier_point_and_seeks_are_cancellable() {
     let before = start.state_hash();
     let mut v = Playback::new(file, &mut start).unwrap();
     v.seek_to(&start, 410).unwrap();
-    let s = v.seek.as_mut().unwrap();
+    // Three bad frames each cost one attempt. Retargeting can still
+    // interrupt the search, and later jumps never try bad frames again.
+    assert_eq!(v.file.index.points().len(), 3);
+    v.seek_to(&start, 0).unwrap();
+    assert!(v.seek.is_none());
+    v.seek_to(&start, 410).unwrap();
+    assert_eq!(v.file.index.points().len(), 2);
+    v.restore_point(&start).unwrap();
+    assert_eq!(v.file.index.points().len(), 1);
+    v.restore_point(&start).unwrap();
+    let mut s = selected_point(&mut v);
     assert_eq!(s.start, 80);
     assert!(v.message.contains("unreadable"));
     assert!(!s.advance(&v.file.core.journal).unwrap());
     assert!(s.game.replay().ticks <= 80 + 128);
     v.seek_to(&start, 25).unwrap();
-    assert_eq!(v.seek.as_ref().unwrap().target, 25);
+    assert_eq!(v.seek.as_ref().unwrap().progress().1, 25);
     v.seek_to(&start, 0).unwrap();
     assert!(v.seek.is_none());
     assert_eq!(start.state_hash(), before);
     v.seek_to(&start, v.end()).unwrap();
-    let mut s = v.seek.take().unwrap();
+    let mut s = selected_point(&mut v);
+    assert_eq!(s.start, 80);
     while !s.advance(&v.file.core.journal).unwrap() {}
     assert_eq!(g.save(), s.game.save());
 }

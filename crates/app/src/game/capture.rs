@@ -197,6 +197,14 @@ impl Index {
         &self.points
     }
 
+    /// An incompatible point is optional. Drop it permanently so later
+    /// jumps and exports use only the remaining, potentially valid points.
+    pub(super) fn discard(&mut self, tick: i32) {
+        if let Ok(i) = self.points.binary_search_by_key(&tick, |p| p.ticks_run) {
+            self.bytes -= self.points.remove(i).bytes.len();
+        }
+    }
+
     pub(super) fn insert(&mut self, frame: Snapshot) {
         if frame.ticks_run <= 0 || frame.bytes.len() > Self::BYTES {
             return;
