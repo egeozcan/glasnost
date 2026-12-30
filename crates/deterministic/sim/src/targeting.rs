@@ -511,7 +511,8 @@ fn rally_cell(w: &World, id: ObjectId, centre: CellXY) -> Option<CellXY> {
         (L::Foot, MovementZone::Normal)
     };
     // spec: S-0212 table T5 (rally point: the reach region of the building's own cell for that zone)
-    let reach = regions::reach_in(w, w.obj(id)?.pos.cell(), zone);
+    let at = w.obj(id)?.pos.cell();
+    let reach = regions::reach_in(w, at, zone);
     // spec: S-0212 table T5 (rally point: in deck mode when the centre is a bridge cell)
     let deck = w.cells.idx(centre).is_some_and(|i| w.cells.deck[i]);
     // spec: S-0212 table T5 (rally point: no height condition, no further test, no reference cell)
@@ -529,6 +530,11 @@ fn rally_cell(w: &World, id: ObjectId, centre: CellXY) -> Option<CellXY> {
             no_overlay: false,
         }),
     )
+    // spec: S-0213 claim 20 (only a redeployable yard falls back to its own cell)
+    .or_else(|| {
+        (b.raw.construction_yard == Some(true) && crate::econ::deploy::yard_redeploy_allowed(w, id))
+            .then_some(at)
+    })
 }
 
 /// Factory-marked (S-0214 Terms): any imported factory category other than
@@ -579,14 +585,12 @@ pub fn movable(w: &World, house: HouseId, id: ObjectId) -> bool {
                 && !phasing_in(w, id)
                 && !crate::parasite::held(w, id)
         }
-        // spec: S-0214 Terms (a building: rally-capable or undeploys into a vehicle; a construction yard also needs the lobby option, which our setup lacks)
+        // spec: S-0214 Terms (movable), S-0415 Terms (redeploy setting)
         Some(Kind::Building) => {
-            let b = building(w, id);
-            let yard = b.is_some_and(|b| b.raw.construction_yard.unwrap_or(false));
-            // spec: S-0214 Terms (a building is movable when it is not paralysed and either …)
-            // spec: S-0214 Terms (its type undeploys into a vehicle) and S-0415 Import mapping (a name that matches no vehicle type does not) (#417)
-            let packs = undeploy_vehicle(w, id).is_some();
-            !disabled(w, id) && (rally_capable(w, id) || (packs && !yard))
+            let yard = building(w, id).is_some_and(|b| b.raw.construction_yard == Some(true));
+            !disabled(w, id)
+                && (!yard || crate::econ::deploy::yard_redeploy_allowed(w, id))
+                && (rally_capable(w, id) || undeploy_vehicle(w, id).is_some())
         }
         _ => false,
     }
@@ -1941,14 +1945,13 @@ fn generic_cell(w: &World, house: HouseId, actor: ObjectId, c: CellXY, mods: Mod
         let out = match kind(w, actor) {
             Some(Kind::Infantry) => occupancy::infantry_outcome(w, actor, c, reference),
             Some(Kind::Aircraft) => Outcome::Clear,
-            // spec: S-0214 row GC9 (a building that packs into a resource
-            // gatherer can move regardless of the building's entry outcome)
-            Some(Kind::Building)
-                if undeploy_vehicle(w, actor)
-                    .is_some_and(|u| u.raw.econ.resource_gatherer == Some(true)) =>
-            {
-                return Action::Move;
-            }
+            // spec: S-0214 row GC9 (a resource gatherer bypasses entry),
+            // S-0213 scenario O15 (a yard can move to open ground).
+            Some(Kind::Building) => match undeploy_vehicle(w, actor) {
+                Some(u) if u.raw.econ.resource_gatherer == Some(true) => return Action::Move,
+                Some(u) => occupancy::packing_outcome(w, actor, u, c, reference),
+                None => Outcome::Blocked,
+            },
             _ => occupancy::vehicle_outcome(w, actor, c, reference),
         };
         // spec: S-0214 table GC row GC9 (entry outcome clear or cloaked blocker)
@@ -2598,7 +2601,7 @@ pub fn orders(
         // spec: S-0214 table M part 3, S-0213 claims 12 and 20 (b): pack
         // after setting the destination, even if the search found no cell.
         (Action::Move | Action::Harvest, ClickOn::Cell(_))
-            if crate::econ::deploy::packs_up(w, id) && movable(w, house, id) =>
+            if undeploy_vehicle(w, id).is_some() && movable(w, house, id) =>
         {
             Some(Order::Sell { actor: id })
         }

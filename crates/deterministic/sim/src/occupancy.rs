@@ -682,6 +682,23 @@ pub fn vehicle_outcome(w: &World, mover: ObjectId, c: CellXY, reference: i32) ->
     })
 }
 
+/// Cursor query for a building that packs up (S-0214 GC9, S-0213 O15).
+/// S-0209 leaves a building's own entry outcome open (Q-3492). Use the
+/// vehicle's terrain restrictions with the building still on the map.
+pub(crate) fn packing_outcome(
+    w: &World,
+    building: ObjectId,
+    vehicle: &UnitRules,
+    c: CellXY,
+    reference: i32,
+) -> Outcome {
+    let Some(mut mover) = Mover::of(w, building) else {
+        return Outcome::Blocked;
+    };
+    mover.unit = Some(vehicle);
+    vehicle_outcome_of(w, &mover, c, reference)
+}
+
 /// [`vehicle_outcome`] for a mover read once.
 pub fn vehicle_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32) -> Outcome {
     let (mover, m) = (mv.id, mv.o);

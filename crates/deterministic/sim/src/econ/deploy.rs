@@ -88,6 +88,17 @@ fn mind_controlled(w: &World, id: ObjectId) -> bool {
     crate::mind::mind_controlled(w, id)
 }
 
+/// The restrictions on a construction yard before the click supplies
+/// its guard spot (S-0214 Terms, S-0213 claims 12 and 20).
+pub(crate) fn yard_redeploy_allowed(w: &World, id: ObjectId) -> bool {
+    // spec: S-0213 claim 12 (a player house, redeploy enabled, no mind control)
+    w.obj(id)
+        .and_then(|o| o.owner)
+        .is_some_and(|h| super::placement::player_house(w, h))
+        && redeploys(w)
+        && !mind_controlled(w, id)
+}
+
 /// Whether a sell order makes building `id` pack up (S-0213 claim 12,
 /// S-0415 claim 9).
 pub fn packs_up(w: &World, id: ObjectId) -> bool {
@@ -103,12 +114,8 @@ pub fn packs_up(w: &World, id: ObjectId) -> bool {
         // spec: S-0213 claim 12 (a building whose type undeploys into a vehicle packs up)
         return true;
     }
-    // spec: S-0213 claim 12 (a construction yard: a human-controlled house, the redeploy setting, not mind-controlled, a guard spot)
-    o.owner
-        .is_some_and(|h| super::placement::player_house(w, h))
-        && redeploys(w)
-        && !mind_controlled(w, id)
-        && o.guard_spot.is_some()
+    // spec: S-0213 claim 12 (a yard needs a guard spot when the sell order is applied)
+    yard_redeploy_allowed(w, id) && o.guard_spot.is_some()
 }
 
 /// Deploy readiness of a vehicle that deploys into a building (S-0214

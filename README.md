@@ -154,6 +154,8 @@ For the [free pack](docs/free-pack.md), choose **[Raptor](docs/dev/ai-scripts.md
 | Wheel over the sidebar | Scroll the build icons |
 | Left click on the radar | Jump the view there |
 
+**Moving your base.** Select the MCV and click open ground to drive there. Click the selected MCV again or press **D** to deploy it. With **Redeploy** enabled, select the finished construction yard and click open ground once. The yard packs up and the MCV drives there, still selected.
+
 ### Command bar
 
 The bar below the battlefield follows your game's button list. Hover over a button to see its action, or use **Tab** to focus it and **Space** to activate it.

@@ -12,6 +12,7 @@ use glasnost_sim::combat::effects::{Effect, Sound};
 use glasnost_sim::econ::deploy;
 use glasnost_sim::orders::Order;
 use glasnost_sim::rules::{Behaviour, Kind};
+use glasnost_sim::targeting::{self, Action, ClickOn, Modifiers};
 use glasnost_sim::testkit;
 use glasnost_sim::world::{HouseId, ObjectId, Target, World};
 
@@ -452,6 +453,110 @@ fn deployed_yard(w: &mut World) -> ObjectId {
     let y = buildings(w)[0];
     until(w, 60, |w| !w.obj(y).unwrap().econ.construction.building_up).expect("built");
     y
+}
+
+// spec: S-0213 scenario O15, claims 12, 16b and 20 (b), S-0214 Terms
+// (movable) and table M, S-0415 claims 9 and 10. A newly deployed yard
+// has no guard spot until the movement click itself sets one.
+#[test]
+fn yard_move_click_packs_and_drives_to_the_first_destination() {
+    let mut w = game(&rules());
+    let y = deployed_yard(&mut w);
+    assert!(w.obj(y).unwrap().guard_spot.is_none());
+    let to = c(6, 0);
+    let on = ClickOn::Cell(to);
+    let mods = Modifiers::default();
+    assert_eq!(targeting::cursor(&w, A, &[y], on, mods), Action::Move);
+    let click = targeting::click(&w, A, &[y], on, mods);
+    assert_eq!(
+        click.orders,
+        [
+            Order::GuardSpot {
+                actor: y,
+                spot: Target::Cell(to)
+            },
+            Order::Sell { actor: y },
+        ]
+    );
+    assert_eq!(
+        glasnost_sim::routes::click(&w, A, &[y], on, mods),
+        glasnost_sim::routes::RouteClick::Orders(click.orders.clone()),
+    );
+    let credits = w.houses[0].credits;
+    for o in click.orders {
+        order(&mut w, o);
+    }
+    let bytes = glasnost_sim::save::save(&w);
+    let mut back = glasnost_sim::save::load(&bytes, w.rules_arc(), w.catalogue_arc()).unwrap();
+    let start = w.tick;
+    until(&mut w, 60, |w| w.obj(y).is_none()).expect("packed up");
+    let v = w
+        .objects
+        .values()
+        .find(|o| o.kind == Kind::Vehicle && o.on_map)
+        .expect("the yard turned back into a vehicle")
+        .id;
+    assert_eq!(w.obj(v).unwrap().dest, Some(Target::Cell(to)));
+    assert_eq!(w.houses[0].credits, credits);
+    until(&mut w, 400, |w| w.obj(v).unwrap().pos.cell() == to).expect("arrived");
+    testkit::run(&mut back, w.tick - start);
+    assert_eq!(
+        glasnost_sim::save::state_hash(&back),
+        glasnost_sim::save::state_hash(&w)
+    );
+}
+
+// spec: S-0213 scenario O15, S-0214 Terms (movable), S-0601 claim 13.
+#[test]
+fn yard_move_click_respects_redeploy_and_mind_control() {
+    let mut w = game(&rules());
+    let y = deployed_yard(&mut w);
+    let on = ClickOn::Cell(c(6, 0));
+    let mods = Modifiers::default();
+    w.econ.settings.redeploy = Some(false);
+    assert!(targeting::click(&w, A, &[y], on, mods).orders.is_empty());
+    w.econ.settings.redeploy = Some(true);
+    assert!(targeting::movable(&w, A, y));
+    assert!(!targeting::movable(&w, HouseId(1), y));
+    w.mind.permanent.insert(y);
+    assert!(!targeting::movable(&w, A, y));
+    assert!(targeting::click(&w, A, &[y], on, mods).orders.is_empty());
+}
+
+// spec: S-0214 rows GC9 and GC11, S-0213 claim 20 (b), Q-3492.
+// The vehicle can drive on clear ground but cannot cross a wall. Give
+// the guard-spot search no usable ground at all for its foot class.
+#[test]
+fn yard_move_click_refuses_a_wall_and_falls_back_when_the_search_fails() {
+    let mut r = rules();
+    r.sim.land_types.get_mut(&LandType::Clear).unwrap().foot =
+        Some(glasnost_rules::sim::Decimal("0".into()));
+    let mut w = game(&r);
+    let y = deployed_yard(&mut w);
+    let mods = Modifiers::default();
+    let wall = c(5, 0);
+    w.cells.grid.get_mut(wall).unwrap().overlay = 0;
+    let blocked = ClickOn::Cell(wall);
+    assert_eq!(
+        targeting::cursor(&w, A, &[y], blocked, mods),
+        Action::NoMove
+    );
+    assert!(
+        targeting::click(&w, A, &[y], blocked, mods)
+            .orders
+            .is_empty()
+    );
+    let click = targeting::click(&w, A, &[y], ClickOn::Cell(c(6, 0)), mods);
+    assert_eq!(
+        click.orders,
+        [
+            Order::GuardSpot {
+                actor: y,
+                spot: Target::Cell(w.obj(y).unwrap().pos.cell())
+            },
+            Order::Sell { actor: y },
+        ]
+    );
 }
 
 // spec: S-0415 claims 9 and 10 (a yard with a guard spot packs up: deploy sound, build-down, the vehicle at the return cell facing D × 256, health max(1, trunc(r × S)), the guard spot as destination with move queued in the conversion tick, no refund)

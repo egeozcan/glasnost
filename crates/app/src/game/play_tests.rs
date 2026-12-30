@@ -1677,49 +1677,52 @@ fn a_deploy_hands_the_control_group_and_the_selection_to_the_building() {
     assert!(p.selection.contains(&yard));
 }
 
-/// spec: S-0415 claim 10 (the vehicle that appears takes over the packing
-/// building's control group and selection). The synthetic skirmish's yard
-/// does not pack up, so the pack-up's report (tested in the simulation,
-/// `claims_s0415::claim_10_pack_up_reports_the_hand_over`) is given to the
-/// client's effect loop by hand, with a vehicle put where it would appear.
+/// spec: S-0214 tables V and M, S-0213 scenario O15, S-0415 claims 6 and
+/// 10. Click the selected vehicle to deploy, then click open ground to
+/// pack up. Both conversions pass the selection to the new object.
 #[test]
 fn a_pack_up_hands_the_control_group_and_the_selection_to_the_vehicle() {
-    let mut p = start();
+    let mut r = fixture::ruleset();
+    let yard = r.sim.buildings.get_mut("YARD").unwrap();
+    yard.construction_yard = Some(true);
+    yard.undeploys_into = Some("MASON".into());
+    // spec: S-0408 claim 4 (a sale needs a build-up sprite).
+    yard.econ.buildup = Some(true);
+    yard.econ.buildup_frames = Some(10);
+    let mut p = start_with(std::sync::Arc::new(glasnost_sim::rules::SimRules::new(
+        &r,
+        "synthetic-skirmish",
+    )));
     let mcv = *own(&p, Kind::Vehicle).first().expect("a base unit");
     step_until(&mut p, 10, |p| p.world().tick >= 4);
-    p.selection = vec![mcv];
-    p.key(KeyCommand::Deploy);
+    let cell = p.world().obj(mcv).unwrap().pos.cell();
+    p.click_map(Button::Left, Some(mcv), cell, Modifiers::default());
+    assert_eq!(p.selection, [mcv]);
+    p.click_map(Button::Left, Some(mcv), cell, Modifiers::default());
     step_until(&mut p, 400, |p| !own(p, Kind::Building).is_empty());
     let yard = own(&p, Kind::Building)[0];
-    p.selection = vec![yard];
+    assert_eq!(p.selection, [yard]);
+    step_until(&mut p, 100, |p| {
+        !p.world().obj(yard).unwrap().econ.construction.building_up
+    });
     p.make_group(0);
     // spec: S-0111 claim 17 (the tenth group, key 0, shows 0)
     assert_eq!(p.group_digits().get(&yard), Some(&0));
-    let local = p.me();
-    let cell = p.world().obj(yard).unwrap().pos.cell();
-    let vehicle = {
-        let w = &mut p.game.world;
-        let t = w
-            .rules()
-            .index_of(Kind::Vehicle, "GUNNER")
-            .expect("fixture type");
-        let id = glasnost_sim::objects::create(w, Kind::Vehicle, t, Some(local));
-        glasnost_sim::objects::remove(w, yard);
-        let z = w.surface_at(256 * cell.x + 128, 256 * cell.y + 128);
-        glasnost_sim::objects::place(w, id, glasnost_sim::world::Pos::centre(cell, z), 0);
-        id
-    };
-    p.step_by(|g| {
-        g.step();
-        g.world.effects.push(Effect::Converted {
-            old: yard,
-            new: vehicle,
-        });
-        true
-    });
+    let to = CellXY::new(cell.x, cell.y + 5);
+    let before = p.game.replay().orders.len();
+    p.click_map(Button::Left, None, to, Modifiers::default());
+    assert_eq!(p.game.replay().orders.len(), before + 2);
+    step_until(&mut p, 100, |p| p.world().obj(yard).is_none());
+    let vehicle = own(&p, Kind::Vehicle)[0];
+    assert_eq!(p.world().obj(vehicle).unwrap().dest, Some(Target::Cell(to)));
     assert_eq!(p.group(0), vec![vehicle]);
     assert_eq!(p.selection, vec![vehicle]);
     assert_eq!(p.group_digits().get(&vehicle), Some(&0));
+    let next = CellXY::new(cell.x + 4, cell.y);
+    p.click_map(Button::Left, None, next, Modifiers::default());
+    step_until(&mut p, 400, |p| {
+        p.world().obj(vehicle).unwrap().pos.cell() == next
+    });
 }
 
 /// spec: S-0415 claims 6 and 10 (the take-over replaces the old object in
