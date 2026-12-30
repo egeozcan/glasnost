@@ -31,10 +31,11 @@ pub enum Action {
     Panel,
 }
 
-// At this width the longest effect and "Need 999 XP" fit side by side
-// in the small font. It also leaves room for Free Pack countdown names
-// on a 320-pixel map.
-const MIN_PANEL_WIDTH: i32 = 184;
+// On a narrow map with timers, the effect gets the first line and the
+// price and status share the second. Both fit at 114 with the small font.
+const MIN_PANEL_WIDTH: i32 = 114;
+const SIDE_BY_SIDE: i32 = 184;
+const MAX_PANEL_WIDTH: i32 = 314;
 const BADGE_HEIGHT: i32 = 42;
 const GOLD: Rgba = [249, 196, 88, 255];
 const INK: Rgba = [17, 22, 28, 248];
@@ -50,7 +51,7 @@ fn beside(map: Rect, right: i32) -> Option<Rect> {
 /// already account for insets, orientation, groups and the More row.
 fn available(map: Rect, countdowns: Rect, targets: &Targets<HudHit>, full_height: i32) -> Rect {
     let area = map.inset(7);
-    let mut width = area.w.min(314);
+    let mut width = area.w.min(MAX_PANEL_WIDTH);
     // Leave room for chat and captions even on a narrow map.
     let mut top = if beside(map, area.x + width).is_none() {
         map.y + 26
@@ -155,7 +156,10 @@ pub fn view(
     targets: &mut Targets<HudHit>,
 ) -> DrawList {
     let mut d = DrawList::new();
-    if !upgrades::active_for(w, h) {
+    let safe = map.inset(7);
+    // Keep room for notices and the battlefield. On the smallest screens
+    // collapse the build drawer before opening a second panel.
+    if safe.w < SIDE_BY_SIDE || !upgrades::active_for(w, h) {
         return d;
     }
     let rules = upgrades::rules(w).unwrap();
@@ -164,25 +168,28 @@ pub fn view(
     let full_height = BADGE_HEIGHT + 32 + 6 + n * 44;
     let area = available(map, countdowns, targets, full_height);
     let wide = a.xp >= 100_000;
-    let width = if wide {
-        218.min(area.w)
-    } else {
-        MIN_PANEL_WIDTH
-    };
+    let width = area.w.min(if wide { 218 } else { SIDE_BY_SIDE });
     let roomy = area.h >= full_height;
     // A short landscape viewport can fit the badge beside Select even
     // when it cannot fit both the badge and the offers above that row.
-    let corner = Rect::new(
-        area.right() - width,
-        map.inset(7).bottom() - BADGE_HEIGHT,
+    let mut corner = Rect::new(
+        safe.x + safe.w.min(MAX_PANEL_WIDTH) - width,
+        safe.bottom() - BADGE_HEIGHT,
         width,
         BADGE_HEIGHT,
     );
+    // The badge can use the space below the timers even if the offers
+    // have to stay to their left. Fit it to the right of the touch pills.
+    for &(r, hit) in &targets.list {
+        if matches!(hit, HudHit::Touch(_) | HudHit::Radar) && !r.intersect(&corner).is_empty() {
+            corner.w = corner.right() - r.right() - 4;
+            corner.x = r.right() + 4;
+        }
+    }
     let inline = !roomy
         && corner.y >= area.bottom() + 4
-        && targets.list.iter().all(|(r, hit)| {
-            !matches!(hit, HudHit::Touch(_) | HudHit::Radar) || r.intersect(&corner).is_empty()
-        });
+        && corner.w >= MIN_PANEL_WIDTH
+        && corner.intersect(&countdowns).is_empty();
     let height = if roomy { BADGE_HEIGHT } else { 32 };
     let badge = if inline {
         corner
@@ -193,7 +200,7 @@ pub fn view(
     let head = if roomy { 32 } else { 17 };
     let row_h = ((panel_bottom - area.y - head - 2) / n).min(50);
     // Closing a conflicting drawer or radar restores the same offers.
-    if area.w < MIN_PANEL_WIDTH || row_h < 20 {
+    if row_h < 20 {
         return d;
     }
     let enabled = |effect| in_flight.is_none() && upgrades::can_buy(w, h, effect);
@@ -208,21 +215,29 @@ pub fn view(
     d.fill(badge, if hot(badge) { colour::HOT } else { INK });
     d.frame(badge, if ready || open { GOLD } else { BORDER });
     let y = badge.centre().y - 2;
-    let balance_x = if wide && width < 218 {
-        badge.x + 4
+    let xp = format!("{} XP", a.xp);
+    let button = if badge.w < SIDE_BY_SIDE {
+        let half = (badge.h - 6) / 2;
+        let balance = Rect::new(badge.x + 6, badge.y + 1, badge.w - 32, half);
+        d.text_centred_med(balance, &xp, GOLD);
+        Rect::new(balance.x, balance.bottom(), balance.w, half)
     } else {
-        chevron(&mut d, badge.x + 17, y - 5, true, GOLD);
-        chevron(&mut d, badge.x + 17, y, true, GOLD);
-        badge.x + 27
+        let balance_x = if wide && badge.w < 218 {
+            badge.x + 4
+        } else {
+            chevron(&mut d, badge.x + 17, y - 5, true, GOLD);
+            chevron(&mut d, badge.x + 17, y, true, GOLD);
+            badge.x + 27
+        };
+        let split = badge.right() - 98;
+        d.text_left_med(
+            Rect::new(balance_x, y - 10, split - balance_x - 2, 20),
+            &xp,
+            GOLD,
+        );
+        d.fill(Rect::new(split, y - 8, 1, 17), BORDER);
+        Rect::new(split + 3, y - 12, 72, 24)
     };
-    let split = badge.right() - 98;
-    d.text_left_med(
-        Rect::new(balance_x, y - 10, split - balance_x - 2, 20),
-        &format!("{} XP", a.xp),
-        GOLD,
-    );
-    d.fill(Rect::new(split, y - 8, 1, 17), BORDER);
-    let button = Rect::new(split + 3, y - 12, 72, 24);
     let (text, ink) = if open {
         ("Close", colour::TEXT)
     } else if ready {
@@ -262,18 +277,23 @@ pub fn view(
     d.fill(panel, INK);
     d.frame(panel, BORDER);
     targets.push_hit(panel, HudHit::Upgrade(Action::Panel));
+    let stacked = panel.w < SIDE_BY_SIDE;
     let title = Rect::new(panel.x + 6, panel.y + 1, panel.w - 12, head);
-    d.text_left_med(Rect::new(title.x, title.y, 85, head), "UPGRADES", GOLD);
     let reward = if title.w >= 240 {
         format!("+{} XP per enemy unit", rules.xp_per_kill)
     } else {
         format!("+{} XP / kill", rules.xp_per_kill)
     };
-    d.text_right_med(
-        Rect::new(title.x + 85, title.y, title.w - 85, head),
-        &reward,
-        colour::TEXT,
-    );
+    if stacked {
+        d.text_centred_med(title, &reward, GOLD);
+    } else {
+        d.text_left_med(Rect::new(title.x, title.y, 85, head), "UPGRADES", GOLD);
+        d.text_right_med(
+            Rect::new(title.x + 85, title.y, title.w - 85, head),
+            &reward,
+            colour::TEXT,
+        );
+    }
     for (i, o) in rules.offers.iter().enumerate() {
         let row = Rect::new(
             panel.x + 2,
@@ -299,14 +319,20 @@ pub fn view(
         let status_w = match row.w {
             255.. => 94,
             210.. => 80,
-            _ => 66,
+            _ => 62,
         };
-        let tag = Rect::new(
-            row.right() - status_w - 6,
-            row.y + (row.h - 30).max(4) / 2,
-            status_w,
-            (row.h - 4).min(30),
-        );
+        let (title_h, price_h) = match row.h {
+            38.. => (19, 17),
+            26.. => (13, 11),
+            _ => (9, 9),
+        };
+        let top = row.y + (row.h - title_h - price_h) / 2;
+        let (tag_y, tag_h) = if stacked {
+            (top + title_h, price_h)
+        } else {
+            (row.y + (row.h - 30).max(4) / 2, (row.h - 4).min(30))
+        };
+        let tag = Rect::new(row.right() - status_w - 5, tag_y, status_w, tag_h);
         if can_buy {
             targets.push(row, HudHit::Upgrade(Action::Buy(o.effect)));
             d.fill(row, if hot(row) { colour::HOT } else { colour::PANEL });
@@ -315,7 +341,7 @@ pub fn view(
             d.fill(row, [27, 44, 43, 252]);
         }
         d.fill(Rect::new(row.x + 4, row.y, row.w - 8, 1), colour::RAISED);
-        let mut x = row.x + 5;
+        let mut x = row.x + 4;
         if row.w >= 280 {
             insignia(
                 &mut d,
@@ -331,21 +357,16 @@ pub fn view(
             );
             x += 38;
         }
-        let info = Rect::new(x, row.y + 1, tag.x - x - 1, row.h - 2);
-        let price = format!("{} XP", o.cost);
-        let (title_h, price_h) = match row.h {
-            38.. => (19, 17),
-            26.. => (13, 11),
-            _ => (9, 9),
+        let price_w = tag.x - x - 1;
+        let title_w = if stacked {
+            row.right() - x - 5
+        } else {
+            price_w
         };
-        let top = info.y + (info.h - title_h - price_h) / 2;
+        let price = format!("{} XP", o.cost);
+        d.text_left_med(Rect::new(x, top, title_w, title_h), &detail, colour::TEXT);
         d.text_left_med(
-            Rect::new(info.x, top, info.w, title_h),
-            &detail,
-            colour::TEXT,
-        );
-        d.text_left_med(
-            Rect::new(info.x, top + title_h, info.w, price_h),
+            Rect::new(x, top + title_h, price_w, price_h),
             &price,
             if can_buy { GOLD } else { colour::DIM },
         );

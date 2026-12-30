@@ -25,7 +25,9 @@ fn game_with_reward(size: (i32, i32), xp_per_kill: u16) -> Client {
     // appears until the test grants it.
     let sw = r.sim.superweapons.get_mut("MEGATON").unwrap();
     sw.show_timer = Some(true);
-    let second = sw.clone();
+    sw.recharge_time = Some(glasnost_rules::sim::Decimal("11".into()));
+    let mut second = sw.clone();
+    second.recharge_time = Some(glasnost_rules::sim::Decimal("10.5".into()));
     r.sim.superweapons.insert("BEACON".into(), second);
     r.registries
         .get_mut("superweapons")
@@ -489,23 +491,30 @@ fn the_current_frame_keeps_chat_input_history_and_captions_clear_of_upgrades() {
 #[test]
 fn the_smallest_landscape_panel_survives_insets_and_multiple_countdowns() {
     use glasnost_ui::draw::Prim;
-    for (bottom, timers, reward) in [
-        (16, false, 10),
-        (34, false, 10),
-        (0, true, 10),
-        (16, true, 10),
-        (34, true, 10),
-        (34, true, 999),
+    for (sides, top, bottom, timers, reward) in [
+        (0, 0, 16, 0, 10),
+        (0, 0, 34, 0, 10),
+        (0, 0, 0, 4, 10),
+        (0, 0, 16, 4, 10),
+        (0, 0, 34, 4, 10),
+        (0, 0, 34, 4, 999),
+        (24, 0, 34, 2, 10),
+        (24, 0, 34, 4, 10),
+        (34, 24, 34, 4, 999),
+        (40, 24, 34, 4, 10),
+        (34, 24, 34, 0, 10),
     ] {
         let mut c = game_with_reward((320, 280), reward);
         c.set_insets(
             SafeArea {
+                left: sides,
+                right: sides,
+                top,
                 bottom,
-                ..SafeArea::ZERO
             },
             0,
         );
-        if timers {
+        if timers > 0 {
             let s = session_mut(&mut c);
             // Real Free Pack label widths matter when deciding whether
             // the panel can fit beside four simultaneous timers.
@@ -524,7 +533,7 @@ fn the_smallest_landscape_panel_survives_insets_and_multiple_countdowns() {
                 ),
             ])));
             let houses = [s.play.me(), s.play.game.ai_houses()[0]];
-            for h in houses {
+            for &h in &houses[..timers / 2] {
                 for sw in 0..2 {
                     glasnost_sim::superweapons::charge::permanent_grant(
                         &mut s.play.game.world,
@@ -551,8 +560,9 @@ fn the_smallest_landscape_panel_survives_insets_and_multiple_countdowns() {
             .unwrap();
         for r in [panel, button] {
             assert!(r.bottom() <= 280 - bottom && r.intersect(&select).is_empty());
+            assert!(r.x >= sides && r.right() <= 320 - sides && r.y >= top);
         }
-        if timers {
+        if timers > 0 {
             for name in ["Furnace Rocket ", "Grand Chorus "] {
                 assert!(frame.texts().contains(&name), "missing {name}");
             }
@@ -561,6 +571,7 @@ fn the_smallest_landscape_panel_survives_insets_and_multiple_countdowns() {
                     .iter()
                     .map(|r| glasnost_ui::hud::countdown_time(r.seconds))
                     .collect();
+            assert!(times.iter().all(|time| time.len() == 5));
             let mut count = 0;
             for prim in &frame.prims {
                 if let Prim::Text { text, clip, .. } = prim
@@ -575,7 +586,7 @@ fn the_smallest_landscape_panel_survives_insets_and_multiple_countdowns() {
                     count += 1;
                 }
             }
-            assert_eq!(count, 4);
+            assert_eq!(count, timers);
         }
         for label in [
             "20 XP",
