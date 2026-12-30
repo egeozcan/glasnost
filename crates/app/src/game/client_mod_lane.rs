@@ -636,3 +636,182 @@ fn comic_boom() {
         assert_eq!(duel(&mut c, true), original);
     });
 }
+
+#[test]
+#[ignore = "uses the generated Free Pack and Field Command ZIP"]
+fn field_command() {
+    use glasnost_sim::{
+        econ::{TypeRef, production},
+        orders::Order,
+        rules::Behaviour,
+        upgrades::{self, Effect},
+        world::Target,
+    };
+    use glasnost_ui::{hud::HudHit, upgrades::Action};
+
+    with_client("GLASNOST_FREE_PACK", |mut c| {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../site/mods/Field-Command.zip");
+        enter(&mut c, ModChoice::File(zip));
+        let lobby = c.shell.setup.as_mut().unwrap();
+        lobby.units = 10;
+        lobby.slots[0].country = Some(1);
+        lobby.slots[1].country = Some(0);
+        start(&mut c);
+        let s = c.session.as_mut().unwrap();
+        let me = s.play.me();
+        let g = &mut s.play.game;
+        let enemy = g.ai_houses()[0];
+        let account = |g: &Game, h| upgrades::account(&g.world, h).unwrap().clone();
+        assert_eq!(account(g, me).xp, 0);
+        for _ in 0..5 {
+            g.step();
+        }
+        let goal = g
+            .world
+            .objects
+            .values()
+            .find(|o| o.owner == Some(enemy) && o.on_map)
+            .unwrap()
+            .pos
+            .cell();
+        let fighters: Vec<_> = g
+            .world
+            .objects
+            .values()
+            .filter(|o| {
+                o.owner == Some(me)
+                    && o.on_map
+                    && g.world
+                        .rules()
+                        .unit(o.kind, o.type_index)
+                        .is_some_and(|u| u.armed())
+            })
+            .map(|o| o.id)
+            .collect();
+        println!(
+            "Field Command seed 193 {} start {} fighters {fighters:?} goal {goal:?}",
+            s.map_id,
+            g.state_hash()
+        );
+        assert!(!fighters.is_empty());
+        for &actor in &fighters {
+            assert!(g.issue(
+                me,
+                Order::Behaviour {
+                    actor,
+                    behaviour: Behaviour::Move,
+                    attack_move: true,
+                    target: None,
+                    dest: Some(Target::Cell(goal)),
+                }
+            ));
+        }
+        let mut focus = None;
+        for _ in 0..3000 {
+            if g.outcome().is_some() {
+                break;
+            }
+            // Concentrate fire on one visible enemy mobile unit at a time.
+            if focus.is_none_or(|id| g.world.obj(id).is_none_or(|o| !o.on_map || o.health <= 0))
+                && let Some(target) = g
+                    .world
+                    .objects
+                    .values()
+                    .filter(|o| {
+                        o.owner == Some(enemy)
+                            && o.kind.is_mobile()
+                            && o.on_map
+                            && o.health > 0
+                            && glasnost_ai::in_view(&g.world, me, o.id)
+                    })
+                    .min_by_key(|o| o.health)
+                    .map(|o| o.id)
+            {
+                focus = Some(target);
+                for &actor in &fighters {
+                    g.issue(
+                        me,
+                        Order::Behaviour {
+                            actor,
+                            behaviour: Behaviour::Attack,
+                            attack_move: false,
+                            target: Some(Target::Object(target)),
+                            dest: None,
+                        },
+                    );
+                }
+            }
+            g.step();
+            g.world.effects.clear();
+            if upgrades::can_buy(&g.world, me, Effect::InfantryDiscount)
+                && account(g, enemy).owns(Effect::TankSpeed)
+            {
+                break;
+            }
+        }
+        let before = account(g, me).xp;
+        assert!(before >= 20 && account(g, enemy).owns(Effect::TankSpeed));
+        let troop = (0..g.world.rules().infantry.len())
+            .map(|i| TypeRef {
+                kind: Kind::Infantry,
+                index: i as u32,
+            })
+            .find(|&t| production::price(&g.world, me, t) >= 10)
+            .unwrap();
+        let price = production::price(&g.world, me, troop);
+        for action in [Action::Toggle, Action::Buy(Effect::InfantryDiscount)] {
+            let _ = c.frame();
+            let rect = c
+                .session
+                .as_ref()
+                .unwrap()
+                .hud_targets()
+                .rect_of(&HudHit::Upgrade(action))
+                .unwrap();
+            access_tests::click(&mut c, rect);
+        }
+        // Save with the UI order pending. Both writers and the replay
+        // must agree after it applies, including the AI's own purchase.
+        let s = c.session.as_mut().unwrap();
+        let g = &mut s.play.game;
+        let (save, hash) = g.save_and_state_hash();
+        assert!(save == g.save());
+        assert_eq!(hash, g.state_hash());
+        **g = Game::load(
+            &save,
+            g.world.rules_arc(),
+            g.world.catalogue.clone().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(g.state_hash(), hash);
+        g.step();
+        assert!(account(g, me).owns(Effect::InfantryDiscount));
+        assert_eq!(account(g, me).xp, before - 20);
+        assert_eq!(production::price(&g.world, me, troop), price * 90 / 100);
+        println!(
+            "Field Command tick {}, human {:?}, AI {:?}",
+            g.world.tick,
+            account(g, me),
+            account(g, enemy)
+        );
+        let replay = g.replay().clone();
+        assert_eq!(
+            replay
+                .orders
+                .iter()
+                .filter(|(_, _, o)| matches!(o, Order::BuyUpgrade(_)))
+                .count(),
+            1
+        );
+        let rules = g.world.rules_arc();
+        let catalogue = g.world.catalogue.clone().unwrap();
+        let hash = g.state_hash();
+        let rerun = Game::run_replay(&replay, rules, &s.loaded.map, catalogue, |_| {}).unwrap();
+        assert_eq!(rerun.state_hash(), hash);
+        leave(&mut c);
+        c.menu_press(MenuHit::Skirmish);
+        start(&mut c);
+        assert_eq!(account(&c.session.as_ref().unwrap().play.game, me).xp, 0);
+    });
+}

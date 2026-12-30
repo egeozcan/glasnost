@@ -32,7 +32,7 @@ const packages = [];
 let reference;
 if (values.standalone) {
   assert(values.site && !values.mod && !values["add-on"] && !duel && !native, "Use --standalone with --site");
-  for (const name of ["Opening-Funds", "Lookout", "Crosscurrent", "Breakwater"]) {
+  for (const name of ["Opening-Funds", "Lookout", "Crosscurrent", "Breakwater", "Field-Command"]) {
     packages.push(path.join(root, "mods", name + ".zip"));
   }
   // Check precisely this selection on the same pack and match seed.

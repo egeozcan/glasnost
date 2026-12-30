@@ -9,6 +9,7 @@ Start with a working ZIP, change one thing, then play it. You can make a new arm
 | I want to… | Start here |
 | --- | --- |
 | Change army size, add countries or replace the combat rules | [Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [sources](../../crates/app/examples/frost_and_ember/) |
+| Award XP for kills and sell upgrades in battle | [Field Command ZIP](../../site/mods/Field-Command.zip?raw=1) · [sources](../../crates/app/examples/field_command/) · [fields and limits](rules-files.md#skirmish-upgrades) |
 | Add a conditional ability with a timed bonus | [Second Wind ZIP](../../site/mods/Second-Wind.zip?raw=1) · [sources](../../crates/app/examples/second_wind/) · [gameplay API](../dev/lua-gameplay.md) |
 | Mix a rules patch, new unit, map, generator, model and computer opponent | [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [sources](../../crates/app/examples/signal_reach/) |
 | Make a small mod from scratch | [Opening Funds](#two-files-from-scratch) |
@@ -109,6 +110,7 @@ cargo run --locked --release -p glasnost-freepack -- target/free-pack
 Skip the second command if you have a matching generated pack there. Use an empty, fresh location for a new pack. The folder should hold the generated `.mix` files directly. The browser cache is separate. To reproduce the downloads locally, choose new output paths and run
 
 ```sh
+cargo run --locked -p glasnost-app --example mod_tool -- pack crates/app/examples/field_command/content target/Field-Command.zip
 cargo run --locked -p glasnost-app --example frost_and_ember -- target/free-pack target/Frost-and-Ember.zip
 cargo run --locked -p glasnost-app --example second_wind -- target/free-pack target/Second-Wind.zip
 cargo run --locked -p glasnost-app --example second_wind -- --ability-only target/Second-Wind-Ability.zip
@@ -118,7 +120,7 @@ cargo run --locked -p glasnost-app --example signal_reach -- --standalone target
 
 The last command creates a new folder for four independent two-file downloads. Try [Opening Funds](../../site/mods/Opening-Funds.zip?raw=1), [Lookout](../../site/mods/Lookout.zip?raw=1), [Crosscurrent](../../site/mods/Crosscurrent.zip?raw=1) or [Breakwater](../../site/mods/Breakwater.zip?raw=1). Their [manifests](../../crates/app/examples/signal_reach/content/standalone/) reuse one input each from Signal Reach.
 
-The builders use fixed seeds and an explicit file list. Each verifies its ZIP in memory and refuses an existing output. The [site workflow](../../.github/workflows/site.yml) compares all eight files byte for byte with the downloads. If you change a demo, rebuild it with the matching Free Pack and update the download from the verified output. Editing the ZIP alone will fail that check.
+The builders use fixed seeds and an explicit file list. Each verifies its ZIP in memory and refuses an existing output. The [site workflow](../../.github/workflows/site.yml) compares all nine files byte for byte with the downloads. If you change a demo, rebuild it with the matching Free Pack and update the download from the verified output. Editing the ZIP alone will fail that check.
 
 Play the version from your checkout, even before a Pages update, with
 

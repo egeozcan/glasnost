@@ -114,6 +114,7 @@ For other mods change the staging steps and the explicit `members` list. For Sig
 | Variant of a unit | [Rules and copies](rules-files.md#patch-disable-and-extend) | `$copy` requires an earlier layer. Use exact IDs. The displayed name can differ. |
 | Starting squad | [Original duel rules](../../crates/app/examples/frost_and_ember/content/duel.jsonc) | Check owners, tech levels, costs, land movement, the start pool and unit limits together. |
 | Economy and bases | [Builder to factory](mod-authoring.md#enable-production) | A new building can resolve and still have unreachable prerequisites. |
+| XP and upgrades | [Field Command](../../crates/app/examples/field_command/) and [rules fields](rules-files.md#skirmish-upgrades) | Patch `sim.general.upgrades` for standard skirmishes. Test real kills, purchases and saves with eligible vehicles in the final registry. |
 | Gameplay ability | [Second Wind](../../crates/app/examples/second_wind/content/wind.lua) and [gameplay API](../dev/lua-gameplay.md) | Declare `scripts` for regular skirmishes or explicitly shared rooms. Prefer event handles, opt into a roster only when needed and test repeated hits, cooldowns and new matches. |
 | New AI | [Lookout](../../crates/app/examples/signal_reach/content/lookout.lua) and [host API](../dev/lua-ai.md) | Run at file scope, reacquire handles every decision, store only scalars and avoid unavailable libraries. |
 | New design | [Map generator API](../dev/lua-mapgen.md) | Start with `map.require_version(1)` and honor `map.players`. Use integers, `//`, `range` and `ipairs`. |

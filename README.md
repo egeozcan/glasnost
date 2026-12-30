@@ -22,6 +22,7 @@ You can add an optional [local art pack](docs/art-packs.md) with glTF, GLB or OB
 
 | Download | First match | Editable source |
 | --- | --- | --- |
+| [Field Command ZIP](site/mods/Field-Command.zip?raw=1) | Earn 10 XP per enemy unit in a standard skirmish. Open **Upgrades** to buy faster tanks or cheaper infantry and armor. | [XP rewards and upgrades](crates/app/examples/field_command/) |
 | [Frost and Ember ZIP](site/mods/Frost-and-Ember.zip?raw=1) | Choose **Frost** against **Ember** on **Mod Narrows**. Four vehicles each, different weapons, no bases. | [Two new armies and Charge AI](crates/app/examples/frost_and_ember/) |
 | [Second Wind ZIP](site/mods/Second-Wind.zip?raw=1) | Play the same duel with a one-time repair and a temporary firepower boost when a vehicle survives a hit below half health. | [Gameplay Lua ability](crates/app/examples/second_wind/) |
 | [Signal Reach ZIP](site/mods/Signal-Reach.zip?raw=1) | Start on **Mod Breakwater** with 14,500 credits and a twin-mast builder. Try **Choose map → Generate map** for **Mod Crosscurrent**. | [Base building, maps, graphics and AI](crates/app/examples/signal_reach/) |

@@ -91,6 +91,21 @@ target/release/glasnost --game --game-dir free-pack --rules data/synthetic/user-
 
 To keep a type out of normal production and starting pools while preserving its registry position, set `"tech_level": -1` and `"allowed_to_start_in_multiplayer": false` on a mobile unit. Map placements, base units, scripts and other grant mechanisms are separate.
 
+## Skirmish upgrades
+
+The optional `sim.general.upgrades` object enables a match-long XP balance and an **Upgrades** panel for each player in a standard skirmish. The [Field Command patch](../../crates/app/examples/field_command/content/upgrades.jsonc) is a complete example. Use a build with upgrade support. Omit the field for ordinary play or set it to `null` in a later patch to remove it.
+
+| Field | Accepted values |
+| --- | --- |
+| `xp_per_kill` | 1–999 XP for each credited enemy unit kill |
+| `tanks` | Up to 64 distinct vehicle IDs from the final registry with `drive` or `hover` locomotion. A tank effect requires at least one ID. |
+| `offers` | One to three offers in display and computer purchase order. Each effect may appear once. |
+| `offers[].effect` | `tank_speed`, `infantry_discount` or `tank_discount` |
+| `offers[].cost` | 1–999 XP |
+| `offers[].percent` | 1–50, a positive whole percentage. The effect sets the direction. |
+
+The simulation credits kills and applies purchases through the normal order system. [Controls, rounding and production queues](../../crates/app/examples/field_command/#earn-and-spend-xp) work the same way for custom offers.
+
 ## Replace everything
 
 [duel.jsonc](../../data/synthetic/user-rules/duel.jsonc) is a complete example written from scratch. Two countries start with mobile units, no bases and their own weapon. Only the vehicle’s appearance comes from the pack. Try it on a connected land map.
