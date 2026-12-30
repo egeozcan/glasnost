@@ -619,7 +619,8 @@ fn assault(w: &mut World, unit: ObjectId, b: ObjectId) {
                 attacker: Some(id),
                 ..hit
             };
-            crate::combat::damage::credit(w, unit, &h);
+            crate::upgrades::destroyed(w, id, w.obj(unit).and_then(|o| o.owner));
+            crate::combat::damage::credit_bookkeeping(w, unit, &h);
             crate::combat::death::destruction_raises(w, unit, &h);
         } else {
             // spec: S-0508 Edge cases (quirks.assaulter_reversed_kill_credit off: each removed occupant is the victim, with destruction notifications and loss bookkeeping, and the assaulter gets ordinary kill credit and experience)

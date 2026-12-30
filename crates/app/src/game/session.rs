@@ -34,6 +34,7 @@ use glasnost_ui::draw::{DrawList, colour};
 use glasnost_ui::geom::{Point, Rect, Scale};
 use glasnost_ui::hud::{self, HudHit, Layout, PauseHit};
 use glasnost_ui::modes::{self, Mode};
+use glasnost_ui::upgrades::Action as UpgradeAction;
 use glasnost_ui::watch;
 use glasnost_ui::widget::{Focus, Nav, Targets};
 use glasnost_vfs::{FileRef, Vfs};
@@ -451,6 +452,9 @@ pub struct Session {
     ui: Scale,
     /// The keyboard focus on the sidebar.
     hud_focus: Focus<HudHit>,
+    /// View-local only. Progress itself lives in the simulation.
+    upgrades_open: bool,
+    upgrade_press: Option<UpgradeAction>,
     /// The keyboard focus on the options menu.
     pause_focus: Focus<PauseHit>,
     /// The keyboard's placement or aiming cell, while the keyboard aims.
@@ -1226,6 +1230,8 @@ impl Session {
             pause_targets: Targets::new(),
             ui: Scale::one((1024, 768)),
             hud_focus: Focus::new(),
+            upgrades_open: false,
+            upgrade_press: None,
             pause_focus: Focus::new(),
             aim: None,
             compact: hud::CompactHud::default(),
@@ -3094,7 +3100,10 @@ impl Session {
     /// again unless [`Session::hover_held`] keeps the last one; `None` with
     /// the pointer off the battlefield view.
     fn frame_hover(&mut self) -> Option<Picked> {
-        let Some(p) = self.pointer.filter(|&p| self.map_rect().contains(p)) else {
+        let Some(p) = self
+            .pointer
+            .filter(|&p| self.map_rect().contains(p) && self.upgrade_at(p).is_none())
+        else {
             // spec: S-0214 claim 35 (e) (the cursor's object is found while the pointer is over the battlefield view)
             self.hover = None;
             return None;
@@ -3318,6 +3327,9 @@ impl Session {
     /// What screen pixel `p` lies on for the tips: the battlefield view, a
     /// place of the sidebar (S-0411 claims 20 to 22) or neither.
     fn tip_place(&self, p: Point) -> TipPlace {
+        if self.upgrade_at(p).is_some() {
+            return TipPlace::Off;
+        }
         if self.map_rect().contains(p) {
             return TipPlace::View;
         }
@@ -3407,6 +3419,7 @@ impl Session {
         self.radar_drag = false;
         // spec: S-0214 claim 34 (f) (with either host, the window losing the input focus while a press is held abandons it, as in (e); the next press starts afresh)
         self.press = None;
+        self.upgrade_press = None;
         self.observer.pressed = None;
         self.observer.touched = None;
         self.drag = None;
@@ -3470,6 +3483,17 @@ impl Session {
         self.targets.hit(self.ui.to_ui(p))
     }
 
+    /// The action visible on this frame, including an inert panel area.
+    pub(super) fn upgrade_at(&self, p: Point) -> Option<UpgradeAction> {
+        if self.paused || self.play.game.world.upgrades.is_none() {
+            return None;
+        }
+        match self.hud_at(p) {
+            Some(HudHit::Upgrade(action)) => Some(action),
+            _ => None,
+        }
+    }
+
     /// A button went down.
     pub fn pointer_down(&mut self, b: Button, p: Point) {
         // design: watch mode. A radar drag can move the camera on the
@@ -3481,6 +3505,7 @@ impl Session {
         // spec: S-0111 claim 20 (pressing the left or right mouse button hides the tip and stops the wait)
         self.name_tip.button();
         self.press = Some((p, b));
+        self.upgrade_press = self.upgrade_at(p);
         let hit = self.hud_at(p);
         if self.play.watching() {
             self.observer.pressed = self.watch_press_target(p, self.mods);
@@ -3690,6 +3715,23 @@ impl Session {
             };
         }
         let hit = self.hud_at(start);
+        // A held pointer must not buy a newly affordable offer or click
+        // through a panel which appeared or disappeared under it.
+        let original = self.upgrade_press.take();
+        if original.is_some()
+            || matches!(hit, Some(HudHit::Upgrade(_)))
+            || self.upgrade_at(p).is_some()
+        {
+            if let Some(action) = original
+                && !outside
+                && hit == Some(HudHit::Upgrade(action))
+                && self.upgrade_at(p) == original
+            {
+                self.hud_hit(HudHit::Upgrade(action), b, mods);
+            }
+            self.route.pressed = None;
+            return SessionEvent::None;
+        }
         let dragged = drag.is_some_and(|d| d.active) && b == Button::Left;
         let scrolled = right.is_some_and(|r| r.scrolling) && b == Button::Right;
         let pressed = self.route.pressed.take();
@@ -3921,6 +3963,28 @@ impl Session {
         }
         match hit {
             HudHit::Command(cmd) => self.command(cmd, b, mods),
+            HudHit::Upgrade(action) => {
+                let Some(h) = self.play.local else { return };
+                let w = &self.play.game.world;
+                if b != Button::Left
+                    || self.paused
+                    || self.resigned
+                    || self.play.replaying
+                    || !glasnost_sim::upgrades::active_for(w, h)
+                {
+                    return;
+                }
+                match action {
+                    UpgradeAction::Toggle => self.upgrades_open = !self.upgrades_open,
+                    UpgradeAction::Buy(effect)
+                        if self.upgrades_open && glasnost_sim::upgrades::can_buy(w, h, effect) =>
+                    {
+                        self.play
+                            .issue(vec![glasnost_sim::orders::Order::BuyUpgrade(effect)]);
+                    }
+                    _ => {}
+                }
+            }
             HudHit::Overdrive(boost) => {
                 if b == Button::Left {
                     self.play
@@ -4686,6 +4750,7 @@ impl Session {
         self.abandon_press();
         // spec: S-0213 claim 16h, End of route mode (in our engine route mode ends, with the commit, when the options menu is opened while it is on)
         self.route_key(false);
+        self.upgrades_open = false;
         self.paused = true;
         // spec: S-0111 claim 20 (Options menu: opening it hides a tip that shows and stops the wait)
         self.name_tip.off();
@@ -6133,6 +6198,21 @@ impl Session {
                 &mut targets,
             ));
         }
+        if let Some(h) = local
+            && !self.paused
+            && !self.resigned
+            && !self.play.replaying
+            && world.upgrades.is_some()
+        {
+            ui.extend(glasnost_ui::upgrades::view(
+                world,
+                h,
+                lm,
+                self.upgrades_open,
+                hover,
+                &mut targets,
+            ));
+        }
         self.targets = targets;
         if self.paused {
             let speed = self.speed_offered().then(|| self.menu_speed());
@@ -6732,6 +6812,7 @@ fn placeholder(w: &glasnost_sim::world::World) -> glasnost_sim::world::World {
         after_turn_pass: false,
         trace: Default::default(),
         gameplay_events: None,
+        upgrades: None,
         houses: Default::default(),
         objects: Default::default(),
         update: Default::default(),

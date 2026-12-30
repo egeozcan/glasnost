@@ -741,6 +741,7 @@ pub fn start_game(w: &mut World) {
     // spec: S-0414 claim 1 (in a skirmish every contender is tested)
     w.econ.end.active = true;
     crate::deathmatch::start(w);
+    crate::upgrades::start(w);
 }
 
 /// The live houses of game start: those the cleanup did not remove (S-0412

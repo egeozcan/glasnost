@@ -297,6 +297,7 @@ struct PressOrigin {
     net: Option<NetHit>,
     menu: Option<MenuHit>,
     room: Option<SetupHit>,
+    upgrade: Option<glasnost_ui::upgrades::Action>,
 }
 
 /// A touch belongs to the build entry under the finger when it went down.
@@ -2397,6 +2398,18 @@ impl Client {
                     self.pointer_left();
                     return;
                 }
+                // The recognizer clicks the start coordinate. For purchases
+                // also require the original action and the actual lift to
+                // agree, even when crossing a row stays within touch slop.
+                if self.shell.screen == Screen::Game
+                    && let Some(s) = &self.session
+                {
+                    let before = lifted.and_then(|origin| origin.upgrade);
+                    if before != s.upgrade_at(at) || before != s.upgrade_at(p) {
+                        self.pointer_left();
+                        return;
+                    }
+                }
                 // Two-step touch aiming for buildings and superweapons: never commit unseen.
                 if b == Button::Left
                     && self.shell.screen == Screen::Game
@@ -2465,6 +2478,7 @@ impl Client {
             net,
             menu,
             room,
+            upgrade: self.session.as_ref().and_then(|s| s.upgrade_at(at)),
         }
     }
 
@@ -4266,6 +4280,10 @@ mod tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "client_net_tests.rs"]
 mod net_tests;
+
+#[cfg(test)]
+#[path = "client_upgrade_tests.rs"]
+mod upgrade_tests;
 
 #[cfg(test)]
 #[path = "client_command_tests.rs"]

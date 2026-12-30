@@ -1,0 +1,450 @@
+//! Run the experience panel through the shared client, including touch
+//! gesture recognition and keyboard focus. Combat uses invented units.
+
+use super::access_tests::{click, client, key, own, session, session_mut, start_by_keyboard_with};
+use super::mobile_tests::tap_ui;
+use super::touch::Phase;
+use super::*;
+use crate::game::play::Tool;
+use glasnost_ai::fixture;
+use glasnost_sim::combat::damage::{self, Hit};
+use glasnost_sim::orders::Order;
+use glasnost_sim::rules::{Kind, SimRules};
+use glasnost_sim::testkit;
+use glasnost_sim::upgrades::{self, Effect, UpgradeOffer, Upgrades};
+use glasnost_ui::hud::{HudHit, TouchAction};
+use glasnost_ui::upgrades::Action;
+
+fn game(size: (i32, i32)) -> Client {
+    game_with_reward(size, 10)
+}
+
+fn game_with_reward(size: (i32, i32), xp_per_kill: u16) -> Client {
+    let mut r = fixture::ruleset();
+    r.sim.general.upgrades = Some(Upgrades {
+        xp_per_kill,
+        tanks: vec!["GUNNER".into()],
+        offers: vec![
+            UpgradeOffer {
+                effect: Effect::TankSpeed,
+                cost: 20,
+                percent: 5,
+            },
+            UpgradeOffer {
+                effect: Effect::InfantryDiscount,
+                cost: 20,
+                percent: 10,
+            },
+            UpgradeOffer {
+                effect: Effect::TankDiscount,
+                cost: 40,
+                percent: 8,
+            },
+        ],
+    });
+    let mut c = client((1280, 720), 100);
+    start_by_keyboard_with(&mut c, Arc::new(SimRules::new(&r, "upgrade-test")));
+    c.resize(size);
+    for _ in 0..5 {
+        session_mut(&mut c).step();
+    }
+    let _ = c.frame();
+    c
+}
+
+fn target(c: &Client, action: Action) -> Rect {
+    session(c)
+        .hud_targets()
+        .rect_of(&HudHit::Upgrade(action))
+        .unwrap_or_else(|| panic!("missing upgrade control {action:?}"))
+}
+
+fn earn(c: &mut Client) {
+    earn_kills(c, 2);
+}
+
+fn earn_kills(c: &mut Client, kills: usize) {
+    let s = session_mut(c);
+    let me = s.play.me();
+    let enemy = s.play.game.ai_houses()[0];
+    let w = &mut s.play.game.world;
+    for _ in 0..kills {
+        let v = testkit::spawn(
+            w,
+            Kind::Vehicle,
+            "GUNNER",
+            enemy.0,
+            testkit::mid(fixture::SIZE, 0, 6),
+            0,
+        );
+        damage::apply(
+            w,
+            v,
+            Hit {
+                amount: 10000,
+                warhead: None,
+                distance: 0,
+                attacker: None,
+                house: Some(me),
+                ignore_defences: true,
+                no_escape: true,
+            },
+        );
+    }
+    let _ = c.frame();
+}
+
+fn purchases(c: &Client) -> usize {
+    session(c)
+        .play
+        .game
+        .replay()
+        .orders
+        .iter()
+        .filter(|(_, _, o)| matches!(o, Order::BuyUpgrade(_)))
+        .count()
+}
+
+#[test]
+fn the_button_and_rows_share_keyboard_focus_and_never_steal_a_selection() {
+    let mut c = game((1280, 720));
+    let selected = own(&c, Kind::Vehicle);
+    session_mut(&mut c).play.selection = selected.clone();
+    let button = target(&c, Action::Toggle);
+    click(&mut c, button);
+    let d = c.frame().0;
+    for text in [
+        "0 XP",
+        "+10 XP per enemy unit",
+        "Tank speed +5%",
+        "Infantry cost -10%",
+        "Tank cost -8%",
+        "20 XP",
+        "40 XP",
+        "Need 20 XP",
+    ] {
+        assert!(
+            d.texts().contains(&text),
+            "missing {text} in {:?}",
+            d.texts()
+        );
+    }
+    earn(&mut c);
+    let buy = Action::Buy(Effect::InfantryDiscount);
+    let row = target(&c, buy);
+    c.pointer_down(Button::Right, row.centre());
+    c.pointer_up(Button::Right, row.centre(), Modifiers::default());
+    c.pointer_down(Button::Left, row.centre());
+    c.pointer_up(Button::Left, button.centre(), Modifiers::default());
+    assert_eq!(purchases(&c), 0);
+    for _ in 0..session(&c).hud_targets().list.len() {
+        key(&mut c, Key::Tab);
+        if session(&c).sidebar_focus() == Some(HudHit::Upgrade(buy)) {
+            break;
+        }
+    }
+    assert_eq!(session(&c).sidebar_focus(), Some(HudHit::Upgrade(buy)));
+    key(&mut c, Key::Space);
+    session_mut(&mut c).step();
+    let d = c.frame().0;
+    assert!(d.texts().contains(&"Owned"));
+    assert!(d.texts().contains(&"0 XP"));
+    click(&mut c, row);
+    assert_eq!(purchases(&c), 1);
+    assert_eq!(session(&c).play.selection, selected);
+    key(&mut c, Key::Escape);
+    assert!(session(&c).paused);
+    assert!(
+        session(&c)
+            .hud_targets()
+            .rect_of(&HudHit::Upgrade(Action::Toggle))
+            .is_none()
+    );
+    key(&mut c, Key::Escape);
+    assert!(
+        !c.frame().0.texts().contains(&"Owned"),
+        "options closed the panel"
+    );
+}
+
+#[test]
+fn changing_affordability_or_crossing_a_row_while_held_cancels_the_purchase() {
+    for finger in [false, true] {
+        let mut c = game((390, 844));
+        let button = target(&c, Action::Toggle);
+        tap_ui(&mut c, button, 20);
+        let panel = target(&c, Action::Panel);
+        let at = Point::new(panel.centre().x, panel.y + 55);
+        let contact = |c: &mut Client, down, p, ms| {
+            if finger {
+                c.touch(
+                    if down { Phase::Start } else { Phase::End },
+                    1,
+                    p,
+                    ms,
+                    Modifiers::default(),
+                );
+            } else if down {
+                c.pointer_down(Button::Left, p);
+            } else {
+                c.pointer_up(Button::Left, p, Modifiers::default());
+            }
+        };
+        contact(&mut c, true, at, 120);
+        earn(&mut c);
+        let speed = target(&c, Action::Buy(Effect::TankSpeed));
+        assert!(speed.contains(at));
+        contact(&mut c, false, at, 160);
+        assert_eq!(purchases(&c), 0);
+        let edge = Point::new(speed.centre().x, speed.bottom() - 1);
+        contact(&mut c, true, edge, 240);
+        contact(&mut c, false, Point::new(edge.x, edge.y + 2), 280);
+        assert_eq!(purchases(&c), 0);
+        contact(&mut c, true, at, 330);
+        contact(&mut c, false, at, 370);
+        assert_eq!(purchases(&c), 1);
+        session_mut(&mut c).step();
+        let play = &session(&c).play;
+        assert!(
+            upgrades::account(play.world(), play.me())
+                .unwrap()
+                .owns(Effect::TankSpeed)
+        );
+    }
+}
+
+#[test]
+fn compact_taps_leave_box_selection_and_aiming_alone() {
+    let mut c = game((390, 844));
+    let select = session(&c)
+        .hud_targets()
+        .rect_of(&HudHit::Touch(TouchAction::ToggleBoxSelect))
+        .unwrap();
+    tap_ui(&mut c, select, 10);
+    assert!(session(&c).box_select_armed());
+    let button = target(&c, Action::Toggle);
+    tap_ui(&mut c, button, 110);
+    assert!(session(&c).box_select_armed());
+    let panel = target(&c, Action::Panel);
+    tap_ui(&mut c, panel, 210);
+    assert!(session(&c).box_select_armed());
+    session_mut(&mut c).disarm_box_select();
+    let yard = glasnost_sim::econ::TypeRef {
+        kind: Kind::Building,
+        index: 0,
+    };
+    for tool in [
+        Tool::Place(yard),
+        Tool::Superweapon {
+            sw: 0,
+            from_source: false,
+        },
+    ] {
+        session_mut(&mut c).play.tool = tool;
+        let _ = c.frame();
+        let s = session_mut(&mut c);
+        assert!(s.touch_aim_tap(Point::new(195, 205)));
+        let position = s.aim_cell().unwrap();
+        let panel = target(&c, Action::Panel);
+        tap_ui(&mut c, panel, 310);
+        assert_eq!(session(&c).play.tool, tool);
+        assert_eq!(session(&c).aim_cell(), Some(position));
+    }
+    assert_eq!(purchases(&c), 0);
+}
+
+#[test]
+fn no_purchase_targets_for_watch_replays_defeat_or_ordinary_skirmishes() {
+    let mut c = game((640, 480));
+    let me = session(&c).play.me();
+    let absent = |c: &mut Client| {
+        let _ = c.frame();
+        assert!(
+            !session(c)
+                .hud_targets()
+                .list
+                .iter()
+                .any(|(_, hit)| matches!(hit, HudHit::Upgrade(_)))
+        );
+    };
+    session_mut(&mut c).play.replaying = true;
+    absent(&mut c);
+    session_mut(&mut c).play.replaying = false;
+    session_mut(&mut c).play.local = None;
+    absent(&mut c);
+    session_mut(&mut c).play.local = Some(me);
+    session_mut(&mut c).play.game.world.houses[usize::from(me.0)]
+        .econ
+        .result
+        .defeated = true;
+    absent(&mut c);
+    let mut plain = client((960, 600), 100);
+    super::access_tests::start_by_keyboard(&mut plain);
+    absent(&mut plain);
+}
+
+#[test]
+fn the_infantry_sidebar_displays_the_new_purchase_price() {
+    use glasnost_sim::econ::TypeRef;
+    let mut c = game((960, 600));
+    let s = session_mut(&mut c);
+    let me = s.play.me();
+    testkit::spawn(
+        &mut s.play.game.world,
+        Kind::Building,
+        "PARADEGROUND",
+        me.0,
+        fixture::at(0, 0),
+        0,
+    );
+    for _ in 0..50 {
+        s.step();
+    }
+    let price = |c: &Client| {
+        let w = session(c).play.world();
+        let troop = TypeRef {
+            kind: Kind::Infantry,
+            index: w.rules().index_of(Kind::Infantry, "WALKER").unwrap(),
+        };
+        let sidebar = glasnost_ui::hud::model(w, me, 2, 0, &|_| String::new(), &|_| None);
+        sidebar
+            .cameos
+            .iter()
+            .find(|tile| tile.entry == glasnost_ui::hud::Entry::Type(troop))
+            .unwrap()
+            .price
+    };
+    let before = price(&c);
+    assert!(before > 0);
+    earn(&mut c);
+    for action in [Action::Toggle, Action::Buy(Effect::InfantryDiscount)] {
+        let _ = c.frame();
+        let rect = target(&c, action);
+        click(&mut c, rect);
+    }
+    session_mut(&mut c).step();
+    assert_eq!(price(&c), before * 90 / 100);
+}
+
+#[test]
+fn a_large_balance_and_a_custom_reward_fit_in_the_narrow_panel() {
+    let mut c = game_with_reward((320, 480), 999);
+    c.set_insets(
+        SafeArea {
+            left: 40,
+            right: 40,
+            ..SafeArea::ZERO
+        },
+        0,
+    );
+    earn_kills(&mut c, 101);
+    let button = target(&c, Action::Toggle);
+    tap_ui(&mut c, button, 20);
+    let frame = c.frame().0;
+    for text in [
+        "100899 XP",
+        "+999 XP / kill",
+        "Infantry cost -10%",
+        "40 XP",
+        "Buy",
+    ] {
+        assert!(
+            frame.texts().contains(&text),
+            "missing {text} in {:?}",
+            frame.texts()
+        );
+    }
+}
+
+#[test]
+fn upgrades_fit_around_touch_controls_insets_and_the_radar() {
+    use glasnost_ui::geom::SafeArea;
+    let mut c = game((1280, 720));
+    earn(&mut c);
+    earn(&mut c);
+    for (size, safe) in [
+        ((1280, 720), SafeArea::ZERO),
+        ((640, 480), SafeArea::ZERO),
+        (
+            (390, 844),
+            SafeArea {
+                top: 44,
+                bottom: 24,
+                ..SafeArea::ZERO
+            },
+        ),
+        (
+            (844, 390),
+            SafeArea {
+                left: 48,
+                right: 48,
+                bottom: 16,
+                ..SafeArea::ZERO
+            },
+        ),
+        ((320, 280), SafeArea::ZERO),
+    ] {
+        c.resize(size);
+        c.set_insets(safe, 0);
+        let _ = c.frame();
+        let control = |c: &Client, act| session(c).hud_targets().rect_of(&HudHit::Touch(act));
+        if session(&c)
+            .hud_targets()
+            .rect_of(&HudHit::Upgrade(Action::Toggle))
+            .is_none()
+        {
+            let drawer = control(&c, TouchAction::ToggleDrawer).unwrap();
+            tap_ui(&mut c, drawer, 10);
+        }
+        let button = target(&c, Action::Toggle);
+        tap_ui(&mut c, button, 20);
+        for effect in [
+            Effect::TankSpeed,
+            Effect::InfantryDiscount,
+            Effect::TankDiscount,
+        ] {
+            let row = target(&c, Action::Buy(effect));
+            if size != (320, 280) {
+                assert!(row.h >= 40, "{size:?} {row:?}");
+            }
+        }
+        let fit = |c: &Client| {
+            let list = &session(c).hud_targets().list;
+            for (r, hit) in list {
+                if !matches!(hit, HudHit::Upgrade(_)) {
+                    continue;
+                }
+                assert!(
+                    r.x >= safe.left
+                        && r.y >= safe.top
+                        && r.right() <= size.0 - safe.right
+                        && r.bottom() <= size.1 - safe.bottom
+                );
+                for (other, item) in list {
+                    if matches!(item, HudHit::Touch(_) | HudHit::Radar) {
+                        assert!(
+                            r.intersect(other).is_empty(),
+                            "{size:?} {hit:?} {r:?} overlaps {item:?} {other:?}"
+                        );
+                    }
+                }
+            }
+        };
+        fit(&c);
+        if let Some(radar) = control(&c, TouchAction::ToggleRadar) {
+            tap_ui(&mut c, radar, 110);
+            fit(&c);
+            let close = control(&c, TouchAction::ToggleRadar).unwrap();
+            tap_ui(&mut c, close, 210);
+        }
+        let button = target(&c, Action::Toggle);
+        tap_ui(&mut c, button, 310);
+        assert!(
+            session(&c)
+                .hud_targets()
+                .rect_of(&HudHit::Upgrade(Action::Panel))
+                .is_none()
+        );
+    }
+    assert_eq!(purchases(&c), 0);
+}

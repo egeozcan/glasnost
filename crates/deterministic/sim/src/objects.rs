@@ -893,6 +893,7 @@ fn remove_with(w: &mut World, id: ObjectId, recalc: bool) {
     // S-0309 claim 23 (d)'s memory conversion was made at the start, in `held::holders_drop` (r140).
     // The census `held::holders_drop` took for this removal ends here (#402).
     crate::census::forget(w);
+    crate::upgrades::forget_carry(w, id);
     let gone = w.objects.remove(&id);
     if recalc && let Some(left) = gone {
         // spec: S-0203 claim 13 (a) and (b) (a removed object is kept to the end of the tick, out of play and off the map, with its owner and health; our arena's Removal before the groups, S-0216 claim 8, runs before play and keeps none)

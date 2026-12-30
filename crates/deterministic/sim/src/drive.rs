@@ -788,11 +788,13 @@ pub fn speed_estimate(w: &World, id: ObjectId) -> i32 {
     let Some(u) = w.rules().unit(o.kind, o.type_index) else {
         return 0;
     };
-    if let Some(rho) = crate::hover::speed_fraction(w, id) {
+    let s = if let Some(rho) = crate::hover::speed_fraction(w, id) {
         // spec: S-0306 claim 3 and Open questions (a hovering vehicle's speed fraction is S-0503's) and S-0503 claim 4 (its s contains its own ρ)
-        return progress_with(w, id, u, rho);
-    }
-    progress(w, id, u)
+        progress_with(w, id, u, rho)
+    } else {
+        progress(w, id, u)
+    };
+    crate::upgrades::step(w, id, s).distance
 }
 
 fn cell_of(x: i32, y: i32) -> CellXY {
@@ -2002,7 +2004,7 @@ pub fn tick(w: &mut World, id: ObjectId) -> bool {
     if on_track {
         // spec: S-0207 claim 12 (a tick begun on a track: one update, s earned once)
         update_rho(w, id, u);
-        let s = progress(w, id, u);
+        let s = crate::upgrades::step(w, id, progress(w, id, u)).commit(w, id);
         record_step(w, id, s);
         add_budget(w, id, s);
         let mut ended = spend_and_stop(w, id);
@@ -2077,7 +2079,7 @@ pub fn tick(w: &mut World, id: ObjectId) -> bool {
         }
         // spec: S-0207 claim 12 (a tick begun without a track: one update towards the new track, s once)
         update_rho(w, id, u);
-        let s = progress(w, id, u);
+        let s = crate::upgrades::step(w, id, progress(w, id, u)).commit(w, id);
         record_step(w, id, s);
         add_budget(w, id, s);
         let mut ended = spend_and_stop(w, id);

@@ -604,7 +604,7 @@ fn travel_turn(w: &mut World, id: ObjectId, u: &UnitRules) {
     let straight = o.path.steps.len() >= 2 && o.path.steps[0] == o.path.steps[1];
     let one = F64::from_i64(1, mode);
     let choice;
-    let mut d;
+    let mut step;
     if let Some(p) = h.point {
         // spec: S-0503 Terms (η turns towards the heading point at the rate of S-0206 claim 13)
         // spec: S-0204 claim 8 (β, the direction from the vehicle to P)
@@ -642,17 +642,17 @@ fn travel_turn(w: &mut World, id: ObjectId, u: &UnitRules) {
             s.boost = boost;
             s.phi = phi;
         });
-        d = step_length(w, id, u);
+        step = crate::upgrades::step(w, id, step_length(w, id, u));
         // spec: S-0503 Edge cases (quirks.hover_stalled_start_reset: d = 0 with η exactly at the heading point sets T = 1 and ρ = 1 and recomputes d)
-        if d == 0 && q.hover_stalled_start_reset && eta == beta {
+        if step.distance == 0 && q.hover_stalled_start_reset && eta == beta {
             with(w, id, |s| {
                 s.throttle = one;
                 s.rho = one;
             });
-            d = step_length(w, id, u);
+            step = crate::upgrades::step(w, id, step_length(w, id, u));
         }
         // spec: S-0503 F5 (arrived when trunc(r(Δx² + Δy²)) ≤ d, map plane only)
-        if dist(w, pos, p, false) <= d as u64 {
+        if dist(w, pos, p, false) <= step.distance as u64 {
             // spec: S-0503 claim 7 (no snap: it keeps its position and chooses its next heading point); claim 13 (each F5 arrival puts it between steps again); claim 15 (clearing P alone does not clear its reservation)
             with(w, id, |s| {
                 s.point = None;
@@ -700,7 +700,7 @@ fn travel_turn(w: &mut World, id: ObjectId, u: &UnitRules) {
     } else {
         // spec: S-0503 claim 4 and State and ordering (moving with no heading point: ρ = 1; travel uses the retained hover speed, without that tick's ramp)
         with(w, id, |s| s.rho = one);
-        d = step_length(w, id, u);
+        step = crate::upgrades::step(w, id, step_length(w, id, u));
         let old = path_update(w, id, None);
         choice = choose_next(w, id, old);
     }
@@ -709,7 +709,8 @@ fn travel_turn(w: &mut World, id: ObjectId, u: &UnitRules) {
         Choice::Chosen | Choice::NoPoint | Choice::Completed | Choice::Idle => true,
         Choice::Refused { gave_up } => gave_up,
     };
-    if travels && d > 0 {
+    if travels && step.distance > 0 {
+        let d = step.commit(w, id);
         travel(w, id, d);
     }
     aim_body(w, id, u);

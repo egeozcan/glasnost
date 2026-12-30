@@ -789,11 +789,53 @@ pub struct VoxelAnimationType {
     pub start_sound: Option<String>,
 }
 
+/// A match-long effect available to a mod's players.
+#[derive(
+    Clone, Copy, Debug, Deserialize, serde::Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UpgradeEffect {
+    /// Increase travel for the listed vehicles.
+    TankSpeed,
+    /// Reduce infantry production prices.
+    InfantryDiscount,
+    /// Reduce production prices for the listed vehicles.
+    TankDiscount,
+}
+
+/// A once-per-house offer. The game derives the label from the effect.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UpgradeOffer {
+    /// Which benefit to apply.
+    pub effect: UpgradeEffect,
+    /// Experience points spent.
+    pub cost: u16,
+    /// Whole percentage improvement.
+    pub percent: u8,
+}
+
+/// Optional skirmish upgrades, defined by a rules layer.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Upgrades {
+    /// Experience earned for each credited enemy unit destruction.
+    pub xp_per_kill: u16,
+    /// Vehicle IDs qualifying as tanks.
+    #[serde(default)]
+    pub tanks: Vec<String>,
+    /// Display order and the computer's purchase priority.
+    pub offers: Vec<UpgradeOffer>,
+}
+
 /// Game-wide values (keys of `[General]`, `[AI]`, `[IQ]`, `[AudioVisual]`,
 /// the combat-damage section and `[MultiplayerDialogSettings]`).
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct General {
+    /// Optional per-player experience and upgrades for standard skirmishes.
+    #[serde(default)]
+    pub upgrades: Option<Upgrades>,
     /// `CloseEnough`, cells (S-0209 F2).
     #[serde(default)]
     pub close_enough: Option<Decimal>,

@@ -79,7 +79,7 @@ fn current_price(w: &World, id: ObjectId, house: Option<HouseId>) -> i32 {
     let (Some(o), Some(h)) = (w.obj(id), house) else {
         return 0;
     };
-    super::production::price(w, h, super::tech::type_of(o))
+    super::production::regular_price(w, h, super::tech::type_of(o))
 }
 
 /// Who a destruction is credited to (S-0302 claim 14), as the result

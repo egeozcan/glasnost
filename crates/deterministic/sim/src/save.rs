@@ -23,6 +23,36 @@ use crate::world::{GameSetup, HouseId, World};
 // nocite: version number of our own save format
 pub const FORMAT_VERSION: u32 = 228;
 
+// nocite: design: the high bit announces a required upgrade section.
+// An older reader must refuse the save, never ignore the trailing data.
+const UPGRADE_VERSION: u32 = FORMAT_VERSION | (1 << 31);
+
+/// The version on a snapshot of this world.
+pub fn format_version(w: &World) -> u32 {
+    if w.upgrades.is_some() {
+        UPGRADE_VERSION
+    } else {
+        FORMAT_VERSION
+    }
+}
+
+/// Postcard state shared by normal saves, the fast network snapshot and
+/// both hash writers. Ordinary worlds keep their exact byte layout.
+#[derive(Serialize)]
+pub struct State<'a> {
+    world: &'a World,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upgrades: Option<&'a crate::upgrades::Progress>,
+}
+
+/// Borrow the entire simulation state without cloning the world.
+pub fn state(w: &World) -> State<'_> {
+    State {
+        world: w,
+        upgrades: w.upgrades.as_deref(),
+    }
+}
+
 /// A saved game.
 #[derive(Serialize, Deserialize)]
 struct Save {
@@ -70,7 +100,7 @@ impl std::error::Error for SaveError {}
 struct SaveRef<'a> {
     version: u32,
     rules_hash: &'a str,
-    world: &'a World,
+    world: State<'a>,
 }
 
 /// A postcard output that hashes the bytes as they are written instead of
@@ -135,7 +165,8 @@ impl postcard::ser_flavors::Flavor for Hashing {
 /// of plain data cannot fail; if it ever did, hashing nothing would hide
 /// every difference, so it panics instead.
 pub fn state_hash(w: &World) -> String {
-    let h = postcard::serialize_with_flavor(w, Hashing::new()).expect("the game state serializes");
+    let h = postcard::serialize_with_flavor(&state(w), Hashing::new())
+        .expect("the game state serializes");
     hex(&h.finalize())
 }
 
@@ -153,9 +184,9 @@ fn hex(b: &[u8]) -> String {
 /// Saves a game.
 pub fn save(w: &World) -> Vec<u8> {
     let s = SaveRef {
-        version: FORMAT_VERSION,
+        version: format_version(w),
         rules_hash: &w.rules().hash,
-        world: w,
+        world: state(w),
     };
     postcard::to_allocvec(&s).expect("the game state serializes")
 }
@@ -166,8 +197,9 @@ pub fn load(
     rules: Arc<SimRules>,
     catalogue: Arc<TileCatalogue>,
 ) -> Result<World, SaveError> {
-    let s: Save = postcard::from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
-    if s.version != FORMAT_VERSION {
+    let (s, tail): (Save, _) =
+        postcard::take_from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
+    if !matches!(s.version, FORMAT_VERSION | UPGRADE_VERSION) {
         return Err(SaveError::Format(format!("format version {}", s.version)));
     }
     if s.rules_hash != rules.hash {
@@ -177,9 +209,21 @@ pub fn load(
         });
     }
     let mut w = s.world;
+    let tail = if s.version == UPGRADE_VERSION {
+        let (progress, rest) =
+            postcard::take_from_bytes(tail).map_err(|e| SaveError::Format(e.to_string()))?;
+        w.upgrades = progress;
+        rest
+    } else {
+        tail
+    };
+    if !tail.is_empty() || format_version(&w) != s.version {
+        return Err(SaveError::Format("invalid save extension".into()));
+    }
     // nocite: our own input validation (#157): a save from another peer or a damaged file is refused, not a panic
     holds_together(&w, &rules).map_err(SaveError::Format)?;
     w.rules = Some(rules);
+    crate::upgrades::validate(&w).map_err(SaveError::Format)?;
     w.catalogue = Some(catalogue);
     crate::regions::rebuild(&mut w);
     Ok(w)

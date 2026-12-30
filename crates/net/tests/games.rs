@@ -292,3 +292,94 @@ fn seeded_sweep_of_small_games() {
         play(&seats, seed, 90, params());
     }
 }
+
+#[test]
+fn upgrade_purchases_cross_the_network_once_for_the_issuing_house() {
+    use glasnost_sim::combat::damage::{self, Hit};
+    use glasnost_sim::rules::SimRules;
+    use glasnost_sim::upgrades::{self, Effect, UpgradeOffer, Upgrades};
+    use std::sync::Arc;
+
+    let mut r = fixture::ruleset();
+    r.sim.general.upgrades = Some(Upgrades {
+        xp_per_kill: 20,
+        tanks: vec!["GUNNER".into()],
+        offers: vec![UpgradeOffer {
+            effect: Effect::TankSpeed,
+            cost: 20,
+            percent: 5,
+        }],
+    });
+    let rules = Arc::new(SimRules::new(&r, "upgrade-test"));
+    let mut setup = setup_of(&[Seat::Scripted, Seat::Scripted], 31);
+    setup.skirmish.network = true;
+    let info = StartInfo::new("test-build", &rules.hash, "duel", &setup, params());
+    let a = HouseId(info.slots[0].house);
+    let b = HouseId(info.slots[1].house);
+    let mut h = Harness::new(
+        &info,
+        Config::new(TICK_MS),
+        31,
+        bad_link(&mut SplitMix::new(31)),
+        || {
+            let mut game = Game::new(
+                rules.clone(),
+                &fixture::map(),
+                "duel",
+                fixture::catalogue(),
+                setup.clone(),
+            )
+            .unwrap();
+            let victim = glasnost_sim::testkit::spawn(
+                &mut game.world,
+                Kind::Vehicle,
+                "GUNNER",
+                b.0,
+                fixture::at(0, 0),
+                0,
+            );
+            damage::apply(
+                &mut game.world,
+                victim,
+                Hit {
+                    amount: 10000,
+                    warhead: None,
+                    distance: 0,
+                    attacker: None,
+                    house: Some(a),
+                    ignore_defences: true,
+                    no_escape: true,
+                },
+            );
+            game
+        },
+    );
+    // Both people try the same upgrade twice on the same frame.
+    h.hash_every_tick = true;
+    h.run_ticks(40, 60_000, &mut |_, _, tick| {
+        if tick == 6 {
+            vec![Order::BuyUpgrade(Effect::TankSpeed); 2]
+        } else {
+            Vec::new()
+        }
+    });
+    h.assert_same_schedule();
+    h.assert_no_trouble();
+    for p in &h.peers {
+        let g = &p.sim;
+        let account = |house| upgrades::account(&g.world, house).unwrap();
+        assert_eq!((account(a).xp, account(b).xp), (0, 0));
+        assert!(account(a).owns(Effect::TankSpeed));
+        assert!(!account(b).owns(Effect::TankSpeed));
+        assert_eq!(g.replay().orders.len(), 1);
+        let (save, hash) = g.save_and_state_hash();
+        assert!(save == g.save());
+        assert_eq!(
+            Game::load(&save, rules.clone(), fixture::catalogue())
+                .unwrap()
+                .state_hash(),
+            hash
+        );
+    }
+    assert_eq!(h.peers[0].hashes[..40], h.peers[1].hashes[..40]);
+}

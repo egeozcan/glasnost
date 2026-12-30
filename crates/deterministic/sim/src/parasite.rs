@@ -1219,6 +1219,8 @@ fn cull_due(w: &World, host: ObjectId, p: ObjectId) -> bool {
 }
 
 fn cull(w: &mut World, host: ObjectId, p: ObjectId) {
+    // spec: S-0614 claim 11 (a cull sinks the host without an ordinary hit).
+    crate::upgrades::destroyed(w, host, w.obj(p).and_then(|o| o.owner));
     let trainable = veterancy::type_combat(w, p).is_some_and(|tc| tc.trainable);
     if w.rules().quirks.cull_experience_path {
         if trainable {

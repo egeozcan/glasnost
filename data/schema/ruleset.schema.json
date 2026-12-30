@@ -6766,6 +6766,17 @@
             }
           ]
         },
+        "upgrades": {
+          "description": "Optional per-player experience and upgrades for standard skirmishes.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Upgrades"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "v3_elite_warhead": {
           "description": "`V3EliteWarhead` (combat-damage section), the elite warhead of rocket set A (S-0506 Import mapping).",
           "type": [
@@ -13812,6 +13823,89 @@
         }
       },
       "additionalProperties": false
+    },
+    "UpgradeEffect": {
+      "description": "A match-long effect available to a mod's players.",
+      "oneOf": [
+        {
+          "description": "Increase travel for the listed vehicles.",
+          "type": "string",
+          "const": "tank_speed"
+        },
+        {
+          "description": "Reduce infantry production prices.",
+          "type": "string",
+          "const": "infantry_discount"
+        },
+        {
+          "description": "Reduce production prices for the listed vehicles.",
+          "type": "string",
+          "const": "tank_discount"
+        }
+      ]
+    },
+    "UpgradeOffer": {
+      "description": "A once-per-house offer. The game derives the label from the effect.",
+      "type": "object",
+      "properties": {
+        "cost": {
+          "description": "Experience points spent.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "effect": {
+          "description": "Which benefit to apply.",
+          "$ref": "#/$defs/UpgradeEffect"
+        },
+        "percent": {
+          "description": "Whole percentage improvement.",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "effect",
+        "cost",
+        "percent"
+      ]
+    },
+    "Upgrades": {
+      "description": "Optional skirmish upgrades, defined by a rules layer.",
+      "type": "object",
+      "properties": {
+        "offers": {
+          "description": "Display order and the computer's purchase priority.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UpgradeOffer"
+          }
+        },
+        "tanks": {
+          "description": "Vehicle IDs qualifying as tanks.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "xp_per_kill": {
+          "description": "Experience earned for each credited enemy unit destruction.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "xp_per_kill",
+        "offers"
+      ]
     },
     "VoxelAnimationType": {
       "description": "A voxel-animation type's fields: one piece type of S-0317 (Import\nmapping). Absent fields take the Import mapping's defaults.",

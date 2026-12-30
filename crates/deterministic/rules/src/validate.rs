@@ -36,6 +36,79 @@ pub fn validate(r: &Ruleset) -> Vec<Problem> {
             ),
         );
     }
+    if let Some(u) = &r.sim.general.upgrades {
+        use crate::sim::{Locomotor, UpgradeEffect};
+        // nocite: design: fit all costs and rewards in three digits.
+        const MAX_XP: u16 = 999;
+        // nocite: design: one offer per effect in the in-match panel.
+        const MAX_OFFERS: usize = 3;
+        // nocite: design: cap modifiers at half of the original value.
+        const MAX_PERCENT: u8 = 50;
+        // nocite: design: bound the per-match vehicle lookup.
+        const MAX_TANKS: usize = 64;
+        let mut check = |ok: bool, path: &str, message: &str| {
+            if !ok {
+                problem(format!("sim.general.upgrades.{path}"), message.to_owned());
+            }
+        };
+        check(
+            (1..=MAX_XP).contains(&u.xp_per_kill),
+            "xp_per_kill",
+            "expected 1 to 999",
+        );
+        check(
+            (1..=MAX_OFFERS).contains(&u.offers.len()),
+            "offers",
+            "expected 1 to 3 offers",
+        );
+        let mut effects = BTreeSet::new();
+        for (i, o) in u.offers.iter().take(MAX_OFFERS).enumerate() {
+            check(
+                effects.insert(o.effect),
+                &format!("offers.{i}.effect"),
+                "duplicate effect",
+            );
+            check(
+                (1..=MAX_XP).contains(&o.cost),
+                &format!("offers.{i}.cost"),
+                "expected 1 to 999 XP",
+            );
+            check(
+                (1..=MAX_PERCENT).contains(&o.percent),
+                &format!("offers.{i}.percent"),
+                "expected 1 to 50 percent",
+            );
+        }
+        check(
+            u.tanks.len() <= MAX_TANKS,
+            "tanks",
+            "expected at most 64 vehicles",
+        );
+        check(
+            !u.tanks.is_empty()
+                || effects
+                    .iter()
+                    .all(|e| *e == UpgradeEffect::InfantryDiscount),
+            "tanks",
+            "tank upgrades require a list of vehicles",
+        );
+        let mut tanks = BTreeSet::new();
+        for (i, name) in u.tanks.iter().take(MAX_TANKS).enumerate() {
+            let path = format!("tanks.{i}");
+            check(tanks.insert(name), &path, "duplicate vehicle");
+            check(
+                r.registries
+                    .get("vehicles")
+                    .is_some_and(|ids| ids.contains(name))
+                    && matches!(
+                        r.sim.vehicles.get(name).and_then(|v| v.locomotor),
+                        Some(Locomotor::Drive | Locomotor::Hover)
+                    ),
+                &path,
+                &format!("expected a registered drive or hover vehicle, got {name:?}"),
+            );
+        }
+    }
     for (id, o) in &r.objects {
         if let Some(a) = &o.armor
             && !r.armor_classes.contains_key(a)

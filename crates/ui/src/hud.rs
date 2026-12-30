@@ -955,6 +955,8 @@ pub enum HudHit {
     Mode(Mode),
     /// Lock the final-minute production choice in a Deathmatch.
     Overdrive(glasnost_sim::deathmatch::Boost),
+    /// An optional experience panel control.
+    Upgrade(crate::upgrades::Action),
     /// A presentation control in an all-computer game.
     Watch(crate::watch::Action),
     /// The options menu (pause).
