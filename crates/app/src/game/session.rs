@@ -815,6 +815,18 @@ impl From<FileRef> for MapSource {
     }
 }
 
+impl MapSource {
+    pub(super) async fn read(self, vfs: &Vfs) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Installed(file) => vfs
+                .read(&file)
+                .await
+                .map_err(|e| format!("the map could not be read: {e}")),
+            Self::Generated(bytes) => Ok(bytes),
+        }
+    }
+}
+
 impl Session {
     /// Loads the selected map and starts the game
     /// `make` sets up from the map's rules, played from house `local` (a
@@ -901,13 +913,7 @@ impl Session {
         layers: Layers,
         content: crate::game::mod_package::Content<'_>,
     ) -> Result<Self, String> {
-        let bytes = match file {
-            MapSource::Installed(file) => vfs
-                .read(&file)
-                .await
-                .map_err(|e| format!("the map could not be read: {e}"))?,
-            MapSource::Generated(bytes) => bytes,
-        };
+        let bytes = file.read(vfs).await?;
         let map_id = content_hash(&bytes);
         let options = Options {
             skirmish: true,

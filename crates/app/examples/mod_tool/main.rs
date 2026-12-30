@@ -1,4 +1,4 @@
-//! Noninteractive author checks and one-shot map generation.
+//! Package, inspect and test local mods or generate one map.
 //! See docs/game/mod-authoring.md for commands and coverage.
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -35,11 +35,14 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+mod inspect;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod native {
     use glasnost_app::game::{
-        client::{Done, Job, mod_check, run_job},
+        client::{Done, Job, run_job},
         install, load_lua_map,
-        mod_package::ModPackage,
+        mod_package::pack,
         session::content_hash,
     };
     use glasnost_map::Theater;
@@ -49,24 +52,19 @@ mod native {
     use std::io::Write;
     use std::path::Path;
 
-    const USAGE: &str = "Use check MOD.zip [GAME_DIR [YOU CPU]] or map GAME_DIR SCRIPT.lua NEW.map PLAYERS SIZE temperate|snow SEED";
+    pub(super) const USAGE: &str = concat!(
+        "Use pack DIR NEW.zip, check MOD.zip [GAME_DIR [YOU CPU]] [--mod EXTRA.zip]... [--ticks N] [--seed N], ",
+        "explain FIELD MOD.zip GAME_DIR [--mod EXTRA.zip]... or map GAME_DIR SCRIPT.lua NEW.map PLAYERS SIZE temperate|snow SEED. ",
+        "For check and explain, the first ZIP can also use --mod and the folder can use --game-dir. ",
+        "Skirmishes default to --ticks 90 --seed 193."
+    );
 
     pub fn run(args: &[String]) -> Result<Value, String> {
         match args {
-            [cmd, path, rest @ ..] if cmd == "check" => {
-                let package = ModPackage::read(Path::new(path))?;
-                let name = package.name().to_owned();
-                let (scope, matches) = match rest {
-                    [] => ("archive", Vec::new()),
-                    [base] => ("skirmish", mod_check::check(base.into(), package, None)?),
-                    [base, you, cpu] => (
-                        "skirmish",
-                        mod_check::check(base.into(), package, Some([you, cpu]))?,
-                    ),
-                    _ => return Err(USAGE.into()),
-                };
-                Ok(json!({"ok":true, "scope":scope, "name":name, "matches":matches}))
-            }
+            [cmd] if cmd == "--help" || cmd == "help" => Ok(json!({"ok":true, "usage":USAGE})),
+            [cmd, dir, out] if cmd == "pack" => pack::pack(Path::new(dir), Path::new(out)),
+            [cmd, args @ ..] if cmd == "check" => super::inspect::run(args, None),
+            [cmd, query, args @ ..] if cmd == "explain" => super::inspect::run(args, Some(query)),
             [cmd, base, script, out, players, size, theater, seed] if cmd == "map" => {
                 let source = load_lua_map(script)?;
                 let Done::Mounted(Ok(mut vfs)) =

@@ -1574,23 +1574,28 @@ impl Client {
         }
     }
 
-    fn start_game(&mut self, lobby: Lobby) {
-        let (Some(install), Some(vfs)) = (self.install.as_ref(), self.vfs.take()) else {
-            self.shell.start_failed();
-            return;
-        };
-        let file = if lobby.map >= install.maps.len() {
+    /// Resolve the setup list's index identically for play and author diagnostics.
+    fn map_source(&self, map: usize) -> Option<MapSource> {
+        let install = self.install.as_ref()?;
+        if map >= install.maps.len() {
             self.generation
-                .local(lobby.map - install.maps.len())
+                .local(map - install.maps.len())
                 .map(|m| MapSource::Generated(m.bytes.clone()))
         } else {
             install
                 .maps
-                .get(lobby.map)
+                .get(map)
                 .map(|(listing, _)| listing.file.into())
+        }
+    }
+
+    fn start_game(&mut self, lobby: Lobby) {
+        let (Some(install), Some(file)) = (self.install.as_ref(), self.map_source(lobby.map))
+        else {
+            self.shell.start_failed();
+            return;
         };
-        let Some(file) = file else {
-            self.vfs = Some(vfs);
+        let Some(vfs) = self.vfs.take() else {
             self.shell.start_failed();
             return;
         };

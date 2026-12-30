@@ -214,8 +214,16 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
 /// the result gives back an equal tree (spans aside).
 pub fn write(node: &Node) -> String {
     let mut out = String::new();
-    write_node(node, 0, &mut out);
+    write_node(node, 0, false, &mut out);
     out.push('\n');
+    out
+}
+
+/// Single-line JSON for field histories. Arrays replace whole values,
+/// including any objects inside them, so preserve every member.
+pub(crate) fn inline(node: &Node) -> String {
+    let mut out = String::new();
+    write_node(node, 0, true, &mut out);
     out
 }
 
@@ -238,7 +246,7 @@ fn write_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn write_node(node: &Node, depth: usize, out: &mut String) {
+fn write_node(node: &Node, depth: usize, inline: bool, out: &mut String) {
     let indent = |d: usize, out: &mut String| out.extend(std::iter::repeat_n("  ", d));
     match &node.value {
         Value::Null => out.push_str("null"),
@@ -247,28 +255,41 @@ fn write_node(node: &Node, depth: usize, out: &mut String) {
         Value::String(s) => write_string(s, out),
         Value::Array(items) if items.is_empty() => out.push_str("[]"),
         Value::Array(items) => {
-            let simple = items
-                .iter()
-                .all(|i| !matches!(i.value, Value::Array(_) | Value::Object(_)));
+            let simple = inline
+                || items
+                    .iter()
+                    .all(|i| !matches!(i.value, Value::Array(_) | Value::Object(_)));
             if simple {
                 out.push('[');
                 for (n, item) in items.iter().enumerate() {
                     if n > 0 {
                         out.push_str(", ");
                     }
-                    write_node(item, depth + 1, out);
+                    write_node(item, depth + 1, inline, out);
                 }
                 out.push(']');
             } else {
                 out.push_str("[\n");
                 for item in items {
                     indent(depth + 1, out);
-                    write_node(item, depth + 1, out);
+                    write_node(item, depth + 1, inline, out);
                     out.push_str(",\n");
                 }
                 indent(depth, out);
                 out.push(']');
             }
+        }
+        Value::Object(members) if inline => {
+            out.push('{');
+            for (n, m) in members.iter().enumerate() {
+                if n > 0 {
+                    out.push_str(", ");
+                }
+                write_string(&m.key, out);
+                out.push_str(": ");
+                write_node(&m.value, depth + 1, inline, out);
+            }
+            out.push('}');
         }
         Value::Object(members) if members.is_empty() => out.push_str("{}"),
         Value::Object(members) => {
@@ -277,7 +298,7 @@ fn write_node(node: &Node, depth: usize, out: &mut String) {
                 indent(depth + 1, out);
                 write_string(&m.key, out);
                 out.push_str(": ");
-                write_node(&m.value, depth + 1, out);
+                write_node(&m.value, depth + 1, inline, out);
                 out.push_str(",\n");
             }
             indent(depth, out);

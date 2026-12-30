@@ -2,23 +2,112 @@
 //! actions and real client jobs, including the private mount, sidecars,
 //! generated-map handoff and Lua seat, without a window or settings store.
 
-use super::{Client, GenHit, Job, MenuHit, ModChoice, Session, SessionEvent, SetupHit, run_job};
+use super::{
+    Client, GenHit, Job, MenuHit, ModChoice, ModLibrary, ModSet, Session, SessionEvent, SetupHit,
+    run_job,
+};
 use crate::game::{mod_package::ModPackage, session::content_hash};
-use glasnost_sim::rules::Kind;
+use glasnost_sim::{
+    econ::{production::available_credits, setup::credits_setting},
+    rules::Kind,
+    world::HouseId,
+};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// One sampled skirmish. Keep installed names, paths and data out of reports.
+#[path = "client_mod_explain.rs"]
+mod explain;
+pub use explain::Explanation;
+
+/// The same ordered, validated ZIPs, budgets and winner selection used by the manager.
+pub struct Selection(Arc<ModSet>);
+
+/// Inputs for every skirmish. A design's recipe has its own seed.
+#[derive(Clone, Copy, Debug)]
+pub struct Options<'a> {
+    /// Human and computer IDs in seat order, or the menu's Random choices.
+    pub countries: Option<[&'a str; 2]>,
+    /// Match seed.
+    pub seed: u32,
+    /// Maximum simulation ticks per sample. A match can end earlier.
+    pub ticks: u32,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        // Preserve the original checker and browser fixtures.
+        Self {
+            countries: None,
+            seed: 193,
+            ticks: 90,
+        }
+    }
+}
+
+impl Selection {
+    /// Parse each ZIP and check their combined limits without mounting a game.
+    pub fn read(paths: &[String]) -> Result<Self, String> {
+        Self::resolve(&ModLibrary::read_files(paths)?)
+    }
+
+    fn resolve(library: &ModLibrary) -> Result<Self, String> {
+        library
+            .resolve()?
+            .map(Self)
+            .ok_or_else(|| "Choose at least one mod ZIP".into())
+    }
+
+    /// The original name for a single ZIP, or the number of enabled ZIPs.
+    pub fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    /// Manifest names in load order, without local paths.
+    pub fn names(&self) -> Vec<&str> {
+        self.0.packages.iter().map(|p| p.name()).collect()
+    }
+
+    /// The same non-blocking notices shown before Apply.
+    pub fn notices(&self) -> &[String] {
+        &self.0.overrides
+    }
+
+    /// Start one game per effective layout, including each design's preview.
+    pub fn check(&self, folder: PathBuf, options: Options<'_>) -> Result<Vec<Sample>, String> {
+        self.run(&mut mount(folder)?, options)
+    }
+
+    fn run(&self, c: &mut Client, options: Options<'_>) -> Result<Vec<Sample>, String> {
+        if !(1..=1_000_000).contains(&options.ticks) {
+            return Err("Use --ticks between 1 and 1000000".into());
+        }
+        self.visit(c, |c, target| play(c, target, options))
+    }
+}
+
+/// A selected layout's content ID and position in the effective list.
 #[derive(Debug, Serialize)]
-pub struct Sample {
+struct Target {
     source: &'static str,
     index: usize,
     map: String,
+}
+
+/// One sampled skirmish. Keep installed names, paths and data out of reports.
+#[derive(Debug, Serialize)]
+pub struct Sample {
+    #[serde(flatten)]
+    target: Target,
+    rules_hash: String,
     seed: u32,
     lua: bool,
     scripts: usize,
+    script_activations: Vec<u64>,
+    credits_setting: i32,
+    starting_credits: [i32; 2],
     starting_units: [usize; 2],
+    starting_buildings: [usize; 2],
     start: String,
     ticks: i32,
     state: String,
@@ -30,14 +119,24 @@ fn finish(c: &mut Client) {
     }
 }
 
-/// Check the first installed map when no fixed maps are included, otherwise
-/// every packaged map. Also run the menu's default recipe for each design.
-/// Optional country IDs select the human and computer in that order.
+/// Check a single already parsed archive with the default seed and duration.
 pub fn check(
     folder: PathBuf,
     package: ModPackage,
     countries: Option<[&str; 2]>,
 ) -> Result<Vec<Sample>, String> {
+    let mut library = ModLibrary::default();
+    library.add(Arc::new(package))?;
+    Selection::resolve(&library)?.check(
+        folder,
+        Options {
+            countries,
+            ..Options::default()
+        },
+    )
+}
+
+fn mount(folder: PathBuf) -> Result<Client, String> {
     let mut c = Client::new();
     c.resize((960, 600));
     c.begin_job(Job::Folder(folder));
@@ -45,24 +144,96 @@ pub fn check(
     if c.install.is_none() {
         return Err("Cannot prepare the game folder. Choose a working base game.".into());
     }
-    run(&mut c, Arc::new(package), countries)
+    Ok(c)
 }
 
-fn run(
-    c: &mut Client,
-    package: Arc<ModPackage>,
-    countries: Option<[&str; 2]>,
-) -> Result<Vec<Sample>, String> {
-    c.select_mod(ModChoice::Loaded(package.clone()));
-    finish(c);
-    if c.active_mod().is_none() {
-        return Err(c.status.clone());
+impl Selection {
+    // Use the same setup and preview controls for simulation and rule inspection.
+    // The visitor returns to the menu after each sample.
+    fn visit<T>(
+        &self,
+        c: &mut Client,
+        mut sample: impl FnMut(&mut Client, Target) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        let package = &self.0;
+        c.select_mod(ModChoice::Apply(package.clone()));
+        finish(c);
+        if c.active_mod().is_none() {
+            return Err(c.status.clone());
+        }
+        let install = c.install.as_ref().ok_or("Missing base game")?;
+        let installed = install.maps.len();
+        let first_id = install.map_hashes.first().cloned();
+        let mut samples = Vec::new();
+        let source = if package.maps.is_empty() {
+            "installed"
+        } else {
+            "maps"
+        };
+        for i in 0..package.maps.len().max(1) {
+            c.menu_press(MenuHit::Skirmish);
+            let (index, id) = if let Some(map) = package.maps.get(i) {
+                (installed + i, content_hash(&map.bytes))
+            } else {
+                (0, first_id.clone().ok_or("No installed skirmish map")?)
+            };
+            c.shell
+                .setup
+                .as_mut()
+                .ok_or("Cannot open setup")?
+                .choose_map(index, c.map_list.entries());
+            samples.push(
+                sample(
+                    c,
+                    Target {
+                        source,
+                        index: i + 1,
+                        map: id,
+                    },
+                )
+                .map_err(|why| format!("{source} {}: {why}", i + 1))?,
+            );
+        }
+        for (i, design) in package.generators.iter().enumerate() {
+            c.menu_press(MenuHit::Skirmish);
+            c.setup_press(SetupHit::OpenMaps);
+            c.generation.select_mod_design(i)?;
+            c.generate_press(GenHit::Open);
+            finish(c);
+            let draft = c.generation.draft.as_ref().ok_or_else(|| {
+                format!(
+                    "{}: {}",
+                    design.name,
+                    c.generation.error.as_deref().unwrap_or("Missing preview")
+                )
+            })?;
+            let id = content_hash(&draft.map.bytes);
+            c.generate_press(GenHit::Use);
+            samples.push(
+                sample(
+                    c,
+                    Target {
+                        source: "generators",
+                        index: i + 1,
+                        map: id,
+                    },
+                )
+                .map_err(|why| format!("{}: {why}", design.name))?,
+            );
+        }
+        c.select_mod(ModChoice::Remove);
+        finish(c);
+        if c.active_mod().is_some() {
+            return Err(c.status.clone());
+        }
+        Ok(samples)
     }
+}
+
+fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, String> {
     let install = c.install.as_ref().ok_or("Missing base game")?;
-    let installed = install.maps.len();
-    let first_id = install.map_hashes.first().cloned();
     let mut seats = [None; 2];
-    if let Some(names) = countries {
+    if let Some(names) = options.countries {
         for (i, name) in names.into_iter().enumerate() {
             let at = install.setup.countries.iter().position(|id| id == name)
                 .ok_or_else(|| format!("Country for seat {} is not offered. Check the ID, registration order and multiplay.", i + 1))?;
@@ -70,77 +241,18 @@ fn run(
         }
     }
 
-    let mut samples = Vec::new();
-    let source = if package.maps.is_empty() {
-        "installed"
-    } else {
-        "maps"
-    };
-    for i in 0..package.maps.len().max(1) {
-        c.menu_press(MenuHit::Skirmish);
-        let (index, id) = if let Some(map) = package.maps.get(i) {
-            (installed + i, content_hash(&map.bytes))
-        } else {
-            (0, first_id.clone().ok_or("No installed skirmish map")?)
-        };
-        c.shell
-            .setup
-            .as_mut()
-            .ok_or("Cannot open setup")?
-            .choose_map(index, c.map_list.entries());
-        samples.push(
-            play(c, source, i + 1, &id, seats)
-                .map_err(|why| format!("{source} {}: {why}", i + 1))?,
-        );
-    }
-    for (i, design) in package.generators.iter().enumerate() {
-        c.menu_press(MenuHit::Skirmish);
-        c.setup_press(SetupHit::OpenMaps);
-        c.generation.select_mod_design(i)?;
-        c.generate_press(GenHit::Open);
-        finish(c);
-        let draft = c.generation.draft.as_ref().ok_or_else(|| {
-            format!(
-                "{}: {}",
-                design.name,
-                c.generation.error.as_deref().unwrap_or("Missing preview")
-            )
-        })?;
-        let id = content_hash(&draft.map.bytes);
-        c.generate_press(GenHit::Use);
-        samples.push(
-            play(c, "generators", i + 1, &id, seats)
-                .map_err(|why| format!("{}: {why}", design.name))?,
-        );
-    }
-    c.select_mod(ModChoice::Remove);
-    finish(c);
-    if c.active_mod().is_some() {
-        return Err(c.status.clone());
-    }
-    Ok(samples)
-}
-
-fn play(
-    c: &mut Client,
-    source: &'static str,
-    index: usize,
-    expected: &str,
-    seats: [Option<usize>; 2],
-) -> Result<Sample, String> {
     let setup = c.shell.setup.as_mut().ok_or("Cannot open setup")?;
     for (slot, country) in setup.slots.iter_mut().zip(seats) {
         slot.country = country;
     }
-    // Same fixed seed as web-tests/mods.mjs. The generator has its own seed.
-    c.next_seed = 193;
+    c.next_seed = options.seed;
     c.setup_press(SetupHit::Start_);
     finish(c);
     let package = c.active_mod().ok_or("Mod lost during start")?;
     let (lua, art) = (package.ai.is_some(), package.art.is_some());
     let scripts = package.scripts.len();
     let session = c.session.as_mut().ok_or_else(|| c.status.clone())?;
-    if session.map_id != expected {
+    if session.map_id != target.map {
         return Err("The selected layout did not reach the match".into());
     }
     let game = &session.play.game;
@@ -158,7 +270,10 @@ fn play(
     let start = game.state_hash();
     // spec: S-0009 and S-0412. Count the two seats' on-map mobile units at spawn.
     let mut starting_units = [0; 2];
-    let mut buildings = [false; 2];
+    let mut starting_buildings = [0; 2];
+    // spec: S-0404 claim 4, S-0412 claim 2. Balances can include unspent unit budget.
+    let credits_setting = credits_setting(&game.world);
+    let starting_credits = [0, 1].map(|seat| available_credits(&game.world, HouseId(seat)));
     for obj in game.world.objects.values() {
         if obj.on_map
             && let Some(owner) = obj.owner
@@ -167,33 +282,36 @@ fn play(
             let seat = usize::from(owner.0);
             match obj.kind {
                 Kind::Vehicle | Kind::Infantry | Kind::Aircraft => starting_units[seat] += 1,
-                Kind::Building => buildings[seat] = true,
+                Kind::Building => starting_buildings[seat] += 1,
                 _ => {}
             }
         }
     }
     // With no starting force a game can end before the opponent acts.
     for (i, &units) in starting_units.iter().enumerate() {
-        if units == 0 && !buildings[i] {
+        if units == 0 && starting_buildings[i] == 0 {
             return Err(format!(
                 "Seat {} has no starting units or buildings. Check owners, base_unit, costs and passable ground.",
                 i + 1
             ));
         }
     }
-    sample_ticks(session)?;
+    sample_ticks(session, options.ticks)?;
     if art && let Some(why) = session.art_warning() {
         return Err(why.to_owned());
     }
     let game = &session.play.game;
     let sample = Sample {
-        source,
-        index,
-        map: session.map_id.clone(),
+        target,
+        rules_hash: game.world.rules().hash.clone(),
         seed: game.replay().setup.seed,
         lua,
         scripts,
+        script_activations: game.gameplay_activations().to_vec(),
+        credits_setting,
+        starting_credits,
         starting_units,
+        starting_buildings,
         start,
         ticks: game.replay().ticks,
         state: game.state_hash(),
@@ -202,8 +320,8 @@ fn play(
     Ok(sample)
 }
 
-fn sample_ticks(session: &mut Session) -> Result<(), String> {
-    for tick in 1..=90 {
+fn sample_ticks(session: &mut Session, ticks: u32) -> Result<(), String> {
+    for tick in 1..=ticks {
         if session.play.game.outcome().is_some() {
             break;
         }
@@ -219,7 +337,15 @@ fn sample_ticks(session: &mut Session) -> Result<(), String> {
             return Err(format!("Lua AI: {fault}"));
         }
         if let Some((index, at, fault)) = session.play.game.gameplay_faults().next() {
-            return Err(format!("Gameplay script {index} at tick {at}: {fault}"));
+            let source = session
+                .play
+                .script_sources
+                .get(index - 1)
+                .map(|(name, local)| format!("{name} / script {local}: "))
+                .unwrap_or_default();
+            return Err(format!(
+                "{source}Gameplay script {index} at tick {at}: {fault}"
+            ));
         }
     }
     Ok(())
@@ -248,9 +374,233 @@ mod tests {
     fn sample(files_in_zip: &[(&str, &[u8])]) -> Result<Vec<Sample>, String> {
         let package = ModPackage::parse(&zip(files_in_zip)).unwrap();
         let mut c = client();
-        let samples = run(&mut c, Arc::new(package), Some(["West", "East"]))?;
+        let samples = Selection::resolve(&ModLibrary::single(Arc::new(package)))?.run(
+            &mut c,
+            Options {
+                countries: Some(["West", "East"]),
+                ..Options::default()
+            },
+        )?;
         assert!(c.idle_menu() && c.active_mod().is_none());
         Ok(samples)
+    }
+
+    fn patch(name: &str, sim: serde_json::Value) -> Arc<ModPackage> {
+        let manifest = json!({"schema":1,"name":name,"rules":["p.jsonc"]});
+        let rules = json!({"schema":1,"mode":"patch","sim":sim});
+        Arc::new(
+            ModPackage::parse(&zip(&[
+                ("mod.json", manifest.to_string().as_bytes()),
+                ("p.jsonc", rules.to_string().as_bytes()),
+            ]))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn checks_and_explanations_agree_in_both_load_orders() {
+        // spec: S-0412, S-0404. Observe both the option and actual house balances.
+        let money = |name, n| {
+            patch(
+                name,
+                json!({"general":{"economy":{
+                    "money":n, "min_money":1000, "max_money":20000, "money_increment":500
+                }}}),
+            )
+        };
+        let mut library = ModLibrary::single(money("Low", 5000));
+        library.add(money("High", 7000)).unwrap();
+        let mut hashes = Vec::new();
+        for (first, last, expected) in [("Low", "High", 7000), ("High", "Low", 5000)] {
+            let mods = Selection::resolve(&library).unwrap();
+            assert_eq!(mods.names(), [first, last]);
+            let mut c = client();
+            let query = "sim.general.economy.money";
+            let explanations = mods.explain_with(&mut c, query).unwrap();
+            assert!(c.idle_menu() && c.active_mod().is_none());
+            let explanation = json!(explanations[0]);
+            assert_eq!(explanation["value"], expected);
+            assert_eq!(
+                explanation["history"][0]["layer"],
+                format!("{first} - Rules 1 p.jsonc")
+            );
+            assert_eq!(explanation["history"][0]["effective"], false);
+            assert_eq!(
+                explanation["history"][1]["layer"],
+                format!("{last} - Rules 1 p.jsonc")
+            );
+            assert_eq!(explanation["history"][1]["effective"], true);
+            let options = Options {
+                seed: u32::MAX,
+                ticks: 3,
+                countries: Some(["West", "East"]),
+            };
+            let samples = mods.run(&mut c, options).unwrap();
+            assert_eq!(samples[0].seed, u32::MAX);
+            assert_eq!(samples[0].ticks, 3);
+            assert_eq!(samples[0].credits_setting, expected);
+            assert_eq!(samples[0].starting_credits, [expected; 2]);
+            assert_eq!(samples[0].rules_hash, explanation["rules_hash"]);
+            assert_eq!(samples[0].target.map, explanation["map"]);
+            hashes.push(samples[0].rules_hash.clone());
+            assert!(c.idle_menu() && c.active_mod().is_none());
+            library.entries.swap(0, 1);
+        }
+        assert_ne!(hashes[0], hashes[1]);
+    }
+
+    #[test]
+    fn explains_a_field_removed_with_its_parent_and_then_restored() {
+        let beach = |name, value| patch(name, json!({"land_types":{"beach":value}}));
+        let query = "sim.land_types.beach.track";
+        let mut library = ModLibrary::single(beach("Initial", json!({"track":"90%"})));
+        library.add(beach("Clear", json!(null))).unwrap();
+        let explain = |library: &ModLibrary| {
+            let mods = Selection::resolve(library).unwrap();
+            json!(mods.explain_with(&mut client(), query).unwrap()[0])
+        };
+        let removed = explain(&library);
+        assert!(removed["value"].is_null());
+        assert_eq!(removed["history"][1]["action"], "removed");
+        assert_eq!(removed["history"][1]["effective"], true);
+        library
+            .add(beach("Restore", json!({"track":"88%"})))
+            .unwrap();
+        let restored = explain(&library);
+        assert_eq!(restored["value"], "88%");
+        assert_eq!(restored["history"][0]["value"], "90%");
+        assert_eq!(restored["history"][1]["action"], "removed");
+        assert_eq!(restored["history"][1]["effective"], false);
+        assert_eq!(restored["history"][2]["effective"], true);
+    }
+
+    #[test]
+    fn explains_dotted_ids_and_field_removals_without_dumping_sections() {
+        let mut library = ModLibrary::single(patch(
+            "Copy",
+            json!({
+                "vehicles":{"New.Cart":{"$copy":"Cart","sight":8}}
+            }),
+        ));
+        library
+            .add(patch(
+                "Clear",
+                json!({"vehicles":{"New.Cart":{"sight":null}}}),
+            ))
+            .unwrap();
+        let mods = Selection::resolve(&library).unwrap();
+        let explain = |query| mods.explain_with(&mut client(), query);
+        let answers = explain("sim.vehicles.New.Cart.sight").unwrap();
+        let removed = json!(answers[0]);
+        assert_eq!(
+            removed["path"],
+            json!(["sim", "vehicles", "New.Cart", "sight"])
+        );
+        assert!(removed["value"].is_null());
+        let last = removed["history"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["action"], "removed");
+        assert_eq!(last["effective"], true);
+        assert!(last["layer"].as_str().unwrap().starts_with("Clear"));
+        let inherited = explain("sim.vehicles.New.Cart.cost").unwrap();
+        assert_eq!(json!(inherited[0])["value"], 100);
+        let base = explain("sim.vehicles.Cart.cost").unwrap();
+        assert_eq!(
+            json!(base[0])["history"],
+            json!([{"layer": "Base game or map", "action": "base", "effective": true, "value": 100}])
+        );
+        for query in [
+            "sim.vehicles.New.Cart",
+            "sim.vehicles.New.Cart.oops",
+            "sim.",
+            "types.vehicles.Cart",
+        ] {
+            assert!(explain(query).is_err(), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_late_timer_is_idle_in_the_default_sample_and_faults_on_request() {
+        let zip = zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Late","scripts":[{"file":"late.lua","every":91}]}"#,
+            ),
+            ("late.lua", b"missing()"),
+        ]);
+        let mut library =
+            ModLibrary::single(patch("Base", json!({"vehicles":{"Cart":{"sight":8}}})));
+        library
+            .add(Arc::new(ModPackage::parse(&zip).unwrap()))
+            .unwrap();
+        let selection = Selection::resolve(&library).unwrap();
+        let mut c = client();
+        let short = selection.run(&mut c, Options::default()).unwrap();
+        assert_eq!(short[0].script_activations, [0]);
+        let error = selection
+            .run(
+                &mut c,
+                Options {
+                    ticks: 91,
+                    ..Options::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("Late / script 1") && error.contains("at tick 91"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn merged_lists_sample_only_the_last_map_or_design_of_each_title() {
+        let mut library = ModLibrary::default();
+        let mut expected = String::new();
+        for (name, title, pixel) in [("First", "Quartz", 10), ("Last", "quartz", 20)] {
+            let mut map = tiny();
+            map.preview = Some(vec![pixel; 12]);
+            let text = map.text();
+            expected = content_hash(text.as_bytes());
+            let manifest = json!({"schema":1, "name":name,
+                "maps":[{"name":title,"file":"a.map"}],
+                "generators":[{"name":title,"file":"a.lua"}]});
+            let script = if pixel == 10 {
+                "return"
+            } else {
+                "map.require_version(1) for _, p in ipairs(map.ring(55)) do map.start(p.x,p.y) end"
+            };
+            library
+                .add(Arc::new(
+                    ModPackage::parse(&zip(&[
+                        ("mod.json", manifest.to_string().as_bytes()),
+                        ("a.map", text.as_bytes()),
+                        ("a.lua", script.as_bytes()),
+                    ]))
+                    .unwrap(),
+                ))
+                .unwrap();
+        }
+        let mods = Selection::resolve(&library).unwrap();
+        assert_eq!(mods.notices().len(), 2);
+        let result = mods
+            .run(
+                &mut client(),
+                Options {
+                    ticks: 1,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].target.map, expected);
+        assert_eq!(result[1].target.source, "generators");
+        let matches = mods
+            .explain_with(&mut client(), "sim.vehicles.Cart.cost")
+            .unwrap();
+        assert_eq!(matches.len(), 2);
+        for (e, s) in matches.iter().zip(result) {
+            assert_eq!(json!(e)["map"], s.target.map);
+            assert_eq!(json!(e)["rules_hash"], s.rules_hash);
+        }
     }
 
     #[test]
@@ -261,7 +611,7 @@ mod tests {
         finish(&mut c);
         let session = c.session.as_mut().unwrap();
         session.play.failed = Some("private failure detail".into());
-        let error = sample_ticks(session).unwrap_err();
+        let error = sample_ticks(session, 90).unwrap_err();
         assert!(error.contains("Simulation failed"), "{error}");
         assert!(!error.contains("private"));
     }
@@ -283,11 +633,11 @@ mod tests {
             ("b.lua", b"map.require_version(1) for _, p in ipairs(map.ring(55)) do map.start(p.x,p.y) end"),
         ]).unwrap();
         assert_eq!(samples.len(), 4);
-        assert_eq!(samples[0].map, content_hash(a.as_bytes()));
-        assert_eq!(samples[1].map, content_hash(b.as_bytes()));
-        assert_ne!(samples[2].map, samples[3].map);
-        assert_eq!(samples[3].source, "generators");
-        assert_eq!(samples[3].index, 2);
+        assert_eq!(samples[0].target.map, content_hash(a.as_bytes()));
+        assert_eq!(samples[1].target.map, content_hash(b.as_bytes()));
+        assert_ne!(samples[2].target.map, samples[3].target.map);
+        assert_eq!(samples[3].target.source, "generators");
+        assert_eq!(samples[3].target.index, 2);
         assert!(samples.iter().all(|s| s.seed == 193 && !s.lua));
     }
 
@@ -329,6 +679,9 @@ mod tests {
         .unwrap();
         assert_eq!(report.len(), 1);
         assert_eq!(report[0].scripts, 2);
+        assert_eq!(report[0].script_activations, [1, 90]);
+        assert_eq!(report[0].starting_buildings, [0, 0]);
+        assert_eq!(report[0].rules_hash.len(), 64);
         assert!(!report[0].lua);
         assert_eq!(report[0].ticks, 90);
     }

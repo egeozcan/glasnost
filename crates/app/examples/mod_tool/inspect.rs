@@ -1,0 +1,165 @@
+//! Shared parsing for the ordered ZIP selection used by check and explain.
+use super::native::USAGE;
+use glasnost_app::game::client::mod_check::{Options, Selection};
+use serde_json::{Value, json};
+
+#[derive(Debug)]
+struct Inputs<'a> {
+    zips: Vec<String>,
+    base: Option<&'a str>,
+    options: Options<'a>,
+}
+
+fn parse(args: &[String], explain: bool) -> Result<Inputs<'_>, String> {
+    let mut zips = Vec::new();
+    let mut base = None;
+    let mut positional = Vec::new();
+    let mut seed = None;
+    let mut ticks = None;
+    let mut flags = true;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .filter(|s| !s.starts_with("--") && !s.is_empty())
+                .ok_or(USAGE)
+        };
+        match arg {
+            "--" if flags => flags = false,
+            "--mod" if flags => zips.push(value()?.to_owned()),
+            "--game-dir" if flags && base.is_none() => base = Some(value()?),
+            "--seed" if flags && !explain && seed.is_none() => {
+                seed = Some(
+                    value()?
+                        .parse::<u32>()
+                        .map_err(|_| "Use --seed from 0 to 4294967295")?,
+                );
+            }
+            "--ticks" if flags && !explain && ticks.is_none() => {
+                ticks = Some(
+                    value()?
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| (1..=1_000_000).contains(n))
+                        .ok_or("Use --ticks between 1 and 1000000")?,
+                );
+            }
+            _ if flags && arg.starts_with("--") => return Err(USAGE.into()),
+            _ if zips.is_empty() => zips.push(arg.to_owned()),
+            _ => positional.push(arg),
+        }
+    }
+    if zips.is_empty() {
+        return Err(USAGE.into());
+    }
+    let mut positional = positional.into_iter();
+    let base = base.or_else(|| positional.next());
+    if base.is_none() && (explain || ticks.is_some() || seed.is_some()) {
+        return Err("Supply a game folder to inspect rules or run a skirmish".into());
+    }
+    let countries = match (positional.next(), positional.next(), positional.next()) {
+        (None, None, None) => None,
+        (Some(you), Some(cpu), None) if !explain => Some([you, cpu]),
+        _ => return Err(USAGE.into()),
+    };
+    let defaults = Options::default();
+    let options = Options {
+        countries,
+        seed: seed.unwrap_or(defaults.seed),
+        ticks: ticks.unwrap_or(defaults.ticks),
+    };
+    Ok(Inputs {
+        zips,
+        base,
+        options,
+    })
+}
+
+pub fn run(args: &[String], query: Option<&str>) -> Result<Value, String> {
+    let input = parse(args, query.is_some())?;
+    let selection = Selection::read(&input.zips)?;
+    let mut report = json!({
+        "ok": true,
+        "name": selection.name(),
+        "mods": selection.names(),
+        "notices": selection.notices(),
+    });
+    let (scope, matches) = match (input.base, query) {
+        (Some(base), Some(query)) => {
+            report["query"] = json!(query);
+            ("explain", json!(selection.explain(base.into(), query)?))
+        }
+        (Some(base), None) => (
+            "skirmish",
+            json!(selection.check(base.into(), input.options)?),
+        ),
+        (None, _) => ("archive", json!([])),
+    };
+    report["scope"] = json!(scope);
+    report["matches"] = matches;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn old_positionals_and_repeated_desktop_flags_use_the_same_order() {
+        for args in [
+            "a.zip dir West East --mod b.zip --mod c.zip --seed 0 --ticks 91",
+            "--mod a.zip --ticks 91 --mod b.zip --game-dir dir --mod c.zip --seed 0 West East",
+            "a.zip --mod b.zip --mod c.zip dir --seed 0 --ticks 91 West East",
+        ] {
+            let args = words(args);
+            let input = parse(&args, false).unwrap();
+            assert_eq!(input.zips, ["a.zip", "b.zip", "c.zip"]);
+            assert_eq!(input.base, Some("dir"));
+            assert_eq!(input.options.countries, Some(["West", "East"]));
+            assert_eq!(input.options.ticks, 91);
+            assert_eq!(input.options.seed, 0);
+        }
+        let args = words("a.zip dir");
+        let input = parse(&args, false).unwrap();
+        assert_eq!((input.options.ticks, input.options.seed), (90, 193));
+        let args = words("a.zip dir --ticks 1000000 --seed 4294967295");
+        let input = parse(&args, false).unwrap();
+        assert_eq!(
+            (input.options.ticks, input.options.seed),
+            (1_000_000, u32::MAX)
+        );
+    }
+
+    #[test]
+    fn malformed_or_ignored_options_fail_before_io() {
+        for args in [
+            "",
+            "--mod",
+            "a.zip --mod --seed 10",
+            "a.zip dir West",
+            "a.zip dir --oops",
+            "a.zip --ticks 1",
+            "a.zip --seed 1",
+            "a.zip dir --seed 0 --seed 1",
+            "a.zip dir --ticks 1 --ticks 1",
+            "a.zip dir --ticks 0",
+            "a.zip dir --ticks 1000001",
+            "a.zip dir --ticks -1",
+            "a.zip dir --seed 4294967296",
+        ] {
+            assert!(parse(&words(args), false).is_err(), "{args}");
+        }
+        for args in [
+            "a.zip",
+            "a.zip dir West East",
+            "a.zip dir --seed 1",
+            "a.zip dir --ticks 1",
+        ] {
+            assert!(parse(&words(args), true).is_err(), "{args}");
+        }
+    }
+}

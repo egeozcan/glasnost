@@ -342,6 +342,22 @@ impl Ctx<'_> {
         }
     }
 
+    // Clearing an object also removes each of its fields. Record this
+    // before replacing it, even if a later patch restores some fields.
+    fn record_removal(&mut self, prior: Option<&Node>, path: &mut Path, span: Span) {
+        let o = self.origin(span, Event::Removed, "null".into());
+        self.provenance.record(path.clone(), o);
+        if let Some(members) = prior.and_then(Node::members) {
+            for member in members {
+                if !matches!(member.value.value, Value::Null) {
+                    path.push(member.key.clone());
+                    self.record_removal(Some(&member.value), path, span);
+                    path.pop();
+                }
+            }
+        }
+    }
+
     /// Records `Set` for every leaf of `node` at `path`.
     fn record_leaves(&mut self, node: &Node, path: &mut Path) {
         match &node.value {
@@ -360,22 +376,11 @@ impl Ctx<'_> {
     }
 }
 
-/// A short rendering of a leaf value for histories.
+/// Render leaves as JSON for histories. Summarize whole sections only.
 pub fn render_value(node: &Node) -> String {
     match &node.value {
-        Value::Null => "null".into(),
-        Value::Bool(b) => b.to_string(),
-        Value::Integer(i) => i.text().to_owned(),
-        Value::String(s) => format!("{s:?}"),
-        Value::Array(items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(render_value)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
         Value::Object(members) => format!("{{{} members}}", members.len()),
+        _ => jsonc::inline(node),
     }
 }
 
@@ -485,11 +490,15 @@ fn merge(target: &mut Node, patch: &Node, path: &mut Path, ctx: &mut Ctx) {
         let Value::Object(target_members) = &mut target.value else {
             break;
         };
+        let existing = at.find(target_members, &pm.key);
         if matches!(pm.value.value, Value::Null) {
-            let o = ctx.origin(pm.value.span, Event::Removed, "null".into());
-            ctx.provenance.record(path.clone(), o);
+            ctx.record_removal(
+                existing.map(|i| &target_members[i].value),
+                path,
+                pm.value.span,
+            );
         }
-        match at.find(target_members, &pm.key) {
+        match existing {
             Some(i) if matches!(pm.value.value, Value::Null) => {
                 target_members[i].value = pm.value.clone();
             }
