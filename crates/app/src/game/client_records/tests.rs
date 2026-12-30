@@ -1338,6 +1338,66 @@ fn choose_each_replacement_on_a_full_list_without_changing_the_library() {
     });
 }
 
+// spec: S-0213 claim 1 (the opening blocks commands), S-0414 claim 8
+// (a final outcome stops the simulation). A different build can disagree
+// with either limit even when the map and original rules still match.
+#[test]
+fn refused_orders_and_early_endings_stay_unverified_on_export() {
+    use glasnost_sim::{orders::Order, world::HouseId};
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 80);
+        panel(&mut c);
+        let original = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+        for action in [Key::Char('d'), Key::Space, Key::PageDown] {
+            for early in [false, true] {
+                if early && !matches!(action, Key::PageDown) {
+                    continue;
+                }
+                let mut file = original.clone();
+                let journal = &mut file.core.journal;
+                let reason = if early {
+                    journal.orders.push((76, HouseId(0), Order::Surrender));
+                    journal.ticks = 1500;
+                    "ended early"
+                } else {
+                    journal.orders.push((0, HouseId(0), Order::Cheer));
+                    "order no longer applies"
+                };
+                let mut c = player(false);
+                panel(&mut c);
+                read(&mut c, file.encode(false, false).unwrap().into());
+                hit(&mut c, Hit::Watch);
+                key(&mut c, action);
+                c.update(1);
+                settle(&mut c);
+                let viewer = c.files.viewer.as_ref().unwrap();
+                assert!(viewer.message.contains(reason), "{}", viewer.message);
+                assert!(!viewer.playing && viewer.seek.is_none());
+                key(&mut c, Key::Char('b'));
+                let text = c.frame().0.texts().join(" ");
+                assert!(
+                    text.contains("Unverified") && text.contains("Bookmark"),
+                    "{text}"
+                );
+                if early {
+                    key(&mut c, Key::Char('d'));
+                    settle(&mut c);
+                    assert_eq!(c.session.as_ref().unwrap().play.game.replay().ticks, 1);
+                    assert!(c.frame().0.texts().join(" ").contains("Unverified"));
+                    screen(&mut c, "early-ending");
+                }
+                panel(&mut c);
+                assert!(c.frame().0.texts().join(" ").contains("Unverified replay"));
+                let copy = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+                assert_eq!(copy.core.origin, Origin::Unverified);
+                assert_eq!(copy.core.journal, file.core.journal);
+                assert_eq!(copy.core.bookmarks, [0]);
+            }
+        }
+    });
+}
+
 #[test]
 fn verification_survives_play_seek_and_bookmarks() {
     on_stack(|| {

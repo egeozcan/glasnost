@@ -217,9 +217,7 @@ impl Client {
         })
         .and_then(|r| r);
         if let Err(why) = result {
-            v.pause();
-            v.seek = None;
-            v.message = why;
+            v.failed(why);
         }
     }
 
@@ -308,9 +306,7 @@ impl Client {
         let result = crate::mapview::live::guarded(|| v.update(s, now)).and_then(|r| r);
         match result {
             Err(why) => {
-                v.pause();
-                v.seek = None;
-                v.message = why;
+                v.failed(why);
                 false
             }
             Ok(ran) => {

@@ -213,6 +213,17 @@ impl Playback {
         }
     }
 
+    /// Simulation failed before the recorded end. Keep the weaker status
+    /// on the recording even after jumping to a usable checkpoint or
+    /// exporting a copy. Cancellation and skipped points are not failures.
+    pub fn failed(&mut self, why: String) {
+        self.pause();
+        self.seek = None;
+        self.verified_end = false;
+        self.file.core.origin = Origin::Unverified;
+        self.message = why;
+    }
+
     pub fn pause(&mut self) {
         self.playing = false;
         self.next_quarter = None;

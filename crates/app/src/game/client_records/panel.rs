@@ -196,8 +196,15 @@ impl Client {
                         }
                     }
                     loose(&mut p, i.loose_rules, i.loose_ai);
-                    if i.origin == Origin::Recovered {
-                        p.note("Recovered copy. Local play only.", colour::ACCENT);
+                    match f.viewer.as_ref().map_or(i.origin, |v| v.file.core.origin) {
+                        Origin::Recovered => {
+                            p.note("Recovered copy. Local play only.", colour::ACCENT)
+                        }
+                        Origin::Unverified => p.note(
+                            "Unverified replay. Exporting keeps this warning.",
+                            colour::ACCENT,
+                        ),
+                        Origin::Exact => {}
                     }
                 }
                 p
