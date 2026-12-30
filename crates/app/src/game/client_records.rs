@@ -176,6 +176,9 @@ impl Files {
     }
 
     fn fail(&mut self, message: impl Into<String>) {
+        if self.return_to.is_some() {
+            self.restore_controls();
+        }
         self.note(mod_package::diagnostic(&message.into()));
         self.error = true;
         self.staged = None;
@@ -197,11 +200,15 @@ impl Files {
         self.ticket.is_some() || self.staged.as_ref().is_some_and(|s| s.rebuild.is_some())
     }
 
-    fn begin(&mut self) -> Weak<()> {
+    fn suspend_controls(&mut self) {
         // The waiting screen has its own Cancel button. A picker can also
         // take window focus, so keep the previous keyboard position aside.
         self.return_to = Some((std::mem::take(&mut self.focus), self.scroll));
         self.reset_controls();
+    }
+
+    fn begin(&mut self) -> Weak<()> {
+        self.suspend_controls();
         self.ticket = Some(Arc::new(()));
         Arc::downgrade(self.ticket.as_ref().unwrap())
     }
@@ -451,7 +458,6 @@ impl Client {
             return false;
         }
         self.files.ticket = None;
-        self.files.restore_controls();
         self.busy = false;
         self.files
             .fail("The file could not be opened. The current game is unchanged.");
@@ -510,6 +516,8 @@ impl Client {
                 self.files.staged = Some(staged);
                 if ready {
                     self.confirm_match();
+                } else {
+                    self.files.suspend_controls();
                 }
             }
         }
@@ -593,7 +601,9 @@ impl Client {
         let open = Open::new(self, i, review, mode, trial);
         // Only a confirmed opening returns to the repair controls on
         // failure. A failed Save first write stays on the retry prompt.
-        self.files.set(Some(Page::Review));
+        if self.files.page != Some(Page::Review) {
+            self.files.set(Some(Page::Review));
+        }
         self.file_job(Task::Open(Box::new(open)));
     }
 
@@ -626,7 +636,6 @@ impl Client {
             || verified != Origin::Exact && staged.opening == OpenAs::Host
         {
             let writer = core.writer.clone();
-            self.files.set(Some(Page::Review));
             self.files.fail(format!("This build cannot verify a continuation. Watch the recording or retry with {writer}."));
             return;
         }
@@ -687,7 +696,6 @@ impl Client {
             let shared = match super::net::Shared::host(snapshot, inputs) {
                 Ok(shared) => shared,
                 Err(why) => {
-                    self.files.set(Some(Page::Review));
                     self.files.fail(why);
                     return;
                 }

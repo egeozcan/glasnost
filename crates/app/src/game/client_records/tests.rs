@@ -18,7 +18,7 @@ pub(in crate::game::client) fn on_stack(test: impl FnOnce() + Send + 'static) {
         .unwrap();
 }
 
-pub(in crate::game::client) fn settle(c: &mut Client) {
+fn finish_jobs(c: &mut Client) {
     if c.job.is_some() {
         let (mut loader, rx) = crate::game::native_jobs::tests::loader();
         while c.job.is_some() {
@@ -29,6 +29,10 @@ pub(in crate::game::client) fn settle(c: &mut Client) {
             loader.finish(c, result);
         }
     }
+}
+
+pub(in crate::game::client) fn settle(c: &mut Client) {
+    finish_jobs(c);
     for _ in 0..10000 {
         if !c.files.rebuilding() && c.files.viewer.as_ref().is_none_or(|v| v.seek.is_none()) {
             return;
@@ -393,6 +397,65 @@ fn retry_a_picker_after_cancel_or_bad_zip_from_the_same_keyboard_action() {
         key(&mut c, Key::Escape);
         let _ = c.frame();
         assert_eq!(c.files.focus.target(&c.files.targets), Some(Hit::Add));
+    });
+}
+
+#[test]
+fn retry_opening_from_review_without_losing_the_selected_action() {
+    on_stack(|| {
+        let mut source = player(false);
+        start(&mut source, 80);
+        panel(&mut source);
+        let mut file = MatchFile::decode(export(&mut source, Hit::Save)).unwrap();
+        file.core.journal.rules_hash = "a".repeat(64);
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, file.encode(false, false).unwrap().into());
+        let _ = c.frame();
+        key(&mut c, Key::Tab);
+        key(&mut c, Key::Tab);
+        assert_eq!(c.files.focus.target(&c.files.targets), Some(Hit::Watch));
+        key(&mut c, Key::Enter);
+        assert!(c.files.waiting());
+        key(&mut c, Key::Escape);
+        let _ = c.frame();
+        assert_eq!(c.files.focus.target(&c.files.targets), Some(Hit::Watch));
+        key(&mut c, Key::Enter);
+        settle(&mut c);
+        assert!(
+            c.files.error && c.files.note.contains("differ"),
+            "{}",
+            c.files.note
+        );
+        let _ = c.frame();
+        assert_eq!(c.files.focus.target(&c.files.targets), Some(Hit::Watch));
+    });
+}
+
+#[test]
+fn cancel_during_reconstruction_keeps_load_selected() {
+    on_stack(|| {
+        let mut source = player(false);
+        start(&mut source, 80);
+        panel(&mut source);
+        let mut file = MatchFile::decode(export(&mut source, Hit::Save)).unwrap();
+        file.snapshot = None;
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, file.encode(false, false).unwrap().into());
+        let _ = c.frame();
+        key(&mut c, Key::Tab);
+        assert_eq!(c.files.focus.target(&c.files.targets), Some(Hit::Load));
+        key(&mut c, Key::Enter);
+        finish_jobs(&mut c);
+        assert!(c.files.rebuilding(), "{}", c.files.note);
+        let _ = c.frame();
+        key(&mut c, Key::Escape);
+        let _ = c.frame();
+        assert_eq!(c.files.focus.target(&c.files.targets), Some(Hit::Load));
+        key(&mut c, Key::Enter);
+        settle(&mut c);
+        assert_eq!(c.session.as_ref().unwrap().play.game.replay().ticks, 80);
     });
 }
 
