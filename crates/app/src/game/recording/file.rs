@@ -152,6 +152,15 @@ impl MatchFile {
     /// For room transport the map and ZIPs are separate, already checked
     /// parts of the offer. Seek points and camera are local only.
     pub fn encode(&self, include_mods: bool, room: bool) -> Result<Vec<u8>, String> {
+        self.encode_with_manifest_limit(include_mods, room, MAX_MANIFEST)
+    }
+
+    pub(super) fn encode_with_manifest_limit(
+        &self,
+        include_mods: bool,
+        room: bool,
+        limit: usize,
+    ) -> Result<Vec<u8>, String> {
         check(&self.core)?;
         let mut sections = Vec::new();
         let packed;
@@ -221,11 +230,36 @@ impl MatchFile {
             };
             manifest.core = &room_core;
         }
-        let header = serde_json::to_vec(&manifest).map_err(|why| why.to_string())?;
+        let mut header = serde_json::to_vec(&manifest).map_err(|why| why.to_string())?;
+        if header.len() > limit {
+            // Checkpoints are optional and always last. Remove just enough
+            // descriptors (and their commas) without serializing the whole
+            // journal on every iteration.
+            let mut excess = header.len() - limit;
+            while excess > 0 {
+                let Some(part) = manifest
+                    .parts
+                    .last()
+                    .filter(|p| matches!(p.kind.as_str(), "checkpoint" | "checkpoint-zlib"))
+                else {
+                    return Err(
+                        "The order history and match details exceed the file format limit.".into(),
+                    );
+                };
+                let bytes = serde_json::to_vec(part)
+                    .map_err(|why| why.to_string())?
+                    .len();
+                excess = excess.saturating_sub(bytes + usize::from(manifest.parts.len() > 1));
+                manifest.parts.pop();
+                sections.pop();
+            }
+            header.clear();
+            serde_json::to_writer(&mut header, &manifest).map_err(|why| why.to_string())?;
+        }
         let size = sections.iter().fold(HEADER + header.len(), |sum, s| {
             sum.saturating_add(s.1.len())
         });
-        if header.len() > MAX_MANIFEST || size > MAX_FILE {
+        if header.len() > limit || size > MAX_FILE {
             return Err("The file is too large. Try exporting without embedded mods.".into());
         }
         let mut out = Vec::with_capacity(size);

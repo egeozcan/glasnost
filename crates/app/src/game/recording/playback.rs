@@ -120,7 +120,11 @@ impl Seek {
 /// One restore per input/update cycle keeps even a run of unreadable
 /// checkpoints cancellable. The snapshots share their backing buffers.
 pub(in crate::game) enum Jump {
-    Restore { target: i32, points: Vec<Snapshot> },
+    Restore {
+        target: i32,
+        points: Vec<Snapshot>,
+        live: bool,
+    },
     Run(Box<Seek>),
 }
 
@@ -270,22 +274,37 @@ impl Playback {
             .filter(|p| p.ticks_run <= target && p.orders <= before_target)
             .cloned()
             .collect::<Vec<_>>();
-        if current.replay().ticks < target
-            && current.replay().ticks > 0
-            && points.iter().all(|p| p.ticks_run < current.replay().ticks)
-        {
-            points.push(Snapshot::take(current));
-        }
+        let live = (1..target).contains(&current.replay().ticks);
         points.sort_by_key(|p| p.ticks_run);
-        self.seek = Some(Jump::Restore { target, points });
+        self.seek = Some(Jump::Restore {
+            target,
+            points,
+            live,
+        });
         self.restore_point(current)
     }
 
     pub(super) fn restore_point(&mut self, current: &Game) -> Result<(), String> {
-        let Some(Jump::Restore { target, points }) = &mut self.seek else {
+        let Some(Jump::Restore {
+            target,
+            points,
+            live,
+        }) = &mut self.seek
+        else {
             return Ok(());
         };
-        let point = points.pop().expect("the opening is always a candidate");
+        // The displayed frame stays valid until the jump finishes. Only
+        // serialize it if every closer checkpoint has failed.
+        let point = if *live
+            && points
+                .last()
+                .is_some_and(|p| p.ticks_run < current.replay().ticks)
+        {
+            *live = false;
+            Snapshot::take(current)
+        } else {
+            points.pop().expect("the opening is always a candidate")
+        };
         if let Some(game) = point.restore(current, &self.file.core.journal) {
             self.seek = Some(Jump::Run(Box::new(Seek::new(game, *target))));
         } else if points.is_empty() {

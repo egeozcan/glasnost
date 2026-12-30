@@ -497,6 +497,74 @@ fn production_in_progress_survives_restore_and_keeps_the_ai_in_sync() {
 }
 
 #[test]
+fn tight_manifest_limits_drop_only_optional_seek_points() {
+    let mut g = opening();
+    let mut ring = capture::Ring::new(&g);
+    for _ in 0..96 {
+        g.step();
+        if matches!(g.replay().ticks, 30 | 60) {
+            ring.index.insert(capture::Snapshot::take(&g));
+        }
+    }
+    assert!(g.issue(HouseId(0), Order::Cheer));
+    let header_len = |data: &[u8]| u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    for kind in [Kind::Replay, Kind::Save] {
+        let file = capture(&g, &ring, kind);
+        let all = header_len(&file.encode(false, false).unwrap());
+        let essential = capture(&g, &capture::Ring::new(&g), kind);
+        let minimum = header_len(&essential.encode(false, false).unwrap());
+        assert!(all > minimum);
+        for (limit, points) in [(all, 2), (all - 1, 1), (minimum, 0)] {
+            let bytes = file
+                .encode_with_manifest_limit(false, false, limit)
+                .unwrap();
+            assert!(header_len(&bytes) <= limit);
+            let f = MatchFile::decode(bytes.into()).unwrap();
+            assert_eq!(f.index.points().len(), points);
+            assert_eq!(f.core.journal, *g.replay());
+            if kind == Kind::Save {
+                assert_eq!(f.restore(&opening()).unwrap().state_hash(), g.state_hash());
+            }
+        }
+        let error = file
+            .encode_with_manifest_limit(false, false, minimum - 1)
+            .unwrap_err();
+        assert!(error.contains("history"), "{error}");
+    }
+}
+
+#[test]
+fn failed_later_checkpoint_can_fall_back_to_the_current_frame() {
+    let mut g = opening();
+    let mut ring = capture::Ring::new(&g);
+    for _ in 0..420 {
+        g.step();
+        if g.replay().ticks == 300 {
+            let mut point = capture::Snapshot::take(&g);
+            point.bytes = Bytes::from_static(b"obsolete");
+            ring.index.insert(point);
+        }
+    }
+    let file = decoded(&capture(&g, &ring, Kind::Replay));
+    let mut current = opening();
+    let mut v = Playback::new(file, &mut current).unwrap();
+    for _ in 0..230 {
+        current.step();
+    }
+    v.seek_to(&current, 410).unwrap();
+    assert!(v.file.index.points().is_empty());
+    v.restore_point(&current).unwrap();
+    let mut seek = selected_point(&mut v);
+    assert_eq!(seek.start, 230);
+    while !seek.advance(&v.file.core.journal).unwrap() {}
+    assert_eq!(current.replay().ticks, 230);
+    for _ in 230..410 {
+        current.step();
+    }
+    assert_eq!(seek.game.state_hash(), current.state_hash());
+}
+
+#[test]
 fn bad_frame_falls_back_to_an_earlier_point_and_seeks_are_cancellable() {
     let mut g = opening();
     let mut ring = capture::Ring::new(&g);
