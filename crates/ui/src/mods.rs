@@ -20,6 +20,8 @@ pub enum Action {
     Up(usize),
     /// Load this row later.
     Down(usize),
+    /// Pick a new ZIP for this row, keeping its position and on/off state.
+    Replace(usize),
     /// Forget the in-memory copy.
     Remove(usize),
     /// Commit the current list.
@@ -36,7 +38,9 @@ impl Action {
 
     fn row(self) -> Option<usize> {
         match self {
-            Self::Toggle(i) | Self::Up(i) | Self::Down(i) | Self::Remove(i) => Some(i),
+            Self::Toggle(i) | Self::Up(i) | Self::Down(i) | Self::Replace(i) | Self::Remove(i) => {
+                Some(i)
+            }
             _ => None,
         }
     }
@@ -198,6 +202,35 @@ const BUTTON: i32 = 44;
 const GAP: i32 = 6;
 const RESET: &str = "Changing active mods resets setup and the generated map.";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Inline,
+    Below,
+    Split,
+}
+
+impl Layout {
+    /// Reserve more width for the two long labels. On especially narrow
+    /// phones, move them to their own line to keep every tap target usable.
+    fn widths(self, width: i32) -> [i32; 5] {
+        if self == Self::Split {
+            let first = (width - 2 * GAP) / 3;
+            let second = (width - GAP) / 2;
+            return [
+                first,
+                first,
+                width - 2 * (first + GAP),
+                second,
+                width - second - GAP,
+            ];
+        }
+        let short = ((width - 4 * GAP - 48) / 5).max(BUTTON);
+        let rest = width - 4 * GAP - 3 * short;
+        let replace = (rest + 8) / 2;
+        [short, short, short, replace, rest - replace]
+    }
+}
+
 struct Row {
     name: String,
     description: String,
@@ -205,21 +238,23 @@ struct Row {
 }
 
 impl Row {
-    fn button_y(&self, wide: bool) -> i32 {
-        if wide {
-            (self.height - BUTTON) / 2
-        } else {
-            self.height - GAP - BUTTON
+    fn button_y(&self, layout: Layout, action: Action) -> i32 {
+        match layout {
+            Layout::Inline => (self.height - BUTTON) / 2,
+            Layout::Split if !matches!(action, Action::Replace(_) | Action::Remove(_)) => {
+                self.height - 2 * (GAP + BUTTON)
+            }
+            _ => self.height - GAP - BUTTON,
         }
     }
 
     // Reveal the name and controls together. In a short landscape window
     // the row itself may not fit, so give the controls priority.
-    fn reveal(&self, y: i32, wide: bool, viewport: i32, offset: i32) -> i32 {
+    fn reveal(&self, y: i32, layout: Layout, action: Action, viewport: i32, offset: i32) -> i32 {
         let (top, h) = if self.height <= viewport {
             (y, self.height)
         } else {
-            (y + self.button_y(wide), BUTTON)
+            (y + self.button_y(layout, action), BUTTON)
         };
         let margin = GAP.min((viewport - h).max(0) / 2);
         if top < offset {
@@ -291,7 +326,7 @@ impl Manager<'_> {
         intro
     }
 
-    fn rows(&self, text_width: i32, wide: bool) -> Vec<Row> {
+    fn rows(&self, text_width: i32, layout: Layout) -> Vec<Row> {
         let mut next = 1;
         self.items
             .iter()
@@ -308,10 +343,10 @@ impl Manager<'_> {
                         + font::lines_med(&description, text_width).len())
                         as i32;
                 let height = 2 * GAP
-                    + if wide {
-                        text_h.max(BUTTON)
-                    } else {
-                        text_h + GAP + BUTTON
+                    + match layout {
+                        Layout::Inline => text_h.max(BUTTON),
+                        Layout::Below => text_h + GAP + BUTTON,
+                        Layout::Split => text_h + 2 * (GAP + BUTTON),
                     };
                 Row {
                     name,
@@ -398,9 +433,20 @@ impl Manager<'_> {
         let margin = if w >= 420 { 16 } else { 9 };
         let x = panel.x + margin;
         let inner = (w - 2 * margin).max(1);
-        let wide = inner >= 602;
-        let actions_width = if wide { 272 } else { inner - 10 };
-        let text_width = if wide {
+        let layout = if inner >= 602 {
+            Layout::Inline
+        } else if inner - 10 >= 5 * BUTTON + 4 * GAP + 24 {
+            Layout::Below
+        } else {
+            Layout::Split
+        };
+        let actions_width = if layout == Layout::Inline {
+            356
+        } else {
+            inner - 10
+        };
+        let widths = layout.widths(actions_width);
+        let text_width = if layout == Layout::Inline {
             inner - actions_width - 30
         } else {
             inner - 20
@@ -448,7 +494,7 @@ impl Manager<'_> {
             if compact { "All off" } else { "Turn all off" },
             active > 0,
         );
-        if wide && !compact {
+        if layout == Layout::Inline && !compact {
             d.text_centred_med(
                 Rect::new(x + half, top + GAP, inner - 2 * half, BUTTON),
                 &format!("{active} enabled"),
@@ -466,17 +512,18 @@ impl Manager<'_> {
             })
             .collect();
         let intro_h = lines.len() as i32 * LINE + GAP * 3;
-        let rows = self.rows(text_width, wide);
+        let rows = self.rows(text_width, layout);
         let metrics = ScrollMetrics {
             viewport,
             content_h: intro_h + rows.iter().map(|r| r.height + GAP).sum::<i32>(),
         };
         let mut scroll = metrics.clamp(scroll);
-        if let Some(i) = reveal.and_then(Action::row)
+        if let Some(action) = reveal
+            && let Some(i) = action.row()
             && let Some(row) = rows.get(i)
         {
             let y = intro_h + rows[..i].iter().map(|r| r.height + GAP).sum::<i32>();
-            scroll = metrics.clamp(row.reveal(y, wide, viewport.h, scroll));
+            scroll = metrics.clamp(row.reveal(y, layout, action, viewport.h, scroll));
         }
         let mut body = DrawList::new();
         let mut y = start - scroll + GAP;
@@ -486,36 +533,37 @@ impl Manager<'_> {
         }
         y += 2 * GAP;
         for (i, row) in rows.into_iter().enumerate() {
-            let ay = y + row.button_y(wide);
-            let Row {
-                name,
-                description,
-                height,
-            } = row;
+            let height = row.height;
             let on = self.items[i].enabled;
             let ink = if on { colour::GOOD } else { colour::DIM };
             body.fill(Rect::new(x, y, inner, height), colour::BACKDROP);
             body.fill(Rect::new(x, y, 3, height), ink);
             let mut line_y = y + GAP;
-            for (text, colour) in [(&name, colour::TEXT), (&description, colour::DIM)] {
+            for (text, colour) in [(&row.name, colour::TEXT), (&row.description, colour::DIM)] {
                 for line in font::lines_med(text, text_width) {
                     body.text_left_med(Rect::new(x + 6, line_y, text_width, LINE), line, colour);
                     line_y += LINE;
                 }
             }
-            let mut ax = x + inner - actions_width - 5;
-            let step = (actions_width - 3 * GAP - 16) / 4;
-            for (action, label, enabled) in [
+            let left = x + inner - actions_width - 5;
+            let mut ax = left;
+            let replace = if widths[3] >= font::text_width_med("Replace ZIP") + 4 {
+                "Replace ZIP"
+            } else {
+                "Replace"
+            };
+            let buttons = [
                 (Action::Toggle(i), if on { "On" } else { "Off" }, true),
                 (Action::Up(i), "Up", i > 0),
                 (Action::Down(i), "Down", i + 1 < count),
+                (Action::Replace(i), replace, true),
                 (Action::Remove(i), "Remove", true),
-            ] {
-                let bw = if matches!(action, Action::Remove(_)) {
-                    x + inner - 5 - ax
-                } else {
-                    step
-                };
+            ];
+            for ((action, label, enabled), bw) in buttons.into_iter().zip(widths) {
+                if layout == Layout::Split && action == Action::Replace(i) {
+                    ax = left;
+                }
+                let ay = y + row.button_y(layout, action);
                 c.button(
                     &mut body,
                     Rect::new(ax, ay, bw, BUTTON),
@@ -706,9 +754,9 @@ mod tests {
                 let (_, targets, metrics, _) = m.view(size, inset(), None, initial, Some(action));
                 let button = targets.rect_of(&MenuHit::Manage(action)).unwrap();
                 assert_eq!(button.h, BUTTON);
-                let row = &m.rows(258, false)[i];
+                let row = &m.rows(258, Layout::Below)[i];
                 if metrics.viewport.h >= row.height {
-                    let top = button.y - row.button_y(false);
+                    let top = button.y - row.button_y(Layout::Below, action);
                     assert!(
                         top >= metrics.viewport.y && top + row.height <= metrics.viewport.bottom()
                     );
@@ -737,10 +785,61 @@ mod tests {
     }
 
     #[test]
+    fn replace_stays_visible_and_reachable_at_capacity_even_on_a_split_row() {
+        let names = (1..=8)
+            .map(|i| format!("{} {i}", "W".repeat(30)))
+            .collect::<Vec<_>>();
+        let mut m = manager(&names);
+        for size in [
+            (264, 195),
+            (319, 240),
+            (320, 480),
+            (360, 480),
+            (720, 400),
+            (960, 600),
+        ] {
+            let (draw, initial, metrics, _) = m.view(size, inset(), None, 0, None);
+            assert!(initial.rect_of(&MenuHit::Manage(Action::Add)).is_none());
+            assert_eq!(
+                draw.texts()
+                    .iter()
+                    .filter(|s| matches!(**s, "Replace" | "Replace ZIP"))
+                    .count(),
+                names.len()
+            );
+            for stop in &initial.stops {
+                let MenuHit::Manage(action) = stop.main else {
+                    panic!()
+                };
+                if !action.in_list() {
+                    continue;
+                }
+                let (_, targets, _, _) = m.view(size, inset(), None, 0, Some(action));
+                let rect = targets.rect_of(&stop.main).unwrap();
+                assert_eq!(rect.h, BUTTON);
+                assert!(rect.w >= BUTTON);
+                assert_eq!(rect.intersect(&metrics.viewport), rect);
+                assert_eq!(targets.hit(rect.centre()), Some(stop.main));
+                assert!(
+                    targets
+                        .list
+                        .iter()
+                        .all(|(other, hit)| *hit == stop.main || other.intersect(&rect).is_empty())
+                );
+            }
+        }
+        m.busy = true;
+        let (_, targets, ..) = m.view((960, 600), inset(), None, 0, None);
+        assert_eq!(targets.stops.len(), 1);
+        assert_eq!(targets.stops[0].main, MenuHit::Manage(Action::Cancel));
+    }
+
+    #[test]
     fn controls_stay_clear_of_sticky_bars_and_invisible_labels_never_accept_clicks() {
         let names = vec!["One".into(), "Two".into(), "Three".into()];
         let m = manager(&names);
         for size in [
+            (264, 195),
             (320, 195),
             (320, 240),
             (320, 480),

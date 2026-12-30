@@ -3,7 +3,7 @@
 // --codes-only skips the first match. --three-players adds a mixed-invite
 // game and checks that two peers can continue after the third drops.
 // --mods exercises a shared Second Wind ZIP over WebRTC with a fresh guest.
-// --ordered NATIVE_LOG reorders conflicting patches in the host manager.
+// --ordered NATIVE_LOG replaces and reorders patches in the host manager.
 // --relay-guest PORT CODE is launched by the native mixed_room test.
 // --live uses the built site's real signaling URL with local Pages assets.
 import assert from "node:assert/strict";
@@ -125,10 +125,17 @@ async function selectMods(page, files, reorder = false) {
     await list("draft/0/" + (i+1) + "/" + (i+1));
   }
   if (reorder) {
+    // Replace the third ZIP before sharing. Only the new bytes in the
+    // correct slot can give both peers the expected hash after the move.
+    const chooser = page.waitForEvent("filechooser");
+    await page.mouse.click(850, 390);
+    await (await chooser).setFiles(needle(57));
+    await frames(page);
+    await list("draft/0/4/4");
     // Move Needle 57 below Needle 61. The result is checked in both games.
-    // From the last file picker, step back past Apply, Cancel and Remove
-    // to the last row's Up action. This also covers keyboard focus.
-    for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowUp");
+    // From the last file picker, step back past Apply, Cancel, Remove
+    // and Replace ZIP to the last row's Up action.
+    for (let i = 0; i < 5; i++) await page.keyboard.press("ArrowUp");
     await frames(page);
     await page.keyboard.press("Enter");
     await shot(page, "mods-ordered");
@@ -149,7 +156,7 @@ async function selectMods(page, files, reorder = false) {
 async function sharedMod() {
   await load(host);
   await selectMods(host, ordered
-    ? ["Frost-and-Ember.zip", "Second-Wind-Ability.zip", needle(57), needle(61)]
+    ? ["Frost-and-Ember.zip", "Second-Wind-Ability.zip", needle(59), needle(61)]
     : ["Second-Wind.zip"], ordered);
   await multiplayer(host);
   await host.mouse.click(375, 295);

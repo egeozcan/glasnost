@@ -99,7 +99,11 @@ impl Client {
         let rows = &mut editor.draft.entries;
         let at = match action {
             Action::Add if rows.len() < MAX_MODS => {
-                self.mod_picker = packages::Picker::Requested;
+                self.mod_picker = packages::Picker::Requested(None);
+                return;
+            }
+            Action::Replace(i) if i < rows.len() => {
+                self.mod_picker = packages::Picker::Requested(Some(i));
                 return;
             }
             Action::AllOff => {

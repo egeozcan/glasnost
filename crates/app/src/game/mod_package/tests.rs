@@ -705,7 +705,7 @@ fn hard_library_limits_include_disabled_entries_and_active_limits_can_be_edited(
     assert!(
         list.add(packed("sEt 6", "Dusk", SIMPLE))
             .unwrap_err()
-            .contains("Remove")
+            .contains("Replace")
     );
     for row in &mut list.entries {
         row.enabled = false;

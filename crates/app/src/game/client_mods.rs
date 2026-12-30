@@ -12,12 +12,13 @@ use mod_package::{ModLibrary, ModPackage, ModSet, Work};
 
 /// Dialog lifetime is separate from the asynchronous loader's ticket.
 /// A selection made on one menu must not apply after changing folders.
+/// The optional row to replace expires on every edit to the draft.
 #[derive(Default)]
 pub(super) enum Picker {
     #[default]
     Closed,
-    Requested,
-    Open(Arc<()>),
+    Requested(Option<usize>),
+    Open(Arc<()>, Option<usize>),
 }
 
 /// A player action. The pre-read variant is for desktop startup.
@@ -47,6 +48,7 @@ enum Source {
     Local {
         draft: ModLibrary,
         committed: ModLibrary,
+        replace: Option<usize>,
         choice: ModChoice,
         lifetime: Weak<()>,
     },
@@ -59,6 +61,7 @@ pub(super) type ReadResult = Result<(ModLibrary, Option<Arc<install::LocalMap>>)
 pub struct Imported {
     pub(super) ticket: Arc<()>,
     result: ReadResult,
+    replaced: Option<usize>,
 }
 
 impl Import {
@@ -84,19 +87,31 @@ impl Import {
         Imported {
             ticket: self.ticket,
             result: Err(reason),
+            replaced: None,
         }
     }
 
     pub(super) async fn run(self) -> Imported {
+        let mut replaced = None;
         let result = match self.source {
             Source::Local {
                 mut draft,
                 committed,
+                replace,
                 choice,
                 lifetime,
             } => {
                 let mut work = Work::until_cancelled(lifetime);
+                // Remove only from this job's private snapshot, before
+                // charging the new archive against slot and byte budgets.
+                // The live draft survives a failed read or cancellation.
+                let old = replace.map(|i| (i, draft.entries.remove(i).enabled));
                 choice.add_to(&mut draft, &mut work).await.map(|()| {
+                    if let Some((i, enabled)) = old {
+                        draft.entries[i..].rotate_right(1);
+                        draft.entries[i].enabled = enabled;
+                        replaced = Some(i);
+                    }
                     draft.reuse(&committed);
                     (draft, None)
                 })
@@ -106,6 +121,7 @@ impl Import {
         Imported {
             ticket: self.ticket,
             result,
+            replaced,
         }
     }
 
@@ -279,9 +295,9 @@ impl Client {
         };
         match done.result {
             Ok((draft, _)) => {
-                let last = draft.entries.len() - 1;
+                let row = done.replaced.unwrap_or(draft.entries.len() - 1);
                 editor.draft = draft;
-                self.edited_mods(Some(last));
+                self.edited_mods(Some(row));
             }
             Err(why) => self.mod_error(why),
         }
@@ -342,16 +358,18 @@ impl Client {
     }
 
     pub(in crate::game) fn take_mod_picker(&mut self) -> Option<Arc<()>> {
-        if !matches!(self.mod_picker, Picker::Requested) {
+        let Picker::Requested(replace) = self.mod_picker else {
             return None;
-        }
+        };
         let ticket = Arc::new(());
-        self.mod_picker = Picker::Open(ticket.clone());
+        self.mod_picker = Picker::Open(ticket.clone(), replace);
         Some(ticket)
     }
 
     pub(in crate::game) fn mod_picked(&mut self, ticket: Arc<()>, choice: Option<ModChoice>) {
-        if matches!(&self.mod_picker, Picker::Open(t) if Arc::ptr_eq(t, &ticket)) {
+        if let Picker::Open(ref t, replace) = self.mod_picker
+            && Arc::ptr_eq(t, &ticket)
+        {
             self.mod_picker = Picker::Closed;
             if let Some(choice) = choice
                 && let Some(editor) = &self.editor
@@ -362,6 +380,7 @@ impl Client {
                     source: Source::Local {
                         draft: editor.draft.clone(),
                         committed: self.library.clone(),
+                        replace,
                         choice,
                         lifetime: Arc::downgrade(&editor.lifetime),
                     },

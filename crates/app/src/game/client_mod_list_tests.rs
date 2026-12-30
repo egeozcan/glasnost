@@ -38,6 +38,13 @@ fn stage(c: &mut Client, p: Arc<ModPackage>) {
     finish(c);
 }
 
+fn replace(c: &mut Client, row: usize, choice: ModChoice) {
+    click(c, Action::Replace(row));
+    let dialog = c.take_mod_picker().unwrap();
+    c.mod_picked(dialog, Some(choice));
+    finish(c);
+}
+
 fn apply(c: &mut Client) {
     click(c, Action::Apply);
     finish(c);
@@ -112,6 +119,16 @@ fn disabled_edits_and_readding_identical_bytes_preserve_setup_and_generated_map(
     assert!(Arc::ptr_eq(&selection, c.package.as_ref().unwrap()));
     assert_eq!(c.library.entries.len(), 2);
     open_manager(&mut c);
+    replace(&mut c, 0, ModChoice::Loaded(money("Dawn", 12000)));
+    assert!(c.editor.as_ref().unwrap().draft.same_list(&c.library));
+    replace(&mut c, 1, ModChoice::Loaded(money("Evening 2", 15000)));
+    apply(&mut c);
+    assert_eq!(c.library.entries[1].package.name(), "Evening 2");
+    assert!(!c.library.entries[1].enabled);
+    assert!(Arc::ptr_eq(&selection, c.package.as_ref().unwrap()));
+    assert_eq!(c.generation.selected.as_ref().unwrap().map.hash, map);
+    assert_eq!(credits(&mut c), 4500);
+    open_manager(&mut c);
     click(&mut c, Action::Remove(0));
     stage(&mut c, money("Dawn", 12000));
     assert!(Arc::ptr_eq(
@@ -129,6 +146,125 @@ fn disabled_edits_and_readding_identical_bytes_preserve_setup_and_generated_map(
     apply(&mut c);
     assert!(c.generation.selected.is_none());
     assert_eq!(credits(&mut c), 16000);
+}
+
+#[test]
+fn replacement_keeps_the_chosen_slot_and_cannot_displace_the_live_game_until_apply() {
+    let mut c = base();
+    for (name, amount) in [("Early", 5000), ("Middle", 8000), ("Late", 12500)] {
+        stage(&mut c, money(name, amount));
+    }
+    click(&mut c, Action::Toggle(2));
+    apply(&mut c);
+    let live = c.package.as_ref().unwrap().clone();
+    assert_eq!(credits(&mut c), 8000);
+    open_manager(&mut c);
+    // The target may reuse its own name, but cannot take another row's,
+    // including the name of a disabled mod.
+    replace(&mut c, 1, ModChoice::Loaded(money("late", 13000)));
+    assert!(problem(&c).contains("already in the list"));
+    assert!(c.editor.as_ref().unwrap().draft.same_list(&c.library));
+    let bad = br#"{"schema":1,"mode":"patch","sim":{"weapons":{"Unknown":{"damage":77}}}}"#;
+    replace(&mut c, 1, ModChoice::Loaded(package("Middle", bad)));
+    click(&mut c, Action::Apply);
+    finish(&mut c);
+    assert!(problem(&c).contains("Unknown"), "{}", problem(&c));
+    assert!(Arc::ptr_eq(&live, c.package.as_ref().unwrap()));
+    let replacement = money("Middle", 17500);
+    replace(&mut c, 1, ModChoice::Loaded(replacement.clone()));
+    let draft = &c.editor.as_ref().unwrap().draft;
+    assert_eq!(draft.entries.len(), 3);
+    assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(Action::Toggle(1))));
+    for i in [0, 2] {
+        assert!(Arc::ptr_eq(
+            &draft.entries[i].package,
+            &c.library.entries[i].package
+        ));
+    }
+    assert!(Arc::ptr_eq(&draft.entries[1].package, &replacement));
+    assert!(!draft.entries[2].enabled);
+    assert!(Arc::ptr_eq(&live, c.package.as_ref().unwrap()));
+    click(&mut c, Action::Cancel);
+    assert_eq!(credits(&mut c), 8000);
+    open_manager(&mut c);
+    replace(&mut c, 1, ModChoice::Loaded(replacement));
+    apply(&mut c);
+    assert_eq!(credits(&mut c), 17500);
+    open_manager(&mut c);
+    click(&mut c, Action::Toggle(2));
+    apply(&mut c);
+    assert_eq!(credits(&mut c), 12500);
+}
+
+#[test]
+fn replacement_counts_only_the_other_rows_even_at_both_the_slot_and_entry_limit() {
+    fn archive(extra: usize) -> Vec<u8> {
+        let names = (0..extra).map(|i| format!("dir{i}/")).collect::<Vec<_>>();
+        let mut files = vec![("mod.json", RULE_MANIFEST), ("setup.jsonc", SETUP)];
+        files.extend(names.iter().map(|name| (name.as_str(), &b""[..])));
+        zip(&files)
+    }
+    let mut c = base();
+    let mut list = ModLibrary::single(Arc::new(ModPackage::parse(&archive(496)).unwrap()));
+    for i in 1..8 {
+        list.add(money(&format!("Other {i}"), 5000)).unwrap();
+    }
+    list.entries[0].enabled = false;
+    c.open_mod_manager(list.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.zip");
+    for (bytes, reason) in [(b"incomplete".to_vec(), "ZIP"), (archive(497), "512")] {
+        std::fs::write(&path, bytes).unwrap();
+        replace(&mut c, 0, ModChoice::File(path.clone()));
+        assert!(problem(&c).contains(reason), "{}", problem(&c));
+        assert!(c.editor.as_ref().unwrap().draft.same_list(&list));
+    }
+    std::fs::write(&path, archive(496)).unwrap();
+    replace(&mut c, 0, ModChoice::File(path));
+    let editor = c.editor.as_ref().unwrap();
+    assert!(editor.error.is_none());
+    assert_eq!(editor.draft.entries.len(), 8);
+    assert_eq!(editor.draft.entries[0].package.name(), "Dawn");
+    assert!(!editor.draft.entries[0].enabled);
+    assert_eq!(editor.draft.entries[7].package.name(), "Other 7");
+}
+
+#[test]
+fn cancelled_or_stale_replacements_cannot_change_a_reordered_draft_or_another_dialog() {
+    let mut c = base();
+    stage(&mut c, money("One", 5000));
+    stage(&mut c, money("Two", 7500));
+    apply(&mut c);
+    open_manager(&mut c);
+    let choice = || Some(ModChoice::Loaded(money("New", 12000)));
+    click(&mut c, Action::Replace(0));
+    let stale = c.take_mod_picker().unwrap();
+    click(&mut c, Action::Down(0));
+    c.mod_picked(stale, choice());
+    assert!(c.job.is_none());
+    click(&mut c, Action::Replace(1));
+    let dialog = c.take_mod_picker().unwrap();
+    c.mod_picked(dialog, None);
+    assert!(c.job.is_none());
+    assert_eq!(
+        c.editor.as_ref().unwrap().draft.entries[1].package.name(),
+        "One"
+    );
+    click(&mut c, Action::Replace(1));
+    let dialog = c.take_mod_picker().unwrap();
+    c.mod_picked(dialog, choice());
+    let old = pollster::block_on(Box::pin(run_job(c.job.take().unwrap())));
+    click(&mut c, Action::Cancel);
+    open_manager(&mut c);
+    click(&mut c, Action::Replace(0));
+    let dialog = c.take_mod_picker().unwrap();
+    c.done(old);
+    assert!(c.editor.as_ref().unwrap().draft.same_list(&c.library));
+    c.mod_picked(dialog, choice());
+    finish(&mut c);
+    apply(&mut c);
+    assert_eq!(c.library.entries[0].package.name(), "New");
+    assert_eq!(credits(&mut c), 7500);
 }
 
 #[test]
@@ -529,7 +665,7 @@ fn keyboard_reveals_each_action_and_follows_moved_and_removed_rows() {
         assert_eq!(rect.h, 44);
         assert!(rect.y >= 21 && rect.bottom() <= 480 - 32);
     }
-    for _ in 0..3 {
+    for _ in 0..4 {
         key(&mut c, Key::Up);
     }
     assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(Action::Up(7))));
@@ -548,6 +684,11 @@ fn keyboard_reveals_each_action_and_follows_moved_and_removed_rows() {
     for _ in 0..3 {
         key(&mut c, Key::Tab);
     }
+    assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(Action::Replace(6))));
+    key(&mut c, Key::Enter);
+    let dialog = c.take_mod_picker().unwrap();
+    c.mod_picked(dialog, None);
+    key(&mut c, Key::Tab);
     assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(Action::Remove(6))));
     key(&mut c, Key::Enter);
     assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(Action::Toggle(6))));

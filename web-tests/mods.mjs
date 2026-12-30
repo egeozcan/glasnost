@@ -246,19 +246,26 @@ try {
     await frames();
     await play("generated", preview);
   }
-  if (packages.length > 1) {
+  if (values["add-on"]) {
     await click(480, 400);
     await waitList("draft/2/2/2");
-    for (const [i, damage] of [57, 61].entries()) {
+    for (const [i, damage] of [59, 61].entries()) {
       await (await pick()).setFiles(needle(damage));
       await waitList("draft/2/" + (3+i) + "/" + (3+i));
     }
+    // Replace row three. Reusing the name of row four must fail without
+    // losing either row. The two-line notice shifts the next click down.
+    await (await pick(() => click(744, 312))).setFiles(needle(61));
+    await waitList("rejected/2/4/4");
+    await (await pick(() => click(744, 348))).setFiles(needle(57));
+    await waitList("draft/2/4/4");
+    // The following two games check both the new bytes and the position.
     for (const damage of [61, 57]) {
       if (damage === 57) {
         await click(480, 400);
         await waitList("draft/4/4/4");
         // Move row three down, giving its patch the last word.
-        await click(755, 312);
+        await click(667, 312);
       }
       await shot("load-order-" + damage);
       await click(780, 570);
@@ -277,7 +284,8 @@ try {
   const restored = await baseGame();
   if (afterRejection) assert.deepEqual(restored, afterRejection);
   await shot("base-game");
-  assert.equal(choosers, packages.length === 2 ? 9 : 4);
+  // Two full imports, the initial cancel and bad ZIP, plus five edits in the add-on case.
+  assert.equal(choosers, 2 * packages.length + 2 + (values["add-on"] ? 5 : 0));
   assert.deepEqual(errors, []);
   console.log("Loaded, played, removed and played the base game.");
 } catch (e) {

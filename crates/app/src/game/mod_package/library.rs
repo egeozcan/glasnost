@@ -126,7 +126,7 @@ impl ModLibrary {
             .any(|e| e.package.name.eq_ignore_ascii_case(&package.name))
         {
             return Err(format!(
-                "{} is already in the list. Remove it before adding a new version.",
+                "{} is already in the list. Use Replace on its row to update it.",
                 package.name
             ));
         }
