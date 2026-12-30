@@ -70,6 +70,71 @@ pub struct ModInfo {
     pub scripts: Scripts,
 }
 
+/// A resume file is limited separately from the ZIPs and layout. Its
+/// journal is at most 16 MiB and its snapshot at most 64 MiB.
+pub const MAX_RESUME: u32 = 81 * 1024 * 1024;
+
+/// Immutable public description of a saved match. It has no previous
+/// connection, room code, chat or rejoin ticket. Names follow house order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resume {
+    /// Framed journal and snapshot, without bundled ZIPs or keyframes.
+    pub file: FileInfo,
+    /// Original map and starts.
+    pub map: super::MapChoice,
+    /// Fixed lobby rows with resolved colours.
+    pub setup: glasnost_ui::setup::Setup,
+    /// Public names by house.
+    pub names: Vec<String>,
+    /// Original match seed.
+    pub seed: u32,
+    /// Number of completed simulation ticks before lockstep frame zero.
+    pub tick: u32,
+    /// Speed in force, independent of the original setup speed.
+    pub speed: u8,
+    /// Exact saved state hash, checked after restore on each peer.
+    pub state: ContentId,
+    /// Whether this game used the packages' shared Lua programs.
+    pub shared_scripts: bool,
+    /// The original, unshared rules override is required on each peer.
+    pub local_rules: bool,
+}
+
+impl Resume {
+    fn valid(&self) -> bool {
+        let label = |s: &str| {
+            !s.is_empty() && s.len() <= super::room::TEXT_BYTES && !s.chars().any(char::is_control)
+        };
+        (1..=MAX_RESUME).contains(&self.file.len)
+            && self.tick <= 100_000_000
+            && self.speed < super::room::SPEEDS
+            && self.setup.map == 0
+            && self.setup.speed < super::room::SPEEDS
+            && label(&self.map.hash)
+            && label(&self.map.label)
+            && self.map.starts > 0
+            && self.names.len() == self.setup.players().count()
+            && self
+                .names
+                .iter()
+                .all(|n| super::room::clean_name(n).as_ref() == Some(n))
+            && self
+                .setup
+                .players()
+                .all(|(i, s)| s.colour.is_some() && (i as u32) < self.map.starts)
+            && self
+                .setup
+                .players()
+                .any(|(_, s)| s.kind == glasnost_ui::setup::SlotKind::Human)
+    }
+
+    /// The original occupant of a lobby row, accounting for colour order.
+    pub fn name(&self, row: usize) -> Option<&str> {
+        let house = self.setup.house_order().iter().position(|&i| i == row)?;
+        self.names.get(house).map(String::as_str)
+    }
+}
+
 /// Small enough for the normal room preview. The content is frozen until
 /// the last member leaves, independent of which member currently hosts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +143,8 @@ pub struct Offer {
     pub mods: Vec<ModInfo>,
     /// Optional accepted map at the end of the stream.
     pub layout: Option<FileInfo>,
+    /// An exact saved game at the end of the stream, when resuming.
+    pub resume: Option<Box<Resume>>,
     /// Identity every member must confirm.
     pub id: ContentId,
 }
@@ -87,9 +154,19 @@ impl Offer {
     /// The host has already hashed its files during validation. No ZIP
     /// hashing or copying is needed on the input event that grants consent.
     pub fn new(mods: Vec<ModInfo>, layout: Option<FileInfo>) -> Option<Self> {
+        Self::with_resume(mods, layout, None)
+    }
+
+    /// Bind an optional saved match and all its public metadata too.
+    pub fn with_resume(
+        mods: Vec<ModInfo>,
+        layout: Option<FileInfo>,
+        resume: Option<Box<Resume>>,
+    ) -> Option<Self> {
         let mut offer = Self {
             mods,
             layout,
+            resume,
             id: [0; 32],
         };
         if !offer.valid_files() {
@@ -105,6 +182,10 @@ impl Offer {
         hash.update(
             postcard::to_allocvec(&(&self.mods, self.layout)).expect("an offer serializes"),
         );
+        if let Some(resume) = &self.resume {
+            hash.update(b"glasnost room resume v1");
+            hash.update(postcard::to_allocvec(resume).expect("a resume offer serializes"));
+        }
         hash.finalize().into()
     }
 
@@ -113,7 +194,8 @@ impl Offer {
             || self
                 .layout
                 .is_some_and(|m| !(1..=MAX_LAYOUT).contains(&m.len))
-            || self.mods.is_empty() && self.layout.is_none()
+            || self.resume.as_ref().is_some_and(|s| !s.valid())
+            || self.mods.is_empty() && self.layout.is_none() && self.resume.is_none()
         {
             return false;
         }
@@ -146,7 +228,11 @@ impl Offer {
     }
 
     fn files(&self) -> impl Iterator<Item = FileInfo> + '_ {
-        self.mods.iter().map(|m| m.zip).chain(self.layout)
+        self.mods
+            .iter()
+            .map(|m| m.zip)
+            .chain(self.layout)
+            .chain(self.resume.iter().map(|s| s.file))
     }
 
     /// End of the requested window, clipped to the content.

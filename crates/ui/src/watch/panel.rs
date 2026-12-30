@@ -1153,7 +1153,7 @@ impl Panel {
         self.button(segment(r, 0, 2), follow, Action::Follow, p.following, true);
         self.button(segment(r, 1, 2), "Home", Action::Home, false, true);
         let order = self.row(120, 15);
-        self.d.text_left(order, "AI orders", colour::DIM);
+        self.d.text_left(order, "Orders", colour::DIM);
         right(
             &mut self.d,
             order,

@@ -1,0 +1,381 @@
+//! An immutable input journal, a bounded seek cache and an independent
+//! playback clock. Seeking works on a private game until the target is
+//! reached. Cancelling just drops that game.
+
+use std::collections::VecDeque;
+
+use glasnost_ai::game::Game;
+use glasnost_sim::save::Replay;
+
+use super::{MatchFile, Origin};
+use crate::game::{
+    bench,
+    capture::{self, Index, Snapshot},
+    session::Session,
+};
+
+const SLICE_MS: f64 = 8.0;
+const MAX_BATCH: usize = 128;
+const HOT_BYTES: usize = 12 * 1024 * 1024;
+const HOT_FRAMES: usize = 16;
+const HOT_INTERVAL: i32 = 24;
+const QUARTERS: [i64; 6] = [1, 2, 4, 8, 16, 32];
+
+/// Use the prefix count rather than the tick alone. Accepted orders may
+/// already be pending at the save boundary, even when more were issued on
+/// the same tick after a load.
+fn issue_due(game: &mut Game, replay: &Replay) -> Result<(), String> {
+    let count = game.replay().orders.len();
+    let tick = game.world.tick;
+    for (t, h, order) in replay
+        .orders
+        .get(count..)
+        .ok_or("The replay lost its position.")?
+    {
+        if *t > tick {
+            break;
+        }
+        if *t < tick || !game.issue(*h, order.clone()) {
+            return Err(format!(
+                "An order no longer applies at tick {tick}. Try the original build."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn finish(game: &mut Game, replay: &Replay) -> Result<(), String> {
+    if let Some(outcome) = game.outcome() {
+        // spec: S-0414 claims 19 and 23 (the last tick freezes and the
+        // displayed scores are fixed once, just as in Play::follow_outcome).
+        let listed = outcome.results.iter().map(|r| r.0).collect::<Vec<_>>();
+        glasnost_sim::econ::stats::finish(&mut game.world, &listed);
+        if game.replay().ticks != replay.ticks {
+            return Err(format!(
+                "This game ended early at tick {}. Try the original build.",
+                game.replay().ticks
+            ));
+        }
+    } else if game.replay().ticks == replay.ticks {
+        issue_due(game, replay)?;
+    }
+    Ok(())
+}
+
+pub(in crate::game) struct Seek {
+    pub game: Game,
+    pub target: i32,
+    pub start: i32,
+    pub index: Index,
+    nearby: Option<Snapshot>,
+}
+
+impl Seek {
+    fn new(game: Game, target: i32) -> Self {
+        Self {
+            target,
+            start: game.replay().ticks,
+            game,
+            index: Index::default(),
+            nearby: None,
+        }
+    }
+
+    pub fn rebuild(opening: &Game, replay: &Replay) -> Result<Self, String> {
+        let game = opening
+            .restore_checkpoint(&opening.checkpoint(), replay, 0)
+            .map_err(|why| why.to_string())?;
+        Ok(Self::new(game, replay.ticks))
+    }
+
+    /// True on completion. Both limits apply even with a coarse host clock.
+    pub fn advance(&mut self, replay: &Replay) -> Result<bool, String> {
+        let began = bench::now();
+        let spacing = capture::spacing(replay.setup.game_speed);
+        let game = &mut self.game;
+        for _ in 0..MAX_BATCH {
+            if game.replay().ticks >= self.target || game.outcome().is_some() {
+                break;
+            }
+            issue_due(game, replay)?;
+            game.step();
+            game.world.effects.clear();
+            if game.replay().ticks % spacing == 0 && game.outcome().is_none() {
+                self.index.insert(Snapshot::periodic(game));
+            } else if game.replay().ticks == self.target - HOT_INTERVAL && game.outcome().is_none()
+            {
+                // A step backwards immediately after a scrub should cost
+                // only the last few ticks, even between distant anchors.
+                self.nearby = Some(Snapshot::take(game));
+            }
+            if bench::now() - began >= SLICE_MS {
+                break;
+            }
+        }
+        finish(game, replay)?;
+        Ok(game.replay().ticks == self.target)
+    }
+}
+
+pub(in crate::game) struct Playback {
+    pub file: MatchFile,
+    opening: Snapshot,
+    hot: VecDeque<Snapshot>,
+    pub seek: Option<Box<Seek>>,
+    pub playing: bool,
+    pub rate: usize,
+    pub dirty: bool,
+    pub message: String,
+    next_quarter: Option<i64>,
+}
+
+impl Playback {
+    pub fn start(file: MatchFile, session: &mut Session) -> Result<Self, String> {
+        let player = Self::new(file, &mut session.play.game)?;
+        session.watch_replay();
+        Ok(player)
+    }
+
+    /// Bind the whole recording, including network and local human games,
+    /// to the same read-only observer transport.
+    pub fn new(mut file: MatchFile, game: &mut Game) -> Result<Self, String> {
+        file.core.check_start(game)?;
+        let opening = Snapshot::take(game);
+        if opening.ticks_run != 0 {
+            return Err("Playback needs the opening game.".into());
+        }
+        finish(game, &file.core.journal)?;
+        file.snapshot = None;
+        // Re-export takes the active archives from Inputs. Detach the
+        // layout so an included ZIP cannot pin the entire source file.
+        file.zips.clear();
+        file.layout = file.layout.as_deref().map(bytes::Bytes::copy_from_slice);
+        let message = if file.core.origin == Origin::Unverified {
+            "Unverified recording".into()
+        } else {
+            String::new()
+        };
+        Ok(Self {
+            file,
+            opening,
+            hot: VecDeque::new(),
+            seek: None,
+            playing: false,
+            rate: 2,
+            dirty: false,
+            message,
+            next_quarter: None,
+        })
+    }
+
+    pub fn end(&self) -> i32 {
+        self.file.core.journal.ticks
+    }
+
+    pub fn pause(&mut self) {
+        self.playing = false;
+        self.next_quarter = None;
+    }
+
+    pub fn speed(&mut self, delta: i32) {
+        self.rate = (self.rate as i32 + delta).clamp(0, QUARTERS.len() as i32 - 1) as usize;
+        self.next_quarter = None;
+    }
+
+    pub fn bookmark(&mut self, tick: i32) {
+        let marks = &mut self.file.core.bookmarks;
+        match marks.binary_search(&tick) {
+            Ok(i) => {
+                marks.remove(i);
+                self.message = "Bookmark removed".into();
+            }
+            Err(i) if marks.len() < 128 => {
+                marks.insert(i, tick);
+                self.message = "Bookmark added".into();
+            }
+            _ => {
+                self.message = "Remove a bookmark to add another.".into();
+                return;
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn next_bookmark(&self, tick: i32, forward: bool) -> Option<i32> {
+        let marks = &self.file.core.bookmarks;
+        if forward {
+            marks.iter().copied().find(|&t| t > tick)
+        } else {
+            marks.iter().copied().rev().find(|&t| t < tick)
+        }
+    }
+
+    fn keep(&mut self, point: Snapshot) {
+        if point.bytes.len() > HOT_BYTES || point.ticks_run == 0 {
+            return;
+        }
+        self.hot.retain(|p| p.ticks_run != point.ticks_run);
+        self.hot.push_back(point);
+        while self.hot.len() > HOT_FRAMES
+            || self.hot.iter().map(|p| p.bytes.len()).sum::<usize>() > HOT_BYTES
+        {
+            self.hot.pop_front();
+        }
+    }
+
+    pub fn seek_to(&mut self, current: &Game, target: i32) -> Result<(), String> {
+        self.pause();
+        self.message.clear();
+        let target = target.clamp(0, self.end());
+        self.seek = None;
+        if target == current.replay().ticks {
+            return Ok(());
+        }
+        let replay = &self.file.core.journal;
+        let before_target = if target == replay.ticks {
+            replay.orders.len()
+        } else {
+            replay.orders.partition_point(|o| o.0 < target)
+        };
+        let mut points = self
+            .file
+            .index
+            .points()
+            .iter()
+            .chain(&self.hot)
+            .chain([&self.opening])
+            .filter(|p| p.ticks_run <= target && p.orders <= before_target)
+            .cloned()
+            .collect::<Vec<_>>();
+        if current.replay().ticks < target
+            && current.replay().ticks > 0
+            && points.iter().all(|p| p.ticks_run < current.replay().ticks)
+        {
+            points.push(Snapshot::take(current));
+        }
+        points.sort_by_key(|p| std::cmp::Reverse(p.ticks_run));
+        // A series of unreadable frames must not monopolize an input
+        // event. The opening is trusted local state, always available.
+        for (i, point) in points.into_iter().enumerate() {
+            if i >= 2 && point.ticks_run != 0 {
+                continue;
+            }
+            if let Some(game) = point.restore(current, replay) {
+                self.seek = Some(Box::new(Seek::new(game, target)));
+                return Ok(());
+            }
+            self.message = "Skipped an unreadable checkpoint".into();
+        }
+        Err("Could not restore the opening match. Reopen this replay.".into())
+    }
+
+    fn at_end(&mut self, game: &Game) {
+        self.pause();
+        let origin = self.file.core.verify(game);
+        self.file.core.origin = origin;
+        self.message = match origin {
+            Origin::Exact => "End of replay   /   State verified",
+            Origin::Recovered => "End of replay   /   Recovered copy",
+            Origin::Unverified => "Unverified ending   /   Try the original build",
+        }
+        .into();
+    }
+
+    pub fn deadline(&self, now: i64) -> Option<i64> {
+        if self.seek.is_some() {
+            return Some(now);
+        }
+        if !self.playing {
+            return None;
+        }
+        let rate = QUARTERS[self.rate];
+        Some(self.next_quarter.map_or(now, |at| (at + rate - 1) / rate))
+    }
+
+    fn tick(&mut self, s: &mut Session) -> Result<(), String> {
+        let replay = &self.file.core.journal;
+        issue_due(&mut s.play.game, replay)?;
+        let previous = s.play.game.replay().ticks;
+        s.step();
+        if s.play.game.replay().ticks == previous {
+            return Err("Playback stopped. Try the original build.".into());
+        }
+        finish(&mut s.play.game, replay)?;
+        if s.play.game.replay().ticks % HOT_INTERVAL == 0 && s.play.game.outcome().is_none() {
+            self.keep(Snapshot::take(&s.play.game));
+        }
+        Ok(())
+    }
+
+    /// The next displayed tick is an ordinary playback step. There is
+    /// no reason to serialize and restore the whole game to advance it.
+    pub fn step_forward(&mut self, s: &mut Session) -> Result<(), String> {
+        self.pause();
+        self.seek = None;
+        let at = s.play.game.replay().ticks;
+        if at >= self.end() {
+            return Ok(());
+        }
+        if at > 0 && !self.hot.iter().any(|p| p.ticks_run == at) {
+            self.keep(Snapshot::take(&s.play.game));
+        }
+        self.message.clear();
+        self.tick(s)?;
+        if s.play.game.replay().ticks == self.end() {
+            self.at_end(&s.play.game);
+        }
+        Ok(())
+    }
+
+    /// A fast rate may advance several ticks on one displayed frame.
+    /// Seeking leaves the old game visible. No audio or radar-history
+    /// catchup is requested on a discontinuity.
+    pub fn update(&mut self, s: &mut Session, now: i64) -> Result<bool, String> {
+        if let Some(seek) = &mut self.seek {
+            if seek.advance(&self.file.core.journal)? {
+                let seek = self.seek.take().unwrap();
+                for point in seek.index.points() {
+                    self.file.index.insert(point.clone());
+                }
+                if let Some(point) = seek.nearby {
+                    self.keep(point);
+                }
+                if seek.target > 0 && seek.target != seek.start {
+                    self.keep(Snapshot::take(&seek.game));
+                }
+                s.show_replay_frame(seek.game);
+                if s.play.game.replay().ticks == self.end() {
+                    self.at_end(&s.play.game);
+                }
+            }
+            return Ok(false);
+        }
+        if !self.playing {
+            return Ok(false);
+        }
+        let clock = now * QUARTERS[self.rate];
+        let period = self.file.core.period_ms() * 4;
+        let mut due = self
+            .next_quarter
+            .unwrap_or(clock)
+            .max(clock - MAX_BATCH as i64 * period);
+        let start = bench::now();
+        let mut ran = false;
+        for _ in 0..MAX_BATCH {
+            if due > clock || s.play.game.replay().ticks >= self.end() {
+                break;
+            }
+            self.tick(s)?;
+            ran = true;
+            due += period;
+            if bench::now() - start >= SLICE_MS {
+                break;
+            }
+        }
+        self.next_quarter = Some(due);
+        if s.play.game.replay().ticks == self.end() {
+            self.at_end(&s.play.game);
+        }
+        Ok(ran)
+    }
+}

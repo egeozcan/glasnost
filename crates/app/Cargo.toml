@@ -42,6 +42,8 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 # Optional art packs. Decode picked files in memory on both desktop and wasm.
 serde_json = { version = "1", features = ["raw_value"] }
+# Independently bounded save and seek frames. Same backend as mod ZIPs.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # Read a bounded number of mod files without indexing an untrusted ZIP
 # up front. ZipIterable requires an exact version (zip::unstable::read).
 zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }

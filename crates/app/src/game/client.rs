@@ -28,7 +28,7 @@ use glasnost_sim::rng::Rng;
 use glasnost_sim::targeting::{KeyCommand, Modifiers};
 use glasnost_sim::world::HouseId;
 use glasnost_ui::draw::{DrawList, colour};
-use glasnost_ui::end::End;
+use glasnost_ui::end::{End, EndHit};
 use glasnost_ui::geom::{Point, Rect, SafeArea, Scale};
 use glasnost_ui::mapgen::GenHit;
 use glasnost_ui::menu::{self, MenuHit};
@@ -70,6 +70,8 @@ pub enum Job {
     Mount(Vec<PickedFile>),
     /// Read the menus' data from the mounted install.
     Prepare(Vfs, super::RuleFiles),
+    /// Match file parsing, writing or staged opening on a private mount.
+    Match(Option<Vfs>, Box<MatchJob>),
     /// Validate a local import or a verified room transfer.
     Import(Import),
     /// Rebuild setup on a private mount.
@@ -132,6 +134,8 @@ pub enum Done {
     Mounted(Result<Vfs, String>),
     /// The menus' data, with the file system back.
     Prepared(Vfs, Result<Box<Install>, String>),
+    /// Result for a file dialog, valid only while its ticket is current.
+    Match(Box<MatchResult>),
     /// Parsed archives for the draft or current room.
     Imported(Imported),
     /// Commit the returned snapshot only together with a successful menu.
@@ -165,6 +169,7 @@ pub async fn run_job(job: Job) -> Done {
             Err(e) => Done::Mounted(Err(e)),
         },
         Job::Mount(files) => mount(files).await,
+        Job::Match(vfs, job) => Done::Match(Box::pin(job.run(vfs)).await),
         Job::Import(request) => Done::Imported(Box::pin(request.run()).await),
         Job::Mod {
             choice,
@@ -217,24 +222,30 @@ pub async fn run_job(job: Job) -> Done {
                 },
             ))
             .await;
-            let mut voices = SoundBank::new();
-            if let Ok(s) = &r {
-                let set = local_voice_set(&s.play.game.world, s.play.local);
-                // spec: S-0701 claim 34 (each announcement a separate file, opened through the file lookup, never from the bank)
-                let files = speech.files(set).into_iter().filter_map(|name| {
-                    let file = vfs.resolve(&name)?;
-                    Some((name, file))
-                });
-                vfs.visit_resolved(files, |name, result| {
-                    if let Ok(bytes) = result {
-                        voices.add_file_bytes(&name, &bytes);
-                    }
-                })
-                .await;
-            }
+            let voices = match &r {
+                Ok(s) => load_voices(&mut vfs, &speech, s).await,
+                Err(_) => SoundBank::new(),
+            };
             Done::Started(vfs, Box::new(r), voices)
         }
     }
+}
+
+async fn load_voices(vfs: &mut Vfs, speech: &SpeechCatalog, s: &Session) -> SoundBank {
+    let mut voices = SoundBank::new();
+    let set = local_voice_set(&s.play.game.world, s.play.local);
+    // spec: S-0701 claim 34 (each announcement a separate file, opened through the file lookup, never from the bank)
+    let files = speech.files(set).into_iter().filter_map(|name| {
+        let file = vfs.resolve(&name)?;
+        Some((name, file))
+    });
+    vfs.visit_resolved(files, |name, result| {
+        if let Ok(bytes) = result {
+            voices.add_file_bytes(&name, &bytes);
+        }
+    })
+    .await;
+    voices
 }
 
 /// A key the client reacts to.
@@ -376,6 +387,7 @@ pub struct Client {
     pub vfs: Option<Vfs>,
     /// The running game.
     pub session: Option<Session>,
+    files: records::Files,
     rule_files: super::RuleFiles,
     /// Live snapshot. Replaced together with the menu and local map list.
     package: Option<Arc<ModSet>>,
@@ -445,7 +457,7 @@ pub struct Client {
     /// The setup screen's targets of the last frame.
     pub setup_targets: Targets<SetupHit>,
     /// The end screen's targets of the last frame.
-    pub end_targets: Targets<()>,
+    pub end_targets: Targets<EndHit>,
     /// Cleared on a new game or device to force the first upload.
     radar_key: Option<RadarKey>,
     /// The radar picture last sent to the device (design: render #137).
@@ -528,7 +540,7 @@ pub struct Client {
     /// The keyboard focus on the settings screen.
     pub settings_focus: Focus<SettingsHit>,
     /// The keyboard focus on the end screen.
-    pub end_focus: Focus<()>,
+    pub end_focus: Focus<EndHit>,
     /// The screen of the last frame (a new screen starts without focus).
     last_screen: Option<std::mem::Discriminant<Screen>>,
     /// The announcements' captions (M8 step C3).
@@ -620,6 +632,7 @@ impl Client {
             palettes: None,
             vfs: None,
             session: None,
+            files: records::Files::default(),
             painter: Painter::new(),
             atlas_side: glasnost_render::batch2d::ATLAS_SIZE,
             status: "Pick the game's install folder to begin.".into(),
@@ -759,6 +772,7 @@ impl Client {
         !self.focused
             && (self.shell.screen == Screen::Game
                 || self.sharing_dialog_open()
+                || self.files.modal()
                 || self.editor.is_some())
     }
 
@@ -1215,6 +1229,9 @@ impl Client {
     /// menu entries with another file system. A new mount can retry.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn loader_failed(&mut self) {
+        if self.match_job_failed() {
+            return;
+        }
         let was_busy = std::mem::take(&mut self.busy);
         if self.preparing_content() || self.finish_room_start().is_some() {
             self.net_loading = false;
@@ -1249,6 +1266,10 @@ impl Client {
 
     /// The result of a job.
     pub fn done(&mut self, d: Done) {
+        if let Done::Match(result) = d {
+            self.match_done(*result);
+            return;
+        }
         if let Done::Mod { ticket, .. } | Done::Imported(Imported { ticket, .. }) = &d {
             if !self
                 .mod_ticket
@@ -1273,6 +1294,7 @@ impl Client {
             self.mount_failed = matches!(d, Done::Mounted(Err(_)));
         }
         match d {
+            Done::Match(_) => unreachable!(),
             Done::Imported(done) => self.imported(done),
             Done::Mod {
                 ticket,
@@ -1349,67 +1371,8 @@ impl Client {
                             self.shell.start_failed();
                             return;
                         }
-                        if s.play.game.gameplay_script_count() != 0
-                            && let Some(set) = self.match_package().filter(|m| m.packages.len() > 1)
-                        {
-                            s.play.script_sources = set
-                                .packages
-                                .iter()
-                                .flat_map(|p| {
-                                    (1..=p.scripts.len()).map(|n| (p.name().to_owned(), n))
-                                })
-                                .collect();
-                        }
-                        // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)
-                        if s.strings.is_none() {
-                            s.set_strings(self.install.as_ref().and_then(|i| i.strings.clone()));
-                        }
-                        if shared.is_none()
-                            && self.rule_files.is_empty()
-                            && self.active_mod().is_none()
-                        {
-                            for p in &s.problems {
-                                log::info!("game load: {p}");
-                            }
-                        } else if shared.is_none()
-                            && let Some(i) = &self.install
-                        {
-                            self.status = packages::ready(i, self.active_mod());
-                        }
-                        // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
-                        self.palettes = Some(s.loaded.palettes.clone());
-                        s.resize(self.size, self.ui_scale());
-                        // spec: S-0214 claim 35 (e), S-0111 claim 20.
-                        // Restore the pointer on the current tooltip clock.
-                        s.clock_ms = self.clock;
-                        s.mods = self.mods;
-                        if let Some(p) = self.pointer {
-                            s.pointer_moved(p);
-                        }
-                        self.captions.clear();
-                        // A fresh atlas per game: the icons of the last one go.
-                        self.painter = Painter::with_side(self.atlas_side);
-                        s.art_mod = self
-                            .match_package()
-                            .and_then(ModSet::art_provider)
-                            .map(str::to_owned);
-                        s.register_art(&mut self.painter);
-                        // spec: S-0202 claim 8 (the unsynchronised stream takes the game's seed)
-                        self.unsync = Rng::new(s.play.game.replay().setup.seed);
-                        self.pacer.reset();
-                        self.tick_wait = None;
-                        self.play_audio_ms = None;
-                        self.radar_key = None;
-                        self.cpu_radar_key = None;
-                        self.game_serial += 1;
-                        self.session = Some(s);
-                        self.apply_settings();
-                        self.net_started();
-                        self.start_audio(voices);
-                        // design: net (#506): a rejoin whose game sent fails once the map has loaded (`net_resume`) has gone back to the multiplayer screen with the reason; the game screen is for a game that is there
-                        if self.session.is_some() {
-                            self.shell.screen = Screen::Game;
-                        }
+                        self.files.active = self.match_inputs(&s);
+                        self.enter_game(s, voices, shared.is_some());
                     }
                     Err(e) => {
                         let e = if shared.is_some() || self.active_mod().is_some() {
@@ -1440,6 +1403,65 @@ impl Client {
                     }
                 }
             }
+        }
+    }
+
+    /// Common adoption path for a new, resumed or recorded match. The
+    /// previous game remains usable until this point.
+    fn enter_game(&mut self, mut s: Session, voices: SoundBank, private: bool) {
+        if s.play.game.gameplay_script_count() != 0
+            && let Some(set) = self.match_package().filter(|m| m.packages.len() > 1)
+        {
+            s.play.script_sources = set
+                .packages
+                .iter()
+                .flat_map(|p| (1..=p.scripts.len()).map(|n| (p.name().to_owned(), n)))
+                .collect();
+        }
+        // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)
+        if s.strings.is_none() {
+            s.set_strings(self.install.as_ref().and_then(|i| i.strings.clone()));
+        }
+        if !private && self.rule_files.is_empty() && self.active_mod().is_none() {
+            for p in &s.problems {
+                log::info!("game load: {p}");
+            }
+        } else if !private && let Some(i) = &self.install {
+            self.status = packages::ready(i, self.active_mod());
+        }
+        // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
+        self.palettes = Some(s.loaded.palettes.clone());
+        s.resize(self.size, self.ui_scale());
+        // spec: S-0214 claim 35 (e), S-0111 claim 20.
+        // Restore the pointer on the current tooltip clock.
+        s.clock_ms = self.clock;
+        s.mods = self.mods;
+        if let Some(p) = self.pointer {
+            s.pointer_moved(p);
+        }
+        self.captions.clear();
+        // A fresh atlas per game: the icons of the last one go.
+        self.painter = Painter::with_side(self.atlas_side);
+        s.art_mod = self
+            .match_package()
+            .and_then(ModSet::art_provider)
+            .map(str::to_owned);
+        s.register_art(&mut self.painter);
+        // spec: S-0202 claim 8 (the unsynchronised stream takes the game's seed)
+        self.unsync = Rng::new(s.play.game.replay().setup.seed);
+        self.pacer.reset();
+        self.tick_wait = None;
+        self.play_audio_ms = None;
+        self.radar_key = None;
+        self.cpu_radar_key = None;
+        self.game_serial += 1;
+        self.session = Some(s);
+        self.apply_settings();
+        self.net_started();
+        self.start_audio(voices);
+        // design: net (#506): a rejoin whose game sent fails once the map has loaded (`net_resume`) has gone back to the multiplayer screen with the reason; the game screen is for a game that is there
+        if self.session.is_some() {
+            self.shell.screen = Screen::Game;
         }
     }
 
@@ -1487,7 +1509,7 @@ impl Client {
         audio.set_theme(s.loaded.theme.clone());
         audio.start(w, s.play.local);
         if let Some(m) = self.audio.as_ref().and_then(|a| a.music()) {
-            install::music_warnings(self.match_rules(), m.warnings());
+            install::music_warnings(&self.match_rules(), m.warnings());
         }
         self.apply_settings();
     }
@@ -1600,6 +1622,7 @@ impl Client {
             return;
         };
         self.session = None;
+        self.files = records::Files::default();
         self.rules_error = None;
         self.status = "Loading the map...".into();
         self.busy = true;
@@ -1683,6 +1706,9 @@ impl Client {
     }
 
     fn resize_view(&mut self, size: (i32, i32)) {
+        if self.size != size {
+            self.files.reset_controls();
+        }
         let size = (size.0.max(64), size.1.max(64));
         let resized = self.size != size;
         if resized {
@@ -1721,6 +1747,12 @@ impl Client {
     /// outside the game read it limited to the window.
     pub fn pointer_moved(&mut self, p: Point) {
         self.pointer = Some(super::band::limited(p, self.size));
+        if self.file_move(p) {
+            if let Some(s) = &mut self.session {
+                s.pointer_left();
+            }
+            return;
+        }
         if let Some(s) = self.session.as_mut() {
             s.pointer_moved(p);
         }
@@ -1848,7 +1880,7 @@ impl Client {
     /// A mouse-wheel event with the sign of its vertical delta (S-0411
     /// claim 18).
     pub fn wheel(&mut self, delta: i32) {
-        if self.game_input_blocked() {
+        if self.game_input_blocked() || self.file_scroll(-delta.signum() * 36) {
             return;
         }
         if self.picker_scrolls() {
@@ -1904,6 +1936,9 @@ impl Client {
             return;
         }
         let (dx, dy) = self.wheel_carry.take(d);
+        if self.file_scroll(-dy) {
+            return;
+        }
         if self.picker_scrolls() {
             let rows = self.wheel_strip.add(dy, self.picker_pitch());
             self.picker_rows(rows);
@@ -2020,6 +2055,9 @@ impl Client {
             // spec: S-0201 claim 16. Suppress any emulated mouse events
             // without starting a contact that might never get a release.
             self.touches.keep_mouse_quiet(now_ms);
+            return;
+        }
+        if self.file_touch(phase, id, p, now_ms) {
             return;
         }
         self.check_keyboard_gesture();
@@ -2418,6 +2456,10 @@ impl Client {
         self.gesture();
         let p = super::band::limited(p, self.size);
         self.pointer = Some(p);
+        if self.file_down(b, p) {
+            self.press = None;
+            return;
+        }
         self.press = Some((b, self.press_origin(p, false)));
         // The pointer takes over from the keyboard: the focus marks go.
         self.menu_focus.shown = false;
@@ -2446,6 +2488,9 @@ impl Client {
         }
         let at = super::band::limited(p, self.size);
         self.pointer = Some(at);
+        if self.file_up(b, at) {
+            return;
+        }
         self.check_keyboard_gesture();
         let pressed = self.press.take();
         // The screens outside the game are laid out in the interface's
@@ -2544,8 +2589,8 @@ impl Client {
             }
             Screen::Room => self.room_click(q),
             Screen::End(_) => {
-                if self.end_targets.hit(q).is_some() {
-                    self.end_press();
+                if let Some(hit) = self.end_targets.hit(q) {
+                    self.end_action(hit);
                 }
             }
         }
@@ -2585,6 +2630,7 @@ impl Client {
 
     /// Check for art fallbacks on return, after the last live draw.
     fn close_session(&mut self) {
+        self.clear_match_files();
         if let Some(s) = self.session.take()
             && let Some(name) = &s.art_mod
             && let Some(warning) = s.art_warning()
@@ -2602,6 +2648,8 @@ impl Client {
             self.cancel_game_gesture();
         }
         match e {
+            SessionEvent::Files => self.match_panel(),
+            SessionEvent::Leave if self.annotation_warning() => {}
             SessionEvent::Leave => {
                 self.close_session();
                 if self.net.is_some() {
@@ -2629,6 +2677,12 @@ impl Client {
             return;
         }
         if matches!(hit, MenuHit::Manage(_)) {
+            return;
+        }
+        if hit == MenuHit::Files {
+            if self.idle_menu() && self.install.is_some() {
+                self.match_panel();
+            }
             return;
         }
         if hit == MenuHit::Mod {
@@ -2662,6 +2716,13 @@ impl Client {
             None if hit == MenuHit::Install => self.pick_install = true,
             None if hit == MenuHit::Quit => self.quit = true,
             None => {}
+        }
+    }
+
+    fn end_action(&mut self, hit: EndHit) {
+        match hit {
+            EndHit::Menu => self.end_press(),
+            EndHit::Export => self.match_panel(),
         }
     }
 
@@ -2711,6 +2772,9 @@ impl Client {
         // The make-group key ends when it comes up, wherever the focus is.
         if !down && bound_with(&self.settings.bindings, k) == Some(Bound::MakeGroup) {
             self.group_held = false;
+        }
+        if self.file_key(k, down, synthetic) {
+            return;
         }
         // Enter presses the open options menu's focused control, or places
         // at the keyboard cell, before it opens a network game's chat.
@@ -2979,8 +3043,8 @@ impl Client {
                 }
             }
             Screen::End(_) => {
-                if self.end_focus.nav(&self.end_targets, nav).is_some() {
-                    self.end_press();
+                if let Some(hit) = self.end_focus.nav(&self.end_targets, nav) {
+                    self.end_action(hit);
                 }
             }
             Screen::Settings | Screen::Game => {}
@@ -3017,6 +3081,9 @@ impl Client {
     /// The window lost or gained the focus (S-0201 claim 9).
     pub fn focus(&mut self, on: bool) {
         self.focused = on;
+        if !on {
+            self.files.blur();
+        }
         // A camera control can arrive before the next update.
         if let Some(s) = self.session.as_mut() {
             s.focused = on;
@@ -3068,6 +3135,7 @@ impl Client {
                 cycle_ms = deadline;
             }
         }
+        self.advance_rebuild();
         self.advance_fling(now_ms);
         self.pump_network(now_ms);
         self.screen_music(now_ms);
@@ -3114,9 +3182,12 @@ impl Client {
             log::warn!("status text: {p}");
         }
         // spec: S-0414 claim 23 (revision 16: in a skirmish the active clock pauses while the options menu is open and while the game is frozen, and time without the input focus counts; our engine has no freeze in the client loop) and S-0201 claim 18 (in a network game it stops for neither the menu nor lost focus)
-        let active = networked || !s.paused;
+        let viewer = self.files.viewer.is_some();
+        let active = networked || (!viewer && !s.paused && !self.files.modal());
         s.play.clock(now_ms, active);
-        let ticked = if networked {
+        let ticked = if viewer {
+            self.update_viewer(now_ms)
+        } else if networked {
             // A live lockstep wait returns before step_with_save touches
             // the game. Catch-up also returns false after running ticks,
             // and before_tick can apply a desync test edit on any try.
@@ -3184,7 +3255,7 @@ impl Client {
             }
         }
         let v = s.view();
-        let end = s.play.end();
+        let end = if viewer { None } else { s.play.end() };
         if let Some(a) = self.audio.as_mut() {
             a.set_view(SoundView {
                 origin: v.origin,
@@ -3274,7 +3345,7 @@ impl Client {
         if let Some(s) = self.session.as_mut() {
             s.clock_ms = now_ms;
             s.play.sync_status_clock(now_ms);
-            if self.shell.screen == Screen::Game && !s.network {
+            if self.shell.screen == Screen::Game && !s.network && !s.play.replaying {
                 s.play.sync_skirmish_clock(now_ms, s.paused);
             }
         }
@@ -3288,6 +3359,15 @@ impl Client {
             return None;
         }
         let s = self.session.as_ref()?;
+        if let Some(viewer) = &self.files.viewer {
+            if !self.focused || s.paused || self.files.modal() {
+                return None;
+            }
+            if self.held.contains(&true) {
+                return Some(self.clock);
+            }
+            return viewer.deadline(self.clock);
+        }
         if !s.ticking() || !self.focused {
             return None;
         }
@@ -3386,6 +3466,7 @@ impl Client {
     /// active skirmish).
     pub fn needs_redraw(&self) -> bool {
         if self.snapshot_redraw_pending
+            || self.files.rebuilding()
             || self.job.is_some()
             || self.pending_typing_scroll
             || self.fling.is_some()
@@ -3403,6 +3484,7 @@ impl Client {
             // so ticks never miss a vblank on 60 Hz displays.
             let networked = self.net.as_ref().is_some_and(|n| n.begin.is_some());
             if !networked
+                && self.files.viewer.is_none()
                 && s.ticking()
                 && self.focused
                 && crate::mapview::live::period_ms(s.speed) <= 16
@@ -3786,6 +3868,7 @@ impl Client {
                     let hot = hover.is_some_and(|p| br.contains(p));
                     glasnost_ui::widget::button_primary(&mut overlay, br, "Send", hot, true, 1);
                 }
+                self.draw_files(&mut overlay, size, safe, hover);
                 match self.session.as_mut() {
                     Some(s) => {
                         s.tool_tips = self.settings.tool_tips;
@@ -3909,6 +3992,7 @@ impl Client {
             let hot = hover.is_some_and(|p| br.contains(p));
             glasnost_ui::widget::button_primary(&mut list, br, label, hot, true, 1);
         }
+        self.draw_files(&mut list, size, safe, hover);
         let mut out = DrawList::new();
         out.scaled(scale, list);
         self.pending_typing_scroll = false;
@@ -4101,6 +4185,11 @@ pub fn bound_with(b: &Bindings, k: Key) -> Option<Bound> {
         _ => None,
     }
 }
+
+#[path = "client_records.rs"]
+mod records;
+pub(super) use records::{Answer as FileAnswer, FileDialog, FileRequest};
+pub use records::{MatchJob, MatchResult};
 
 #[path = "client_net.rs"]
 mod net;
@@ -6920,6 +7009,7 @@ pub(super) mod idle_loop_tests {
         c.shell.screen = Screen::Room;
         let net = c.net.as_mut().unwrap();
         net.room = Some(RoomView {
+            idle: Default::default(),
             content: None,
             code: "SYNTH".into(),
             you: 1,

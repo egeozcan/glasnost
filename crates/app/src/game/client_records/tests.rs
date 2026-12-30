@@ -1,0 +1,753 @@
+//! File dialogs are the only boundary substituted in these client tests.
+//! Draw and click the same controls used by the desktop and web shells.
+
+use super::*;
+use crate::game::client::{
+    Key, MenuHit, ModChoice, SetupHit,
+    access_tests::{click, key},
+    generation_tests, run_job,
+};
+use glasnost_ui::hud::PauseHit;
+
+pub(in crate::game::client) fn on_stack(test: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(test)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+pub(in crate::game::client) fn settle(c: &mut Client) {
+    if c.job.is_some() {
+        let (mut loader, rx) = crate::game::native_jobs::tests::loader();
+        while c.job.is_some() {
+            loader.dispatch(c);
+            let result = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("desktop loader");
+            loader.finish(c, result);
+        }
+    }
+    for _ in 0..10000 {
+        if !c.files.rebuilding() && c.files.viewer.as_ref().is_none_or(|v| v.seek.is_none()) {
+            return;
+        }
+        c.update(c.clock + 1);
+    }
+    panic!("file operation did not finish");
+}
+
+const CART: &str = "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nOwner=East,West\nStrength=50\nCost=100\n[MultiplayerDialogSettings]\nBases=yes\n";
+
+fn player(pack: bool) -> Client {
+    let mut c = Client::new();
+    c.cpu_map = pack;
+    c.resize((960, 600));
+    if pack {
+        c.begin_job(Job::Folder(
+            std::env::var_os("GLASNOST_FREE_PACK")
+                .expect("generated pack")
+                .into(),
+        ));
+    } else {
+        c.mount(generation_tests::files_with_rules(CART));
+    }
+    settle(&mut c);
+    c.update(0);
+    assert!(c.install.is_some(), "{}", c.status);
+    c
+}
+
+fn start(c: &mut Client, ticks: i32) {
+    c.menu_press(MenuHit::Skirmish);
+    c.update(0);
+    c.next_seed = 193;
+    c.setup_press(SetupHit::Start_);
+    settle(c);
+    assert_eq!(c.shell.screen, Screen::Game, "{}", c.status);
+    let s = c.session.as_mut().unwrap();
+    for _ in 0..ticks {
+        s.step();
+    }
+    assert_eq!(s.play.game.replay().ticks, ticks);
+    assert!(s.menu_allowed());
+}
+
+pub(in crate::game::client) fn panel(c: &mut Client) {
+    let _ = c.frame();
+    let r = if c.session.is_none() {
+        c.menu_targets.rect_of(&MenuHit::Files).unwrap()
+    } else {
+        if !c.session.as_ref().unwrap().paused {
+            key(c, Key::Escape);
+        }
+        c.session
+            .as_ref()
+            .unwrap()
+            .pause_targets()
+            .rect_of(&PauseHit::Files)
+            .unwrap()
+    };
+    click(c, r);
+    assert!(c.files.page == Some(Page::Files));
+}
+
+pub(in crate::game::client) fn hit(c: &mut Client, hit: Hit) {
+    let _ = c.frame();
+    let r = c
+        .files
+        .targets
+        .rect_of(&hit)
+        .unwrap_or_else(|| panic!("missing {hit:?} ({})", c.files.note));
+    click(c, r);
+    settle(c);
+}
+
+pub(in crate::game::client) fn export(c: &mut Client, hit_kind: Hit) -> Bytes {
+    hit(c, hit_kind);
+    let req = c
+        .take_file_request()
+        .unwrap_or_else(|| panic!("missing write ({})", c.files.note));
+    let FileDialog::Write { name, data } = req.dialog else {
+        panic!("expected write")
+    };
+    assert!(name.ends_with(if hit_kind == Hit::Export {
+        ".greplay"
+    } else {
+        ".gsave"
+    }));
+    c.file_answer(req.ticket, Ok(Answer::Written));
+    data.into()
+}
+
+pub(in crate::game::client) fn read(c: &mut Client, bytes: Bytes) {
+    hit(c, Hit::Open);
+    let req = c.take_file_request().unwrap();
+    assert!(matches!(req.dialog, FileDialog::Open));
+    c.file_answer(req.ticket, Ok(Answer::Read(bytes)));
+    settle(c);
+}
+
+pub(in crate::game::client) fn screen(c: &mut Client, label: &str) {
+    if let Some(dir) = std::env::var_os("GLASNOST_MATCH_SCREENS") {
+        let path = std::path::Path::new(&dir).join(format!("{label}.png"));
+        image::save_buffer(
+            path,
+            &c.frame_rgba(),
+            c.size.0 as u32,
+            c.size.1 as u32,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
+}
+
+fn round_trip(pack: bool) {
+    let mut c = player(pack);
+    if pack {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../site/mods/Signal-Reach.zip");
+        c.select_mod(ModChoice::File(path));
+        settle(&mut c);
+        assert!(c.active_mod().is_some(), "{}", c.status);
+    }
+    let ticks = if pack { 176 } else { 80 };
+    start(&mut c, ticks);
+    let hash = c.session.as_ref().unwrap().play.game.state_hash();
+    panel(&mut c);
+    if pack {
+        hit(&mut c, Hit::Include);
+        screen(&mut c, "save");
+    }
+    let data = export(&mut c, Hit::Save);
+    let replay = export(&mut c, Hit::Export);
+    drop(c);
+
+    let mut c = player(pack);
+    panel(&mut c);
+    read(&mut c, data);
+    assert!(c.files.page == Some(Page::Review), "{}", c.files.note);
+    if pack {
+        screen(&mut c, "load");
+    }
+    hit(&mut c, Hit::Load);
+    assert_eq!(c.shell.screen, Screen::Game, "{}", c.files.note);
+    let s = c.session.as_ref().unwrap();
+    assert!(s.paused && !s.play.watching());
+    assert_eq!(s.play.game.state_hash(), hash);
+    assert_eq!(
+        s.play.credits.shown,
+        glasnost_sim::econ::production::available_credits(
+            &s.play.game.world,
+            s.play.local.unwrap()
+        )
+        .max(0)
+    );
+    assert!(s.play.cues.is_empty());
+    assert!(c.active_mod().is_none());
+    assert_eq!(c.files.active.as_ref().unwrap().package.is_some(), pack);
+
+    panel(&mut c);
+    read(&mut c, replay);
+    hit(&mut c, Hit::Watch);
+    assert!(matches!(c.files.page, Some(Page::Replace(OpenAs::Watch))));
+    assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+    hit(&mut c, Hit::Continue);
+    assert!(
+        c.files.viewer.as_ref().is_some_and(|v| !v.playing),
+        "{}",
+        c.files.note
+    );
+    let s = c.session.as_ref().unwrap();
+    assert!(s.play.watching());
+    assert_eq!(s.play.game.replay().ticks, 0);
+    hit(&mut c, Hit::Timeline);
+    let mid = c.session.as_ref().unwrap().play.game.replay().ticks;
+    assert!((1..ticks).contains(&mid));
+    key(&mut c, Key::Char('b'));
+    if pack {
+        screen(&mut c, "viewer");
+        hit(&mut c, Hit::More);
+        screen(&mut c, "viewer-more");
+    }
+    key(&mut c, Key::PageDown);
+    settle(&mut c);
+    assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+    assert_eq!(c.shell.screen, Screen::Game);
+    key(&mut c, Key::Char('n'));
+    settle(&mut c);
+    assert_eq!(c.session.as_ref().unwrap().play.game.replay().ticks, mid);
+    key(&mut c, Key::Char('d'));
+    settle(&mut c);
+    assert_eq!(
+        c.session.as_ref().unwrap().play.game.replay().ticks,
+        mid + 1
+    );
+    key(&mut c, Key::Char('a'));
+    settle(&mut c);
+    assert_eq!(c.session.as_ref().unwrap().play.game.replay().ticks, mid);
+    panel(&mut c);
+    let annotated = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+    assert_eq!(annotated.core.bookmarks, vec![mid]);
+    assert_eq!(annotated.core.journal.ticks, ticks);
+    assert!(!c.files.viewer.as_ref().unwrap().dirty);
+}
+
+#[test]
+fn save_after_restart_and_watch_from_a_paused_game() {
+    on_stack(|| round_trip(false));
+}
+
+#[test]
+#[ignore = "requires GLASNOST_FREE_PACK"]
+fn portable_mod_after_restart() {
+    on_stack(|| round_trip(true));
+}
+
+#[test]
+fn errors_cancellation_and_stale_dialog_answers_preserve_live_game() {
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 48);
+        panel(&mut c);
+        let before = c.session.as_ref().unwrap().play.game.state_hash();
+        let data = export(&mut c, Hit::Save);
+        hit(&mut c, Hit::Open);
+        let stale = c.take_file_request().unwrap();
+        key(&mut c, Key::Escape);
+        hit(&mut c, Hit::Open);
+        let current = c.take_file_request().unwrap();
+        c.file_answer(stale.ticket.clone(), Ok(Answer::Chosen));
+        assert!(!c.files.chosen);
+        c.file_answer(current.ticket.clone(), Ok(Answer::Chosen));
+        assert!(c.files.chosen && c.files.waiting());
+        c.file_answer(stale.ticket, Ok(Answer::Read(data.clone())));
+        assert!(c.files.waiting() && c.job.is_none());
+        c.file_answer(
+            current.ticket,
+            Ok(Answer::Read(Bytes::from_static(b"bad file"))),
+        );
+        settle(&mut c);
+        assert!(c.files.error);
+        read(&mut c, data);
+        hit(&mut c, Hit::Load);
+        hit(&mut c, Hit::SaveFirst);
+        let write = c.take_file_request().unwrap();
+        c.file_answer(write.ticket, Ok(Answer::Cancelled));
+        assert!(c.files.page == Some(Page::Replace(OpenAs::Load)));
+        key(&mut c, Key::Escape);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), before);
+        assert!(c.session.as_ref().unwrap().paused);
+    });
+}
+
+#[path = "tests/performance.rs"]
+mod performance;
+
+#[test]
+fn legacy_install_numbers_include_maps_filtered_out_of_the_lobby() {
+    on_stack(|| {
+        let mut source = player(false);
+        start(&mut source, 72);
+        let mut r = source.session.as_ref().unwrap().play.game.replay().clone();
+        let hash = source.session.as_ref().unwrap().play.game.state_hash();
+        drop(source);
+        r.map = "install map 1".into();
+        let mut c = Client::new();
+        c.cpu_map = false;
+        c.resize((960, 600));
+        c.mount(generation_tests::files_with_listings(CART, true));
+        settle(&mut c);
+        assert_eq!(c.install.as_ref().unwrap().maps.len(), 1);
+        panel(&mut c);
+        read(&mut c, r.to_bytes().into());
+        assert_eq!(
+            c.files
+                .review
+                .as_ref()
+                .expect("legacy file")
+                .file
+                .core
+                .map
+                .label,
+            "North"
+        );
+        assert!(c.frame().0.texts().join(" ").contains("Unverified"));
+        hit(&mut c, Hit::Watch);
+        assert!(c.files.viewer.is_some(), "{}", c.files.note);
+        key(&mut c, Key::PageDown);
+        settle(&mut c);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+        panel(&mut c);
+        let copy = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+        assert_eq!(copy.core.origin, Origin::Unverified);
+        assert!(copy.core.map.hash.starts_with("map-"));
+    });
+}
+
+#[test]
+fn watch_and_deathmatch_keep_their_roles_on_load_and_are_read_only_in_replays() {
+    on_stack(|| {
+        for mode in [SetupHit::Kind(0, 1), SetupHit::Deathmatch] {
+            let mut c = player(false);
+            c.menu_press(MenuHit::Skirmish);
+            c.update(0);
+            c.setup_press(mode);
+            c.setup_press(SetupHit::Start_);
+            settle(&mut c);
+            let session = c.session.as_mut().expect("started");
+            let watch = !matches!(mode, SetupHit::Deathmatch);
+            assert_eq!(session.play.watching(), watch);
+            for _ in 0..48 {
+                session.step();
+            }
+            let hash = session.play.game.state_hash();
+            panel(&mut c);
+            let data = export(&mut c, Hit::Save);
+            read(&mut c, data.clone());
+            hit(&mut c, Hit::Load);
+            hit(&mut c, Hit::Continue);
+            let session = c.session.as_ref().unwrap();
+            assert!(session.paused);
+            assert_eq!(session.play.watching(), watch);
+            assert_eq!(session.play.game.state_hash(), hash);
+            panel(&mut c);
+            read(&mut c, data);
+            hit(&mut c, Hit::Watch);
+            hit(&mut c, Hit::Continue);
+            let session = c.session.as_mut().unwrap();
+            assert!(session.play.watching() && session.play.replaying);
+            assert_eq!(
+                session
+                    .play
+                    .issue(vec![glasnost_sim::orders::Order::GameSpeed { speed: 1 }]),
+                0
+            );
+            for k in ['1', 'f', 's', 'b'] {
+                key(&mut c, Key::Char(k));
+            }
+            key(&mut c, Key::PageDown);
+            settle(&mut c);
+            assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+            assert!(
+                c.files
+                    .viewer
+                    .as_ref()
+                    .unwrap()
+                    .message
+                    .contains("verified")
+            );
+        }
+    });
+}
+
+#[test]
+fn results_export_reaches_the_final_score_and_stays_in_the_viewer() {
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 80);
+        let s = c.session.as_mut().unwrap();
+        s.play.surrender();
+        for _ in 0..900 {
+            if s.play.outcome.is_some() {
+                break;
+            }
+            s.step();
+        }
+        let hash = s.play.game.state_hash();
+        let end = s.play.game.replay().ticks;
+        assert!(s.play.outcome.is_some());
+        c.update(100);
+        assert!(matches!(c.shell.screen, Screen::End(_)));
+        let _ = c.frame();
+        let r = c
+            .end_targets
+            .rect_of(&glasnost_ui::end::EndHit::Export)
+            .unwrap();
+        click(&mut c, r);
+        let data = export(&mut c, Hit::Export);
+        drop(c);
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, data);
+        hit(&mut c, Hit::Watch);
+        key(&mut c, Key::Space);
+        for i in 1..=end + 10 {
+            c.update(i64::from(i) * 1000);
+            if !c.files.viewer.as_ref().unwrap().playing {
+                break;
+            }
+        }
+        assert_eq!(c.shell.screen, Screen::Game);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+        let viewer = c.files.viewer.as_ref().unwrap();
+        assert!(
+            !viewer.playing && viewer.message.contains("verified"),
+            "{}",
+            viewer.message
+        );
+        key(&mut c, Key::Char('a'));
+        settle(&mut c);
+        assert_eq!(
+            c.session.as_ref().unwrap().play.game.replay().ticks,
+            end - 1
+        );
+        key(&mut c, Key::Char('d'));
+        settle(&mut c);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+    });
+}
+#[test]
+fn closing_the_session_cancels_an_export_without_clearing_a_new_job() {
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 32);
+        panel(&mut c);
+        c.file_action(Hit::Export);
+        let done = pollster::block_on(Box::pin(run_job(c.job.take().unwrap())));
+        assert!(c.busy);
+        c.close_session();
+        c.shell.leave_game();
+        assert!(c.idle_menu());
+        c.mount(generation_tests::files_with_rules(CART));
+        c.done(done);
+        assert!(c.busy && c.take_file_request().is_none());
+        settle(&mut c);
+        assert!(c.idle_menu());
+    });
+}
+
+#[test]
+fn recovered_copy_requires_confirmation_and_a_mismatch_keeps_the_old_game() {
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 80);
+        panel(&mut c);
+        let mut file = MatchFile::decode(export(&mut c, Hit::Save)).unwrap();
+        let wanted = file.core.hash.clone();
+        file.core.formats = Some((1, 1));
+        file.core.hash = "0".repeat(64);
+        file.core.writer = "Older test build".into();
+        let data = || Bytes::from(file.encode(false, false).unwrap());
+        drop(c);
+        let mut c = player(false);
+        start(&mut c, 32);
+        panel(&mut c);
+        let original = c.session.as_ref().unwrap().play.game.state_hash();
+        read(&mut c, data());
+        hit(&mut c, Hit::Load);
+        hit(&mut c, Hit::Continue);
+        assert!(c.files.page == Some(Page::Recovery), "{}", c.files.note);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), original);
+        screen(&mut c, "recovery");
+        hit(&mut c, Hit::Back);
+        assert!(c.files.staged.is_none());
+        hit(&mut c, Hit::Back);
+        let mut changed = file.clone();
+        changed.core.receipt_v1 = Some([255; 32]);
+        read(&mut c, changed.encode(false, false).unwrap().into());
+        hit(&mut c, Hit::Load);
+        hit(&mut c, Hit::Continue);
+        assert!(c.files.error && c.files.note.contains("Older test build"));
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), original);
+        hit(&mut c, Hit::Back);
+        read(&mut c, data());
+        hit(&mut c, Hit::Load);
+        let _ = export(&mut c, Hit::SaveFirst);
+        assert!(matches!(c.files.page, Some(Page::SavedFirst(_))));
+        hit(&mut c, Hit::Continue);
+        hit(&mut c, Hit::Continue);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), wanted);
+        assert_eq!(c.files.active.as_ref().unwrap().origin, Origin::Recovered);
+        panel(&mut c);
+        let copy = MatchFile::decode(export(&mut c, Hit::Save)).unwrap();
+        assert_eq!(copy.core.origin, Origin::Recovered);
+        assert_eq!(copy.core.hash, wanted);
+    });
+}
+
+fn scripted_map(name: &str, script: &[u8], note: &[u8]) -> Bytes {
+    use crate::game::mod_package::tests::{tiny, zip};
+    let manifest = serde_json::json!({
+        "schema": 1, "name": name,
+        "maps": [{"name": "Lagoon", "file": "lagoon.map"}],
+        "scripts": [{"file":"game.lua","events":["start"]}]
+    });
+    let map = tiny().text();
+    zip(&[
+        ("mod.json", manifest.to_string().as_bytes()),
+        ("lagoon.map", map.as_bytes()),
+        ("game.lua", script),
+        ("notes", note),
+    ])
+    .into()
+}
+
+fn locate(c: &mut Client, action: Hit, bytes: Bytes) {
+    hit(c, action);
+    let req = c.take_file_request().unwrap();
+    assert!(matches!(req.dialog, FileDialog::Zip));
+    c.file_answer(req.ticket, Ok(Answer::Read(bytes)));
+    settle(c);
+}
+
+#[test]
+fn repair_a_missing_map_and_changed_script_with_explicit_consent() {
+    use crate::game::mod_package::ModPackage;
+    on_stack(|| {
+        let script = b"memory.started = true";
+        let zip = scripted_map("Lagoon", script, b"original");
+        let mut c = player(false);
+        c.select_mod(ModChoice::Loaded(Arc::new(
+            ModPackage::parse(&zip).unwrap(),
+        )));
+        settle(&mut c);
+        assert!(c.active_mod().is_some(), "{}", c.status);
+        c.menu_press(MenuHit::Skirmish);
+        c.shell.setup.as_mut().unwrap().map = c.install.as_ref().unwrap().maps.len();
+        c.setup_press(SetupHit::Start_);
+        settle(&mut c);
+        let s = c.session.as_mut().unwrap();
+        assert_eq!(s.play.game.gameplay_script_count(), 1);
+        for _ in 0..96 {
+            s.step();
+        }
+        let hash = s.play.game.state_hash();
+        panel(&mut c);
+        let save = export(&mut c, Hit::Save);
+        hit(&mut c, Hit::Include);
+        let replay = export(&mut c, Hit::Export);
+        drop(c);
+
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, save.clone());
+        assert!(c.frame().0.texts().join(" ").contains("Missing"));
+        hit(&mut c, Hit::Load);
+        assert!(c.files.note.contains("Missing map"), "{}", c.files.note);
+        locate(&mut c, Hit::Locate, scripted_map("Other", script, b"wrong"));
+        assert!(c.files.error && c.files.note.contains("Other"));
+        locate(
+            &mut c,
+            Hit::Locate,
+            scripted_map("Lagoon", b"memory.started = false", b"changed"),
+        );
+        assert!(c.frame().0.texts().join(" ").contains("Changed"));
+        assert!(c.session.is_none());
+        hit(&mut c, Hit::Load);
+        assert!(
+            c.files.error && c.files.note.contains("scripts differ"),
+            "{}",
+            c.files.note
+        );
+        assert!(c.library.entries.is_empty() && c.active_mod().is_none());
+        locate(&mut c, Hit::Locate, zip.clone());
+        assert!(c.files.review.as_ref().unwrap().deps.exact());
+        hit(&mut c, Hit::Load);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+        assert!(c.active_mod().is_none());
+
+        // Repacking without changing any input may be used explicitly.
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, save);
+        let newer = scripted_map("Lagoon", script, b"repacked");
+        locate(&mut c, Hit::Locate, newer.clone());
+        assert!(!c.files.review.as_ref().unwrap().deps.exact());
+        hit(&mut c, Hit::Load);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+        panel(&mut c);
+        hit(&mut c, Hit::Include);
+        let again = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+        assert_eq!(again.zips[0].as_ref(), Some(&newer));
+
+        // Embedded mod maps work without installing anything in the menu.
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, replay);
+        assert!(c.frame().0.texts().join(" ").contains("Gameplay Lua"));
+        assert!(c.files.active.is_none());
+        hit(&mut c, Hit::Watch);
+        key(&mut c, Key::PageDown);
+        settle(&mut c);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+        assert!(c.library.entries.is_empty());
+    });
+}
+#[test]
+fn legacy_recording_can_opt_in_to_enabled_mods_and_play_with_the_keyboard() {
+    use crate::game::mod_package::ModPackage;
+    on_stack(|| {
+        let zip = scripted_map("Lagoon", b"memory.started = true", b"original");
+        let mut c = player(false);
+        c.select_mod(ModChoice::Loaded(Arc::new(
+            ModPackage::parse(&zip).unwrap(),
+        )));
+        settle(&mut c);
+        start(&mut c, 101);
+        let source = &c.session.as_ref().unwrap().play.game;
+        let old = source.replay().to_bytes();
+        let wanted = source.state_hash();
+        c.session_event(SessionEvent::Leave);
+        let _ = c.frame();
+        // Desktop includes Quit after Files. The browser has no Quit.
+        for _ in 0..10 {
+            key(&mut c, Key::Tab);
+            if c.menu_focus.target(&c.menu_targets) == Some(MenuHit::Files) {
+                break;
+            }
+        }
+        assert_eq!(c.menu_focus.target(&c.menu_targets), Some(MenuHit::Files));
+        key(&mut c, Key::Enter);
+        assert!(c.files.page == Some(Page::Files));
+        let press = |c: &mut Client, action| {
+            let _ = c.frame();
+            for _ in 0..16 {
+                key(c, Key::Tab);
+                if c.files.focus.target(&c.files.targets) == Some(action) {
+                    key(c, Key::Enter);
+                    settle(c);
+                    return;
+                }
+            }
+            panic!("Keyboard could not reach {action:?} from {}", c.files.note);
+        };
+        press(&mut c, Hit::Open);
+        let req = c.take_file_request().unwrap();
+        c.file_answer(req.ticket, Ok(Answer::Read(old.into())));
+        settle(&mut c);
+        assert!(c.files.review.as_ref().unwrap().deps.extra.is_empty());
+        press(&mut c, Hit::Enabled);
+        assert_ne!(
+            c.files.review.as_ref().unwrap().map().label,
+            c.files.review.as_ref().unwrap().map().hash
+        );
+        screen(&mut c, "legacy-mods");
+        assert!(c.frame().0.texts().join(" ").contains("Gameplay Lua"));
+        press(&mut c, Hit::Undo);
+        press(&mut c, Hit::Enabled);
+        press(&mut c, Hit::Watch);
+        assert!(c.files.viewer.is_some(), "{}", c.files.note);
+        key(&mut c, Key::Char('h'));
+        assert!(c.files.page == Some(Page::Help));
+        press(&mut c, Hit::Back);
+        key(&mut c, Key::Char('f'));
+        key(&mut c, Key::Space);
+        assert!(c.files.viewer.as_ref().unwrap().playing);
+        c.focus(false);
+        let before = c.session.as_ref().unwrap().play.game.replay().ticks;
+        c.update(900);
+        c.focus(true);
+        assert!(!c.files.viewer.as_ref().unwrap().playing);
+        assert_eq!(c.session.as_ref().unwrap().play.game.replay().ticks, before);
+        key(&mut c, Key::PageDown);
+        settle(&mut c);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), wanted);
+        assert_eq!(
+            c.files.viewer.as_ref().unwrap().file.core.origin,
+            Origin::Unverified
+        );
+        key(&mut c, Key::Space);
+        settle(&mut c);
+        assert!(c.files.viewer.as_ref().unwrap().playing);
+        key(&mut c, Key::Space);
+        key(&mut c, Key::Char('b'));
+        c.session_event(SessionEvent::Leave);
+        assert!(c.files.page == Some(Page::Leave));
+        press(&mut c, Hit::Leave);
+        assert_eq!(c.shell.screen, Screen::Menu);
+        assert!(c.active_mod().is_some());
+    });
+}
+
+#[test]
+fn coalesce_touch_drags_and_cancel_a_seek_with_the_original_frame_visible() {
+    use crate::game::{client::Modifiers, touch::Phase};
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 540);
+        panel(&mut c);
+        let data = export(&mut c, Hit::Export);
+        drop(c);
+        let mut c = player(false);
+        c.resize((390, 780));
+        panel(&mut c);
+        read(&mut c, data);
+        hit(&mut c, Hit::Watch);
+        let _ = c.frame();
+        let track = c.files.targets.rect_of(&Hit::Timeline).unwrap();
+        let centre = track.centre();
+        let end = Point::new(track.right() - 1, centre.y);
+        let touch = |c: &mut Client, phase, point| {
+            c.touch(phase, 1, point, 0, Modifiers::default());
+            let _ = c.frame();
+        };
+        let start = c.session.as_ref().unwrap().play.game.state_hash();
+        touch(&mut c, Phase::Start, centre);
+        touch(&mut c, Phase::Move, end);
+        assert_eq!(c.files.preview, Some(540));
+        assert!(c.files.viewer.as_ref().unwrap().seek.is_none());
+        touch(&mut c, Phase::Cancel, end);
+        assert!(c.files.preview.is_none() && c.files.viewer.as_ref().unwrap().seek.is_none());
+        touch(&mut c, Phase::Start, centre);
+        touch(&mut c, Phase::Move, end);
+        touch(&mut c, Phase::End, end);
+        assert_eq!(
+            c.files
+                .viewer
+                .as_ref()
+                .unwrap()
+                .seek
+                .as_ref()
+                .unwrap()
+                .target,
+            540
+        );
+        key(&mut c, Key::Escape);
+        settle(&mut c);
+        assert!(c.files.viewer.as_ref().unwrap().seek.is_none());
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), start);
+        assert!(c.frame().0.texts().join(" ").contains("cancelled"));
+    });
+}

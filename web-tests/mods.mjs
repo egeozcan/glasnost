@@ -216,7 +216,8 @@ try {
   await page.locator("canvas").focus();
   await shot("base");
   const input = page.locator("#glasnost-mod");
-  // Reach Mods and Add ZIP entirely by keyboard.
+  // Step back past Saves & replays to Mods entirely by keyboard.
+  await page.keyboard.press("ArrowUp");
   await page.keyboard.press("ArrowUp");
   await frames();
   await page.keyboard.press("Enter");

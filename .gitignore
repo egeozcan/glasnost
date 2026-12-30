@@ -23,6 +23,9 @@ desync-reports/
 path-reports/
 *.gpath
 *.gdsync
+# Personal games may contain player names, orders, layouts and complete mod ZIPs.
+*.gsave
+*.greplay
 
 # EA archive and asset formats (any case). Synthetic fixtures made by our own
 # writers are re-included below.

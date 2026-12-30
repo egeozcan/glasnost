@@ -46,6 +46,7 @@ pub mod paint;
 pub mod play;
 pub mod pointing;
 pub mod pump;
+mod recording;
 pub mod report;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rules_tool;

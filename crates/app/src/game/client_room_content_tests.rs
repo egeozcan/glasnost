@@ -701,3 +701,6 @@ fn a_guest_sees_the_source_of_a_shared_script_fault_after_the_offer_closes() {
     }
     assert!(Arc::ptr_eq(&local, b.package.as_ref().unwrap()));
 }
+
+#[path = "client_saved_room_tests.rs"]
+mod saved;

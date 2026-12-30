@@ -23,6 +23,8 @@ pub enum NetField {
 /// A target of the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetHit {
+    /// Pick a multiplayer save to host in a fresh room.
+    OpenSave,
     /// Focus a field.
     Field(NetField),
     /// Create a room on the relay.
@@ -61,6 +63,8 @@ pub const CODE_CHARS: usize = 12;
 /// The screen's fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetForm {
+    /// A specific saved match has been chosen. Only hosting applies.
+    pub host_saved: bool,
     /// The platform can host and join browser rooms.
     pub browser_rooms: bool,
     /// The person's name.
@@ -84,6 +88,7 @@ impl NetForm {
     pub fn new(relay: &str) -> Self {
         Self {
             browser_rooms: false,
+            host_saved: false,
             name: "Player".into(),
             relay: relay.into(),
             code: String::new(),
@@ -134,7 +139,11 @@ impl NetForm {
         busy: bool,
     ) {
         let enabled = !busy && !self.name.trim().is_empty();
-        let width = (area.w - 10) / 2;
+        let width = if self.host_saved {
+            area.w
+        } else {
+            (area.w - 10) / 2
+        };
         d.text_left(
             Rect::new(area.x, area.y, area.w, 14),
             "Direct play with WebRTC",
@@ -144,6 +153,9 @@ impl NetForm {
             (area.x, "Host in browser", NetHit::HostBrowser),
             (area.x + width + 10, "Join by invite", NetHit::JoinBrowser),
         ] {
+            if self.host_saved && hit == NetHit::JoinBrowser {
+                continue;
+            }
             let r = Rect::new(x, area.y + 18, width, area.h - 36);
             let hot = hover.is_some_and(|p| viewport.contains(p) && r.contains(p));
             let scale = if r.h >= 44 && width >= 2 * font::text_width("Host in browser") + 12 {
@@ -251,7 +263,7 @@ impl NetForm {
             460.min(w),
             tall.min(h),
         );
-        widget::panel(&mut d, outer, Some("MULTIPLAYER"));
+        widget::panel(&mut d, outer, Some(self.title()));
         let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
         let x0 = outer.x + 10;
         let mut y = outer.y + 28;
@@ -260,6 +272,9 @@ impl NetForm {
             (NetField::Relay, "Relay address", &self.relay),
             (NetField::Code, "Room code", &self.code),
         ] {
+            if self.host_saved && f == NetField::Code {
+                continue;
+            }
             let r = Rect::new(x0, y, 440, 18);
             let b = widget::text_field(&mut d, r, label, value, self.focus == Some(f), hot(r));
             t.push(b, NetHit::Field(f));
@@ -283,10 +298,12 @@ impl NetForm {
         let join = Rect::new(x0 + 150, y, 140, 22);
         let back = Rect::new(outer.right() - 110, y, 100, 22);
         let can_host = named && !busy;
-        let can_join = can_host && !self.code.trim().is_empty();
+        let can_join = !self.host_saved && can_host && !self.code.trim().is_empty();
         let (host_label, join_label) = self.relay_labels();
         widget::button(&mut d, host, host_label, hot(host), can_host);
-        widget::button(&mut d, join, join_label, hot(join), can_join);
+        if !self.host_saved {
+            widget::button(&mut d, join, join_label, hot(join), can_join);
+        }
         widget::button(&mut d, back, "Back", hot(back), true);
         if can_host {
             t.push(host, NetHit::Host);
@@ -295,6 +312,13 @@ impl NetForm {
             t.push(join, NetHit::Join);
         }
         t.push(back, NetHit::Back);
+        if !self.host_saved {
+            let r = Rect::new(x0 + 300, y + 30, 140, 22);
+            widget::button(&mut d, r, "Host from save", hot(r), !busy);
+            if !busy {
+                t.push(r, NetHit::OpenSave);
+            }
+        }
         if let Some(code) = &self.rejoin {
             y += 30;
             let r = Rect::new(x0, y, 290, 22);
@@ -324,7 +348,18 @@ impl NetForm {
         (d, t, ScrollMetrics::default())
     }
 
+    fn title(&self) -> &'static str {
+        if self.host_saved {
+            "HOST SAVED GAME"
+        } else {
+            "MULTIPLAYER"
+        }
+    }
+
     fn relay_hint(&self) -> &'static str {
+        if self.host_saved {
+            return "Create a new room and invite players to claim their seats.";
+        }
         if self.browser_rooms {
             "Use this code field only for rooms on a relay."
         } else {
@@ -357,7 +392,7 @@ impl NetForm {
         let mut t = Targets::new();
         d.fill(Rect::new(0, 0, w, h), colour::BACKDROP);
         let outer = Rect::new(0, 0, w, h);
-        let header_bottom = widget::panel_safe(&mut d, outer, safe, Some("MULTIPLAYER"), 2);
+        let header_bottom = widget::panel_safe(&mut d, outer, safe, Some(self.title()), 2);
         let footer_h = if hide_footer {
             safe.bottom
         } else {
@@ -390,12 +425,15 @@ impl NetForm {
         let btn_h = 44;
         let browser_h = if self.browser_rooms { btn_h + 36 } else { 0 };
         let mut content_h = 10
-            + 3 * (field_h + field_gap)
+            + if self.host_saved { 2 } else { 3 } * (field_h + field_gap)
             + (hint_lines.len() as i32) * 13
             + 12
             + btn_h
             + 12
             + browser_h;
+        if !self.host_saved {
+            content_h += btn_h + 10;
+        }
         if self.rejoin.is_some() {
             content_h += btn_h + 10;
         }
@@ -419,6 +457,9 @@ impl NetForm {
             (NetField::Relay, "Relay address", &self.relay),
             (NetField::Code, "Room code", &self.code),
         ] {
+            if self.host_saved && f == NetField::Code {
+                continue;
+            }
             let r = Rect::new(x0, y, inner_w, field_h);
             let b = widget::text_field_stacked(
                 &mut body,
@@ -450,9 +491,9 @@ impl NetForm {
         y += 8;
         let named = !self.name.trim().is_empty() && !self.relay.trim().is_empty();
         let can_host = named && !busy;
-        let can_join = can_host && !self.code.trim().is_empty();
+        let can_join = !self.host_saved && can_host && !self.code.trim().is_empty();
         let half = (inner_w - 10) / 2;
-        let host = Rect::new(x0, y, half, btn_h);
+        let host = Rect::new(x0, y, if self.host_saved { inner_w } else { half }, btn_h);
         let join = Rect::new(x0 + half + 10, y, inner_w - half - 10, btn_h);
         let (host_label, join_label) = self.relay_labels();
         let host_scale = if half >= 2 * font::text_width("Host in browser") + 12
@@ -470,14 +511,16 @@ impl NetForm {
             can_host,
             host_scale,
         );
-        widget::button_scaled(
-            &mut body,
-            join,
-            join_label,
-            hot_in(join),
-            can_join,
-            host_scale,
-        );
+        if !self.host_saved {
+            widget::button_scaled(
+                &mut body,
+                join,
+                join_label,
+                hot_in(join),
+                can_join,
+                host_scale,
+            );
+        }
         if can_host {
             t.push_scrolled(host, viewport, NetHit::Host);
         }
@@ -485,6 +528,14 @@ impl NetForm {
             t.push_scrolled(join, viewport, NetHit::Join);
         }
         y += btn_h + 10;
+        if !self.host_saved {
+            let r = Rect::new(x0, y, inner_w, btn_h);
+            widget::button_scaled(&mut body, r, "Host from save", hot_in(r), !busy, 1);
+            if !busy {
+                t.push_scrolled(r, viewport, NetHit::OpenSave);
+            }
+            y += btn_h + 10;
+        }
         if let Some(code) = &self.rejoin {
             let r = Rect::new(x0, y, inner_w, btn_h);
             let can = !busy;

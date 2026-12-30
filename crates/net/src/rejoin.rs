@@ -138,6 +138,12 @@ impl Transfer {
     /// catalogue, those of `like` (its own copy of the game at the start),
     /// and checks that its tick and state hash match the sender's session.
     pub fn load(&self, like: &Game) -> Result<Game, RejoinError> {
+        self.load_at(like, 0)
+    }
+
+    /// A room resumed from disk starts a new frame sequence at zero.
+    /// Its simulation still counts all ticks from the original match.
+    pub fn load_at(&self, like: &Game, base: u32) -> Result<Game, RejoinError> {
         let g = crate::sim::load_snapshot(like, &self.save).map_err(RejoinError::Load)?;
         // A Lua replay binds the strategy and public map summary as well
         // as the rules. Check against the rejoining peer's own game.
@@ -147,9 +153,9 @@ impl Transfer {
         // spec: S-0201 claim 1. Count the final tick too. The game hash
         // does not cover the session's separate frame cursor.
         let ran = glasnost_sim::tick::ticks_run(&g.world) as u32;
-        if ran != self.catchup.ran {
+        if base.checked_add(self.catchup.ran) != Some(ran) {
             return Err(RejoinError::Load(format!(
-                "the save ran {ran} ticks but the session ran {}",
+                "the save ran {ran} ticks but the session ran {} from {base}",
                 self.catchup.ran
             )));
         }
@@ -312,6 +318,15 @@ mod tests {
             transfer.load(&other_game),
             Err(RejoinError::Load(_))
         ));
+        let mut offset = Transfer::from_bytes(&sent.to_bytes()).unwrap();
+        let base = offset.catchup.ran / 2;
+        offset.catchup.ran -= base;
+        assert!(offset.load(&make()).is_err());
+        assert!(offset.load_at(&make(), base + 1).is_err());
+        assert_eq!(
+            offset.load_at(&make(), base).unwrap().state_hash(),
+            game.state_hash()
+        );
         let mut resumed = transfer.load(&make()).unwrap();
         for _ in 0..100 {
             resumed.step();

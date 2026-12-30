@@ -1,0 +1,331 @@
+//! Staged reads never move the player's install or replace the running
+//! session. Expanding ZIPs requires a separate, explicit Open action.
+
+use bytes::Bytes;
+use glasnost_audio::{bank::SoundBank, speech::SpeechCatalog};
+use glasnost_net::lobby::MapChoice;
+use glasnost_vfs::{FileRef, Vfs};
+use std::sync::{Arc, Weak};
+
+use super::{Client, OpenAs, Review};
+use crate::game::{
+    RuleFiles,
+    client::load_voices,
+    install::Install,
+    mod_package::{Content, ModPackage, Work},
+    recording::{Dependencies, Inputs, MatchFile, Origin, Seek},
+    session::{CursorPaletteKeep, MapSource, Session, content_hash},
+};
+
+/// A private, cancellable file job. Only the mount has to be converted to
+/// shared handles on its way to the desktop worker.
+pub struct MatchJob {
+    pub(super) ticket: Weak<()>,
+    pub(super) task: Task,
+}
+
+pub(super) enum Task {
+    Read(Bytes),
+    Locate(Bytes, bool),
+    Encode(Box<MatchFile>, bool),
+    Open(Box<Open>),
+}
+
+/// A successful open is still staged until the client accepts this result.
+pub struct MatchResult {
+    pub(super) ticket: Weak<()>,
+    pub(super) result: Result<Finished, String>,
+}
+
+pub(super) enum Finished {
+    Read(Arc<MatchFile>, Option<FileRef>),
+    Located(Arc<ModPackage>, bool),
+    Encoded(String, Vec<u8>),
+    Opened(Box<Staged>),
+}
+
+pub(super) struct Staged {
+    pub session: Box<Session>,
+    pub inputs: Inputs,
+    pub voices: SoundBank,
+    pub opening: OpenAs,
+    pub rebuild: Option<Box<Seek>>,
+    pub host_rules: Option<Arc<crate::game::client::net::Rules>>,
+}
+
+pub(super) struct Open {
+    review: Review,
+    opening: OpenAs,
+    installed: Option<FileRef>,
+    cursor: CursorPaletteKeep,
+    palettes: Option<glasnost_render::palette::PaletteState>,
+    blind: bool,
+    speech: SpeechCatalog,
+    loose: RuleFiles,
+    strategy: Option<glasnost_ai::lua::Program>,
+    trial: bool,
+}
+
+impl Open {
+    pub(super) fn new(
+        client: &Client,
+        i: &Install,
+        review: Review,
+        opening: OpenAs,
+        trial: bool,
+    ) -> Self {
+        let c = &review.file.core;
+        let installed = review.legacy_map.or_else(|| {
+            i.map_hashes
+                .iter()
+                .position(|hash| *hash == c.map.hash)
+                .map(|p| i.maps[p].0.file)
+        });
+        let explicit = client.package.is_none() && c.loose_rules;
+        Self {
+            installed,
+            cursor: i.cursor_palette.clone(),
+            palettes: client.palettes.clone(),
+            blind: client.settings.colour_blind,
+            speech: i
+                .speech
+                .as_ref()
+                .map(SpeechCatalog::from_ini)
+                .unwrap_or_default(),
+            loose: if explicit {
+                client.rule_files.clone()
+            } else {
+                RuleFiles::default()
+            },
+            strategy: if c.loose_ai {
+                client.lua_ai.clone()
+            } else {
+                None
+            },
+            review,
+            opening,
+            trial,
+        }
+    }
+
+    async fn stage(self, mut vfs: Vfs, work: &mut Work) -> Result<Box<Staged>, String> {
+        let file = &self.review.file;
+        let core = &file.core;
+        let mut inputs = self.review.deps.prepare(file, self.trial, work).await?;
+        inputs.map = self.review.map();
+        work.pause().await?;
+        let source = || {
+            if let Some(map) = self.installed {
+                return Ok(MapSource::Installed(map));
+            }
+            let m = inputs.layout.iter()
+                .chain(inputs.package.iter().flat_map(|p| p.maps.iter()))
+                .find(|m| m.hash == core.map.hash)
+                .ok_or_else(|| format!("Missing map {}. Add its mod ZIP or choose the original game folder and reopen the file.",core.map.label))?;
+            Ok::<_, String>(MapSource::Generated(m.bytes.clone()))
+        };
+        let package = inputs.package.as_deref();
+        let rules = package.map_or(&self.loose, |p| &p.rules);
+        let options = *vfs.game_options();
+        vfs.mount_startup(options).await;
+        let mut room = None;
+        let host_rules = if self.opening == OpenAs::Host {
+            let menu = Box::pin(crate::game::install::prepare_with_rules(&mut vfs, rules)).await?;
+            work.pause().await?;
+            let roster = core.roster.as_ref().ok_or("Missing saved players.")?;
+            let lobby =
+                crate::game::client::net::room_lobby(&roster.setup, &menu.setup, &core.map)?;
+            room = Some((lobby, menu.setup.countries.clone()));
+            Some(crate::game::client::net::Rules::new(menu))
+        } else {
+            None
+        };
+        let make = |rules: &glasnost_sim::rules::SimRules| {
+            let original = &core.journal.setup;
+            if let Some((lobby, countries)) = &room {
+                // Check the roster by constructing the same opening as
+                // net_begin before sending this offer to any other player.
+                let setup = glasnost_ui::setup::game_setup(
+                    lobby,
+                    rules,
+                    countries,
+                    original.seed,
+                    original.seed,
+                )
+                .map_err(|why| why.to_string())?;
+                if setup != *original {
+                    return Err(
+                        "The saved multiplayer seats or settings differ from the recording.".into(),
+                    );
+                }
+            }
+            Ok(original.clone())
+        };
+        let start = |mut vfs: Vfs, map, layers| {
+            let make = &make;
+            let cursor = &self.cursor;
+            let palettes = self.palettes.clone();
+            async move {
+                let s = Box::pin(Session::start_with_content(
+                    &mut vfs,
+                    map,
+                    make,
+                    None,
+                    cursor,
+                    palettes,
+                    self.blind,
+                    false,
+                    layers,
+                    Content {
+                        rules,
+                        art: package.and_then(|m| m.art.as_deref()),
+                    },
+                ))
+                .await?;
+                Ok::<_, String>((Box::new(s), vfs))
+            }
+        };
+        let (mut session, mut mount) = Box::pin(start(vfs.clone(), source()?, core.layers)).await?;
+        // A pre-feature headless replay did not store the layer choice.
+        // Try both built-ins, keeping only the matching rules identity.
+        if core.origin == Origin::Unverified
+            && core.formats.is_none()
+            && !core
+                .journal
+                .rules_hash
+                .starts_with(&session.play.game.world.rules().hash)
+        {
+            work.pause().await?;
+            let other = glasnost_rules::layers::Layers {
+                play_fixes: !core.layers.play_fixes,
+            };
+            (session, mount) = Box::pin(start(vfs, source()?, other)).await?;
+        }
+        work.check()?;
+        if core.journal.setup.skirmish.network {
+            if core.roster.as_ref().is_some_and(|r| r.shared_scripts)
+                && let Some(p) = package
+            {
+                session
+                    .play
+                    .game
+                    .install_room_scripts(p.ai.as_ref(), &p.scripts)
+                    .map_err(|why| why.to_string())?;
+                session.play.capture.refresh_start(&session.play.game);
+            }
+        } else {
+            Client::bind_local_scripts(&mut session, package, self.strategy.as_ref())
+                .map_err(|why| why.to_string())?;
+        }
+        core.check_start(&session.play.game)?;
+        // An explicitly picked ZIP can provide an identical copy of
+        // previously loose inputs. Keep the actual source for re-export.
+        inputs.loose_rules = package.is_none() && !rules.is_empty();
+        inputs.loose_ai &= package.is_none_or(|p| p.ai.is_none());
+        if self.opening == OpenAs::Load && core.journal.setup.skirmish.network {
+            return Err("Host this multiplayer save or watch it as a replay.".into());
+        }
+        let mut rebuild = None;
+        if self.opening != OpenAs::Watch {
+            work.pause().await?;
+            if let Some(game) = file.restore(&session.play.game) {
+                session.restore_match(game, file.index.clone(), &core.view, core.speed);
+            } else {
+                rebuild = Some(Box::new(Seek::rebuild(&session.play.game, &core.journal)?));
+            }
+        }
+        let voices = if self.opening == OpenAs::Load {
+            load_voices(&mut mount, &self.speech, &session).await
+        } else {
+            SoundBank::new()
+        };
+        Ok(Box::new(Staged {
+            session,
+            inputs,
+            voices,
+            opening: self.opening,
+            rebuild,
+            host_rules,
+        }))
+    }
+}
+
+/// Historic tool output numbers *all* map listings, even the entries not
+/// displayed by the skirmish menu. Never treat it as a filtered menu index.
+async fn legacy_map(file: &mut MatchFile, mut vfs: Vfs) -> Result<Option<FileRef>, String> {
+    let c = &mut file.core;
+    let Some(number) = c.map.hash.strip_prefix("install map ") else {
+        if c.map.hash.starts_with("map-") {
+            return Ok(None);
+        }
+        return Err("This headless replay names a synthetic or unavailable map. Use the original headless scenario.".into());
+    };
+    let index = number
+        .parse::<usize>()
+        .map_err(|_| "Invalid legacy map index.")?;
+    let options = *vfs.game_options();
+    vfs.mount_startup(options).await;
+    let list = glasnost_convert::find::find_maps(&vfs).await;
+    let entry = list
+        .get(index)
+        .ok_or("Legacy map index missing. Choose the original game folder.")?;
+    let bytes = vfs
+        .read(&entry.file)
+        .await
+        .map_err(|_| "Could not read the recorded map.")?;
+    c.map = MapChoice {
+        label: entry.name.clone(),
+        hash: content_hash(&bytes),
+        starts: crate::game::install::start_count(&bytes),
+    };
+    c.journal.map.clone_from(&c.map.hash);
+    Ok(Some(entry.file))
+}
+
+impl MatchJob {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::game) fn failed(self, reason: String) -> Box<MatchResult> {
+        Box::new(MatchResult {
+            ticket: self.ticket,
+            result: Err(reason),
+        })
+    }
+
+    pub(in crate::game::client) async fn run(self, vfs: Option<Vfs>) -> Box<MatchResult> {
+        let ticket = self.ticket;
+        let mut work = Work::until_cancelled(ticket.clone());
+        let result = async {
+            let mount = || vfs.ok_or("Choose a game folder first.");
+            work.check()?;
+            Ok(match self.task {
+                Task::Read(bytes) => {
+                    let mut file = MatchFile::read(bytes, &mut work).await?;
+                    let legacy =
+                        if file.core.origin == Origin::Unverified && file.core.formats.is_none() {
+                            legacy_map(&mut file, mount()?).await?
+                        } else {
+                            None
+                        };
+                    Finished::Read(Arc::new(file), legacy)
+                }
+                Task::Locate(bytes, extra) => {
+                    Finished::Located(Dependencies::locate(bytes, &mut work).await?, extra)
+                }
+                Task::Encode(file, include) => {
+                    let name = format!(
+                        "glasnost-{}-{}.{}",
+                        file.core.journal.setup.seed,
+                        file.core.journal.ticks,
+                        file.core.kind.extension()
+                    );
+                    Finished::Encoded(name, file.encode(include, false)?)
+                }
+                Task::Open(open) => {
+                    Finished::Opened(Box::pin(open.stage(mount()?, &mut work)).await?)
+                }
+            })
+        }
+        .await;
+        Box::new(MatchResult { ticket, result })
+    }
+}

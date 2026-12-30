@@ -801,3 +801,114 @@ fn chat_lines_are_cleaned_and_round_trip() {
         "chat lines too fast; that one was not sent"
     );
 }
+
+#[test]
+fn saved_room_keeps_house_order_and_resolves_vacant_armies_explicitly() {
+    use lobby::content::{FileInfo, Offer, Resume, Verifier};
+    let mut setup = first_setup();
+    for (row, colour) in [5, 2, 7, 0].into_iter().enumerate() {
+        setup.slots[row].colour = Some(colour);
+    }
+    assert_eq!(setup.house_order(), [3, 1, 0, 2]);
+    let bytes = b"example completed tick";
+    let save = Resume {
+        file: FileInfo::of(bytes),
+        map: map("m4", 4),
+        setup: setup.clone(),
+        names: ["Ann", "Bea", "Cy", "CPU"].map(str::to_owned).to_vec(),
+        tick: 352,
+        seed: 138,
+        state: [7; 32],
+        speed: 5,
+        shared_scripts: false,
+        local_rules: false,
+    };
+    let offer = Offer::with_resume(Vec::new(), None, Some(Box::new(save))).unwrap();
+    let mut changed = offer.clone();
+    changed.resume.as_mut().unwrap().tick += 1;
+    assert!(!changed.valid());
+    let mut v = Verifier::default();
+    assert!(v.push(&offer, &bytes[..7]) && !v.complete(&offer));
+    assert!(v.push(&offer, &bytes[7..]) && v.complete(&offer));
+    assert!(!Verifier::default().push(&offer, &[0; 22]));
+    let mut message = create();
+    let ToRelay::Create {
+        offer: content,
+        name,
+        ..
+    } = &mut message
+    else {
+        unreachable!()
+    };
+    *content = Some(offer.clone());
+    *name = "ann".into();
+    assert!(Room::create("NEWROOM0".into(), HOST, &message).is_err());
+    let ToRelay::Create { setup: rows, .. } = &mut message else {
+        unreachable!()
+    };
+    *rows = setup.clone();
+    let mut r = Room::create("NEWROOM0".into(), HOST, &message).unwrap();
+    assert_eq!(r.row_of(HOST), Some(3));
+    assert_eq!(r.starting_speed(), 5);
+    assert!(r.edit(HOST, &Edit::Map(map("other", 4))).is_err());
+    assert!(r.edit(HOST, &choices(3, Some(3), None)).is_err());
+    assert!(r.edit(HOST, &Edit::Seat { from: 3, to: 2 }).is_err());
+    assert!(r.edit(HOST, &Edit::Idle { row: 3, idle: true }).is_err());
+    assert_eq!(r.start(HOST, 999, Params::default()), Err(Refusal::Open(0)));
+    let guest = |name| {
+        let mut msg = join(name);
+        let ToRelay::Join { content, .. } = &mut msg else {
+            unreachable!()
+        };
+        *content = Some(offer.id);
+        msg
+    };
+    assert!(r.join(B, &join("Bea")).is_err());
+    assert_eq!(r.join(B, &guest("Bea")), Ok(1));
+    assert!(r.edit(B, &Edit::Idle { row: 0, idle: true }).is_err());
+    assert!(r.edit(B, &Edit::Seat { from: 1, to: 3 }).is_err());
+    r.edit(B, &Edit::Seat { from: 1, to: 0 }).unwrap();
+    r.set_ready(B, true, "m4").unwrap();
+    r.edit(HOST, &Edit::Seat { from: 3, to: 0 }).unwrap();
+    assert!(!r.ready(B));
+    assert_eq!((r.row_of(HOST), r.row_of(B)), (Some(0), Some(3)));
+    r.edit(HOST, &Edit::Idle { row: 1, idle: true }).unwrap();
+    assert_eq!(r.join(C, &guest("Replacement")), Ok(1));
+    assert!(!r.view(HOST).idle[1]);
+    assert!(r.leave(HOST));
+    assert_eq!(r.host(), C);
+    assert_eq!(r.setup(), &setup);
+    assert!(r.leave(B));
+    assert_eq!(r.start(C, 999, Params::default()), Err(Refusal::Open(0)));
+    for row in [0, 3] {
+        r.edit(C, &Edit::Idle { row, idle: true }).unwrap();
+    }
+    let before = r.view(C);
+    let begun = r.start(C, 999, Params::default()).unwrap();
+    assert_eq!(begun.persons, [(C, 1)]);
+    let b = begun.begin_for(C).unwrap();
+    assert_eq!(b.check_room(&before), Ok(()));
+    assert_eq!(b.setup, setup);
+    assert_eq!(b.seed, 138);
+    assert_eq!(
+        b.slots.iter().map(|s| s.kind).collect::<Vec<_>>(),
+        [
+            NetKind::Idle,
+            NetKind::Human,
+            NetKind::Idle,
+            NetKind::Computer
+        ]
+    );
+    assert_eq!(b.names[1], "Replacement");
+    assert_eq!(b.names[2], "Cy");
+    let mut wrong = b.clone();
+    wrong.slots[2].kind = NetKind::Human;
+    assert_eq!(wrong.check_room(&before), Err(Field::Slots));
+    let mut normal = room();
+    assert!(
+        normal
+            .edit(HOST, &Edit::Idle { row: 1, idle: true })
+            .is_err()
+    );
+    assert!(normal.edit(HOST, &Edit::Seat { from: 0, to: 1 }).is_err());
+}

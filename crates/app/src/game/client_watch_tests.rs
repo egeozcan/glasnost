@@ -358,7 +358,10 @@ fn watch_results_require_a_new_press() {
             assert!(s.play.world().tick < 2_000);
         }
         let (_, targets) = s.play.end().unwrap().view(size, None);
-        let p = targets.rect_of(&()).unwrap().centre();
+        let p = targets
+            .rect_of(&glasnost_ui::end::EndHit::Menu)
+            .unwrap()
+            .centre();
         assert!(s.on_map(p));
         if touch {
             c.touch(Phase::Start, 1, p, 0, Modifiers::default());

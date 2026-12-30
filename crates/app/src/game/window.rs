@@ -134,8 +134,15 @@ impl GameOptions {
     }
 }
 
+#[path = "window_files.rs"]
+mod match_files;
+
 /// Events delivered to the game's loop.
 enum GameEvent {
+    File(
+        std::sync::Weak<()>,
+        Result<super::client::FileAnswer, String>,
+    ),
     Graphics(Box<Result<Gfx, String>>),
     #[cfg(not(target_arch = "wasm32"))]
     Done(Finished),
@@ -233,6 +240,8 @@ pub fn run_game(mut options: GameOptions) -> Result<(), winit::error::EventLoopE
         room_probed: String::new(),
         #[cfg(target_arch = "wasm32")]
         mods_probed: String::new(),
+        #[cfg(target_arch = "wasm32")]
+        files_probed: String::new(),
         hidden: Hidden::default(),
         redraw_requested: false,
         recovery: Recovery::default(),
@@ -300,6 +309,8 @@ struct GameApp {
     room_probed: String,
     #[cfg(target_arch = "wasm32")]
     mods_probed: String,
+    #[cfg(target_arch = "wasm32")]
+    files_probed: String,
     /// Whether the window is hidden, so that it asks for no redraw (#99).
     hidden: Hidden,
     /// Whether a redraw has already been requested and has not yet started.
@@ -723,7 +734,17 @@ impl GameApp {
         true
     }
 
+    fn file_dialog(&mut self) {
+        if let Some(request) = self.client.take_file_request() {
+            #[cfg(not(target_arch = "wasm32"))]
+            match_files::dispatch(&self.proxy, request);
+            #[cfg(target_arch = "wasm32")]
+            match_files::dispatch(&self.proxy, request, self.options.report);
+        }
+    }
+
     fn after_input(&mut self) {
+        self.file_dialog();
         // A settings change can refit the display without a window event.
         self.viewport.refit(&mut self.client, &self.options);
         if std::mem::take(&mut self.client.pick_install) {
@@ -838,6 +859,10 @@ impl ApplicationHandler<GameEvent> for GameApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: GameEvent) {
         match event {
+            GameEvent::File(ticket, answer) => {
+                self.client.file_answer(ticket, answer);
+                self.after_input();
+            }
             GameEvent::Graphics(result) => match *result {
                 Ok(mut gfx) => {
                     log::info!("game rendering with {}", gfx.backend);
@@ -874,6 +899,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
             GameEvent::Done(f) => {
                 self.options.sync_event_clock(&mut self.client, now_ms());
                 self.loader.finish(&mut self.client, f);
+                self.file_dialog();
                 self.request_redraw_if_shown();
             }
             #[cfg(target_arch = "wasm32")]
@@ -883,6 +909,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 let started = matches!(*d, Done::Started(..));
                 let mounted = matches!(*d, Done::Prepared(_, Ok(_)));
                 self.client.done(*d);
+                self.file_dialog();
                 if mounted
                     && let Some(rooms) = self.options.browser_rooms.as_mut()
                     && std::mem::take(&mut rooms.invited)
@@ -1191,6 +1218,15 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
+                        let files = self.client.files_probe();
+                        if files != self.files_probed
+                            && let Some(body) = web_sys::window()
+                                .and_then(|w| w.document())
+                                .and_then(|d| d.body())
+                        {
+                            let _ = body.dataset().set("glasnostFiles", &files);
+                            self.files_probed = files;
+                        }
                         let mods = self.client.mods_probe();
                         if mods != self.mods_probed
                             && let Some(body) = web_sys::window()
@@ -1395,6 +1431,7 @@ fn spawn_web_job(proxy: &EventLoopProxy<GameEvent>, client: &mut Client, probe: 
                 super::client::Job::Generate { .. }
                     | super::client::Job::Mod { .. }
                     | super::client::Job::Import(_)
+                    | super::client::Job::Match(..)
             ) {
                 next_animation_frame().await;
                 next_animation_frame().await;

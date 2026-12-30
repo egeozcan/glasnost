@@ -807,6 +807,8 @@ pub enum SideKey {
 /// What the client must do after a gesture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionEvent {
+    /// The player wants the save or replay panel.
+    Files,
     /// Nothing else.
     None,
     /// Leave the game for the main menu.
@@ -1406,7 +1408,15 @@ impl Session {
             // spec: S-0201 claim 17, Our engine (a network game is paced at the index in force in the game)
             self.speed = self.play.game.world.game_speed;
         }
-        self.catch_up();
+        let was = old.replay();
+        let now = self.play.game.replay();
+        let same_history = was.ticks <= now.ticks
+            && was.map == now.map
+            && was.rules_hash == now.rules_hash
+            && was.setup == now.setup
+            && now.orders.starts_with(&was.orders);
+        self.play.capture.restart(&self.play.game, same_history);
+        self.refresh_world();
         // design: render (#482): when the game put in place carries on the history of the one it replaces (a rejoin into a fresh game of the same setup), that history is replayed beside it, so that the radar's arrivals become the ones a peer that saw every tick keeps
         self.shadow = match (arrivals, self.play.local) {
             (Some(arrivals), Some(house)) if whole => {
@@ -1441,9 +1451,81 @@ impl Session {
     pub fn catch_up(&mut self) {
         // The pathing report's ring starts again from the game as it is,
         // with the game's layers (M8 step C7).
-        let layers = self.play.capture.layers;
-        self.play.capture = super::capture::Ring::new(&self.play.game);
-        self.play.capture.layers = layers;
+        self.play.capture.restart(&self.play.game, true);
+        self.refresh_world();
+    }
+
+    pub(super) fn restore_match(
+        &mut self,
+        game: Game,
+        index: super::capture::Index,
+        view: &super::recording::View,
+        speed: u8,
+    ) {
+        self.play.game.replace(game);
+        self.play.capture.index = index;
+        self.play.capture.restart(&self.play.game, true);
+        self.speed = speed;
+        self.play.clock_units = view.clock_units;
+        let w = &self.play.game.world;
+        self.play.selection = view
+            .selection
+            .iter()
+            .copied()
+            .map(ObjectId)
+            .filter(|&id| {
+                w.obj(id)
+                    .is_some_and(|o| o.on_map && o.health > 0 && o.owner == self.play.local)
+            })
+            .collect();
+        for &(id, group, by) in &view.groups {
+            if usize::from(group) < GROUPS
+                && usize::from(by.0) < w.houses.len()
+                && w.obj(ObjectId(id)).is_some()
+            {
+                self.play
+                    .groups
+                    .insert(ObjectId(id), super::play::GroupMark { group, by });
+            }
+        }
+        self.play.messages.clear();
+        self.play.restore_interface();
+        self.refresh_sight();
+        self.refresh_world();
+    }
+
+    /// Enter read-only Watch even if this recording has human players.
+    /// No local army and no outgoing lockstep queue belong to this client.
+    pub(super) fn watch_replay(&mut self) {
+        self.play.local = None;
+        self.play.replaying = true;
+        self.play.outbox = None;
+        self.network = false;
+        self.orders_live = false;
+        self.resources.loaded.covers.for_watch();
+        self.play.messages.clear();
+        self.refresh_sight();
+        self.refresh_world();
+    }
+
+    /// Seeking reconstructs the world, not a second radar replay or a
+    /// path-report snapshot at every drag. Retain the selected perspective.
+    pub(super) fn show_replay_frame(&mut self, game: Game) {
+        debug_assert!(self.play.replaying);
+        self.clear_inspection();
+        self.play.game.replace(game);
+        self.play.failed = None;
+        self.play.effects.clear();
+        self.play.cues.clear();
+        self.play.messages.clear();
+        self.play.follow_outcome();
+        self.observer.activity = Default::default();
+        self.frame_owed = false;
+        self.refresh_sight();
+        self.refresh_world();
+    }
+
+    fn refresh_world(&mut self) {
         self.with_live_redraw(|live, inputs, scene| {
             live.resume();
             live.redraw(inputs, scene);
@@ -2786,7 +2868,13 @@ impl Session {
         let model = watch::WatchModel {
             zoom,
             // spec: S-0201 F1 (900 ticks per game minute, at any speed)
-            seconds: key.ticks_run / glasnost_sim::deathmatch::SECOND,
+            seconds: if self.play.replaying {
+                (i64::from(key.ticks_run)
+                    * super::recording::period_ms(&self.play.game.replay().setup)
+                    / 1000) as i32
+            } else {
+                key.ticks_run / glasnost_sim::deathmatch::SECOND
+            },
             profile: key.house.map(|h| self.watch_profile(h, units, marker)),
             houses,
             view_box,
@@ -3918,6 +4006,7 @@ impl Session {
     /// An options-menu control pressed (a click or the keyboard).
     fn pause_hit(&mut self, hit: PauseHit) -> SessionEvent {
         match hit {
+            PauseHit::Files => SessionEvent::Files,
             PauseHit::Resume => {
                 self.close_options();
                 SessionEvent::None
@@ -4615,6 +4704,9 @@ impl Session {
 
     /// Whether the options menu may open now (S-0201 claim 15).
     pub fn menu_allowed(&self) -> bool {
+        if self.play.replaying {
+            return true;
+        }
         let w = &self.play.game.world;
         // spec: S-0201 claim 15 (in a skirmish and a network game alike the menu does not open from the end of the game on, S-0414 claim 6, and stays refused through the end delay, S-0414 claim 8)
         if victory::ended(w) {
@@ -4630,6 +4722,9 @@ impl Session {
     /// skirmish always, by our engine's rule also while the person watches
     /// on after the defeat.
     pub fn speed_offered(&self) -> bool {
+        if self.play.replaying {
+            return false;
+        }
         // spec: S-0201 claim 17 (in a network game the control is offered as long as the player's own house has not been defeated; in a skirmish watched on after the human player's defeat our engine shows it, and a change takes effect as in claim 8, by the project lead's ruling of 2026-10-24)
         // design: watch mode (lead request 2026-11-02, an extra not in the original): a watch game is a skirmish, so the control is offered
         !self.network

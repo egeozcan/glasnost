@@ -1,0 +1,303 @@
+//! Real relays and fresh installs. Shut the whole first relay down before
+//! anyone opens the file. The only persisted state is the chosen save.
+
+use super::*;
+use crate::game::{
+    client::records::tests::{export, hit, on_stack, panel, read, screen},
+    recording::MatchFile,
+};
+use bytes::Bytes;
+use glasnost_ui::records::Hit;
+
+fn save_modded_room() -> Bytes {
+    let (_rt, relay) = relay(170);
+    let clock = Clock::new();
+    let mut a = player(&relay, "Ann", Some(&example()));
+    add_tide(&mut a, b"memory.decisions = (memory.decisions or 0) + 1");
+    let mut b = player(&relay, "Bea", None);
+    generate(&mut a);
+    host(&mut a, &clock, true);
+    ask(&mut a, &mut b, &clock);
+    accept(&mut a, &mut b, &clock);
+    a.room_press(SetupHit::Kind(2, -1));
+    pump(&clock, &mut [&mut a, &mut b], "computer", |c| {
+        c.iter()
+            .all(|p| p.room().unwrap().setup.slots[2].kind == SlotKind::Ai)
+    });
+    a.room_press(SetupHit::Script(2, -1));
+    pump(&clock, &mut [&mut a, &mut b], "Lua", |c| {
+        c.iter()
+            .all(|p| p.room().unwrap().setup.slots[2].ai.script == glasnost_ai::lua::ID)
+    });
+    begin(&mut a, &mut b, &clock);
+    agree(&mut a, &mut b, &clock, 48);
+    a.session
+        .as_mut()
+        .unwrap()
+        .play
+        .issue(vec![Order::GameSpeed { speed: 2 }]);
+    b.session.as_mut().unwrap().play.cheer();
+    agree(&mut a, &mut b, &clock, 80);
+    // Save from the guest. The content came from the other player.
+    assert!(b.active_mod().is_none());
+    panel(&mut b);
+    hit(&mut b, Hit::Include);
+    let bytes = export(&mut b, Hit::Save);
+    let file = MatchFile::decode(bytes.clone()).unwrap();
+    assert_eq!(file.core.speed, 2);
+    assert_eq!(file.core.mods.len(), 2);
+    assert!(file.layout.is_some());
+    assert!(file.core.roster.as_ref().unwrap().shared_scripts);
+    assert!(!file.core.journal.orders.is_empty());
+    assert_eq!(
+        file.core.hash,
+        b.session.as_ref().unwrap().play.game.state_hash()
+    );
+    let code = b.room_code().unwrap();
+    assert!(!bytes.windows(code.len()).any(|w| w == code.as_bytes()));
+    bytes
+}
+
+fn from_disk(c: &mut Client, clock: &Clock, bytes: Bytes) {
+    press_menu(c, MenuHit::Multiplayer);
+    press_net(c, NetHit::OpenSave);
+    read(c, bytes);
+    hit(c, Hit::Host);
+    assert!(c.files.host.is_some());
+    assert_eq!(c.shell.screen, Screen::Multiplayer);
+    let _ = c.frame();
+    assert!(c.net_targets.rect_of(&NetHit::Join).is_none());
+    press_net(c, NetHit::Host);
+    assert!(!c.networked());
+    screen(c, "host-saved");
+    assert!(c.net_targets.rect_of(&NetHit::Private).is_none());
+    let layout = c.files.host.as_ref().unwrap().shared.offer.layout.is_some();
+    press_net(c, NetHit::Share { layout });
+    pump(clock, &mut [c], "saved room", |c| {
+        assert!(c[0].networked(), "{:?}", c[0].net_status());
+        c[0].room_code().is_some()
+    });
+}
+
+#[test]
+fn resume_after_shutdown_with_replacement_swap_recold_rejoin_and_idle_rehost() {
+    on_stack(|| {
+        let bytes = save_modded_room();
+        let file = MatchFile::decode(bytes.clone()).unwrap();
+        let tick = file.core.journal.ticks;
+        let (_rt, relay) = relay(171);
+        let clock = Clock::new();
+        let mut a = player(&relay, "Bea", None);
+        from_disk(&mut a, &clock, bytes.clone());
+        assert_eq!(a.room().unwrap().members[0].row, 1);
+        assert!(a.active_mod().is_none());
+        screen(&mut a, "saved-lobby");
+        let mut b = player(&relay, "Cy", None);
+        ask(&mut a, &mut b, &clock);
+        screen(&mut b, "saved-offer");
+        accept(&mut a, &mut b, &clock);
+        press_room(&mut a, SetupHit::Assign(1));
+        press_room(&mut a, SetupHit::Seat(1, 0));
+        pump(&clock, &mut [&mut a, &mut b], "seat exchange", |c| {
+            c.iter().all(|p| p.room().unwrap().members[0].name == "Bea")
+        });
+        screen(&mut a, "saved-swap");
+        begin(&mut a, &mut b, &clock);
+        for c in [&a, &b] {
+            check_order(c);
+            let session = c.session.as_ref().unwrap();
+            assert_eq!(session.speed, 2);
+            assert_eq!(tick_of(c), tick + c.lockstep().unwrap().ran() as i32);
+            assert_eq!(session.play.game.replay().setup, file.core.journal.setup);
+        }
+        agree(&mut a, &mut b, &clock, tick + 65);
+        let kept = b.settings.rejoin.clone().unwrap();
+        drop(b);
+        pump(&clock, &mut [&mut a], "Cy left", |c| {
+            notice(c[0], |s| s.starts_with("Cy left the game"))
+        });
+        let mut b = player(&relay, "Cy", None);
+        b.settings.rejoin = Some(kept);
+        press_menu(&mut b, MenuHit::Multiplayer);
+        press_net(&mut b, NetHit::Reconnect);
+        pump(&clock, &mut [&mut a, &mut b], "saved match rejoined", |c| {
+            assert!(c[1].networked(), "{:?}", c[1].net_status());
+            notice(c[1], |s| s == "You are back in the game.")
+        });
+        let after = tick_of(&a);
+        agree(&mut a, &mut b, &clock, after + 35);
+        check_order(&b);
+        drop(a);
+        drop(b);
+
+        let mut solo = player(&relay, "Ann", None);
+        from_disk(&mut solo, &clock, bytes);
+        check_host_start(&mut solo, false);
+        press_room(&mut solo, SetupHit::Idle(1, true));
+        pump(&clock, &mut [&mut solo], "explicit idle", |c| {
+            c[0].room().unwrap().idle[1]
+        });
+        check_host_start(&mut solo, true);
+        screen(&mut solo, "saved-idle");
+        press_room(&mut solo, SetupHit::Start_);
+        pump(&clock, &mut [&mut solo], "one participant", |c| {
+            assert!(c[0].networked(), "{:?}", c[0].net_status());
+            tick_of(c[0]) >= tick + 6
+        });
+        assert_eq!(tick_of(&solo), tick + solo.lockstep().unwrap().ran() as i32);
+        panel(&mut solo);
+        hit(&mut solo, Hit::Include);
+        let again = export(&mut solo, Hit::Save);
+        let annotated = MatchFile::decode(again.clone()).unwrap();
+        assert_eq!(annotated.core.roster, file.core.roster);
+        let replay = export(&mut solo, Hit::Export);
+        drop(solo);
+        let mut watch = player(&relay, "Observer", None);
+        panel(&mut watch);
+        read(&mut watch, replay);
+        hit(&mut watch, Hit::Watch);
+        hit(&mut watch, Hit::More);
+        hit(&mut watch, Hit::Edge(true));
+        assert_eq!(
+            watch.session.as_ref().unwrap().play.game.state_hash(),
+            annotated.core.hash
+        );
+        let mut next = player(&relay, "Bea", None);
+        from_disk(&mut next, &clock, again);
+        assert!(!next.room().unwrap().idle.contains(&true));
+        assert_eq!(next.room().unwrap().members[0].row, 1);
+    });
+}
+
+fn private_save(relay: &Relay, clock: &Clock, package: Option<&[u8]>) -> Bytes {
+    let mut a = player(relay, "Ann", package);
+    let mut b = player(relay, "Bea", package);
+    press_menu(&mut a, MenuHit::Multiplayer);
+    press_net(&mut a, NetHit::Host);
+    if package.is_some() {
+        press_net(&mut a, NetHit::Private);
+    }
+    pump(clock, &mut [&mut a], "private host", |c| {
+        c[0].room_code().is_some()
+    });
+    press_room(&mut a, SetupHit::Kind(1, -1));
+    pump(clock, &mut [&mut a], "open seat", |c| {
+        c[0].room().unwrap().setup.slots[1].kind == SlotKind::Human
+    });
+    press_menu(&mut b, MenuHit::Multiplayer);
+    b.netform.code = a.room_code().unwrap().to_owned();
+    press_net(&mut b, NetHit::Join);
+    pump(clock, &mut [&mut a, &mut b], "installed content", |c| {
+        assert!(c[1].networked(), "{:?}", c[1].net_status());
+        c.iter()
+            .all(|p| p.room().is_some_and(|r| r.members.len() == 2))
+    });
+    begin(&mut a, &mut b, clock);
+    agree(&mut a, &mut b, clock, 12);
+    panel(&mut a);
+    if package.is_some() {
+        hit(&mut a, Hit::Include);
+    }
+    export(&mut a, Hit::Save)
+}
+
+#[test]
+fn base_only_save_checks_peers_without_adopting_unrelated_menu_mods() {
+    on_stack(|| {
+        let (_rt, relay) = relay(172);
+        let clock = Clock::new();
+        let data = private_save(&relay, &clock, None);
+        let file = MatchFile::decode(data.clone()).unwrap();
+        assert!(file.core.mods.is_empty());
+        // A valid receipt and journal alone can recover a local copy but
+        // a changed multiplayer snapshot cannot be trusted for lockstep.
+        let mut changed = file.clone();
+        changed.core.hash = "0".repeat(64);
+        let mut a = player(&relay, "Ann", Some(&example()));
+        panel(&mut a);
+        read(&mut a, changed.encode(false, false).unwrap().into());
+        hit(&mut a, Hit::Host);
+        assert!(a.files.host.is_none() && !a.networked() && a.session.is_none());
+        assert!(a.frame().0.texts().join(" ").contains("verify"));
+        hit(&mut a, Hit::Back);
+        let mut changed = file.clone();
+        let roster = changed.core.roster.as_mut().unwrap();
+        roster.setup.speed = (roster.setup.speed + 1) % 7;
+        read(&mut a, changed.encode(false, false).unwrap().into());
+        hit(&mut a, Hit::Host);
+        assert!(a.files.host.is_none() && !a.networked() && a.session.is_none());
+        assert!(a.frame().0.texts().join(" ").contains("settings differ"));
+        hit(&mut a, Hit::Back);
+        hit(&mut a, Hit::Back);
+        from_disk(&mut a, &clock, data);
+        let mut b = player(&relay, "Bea", None);
+        b.build.push_str("-different");
+        press_menu(&mut b, MenuHit::Multiplayer);
+        b.netform.code = a.room_code().unwrap().to_owned();
+        press_net(&mut b, NetHit::Join);
+        pump(&clock, &mut [&mut a, &mut b], "incompatible build", |c| {
+            !c[1].networked()
+        });
+        assert!(b.net_status.0.contains("build"), "{:?}", b.net_status);
+        assert!(b.session.is_none());
+        let mut b = player(&relay, "Bea", None);
+        b.mount(files_with_rules(
+            &BASE.replace("Strength=50", "Strength=51"),
+        ));
+        finish(&mut b);
+        ask(&mut a, &mut b, &clock);
+        press_net(&mut b, NetHit::Accept);
+        pump(
+            &clock,
+            &mut [&mut a, &mut b],
+            "incompatible game folder",
+            |c| !c[1].networked(),
+        );
+        assert!(
+            b.net_status.0.to_lowercase().contains("rules"),
+            "{:?}",
+            b.net_status
+        );
+        assert!(b.session.is_none());
+        assert_eq!(a.room().unwrap().members.len(), 1);
+        check_host_start(&mut a, false);
+        let mut b = player(&relay, "Cy", Some(&example()));
+        ask(&mut a, &mut b, &clock);
+        accept(&mut a, &mut b, &clock);
+        begin(&mut a, &mut b, &clock);
+        for p in [&a, &b] {
+            assert!(p.active_mod().is_some());
+            assert!(p.match_package().is_none());
+            assert_eq!(
+                p.session.as_ref().unwrap().play.game.replay().rules_hash,
+                file.core.journal.rules_hash
+            );
+        }
+        agree(&mut a, &mut b, &clock, file.core.journal.ticks + 20);
+    });
+}
+
+#[test]
+fn sharing_a_private_save_does_not_turn_on_dormant_mod_scripts() {
+    on_stack(|| {
+        let (_rt, relay) = relay(173);
+        let clock = Clock::new();
+        let data = private_save(&relay, &clock, Some(&example()));
+        let file = MatchFile::decode(data.clone()).unwrap();
+        assert_eq!(file.core.mods.len(), 1);
+        assert!(file.core.mods[0].scripts.gameplay > 0);
+        assert!(!file.core.roster.as_ref().unwrap().shared_scripts);
+        let mut a = player(&relay, "Ann", None);
+        let mut b = player(&relay, "Bea", None);
+        from_disk(&mut a, &clock, data);
+        ask(&mut a, &mut b, &clock);
+        accept(&mut a, &mut b, &clock);
+        begin(&mut a, &mut b, &clock);
+        for p in [&a, &b] {
+            let g = &p.session.as_ref().unwrap().play.game;
+            assert_eq!(g.gameplay_script_count(), 0);
+            assert_eq!(g.replay().rules_hash, file.core.journal.rules_hash);
+        }
+        agree(&mut a, &mut b, &clock, file.core.journal.ticks + 20);
+    });
+}

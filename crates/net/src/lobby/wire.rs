@@ -84,6 +84,20 @@ impl From<&SetupRules> for Offered {
 /// A change to the room's setup.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Edit {
+    /// Claim a free saved row, or as host assign/swap players.
+    Seat {
+        /// Occupied source row.
+        from: u8,
+        /// Another saved human row.
+        to: u8,
+    },
+    /// The host explicitly leaves a vacant saved army idle, or waits again.
+    Idle {
+        /// Vacant human row.
+        row: u8,
+        /// Whether this army may start without a player.
+        idle: bool,
+    },
     /// The host chooses the map.
     Map(MapChoice),
     /// The host opens a row for a person ([`SlotKind::Human`]), gives it to
@@ -471,6 +485,8 @@ pub struct MemberView {
 /// The room as a member sees it, sent after every change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomView {
+    /// Vacant saved rows the host explicitly allowed to stay idle.
+    pub idle: [bool; glasnost_ui::setup::MAX_SLOTS],
     /// The room's shared content, if any.
     pub content: Option<ContentId>,
     /// The room code.
@@ -577,6 +593,19 @@ impl Begin {
         {
             return Err(Field::Slots);
         }
+        for (i, &row) in order.iter().enumerate() {
+            if room.idle[row]
+                != self
+                    .slots
+                    .get(i)
+                    .is_some_and(|s| s.kind == crate::start::SlotKind::Idle)
+                || room.idle[row]
+                    && (room.setup.slots[row].kind != SlotKind::Human
+                        || room.members.iter().any(|m| usize::from(m.row) == row))
+            {
+                return Err(Field::Slots);
+            }
+        }
         let me = room
             .members
             .iter()
@@ -591,7 +620,23 @@ impl Begin {
     /// Check the seed and player assignments used to load a game against
     /// the room's, including for a shared start or a reconnect.
     pub fn check_setup(&self, game: &GameSetup) -> Result<(), Field> {
-        if crate::start::slots_of(game) != self.slots {
+        self.check_saved_setup(game, false)
+    }
+
+    /// Idle is a network-only role. It can replace an original human slot
+    /// only when both sides agreed on a saved game.
+    pub fn check_saved_setup(&self, game: &GameSetup, saved: bool) -> Result<(), Field> {
+        let mut slots = crate::start::slots_of(game);
+        if saved {
+            for (slot, wire) in slots.iter_mut().zip(&self.slots) {
+                if slot.kind == crate::start::SlotKind::Human
+                    && wire.kind == crate::start::SlotKind::Idle
+                {
+                    slot.kind = wire.kind;
+                }
+            }
+        }
+        if slots != self.slots {
             return Err(Field::Slots);
         }
         if game.seed != self.seed {

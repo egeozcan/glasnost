@@ -250,7 +250,7 @@ impl Session {
         self.release_camera();
     }
 
-    fn clear_inspection(&mut self) {
+    pub(super) fn clear_inspection(&mut self) {
         // A defeat can reveal an object or replace a control under a
         // held button. Finish neither a click nor a tap across viewers.
         self.abandon_press();

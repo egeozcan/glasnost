@@ -19,6 +19,19 @@ Only the host needs to pick [mod ZIPs](game/mod-packages.md). Everyone needs the
 
 **If a download fails.** Declining, cancelling, losing the connection or leaving keeps your previous selection. A seat is taken only after verification, so it can fill up meanwhile. Ask the host for an open seat and a new invite if needed. The shared ZIPs together can be up to 64 MiB with a separate 4 MiB limit for the finished layout. Use a smaller selection on slow connections, especially if you may need to reconnect.
 
+## Resume from a save
+
+Any connected player can open **Options → Save & replay → Save game** during play. The game keeps running while the picker is open. The file records the state and orders accepted at capture. Commands still travelling through the network are outside that boundary. Check the reported tick and keep the downloaded file. Select **Include current mods** to carry the complete ZIPs used by the game, including ones received from the host.
+
+1. Once the old room is gone, load the same base game. Choose **Multiplayer → Host from save → Open file** and pick the `.gsave`. You can also use **Saves & replays** on the main menu. Resolve any missing [match files](match-files.md) before choosing **Host from save**.
+2. Enter a name, choose browser or relay hosting and review **Share and host**. This sends the saved state, original public names and order history, any generated layout and the resolved mod ZIPs to guests. Even a references-only save needs the original files resolved for sharing. Only host files you can distribute. Loose rules overrides stay private and have to match on each device.
+3. Invite guests normally. Each reviews the offer and chooses **Download and join**. Everyone needs the same current build and compatible game files. The room keeps its original map, teams, colours, computer players and seed.
+4. Check the original and current names. A matching name is a seat preference. Guests can **Claim** an empty human seat. The host can choose **Move**, then **Move here** or **Swap**. A replacement can play any available human army.
+5. For each absent player, wait or choose **Set idle**. Idle armies remain in the world and receive no new player orders. **Wait** reverses this choice before play. A player can claim that army before the start, or when hosting a later save. You can resume alone this way.
+6. Guests choose **Ready**, then the host chooses **Resume**. Changes require fresh readiness. Every client verifies the original start and saved state before advancing. Use a matching original build or watch the recording if the game cannot verify the save.
+
+The new room has its own invitation, network frames and reconnect tickets. The simulation continues at the saved tick and speed. **Reconnect** still applies to a running relay game. Loading a file creates a new room and works after a relay restart or a browser host leaving. Saves contain no reconnect ticket or chat.
+
 ## Browser rooms
 
 Two or more players can play straight from [the hosted game](https://egeozcan.github.io/glasnost/play/). The host tab manages the lobby and forwards orders between guests. No one needs to run a separate server or open a port.
@@ -43,7 +56,7 @@ If both players have the same [signaling service](../signaling/README.md) config
 
 ## Relay rooms
 
-A **relay** (`glasnost-relay`) manages rooms and forwards messages for desktop and browser clients. It forwards any shared files and needs no install. Use a relay built with the same protocol as the players (version 16 for ordered mods). Optional direct WebRTC links can deliver orders sooner. The relay continues to carry every message if a direct link fails.
+A **relay** (`glasnost-relay`) manages rooms and forwards messages for desktop and browser clients. It forwards any shared files and needs no install. Use a relay built with the same protocol as the players (version 17 for saved rooms). Optional direct WebRTC links can deliver orders sooner. The relay continues to carry every message if a direct link fails.
 
 What you need:
 
@@ -221,7 +234,7 @@ If a player's connection fails (or the client is closed or killed), everyone els
 - While it works the banner reads "Loading the game...", "Waiting for the game...", "Receiving the game (k of n parts)...", "Catching up with the game (tick N)...", then "You are back in the game." The other players see "NAME is reconnecting; sending them the game." (the lowest-numbered live player sends the game, a few MB) and then "NAME reconnected." Allow roughly 5 to 15 seconds for the match snapshot and catch-up on a good link, plus time to download any missing room files.
 - **Past the grace period** the house surrenders on every machine on the same tick ("NAME did not come back in time: their house surrendered."), and a rejoin is refused ("too late to rejoin..."). The client then forgets the game.
 - The relay readmits one player at a time. If another player is rejoining, wait a moment and choose **Reconnect** again. Keep the game open so it can reuse any room files it already verified.
-- If the relay itself restarts, the game is gone and cannot be rejoined.
+- If the relay itself restarts, the old room is gone. You can [resume from a save](#resume-from-a-save) in a new room.
 
 ## 6. Reports: desyncs
 

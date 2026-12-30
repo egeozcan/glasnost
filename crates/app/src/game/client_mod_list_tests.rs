@@ -550,7 +550,7 @@ fn a_press_across_the_folder_load_or_its_redraw_cannot_quit_the_game() {
         complete(&mut c, job);
         let _ = c.frame();
         assert!(c.busy());
-        let at = Point::new(356, 123);
+        let at = Point::new(400, 123);
         assert_eq!(c.menu_targets.hit(at), Some(MenuHit::Settings));
         if before {
             press_across_redraw(&mut c, touch, at, finish);
@@ -571,7 +571,7 @@ fn a_press_across_the_dense_menu_breakpoint_cannot_quit_the_game() {
         apply(&mut c);
         c.resize((480, 240));
         let _ = c.frame();
-        let at = Point::new(356, 145);
+        let at = Point::new(400, 145);
         assert_eq!(c.menu_targets.hit(at), Some(MenuHit::Settings));
         press_across_redraw(&mut c, touch, at, |c| {
             if inset {

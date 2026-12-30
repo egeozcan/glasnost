@@ -1389,7 +1389,7 @@ impl Hub {
                 self.entropy.fill(&mut seed);
                 let mut params = self.limits.params;
                 let e = self.rooms.get_mut(&id).expect("the room exists");
-                let period = net_period_ms(e.room.setup().game_speed()).max(1) as u64;
+                let period = net_period_ms(e.room.starting_speed()).max(1) as u64;
                 params.grace_ticks =
                     (self.limits.grace_ms / period).min(u64::from(u32::MAX)) as u32;
                 match e.room.start(conn, u32::from_le_bytes(seed), params) {

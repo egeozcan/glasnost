@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 #[path = "client_room_content.rs"]
 mod content;
-pub(super) use content::Shared;
+pub(super) use content::{Rules, Shared};
 
 use glasnost_net::desync::{Bundle, Evidence, Perturb};
 use glasnost_net::lobby::wire::{self as lobby_wire};
@@ -59,6 +59,27 @@ use crate::game::direct::{Direct, Ice, Mesh, PairStats};
 use crate::game::link::{BrowserRole, Link, LinkState};
 use crate::mapview::live::net_period_ms;
 use crate::settings::Rejoin;
+
+/// Hosting a save and loading a room must resolve identical settings,
+/// including which houses are controlled by people who are absent.
+pub(super) fn room_lobby(
+    setup: &Setup,
+    rules: &glasnost_ui::setup::SetupRules,
+    map: &MapChoice,
+) -> Result<glasnost_ui::setup::Lobby, String> {
+    let entries = [MapEntry {
+        label: map.label.clone(),
+        starts: map.starts,
+    }];
+    let mut lobby = setup
+        .lobby(rules, &entries)
+        .map_err(|why| format!("The room's setup cannot start here: {why}"))?;
+    // spec: S-0213 claim 15 (check the actor's owner when applying)
+    lobby.settings.network = true;
+    // design: #439 (no network game has dummy mode)
+    lobby.dummy = false;
+    Ok(lobby)
+}
 
 /// One other person's pair, as [`Client::direct_stats`] gives it (N7).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +190,7 @@ pub(super) struct Net {
     pub(super) intent: Intent,
     /// The room, once in one.
     pub(super) room: Option<RoomView>,
+    moving_seat: Option<usize>,
     /// Chat lines and notices with their host time of arrival.
     pub(super) chat: Vec<(i64, Line)>,
     /// The chat line being typed.
@@ -244,6 +266,7 @@ impl Net {
             relay,
             intent,
             room: None,
+            moving_seat: None,
             chat: Vec::new(),
             input: String::new(),
             typing: false,
@@ -492,7 +515,7 @@ fn host_wait_reason(v: &RoomView) -> Option<&'static str> {
     let seats = v
         .setup
         .players()
-        .filter(|(_, s)| s.kind == SlotKind::Human)
+        .filter(|(i, s)| s.kind == SlotKind::Human && !v.idle[*i])
         .count();
     if v.members.len() < seats {
         Some("Invite a player for each open seat.")
@@ -580,7 +603,21 @@ impl Client {
         if self.sharing_stage().is_some() {
             return self.sharing_action(hit);
         }
+        if self.files.host.is_some()
+            && matches!(
+                hit,
+                NetHit::OpenSave
+                    | NetHit::Join
+                    | NetHit::JoinBrowser
+                    | NetHit::Reconnect
+                    | NetHit::Field(NetField::Code)
+            )
+        {
+            return;
+        }
         match hit {
+            NetHit::OpenSave if self.net.is_none() => self.match_panel(),
+            NetHit::OpenSave => {}
             NetHit::Field(f) => {
                 self.netform.focus = Some(f);
                 if self.touch_seen {
@@ -590,6 +627,7 @@ impl Client {
             NetHit::Back => {
                 self.net_leave();
                 self.netform.focus = None;
+                self.files.host = None;
                 self.shell.screen = Screen::Menu;
             }
             NetHit::Share { .. } | NetHit::Accept | NetHit::Private => {}
@@ -653,27 +691,40 @@ impl Client {
         let Some(install) = self.install.as_ref() else {
             return;
         };
+        let host_rules = self
+            .files
+            .host
+            .as_ref()
+            .filter(|h| shared.as_ref().is_some_and(|s| Arc::ptr_eq(s, &h.shared)))
+            .map(|h| h.rules.clone());
         let first = match &intent {
             Intent::Host | Intent::Browser(BrowserRole::Host) => {
                 let Some(((_, entry), hash)) = install.maps.first().zip(install.map_hashes.first())
                 else {
                     return;
                 };
-                let rules = &install.setup;
+                let rules = host_rules.as_ref().map_or(&install.setup, |r| &r.setup);
                 let mut setup = Setup::new(rules);
                 if matches!(intent, Intent::Browser(_)) || shared.is_some() {
                     // A host can share the first invite immediately.
                     setup.slots[1].kind = SlotKind::Human;
                 }
+                let resume = shared.as_ref().and_then(|s| s.offer.resume.as_deref());
+                if let Some(save) = resume {
+                    setup = save.setup.clone();
+                }
                 Some(ToRelay::Create {
                     offer: shared.as_ref().map(|s| s.offer.clone()),
                     name: self.netform.name.trim().to_owned(),
                     build: self.build.clone(),
-                    rules_hash: install.rules_hash.clone(),
-                    offered: Offered::from(rules),
-                    map: shared
+                    rules_hash: host_rules
                         .as_ref()
-                        .and_then(|s| s.initial_map())
+                        .map_or(&install.rules_hash, |r| &r.hash)
+                        .clone(),
+                    offered: Offered::from(rules),
+                    map: resume
+                        .map(|s| s.map.clone())
+                        .or_else(|| shared.as_ref().and_then(|s| s.initial_map()))
                         .unwrap_or_else(|| MapChoice {
                             hash: hash.clone(),
                             label: entry.label.clone(),
@@ -726,6 +777,7 @@ impl Client {
             net
         };
         net.sharing.active = shared;
+        net.sharing.rules = host_rules;
         if let Some(first) = first {
             net.send(&first);
         }
@@ -1104,7 +1156,18 @@ impl Client {
                 if net.begin.is_some() {
                     return;
                 }
-                if !net.sharing.matches(&net.intent, v.content, Some(&v.code))
+                let saved = net
+                    .sharing
+                    .active
+                    .as_ref()
+                    .and_then(|s| s.offer.resume.as_deref());
+                if saved.is_some_and(|s| s.map != v.map || s.setup != v.setup)
+                    || v.idle.iter().enumerate().any(|(i, &idle)| {
+                        idle && (saved.is_none()
+                            || v.setup.slots[i].kind != SlotKind::Human
+                            || v.members.iter().any(|m| usize::from(m.row) == i))
+                    })
+                    || !net.sharing.matches(&net.intent, v.content, Some(&v.code))
                     || (v.content.is_some()
                         && (v.build != self.build
                             || self.install.as_ref().is_none_or(|i| {
@@ -1122,6 +1185,11 @@ impl Client {
                     }
                 }
                 net.note = None;
+                net.moving_seat = None;
+                if saved.is_some() {
+                    self.setup_targets = Default::default();
+                    self.setup_focus = Default::default();
+                }
                 net.room = Some(v);
             }
             FromRelay::Info(info) => {
@@ -1179,7 +1247,23 @@ impl Client {
                 if net.begin.is_some() {
                     return;
                 }
-                if !net.sharing.matches(&net.intent, b.content, None)
+                let saved = net
+                    .sharing
+                    .active
+                    .as_ref()
+                    .and_then(|s| s.offer.resume.as_deref());
+                if saved.is_some_and(|s| {
+                    s.map != b.map
+                        || s.setup != b.setup
+                        || s.seed != b.seed
+                        || s.names.len() != b.names.len()
+                        || s.setup.house_order().iter().copied().ne(b
+                            .rows
+                            .iter()
+                            .copied()
+                            .map(usize::from))
+                }) || saved.is_none() && b.slots.iter().any(|s| s.kind == StartKind::Idle)
+                    || !net.sharing.matches(&net.intent, b.content, None)
                     || matches!(&net.intent, Intent::Rejoin(r) if r.content.is_some() && (r.slot != b.you || r.ticket != b.ticket))
                     || (b.content.is_some()
                         && (b.build != self.build
@@ -1272,19 +1356,9 @@ impl Client {
         let Some(file) = sharing.source(install, index) else {
             return fail(self, "The room's map is not available.".into());
         };
-        let entries = [MapEntry {
-            label: map.label,
-            starts: map.starts,
-        }];
-        let lobby = match b.local_setup(0).lobby(rules, &entries) {
-            // spec: S-0213 claim 15 (Network games: every machine checks an order's actor's owner immediately before applying it)
-            Ok(mut l) => {
-                l.settings.network = true;
-                // design: #439 (no network game has dummy mode)
-                l.dummy = false;
-                l
-            }
-            Err(p) => return fail(self, format!("The room's setup cannot start here: {p}")),
+        let lobby = match room_lobby(&b.local_setup(0), rules, &map) {
+            Ok(lobby) => lobby,
+            Err(why) => return fail(self, why),
         };
         let Some(slot) = b
             .slots
@@ -1293,7 +1367,7 @@ impl Client {
         else {
             return fail(self, "The room gave this client no human slot.".into());
         };
-        let rule_files = self.match_rules().clone();
+        let rule_files = self.match_rules();
         let package_art = self.match_package().and_then(|m| m.art.clone());
         let vfs = if sharing.active.is_some() {
             // A room load must never take the player's mounted install with it.
@@ -1325,7 +1399,7 @@ impl Client {
             watch: false,
         };
         self.begun();
-        self.session = None;
+        self.close_session();
         self.status = "Loading the map...".into();
         self.busy = true;
         self.job = Some(job);
@@ -1372,7 +1446,17 @@ impl Client {
             s.network = true;
             return self.net_resume();
         }
-        let info = StartInfo::for_game(&self.build, &s.play.game, &s.map_id, b.params, b.content);
+        let mut info =
+            StartInfo::for_game(&self.build, &s.play.game, &s.map_id, b.params, b.content);
+        // prepare_room_game verified every idle slot against a saved human.
+        if net
+            .sharing
+            .active
+            .as_ref()
+            .is_some_and(|a| a.saved.is_some())
+        {
+            info.slots.clone_from(&b.slots);
+        }
         let cfg = Config::new(net_period_ms(s.speed) as u32);
         let evidence = Evidence::new(&self.build, &info, b.you, &s.play.game);
         match Lockstep::new(cfg, info, b.you, now) {
@@ -1420,10 +1504,26 @@ impl Client {
         if net.early_lost {
             return self.net_lost("Too much of the game went on while it was being sent");
         }
-        let info = StartInfo::for_game(&self.build, &s.play.game, &s.map_id, b.params, b.content);
+        let mut info =
+            StartInfo::for_game(&self.build, &s.play.game, &s.map_id, b.params, b.content);
+        // prepare_room_game verified every idle slot against a saved human.
+        if net
+            .sharing
+            .active
+            .as_ref()
+            .is_some_and(|a| a.saved.is_some())
+        {
+            info.slots.clone_from(&b.slots);
+        }
         let me = b.you;
+        let base = net
+            .sharing
+            .active
+            .as_ref()
+            .and_then(|s| s.offer.resume.as_ref())
+            .map_or(0, |s| s.tick);
         let loaded = Transfer::from_bytes(&bytes).and_then(|t| {
-            let g = t.load(&s.play.game)?;
+            let g = t.load_at(&s.play.game, base)?;
             Ok((t, g))
         });
         let (t, game) = match loaded {
@@ -1672,7 +1772,9 @@ impl Client {
             (Screen::Multiplayer, Key::Enter | Key::Escape) if self.netform.focus.is_some() => {
                 self.netform.focus = match (self.netform.focus, k) {
                     (Some(NetField::Name), Key::Enter) => Some(NetField::Relay),
-                    (Some(NetField::Relay), Key::Enter) => Some(NetField::Code),
+                    (Some(NetField::Relay), Key::Enter) if self.files.host.is_none() => {
+                        Some(NetField::Code)
+                    }
                     _ => None,
                 };
                 // The keyboard focus follows the field typed into.
@@ -1749,6 +1851,19 @@ impl Client {
     /// A room control pressed (a click or the keyboard), turned into a
     /// request to the relay.
     pub(super) fn room_press(&mut self, hit: SetupHit) {
+        if let SetupHit::Assign(i) = hit {
+            if self.resumed_game().is_some()
+                && let Some(n) = self.net.as_mut()
+                && let Some(room) = n.room.as_ref()
+                && room.you == room.host
+                && room.members.iter().any(|m| usize::from(m.row) == i)
+            {
+                n.moving_seat = (n.moving_seat != Some(i)).then_some(i);
+                self.setup_targets = Default::default();
+                self.setup_focus = Default::default();
+            }
+            return;
+        }
         if hit == SetupHit::Invite {
             if let Some(n) = self.net.as_mut()
                 && n.intent == Intent::Browser(BrowserRole::Host)
@@ -1782,6 +1897,24 @@ impl Client {
                 .unwrap_or_else(|| "-".into())
         };
         let host = v.you == v.host;
+        if self.resumed_game().is_some() {
+            match hit {
+                SetupHit::Seat(from, to) => {
+                    return Some(ToRelay::Edit(Edit::Seat {
+                        from: from.try_into().ok()?,
+                        to: to.try_into().ok()?,
+                    }));
+                }
+                SetupHit::Idle(row, idle) if host => {
+                    return Some(ToRelay::Edit(Edit::Idle {
+                        row: row.try_into().ok()?,
+                        idle,
+                    }));
+                }
+                SetupHit::Start_ if net.moving_seat.is_none() => {}
+                _ => return None,
+            }
+        }
         let mut setup = v.setup.clone();
         setup.map = 0;
         let maps = room_maps(v, local.is_some());
@@ -1844,7 +1977,11 @@ impl Client {
                     fixes: setup.fixes,
                 })
             }
-            SetupHit::Back | SetupHit::Invite => return None,
+            SetupHit::Back
+            | SetupHit::Invite
+            | SetupHit::Assign(_)
+            | SetupHit::Seat(..)
+            | SetupHit::Idle(..) => return None,
             // The map picker is the skirmish screen's (design: map picker
             // (lead's request 2026-11-13)); the room never offers it, nor
             // dummy mode (design: #439).
@@ -1886,7 +2023,10 @@ impl Client {
             host,
             ..RoomFrame::default()
         };
-        if let Some(shared) = &net.sharing.active {
+        let resumed = self.resumed_game();
+        if let Some(shared) = &net.sharing.active
+            && resumed.is_none()
+        {
             frame.title.push_str(" / ");
             frame.title.push_str(
                 shared
@@ -1913,7 +2053,15 @@ impl Client {
         let me_ready = net.me().is_some_and(|m| m.ready);
         (frame.go, frame.go_enabled) = if host {
             // design: net (#514): a host whose install lacks the room's map (made host when the one before left) cannot start a game it could not load, as a guest cannot say it is ready
-            ("Start game".into(), local.is_some() && waiting.is_none())
+            (
+                if resumed.is_some() {
+                    "Resume"
+                } else {
+                    "Start game"
+                }
+                .into(),
+                local.is_some() && waiting.is_none(),
+            )
         } else if me_ready {
             ("Not ready".into(), true)
         } else {
@@ -1922,15 +2070,30 @@ impl Client {
         frame.note = net.note.clone().or_else(|| {
             if local.is_none() {
                 Some(("You do not have this room's map.".into(), true))
+            } else if host
+                && resumed.is_some()
+                && v.setup.players().any(|(i, s)| {
+                    s.kind == SlotKind::Human && frame.names[i].is_none() && !v.idle[i]
+                })
+            {
+                Some((
+                    "Invite more players or set each open seat idle.".into(),
+                    false,
+                ))
             } else if let Some(reason) = waiting {
                 Some((reason.into(), false))
+            } else if resumed.is_some() && v.idle.contains(&true) {
+                Some((
+                    "Idle armies will have no player until a future resume.".into(),
+                    false,
+                ))
             } else if !host && !me_ready {
                 Some(("Say ready when the setup suits you.".into(), false))
             } else {
                 None
             }
         });
-        if glasnost_ui::geom::is_compact(size) {
+        if resumed.is_some() || glasnost_ui::geom::is_compact(size) {
             frame.chat = Some(RoomChat {
                 lines: net.lines(),
                 input: net.input.clone(),
@@ -1942,6 +2105,30 @@ impl Client {
             self.settings.colour_blind,
         );
         let safe = self.effective_safe();
+        if let Some(save) = resumed {
+            let mine = net.moving_seat;
+            let make = |rules, scroll| {
+                glasnost_ui::setup::resume::SavedSeats {
+                    room: &frame,
+                    setup: &setup,
+                    rules,
+                    map: &save.map.label,
+                    tick: save.tick,
+                    idle: v.idle,
+                    selected: mine,
+                    original: std::array::from_fn(|i| save.name(i)),
+                }
+                .view(size, safe, hover, scroll)
+            };
+            let (mut d, t, metrics, chat) = make(rules, self.screen_scroll);
+            self.setup_targets = t;
+            self.chat_field = chat;
+            self.update_scroll_metrics(metrics);
+            if std::mem::take(&mut self.pending_typing_scroll) && self.reveal_active_typing_rect() {
+                d = self.room_frame(hover);
+            }
+            return d;
+        }
         let (mut d, t, metrics, inline_chat) = setup.view_framed_safe(
             size,
             safe,
@@ -2067,7 +2254,13 @@ impl Client {
             return d;
         }
         self.netform.browser_rooms = self.browser_connect.is_some();
-        self.netform.rejoin = self.settings.rejoin.as_ref().map(|r| r.code.clone());
+        self.netform.host_saved = self.files.host.is_some();
+        self.netform.rejoin = self
+            .settings
+            .rejoin
+            .as_ref()
+            .filter(|_| !self.netform.host_saved)
+            .map(|r| r.code.clone());
         let busy = self.net.as_ref().is_some_and(|n| n.room.is_none());
         let (status, bad) = if busy && self.net.as_ref().is_some_and(|n| n.relay.is_none()) {
             ("Waiting for a browser connection...".to_owned(), false)
@@ -2075,6 +2268,20 @@ impl Client {
             ("Connecting to the relay...".to_owned(), false)
         } else if busy {
             ("Waiting for the relay...".to_owned(), false)
+        } else if let Some(save) = self
+            .files
+            .host
+            .as_ref()
+            .and_then(|h| h.shared.offer.resume.as_deref())
+            && !self.net_status.1
+        {
+            (
+                format!(
+                    "Host {} from tick {}. Players can reclaim their armies in the new room.",
+                    save.map.label, save.tick
+                ),
+                false,
+            )
         } else {
             self.net_status.clone()
         };

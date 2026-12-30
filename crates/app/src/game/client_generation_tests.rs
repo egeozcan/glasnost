@@ -16,6 +16,10 @@ pub(super) fn files() -> Vec<PickedFile> {
 }
 
 pub(super) fn files_with_rules(extra: &str) -> Vec<PickedFile> {
+    files_with_listings(extra, false)
+}
+
+pub(super) fn files_with_listings(extra: &str, include_solo: bool) -> Vec<PickedFile> {
     use std::fmt::Write as _;
     fn tile(terrain_type: u8) -> Vec<u8> {
         TmpWriter {
@@ -82,6 +86,15 @@ pub(super) fn files_with_rules(extra: &str) -> Vec<PickedFile> {
         (id_hash("rulesmd.ini"), rules.into_bytes()),
         (id_hash("north.map"), installed.text().into_bytes()),
     ];
+    if include_solo {
+        // A map in the original full listing but absent from the lobby.
+        let solo = installed
+            .text()
+            .replace("North", "Solo")
+            .replace("1=50050", "");
+        // MixWriter sorts IDs as signed integers.
+        entries.push((i32::MIN as u32, solo.into_bytes()));
+    }
     for (name, ext) in [("temperatmd.ini", "tem"), ("snowmd.ini", "sno")] {
         entries.push((
             id_hash(name),

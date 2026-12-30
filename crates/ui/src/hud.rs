@@ -2631,6 +2631,8 @@ fn cameo(d: &mut DrawList, r: Rect, c: &CameoView, hot: bool, hold_pct: Option<u
 /// while it is open).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PauseHit {
+    /// Open the match file controls.
+    Files,
     /// Close the menu.
     Resume,
     /// Speed control step (S-0201 claim 8).
@@ -2698,12 +2700,21 @@ pub fn pause_view_safe(
     if !network {
         items.push((PauseHit::Settings, "Settings"));
     }
+    let files = if !network && speed.is_none() {
+        "Replay files"
+    } else {
+        "Save & replay"
+    };
+    let before_leaving = items.len();
     items.extend(leaves.iter().map(|&l| (l, l.leave_label())));
+    // In a compact layout keep destructive choices at the bottom. On
+    // desktop keep the existing action positions, especially Leave.
     if geom::is_compact(size) {
+        items.insert(before_leaving, (PauseHit::Files, files));
         let inner = safe.clamp_to(size).inset_rect(Rect::new(0, 0, w, h));
         let pw = (inner.w - 20).clamp(240, 324);
         let compact_h = inner.h < 340;
-        let btn_h = if compact_h { 36 } else { 42 };
+        let preferred = if compact_h { 36 } else { 42 };
         let gap = if compact_h { 6 } else { 8 };
         let speed_h = if speed.is_some() {
             if compact_h { 36 } else { 40 }
@@ -2711,6 +2722,8 @@ pub fn pause_view_safe(
             0
         };
         let header_h = if compact_h { 24 } else { 32 };
+        let room = inner.h - 26 - header_h - if speed_h > 0 { speed_h + gap } else { 0 };
+        let btn_h = (room / items.len() as i32 - gap).clamp(16, preferred);
         let ph = (header_h
             + 12
             + if speed_h > 0 { speed_h + gap } else { 0 }
@@ -2756,6 +2769,7 @@ pub fn pause_view_safe(
         }
         return (d, t);
     }
+    items.push((PauseHit::Files, files));
     let r = Rect::new((w - 240) / 2, (h - 186) / 2, 240, 186);
     widget::panel(&mut d, r, Some(title));
     if let Some(speed) = speed {
