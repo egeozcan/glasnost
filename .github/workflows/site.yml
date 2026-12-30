@@ -68,11 +68,16 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           cargo build --locked -p glasnost-app --example frost_and_ember --example second_wind --example signal_reach --example mod_tool
+          cargo test --locked -p glasnost-app --example mod_tool
           demos=dist/site/mods
           target/debug/examples/frost_and_ember target/free-pack "$RUNNER_TEMP/frost.zip"
           target/debug/examples/second_wind target/free-pack "$RUNNER_TEMP/wind.zip"
           target/debug/examples/second_wind --ability-only "$RUNNER_TEMP/ability.zip"
           target/debug/examples/signal_reach target/free-pack "$RUNNER_TEMP/reach.zip"
+          target/debug/examples/signal_reach --standalone target/free-pack "$RUNNER_TEMP/standalone"
+          for name in Opening-Funds Lookout Crosscurrent Breakwater; do
+            cmp "$RUNNER_TEMP/standalone/$name.zip" "$demos/$name.zip"
+          done
           cmp "$RUNNER_TEMP/frost.zip" "$demos/Frost-and-Ember.zip"
           cmp "$RUNNER_TEMP/wind.zip" "$demos/Second-Wind.zip"
           cmp "$RUNNER_TEMP/ability.zip" "$demos/Second-Wind-Ability.zip"
@@ -119,6 +124,7 @@ jobs:
         timeout-minutes: 15
         run: |
           node site.mjs
+          node mods.mjs --site --standalone --out out/standalone
           node mods.mjs --site --duel --mod ../dist/site/mods/Frost-and-Ember.zip --native "$RUNNER_TEMP/mod-native.log" --out out/frost
           node mods.mjs --site --gameplay --mod ../dist/site/mods/Second-Wind.zip --native "$RUNNER_TEMP/mod-native.log" --out out/wind
           node mods.mjs --site --gameplay --mod ../dist/site/mods/Frost-and-Ember.zip --add-on ../dist/site/mods/Second-Wind-Ability.zip --native "$RUNNER_TEMP/mod-native.log" --out out/ordered

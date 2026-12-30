@@ -7,7 +7,7 @@
   <title>Mods for Glasnost — Downloads and author guides</title>
   <meta name="description" content="Download Frost and Ember, Second Wind or Signal Reach for the Glasnost Free Pack. Make a ZIP with Lua abilities, opponents, rules, maps and graphics.">
   <meta property="og:title" content="Play and make Glasnost mods">
-  <meta property="og:description" content="Three original mods and an add-on to combine, play and edit on desktop and web.">
+  <meta property="og:description" content="Eight downloadable ZIPs to combine, play and edit on desktop and web.">
   <meta property="og:type" content="website">
   <meta property="og:image" content="https://egeozcan.github.io/glasnost/mods/narrows.png">
   <meta name="twitter:card" content="summary_large_image">
@@ -115,11 +115,21 @@
             <a class="btn btn-primary" href="Signal-Reach.zip" download aria-label="Download Signal Reach ZIP">Download ZIP · 46 KiB</a>
             <a data-source-commit data-source-path="crates/app/examples/signal_reach/" href="https://github.com/egeozcan/glasnost/tree/main/crates/app/examples/signal_reach">Signal Reach source →</a>
           </div>
+          <div class="mod-variant" id="standalone">
+            <h3>Pick just one change</h3>
+            <p>Each ZIP works on its own with the Free Pack. Combine any of the four to build your own skirmish.</p>
+            <ul class="mod-parts">
+              <li><a href="Opening-Funds.zip" download>Opening Funds</a> · Start with 13,500 credits and Crates off.</li>
+              <li><a href="Lookout.zip" download>Lookout</a> · Play against the base-building Lua opponent.</li>
+              <li><a href="Crosscurrent.zip" download>Crosscurrent</a> · Generate a new battlefield from a seed.</li>
+              <li><a href="Breakwater.zip" download>Breakwater</a> · Fight over a reservoir on a four-start map.</li>
+            </ul>
+          </div>
         </div>
       </article>
     </section>
     <aside class="container mod-local" aria-label="Changing mods">
-      <strong>Manage your list.</strong> Use <strong>Up</strong> and <strong>Down</strong> to change the order. Later rule changes win. <strong>Turn all off → Apply</strong> returns to the Free Pack and keeps the list until you change folders or reload. Removing a mod leaves its ZIP on your device.
+      <strong>Manage your list.</strong> Use <strong>Up</strong> and <strong>Down</strong> to change the order. Later rule changes win. Use <strong>Replace ZIP</strong> to try a new version in the same position. <strong>Turn all off → Apply</strong> returns to the Free Pack and keeps the list until you change folders or reload. Removing a mod leaves its ZIP on your device.
       <p><strong>Play together.</strong> Only the host needs the ZIPs. Choose <strong>Multiplayer</strong>, host a browser or relay room and share your active mods. Guests review the list, sizes and Lua notices, then choose <strong>Download and join</strong>. Share only ZIPs you can distribute. Guests receive every file inside each enabled ZIP. <a href="../docs/#multiplayer">How to play together</a></p>
     </aside>
 
@@ -155,11 +165,12 @@
         <div class="code-head"><span>Example prompt</span><button hidden class="copy-btn" type="button" data-copy-target>Copy</button></div>
         <pre>Make a Free Pack mod called Six a Side from Frost and Ember with six vehicles per player. Follow docs/game/mods-for-agents.md in this checkout. Work in a fresh directory, keep the originals intact and package only the required files. Run mod_tool check on the ZIP alone and with the Free Pack in both country orders. Confirm [6, 6] starting units, Lua and repeatable hashes. Return the ZIP, editable sources, commands, results and any checks you could not run.</pre>
       </div>
-      <p>From the repository root with Rust installed, try the command below. Add the generated Free Pack folder and country IDs to test a skirmish. The tool prints JSON. A failed check exits with a nonzero status.</p>
+      <p>From the repository root with Rust installed, try the command below. Add the generated Free Pack folder and country IDs to test a skirmish. Use <code>--mod</code> for each additional ZIP and <code>--ticks</code> to test a longer match. The tool prints JSON and exits with a nonzero status on failure.</p>
       <div class="code-panel">
         <div class="code-head"><span>Archive check</span><button hidden class="copy-btn" type="button" data-copy-target>Copy</button></div>
         <pre>cargo run --locked -q -p glasnost-app --example mod_tool -- check site/mods/Frost-and-Ember.zip</pre>
       </div>
+      <p>Use <code>mod_tool pack</code> to build a ZIP from the files your manifest references. To see which patch wins, try <code>mod_tool explain sim.weapons.IceNeedle.damage</code> with the same ZIPs and game folder.</p>
       <p><a data-source-commit data-source-path="data/schema/mod.schema.json" href="https://github.com/egeozcan/glasnost/blob/main/data/schema/mod.schema.json">Manifest schema</a> · <a data-source-commit data-source-path="docs/game/rules-files.md" href="https://github.com/egeozcan/glasnost/blob/main/docs/game/rules-files.md">Rules</a> · <a data-source-commit data-source-path="docs/dev/lua-ai.md" href="https://github.com/egeozcan/glasnost/blob/main/docs/dev/lua-ai.md">Lua AI</a> · <a data-source-commit data-source-path="docs/dev/lua-gameplay.md" href="https://github.com/egeozcan/glasnost/blob/main/docs/dev/lua-gameplay.md">Gameplay Lua</a> · <a data-source-commit data-source-path="docs/dev/lua-mapgen.md" href="https://github.com/egeozcan/glasnost/blob/main/docs/dev/lua-mapgen.md">Map scripts</a> · <a data-source-commit data-source-path="docs/art-packs.md" href="https://github.com/egeozcan/glasnost/blob/main/docs/art-packs.md">Graphics</a></p>
     </section>
   </main>

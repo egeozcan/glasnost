@@ -22,8 +22,21 @@ pub fn layout(
     let [base, out] = args.as_slice() else {
         return Err("expected FREE_PACK_FOLDER OUTPUT.zip".into());
     };
-    let Done::Mounted(mount) = pollster::block_on(Box::pin(run_job(Job::Folder(base.clone()))))
-    else {
+    Ok((
+        out.clone(),
+        generate_layout(base.clone(), script, seed, players, size)?,
+    ))
+}
+
+/// Use the same Free Pack palette for bundled and standalone maps.
+pub fn generate_layout(
+    base: PathBuf,
+    script: &str,
+    seed: u32,
+    players: u8,
+    size: i32,
+) -> Result<Vec<u8>, String> {
+    let Done::Mounted(mount) = pollster::block_on(Box::pin(run_job(Job::Folder(base)))) else {
         unreachable!()
     };
     let mut vfs = mount?;
@@ -35,8 +48,7 @@ pub fn layout(
         theater: Theater::Temperate,
     };
     let palette = pollster::block_on(Palette::load(&mut vfs, recipe.theater))?;
-    let map = generate(recipe, script, &palette)?;
-    Ok((out.clone(), map))
+    generate(recipe, script, &palette)
 }
 
 pub fn write(out: PathBuf, files: &[(&str, &[u8])]) -> Result<(), Box<dyn std::error::Error>> {

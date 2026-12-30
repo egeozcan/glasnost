@@ -1,6 +1,8 @@
 // Run after cargo xtask web --release or cargo xtask site.
 // node web-tests/mods.mjs --mod FILE.zip [--free-pack DIR | --site] [--native TEST_LOG] [--duel | --gameplay [--add-on FILE.zip]] [--out DIR]
+// node web-tests/mods.mjs --site --standalone [--out DIR] (requires the native mod_tool)
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +14,7 @@ const { values } = parseArgs({
   options: {
     "free-pack": { type: "string" },
     site: { type: "boolean" },
+    standalone: { type: "boolean" },
     mod: { type: "string" },
     duel: { type: "boolean" },
     gameplay: { type: "boolean" },
@@ -22,12 +25,27 @@ const { values } = parseArgs({
     headed: { type: "boolean" },
   },
 });
-if (!values.mod || (!values.site && !values["free-pack"])) throw new Error("Pass --mod and --free-pack or --site");
 const native = values.native ? fs.readFileSync(values.native, "utf8") : null;
 const duel = values.duel || values.gameplay;
-const packages = [values.mod, values["add-on"]].filter(Boolean).map(file => path.resolve(file));
-
 const root = fileURLToPath(new URL(values.site ? "../dist/site/" : "../dist/web/", import.meta.url));
+const packages = [];
+let reference;
+if (values.standalone) {
+  assert(values.site && !values.mod && !values["add-on"] && !duel && !native, "Use --standalone with --site");
+  for (const name of ["Opening-Funds", "Lookout", "Crosscurrent", "Breakwater"]) {
+    packages.push(path.join(root, "mods", name + ".zip"));
+  }
+  // Check precisely this selection on the same pack and match seed.
+  const target = fileURLToPath(new URL("../target/", import.meta.url));
+  const tool = path.join(target, "debug/examples/mod_tool" + (process.platform === "win32" ? ".exe" : ""));
+  const args = ["check", ...packages.flatMap(file => ["--mod", file]), path.join(target, "free-pack"), "--ticks", "16"];
+  reference = JSON.parse(execFileSync(tool, args, { encoding: "utf8" })).matches;
+  assert.deepEqual(reference.map(m => m.source), ["maps", "generators"]);
+} else {
+  if (!values.mod || (!values.site && !values["free-pack"])) throw new Error("Pass --mod and --free-pack or --site");
+  packages.push(path.resolve(values.mod));
+  if (values["add-on"]) packages.push(path.resolve(values["add-on"]));
+}
 const engines = { chromium, firefox, webkit };
 assert.ok(Object.hasOwn(engines, values.browser), "Choose chromium, firefox or webkit");
 const options = {
@@ -129,6 +147,15 @@ async function play(name, preview, damage) {
     await page.evaluate(() => ({ ...document.body.dataset }));
   assert.match(map, /^map-[0-9a-f]{16}$/);
   if (preview) assert.equal(map, preview);
+  if (reference) {
+    const expected = reference[preview ? 1 : 0];
+    assert.equal(expected.seed, 193);
+    assert.equal(expected.ticks, 16);
+    assert.equal(map, expected.map);
+    assert.equal(await page.evaluate(() => document.body.dataset.glasnostRules), expected.rules_hash);
+    assert.equal(start, expected.start);
+    assert.equal(tick16, expected.state);
+  }
   if (damage && native) {
     const rules = await page.evaluate(() => document.body.dataset.glasnostRules);
     assert.match(rules, /^[0-9a-f]{64}$/);
@@ -217,7 +244,7 @@ try {
     await openEmpty();
   }
   await loadFiles();
-  if (packages.length > 1) {
+  if (values["add-on"]) {
     await click(480, 400);
     await waitList("draft/2/2/2");
     await (await pick()).setFiles(broken);
@@ -276,7 +303,7 @@ try {
   }
   // Suppress synthetic mouse clicks after using the touchscreen.
   touch = true;
-  await removeFiles(packages.length > 1 ? 4 : 1);
+  await removeFiles(values["add-on"] ? 4 : packages.length);
   await shot("restored");
   await openEmpty();
   await loadFiles();

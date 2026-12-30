@@ -5,6 +5,7 @@ crates/mapgen/**/*.lua text eol=lf
 # Keep the downloadable mod examples reproducible on CRLF checkouts.
 crates/app/examples/frost_and_ember/narrows.lua text eol=lf
 crates/app/examples/frost_and_ember/content/** text eol=lf
+crates/app/examples/second_wind/content/** text eol=lf
 crates/app/examples/signal_reach/content/** text eol=lf
 data/synthetic/user-rules/setup.jsonc text eol=lf
 site/mods/*.zip binary
