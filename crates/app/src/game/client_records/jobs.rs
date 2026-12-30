@@ -179,6 +179,7 @@ impl Open {
                     Content {
                         rules,
                         art: package.and_then(|m| m.art.as_deref()),
+                        bind_base_sounds: true,
                     },
                 ))
                 .await?;

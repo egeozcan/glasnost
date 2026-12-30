@@ -38,7 +38,7 @@ pub(in crate::game::client) fn settle(c: &mut Client) {
     panic!("file operation did not finish");
 }
 
-const CART: &str = "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nOwner=East,West\nStrength=50\nCost=100\n[MultiplayerDialogSettings]\nBases=yes\n";
+const CART: &str = "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nOwner=East,West\nStrength=50\nCost=100\n[AudioVisual]\nSellSound=TestChime\n[MultiplayerDialogSettings]\nBases=yes\n";
 
 fn player(pack: bool) -> Client {
     let mut c = Client::new();
@@ -606,6 +606,50 @@ fn locate(c: &mut Client, action: Hit, bytes: Bytes) {
     assert!(matches!(req.dialog, FileDialog::Zip));
     c.file_answer(req.ticket, Ok(Answer::Read(bytes)));
     settle(c);
+}
+
+#[test]
+fn base_save_and_replay_bind_sounds_independently_of_the_menu() {
+    use crate::game::mod_package::{ModPackage, tests::zip};
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 80);
+        assert_eq!(
+            c.audio.as_ref().unwrap().names().sell.as_deref(),
+            Some("TestChime")
+        );
+        panel(&mut c);
+        let save = export(&mut c, Hit::Save);
+        let replay = export(&mut c, Hit::Export);
+        let changes = zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Economy","rules":["setup.jsonc"]}"#,
+            ),
+            (
+                "setup.jsonc",
+                br#"{"schema":1,"mode":"patch","sim":{"general":{"economy":{"money":4100}}}}"#,
+            ),
+        ]);
+        for (file, action) in [(save, Hit::Load), (replay, Hit::Watch)] {
+            let mut c = player(false);
+            c.select_mod(ModChoice::Loaded(Arc::new(
+                ModPackage::parse(&changes).unwrap(),
+            )));
+            settle(&mut c);
+            assert!(c.install.as_ref().unwrap().names.sell.is_none());
+            panel(&mut c);
+            read(&mut c, file);
+            hit(&mut c, action);
+            assert!(c.session.is_some(), "{}", c.files.note);
+            assert_eq!(
+                c.audio.as_ref().unwrap().names().sell.as_deref(),
+                Some("TestChime")
+            );
+            assert!(c.install.as_ref().unwrap().names.sell.is_none());
+            assert_eq!(c.active_mod().unwrap().name(), "Economy");
+        }
+    });
 }
 
 #[test]

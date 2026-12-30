@@ -394,6 +394,7 @@ pub async fn load_with_rules(
         crate::game::mod_package::Content {
             rules: rule_files,
             art: None,
+            bind_base_sounds: false,
         },
     )
     .await
@@ -531,7 +532,13 @@ pub(crate) async fn load_with_content(
     if !diagnostics && let Ok(mut r) = resolved {
         // spec: S-0701. A custom type's pack audio belongs to its index
         // in this game. Attach raw names only after constructing SimRules.
-        if !rule_files.is_empty() && started.is_ok() {
+        if rule_files.is_empty() && content.bind_base_sounds && started.is_ok() {
+            // A loaded game can be using the original rules while the
+            // menu has a mod with an unrelated or empty sound table.
+            rule_sounds = Some(Box::new(glasnost_audio::SoundNames::from_ruleset(
+                &r.ruleset,
+            )));
+        } else if !rule_files.is_empty() && started.is_ok() {
             match rule_files.attach_sound_names(&import, &mut r.ruleset) {
                 Ok(()) => {
                     use glasnost_audio::names::SoundNames;

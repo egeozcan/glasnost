@@ -911,6 +911,7 @@ impl Session {
             crate::game::mod_package::Content {
                 rules: rule_files,
                 art: None,
+                bind_base_sounds: false,
             },
         )
         .await

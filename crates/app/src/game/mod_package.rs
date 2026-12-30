@@ -116,6 +116,8 @@ pub(super) struct Design {
 pub(crate) struct Content<'a> {
     pub rules: &'a RuleFiles,
     pub art: Option<&'a PackageArt>,
+    /// A separately opened file need not use the installed menu's rules.
+    pub bind_base_sounds: bool,
 }
 
 /// A checked, immutable snapshot. No VM, handles or host file names.

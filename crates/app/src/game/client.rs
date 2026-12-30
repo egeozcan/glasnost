@@ -219,6 +219,7 @@ pub async fn run_job(job: Job) -> Done {
                 mod_package::Content {
                     rules: &rule_files,
                     art: package_art.as_deref(),
+                    bind_base_sounds: false,
                 },
             ))
             .await;
