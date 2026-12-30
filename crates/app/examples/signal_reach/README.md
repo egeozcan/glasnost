@@ -23,4 +23,15 @@ cargo run --locked -p glasnost-app --example signal_reach -- target/free-pack ta
 cargo run --locked -q -p glasnost-app --example mod_tool -- check target/Signal-Reach.zip target/free-pack
 ```
 
-Choose a fresh output filename each time. For a smaller ZIP, follow [the separate recipes](../../../../docs/game/mod-authoring.md#six-independent-recipes). The standalone graphics example drops the Lantern entry because its target comes from a rules patch.
+Choose a fresh output filename each time.
+
+## Four two-file examples
+
+Download [Opening Funds](../../../../site/mods/Opening-Funds.zip?raw=1), [Lookout](../../../../site/mods/Lookout.zip?raw=1), [Crosscurrent](../../../../site/mods/Crosscurrent.zip?raw=1) or [Breakwater](../../../../site/mods/Breakwater.zip?raw=1) separately. Each uses one [manifest](content/standalone/) and one file from the bundle. Opening Funds uses the first patch alone, so the default is 13,500 credits. Build all four into a new directory and check them together with
+
+```sh
+cargo run --locked -p glasnost-app --example signal_reach -- --standalone target/free-pack target/standalone
+cargo run --locked -q -p glasnost-app --example mod_tool -- check target/standalone/Opening-Funds.zip --mod target/standalone/Lookout.zip --mod target/standalone/Crosscurrent.zip --mod target/standalone/Breakwater.zip target/free-pack
+```
+
+For custom combinations, follow [the separate recipes](../../../../docs/game/mod-authoring.md#six-independent-recipes). The standalone graphics example drops the Lantern entry because its target comes from a rules patch.

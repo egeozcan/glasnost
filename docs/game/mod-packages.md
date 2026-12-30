@@ -5,13 +5,13 @@ A Glasnost mod is one local ZIP. It can change just one thing, such as the compu
 [Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [Second Wind ZIP](../../site/mods/Second-Wind.zip?raw=1) · [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [Author guide](mod-authoring.md) · [Agent instructions](mods-for-agents.md) · [Manifest schema](../../data/schema/mod.schema.json)
 
 1. Open the game on [desktop](../../README.md#play-on-your-desktop) or [web](../../README.md#play-in-your-browser). Wait for the Free Pack or choose your own **Game folder**.
-2. Choose **Mods → Add ZIP**, pick the file and leave it zipped. Repeat **Add ZIP** to combine mods. Read the names, sizes, content types and any overrides. Choose **Apply**.
+2. Choose **Mods → Add ZIP**, pick the file and leave it zipped. Repeat **Add ZIP** to combine mods. Read the names, sizes, content types and load order notices. Choose **Apply**.
 3. Choose **Skirmish**. If the selection includes maps, the first is selected. If it has an opponent, the first computer starts on **Lua**. **Gameplay Lua** runs automatically in regular local matches, including Watch, with any opponent. Choose **Start game** or adjust the setup as usual.
 4. To play the original game again, return to **Mods → Turn all off → Apply**. Your list stays available. **Remove** forgets a ZIP in memory and leaves the file on your device.
 
 ## Combine mods
 
-Try [Frost and Ember](../../site/mods/Frost-and-Ember.zip?raw=1) and the [Second Wind Ability add-on](../../site/mods/Second-Wind-Ability.zip?raw=1) together. Enable both and choose **Apply**. The result plays like standalone Second Wind. To try the same duel without the boost, switch the add-on from **On** to **Off** and apply again. Use either the standalone version or the pair. Enabling both copies of the ability runs two scripts.
+Try [Frost and Ember](../../site/mods/Frost-and-Ember.zip?raw=1) and the [Second Wind Ability add-on](../../site/mods/Second-Wind-Ability.zip?raw=1) together. Enable both and choose **Apply**. The result plays like standalone Second Wind. To try the same duel without the boost, switch the add-on from **On** to **Off** and apply again. Use either the standalone version or the pair. Enabling both copies of the ability shows a duplicate script notice. Both scripts still run. The manager compares the program source, event subscriptions and settings, so two scripts with the same filename can be different.
 
 The manager reads enabled ZIPs from top to bottom. **Up** loads a mod earlier. **Down** loads it later. The order also applies on desktop when you repeat `--mod`.
 
@@ -28,7 +28,7 @@ cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack \
 | Art | The last enabled art pack supplies the entire set of overrides. Its targets can refer to types from other mods. |
 | Maps and designs | Each category keeps the last entry with a given title, ignoring ASCII case. Other entries keep their relative order. |
 
-Each file path, including a model’s textures, refers only to the ZIP that declared it. Two ZIPs can both contain `setup.jsonc`. Give each mod a distinct manifest name, ignoring ASCII case. To update a mod, remove its old entry, add the new ZIP, restore its position and choose **Apply**.
+Each file path, including a model’s textures, refers only to the ZIP that declared it. Two ZIPs can both contain `setup.jsonc`. Give each mod a distinct manifest name, ignoring ASCII case. To update a mod, choose **Replace ZIP** (**Replace** on narrow screens) on its row. Pick the new file and choose **Apply**. The row keeps its position and On/Off setting. Cancelling the picker or choosing an invalid ZIP leaves the original in place.
 
 Use Tab or the arrow keys to move, Enter or Space to activate and Page Up or Page Down to read a long list. **Cancel** or Escape discards pending changes. A failed import keeps the draft intact. If Apply fails, fix the order or switch off the incompatible entries and try again. Your previous game stays available.
 
@@ -73,6 +73,19 @@ cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack -
 
 The example [builder](../../crates/app/examples/signal_reach/main.rs) reads the Free Pack terrain palette, runs the design, writes the finished layout to the ZIP and validates the package. It includes the [setup patch](../../data/synthetic/user-rules/setup.jsonc) and these [editable sources](../../crates/app/examples/signal_reach/content/). It copies no game archives.
 
+### Try one part of Signal Reach
+
+Each download works on its own with the Free Pack. Enable several together to combine them. The full Signal Reach also includes the Lantern rules and custom models.
+
+| Download | What to look for |
+| --- | --- |
+| [Opening Funds](../../site/mods/Opening-Funds.zip?raw=1) | 13,500 starting credits and Crates off |
+| [Lookout](../../site/mods/Lookout.zip?raw=1) | Select **Lua** and watch the computer build its base |
+| [Crosscurrent](../../site/mods/Crosscurrent.zip?raw=1) | **Choose map → Generate map → Mod Crosscurrent** |
+| [Breakwater](../../site/mods/Breakwater.zip?raw=1) | A fixed four-start layout under **Mod Breakwater** |
+
+The [builder and editable manifests](../../crates/app/examples/signal_reach/) reproduce these ZIPs.
+
 ## Make your own ZIP
 
 Start small. For a rules-only mod, put `setup.jsonc` and a text file named `mod.json` in an empty folder. Copy the setup patch linked above and use this manifest.
@@ -81,7 +94,7 @@ Start small. For a rules-only mod, put `setup.jsonc` and a text file named `mod.
 {"schema":1,"name":"Opening Funds","rules":["setup.jsonc"]}
 ```
 
-Select both files and create a ZIP, or run `zip ../funds.zip mod.json setup.jsonc` from that folder. Open the ZIP and check that `mod.json` is at the top level. Choose **Mods → Add ZIP → Apply → Skirmish** and look for **13,500** credits. To try an edit, remove the mod, change the patch, make a fresh ZIP and load it again.
+Use [`mod_tool pack`](mod-authoring.md#pack-the-files) to package just the referenced files, or run `zip ../funds.zip mod.json setup.jsonc` from that folder. Open the ZIP and check that `mod.json` is at the top level. Choose **Mods → Add ZIP → Apply → Skirmish** and look for **13,500** credits. To try an edit, change the patch, make a fresh ZIP and choose **Mods → Replace ZIP → Apply**.
 
 Here is the full Signal Reach manifest. Use UTF-8 JSON with no comments, trailing commas, duplicate keys or extra fields. Keep `schema`, `name` and any one or more content fields. Omit unused fields.
 
@@ -149,7 +162,7 @@ The [map writer](../../crates/mapgen/src/writer.rs) and Breakwater show the acce
 
 If a ZIP fails to load, read the menu message and check the root manifest, referenced filename or rules layer. If a match fails to start, check the selected map and whether your target IDs, terrain and media exist in that game. Go back to the menu to remove the mod. Share only content you are allowed to distribute. Keep game archives, extracted assets and private rules exports out of shared ZIPs.
 
-For quick checks of your own ZIP, [run mod_tool](mod-authoring.md#run-the-checker). Use the [diagnostic table](mod-authoring.md#diagnose-the-first-failure) for common failures. To compare the demos across platforms, build Signal Reach as above, make a second Free Pack with the [local art example](../art-packs.md#try-it-with-the-free-pack) in `art-base`, and run
+For quick checks, [run mod_tool](mod-authoring.md#run-the-checker) with one ZIP or several in order. To trace a rules change, [explain the field](mod-authoring.md#explain-a-rules-field). Use the [diagnostic table](mod-authoring.md#diagnose-the-first-failure) for common failures. To compare the demos across platforms, build Signal Reach as above, make a second Free Pack with the [local art example](../art-packs.md#try-it-with-the-free-pack) in `art-base`, and run
 
 ```sh
 GLASNOST_FREE_PACK="$PWD/free-pack" GLASNOST_MODERN_PACK="$PWD/art-base" GLASNOST_MOD_ZIP="$PWD/signal-reach.zip" \
@@ -162,6 +175,8 @@ node web-tests/mods.mjs --free-pack free-pack --gameplay --mod site/mods/Frost-a
 ```
 
 The test executable runs from the app crate, so the three environment variables use absolute paths. See [browser test setup](../web.md) for Chromium. After `cargo xtask site`, replace `--free-pack free-pack` with `--site` to check the hosted build. The browser test compares native map and game hashes at the start and after 16 ticks, removes the mod, reloads the same ZIP, then plays a base skirmish. Signal Reach also exercises a generated layout. The `--duel` and `--gameplay` runs select Frost and Ember on Narrows. The latter also checks rejection of a ZIP with invalid gameplay Lua. The native Second Wind test follows a Watch match through combat and expiry.
+
+To compare the four standalone downloads as a group, build the site and [the native checker](mod-authoring.md#build-the-tools-and-the-demos), then run `node web-tests/mods.mjs --site --standalone`. This compares the rules and simulation hashes from `mod_tool check` with the browser on both Breakwater and a generated Crosscurrent map.
 
 ## Check shared rooms
 
@@ -177,4 +192,4 @@ GLASNOST_FREE_PACK="$PWD/target/free-pack" cargo test --locked -p glasnost-app -
   net_tests::content::demos -- --ignored --nocapture --test-threads=1
 ```
 
-The browser test joins a manual WebRTC room with a fresh guest, declines once, then accepts Second Wind at phone width and compares the opening game and two checkpoints. The relay tests use two native clients to check both armies on Narrows, a Second Wind activation and reconnect, and Signal Reach’s maps, models and Lua opponent. The ordered test moves two competing patches in the host manager and checks the winning rules against the native result on both peers. The mixed test adds 60 MiB of synthetic files to an in-memory copy of Frost and Ember and shares it with the ability add-on. A Chromium guest with its own local mods cancels during preparation, retries on a loopback relay and compares checkpoints with the native host. The browser test profile permits that local connection. The distribution ZIPs are unchanged.
+The browser test joins a manual WebRTC room with a fresh guest, declines once, then accepts Second Wind at phone width and compares the opening game and two checkpoints. The relay tests use two native clients to check both armies on Narrows, a Second Wind activation and reconnect, and Signal Reach’s maps, models and Lua opponent. The ordered test replaces one ZIP and reorders two competing patches in the host manager and checks the winning rules against the native result on both peers. The mixed test adds 60 MiB of synthetic files to an in-memory copy of Frost and Ember and shares it with the ability add-on. A Chromium guest with its own local mods cancels during preparation, retries on a loopback relay and compares checkpoints with the native host. The browser test profile permits that local connection. The distribution ZIPs are unchanged.

@@ -4,7 +4,7 @@ A rules file changes the game you load. You can patch your own **Red Alert 2: Yu
 
 ## Try a change
 
-To share one or several files for desktop and web, list them in order in a [mod package](mod-packages.md). Choose **Mods → Add ZIP** for each archive, set the order and choose **Apply**. Rule files run in [ZIP order, then manifest order](mod-packages.md#combine-mods). The standalone tools below work with the individual JSONC files.
+To share one or several files for desktop and web, list them in order in a [mod package](mod-packages.md). Choose **Mods → Add ZIP** for each archive, set the order and choose **Apply**. Rule files run in [ZIP order, then manifest order](mod-packages.md#combine-mods). For a ZIP selection, [`mod_tool explain`](mod-authoring.md#explain-a-rules-field) shows the winning value and the layers that set it on each sampled map. The standalone tools below work with the individual JSONC files.
 
 [setup.jsonc](../../data/synthetic/user-rules/setup.jsonc) works with either game folder. It sets the default credits to 13,500 and starts with **Crates** unchecked. Both are still choices on the skirmish screen.
 

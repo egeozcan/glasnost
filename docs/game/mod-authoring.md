@@ -15,7 +15,7 @@ Start with a working ZIP, change one thing, then play it. You can make a new arm
 | Write only one component | [Six independent recipes](#six-independent-recipes) |
 | Automate a build | [Run the checker](#run-the-checker) · [Agent workflow](mods-for-agents.md) |
 
-On GitHub, if clicking a ZIP shows a file page, choose **Download raw file**. All three demos run on the [Free Pack](../free-pack.md). Keep a clean copy of each original ZIP.
+On GitHub, if clicking a ZIP shows a file page, choose **Download raw file**. The downloads run on the [Free Pack](../free-pack.md). Keep a clean copy of each original ZIP.
 
 ## Play before you edit
 
@@ -23,7 +23,7 @@ On GitHub, if clicking a ZIP shows a file page, choose **Download raw file**. Al
 2. Choose **Mods → Add ZIP**. Select the unopened ZIP. Read its name and content summary, then choose **Apply → Skirmish**. Keep Deathmatch off.
 3. For Frost and Ember or Second Wind, leave **Mod Narrows** selected. Change the **Country** in row one from Random to **Frost** and row two to **Ember**. Leave the second row on **AI** with **Script → Lua**. For a blue vs red match like the picture, pick colour slots 3 and 2. Colours are player choices, independent of countries.
 4. Choose **Start game**. Select your four Rimes and keep moving. Ember’s Kilns have more health and a shorter reach. For a hands-off test, switch the first player to **AI** too, set both scripts to **Lua** and choose **Watch game**.
-5. Press **Esc**, return to the menu and choose **Mods → Turn all off → Apply**. Check that the ordinary countries and maps are back. To try an edit, choose **Remove** on the old version, **Add ZIP** for the new copy and **Apply**.
+5. Press **Esc**, return to the menu and choose **Mods → Turn all off → Apply**. Check that the ordinary countries and maps are back. To try an edit, select the old version, choose **Replace ZIP** and pick the new file. Switch that row back **On** and choose **Apply**. Replacing a ZIP keeps its position and current On/Off setting.
 
 ![Frost and Ember vehicles fighting on the causeway on Narrows](../../site/mods/narrows.png)
 
@@ -31,7 +31,7 @@ On GitHub, if clicking a ZIP shows a file page, choose **Download raw file**. Al
 
 A mod can supply just one part of a game. Try [Frost and Ember](../../site/mods/Frost-and-Ember.zip?raw=1) together with [Second Wind Ability](../../site/mods/Second-Wind-Ability.zip?raw=1). Choose **Add ZIP** twice, leave only these two entries on and choose **Apply**. The first provides the armies, opponent and map. The add-on contains only [its own manifest](../../crates/app/examples/second_wind/content/ability.json) and [wind.lua](../../crates/app/examples/second_wind/content/wind.lua). Turning it off leaves the original duel intact.
 
-Each ZIP must include all the files it names. A rules patch can change a type introduced earlier in the list. Tell players which mods to enable, in what order and which game version you tested. Try the [combined setup](mod-packages.md#combine-mods) in the game. The command-line checker evaluates one ZIP at a time.
+Each ZIP must include all the files it names. A rules patch can change a type introduced earlier in the list. Tell players which mods to enable, in what order and which game version you tested. Try the [combined setup](mod-packages.md#combine-mods) in the game. You can also [check several ZIPs in order](#run-the-checker) by repeating `--mod`.
 
 ## Your first edit
 
@@ -82,11 +82,18 @@ Zip those two files together. Choose **Mods → Add ZIP → Apply → Skirmish**
 
 ## Pack the files
 
-Select the **contents** of the staging folder. Opening the ZIP must reveal `mod.json` immediately. Put the output outside that folder. Use a fresh name each time. Updating an old ZIP can keep deleted files. For safety use only regular files you chose, with no links, backups, game archives or exported rules.
+With [the tools built](#build-the-tools-and-the-demos), run this from the checkout, using the folder that contains `mod.json` and a new filename.
+
+```sh
+cargo run --locked -q -p glasnost-app --example mod_tool -- pack funds target/Opening-Funds.zip
+```
+
+The packer follows the manifest, including art dependencies such as model buffers, materials and textures. It skips unrelated files, refuses links in the inputs, validates the completed archive with the game’s reader and leaves existing destinations alone. Rebuilding unchanged inputs with the same tool gives identical ZIP bytes. Check the returned `files` list, `name` and `bytes` under `scope: "pack"`. Then [check the ZIP with your base game](#run-the-checker) to test the combination. The [agent workflow](mods-for-agents.md#pack-only-the-files-you-mean-to-ship) automates both steps.
+
+To package by hand, select the **contents** of the staging folder. Opening the ZIP must reveal `mod.json` immediately. Put the output outside that folder. Use a fresh name each time. Updating an old ZIP can keep deleted files. For safety use only regular files you chose, with no links, backups, game archives or exported rules.
 
 * **Windows**. In File Explorer, select the files and any required subfolders together and use **Compress to ZIP file**. For the two-file example, run `Compress-Archive -LiteralPath mod.json,setup.jsonc -DestinationPath ..\Opening-Funds.zip` in PowerShell from inside `funds`. Check that you saved `mod.json`, without a hidden `.txt`.
 * **macOS or Linux**. From inside `funds` run `zip -X ../Opening-Funds.zip mod.json setup.jsonc`. From inside the edited duel folder run `zip -X ../Six-a-Side.zip mod.json duel.jsonc charge.lua narrows.map`. On macOS, Finder can add hidden metadata. Use the explicit command to leave it out.
-* **Any system with Python 3**. The [agent workflow](mods-for-agents.md#pack-only-the-files-you-mean-to-ship) includes a ready-to-run, explicit file list for nested directories. This also avoids backslashes and hidden files. On Windows use `py -3` in place of `python3`.
 
 Use Store or Deflate, no encryption. Use `/` inside the ZIP and the manifest. Choose short ASCII names, unique even ignoring case. Skip dotfiles, `__MACOSX`, parent directories and absolute paths. The [complete limits](mod-packages.md#package-limits) apply even to unused members. To inspect the final member list without extracting anything, run `python3 -m zipfile -l PATH.zip`.
 
@@ -106,9 +113,12 @@ cargo run --locked -p glasnost-app --example frost_and_ember -- target/free-pack
 cargo run --locked -p glasnost-app --example second_wind -- target/free-pack target/Second-Wind.zip
 cargo run --locked -p glasnost-app --example second_wind -- --ability-only target/Second-Wind-Ability.zip
 cargo run --locked -p glasnost-app --example signal_reach -- target/free-pack target/Signal-Reach.zip
+cargo run --locked -p glasnost-app --example signal_reach -- --standalone target/free-pack target/standalone
 ```
 
-The builders use fixed seeds and an explicit file list. Each verifies its ZIP in memory and refuses an existing output. The [site workflow](../../.github/workflows/site.yml) compares all four files byte for byte with the downloads. If you change a demo, rebuild it with the matching Free Pack and update the download from the verified output. Editing the ZIP alone will fail that check.
+The last command creates a new folder for four independent two-file downloads. Try [Opening Funds](../../site/mods/Opening-Funds.zip?raw=1), [Lookout](../../site/mods/Lookout.zip?raw=1), [Crosscurrent](../../site/mods/Crosscurrent.zip?raw=1) or [Breakwater](../../site/mods/Breakwater.zip?raw=1). Their [manifests](../../crates/app/examples/signal_reach/content/standalone/) reuse one input each from Signal Reach.
+
+The builders use fixed seeds and an explicit file list. Each verifies its ZIP in memory and refuses an existing output. The [site workflow](../../.github/workflows/site.yml) compares all eight files byte for byte with the downloads. If you change a demo, rebuild it with the matching Free Pack and update the download from the verified output. Editing the ZIP alone will fail that check.
 
 Play the version from your checkout, even before a Pages update, with
 
@@ -344,34 +354,53 @@ If the button never appears, check owners, prerequisites, production category an
 
 ## Run the checker
 
-These commands print one JSON object each. Run them with UTF-8 paths, from the repository root. The first inspects a ZIP alone. The others mount the named base in memory and play short skirmishes.
+Run from the repository root with UTF-8 paths. Each command prints one JSON object. The first example checks the ZIP alone. The others use a [generated Free Pack](#build-the-tools-and-the-demos) to play skirmishes.
 
 ```sh
 cargo run --locked -q -p glasnost-app --example mod_tool -- check site/mods/Frost-and-Ember.zip
 cargo run --locked -q -p glasnost-app --example mod_tool -- check site/mods/Frost-and-Ember.zip target/free-pack Frost Ember
+cargo run --locked -q -p glasnost-app --example mod_tool -- check site/mods/Frost-and-Ember.zip --mod site/mods/Second-Wind-Ability.zip target/free-pack Frost Ember --seed 0 --ticks 91
 cargo run --locked -q -p glasnost-app --example mod_tool -- check site/mods/Signal-Reach.zip target/free-pack
 ```
 
-An archive-only success looks like this.
+The first command prints
 
 ```json
-{"matches":[],"name":"Frost and Ember","ok":true,"scope":"archive"}
+{"matches":[],"mods":["Frost and Ember"],"name":"Frost and Ember","notices":[],"ok":true,"scope":"archive"}
 ```
 
-Pass a folder to exercise the mod with the game’s installer, setup, Lua hosts, loader, drawing and simulation. Two optional, exact country IDs follow the folder, human first and CPU second. Omit both to use the usual Random choices with the fixed seed. The checker loads a fresh client, plays the samples, leaves each match and removes the package. It does not open a window or change saved settings.
+Add each further ZIP with `--mod FILE.zip` in [load order](mod-packages.md#combine-mods). You can also use `--mod` for the first ZIP and `--game-dir DIR` for the folder. The same combined limits, overrides and duplicate script notices apply to archive and game checks. Use a game check to resolve the rules, load art, exercise the Lua hosts and play. The checker uses a fresh client, leaves each match and removes the selection without opening a window or changing saved settings.
+
+For a game check, optionally give both country IDs, human first and CPU second. Omit both to use Random. Match seed `--seed` accepts 0 through 4294967295 and defaults to 193. Use `--ticks` from 1 through 1000000 to change the default 90-tick limit **per sample**. Matches can end earlier. These options require a game folder.
 
 | Field | What to assert |
 | --- | --- |
-| `ok`, `scope`, `name` | Exit 0, `true`, `"skirmish"` and your expected mod name for a successful game check. |
-| `matches` | One sample for every fixed map, or the first installed map if none were included. Then one per generator. Signal Reach gives two samples. |
+| `ok`, `scope`, `name` | Exit 0, `true`, `"skirmish"` and either the mod name or a count such as `"2 mods"`. |
+| `mods`, `notices` | Manifest names in load order and any nonblocking warnings. Duplicate gameplay programs still run separately. |
+| `matches` | One sample per effective fixed map, or the first installed map if none were included. Then one per effective generator. Signal Reach gives two samples. |
 | `source`, `index` | `maps`, `installed` or `generators` and the one-based position in that group. Generators use four starts, size 80, temperate, map seed 42. |
-| `map`, `seed` | Layout content ID and **match** seed 193. Compare the ID to `mod_tool map` for the same layout. |
-| `starting_units` | Counts of on-map vehicles, infantry and aircraft per seat at spawn. Buildings are separate. A seat with neither mobiles nor buildings fails the sample. |
-| `lua` | The mod supplied an AI and a Lua seat was selected. Check the actual tactics in play. |
-| `scripts` | Number of installed gameplay programs, independent of the AI seat. A script that faults during sampling fails the command. Verify later triggers and expiry in play. |
-| `start`, `ticks`, `state` | Simulation hash at launch, ticks run (up to 90 or earlier game end), then the simulation hash at that point. Repeat with identical inputs. |
+| `map`, `seed` | Layout content ID and **match** seed. Changing the match seed leaves the generator recipe alone. |
+| `rules_hash` | Resolved simulation rules for this layout. A weapon edit can change it before any vehicle fires. |
+| `credits_setting`, `starting_credits` | Selected starting money and the two actual balances at spawn. Unspent unit budget can affect balances. |
+| `starting_units`, `starting_buildings` | Counts of on-map mobile units and buildings for each seat at spawn. A seat with neither fails the sample. |
+| `lua` | The selection supplied an AI and a Lua seat was selected. Check the actual tactics in play. |
+| `scripts`, `script_activations` | Number of gameplay programs and successful event batches per program in load order. One batch can contain several events or produce no effects. A runtime fault fails the check. |
+| `start`, `ticks`, `state` | Simulation hash at launch, ticks run and final simulation hash. Repeat with identical inputs. |
 
 A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an OS failure before the tool starts can give no report. A valid archive can still refer to the wrong game or fail in a match. The checker reports failed simulation ticks, sampled script errors and observed packaged-art fallbacks. One short test cannot cover every seed, country, camera angle, long-game strategy or production chain. If a design deliberately requires two starts, test with `mod_tool map` using two starts and play the result. The default four-start preview will still fail. To ship just that result, use `maps` like Narrows.
+
+### Explain a rules field
+
+Pass a dotted path, the same ZIPs and a game folder. This resolves the same layouts as `check` without playing the matches.
+
+```sh
+cargo run --locked -q -p glasnost-app --example mod_tool -- explain sim.weapons.IceNeedle.damage site/mods/Frost-and-Ember.zip target/free-pack
+cargo run --locked -q -p glasnost-app --example mod_tool -- explain sim.general.economy.money site/mods/Signal-Reach.zip --mod site/mods/Opening-Funds.zip target/free-pack
+```
+
+The first shows 55 damage. In the second, Signal Reach sets 13,500 and then 14,500. Opening Funds wins with 13,500 on both layouts. In each `matches` entry, compare `rules_hash` with the game check. Read the resolved `path`, JSON `value` and ordered `history`. The last entry has `effective: true`. A removal shows `action: "removed"` and a null value. A replacement starts a fresh history. When only the original game or map provides the field, the report labels it **Base game or map** and omits private import details.
+
+Choose a single field under `sim` or `globals.quirks`, or a whole `sides` or `colours` array. Use the exact ID even if it contains dots. A field that was never defined has no history to show. The command reports the merged rules before any in-game changes.
 
 ### Diagnose the first failure
 
@@ -386,14 +415,15 @@ A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an 
 | Match exits immediately or a seat is empty | Inspect starting forces, base units, costs, clear ground, passability and Short game. A no-base duel needs a viable mobile pool. |
 | Generator compiles but has no preview | Check `map.require_version(1)`, requested starts, clear squares, paths and Lua limits. Try the same seed with `mod_tool map`. |
 | Gameplay Lua fails to load or stops in play | Find the numbered entry in `scripts`. For compilation errors, check the file and line. For runtime faults, check handle availability, integer ranges and `memory` limits. See [gameplay diagnostics](../dev/lua-gameplay.md#keep-state-and-stay-within-budget). |
+| Duplicate gameplay scripts | Switch off one copy if you only want the ability once. The standalone Second Wind already includes Second Wind Ability. |
 | AI loads but stands still | Look for **Lua AI stopped** during play or in the console. Run `mod_tool check` with the game folder. Verify **Lua**, regular Skirmish, compatible units, vision and available icons. Avoid storing tables in `memory`. Test in Watch mode. |
 | Missing MTL, wrong model or original sprite | Inspect the first `glasnost-art` warning after leaving. Check IDs, target kinds, sibling files, orientation, frame ranges and size. Ensure the object is actually on screen. |
-| Edits have no effect | Close the match, build a new ZIP and use **Mods → Remove → Add ZIP → Apply**. Check the displayed name and defaults. Files are held in memory during play. |
+| Edits have no effect | Close the match, build a new ZIP and use **Mods → Replace ZIP → Apply**. Check the displayed name and defaults. Files are held in memory during play. |
 
 For a successful change, try both desktop and web, return to the menu, remove the mod and start a base skirmish. If a selection fails, the current game stays usable. If only a particular map fails, try another or return to the menu and remove the mod. Tell players which build and base you used and how to reproduce a working matchup.
 
 ## Sharing and multiplayer
 
-Combine layers in one manifest. The host can [share a package](../multiplayer.md#play-with-a-mod) in a browser or relay room. Give the ZIP a clear name and include only files you want every guest to receive. Test with a guest who has just the target base game. Check your map, artwork, country choices and any **Mod Lua** seats on both clients. Gameplay scripts run for all sides after acceptance. An unshared room uses matching local rules, installed maps and the bundled Lua strategy, with gameplay scripts off. Keep the exact game, base, map, ordered rules and Lua sources for a saved game or replay.
+Keep the intended ZIP order when testing a combination. The host can [share the selection](../multiplayer.md#play-with-a-mod) in a browser or relay room. Give the ZIP a clear name and include only files you want every guest to receive. Test with a guest who has just the target base game. Check your map, artwork, country choices and any **Mod Lua** seats on both clients. Gameplay scripts run for all sides after acceptance. An unshared room uses matching local rules, installed maps and the bundled Lua strategy, with gameplay scripts off. Keep the exact game, base, map, ordered rules and Lua sources for a saved game or replay.
 
 Ship only your own or permitted files. Exclude local exports, archives and extracted assets. Keep source scripts for any frozen layout, along with the map seed, size, theater, starts and intended base. A package can change the armies and how they fight within the engine’s existing mechanics. There is no hook for a custom simulation loop, native code, campaigns, audio packs or arbitrary loose game data in this format.

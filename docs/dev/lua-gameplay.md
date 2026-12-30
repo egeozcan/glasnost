@@ -29,7 +29,7 @@ for _, hit in ipairs(game.events) do
 end
 ```
 
-Zip those two files at the root. Choose **Mods → Add ZIP → Apply → Skirmish** on desktop or web. No AI selection is required. To reset the ability, start a new match. To edit it, remove the entry in **Mods**, add a fresh ZIP and choose **Apply**.
+Zip those two files at the root. Choose **Mods → Add ZIP → Apply → Skirmish** on desktop or web. No AI selection is required. To reset the ability, start a new match. To try an edit, choose **Replace ZIP** (**Replace** on narrow screens) on the mod’s row, pick the new ZIP and choose **Apply**.
 
 The [Second Wind download](../../site/mods/Second-Wind.zip?raw=1) includes a complete duel with a per-vehicle version of this ability. See its [manifest](../../crates/app/examples/second_wind/content/mod.json), [Lua source](../../crates/app/examples/second_wind/content/wind.lua) and [play instructions](../game/mod-packages.md#play-second-wind).
 
@@ -63,6 +63,8 @@ Setup placement, buildings, terrain, healing, property setters and disappearance
 
 After each tick, including the final one, the engine delivers one batch to each interested script in ZIP order, then manifest order. Each program has separate memory. With no matching event or timer the script does no work. `start` is its own batch. The timer follows the simulation, so pausing also pauses it.
 
+The main menu warns when two enabled scripts have identical source text, event subscriptions, timer and roster settings. Open **Mods** to find each mod and script number. Both still run and count towards the four-script limit. For example, the standalone Second Wind duel already includes the ability in the separate Second Wind Ability add-on.
+
 ## Read the batch
 
 * `game.version` is `1`. `game.tick` counts completed ticks.
@@ -72,6 +74,17 @@ After each tick, including the final one, the engine delivers one batch to each 
 * With `units: true`, `game.units` lists live on-map infantry, vehicles (including ships) and aircraft in ascending object ID order. It holds at most 256 units, scanning at most 8,192 object records. `game.units_truncated` warns that the roster or scan reached its limit. Without the option both fields are `nil`. Event handles are resolved independently of these caps.
 
 Each handle `u` exposes `id`, `name`, `kind` (`"vehicle"`, `"infantry"` or `"aircraft"`), `owner` when known, `x`, `y`, `health`, `max_health`, `firepower`, `armour` and optionally `speed`. The last three are instance multipliers rounded to whole percentages. Use `u.id` to recognise a unit in a later batch. IDs and fields on their own grant no write access.
+
+Roster entries, event subjects and attackers share these read-only combat values. They reflect the live unit when the script’s batch begins.
+
+| Field | Meaning |
+| --- | --- |
+| `u.rank` | Current experience rank, one of `"rookie"`, `"veteran"` or `"elite"`. |
+| `u.ammo` | Current rounds. Zero means empty and −1 means unlimited. |
+| `u.reload_left` | Stored reload countdown in ticks, or `nil` if it has never started. Damage can set this on any unit. Only vehicles use it for automatic reload. It can pause while moving or fall below zero at full ammo. |
+| `u.rearm_until` | Absolute tick when the rearm delay ends, initially zero. The deadline can be in the past. Other conditions can still prevent firing. |
+
+For example, `u.rank == "elite" and u.ammo ~= 0 and game.tick >= u.rearm_until` selects elite units with ammunition whose rearm delay has passed. Check for a live handle before reading these fields.
 
 ## Request changes
 
@@ -101,7 +114,7 @@ Only `memory` persists. Each script has its own table of up to 64 string keys wi
 
 ## Check and reproduce
 
-Run [mod_tool check](../game/mod-authoring.md#run-the-checker) with a game folder to execute up to 90 ticks. A sampled script fault fails the check. The `scripts` count is separate from the `lua` opponent flag. Also play past the trigger and expiry of the ability, test several hits together and restart the match.
+Run [mod_tool check](../game/mod-authoring.md#run-the-checker) with a game folder. The default sample runs up to 90 ticks. Use `--ticks` to sample longer and `--seed` to vary the match. A sampled script fault fails the check. The `scripts` count is separate from the `lua` opponent flag. Each entry in `script_activations` counts successful batches for one gameplay script in global order, including any start batch. Several hits and a timer in one batch count once. A script can run without using an ability, so also check the effect and its expiry in play.
 
 Unshared rooms, Deathmatch and the map viewer exclude gameplay Lua. In shared rooms, the start handshake binds the exact ZIPs and the ordered program identities. A reconnect uses the same accepted programs and restores the snapshot’s memory and faults. Saves retain the ordered program identifiers, memory and fault state. Replays identify the inputs and rerun the match. Neither carries executable code. Keep the same build, resolved rules, map, exact script sources, order, options and any AI strategy. For local skirmishes, the engine APIs `Game::load_with_scripts` and `Game::run_replay_with_scripts` require those programs from an explicit local selection. The headless replay and `path-report` commands cannot load a gameplay ZIP and reject these recordings. The `--lua-ai` option supplies only an opponent.
 

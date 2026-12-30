@@ -15,7 +15,8 @@ From the repository root with a [generated Free Pack](../../../../docs/game/mod-
 ```sh
 cargo run --locked -p glasnost-app --example second_wind -- target/free-pack target/Second-Wind.zip
 cargo run --locked -p glasnost-app --example second_wind -- --ability-only target/Second-Wind-Ability.zip
-cargo run --locked -q -p glasnost-app --example mod_tool -- check target/Second-Wind.zip target/free-pack Frost Ember
+cargo run --locked -q -p glasnost-app --example mod_tool -- check target/Second-Wind.zip target/free-pack Frost Ember --ticks 300
+cargo run --locked -q -p glasnost-app --example mod_tool -- check site/mods/Frost-and-Ember.zip --mod target/Second-Wind-Ability.zip target/free-pack Frost Ember --ticks 300
 ```
 
-Expect `scripts: 1` and `lua: true` in the sample. This checks the first 90 ticks. For a longer test, the native [Free Pack lane](../../src/game/client_mod_lane.rs) plays the checked-in download through combat and verifies the repair, bonus and expiry.
+Expect the same `matches` in both reports, with `scripts: 1` and `lua: true`. The `script_activations` array counts successful batches, including the opening message and timer pulses. The native [Free Pack lane](../../src/game/client_mod_lane.rs) plays the checked-in download through combat and verifies the repair, bonus and expiry.

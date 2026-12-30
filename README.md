@@ -24,6 +24,8 @@ You can add an optional [local art pack](docs/art-packs.md) with glTF, GLB or OB
 | [Second Wind ZIP](site/mods/Second-Wind.zip?raw=1) | Play the same duel with a one-time repair and a temporary firepower boost when a vehicle survives a hit below half health. | [Gameplay Lua ability](crates/app/examples/second_wind/) |
 | [Signal Reach ZIP](site/mods/Signal-Reach.zip?raw=1) | Start on **Mod Breakwater** with 14,500 credits and a twin-mast builder. Try **Choose map → Generate map** for **Mod Crosscurrent**. | [Base building, maps, graphics and AI](crates/app/examples/signal_reach/) |
 
+**Try one change at a time.** Download [Opening Funds](site/mods/Opening-Funds.zip?raw=1) for 13,500 starting credits, [Lookout](site/mods/Lookout.zip?raw=1) for a Lua opponent, [Crosscurrent](site/mods/Crosscurrent.zip?raw=1) for a generator or [Breakwater](site/mods/Breakwater.zip?raw=1) for a fixed map. Each ZIP has just a manifest and one file.
+
 **Play a mod together.** Only the host needs the ZIPs. Apply your selection, open **Multiplayer**, host a browser or relay room and choose to share your mods. Guests review the ordered list, sizes and Lua notices, then choose **Download and join**. The room uses these files temporarily. Everyone still needs the same build and compatible game data. [Sharing maps, scripts and files safely](docs/multiplayer.md#play-with-a-mod).
 
 **Make your own.** [Edit your first mod](docs/game/mod-authoring.md#your-first-edit), [add a third country and army](docs/game/mod-authoring.md#add-a-third-country-and-army), [script an ability in Lua](docs/dev/lua-gameplay.md) or [build one component at a time](docs/game/mod-authoring.md#six-independent-recipes). The [package reference](docs/game/mod-packages.md) covers the manifest, limits and multiplayer.
@@ -33,6 +35,8 @@ You can add an optional [local art pack](docs/art-packs.md) with glTF, GLB or OB
 ```sh
 cargo run --locked -q -p glasnost-app --example mod_tool -- check site/mods/Frost-and-Ember.zip
 ```
+
+Use [`mod_tool pack`](docs/game/mod-authoring.md#pack-the-files) to build a ZIP from a folder. [Check several ZIPs](docs/game/mod-authoring.md#run-the-checker) in load order with `--mod`, set the match seed and duration, or [explain a rules field](docs/game/mod-authoring.md#explain-a-rules-field) to see which patch wins. Use **Mods → Replace ZIP** to try a rebuild in the same position.
 
 ## Play in your browser
 

@@ -16,7 +16,7 @@ Deliver one loadable ZIP, the editable files outside it, the target game version
 4. **Pick the closest template.** [Frost and Ember](../../crates/app/examples/frost_and_ember/) is an army replacement, [Second Wind](../../crates/app/examples/second_wind/) adds a gameplay ability and [Signal Reach](../../crates/app/examples/signal_reach/) is a combined patch. [Opening Funds](mod-authoring.md#two-files-from-scratch) is the minimal patch. For one field only, follow [the standalone recipes](mod-authoring.md#six-independent-recipes).
 5. **Validate in layers.** Check the ZIP alone, then against the intended game. Exercise the specific change. A successful archive parse cannot prove that the patch resolves or the match runs. Read the actual command result before reporting success.
 
-For an add-on, also document the required [load order](mod-packages.md#combine-mods). Package its own referenced files, such as the two in [Second Wind Ability](../../crates/app/examples/second_wind/). The checker accepts one ZIP. Verify the combination in **Mods** or with repeated `--mod` arguments in the desktop game.
+For an add-on, also document the required [load order](mod-packages.md#combine-mods). Package its own referenced files, such as the two in [Second Wind Ability](../../crates/app/examples/second_wind/). Check the combination with `mod_tool check site/mods/Frost-and-Ember.zip --mod site/mods/Second-Wind-Ability.zip target/free-pack Frost Ember --ticks 300`. Repeat `--mod` for further files. Check `mods` and `notices` and verify the same order in **Mods**.
 
 ## Bootstrap
 
@@ -37,7 +37,7 @@ This complete example makes and tests **Six a Side** from source. Save the block
 ```python
 from pathlib import Path
 from tempfile import mkdtemp
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zipfile import ZipFile
 import json
 import shutil
 import subprocess
@@ -82,11 +82,9 @@ layout = tool("map", base, work / "narrows.lua", stage / "narrows.map",
 
 # Use only these known relative files. Keep the generator and reports outside.
 members = ["mod.json", "duel.jsonc", "charge.lua", "narrows.map"]
-with ZipFile(out, "x") as archive:
-    for name in members:
-        path = stage / name
-        require(path.is_file() and path.resolve() == path, f"Check file {name}")
-        archive.writestr(ZipInfo(name), path.read_bytes(), compress_type=ZIP_DEFLATED)
+packed = tool("pack", stage, out)
+require(packed["scope"] == "pack" and packed["files"] == members, "Unexpected files")
+require(packed["bytes"] == out.stat().st_size, "Wrong ZIP length")
 with ZipFile(out) as archive:
     require(archive.namelist() == members and archive.testzip() is None, "Check ZIP")
 
@@ -100,6 +98,8 @@ for you, cpu in [("Frost", "Ember"), ("Ember", "Frost")]:
     require(match["starting_units"] == [6, 6] and match["lua"], "Wrong armies or AI")
     require(match["seed"] == 193 and match["ticks"] == 90, "Short or different run")
     require(first == tool("check", out, base, you, cpu), "Repeat differed")
+field = tool("explain", "sim.general.economy.unit_count", out, base)["matches"][0]
+require(field["value"] == 6 and field["rules_hash"] == match["rules_hash"], "Wrong rules")
 print("Checked ZIP", out)
 print("Editable files", stage, "and", work / "narrows.lua")
 ```
@@ -124,7 +124,7 @@ For editors, associate [mod.schema.json](../../data/schema/mod.schema.json) with
 
 ## Verify and hand off
 
-* Require exit 0 and parse the single stdout JSON object. With a base, require `scope == "skirmish"`, `max(1, number_of_maps) + number_of_generators` results and the expected source and index for each. Check the number of gameplay programs in `scripts` separately from the `lua` AI flag. Play long enough to exercise every trigger and expiry that falls outside the first 90 ticks. Check the [report fields and sampling limits](mod-authoring.md#run-the-checker). Failures give a nonzero exit and `ok:false`. Fix the earliest error, create a fresh ZIP and rerun both checks.
+* Require exit 0 and parse the single stdout JSON object. With a base, require `scope == "skirmish"`, `max(1, effective_maps) + effective_generators` results and the expected source and index for each. Check the number of gameplay programs in `scripts` separately from the `lua` AI flag. Use `--ticks` to cover triggers and expiry beyond 90 ticks, repeat with `--seed`, and inspect `script_activations` for successful batches. Verify the effects in play. Compare `credits_setting`, `starting_credits`, `starting_units` and `starting_buildings` with the brief. If a patch appears to have no effect, [explain the field](mod-authoring.md#explain-a-rules-field) with the same ZIP order and compare `rules_hash` for each map. Check the [report fields and sampling limits](mod-authoring.md#run-the-checker). Failures give a nonzero exit and `ok:false`. Fix the earliest error, create a fresh ZIP and rerun both checks.
 * **Rules**. Check country IDs in both orders. Count units separately from buildings. Verify credits and options in setup, test a real move, attack, build or win condition as applicable. Use [standalone rules diagnostics](rules-files.md#start-with-your-own-installation) with files in manifest order for extra detail.
 * **Maps**. Inspect starts, economy, routes and preview in the actual game. Sample other recipes with `mod_tool map` and distinct output names. For a deliberately restricted generator, document its accepted inputs and test a fixed result as a map as well. A failed default preview must be disclosed.
 * **Graphics**. Look for actual pixels at several angles, check the menu after leaving for fallback warnings, and compare `start` and `state` to an otherwise identical package without art. When checking a graphics-only package, a matched run using the base game is the control. See [the optional native and web checks](mod-packages.md#check-a-package).
