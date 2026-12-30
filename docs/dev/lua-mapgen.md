@@ -6,7 +6,10 @@ number of starts, size and theater. Type a seed and press **Preview**, or use
 local map list and selects it. Play or watch a game as usual. **Back** discards
 a draft. You can keep one generated map at a time until you switch folders,
 load or remove a mod, or quit. Use the map picker to switch between layouts.
-No files are added to the game folder. Network rooms use installed maps.
+No files are added to the game folder. To [play the accepted layout together](../multiplayer.md#play-with-a-mod),
+return to the main menu and host a room. Choose **Share map and host** or
+**Share ZIP and map**. Peers load the exact finished layout without running a
+generator. A shared ZIP still contains every file you packed, including designs.
 
 For scripts that react to events during a match, see [gameplay Lua](lua-gameplay.md).
 

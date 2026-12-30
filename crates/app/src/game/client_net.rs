@@ -29,6 +29,11 @@
 //! parts, one every 25 ms, while it plays on.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+
+#[path = "client_room_content.rs"]
+mod content;
+pub(super) use content::Shared;
 
 use glasnost_net::desync::{Bundle, Evidence, Perturb};
 use glasnost_net::lobby::wire::{self as lobby_wire};
@@ -153,6 +158,9 @@ pub(super) enum Intent {
 
 /// One room connection, including the lobby and the game it starts.
 pub(super) struct Net {
+    sharing: content::Sharing,
+    /// Identifies this connection while the final map is loading.
+    lifetime: Arc<()>,
     link: Box<dyn Link>,
     /// The relay address the link went to (design: net (#516): the game
     /// kept for a rejoin names it, whatever the relay field says later).
@@ -230,6 +238,8 @@ pub(super) struct Net {
 impl Net {
     fn new(link: Box<dyn Link>, relay: Option<String>, intent: Intent) -> Self {
         Self {
+            sharing: content::Sharing::default(),
+            lifetime: Arc::new(()),
             link,
             relay,
             intent,
@@ -275,7 +285,7 @@ impl Net {
 
     /// Takes what arrived: the lobby's messages are returned, the
     /// lockstep's go to the session (or are kept until it exists).
-    fn receive(&mut self, now: u64) -> Vec<FromRelay> {
+    fn receive(&mut self, now: u64) -> Result<Vec<FromRelay>, u8> {
         let mut out = Vec::new();
         // design: net (#507): the lockstep's messages behind the game's start in the same batch are kept too, though the start is taken only after the batch
         let mut began = self.begin.is_some();
@@ -286,6 +296,9 @@ impl Net {
                         began |= matches!(m, FromRelay::Begin(_) | FromRelay::Rejoined(_));
                         out.push(m);
                     }
+                    // A browser guest waits for the host's first preview.
+                    // An incompatible version cannot lead to another one.
+                    Err(lobby_wire::Error::Version(version)) if !began => return Err(version),
                     Err(e) => log::warn!("a lobby message the client cannot read: {e:?}"),
                 }
             } else if let Some(ls) = self.lockstep.as_mut() {
@@ -299,7 +312,7 @@ impl Net {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// What a rejoin is doing, while this client is not yet readmitted to
@@ -473,6 +486,23 @@ impl Net {
     }
 }
 
+/// The relay requires a player on every human row and every guest ready.
+/// Reading an offer or downloading room files does not yet take a seat.
+fn host_wait_reason(v: &RoomView) -> Option<&'static str> {
+    let seats = v
+        .setup
+        .players()
+        .filter(|(_, s)| s.kind == SlotKind::Human)
+        .count();
+    if v.members.len() < seats {
+        Some("Invite a player for each open seat.")
+    } else if v.members.iter().any(|m| m.id != v.host && !m.ready) {
+        Some("Waiting for everyone to be ready.")
+    } else {
+        None
+    }
+}
+
 /// The room's map as the room screen lists it: the one map of the room.
 fn room_maps(v: &RoomView, have: bool) -> Vec<MapEntry> {
     let label = if have {
@@ -503,6 +533,15 @@ impl Client {
     /// Browser test observations. No names, chat text, codes or tickets.
     #[cfg(target_arch = "wasm32")]
     pub(in crate::game) fn room_probe(&self) -> String {
+        if let Some(stage) = self.sharing_stage() {
+            use glasnost_ui::netmenu::share::Stage;
+            return match stage {
+                Stage::Host => "sharing".into(),
+                Stage::Offer => "offer".into(),
+                Stage::Receiving(percent) => format!("downloading {percent}"),
+                Stage::Preparing => "preparing".into(),
+            };
+        }
         if let Some(session) = self.lockstep() {
             if self.net_desync().is_some() {
                 return "desync".into();
@@ -523,15 +562,17 @@ impl Client {
 
     /// The local install's index of a map by its content hash.
     fn map_index(&self, hash: &str) -> Option<usize> {
-        self.install
+        self.net
             .as_ref()?
-            .map_hashes
-            .iter()
-            .position(|h| h == hash)
+            .sharing
+            .index(self.install.as_ref()?, hash)
     }
 
     /// A click on a target of the multiplayer screen.
     pub(super) fn net_menu(&mut self, hit: NetHit) {
+        if self.sharing_stage().is_some() {
+            return self.sharing_action(hit);
+        }
         match hit {
             NetHit::Field(f) => {
                 self.netform.focus = Some(f);
@@ -544,8 +585,9 @@ impl Client {
                 self.netform.focus = None;
                 self.shell.screen = Screen::Menu;
             }
-            NetHit::Host => self.net_open(Intent::Host),
-            NetHit::HostBrowser => self.net_open(Intent::Browser(BrowserRole::Host)),
+            NetHit::Share { .. } | NetHit::Accept | NetHit::Private => {}
+            NetHit::Host => self.host_choice(Intent::Host),
+            NetHit::HostBrowser => self.host_choice(Intent::Browser(BrowserRole::Host)),
             NetHit::JoinBrowser => self.net_open(Intent::Browser(BrowserRole::Guest)),
             NetHit::Join => match normalise_code(&self.netform.code) {
                 Some(code) => self.net_open(Intent::Join(code)),
@@ -566,6 +608,9 @@ impl Client {
 
     /// Keeps the game this client can rejoin (N5), or forgets it.
     pub(super) fn keep_rejoin(&mut self, r: Option<Rejoin>) {
+        if r.is_none() || self.settings.rejoin != r {
+            self.rejoin_content = None;
+        }
         if self.settings.rejoin != r {
             self.settings.rejoin = r;
             self.settings_changed();
@@ -584,6 +629,7 @@ impl Client {
         // Browser rooms last only as long as their WebRTC connections.
         // Never save their tickets or offer to reconnect via a different relay.
         let r = n.relay.as_ref().map(|relay| Rejoin {
+            content: b.content,
             // design: net (#516): the relay connected to, not the field's text now
             relay: relay.clone(),
             code,
@@ -595,6 +641,10 @@ impl Client {
 
     /// Connects to the relay and asks for a room (host) or about one (join).
     fn net_open(&mut self, intent: Intent) {
+        self.open_room(intent, None);
+    }
+
+    fn open_room(&mut self, intent: Intent, shared: Option<Arc<Shared>>) {
         self.net_leave();
         let Some(install) = self.install.as_ref() else {
             return;
@@ -607,31 +657,35 @@ impl Client {
                 };
                 let rules = &install.setup;
                 let mut setup = Setup::new(rules);
-                if matches!(intent, Intent::Browser(_)) {
+                if matches!(intent, Intent::Browser(_)) || shared.is_some() {
                     // A host can share the first invite immediately.
                     setup.slots[1].kind = SlotKind::Human;
                 }
                 Some(ToRelay::Create {
+                    offer: shared.as_ref().map(|s| s.offer.clone()),
                     name: self.netform.name.trim().to_owned(),
                     build: self.build.clone(),
                     rules_hash: install.rules_hash.clone(),
-                    offered: Offered {
-                        countries: rules.countries.len().min(255) as u8,
-                        credits: (rules.money_range.0, rules.money_range.1),
-                        units: rules.units_range,
-                    },
-                    map: MapChoice {
-                        hash: hash.clone(),
-                        label: entry.label.clone(),
-                        starts: entry.starts,
-                    },
+                    offered: Offered::from(rules),
+                    map: shared
+                        .as_ref()
+                        .and_then(|s| s.initial_map())
+                        .unwrap_or_else(|| MapChoice {
+                            hash: hash.clone(),
+                            label: entry.label.clone(),
+                            starts: entry.starts,
+                        }),
                     setup,
                 })
             }
             // The browser host introduces its only room when the channel opens.
             Intent::Browser(BrowserRole::Guest) => None,
             Intent::Join(code) => Some(ToRelay::Peek { code: code.clone() }),
+            Intent::Rejoin(r) if r.content.is_some() => Some(ToRelay::Peek {
+                code: r.code.clone(),
+            }),
             Intent::Rejoin(r) => Some(ToRelay::Rejoin {
+                content: None,
                 code: r.code.clone(),
                 slot: r.slot,
                 ticket: r.ticket,
@@ -667,6 +721,7 @@ impl Client {
             net.direct = Some(self.direct_setup());
             net
         };
+        net.sharing.active = shared;
         if let Some(first) = first {
             net.send(&first);
         }
@@ -703,6 +758,11 @@ impl Client {
 
     /// Leaves the room or the game and closes the link.
     pub fn net_leave(&mut self) {
+        self.share_host = None;
+        if self.preparing_content() {
+            self.mod_ticket = None;
+            self.job = None;
+        }
         if let Some(mut n) = self.net.take() {
             if (n.room.is_some() || n.begin.is_some()) && n.closed.is_none() {
                 n.send(&ToRelay::Leave);
@@ -719,7 +779,19 @@ impl Client {
         let Some(net) = self.net.as_mut() else {
             return;
         };
-        let msgs = net.receive(now);
+        let msgs = match net.receive(now) {
+            Ok(msgs) => msgs,
+            Err(version) => {
+                let action = if net.relay.is_some() {
+                    "Update the game and relay to matching builds."
+                } else {
+                    "Both players should refresh the game and try again."
+                };
+                return self.content_error(format!(
+                    "Incompatible multiplayer version {version}. {action}"
+                ));
+            }
+        };
         for m in msgs {
             self.net_message(m, now_ms);
         }
@@ -729,7 +801,7 @@ impl Client {
         };
         let state = net.link.state();
         if state == LinkState::Cancelled {
-            self.net = None;
+            self.net_leave();
             self.net_status = ("Join cancelled.".into(), false);
             return;
         }
@@ -739,7 +811,7 @@ impl Client {
             net.closed = Some(why.clone());
             if matches!(self.shell.screen, Screen::Multiplayer | Screen::Room) {
                 self.net_status = (format!("The connection closed: {why}"), true);
-                self.net = None;
+                self.net_leave();
                 self.shell.screen = Screen::Multiplayer;
                 return;
             }
@@ -755,6 +827,9 @@ impl Client {
         }
         if let Some(net) = self.net.as_mut() {
             net.pump_direct(now);
+            if let Err(why) = net.pump_content(now) {
+                return self.content_error(why);
+            }
         }
         self.net_events(now_ms);
         self.net_serve(now_ms);
@@ -845,6 +920,9 @@ impl Client {
             None => format!("{why}. Reconnect to play on."),
         };
         log::warn!("{text}");
+        if self.settings.rejoin.is_some() {
+            self.rejoin_content = self.net.as_ref().and_then(|n| n.sharing.active.clone());
+        }
         self.net_leave();
         self.close_session();
         self.settings_from_game = false;
@@ -1019,6 +1097,20 @@ impl Client {
         };
         match m {
             FromRelay::Room(v) => {
+                if net.begin.is_some() {
+                    return;
+                }
+                if !net.sharing.matches(&net.intent, v.content, Some(&v.code))
+                    || (v.content.is_some()
+                        && (v.build != self.build
+                            || self.install.as_ref().is_none_or(|i| {
+                                net.sharing.hash(i) != v.rules_hash
+                                    || Offered::from(net.sharing.rules(i)) != v.offered
+                            })))
+                {
+                    return self
+                        .content_error("The room content differs from the accepted offer.".into());
+                }
                 if net.room.is_none() {
                     self.net_status = (String::new(), false);
                     if self.shell.screen == Screen::Multiplayer {
@@ -1029,50 +1121,19 @@ impl Client {
                 net.room = Some(v);
             }
             FromRelay::Info(info) => {
-                if net.room.is_some()
-                    || !matches!(
-                        net.intent,
-                        Intent::Join(_) | Intent::Browser(BrowserRole::Guest)
-                    )
-                {
-                    return;
+                if let Err(why) = self.room_info(info, now_ms.max(0) as u64) {
+                    self.content_error(why);
                 }
-                if info.playing {
-                    self.net_status = ("That room's game has begun.".into(), true);
-                    self.net_leave();
-                    return;
+            }
+            FromRelay::Requested { to, id, offset } => {
+                if net.begin.is_some() || net.room.as_ref().is_some_and(|r| r.you == r.host) {
+                    net.sharing.requested(to, id, offset);
                 }
-                // Say which two builds differ before the relay refuses the
-                // join with only the field's name (M9 N8b).
-                if info.build != self.build {
-                    self.net_status = (
-                        format!(
-                            "That room runs {}; this is {}. Everybody must run the same build.",
-                            info.build, self.build
-                        ),
-                        true,
-                    );
-                    self.net_leave();
-                    return;
-                }
-                let map_hash = self
-                    .map_index(&info.map.hash)
-                    .and_then(|i| self.install.as_ref().map(|x| x.map_hashes[i].clone()))
-                    .unwrap_or_else(|| "-".into());
-                let rules_hash = self
-                    .install
-                    .as_ref()
-                    .map(|i| i.rules_hash.clone())
-                    .unwrap_or_default();
-                let join = ToRelay::Join {
-                    code: info.code,
-                    name: self.netform.name.trim().to_owned(),
-                    build: self.build.clone(),
-                    rules_hash,
-                    map_hash,
-                };
-                if let Some(net) = self.net.as_mut() {
-                    net.send(&join);
+            }
+            FromRelay::CancelSupply { to } => net.sharing.cancel_supply(to),
+            FromRelay::Content(chunk) => {
+                if let Err(why) = self.content_part(chunk, now_ms.max(0) as u64) {
+                    self.content_error(why);
                 }
             }
             FromRelay::Refused(r) => {
@@ -1104,13 +1165,41 @@ impl Client {
                     net.line(now_ms, "", &format!("Refused: {text}."), true);
                 }
             }
+            FromRelay::Begin(_) if matches!(net.intent, Intent::Rejoin(_)) => {
+                self.content_error("Expected a reconnect to your original game.".into());
+            }
+            FromRelay::Rejoined(_) if !matches!(net.intent, Intent::Rejoin(_)) => {
+                self.content_error("Unexpected game reconnect.".into());
+            }
             FromRelay::Begin(b) | FromRelay::Rejoined(b) => {
+                if net.begin.is_some() {
+                    return;
+                }
+                if !net.sharing.matches(&net.intent, b.content, None)
+                    || matches!(&net.intent, Intent::Rejoin(r) if r.content.is_some() && (r.slot != b.you || r.ticket != b.ticket))
+                    || (b.content.is_some()
+                        && (b.build != self.build
+                            || self
+                                .install
+                                .as_ref()
+                                .is_none_or(|i| net.sharing.hash(i) != b.rules_hash)))
+                {
+                    return self
+                        .content_error("The game differs from the accepted mod or rules.".into());
+                }
                 if matches!(net.intent, Intent::Rejoin(_)) {
                     net.rejoin = Some(Assembler::default());
+                } else if b.content.is_some() {
+                    let Some(room) = &net.room else {
+                        return self.content_error("Missing the shared room's setup.".into());
+                    };
+                    if let Err(field) = b.check_room(room) {
+                        return self
+                            .content_error(format!("The game's {field} differs from the room."));
+                    }
                 }
                 net.begin = Some(b);
                 net.typing = false;
-                self.begun();
                 self.net_begin();
             }
             FromRelay::Snapshot(part) => self.net_part(&part),
@@ -1165,13 +1254,25 @@ impl Client {
         let Some(index) = self.map_index(&b.map.hash) else {
             return fail(self, "The room's map is not in your install.".into());
         };
-        let (Some(install), Some(vfs)) = (self.install.as_ref(), self.vfs.take()) else {
+        let (Some(install), Some(net)) = (self.install.as_ref(), self.net.as_ref()) else {
             return fail(self, "The install is busy.".into());
         };
-        let lobby = match b.local_setup(index).lobby(
-            &install.setup,
-            &self.map_list.entries()[..install.maps.len()],
-        ) {
+        let sharing = &net.sharing;
+        let rules = sharing.rules(install);
+        let Some(map) = sharing
+            .choice(install, index)
+            .filter(|m| m.starts == b.map.starts)
+        else {
+            return fail(self, "The map's starting positions differ.".into());
+        };
+        let Some(file) = sharing.source(install, index) else {
+            return fail(self, "The room's map is not available.".into());
+        };
+        let entries = [MapEntry {
+            label: map.label,
+            starts: map.starts,
+        }];
+        let lobby = match b.local_setup(0).lobby(rules, &entries) {
             // spec: S-0213 claim 15 (Network games: every machine checks an order's actor's owner immediately before applying it)
             Ok(mut l) => {
                 l.settings.network = true;
@@ -1179,22 +1280,34 @@ impl Client {
                 l.dummy = false;
                 l
             }
-            Err(p) => {
-                self.vfs = Some(vfs);
-                return fail(self, format!("The room's setup cannot start here: {p}"));
-            }
+            Err(p) => return fail(self, format!("The room's setup cannot start here: {p}")),
         };
-        let Some(slot) = b.slots.get(usize::from(b.you)) else {
-            self.vfs = Some(vfs);
-            return fail(self, "The room gave this client no slot.".into());
+        let Some(slot) = b
+            .slots
+            .get(usize::from(b.you))
+            .filter(|s| s.kind == StartKind::Human)
+        else {
+            return fail(self, "The room gave this client no human slot.".into());
+        };
+        let rule_files = self.match_rules().clone();
+        let package_art = self.match_package().and_then(|m| m.art.clone());
+        let vfs = if sharing.active.is_some() {
+            // A room load must never take the player's mounted install with it.
+            self.room_start = Some(Arc::downgrade(&net.lifetime));
+            self.vfs.clone()
+        } else {
+            self.vfs.take()
+        };
+        let Some(vfs) = vfs else {
+            return fail(self, "The install is busy.".into());
         };
         let job = Job::Start {
             vfs,
-            rule_files: self.rule_files.clone(),
-            package_art: self.active_mod().and_then(|m| m.art.clone()),
-            file: install.maps[index].0.file.into(),
+            rule_files,
+            package_art,
+            file,
             lobby,
-            offered: install.setup.countries.clone(),
+            offered: rules.countries.clone(),
             seed: b.seed,
             speech: install
                 .speech
@@ -1207,6 +1320,7 @@ impl Client {
             colour_blind: self.settings.colour_blind,
             watch: false,
         };
+        self.begun();
         self.session = None;
         self.status = "Loading the map...".into();
         self.busy = true;
@@ -1254,13 +1368,7 @@ impl Client {
             s.network = true;
             return self.net_resume();
         }
-        let info = StartInfo::new(
-            &self.build,
-            &s.play.game.world.rules().hash,
-            &s.map_id,
-            &s.play.game.replay().setup,
-            b.params,
-        );
+        let info = StartInfo::for_game(&self.build, &s.play.game, &s.map_id, b.params, b.content);
         let cfg = Config::new(net_period_ms(s.speed) as u32);
         let evidence = Evidence::new(&self.build, &info, b.you, &s.play.game);
         match Lockstep::new(cfg, info, b.you, now) {
@@ -1308,13 +1416,7 @@ impl Client {
         if net.early_lost {
             return self.net_lost("Too much of the game went on while it was being sent");
         }
-        let info = StartInfo::new(
-            &self.build,
-            &s.play.game.world.rules().hash,
-            &s.map_id,
-            &s.play.game.replay().setup,
-            b.params,
-        );
+        let info = StartInfo::for_game(&self.build, &s.play.game, &s.map_id, b.params, b.content);
         let me = b.you;
         let loaded = Transfer::from_bytes(&bytes).and_then(|t| {
             let g = t.load(&s.play.game)?;
@@ -1672,7 +1774,7 @@ impl Client {
         let local = self.map_index(&v.map.hash);
         let map_hash = || {
             local
-                .map(|i| install.map_hashes[i].clone())
+                .map(|_| v.map.hash.clone())
                 .unwrap_or_else(|| "-".into())
         };
         let host = v.you == v.host;
@@ -1681,21 +1783,19 @@ impl Client {
         let maps = room_maps(v, local.is_some());
         Some(match hit {
             // design: net (#514): no start from a host without the room's map
-            SetupHit::Start_ if host && local.is_none() => return None,
+            SetupHit::Start_ if host && (local.is_none() || host_wait_reason(v).is_some()) => {
+                return None;
+            }
             SetupHit::Start_ if host => ToRelay::Start,
             SetupHit::Start_ => ToRelay::Ready {
                 ready: !net.me().is_some_and(|m| m.ready),
                 map_hash: map_hash(),
             },
             SetupHit::Map(d) => {
-                let n = install.maps.len() as i32;
-                let j = (local.map_or(0, |i| i as i32 + d)).rem_euclid(n.max(1)) as usize;
-                let (_, entry) = install.maps.get(j)?;
-                ToRelay::Edit(Edit::Map(MapChoice {
-                    hash: install.map_hashes[j].clone(),
-                    label: entry.label.clone(),
-                    starts: entry.starts,
-                }))
+                let last_seat = v.members.iter().map(|m| m.row).max()?;
+                ToRelay::Edit(Edit::Map(
+                    net.sharing.next_map(install, local, d, last_seat)?,
+                ))
             }
             SetupHit::Kind(i, d) => {
                 let order = [SlotKind::Human, SlotKind::Ai, SlotKind::Closed];
@@ -1715,7 +1815,7 @@ impl Client {
             | SetupHit::Script(i, _)
             | SetupHit::Difficulty(i, _) => {
                 // design: net (#508): the colour and start the other rows hold, which the relay refuses, are stepped over
-                setup.apply_free(&hit, &install.setup, &maps);
+                setup.apply_free(&hit, net.sharing.rules(install), &maps);
                 let s = setup.slots[i];
                 ToRelay::Edit(Edit::Choices {
                     row: i as u8,
@@ -1731,7 +1831,7 @@ impl Client {
             | SetupHit::Toggle(_)
             | SetupHit::Fixes
             | SetupHit::Speed(_) => {
-                setup.apply(&hit, &install.setup, &maps);
+                setup.apply(&hit, net.sharing.rules(install), &maps);
                 ToRelay::Edit(Edit::Game {
                     credits: setup.credits,
                     units: setup.units,
@@ -1782,6 +1882,11 @@ impl Client {
             host,
             ..RoomFrame::default()
         };
+        if let Some(shared) = &net.sharing.active {
+            frame.title.push_str(" / ");
+            frame.title.push_str(&shared.offer.name);
+            frame.mod_ai = shared.offer.scripts.ai;
+        }
         for m in &v.members {
             let row = usize::from(m.row);
             if row < MAX_SLOTS {
@@ -1795,20 +1900,11 @@ impl Client {
                 }
             }
         }
-        let others_ready = v.members.iter().all(|m| m.id == v.host || m.ready);
-        let awaiting_guest = frame.invite
-            && v.members.len()
-                < setup
-                    .players()
-                    .filter(|(_, s)| s.kind == SlotKind::Human)
-                    .count();
+        let waiting = if host { host_wait_reason(v) } else { None };
         let me_ready = net.me().is_some_and(|m| m.ready);
         (frame.go, frame.go_enabled) = if host {
             // design: net (#514): a host whose install lacks the room's map (made host when the one before left) cannot start a game it could not load, as a guest cannot say it is ready
-            (
-                "Start game".into(),
-                others_ready && local.is_some() && !awaiting_guest,
-            )
+            ("Start game".into(), local.is_some() && waiting.is_none())
         } else if me_ready {
             ("Not ready".into(), true)
         } else {
@@ -1817,10 +1913,8 @@ impl Client {
         frame.note = net.note.clone().or_else(|| {
             if local.is_none() {
                 Some(("You do not have this room's map.".into(), true))
-            } else if awaiting_guest {
-                Some(("Invite a player for each open seat.".into(), false))
-            } else if host && !others_ready {
-                Some(("Waiting for everyone to be ready.".into(), false))
+            } else if let Some(reason) = waiting {
+                Some((reason.into(), false))
             } else if !host && !me_ready {
                 Some(("Say ready when the setup suits you.".into(), false))
             } else {
@@ -1834,7 +1928,10 @@ impl Client {
                 typing: net.typing,
             });
         }
-        let rules = self.shown_setup_rules(&install.setup);
+        let rules = net.sharing.shown(
+            self.shown_setup_rules(&install.setup),
+            self.settings.colour_blind,
+        );
         let safe = self.effective_safe();
         let (mut d, t, metrics, inline_chat) = setup.view_framed_safe(
             size,
@@ -1867,10 +1964,13 @@ impl Client {
         }
         self.update_scroll_metrics(metrics);
         if std::mem::take(&mut self.pending_typing_scroll) && self.reveal_active_typing_rect() {
-            let (Some(install), Some(_)) = (self.install.as_ref(), self.net.as_ref()) else {
+            let (Some(install), Some(net)) = (self.install.as_ref(), self.net.as_ref()) else {
                 return d;
             };
-            let rules = self.shown_setup_rules(&install.setup);
+            let rules = net.sharing.shown(
+                self.shown_setup_rules(&install.setup),
+                self.settings.colour_blind,
+            );
             let (d2, t2, m2, c2) = setup.view_framed_safe(
                 size,
                 safe,
@@ -1946,6 +2046,17 @@ impl Client {
 
     /// The multiplayer screen.
     pub(super) fn net_menu_frame(&mut self, hover: Option<Point>) -> DrawList {
+        if let Some(dialog) = self.content_dialog() {
+            let (d, t, metrics) = dialog.view(
+                self.ui_size(),
+                self.effective_safe(),
+                hover,
+                self.screen_scroll,
+            );
+            self.net_targets = t;
+            self.update_scroll_metrics(metrics);
+            return d;
+        }
         self.netform.browser_rooms = self.browser_connect.is_some();
         self.netform.rejoin = self.settings.rejoin.as_ref().map(|r| r.code.clone());
         let busy = self.net.as_ref().is_some_and(|n| n.room.is_none());

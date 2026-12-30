@@ -8,7 +8,7 @@ rules loader. No original AI files are required. Tide is a starting point for au
 It has no naval transport plan or special-ability controls.
 
 Use [gameplay Lua](lua-gameplay.md) to add abilities that can affect both sides
-of a local match. They run independently of the selected opponents.
+of a match. They run independently of the selected opponents.
 
 ## Try a change
 
@@ -33,7 +33,9 @@ command. The native client reads one UTF-8 file at launch. Restart it after edit
 All Lua seats in a local regular skirmish use that program with separate memory.
 For desktop or browser play, put the same file in a [mod package](../game/mod-packages.md)
 as `ai`. Choose **Load mod** and the first computer starts on **Lua**.
-Network games always use the bundled strategy for Lua seats. Deathmatch retains
+In [shared rooms](../multiplayer.md#play-with-a-mod) that include an opponent,
+choose **Mod Lua** for that strategy. Other rooms use the bundled strategy.
+The desktop `--lua-ai` override stays local. Deathmatch retains
 its own tactics. Maps, asset folders and replays never select or load script files.
 
 ## One decision
@@ -172,8 +174,11 @@ does not invalidate a report from a custom strategy.
 
 Engine hosts can call `Game::set_lua_program` before the first local skirmish tick,
 then supply the same `Program` to `Game::load_with_lua` and
-`Game::run_replay_with_lua`. The ordinary entry points use Tide. For network
-games the setup fingerprint includes the bundled program when a Lua seat is present.
+`Game::run_replay_with_lua`. The ordinary entry points use Tide. Ordinary network
+games include the bundled program in the setup fingerprint when a Lua seat is present.
+Shared games bind the accepted files and the active program identities.
+`Game::install_room_scripts` applies the selected programs before the first tick.
+`Game::restore_room` takes the same programs from the receiving client’s fresh game.
 
 For a mod that also includes [gameplay scripts](lua-gameplay.md#check-and-reproduce),
 the engine needs those programs too. The standalone AI command line cannot

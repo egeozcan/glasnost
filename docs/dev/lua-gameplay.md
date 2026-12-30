@@ -1,6 +1,6 @@
-# Gameplay Lua for local mods
+# Gameplay Lua for mods
 
-Give a vehicle a last stand, reward a capture, tune reinforcements or schedule a repair pulse. A gameplay program can see and change units on **all sides**, including units under shroud. It runs automatically in regular local skirmishes and Watch games. A [Lua opponent](lua-ai.md) gets its own player's view and issues orders. A [map script](lua-mapgen.md) runs during map generation. Each has a separate environment.
+Give a vehicle a last stand, reward a capture, tune reinforcements or schedule a repair pulse. A gameplay program can see and change units on **all sides**, including units under shroud. It runs automatically in regular local skirmishes, Watch games and [rooms sharing the ZIP](../multiplayer.md#play-with-a-mod). Every player can review the script notice before accepting. A [Lua opponent](lua-ai.md) gets its own player's view and issues orders. A [map script](lua-mapgen.md) runs during map generation. Each has a separate environment.
 
 ## Try it with two files
 
@@ -103,7 +103,7 @@ Only `memory` persists. Each script has its own table of up to 64 string keys wi
 
 Run [mod_tool check](../game/mod-authoring.md#run-the-checker) with a game folder to execute up to 90 ticks. A sampled script fault fails the check. The `scripts` count is separate from the `lua` opponent flag. Also play past the trigger and expiry of the ability, test several hits together and restart the match.
 
-Gameplay Lua is excluded from multiplayer, Deathmatch and the map viewer. Saves retain the ordered program identifiers, memory and fault state. Replays identify the inputs and rerun the match. Neither carries executable code. Keep the same build, resolved rules, map, exact script sources, order, options and any AI strategy. The engine APIs `Game::load_with_scripts` and `Game::run_replay_with_scripts` require those programs from an explicit local selection. The headless replay and `path-report` commands cannot load a gameplay ZIP and reject these recordings. The `--lua-ai` option supplies only an opponent.
+Unshared rooms, Deathmatch and the map viewer exclude gameplay Lua. In shared rooms, the start handshake binds the ZIP and the ordered program identities. A reconnect uses the same accepted programs and restores the snapshot’s memory and faults. Saves retain the ordered program identifiers, memory and fault state. Replays identify the inputs and rerun the match. Neither carries executable code. Keep the same build, resolved rules, map, exact script sources, order, options and any AI strategy. For local skirmishes, the engine APIs `Game::load_with_scripts` and `Game::run_replay_with_scripts` require those programs from an explicit local selection. The headless replay and `path-report` commands cannot load a gameplay ZIP and reject these recordings. The `--lua-ai` option supplies only an opponent.
 
 ## Measure the cost
 

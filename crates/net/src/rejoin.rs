@@ -136,19 +136,22 @@ impl Transfer {
 
     /// Loads the game under the rejoining peer's own rules and tile
     /// catalogue, those of `like` (its own copy of the game at the start),
-    /// and checks its state hash against the sender's.
+    /// and checks that its tick and state hash match the sender's session.
     pub fn load(&self, like: &Game) -> Result<Game, RejoinError> {
-        let catalogue = like
-            .world
-            .catalogue
-            .clone()
-            .ok_or_else(|| RejoinError::Load("no tile catalogue".into()))?;
-        let g = Game::load(&self.save, like.world.rules_arc(), catalogue)
-            .map_err(|e| RejoinError::Load(format!("{e:?}")))?;
+        let g = crate::sim::load_snapshot(like, &self.save).map_err(RejoinError::Load)?;
         // A Lua replay binds the strategy and public map summary as well
         // as the rules. Check against the rejoining peer's own game.
         if g.replay().rules_hash != like.replay().rules_hash {
             return Err(RejoinError::Load("replay inputs differ".into()));
+        }
+        // spec: S-0201 claim 1. Count the final tick too. The game hash
+        // does not cover the session's separate frame cursor.
+        let ran = glasnost_sim::tick::ticks_run(&g.world) as u32;
+        if ran != self.catchup.ran {
+            return Err(RejoinError::Load(format!(
+                "the save ran {ran} ticks but the session ran {}",
+                self.catchup.ran
+            )));
         }
         let loaded = g.state_hash();
         if hash_from_hex(&loaded) != Some(self.hash) {
@@ -324,6 +327,105 @@ mod tests {
             .unwrap();
         transfer.save[pos] ^= 1;
         assert!(matches!(transfer.load(&make()), Err(RejoinError::Load(_))));
+    }
+
+    fn scripted_game(strategy: &str, interval: u32) -> Game {
+        use glasnost_ai::{fixture, gameplay, lua};
+        use glasnost_sim::world::AiSeat;
+
+        let mut setup = fixture::setup(5);
+        setup.skirmish.network = true;
+        setup.houses[0].ai = false;
+        setup.ai = vec![
+            AiSeat::DEFAULT,
+            AiSeat {
+                script: lua::ID,
+                ..AiSeat::DEFAULT
+            },
+        ];
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "fixture",
+            fixture::catalogue(),
+            setup,
+        )
+        .unwrap();
+        let script = gameplay::Program::compile(
+            "memory.n = (memory.n or 0) + 1",
+            &["start"],
+            Some(interval),
+            true,
+        )
+        .unwrap();
+        let ai = lua::Program::compile(strategy).unwrap();
+        g.install_room_scripts(Some(&ai), &[script]).unwrap();
+        g
+    }
+
+    #[test]
+    fn desync_report_replays_room_scripts_between_checkpoints() {
+        use crate::{Config, Params, StartInfo, desync::Evidence};
+        let mut game = scripted_game("memory.turn = (memory.turn or 0) + 1", 5);
+        let start = StartInfo::for_game("test", &game, "fixture", Params::default(), Some([1; 32]));
+        let mut evidence = Evidence::new("test", &start, 0, &game);
+        let mut session = Session::new(Config::new(30), start, 0, 0).unwrap();
+        let mut expected = Vec::new();
+        for now in 0..12 {
+            let tick = session.step(now, &mut game).unwrap();
+            evidence.after_tick(&tick, &game, 0);
+            expected.push(hash_from_hex(&game.state_hash()).unwrap());
+        }
+        let report = evidence.bundle_now(&game).unwrap();
+        assert_eq!(report.ticks.len(), expected.len());
+        assert!(report.ticks.iter().any(|t| !t.live));
+        for (tick, hash) in report.ticks.iter().zip(expected) {
+            assert_eq!(tick.hash, Some(hash), "tick {}", tick.tick);
+        }
+    }
+
+    #[test]
+    fn agreed_room_scripts_survive_rejoin_and_changed_inputs_fail_before_play() {
+        use crate::{Config, Field, Params, StartInfo};
+        let strategy = "memory.turn = (memory.turn or 0) + 1";
+        let info =
+            |g: &Game, id| StartInfo::for_game("test", g, "fixture", Params::default(), Some(id));
+        let mut game = scripted_game(strategy, 5);
+        let start = info(&game, [1; 32]);
+        for other in [
+            info(&game, [2; 32]),
+            info(&scripted_game(strategy, 6), [1; 32]),
+            info(&scripted_game("memory.turn = 0", 5), [1; 32]),
+        ] {
+            assert_eq!(start.mismatch(&other), Some(Field::Setup));
+        }
+        let mut session = Session::new(Config::new(30), start, 0, 0).unwrap();
+        for i in 0..100 {
+            session.step(i, &mut game).unwrap();
+        }
+        assert!(game.install_room_scripts(None, &[]).is_err());
+        let transfer = Transfer::of(&session, &game).unwrap();
+        for wrong in [
+            scripted_game(strategy, 6),
+            scripted_game("memory.turn = 0", 5),
+        ] {
+            assert!(transfer.load(&wrong).is_err());
+        }
+        let mut off_by_one = transfer.clone();
+        off_by_one.catchup.ran += 1;
+        assert!(matches!(
+            off_by_one.load(&scripted_game(strategy, 5)),
+            Err(RejoinError::Load(_))
+        ));
+        let mut resumed = transfer.load(&scripted_game(strategy, 5)).unwrap();
+        for _ in 0..100 {
+            game.step();
+            resumed.step();
+        }
+        assert_eq!(game.gameplay_faults().count(), 0);
+        assert_eq!(game.lua_faults().count(), 0);
+        assert_eq!(resumed.state_hash(), game.state_hash());
+        assert_eq!(resumed.save(), game.save());
     }
 
     #[test]

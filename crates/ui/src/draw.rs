@@ -264,8 +264,7 @@ impl DrawList {
             self.text_left(rect, text, rgba);
             return;
         }
-        let margin = (4 * pct + 50) / 100;
-        let avail = ((rect.w - margin - 2) * 100 / pct).max(0);
+        let (margin, avail) = scaled_left_space(rect.w, pct);
         let t = font::fit(text, avail);
         let th = (7 * pct + 50) / 100;
         let tx = rect.x + margin;
@@ -334,6 +333,16 @@ impl DrawList {
                 rgba,
                 rect,
             );
+        }
+    }
+
+    /// Use double size only when the full left-aligned text fits both margins.
+    pub(crate) fn left_text_scale(width: i32, text: &str) -> i32 {
+        let (_, available) = scaled_left_space(width, 200);
+        if font::text_width(text) <= available {
+            2
+        } else {
+            1
         }
     }
 
@@ -418,6 +427,13 @@ impl DrawList {
         }
         out
     }
+}
+
+/// Left inset in screen pixels and remaining width in unscaled font pixels.
+fn scaled_left_space(width: i32, pct: i32) -> (i32, i32) {
+    let margin = (4 * pct + 50) / 100;
+    let available = ((width - margin - 2) * 100 / pct).max(0);
+    (margin, available)
 }
 
 /// Where text centred in `rect` goes, and the text cut to fit.

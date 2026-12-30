@@ -104,6 +104,14 @@ jobs:
           node invites.mjs
           node signaling.mjs
           node browser-rooms.mjs
+          node browser-rooms.mjs --mods
+      - name: Play all three shared mods on a relay and join a native host from Chromium
+        timeout-minutes: 12
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          export GLASNOST_FREE_PACK="$PWD/target/free-pack"
+          cargo test --locked -p glasnost-app --lib net_tests::content::demos -- --ignored --nocapture --test-threads=1
       - working-directory: web-tests
         timeout-minutes: 15
         run: |

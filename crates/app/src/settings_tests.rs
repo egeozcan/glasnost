@@ -22,6 +22,7 @@ fn custom() -> Settings {
         bindings: b,
         relay: "ws://relay.example:9000/".into(),
         rejoin: Some(Rejoin {
+            content: Some([0x6a; 32]),
             relay: "ws://relay.example:9000/a b".into(),
             code: "ABCD2345".into(),
             slot: 3,
@@ -184,8 +185,11 @@ fn missing_unknown_and_wrong_fields_take_defaults() {
         ("ABCD2345", 1, "ws://r/")
     );
     assert_eq!(r.ticket[15], 0xff);
+    assert!(r.content.is_none());
     for bad in [
         format!("rejoin=ABCD2345 1 {hex}"),
+        format!("rejoin=ABCD2345 1 {hex}:abcd ws://r/"),
+        format!("rejoin=ABCD2345 1 {hex}:{} ws://r/", "é".repeat(32)),
         format!("rejoin=ABCD2345 x {hex} ws://r/"),
         format!("rejoin=ABCD2345 1 {} ws://r/", &hex[..30]),
         "rejoin=ABCD2345 1 zz112233445566778899aabbccddeeff ws://r/".into(),

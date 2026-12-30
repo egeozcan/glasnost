@@ -1,4 +1,4 @@
-//! Local skirmish mods, independent of AI players. The game calls these
+//! Local and shared skirmish mods, independent of AI players. The game calls these
 //! programs only at tick boundaries. See docs/dev/lua-gameplay.md.
 
 #[cfg(test)]
@@ -174,6 +174,11 @@ impl Scripts {
             buffer: None,
             notices: Vec::new(),
         })
+    }
+
+    /// The locally approved programs, never read from a save.
+    pub(crate) fn programs(&self) -> &[Program] {
+        &self.programs
     }
 
     /// The fixed-size digests in manifest order bind all program inputs.

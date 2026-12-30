@@ -52,6 +52,18 @@ impl Simulation for Game {
     }
 }
 
+/// Both rejoining and replaying desync evidence need the same programs
+/// that ran the original ticks. The snapshot can only supply their state.
+pub(crate) fn load_snapshot(like: &Game, bytes: &[u8]) -> Result<Game, String> {
+    let catalogue = like.world.catalogue.clone().ok_or("no tile catalogue")?;
+    if like.replay().setup.skirmish.network {
+        like.restore_room(bytes, catalogue)
+    } else {
+        Game::load(bytes, like.world.rules_arc(), catalogue)
+    }
+    .map_err(|e| format!("{e:?}"))
+}
+
 /// The bytes of a hexadecimal SHA-256 digest.
 pub fn hash_from_hex(s: &str) -> Option<Hash> {
     let b = s.as_bytes();

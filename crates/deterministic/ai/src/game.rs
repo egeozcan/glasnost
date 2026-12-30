@@ -58,7 +58,7 @@ pub struct Game {
     seats: Vec<Seat>,
     /// The setup and the person's orders.
     replay: Replay,
-    /// Only for a locally supplied gameplay mod. Kept apart from AI seats.
+    /// Only for a selected gameplay mod. Kept apart from AI seats.
     gameplay: Option<Box<Scripts>>,
 }
 
@@ -216,7 +216,7 @@ impl Game {
         expected.filter(relevant).eq(saved.filter(relevant))
     }
 
-    fn check_local(&self) -> Result<(), SaveError> {
+    fn check_regular(&self, network: bool) -> Result<(), SaveError> {
         use glasnost_sim::deathmatch::Mode;
 
         // spec: S-0414 claim 1. Only a skirmish activates house testing.
@@ -224,14 +224,14 @@ impl Game {
         let setup = &self.replay.setup;
         let econ = &self.world.econ;
         if setup.sandbox
-            || setup.skirmish.network
+            || setup.skirmish.network != network
             || setup.skirmish.mode != Mode::Standard
             || !econ.end.active
-            || econ.settings.network
+            || econ.settings.network != network
             || econ.settings.mode != Mode::Standard
         {
             return Err(SaveError::Format(
-                "custom Lua requires a local regular skirmish".into(),
+                "custom Lua requires a matching regular skirmish".into(),
             ));
         }
         Ok(())
@@ -240,14 +240,40 @@ impl Game {
     /// Choose an explicitly supplied strategy for all Lua seats before
     /// the first step of a local regular skirmish. Each keeps its own memory.
     pub fn set_lua_program(&mut self, program: &Program) -> Result<(), SaveError> {
-        self.check_local()?;
+        self.check_regular(false)?;
         if tick::ticks_run(&self.world) != 0 {
             return Err(SaveError::Format(
                 "Lua strategy changed after game start".into(),
             ));
         }
+        self.apply_strategy(program);
+        self.record_lua_inputs();
+        Ok(())
+    }
+
+    fn apply_strategy(&mut self, program: &Program) {
         for lua in self.seats.iter_mut().filter_map(Seat::lua_mut) {
             lua.set_program(program);
+        }
+    }
+
+    /// Bind the explicitly accepted room programs before lockstep starts.
+    /// This separate entry point keeps local overrides out of ordinary rooms.
+    /// Neither a network snapshot nor a replay can supply executable code.
+    pub fn install_room_scripts(
+        &mut self,
+        ai: Option<&Program>,
+        programs: &[gameplay::Program],
+    ) -> Result<(), SaveError> {
+        self.check_regular(true)?;
+        if tick::ticks_run(&self.world) != 0 || self.gameplay.is_some() {
+            return Err(SaveError::Format("room scripts changed after setup".into()));
+        }
+        if !programs.is_empty() {
+            self.gameplay = Some(Box::new(Scripts::new(programs)?));
+        }
+        if let Some(program) = ai {
+            self.apply_strategy(program);
         }
         self.record_lua_inputs();
         Ok(())
@@ -267,7 +293,7 @@ impl Game {
         &mut self,
         programs: &[gameplay::Program],
     ) -> Result<(), SaveError> {
-        self.check_local()?;
+        self.check_regular(false)?;
         if tick::ticks_run(&self.world) != 0 {
             return Err(SaveError::Format(
                 "gameplay scripts changed after game start".into(),
@@ -313,7 +339,7 @@ impl Game {
     }
 
     /// Runs one tick. The AI houses think, then the simulation steps and
-    /// local gameplay scripts receive their subscribed events.
+    /// gameplay scripts receive their subscribed events.
     pub fn step(&mut self) {
         self.step_with(&mut ());
     }
@@ -760,6 +786,53 @@ impl Game {
         program: Option<&Program>,
         scripts: &[gameplay::Program],
     ) -> Result<Self, SaveError> {
+        Self::load_selected(bytes, rules, catalogue, program, scripts, false)
+    }
+
+    /// Restore a peer's snapshot against this client's verified opening game.
+    /// Recover code only from that game, even if a save names other programs.
+    pub fn restore_room(
+        &self,
+        bytes: &[u8],
+        catalogue: Arc<TileCatalogue>,
+    ) -> Result<Self, SaveError> {
+        self.check_regular(true)?;
+        let program = self.seats.iter().find_map(|seat| match seat.script() {
+            ScriptState::Lua(lua) => Some(lua.program()),
+            _ => None,
+        });
+        let scripts = self.gameplay.as_ref().map_or(&[][..], |s| s.programs());
+        let game = Self::load_selected(
+            bytes,
+            self.world.rules_arc(),
+            catalogue,
+            program,
+            scripts,
+            true,
+        )?;
+        let roster = |seat: &Seat| (seat.house(), seat.choice());
+        if game.replay.setup != self.replay.setup
+            || game.replay.map != self.replay.map
+            || game.replay.rules_hash != self.replay.rules_hash
+            || game
+                .seats
+                .iter()
+                .map(roster)
+                .ne(self.seats.iter().map(roster))
+        {
+            return Err(SaveError::Format("room snapshot inputs differ".into()));
+        }
+        Ok(game)
+    }
+
+    fn load_selected(
+        bytes: &[u8],
+        rules: Arc<SimRules>,
+        catalogue: Arc<TileCatalogue>,
+        program: Option<&Program>,
+        scripts: &[gameplay::Program],
+        network: bool,
+    ) -> Result<Self, SaveError> {
         let (s, tail): (SavedGame, _) =
             postcard::take_from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
         let gameplay = match s.version {
@@ -808,8 +881,8 @@ impl Game {
             replay: s.replay,
             gameplay,
         };
-        if program.is_some() || game.gameplay.is_some() {
-            game.check_local()?;
+        if network || program.is_some() || game.gameplay.is_some() {
+            game.check_regular(network)?;
         }
         for l in game.seats.iter_mut().filter_map(Seat::lua_mut) {
             l.restore(program, &game.world)

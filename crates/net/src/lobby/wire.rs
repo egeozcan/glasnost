@@ -20,11 +20,12 @@
 //! client can tell its path through the relay from a direct one (N7). This
 //! is our own protocol.
 
-use glasnost_ui::setup::{Problem, Setup, SlotKind};
+use glasnost_ui::setup::{Problem, Setup, SetupRules, SlotKind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::MemberId;
+use super::content::{Chunk, ContentId, Offer};
 use crate::start::{Field, Params, Slot, StartInfo};
 use crate::wire::WIRE_VERSION;
 use glasnost_sim::world::{AiSeat, GameSetup};
@@ -62,6 +63,22 @@ pub struct Offered {
     pub credits: (i32, i32),
     /// The unit-count slider's smallest and largest value.
     pub units: (i32, i32),
+    /// Imported starting credits, which can fall outside the slider.
+    pub default_credits: i32,
+    /// Imported starting unit count, also independent of the slider.
+    pub default_units: i32,
+}
+
+impl From<&SetupRules> for Offered {
+    fn from(rules: &SetupRules) -> Self {
+        Self {
+            countries: rules.countries.len().min(255) as u8,
+            credits: (rules.money_range.0, rules.money_range.1),
+            units: rules.units_range,
+            default_credits: rules.money,
+            default_units: rules.units,
+        }
+    }
 }
 
 /// A change to the room's setup.
@@ -118,6 +135,8 @@ pub enum ToRelay {
     /// Create a room and become its host, on the first person's row of
     /// `setup`.
     Create {
+        /// The room's shared content, if any.
+        offer: Option<Offer>,
         /// The person's name, as the room shows it.
         name: String,
         /// The client's build.
@@ -138,6 +157,8 @@ pub enum ToRelay {
     },
     /// Join a room on its first open person's row.
     Join {
+        /// The room's shared content, if any.
+        content: Option<ContentId>,
         /// The room code.
         code: String,
         /// The person's name.
@@ -148,6 +169,24 @@ pub enum ToRelay {
         rules_hash: String,
         /// The content hash of its copy of the room's map.
         map_hash: String,
+    },
+    /// Pull one window of content before joining or resuming a room.
+    Fetch {
+        /// Target room.
+        code: String,
+        /// Identity accepted by the guest.
+        id: ContentId,
+        /// Start of this window.
+        offset: u32,
+        /// Only a returning player can request content during play.
+        resume: Option<(u8, Ticket)>,
+    },
+    /// A piece of content requested by a particular connection.
+    Supply {
+        /// The receiver specified in the request from the hub.
+        to: MemberId,
+        /// One piece of the requested window.
+        chunk: Chunk,
     },
     /// Leave the room (before the start; after it, the slot is dropped).
     Leave,
@@ -173,6 +212,8 @@ pub enum ToRelay {
     /// relay answers [`FromRelay::Rejoined`] and has a live peer send the
     /// game.
     Rejoin {
+        /// The room's shared content, if any.
+        content: Option<ContentId>,
         /// The room code.
         code: String,
         /// The slot.
@@ -430,6 +471,8 @@ pub struct MemberView {
 /// The room as a member sees it, sent after every change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomView {
+    /// The room's shared content, if any.
+    pub content: Option<ContentId>,
     /// The room code.
     pub code: String,
     /// The member this view is for.
@@ -454,6 +497,8 @@ pub struct RoomView {
 /// What a room is, for a client deciding to join it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomInfo {
+    /// The room's shared content, if any.
+    pub offer: Option<Offer>,
     /// The room code.
     pub code: String,
     /// The room's build.
@@ -472,9 +517,11 @@ pub struct RoomInfo {
 
 /// The start of a room's game: the same values for every member but `you`.
 /// Each member builds its game setup from `setup` with its own rules and
-/// map, then its [`StartInfo`] with [`Begin::start_info`].
+/// map, then its [`StartInfo`] with [`StartInfo::for_game`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Begin {
+    /// The room's shared content, if any.
+    pub content: Option<ContentId>,
     /// The build.
     pub build: String,
     /// The rules hash.
@@ -510,24 +557,65 @@ impl Begin {
         s
     }
 
+    /// Check a start against the last setup this player saw in the room.
+    /// The lobby identifies a person by row, the game by slot. Random
+    /// colours must be resolved before comparing the two (S-0009 claim 19).
+    pub fn check_room(&self, room: &RoomView) -> Result<(), Field> {
+        if self.map != room.map {
+            return Err(Field::MapHash);
+        }
+        let mut setup = room.setup.clone();
+        setup.resolve_colours(self.seed);
+        if self.setup != setup {
+            return Err(Field::Setup);
+        }
+        let order = setup.house_order();
+        if order
+            .iter()
+            .copied()
+            .ne(self.rows.iter().copied().map(usize::from))
+        {
+            return Err(Field::Slots);
+        }
+        let me = room
+            .members
+            .iter()
+            .find(|m| m.id == room.you)
+            .ok_or(Field::Slot)?;
+        if self.rows.get(usize::from(self.you)) != Some(&me.row) {
+            return Err(Field::Slot);
+        }
+        Ok(())
+    }
+
+    /// Check the seed and player assignments used to load a game against
+    /// the room's, including for a shared start or a reconnect.
+    pub fn check_setup(&self, game: &GameSetup) -> Result<(), Field> {
+        if crate::start::slots_of(game) != self.slots {
+            return Err(Field::Slots);
+        }
+        if game.seed != self.seed {
+            return Err(Field::Seed);
+        }
+        Ok(())
+    }
+
     /// The start values of the lockstep session for `game`, the game setup
     /// the member built from [`Begin::setup`]. A setup whose slot table or
-    /// seed is not the room's is refused on that field.
+    /// seed is not the room's is refused on that field. Shared content
+    /// requires the loaded programs and rules in [`StartInfo::for_game`].
     pub fn start_info(&self, game: &GameSetup) -> Result<StartInfo, Field> {
-        let info = StartInfo::new(
+        if self.content.is_some() {
+            return Err(Field::Content);
+        }
+        self.check_setup(game)?;
+        Ok(StartInfo::new(
             &self.build,
             &self.rules_hash,
             &self.map.hash,
             game,
             self.params,
-        );
-        if info.slots != self.slots {
-            return Err(Field::Slots);
-        }
-        if info.seed != self.seed {
-            return Err(Field::Seed);
-        }
-        Ok(info)
+        ))
     }
 }
 
@@ -539,6 +627,22 @@ pub enum FromRelay {
     Room(RoomView),
     /// The answer to [`ToRelay::Peek`].
     Info(RoomInfo),
+    /// Serve one bounded window of the agreed content.
+    Requested {
+        /// Target connection, opaque to the serving client.
+        to: MemberId,
+        /// The agreed identity.
+        id: ContentId,
+        /// Start of the requested window.
+        offset: u32,
+    },
+    /// Release a queued window when its receiver goes away.
+    CancelSupply {
+        /// The connection named in the earlier request.
+        to: MemberId,
+    },
+    /// An ordered piece of a requested window.
+    Content(Chunk),
     /// A request was refused.
     Refused(Refusal),
     /// The game begins (to every member).

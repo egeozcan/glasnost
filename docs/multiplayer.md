@@ -2,6 +2,22 @@
 
 Every player runs the full simulation from the same start values. The clients exchange orders and periodically compare state hashes. A mismatch is a *desync* and each player writes a report. Use the same build, rules and map on every machine. The lobby checks them before play.
 
+## Play with a mod
+
+Only the host needs to pick a [mod ZIP](game/mod-packages.md). Everyone needs the same game build and compatible base data. The [three demo mods](game/mod-packages.md) use the Free Pack.
+
+1. Choose **Load mod**, check the active name, then **Multiplayer → Host in browser** or **Host on relay** (**Host a room** on desktop). Choose **Share mod and host**. The first packaged map is selected when available. One guest seat opens automatically.
+2. Invite the other players as usual. Each guest sees the name, download size, any extra generated map and which Lua programs the ZIP declares. Choose **Download and join** once to use those files in this room. Gameplay Lua can inspect and change units on all sides. Only accept files from people you trust.
+3. Use the map arrows to move between the shared layouts and installed maps. Everyone must already have an installed map you choose. To use the package opponent, set a computer row to **Mod Lua**. Gameplay scripts run automatically with any opponent. The guests choose **Ready**, then the host chooses **Start game**.
+
+**Generated layouts.** Before hosting, use **Skirmish → Choose map → Generate map → Use map**, then go back. Choose **Share ZIP and map** to start with that layout, or **Share ZIP only** to keep it private. Without a mod, **Share map and host** shares just the finished map. The guests play the same bytes without running a generator. A generator included in a ZIP travels with the ZIP.
+
+**What leaves your device.** Share only files you can distribute. Guests can receive the entire ZIP including unreferenced files, even before they take a seat. Keep private files and game assets out of the archive and share invitations and codes privately. Your game folder, loose rules or Lua overrides and unfinished map drafts stay on your machine. Browser rooms send files over WebRTC. A relay forwards the bytes without keeping a copy. Other players in that room can serve the files after a host change or for a reconnect.
+
+**Keeping content private.** Choose **Host without sharing** to play with the usual installed maps, matching local rules and bundled Lua opponent. Package gameplay scripts are off. With no mod or accepted layout selected, hosting works as usual.
+
+**If a download fails.** Declining, cancelling, losing the connection or leaving keeps your previous selection. A seat is taken only after verification, so it can fill up meanwhile. Ask the host for an open seat and a new invite if needed. The ZIP limit is 64 MiB with a separate 4 MiB limit for the finished layout. Use a smaller ZIP on slow connections, especially if you may need to reconnect.
+
 ## Browser rooms
 
 Two or more players can play straight from [the hosted game](https://egeozcan.github.io/glasnost/play/). The host tab manages the lobby and forwards orders between guests. No one needs to run a separate server or open a port.
@@ -26,7 +42,7 @@ If both players have the same [signaling service](../signaling/README.md) config
 
 ## Relay rooms
 
-A **relay** (`glasnost-relay`) manages rooms and forwards messages for desktop and browser clients. It never runs the game or reads game files. Optional direct WebRTC links can deliver orders sooner. The relay continues to carry every message if a direct link fails.
+A **relay** (`glasnost-relay`) manages rooms and forwards messages for desktop and browser clients. It forwards any shared files and needs no install. Use a relay built with the same protocol as the players (version 15 for shared mods). Optional direct WebRTC links can deliver orders sooner. The relay continues to carry every message if a direct link fails.
 
 What you need:
 
@@ -79,7 +95,7 @@ Skip this section for a game on one LAN: use the relay machine's LAN address.
 3. **Give players the address.** `ws://YOUR.HOST.NAME:8787/` (the trailing slash matters little, but use it). A name that follows your home IP (dynamic DNS) is easier than a number that changes.
 4. **Try it from outside** before the game: from a machine on another network, `curl -i http://YOUR.HOST.NAME:8787/` should end at once with `curl: (52) Empty reply from server`. The relay accepts the connection and closes it, because a plain HTTP request is not a WebSocket; that proves the port is open. "Connection refused" or a hang means it is not reachable.
 
-Plain `ws://` over the internet means the room code, the names and the chat can be read by anyone on the path. Nothing secret is sent (the game files and rules never cross the network), but do not treat a room as private.
+Use a trusted relay with `wss://` over the internet. Plain WebSocket traffic exposes room codes, rejoin tickets, names, chat and shared files to anyone on the path. The relay itself can read the forwarded data.
 
 ### Browser players: wss:// through a reverse proxy
 
@@ -198,10 +214,12 @@ or the built binary `target/release/glasnost`. `DIR` is the player's own install
 If a player's connection fails (or the client is closed or killed), everyone else sees "NAME left the game; they have 60 seconds to reconnect." and the game goes on without them; their house stands idle.
 
 - **The grace period is game time**: 60 seconds of play at the room's speed by default, set with the relay's `--grace`. It is counted in ticks at the speed the game started at, the same whatever the machines' speed, and a later speed change does not change it.
-- **The dropped player** returns to the Multiplayer screen with "Reconnect within about N seconds to play on, or your house surrenders." A button **Reconnect to game CODE** is shown under **Host** and **Join**. It is also shown after restarting the client (the game's room, slot and a private ticket are kept in the settings file while a game runs), as long as the relay field is not empty and the relay is still the same one. Click it.
-- While it works the banner reads "Loading the game...", "Waiting for the game...", "Receiving the game (k of n parts)...", "Catching up with the game (tick N)...", then "You are back in the game." The other players see "NAME is reconnecting; sending them the game." (the lowest-numbered live player sends the game, a few MB) and then "NAME reconnected." Expect it to take roughly 5 to 15 seconds on a good link; the loopback runs took about 4 seconds.
+- **The dropped player** can choose **Reconnect to game CODE** on the Multiplayer screen, even after restarting the client. The game saves the relay address, room, slot and private ticket while the match runs. Reconnect uses that saved address even if the Relay field is empty or has changed.
+- In a shared room, the settings also keep the accepted files’ fingerprint. The game can reuse the files in memory after a drop. After a restart it downloads the very same content from a live player before receiving the match snapshot. This takes time out of the usual grace period. Settings contain no ZIP, layout or script source. If the rules differ or the mod cannot find a unit from the original game folder, keep the client open, restore that folder and choose **Reconnect** again. The client can reuse the verified ZIP while the ticket is valid.
+- Players restarting at the same time may share one player's upload. Three fresh downloads of a 64 MiB mod from one player can take longer than the default grace period, even on a fast connection. For large modded matches, the relay operator can allow more time by setting `--grace` before hosting.
+- While it works the banner reads "Loading the game...", "Waiting for the game...", "Receiving the game (k of n parts)...", "Catching up with the game (tick N)...", then "You are back in the game." The other players see "NAME is reconnecting; sending them the game." (the lowest-numbered live player sends the game, a few MB) and then "NAME reconnected." Allow roughly 5 to 15 seconds for the match snapshot and catch-up on a good link, plus time to download any missing room files.
 - **Past the grace period** the house surrenders on every machine on the same tick ("NAME did not come back in time: their house surrendered."), and a rejoin is refused ("too late to rejoin..."). The client then forgets the game.
-- Only one player can be rejoining at a time; a second one retries after a moment.
+- The relay readmits one player at a time. If another player is rejoining, wait a moment and choose **Reconnect** again. Keep the game open so it can reuse any room files it already verified.
 - If the relay itself restarts, the game is gone and cannot be rejoined.
 
 ## 6. Reports: desyncs

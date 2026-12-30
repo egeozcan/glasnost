@@ -639,6 +639,7 @@ fn play(plan: &Plan) -> Played {
             net.lobby(
                 conn,
                 &ToRelay::Rejoin {
+                    content: None,
                     code: code.clone(),
                     slot: plan.victim,
                     ticket: b.ticket,
@@ -1008,6 +1009,7 @@ fn past_the_grace_period_the_house_surrenders_on_every_peer_on_one_tick() {
     net.lobby(
         conn,
         &ToRelay::Rejoin {
+            content: None,
             code: played.code.clone(),
             slot: victim,
             ticket: b.ticket,
@@ -1120,6 +1122,7 @@ fn begun_with(persons: usize, limits: Limits) -> (Net, String, Vec<(ConnId, Begi
 
 fn rejoin_msg(code: &str, slot: u8, ticket: [u8; 16], build: &str) -> ToRelay {
     ToRelay::Rejoin {
+        content: None,
         code: code.into(),
         slot,
         ticket,

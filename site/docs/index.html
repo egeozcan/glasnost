@@ -367,7 +367,7 @@ cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack</
           <ol>
             <li>Wait for the game to load, choose <strong>Load mod</strong> and pick the ZIP. Check the <strong>Active mod</strong> name and content list.</li>
             <li>Open <strong>Skirmish</strong>. Keep the first computer on <strong>Lua</strong> for the mod opponent. Choose <strong>Start game</strong>.</li>
-            <li>Return to the menu and choose <strong>Remove mod</strong> to restore the original game. The mod stays local. Network rooms use installed maps and the bundled Lua opponent.</li>
+            <li>Return to the menu and choose <strong>Remove mod</strong> to restore the original game. To play with friends, see <a href="#shared-mods">Share a mod</a>.</li>
           </ol>
           <p>Start with a <a href="../mods/#make">four-file edit</a> or use the <a href="../mods/#agents">agent workflow and command-line checks</a>.</p>
         </section>
@@ -568,6 +568,16 @@ cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack</
             All players need the same build, rules and map. Each player runs the simulation locally.
             The clients exchange orders and compare state hashes as the game runs.
           </p>
+          <h3 id="shared-mods">Share a mod</h3>
+          <p>Only the host needs to choose <strong>Load mod</strong>. In <strong>Multiplayer</strong>, host a browser or relay room and choose <strong>Share mod and host</strong>.
+            Everyone needs the same build and compatible game data. Guests see the name, size and Lua notice. Choose <strong>Download and join</strong> to use the files in this room.
+            Cancel or leave to keep playing with your own selection.</p>
+          <p>Use the map arrows to pick a packaged or installed map. For a generated layout, choose <strong>Skirmish → Choose map → Generate map → Use map</strong> before hosting.
+            Go back and choose <strong>Share ZIP and map</strong>, or <strong>Share map and host</strong> if you have no mod.
+            Use <strong>Mod Lua</strong> on a computer row for the package opponent. Gameplay scripts run automatically for all sides.</p>
+          <p>Trust the host before accepting. A shared ZIP can be up to 64 MiB. It travels in full, including extra files, over WebRTC or through the relay.
+            Players can send the same files to others in the room. Share only files you can distribute.
+            <strong>Host without sharing</strong> uses installed maps, matching local rules and the built-in Lua opponent. Your game folder stays on your device.</p>
           <h3>Host in your browser</h3>
           <p>For a quick invite, choose <strong>Multiplayer → Host in browser → Create room code</strong>
             when available. Send the eight characters privately to one guest. They have three minutes to choose
@@ -650,7 +660,7 @@ target/release/glasnost-relay --listen 0.0.0.0:8787</code></pre>
 
           <h3>3. Connect, Host &amp; Reconnect</h3>
           <ul>
-            <li><strong>Build &amp; rules match:</strong> Every player must run the same clean commit build ID (shown at the bottom of the Multiplayer screen) and the same game data, map and custom rules files.</li>
+            <li><strong>Build &amp; rules match:</strong> Every player must run the same clean commit build ID (shown at the bottom of the Multiplayer screen) and compatible game data. The room checks rule inputs and the map. A shared ZIP supplies the mod files to each guest.</li>
             <li><strong>Browser URL params:</strong> Pass <code>?relay=wss://relay.example.org/</code> on the <a href="../play/">play page</a> (plus optional <code>&amp;ice=stun:HOST:3478</code> for NAT traversal or <code>&amp;direct=off</code> to stay relay-only).</li>
             <li><strong>Native CLI flags:</strong> Pass <code>--relay wss://relay.example.org/</code> (or type it into the Multiplayer screen’s Relay field).</li>
             <li><strong>Hosting:</strong> Click <strong>Multiplayer → Host</strong>, share the 8-character room code, select a map, set human slots to <strong>Open</strong>, and wait for guests to click <strong>Ready</strong>.</li>

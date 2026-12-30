@@ -266,6 +266,14 @@ pub struct FrameImages {
     pub changed: Vec<(u32, u32, u32, Vec<u8>)>,
 }
 
+/// Remember the control the player actually saw. A wheel step or a
+/// relayout can put a different sharing choice at the same pixel.
+#[derive(Clone, Copy)]
+struct PressOrigin {
+    at: Point,
+    sharing: Option<NetHit>,
+}
+
 /// A touch belongs to the build entry under the finger when it went down.
 /// Only an active entry arms a long press. Idle icons stay ordinary taps.
 #[derive(Clone, Copy, Debug)]
@@ -416,7 +424,7 @@ pub struct Client {
     tick_wait: Option<i64>,
     unsync: Rng,
     pointer: Option<Point>,
-    press: Option<(Button, Point)>,
+    press: Option<(Button, PressOrigin)>,
     held: [bool; 4],
     /// The main menu's targets of the last frame.
     pub menu_targets: Targets<MenuHit>,
@@ -475,6 +483,12 @@ pub struct Client {
     settings_from_game: bool,
     store: Option<Box<dyn Store>>,
     net: Option<net::Net>,
+    /// Pending explicit decision to share the selected ZIP or generated map.
+    share_host: Option<net::Intent>,
+    /// One verified snapshot retained only for an interrupted relay game.
+    rejoin_content: Option<Arc<net::Shared>>,
+    /// The connection whose private map load may finish later.
+    room_start: Option<std::sync::Weak<()>>,
     net_status: (String, bool),
     /// The map of a network game is loading: its start is dropped if the
     /// game's link went meanwhile (M9 N5).
@@ -548,7 +562,7 @@ pub struct Client {
     /// The floating keyboard controls of the last frame.
     keyboard: Option<KeyboardBar>,
     /// Origin of the first contact, including direct radar and box drags.
-    touch_start: Option<(u64, Point)>,
+    touch_start: Option<(u64, PressOrigin)>,
     /// Whether desktop keyboard controls are expanded on compact Settings.
     pub(super) settings_show_keys: bool,
     /// Vertical scroll offset (logical pixels) for compact scrollable menus.
@@ -643,6 +657,9 @@ impl Client {
             settings_from_game: false,
             store: None,
             net: None,
+            share_host: None,
+            rejoin_content: None,
+            room_start: None,
             net_status: (String::new(), false),
             net_loading: false,
             lua_ai: None,
@@ -719,11 +736,11 @@ impl Client {
         self.typing()
     }
 
-    /// A blurred game still receives some captured and delayed events.
+    /// A blurred window still receives some captured and delayed events.
     /// Keep processing genuine pointer positions and key releases.
     pub(super) fn game_input_blocked(&self) -> bool {
         // spec: S-0201 claims 9 and 16.
-        !self.focused && self.shell.screen == Screen::Game
+        !self.focused && (self.shell.screen == Screen::Game || self.sharing_dialog_open())
     }
 
     /// Text delivered by the window's keyboard event.
@@ -969,8 +986,10 @@ impl Client {
                 || next.as_ref().is_some_and(|k| k.button(p).is_some())
         };
         if self.keyboard != next
-            && (self.press.is_some_and(|(_, p)| covered(p))
-                || self.touch_start.is_some_and(|(_, p)| covered(p)))
+            && (self.press.is_some_and(|(_, origin)| covered(origin.at))
+                || self
+                    .touch_start
+                    .is_some_and(|(_, origin)| covered(origin.at)))
         {
             self.cancel_game_gesture();
         }
@@ -1162,16 +1181,34 @@ impl Client {
         self.begin_job(Job::Mount(files));
     }
 
+    /// A shared start only borrowed the local install. Finish its loading
+    /// notice even if the original connection disappeared during the job.
+    fn finish_room_start(&mut self) -> Option<std::sync::Weak<()>> {
+        let room = self.room_start.take()?;
+        if let Some(i) = &self.install {
+            self.status = packages::ready(i, self.active_mod());
+        }
+        Some(room)
+    }
+
     /// An unwinding loader lost its in-flight mount. Never reuse its
     /// menu entries with another file system. A new mount can retry.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn loader_failed(&mut self) {
-        self.busy = false;
+        let was_busy = std::mem::take(&mut self.busy);
+        if self.preparing_content() || self.finish_room_start().is_some() {
+            self.net_loading = false;
+            return self.content_error(
+                "The room loader failed. Your local selection is unchanged.".into(),
+            );
+        }
         if self.mod_ticket.take().is_some() {
             self.status = "Mod change failed. The previous game is still available.".into();
             return;
         }
-        if self.generation_failed() {
+        // The worker can also finish after the player cancelled a room
+        // download. A discarded private job cannot invalidate a mount.
+        if self.generation_failed() || !was_busy {
             return;
         }
         self.mount_failed = true;
@@ -1210,6 +1247,14 @@ impl Client {
         }
         match d {
             Done::Mod {
+                ticket,
+                package,
+                menu,
+                ..
+            } if self.preparing_content() => {
+                self.prepared_content(ticket, package, menu);
+            }
+            Done::Mod {
                 vfs, package, menu, ..
             } => match menu {
                 Ok(i) => self.installed(vfs, *i, package),
@@ -1247,13 +1292,23 @@ impl Client {
                 self.status = e;
             }
             Done::Started(vfs, r, voices) => {
-                self.vfs = Some(vfs);
                 let net_start = std::mem::take(&mut self.net_loading);
+                let shared = self.finish_room_start();
+                if let Some(lifetime) = &shared {
+                    if lifetime.upgrade().is_none() {
+                        return;
+                    }
+                } else {
+                    self.vfs = Some(vfs);
+                }
                 match *r {
                     // The network game's link went while its map loaded
                     // (the multiplayer screen says so): no game.
                     Ok(_) if net_start && self.net.is_none() => {}
                     Ok(mut s) => {
+                        if net_start && let Err(why) = self.prepare_room_game(&mut s) {
+                            return self.content_error(why);
+                        }
                         if !net_start && let Err(e) = self.install_local_scripts(&mut s) {
                             self.status = e.to_string();
                             self.shell.start_failed();
@@ -1263,11 +1318,16 @@ impl Client {
                         if s.strings.is_none() {
                             s.set_strings(self.install.as_ref().and_then(|i| i.strings.clone()));
                         }
-                        if self.rule_files.is_empty() && self.active_mod().is_none() {
+                        if shared.is_none()
+                            && self.rule_files.is_empty()
+                            && self.active_mod().is_none()
+                        {
                             for p in &s.problems {
                                 log::info!("game load: {p}");
                             }
-                        } else if let Some(i) = &self.install {
+                        } else if shared.is_none()
+                            && let Some(i) = &self.install
+                        {
                             self.status = packages::ready(i, self.active_mod());
                         }
                         // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
@@ -1283,6 +1343,10 @@ impl Client {
                         self.captions.clear();
                         // A fresh atlas per game: the icons of the last one go.
                         self.painter = Painter::with_side(self.atlas_side);
+                        s.art_mod = self
+                            .match_package()
+                            .filter(|m| m.art.is_some())
+                            .map(|m| m.name().to_owned());
                         s.register_art(&mut self.painter);
                         // spec: S-0202 claim 8 (the unsynchronised stream takes the game's seed)
                         self.unsync = Rng::new(s.play.game.replay().setup.seed);
@@ -1302,13 +1366,18 @@ impl Client {
                         }
                     }
                     Err(e) => {
-                        let e = if self.active_mod().is_some() {
+                        let e = if shared.is_some() || self.active_mod().is_some() {
                             mod_package::diagnostic(&e)
                         } else {
                             e
                         };
-                        self.status = e.clone();
-                        if self.rule_files.is_empty() && self.active_mod().is_none() {
+                        if shared.is_none() {
+                            self.status = e.clone();
+                        }
+                        if shared.is_none()
+                            && self.rule_files.is_empty()
+                            && self.active_mod().is_none()
+                        {
                             log::warn!("the game did not start: {e}");
                         }
                         // design: net (#512): a network game's load stays on the multiplayer screen also when its link went while the map loaded; the setup screen may have no skirmish to show
@@ -1351,6 +1420,7 @@ impl Client {
             s.loaded
                 .rule_sounds
                 .as_deref()
+                .or_else(|| self.net.as_ref().and_then(net::Net::room_sound_names))
                 .unwrap_or(&install.names)
                 .clone(),
         );
@@ -1370,8 +1440,8 @@ impl Client {
         // spec: S-0703 claim 11 (the map theme names the first track)
         audio.set_theme(s.loaded.theme.clone());
         audio.start(w, s.play.local);
-        if let Some(m) = audio.music() {
-            install::music_warnings(&self.rule_files, m.warnings());
+        if let Some(m) = self.audio.as_ref().and_then(|a| a.music()) {
+            install::music_warnings(self.match_rules(), m.warnings());
         }
         self.apply_settings();
     }
@@ -1883,6 +1953,7 @@ impl Client {
             touches.event(contact_phase, id, p, now_ms, touch::Region::Other, 1);
             touches.discard_gesture();
         };
+        let mut lifted = None;
         if phase == touch::Phase::Start {
             self.gesture();
             self.touch_seen = true;
@@ -1906,12 +1977,12 @@ impl Client {
                 self.cancel_game_gesture();
             } else if self
                 .touch_start
-                .is_some_and(|(_, at)| self.keyboard_button(at).is_some())
+                .is_some_and(|(_, origin)| self.keyboard_button(origin.at).is_some())
             {
                 self.touches.discard_gesture();
             }
             if first {
-                self.touch_start = Some((id, p));
+                self.touch_start = Some((id, self.press_origin(p)));
             }
             if on_key {
                 self.touches
@@ -1921,11 +1992,12 @@ impl Client {
                 }
                 return;
             }
-        } else if let Some((owner, at)) = self.touch_start {
+        } else if let Some((owner, origin)) = self.touch_start {
             if id == owner && contact_phase == touch::Phase::End {
+                lifted = Some(origin);
                 self.touch_start = None;
             }
-            if let Some(button) = self.keyboard_button(at) {
+            if let Some(button) = self.keyboard_button(origin.at) {
                 if id == owner && self.keyboard_button(p) != Some(button) {
                     self.touches.discard_gesture();
                 }
@@ -2195,6 +2267,14 @@ impl Client {
                     self.pointer_left();
                     return;
                 }
+                // Ordinary taps click the starting pixel. For the sharing
+                // dialog use the real contact and lift, just like a mouse.
+                if self.sharing_dialog_open() {
+                    self.press = lifted.map(|origin| (b, origin));
+                    self.pointer_up(b, p, mods);
+                    self.pointer_left();
+                    return;
+                }
                 self.pointer_moved(at);
                 self.pointer_down(b, at);
                 self.pointer_up(b, at, mods);
@@ -2223,6 +2303,19 @@ impl Client {
         Some((s.centre(), s.play.selection.len()))
     }
 
+    fn sharing_dialog_open(&self) -> bool {
+        self.shell.screen == Screen::Multiplayer && self.sharing_stage().is_some()
+    }
+
+    fn press_origin(&self, at: Point) -> PressOrigin {
+        let sharing = if self.sharing_dialog_open() {
+            self.net_targets.hit(self.ui_scale().to_ui(at))
+        } else {
+            None
+        };
+        PressOrigin { at, sharing }
+    }
+
     /// A button went down at screen pixel `p`, limited to the window (a
     /// press of another button while one is held may come with the pointer
     /// outside it).
@@ -2233,7 +2326,7 @@ impl Client {
         self.gesture();
         let p = super::band::limited(p, self.size);
         self.pointer = Some(p);
-        self.press = Some((b, p));
+        self.press = Some((b, self.press_origin(p)));
         // The pointer takes over from the keyboard: the focus marks go.
         self.menu_focus.shown = false;
         self.setup_focus.shown = false;
@@ -2266,7 +2359,8 @@ impl Client {
         // The screens outside the game are laid out in the interface's
         // logical pixels.
         let q = self.ui_scale().to_ui(at);
-        let from = pressed.and_then(|(b, start)| self.keyboard_button(start).map(|key| (b, key)));
+        let from =
+            pressed.and_then(|(b, start)| self.keyboard_button(start.at).map(|key| (b, key)));
         let to = self.keyboard_button(at);
         if from.is_some() || to.is_some() {
             if let Some(s) = self.session.as_mut() {
@@ -2330,6 +2424,11 @@ impl Client {
             }
             Screen::Multiplayer => {
                 if let Some(hit) = self.net_targets.hit(q) {
+                    if self.sharing_dialog_open()
+                        && !matches!(pressed, Some((Button::Left, origin)) if origin.sharing == Some(hit))
+                    {
+                        return;
+                    }
                     self.net_focus.at = Some(hit);
                     self.net_menu(hit);
                 } else {
@@ -2386,10 +2485,10 @@ impl Client {
     /// Check for art fallbacks on return, after the last live draw.
     fn close_session(&mut self) {
         if let Some(s) = self.session.take()
-            && self.active_mod().is_some_and(|m| m.art.is_some())
+            && let Some(name) = &s.art_mod
             && let Some(warning) = s.art_warning()
         {
-            self.status = mod_package::diagnostic(warning);
+            self.status = mod_package::diagnostic(&format!("{name}: {warning}"));
         }
         self.captions.clear();
     }
@@ -2475,8 +2574,14 @@ impl Client {
 
     /// A key went down or up.
     pub fn key(&mut self, k: Key, down: bool) {
+        self.key_event(k, down, false);
+    }
+
+    /// A window can replay held keys as fresh presses when it regains
+    /// focus. They must never select or confirm a sharing choice.
+    pub(super) fn key_event(&mut self, k: Key, down: bool, synthetic: bool) {
         if down {
-            if self.game_input_blocked() {
+            if self.game_input_blocked() || (synthetic && self.sharing_dialog_open()) {
                 return;
             }
             self.gesture();
@@ -2737,28 +2842,33 @@ impl Client {
                     n.typing = false;
                 }
                 let hit = self.setup_focus.nav(&self.setup_targets, nav);
-                self.scroll_focus_into_view(
-                    self.setup_focus
-                        .target(&self.setup_targets)
-                        .and_then(|h| self.setup_targets.rect_of(&h)),
-                );
+                self.scroll_focus_into_view(self.setup_focus.rect(&self.setup_targets));
                 if let Some(hit) = hit {
                     self.room_press(hit);
                 }
             }
             Screen::Multiplayer => {
+                // A pointer press hides the mark. The next keyboard action
+                // should reveal a choice before it can activate one.
+                let sharing = self.sharing_dialog_open();
+                if sharing && !self.net_focus.shown {
+                    self.net_focus.at = None;
+                }
                 let hit = self.net_focus.nav(&self.net_targets, nav);
                 // A text field takes the typing while it has the focus.
                 self.netform.focus = match self.net_focus.target(&self.net_targets) {
                     Some(NetHit::Field(f)) => Some(f),
                     _ => None,
                 };
-                self.scroll_focus_into_view(
-                    self.net_focus
-                        .target(&self.net_targets)
-                        .and_then(|h| self.net_targets.rect_of(&h)),
-                );
-                if let Some(hit) = hit {
+                // Pointer targets are clipped to the viewport. The keyboard
+                // needs the full rectangle, even for an offscreen control.
+                let rect = self.net_focus.rect(&self.net_targets);
+                self.scroll_focus_into_view(rect);
+                // A manual scroll can hide the focused label. In that case
+                // reveal it first, then wait for a fresh activation.
+                if let Some(hit) = hit
+                    && (!sharing || self.net_targets.rect_of(&hit).is_some())
+                {
                     self.net_menu(hit);
                 }
             }
@@ -2805,6 +2915,9 @@ impl Client {
             s.focused = on;
         }
         if !on {
+            if self.sharing_dialog_open() {
+                self.net_focus = Focus::new();
+            }
             self.tick_wait = None;
             self.held = [false; 4];
             self.group_held = false;
@@ -2997,12 +3110,17 @@ impl Client {
 
     fn pump_network(&mut self, now_ms: i64) {
         let screen = std::mem::discriminant(&self.shell.screen);
+        let sharing = self.sharing_stage().is_some();
         self.net_pump(now_ms);
         if screen != std::mem::discriminant(&self.shell.screen) {
             // A disconnect can replace the game or room before layout.
             // No release belongs to the new screen, even on old targets.
             self.held = [false; 4];
             self.cancel_game_gesture();
+        } else if sharing != self.sharing_stage().is_some() {
+            // Offers and transfers replace the form within Multiplayer.
+            // A press on either side must not carry across a redraw.
+            self.reset_net_controls();
         }
         self.last_net_pump = Some(now_ms);
     }
@@ -3319,10 +3437,12 @@ impl Client {
         } else {
             None
         };
+        let sharing = self.sharing_stage();
         let mut changed = self.network_view.is_none();
         let seen = self.network_view.get_or_insert_with(Default::default);
         changed |= remember(&mut seen.connecting, &n.connecting());
         changed |= remember(&mut seen.status, &self.net_status);
+        changed |= remember(&mut seen.sharing, &sharing);
         changed |= remember(&mut seen.started, &n.begin.is_some());
         if self.shell.screen == Screen::Room {
             changed |= remember(&mut seen.room, &n.room);
@@ -3790,6 +3910,7 @@ fn remember<T: Clone + Eq>(previous: &mut T, current: &T) -> bool {
 
 #[derive(Default)]
 struct NetworkView {
+    sharing: Option<glasnost_ui::netmenu::share::Stage>,
     connecting: bool,
     status: (String, bool),
     started: bool,
@@ -6681,6 +6802,7 @@ pub(super) mod idle_loop_tests {
         c.shell.screen = Screen::Room;
         let net = c.net.as_mut().unwrap();
         net.room = Some(RoomView {
+            content: None,
             code: "SYNTH".into(),
             you: 1,
             host: 1,
@@ -6690,6 +6812,8 @@ pub(super) mod idle_loop_tests {
                 countries: 2,
                 credits: (1000, 5000),
                 units: (1, 9),
+                default_credits: 2000,
+                default_units: 3,
             },
             map: MapChoice {
                 hash: "map-synthetic".into(),

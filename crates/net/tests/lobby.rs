@@ -27,6 +27,8 @@ fn offered() -> Offered {
         countries: 3,
         credits: (1000, 5000),
         units: (1, 9),
+        default_credits: 2000,
+        default_units: 3,
     }
 }
 
@@ -50,6 +52,7 @@ fn first_setup() -> Setup {
 
 fn create() -> ToRelay {
     ToRelay::Create {
+        offer: None,
         name: "Host".into(),
         build: "build-1".into(),
         rules_hash: "rules-1".into(),
@@ -61,6 +64,7 @@ fn create() -> ToRelay {
 
 fn join(name: &str) -> ToRelay {
     ToRelay::Join {
+        content: None,
         code: "CODE0000".into(),
         name: name.into(),
         build: "build-1".into(),
@@ -101,6 +105,42 @@ fn create_and_join_take_the_persons_rows_in_order() {
     assert_eq!(rows, [(0, "Host"), (1, "Bea"), (3, "Cy")]);
 }
 
+// spec: S-0412 claim 1 and Import mapping. A default is not an
+// additional slider position, nor does it extend the range between them.
+#[test]
+fn edits_cannot_reintroduce_an_inherited_default_outside_a_slider() {
+    let mut msg = create();
+    let ToRelay::Create { setup, offered, .. } = &mut msg else {
+        unreachable!()
+    };
+    offered.default_credits = 7000;
+    offered.default_units = 0;
+    setup.credits = 7000;
+    setup.units = 0;
+    let mut room = Room::create("CODE0000".into(), HOST, &msg).unwrap();
+    let edit = |credits, units| Edit::Game {
+        credits,
+        units,
+        speed: 4,
+        flags: [false; 5],
+        fixes: false,
+    };
+    assert_eq!(
+        room.edit(HOST, &edit(6000, 0)),
+        Err(Refusal::Bad(Value::Credits))
+    );
+    room.edit(HOST, &edit(7000, 1)).unwrap();
+    assert_eq!(
+        room.edit(HOST, &edit(7000, 0)),
+        Err(Refusal::Bad(Value::Units))
+    );
+    room.edit(HOST, &edit(5000, 1)).unwrap();
+    assert_eq!(
+        room.edit(HOST, &edit(7000, 1)),
+        Err(Refusal::Bad(Value::Credits))
+    );
+}
+
 #[test]
 fn a_join_with_another_build_rules_or_map_is_refused_naming_the_field() {
     let mut r = room();
@@ -108,6 +148,7 @@ fn a_join_with_another_build_rules_or_map_is_refused_naming_the_field() {
         (
             Field::Build,
             ToRelay::Join {
+                content: None,
                 code: "CODE0000".into(),
                 name: "B".into(),
                 build: "build-2".into(),
@@ -118,6 +159,7 @@ fn a_join_with_another_build_rules_or_map_is_refused_naming_the_field() {
         (
             Field::RulesHash,
             ToRelay::Join {
+                content: None,
                 code: "CODE0000".into(),
                 name: "B".into(),
                 build: "build-1".into(),
@@ -128,6 +170,7 @@ fn a_join_with_another_build_rules_or_map_is_refused_naming_the_field() {
         (
             Field::MapHash,
             ToRelay::Join {
+                content: None,
                 code: "CODE0000".into(),
                 name: "B".into(),
                 build: "build-1".into(),
@@ -533,6 +576,7 @@ fn a_create_with_a_bad_setup_is_refused() {
             "CODE0000".into(),
             HOST,
             &ToRelay::Create {
+                offer: None,
                 name: "Host".into(),
                 build: "build-1".into(),
                 rules_hash: "rules-1".into(),
@@ -573,6 +617,7 @@ fn a_create_with_a_bad_setup_is_refused() {
         "CODE0000".into(),
         HOST,
         &ToRelay::Create {
+            offer: None,
             name: "Host".into(),
             build: "build-1".into(),
             rules_hash: "rules-1".into(),
@@ -674,6 +719,16 @@ fn begin_checks_the_game_setup_built_from_it() {
         .begin_for(B)
         .unwrap();
     assert_eq!(begin.local_setup(7).map, 7);
+    let room = r.view(B);
+    assert_eq!(begin.check_room(&room), Ok(()));
+    assert_eq!(begin.check_room(&r.view(HOST)), Err(Field::Slot));
+    let mut changed = begin.clone();
+    changed.rows.swap(0, 1);
+    assert_eq!(changed.check_room(&room), Err(Field::Slots));
+    changed.setup.credits += 1;
+    assert_eq!(changed.check_room(&room), Err(Field::Setup));
+    changed.map.hash.push('x');
+    assert_eq!(changed.check_room(&room), Err(Field::MapHash));
     // A game setup whose slots differ is refused on the slot table.
     let sim = glasnost_ai::fixture::rules();
     let players: Vec<glasnost_sim::econ::setup::Player> = (0..3)
@@ -701,6 +756,15 @@ fn begin_checks_the_game_setup_built_from_it() {
     let info = begin.start_info(&g).expect("the room's slots and seed");
     assert_eq!(info.map_hash, "m4");
     assert_eq!(info.slots, begin.slots);
+    let mut shared = begin;
+    shared.content = Some([7; 32]);
+    assert_eq!(shared.start_info(&g), Err(Field::Content));
+    assert_eq!(shared.check_setup(&g), Ok(()));
+    shared.slots.swap(0, 1);
+    assert_eq!(shared.check_setup(&g), Err(Field::Slots));
+    shared.slots.swap(0, 1);
+    shared.seed ^= 1;
+    assert_eq!(shared.check_setup(&g), Err(Field::Seed));
 }
 
 #[test]

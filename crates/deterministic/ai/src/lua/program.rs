@@ -1,4 +1,5 @@
-//! Text-only compilation. No executable code crosses a save or network boundary.
+//! Text-only compilation from bundled, local or explicitly accepted ZIP sources.
+//! Saves and snapshots carry identities and state, never code.
 
 use std::sync::{Arc, LazyLock};
 
@@ -39,7 +40,7 @@ impl Program {
         })
     }
 
-    /// The script shipped with this build, also used in all network games.
+    /// The script shipped with this build, also used by ordinary network games.
     pub fn bundled() -> Self {
         // nocite: design: own AI, cache the immutable bundled program
         static PROGRAM: LazyLock<Program> =

@@ -1056,7 +1056,11 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     self.after_input();
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
                 self.viewport.record_input_source(&self.client, false);
                 self.options.sync_event_clock(&mut self.client, now_ms());
                 let down = event.state == ElementState::Pressed;
@@ -1094,7 +1098,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     _ => None,
                 };
                 if let Some(k) = key {
-                    self.client.key(k, down);
+                    self.client.key_event(k, down, is_synthetic);
                     self.after_input();
                 }
                 // The text a press types, for the network screens' fields

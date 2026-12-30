@@ -24,6 +24,7 @@
 //! protocol and the room rules are our own design (docs/development.md,
 //! *The relay and lobby (N2)*).
 
+pub mod content;
 pub mod room;
 pub mod wire;
 

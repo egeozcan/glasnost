@@ -22,6 +22,8 @@ Download a ZIP, leave it zipped and [open the browser game](https://egeozcan.git
 | [Second Wind ZIP](site/mods/Second-Wind.zip?raw=1) | Play the same duel with a one-time repair and a temporary firepower boost when a vehicle survives a hit below half health. | [Gameplay Lua ability](crates/app/examples/second_wind/) |
 | [Signal Reach ZIP](site/mods/Signal-Reach.zip?raw=1) | Start on **Mod Breakwater** with 14,500 credits and a twin-mast builder. Try **Choose map → Generate map** for **Mod Crosscurrent**. | [Base building, maps, graphics and AI](crates/app/examples/signal_reach/) |
 
+**Play a mod together.** Only the host needs the ZIP. Choose **Load mod → Multiplayer**, host a browser or relay room and choose **Share mod and host**. Guests review the name, size and Lua notice, then choose **Download and join**. The room uses the mod temporarily. Everyone still needs the same build and compatible game data. [Sharing maps, scripts and files safely](docs/multiplayer.md#play-with-a-mod).
+
 **Make your own.** [Edit your first mod](docs/game/mod-authoring.md#your-first-edit), [add a third country and army](docs/game/mod-authoring.md#add-a-third-country-and-army), [script an ability in Lua](docs/dev/lua-gameplay.md) or [build one component at a time](docs/game/mod-authoring.md#six-independent-recipes). The [package reference](docs/game/mod-packages.md) covers the manifest, limits and multiplayer.
 
 **Using a coding agent?** Give it [the agent instructions](docs/game/mods-for-agents.md) for a copyable task, cross-platform build script, [manifest schema](data/schema/mod.schema.json) and automated skirmish checks. For a quick ZIP check from the repository root with Rust installed, run

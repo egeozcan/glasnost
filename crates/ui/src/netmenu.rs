@@ -2,6 +2,8 @@
 //! name. Relay rooms also have an address and a room code. The client
 //! (`glasnost-app`) owns the connections and reports their status.
 
+pub mod share;
+
 use crate::draw::{DrawList, colour};
 use crate::font;
 use crate::geom::{self, Point, Rect, SafeArea};
@@ -33,7 +35,16 @@ pub enum NetHit {
     JoinBrowser,
     /// Rejoin the network game this client was in (M9 N5).
     Reconnect,
-    /// Back to the main menu.
+    /// Host with the selected ZIP and optionally the last accepted map.
+    Share {
+        /// Include the generated layout.
+        layout: bool,
+    },
+    /// Use the original local-rules-only room.
+    Private,
+    /// Accept the displayed offer for this room only.
+    Accept,
+    /// Back to the main menu or cancel a sharing decision.
     Back,
 }
 
