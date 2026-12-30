@@ -79,6 +79,129 @@ fn from_disk(c: &mut Client, clock: &Clock, bytes: Bytes) {
     });
 }
 
+/// Stress the host transition independently of relay latency. The extra
+/// commands are a synthetic load, not a typical player's input rate.
+#[test]
+#[ignore = "release performance probe for hosting a long journal"]
+fn prepare_a_large_saved_room_on_the_desktop_loader() {
+    use crate::game::{
+        client::{Key, access_tests::key, records::tests::settle},
+        recording::{Kind, View},
+    };
+    use glasnost_sim::world::HouseId;
+    use std::time::{Duration, Instant};
+    on_stack(|| {
+        let save = save_modded_room();
+        let (_rt, relay) = relay(179);
+        let mut c = player(&relay, "Previous", None);
+        panel(&mut c);
+        read(&mut c, save);
+        hit(&mut c, Hit::Watch);
+        key(&mut c, Key::PageDown);
+        settle(&mut c);
+        // Advance the original network simulation offline. This preserves
+        // real scripts and the exact opening without waiting out a match.
+        let s = c.session.as_mut().unwrap();
+        let g = &mut s.play.game;
+        for _ in 0..2000 {
+            for _ in 0..100 {
+                assert!(g.issue(HouseId(0), Order::Cheer));
+            }
+            g.step();
+            g.world.effects.clear();
+            s.play.capture.after_tick(g);
+        }
+        let file = MatchFile::capture(
+            g,
+            &s.play.capture,
+            c.files.active.as_ref().unwrap(),
+            Kind::Save,
+            View::clock_only(s.play.clock_units),
+            g.world.game_speed,
+        );
+        let bytes: Bytes = file.encode(true, false).unwrap().into();
+        println!(
+            "{} orders, {} ticks, {} bytes in the original save",
+            file.core.journal.orders.len(),
+            file.core.journal.ticks,
+            bytes.len()
+        );
+        drop(c);
+        let mut c = player(&relay, "Next", None);
+        panel(&mut c);
+        read(&mut c, bytes);
+        let _ = c.frame();
+        key(&mut c, Key::Tab);
+        let (mut loader, rx) = crate::game::native_jobs::tests::loader();
+        let start = Instant::now();
+        key(&mut c, Key::Enter);
+        for stage in ["restore game", "prepare shared files"] {
+            assert!(c.job.is_some());
+            let sent = Instant::now();
+            loader.dispatch(&mut c);
+            let result = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            let ready = Instant::now();
+            loader.finish(&mut c, result);
+            println!(
+                "{stage} took {:.2?} including dispatch, main thread completion {:.2?}",
+                ready - sent,
+                ready.elapsed()
+            );
+        }
+        let resume = c
+            .files
+            .host
+            .as_ref()
+            .expect("prepared room")
+            .shared
+            .offer
+            .resume
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            resume.state,
+            glasnost_net::sim::hash_from_hex(&file.core.hash).unwrap()
+        );
+        assert_eq!(resume.tick, file.core.journal.ticks as u32);
+        println!(
+            "ready to host in {:.2?}, {} saved bytes to transfer",
+            start.elapsed(),
+            resume.file.len
+        );
+    });
+}
+
+#[test]
+fn cancel_after_preparing_the_room_payload_keeps_the_file_open_for_retry() {
+    use crate::game::client::{Key, access_tests::key, run_job};
+    on_stack(|| {
+        let save = save_modded_room();
+        let (_rt, relay) = relay(178);
+        let mut c = player(&relay, "Return", None);
+        panel(&mut c);
+        read(&mut c, save);
+        let _ = c.frame();
+        key(&mut c, Key::Tab);
+        key(&mut c, Key::Enter);
+        // The first job resolves files and restores the game.
+        let opened = pollster::block_on(Box::pin(run_job(c.job.take().unwrap())));
+        c.done(opened);
+        assert!(
+            c.files.host.is_none() && c.job.is_some(),
+            "room preparation must run on the loader"
+        );
+        // Compression and manifest hashing have finished on the worker
+        // just as the player cancels. Its reply is now stale.
+        let prepared = pollster::block_on(Box::pin(run_job(c.job.take().unwrap())));
+        key(&mut c, Key::Escape);
+        c.done(prepared);
+        assert!(c.files.host.is_none() && c.session.is_none());
+        hit(&mut c, Hit::Host);
+        assert!(c.files.host.is_some());
+        assert_eq!(c.shell.screen, Screen::Multiplayer);
+    });
+}
+
 #[test]
 fn resume_after_shutdown_with_replacement_swap_recold_rejoin_and_idle_rehost() {
     on_stack(|| {
@@ -307,7 +430,15 @@ fn base_only_save_checks_peers_without_adopting_unrelated_menu_mods() {
         assert!(a.frame().0.texts().join(" ").contains("settings differ"));
         hit(&mut a, Hit::Back);
         hit(&mut a, Hit::Back);
-        from_disk(&mut a, &clock, data);
+        // Lose the snapshot while retaining the exact journal. The new
+        // loader job must also run after a successful incremental rebuild.
+        let mut without_snapshot = file.clone();
+        without_snapshot.snapshot = None;
+        from_disk(
+            &mut a,
+            &clock,
+            without_snapshot.encode(false, false).unwrap().into(),
+        );
         let mut b = player(&relay, "Bea", None);
         b.build.push_str("-different");
         press_menu(&mut b, MenuHit::Multiplayer);

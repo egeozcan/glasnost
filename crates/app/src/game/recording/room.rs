@@ -49,15 +49,18 @@ impl SavedRoom {
         }))
     }
 
-    pub fn host(mut file: MatchFile) -> Result<(Offer, Arc<Self>), String> {
+    pub async fn host(mut file: MatchFile, work: &mut Work) -> Result<(Offer, Arc<Self>), String> {
         let bytes: Bytes = file.encode(false, true)?.into();
-        let resume = Self::describe(&file, FileInfo::of(&bytes))?;
-        let offer = Offer::with_resume(
-            file.core.mods.clone(),
-            file.layout.as_ref().map(|m| FileInfo::of(m)),
-            Some(resume),
-        )
-        .ok_or("Check the original players, map and mod list before hosting.")?;
+        // Yield between encoding and the transport hashes in a browser.
+        // Work also checks for cancellation between chunks of a long file.
+        work.pause().await?;
+        let resume = Self::describe(&file, work.file_info(&bytes).await?)?;
+        let layout = match &file.layout {
+            Some(m) => Some(work.file_info(m).await?),
+            None => None,
+        };
+        let offer = Offer::with_resume(file.core.mods.clone(), layout, Some(resume))
+            .ok_or("Check the original players, map and mod list before hosting.")?;
         file.layout = None;
         file.zips.clear();
         Ok((offer, Arc::new(Self { file, bytes })))

@@ -106,11 +106,14 @@ mkdir -p target/match-probe
 export GLASNOST_FREE_PACK="$PWD/target/free-pack"
 export GLASNOST_MATCH_SCREENS="$PWD/target/match-probe"
 cargo test --locked --release -p glasnost-app --lib indexed_seeking_across -- --ignored --nocapture
+cargo test --locked --release -p glasnost-app --lib prepare_a_large_saved_room -- --ignored --nocapture
 node web-tests/records.mjs --long "$GLASNOST_MATCH_SCREENS"
 node web-tests/browser-rooms.mjs --mods --resume
 ```
 
 The native probe uses seed 193, Signal Reach and an additional defensive Lua AI. It saves after 6,000 ticks, loads in a fresh client, continues to 12,000 ticks and exports. It checks the original state before the save and at the end, compares indexed seeks with rebuilding from tick zero and reports process high-water memory on Linux. The browser test reads the native files, samples animation-frame gaps and reports WebAssembly linear memory and JavaScript heap separately. Browser timings include input dispatch and waiting for the displayed frame. File dialog latency is measured separately.
+
+The saved-room probe adds 200,000 synthetic orders to a scripted multiplayer match and checks the final state and tick in the share offer. It reports the time spent restoring and preparing the files on the desktop loader separately from processing the results on the main thread. It excludes network latency. In the browser, preparation yields between capture, encoding and checksum work. Each capture or compression pass can still take a frame or more.
 
 ### One sample run
 

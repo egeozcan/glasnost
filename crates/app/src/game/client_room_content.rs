@@ -41,11 +41,12 @@ pub(in crate::game::client) struct Shared {
 }
 
 impl Shared {
-    pub(in crate::game::client) fn host(
+    pub(in crate::game::client) async fn host(
         file: MatchFile,
         inputs: Inputs,
+        work: &mut mod_package::Work,
     ) -> Result<Arc<Self>, String> {
-        let (offer, saved) = SavedRoom::host(file)?;
+        let (offer, saved) = SavedRoom::host(file, work).await?;
         Self::new(offer, inputs.package, inputs.layout, Some(saved))
     }
 

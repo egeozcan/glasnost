@@ -203,7 +203,10 @@ impl Files {
     fn suspend_controls(&mut self) {
         // The waiting screen has its own Cancel button. A picker can also
         // take window focus, so keep the previous keyboard position aside.
-        self.return_to = Some((std::mem::take(&mut self.focus), self.scroll));
+        // A rebuild can continue directly into preparing a room.
+        if self.return_to.is_none() {
+            self.return_to = Some((std::mem::take(&mut self.focus), self.scroll));
+        }
         self.reset_controls();
     }
 
@@ -511,6 +514,17 @@ impl Client {
                         .dialog(Pick::Write(kind, tick), FileDialog::Write { name, data });
                 }
             }
+            Ok(Finished::Hosted(host)) => {
+                self.held = [false; 4];
+                self.cancel_game_gesture();
+                self.files = Files {
+                    host: Some(host),
+                    ..Files::default()
+                };
+                self.net_status = (String::new(), false);
+                self.shell.screen = Screen::Multiplayer;
+                self.reset_net_controls();
+            }
             Ok(Finished::Opened(staged)) => {
                 let ready = staged.rebuild.is_none();
                 self.files.staged = Some(staged);
@@ -663,53 +677,21 @@ impl Client {
         let Some(staged) = self.files.staged.take() else {
             return;
         };
-        let Some(clock_units) = self
-            .files
-            .review
-            .as_ref()
-            .map(|r| r.file.core.view.clock_units)
-        else {
+        if staged.opening == OpenAs::Host {
+            // Capture and encode a fresh network copy on the loader, even
+            // when an incremental rebuild just supplied the verified game.
+            self.file_job(Task::Host(staged));
             return;
-        };
+        }
         let Staged {
             mut session,
             inputs,
             voices,
             opening,
-            host_rules,
             ..
         } = *staged;
         self.held = [false; 4];
         self.cancel_game_gesture();
-        if opening == OpenAs::Host {
-            // A recovered exact save may have no usable original snapshot.
-            // Send a fresh one under the resolved inputs, never the source
-            // file with its ZIPs, annotations and private view state.
-            let snapshot = MatchFile::capture(
-                &session.play.game,
-                &session.play.capture,
-                &inputs,
-                Kind::Save,
-                View::clock_only(clock_units),
-                session.speed,
-            );
-            let shared = match super::net::Shared::host(snapshot, inputs) {
-                Ok(shared) => shared,
-                Err(why) => {
-                    self.files.fail(why);
-                    return;
-                }
-            };
-            let rules = host_rules.expect("prepared saved room");
-            self.files = Files {
-                host: Some(Box::new(Hosted { shared, rules })),
-                ..Files::default()
-            };
-            self.net_status = (String::new(), false);
-            self.shell.screen = Screen::Multiplayer;
-            self.reset_net_controls();
-            return;
-        }
         let mut file =
             Arc::unwrap_or_clone(self.files.review.take().expect("file under review").file);
         let centre = file.core.view.centre;

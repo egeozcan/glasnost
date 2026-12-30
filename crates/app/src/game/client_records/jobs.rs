@@ -7,13 +7,13 @@ use glasnost_net::lobby::MapChoice;
 use glasnost_vfs::{FileRef, Vfs};
 use std::sync::{Arc, Weak};
 
-use super::{Client, OpenAs, Review};
+use super::{Client, Hosted, OpenAs, Review};
 use crate::game::{
     RuleFiles,
-    client::load_voices,
+    client::{load_voices, net::Shared},
     install::Install,
     mod_package::{Content, ModPackage, Work},
-    recording::{Dependencies, Inputs, MatchFile, Origin, Seek},
+    recording::{Dependencies, Inputs, Kind, MatchFile, Origin, Seek, View},
     session::{CursorPaletteKeep, MapSource, Session, content_hash},
 };
 
@@ -29,6 +29,7 @@ pub(super) enum Task {
     Locate(Bytes, bool),
     Encode(Box<MatchFile>, bool),
     Open(Box<Open>),
+    Host(Box<Staged>),
 }
 
 /// A successful open is still staged until the client accepts this result.
@@ -42,6 +43,7 @@ pub(super) enum Finished {
     Located(Arc<ModPackage>, bool),
     Encoded(String, Vec<u8>),
     Opened(Box<Staged>),
+    Hosted(Box<Hosted>),
 }
 
 pub(super) struct Staged {
@@ -348,6 +350,31 @@ impl MatchJob {
                         file.core.kind.extension()
                     );
                     Finished::Encoded(name, file.encode(include, false)?)
+                }
+                Task::Host(staged) => {
+                    let Staged {
+                        session,
+                        inputs,
+                        host_rules,
+                        ..
+                    } = *staged;
+                    let rules = host_rules.ok_or("Check the saved room settings.")?;
+                    // A recovered save may no longer have its original
+                    // snapshot. Re-encode under the approved inputs without
+                    // transferring the source file or private view settings.
+                    work.pause().await?;
+                    let file = MatchFile::capture(
+                        &session.play.game,
+                        &session.play.capture,
+                        &inputs,
+                        Kind::Save,
+                        View::clock_only(session.play.clock_units),
+                        session.speed,
+                    );
+                    drop(session);
+                    work.pause().await?;
+                    let shared = Shared::host(file, inputs, &mut work).await?;
+                    Finished::Hosted(Box::new(Hosted { shared, rules }))
                 }
                 Task::Open(open) => {
                     Finished::Opened(Box::pin(open.stage(mount()?, &mut work)).await?)

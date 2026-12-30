@@ -32,8 +32,8 @@ fn finish_jobs(c: &mut Client) {
 }
 
 pub(in crate::game::client) fn settle(c: &mut Client) {
-    finish_jobs(c);
     for _ in 0..10000 {
+        finish_jobs(c);
         if !c.files.rebuilding() && c.files.viewer.as_ref().is_none_or(|v| v.seek.is_none()) {
             return;
         }
