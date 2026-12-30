@@ -75,7 +75,7 @@ The manifest carries the writer format, minimum reader, required features, core 
 
 A snapshot is a complete engine save. A checkpoint omits the growing order history and records a tick and exact order prefix length. Restoring it attaches that prefix to the single checked journal. This handles pending orders and additional orders accepted at the same tick after a load. An end-of-game tick can freeze the world clock one tick short of the count of completed steps. The score calculation runs once. Each compressed binary frame is a little-endian 32-bit plain length followed by a single zlib stream. Uncompressed frames remain readable. Mod ZIPs travel unchanged.
 
-The optional receipt v1 hashes an explicitly ordered projection of tick counts, game speed, RNG draw count, player economy, outcomes, pending orders, object identity, state, production and activity counts. The full hash covers more, including AI state. An equal receipt can only offer recovery after a representation change.
+The optional receipt v1 hashes an explicitly ordered projection of tick counts, game speed, RNG draw count, player economy, outcomes, pending orders, object identity, state, production, projectile count and the slot and tick of each gameplay script fault. The full hash covers more, including AI state. An equal receipt can only offer recovery after a representation change.
 
 | Resource | Reader limit |
 | --- | --- |

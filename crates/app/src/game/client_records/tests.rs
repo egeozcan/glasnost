@@ -677,6 +677,26 @@ fn repair_a_missing_map_and_changed_script_with_explicit_consent() {
         assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
         assert!(c.library.entries.is_empty() && c.active_mod().is_none());
 
+        // A save written after loading the script has fresh counters.
+        // An older representation must still recover from the opening,
+        // with the active game untouched until the player accepts.
+        let mut older = MatchFile::decode(temp_reference.clone()).unwrap();
+        older.core.formats = Some((1, 1));
+        older.core.hash = "0".repeat(64);
+        older.core.writer = "Earlier scripted build".into();
+        c.session.as_mut().unwrap().step();
+        let original = c.session.as_ref().unwrap().play.game.state_hash();
+        assert_ne!(original, hash);
+        panel(&mut c);
+        read(&mut c, older.encode(false, false).unwrap().into());
+        hit(&mut c, Hit::Load);
+        hit(&mut c, Hit::Continue);
+        assert!(c.files.page == Some(Page::Recovery), "{}", c.files.note);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), original);
+        screen(&mut c, "scripted-recovery");
+        hit(&mut c, Hit::Continue);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+
         // Repacking without changing any input may be used explicitly.
         let mut c = player(false);
         panel(&mut c);

@@ -54,6 +54,54 @@ fn decoded(f: &MatchFile) -> MatchFile {
 }
 
 #[test]
+fn portable_receipt_survives_a_scripted_resave() {
+    use glasnost_ai::gameplay::Program;
+    let programs = [
+        Program::compile(
+            "memory.pulses = (memory.pulses or 0) + 1",
+            &["start"],
+            Some(3),
+            false,
+        )
+        .unwrap(),
+        Program::compile("missing()", &[], Some(5), true).unwrap(),
+    ];
+    let initial = || {
+        let mut g = opening();
+        g.set_gameplay_scripts(&programs).unwrap();
+        g
+    };
+    let mut g = initial();
+    for _ in 0..7 {
+        g.step();
+    }
+    let save = decoded(&capture(&g, &capture::Ring::new(&g), Kind::Save));
+    let mut restored = save.restore(&initial()).unwrap();
+    assert_ne!(restored.gameplay_activations(), g.gameplay_activations());
+    for _ in 0..15 {
+        restored.step();
+        g.step();
+    }
+    assert_eq!(g.state_hash(), restored.state_hash());
+    let mut later = decoded(&capture(
+        &restored,
+        &capture::Ring::new(&restored),
+        Kind::Save,
+    ));
+    later.core.formats = Some((1, 1));
+    later.core.hash = "0".repeat(64);
+    let mut rebuilt = Seek::rebuild(&initial(), &later.core.journal).unwrap();
+    while !rebuilt.advance(&later.core.journal).unwrap() {}
+    assert_ne!(
+        restored.gameplay_activations(),
+        rebuilt.game.gameplay_activations()
+    );
+    assert_eq!(restored.gameplay_faults().count(), 1);
+    assert_eq!(restored.state_hash(), rebuilt.game.state_hash());
+    assert_eq!(later.core.verify(&rebuilt.game), Origin::Recovered);
+}
+
+#[test]
 fn save_restores_a_pending_order_and_replays_both_sides_of_the_boundary() {
     let mut g = opening();
     let mut ring = capture::Ring::new(&g);

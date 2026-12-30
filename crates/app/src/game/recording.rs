@@ -238,7 +238,11 @@ fn receipt_v1(g: &Game) -> [u8; 32] {
         objects,
         lines,
         w.projectiles.len(),
-        g.gameplay_activations(),
+        // Activation counts are diagnostic and restart on load. Fault
+        // positions and ticks, by contrast, are part of the saved game.
+        g.gameplay_faults()
+            .map(|(slot, tick, _)| (slot, tick))
+            .collect::<Vec<_>>(),
     );
     Sha256::digest(serde_json::to_vec(&values).expect("receipt contains only data")).into()
 }
