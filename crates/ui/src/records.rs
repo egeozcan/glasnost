@@ -33,6 +33,10 @@ pub enum Hit {
     Changes,
     /// Use or omit the changed ZIP at a recorded position.
     ToggleChanged(usize),
+    /// Choose a position for the last manually added ZIP.
+    Position,
+    /// Put the last addition at a missing or skipped position, or at the end.
+    Place(Option<usize>),
     /// Remove an additional ZIP.
     Undo,
     /// Restore the saved game.

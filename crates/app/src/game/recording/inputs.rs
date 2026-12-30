@@ -76,12 +76,29 @@ impl Source {
     }
 }
 
+/// An extra archive normally follows the originals. A renamed replacement
+/// can occupy a missing position, retaining the relative order of patches.
+#[derive(Clone)]
+pub(in crate::game) struct Added {
+    pub package: Arc<ModPackage>,
+    pub slot: Option<usize>,
+}
+
+impl From<Arc<ModPackage>> for Added {
+    fn from(package: Arc<ModPackage>) -> Self {
+        Self {
+            package,
+            slot: None,
+        }
+    }
+}
+
 /// One row for each original archive, in file order. Extra maps or loose
 /// inputs may also be supplied by an explicitly chosen additional mod.
 #[derive(Clone)]
 pub(in crate::game) struct Dependencies {
     pub rows: Vec<Source>,
-    pub extra: Vec<Arc<ModPackage>>,
+    pub extra: Vec<Added>,
 }
 
 impl Dependencies {
@@ -133,6 +150,39 @@ impl Dependencies {
         self.rows.iter().all(Source::exact) && self.extra.is_empty()
     }
 
+    pub fn at(&self, slot: usize) -> Option<&Arc<ModPackage>> {
+        self.extra
+            .iter()
+            .find(|p| p.slot == Some(slot))
+            .map(|p| &p.package)
+    }
+
+    pub fn can_place(&self, slot: usize) -> bool {
+        matches!(
+            self.rows.get(slot),
+            Some(
+                Source::Missing
+                    | Source::Changed {
+                        selected: false,
+                        ..
+                    }
+            )
+        ) && self
+            .extra
+            .split_last()
+            .is_some_and(|(_, earlier)| !earlier.iter().any(|p| p.slot == Some(slot)))
+    }
+
+    /// The last manual addition moves without changing the set of inputs
+    /// or their budget. Undo can still remove it in one step.
+    pub fn place(&mut self, slot: Option<usize>) {
+        if slot.is_none_or(|i| self.can_place(i))
+            && let Some(last) = self.extra.last_mut()
+        {
+            last.slot = slot;
+        }
+    }
+
     /// Check locally picked bytes using the ordinary archive validator.
     /// No trial code is installed in a game until the next confirmation.
     pub async fn locate(bytes: Bytes, work: &mut Work) -> Result<Arc<ModPackage>, String> {
@@ -164,6 +214,7 @@ impl Dependencies {
         *selected = !*selected;
         // A player can always remove another alternative from the list.
         if *selected {
+            next.extra.retain(|p| p.slot != Some(i));
             next.check_budget(file)?;
         }
         *self = next;
@@ -206,8 +257,8 @@ impl Dependencies {
             }
         }
         for p in &self.extra {
-            active.add(p.clone())?;
-            picked.add(p.clone())?;
+            active.add(p.package.clone())?;
+            picked.add(p.package.clone())?;
         }
         if count + active.entries.len() > MAX_MODS {
             return Err(format!("Choose at most {MAX_MODS} mods for this match."));
@@ -237,15 +288,17 @@ impl Dependencies {
             } else {
                 return Err("That ZIP differs. Keeping the original file.".into());
             }
+            // Finding the original supersedes its provisional replacement.
+            self.extra.retain(|p| p.slot != Some(i));
         } else if !extra {
             return Err(format!(
                 "{} is not one of the requested mods. Choose its original ZIP.",
                 package.name()
             ));
-        } else if let Some(i) = self.extra.iter().position(|p| same(p.name())) {
-            self.extra[i] = package;
+        } else if let Some(i) = self.extra.iter().position(|p| same(p.package.name())) {
+            self.extra[i].package = package;
         } else {
-            self.extra.push(package);
+            self.extra.push(package.into());
         }
         Ok(())
     }
@@ -268,7 +321,11 @@ impl Dependencies {
                 Source::Missing
                 | Source::Changed {
                     selected: false, ..
-                } => continue,
+                } => {
+                    if let Some(p) = self.at(i) {
+                        library.add(p.clone())?;
+                    }
+                }
                 Source::Library(p)
                 | Source::InUse(p)
                 | Source::Changed { package: p, .. }
@@ -291,8 +348,8 @@ impl Dependencies {
                 }
             }
         }
-        for p in &self.extra {
-            library.add(p.clone())?;
+        for p in self.extra.iter().filter(|p| p.slot.is_none()) {
+            library.add(p.package.clone())?;
         }
         let layout = file
             .layout

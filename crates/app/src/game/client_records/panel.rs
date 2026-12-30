@@ -202,6 +202,34 @@ impl Client {
                 }
                 p
             }
+            Page::Position => {
+                let review = f.review.as_ref().expect("file under review");
+                let mut p = Panel::new("MOD ORDER");
+                if let Some(last) = review.deps.extra.last() {
+                    p.line(format!("Where should {} load?", last.package.name()));
+                    p.line("Choose the ZIP it replaces. Later mods can override earlier ones.");
+                    for (i, original) in review.file.core.mods.iter().enumerate() {
+                        if review.deps.can_place(i) {
+                            let here = last.slot == Some(i);
+                            let name = if here {
+                                "Replaced here"
+                            } else if matches!(review.deps.rows[i], Source::Missing) {
+                                "Missing"
+                            } else {
+                                "Skipped"
+                            };
+                            describe(&mut p, i, original, name, here);
+                            if !here {
+                                p.button(Hit::Place(Some(i)), format!("Use for ZIP {}", i + 1));
+                            }
+                        }
+                    }
+                    if last.slot.is_some() {
+                        p.button(Hit::Place(None), "Move to end");
+                    }
+                }
+                p
+            }
             Page::Changes => {
                 let review = f.review.as_ref().expect("file under review");
                 let mut p = Panel::new("CHANGED ZIPS");
@@ -320,10 +348,19 @@ impl Client {
                         };
                         describe(&mut p, i, &replacement.info(), choice, false);
                     }
+                    if let Some(package) = review.deps.at(i) {
+                        describe(&mut p, i, &package.info(), "Using instead", false);
+                    }
                     missing |= !source.exact();
                 }
-                for (i, m) in review.deps.extra.iter().enumerate() {
-                    describe(&mut p, c.mods.len() + i, &m.info(), "Added", false);
+                for (i, m) in review
+                    .deps
+                    .extra
+                    .iter()
+                    .filter(|p| p.slot.is_none())
+                    .enumerate()
+                {
+                    describe(&mut p, c.mods.len() + i, &m.package.info(), "Added", false);
                 }
                 if missing {
                     p.note("Locate each original ZIP, or try the available mods. The map, rules and scripts must still match.",colour::ACCENT);
@@ -379,6 +416,9 @@ impl Client {
                 );
                 p.button(Hit::Add, "Add mod ZIP");
                 if !review.deps.extra.is_empty() {
+                    if (0..c.mods.len()).any(|i| review.deps.can_place(i)) {
+                        p.button(Hit::Position, "Place added ZIP");
+                    }
                     p.button(Hit::Undo, "Undo add");
                 }
                 p

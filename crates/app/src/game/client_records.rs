@@ -56,7 +56,7 @@ impl Review {
                 .deps
                 .extra
                 .iter()
-                .flat_map(|m| m.maps.iter())
+                .flat_map(|m| m.package.maps.iter())
                 .find(|m| m.hash == map.hash)
         {
             return MapChoice {
@@ -74,6 +74,7 @@ enum Page {
     Files,
     Review,
     Changes,
+    Position,
     Replace(OpenAs),
     SavedFirst(OpenAs),
     Recovery,
@@ -130,6 +131,7 @@ pub(super) struct Files {
     writing: Option<(Kind, i32)>,
     targets: Targets<Hit>,
     focus: Focus<Hit>,
+    return_to: Option<(Focus<Hit>, i32)>,
     metrics: ScrollMetrics,
     scroll: i32,
     expanded: bool,
@@ -151,6 +153,7 @@ impl Files {
 
     fn set(&mut self, page: Option<Page>) {
         self.page = page;
+        self.return_to = None;
         self.note.clear();
         self.error = false;
         self.reset_controls();
@@ -195,6 +198,9 @@ impl Files {
     }
 
     fn begin(&mut self) -> Weak<()> {
+        // The waiting screen has its own Cancel button. A picker can also
+        // take window focus, so keep the previous keyboard position aside.
+        self.return_to = Some((std::mem::take(&mut self.focus), self.scroll));
         self.reset_controls();
         self.ticket = Some(Arc::new(()));
         Arc::downgrade(self.ticket.as_ref().unwrap())
@@ -211,8 +217,23 @@ impl Files {
             return false;
         }
         self.ticket = None;
-        self.reset_controls();
+        self.restore_controls();
         true
+    }
+
+    fn restore_controls(&mut self) {
+        self.reset_controls();
+        if let Some((focus, scroll)) = self.return_to.take() {
+            self.focus = focus;
+            self.scroll = scroll;
+        }
+    }
+
+    fn cancelled(&mut self, message: &str) {
+        // Cancellation needs no further action. Errors still scroll to
+        // the diagnostic at the top, with the original action focused.
+        self.note = message.into();
+        self.error = false;
     }
 
     fn dialog(&mut self, kind: Pick, dialog: FileDialog) {
@@ -346,15 +367,19 @@ impl Client {
             files.pick = None;
             files.request = None;
             files.writing = None;
-            files.reset_controls();
-            files.note("Cancelled. The current game is unchanged.");
+            files.restore_controls();
+            files.cancelled("Cancelled. The current game is unchanged.");
             return;
         }
         files.staged = None;
         let next = match files.page {
-            Some(Page::Replace(_) | Page::SavedFirst(_) | Page::Recovery | Page::Changes) => {
-                Some(Page::Review)
-            }
+            Some(
+                Page::Replace(_)
+                | Page::SavedFirst(_)
+                | Page::Recovery
+                | Page::Changes
+                | Page::Position,
+            ) => Some(Page::Review),
             Some(Page::Review) => {
                 files.review = None;
                 Some(Page::Files)
@@ -386,7 +411,7 @@ impl Client {
         let pick = self.files.pick.take();
         match (pick, answer) {
             (_, Err(why)) => self.files.fail(why),
-            (_, Ok(Answer::Cancelled)) => self.files.note("Cancelled."),
+            (_, Ok(Answer::Cancelled)) => self.files.cancelled("Cancelled."),
             (Some(Pick::Match), Ok(Answer::Read(bytes))) => self.file_job(Task::Read(bytes)),
             (Some(Pick::Zip(extra)), Ok(Answer::Read(bytes))) => {
                 self.file_job(Task::Locate(bytes, extra))
@@ -426,6 +451,7 @@ impl Client {
             return false;
         }
         self.files.ticket = None;
+        self.files.restore_controls();
         self.busy = false;
         self.files
             .fail("The file could not be opened. The current game is unchanged.");
@@ -727,13 +753,23 @@ impl Client {
                     && r.file.core.mods.is_empty()
                     && r.deps.extra.is_empty()
                 {
-                    r.deps.extra.extend(self.library.active().cloned());
+                    r.deps
+                        .extra
+                        .extend(self.library.active().cloned().map(Into::into));
                     self.files.reset_controls();
                     self.files
                         .note("Review the enabled mods before continuing.");
                 }
             }
             Hit::Changes => self.files.set(Some(Page::Changes)),
+            Hit::Position => self.files.set(Some(Page::Position)),
+            Hit::Place(slot) => {
+                if let Some(review) = self.files.review.as_mut() {
+                    review.deps.place(slot);
+                    self.files.set(Some(Page::Review));
+                    self.files.note("Check the mod order before continuing.");
+                }
+            }
             Hit::ToggleChanged(i) => {
                 if let Some(review) = self.files.review.as_mut() {
                     if let Err(why) = review.deps.toggle(&review.file, i) {
@@ -805,6 +841,7 @@ impl Client {
             Some(Page::Files) => "files",
             Some(Page::Review) => "review",
             Some(Page::Changes) => "changes",
+            Some(Page::Position) => "position",
             Some(Page::Replace(_)) => "replace",
             Some(Page::SavedFirst(_)) => "saved",
             Some(Page::Help) => "help",

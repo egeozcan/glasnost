@@ -133,7 +133,7 @@ fn mod_repairs_only_retain_a_combined_library_within_budget() {
         let err = d.accept(&f, repair_zip(name, 255), true).unwrap_err();
         assert!(err.contains("512"), "{err}");
         assert_eq!(d.extra.len(), 1);
-        assert!(Arc::ptr_eq(&d.extra[0], &second));
+        assert!(Arc::ptr_eq(&d.extra[0].package, &second));
         assert!(
             matches!(&d.rows[0], inputs::Source::Changed {package:p, selected:true, ..} if Arc::ptr_eq(p, &first))
         );
@@ -199,6 +199,50 @@ fn missing_references_leave_slots_for_renamed_mods() {
     let mods = result.mods();
     assert_eq!(mods.len(), MAX_MODS);
     assert_eq!(mods.last().unwrap(), &renamed.info());
+}
+
+#[test]
+fn a_renamed_dependency_can_go_before_the_original_overrides() {
+    use crate::game::mod_package::{ModLibrary, Work};
+    let g = opening();
+    let mut f = capture(&g, &capture::Ring::new(&g), Kind::Save);
+    let mut local = ModLibrary::default();
+    let first = repair_zip("First", 1);
+    let patch = repair_zip("Patch", 1);
+    let last = repair_zip("Last", 1);
+    let renamed = repair_zip("Renamed", 1);
+    let second = repair_zip("Second", 1);
+    f.core.mods = vec![first.info(), patch.info(), last.info()];
+    f.zips = vec![None; 3];
+    local.add(patch.clone()).unwrap();
+    local.add(repair_zip("Last", 2)).unwrap();
+    let mut d = Dependencies::new(&f, &local, None);
+    let selected = |d: &Dependencies| {
+        pollster::block_on(d.prepare(&f, true, &mut Work::default()))
+            .unwrap()
+            .mods()
+    };
+    d.toggle(&f, 2).unwrap();
+    d.accept(&f, renamed.clone(), true).unwrap();
+    assert_eq!(selected(&d), [patch.info(), renamed.info()]);
+    assert!(!d.can_place(1));
+    d.place(Some(0));
+    assert!(!d.exact());
+    assert_eq!(selected(&d), [renamed.info(), patch.info()]);
+    d.place(None);
+    assert_eq!(selected(&d), [patch.info(), renamed.info()]);
+    d.place(Some(0));
+    d.accept(&f, second.clone(), true).unwrap();
+    assert!(!d.can_place(0));
+    assert!(d.can_place(2));
+    d.place(Some(2));
+    assert_eq!(selected(&d), [renamed.info(), patch.info(), second.info()]);
+    d.extra.pop();
+    assert_eq!(selected(&d), [renamed.info(), patch.info()]);
+    d.accept(&f, first.clone(), false).unwrap();
+    d.accept(&f, last.clone(), false).unwrap();
+    assert!(d.exact());
+    assert_eq!(selected(&d), f.core.mods);
 }
 
 #[test]
@@ -494,6 +538,53 @@ fn production_in_progress_survives_restore_and_keeps_the_ai_in_sync() {
         g.step();
     }
     assert_eq!(loaded.save(), g.save());
+}
+
+#[test]
+fn a_long_journal_seeks_across_a_reload_with_room_for_only_a_few_points() {
+    // Scale the byte budget to our small synthetic battlefield. Keep the
+    // real checkpoints, journalling, disk format, restore and seek code.
+    let mut g = opening();
+    let budget = g.checkpoint().len() * 11 / 2;
+    let mut ring = capture::Ring::new(&g);
+    let mut reference = Vec::new();
+    for tick in 1..=600 {
+        if (101..=600).contains(&tick) {
+            for _ in 0..100 {
+                assert!(g.issue(HouseId(0), Order::Cheer));
+            }
+        }
+        g.step();
+        g.world.effects.clear();
+        if tick % 20 == 0 && tick < 600 {
+            ring.index.insert(capture::Snapshot::take(&g));
+            ring.index.trim(budget);
+        }
+        if matches!(tick, 173 | 342 | 599 | 600) {
+            reference.push((tick, g.state_hash()));
+        }
+    }
+    let file = decoded(&capture(&g, &ring, Kind::Replay));
+    let points = file.index.points();
+    let ticks = std::iter::once(0)
+        .chain(points.iter().map(|p| p.ticks_run))
+        .chain([600])
+        .collect::<Vec<_>>();
+    let gap = ticks.windows(2).map(|p| p[1] - p[0]).max().unwrap();
+    assert!((4..=6).contains(&points.len()), "{ticks:?}");
+    assert!(points.iter().map(|p| p.bytes.len()).sum::<usize>() <= budget);
+    assert!(gap <= 220, "{ticks:?}");
+    assert_eq!(file.core.journal.orders.len(), 50_000);
+    let mut current = opening();
+    let mut viewer = Playback::new(file, &mut current).unwrap();
+    for (target, hash) in reference.into_iter().rev() {
+        viewer.seek_to(&current, target).unwrap();
+        let mut seek = selected_point(&mut viewer);
+        assert!(target - seek.start <= gap);
+        while !seek.advance(&viewer.file.core.journal).unwrap() {}
+        assert_eq!(seek.game.state_hash(), hash);
+        current = seek.game;
+    }
 }
 
 #[test]

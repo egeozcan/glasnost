@@ -221,7 +221,11 @@ impl Index {
         };
         self.bytes += frame.bytes.len();
         self.points.insert(i, frame);
-        while self.bytes > Self::BYTES || self.points.len() > Self::COUNT {
+        self.trim(Self::BYTES);
+    }
+
+    pub(super) fn trim(&mut self, byte_budget: usize) {
+        while self.bytes > byte_budget || self.points.len() > Self::COUNT {
             let at = (0..self.points.len() - 1)
                 .min_by_key(|&i| {
                     let before = if i == 0 {

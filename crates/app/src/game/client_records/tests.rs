@@ -335,6 +335,68 @@ fn exporting_a_watched_save_keeps_time_and_bookmarks_but_drops_the_private_view(
 }
 
 #[test]
+fn retry_a_picker_after_cancel_or_bad_zip_from_the_same_keyboard_action() {
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 48);
+        panel(&mut c);
+        let mut file = MatchFile::decode(export(&mut c, Hit::Save)).unwrap();
+        for i in 1..=7 {
+            let manifest = serde_json::json!({
+                "schema":1,"name":format!("Island {i}"),
+                "generators":[{"name":"Lagoon","file":"design.lua"}],
+            });
+            let bytes = crate::game::mod_package::tests::zip(&[
+                ("mod.json", manifest.to_string().as_bytes()),
+                ("design.lua", b"map.require_version(1)"),
+            ]);
+            let package = crate::game::mod_package::ModPackage::parse(&bytes).unwrap();
+            file.core.mods.push(package.info());
+        }
+        read(&mut c, file.encode(false, false).unwrap().into());
+        c.resize((690, 266));
+        let _ = c.frame();
+        for _ in 0..10 {
+            if c.files.focus.target(&c.files.targets) == Some(Hit::Add) {
+                break;
+            }
+            key(&mut c, Key::Tab);
+        }
+        assert_eq!(c.files.focus.target(&c.files.targets), Some(Hit::Add));
+        key(&mut c, Key::PageDown);
+        let _ = c.frame();
+        let scroll = c.files.scroll;
+        assert!(scroll > 0);
+        for answer in [
+            Answer::Cancelled,
+            Answer::Read(Bytes::from_static(b"bad ZIP")),
+        ] {
+            key(&mut c, Key::Enter);
+            let request = c
+                .take_file_request()
+                .expect("keyboard opened the file picker");
+            c.files.blur();
+            let _ = c.frame();
+            assert!(matches!(request.dialog, FileDialog::Zip));
+            c.file_answer(request.ticket, Ok(answer));
+            settle(&mut c);
+            let _ = c.frame();
+            assert!(c.files.focus.shown);
+            assert_eq!(c.files.focus.target(&c.files.targets), Some(Hit::Add));
+            if !c.files.error {
+                assert_eq!(c.files.scroll, scroll);
+            }
+        }
+        assert!(c.files.error);
+        key(&mut c, Key::Enter);
+        assert!(c.take_file_request().is_some());
+        key(&mut c, Key::Escape);
+        let _ = c.frame();
+        assert_eq!(c.files.focus.target(&c.files.targets), Some(Hit::Add));
+    });
+}
+
+#[test]
 fn errors_cancellation_and_stale_dialog_answers_preserve_live_game() {
     on_stack(|| {
         let mut c = player(false);
@@ -981,6 +1043,30 @@ fn choose_each_replacement_on_a_full_list_without_changing_the_library() {
             hit(&mut c, Hit::ToggleChanged(i));
         }
         hit(&mut c, Hit::Back);
+        let package = scripted_map("Renamed", b"return 1", b"");
+        locate(&mut c, Hit::Add, package);
+        hit(&mut c, Hit::Position);
+        for size in [(360, 700), (690, 266), (960, 600)] {
+            c.resize(size);
+            let _ = c.frame();
+            let targets = &c.files.targets;
+            for i in 0..MAX_MODS - 1 {
+                let action = Hit::Place(Some(i));
+                let r = targets.rect_of(&action).unwrap();
+                assert!(r.y >= 0 && r.bottom() <= size.1);
+                assert_eq!(targets.hit(r.centre()), Some(action));
+            }
+            assert!(targets.rect_of(&Hit::Place(Some(MAX_MODS - 1))).is_none());
+        }
+        hit(&mut c, Hit::Place(Some(1)));
+        assert_eq!(
+            c.files.review.as_ref().unwrap().deps.at(1).unwrap().name(),
+            "Renamed"
+        );
+        hit(&mut c, Hit::Position);
+        hit(&mut c, Hit::Place(None));
+        assert!(c.files.review.as_ref().unwrap().deps.at(1).is_none());
+        hit(&mut c, Hit::Undo);
         hit(&mut c, Hit::Watch);
         assert!(c.files.viewer.is_some(), "{}", c.files.note);
         let selected = c.files.active.as_ref().unwrap().mods();

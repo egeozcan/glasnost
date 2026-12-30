@@ -31,11 +31,13 @@ Read the list and the Lua notices before continuing. Opening a match uses a temp
 | **Included** | The ZIP is in the file. Only allow scripts from sources you trust. |
 | **Missing** or **Changed** | Use **Locate ZIP** for each missing item. A wrong pick leaves the previously matched items in place. |
 | A local replacement is incompatible | **Skip changed ZIP** omits that version. With several changes, use **Choose versions** to select each one. You can often skip a map generator when the finished layout is included. |
-| The original ZIP is unavailable | **Try load**, **Try replay** or **Try host** with the files shown. For a renamed package, use **Add mod ZIP**. A repack or cosmetic change may work if the actual map, simulation rules and programs still agree. |
+| The original ZIP is unavailable | **Try load**, **Try replay** or **Try host** with the files shown. For a renamed package, choose **Add mod ZIP → Place added ZIP** and pick the original position. A repack or cosmetic change may work if the actual map, simulation rules and programs still agree. |
 | No mod list | For older files, **Use enabled mods** to preview your current selection, or choose **Add mod ZIP** for each package. Check their order before opening. |
 | Missing map | Use **Add mod ZIP** for a package containing the map. **Undo add** removes the last extra package. For an installed map, choose the original game folder and reopen the file. |
 | Different rules or AI | Use the original mod versions or supply the listed local `--rules` or `--lua-ai` files when starting the game. |
 | Corrupt file or cancelled load | The current game stays open. Use another copy if the order history itself is damaged. |
+
+Added ZIPs load last by default. To preserve the order of overrides, place each renamed ZIP before adding the next one. Pick a missing or skipped position and review the **Using instead** line. **Move to end** returns the last addition to the end of the list. **Undo add** removes it. Locating the original or choosing its local version again removes its replacement.
 
 ## Watching
 
