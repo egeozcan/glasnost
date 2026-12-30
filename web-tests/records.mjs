@@ -193,9 +193,14 @@ async function longMatch(dir) {
 try {
   await fresh();
   await click(480,400);
+  await page.waitForFunction(() => document.body.dataset.glasnostMods === "draft/0/0/0");
+  await frames();
+  await page.mouse.move(175,60);
+  await frames();
   const pickerMod = await picker("glasnost-mod",() => click(175,60));
   await pickerMod.setFiles(mod);
   await page.waitForFunction(() => document.body.dataset.glasnostMods === "draft/0/1/1");
+  await frames();
   await click(780,570);
   await page.waitForFunction(() => document.body.dataset.glasnostMod === "active");
   await page.waitForFunction(() => document.body.dataset.glasnostMods === "closed/1");
