@@ -296,6 +296,7 @@ struct PressOrigin {
     touch: bool,
     net: Option<NetHit>,
     menu: Option<MenuHit>,
+    room: Option<SetupHit>,
 }
 
 /// A touch belongs to the build entry under the finger when it went down.
@@ -2396,9 +2397,13 @@ impl Client {
                 }
                 // These menus can change while a finger is down. Check
                 // the real contact and lift against their respective frames.
-                if matches!(self.shell.screen, Screen::Menu | Screen::Multiplayer) {
+                if matches!(
+                    self.shell.screen,
+                    Screen::Menu | Screen::Multiplayer | Screen::Room
+                ) {
                     self.menu_focus.shown = false;
                     self.net_focus.shown = false;
+                    self.setup_focus.shown = false;
                     self.press = lifted.map(|origin| (b, origin));
                     self.pointer_up(b, p, mods);
                     self.pointer_left();
@@ -2437,16 +2442,19 @@ impl Client {
     }
 
     fn press_origin(&self, at: Point, touch: bool) -> PressOrigin {
-        let (menu, net) = match self.shell.screen {
-            Screen::Menu => (self.menu_targets.hit(self.ui_scale().to_ui(at)), None),
-            Screen::Multiplayer => (None, self.net_targets.hit(self.ui_scale().to_ui(at))),
-            _ => (None, None),
+        let ui = || self.ui_scale().to_ui(at);
+        let (menu, net, room) = match self.shell.screen {
+            Screen::Menu => (self.menu_targets.hit(ui()), None, None),
+            Screen::Multiplayer => (None, self.net_targets.hit(ui()), None),
+            Screen::Room => (None, None, self.setup_targets.hit(ui())),
+            _ => (None, None, None),
         };
         PressOrigin {
             at,
             touch,
             net,
             menu,
+            room,
         }
     }
 
@@ -2591,7 +2599,12 @@ impl Client {
                     self.settings_click(hit);
                 }
             }
-            Screen::Room => self.room_click(q),
+            Screen::Room => {
+                if matches!(pressed, Some((Button::Left, origin)) if origin.room == self.setup_targets.hit(q))
+                {
+                    self.room_click(q);
+                }
+            }
             Screen::End(_) => {
                 if let Some(hit) = self.end_targets.hit(q) {
                     self.end_action(hit);

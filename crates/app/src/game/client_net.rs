@@ -1201,11 +1201,6 @@ impl Client {
                     }
                 }
                 net.note = None;
-                net.moving_seat = None;
-                if saved.is_some() {
-                    self.setup_targets = Default::default();
-                    self.setup_focus = Default::default();
-                }
                 let changed_seats = saved.is_some()
                     && net
                         .room
@@ -1213,8 +1208,11 @@ impl Client {
                         .is_none_or(|old| old.seat_revision != v.seat_revision);
                 net.room = Some(v);
                 if changed_seats {
-                    // A button under a held finger or mouse can mean
-                    // Ready for a different army after the next redraw.
+                    // Readiness alone keeps the host's destination picker.
+                    // A new roster can give the same button a different army.
+                    net.moving_seat = None;
+                    self.setup_targets = Default::default();
+                    self.setup_focus = Default::default();
                     self.cancel_game_gesture();
                 }
             }

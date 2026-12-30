@@ -251,6 +251,13 @@ fn resume_after_shutdown_with_replacement_swap_recold_rejoin_and_idle_rehost() {
         // Hold the Not ready button while the host exchanges our army.
         // On the next frame the same button means Ready for the new army.
         for (finger, from, to, ack) in [(false, 0, 1, "mouse up"), (true, 1, 0, "finger up")] {
+            // A change in readiness alone must leave the host's swap
+            // under the pointer. Neither army changed hands yet.
+            press_room(&mut a, SetupHit::Assign(from));
+            let _ = a.frame();
+            let swap = SetupHit::Seat(from, to);
+            let point = a.setup_targets.rect_of(&swap).unwrap().centre();
+            a.pointer_down(Button::Left, point);
             press_room(&mut b, SetupHit::Start_);
             pump(&clock, &mut [&mut a, &mut b], "ready before swap", |c| {
                 c.iter().all(|p| {
@@ -274,8 +281,10 @@ fn resume_after_shutdown_with_replacement_swap_recold_rejoin_and_idle_rehost() {
             } else {
                 b.pointer_down(Button::Left, button);
             }
-            press_room(&mut a, SetupHit::Assign(from));
-            press_room(&mut a, SetupHit::Seat(from, to));
+            let _ = a.frame();
+            screen(&mut a, "saved-swap-held");
+            assert_eq!(a.setup_targets.hit(point), Some(swap));
+            a.pointer_up(Button::Left, point, Modifiers::default());
             pump(&clock, &mut [&mut a, &mut b], "swap during press", |c| {
                 c.iter()
                     .all(|p| p.room().unwrap().members[to].name == "Bea")
@@ -415,6 +424,52 @@ fn private_save(relay: &Relay, clock: &Clock, package: Option<&[u8]>) -> Bytes {
         hit(&mut a, Hit::Include);
     }
     export(&mut a, Hit::Save)
+}
+
+#[test]
+fn readiness_does_not_activate_a_press_on_disabled_resume() {
+    on_stack(|| {
+        let (_rt, relay) = relay(174);
+        let clock = Clock::new();
+        let data = private_save(&relay, &clock, None);
+        let mut a = player(&relay, "Ann", None);
+        let mut b = player(&relay, "Bea", None);
+        from_disk(&mut a, &clock, data);
+        ask(&mut a, &mut b, &clock);
+        accept(&mut a, &mut b, &clock);
+
+        // Both screens have the same size. Ready is enabled for the
+        // guest but the host's Resume at that position is still disabled.
+        let _ = b.frame();
+        let point = b.setup_targets.rect_of(&SetupHit::Start_).unwrap().centre();
+        assert_eq!(a.setup_targets.hit(point), None);
+        a.touch(
+            touch::Phase::Start,
+            7,
+            point,
+            clock.now(),
+            Modifiers::default(),
+        );
+        press_room(&mut b, SetupHit::Start_);
+        pump(&clock, &mut [&mut a, &mut b], "enable Resume", |c| {
+            c[0].room().unwrap().members.iter().any(|m| m.ready)
+        });
+        let _ = a.frame();
+        assert_eq!(a.setup_targets.hit(point), Some(SetupHit::Start_));
+        a.touch(
+            touch::Phase::End,
+            7,
+            point,
+            clock.now(),
+            Modifiers::default(),
+        );
+        a.say("still waiting");
+        pump(&clock, &mut [&mut a, &mut b], "release delivered", |c| {
+            c[1].chat_lines().iter().any(|l| l.text == "still waiting")
+        });
+        assert!(a.net.as_ref().unwrap().begin.is_none());
+        assert!(b.net.as_ref().unwrap().begin.is_none());
+    });
 }
 
 #[test]
