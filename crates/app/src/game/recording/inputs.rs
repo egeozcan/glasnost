@@ -54,12 +54,29 @@ pub(in crate::game) enum Source {
     Included,
     Located(Arc<ModPackage>),
     Changed(Arc<ModPackage>),
+    Skipped(Arc<ModPackage>),
     Missing,
 }
 
 impl Source {
     pub fn exact(&self) -> bool {
-        !matches!(self, Self::Changed(_) | Self::Missing)
+        !matches!(self, Self::Changed(_) | Self::Skipped(_) | Self::Missing)
+    }
+
+    pub fn alternative(&self) -> Option<(&ModPackage, bool)> {
+        match self {
+            Self::Changed(p) => Some((p, true)),
+            Self::Skipped(p) => Some((p, false)),
+            _ => None,
+        }
+    }
+
+    pub fn toggle(&mut self) {
+        *self = match self {
+            Self::Changed(p) => Self::Skipped(p.clone()),
+            Self::Skipped(p) => Self::Changed(p.clone()),
+            _ => return,
+        };
     }
 }
 
@@ -142,7 +159,13 @@ impl Dependencies {
                 // Leave included archives sealed until consent. Their
                 // expanded sizes are checked by import during prepare.
                 Source::Included => included += file.core.mods[i].zip.len as usize,
-                Source::Library(p) | Source::InUse(p) | Source::Changed(p) | Source::Located(p) => {
+                // An omitted replacement remains available to switch
+                // back on, so it still uses the retained archive budget.
+                Source::Library(p)
+                | Source::InUse(p)
+                | Source::Changed(p)
+                | Source::Skipped(p)
+                | Source::Located(p) => {
                     picked.add(p.clone())?;
                 }
             }
@@ -202,7 +225,7 @@ impl Dependencies {
         for (i, source) in self.rows.iter().enumerate() {
             work.check()?;
             match source {
-                Source::Missing => continue,
+                Source::Missing | Source::Skipped(_) => continue,
                 Source::Library(p) | Source::InUse(p) | Source::Changed(p) | Source::Located(p) => {
                     library.add(p.clone())?
                 }

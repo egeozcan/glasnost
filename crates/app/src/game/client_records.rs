@@ -73,6 +73,7 @@ impl Review {
 enum Page {
     Files,
     Review,
+    Changes,
     Replace(OpenAs),
     SavedFirst(OpenAs),
     Recovery,
@@ -353,7 +354,9 @@ impl Client {
         }
         files.staged = None;
         let next = match files.page {
-            Some(Page::Replace(_) | Page::SavedFirst(_) | Page::Recovery) => Some(Page::Review),
+            Some(Page::Replace(_) | Page::SavedFirst(_) | Page::Recovery | Page::Changes) => {
+                Some(Page::Review)
+            }
             Some(Page::Review) => {
                 files.review = None;
                 Some(Page::Files)
@@ -734,6 +737,18 @@ impl Client {
                         .note("Review the enabled mods before continuing.");
                 }
             }
+            Hit::Changes => self.files.set(Some(Page::Changes)),
+            Hit::ToggleChanged(i) => {
+                if let Some(review) = self.files.review.as_mut()
+                    && let Some(row) = review.deps.rows.get_mut(i)
+                {
+                    row.toggle();
+                    // The button stays in its slot. Preserve the player's
+                    // keyboard position while working through the list.
+                    self.files.note.clear();
+                    self.files.error = false;
+                }
+            }
             Hit::Undo => {
                 if let Some(r) = self.files.review.as_mut() {
                     r.deps.extra.pop();
@@ -792,6 +807,7 @@ impl Client {
             Some(_) if f.error => "error",
             Some(Page::Files) => "files",
             Some(Page::Review) => "review",
+            Some(Page::Changes) => "changes",
             Some(Page::Replace(_)) => "replace",
             Some(Page::SavedFirst(_)) => "saved",
             Some(Page::Help) => "help",

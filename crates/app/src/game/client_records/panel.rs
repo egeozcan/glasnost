@@ -202,6 +202,28 @@ impl Client {
                 }
                 p
             }
+            Page::Changes => {
+                let review = f.review.as_ref().expect("file under review");
+                let mut p = Panel::new("CHANGED ZIPS");
+                p.line("Choose replacements for this match");
+                p.line(
+                    "Skip a version if its mod is no longer needed. Back returns to the full list.",
+                );
+                for (i, source) in review.deps.rows.iter().enumerate() {
+                    if let Some((package, selected)) = source.alternative() {
+                        describe(
+                            &mut p,
+                            i,
+                            &package.info(),
+                            if selected { "Selected" } else { "Skipped" },
+                            selected,
+                        );
+                        let action = if selected { "Skip" } else { "Use" };
+                        p.button(Hit::ToggleChanged(i), format!("{action} ZIP {}", i + 1));
+                    }
+                }
+                p
+            }
             Page::Review => {
                 let review = f.review.as_ref().expect("file under review");
                 let file = &review.file;
@@ -285,10 +307,16 @@ impl Client {
                         Source::Located(_) => "Located",
                         Source::Missing => "Missing",
                         Source::Changed(_) => "Changed",
+                        Source::Skipped(_) => "Skipped",
                     };
                     describe(&mut p, i, m, name, source.exact());
-                    if let Source::Changed(replacement) = source {
-                        describe(&mut p, i, &replacement.info(), "Available instead", false);
+                    if let Some((replacement, selected)) = source.alternative() {
+                        let choice = if selected {
+                            "Using instead"
+                        } else {
+                            "Not selected"
+                        };
+                        describe(&mut p, i, &replacement.info(), choice, false);
                     }
                     missing |= !source.exact();
                 }
@@ -298,9 +326,26 @@ impl Client {
                 if missing {
                     p.note("Locate each original ZIP, or try the available mods. The map, rules and scripts must still match.",colour::ACCENT);
                     p.button(Hit::Locate, "Locate ZIP");
+                    let mut changes = review.deps.rows.iter().enumerate().filter_map(|(i, row)| {
+                        row.alternative().map(|(_, selected)| (i, selected))
+                    });
+                    if let Some((i, selected)) = changes.next() {
+                        if changes.next().is_some() {
+                            p.button(Hit::Changes, "Choose versions");
+                        } else {
+                            p.button(
+                                Hit::ToggleChanged(i),
+                                if selected {
+                                    "Skip changed ZIP"
+                                } else {
+                                    "Use changed ZIP"
+                                },
+                            );
+                        }
+                    }
                 }
                 if !c.mods.is_empty() || !review.deps.extra.is_empty() {
-                    p.line("Continuing loads the displayed mods in order for this match only. Allow scripts only from sources you trust.");
+                    p.line("Continuing loads the selected ZIPs in order for this match only. Allow scripts only from sources you trust.");
                 } else if c.formats.is_none() || c.loose_ai || c.loose_rules || f.error {
                     p.line("No mod list. If the original game used mods, add them in order.");
                     if self.library.active().next().is_some() {

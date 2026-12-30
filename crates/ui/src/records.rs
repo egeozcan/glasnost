@@ -1,6 +1,8 @@
 //! Match files and the observer's replay transport. These controls sit
 //! above the game, using the same focus targets as the menus.
 
+use std::borrow::Cow;
+
 use crate::{
     draw::{DrawList, Rgba, colour},
     font,
@@ -27,6 +29,10 @@ pub enum Hit {
     Add,
     /// Use the enabled library for a legacy file with no mod list.
     Enabled,
+    /// Choose which different versions to try.
+    Changes,
+    /// Use or omit the changed ZIP at a recorded position.
+    ToggleChanged(usize),
     /// Remove an additional ZIP.
     Undo,
     /// Restore the saved game.
@@ -78,7 +84,7 @@ pub struct Panel {
     /// Include current mods, if this match has shareable archives.
     pub include: Option<bool>,
     /// First action is the primary one. Back is always explicit.
-    pub buttons: Vec<(Hit, &'static str)>,
+    pub buttons: Vec<(Hit, Cow<'static, str>)>,
 }
 
 impl Panel {
@@ -103,8 +109,8 @@ impl Panel {
     }
 
     /// Add a control in keyboard order.
-    pub fn button(&mut self, hit: Hit, label: &'static str) {
-        self.buttons.push((hit, label));
+    pub fn button(&mut self, hit: Hit, label: impl Into<Cow<'static, str>>) {
+        self.buttons.push((hit, label.into()));
     }
 
     /// Responsive file dialog. The summary can be paged without a wheel.
@@ -219,7 +225,7 @@ impl Panel {
             t.push(r, Hit::Include);
             y += height + gap;
         }
-        for (i, &(hit, label)) in self.buttons.iter().enumerate() {
+        for (i, &(hit, ref label)) in self.buttons.iter().enumerate() {
             let count = cols.min(self.buttons.len() - (i / cols) * cols) as i32;
             let w = (vp.w - (count - 1) * gap) / count;
             let r = Rect::new(

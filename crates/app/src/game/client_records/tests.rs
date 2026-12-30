@@ -653,6 +653,126 @@ fn base_save_and_replay_bind_sounds_independently_of_the_menu() {
 }
 
 #[test]
+fn a_changed_disabled_generator_can_be_skipped_for_a_finished_layout() {
+    use crate::game::mod_package::{ModLibrary, ModPackage, tests::zip};
+    use glasnost_ui::mapgen::GenHit;
+    on_stack(|| {
+        let design = zip(&[
+            ("mod.json", br#"{"schema":1,"name":"Islands","generators":[{"name":"Build","file":"design.lua"}]}"#),
+            ("design.lua", include_bytes!("../../../examples/signal_reach/content/crosscurrent.lua")),
+        ]);
+        let mut c = player(false);
+        c.select_mod(ModChoice::Loaded(Arc::new(
+            ModPackage::parse(&design).unwrap(),
+        )));
+        settle(&mut c);
+        c.menu_press(MenuHit::Skirmish);
+        c.setup_press(SetupHit::OpenMaps);
+        generation_tests::press(&mut c, GenHit::Open);
+        generation_tests::press(&mut c, GenHit::Use);
+        c.setup_press(SetupHit::Start_);
+        settle(&mut c);
+        let s = c.session.as_mut().expect("started");
+        for _ in 0..80 {
+            s.step();
+        }
+        let hash = s.play.game.state_hash();
+        panel(&mut c);
+        let save = export(&mut c, Hit::Save);
+        let mut c = player(false);
+        let changed = scripted_map("Islands", b"memory.started = true", b"new");
+        c.library = ModLibrary::single(Arc::new(ModPackage::parse(&changed).unwrap()));
+        c.library.entries[0].enabled = false;
+        panel(&mut c);
+        read(&mut c, save);
+        assert!(c.files.review.as_ref().unwrap().file.layout.is_some());
+        assert!(c.frame().0.texts().join(" ").contains("Changed"));
+        hit(&mut c, Hit::Load);
+        assert!(
+            c.files.error && c.files.note.contains("scripts differ"),
+            "{}",
+            c.files.note
+        );
+        screen(&mut c, "changed-generator");
+        hit(&mut c, Hit::ToggleChanged(0));
+        assert!(c.frame().0.texts().join(" ").contains("Skipped"));
+        assert!(!c.files.error);
+        hit(&mut c, Hit::ToggleChanged(0));
+        assert!(c.frame().0.texts().join(" ").contains("Changed"));
+        hit(&mut c, Hit::ToggleChanged(0));
+        screen(&mut c, "skipped-generator");
+        hit(&mut c, Hit::Load);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+        assert!(!c.library.entries[0].enabled && c.active_mod().is_none());
+        assert!(c.files.active.as_ref().unwrap().package.is_none());
+        panel(&mut c);
+        let saved = MatchFile::decode(export(&mut c, Hit::Save)).unwrap();
+        assert!(saved.core.mods.is_empty() && saved.layout.is_some());
+    });
+}
+
+#[test]
+fn choose_each_replacement_on_a_full_list_without_changing_the_library() {
+    use crate::game::mod_package::{ModPackage, tests::zip};
+    use glasnost_net::lobby::content::MAX_MODS;
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 80);
+        panel(&mut c);
+        let mut recording = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+        let mut c = player(false);
+        for i in 0..MAX_MODS {
+            let manifest = serde_json::json!({
+                "schema": 1, "name": format!("Terrain {}", i+1),
+                "generators": [{"name": "Design", "file": "design.lua"}],
+            });
+            let data = zip(&[
+                ("mod.json", manifest.to_string().as_bytes()),
+                ("design.lua", b"map.require_version(1)"),
+            ]);
+            let package = Arc::new(ModPackage::parse(&data).unwrap());
+            let mut older = package.info();
+            older.zip.digest[0] ^= 1;
+            recording.core.mods.push(older);
+            c.library.add(package).unwrap();
+            c.library.entries[i].enabled = false;
+        }
+        panel(&mut c);
+        read(&mut c, recording.encode(false, false).unwrap().into());
+        hit(&mut c, Hit::Changes);
+        let _ = c.frame();
+        key(&mut c, Key::Enter);
+        key(&mut c, Key::Enter);
+        assert!(c.files.focus.shown && c.files.focus.at == Some(Hit::ToggleChanged(0)));
+        assert!(matches!(
+            c.files.review.as_ref().unwrap().deps.rows[0],
+            crate::game::recording::Source::Skipped(_)
+        ));
+        screen(&mut c, "choose-versions");
+        for size in [(360, 700), (690, 266), (960, 600)] {
+            c.resize(size);
+            let _ = c.frame();
+            let targets = &c.files.targets;
+            for i in 0..MAX_MODS {
+                let action = Hit::ToggleChanged(i);
+                let r = targets.rect_of(&action).unwrap();
+                assert!(r.y >= 0 && r.bottom() <= size.1);
+                assert_eq!(targets.hit(r.centre()), Some(action));
+            }
+        }
+        for i in 1..MAX_MODS - 1 {
+            hit(&mut c, Hit::ToggleChanged(i));
+        }
+        hit(&mut c, Hit::Back);
+        hit(&mut c, Hit::Watch);
+        assert!(c.files.viewer.is_some(), "{}", c.files.note);
+        let selected = c.files.active.as_ref().unwrap().mods();
+        assert_eq!(selected, [c.library.entries[MAX_MODS - 1].package.info()]);
+        assert!(c.library.entries.iter().all(|e| !e.enabled));
+    });
+}
+
+#[test]
 fn repair_a_missing_map_and_changed_script_with_explicit_consent() {
     use crate::game::mod_package::ModPackage;
     on_stack(|| {
