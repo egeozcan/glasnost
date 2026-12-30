@@ -200,12 +200,15 @@ async function longMatch(dir) {
 
 try {
   await fresh();
-  await click(480,400);
-  await page.waitForFunction(() => document.body.dataset.glasnostMods === "draft/0/0/0");
-  await frames();
-  await page.mouse.move(175,60);
-  await frames();
-  const pickerMod = await picker("glasnost-mod",() => click(175,60));
+  // Start listening for the first file dialog before entering Mods.
+  // Choose Add ZIP with the keyboard, as in the mod manager test.
+  const pickerMod = await picker("glasnost-mod", async () => {
+    await click(480,400);
+    await page.waitForFunction(() => document.body.dataset.glasnostMods === "draft/0/0/0");
+    await frames();
+    await key("ArrowDown");
+    await key("Enter");
+  });
   await pickerMod.setFiles(mod);
   await page.waitForFunction(() => document.body.dataset.glasnostMods === "draft/0/1/1");
   await frames();
