@@ -10824,6 +10824,11 @@
           "type": "boolean",
           "default": true
         },
+        "slave_auto_pack_overwrites_move": {
+          "description": "An automatic relocation can redirect a slave miner already packing\nfor a cell order. Turning this off keeps that order's destination.",
+          "type": "boolean",
+          "default": true
+        },
         "slave_kick_delay_wraps": {
           "description": "The slave miner's kick delay wraps when added to the tick number.",
           "type": "boolean",
@@ -10836,6 +10841,11 @@
         },
         "slave_relocation_failed_search_origin": {
           "description": "A deployed slave miner whose long scan finds no field, or whose site\nsearch finds no site, still makes the F7 comparison with cell (0, 0)\nfor the missing result; off: either failure leaves it deployed.",
+          "type": "boolean",
+          "default": true
+        },
+        "slave_site_ignores_worker_path": {
+          "description": "A slave miner can deploy where its own footprint cuts workers off\nfrom the ore. Turning this off prefers a site with a short walk.",
           "type": "boolean",
           "default": true
         },

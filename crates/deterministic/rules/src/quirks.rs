@@ -1209,6 +1209,12 @@ pub struct Quirks {
     // spec: S-0402 claim 14
     #[serde(default = "on")]
     pub slave_kick_delay_wraps: bool,
+    /// A slave miner can deploy where its own footprint cuts workers off
+    /// from the ore. Turning this off prefers a site with a short walk.
+    // spec: S-0402 claims 14 and 24
+    // design: C7-P7, S-0209 row WP2 and S-0212 claims 7 and 10
+    #[serde(default = "on")]
+    pub slave_site_ignores_worker_path: bool,
     /// A deployed slave miner whose long scan finds no field, or whose site
     /// search finds no site, still makes the F7 comparison with cell (0, 0)
     /// for the missing result; off: either failure leaves it deployed.
@@ -1223,6 +1229,12 @@ pub struct Quirks {
     // spec: S-0402 claim 25
     #[serde(default = "on")]
     pub slave_auto_pack_old_top_left: bool,
+    /// An automatic relocation can redirect a slave miner already packing
+    /// for a cell order. Turning this off keeps that order's destination.
+    // spec: S-0402 claims 25, 27 and 28
+    // design: C7-P7, S-0213 claim 20 (b)
+    #[serde(default = "on")]
+    pub slave_auto_pack_overwrites_move: bool,
     /// A slave of negative storage stays in *harvest* on its resource cell
     /// without loading; off: it is treated as a slave of storage 0.
     // spec: S-0402 claim 26
@@ -2721,9 +2733,11 @@ impl Default for Quirks {
             zero_load_period_stalls: true,
             unload_without_contact_stalls: true,
             slave_kick_delay_wraps: true,
+            slave_site_ignores_worker_path: true,
             slave_relocation_failed_search_origin: true,
             // spec: S-0402 claim 25 (default on, the original)
             slave_auto_pack_old_top_left: true,
+            slave_auto_pack_overwrites_move: true,
             slave_negative_capacity_stalls: true,
             multiple_factory_counts_all: true,
             build_step_period_cap: true,
@@ -3736,12 +3750,20 @@ impl Quirks {
             ),
             ("slave_kick_delay_wraps", self.slave_kick_delay_wraps),
             (
+                "slave_site_ignores_worker_path",
+                self.slave_site_ignores_worker_path,
+            ),
+            (
                 "slave_relocation_failed_search_origin",
                 self.slave_relocation_failed_search_origin,
             ),
             (
                 "slave_auto_pack_old_top_left",
                 self.slave_auto_pack_old_top_left,
+            ),
+            (
+                "slave_auto_pack_overwrites_move",
+                self.slave_auto_pack_overwrites_move,
             ),
             (
                 "slave_negative_capacity_stalls",

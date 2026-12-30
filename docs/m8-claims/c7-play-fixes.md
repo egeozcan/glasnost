@@ -930,9 +930,11 @@ specific to the optional layer. Reference defaults stay on.
 | `walk_cycle_restarts_on_repath` | C7 part 7. A walk longer than the stored path briefly returns to stand on refill. | `claims_s0107::march_across_a_path_refill` |
 | `unchecked_unit_placement` | C7 part 7. Two base vehicles can start at one point and units can start on impassable terrain. A ship or yard can use a dry cell. | `claims_s0009`, `naval_placement`, AI starting fleet and skirmish tests |
 | `crossing_tracks_unchecked` | C7 part 7. Paths can intersect between reservations. A bunker door can be claimed during the entry turn. Detours can circle a blocked corner or leave a pair waiting to exchange cells. | `pathing_c7p7`, `claims_s0606` |
+| `slave_auto_pack_overwrites_move` | S-0402 claims 25, 27 and 28. A field can run out while a slave miner packs for a move. Keep the requested cell when the automatic field check would send it back. | `claims_s0402_slaves::ground_click_while_the_field_runs_out` |
+| `slave_site_ignores_worker_path` | S-0402 claims 14 and 24. A legal foundation can seal workers into a dead end. Prefer the nearest site with a walking route to the ore. | `claims_s0402_slaves::deployed_miner_keeps_a_worker_route_to_ore` |
 
 The [part 7 pathing notes](c7-pathing.md#part-7-ship-placement-walking-and-collisions)
-describe the three cases covered by our own pathing design, the AI's
+describe the cases covered by our own pathing design, the AI's
 two teleport decisions and the animation fixes common to both rulesets.
 The layer adds no new persisted movement state. Its rules hash changes
 as usual. Replays and saves still require matching rules.

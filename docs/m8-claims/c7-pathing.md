@@ -266,7 +266,7 @@ Base: origin/main 91e0a5b (with A6b), built in this worktree detached; branch: t
 The reports concerned ships on dry ground, uneven or missing walk cycles
 and harvesters overlapping on a field. No save or map accompanied the
 reports. These cases isolate ways to produce each symptom on synthetic
-data. The three new switches default to the reference behaviour. The
+data. The new switches default to the reference behaviour. The
 client's *Pathing and other fixes* layer turns them off. The other
 switches used here are listed in [the layer ledger](c7-play-fixes.md).
 
@@ -313,6 +313,36 @@ a water-bound vehicle on both targeting decisions, even if the ship moved
 in between them. This applies to both rulesets. The superweapon itself,
 human orders, protection of ships and authored map objects keep their
 existing rules (S-0513 claims 4, 34 and 38).
+
+### Moving a deployed slave miner
+
+The cell click sets a destination and starts packing. On ore the miner
+searches for a deployment site near the chosen cell. Open ground gives
+the vehicle the cell itself (S-0214 rows GC9 and BC2 and table M,
+S-0213 claim 20, S-0402 claims 24 and 28, S-0415 claim 10).
+
+In `claims_s0402_slaves::deployed_miner_keeps_a_worker_route_to_ore`
+the nearest site leaves a one-cell pocket outside the unloading cell.
+The new building cuts off the route to the field. With
+`slave_site_ignores_worker_path` off, check the walk from the unloading
+cell to the ore with the rest of the foundation occupied. Ignore passing
+units and the building that will pack up. Bound the walk by the worker's
+scan and the local search radius from part 4. If the nearest site fails,
+repeat the site search with this check. Keep the original site if none
+offers a short walk.
+
+In `claims_s0402_slaves::ground_click_while_the_field_runs_out` the local
+field runs out during build-down. The next field check redirects the
+vehicle to the old building's top-left cell (S-0402 claims 25 and 27).
+With `slave_auto_pack_overwrites_move` off, a miner already packing with
+a cell destination keeps that order. A guard spot alone still allows
+automatic relocation.
+
+A worker can also be stepping into the vehicle's cell to deliver ore
+(S-0209 row WP2 and S-0402 claim 14). With `crossing_tracks_unchecked`
+off, every route out can cross that step. Wait for the worker to finish
+before looking for a detour. A worker that stops moving allows the usual
+retry. See `claims_s0402_slaves::miner_keeps_move_while_worker_enters_its_cell`.
 
 ### Walks spanning multiple steps
 

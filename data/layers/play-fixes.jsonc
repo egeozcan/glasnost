@@ -124,6 +124,14 @@
       // cells, block each other one step short of them and give up the move.
       // Answers: the scenario "harvesters" of docs/m8-claims/c7-pathing.md.
       "harvest_cell_shared": false,
+      // Our design, C7-P7 (S-0402 claims 25, 27 and 28, S-0213 claim 20).
+      // A slave miner can lose a move order if its workers finish the field
+      // during pack-up. Keep the chosen cell through the conversion.
+      "slave_auto_pack_overwrites_move": false,
+      // Our design, C7-P7 (S-0402 claims 14 and 24, S-0209 row WP2).
+      // A foundation can close the only passage from the unloading cell
+      // to the ore. Prefer a site with a walkable route after deployment.
+      "slave_site_ignores_worker_path": false,
       // Our design, C7-P7 (S-0207 claims 7 and 15, S-0208 claim 3,
       // S-0209 claims 1 and 10, S-0212 claim 22, S-0503 claim 5).
       // Vehicles and walkers can pass through each other even when their

@@ -186,8 +186,8 @@ pub struct RouteWorld {
 /// 16b and 16d): one that no point's click area takes or refuses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteClick {
-    /// The orders to issue: point adds, and a detonate or a building's rally
-    /// point on a cell sent as outside route mode (claim 16b).
+    /// Point adds and orders sent directly, including both orders of a
+    /// building's pack-up click (claim 16b).
     Orders(Vec<Order>),
     /// Refused, with the string-table label of the message; no order.
     Refused(&'static str),
@@ -1221,8 +1221,9 @@ pub fn click(
             }),
             // spec: S-0213 claim 16b (a route-mode click that would order a detonate adds no point: when claim 16d's tests pass, the detonate order is sent at the release, as outside route mode, with no route-mode message)
             Order::Detonate { .. } => out.push(o),
-            // spec: S-0213 claim 16b (revision 84, Q-2192 question 3: a click on a cell that sets a factory's rally point sends that order directly, adds no point and takes effect when applied; revision 87: so does a building's *move* on an object, the guard-spot order of S-0214 table M part 3, which then acts as claim 20 says; each meets claim 16d's release-time tests and is sent at the release)
-            Order::GuardSpot { actor, .. }
+            // spec: S-0213 claims 16b and 20 (send a building's guard spot
+            // and any following pack-up order directly, without route points)
+            Order::GuardSpot { actor, .. } | Order::Sell { actor }
                 if w.obj(actor).is_some_and(|x| x.kind == Kind::Building) =>
             {
                 out.push(o)

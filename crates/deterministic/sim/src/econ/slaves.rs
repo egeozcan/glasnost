@@ -481,14 +481,15 @@ pub fn unloading_cell(w: &World, master: ObjectId) -> Option<CellXY> {
         return None;
     }
     let c = o.pos.cell();
-    match o.kind {
-        Kind::Building => {
-            let (fw, fh) = o.foundation;
-            // spec: S-0402 claim 14 and S-0209 Terms (the foundation cell W − 1 along x and ⌊H / 2⌋ along y from the top-left cell)
-            Some(CellXY::new(c.x + fw - 1, c.y + fh.div_euclid(2)))
-        }
-        _ => Some(c),
-    }
+    Some(match o.kind {
+        Kind::Building => building_unload(c, o.foundation),
+        _ => c,
+    })
+}
+
+fn building_unload(tl: CellXY, (width, height): (i32, i32)) -> CellXY {
+    // spec: S-0402 claim 14 and S-0209 Terms (the foundation cell W − 1 along x and ⌊H / 2⌋ along y from the top-left cell)
+    CellXY::new(tl.x + width - 1, tl.y + height.div_euclid(2))
 }
 
 /// Sends the master's slaves on the map back to it (S-0213 claim 8 and
@@ -1009,6 +1010,17 @@ fn check_field(w: &mut World, id: ObjectId) -> bool {
     };
     // spec: S-0402 F7 and claim 25 (packing-up is requested exactly when c + d(S, F) < d(A, F); equality does not)
     if f7_packs_up(correction, s, a, f, table, mode) && super::deploy::packs_up(w, id) {
+        // design: C7-P7, S-0402 claims 25, 27 and 28, S-0213 claim 20 (b).
+        // If a cell order has already started pack-up, the field running
+        // out during build-down must not redirect the miner or its group.
+        if !w.rules().quirks.slave_auto_pack_overwrites_move
+            && w.obj(id).is_some_and(|o| {
+                o.econ.sale.as_ref().is_some_and(|s| s.packs)
+                    && matches!(o.guard_spot, Some(Target::Cell(_)))
+            })
+        {
+            return true;
+        }
         // spec: S-0402 r90 claim 25 (quirks.slave_auto_pack_old_top_left off: the vehicle's return cell of S-0415 claim 10, where it appears, instead of A)
         let remembered = if w.rules().quirks.slave_auto_pack_old_top_left {
             a
@@ -1108,14 +1120,101 @@ pub fn site_search(w: &mut World, master: ObjectId, centre: CellXY) -> Option<(C
         no_bridges: true,
         no_overlay: true,
     };
-    let extra = |w: &World, c: CellXY| footprint_ok(w, c, size, reach);
-    let tl = crate::path::nearby_filtered(w, centre, NearbyUse::Settings(settings), Some(&extra))?;
+    let search = |test: crate::path::CellTest<'_>| {
+        crate::path::nearby_filtered(w, centre, NearbyUse::Settings(settings), Some(test))
+    };
+    let fits = |w: &World, c: CellXY| footprint_ok(w, c, size, reach);
+    let mut tl = search(&fits)?;
+    // design: C7-P7, S-0402 claims 4, 14, 22, 24 and 28. Keep the usual
+    // nearest site when the crew can reach the ore from it. Otherwise
+    // try the same search with worker access as an extra condition.
+    if !w.rules().quirks.slave_site_ignores_worker_path
+        && w.rules().econ.harvest.slave_scan > 1
+        && w.cells
+            .cell(centre)
+            .is_some_and(|c| c.land == land::TIBERIUM)
+        && let Some(group) = &o.econ.group
+        && let Some(worker) = w.rules().unit(Kind::Infantry, group.slave_type)
+    {
+        let access = |w: &World, c| worker_route(w, worker, master, c, size, centre);
+        if !access(w, tl) {
+            tl = search(&|w, c| fits(w, c) && access(w, c)).unwrap_or(tl);
+        }
+    }
     // spec: S-0402 claim 24 (x + 1 when W > 2, y + 1 when H > 2, independently)
     let s = CellXY::new(
         tl.x + i32::from(size.0 > 2), // spec: S-0402 claim 24 (the x shift)
         tl.y + i32::from(size.1 > 2), // spec: S-0402 claim 24 (the y shift)
     );
     Some((tl, s))
+}
+
+/// Can a worker walk from the proposed unloading cell to the ore?
+/// The rest of the new foundation blocks it. The old miner will be
+/// gone, and passing units can move out of the way.
+fn worker_route(
+    w: &World,
+    worker: &crate::rules::UnitRules,
+    master: ObjectId,
+    tl: CellXY,
+    size: (i32, i32),
+    ore: CellXY,
+) -> bool {
+    use std::collections::{BTreeSet, VecDeque};
+
+    // design: C7-P7, S-0402 claims 4 and 26. Prefer a walk within the
+    // worker's scan, bounded by the local search radius of C7-P4.
+    let steps = w
+        .rules()
+        .econ
+        .harvest
+        .slave_scan
+        .saturating_sub(1)
+        .min(crate::path::NEAR_RADIUS);
+    let door = building_unload(tl, size);
+    let distance = |c: CellXY| (c.x - door.x).abs().max((c.y - door.y).abs());
+    if distance(ore) > steps || !regions::same_region_read(w, worker.zone, door, false, ore, false)
+    {
+        return false;
+    }
+    // design: C7-P7, S-0209 row WP2, S-0211 claims 10 and 14.
+    let walkable = |c: CellXY| {
+        let inside = (tl.x..tl.x + size.0).contains(&c.x) && (tl.y..tl.y + size.1).contains(&c.y);
+        !inside
+            && w.cells.usable(c)
+            && crate::passability::suitable_surface(w, worker, c, Layer::Ground)
+            && !w.cells.list(c, Layer::Ground).iter().any(|&id| {
+                id != master
+                    && w.obj(id)
+                        .is_some_and(|o| matches!(o.kind, Kind::Building | Kind::Terrain))
+            })
+    };
+    // design: C7-P7, S-0212 claims 7 and 10. Search backwards from
+    // the ore so a sealed patch ends the search immediately. Test each
+    // step in the worker's direction. Only the door may be inside.
+    if !walkable(ore) {
+        return false;
+    }
+    let mut todo = VecDeque::from([(ore, steps)]);
+    let mut seen = BTreeSet::from([ore]);
+    while let Some((to, left)) = todo.pop_front() {
+        for (dx, dy) in regions::STEPS {
+            let from = CellXY::new(to.x + dx, to.y + dy);
+            if distance(from) >= left
+                || !crate::path::height_ok(w, from, false, to)
+                || !seen.insert(from)
+            {
+                continue;
+            }
+            if from == door {
+                return true;
+            }
+            if walkable(from) {
+                todo.push_back((from, left - 1));
+            }
+        }
+    }
+    false
 }
 
 /// Every cell of the W × H rectangle at top-left `tl` qualifies (S-0402

@@ -18,8 +18,8 @@
 //! from the combat module. Route mode's clicks are `crate::routes::click`.
 //! The seams that remain answer as the state is never present: nothing is
 //! melee-linked, paralysed, playing a vehicle death sequence or a loaner;
-//! there is no shroud or fog of war; a carrier carries nothing. Rows not
-//! built yet: the weapon cursor flags of rows I17 and I18 are not imported;
+//! a carrier carries nothing. The general shroud and fog action changes
+//! are still missing. The weapon cursor flags of rows I17 and I18 are not imported;
 //! the vehicle in-place rows V2, V3, VC4 and VC5 are not built; the factory
 //! kinds of rows B9 to B12 are not applied. The rows that read seams are in
 //! place behind small predicates, so that the states plug in when their
@@ -202,6 +202,17 @@ fn building(w: &World, id: ObjectId) -> Option<&BuildingRules> {
         return None;
     }
     w.rules().buildings.get(o.type_index as usize)
+}
+
+/// The vehicle a selected building can turn into (S-0214 Terms, S-0415
+/// Import mapping). An unknown vehicle name gives no pack-up action.
+fn undeploy_vehicle(w: &World, id: ObjectId) -> Option<&UnitRules> {
+    let o = w.obj(id)?;
+    if o.kind != Kind::Building {
+        return None;
+    }
+    let t = crate::econ::deploy::undeploys_into(w, o.type_index)?;
+    w.rules().unit(Kind::Vehicle, t)
 }
 
 fn kind(w: &World, id: ObjectId) -> Option<Kind> {
@@ -574,9 +585,7 @@ pub fn movable(w: &World, house: HouseId, id: ObjectId) -> bool {
             let yard = b.is_some_and(|b| b.raw.construction_yard.unwrap_or(false));
             // spec: S-0214 Terms (a building is movable when it is not paralysed and either …)
             // spec: S-0214 Terms (its type undeploys into a vehicle) and S-0415 Import mapping (a name that matches no vehicle type does not) (#417)
-            let packs = w
-                .obj(id)
-                .is_some_and(|o| crate::econ::deploy::undeploys_into(w, o.type_index).is_some());
+            let packs = undeploy_vehicle(w, id).is_some();
             !disabled(w, id) && (rally_capable(w, id) || (packs && !yard))
         }
         _ => false,
@@ -1932,6 +1941,14 @@ fn generic_cell(w: &World, house: HouseId, actor: ObjectId, c: CellXY, mods: Mod
         let out = match kind(w, actor) {
             Some(Kind::Infantry) => occupancy::infantry_outcome(w, actor, c, reference),
             Some(Kind::Aircraft) => Outcome::Clear,
+            // spec: S-0214 row GC9 (a building that packs into a resource
+            // gatherer can move regardless of the building's entry outcome)
+            Some(Kind::Building)
+                if undeploy_vehicle(w, actor)
+                    .is_some_and(|u| u.raw.econ.resource_gatherer == Some(true)) =>
+            {
+                return Action::Move;
+            }
             _ => occupancy::vehicle_outcome(w, actor, c, reference),
         };
         // spec: S-0214 table GC row GC9 (entry outcome clear or cloaked blocker)
@@ -1989,8 +2006,8 @@ fn attackable_cell(w: &World, actor: ObjectId, c: CellXY) -> bool {
     enemy && o.wall && damages
 }
 
-/// The final action on a cell by kind (S-0214 tables IC, VC, ACC and BC);
-/// no shroud, so c′ = c.
+/// The final action on a cell by kind (S-0214 tables IC, VC, ACC and BC).
+/// The general shroud change from c to c′ remains a seam.
 fn cell_action(
     w: &World,
     house: HouseId,
@@ -2045,10 +2062,17 @@ fn cell_action(
                 return Action::Idle;
             }
             let cell = w.cells.cell(c);
-            // spec: S-0214 table VC row VC2 (ore land and a harvester, or weed land and a weeder)
+            // spec: S-0214 row VC2 (a vehicle that both gathers and processes
+            // resources can harvest explored ore without the harvester flag)
+            let harvests_ore = |u: &UnitRules| {
+                u.harvester
+                    || (u.raw.econ.resource_gatherer == Some(true)
+                        && u.raw.econ.resource_destination == Some(true)
+                        && crate::econ::shroud::explored(w, house, c))
+            };
             if g == Action::Move
                 && cell.is_some_and(|x| {
-                    (x.land == land::TIBERIUM && uflag(w, actor, |u| u.harvester))
+                    (x.land == land::TIBERIUM && uflag(w, actor, harvests_ore))
                         || (x.land == land::WEEDS
                             && uflag(w, actor, |u| u.raw.weeder.unwrap_or(false)))
                 })
@@ -2074,6 +2098,11 @@ fn cell_action(
             g,
             BuildingCell {
                 invisible: invisible(w, actor),
+                // spec: S-0214 row BC2 (both resource flags on the building itself)
+                // and S-0409 claim 19 (no fog of war in a skirmish)
+                harvest_ore: w.cells.cell(c).is_some_and(|x| x.land == land::TIBERIUM)
+                    && building(w, actor).is_some_and(|b| b.building.gatherer_destination)
+                    && undeploy_vehicle(w, actor).is_some(),
                 first_slot_weapon: first_weapon(w, actor).is_some(),
                 // spec: S-0214 table BC row BC4 (its projectile hits ground targets, not a pulse cannon, not being sold)
                 fires_on_ground: weapon::would_use(w, actor, Some(Target::Cell(c)))
@@ -2096,6 +2125,8 @@ fn cell_action(
 pub struct BuildingCell {
     /// Its type is invisible in the game (row BC1).
     pub invisible: bool,
+    /// A building that packs up, gathers and processes resources, over ore (row BC2).
+    pub harvest_ore: bool,
     /// A weapon is in its first slot (rows BC3).
     pub first_slot_weapon: bool,
     /// Its projectile can hit ground targets, it is not a pulse cannon and
@@ -2106,12 +2137,15 @@ pub struct BuildingCell {
 }
 
 /// A building on a cell (S-0214 table BC), from its generic cell result
-/// `c` (no shroud change for buildings). Row BC2 needs the resource
-/// gatherer flags, which are not imported yet (economy topic).
+/// `c` (no shroud change for buildings).
 pub fn building_cell(c: Action, b: BuildingCell, no_weapon_attack: bool) -> Action {
     // spec: S-0214 table BC row BC1 (invisible in the game: nothing)
     if b.invisible {
         return Action::Nothing;
+    }
+    // spec: S-0214 row BC2 (a move over ore becomes harvest)
+    if c == Action::Move && b.harvest_ore {
+        return Action::Harvest;
     }
     // spec: S-0214 table BC row BC3 (attack, no weapon in the first slot: attack; quirks.building_cell_attack_no_weapon off: nothing)
     if c == Action::Attack && !b.first_slot_weapon {
@@ -2538,10 +2572,8 @@ pub fn held_without_order(
     (berserk || melee_held) && !tote
 }
 
-/// The orders that one actor's action gives (S-0214 table M, claim 10), in
-/// order: [`order`]'s, then, for a deploy on a factory-marked absorbing
-/// building, its unload order after the primary order (table M part 3;
-/// #411).
+/// The orders that one actor's action gives, in issue order (S-0214
+/// table M, claim 10). A building can give two orders from one click.
 pub fn orders(
     w: &World,
     house: HouseId,
@@ -2552,18 +2584,30 @@ pub fn orders(
     attack_move: bool,
 ) -> Vec<Order> {
     let first = order(w, house, id, a, on, mods, attack_move);
-    // spec: S-0214 table M part 3 (deploy on a building: a primary order if it is factory-marked, and an unload behaviour order if it is an absorbing building) and S-0605 claim 11
-    let unload = (a == Action::Deploy
-        && first == Some(Order::Primary { actor: id })
-        && crate::structures::absorb::is_absorber(w, id))
-    .then_some(Order::Deploy { actor: id });
-    first.into_iter().chain(unload).collect()
+    let second = match (a, on) {
+        // spec: S-0214 table M part 3 and S-0605 claim 11 (unload after primary)
+        (Action::Deploy, _)
+            if first == Some(Order::Primary { actor: id })
+                && crate::structures::absorb::is_absorber(w, id) =>
+        {
+            Some(Order::Deploy { actor: id })
+        }
+        // spec: S-0214 table M part 3, S-0213 claims 12 and 20 (b): pack
+        // after setting the destination, even if the search found no cell.
+        (Action::Move | Action::Harvest, ClickOn::Cell(_))
+            if crate::econ::deploy::packs_up(w, id) && movable(w, house, id) =>
+        {
+            Some(Order::Sell { actor: id })
+        }
+        _ => None,
+    };
+    first.into_iter().chain(second).collect()
 }
 
 /// The order that one actor's action gives (S-0214 table M, claim 10),
 /// with claim 9's rule for cells outside the usable area; `attack_move`
-/// asks for the attack-move translation of claim 5. A factory-marked
-/// absorbing building's second deploy order is [`orders`]'s.
+/// asks for the attack-move translation of claim 5. See [`orders`] for
+/// the follow-up orders of buildings.
 pub fn order(
     w: &World,
     house: HouseId,
@@ -2611,9 +2655,11 @@ pub fn order(
             (Action::Deploy, _) if crate::structures::absorb::is_absorber(w, id) => {
                 Some(Order::Deploy { actor: id })
             }
-            (Action::Move, _) | (Action::Harvest, ClickOn::Cell(_)) if rally_capable(w, id) => {
+            (Action::Move, _) | (Action::Harvest, ClickOn::Cell(_))
+                if rally_capable(w, id) || mv =>
+            {
                 let spot = match on {
-                    // spec: S-0213 claim 20 (a) (a cell: the cell the nearby-cell search finds around it when the click is made; none found, no order)
+                    // spec: S-0213 claim 20 (a, b) (a rally point or pack-up destination, chosen at the click)
                     ClickOn::Cell(c) => Target::Cell(rally_cell(w, id, c)?),
                     // spec: S-0213 claim 20 (c) (a factory of infantry, vehicles or aircraft: a cell searched around the clicked object's cell; any other building: the object itself)
                     ClickOn::Object(t) if makes_units(w, id) => {

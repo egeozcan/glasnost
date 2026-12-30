@@ -535,6 +535,29 @@ fn first_blocker<'a>(
         .map(|b| b.id)
 }
 
+/// A worker may walk into its miner's cell. Its remaining step then
+/// crosses the start of every possible detour, even before the worker
+/// reaches the cell. Let it finish that step before searching again.
+fn worker_entering(w: &World, id: ObjectId) -> bool {
+    // design: C7-P7, S-0208 claim 4, S-0209 row WP2, S-0402 claim 14.
+    let Some(o) = w.obj(id) else { return false };
+    let Some(group) = &o.econ.group else {
+        return false;
+    };
+    let here = o.pos.cell();
+    group.members.iter().filter_map(|m| w.obj(m.id?)).any(|p| {
+        p.on_map
+            && p.layer == o.layer
+            && p.walk.as_ref().is_some_and(|walk| {
+                // design: C7-P7, S-0203 claims 10 and 12. The worker's turn
+                // may precede or follow the miner's. A stalled worker must
+                // still allow the usual re-path.
+                walk.target.is_some_and(|t| t.cell() == here)
+                    && walk.moved_tick.is_some_and(|t| w.tick.wrapping_sub(t) <= 1)
+            })
+    })
+}
+
 /// Wait out a normal crossing without discarding the route. A vehicle
 /// that remains in the way (e.g. power loss) gets the usual re-path.
 pub(crate) fn wait_for_clearance(w: &mut World, id: ObjectId) {
@@ -543,6 +566,7 @@ pub(crate) fn wait_for_clearance(w: &mut World, id: ObjectId) {
     let delay = w.rules().general.blockage_delay;
     if let Some(o) = w.obj_mut(id)
         && tick.wrapping_sub(*o.path.blocked_since.get_or_insert(tick)) >= delay
+        && !worker_entering(w, id)
     {
         super::blocked_step(w, id);
     } else {

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use glasnost_map::CellXY;
 use glasnost_map::triggers::{Event, TagDef, TriggerDef, Triggers};
+use glasnost_rules::layers::Layers;
 use glasnost_rules::schema::Ruleset;
 use glasnost_rules::sim::{
     Country, Decimal, LocomotionClass, Locomotor, ProjectileType, UnitType, WarheadType, WeaponType,
@@ -22,8 +23,9 @@ use glasnost_sim::econ::slaves::{self, GroupState, SlaveGroup, SlavePhase};
 use glasnost_sim::econ::{TypeRef, stats, tech};
 use glasnost_sim::orders::{self, Order};
 use glasnost_sim::rules::{Behaviour, Kind, SimRules};
+use glasnost_sim::targeting::{self, Action, ClickOn, Modifiers};
 use glasnost_sim::testkit;
-use glasnost_sim::world::{HouseId, HouseRole, HouseSetup, ObjectId, Target, World};
+use glasnost_sim::world::{HouseId, HouseRole, HouseSetup, ObjectId, Pos, Target, World};
 use harvest_common::*;
 
 /// Slaves per group (invented).
@@ -432,6 +434,8 @@ fn claims_14_23_regeneration_and_capture() {
     assert_eq!(tech::ever_built(&w, HouseId(1), slave_type(&w)), 0);
 }
 
+// spec: S-0214 row VC2 and table M (a mobile resource gatherer that
+// processes its own ore receives harvest on explored ore).
 // spec: S-0402 claim 22 (an explicitly directed slave miner searches for a site near the destination, moves there with move queued and travels; with no destination it attempts deployment; success puts the group into working; the slaves then mine)
 #[test]
 fn claim_22_directed_harvest_deploys() {
@@ -440,17 +444,30 @@ fn claim_22_directed_harvest_deploys() {
     let m = place_vehicle(&mut w, "SLAVEVAN", 0, at(-8, 6), 0);
     unblock(&mut w);
     let credits = w.houses[0].credits;
-    assert!(orders::issue(
-        &mut w,
-        HouseId(0),
-        Order::Behaviour {
+    let house = HouseId(0);
+    let ore = at(6, 0);
+    let on = ClickOn::Cell(ore);
+    let mods = Modifiers::default();
+    assert_eq!(targeting::cursor(&w, house, &[m], on, mods), Action::Move);
+    glasnost_sim::econ::shroud::area_reveal(&mut w, house, Pos::centre(ore, 0), 2);
+    assert_eq!(
+        targeting::cursor(&w, house, &[m], on, mods),
+        Action::Harvest
+    );
+    let click = targeting::click(&w, house, &[m], on, mods);
+    assert_eq!(
+        click.orders,
+        vec![Order::Behaviour {
             actor: m,
             behaviour: Behaviour::Harvest,
             attack_move: false,
             target: None,
-            dest: Some(Target::Cell(at(6, 0))),
-        }
-    ));
+            dest: Some(Target::Cell(ore)),
+        }]
+    );
+    for order in click.orders {
+        assert!(orders::issue(&mut w, house, order));
+    }
     until(&mut w, 30, |w| {
         slaves::group_of(w, m).is_some_and(|g| g.state == GroupState::Travelling)
     })
@@ -459,7 +476,7 @@ fn claim_22_directed_harvest_deploys() {
     let Some(Target::Cell(site)) = dest else {
         panic!("a site destination, not {dest:?}")
     };
-    assert_ne!(site, at(6, 0));
+    assert_ne!(site, ore);
     until(&mut w, 1500, |w| w.obj(m).is_none()).expect("deployed");
     let b = w
         .objects
@@ -897,6 +914,249 @@ fn vehicle_master(w: &World) -> ObjectId {
 
 fn recalled(w: &World, s: ObjectId) -> bool {
     slaves::slave_of(w, s).is_some_and(|x| x.recalled)
+}
+
+// spec: S-0214 row BC2 (the deployed type also gathers and processes ore)
+fn miner_click_rules() -> Ruleset {
+    let mut r = rules();
+    let b = r.sim.buildings.get_mut("SLAVEBASE").unwrap();
+    b.econ.resource_gatherer = Some(true);
+    b.econ.resource_destination = Some(true);
+    r
+}
+
+// spec: S-0214 rows GC9 and BC2, table M part 3; S-0213 claims 12 and 20.
+// Click a cell while the deployed miner is working a different field.
+fn click_working_miner(target: CellXY, action: Action) -> (World, ObjectId) {
+    click_working_miner_with(&miner_click_rules(), target, action)
+}
+
+fn click_working_miner_with(r: &Ruleset, target: CellXY, action: Action) -> (World, ObjectId) {
+    let mut ore = field(5, -1, 5);
+    ore.extend(field(-10, -1, 5));
+    let mut w = game_on(r, &ore, false);
+    let b = working_building(&mut w);
+    let on = ClickOn::Cell(target);
+    let house = HouseId(0);
+    glasnost_sim::econ::shroud::area_reveal(&mut w, house, Pos::centre(target, 0), 2);
+    let mods = Modifiers::default();
+    assert_eq!(targeting::cursor(&w, house, &[b], on, mods), action);
+    let click = targeting::click(&w, house, &[b], on, mods);
+    assert_eq!(
+        click.orders,
+        vec![
+            Order::GuardSpot {
+                actor: b,
+                spot: Target::Cell(target)
+            },
+            Order::Sell { actor: b },
+        ]
+    );
+    // spec: S-0213 claim 16b (route mode sends both pack-up orders directly)
+    assert_eq!(
+        glasnost_sim::routes::click(&w, house, &[b], on, mods),
+        glasnost_sim::routes::RouteClick::Orders(click.orders.clone()),
+    );
+    for order in click.orders {
+        assert!(orders::issue(&mut w, house, order));
+    }
+    (w, b)
+}
+
+// spec: S-0214 rows BC2 and BC5, table M part 3, S-0415 Import mapping.
+// An unresolved vehicle name must never turn a rally click into a sale.
+#[test]
+fn rally_click_with_missing_undeploy_vehicle_does_not_sell() {
+    let mut r = miner_click_rules();
+    let b = r.sim.buildings.get_mut("SLAVEBASE").unwrap();
+    b.undeploys_into = Some("UNKNOWN".into());
+    b.unit_repair = Some(true);
+    let mut w = game_on(&r, &field(5, -1, 5), false);
+    let b = working_building(&mut w);
+    let mods = Modifiers::default();
+    for cell in [at(6, 0), at(-7, 7)] {
+        let on = ClickOn::Cell(cell);
+        assert_eq!(
+            targeting::cursor(&w, HouseId(0), &[b], on, mods),
+            Action::Move
+        );
+        assert_eq!(
+            targeting::click(&w, HouseId(0), &[b], on, mods).orders,
+            vec![Order::GuardSpot {
+                actor: b,
+                spot: Target::Cell(cell)
+            }]
+        );
+    }
+}
+
+// spec: S-0402 claims 22, 24 and 28 (H23), S-0415 claims 6 and 10
+#[test]
+fn deployed_miner_click_ore() {
+    let ore = at(-9, 0);
+    let (mut w, b) = click_working_miner(ore, Action::Harvest);
+    let ids = slaves::slaves_of(&w, b);
+    let (tl, dest) = slaves::site_search(&mut w, b, ore).expect("a site by the selected field");
+    until(&mut w, 200, |w| w.obj(b).is_none()).expect("packed up");
+    let v = vehicle_master(&w);
+    assert_eq!(w.obj(v).unwrap().dest, Some(Target::Cell(dest)));
+    assert_eq!(slaves::slaves_of(&w, v), ids);
+    let next = next_building(&mut w, Some(b), 1500);
+    assert_eq!(w.obj(next).unwrap().pos.cell(), tl);
+    assert_eq!(slaves::slaves_of(&w, next), ids);
+    expect_mining_at_second_field(&mut w);
+}
+
+fn expect_mining_at_second_field(w: &mut World) {
+    let field = field(-10, -1, 5);
+    until(w, 1500, |w| {
+        field.iter().any(|&(c, _, d)| stage(w, c) != Some(d))
+    })
+    .expect("mining resumed on the selected field");
+}
+
+// design: C7-P7, S-0402 claims 14, 24 and 28, S-0209 row WP2.
+// The nearest footprint fits, but building there leaves a one-cell
+// pocket at the unloading cell. The next site has a way to the ore.
+#[test]
+fn deployed_miner_keeps_a_worker_route_to_ore() {
+    let ore = at(-9, 0);
+    for layers in [Layers::REFERENCE, Layers::PLAY_FIXES] {
+        let mut r = miner_click_rules();
+        r.globals.quirks = layers.apply_quirks(r.globals.quirks).unwrap();
+        let (mut w, b) = click_working_miner_with(&r, ore, Action::Harvest);
+        let (trap, _) = slaves::site_search(&mut w, b, ore).unwrap();
+        for (x, y) in [(3, 0), (3, 2), (4, 0), (4, 1), (4, 2)] {
+            place_building(&mut w, "HUT", 0, CellXY::new(trap.x + x, trap.y + y));
+        }
+        let (chosen, _) = slaves::site_search(&mut w, b, ore).unwrap();
+        if !layers.play_fixes {
+            assert_eq!(chosen, trap);
+            continue;
+        }
+        assert_ne!(chosen, trap);
+        let next = next_building(&mut w, Some(b), 1500);
+        assert_eq!(w.obj(next).unwrap().pos.cell(), chosen);
+        expect_mining_at_second_field(&mut w);
+    }
+}
+
+// design: C7-P7, S-0402 claim 24. When every approach to the ore is
+// blocked, the original footprint search still supplies a destination.
+#[test]
+fn enclosed_ore_keeps_the_nearest_legal_site() {
+    let site = |layers: Layers| {
+        let mut r = rules();
+        r.globals.quirks = layers.apply_quirks(r.globals.quirks).unwrap();
+        let ore = at(0, 0);
+        let mut w = game_on(&r, &[(ore, ORE, 5)], false);
+        let v = place_vehicle(&mut w, "SLAVEVAN", 0, at(-8, 6), 0);
+        for (x, y) in glasnost_sim::regions::STEPS {
+            place_building(&mut w, "HUT", 0, at(x, y));
+        }
+        slaves::site_search(&mut w, v, ore).expect("a legal site")
+    };
+    assert_eq!(site(Layers::PLAY_FIXES), site(Layers::REFERENCE));
+}
+
+// spec: S-0402 claim 28 (H23), S-0415 claim 10
+#[test]
+fn deployed_miner_click_ground() {
+    let ground = at(-7, 7);
+    let (mut w, b) = click_working_miner(ground, Action::Move);
+    until(&mut w, 200, |w| w.obj(b).is_none()).expect("packed up");
+    let v = vehicle_master(&w);
+    assert_eq!(w.obj(v).unwrap().dest, Some(Target::Cell(ground)));
+    until(&mut w, 1500, |w| {
+        w.obj(v)
+            .is_some_and(|o| o.pos.cell() == ground && o.dest.is_none())
+    })
+    .expect("stopped on the clicked ground");
+}
+
+// design: C7-P7, S-0402 claims 25, 27 and 28, S-0213 claim 20 (b).
+// The last bale can disappear between the move order and conversion.
+#[test]
+fn ground_click_while_the_field_runs_out() {
+    let ground = at(-7, 7);
+    for layers in [Layers::REFERENCE, Layers::PLAY_FIXES] {
+        let mut r = miner_click_rules();
+        r.globals.quirks = layers.apply_quirks(r.globals.quirks).unwrap();
+        r.sim
+            .buildings
+            .get_mut("SLAVEBASE")
+            .unwrap()
+            .econ
+            .buildup_frames = Some(60);
+        let (mut w, b) = click_working_miner_with(&r, ground, Action::Move);
+        testkit::run(&mut w, 1);
+        let building = w.obj(b).unwrap();
+        let origin = building.pos.cell();
+        assert!(building.econ.sale.as_ref().is_some_and(|s| s.packs));
+        assert_eq!(building.guard_spot, Some(Target::Cell(ground)));
+        for (c, _, _) in field(5, -1, 5) {
+            glasnost_sim::econ::resource::take_all(&mut w, c);
+        }
+        until(&mut w, 200, |w| w.obj(b).is_none()).expect("packed up");
+        let v = vehicle_master(&w);
+        let expected = if layers.play_fixes { ground } else { origin };
+        assert_eq!(
+            w.obj(v).unwrap().dest,
+            Some(Target::Cell(expected)),
+            "{layers:?}"
+        );
+    }
+}
+
+// design: C7-P7, S-0208 claim 4, S-0209 row WP2, S-0402 claim 14.
+// The worker can overlap its master during the last step of a delivery.
+// A re-path at that instant would find every exit blocked.
+#[test]
+fn miner_keeps_move_while_worker_enters_its_cell() {
+    let mut r = rules();
+    r.globals.quirks.crossing_tracks_unchecked = false;
+    r.sim.general.blockage_path_delay = Some(0);
+    r.globals.quirks.slave_kick_delay_wraps = false;
+    let mut w = game_on(&r, &field(5, -1, 5), false);
+    let b = working_building(&mut w);
+    unblock(&mut w);
+    assert!(orders::issue(&mut w, HouseId(0), Order::Sell { actor: b }));
+    until(&mut w, 200, |w| w.obj(b).is_none()).expect("packed up");
+    let v = vehicle_master(&w);
+    slaves::recall(&mut w, v);
+    let here = w.obj(v).unwrap().pos.cell();
+    until(&mut w, 400, |w| {
+        on_map(w, v).iter().any(|&s| {
+            let worker = w.obj(s).unwrap();
+            worker
+                .walk
+                .as_ref()
+                .and_then(|p| p.target)
+                .is_some_and(|t| t.cell() == here)
+        })
+    })
+    .expect("a worker stepping into the vehicle");
+    let ground = CellXY::new(here.x, here.y + 8);
+    let click = targeting::click(
+        &w,
+        HouseId(0),
+        &[v],
+        ClickOn::Cell(ground),
+        Modifiers::default(),
+    );
+    for order in click.orders {
+        assert!(orders::issue(&mut w, HouseId(0), order));
+    }
+    until(&mut w, 20, |w| {
+        w.obj(v).unwrap().path.blocked_since.is_some()
+    })
+    .expect("waited for clearance");
+    assert_eq!(w.obj(v).unwrap().dest, Some(Target::Cell(ground)));
+    until(&mut w, 1000, |w| {
+        w.obj(v)
+            .is_some_and(|o| o.pos.cell() == ground && o.dest.is_none())
+    })
+    .expect("the miner left after the worker arrived");
 }
 
 // spec: S-0402 claim 28 and S-0415 claim 10 (a manual pack-up on clear ground: the vehicle takes the same slaves; a group still checking the field becomes at rest at the vehicle's update, last-rest that update, with no recall)
@@ -1870,6 +2130,20 @@ fn slave_state_round_trip() {
     let mut w = game_on(&r, &field(5, -1, 5), false);
     working_building(&mut w);
     testkit::run(&mut w, 25);
+    check_round_trip(w, 100);
+}
+
+// spec: S-0213 claims 2 and 20, S-0402 claim 28, S-0415 claim 10.
+// Both pending orders and the transferred group survive a save and reload.
+#[test]
+fn deployed_miner_click_round_trip() {
+    for (cell, action) in [(at(-9, 0), Action::Harvest), (at(-7, 7), Action::Move)] {
+        let (w, _) = click_working_miner(cell, action);
+        check_round_trip(w, 500);
+    }
+}
+
+fn check_round_trip(mut w: World, ticks: i32) {
     let bytes = glasnost_sim::save::save(&w);
     let mut back =
         glasnost_sim::save::load(&bytes, w.rules_arc(), w.catalogue_arc()).expect("load");
@@ -1877,8 +2151,8 @@ fn slave_state_round_trip() {
         glasnost_sim::save::state_hash(&back),
         glasnost_sim::save::state_hash(&w)
     );
-    testkit::run(&mut w, 100);
-    testkit::run(&mut back, 100);
+    testkit::run(&mut w, ticks);
+    testkit::run(&mut back, ticks);
     assert_eq!(
         glasnost_sim::save::state_hash(&back),
         glasnost_sim::save::state_hash(&w)
