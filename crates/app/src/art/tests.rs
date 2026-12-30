@@ -33,7 +33,7 @@ pub(crate) fn picked(entries: Vec<(&str, Vec<u8>)>) -> Vfs {
     vfs
 }
 
-pub(super) fn png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+pub(crate) fn png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
     let mut out = std::io::Cursor::new(Vec::new());
     RgbaImage::from_pixel(w, h, image::Rgba(rgba))
         .write_to(&mut out, ImageFormat::Png)
@@ -255,7 +255,7 @@ fn obj_relative_indices_materials_textures_and_invalid_references() {
 
 // Three vertices, interleaved normalized UVs and vertex colours, then
 // indices. Both a view offset and an accessor offset are exercised.
-pub(super) fn triangle(width: usize) -> (Value, Vec<u8>) {
+pub(crate) fn triangle(width: usize) -> (Value, Vec<u8>) {
     let mut data = vec![0; 4];
     for [x, y, z] in [[0f32, 0., 0.], [1., 0., 0.], [0., 0., 2.]] {
         for v in [x, y, z] {
@@ -287,7 +287,7 @@ pub(super) fn triangle(width: usize) -> (Value, Vec<u8>) {
     (json, data)
 }
 
-pub(super) fn glb(mut doc: Value, mut data: Vec<u8>) -> Vec<u8> {
+pub(crate) fn glb(mut doc: Value, mut data: Vec<u8>) -> Vec<u8> {
     doc["buffers"][0].as_object_mut().unwrap().remove("uri");
     let mut json = doc.to_string().into_bytes();
     while !json.len().is_multiple_of(4) {

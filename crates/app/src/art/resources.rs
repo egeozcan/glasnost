@@ -97,8 +97,15 @@ pub(super) enum ImageKey {
     },
 }
 
+// The native authoring tool supplies bounded reads from the source folder.
+// The ordinary mesh decoders drive these reads, including every sidecar.
+#[cfg(not(target_arch = "wasm32"))]
+type StagingRead<'a> = dyn FnMut(&str, u64) -> Result<Vec<u8>> + 'a;
+
 pub(super) struct Resources<'a> {
     folder: Option<(&'a Vfs, BTreeMap<String, Option<Resolved>>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    staging: Option<&'a mut StagingRead<'a>>,
     bytes: BTreeMap<String, Result<Arc<Vec<u8>>>>,
     images: BTreeMap<ImageKey, Result<Arc<RgbaImage>>>,
     pub(super) libraries: BTreeMap<String, Result<Arc<super::mesh::Library>>>,
@@ -108,6 +115,14 @@ pub(super) struct Resources<'a> {
 }
 
 impl<'a> Resources<'a> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn staging(read: &'a mut StagingRead<'a>) -> Self {
+        Self {
+            staging: Some(read),
+            ..Self::empty()
+        }
+    }
+
     pub(super) fn bundled(bundle: &Bundle) -> Self {
         let mut resources = Self::empty();
         // All of these files have already been charged against the input
@@ -161,6 +176,8 @@ impl<'a> Resources<'a> {
     fn empty() -> Self {
         Self {
             folder: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            staging: None,
             bytes: BTreeMap::new(),
             images: BTreeMap::new(),
             libraries: BTreeMap::new(),
@@ -178,17 +195,28 @@ impl<'a> Resources<'a> {
         if let Some(result) = self.bytes.get(&key) {
             return result.clone();
         }
+        let limit = if key == MANIFEST {
+            MANIFEST_BYTES
+        } else {
+            FILE_BYTES
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(read) = &mut self.staging {
+            let limit = limit.min(self.remaining);
+            let data = Arc::new(read(name, limit)?);
+            if data.len() as u64 > limit {
+                return Err("file exceeds the size limit");
+            }
+            self.remaining -= data.len() as u64;
+            self.bytes.insert(key, Ok(data.clone()));
+            return Ok(data);
+        }
         let (vfs, files) = self.folder.as_ref().ok_or("file missing from the mod")?;
         let file = files
             .get(&key)
             .ok_or("file missing from the art folder")?
             .as_ref()
             .ok_or("ambiguous file names differing only in case")?;
-        let limit = if key == MANIFEST {
-            MANIFEST_BYTES
-        } else {
-            FILE_BYTES
-        };
         if file.len() > limit {
             return Err("file exceeds the size limit");
         }

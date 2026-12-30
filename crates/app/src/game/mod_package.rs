@@ -4,6 +4,8 @@
 mod archive;
 mod layout;
 mod library;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pack;
 use library::Budget;
 pub use library::{ModLibrary, ModSet};
 
@@ -41,6 +43,42 @@ struct Manifest {
     maps: Vec<Box<RawValue>>,
     #[serde(default, deserialize_with = "present")]
     art: Option<String>,
+}
+
+impl Manifest {
+    fn parse(manifest: &[u8], verified: Option<&ModInfo>) -> Result<Self, String> {
+        let m: Self = object(manifest).map_err(|why| format!("mod.json: {why}"))?;
+        if m.schema != 1 {
+            return Err("mod.json: expected schema 1".into());
+        }
+        label(&m.name, 32).map_err(|why| format!("mod.json: {why}"))?;
+        // A validated offer bounds the combined script count. Compare
+        // declarations before parsing rules, compiling code or decoding maps.
+        if verified.is_some_and(|info| {
+            m.name != info.name
+                || m.ai.is_some() != info.scripts.ai
+                || m.scripts.len() != usize::from(info.scripts.gameplay)
+                || m.generators.is_empty() == info.scripts.generators
+        }) {
+            return Err("The received mod does not match its description.".into());
+        }
+        if m.scripts.len() > gameplay::MAX_SCRIPTS {
+            return Err(format!(
+                "Use at most {} gameplay scripts",
+                gameplay::MAX_SCRIPTS
+            ));
+        }
+        if m.rules.is_empty()
+            && m.ai.is_none()
+            && m.scripts.is_empty()
+            && m.generators.is_empty()
+            && m.maps.is_empty()
+            && m.art.is_none()
+        {
+            return Err("mod.json: declare rules, ai, scripts, generators, maps or art".into());
+        }
+        Ok(m)
+    }
 }
 
 // Optional fields can be omitted. An explicit null is never valid.
@@ -406,36 +444,7 @@ impl ModPackage {
         let manifest = files
             .take("mod.json", ".json")
             .map_err(|_| "Put mod.json at the root of the ZIP")?;
-        let m: Manifest = object(&manifest).map_err(|why| format!("mod.json: {why}"))?;
-        if m.schema != 1 {
-            return Err("mod.json: expected schema 1".into());
-        }
-        label(&m.name, 32).map_err(|why| format!("mod.json: {why}"))?;
-        // A validated offer bounds the combined script count. Compare
-        // declarations before parsing rules, compiling code or decoding maps.
-        if verified.is_some_and(|info| {
-            m.name != info.name
-                || m.ai.is_some() != info.scripts.ai
-                || m.scripts.len() != usize::from(info.scripts.gameplay)
-                || m.generators.is_empty() == info.scripts.generators
-        }) {
-            return Err("The received mod does not match its description.".into());
-        }
-        if m.scripts.len() > gameplay::MAX_SCRIPTS {
-            return Err(format!(
-                "Use at most {} gameplay scripts",
-                gameplay::MAX_SCRIPTS
-            ));
-        }
-        if m.rules.is_empty()
-            && m.ai.is_none()
-            && m.scripts.is_empty()
-            && m.generators.is_empty()
-            && m.maps.is_empty()
-            && m.art.is_none()
-        {
-            return Err("mod.json: declare rules, ai, scripts, generators, maps or art".into());
-        }
+        let m = Manifest::parse(&manifest, verified)?;
         let mut rules = RuleFiles::default();
         for (i, path) in m.rules.iter().enumerate() {
             let file = path

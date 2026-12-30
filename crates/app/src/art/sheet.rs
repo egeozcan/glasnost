@@ -23,6 +23,20 @@ pub(super) struct Grid {
 }
 
 impl Grid {
+    /// The frame grid can be checked without knowing the target SHP.
+    pub(super) fn cell_size(&self, image: &RgbaImage) -> Result<(u32, u32)> {
+        let (w, h) = image.dimensions();
+        let (columns, rows) = self.dimensions()?;
+        if !w.is_multiple_of(columns) || !h.is_multiple_of(rows) {
+            return Err("grid must divide image dimensions exactly");
+        }
+        let (cw, ch) = (w / columns, h / rows);
+        if cw > 512 || ch > 512 {
+            return Err("sprite frame or offset exceeds 512 pixels");
+        }
+        Ok((cw, ch))
+    }
+
     /// Validate what we know before opening the image or the target SHP.
     pub(super) fn dimensions(&self) -> Result<(u32, u32)> {
         let (columns, rows) = (self.columns.unwrap_or(1), self.rows.unwrap_or(1));
@@ -64,13 +78,7 @@ impl Sheet {
     ) -> Result<Self> {
         let (w, h) = image.dimensions();
         let (columns, rows) = grid.dimensions()?;
-        if !w.is_multiple_of(columns) || !h.is_multiple_of(rows) {
-            return Err("grid must divide image dimensions exactly");
-        }
-        let (cw, ch) = (w / columns, h / rows);
-        if cw > 512 || ch > 512 {
-            return Err("sprite frame or offset exceeds 512 pixels");
-        }
+        let (cw, ch) = grid.cell_size(&image)?;
         let cells = (columns * rows) as usize;
         let repeat = cells == 1 && grid.first.is_none();
         let start = grid.first.unwrap_or(0);

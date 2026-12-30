@@ -10,8 +10,9 @@ use crate::art::valid_name;
 
 /// Byte limit for the picked ZIP and for its expanded contents.
 pub const MAX_BYTES: usize = glasnost_net::lobby::content::MAX_ZIP as usize;
-const MAX_FILE: u64 = 16 * 1024 * 1024;
-const MAX_ENTRIES: usize = 512;
+pub(super) const MAX_FILE: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_ENTRIES: usize = 512;
+pub(super) const MAX_MANIFEST: u64 = 64 * 1024;
 const BAD_ZIP: &str = "Invalid ZIP. Check the headers and try zipping the files again.";
 
 pub(super) fn key(name: &str) -> Result<String, String> {
@@ -170,7 +171,7 @@ impl Files {
             if size > MAX_FILE {
                 return Err(format!("File exceeds 16 MiB: {name}"));
             }
-            if name == "mod.json" && size > 64 * 1024 {
+            if name == "mod.json" && size > MAX_MANIFEST {
                 return Err("mod.json exceeds 64 KiB".into());
             }
             usage.expanded += size;

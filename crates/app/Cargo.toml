@@ -65,6 +65,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # channels through webrtc-rs. The browser uses its own
 # RTCPeerConnection (glasnost-platform-web).
 glasnost-rtc.workspace = true
+# Publish only completely written mod ZIPs, never overwriting an existing file.
+tempfile = { version = "3", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+# Open each selected mod input relative to its directory without following links.
+rustix = { version = "1.1", features = ["fs"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"

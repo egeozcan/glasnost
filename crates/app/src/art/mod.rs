@@ -365,33 +365,78 @@ fn manifest(bytes: &[u8]) -> Result<Manifest> {
     Ok(m)
 }
 
+/// Parse the same declarations for archive imports and directory staging.
+fn package_entries(bytes: &[u8]) -> std::result::Result<Vec<Entry>, String> {
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err("pack.json: expected a JSON object".into());
+    }
+    let manifest = manifest(bytes).map_err(|why| format!("pack.json: {why}"))?;
+    if manifest.entries.is_empty() {
+        return Err("pack.json needs at least one entry".into());
+    }
+    manifest
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| {
+            if !raw.get().starts_with('{') {
+                return Err(format!("pack.json: expected an object at entry {}", i + 1));
+            }
+            serde_json::from_str(raw.get())
+                .map_err(|_| format!("pack.json: invalid art entry {}", i + 1))
+        })
+        .collect()
+}
+
+fn primary_file(entry: &Entry, index: usize) -> std::result::Result<&str, String> {
+    entry
+        .primary_file()
+        .map_err(|why| format!("pack.json entry {}: {why}", index + 1))
+}
+
 impl Bundle {
     /// Validate declarations before enabling a mod. Type lookup and decoding
     /// still happen per entry, against the final rules of the selected map.
     pub(crate) fn check(&self) -> std::result::Result<(), String> {
         let bytes = self.get(MANIFEST).ok_or("Missing glasnost-art/pack.json")?;
-        if !bytes.trim_ascii_start().starts_with(b"{") {
-            return Err("pack.json: expected a JSON object".into());
-        }
-        let manifest = manifest(bytes).map_err(|why| format!("pack.json: {why}"))?;
-        if manifest.entries.is_empty() {
-            return Err("pack.json needs at least one entry".into());
-        }
-        for (i, raw) in manifest.entries.iter().enumerate() {
-            if !raw.get().starts_with('{') {
-                return Err(format!("pack.json: expected an object at entry {}", i + 1));
-            }
-            let entry: Entry = serde_json::from_str(raw.get())
-                .map_err(|_| format!("pack.json: invalid art entry {}", i + 1))?;
-            let file = entry
-                .primary_file()
-                .map_err(|why| format!("pack.json entry {}: {why}", i + 1))?;
+        for (i, entry) in package_entries(bytes)?.iter().enumerate() {
+            let file = primary_file(entry, i)?;
             if self.get(file).is_none() {
                 return Err(format!("Missing art file: {file}"));
             }
         }
         Ok(())
     }
+}
+
+/// Decode each primary once without requiring an installation. The same
+/// reader stages just the files the game requests, with no directory glob.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn stage_files(
+    read: &mut impl FnMut(&str, u64) -> Result<Vec<u8>>,
+) -> std::result::Result<(), String> {
+    let mut files = Resources::staging(read);
+    let bytes = files.read(MANIFEST).await?;
+    let mut models = std::collections::BTreeSet::new();
+    for (i, entry) in package_entries(&bytes)?.iter().enumerate() {
+        let name = primary_file(entry, i)?;
+        let error = |why: &'static str| format!("{DIRECTORY}/{name} (entry {}): {why}", i + 1);
+        match entry {
+            Entry::Model { .. } => {
+                if models.insert(name.to_ascii_lowercase()) {
+                    mesh::load(&mut files, name).await.map_err(error)?;
+                }
+            }
+            Entry::Icon { .. } | Entry::Sprite(_) => {
+                // Images are cached, but each grid must fit the shared pixels.
+                let image = files.image(name).await.map_err(error)?;
+                if let Entry::Sprite(grid) = entry {
+                    grid.cell_size(&image).map_err(error)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn load(

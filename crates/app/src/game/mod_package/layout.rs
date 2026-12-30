@@ -18,7 +18,8 @@ use crate::game::install::{LocalMap, MapInfo, map_info_of, start_count_of};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-const MAP_BUDGET: usize = 32 * 1024 * 1024;
+pub(super) const MAP_BUDGET: usize = 32 * 1024 * 1024;
+pub(super) const MAX_MAP: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Budget {
@@ -66,7 +67,7 @@ impl Budget {
 
     pub(super) fn check(&mut self, bytes: &[u8]) -> std::result::Result<(MapInfo, u32), String> {
         self.text += bytes.len();
-        if bytes.len() > 4 * 1024 * 1024 || self.text > MAP_BUDGET {
+        if bytes.len() > MAX_MAP || self.text > MAP_BUDGET {
             return Err("Use at most 4 MiB per map and 32 MiB of maps".into());
         }
         let doc = layout(bytes)?;

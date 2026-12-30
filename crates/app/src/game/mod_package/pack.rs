@@ -1,0 +1,158 @@
+//! Build a validated ZIP from the files referenced by a mod manifest.
+//! The caller supplies the source folder. The manifest never supplies an
+//! operating-system path, and the output is opened only after validation.
+
+mod source;
+#[cfg(test)]
+mod tests;
+
+use std::fs::File;
+use std::io::{Cursor, Write};
+use std::path::Path;
+
+use glasnost_convert::user_rules;
+use serde_json::{Value, json};
+use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
+
+use super::{Manifest, ModPackage, Script, archive, layout, object, parse_named_entries};
+use crate::art;
+use source::Source;
+
+struct Builder {
+    source: Source,
+    zip: ZipWriter<Cursor<Vec<u8>>>,
+    names: Vec<String>,
+    remaining: u64,
+}
+
+impl Builder {
+    fn add(&mut self, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+        archive::key(name)?;
+        if self.names.len() == archive::MAX_ENTRIES {
+            return Err(format!("Use at most {} ZIP entries", archive::MAX_ENTRIES));
+        }
+        if self.names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            return Err(format!("Already declared: {name}"));
+        }
+        let limit = limit.min(archive::MAX_FILE).min(self.remaining);
+        let (actual, bytes) = self.source.read(name, limit)?;
+        self.remaining -= bytes.len() as u64;
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(DateTime::default());
+        self.zip
+            .start_file(&actual, options)
+            .map_err(|_| format!("Cannot add ZIP entry: {actual}"))?;
+        self.zip
+            .write_all(&bytes)
+            .map_err(|_| format!("Cannot compress ZIP entry: {actual}"))?;
+        self.names.push(actual);
+        Ok(bytes)
+    }
+
+    fn input(&mut self, name: &str, extension: &str, limit: usize) -> Result<usize, String> {
+        if !name.to_ascii_lowercase().ends_with(extension) {
+            return Err(format!("Expected a {extension} file"));
+        }
+        Ok(self.add(name, limit as u64)?.len())
+    }
+
+    fn art(&mut self, path: &str) -> Result<(), String> {
+        if !path.eq_ignore_ascii_case("glasnost-art/pack.json") {
+            return Err("Set art to glasnost-art/pack.json".into());
+        }
+        // The renderer uses short static diagnostics. Keep the specific
+        // source name and reason from any failed read for the author.
+        let mut failure = None;
+        let result = pollster::block_on(Box::pin(art::stage_files(&mut |name, limit| {
+            if !art::resource_name(name) {
+                return Err("Invalid art file name");
+            }
+            self.add(&format!("{}/{name}", art::DIRECTORY), limit)
+                .map_err(|why| {
+                    failure = Some(why);
+                    "Cannot read the art file"
+                })
+        })));
+        result.map_err(|why| failure.unwrap_or(why))
+    }
+
+    fn collect(&mut self) -> Result<(), String> {
+        let bytes = self.add("mod.json", archive::MAX_MANIFEST)?;
+        let m = Manifest::parse(&bytes, None)?;
+        if m.rules.len() > user_rules::MAX_FILES {
+            return Err(format!("Use at most {} rules files", user_rules::MAX_FILES));
+        }
+        // Match the demo writers' category order. Never use directory order
+        // or host timestamps, so rebuilding from the same files is stable.
+        let mut rules = user_rules::MAX_BYTES;
+        for path in m.rules {
+            rules -= self.input(&path, ".jsonc", rules)?;
+        }
+        let lua = glasnost_ai::lua::SOURCE_LIMIT;
+        if let Some(path) = m.ai {
+            self.input(&path, ".lua", lua)?;
+        }
+        for design in parse_named_entries(m.generators, "generator", 0)? {
+            self.input(&design.file, ".lua", lua)?;
+        }
+        let mut maps = layout::MAP_BUDGET;
+        for map in parse_named_entries(m.maps, "map", 0)? {
+            maps -= self.input(&map.file, ".map", layout::MAX_MAP.min(maps))?;
+        }
+        for (i, value) in m.scripts.iter().enumerate() {
+            let script: Script = object(value.get().as_bytes())
+                .map_err(|why| format!("mod.json script {}: {why}", i + 1))?;
+            self.input(&script.file, ".lua", lua)?;
+        }
+        if let Some(path) = m.art {
+            self.art(&path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Build a new ZIP and report its ordered list of members. A successful
+/// package still needs a skirmish check against the author's intended base.
+pub fn pack(dir: &Path, output: &Path) -> Result<Value, String> {
+    let mut builder = Builder {
+        source: Source::new(dir)?,
+        zip: ZipWriter::new(Cursor::new(Vec::new())),
+        names: Vec::new(),
+        remaining: archive::MAX_BYTES as u64,
+    };
+    builder.collect()?;
+    let bytes = builder
+        .zip
+        .finish()
+        .map_err(|_| "Cannot finish ZIP")?
+        .into_inner();
+    let package = ModPackage::standalone(bytes.into())?;
+    publish_new(output, |file| file.write_all(&package.archive))?;
+    Ok(json!({
+        "ok": true,
+        "scope": "pack",
+        "name": package.name(),
+        "files": builder.names,
+        "bytes": package.archive.len()
+    }))
+}
+
+// A full disk or interrupted write must not leave a partial ZIP under the
+// requested name. Persist without replacing any file created in the meantime.
+fn publish_new(
+    output: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let dir = output
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let create = "Cannot create ZIP. Choose a new filename in a writable folder.";
+    let mut stage = tempfile::NamedTempFile::new_in(dir).map_err(|_| create)?;
+    write(stage.as_file_mut())
+        .and_then(|_| stage.as_file().sync_all())
+        .map_err(|_| "Cannot write ZIP. Check available disk space.")?;
+    stage.persist_noclobber(output).map_err(|_| create)?;
+    Ok(())
+}
