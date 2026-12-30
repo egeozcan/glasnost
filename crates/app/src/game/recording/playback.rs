@@ -171,7 +171,7 @@ impl Playback {
         } else {
             String::new()
         };
-        Ok(Self {
+        let mut player = Self {
             file,
             opening,
             hot: VecDeque::new(),
@@ -181,7 +181,11 @@ impl Playback {
             dirty: false,
             message,
             next_quarter: None,
-        })
+        };
+        if player.end() == 0 {
+            player.at_end(game);
+        }
+        Ok(player)
     }
 
     pub fn end(&self) -> i32 {
@@ -241,12 +245,12 @@ impl Playback {
 
     pub fn seek_to(&mut self, current: &Game, target: i32) -> Result<(), String> {
         self.pause();
-        self.message.clear();
         let target = target.clamp(0, self.end());
         self.seek = None;
         if target == current.replay().ticks {
             return Ok(());
         }
+        self.message.clear();
         let replay = &self.file.core.journal;
         let before_target = if target == replay.ticks {
             replay.orders.len()

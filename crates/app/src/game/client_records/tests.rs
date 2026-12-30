@@ -773,6 +773,48 @@ fn choose_each_replacement_on_a_full_list_without_changing_the_library() {
 }
 
 #[test]
+fn an_opening_only_replay_verifies_without_a_play_button() {
+    on_stack(|| {
+        let mut c = player(false);
+        c.menu_press(MenuHit::Skirmish);
+        c.setup_press(SetupHit::Start_);
+        settle(&mut c);
+        let session = c.session.as_ref().unwrap();
+        assert_eq!(session.play.game.replay().ticks, 0);
+        let initial = MatchFile::capture(
+            &session.play.game,
+            &session.play.capture,
+            &c.match_inputs(session).unwrap(),
+            Kind::Replay,
+            View::default(),
+            session.speed,
+        );
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, initial.encode(false, false).unwrap().into());
+        hit(&mut c, Hit::Watch);
+        for k in [Key::Space, Key::PageDown, Key::Char('d')] {
+            key(&mut c, k);
+            settle(&mut c);
+            let player = c.files.viewer.as_ref().unwrap();
+            assert!(
+                player.message.contains("State verified"),
+                "{}",
+                player.message
+            );
+            assert!(!player.playing && player.seek.is_none());
+        }
+        let _ = c.frame();
+        assert!(c.files.targets.rect_of(&Hit::Play).is_none());
+        assert!(c.files.targets.rect_of(&Hit::Timeline).is_none());
+        assert!(c.files.targets.rect_of(&Hit::Export).is_some());
+        screen(&mut c, "opening-only");
+        hit(&mut c, Hit::Leave);
+        assert!(c.idle_menu());
+    });
+}
+
+#[test]
 fn repair_a_missing_map_and_changed_script_with_explicit_consent() {
     use crate::game::mod_package::ModPackage;
     on_stack(|| {

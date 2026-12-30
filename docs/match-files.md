@@ -57,7 +57,7 @@ Playback starts paused. Click **Play**, drag or tap the timeline, or open **More
 
 Zoom with the wheel or sidebar. **Follow** tracks activity. **Home** in the sidebar returns to the selected base. **All** shows the map, **Player** shows the selected player's exploration and **Fog** limits current vision. You can inspect units and compare production and resources. A seek rebuilds the simulation and refreshes the map. Cosmetic trails and earlier sound effects are skipped.
 
-The viewer stays on the final frame. **Again** plays from the opening. Use **More → Export** to keep up to 128 bookmarks in a new copy of the full recording. Exit warns about unexported changes.
+A recording of the opening alone shows its verification result immediately. You can inspect and export it. The viewer stays on the final frame of a longer recording. **Again** plays from the opening. Use **More → Export** to keep up to 128 bookmarks in a new copy of the full recording. Exit warns about unexported changes.
 
 ## Which files will open?
 

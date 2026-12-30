@@ -211,6 +211,9 @@ fn older_named_fields_and_layout_use_partial_evidence_without_upgrading_trust() 
     assert!(f.snapshot.is_none());
     assert_eq!(g.replay(), &f.core.journal);
     assert_eq!(f.core.verify(&g), Origin::Recovered);
+    let at_zero = Playback::new(f.clone(), &mut opening()).unwrap();
+    assert_eq!(at_zero.file.core.origin, Origin::Recovered);
+    assert!(at_zero.message.contains("Recovered copy"));
     let mut copy = inputs(&g);
     copy.origin = Origin::Recovered;
     for _ in 0..96 {

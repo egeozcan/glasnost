@@ -310,6 +310,12 @@ impl Transport<'_> {
         let row_h = if touch && area.h >= 208 { 38 } else { 26 };
         let main = if self.seeking.is_some() {
             vec![(Hit::CancelSeek, "Cancel seek")]
+        } else if self.end == 0 {
+            vec![
+                (Hit::Export, "Export"),
+                (Hit::Help, "Help"),
+                (Hit::Leave, "Exit"),
+            ]
         } else {
             let play = if self.playing {
                 "Pause"
@@ -347,7 +353,7 @@ impl Transport<'_> {
             row
         };
         let mut rows = vec![main];
-        if self.expanded && self.seeking.is_none() {
+        if self.expanded && self.seeking.is_none() && self.end > 0 {
             if narrow {
                 rows.push(vec![
                     (Hit::Step(-1), "-1 tick"),
@@ -389,7 +395,7 @@ impl Transport<'_> {
         let rate = ["0.25x", "0.5x", "1x", "2x", "4x", "8x"][self.rate];
         let track = Rect::new(bar.x + 10, bar.y + 18, bar.w - 20, 23);
         let pointer = hover
-            .filter(|&p| track.contains(p))
+            .filter(|&p| self.end > 0 && track.contains(p))
             .map(|p| scrub(track, p.x, self.end));
         let time_at = self.tick;
         let status = if let Some((at, to)) = self.seeking {
@@ -398,6 +404,8 @@ impl Transport<'_> {
                 elapsed(at, self.period),
                 elapsed(to, self.period)
             )
+        } else if self.end == 0 {
+            "Opening only   /   Tick 0".into()
         } else if tiny {
             format!(
                 "{}   T{}   {}",
@@ -460,7 +468,9 @@ impl Transport<'_> {
             d.fill(Rect::new(x_at(tick) - 1, mid - 7, 3, 15), colour::FOCUS);
         }
         d.fill(Rect::new(head - 3, mid - 6, 7, 13), colour::TEXT);
-        t.push_hit(track, Hit::Timeline);
+        if self.end > 0 {
+            t.push_hit(track, Hit::Timeline);
+        }
         let mut y = track.bottom();
         for row in rows {
             let count = row.len() as i32;
