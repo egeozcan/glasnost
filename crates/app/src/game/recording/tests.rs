@@ -309,6 +309,28 @@ fn older_named_fields_and_layout_use_partial_evidence_without_upgrading_trust() 
 }
 
 #[test]
+fn older_order_names_and_pending_boundary_survive_migration() {
+    // Stay independent of today's order serializer and field names.
+    let f = MatchFile::decode(wrap(include_bytes!("v1-orders.json"), &[])).unwrap();
+    let mut rebuilt = Seek::rebuild(&opening(), &f.core.journal).unwrap();
+    while !rebuilt.advance(&f.core.journal).unwrap() {}
+    let mut g = opening();
+    for _ in 0..96 {
+        g.step();
+    }
+    // spec: S-0201 claims 8 and 17 (speed changes apply on the next step)
+    assert!(g.issue(HouseId(0), Order::GameSpeed { speed: 4 }));
+    g.step();
+    assert!(g.issue(HouseId(0), Order::Cheer));
+    assert!(g.issue(HouseId(0), Order::GameSpeed { speed: 3 }));
+    assert_eq!(g.replay(), &f.core.journal);
+    assert_eq!(rebuilt.game.state_hash(), g.state_hash());
+    g.step();
+    rebuilt.game.step();
+    assert_eq!(rebuilt.game.state_hash(), g.state_hash());
+}
+
+#[test]
 fn independent_snapshots_and_unknown_optional_features_degrade_gracefully() {
     let mut g = opening();
     for _ in 0..96 {
