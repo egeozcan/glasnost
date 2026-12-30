@@ -110,6 +110,14 @@ async function openingControls() {
   await page.mouse.move(350,240);
   await page.mouse.wheel(-123,-70);
   await page.waitForFunction(old => document.body.dataset.glasnostView !== old, centre);
+  await frames();
+  const beforeDrag = await page.evaluate(() => document.body.dataset.glasnostView);
+  await page.mouse.down({button:"right"});
+  await page.mouse.move(391,264,{steps:4});
+  await page.waitForFunction(old => document.body.dataset.glasnostView !== old, beforeDrag);
+  await page.mouse.up({button:"right"});
+  await frames();
+  await shot("dragged");
   assert.equal((await info()).tick, 0);
 }
 async function read(file, expected = "review") {

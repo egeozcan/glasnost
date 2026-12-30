@@ -38,7 +38,7 @@ pub(in crate::game::client) fn settle(c: &mut Client) {
     panic!("file operation did not finish");
 }
 
-const CART: &str = "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nOwner=East,West\nStrength=50\nCost=100\n[AudioVisual]\nSellSound=TestChime\n[MultiplayerDialogSettings]\nBases=yes\n";
+const CART: &str = "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nUIName=N:Cart\nOwner=East,West\nStrength=50\nCost=100\n[AudioVisual]\nSellSound=TestChime\n[MultiplayerDialogSettings]\nBases=yes\n";
 
 fn player(pack: bool) -> Client {
     let mut c = Client::new();
@@ -143,6 +143,26 @@ pub(in crate::game::client) fn screen(c: &mut Client, label: &str) {
     }
 }
 
+fn starting_unit(s: &mut Session) -> (glasnost_sim::world::ObjectId, Point) {
+    let unit = s
+        .play
+        .world()
+        .objects
+        .values()
+        .find(|o| o.owner.is_some() && o.on_map)
+        .expect("starting unit");
+    let (id, pos) = (unit.id, unit.pos);
+    let (x, y) = glasnost_render::projection::project_lifted(pos.x, pos.y, pos.z);
+    s.set_centre((x, y));
+    let (m, v) = (s.map_rect(), s.view());
+    let p = Point::new(
+        (x - v.origin.0) * m.w / v.size.0 as i32,
+        (y - v.origin.1) * m.h / v.size.1 as i32,
+    );
+    assert_eq!(s.under(p).1, Some(id));
+    (id, p)
+}
+
 /// The replay can sit at tick zero forever. Its transport and camera
 /// must work before the simulation would accept a live order.
 fn opening_controls(c: &mut Client) {
@@ -160,22 +180,7 @@ fn opening_controls(c: &mut Client) {
     assert!(glasnost_sim::orders::blocked(&s.play.game.world));
     assert!(s.arrow_event_accepted());
     assert!(s.pan((-32, -40)));
-    let unit = s
-        .play
-        .world()
-        .objects
-        .values()
-        .find(|o| o.owner.is_some() && o.on_map)
-        .expect("starting unit");
-    let (id, pos) = (unit.id, unit.pos);
-    let (x, y) = glasnost_render::projection::project_lifted(pos.x, pos.y, pos.z);
-    s.set_centre((x, y));
-    let (m, v) = (s.map_rect(), s.view());
-    let p = Point::new(
-        (x - v.origin.0) * m.w / v.size.0 as i32,
-        (y - v.origin.1) * m.h / v.size.1 as i32,
-    );
-    assert_eq!(s.under(p).1, Some(id));
+    let (id, p) = starting_unit(s);
     crate::game::client::access_tests::click_at(c, p);
     let s = c.session.as_ref().unwrap();
     assert_eq!(s.play.selection, [id]);
@@ -649,6 +654,83 @@ fn base_save_and_replay_bind_sounds_independently_of_the_menu() {
             assert!(c.install.as_ref().unwrap().names.sell.is_none());
             assert_eq!(c.active_mod().unwrap().name(), "Economy");
         }
+    });
+}
+
+#[test]
+fn paused_replay_pans_with_the_mouse_and_arrows_then_allows_unit_tips() {
+    use crate::game::{client::Modifiers, name_tip, play::Button, status_font::StatusFont};
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 80);
+        panel(&mut c);
+        let recording = export(&mut c, Hit::Export);
+        drop(c);
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, recording);
+        hit(&mut c, Hit::Watch);
+        let _ = c.frame();
+        let s = c.session.as_mut().unwrap();
+        s.play.status_font = Some(StatusFont::new(glasnost_fmt::fnt::synthetic_font()).unwrap());
+        s.set_centre((-1_000_000, -1_000_000));
+        let low = s.centre();
+        s.set_centre((1_000_000, 1_000_000));
+        let high = s.centre();
+        s.set_centre(((low.0 + high.0) / 2, (low.1 + high.1) / 2));
+        let centre = |c: &Client| c.session.as_ref().unwrap().centre();
+        let at = s.map_rect().centre();
+        let to = Point::new(at.x + 120, at.y + 70);
+        let before = centre(&c);
+        c.pointer_down(Button::Right, at);
+        c.pointer_moved(to);
+        assert!(
+            c.sp_tick_deadline_ms().is_some(),
+            "drag needs a camera update"
+        );
+        c.update(c.clock + 20);
+        assert_ne!(before, centre(&c), "right drag");
+        let panned = centre(&c);
+        assert_eq!(c.sp_tick_deadline_ms(), Some(c.clock + 16));
+        c.update(c.clock + 20);
+        assert_ne!(panned, centre(&c), "held drag");
+        c.pointer_up(Button::Right, to, Modifiers::default());
+        let panned = centre(&c);
+        c.pointer_moved(Point::new(0, at.y));
+        assert!(c.sp_tick_deadline_ms().is_some());
+        c.update(c.clock + 20);
+        assert_ne!(panned, centre(&c), "edge");
+        c.pointer_moved(at);
+        for _ in 0..10 {
+            c.update(c.clock + 20);
+        }
+        assert_eq!(c.sp_tick_deadline_ms(), None, "momentum has stopped");
+        let before = centre(&c);
+        c.key(Key::Right, true);
+        c.update(c.clock + 20);
+        assert_ne!(before, centre(&c), "arrow");
+        c.key(Key::Right, false);
+        c.update(c.clock + 20);
+        assert_eq!(c.sp_tick_deadline_ms(), None);
+        let s = c.session.as_mut().unwrap();
+        let (_, p) = starting_unit(s);
+        let (cell, id) = s.under(p);
+        let label = s.name_tip_text(cell, id);
+        assert!(!label.is_empty());
+        let _ = c.frame();
+        c.pointer_moved(p);
+        let _ = c.frame();
+        c.update(c.clock + name_tip::WAIT_MS);
+        let _ = c.frame();
+        let s = c.session.as_ref().unwrap();
+        assert_eq!(s.play.game.replay().ticks, 0);
+        assert_eq!(
+            s.name_tip_shown()
+                .expect("tip after arrow release")
+                .lines
+                .concat(),
+            label
+        );
     });
 }
 

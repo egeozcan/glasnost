@@ -300,6 +300,8 @@ impl Client {
             return false;
         };
         if s.paused || modal || !self.focused {
+            s.view_still();
+            self.files.last_pan = None;
             v.pause();
             return false;
         }
@@ -312,12 +314,18 @@ impl Client {
                 false
             }
             Ok(ran) => {
-                if !ran
-                    && self.held.contains(&true)
-                    && self.files.last_pan.is_none_or(|t| now - t >= 16)
-                {
-                    s.scroll_cycle(now.max(0) as u64, self.held, false);
+                if ran {
+                    // Client::update scrolls once after a live tick.
                     self.files.last_pan = Some(now);
+                } else if let Some(at) = self.files.pan_deadline(s, self.held, now) {
+                    if now >= at {
+                        s.scroll_cycle(now.max(0) as u64, self.held, true);
+                        self.files.last_pan = Some(now);
+                    }
+                } else {
+                    // No future tick may arrive to unblock unit tooltips.
+                    s.view_still();
+                    self.files.last_pan = None;
                 }
                 ran
             }

@@ -140,6 +140,11 @@ pub(super) struct Files {
 }
 
 impl Files {
+    pub(super) fn pan_deadline(&self, s: &Session, held: [bool; 4], now: i64) -> Option<i64> {
+        s.replay_pan_requested(held)
+            .then(|| self.last_pan.map_or(now, |at| at + 16))
+    }
+
     pub(super) fn modal(&self) -> bool {
         self.page.is_some()
     }

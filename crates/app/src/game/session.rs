@@ -2428,6 +2428,17 @@ impl Session {
         )
     }
 
+    /// A replay can wait indefinitely between ticks. Keep the camera
+    /// active during a held drag and while edge momentum winds down.
+    pub(super) fn replay_pan_requested(&self, held: [bool; 4]) -> bool {
+        held.contains(&true)
+            || (self.right.is_some_and(|r| r.scrolling) && self.pointer.is_some())
+            || self
+                .edge
+                .shown_direction(self.edge_pointer(true), self.screen, self.scroll_index)
+                .is_some()
+    }
+
     /// One unfrozen cycle's scrolling (S-0101 claims 12 to 14): the edge
     /// request of F9 plus the held arrows' (left, right, up, down), added
     /// before F5 limits the centre. `edge` is false while edge scrolling is

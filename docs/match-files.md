@@ -55,7 +55,7 @@ Playback starts paused. Click **Play**, drag or tap the timeline, or open **More
 | **Tab**, **Shift+Tab**, **Enter** | Navigate and activate Watch sidebar controls |
 | **H**, **Esc** | Show help, go back, cancel a seek or open Options |
 
-Zoom with the wheel or sidebar. **Follow** tracks activity. **Home** in the sidebar returns to the selected base. **All** shows the map, **Player** shows the selected player's exploration and **Fog** limits current vision. You can inspect units and compare production and resources. A seek rebuilds the simulation and refreshes the map. Cosmetic trails and earlier sound effects are skipped.
+You can also pan by holding the right mouse button and dragging, or by moving the pointer to a screen edge. Camera controls work while paused. Zoom with the wheel or sidebar. **Follow** tracks activity. **Home** in the sidebar returns to the selected base. **All** shows the map, **Player** shows the selected player's exploration and **Fog** limits current vision. You can inspect units and compare production and resources. A seek rebuilds the simulation and refreshes the map. Cosmetic trails and earlier sound effects are skipped.
 
 A recording of the opening alone shows its verification result immediately. You can inspect and export it. The viewer stays on the final frame of a longer recording. **Again** plays from the opening. Use **More → Export** to keep up to 128 bookmarks in a new copy of the full recording. Exit warns about unexported changes.
 

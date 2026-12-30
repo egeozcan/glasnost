@@ -3364,10 +3364,11 @@ impl Client {
             if !self.focused || s.paused || self.files.modal() {
                 return None;
             }
-            if self.held.contains(&true) {
-                return Some(self.clock);
-            }
-            return viewer.deadline(self.clock);
+            return viewer
+                .deadline(self.clock)
+                .into_iter()
+                .chain(self.files.pan_deadline(s, self.held, self.clock))
+                .min();
         }
         if !s.ticking() || !self.focused {
             return None;

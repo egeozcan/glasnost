@@ -411,7 +411,8 @@ impl Client {
                 p.line("Page Up / Down   Start / end     B   Add or remove bookmark");
                 p.line("N / M   Previous / next mark      H   Help      Esc   Options");
                 p.line("1-8   Inspect a player     0   Overview     Arrows   Pan");
-                p.line("Use the sidebar for vision, fog and follow. Zoom with the wheel.");
+                p.line("Right-drag or move to the edge to pan. Zoom with the wheel.");
+                p.line("Use the sidebar for vision, fog and follow.");
                 p.note("Time follows the opening game speed. Playback speed never changes recorded orders.",colour::DIM);
                 p
             }
