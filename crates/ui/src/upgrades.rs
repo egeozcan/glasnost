@@ -37,6 +37,7 @@ const MIN_PANEL_WIDTH: i32 = 114;
 const SIDE_BY_SIDE: i32 = 184;
 const MAX_PANEL_WIDTH: i32 = 314;
 const BADGE_HEIGHT: i32 = 42;
+const MIN_ROW_HEIGHT: i32 = 20;
 const GOLD: Rgba = [249, 196, 88, 255];
 const INK: Rgba = [17, 22, 28, 248];
 const BORDER: Rgba = [99, 110, 117, 255];
@@ -190,17 +191,24 @@ pub fn view(
         && corner.y >= area.bottom() + 4
         && corner.w >= MIN_PANEL_WIDTH
         && corner.intersect(&countdowns).is_empty();
-    let height = if roomy { BADGE_HEIGHT } else { 32 };
+    // Pinned groups can fill the bottom row even after deselection.
+    // In that case the badge can carry the reward instead of a header.
+    let (height, head) = if roomy {
+        (BADGE_HEIGHT, 32)
+    } else if inline || area.h >= 32 + 17 + 6 + n * MIN_ROW_HEIGHT {
+        (32, 17)
+    } else {
+        (24, 0)
+    };
     let badge = if inline {
         corner
     } else {
         Rect::new(area.x, area.bottom() - height, width, height)
     };
     let panel_bottom = (badge.y - 4).min(area.bottom());
-    let head = if roomy { 32 } else { 17 };
     let row_h = ((panel_bottom - area.y - head - 2) / n).min(50);
     // Closing a conflicting drawer or radar restores the same offers.
-    if row_h < 20 {
+    if row_h < MIN_ROW_HEIGHT {
         return d;
     }
     let enabled = |effect| in_flight.is_none() && upgrades::can_buy(w, h, effect);
@@ -215,10 +223,16 @@ pub fn view(
     d.fill(badge, if hot(badge) { colour::HOT } else { INK });
     d.frame(badge, if ready || open { GOLD } else { BORDER });
     let y = badge.centre().y - 2;
-    let xp = format!("{} XP", a.xp);
-    let button = if badge.w < SIDE_BY_SIDE {
+    let mut xp = format!("{} XP", a.xp);
+    let button = if badge.w < SIDE_BY_SIDE || head == 0 {
         let half = (badge.h - 6) / 2;
         let balance = Rect::new(badge.x + 6, badge.y + 1, badge.w - 32, half);
+        if head == 0 {
+            let summary = format!("{xp}  +{}/kill", rules.xp_per_kill);
+            if crate::font::text_width(&summary) <= balance.w - 2 {
+                xp = summary;
+            }
+        }
         d.text_centred_med(balance, &xp, GOLD);
         Rect::new(balance.x, balance.bottom(), balance.w, half)
     } else {
@@ -278,21 +292,23 @@ pub fn view(
     d.frame(panel, BORDER);
     targets.push_hit(panel, HudHit::Upgrade(Action::Panel));
     let stacked = panel.w < SIDE_BY_SIDE;
-    let title = Rect::new(panel.x + 6, panel.y + 1, panel.w - 12, head);
-    let reward = if title.w >= 240 {
-        format!("+{} XP per enemy unit", rules.xp_per_kill)
-    } else {
-        format!("+{} XP / kill", rules.xp_per_kill)
-    };
-    if stacked {
-        d.text_centred_med(title, &reward, GOLD);
-    } else {
-        d.text_left_med(Rect::new(title.x, title.y, 85, head), "UPGRADES", GOLD);
-        d.text_right_med(
-            Rect::new(title.x + 85, title.y, title.w - 85, head),
-            &reward,
-            colour::TEXT,
-        );
+    if head > 0 {
+        let title = Rect::new(panel.x + 6, panel.y + 1, panel.w - 12, head);
+        let reward = if title.w >= 240 {
+            format!("+{} XP per enemy unit", rules.xp_per_kill)
+        } else {
+            format!("+{} XP / kill", rules.xp_per_kill)
+        };
+        if stacked {
+            d.text_centred_med(title, &reward, GOLD);
+        } else {
+            d.text_left_med(Rect::new(title.x, title.y, 85, head), "UPGRADES", GOLD);
+            d.text_right_med(
+                Rect::new(title.x + 85, title.y, title.w - 85, head),
+                &reward,
+                colour::TEXT,
+            );
+        }
     }
     for (i, o) in rules.offers.iter().enumerate() {
         let row = Rect::new(

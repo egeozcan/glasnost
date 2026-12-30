@@ -6082,17 +6082,6 @@ impl Session {
             // spec: S-0214 claim 18 and claim 34 (b) (the box from the press pixel to its moving endpoint as last updated)
             d.frame(Rect::spanning(drag.press, drag.end), colour::ACCENT);
         }
-        if let Some(font) = &self.play.status_font {
-            // The status lines keep the battlefield's pixels: S-0213 claim
-            // 25 fixes their width budget and places in screen pixels. On
-            // compact layouts keep them below the top status bar.
-            let status_m = if self.compact.use_compact(self.ui.ui) {
-                self.ui.rect(self.layout().overlay_map).intersect(&m)
-            } else {
-                m
-            };
-            status_font::draw(&mut d, font, &self.play.messages, status_m);
-        }
         self.last_dash_step = drew_dashes.then(|| self.clock_ms.div_euclid(DASH_MS));
         // The interface over the battlefield, in logical pixels at the
         // interface scale.
@@ -6234,6 +6223,36 @@ impl Session {
             ));
         }
         self.targets = targets;
+        if let Some(font) = &self.play.status_font {
+            // The status lines keep the battlefield's pixels: S-0213 claim
+            // 25 fixes their width budget and places in screen pixels. On
+            // compact layouts keep them below the top status bar.
+            let mut status_m = if self.compact.use_compact(self.ui.ui) {
+                self.ui.rect(lm).intersect(&m)
+            } else {
+                m
+            };
+            let mut messages = self.play.messages.as_slice();
+            // The newest lines should stay visible while the upgrade
+            // panel is open. Retain the full log and its expiry times.
+            if world.upgrades.is_some()
+                && !messages.is_empty()
+                && let Some(control) = self
+                    .targets
+                    .rect_of(&HudHit::Upgrade(UpgradeAction::Panel))
+                    .or_else(|| {
+                        self.targets
+                            .rect_of(&HudHit::Upgrade(UpgradeAction::Toggle))
+                    })
+            {
+                let top = self.ui.rect(control).y;
+                status_m.h = status_m.h.min((top - status_m.y).max(0));
+                let rows = font.painted_rows().min(status_m.h as u64) as i32;
+                let fit = 1 + (status_m.h - rows) / status_font::LINE_STEP;
+                messages = &messages[messages.len().saturating_sub(fit as usize)..];
+            }
+            status_font::draw(&mut d, font, messages, status_m);
+        }
         if self.paused {
             let speed = self.speed_offered().then(|| self.menu_speed());
             let leaves = self.leave_choices();

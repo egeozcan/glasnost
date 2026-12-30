@@ -418,6 +418,60 @@ fn a_large_balance_and_a_custom_reward_fit_in_the_narrow_panel() {
 }
 
 #[test]
+fn the_latest_status_message_stays_visible_when_the_panel_opens() {
+    use crate::game::{play::Message, status_font};
+    use glasnost_ui::draw::Prim;
+    let mut c = game((320, 280));
+    let drawer = session(&c)
+        .hud_targets()
+        .rect_of(&HudHit::Touch(TouchAction::ToggleDrawer))
+        .unwrap();
+    tap_ui(&mut c, drawer, 10);
+    let button = target(&c, Action::Toggle);
+    let p = &mut session_mut(&mut c).play;
+    p.status_font =
+        Some(status_font::StatusFont::new(glasnost_fmt::fnt::synthetic_font()).unwrap());
+    // Each line has one glyph. Only the newest uses the fallback frame.
+    p.messages = [65, 65, 66]
+        .into_iter()
+        .map(|unit| Message {
+            units: vec![unit],
+            until: i64::MAX,
+        })
+        .collect();
+    for open in [true, false] {
+        click(&mut c, button);
+        let frame = c.frame().0;
+        let edge = if open {
+            target(&c, Action::Panel)
+        } else {
+            button
+        };
+        let mut glyphs = Vec::new();
+        for prim in &frame.prims {
+            if let Prim::Sprite {
+                id: status_font::SPRITE,
+                frame,
+                clip,
+                ..
+            } = prim
+            {
+                assert!(
+                    !clip.is_empty() && clip.bottom() <= edge.y,
+                    "{clip:?} vs {edge:?}"
+                );
+                glyphs.push(*frame);
+            }
+        }
+        assert_eq!(glyphs.last(), Some(&status_font::FALLBACK_FRAME));
+        if !open {
+            assert_eq!(glyphs.len(), 3);
+        }
+        assert_eq!(session(&c).play.messages.len(), 3);
+    }
+}
+
+#[test]
 fn the_current_frame_keeps_chat_input_history_and_captions_clear_of_upgrades() {
     use glasnost_ui::chat::Line;
     use glasnost_ui::draw::Prim;
@@ -617,6 +671,65 @@ fn the_smallest_landscape_panel_survives_insets_and_multiple_countdowns() {
         session_mut(&mut c).step();
         assert_eq!(purchases(&c), 1);
         assert!(c.frame().0.texts().contains(&"Owned"));
+    }
+}
+
+#[test]
+fn the_smallest_map_still_allows_buying_with_pinned_groups() {
+    for groups in [1, 3] {
+        let mut c = game((320, 280));
+        c.set_insets(
+            SafeArea {
+                left: 40,
+                right: 40,
+                top: 24,
+                bottom: 34,
+            },
+            0,
+        );
+        let s = session_mut(&mut c);
+        for group in 1..=groups {
+            let me = s.play.me();
+            let id = testkit::spawn(
+                &mut s.play.game.world,
+                Kind::Vehicle,
+                "GUNNER",
+                me.0,
+                testkit::mid(fixture::SIZE, group as i32, 6),
+                0,
+            );
+            s.play.selection = vec![id];
+            s.play.make_group(group);
+        }
+        s.play.clear_selection();
+        earn(&mut c);
+        let touch = |c: &Client, act| {
+            session(c)
+                .hud_targets()
+                .rect_of(&HudHit::Touch(act))
+                .unwrap()
+        };
+        let drawer = touch(&c, TouchAction::ToggleDrawer);
+        tap_ui(&mut c, drawer, 10);
+        let group = touch(&c, TouchAction::Group(1));
+        let button = target(&c, Action::Toggle);
+        tap_ui(&mut c, button, 120);
+        let panel = target(&c, Action::Panel);
+        assert!(button.intersect(&panel).is_empty());
+        assert!(c.frame().0.texts().contains(&"20 XP  +10/kill"));
+        for rect in [button, panel] {
+            for (other, item) in &session(&c).hud_targets().list {
+                if matches!(item, HudHit::Touch(_)) {
+                    assert!(rect.intersect(other).is_empty());
+                }
+            }
+        }
+        let row = target(&c, Action::Buy(Effect::InfantryDiscount));
+        tap_ui(&mut c, row, 220);
+        session_mut(&mut c).step();
+        assert_eq!(purchases(&c), 1);
+        assert!(c.frame().0.texts().contains(&"Owned"));
+        assert_eq!(touch(&c, TouchAction::Group(1)), group);
     }
 }
 
