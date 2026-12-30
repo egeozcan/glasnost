@@ -143,6 +143,49 @@ pub(in crate::game::client) fn screen(c: &mut Client, label: &str) {
     }
 }
 
+/// The replay can sit at tick zero forever. Its transport and camera
+/// must work before the simulation would accept a live order.
+fn opening_controls(c: &mut Client) {
+    let _ = c.frame();
+    let play = c.files.targets.rect_of(&Hit::Play).unwrap();
+    c.pointer_moved(c.ui_scale().rect(play).centre());
+    let _ = c.frame();
+    assert!(
+        !c.draws_cursor(),
+        "Play must keep the system pointer visible"
+    );
+    let s = c.session.as_mut().unwrap();
+    let hash = s.play.game.state_hash();
+    assert_eq!(s.play.game.replay().ticks, 0);
+    assert!(glasnost_sim::orders::blocked(&s.play.game.world));
+    assert!(s.arrow_event_accepted());
+    assert!(s.pan((-32, -40)));
+    let unit = s
+        .play
+        .world()
+        .objects
+        .values()
+        .find(|o| o.owner.is_some() && o.on_map)
+        .expect("starting unit");
+    let (id, pos) = (unit.id, unit.pos);
+    let (x, y) = glasnost_render::projection::project_lifted(pos.x, pos.y, pos.z);
+    s.set_centre((x, y));
+    let (m, v) = (s.map_rect(), s.view());
+    let p = Point::new(
+        (x - v.origin.0) * m.w / v.size.0 as i32,
+        (y - v.origin.1) * m.h / v.size.1 as i32,
+    );
+    assert_eq!(s.under(p).1, Some(id));
+    crate::game::client::access_tests::click_at(c, p);
+    let s = c.session.as_ref().unwrap();
+    assert_eq!(s.play.selection, [id]);
+    assert_eq!(s.play.game.state_hash(), hash);
+    assert_eq!(
+        c.desired_game_stand(),
+        Some(glasnost_audio::stand::Stand::Menu)
+    );
+}
+
 fn round_trip(pack: bool) {
     let mut c = player(pack);
     if pack {
@@ -202,6 +245,7 @@ fn round_trip(pack: bool) {
     let s = c.session.as_ref().unwrap();
     assert!(s.play.watching());
     assert_eq!(s.play.game.replay().ticks, 0);
+    opening_controls(&mut c);
     hit(&mut c, Hit::Timeline);
     let mid = c.session.as_ref().unwrap().play.game.replay().ticks;
     assert!((1..ticks).contains(&mid));
@@ -227,6 +271,9 @@ fn round_trip(pack: bool) {
     key(&mut c, Key::Char('a'));
     settle(&mut c);
     assert_eq!(c.session.as_ref().unwrap().play.game.replay().ticks, mid);
+    key(&mut c, Key::PageUp);
+    settle(&mut c);
+    opening_controls(&mut c);
     panel(&mut c);
     let annotated = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
     assert_eq!(annotated.core.bookmarks, vec![mid]);
@@ -501,9 +548,20 @@ fn recovered_copy_requires_confirmation_and_a_mismatch_keeps_the_old_game() {
         assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), wanted);
         assert_eq!(c.files.active.as_ref().unwrap().origin, Origin::Recovered);
         panel(&mut c);
-        let copy = MatchFile::decode(export(&mut c, Hit::Save)).unwrap();
+        let bytes = export(&mut c, Hit::Save);
+        let copy = MatchFile::decode(bytes.clone()).unwrap();
         assert_eq!(copy.core.origin, Origin::Recovered);
         assert_eq!(copy.core.hash, wanted);
+        drop(c);
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, bytes);
+        hit(&mut c, Hit::Load);
+        assert!(c.files.page == Some(Page::Recovery));
+        assert!(c.session.is_none());
+        hit(&mut c, Hit::Continue);
+        assert_eq!(c.files.active.as_ref().unwrap().origin, Origin::Recovered);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), wanted);
     });
 }
 

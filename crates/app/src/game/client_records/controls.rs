@@ -203,6 +203,9 @@ impl Client {
             return;
         };
         self.captions.clear();
+        if let Some(audio) = &mut self.audio {
+            audio.reset_effects();
+        }
         s.play.effects.clear();
         s.abandon_press();
         let result = crate::mapview::live::guarded(|| {

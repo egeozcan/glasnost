@@ -473,7 +473,7 @@ impl Client {
                 let ready = staged.rebuild.is_none();
                 self.files.staged = Some(staged);
                 if ready {
-                    self.adopt_match();
+                    self.confirm_match();
                 }
             }
         }
@@ -597,7 +597,16 @@ impl Client {
         staged
             .session
             .restore_match(seek.game, seek.index, &core.view, core.speed);
-        if verified == Origin::Recovered {
+        self.confirm_match();
+    }
+
+    fn confirm_match(&mut self) {
+        if self
+            .files
+            .staged
+            .as_ref()
+            .is_some_and(|s| s.opening == OpenAs::Load && s.inputs.origin == Origin::Recovered)
+        {
             self.files.set(Some(Page::Recovery));
         } else {
             self.adopt_match();

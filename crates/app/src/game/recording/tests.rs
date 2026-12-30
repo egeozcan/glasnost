@@ -134,7 +134,12 @@ fn older_named_fields_and_layout_use_partial_evidence_without_upgrading_trust() 
         6,
     ));
     assert_eq!(again.core.verify(&g), Origin::Recovered);
-    assert!(again.restore(&opening()).is_none());
+    let loaded = again.restore(&opening()).expect("validated local snapshot");
+    assert_eq!(loaded.state_hash(), g.state_hash());
+    assert_eq!(again.core.verify(&loaded), Origin::Recovered);
+    let mut damaged = again.clone();
+    damaged.core.hash = "0".repeat(64);
+    assert!(damaged.restore(&opening()).is_none());
     f.core.receipt_v1 = Some([0; 32]);
     assert_eq!(f.core.verify(&opening()), Origin::Unverified);
     f.core.receipt_v1 = None;

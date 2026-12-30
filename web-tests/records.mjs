@@ -99,6 +99,19 @@ async function picker(id,action) {
   assert(!dialog.isMultiple());
   return dialog;
 }
+// Live matches can hide the pointer in the first few ticks. Replays
+// stay on the opening until asked to play, so the pointer and camera
+// must be usable without advancing the simulation.
+async function openingControls() {
+  await page.mouse.move(...(await info()).buttons.Play);
+  await frames();
+  assert.notEqual(await page.locator("canvas").evaluate(el => getComputedStyle(el).cursor), "none");
+  const centre = await page.evaluate(() => document.body.dataset.glasnostView);
+  await page.mouse.move(350,240);
+  await page.mouse.wheel(-123,-70);
+  await page.waitForFunction(old => document.body.dataset.glasnostView !== old, centre);
+  assert.equal((await info()).tick, 0);
+}
 async function read(file, expected = "review") {
   const chooser = await picker("glasnost-match",() => button("Open"));
   await chooser.setFiles(file);
@@ -250,6 +263,7 @@ try {
   await shot("check-download");
   await button("Continue");
   await wait("paused", { tick:0,end:tick });
+  await openingControls();
   await key("f");
   await wait("paused", { rate:3 });
   await key("Space");
@@ -281,6 +295,11 @@ try {
   await shot("help");
   await key("Escape");
   await wait("paused");
+  await key("PageUp");
+  await wait("paused",{ tick:0 });
+  await openingControls();
+  await key("m");
+  await wait("paused",{ tick:mid });
   await page.setViewportSize({width:390,height:780});
   await frames();
   await button("More",true);

@@ -3397,7 +3397,15 @@ impl Client {
                     Stand::Play
                 } else if !self.focused {
                     Stand::Unfocused
-                } else if s.paused {
+                } else if s.paused
+                    || self
+                        .files
+                        .viewer
+                        .as_ref()
+                        .is_some_and(|v| !v.playing || v.seek.is_some() || self.files.modal())
+                {
+                    // Hold battlefield sounds while inspecting a still
+                    // frame. Keep the music playing just as in Options.
                     Stand::Menu
                 } else {
                     Stand::Play

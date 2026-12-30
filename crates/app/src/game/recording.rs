@@ -294,7 +294,15 @@ impl MatchFile {
             return None;
         }
         let game = like.restore_snapshot(self.snapshot.as_deref()?).ok()?;
-        (self.core.verify(&game) == Origin::Exact && game.outcome().is_none()).then_some(game)
+        // For this layout verification always needs the full hash. A
+        // locally re-saved recovery can use that fast path, but it still
+        // requires confirmation and can never supply a saved room.
+        let usable = match self.core.verify(&game) {
+            Origin::Exact => true,
+            Origin::Recovered => !self.core.journal.setup.skirmish.network,
+            Origin::Unverified => false,
+        };
+        (usable && game.outcome().is_none()).then_some(game)
     }
 }
 

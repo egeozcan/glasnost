@@ -537,12 +537,11 @@ impl Audio {
         &self.mixer
     }
 
-    /// Starts a game: the local player's house and its voice set.
-    pub fn start(&mut self, w: &World, local: Option<HouseId>) {
-        self.mixer.clear();
+    /// Discard battlefield sounds and tracking at a replay discontinuity.
+    /// Keep music, the current mix settings and the map geometry intact.
+    pub fn reset_effects(&mut self) {
+        self.mixer.clear_sounds();
         self.announcer.reset();
-        self.local = local;
-        self.voice = local_voice_set(w, local);
         self.slots.clear();
         self.motion.clear();
         self.turrets.clear();
@@ -552,9 +551,16 @@ impl Audio {
         self.ranks.clear();
         self.radar.clear();
         self.started.clear();
-        self.radar_map = minimap::grid(w).map(|g| (g, minimap::image(&g)));
         self.low_funds_after = None;
         self.low_power = false;
+    }
+
+    /// Starts a game: the local player's house and its voice set.
+    pub fn start(&mut self, w: &World, local: Option<HouseId>) {
+        self.reset_effects();
+        self.local = local;
+        self.voice = local_voice_set(w, local);
+        self.radar_map = minimap::grid(w).map(|g| (g, minimap::image(&g)));
         let side = local_side(w, local);
         // spec: S-0703 claim 11 (our engine: the loading track is stopped when the game starts)
         self.release_music();

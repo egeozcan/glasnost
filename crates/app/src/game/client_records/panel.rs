@@ -349,7 +349,7 @@ impl Client {
             }
             Page::Recovery => {
                 let mut p = Panel::new("RECOVERED COPY");
-                p.line("The rebuilt armies, production and economy match the save.");
+                p.line("Armies, production and economy matched when this game was recovered.");
                 p.note("Some details, including hidden AI memory, could differ. You can continue locally. Multiplayer is disabled for this copy.",colour::ACCENT);
                 p.button(Hit::Continue, "Continue locally");
                 p
