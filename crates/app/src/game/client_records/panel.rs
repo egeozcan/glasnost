@@ -268,7 +268,14 @@ impl Client {
                 let net = c.journal.setup.skirmish.network;
                 let save = c.kind == Kind::Save;
                 let mut p = Panel::new(if save { "OPEN SAVE" } else { "OPEN REPLAY" });
-                let elapsed = records::elapsed(c.journal.ticks, c.period_ms());
+                let elapsed = if save && c.view.clock_units > 0 {
+                    format!("Played {}", records::played(c.view.clock_units))
+                } else {
+                    format!(
+                        "Replay time {}",
+                        records::elapsed(c.journal.ticks, c.period_ms())
+                    )
+                };
                 let mode = if net {
                     "Multiplayer"
                 } else if !matches!(

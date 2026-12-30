@@ -152,6 +152,11 @@ impl Files {
     }
 
     fn set(&mut self, page: Option<Page>) {
+        // A new export, backup or bookmark prompt needs its own consent
+        // to disclose whole archives. Retrying in the same prompt keeps it.
+        if matches!(page, Some(Page::Files | Page::Replace(_) | Page::Leave)) {
+            self.include = false;
+        }
         self.page = page;
         self.return_to = None;
         self.note.clear();
@@ -335,7 +340,6 @@ impl Client {
         self.cancel_game_gesture();
         self.held = [false; 4];
         self.netform.focus = None;
-        self.files.include = false;
         self.files.review = None;
         self.files.set(Some(Page::Files));
         if let Some(player) = self.files.viewer.as_mut() {

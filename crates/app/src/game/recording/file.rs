@@ -41,6 +41,15 @@ struct Manifest<C> {
     core: C,
     #[serde(default)]
     parts: Vec<Part>,
+    #[serde(flatten, skip_serializing, deserialize_with = "extra_metadata")]
+    skipped_metadata: bool,
+}
+
+/// Only keep a flag. Unknown names and values never appear in messages,
+/// a subsequent export, or the shared room.
+pub(super) fn extra_metadata<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    use serde::de::IgnoredAny;
+    Ok(!std::collections::BTreeMap::<String, IgnoredAny>::deserialize(d)?.is_empty())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -220,6 +229,7 @@ impl MatchFile {
             required: vec!["journal-v1".into()],
             core: &self.core,
             parts,
+            skipped_metadata: false,
         };
         let room_core;
         if room {
@@ -449,6 +459,7 @@ impl MatchFile {
             hash: String::new(),
             receipt_v1: None,
             journal,
+            skipped_metadata: false,
         };
         check(&core)?;
         Ok(Self {
@@ -525,8 +536,12 @@ fn read_manifest(header: &[u8], warnings: &mut Vec<String>) -> Result<Manifest<C
         }
         serde_json::from_value(v).map_err(bad)?
     };
+    if m.skipped_metadata || core.skipped_metadata {
+        warnings.push("Unknown optional metadata skipped. New copies leave it out.".into());
+    }
     Ok(Manifest {
         core,
+        skipped_metadata: m.skipped_metadata,
         version: m.version,
         min_reader: m.min_reader,
         required: m.required,

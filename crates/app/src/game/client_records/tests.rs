@@ -371,6 +371,78 @@ fn portable_mod_after_restart() {
 }
 
 #[test]
+fn replacing_a_match_or_leaving_a_replay_needs_a_fresh_zip_choice() {
+    use crate::game::mod_package::ModPackage;
+    on_stack(|| {
+        let zip = terrain_zip("Estuary");
+        let mut c = player(false);
+        c.select_mod(ModChoice::Loaded(Arc::new(
+            ModPackage::parse(&zip).unwrap(),
+        )));
+        settle(&mut c);
+        start(&mut c, 80);
+        panel(&mut c);
+        hit(&mut c, Hit::Include);
+        let bundled = export(&mut c, Hit::Save);
+        assert!(c.files.include);
+        read(&mut c, bundled);
+        hit(&mut c, Hit::Watch);
+        assert!(c.files.page == Some(Page::Replace(OpenAs::Watch)));
+        assert!(!c.files.include, "a backup needs its own choice");
+        hit(&mut c, Hit::Continue);
+        assert!(c.files.viewer.is_some());
+        hit(&mut c, Hit::More);
+        hit(&mut c, Hit::Export);
+        hit(&mut c, Hit::Include);
+        hit(&mut c, Hit::Back);
+        key(&mut c, Key::Char('b'));
+        c.session_event(SessionEvent::Leave);
+        assert!(c.files.page == Some(Page::Leave));
+        assert!(!c.files.include, "an annotated copy needs its own choice");
+        screen(&mut c, "export-default");
+        let copy = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+        assert_eq!(copy.zips, [None]);
+        assert_eq!(copy.core.mods.len(), 1);
+        assert_eq!(copy.core.bookmarks, [0]);
+        hit(&mut c, Hit::Include);
+        let copy = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+        assert_eq!(copy.zips, [Some(zip)]);
+    });
+}
+
+// spec: S-0414 Formulas. The active clock survives a speed change and
+// differs from replay time, which always uses the opening pace.
+#[test]
+fn save_review_shows_the_restored_clock_and_labels_replay_time() {
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 80);
+        let s = c.session.as_mut().unwrap();
+        assert!(s.play.change_speed(1));
+        s.step();
+        s.play.clock_units = 60 * 3735;
+        panel(&mut c);
+        let save = export(&mut c, Hit::Save);
+        let replay = export(&mut c, Hit::Export);
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, replay);
+        let text = c.frame().0.texts().join(" ");
+        assert!(
+            text.contains("Replay time") && !text.contains("1:02:15"),
+            "{text}"
+        );
+        hit(&mut c, Hit::Back);
+        read(&mut c, save);
+        let text = c.frame().0.texts().join(" ");
+        assert!(text.contains("Played 1:02:15"), "{text}");
+        screen(&mut c, "played-time");
+        hit(&mut c, Hit::Load);
+        assert_eq!(c.session.as_ref().unwrap().play.clock_units, 60 * 3735);
+    });
+}
+
+#[test]
 fn exporting_a_watched_save_keeps_time_and_bookmarks_but_drops_the_private_view() {
     on_stack(|| {
         let mut c = player(false);

@@ -398,6 +398,35 @@ fn older_order_names_and_pending_boundary_survive_migration() {
 }
 
 #[test]
+fn unknown_metadata_alone_warns_before_reexport_without_changing_the_replay() {
+    let g = opening();
+    let f = capture(&g, &capture::Ring::new(&g), Kind::Replay);
+    let mut m = serde_json::json!({"version":2,"min_reader":1,"core":f.core});
+    let read = |m: &serde_json::Value| {
+        MatchFile::decode(wrap(&serde_json::to_vec(m).unwrap(), &[])).unwrap()
+    };
+    assert!(read(&m).warnings.is_empty());
+    for place in ["", "/core"] {
+        let extra = serde_json::json!({"future_name":[true,31,null]});
+        m.pointer_mut(place).unwrap()["future"] = extra;
+        let found = read(&m);
+        assert_eq!(found.core.verify(&g), Origin::Exact);
+        assert!(
+            found
+                .warnings
+                .iter()
+                .any(|w| w.contains("optional metadata"))
+        );
+        assert!(decoded(&found).warnings.is_empty());
+        m.pointer_mut(place)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("future");
+    }
+}
+
+#[test]
 fn independent_snapshots_and_unknown_optional_features_degrade_gracefully() {
     let mut g = opening();
     for _ in 0..96 {

@@ -258,7 +258,15 @@ impl Panel {
 /// Display time uses the opening pace. Speed orders inside the recording
 /// remain simulation inputs, independent of this clock and the viewer rate.
 pub fn elapsed(tick: i32, period_ms: i64) -> String {
-    let seconds = i64::from(tick) * period_ms / 1000;
+    duration(i64::from(tick) * period_ms / 1000)
+}
+
+/// The actual clock carried by a save uses the results screen's units.
+pub fn played(clock_units: i64) -> String {
+    duration(crate::end::played_seconds(clock_units))
+}
+
+fn duration(seconds: i64) -> String {
     if seconds >= 3600 {
         format!(
             "{}:{:02}:{:02}",

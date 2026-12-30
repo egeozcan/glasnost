@@ -117,6 +117,8 @@ pub(super) struct Core {
     pub receipt_v1: Option<[u8; 32]>,
     #[serde(alias = "recording")]
     pub journal: Replay,
+    #[serde(flatten, skip_serializing, deserialize_with = "file::extra_metadata")]
+    skipped_metadata: bool,
 }
 
 pub(super) fn period_ms(setup: &glasnost_sim::world::GameSetup) -> i64 {
@@ -307,6 +309,7 @@ impl MatchFile {
             hash,
             receipt_v1: Some(receipt_v1(game)),
             journal: game.replay().clone(),
+            skipped_metadata: false,
         };
         Self {
             core,

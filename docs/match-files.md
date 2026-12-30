@@ -18,7 +18,7 @@ A local **Load game** opens paused. Choose **Resume** to play. The game restores
 
 ## Take mods with you
 
-**Include current mods** applies to both file types. It starts off. A reference records the name, size, script declarations and fingerprint of each enabled mod in order. With the box checked, the file also contains the complete ZIPs used by that match. That includes extra files, scripts and overridden content. This works even when the mods came from a room you joined.
+**Include current mods** applies to both file types. Each new prompt, including **Save first** and unsaved bookmarks, starts with references only. A reference records the name, size, script declarations and fingerprint of each enabled mod in order. With the box checked, the file also contains the complete ZIPs used by that match. That includes extra files, scripts and overridden content. This works even when the mods came from a room you joined.
 
 Only share files you have permission to distribute. Match files reveal the full battlefield, player names and orders. A local save can also include your camera, selection and groups. Replay exports and new rooms omit these private controls. Keep them private during competitive play. A finished generated layout travels with the game. An installed map needs the matching game folder. A packaged map comes from its mod. The game never bundles the base install, disabled packages, standalone rules or AI source, room code, reconnect ticket or chat.
 
@@ -43,7 +43,7 @@ Added ZIPs load last by default. To preserve the order of overrides, place each 
 
 ## Watching
 
-Playback starts paused. Click **Play**, drag or tap the timeline, or open **More**. The timeline previews the time under the pointer. Releasing commits one jump. Time uses the opening pace for the entire recording, so a ten-second jump always covers the same number of ticks. The tick label gives the exact position. Changing playback speed leaves recorded commands alone. **Unverified** and **Recovered copy** stay visible while you play, seek or add bookmarks. **State verified** only appears at a matching final frame.
+Playback starts paused. Click **Play**, drag or tap the timeline, or open **More**. The timeline previews the time under the pointer. Releasing commits one jump. In the file preview, **Played** shows the active play clock that a save restores. **Replay time** uses the opening pace for the entire recording, so a ten-second jump always covers the same number of ticks. The tick label gives the exact position. Changing playback speed leaves recorded commands alone. **Unverified** and **Recovered copy** stay visible while you play, seek or add bookmarks. **State verified** only appears at a matching final frame.
 
 | Key | Action |
 | --- | --- |
@@ -76,7 +76,7 @@ A recording of the opening alone shows its verification result immediately. You 
 
 Both extensions use the same envelope. An eight-byte `GLASMCH\0` magic and a little-endian 32-bit JSON length precede a 32-byte SHA-256 of that JSON, the JSON itself and the listed binary parts in order. Parts have their own sizes and SHA-256 digests. These checks detect damage. They do not authenticate the author.
 
-The manifest carries the writer format, minimum reader, required features, core and parts. The v2 writer declares `journal-v1`. Its contract includes named setup and order fields, the opening seed, map identity, layers, ordered input identifiers, completed ticks, order sequence, speed and verification evidence. Keep those names stable across engine changes. When evolving a required field, add an explicit migration or require a new reader. Add a frozen fixture independently of the current writer. The v1 draft fixture exercises the old `recording` and `setup.speed` names and missing optional fields. Additive metadata and unknown optional parts can be skipped.
+The manifest carries the writer format, minimum reader, required features, core and parts. The v2 writer declares `journal-v1`. Its contract includes named setup and order fields, the opening seed, map identity, layers, ordered input identifiers, completed ticks, order sequence, speed and verification evidence. Keep those names stable across engine changes. When evolving a required field, add an explicit migration or require a new reader. Add a frozen fixture independently of the current writer. The v1 draft fixture exercises the old `recording` and `setup.speed` names and missing optional fields. Additive metadata and unknown optional parts can be skipped. The preview warns about unrecognized manifest or core fields. Saving a new copy drops them.
 
 A snapshot is a complete engine save. A checkpoint omits the growing order history and records a tick and exact order prefix length. Restoring it attaches that prefix to the single checked journal. This handles pending orders and additional orders accepted at the same tick after a load. An end-of-game tick can freeze the world clock one tick short of the count of completed steps. The score calculation runs once. Each compressed binary frame is a little-endian 32-bit plain length followed by a single zlib stream. Uncompressed frames remain readable. Mod ZIPs travel unchanged.
 

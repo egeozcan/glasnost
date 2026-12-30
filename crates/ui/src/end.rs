@@ -51,6 +51,12 @@ pub struct End {
     pub rows: Vec<EndRow>,
 }
 
+/// Shared by the results screen and the saved match preview.
+pub(crate) fn played_seconds(units: i64) -> i64 {
+    // spec: S-0414 Formulas, result duration (T = min(⌊E/60⌋, 359999))
+    (units.max(0) / 60).min(359_999)
+}
+
 impl End {
     /// Reads the end screen from the world and its outcome, with `units`
     /// of active play time (S-0414 claim 23).
@@ -87,8 +93,7 @@ impl End {
     /// The displayed duration as hours, minutes and seconds (S-0414
     /// claim 23 and Formulas).
     pub fn duration(&self) -> (i64, i64, i64) {
-        // spec: S-0414 Formulas, result duration (T = min(⌊E/60⌋, 359999); hours ⌊T/3600⌋, minutes ⌊(T mod 3600)/60⌋, seconds T mod 60)
-        let t = (self.units.max(0) / 60).min(359_999);
+        let t = played_seconds(self.units);
         (t / 3600, (t % 3600) / 60, t % 60) // spec: S-0414 Formulas, result duration
     }
 
