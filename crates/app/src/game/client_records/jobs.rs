@@ -13,7 +13,7 @@ use crate::game::{
     client::{load_voices, net::Shared},
     install::Install,
     mod_package::{Content, ModPackage, Work},
-    recording::{Dependencies, InputError, Inputs, Kind, MatchFile, Origin, Seek, View},
+    recording::{Dependencies, InputError, Inputs, Kind, MatchFile, Origin, Seek, View, map_label},
     session::{CursorPaletteKeep, MapSource, Session, content_hash},
 };
 
@@ -310,7 +310,7 @@ async fn legacy_map(file: &mut MatchFile, mut vfs: Vfs) -> Result<Option<FileRef
         .await
         .map_err(|_| "Could not read the recorded map.")?;
     c.map = MapChoice {
-        label: entry.name.clone(),
+        label: map_label(entry.name.clone()),
         hash: content_hash(&bytes),
         starts: crate::game::install::start_count(&bytes),
     };

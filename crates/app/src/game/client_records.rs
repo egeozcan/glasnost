@@ -26,7 +26,7 @@ use glasnost_ui::{
 use super::{Client, Job, Session};
 use crate::game::{
     mod_package,
-    recording::{Dependencies, Inputs, Kind, MatchFile, Origin, Playback, Roster, View},
+    recording::{Dependencies, Inputs, Kind, MatchFile, Origin, Playback, Roster, View, map_label},
     session::SessionEvent,
 };
 use jobs::{Finished, Open, Staged, Task};
@@ -61,7 +61,7 @@ impl Review {
         {
             return MapChoice {
                 hash: map.hash.clone(),
-                label: local.entry.label.clone(),
+                label: map_label(local.entry.label.clone()),
                 starts: local.entry.starts,
             };
         }
@@ -306,12 +306,7 @@ impl Client {
             label: entry.map_or_else(|| "Skirmish".into(), |e| e.label.clone()),
             starts: entry.map_or(0, |e| e.starts),
         });
-        if map.label.contains(['/', '\\'])
-            || map.label.is_empty()
-            || map.label.chars().any(char::is_control)
-        {
-            map.label = "Skirmish".into();
-        }
+        map.label = map_label(map.label);
         let roster = begin.map(|b| Roster {
             setup: b.setup.clone(),
             names: b.names.clone(),
@@ -503,7 +498,7 @@ impl Client {
                     && let Some(row) = i.map_hashes.iter().position(|h| *h == file.core.map.hash)
                 {
                     let map = &mut Arc::make_mut(&mut file).core.map;
-                    map.label.clone_from(&i.maps[row].1.label);
+                    map.label = map_label(i.maps[row].1.label.clone());
                     map.starts = i.maps[row].1.starts;
                 }
                 let active = self

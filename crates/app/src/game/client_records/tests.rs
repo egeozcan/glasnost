@@ -718,6 +718,73 @@ fn errors_cancellation_and_stale_dialog_answers_preserve_live_game() {
 mod performance;
 
 #[test]
+fn long_installed_titles_preserve_map_identity_on_save_and_legacy_export() {
+    on_stack(|| {
+        // The second name crosses the truncation boundary mid-character.
+        for title in [
+            format!("North Pass - {}2026", "0123456789".repeat(24)),
+            format!("{}島島", "b".repeat(252)),
+        ] {
+            let mount = || {
+                let mut c = Client::new();
+                c.cpu_map = false;
+                c.resize((960, 600));
+                c.mount(generation_tests::files_with_title(CART, false, &title));
+                settle(&mut c);
+                assert!(c.install.is_some(), "{} / {} bytes", c.status, title.len());
+                assert_eq!(c.install.as_ref().unwrap().maps[0].1.label, title);
+                c
+            };
+            let mut c = mount();
+            start(&mut c, 30);
+            let game = &c.session.as_ref().unwrap().play.game;
+            let hash = game.state_hash();
+            let mut old = game.replay().clone();
+            let map = old.map.clone();
+            panel(&mut c);
+            for kind in [Hit::Save, Hit::Export] {
+                let data = export(&mut c, kind);
+                let f = MatchFile::decode(data.clone()).unwrap();
+                if title.is_ascii() && kind == Hit::Save {
+                    screen(&mut c, "long-title");
+                }
+                assert_eq!(f.core.map.hash, map);
+                assert_eq!(f.core.hash, hash);
+                assert!(f.core.map.label.len() <= 256);
+                assert_eq!(
+                    f.core.map.label.trim_end_matches("...").len(),
+                    if title.is_ascii() { 253 } else { 252 }
+                );
+                if kind == Hit::Save {
+                    let mut loaded = mount();
+                    panel(&mut loaded);
+                    read(&mut loaded, data);
+                    hit(&mut loaded, Hit::Load);
+                    assert_eq!(loaded.session.unwrap().play.game.state_hash(), hash);
+                }
+            }
+            for input in [map.clone(), "install map 0".into()] {
+                old.map = input;
+                let mut c = mount();
+                panel(&mut c);
+                read(&mut c, old.to_bytes().into());
+                hit(&mut c, Hit::Watch);
+                key(&mut c, Key::PageDown);
+                settle(&mut c);
+                assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+                panel(&mut c);
+                let copy = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+                assert_eq!(copy.core.map.hash, map);
+                assert!(copy.core.map.label.ends_with("..."));
+                if title.is_ascii() {
+                    screen(&mut c, "long-title-legacy");
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn legacy_install_numbers_include_maps_filtered_out_of_the_lobby() {
     on_stack(|| {
         let player = || {

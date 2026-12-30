@@ -20,6 +20,10 @@ pub(super) fn files_with_rules(extra: &str) -> Vec<PickedFile> {
 }
 
 pub(super) fn files_with_listings(extra: &str, include_solo: bool) -> Vec<PickedFile> {
+    files_with_title(extra, include_solo, "North")
+}
+
+pub(super) fn files_with_title(extra: &str, include_solo: bool, title: &str) -> Vec<PickedFile> {
     use std::fmt::Write as _;
     fn tile(terrain_type: u8) -> Vec<u8> {
         TmpWriter {
@@ -68,9 +72,10 @@ pub(super) fn files_with_listings(extra: &str, include_solo: bool) -> Vec<Picked
     }
     use glasnost_convert::map::synth::{MapText, Record, record_bytes};
     let installed = MapText {
-        ini: "[Basic]\nName=North\nNewINIFormat=4\n[Map]\nTheater=TEMPERATE\n\
+        ini: format!(
+            "[Basic]\nName={title}\nNewINIFormat=4\n[Map]\nTheater=TEMPERATE\n\
               Size=0,0,40,40\nLocalSize=2,4,36,32\n[Waypoints]\n0=30030\n1=50050\n"
-            .into(),
+        ),
         terrain: Some(record_bytes(&[Record {
             x: 30,
             y: 30,

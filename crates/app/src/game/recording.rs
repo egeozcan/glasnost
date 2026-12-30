@@ -28,6 +28,21 @@ use super::capture::{self, Index};
 
 const LAYOUT: (u32, u32) = (FORMAT_VERSION, GAME_FORMAT_VERSION);
 const MAX_BOOKMARKS: usize = 128;
+const MAX_MAP_LABEL: usize = 256;
+
+/// A local listing can contain a path or a longer title than the match
+/// format supports. Only the content hash identifies the recorded map.
+pub(super) fn map_label(mut label: String) -> String {
+    if label.trim().is_empty() || label.contains(['/', '\\']) || label.chars().any(char::is_control)
+    {
+        return "Skirmish".into();
+    }
+    if label.len() > MAX_MAP_LABEL {
+        label.truncate(label.floor_char_boundary(MAX_MAP_LABEL - 3));
+        label.push_str("...");
+    }
+    label
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

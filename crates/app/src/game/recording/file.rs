@@ -81,7 +81,7 @@ fn check(core: &Core) -> Result<(), String> {
     }
     if core.map.hash != r.map
         || !text(&r.map, 128)
-        || !text(&core.map.label, 256)
+        || !text(&core.map.label, super::MAX_MAP_LABEL)
         || !text(&r.rules_hash, 512)
         || !text(&core.writer, 256)
         || core.map.starts > 256
