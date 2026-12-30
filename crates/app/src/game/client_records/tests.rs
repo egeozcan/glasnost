@@ -296,6 +296,69 @@ fn round_trip(pack: bool) {
     assert!(!c.files.viewer.as_ref().unwrap().dirty);
 }
 
+// spec: S-0213 table T2. A command-bar order can be pending at the instant
+// of capture. Loading restores the controls, watching never exposes them.
+#[test]
+fn command_bar_orders_survive_a_save_and_stay_read_only_in_the_viewer() {
+    use glasnost_ui::hud::{Command, HudHit};
+    on_stack(|| {
+        let cheer = |c: &mut Client| {
+            let _ = c.frame();
+            let s = c.session.as_ref().unwrap();
+            let target = s
+                .hud_targets()
+                .rect_of(&HudHit::Command(Command::Cheer))
+                .unwrap();
+            assert!(s.layout().command_bar.contains(target.centre()));
+            click(c, target);
+        };
+        let mut c = player(false);
+        c.resize((1280, 800));
+        start(&mut c, 80);
+        cheer(&mut c);
+        panel(&mut c);
+        let save = export(&mut c, Hit::Save);
+        let expected = c.session.as_ref().unwrap().play.game.save();
+        let mut c = player(false);
+        c.resize((1280, 800));
+        panel(&mut c);
+        read(&mut c, save);
+        hit(&mut c, Hit::Load);
+        let _ = c.frame();
+        let s = c.session.as_ref().unwrap();
+        assert_eq!(s.play.game.save(), expected);
+        assert_eq!(s.play.game.replay().orders.len(), 1);
+        let resume = s.pause_targets().rect_of(&PauseHit::Resume).unwrap();
+        click(&mut c, resume);
+        cheer(&mut c);
+        panel(&mut c);
+        let replay = export(&mut c, Hit::Export);
+        let expected = &c.session.as_ref().unwrap().play.game;
+        assert_eq!(expected.replay().orders.len(), 2);
+        let hash = expected.state_hash();
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, replay);
+        hit(&mut c, Hit::Watch);
+        for size in [(1280, 800), (360, 700), (710, 304)] {
+            c.resize(size);
+            let _ = c.frame();
+            let s = c.session.as_ref().unwrap();
+            assert!(s.layout().command_bar.is_empty());
+            assert!(
+                !s.hud_targets()
+                    .list
+                    .iter()
+                    .any(|(_, h)| matches!(h, HudHit::Command(_)))
+            );
+            assert!(c.files.targets.rect_of(&Hit::Timeline).is_some());
+        }
+        key(&mut c, Key::PageDown);
+        settle(&mut c);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+    });
+}
+
 #[test]
 fn save_after_restart_and_watch_from_a_paused_game() {
     on_stack(|| round_trip(false));
