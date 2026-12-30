@@ -114,20 +114,39 @@ impl Open {
         let mut inputs = self.review.deps.prepare(file, self.trial, work).await?;
         inputs.map = self.review.map();
         work.pause().await?;
-        let source = || {
-            if let Some(map) = self.installed {
-                return Ok(MapSource::Installed(map));
-            }
-            let m = inputs.layout.iter()
-                .chain(inputs.package.iter().flat_map(|p| p.maps.iter()))
-                .find(|m| m.hash == core.map.hash)
-                .ok_or_else(|| format!("Missing map {}. Add its mod ZIP or choose the original game folder and reopen the file.",core.map.label))?;
-            Ok::<_, String>(MapSource::Generated(m.bytes.clone()))
-        };
         let package = inputs.package.as_deref();
         let rules = package.map_or(&self.loose, |p| &p.rules);
         let options = *vfs.game_options();
         vfs.mount_startup(options).await;
+        let supplied = inputs
+            .layout
+            .iter()
+            .chain(package.iter().flat_map(|p| p.maps.iter()))
+            .find(|m| m.hash == core.map.hash);
+        let mut installed = self.installed;
+        if installed.is_none()
+            && supplied.is_none()
+            && core.formats.is_none()
+            && core.origin == Origin::Unverified
+        {
+            // A re-export keeps a digest instead of the tool's listing
+            // number. Search beyond the lobby only on a legacy miss.
+            glasnost_convert::find::find_maps_with(&vfs, |entry, bytes, _| {
+                if installed.is_none() && content_hash(bytes) == core.map.hash {
+                    installed = Some(entry.file);
+                }
+            })
+            .await;
+            work.pause().await?;
+        }
+        let source = || match (installed, supplied) {
+            (Some(map), _) => Ok(MapSource::Installed(map)),
+            (_, Some(m)) => Ok(MapSource::Generated(m.bytes.clone())),
+            _ => Err(format!(
+                "Missing map {}. Add its mod ZIP or choose the original game folder and reopen the file.",
+                core.map.label
+            )),
+        };
         let mut room = None;
         let host_rules = if self.opening == OpenAs::Host {
             let menu = Box::pin(crate::game::install::prepare_with_rules(&mut vfs, rules)).await?;

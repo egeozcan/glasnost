@@ -346,41 +346,76 @@ mod performance;
 #[test]
 fn legacy_install_numbers_include_maps_filtered_out_of_the_lobby() {
     on_stack(|| {
-        let mut source = player(false);
+        let player = || {
+            let mut c = Client::new();
+            c.cpu_map = false;
+            c.resize((960, 600));
+            c.mount(generation_tests::files_with_listings(CART, true));
+            settle(&mut c);
+            assert_eq!(c.install.as_ref().unwrap().maps.len(), 1);
+            c
+        };
+        let open = |data: Bytes, label: &str| {
+            let mut c = player();
+            panel(&mut c);
+            read(&mut c, data);
+            let f = &c.files.review.as_ref().expect("legacy file").file;
+            assert_eq!(f.core.map.label, label);
+            assert!(c.frame().0.texts().join(" ").contains("Unverified"));
+            hit(&mut c, Hit::Watch);
+            assert!(c.files.viewer.is_some(), "{}", c.files.note);
+            key(&mut c, Key::PageDown);
+            settle(&mut c);
+            c
+        };
+        let mut source = player();
         start(&mut source, 72);
-        let mut r = source.session.as_ref().unwrap().play.game.replay().clone();
-        let hash = source.session.as_ref().unwrap().play.game.state_hash();
-        drop(source);
-        r.map = "install map 1".into();
-        let mut c = Client::new();
-        c.cpu_map = false;
-        c.resize((960, 600));
-        c.mount(generation_tests::files_with_listings(CART, true));
-        settle(&mut c);
-        assert_eq!(c.install.as_ref().unwrap().maps.len(), 1);
-        panel(&mut c);
-        read(&mut c, r.to_bytes().into());
-        assert_eq!(
-            c.files
-                .review
-                .as_ref()
-                .expect("legacy file")
-                .file
-                .core
-                .map
-                .label,
-            "North"
-        );
-        assert!(c.frame().0.texts().join(" ").contains("Unverified"));
-        hit(&mut c, Hit::Watch);
-        assert!(c.files.viewer.is_some(), "{}", c.files.note);
-        key(&mut c, Key::PageDown);
-        settle(&mut c);
-        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
-        panel(&mut c);
-        let copy = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
-        assert_eq!(copy.core.origin, Origin::Unverified);
-        assert!(copy.core.map.hash.starts_with("map-"));
+        let setup = source
+            .session
+            .as_ref()
+            .unwrap()
+            .play
+            .game
+            .replay()
+            .setup
+            .clone();
+        let cursor = &source.install.as_ref().unwrap().cursor_palette;
+        let mut vfs = source.vfs.clone().unwrap();
+        let options = *vfs.game_options();
+        pollster::block_on(vfs.mount_startup(options));
+        let maps = pollster::block_on(glasnost_convert::find::find_maps(&vfs));
+        // Tools can use a map with a missing start marker even though
+        // the lobby omits it (S-0009 claims 17 and 18).
+        for (index, label) in [(1, "North"), (0, "Solo")] {
+            let mut s = pollster::block_on(Box::pin(Session::start(
+                &mut vfs,
+                maps[index].file.into(),
+                &|_| Ok(setup.clone()),
+                None,
+                cursor,
+                None,
+                false,
+                false,
+                Default::default(),
+            )))
+            .unwrap();
+            for _ in 0..72 {
+                s.step();
+            }
+            let hash = s.play.game.state_hash();
+            let mut r = s.play.game.replay().clone();
+            r.map = format!("install map {index}");
+            let mut c = open(r.to_bytes().into(), label);
+            assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+            panel(&mut c);
+            let data = export(&mut c, Hit::Export);
+            drop(c);
+            let copy = MatchFile::decode(data.clone()).unwrap();
+            assert_eq!(copy.core.origin, Origin::Unverified);
+            assert!(copy.core.map.hash.starts_with("map-"));
+            let c = open(data, label);
+            assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+        }
     });
 }
 
