@@ -82,6 +82,11 @@ pub(super) struct View {
 }
 
 impl View {
+    /// Apply the same bound to active time received from disk and peers.
+    pub fn valid_clock(units: i64) -> bool {
+        (0..=i64::from(i32::MAX)).contains(&units)
+    }
+
     /// Replays and room transfers never carry private camera or group state.
     pub fn clock_only(clock_units: i64) -> Self {
         Self {

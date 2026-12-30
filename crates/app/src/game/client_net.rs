@@ -911,9 +911,10 @@ impl Client {
         let Some(slot) = net.to_serve.first().copied() else {
             return;
         };
-        let Some(t) = Transfer::of(ls, &s.play.game) else {
+        let Some(mut t) = Transfer::of(ls, &s.play.game) else {
             return;
         };
+        t.clock_units = s.play.clock_units;
         net.to_serve.remove(&slot);
         let who = net.slot_name(slot);
         let bytes = t.to_bytes();
@@ -1575,6 +1576,11 @@ impl Client {
             bytes.len()
         );
         s.replace_game(game);
+        // The donor's clock already includes the original save. Keep the
+        // later reading, even if this client restarted during the drop.
+        if crate::game::recording::View::valid_clock(t.clock_units) {
+            s.play.clock_units = s.play.clock_units.max(t.clock_units);
+        }
         if let Some(history) = self.rejoin_index.take() {
             history.restore(&mut s.play.capture.index, &s.play.game);
         }

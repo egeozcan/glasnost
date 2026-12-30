@@ -422,7 +422,7 @@ impl MatchFile {
             core.bookmarks.truncate(MAX_BOOKMARKS);
         }
         if core.view.groups.len() + core.view.selection.len() > 32768
-            || !(0..=i64::from(i32::MAX)).contains(&core.view.clock_units)
+            || !View::valid_clock(core.view.clock_units)
         {
             core.view = View::default();
             warnings.push("Unavailable camera or selection ignored.".into());

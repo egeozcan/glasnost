@@ -31,8 +31,9 @@ pub const TRANSFER_MAGIC: [u8; 4] = *b"GRJN";
 /// The transfer format's version. Bump it whenever its layout changes.
 /// Version 2 (#488): a slot's life queues every drop reported after a
 /// readmission not yet run, not just one.
+/// Version 3 (M9): the sender's active play clock for results and saves.
 // nocite: our own netcode
-pub const TRANSFER_VERSION: u8 = 2;
+pub const TRANSFER_VERSION: u8 = 3;
 
 /// The largest part, in bytes: a part's lobby message stays under the
 /// relay's message limit (64 KiB) with room for its header.
@@ -52,6 +53,9 @@ pub struct Transfer {
     pub hash: Hash,
     /// The game's save bytes after those ticks.
     pub save: Vec<u8>,
+    /// Active time in 16-ms units at capture, zero for a headless peer.
+    /// Presentation only (S-0414 claim 23). Never used for lockstep.
+    pub clock_units: i64,
 }
 
 /// Why a transfer cannot be used.
@@ -100,6 +104,7 @@ impl Transfer {
             catchup,
             hash,
             save,
+            clock_units: 0,
         })
     }
 
@@ -298,8 +303,11 @@ mod tests {
         for i in 0..100 {
             session.step(i, &mut game).unwrap();
         }
-        let sent = Transfer::of(&session, &game).unwrap();
+        let mut sent = Transfer::of(&session, &game).unwrap();
+        assert_eq!(sent.clock_units, 0);
+        sent.clock_units = 72_000;
         let mut transfer = Transfer::from_bytes(&sent.to_bytes()).unwrap();
+        assert_eq!(transfer.clock_units, sent.clock_units);
         let mut other_map = fixture::map();
         other_map.preview = Some(glasnost_map::Preview {
             width: 1,

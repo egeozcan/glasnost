@@ -312,6 +312,12 @@ fn resume_after_shutdown_with_replacement_swap_recold_rejoin_and_idle_rehost() {
             assert_eq!(session.play.game.replay().setup, file.core.journal.setup);
         }
         agree(&mut a, &mut b, &clock, tick + 65);
+        // Model another 20 minutes of active play without making the test
+        // or the simulated game run longer (S-0414 claim 23).
+        let played = file.core.view.clock_units + 20 * 60 * 60;
+        for c in [&mut a, &mut b] {
+            c.session.as_mut().unwrap().play.clock_units = played;
+        }
         let kept = b.settings.rejoin.clone().unwrap();
         drop(b);
         pump(&clock, &mut [&mut a], "Cy left", |c| {
@@ -328,6 +334,15 @@ fn resume_after_shutdown_with_replacement_swap_recold_rejoin_and_idle_rehost() {
         let after = tick_of(&a);
         agree(&mut a, &mut b, &clock, after + 35);
         check_order(&b);
+        panel(&mut b);
+        let resaved = MatchFile::decode(export(&mut b, Hit::Save)).unwrap();
+        assert!(resaved.core.view.clock_units >= played);
+        assert!(resaved.core.view.clock_units < played * 2);
+        assert_eq!(resaved.core.journal.ticks, tick_of(&b));
+        assert_eq!(
+            resaved.core.hash,
+            b.session.as_ref().unwrap().play.game.state_hash()
+        );
         drop(a);
         drop(b);
 
