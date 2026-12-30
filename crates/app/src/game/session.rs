@@ -553,6 +553,9 @@ struct NameCache {
     aircraft: Vec<CachedType>,
     terrain: Vec<CachedType>,
     superweapons: Vec<CachedType>,
+    /// Projected targeting radii by superweapon, from the same layered
+    /// import as the labels. These never enter the simulation (S-0513).
+    aim_rings: Vec<Vec<(i32, i32)>>,
     tiberiums: Vec<CachedType>,
     overlays: Vec<CachedType>,
 }
@@ -682,6 +685,14 @@ impl NameCache {
                 rules.superweapons.types.iter().map(|t| t.name.as_str()),
                 strings,
             );
+            self.aim_rings = self
+                .superweapons
+                .iter()
+                .map(|t| {
+                    t.import_idx
+                        .map_or_else(Vec::new, |i| superweapon_rings(import, i, &rules.quirks))
+                })
+                .collect();
             self.tiberiums = Self::build_list(
                 import,
                 Kind::Tiberiums,
@@ -2240,14 +2251,35 @@ impl Session {
         }
     }
 
-    /// Commits the current touch building placement or superweapon target.
-    fn touch_confirm_aim(&mut self) {
+    /// A cell aimed with the keyboard or touch has no mouse pointer.
+    /// If the weapon needs an object, pick at the visible aim mark for
+    /// both the preview and confirmation (S-0513 claim 1, force shield).
+    fn aim_object(&mut self, cell: CellXY) -> Option<ObjectId> {
+        let Tool::Superweapon { sw, .. } = self.play.tool else {
+            return None;
+        };
+        if !self.play.selection.is_empty() || self.play.sw_offered(sw, ClickOn::Cell(cell)) {
+            return None;
+        }
+        let (x, y) = self.aim_centre(cell);
+        let (ox, oy) = self.view().origin;
+        let (sx, sy) = self.map_grid().screen(x - ox, y - oy);
+        let p = Point::new(sx, sy);
+        if !self.map_rect().contains(p) {
+            return None;
+        }
+        self.under(p).1
+    }
+
+    /// Commits the keyboard or touch building placement or superweapon target.
+    fn confirm_aim(&mut self) {
         if !self.tool_aims() {
             return;
         }
         let cell = self.aim.unwrap_or_else(|| self.centre_cell());
+        let object = self.aim_object(cell);
         self.play
-            .click_map(Button::Left, None, cell, Modifiers::default());
+            .click_map(Button::Left, object, cell, Modifiers::default());
         self.show_markers();
         if !self.tool_aims() {
             self.aim = None;
@@ -3838,7 +3870,7 @@ impl Session {
                     self.compact.box_select = !self.compact.box_select;
                 }
                 hud::TouchAction::Confirm => {
-                    self.touch_confirm_aim();
+                    self.confirm_aim();
                 }
                 hud::TouchAction::Cancel => {
                     self.compact.box_select = false;
@@ -3963,13 +3995,7 @@ impl Session {
         match k {
             SideKey::Step(forward) => self.sidebar_step(forward),
             SideKey::Press { .. } | SideKey::Place if self.aiming() => {
-                let cell = self.aim.expect("aiming");
-                self.play
-                    .click_map(Button::Left, None, cell, Modifiers::default());
-                self.show_markers();
-                if !self.aiming() {
-                    self.aim = None;
-                }
+                self.confirm_aim();
             }
             SideKey::Place => {}
             SideKey::Press { shift } => {
@@ -4059,21 +4085,27 @@ impl Session {
         }
     }
 
+    /// The aim mark's centre in world pixels.
+    fn aim_centre(&self, cell: CellXY) -> (i32, i32) {
+        let w = self.play.world();
+        if matches!(self.play.tool, Tool::Superweapon { .. }) {
+            // design: Q-3493. Target the cell's surface or bridge deck
+            // like the move marker, even over a large building.
+            let pos = targeting::move_marker_at(w, cell);
+            return project_lifted(pos.x, pos.y, pos.z);
+        }
+        let level = w.cells.cell(cell).map_or(0, |x| i32::from(x.level));
+        let (tx, ty) = cell_top(cell.x, cell.y);
+        // spec: S-0101 F1 (the cell's centre is 15 pixels below its top corner)
+        (tx, ty + 15 - TERRAIN_LIFT * level)
+    }
+
     /// Centres the view on `cell` when its centre is not well inside the
     /// battlefield.
     fn keep_in_view(&mut self, cell: CellXY) {
         let m = self.map_rect();
         let v = self.view();
-        let level = self
-            .play
-            .game
-            .world
-            .cells
-            .cell(cell)
-            .map_or(0, |x| i32::from(x.level));
-        let (tx, ty) = cell_top(cell.x, cell.y);
-        // The cell's centre: half a cell (S-0101 F1's 30 × 15 half sizes) below its top corner.
-        let (wx, wy) = (tx, ty + 15 - TERRAIN_LIFT * level); // spec: S-0101 F1 (a cell's top corner projects to (30(x − y), 15(x + y)); the diamond is 60 × 30)
+        let (wx, wy) = self.aim_centre(cell);
         let p = Point::new(wx - v.origin.0 + m.x, wy - v.origin.1 + m.y);
         // nocite: our own keyboard aiming (the cell stays a cell's width inside the view)
         if !m.inset(60).contains(p) {
@@ -5548,31 +5580,43 @@ impl Session {
             self.compact.more_open = false;
             self.compact.group_assign = false;
         }
-        // Placement preview (S-0411 claim 10, S-0406): green where the
-        // building would be placed, red elsewhere; at the keyboard or touch
-        // aim cell while aiming.
+        // Use the same cell and object that a click or keyboard/touch
+        // confirmation would send to Play::click_map.
         let aim = self.aim_cell();
         let at = match aim {
-            Some(c) => Some(c),
+            Some(c) => Some((c, self.aim_object(c))),
             None => self
                 .pointer
                 .filter(|&p| m.contains(p))
-                .map(|p| self.under(p).0),
+                .map(|p| self.under(p)),
         };
+        // spec: S-0513 claim 1 (the selection takes precedence and force
+        // shield needs an allied building), S-0214 claim 35 (e) (order block).
+        if let Tool::Superweapon { sw, .. } = self.play.tool
+            && let Some((cell, object)) = at
+            && self.play.local.is_some()
+            && self.play.selection.is_empty()
+            && !self.paused
+            && !glasnost_sim::orders::blocked(self.play.world())
+            && self.play.sw_offered(sw, self.play.target(object, cell))
+        {
+            self.ensure_name_cache();
+            if let Some(rings) = self.name_cache.borrow().aim_rings.get(sw as usize) {
+                let (x, y) = self.aim_centre(cell);
+                let centre = world_to_screen(x, y);
+                for &(a, b) in rings {
+                    ellipse(&mut d, centre, (a + 1, b + 1), SUPERWEAPON_EDGE, m);
+                    ellipse(&mut d, centre, (a, b), SUPERWEAPON_INK, m);
+                }
+            }
+        }
         if let Some(c) = aim {
             // Our own mark of the keyboard/touch aim cell (M8 step C3).
-            let level = self
-                .play
-                .game
-                .world
-                .cells
-                .cell(c)
-                .map_or(0, |x| i32::from(x.level));
-            let (tx, ty) = cell_top(c.x, c.y);
-            let (sx, sy) = world_to_screen(tx, ty - TERRAIN_LIFT * level);
-            diamond(&mut d, sx, sy, AIM_INK, m);
+            let (x, y) = self.aim_centre(c);
+            let (sx, cy) = world_to_screen(x, y);
+            // spec: S-0101 F1 (the top corner is 15 pixels above the centre)
+            diamond(&mut d, sx, cy - 15, AIM_INK, m);
             if matches!(self.play.tool, Tool::Superweapon { .. }) {
-                let cy = sy + 15;
                 let ink = colour::ACCENT;
                 if m.contains(Point::new(sx, cy)) {
                     d.line((sx - 18, cy), (sx + 18, cy), ink);
@@ -5625,7 +5669,8 @@ impl Session {
                 diamond(&mut d, sx, sy, ink, m);
             }
         }
-        if let Some(cell) = at
+        // Placement preview (S-0411 claim 10, S-0406).
+        if let Some((cell, _)) = at
             && let Some((cells, ok)) = self.play.preview(cell)
         {
             let fill = if ok {
@@ -6172,6 +6217,60 @@ const ROUTE_RIGHT_CLICK_BOUND: i32 = 4; // spec: S-0213 claim 16h (the point sel
 // nocite: our own colour for the placement range indicator
 const RANGE_INK: [u8; 4] = [255, 230, 80, 200];
 
+// nocite: our own violet targeting outline and its dark edge (Q-3493)
+pub(super) const SUPERWEAPON_INK: [u8; 4] = [151, 92, 255, 245];
+const SUPERWEAPON_EDGE: [u8; 4] = [38, 12, 72, 210];
+
+/// The selected type's cursor circles, independent of the radius of
+/// any effect. Resolve them once with the other display fields.
+fn superweapon_rings(
+    import: &glasnost_convert::Import,
+    i: usize,
+    quirks: &glasnost_rules::quirks::Quirks,
+) -> Vec<(i32, i32)> {
+    use glasnost_ini::value::{Decimal, DecimalField, decimal_converted};
+    // spec: S-0513 Import mapping (Range in cells, single precision, absent
+    // zero), S-0003 claims 6 to 8 (decimals and percentages).
+    let kind = Kind::Superweapons;
+    let raw = build::rule(import, kind, i, b"Range").unwrap_or_default();
+    let Decimal::Value { value, .. } = decimal_converted(
+        raw,
+        DecimalField::Single,
+        quirks.chop_rounding,
+        quirks.decimal_conversion_rounding,
+    ) else {
+        return Vec::new();
+    };
+    let range = f32::from_bits(value.bits as u32);
+    if !range.is_finite() || range <= 0.0 {
+        return Vec::new();
+    }
+    // spec: S-0513 Import mapping (LineMultiplier subdivisions per cell,
+    // absent or non-positive gives a single circle).
+    let per_cell = build::rule_int(import, kind, i, b"LineMultiplier", 0).max(0) as f32;
+    // design: Q-3493. Include the exact outer radius even for a partial
+    // interval. Bound the work for extreme custom rules.
+    const LIMIT: usize = 64;
+    let steps = range * per_cell;
+    let count = (steps.ceil() as usize).clamp(1, LIMIT);
+    let mut rings = Vec::with_capacity(count);
+    for n in 1..=count {
+        let cells = if n == count {
+            range
+        } else if steps > LIMIT as f32 {
+            range * (n as f32 / count as f32)
+        } else {
+            n as f32 / per_cell
+        };
+        // spec: S-0307 claim 1 (256 leptons per cell), S-0101 F1.
+        let axes = range_axes((cells * 256.0) as i32);
+        if axes.1 > 0 && rings.last() != Some(&axes) {
+            rings.push(axes);
+        }
+    }
+    rings
+}
+
 /// The half-axes in pixels of the screen ellipse of a ground circle of
 /// `range` leptons. S-0101 F1 puts a ground point (X, Y) at
 /// (30(X − Y) / 256, 15(X + Y) / 256), so a circle of radius R becomes an
@@ -6190,24 +6289,25 @@ fn ellipse(d: &mut DrawList, c: (i32, i32), ab: (i32, i32), rgba: [u8; 4], clip:
     if a <= 0 || b <= 0 {
         return;
     }
-    let y_at = |x: i32| {
-        let (a2, x2) = (i128::from(a) * i128::from(a), i128::from(x) * i128::from(x));
-        let s = glasnost_num::geom::isqrt((a2 - x2).max(0) as u128) as i64;
-        (i64::from(b) * s / i64::from(a)) as i32
-    };
-    let step = (a / 24).max(1);
-    let mut xs: Vec<i32> = (-a..a).step_by(step as usize).collect();
-    xs.push(a);
-    for sign in [-1, 1] {
-        for pair in xs.windows(2) {
-            let (p, q) = (
-                (c.0 + pair[0], c.1 + sign * y_at(pair[0])),
-                (c.0 + pair[1], c.1 + sign * y_at(pair[1])),
-            );
+    // design: sample a quadrant by angle so even the steep ends are
+    // round, then reflect it. Always include all four extreme pixels.
+    let steps = a.min(32);
+    let mut prev = (a, 0);
+    for i in 1..=steps {
+        let angle = std::f64::consts::FRAC_PI_2 * f64::from(i) / f64::from(steps);
+        let (sin, cos) = angle.sin_cos();
+        let next = (
+            (f64::from(a) * cos).round() as i32,
+            (f64::from(b) * sin).round() as i32,
+        );
+        for (dx, dy) in [(-1, -1), (-1, 1), (1, -1), (1, 1)] {
+            let p = (c.0 + dx * prev.0, c.1 + dy * prev.1);
+            let q = (c.0 + dx * next.0, c.1 + dy * next.1);
             if clip.contains(Point::new(p.0, p.1)) && clip.contains(Point::new(q.0, q.1)) {
                 d.line(p, q, rgba);
             }
         }
+        prev = next;
     }
 }
 

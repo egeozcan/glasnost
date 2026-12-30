@@ -279,6 +279,10 @@ fn armed(rules: Arc<SimRules>) -> (Client, Point) {
     let mut c = client((800, 600), 100);
     start_by_keyboard_with(&mut c, rules);
     let s = session_mut(&mut c);
+    // spec: S-0201 claim 14 (the cursor is hidden during the opening order block).
+    for _ in 0..5 {
+        s.step();
+    }
     s.play.selection.clear();
     s.play.tool = super::super::play::Tool::Superweapon {
         sw: 0,
@@ -325,6 +329,169 @@ fn an_armed_superweapon_offers_its_aim_image() {
         Aim::NoForceShield
     };
     assert_eq!(s.offer(p).map(|o| o.0), Some(Offer::Aim(want)));
+}
+
+/// The field's targeting outlines, excluding the cursor sprite and any
+/// other interface lines. Every segment must stay in the battlefield.
+fn ring_ends(s: &mut Session) -> Vec<(i32, i32)> {
+    use crate::game::session::SUPERWEAPON_INK;
+    use glasnost_ui::draw::Prim;
+    let map = s.map_rect();
+    let ends: Vec<_> = s
+        .draw(DrawList::new())
+        .prims
+        .into_iter()
+        .filter_map(|prim| match prim {
+            Prim::Line {
+                from,
+                to,
+                rgba: SUPERWEAPON_INK,
+            } => Some([from, to]),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(ends.iter().all(|&(x, y)| map.contains(Point::new(x, y))));
+    ends
+}
+
+/// Horizontal radii at a flat cell's projected centre (S-0101 F1).
+fn ring_radii(s: &mut Session, cell: CellXY) -> Vec<i32> {
+    let (x, y) = glasnost_render::projection::cell_top(cell.x, cell.y);
+    let origin = s.view().origin;
+    let m = s.map_rect();
+    let centre = (m.x + x - origin.0, m.y + y + 15 - origin.1);
+    let mut radii: Vec<_> = ring_ends(s)
+        .into_iter()
+        .filter(|&(x, y)| y == centre.1 && x > centre.0)
+        .map(|(x, _)| x - centre.0)
+        .collect();
+    radii.sort_unstable();
+    radii.dedup();
+    radii
+}
+
+// spec: S-0513 claim 1 and Import mapping (Range, LineMultiplier),
+// S-0512 claims 16 and 25, S-0101 F1. The circles follow the armed
+// weapon even on a synthetic install with no cursor images.
+#[test]
+fn superweapon_cursor_rings_follow_the_armed_weapon() {
+    use glasnost_sim::orders::Order;
+    for (kind, action) in [
+        ("PsychicDominator", "PsychicDominator"),
+        ("MultiMissile", "Nuke"),
+    ] {
+        let mut c = client((800, 600), 100);
+        start_by_keyboard_with(&mut c, aim_rules(kind, action));
+        let mcv = own(&c, Kind::Vehicle)[0];
+        let s = session_mut(&mut c);
+        s.loaded.import = superweapon_import("[MEGATON]\nRange=2.5\nLineMultiplier=2\n");
+        for _ in 0..5 {
+            s.step();
+        }
+        let local = s.play.me();
+        glasnost_sim::superweapons::charge::one_time_grant(&mut s.play.game.world, local, 0);
+        let map = s.map_rect();
+        let p = map.centre();
+        s.pointer_moved(p);
+        s.play.tab_click(hud::SW_TAB);
+        assert!(ring_ends(s).is_empty());
+        s.play.cameo_click(0, Button::Left, false);
+        assert!(s.tool_aims());
+        let hash = s.play.game.state_hash();
+        let first = s.under(p).0;
+        // A half cell projects to 15√2 pixels along the major axis.
+        let radii = [21, 42, 63, 84, 106];
+        assert_eq!(ring_radii(s, first), radii, "{kind}");
+        let other = Point::new(p.x + 117, p.y + 51);
+        s.pointer_moved(other);
+        let (cell, object) = s.under(other);
+        assert_ne!(cell, first);
+        assert_eq!(ring_radii(s, cell), radii);
+        s.play.selection.push(mcv);
+        assert!(ring_ends(s).is_empty());
+        s.play.selection.clear();
+        s.pointer_moved(Point::new(map.x + 4, p.y));
+        assert!(!ring_ends(s).is_empty(), "clipped at the map edge");
+        s.pointer_moved(Point::new(map.right() + 4, p.y));
+        assert!(ring_ends(s).is_empty(), "over the sidebar");
+        s.pointer_moved(other);
+        assert_eq!(s.play.game.state_hash(), hash);
+        s.play
+            .click_map(Button::Right, object, cell, Modifiers::default());
+        assert!(ring_ends(s).is_empty());
+        assert!(s.play.game.replay().orders.is_empty());
+        s.play.cameo_click(0, Button::Left, false);
+        assert_eq!(ring_radii(s, cell), radii);
+        s.play
+            .click_map(Button::Left, object, cell, Modifiers::default());
+        assert!(ring_ends(s).is_empty());
+        assert_eq!(
+            s.play.game.replay().orders.last().unwrap().2,
+            Order::FireSuperweapon { sw: 0, cell }
+        );
+    }
+}
+
+// spec: S-0513 Import mapping, S-0003 claims 6 to 8. Replacing the
+// layered import also replaces the cached presentation fields.
+#[test]
+fn superweapon_cursor_rings_use_the_range_and_default_to_one_outline() {
+    let (mut c, p) = armed(aim_rules("LightningStorm", "LightningStorm"));
+    let s = session_mut(&mut c);
+    s.pointer_moved(p);
+    let at = s.under(p).0;
+    for (fields, radii) in [
+        ("Range=1.5", vec![63]),
+        ("Range=150%\nLineMultiplier=-2", vec![63]),
+        ("Range=1.5\nLineMultiplier=1", vec![42, 63]),
+        ("Range=0", vec![]),
+        ("Range=-1", vec![]),
+        ("LineMultiplier=3", vec![]),
+    ] {
+        s.loaded.import = superweapon_import(&format!("[MEGATON]\n{fields}\n"));
+        assert_eq!(ring_radii(s, at), radii, "{fields}");
+    }
+}
+
+// spec: S-0513 claim 1. A refused force shield keeps its refusal cursor
+// without an area preview.
+#[test]
+fn superweapon_cursor_rings_require_an_offered_target() {
+    let (mut c, p) = armed(aim_rules("ForceShield", "ForceShield"));
+    let s = session_mut(&mut c);
+    s.loaded.import = superweapon_import("[MEGATON]\nRange=1\n");
+    s.pointer_moved(p);
+    let (cell, obj) = s.under(p);
+    assert!(!s.play.sw_offered(0, s.play.target(obj, cell)));
+    assert!(ring_ends(s).is_empty());
+    let me = s.play.me();
+    let at = s.under(p).0;
+    let yard =
+        glasnost_sim::testkit::spawn(&mut s.play.game.world, Kind::Building, "YARD", me.0, at, 0);
+    let pos = s.play.world().obj(yard).unwrap().pos;
+    glasnost_sim::econ::shroud::area_reveal(&mut s.play.game.world, me, pos, 6);
+    let (x, y) = glasnost_render::projection::project_lifted(pos.x, pos.y, pos.z);
+    let v = s.view().origin;
+    let m = s.map_rect();
+    let p = Point::new(m.x + x - v.0, m.y + y - v.1);
+    s.pointer_moved(p);
+    let (cell, obj) = s.under(p);
+    assert_eq!(obj, Some(yard));
+    assert_eq!(ring_radii(s, cell), [42]);
+    // The touch and keyboard aim cell must find the same building for
+    // the preview and the fire order, even after the pointer has left.
+    s.set_touch_ui(true);
+    assert!(s.touch_aim_tap(p));
+    s.pointer_left();
+    assert_eq!(s.aim_cell(), Some(cell));
+    assert_eq!(ring_radii(s, cell), [42]);
+    s.sidebar_key(SideKey::Place);
+    assert!(ring_ends(s).is_empty());
+    assert_eq!(
+        s.play.game.replay().orders.last().unwrap().2,
+        glasnost_sim::orders::Order::FireSuperweapon { sw: 0, cell }
+    );
 }
 
 /// Two GUNNER of the local house beside its base unit and one far off the

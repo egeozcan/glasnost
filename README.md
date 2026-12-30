@@ -156,6 +156,8 @@ For the [free pack](docs/free-pack.md), choose **[Raptor](docs/dev/ai-scripts.md
 
 **Moving your base.** Select the MCV and click open ground to drive there. Click the selected MCV again or press **D** to deploy it. With **Redeploy** enabled, select the finished construction yard and click open ground once. The yard packs up and the MCV drives there, still selected.
 
+**Aiming a superweapon.** Click its ready icon and point at the battlefield. Violet rings show the weapon's configured targeting range. Click to fire or right-click to cancel. A force shield needs a building belonging to you or an ally.
+
 ### Command bar
 
 The bar below the battlefield follows your game's button list. Hover over a button to see its action, or use **Tab** to focus it and **Space** to activate it.
