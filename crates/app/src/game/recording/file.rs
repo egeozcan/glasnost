@@ -317,7 +317,6 @@ impl MatchFile {
         // compatibility rules. Bind a readable journal to the current engine.
         core.journal.version = FORMAT_VERSION;
         check(&core)?;
-        let current_index = core.checkpoint_formats.or(core.formats) == Some(super::LAYOUT);
         let mut index = Index::default();
         let mut zips = vec![None; core.mods.len()];
         let mut snapshot = None;
@@ -375,7 +374,7 @@ impl MatchFile {
                     zips[part.index] = Some(data);
                 }
                 "checkpoint" | "checkpoint-zlib"
-                    if current_index
+                    if manifest.current_index
                         && (1..core.journal.ticks).contains(&part.tick)
                         && part.index <= core.journal.orders.len()
                         && point_bytes + data.len() <= Index::BYTES =>
@@ -392,7 +391,7 @@ impl MatchFile {
                     });
                 }
                 "snapshot" | "snapshot-zlib" if !core.current_layout() => {}
-                "checkpoint" | "checkpoint-zlib" if !current_index => {}
+                "checkpoint" | "checkpoint-zlib" if !manifest.current_index => {}
                 _ => warnings.push("An unsupported or invalid attachment was skipped.".into()),
             }
         }
@@ -489,9 +488,15 @@ impl MatchFile {
     }
 }
 
+struct ParsedManifest {
+    core: Core,
+    parts: Vec<Part>,
+    current_index: bool,
+}
+
 /// Check the reader contract before interpreting fields a future build
 /// might have changed. The raw core borrows the header for the common path.
-fn read_manifest(header: &[u8], warnings: &mut Vec<String>) -> Result<Manifest<Core>, String> {
+fn read_manifest(header: &[u8], warnings: &mut Vec<String>) -> Result<ParsedManifest, String> {
     let bad = |e| format!("This file needs a different reader or is damaged. {e}");
     let m: Manifest<&serde_json::value::RawValue> = serde_json::from_slice(header).map_err(bad)?;
     if m.version == 0 || m.min_reader > READER {
@@ -506,6 +511,7 @@ fn read_manifest(header: &[u8], warnings: &mut Vec<String>) -> Result<Manifest<C
             feature.chars().take(40).collect::<String>()
         ));
     }
+    let mut readable_index_format = true;
     let core = if m.version != 1
         && let Ok(core) = serde_json::from_str::<Core>(m.core.get())
     {
@@ -548,7 +554,11 @@ fn read_manifest(header: &[u8], warnings: &mut Vec<String>) -> Result<Manifest<C
                     fields.remove(name);
                     let label = match name {
                         "receipt_v1" => "extra state check",
-                        "checkpoint_formats" => "seek point format",
+                        "checkpoint_formats" => {
+                            // Only an absent hint inherits the snapshot layout.
+                            readable_index_format = false;
+                            continue;
+                        }
                         "formats" => "snapshot format",
                         _ => name,
                     };
@@ -561,12 +571,19 @@ fn read_manifest(header: &[u8], warnings: &mut Vec<String>) -> Result<Manifest<C
     if m.skipped_metadata || core.skipped_metadata || core.view.skipped_metadata {
         warnings.push("Unknown optional metadata skipped. New copies leave it out.".into());
     }
-    Ok(Manifest {
+    let current_index =
+        readable_index_format && core.checkpoint_formats.or(core.formats) == Some(super::LAYOUT);
+    if !current_index
+        && (!readable_index_format
+            || m.parts
+                .iter()
+                .any(|p| matches!(p.kind.as_str(), "checkpoint" | "checkpoint-zlib")))
+    {
+        warnings.push("Unsupported seek point format. The first jumps may take longer.".into());
+    }
+    Ok(ParsedManifest {
         core,
-        skipped_metadata: m.skipped_metadata,
-        version: m.version,
-        min_reader: m.min_reader,
-        required: m.required,
         parts: m.parts,
+        current_index,
     })
 }

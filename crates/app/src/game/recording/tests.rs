@@ -824,6 +824,52 @@ fn bad_frame_falls_back_to_an_earlier_point_and_seeks_are_cancellable() {
 }
 
 #[test]
+fn unreadable_seek_layout_never_inherits_a_valid_snapshot_layout() {
+    let mut g = opening();
+    let mut ring = capture::Ring::new(&g);
+    for _ in 0..96 {
+        g.step();
+        if matches!(g.replay().ticks, 30 | 60) {
+            ring.index.insert(capture::Snapshot::take(&g));
+        }
+    }
+    let bytes = capture(&g, &ring, Kind::Save).encode(false, false).unwrap();
+    let end = 44 + u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let mut m: serde_json::Value = serde_json::from_slice(&bytes[44..end]).unwrap();
+    let read = |m: &serde_json::Value| {
+        MatchFile::decode(wrap(&serde_json::to_vec(m).unwrap(), &bytes[end..])).unwrap()
+    };
+    // Omitted on ordinary v2 saves. The points use the snapshot layout.
+    assert_eq!(read(&m).index.points().len(), 2);
+    for layout in [serde_json::json!({"next": 1}), serde_json::json!([1, 1])] {
+        m["core"]["checkpoint_formats"] = layout;
+        let f = read(&m);
+        assert!(f.index.points().is_empty());
+        assert_eq!(
+            f.warnings
+                .iter()
+                .filter(|s| s.contains("seek point"))
+                .count(),
+            1
+        );
+        assert_eq!(f.restore(&opening()).unwrap().state_hash(), g.state_hash());
+        let mut start = opening();
+        let mut v = Playback::new(f, &mut start).unwrap();
+        v.seek_to(&start, v.end()).unwrap();
+        let mut s = selected_point(&mut v);
+        assert_eq!(s.start, 0);
+        while !s.advance(&v.file.core.journal).unwrap() {}
+        assert_eq!(s.game.state_hash(), g.state_hash());
+    }
+    // A re-export can have a legacy snapshot layout and current seek points.
+    m["core"]["formats"] = serde_json::json!([1, 1]);
+    m["core"]["checkpoint_formats"] = serde_json::json!(LAYOUT);
+    let f = read(&m);
+    assert!(f.snapshot.is_none());
+    assert_eq!(f.index.points().len(), 2);
+}
+
+#[test]
 fn unreadable_optional_view_does_not_discard_required_data_or_good_bookmarks() {
     let mut g = opening();
     for _ in 0..24 {
