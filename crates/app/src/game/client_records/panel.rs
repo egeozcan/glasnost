@@ -306,8 +306,10 @@ impl Client {
                         Source::InUse(_) => "In use",
                         Source::Located(_) => "Located",
                         Source::Missing => "Missing",
-                        Source::Changed(_) => "Changed",
-                        Source::Skipped(_) => "Skipped",
+                        Source::Changed { selected: true, .. } => "Changed",
+                        Source::Changed {
+                            selected: false, ..
+                        } => "Skipped",
                     };
                     describe(&mut p, i, m, name, source.exact());
                     if let Some((replacement, selected)) = source.alternative() {

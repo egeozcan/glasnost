@@ -101,41 +101,104 @@ fn portable_receipt_survives_a_scripted_resave() {
     assert_eq!(later.core.verify(&rebuilt.game), Origin::Recovered);
 }
 
+fn repair_zip(name: &str, count: usize) -> std::sync::Arc<crate::game::mod_package::ModPackage> {
+    use crate::game::mod_package::{ModPackage, tests::zip};
+    use std::sync::Arc;
+    let manifest = format!(r#"{{"schema":1,"name":"{name}","ai":"test.lua"}}"#);
+    let names = (0..count).map(|i| format!("extra{i}")).collect::<Vec<_>>();
+    let mut entries = vec![
+        ("mod.json", manifest.as_bytes()),
+        ("test.lua", &b"return 1"[..]),
+    ];
+    entries.extend(names.iter().map(|s| (s.as_str(), &b"x"[..])));
+    Arc::new(ModPackage::parse(&zip(&entries)).unwrap())
+}
+
 #[test]
 fn mod_repairs_only_retain_a_combined_library_within_budget() {
-    use crate::game::mod_package::{ModLibrary, ModPackage, tests::zip};
+    use crate::game::mod_package::ModLibrary;
     use std::sync::Arc;
-    let package = |name: &str, count: usize| {
-        let manifest = format!(r#"{{"schema":1,"name":"{name}","ai":"test.lua"}}"#);
-        let names = (0..count).map(|i| format!("extra{i}")).collect::<Vec<_>>();
-        let mut entries = vec![
-            ("mod.json", manifest.as_bytes()),
-            ("test.lua", &b"return 1"[..]),
-        ];
-        entries.extend(names.iter().map(|s| (s.as_str(), &b"x"[..])));
-        Arc::new(ModPackage::parse(&zip(&entries)).unwrap())
-    };
     let g = opening();
     let mut f = capture(&g, &capture::Ring::new(&g), Kind::Save);
-    f.core.mods.push(package("First", 1).info());
+    f.core.mods.push(repair_zip("First", 1).info());
     f.zips.push(None);
     let mut d = Dependencies::new(&f, &ModLibrary::default(), None);
-    let first = package("First", 254);
-    let second = package("Second", 254);
+    let first = repair_zip("First", 254);
+    let second = repair_zip("Second", 254);
     d.accept(&f, first.clone(), false).unwrap();
     d.accept(&f, second.clone(), true).unwrap();
     // Exactly 512 entries fit. Neither an extra nor a replacement that
     // would exceed the joint budget can displace an accepted archive.
     for name in ["First", "Second", "Third"] {
-        let err = d.accept(&f, package(name, 255), true).unwrap_err();
+        let err = d.accept(&f, repair_zip(name, 255), true).unwrap_err();
         assert!(err.contains("512"), "{err}");
         assert_eq!(d.extra.len(), 1);
         assert!(Arc::ptr_eq(&d.extra[0], &second));
-        assert!(matches!(&d.rows[0], inputs::Source::Changed(p) if Arc::ptr_eq(p, &first)));
+        assert!(
+            matches!(&d.rows[0], inputs::Source::Changed {package:p, selected:true, ..} if Arc::ptr_eq(p, &first))
+        );
     }
-    d.accept(&f, package("First", 1), false).unwrap();
+    // Even while switched off, a manually chosen alternative still uses
+    // the repair window's memory. Replacing it frees that space.
+    d.toggle(&f, 0).unwrap();
+    assert!(d.accept(&f, repair_zip("Third", 2), true).is_err());
+    d.accept(&f, repair_zip("First", 1), false).unwrap();
     assert!(d.rows[0].exact());
-    d.accept(&f, package("Third", 2), true).unwrap();
+    d.accept(&f, repair_zip("Third", 2), true).unwrap();
+}
+
+#[test]
+fn skipped_library_files_leave_room_for_manual_repairs() {
+    use crate::game::mod_package::{ModLibrary, Work};
+    let g = opening();
+    let mut f = capture(&g, &capture::Ring::new(&g), Kind::Save);
+    let needed = repair_zip("Required", 2);
+    f.core.mods = vec![repair_zip("Old", 0).info(), needed.info()];
+    f.zips = vec![None; 2];
+    let mut local = ModLibrary::single(repair_zip("Old", 508));
+    local.entries[0].enabled = false;
+    let mut d = Dependencies::new(&f, &local, None);
+    assert!(d.accept(&f, needed.clone(), false).is_err());
+    d.toggle(&f, 0).unwrap();
+    d.accept(&f, needed.clone(), false).unwrap();
+    assert!(d.toggle(&f, 0).is_err());
+    assert!(!d.rows[0].alternative().unwrap().1);
+    let result = pollster::block_on(d.prepare(&f, true, &mut Work::default())).unwrap();
+    assert_eq!(result.mods(), [needed.info()]);
+    assert!(!local.entries[0].enabled);
+}
+
+#[test]
+fn missing_references_leave_slots_for_renamed_mods() {
+    use crate::game::mod_package::{ModLibrary, Work};
+    use glasnost_net::lobby::content::MAX_MODS;
+    let g = opening();
+    let mut f = capture(&g, &capture::Ring::new(&g), Kind::Replay);
+    let mut local = ModLibrary::default();
+    for i in 0..MAX_MODS {
+        let p = repair_zip(&format!("Original {i}"), 0);
+        f.core.mods.push(p.info());
+        f.zips.push(None);
+        if i + 1 < MAX_MODS {
+            local.add(p).unwrap();
+        }
+    }
+    let mut d = Dependencies::new(&f, &local, None);
+    let renamed = repair_zip("Renamed", 0);
+    d.accept(&f, renamed.clone(), true).unwrap();
+    assert!(
+        d.accept(
+            &f,
+            repair_zip(&format!("Original {}", MAX_MODS - 1), 0),
+            false
+        )
+        .is_err()
+    );
+    assert!(d.accept(&f, repair_zip("Extra", 0), true).is_err());
+    let result = pollster::block_on(d.prepare(&f, true, &mut Work::default())).unwrap();
+    let mods = result.mods();
+    assert_eq!(mods.len(), MAX_MODS);
+    assert_eq!(mods.last().unwrap(), &renamed.info());
 }
 
 #[test]

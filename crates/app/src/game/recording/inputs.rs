@@ -53,30 +53,26 @@ pub(in crate::game) enum Source {
     InUse(Arc<ModPackage>),
     Included,
     Located(Arc<ModPackage>),
-    Changed(Arc<ModPackage>),
-    Skipped(Arc<ModPackage>),
+    Changed {
+        package: Arc<ModPackage>,
+        selected: bool,
+        local: bool,
+    },
     Missing,
 }
 
 impl Source {
     pub fn exact(&self) -> bool {
-        !matches!(self, Self::Changed(_) | Self::Skipped(_) | Self::Missing)
+        !matches!(self, Self::Changed { .. } | Self::Missing)
     }
 
     pub fn alternative(&self) -> Option<(&ModPackage, bool)> {
         match self {
-            Self::Changed(p) => Some((p, true)),
-            Self::Skipped(p) => Some((p, false)),
+            Self::Changed {
+                package, selected, ..
+            } => Some((package, *selected)),
             _ => None,
         }
-    }
-
-    pub fn toggle(&mut self) {
-        *self = match self {
-            Self::Changed(p) => Self::Skipped(p.clone()),
-            Self::Skipped(p) => Self::Changed(p.clone()),
-            _ => return,
-        };
     }
 }
 
@@ -117,7 +113,11 @@ impl Dependencies {
                 } else if file.zips[i].is_some() {
                     Source::Included
                 } else if let Some(p) = found {
-                    Source::Changed(p)
+                    Source::Changed {
+                        package: p,
+                        selected: true,
+                        local: true,
+                    }
                 } else {
                     Source::Missing
                 }
@@ -151,32 +151,70 @@ impl Dependencies {
         // or rule budget. Keep the prior selection intact in that case.
         let mut next = self.clone();
         next.replace(file, package, extra)?;
+        next.check_budget(file)?;
+        *self = next;
+        Ok(())
+    }
+
+    pub fn toggle(&mut self, file: &MatchFile, i: usize) -> Result<(), String> {
+        let mut next = self.clone();
+        let Some(Source::Changed { selected, .. }) = next.rows.get_mut(i) else {
+            return Ok(());
+        };
+        *selected = !*selected;
+        // A player can always remove another alternative from the list.
+        if *selected {
+            next.check_budget(file)?;
+        }
+        *self = next;
+        Ok(())
+    }
+
+    fn check_budget(&self, file: &MatchFile) -> Result<(), String> {
+        // Selected inputs must fit the match. Newly picked files must
+        // also fit in memory together, even if temporarily switched off.
+        // A skipped local ZIP already belongs to the player's library.
+        let mut active = ModLibrary::default();
         let mut picked = ModLibrary::default();
         let mut included = 0;
-        for (i, source) in next.rows.iter().enumerate() {
+        let mut count = 0;
+        for (i, source) in self.rows.iter().enumerate() {
             match source {
                 Source::Missing => {}
-                // Leave included archives sealed until consent. Their
-                // expanded sizes are checked by import during prepare.
-                Source::Included => included += file.core.mods[i].zip.len as usize,
-                // An omitted replacement remains available to switch
-                // back on, so it still uses the retained archive budget.
-                Source::Library(p)
-                | Source::InUse(p)
-                | Source::Changed(p)
-                | Source::Skipped(p)
-                | Source::Located(p) => {
+                // Expanded sizes are checked at import after consent.
+                Source::Included => {
+                    included += file.core.mods[i].zip.len as usize;
+                    count += 1;
+                }
+                Source::Library(p) | Source::InUse(p) => active.add(p.clone())?,
+                Source::Located(p) => {
+                    active.add(p.clone())?;
                     picked.add(p.clone())?;
+                }
+                Source::Changed {
+                    package,
+                    selected,
+                    local,
+                } => {
+                    if *selected {
+                        active.add(package.clone())?;
+                    }
+                    if !local {
+                        picked.add(package.clone())?;
+                    }
                 }
             }
         }
-        for p in &next.extra {
+        for p in &self.extra {
+            active.add(p.clone())?;
             picked.add(p.clone())?;
         }
-        if included != 0 && included > picked.remaining()? {
+        if count + active.entries.len() > MAX_MODS {
+            return Err(format!("Choose at most {MAX_MODS} mods for this match."));
+        }
+        if included != 0 && included > active.remaining()? {
             return Err("Use at most 64 MiB of ZIPs including the bundled mods.".into());
         }
-        *self = next;
         Ok(())
     }
 
@@ -191,7 +229,11 @@ impl Dependencies {
             if file.core.mods[i] == package.info() {
                 self.rows[i] = Source::Located(package);
             } else if !self.rows[i].exact() {
-                self.rows[i] = Source::Changed(package);
+                self.rows[i] = Source::Changed {
+                    package,
+                    selected: true,
+                    local: false,
+                };
             } else {
                 return Err("That ZIP differs. Keeping the original file.".into());
             }
@@ -202,10 +244,8 @@ impl Dependencies {
             ));
         } else if let Some(i) = self.extra.iter().position(|p| same(p.name())) {
             self.extra[i] = package;
-        } else if self.extra.len() + self.rows.len() < MAX_MODS {
-            self.extra.push(package);
         } else {
-            return Err(format!("This match already has {MAX_MODS} mods."));
+            self.extra.push(package);
         }
         Ok(())
     }
@@ -225,10 +265,14 @@ impl Dependencies {
         for (i, source) in self.rows.iter().enumerate() {
             work.check()?;
             match source {
-                Source::Missing | Source::Skipped(_) => continue,
-                Source::Library(p) | Source::InUse(p) | Source::Changed(p) | Source::Located(p) => {
-                    library.add(p.clone())?
-                }
+                Source::Missing
+                | Source::Changed {
+                    selected: false, ..
+                } => continue,
+                Source::Library(p)
+                | Source::InUse(p)
+                | Source::Changed { package: p, .. }
+                | Source::Located(p) => library.add(p.clone())?,
                 Source::Included => {
                     let info = &file.core.mods[i];
                     let bytes = file.zips[i].as_ref().ok_or("Locate the original ZIP.")?;

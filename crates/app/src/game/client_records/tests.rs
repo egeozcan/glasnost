@@ -921,7 +921,10 @@ fn choose_each_replacement_on_a_full_list_without_changing_the_library() {
         assert!(c.files.focus.shown && c.files.focus.at == Some(Hit::ToggleChanged(0)));
         assert!(matches!(
             c.files.review.as_ref().unwrap().deps.rows[0],
-            crate::game::recording::Source::Skipped(_)
+            crate::game::recording::Source::Changed {
+                selected: false,
+                ..
+            }
         ));
         screen(&mut c, "choose-versions");
         for size in [(360, 700), (690, 266), (960, 600)] {

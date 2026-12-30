@@ -744,10 +744,11 @@ impl Client {
             }
             Hit::Changes => self.files.set(Some(Page::Changes)),
             Hit::ToggleChanged(i) => {
-                if let Some(review) = self.files.review.as_mut()
-                    && let Some(row) = review.deps.rows.get_mut(i)
-                {
-                    row.toggle();
+                if let Some(review) = self.files.review.as_mut() {
+                    if let Err(why) = review.deps.toggle(&review.file, i) {
+                        self.files.fail(why);
+                        return;
+                    }
                     // The button stays in its slot. Preserve the player's
                     // keyboard position while working through the list.
                     self.files.note.clear();
