@@ -21,6 +21,16 @@ fn game(size: (i32, i32)) -> Client {
 
 fn game_with_reward(size: (i32, i32), xp_per_kill: u16) -> Client {
     let mut r = fixture::ruleset();
+    // Two timer types per side for the crowded landscape case. Neither
+    // appears until the test grants it.
+    let sw = r.sim.superweapons.get_mut("MEGATON").unwrap();
+    sw.show_timer = Some(true);
+    let second = sw.clone();
+    r.sim.superweapons.insert("BEACON".into(), second);
+    r.registries
+        .get_mut("superweapons")
+        .unwrap()
+        .push("BEACON".into());
     r.sim.general.upgrades = Some(Upgrades {
         xp_per_kill,
         tanks: vec!["GUNNER".into()],
@@ -435,6 +445,88 @@ fn the_current_frame_keeps_chat_input_history_and_captions_clear_of_upgrades() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn the_smallest_landscape_panel_survives_insets_and_multiple_countdowns() {
+    use glasnost_ui::draw::Prim;
+    for (bottom, timers) in [(16, false), (34, false), (0, true), (16, true), (34, true)] {
+        let mut c = game((320, 280));
+        c.set_insets(
+            SafeArea {
+                bottom,
+                ..SafeArea::ZERO
+            },
+            0,
+        );
+        if timers {
+            let s = session_mut(&mut c);
+            let houses = [s.play.me(), s.play.game.ai_houses()[0]];
+            for h in houses {
+                for sw in 0..2 {
+                    glasnost_sim::superweapons::charge::permanent_grant(
+                        &mut s.play.game.world,
+                        h,
+                        sw,
+                    );
+                }
+            }
+            s.step();
+        }
+        earn(&mut c);
+        let drawer = session(&c)
+            .hud_targets()
+            .rect_of(&HudHit::Touch(TouchAction::ToggleDrawer))
+            .unwrap();
+        tap_ui(&mut c, drawer, 10);
+        let button = target(&c, Action::Toggle);
+        tap_ui(&mut c, button, 120);
+        let frame = c.frame().0;
+        let panel = target(&c, Action::Panel);
+        let select = session(&c)
+            .hud_targets()
+            .rect_of(&HudHit::Touch(TouchAction::ToggleBoxSelect))
+            .unwrap();
+        for r in [panel, button] {
+            assert!(r.bottom() <= 280 - bottom && r.intersect(&select).is_empty());
+        }
+        if timers {
+            let times: Vec<_> =
+                glasnost_sim::superweapons::charge::countdown_rows(session(&c).play.world())
+                    .iter()
+                    .map(|r| glasnost_ui::hud::countdown_time(r.seconds))
+                    .collect();
+            let mut count = 0;
+            for prim in &frame.prims {
+                if let Prim::Text { text, clip, .. } = prim
+                    && times.contains(text)
+                {
+                    for r in [panel, button] {
+                        assert!(
+                            r.intersect(clip).is_empty(),
+                            "{bottom} {text} {clip:?} vs {r:?}"
+                        );
+                    }
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 4);
+        }
+        for label in [
+            "20 XP",
+            "40 XP",
+            "Tank speed +5%",
+            "Infantry cost -10%",
+            "Need 20 XP",
+        ] {
+            assert!(frame.texts().contains(&label), "{bottom} missing {label}");
+        }
+        let row = target(&c, Action::Buy(Effect::TankSpeed));
+        tap_ui(&mut c, row, 220);
+        session_mut(&mut c).step();
+        assert_eq!(purchases(&c), 1);
+        assert!(c.frame().0.texts().contains(&"Owned"));
     }
 }
 

@@ -6096,10 +6096,11 @@ impl Session {
             // design: readable text and display scale (lead's request 2026-11-10)
             ui.text_outlined(lm.x + 4, lm.bottom() - 13, f.clone(), colour::BAD, lm);
         }
-        let blinks = {
+        let (blinks, countdowns) = {
             let timers = self.countdowns();
-            ui.extend(hud::countdown_view(&timers.rows, lm, self.clock_ms));
-            timers.blinks
+            let (list, bands) = hud::countdown_overlay(&timers.rows, lm, self.clock_ms);
+            ui.extend(list);
+            (timers.blinks, bands)
         };
         self.last_countdown_sec = blinks.then(|| self.clock_ms.div_euclid(1000));
         let mut ensured_names: Option<u64> = None;
@@ -6218,6 +6219,7 @@ impl Session {
                 world,
                 h,
                 lm,
+                countdowns,
                 self.upgrades_open,
                 hover,
                 &mut targets,
@@ -6244,7 +6246,7 @@ impl Session {
         let space = world
             .upgrades
             .as_ref()
-            .and_then(|_| glasnost_ui::upgrades::notice_area(lm, &self.targets));
+            .and_then(|_| glasnost_ui::upgrades::notice_area(lm, countdowns, &self.targets));
         notices(&mut ui, space);
         ui.extend(overlay);
         d.scaled(self.ui, ui);

@@ -21,6 +21,8 @@ pub enum Action {
     Panel,
 }
 
+const MIN_PANEL_WIDTH: i32 = 218;
+const BADGE_HEIGHT: i32 = 42;
 const GOLD: Rgba = [249, 196, 88, 255];
 const INK: Rgba = [17, 22, 28, 248];
 const BORDER: Rgba = [99, 110, 117, 255];
@@ -33,12 +35,12 @@ fn beside(map: Rect, right: i32) -> Option<Rect> {
 /// Remaining vertical space between touch banners or radar at the top
 /// and command pills at the bottom. Use their actual hit rectangles, which
 /// already account for insets, orientation, groups and the More row.
-fn available(map: Rect, targets: &Targets<HudHit>) -> Rect {
+fn available(map: Rect, countdowns: Rect, targets: &Targets<HudHit>, full_height: i32) -> Rect {
     let area = map.inset(7);
-    let width = area.w.min(314);
-    // Keep room for two chat lines above the offers on a narrow map.
+    let mut width = area.w.min(314);
+    // Leave room for chat and captions even on a narrow map.
     let mut top = if beside(map, area.x + width).is_none() {
-        map.y + 36
+        map.y + 26
     } else {
         area.y
     };
@@ -56,19 +58,38 @@ fn available(map: Rect, targets: &Targets<HudHit>) -> Rect {
             }
         }
     }
+    if !countdowns.is_empty() && countdowns.x < area.x + width {
+        // Prefer a narrower panel next to a tall stack of countdowns.
+        let beside = countdowns.x - area.x - 4;
+        if beside >= MIN_PANEL_WIDTH && bottom - countdowns.bottom() - 4 < full_height {
+            width = beside;
+        } else {
+            top = top.max(countdowns.bottom() + 4);
+        }
+    }
     Rect::new(area.x, top, width, bottom - top)
 }
 
 /// Leave chat and announcements beside the panel on wide battlefields
 /// and above it on narrower ones. Use the same targets as pointer input.
-pub fn notice_area(map: Rect, targets: &Targets<HudHit>) -> Option<Rect> {
-    let occupied = targets
+pub fn notice_area(map: Rect, countdowns: Rect, targets: &Targets<HudHit>) -> Option<Rect> {
+    let badge = targets.rect_of(&HudHit::Upgrade(Action::Toggle))?;
+    let panel = targets
         .rect_of(&HudHit::Upgrade(Action::Panel))
-        .or_else(|| targets.rect_of(&HudHit::Upgrade(Action::Toggle)))?;
-    Some(
-        beside(map, occupied.right())
-            .unwrap_or_else(|| Rect::new(map.x, map.y, map.w, occupied.y - map.y - 4)),
-    )
+        .unwrap_or(badge);
+    let mut space = beside(map, panel.right().max(badge.right()))
+        .unwrap_or_else(|| Rect::new(map.x, map.y, map.w, panel.y - map.y - 4));
+    if !space.intersect(&countdowns).is_empty() {
+        let below = space.bottom() - countdowns.bottom();
+        let left = countdowns.x - space.x - 4;
+        if below >= 30 {
+            space.h = below;
+            space.y = countdowns.bottom();
+        } else if left >= MIN_PANEL_WIDTH {
+            space.w = left;
+        }
+    }
+    Some(space)
 }
 
 fn chevron(d: &mut DrawList, x: i32, y: i32, up: bool, ink: Rgba) {
@@ -115,6 +136,7 @@ pub fn view(
     w: &World,
     h: HouseId,
     map: Rect,
+    countdowns: Rect,
     open: bool,
     hover: Option<Point>,
     targets: &mut Targets<HudHit>,
@@ -125,22 +147,41 @@ pub fn view(
     }
     let rules = upgrades::rules(w).unwrap();
     let a = upgrades::account(w, h).unwrap();
-    let area = available(map, targets);
     let n = rules.offers.len() as i32;
-    // On a very small screen the radar or drawer may occupy the remaining
-    // room. Closing it restores both the toggle and any open offers.
-    if area.w < 218 || area.h < 61 + n * 25 {
+    let full_height = BADGE_HEIGHT + 32 + 6 + n * 44;
+    let area = available(map, countdowns, targets, full_height);
+    let width = if a.xp >= 100_000 {
+        MIN_PANEL_WIDTH
+    } else {
+        184
+    };
+    let roomy = area.h >= full_height;
+    // A short landscape viewport can fit the badge beside Select even
+    // when it cannot fit both the badge and the offers above that row.
+    let corner = Rect::new(
+        area.right() - width,
+        map.inset(7).bottom() - BADGE_HEIGHT,
+        width,
+        BADGE_HEIGHT,
+    );
+    let inline = !roomy
+        && corner.y >= area.bottom() + 4
+        && targets.list.iter().all(|(r, hit)| {
+            !matches!(hit, HudHit::Touch(_) | HudHit::Radar) || r.intersect(&corner).is_empty()
+        });
+    let height = if roomy { BADGE_HEIGHT } else { 32 };
+    let badge = if inline {
+        corner
+    } else {
+        Rect::new(area.x, area.bottom() - height, width, height)
+    };
+    let panel_bottom = (badge.y - 4).min(area.bottom());
+    let head = if roomy { 32 } else { 17 };
+    let row_h = ((panel_bottom - area.y - head - 2) / n).min(50);
+    // Closing a conflicting drawer or radar restores the same offers.
+    if area.w < MIN_PANEL_WIDTH || row_h < 20 {
         return d;
     }
-    let roomy = area.h >= 80 + n * 44;
-    let height = if roomy { 42 } else { 36 };
-    let wide = a.xp >= 100_000;
-    let badge = Rect::new(
-        area.x,
-        area.bottom() - height,
-        if wide { 218 } else { 184 },
-        height,
-    );
     let ready = rules
         .offers
         .iter()
@@ -199,10 +240,8 @@ pub fn view(
         return d;
     }
 
-    let head = if roomy { 32 } else { 19 };
-    let row_h = ((badge.y - area.y - head - 6) / n).min(50);
     let height = head + n * row_h + 2;
-    let panel = Rect::new(area.x, badge.y - height - 4, area.w, height);
+    let panel = Rect::new(area.x, panel_bottom - height, area.w, height);
     d.fill(panel, INK);
     d.frame(panel, BORDER);
     targets.push_hit(panel, HudHit::Upgrade(Action::Panel));
@@ -271,8 +310,11 @@ pub fn view(
         }
         let info = Rect::new(x, row.y + 1, tag.x - x - 1, row.h - 2);
         let price = format!("{} XP", o.cost);
-        let title_h = if row.h >= 38 { 19 } else { 13 };
-        let price_h = if row.h >= 38 { 17 } else { 11 };
+        let (title_h, price_h) = match row.h {
+            38.. => (19, 17),
+            26.. => (13, 11),
+            _ => (9, 9),
+        };
         let top = info.y + (info.h - title_h - price_h) / 2;
         d.text_left_med(
             Rect::new(info.x, top, info.w, title_h),
