@@ -1094,19 +1094,22 @@ impl Client {
                 .map(|s| s.rect)
                 .or_else(|| self.setup_targets.rect_of(&SetupHit::SearchField)),
             Screen::Room if self.net.as_ref().is_some_and(|n| n.typing) => {
-                self.chat_field.or_else(|| {
-                    // Inline room chat lives at the bottom of the compact scroll body;
-                    // if the keyboard shrank the viewport above it, scroll to the bottom.
-                    let vp = self.scroll_metrics.viewport;
-                    (self.scroll_metrics.max_scroll() > 0).then(|| {
-                        Rect::new(
-                            vp.x,
-                            vp.y + self.scroll_metrics.content_h - self.screen_scroll - 44,
-                            vp.w,
-                            44,
-                        )
+                // The hit target can be clipped to just the top pixels of
+                // the input. Reveal the bottom of the inline chat in that
+                // case, just as when the keyboard hides the whole field.
+                let vp = self.scroll_metrics.viewport;
+                self.chat_field
+                    .filter(|r| r.bottom() < vp.bottom())
+                    .or_else(|| {
+                        (self.scroll_metrics.max_scroll() > 0).then(|| {
+                            Rect::new(
+                                vp.x,
+                                vp.y + self.scroll_metrics.content_h - self.screen_scroll - 44,
+                                vp.w,
+                                44,
+                            )
+                        })
                     })
-                })
             }
             _ => None,
         }
@@ -3023,6 +3026,8 @@ impl Client {
                 {
                     // Enter with no control focused opens the chat line.
                     n.typing = true;
+                    self.fling = None;
+                    self.pending_typing_scroll = true;
                     return;
                 }
                 if let Some(n) = self.net.as_mut() {

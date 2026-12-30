@@ -427,6 +427,38 @@ fn private_save(relay: &Relay, clock: &Clock, package: Option<&[u8]>) -> Bytes {
 }
 
 #[test]
+fn keyboard_chat_reveals_the_input_below_saved_seats() {
+    use crate::game::client::{Key, access_tests::key};
+    on_stack(|| {
+        let (_rt, relay) = relay(175);
+        let clock = Clock::new();
+        let data = private_save(&relay, &clock, None);
+        let mut a = player(&relay, "Ann", None);
+        from_disk(&mut a, &clock, data);
+        a.resize((360, 400));
+        let _ = a.frame();
+        assert!(a.chat_field.is_none());
+        key(&mut a, Key::Enter);
+        a.typed("Who wants the second seat?");
+        let _ = a.frame();
+        screen(&mut a, "saved-chat");
+        let field = a.chat_field.expect("show the message before sending");
+        assert!(field.bottom() < a.scroll_metrics.viewport.bottom());
+        key(&mut a, Key::Escape);
+
+        // A partially clipped hit area also needs to reveal the whole input.
+        let gap = a.scroll_metrics.viewport.bottom() - field.bottom();
+        a.scroll_screen(-gap - field.h / 2);
+        let _ = a.frame();
+        let part = a.chat_field.unwrap();
+        assert!(part.h < field.h);
+        click(&mut a, part);
+        let _ = a.frame();
+        assert_eq!(a.chat_field, Some(field));
+    });
+}
+
+#[test]
 fn readiness_does_not_activate_a_press_on_disabled_resume() {
     on_stack(|| {
         let (_rt, relay) = relay(174);

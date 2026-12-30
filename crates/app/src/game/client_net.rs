@@ -1868,9 +1868,7 @@ impl Client {
             n.typing = on_chat;
         }
         if on_chat {
-            if self.touch_seen {
-                self.pending_typing_scroll = true;
-            }
+            self.pending_typing_scroll = true;
             return;
         }
         let Some(hit) = self.setup_targets.hit(p) else {
