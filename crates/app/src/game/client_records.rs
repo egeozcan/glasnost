@@ -508,6 +508,16 @@ impl Client {
                     Err(why) => self.files.fail(why),
                 }
             }
+            Ok(Finished::SkipIncluded(i, why)) => {
+                let Some(review) = self.files.review.as_mut() else {
+                    return;
+                };
+                review.deps.skip_included(&review.file, &self.library, i);
+                let name = &review.file.core.mods[i].name;
+                let message =
+                    format!("Skipped {name}. Locate a compatible ZIP or try without it. {why}");
+                self.files.fail(message);
+            }
             Ok(Finished::Encoded(name, data)) => {
                 if let Some((kind, tick)) = self.files.writing.take() {
                     self.files
@@ -770,6 +780,17 @@ impl Client {
                     // keyboard position while working through the list.
                     self.files.note.clear();
                     self.files.error = false;
+                }
+            }
+            Hit::RetryIncluded => {
+                if let Some(review) = self.files.review.as_mut() {
+                    if let Err(why) = review.deps.retry_included(&review.file) {
+                        self.files.fail(why);
+                        return;
+                    }
+                    self.files.set(Some(Page::Review));
+                    self.files
+                        .note("Review the included ZIPs before continuing.");
                 }
             }
             Hit::ForgetSkipped => {

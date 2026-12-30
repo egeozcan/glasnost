@@ -213,7 +213,9 @@ impl Client {
                             let here = last.slot == Some(i);
                             let name = if here {
                                 "Replaced here"
-                            } else if matches!(review.deps.rows[i], Source::Missing) {
+                            } else if matches!(review.deps.rows[i], Source::Missing)
+                                && review.file.zips[i].is_none()
+                            {
                                 "Missing"
                             } else {
                                 "Skipped"
@@ -333,6 +335,7 @@ impl Client {
                         Source::Library(_) => "Local",
                         Source::InUse(_) => "In use",
                         Source::Located(_) => "Located",
+                        Source::Missing if file.zips[i].is_some() => "Skipped",
                         Source::Missing => "Missing",
                         Source::Changed { selected: true, .. } => "Changed",
                         Source::Changed {
@@ -365,6 +368,9 @@ impl Client {
                 if missing {
                     p.note("Locate each original ZIP, or try the available mods. The map, rules and scripts must still match.",colour::ACCENT);
                     p.button(Hit::Locate, "Locate ZIP");
+                    if (0..c.mods.len()).any(|i| review.deps.retryable(file, i)) {
+                        p.button(Hit::RetryIncluded, "Retry included");
+                    }
                     let mut changes = review.deps.rows.iter().enumerate().filter_map(|(i, row)| {
                         row.alternative().map(|(_, selected)| (i, selected))
                     });

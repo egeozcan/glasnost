@@ -13,7 +13,7 @@ use crate::game::{
     client::{load_voices, net::Shared},
     install::Install,
     mod_package::{Content, ModPackage, Work},
-    recording::{Dependencies, Inputs, Kind, MatchFile, Origin, Seek, View},
+    recording::{Dependencies, InputError, Inputs, Kind, MatchFile, Origin, Seek, View},
     session::{CursorPaletteKeep, MapSource, Session, content_hash},
 };
 
@@ -41,6 +41,7 @@ pub struct MatchResult {
 pub(super) enum Finished {
     Read(Arc<MatchFile>, Option<FileRef>),
     Located(Arc<ModPackage>, bool),
+    SkipIncluded(usize, String),
     Encoded(String, Vec<u8>),
     Opened(Box<Staged>),
     Hosted(Box<Hosted>),
@@ -110,10 +111,14 @@ impl Open {
         }
     }
 
-    async fn stage(self, mut vfs: Vfs, work: &mut Work) -> Result<Box<Staged>, String> {
+    async fn stage(self, mut vfs: Vfs, work: &mut Work) -> Result<Finished, String> {
         let file = &self.review.file;
         let core = &file.core;
-        let mut inputs = self.review.deps.prepare(file, self.trial, work).await?;
+        let mut inputs = match self.review.deps.prepare(file, self.trial, work).await {
+            Ok(inputs) => inputs,
+            Err(InputError::Included(i, why)) => return Ok(Finished::SkipIncluded(i, why)),
+            Err(InputError::Other(why)) => return Err(why),
+        };
         inputs.map = self.review.map();
         work.pause().await?;
         let package = inputs.package.as_deref();
@@ -270,14 +275,14 @@ impl Open {
         } else {
             SoundBank::new()
         };
-        Ok(Box::new(Staged {
+        Ok(Finished::Opened(Box::new(Staged {
             session,
             inputs,
             voices,
             opening: self.opening,
             rebuild,
             host_rules,
-        }))
+        })))
     }
 }
 
@@ -376,9 +381,7 @@ impl MatchJob {
                     let shared = Shared::host(file, inputs, &mut work).await?;
                     Finished::Hosted(Box::new(Hosted { shared, rules }))
                 }
-                Task::Open(open) => {
-                    Finished::Opened(Box::pin(open.stage(mount()?, &mut work)).await?)
-                }
+                Task::Open(open) => Box::pin(open.stage(mount()?, &mut work)).await?,
             })
         }
         .await;

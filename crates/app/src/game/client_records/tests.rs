@@ -1043,33 +1043,114 @@ fn continuous_legacy_playback_indexes_backward_jumps_and_re_exports() {
     });
 }
 
+fn generated_save() -> (Bytes, String) {
+    use crate::game::mod_package::{ModPackage, tests::zip};
+    use glasnost_ui::mapgen::GenHit;
+    let design = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Islands","generators":[{"name":"Build","file":"design.lua"}]}"#,
+        ),
+        (
+            "design.lua",
+            include_bytes!("../../../examples/signal_reach/content/crosscurrent.lua"),
+        ),
+    ]);
+    let mut c = player(false);
+    c.select_mod(ModChoice::Loaded(Arc::new(
+        ModPackage::parse(&design).unwrap(),
+    )));
+    settle(&mut c);
+    c.menu_press(MenuHit::Skirmish);
+    c.setup_press(SetupHit::OpenMaps);
+    generation_tests::press(&mut c, GenHit::Open);
+    generation_tests::press(&mut c, GenHit::Use);
+    c.setup_press(SetupHit::Start_);
+    settle(&mut c);
+    let s = c.session.as_mut().expect("started");
+    for _ in 0..80 {
+        s.step();
+    }
+    let hash = s.play.game.state_hash();
+    panel(&mut c);
+    (export(&mut c, Hit::Save), hash)
+}
+
+#[test]
+fn unsupported_included_generator_allows_repair_without_losing_other_picks() {
+    use crate::game::mod_package::{ModLibrary, ModPackage, tests::zip};
+    use glasnost_net::lobby::content::FileInfo;
+    on_stack(|| {
+        let (save, hash) = generated_save();
+        let mut file = MatchFile::decode(save).unwrap();
+        let future: Bytes = zip(&[
+            ("mod.json", br#"{"schema":99,"name":"Islands","generators":[{"name":"Build","file":"design.lua"}]}"#),
+            ("design.lua", b"map.require_version(1)"),
+        ]).into();
+        file.core.mods[0].zip = FileInfo::of(&future);
+        file.zips[0] = Some(future);
+        let bytes: Bytes = file.encode(true, false).unwrap().into();
+        let current = terrain_zip("Islands");
+        let extra = terrain_zip("Other");
+        for (action, local) in [(Hit::Load, false), (Hit::Watch, true), (Hit::Watch, false)] {
+            let mut c = player(false);
+            if local {
+                c.library = ModLibrary::single(Arc::new(ModPackage::parse(&current).unwrap()));
+                c.library.entries[0].enabled = false;
+            }
+            panel(&mut c);
+            read(&mut c, bytes.clone());
+            assert!(c.files.review.as_ref().unwrap().deps.exact());
+            locate(&mut c, Hit::Add, extra.clone());
+            hit(&mut c, action);
+            assert!(
+                c.files.error && c.files.note.contains("schema 1"),
+                "{}",
+                c.files.note
+            );
+            assert!(c.session.is_none());
+            let text = c.frame().0.texts().join(" ");
+            assert!(
+                text.contains("Skipped") && text.contains("Locate ZIP"),
+                "{text}"
+            );
+            if local {
+                hit(&mut c, Hit::ToggleChanged(0));
+            } else if action == Hit::Watch {
+                locate(&mut c, Hit::Locate, current.clone());
+                assert!(!c.files.error, "{}", c.files.note);
+            } else {
+                screen(&mut c, "unsupported-zip");
+                hit(&mut c, Hit::RetryIncluded);
+                assert!(c.files.review.as_ref().unwrap().deps.rows[0].exact());
+                hit(&mut c, Hit::Load);
+                assert!(c.files.error && c.files.note.contains("schema 1"));
+            }
+            assert!(c.session.is_none());
+            hit(&mut c, action);
+            if action == Hit::Watch {
+                key(&mut c, Key::PageDown);
+                settle(&mut c);
+                assert!(c.files.viewer.as_ref().unwrap().verified());
+            }
+            assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+            let packages = c.files.active.as_ref().unwrap().zips();
+            let expected = if action == Hit::Load {
+                vec![Some(extra.clone())]
+            } else {
+                vec![Some(current.clone()), Some(extra.clone())]
+            };
+            assert_eq!(packages, expected);
+            assert!(c.library.entries.iter().all(|e| !e.enabled));
+        }
+    });
+}
+
 #[test]
 fn a_changed_disabled_generator_can_be_skipped_for_a_finished_layout() {
-    use crate::game::mod_package::{ModLibrary, ModPackage, tests::zip};
-    use glasnost_ui::mapgen::GenHit;
+    use crate::game::mod_package::{ModLibrary, ModPackage};
     on_stack(|| {
-        let design = zip(&[
-            ("mod.json", br#"{"schema":1,"name":"Islands","generators":[{"name":"Build","file":"design.lua"}]}"#),
-            ("design.lua", include_bytes!("../../../examples/signal_reach/content/crosscurrent.lua")),
-        ]);
-        let mut c = player(false);
-        c.select_mod(ModChoice::Loaded(Arc::new(
-            ModPackage::parse(&design).unwrap(),
-        )));
-        settle(&mut c);
-        c.menu_press(MenuHit::Skirmish);
-        c.setup_press(SetupHit::OpenMaps);
-        generation_tests::press(&mut c, GenHit::Open);
-        generation_tests::press(&mut c, GenHit::Use);
-        c.setup_press(SetupHit::Start_);
-        settle(&mut c);
-        let s = c.session.as_mut().expect("started");
-        for _ in 0..80 {
-            s.step();
-        }
-        let hash = s.play.game.state_hash();
-        panel(&mut c);
-        let save = export(&mut c, Hit::Save);
+        let (save, hash) = generated_save();
         let mut c = player(false);
         let changed = scripted_map("Islands", b"memory.started = true", b"new");
         c.library = ModLibrary::single(Arc::new(ModPackage::parse(&changed).unwrap()));

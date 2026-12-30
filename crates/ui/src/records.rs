@@ -37,6 +37,8 @@ pub enum Hit {
     Position,
     /// Put the last addition at a missing or skipped position, or at the end.
     Place(Option<usize>),
+    /// Reconsider unreadable inclusions after changing other selections.
+    RetryIncluded,
     /// Release skipped manual alternatives without clearing the other rows.
     ForgetSkipped,
     /// Remove an additional ZIP.

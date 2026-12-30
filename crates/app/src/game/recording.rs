@@ -11,7 +11,7 @@ mod room;
 pub(super) use room::SavedRoom;
 
 pub(super) use file::MAX_FILE;
-pub(super) use inputs::{Dependencies, Inputs, Source};
+pub(super) use inputs::{Dependencies, InputError, Inputs, Source};
 pub(super) use playback::{Playback, Seek};
 
 use bytes::Bytes;

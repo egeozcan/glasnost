@@ -148,6 +148,29 @@ fn mod_repairs_only_retain_a_combined_library_within_budget() {
 }
 
 #[test]
+fn retry_a_bundled_zip_after_skipping_an_oversized_alternative() {
+    use crate::game::mod_package::{ModLibrary, Work};
+    let g = opening();
+    let mut file = capture(&g, &capture::Ring::new(&g), Kind::Save);
+    let bundled = repair_zip("Second", 254);
+    file.core.mods = vec![repair_zip("First", 1).info(), bundled.info()];
+    file.zips = vec![None, Some(bundled.archive.clone())];
+    let library = ModLibrary::default();
+    let mut d = Dependencies::new(&file, &library, None);
+    d.accept(&file, repair_zip("First", 255), false).unwrap();
+    let result = pollster::block_on(d.prepare(&file, true, &mut Work::default()));
+    assert!(matches!(result, Err(InputError::Included(1, _))));
+    d.skip_included(&file, &library, 1);
+    assert!(d.retryable(&file, 1));
+    d.toggle(&file, 0).unwrap();
+    d.retry_included(&file).unwrap();
+    assert!(!d.retryable(&file, 1));
+    let result = pollster::block_on(d.prepare(&file, true, &mut Work::default())).unwrap();
+    assert_eq!(result.mods(), [bundled.info()]);
+    assert!(d.has_skipped_picks());
+}
+
+#[test]
 fn skipped_library_files_leave_room_for_manual_repairs() {
     use crate::game::mod_package::{ModLibrary, Work};
     let g = opening();

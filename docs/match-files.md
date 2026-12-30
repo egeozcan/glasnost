@@ -30,6 +30,7 @@ Read the list and the Lua notices before continuing. Opening a match uses a temp
 | **In use** | Your open game already has this exact ZIP. A new load can reuse it without installing it. |
 | **Included** | The ZIP is in the file. Only allow scripts from sources you trust. |
 | **Missing** or **Changed** | Use **Locate ZIP** for each missing item. A wrong pick leaves the previously matched items in place. |
+| An included ZIP cannot be opened | The game skips that ZIP and asks you to review the list again. Use **Locate ZIP**, select a compatible local version or try without it. **Retry included** restores skipped inclusions without replacements, for example after freeing space. |
 | A local replacement is incompatible | **Skip changed ZIP** omits that version. With several changes, use **Choose versions** to select each one. You can often skip a map generator when the finished layout is included. |
 | A manually chosen version takes up the last free slot | Skip that version, then choose **Forget skipped** to release unused picks and try another ZIP. This keeps the other selections and leaves installed mods alone. |
 | The original ZIP is unavailable | **Try load**, **Try replay** or **Try host** with the files shown. For a renamed package, choose **Add mod ZIP → Place added ZIP** and pick the original position. A repack or cosmetic change may work if the actual map, simulation rules and programs still agree. |

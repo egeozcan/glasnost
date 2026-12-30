@@ -62,6 +62,21 @@ pub(in crate::game) enum Source {
 }
 
 impl Source {
+    fn skipped(library: &ModLibrary, name: &str) -> Self {
+        match library
+            .entries
+            .iter()
+            .find(|e| e.package.name().eq_ignore_ascii_case(name))
+        {
+            Some(e) => Self::Changed {
+                package: e.package.clone(),
+                selected: false,
+                local: true,
+            },
+            None => Self::Missing,
+        }
+    }
+
     pub fn exact(&self) -> bool {
         !matches!(self, Self::Changed { .. } | Self::Missing)
     }
@@ -101,6 +116,20 @@ impl From<Arc<ModPackage>> for Added {
             package,
             slot: None,
         }
+    }
+}
+
+/// Carry the archive position through the loader. Never infer a repair
+/// from the wording of a parser diagnostic.
+#[derive(Debug)]
+pub(in crate::game) enum InputError {
+    Included(usize, String),
+    Other(String),
+}
+
+impl From<String> for InputError {
+    fn from(why: String) -> Self {
+        Self::Other(why)
     }
 }
 
@@ -180,19 +209,43 @@ impl Dependencies {
             let Some(pick) = row.skipped_pick() else {
                 continue;
             };
-            *row = match library
-                .entries
-                .iter()
-                .find(|e| e.package.name().eq_ignore_ascii_case(pick.name()))
-            {
-                Some(e) => Source::Changed {
-                    package: e.package.clone(),
-                    selected: false,
-                    local: true,
-                },
-                None => Source::Missing,
-            };
+            *row = Source::skipped(library, pick.name());
         }
+    }
+
+    /// The file digest matched but the importer could not use this mod.
+    /// Offer a local alternative without silently opting into its scripts.
+    pub fn skip_included(&mut self, file: &MatchFile, library: &ModLibrary, i: usize) {
+        if let Some(row @ Source::Included) = self.rows.get_mut(i) {
+            *row = Source::skipped(library, &file.core.mods[i].name);
+        }
+    }
+
+    /// A valid inclusion might have failed a combined budget check. Allow
+    /// retrying it after a different choice without displacing other picks.
+    pub fn retryable(&self, file: &MatchFile, i: usize) -> bool {
+        matches!(
+            self.rows[i],
+            Source::Missing
+                | Source::Changed {
+                    local: true,
+                    selected: false,
+                    ..
+                }
+        ) && file.zips[i].is_some()
+            && self.at(i).is_none()
+    }
+
+    pub fn retry_included(&mut self, file: &MatchFile) -> Result<(), String> {
+        let mut next = self.clone();
+        for i in 0..self.rows.len() {
+            if self.retryable(file, i) {
+                next.rows[i] = Source::Included;
+            }
+        }
+        next.check_budget(file)?;
+        *self = next;
+        Ok(())
     }
 
     pub fn can_place(&self, slot: usize) -> bool {
@@ -355,9 +408,11 @@ impl Dependencies {
         file: &MatchFile,
         try_available: bool,
         work: &mut Work,
-    ) -> Result<Inputs, String> {
+    ) -> Result<Inputs, InputError> {
         if !self.exact() && !try_available {
-            return Err("Locate the listed ZIPs or try the available mods.".into());
+            return Err(InputError::Other(
+                "Locate the listed ZIPs or try the available mods.".into(),
+            ));
         }
         let mut library = ModLibrary::default();
         for (i, source) in self.rows.iter().enumerate() {
@@ -377,19 +432,16 @@ impl Dependencies {
                 | Source::Located(p) => library.add(p.clone())?,
                 Source::Included => {
                     let info = &file.core.mods[i];
-                    let bytes = file.zips[i].as_ref().ok_or("Locate the original ZIP.")?;
+                    let bytes = file.zips[i]
+                        .as_ref()
+                        .ok_or_else(|| InputError::Included(i, "Missing ZIP.".into()))?;
                     // decode already checked the full digest against info.
                     // Copy just this range so retaining the library doesn't
                     // also pin every checkpoint in the source file.
                     library
                         .import(Bytes::copy_from_slice(bytes), Some(info), work)
                         .await
-                        .map_err(|why| {
-                            format!(
-                                "{} could not be opened. Locate its original ZIP. {why}",
-                                info.name
-                            )
-                        })?;
+                        .map_err(|why| InputError::Included(i, why))?;
                 }
             }
         }
