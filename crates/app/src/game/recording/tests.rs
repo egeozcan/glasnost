@@ -1,0 +1,898 @@
+use super::*;
+use glasnost_ai::fixture;
+use glasnost_sim::{orders::Order, world::HouseId};
+
+fn selected_point(v: &mut Playback) -> Box<Seek> {
+    let Some(playback::Jump::Run(seek)) = v.seek.take() else {
+        panic!("no checkpoint restored");
+    };
+    seek
+}
+
+fn opening() -> Game {
+    let mut setup = fixture::setup(5);
+    setup.houses[0].ai = false;
+    Game::new(
+        fixture::rules(),
+        &fixture::map(),
+        "map-0123456789abcdef",
+        fixture::catalogue(),
+        setup,
+    )
+    .unwrap()
+}
+
+fn inputs(g: &Game) -> Inputs {
+    Inputs {
+        map: MapChoice {
+            hash: g.replay().map.clone(),
+            label: "Test map".into(),
+            starts: 2,
+        },
+        loose_rules: false,
+        loose_ai: false,
+        layout: None,
+        package: None,
+        roster: None,
+        origin: Origin::Exact,
+    }
+}
+
+fn capture(g: &Game, ring: &capture::Ring, kind: Kind) -> MatchFile {
+    MatchFile::capture(
+        g,
+        ring,
+        &inputs(g),
+        kind,
+        View::default(),
+        g.world.game_speed,
+    )
+}
+
+fn decoded(f: &MatchFile) -> MatchFile {
+    MatchFile::decode(f.encode(true, false).unwrap().into()).unwrap()
+}
+
+#[test]
+fn portable_receipt_survives_a_scripted_resave() {
+    use glasnost_ai::gameplay::Program;
+    let programs = [
+        Program::compile(
+            "memory.pulses = (memory.pulses or 0) + 1",
+            &["start"],
+            Some(3),
+            false,
+        )
+        .unwrap(),
+        Program::compile("missing()", &[], Some(5), true).unwrap(),
+    ];
+    let initial = || {
+        let mut g = opening();
+        g.set_gameplay_scripts(&programs).unwrap();
+        g
+    };
+    let mut g = initial();
+    for _ in 0..7 {
+        g.step();
+    }
+    let save = decoded(&capture(&g, &capture::Ring::new(&g), Kind::Save));
+    let mut restored = save.restore(&initial()).unwrap();
+    assert_ne!(restored.gameplay_activations(), g.gameplay_activations());
+    for _ in 0..15 {
+        restored.step();
+        g.step();
+    }
+    assert_eq!(g.state_hash(), restored.state_hash());
+    let mut later = decoded(&capture(
+        &restored,
+        &capture::Ring::new(&restored),
+        Kind::Save,
+    ));
+    later.core.formats = Some((1, 1));
+    later.core.hash = "0".repeat(64);
+    let mut rebuilt = Seek::rebuild(&initial(), &later.core.journal).unwrap();
+    while !rebuilt.advance(&later.core.journal).unwrap() {}
+    assert_ne!(
+        restored.gameplay_activations(),
+        rebuilt.game.gameplay_activations()
+    );
+    assert_eq!(restored.gameplay_faults().count(), 1);
+    assert_eq!(restored.state_hash(), rebuilt.game.state_hash());
+    assert_eq!(later.core.verify(&rebuilt.game), Origin::Recovered);
+}
+
+fn repair_zip(name: &str, count: usize) -> std::sync::Arc<crate::game::mod_package::ModPackage> {
+    use crate::game::mod_package::{ModPackage, tests::zip};
+    use std::sync::Arc;
+    let manifest = format!(r#"{{"schema":1,"name":"{name}","ai":"test.lua"}}"#);
+    let names = (0..count).map(|i| format!("extra{i}")).collect::<Vec<_>>();
+    let mut entries = vec![
+        ("mod.json", manifest.as_bytes()),
+        ("test.lua", &b"return 1"[..]),
+    ];
+    entries.extend(names.iter().map(|s| (s.as_str(), &b"x"[..])));
+    Arc::new(ModPackage::parse(&zip(&entries)).unwrap())
+}
+
+#[test]
+fn mod_repairs_only_retain_a_combined_library_within_budget() {
+    use crate::game::mod_package::ModLibrary;
+    use std::sync::Arc;
+    let g = opening();
+    let mut f = capture(&g, &capture::Ring::new(&g), Kind::Save);
+    f.core.mods.push(repair_zip("First", 1).info());
+    f.zips.push(None);
+    let mut d = Dependencies::new(&f, &ModLibrary::default(), None);
+    let first = repair_zip("First", 254);
+    let second = repair_zip("Second", 254);
+    d.accept(&f, first.clone(), false).unwrap();
+    d.accept(&f, second.clone(), true).unwrap();
+    // Exactly 512 entries fit. Neither an extra nor a replacement that
+    // would exceed the joint budget can displace an accepted archive.
+    for name in ["First", "Second", "Third"] {
+        let err = d.accept(&f, repair_zip(name, 255), true).unwrap_err();
+        assert!(err.contains("512"), "{err}");
+        assert_eq!(d.extra.len(), 1);
+        assert!(Arc::ptr_eq(&d.extra[0].package, &second));
+        assert!(
+            matches!(&d.rows[0], inputs::Source::Changed {package:p, selected:true, ..} if Arc::ptr_eq(p, &first))
+        );
+    }
+    // Even while switched off, a manually chosen alternative still uses
+    // the repair window's memory. Replacing it frees that space.
+    d.toggle(&f, 0).unwrap();
+    assert!(d.accept(&f, repair_zip("Third", 2), true).is_err());
+    d.accept(&f, repair_zip("First", 1), false).unwrap();
+    assert!(d.rows[0].exact());
+    d.accept(&f, repair_zip("Third", 2), true).unwrap();
+}
+
+#[test]
+fn retry_a_bundled_zip_after_skipping_an_oversized_alternative() {
+    use crate::game::mod_package::{ModLibrary, Work};
+    let g = opening();
+    let mut file = capture(&g, &capture::Ring::new(&g), Kind::Save);
+    let bundled = repair_zip("Second", 254);
+    file.core.mods = vec![repair_zip("First", 1).info(), bundled.info()];
+    file.zips = vec![None, Some(bundled.archive.clone())];
+    let library = ModLibrary::default();
+    let mut d = Dependencies::new(&file, &library, None);
+    d.accept(&file, repair_zip("First", 255), false).unwrap();
+    let result = pollster::block_on(d.prepare(&file, true, &mut Work::default()));
+    assert!(matches!(result, Err(InputError::Included(1, _))));
+    d.skip_included(&file, &library, 1);
+    assert!(d.retryable(&file, 1));
+    d.toggle(&file, 0).unwrap();
+    d.retry_included(&file).unwrap();
+    assert!(!d.retryable(&file, 1));
+    let result = pollster::block_on(d.prepare(&file, true, &mut Work::default())).unwrap();
+    assert_eq!(result.mods(), [bundled.info()]);
+    assert!(d.has_skipped_picks());
+}
+
+#[test]
+fn skipped_library_files_leave_room_for_manual_repairs() {
+    use crate::game::mod_package::{ModLibrary, Work};
+    let g = opening();
+    let mut f = capture(&g, &capture::Ring::new(&g), Kind::Save);
+    let needed = repair_zip("Required", 2);
+    f.core.mods = vec![repair_zip("Old", 0).info(), needed.info()];
+    f.zips = vec![None; 2];
+    let mut local = ModLibrary::single(repair_zip("Old", 508));
+    local.entries[0].enabled = false;
+    let mut d = Dependencies::new(&f, &local, None);
+    assert!(d.accept(&f, needed.clone(), false).is_err());
+    d.toggle(&f, 0).unwrap();
+    d.accept(&f, needed.clone(), false).unwrap();
+    assert!(d.toggle(&f, 0).is_err());
+    assert!(!d.rows[0].alternative().unwrap().1);
+    let result = pollster::block_on(d.prepare(&f, true, &mut Work::default())).unwrap();
+    assert_eq!(result.mods(), [needed.info()]);
+    assert!(!local.entries[0].enabled);
+}
+
+#[test]
+fn missing_references_leave_slots_for_renamed_mods() {
+    use crate::game::mod_package::{ModLibrary, Work};
+    use glasnost_net::lobby::content::MAX_MODS;
+    let g = opening();
+    let mut f = capture(&g, &capture::Ring::new(&g), Kind::Replay);
+    let mut local = ModLibrary::default();
+    for i in 0..MAX_MODS {
+        let p = repair_zip(&format!("Original {i}"), 0);
+        f.core.mods.push(p.info());
+        f.zips.push(None);
+        if i + 1 < MAX_MODS {
+            local.add(p).unwrap();
+        }
+    }
+    let mut d = Dependencies::new(&f, &local, None);
+    let renamed = repair_zip("Renamed", 0);
+    d.accept(&f, renamed.clone(), true).unwrap();
+    assert!(
+        d.accept(
+            &f,
+            repair_zip(&format!("Original {}", MAX_MODS - 1), 0),
+            false
+        )
+        .is_err()
+    );
+    assert!(d.accept(&f, repair_zip("Extra", 0), true).is_err());
+    let result = pollster::block_on(d.prepare(&f, true, &mut Work::default())).unwrap();
+    let mods = result.mods();
+    assert_eq!(mods.len(), MAX_MODS);
+    assert_eq!(mods.last().unwrap(), &renamed.info());
+}
+
+#[test]
+fn a_renamed_dependency_can_go_before_the_original_overrides() {
+    use crate::game::mod_package::{ModLibrary, Work};
+    let g = opening();
+    let mut f = capture(&g, &capture::Ring::new(&g), Kind::Save);
+    let mut local = ModLibrary::default();
+    let first = repair_zip("First", 1);
+    let patch = repair_zip("Patch", 1);
+    let last = repair_zip("Last", 1);
+    let renamed = repair_zip("Renamed", 1);
+    let second = repair_zip("Second", 1);
+    f.core.mods = vec![first.info(), patch.info(), last.info()];
+    f.zips = vec![None; 3];
+    local.add(patch.clone()).unwrap();
+    local.add(repair_zip("Last", 2)).unwrap();
+    let mut d = Dependencies::new(&f, &local, None);
+    let selected = |d: &Dependencies| {
+        pollster::block_on(d.prepare(&f, true, &mut Work::default()))
+            .unwrap()
+            .mods()
+    };
+    d.toggle(&f, 2).unwrap();
+    d.accept(&f, renamed.clone(), true).unwrap();
+    assert_eq!(selected(&d), [patch.info(), renamed.info()]);
+    assert!(!d.can_place(1));
+    d.place(Some(0));
+    assert!(!d.exact());
+    assert_eq!(selected(&d), [renamed.info(), patch.info()]);
+    d.place(None);
+    assert_eq!(selected(&d), [patch.info(), renamed.info()]);
+    d.place(Some(0));
+    d.accept(&f, second.clone(), true).unwrap();
+    assert!(!d.can_place(0));
+    assert!(d.can_place(2));
+    d.place(Some(2));
+    assert_eq!(selected(&d), [renamed.info(), patch.info(), second.info()]);
+    d.extra.pop();
+    assert_eq!(selected(&d), [renamed.info(), patch.info()]);
+    d.accept(&f, first.clone(), false).unwrap();
+    d.accept(&f, last.clone(), false).unwrap();
+    assert!(d.exact());
+    assert_eq!(selected(&d), f.core.mods);
+}
+
+#[test]
+fn save_restores_a_pending_order_and_replays_both_sides_of_the_boundary() {
+    let mut g = opening();
+    let mut ring = capture::Ring::new(&g);
+    for _ in 0..96 {
+        g.step();
+        ring.after_tick(&g);
+    }
+    assert!(g.issue(HouseId(0), Order::Cheer));
+    let file = decoded(&capture(&g, &ring, Kind::Save));
+    let mut loaded = file.restore(&opening()).unwrap();
+    assert_eq!(loaded.save(), g.save());
+    let saved = g.replay().ticks;
+    ring.restart(&loaded, true);
+    for game in [&mut loaded, &mut g] {
+        assert!(game.issue(HouseId(0), Order::GameSpeed { speed: 4 }));
+        for _ in 0..72 {
+            game.step();
+        }
+    }
+    assert_eq!(loaded.save(), g.save());
+    let file = decoded(&capture(&loaded, &ring, Kind::Replay));
+    let mut start = opening();
+    let mut player = Playback::new(file, &mut start).unwrap();
+    player.seek_to(&start, player.end()).unwrap();
+    let mut seek = selected_point(&mut player);
+    assert_eq!(seek.start, saved);
+    while !seek.advance(&player.file.core.journal).unwrap() {}
+    assert_eq!(seek.game.save(), loaded.save());
+    assert_eq!(player.file.core.verify(&seek.game), Origin::Exact);
+    player.seek_to(&seek.game, saved).unwrap();
+    let mut back = selected_point(&mut player);
+    while !back.advance(&player.file.core.journal).unwrap() {}
+    assert_eq!(back.game.replay().ticks, saved);
+    assert!(back.game.replay().orders.is_empty());
+}
+
+// Raw format 228 emitted by the pre-feature replay writer. Independent
+// of the current simulation version and client encoder.
+const LEGACY: &[u8] = &[
+    228, 1, 18, 115, 121, 110, 116, 104, 101, 116, 105, 99, 45, 115, 107, 105, 114, 109, 105, 115,
+    104, 13, 105, 110, 115, 116, 97, 108, 108, 32, 109, 97, 112, 32, 50, 5, 6, 2, 5, 65, 108, 112,
+    104, 97, 9, 65, 108, 112, 104, 97, 108, 97, 110, 100, 1, 1, 0, 0, 0, 4, 66, 101, 116, 97, 8,
+    66, 101, 116, 97, 108, 97, 110, 100, 1, 1, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+fn wrap(manifest: &[u8], tail: &[u8]) -> Bytes {
+    let mut out = b"GLASMCH\0".to_vec();
+    out.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
+    out.extend_from_slice(&Sha256::digest(manifest));
+    out.extend_from_slice(manifest);
+    out.extend_from_slice(tail);
+    out.into()
+}
+
+#[test]
+fn older_named_fields_and_layout_use_partial_evidence_without_upgrading_trust() {
+    // Synthetic v1 draft with a different snapshot encoding. No simulated
+    // "old" file is produced by the current serializer.
+    let old = br#"{"version":1,"seed":5,"ticks":0,"game":"synthetic-skirmish"}"#;
+    let mut f = MatchFile::decode(wrap(include_bytes!("v1.json"), old)).unwrap();
+    let mut g = opening();
+    assert_eq!(
+        f.core.hash,
+        Sha256::digest(old)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    assert!(f.snapshot.is_none());
+    assert_eq!(g.replay(), &f.core.journal);
+    assert_eq!(f.core.verify(&g), Origin::Recovered);
+    let at_zero = Playback::new(f.clone(), &mut opening()).unwrap();
+    assert_eq!(at_zero.file.core.origin, Origin::Recovered);
+    assert_eq!(at_zero.verification(), "Recovered copy");
+    let mut copy = inputs(&g);
+    copy.origin = Origin::Recovered;
+    for _ in 0..96 {
+        g.step();
+    }
+    assert!(g.issue(HouseId(0), Order::Cheer));
+    let again = decoded(&MatchFile::capture(
+        &g,
+        &capture::Ring::new(&g),
+        &copy,
+        Kind::Save,
+        View::default(),
+        6,
+    ));
+    assert_eq!(again.core.verify(&g), Origin::Recovered);
+    let loaded = again.restore(&opening()).expect("validated local snapshot");
+    assert_eq!(loaded.state_hash(), g.state_hash());
+    assert_eq!(again.core.verify(&loaded), Origin::Recovered);
+    let mut damaged = again.clone();
+    damaged.core.hash = "0".repeat(64);
+    assert!(damaged.restore(&opening()).is_none());
+    f.core.receipt_v1 = Some([0; 32]);
+    assert_eq!(f.core.verify(&opening()), Origin::Unverified);
+    f.core.receipt_v1 = None;
+    assert_eq!(f.core.verify(&opening()), Origin::Unverified);
+    let legacy = MatchFile::decode(Bytes::from_static(LEGACY)).unwrap();
+    assert_eq!(legacy.core.journal.map, "install map 2");
+    assert_eq!(legacy.core.origin, Origin::Unverified);
+    assert_eq!(decoded(&legacy).core.origin, Origin::Unverified);
+}
+
+#[test]
+fn older_order_names_and_pending_boundary_survive_migration() {
+    // Stay independent of today's order serializer and field names.
+    let f = MatchFile::decode(wrap(include_bytes!("v1-orders.json"), &[])).unwrap();
+    let mut rebuilt = Seek::rebuild(&opening(), &f.core.journal).unwrap();
+    while !rebuilt.advance(&f.core.journal).unwrap() {}
+    let mut g = opening();
+    for _ in 0..96 {
+        g.step();
+    }
+    // spec: S-0201 claims 8 and 17 (speed changes apply on the next step)
+    assert!(g.issue(HouseId(0), Order::GameSpeed { speed: 4 }));
+    g.step();
+    assert!(g.issue(HouseId(0), Order::Cheer));
+    assert!(g.issue(HouseId(0), Order::GameSpeed { speed: 3 }));
+    assert_eq!(g.replay(), &f.core.journal);
+    assert_eq!(rebuilt.game.state_hash(), g.state_hash());
+    g.step();
+    rebuilt.game.step();
+    assert_eq!(rebuilt.game.state_hash(), g.state_hash());
+}
+
+#[test]
+fn unknown_metadata_alone_warns_before_reexport_without_changing_the_replay() {
+    let g = opening();
+    let f = capture(&g, &capture::Ring::new(&g), Kind::Replay);
+    let mut m = serde_json::json!({"version":2,"min_reader":1,"core":f.core});
+    let read = |m: &serde_json::Value| {
+        MatchFile::decode(wrap(&serde_json::to_vec(m).unwrap(), &[])).unwrap()
+    };
+    assert!(read(&m).warnings.is_empty());
+    for place in ["", "/core", "/core/view"] {
+        let extra = serde_json::json!({"future_name":[true,31,null]});
+        m.pointer_mut(place).unwrap()["future"] = extra;
+        let found = read(&m);
+        assert_eq!(found.core.verify(&g), Origin::Exact);
+        assert!(
+            found
+                .warnings
+                .iter()
+                .any(|w| w.contains("optional metadata"))
+        );
+        assert!(decoded(&found).warnings.is_empty());
+        m.pointer_mut(place)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("future");
+    }
+}
+
+#[test]
+fn older_reader_discloses_bookmark_limits_and_keeps_the_earliest_positions() {
+    let mut g = opening();
+    for _ in 0..160 {
+        g.step();
+    }
+    let mut f = capture(&g, &capture::Ring::new(&g), Kind::Replay);
+    f.core.bookmarks = (0..129).rev().chain([-2, 1, 200]).collect();
+    let copy = decoded(&f);
+    assert_eq!(copy.core.verify(&g), Origin::Exact);
+    assert_eq!(copy.core.bookmarks, (0..128).collect::<Vec<_>>());
+    assert!(copy.warnings.iter().any(|w| w.contains("128 bookmarks")));
+    assert!(copy.warnings.iter().any(|w| w.contains("outside")));
+    let next = decoded(&copy);
+    assert!(next.warnings.is_empty());
+    assert_eq!(next.core.bookmarks, copy.core.bookmarks);
+}
+
+#[test]
+fn independent_snapshots_and_unknown_optional_features_degrade_gracefully() {
+    let mut g = opening();
+    for _ in 0..96 {
+        g.step();
+    }
+    assert!(g.issue(HouseId(0), Order::Cheer));
+    let original = capture(&g, &capture::Ring::new(&g), Kind::Save);
+    let mut bytes = original.encode(false, false).unwrap();
+    for cut in [0, 7, 8, 12, 44, 54] {
+        assert!(MatchFile::decode(Bytes::copy_from_slice(&bytes[..cut])).is_err());
+    }
+    let end = bytes.len() - 1;
+    bytes[end] ^= 0x10;
+    for tail in [end, end + 1] {
+        let f = MatchFile::decode(Bytes::copy_from_slice(&bytes[..tail])).unwrap();
+        assert!(f.snapshot.is_none());
+        assert!(!f.warnings.is_empty());
+        let mut seek = Seek::rebuild(&opening(), &f.core.journal).unwrap();
+        while !seek.advance(&f.core.journal).unwrap() {}
+        assert_eq!(f.core.verify(&seek.game), Origin::Exact);
+    }
+    bytes[44] ^= 0x10;
+    assert!(MatchFile::decode(bytes.into()).is_err());
+    let mut changed = original.core.clone();
+    changed.writer = "Future build".into();
+    let mut m = serde_json::json!({
+        "version":92, "min_reader":1, "core":changed, "new_option":3,
+        "parts":[{"kind":"optional-art", "file":glasnost_net::lobby::content::FileInfo::of(b"art")}]
+    });
+    let read =
+        |m: &serde_json::Value| MatchFile::decode(wrap(&serde_json::to_vec(m).unwrap(), b"art"));
+    assert_eq!(read(&m).unwrap().core.verify(&g), Origin::Exact);
+    m["required"] = serde_json::json!(["tides-v4"]);
+    assert!(read(&m).unwrap_err().contains("tides-v4"));
+    m["required"] = serde_json::json!([]);
+    m["core"]["journal"]["setup"]["unit_count"] = serde_json::json!(i32::MAX);
+    assert!(read(&m).is_err());
+}
+
+#[test]
+fn repair_in_file_order_without_enabling_or_installing_mods_globally() {
+    use crate::game::mod_package::{ModLibrary, ModPackage, Work, tests::zip};
+    use std::sync::Arc;
+    let package = |name: &str, extra: &[u8]| {
+        let m = format!(r#"{{"schema":1,"name":"{name}","ai":"test.lua"}}"#);
+        Arc::new(
+            ModPackage::parse(&zip(&[
+                ("mod.json", m.as_bytes()),
+                ("test.lua", b"return 1"),
+                ("notes", extra),
+            ]))
+            .unwrap(),
+        )
+    };
+    let a = package("East", b"first");
+    let b = package("West", b"second");
+    let mut active = ModLibrary::single(a.clone());
+    active.add(b.clone()).unwrap();
+    let mut local = ModLibrary::single(b.clone());
+    local.add(a.clone()).unwrap();
+    local.entries[0].enabled = false;
+    let g = opening();
+    let mut inputs = inputs(&g);
+    inputs.package = active.resolve().unwrap();
+    let f = MatchFile::capture(
+        &g,
+        &capture::Ring::new(&g),
+        &inputs,
+        Kind::Replay,
+        View::default(),
+        6,
+    );
+    let included = decoded(&f);
+    let references = MatchFile::decode(f.encode(false, false).unwrap().into()).unwrap();
+    let empty = ModLibrary::default();
+    let using = |d: &Dependencies, f: &MatchFile, trial| {
+        pollster::block_on(d.prepare(f, trial, &mut Work::default())).map(|i| i.mods())
+    };
+    for (file, library) in [
+        (&included, &empty),
+        (&included, &local),
+        (&references, &local),
+    ] {
+        let d = Dependencies::new(file, library, None);
+        assert!(d.exact());
+        assert_eq!(using(&d, file, false).unwrap(), inputs.mods());
+    }
+    let in_use = Dependencies::new(&references, &empty, inputs.package.as_deref());
+    assert!(in_use.exact());
+    assert_eq!(using(&in_use, &references, false).unwrap(), inputs.mods());
+    let other = ModLibrary::single(package("East", b"unrelated"))
+        .resolve()
+        .unwrap();
+    let mismatch = Dependencies::new(&references, &empty, other.as_deref());
+    assert!(!mismatch.exact());
+    assert!(using(&mismatch, &references, true).unwrap().is_empty());
+    assert!(!local.entries[0].enabled);
+    assert_eq!(local.entries[0].package.name(), "West");
+    let mut bad = f.encode(true, false).unwrap();
+    *bad.last_mut().unwrap() ^= 1;
+    let damaged = MatchFile::decode(bad.into()).unwrap();
+    assert!(Dependencies::new(&damaged, &local, None).exact());
+    let mut d = Dependencies::new(&damaged, &empty, None);
+    assert!(!d.exact());
+    assert!(using(&d, &damaged, false).is_err());
+    assert!(d.accept(&damaged, package("Wrong", b""), false).is_err());
+    d.accept(&damaged, package("West", b"changed"), false)
+        .unwrap();
+    assert!(!d.exact());
+    assert_ne!(using(&d, &damaged, true).unwrap(), inputs.mods());
+    d.accept(&damaged, b, false).unwrap();
+    assert_eq!(using(&d, &damaged, false).unwrap(), inputs.mods());
+}
+
+#[test]
+fn whole_game_and_checkpoint_hashes_match_through_the_frozen_final_tick() {
+    let mut g = crate::game::play::Play::new(opening(), Some(HouseId(0)));
+    for _ in 0..96 {
+        g.step();
+    }
+    g.surrender();
+    for _ in 0..800 {
+        if g.outcome.is_some() {
+            break;
+        }
+        g.step();
+    }
+    assert!(g.outcome.is_some());
+    let f = decoded(&capture(&g.game, &g.capture, Kind::Replay));
+    let mut seek = Seek::rebuild(&opening(), &f.core.journal).unwrap();
+    while !seek.advance(&f.core.journal).unwrap() {}
+    assert_eq!(f.core.verify(&seek.game), Origin::Exact);
+    assert_eq!(seek.game.world.tick + 1, f.core.journal.ticks);
+}
+#[test]
+fn production_in_progress_survives_restore_and_keeps_the_ai_in_sync() {
+    let mut g = opening();
+    let mut ring = capture::Ring::new(&g);
+    let producing = |g: &Game| {
+        g.world
+            .econ
+            .lines
+            .lines
+            .iter()
+            .any(|l| l.item.as_ref().is_some_and(|item| item.progress > 0))
+    };
+    for _ in 0..800 {
+        g.step();
+        ring.after_tick(&g);
+        if producing(&g) {
+            break;
+        }
+    }
+    assert!(producing(&g));
+    let f = decoded(&capture(&g, &ring, Kind::Save));
+    let mut loaded = f.restore(&opening()).unwrap();
+    assert!(producing(&loaded));
+    assert_eq!(loaded.save(), g.save());
+    for _ in 0..160 {
+        loaded.step();
+        g.step();
+    }
+    assert_eq!(loaded.save(), g.save());
+}
+
+#[test]
+fn reconnect_points_require_the_same_orders_through_the_last_checkpoint() {
+    fn history(extra: bool) -> Game {
+        let mut game = opening();
+        for _ in 0..96 {
+            game.step();
+        }
+        assert!(game.issue(HouseId(0), Order::Cheer));
+        if extra {
+            assert!(game.issue(HouseId(0), Order::Cheer));
+        }
+        game.step();
+        game
+    }
+    let before = history(false);
+    let mut index = capture::Index::default();
+    let mut remember = || {
+        index.insert(capture::Snapshot::take(&before));
+        capture::Interrupted::take(&mut index, &before).unwrap()
+    };
+    let mut joined = capture::Index::default();
+    remember().restore(&mut joined, &opening());
+    assert!(joined.points().is_empty(), "older than the checkpoint");
+    remember().restore(&mut joined, &history(true));
+    assert!(joined.points().is_empty(), "extra order in an earlier tick");
+    let mut different = opening();
+    for _ in 0..97 {
+        different.step();
+    }
+    assert!(different.issue(HouseId(0), Order::Cheer));
+    remember().restore(&mut joined, &different);
+    assert!(
+        joined.points().is_empty(),
+        "same count but a different order tick"
+    );
+    let mut later = history(false);
+    assert!(later.issue(HouseId(0), Order::Cheer));
+    later.step();
+    joined.insert(capture::Snapshot::take(&later));
+    remember().restore(&mut joined, &later);
+    assert_eq!(
+        joined
+            .points()
+            .iter()
+            .map(|p| p.ticks_run)
+            .collect::<Vec<_>>(),
+        [97, 98]
+    );
+    assert!(index.points().is_empty());
+}
+
+#[test]
+fn a_long_journal_seeks_across_a_reload_with_room_for_only_a_few_points() {
+    // Scale the byte budget to our small synthetic battlefield. Keep the
+    // real checkpoints, journalling, disk format, restore and seek code.
+    let mut g = opening();
+    let budget = g.checkpoint().len() * 11 / 2;
+    let mut ring = capture::Ring::new(&g);
+    let mut reference = Vec::new();
+    for tick in 1..=600 {
+        if (101..=600).contains(&tick) {
+            for _ in 0..100 {
+                assert!(g.issue(HouseId(0), Order::Cheer));
+            }
+        }
+        g.step();
+        g.world.effects.clear();
+        if tick % 20 == 0 && tick < 600 {
+            ring.index.insert(capture::Snapshot::take(&g));
+            ring.index.trim(budget);
+        }
+        if matches!(tick, 173 | 342 | 599 | 600) {
+            reference.push((tick, g.state_hash()));
+        }
+    }
+    let file = decoded(&capture(&g, &ring, Kind::Replay));
+    let points = file.index.points();
+    let ticks = std::iter::once(0)
+        .chain(points.iter().map(|p| p.ticks_run))
+        .chain([600])
+        .collect::<Vec<_>>();
+    let gap = ticks.windows(2).map(|p| p[1] - p[0]).max().unwrap();
+    assert!((4..=6).contains(&points.len()), "{ticks:?}");
+    assert!(points.iter().map(|p| p.bytes.len()).sum::<usize>() <= budget);
+    assert!(gap <= 220, "{ticks:?}");
+    assert_eq!(file.core.journal.orders.len(), 50_000);
+    let mut current = opening();
+    let mut viewer = Playback::new(file, &mut current).unwrap();
+    for (target, hash) in reference.into_iter().rev() {
+        viewer.seek_to(&current, target).unwrap();
+        let mut seek = selected_point(&mut viewer);
+        assert!(target - seek.start <= gap);
+        while !seek.advance(&viewer.file.core.journal).unwrap() {}
+        assert_eq!(seek.game.state_hash(), hash);
+        current = seek.game;
+    }
+}
+
+#[test]
+fn tight_manifest_limits_drop_only_optional_seek_points() {
+    let mut g = opening();
+    let mut ring = capture::Ring::new(&g);
+    for _ in 0..96 {
+        g.step();
+        if matches!(g.replay().ticks, 30 | 60) {
+            ring.index.insert(capture::Snapshot::take(&g));
+        }
+    }
+    assert!(g.issue(HouseId(0), Order::Cheer));
+    let header_len = |data: &[u8]| u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    for kind in [Kind::Replay, Kind::Save] {
+        let file = capture(&g, &ring, kind);
+        let all = header_len(&file.encode(false, false).unwrap());
+        let essential = capture(&g, &capture::Ring::new(&g), kind);
+        let minimum = header_len(&essential.encode(false, false).unwrap());
+        assert!(all > minimum);
+        for (limit, points) in [(all, 2), (all - 1, 1), (minimum, 0)] {
+            let bytes = file
+                .encode_with_manifest_limit(false, false, limit)
+                .unwrap();
+            assert!(header_len(&bytes) <= limit);
+            let f = MatchFile::decode(bytes.into()).unwrap();
+            assert_eq!(f.index.points().len(), points);
+            assert_eq!(f.core.journal, *g.replay());
+            if kind == Kind::Save {
+                assert_eq!(f.restore(&opening()).unwrap().state_hash(), g.state_hash());
+            }
+        }
+        let error = file
+            .encode_with_manifest_limit(false, false, minimum - 1)
+            .unwrap_err();
+        assert!(error.contains("history"), "{error}");
+    }
+}
+
+#[test]
+fn failed_later_checkpoint_can_fall_back_to_the_current_frame() {
+    let mut g = opening();
+    let mut ring = capture::Ring::new(&g);
+    for _ in 0..420 {
+        g.step();
+        if g.replay().ticks == 300 {
+            let mut point = capture::Snapshot::take(&g);
+            point.bytes = Bytes::from_static(b"obsolete");
+            ring.index.insert(point);
+        }
+    }
+    let file = decoded(&capture(&g, &ring, Kind::Replay));
+    let mut current = opening();
+    let mut v = Playback::new(file, &mut current).unwrap();
+    for _ in 0..230 {
+        current.step();
+    }
+    v.seek_to(&current, 410).unwrap();
+    assert!(v.file.index.points().is_empty());
+    v.restore_point(&current).unwrap();
+    let mut seek = selected_point(&mut v);
+    assert_eq!(seek.start, 230);
+    while !seek.advance(&v.file.core.journal).unwrap() {}
+    assert_eq!(current.replay().ticks, 230);
+    for _ in 230..410 {
+        current.step();
+    }
+    assert_eq!(seek.game.state_hash(), current.state_hash());
+}
+
+#[test]
+fn bad_frame_falls_back_to_an_earlier_point_and_seeks_are_cancellable() {
+    let mut g = opening();
+    let mut ring = capture::Ring::new(&g);
+    for _ in 0..420 {
+        g.step();
+        if matches!(g.replay().ticks, 80 | 240 | 270 | 300) {
+            let mut point = capture::Snapshot::take(&g);
+            if point.ticks_run >= 240 {
+                // Checksummed bytes with an incompatible internal layout.
+                point.bytes = Bytes::from_static(b"obsolete");
+            }
+            ring.index.insert(point);
+        }
+    }
+    let file = decoded(&capture(&g, &ring, Kind::Replay));
+    let mut start = opening();
+    let before = start.state_hash();
+    let mut v = Playback::new(file, &mut start).unwrap();
+    v.seek_to(&start, 410).unwrap();
+    // Three bad frames each cost one attempt. Retargeting can still
+    // interrupt the search, and later jumps never try bad frames again.
+    assert_eq!(v.file.index.points().len(), 3);
+    v.seek_to(&start, 0).unwrap();
+    assert!(v.seek.is_none());
+    v.seek_to(&start, 410).unwrap();
+    assert_eq!(v.file.index.points().len(), 2);
+    v.restore_point(&start).unwrap();
+    assert_eq!(v.file.index.points().len(), 1);
+    v.restore_point(&start).unwrap();
+    let mut s = selected_point(&mut v);
+    assert_eq!(s.start, 80);
+    assert!(v.message.contains("unreadable"));
+    assert!(!s.advance(&v.file.core.journal).unwrap());
+    assert!(s.game.replay().ticks <= 80 + 128);
+    v.seek_to(&start, 25).unwrap();
+    assert_eq!(v.seek.as_ref().unwrap().progress().1, 25);
+    v.seek_to(&start, 0).unwrap();
+    assert!(v.seek.is_none());
+    assert_eq!(start.state_hash(), before);
+    v.seek_to(&start, v.end()).unwrap();
+    let mut s = selected_point(&mut v);
+    assert_eq!(s.start, 80);
+    while !s.advance(&v.file.core.journal).unwrap() {}
+    assert_eq!(g.save(), s.game.save());
+}
+
+#[test]
+fn unreadable_seek_layout_never_inherits_a_valid_snapshot_layout() {
+    let mut g = opening();
+    let mut ring = capture::Ring::new(&g);
+    for _ in 0..96 {
+        g.step();
+        if matches!(g.replay().ticks, 30 | 60) {
+            ring.index.insert(capture::Snapshot::take(&g));
+        }
+    }
+    let bytes = capture(&g, &ring, Kind::Save).encode(false, false).unwrap();
+    let end = 44 + u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let mut m: serde_json::Value = serde_json::from_slice(&bytes[44..end]).unwrap();
+    let read = |m: &serde_json::Value| {
+        MatchFile::decode(wrap(&serde_json::to_vec(m).unwrap(), &bytes[end..])).unwrap()
+    };
+    // Omitted on ordinary v2 saves. The points use the snapshot layout.
+    assert_eq!(read(&m).index.points().len(), 2);
+    for layout in [serde_json::json!({"next": 1}), serde_json::json!([1, 1])] {
+        m["core"]["checkpoint_formats"] = layout;
+        let f = read(&m);
+        assert!(f.index.points().is_empty());
+        assert_eq!(
+            f.warnings
+                .iter()
+                .filter(|s| s.contains("seek point"))
+                .count(),
+            1
+        );
+        assert_eq!(f.restore(&opening()).unwrap().state_hash(), g.state_hash());
+        let mut start = opening();
+        let mut v = Playback::new(f, &mut start).unwrap();
+        v.seek_to(&start, v.end()).unwrap();
+        let mut s = selected_point(&mut v);
+        assert_eq!(s.start, 0);
+        while !s.advance(&v.file.core.journal).unwrap() {}
+        assert_eq!(s.game.state_hash(), g.state_hash());
+    }
+    // A re-export can have a legacy snapshot layout and current seek points.
+    m["core"]["formats"] = serde_json::json!([1, 1]);
+    m["core"]["checkpoint_formats"] = serde_json::json!(LAYOUT);
+    let f = read(&m);
+    assert!(f.snapshot.is_none());
+    assert_eq!(f.index.points().len(), 2);
+}
+
+#[test]
+fn unreadable_optional_view_does_not_discard_required_data_or_good_bookmarks() {
+    let mut g = opening();
+    for _ in 0..24 {
+        g.step();
+    }
+    let f = capture(&g, &capture::Ring::new(&g), Kind::Save);
+    let mut m = serde_json::json!({"version":3, "min_reader":2, "core":f.core});
+    m["core"]["view"] = serde_json::json!({"centre":{"longitude":1}});
+    m["core"]["bookmarks"] = serde_json::json!([22, 21, -1, 21, 100]);
+    let read =
+        |m: &serde_json::Value| MatchFile::decode(wrap(&serde_json::to_vec(m).unwrap(), &[]));
+    let f = read(&m).unwrap();
+    assert_eq!(f.core.view.centre, None);
+    assert_eq!(f.core.bookmarks, vec![21, 22]);
+    assert!(f.warnings.iter().any(|w| w.contains("view")));
+    assert_eq!(f.core.verify(&g), Origin::Exact);
+    m["core"]["bookmarks"] = serde_json::json!({"chapters": []});
+    m["core"]["formats"] = serde_json::json!("future");
+    let f = read(&m).unwrap();
+    assert!(f.core.bookmarks.is_empty());
+    assert!(!f.core.current_layout());
+    m["core"]["origin"] = serde_json::json!("unknown");
+    assert!(read(&m).is_err());
+    m["min_reader"] = serde_json::json!(4);
+    assert!(read(&m).unwrap_err().contains("reader 4"));
+}

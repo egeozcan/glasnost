@@ -21,6 +21,9 @@ pub enum SlotKind {
     /// Our own AI (`glasnost_ai`), run by every peer inside the tick. Its
     /// orders never cross the network and it has no frames.
     Computer,
+    /// A saved human army explicitly left idle. It stays human in the
+    /// simulation but has no peer, input frames or drop timer.
+    Idle,
 }
 
 /// One player slot of the session.
@@ -134,7 +137,7 @@ impl Field {
             Field::Protocol => "protocol version",
             Field::Build => "build",
             Field::RulesHash => "rules hash",
-            Field::Content => "shared mod or layout",
+            Field::Content => "shared content",
             Field::MapHash => "map hash",
             Field::Seed => "seed",
             Field::Slots => "slot table",

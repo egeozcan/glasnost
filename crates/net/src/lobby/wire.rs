@@ -84,6 +84,24 @@ impl From<&SetupRules> for Offered {
 /// A change to the room's setup.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Edit {
+    /// Claim a free saved row, or as host assign/swap players.
+    Seat {
+        /// Seat assignment the sender is looking at.
+        revision: u64,
+        /// Occupied source row.
+        from: u8,
+        /// Another saved human row.
+        to: u8,
+    },
+    /// The host explicitly leaves a vacant saved army idle, or waits again.
+    Idle {
+        /// Seat assignment the sender is looking at.
+        revision: u64,
+        /// Vacant human row.
+        row: u8,
+        /// Whether this army may start without a player.
+        idle: bool,
+    },
     /// The host chooses the map.
     Map(MapChoice),
     /// The host opens a row for a person ([`SlotKind::Human`]), gives it to
@@ -195,13 +213,18 @@ pub enum ToRelay {
     /// Say ready, or not, for the current setup, with the content hash of
     /// the client's copy of the room's map.
     Ready {
+        /// Saved seats as shown to the guest, zero in an ordinary room.
+        seat_revision: u64,
         /// Ready or not.
         ready: bool,
         /// The client's map hash.
         map_hash: String,
     },
     /// The host starts the game.
-    Start,
+    Start {
+        /// Saved seats as shown to the host, zero in an ordinary room.
+        seat_revision: u64,
+    },
     /// A chat line to everyone in the room, before or during its game. It
     /// never reaches a simulation.
     Chat {
@@ -407,6 +430,8 @@ pub enum Refusal {
     /// The setup has a problem (two players share a colour or a start, too
     /// many or too few players, an unknown country, no map).
     Setup(Problem),
+    /// An action refers to an earlier saved seat assignment.
+    SeatsChanged,
     /// A person's row has nobody on it.
     Open(u8),
     /// The person on that row is not ready.
@@ -440,6 +465,9 @@ impl std::fmt::Display for Refusal {
             Refusal::NoRow(r) => write!(f, "this map has no row {}", r + 1),
             Refusal::Bad(v) => write!(f, "bad {}", v.name()),
             Refusal::Setup(p) => write!(f, "{p}"),
+            Refusal::SeatsChanged => {
+                f.write_str("the seats changed. Check your army and try again.")
+            }
             Refusal::Open(r) => write!(f, "nobody is on row {}", r + 1),
             Refusal::NotReady(r) => write!(f, "the person on row {} is not ready", r + 1),
             Refusal::ChatTooFast => f.write_str("chat lines too fast; that one was not sent"),
@@ -471,6 +499,10 @@ pub struct MemberView {
 /// The room as a member sees it, sent after every change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomView {
+    /// Changes on every saved seat edit, join and departure. Zero for a new game.
+    pub seat_revision: u64,
+    /// Vacant saved rows the host explicitly allowed to stay idle.
+    pub idle: [bool; glasnost_ui::setup::MAX_SLOTS],
     /// The room's shared content, if any.
     pub content: Option<ContentId>,
     /// The room code.
@@ -577,6 +609,19 @@ impl Begin {
         {
             return Err(Field::Slots);
         }
+        for (i, &row) in order.iter().enumerate() {
+            if room.idle[row]
+                != self
+                    .slots
+                    .get(i)
+                    .is_some_and(|s| s.kind == crate::start::SlotKind::Idle)
+                || room.idle[row]
+                    && (room.setup.slots[row].kind != SlotKind::Human
+                        || room.members.iter().any(|m| usize::from(m.row) == row))
+            {
+                return Err(Field::Slots);
+            }
+        }
         let me = room
             .members
             .iter()
@@ -591,7 +636,23 @@ impl Begin {
     /// Check the seed and player assignments used to load a game against
     /// the room's, including for a shared start or a reconnect.
     pub fn check_setup(&self, game: &GameSetup) -> Result<(), Field> {
-        if crate::start::slots_of(game) != self.slots {
+        self.check_saved_setup(game, false)
+    }
+
+    /// Idle is a network-only role. It can replace an original human slot
+    /// only when both sides agreed on a saved game.
+    pub fn check_saved_setup(&self, game: &GameSetup, saved: bool) -> Result<(), Field> {
+        let mut slots = crate::start::slots_of(game);
+        if saved {
+            for (slot, wire) in slots.iter_mut().zip(&self.slots) {
+                if slot.kind == crate::start::SlotKind::Human
+                    && wire.kind == crate::start::SlotKind::Idle
+                {
+                    slot.kind = wire.kind;
+                }
+            }
+        }
+        if slots != self.slots {
             return Err(Field::Slots);
         }
         if game.seed != self.seed {

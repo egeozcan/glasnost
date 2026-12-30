@@ -3,6 +3,7 @@
 // --codes-only skips the first match. --three-players adds a mixed-invite
 // game and checks that two peers can continue after the third drops.
 // --mods exercises a shared Second Wind ZIP over WebRTC with a fresh guest.
+// --resume saves that game, closes both browsers and starts a fresh room.
 // --ordered NATIVE_LOG replaces and reorders patches in the host manager.
 // --relay-guest PORT CODE is launched by the native mixed_room test.
 // --live uses the built site's real signaling URL with local Pages assets.
@@ -18,6 +19,7 @@ const dist = fileURLToPath(new URL("../dist/site/", import.meta.url));
 const out = fileURLToPath(new URL("./out/", import.meta.url));
 const live = process.argv.includes("--live");
 const mixed = process.argv.includes("--relay-guest");
+const resume = process.argv.includes("--resume");
 const ordered = process.argv.includes("--ordered");
 const native = ordered ? fs.readFileSync(process.argv[process.argv.indexOf("--ordered") + 1], "utf8") : null;
 assert(!mixed || !live);
@@ -61,7 +63,7 @@ async function player() {
   return page;
 }
 let host = await player();
-const guest = await player();
+let guest = await player();
 const frames = page => page.evaluate(() => new Promise(resolve =>
   requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))));
 async function shot(page, name) {
@@ -124,6 +126,8 @@ async function selectMods(page, files, reorder = false) {
     await dialog.setFiles(typeof file === "string" ? path.join(dist, "mods", file) : file);
   }
   await page.waitForFunction(() => document.body.dataset.glasnostMod === "base");
+  // Step back past Saves & replays to Mods.
+  await page.keyboard.press("ArrowUp");
   await page.keyboard.press("ArrowUp");
   await frames(page);
   await page.keyboard.press("Enter");
@@ -222,10 +226,78 @@ async function sharedMod() {
     console.log("Both peers match native rules for the reordered four ZIPs");
   }
   await shot(guest, "mod-game");
+  if (resume) return resumeRoom();
   await host.close();
   await waitState(guest, "multiplayer");
   assert.equal(await guest.evaluate(() => document.body.dataset.glasnostMod), "base");
   assert.equal(sockets.length, 0);
+}
+
+async function resumeRoom() {
+  const wait = (page,state) => page.waitForFunction(value =>
+    JSON.parse(document.body.dataset.glasnostFiles).state === value, state);
+  const files = page => page.evaluate(() => JSON.parse(document.body.dataset.glasnostFiles));
+  async function action(page,name) {
+    await frames(page);
+    const target = (await files(page)).buttons[name];
+    assert.ok(target, name + " is unavailable");
+    await page.mouse.click(...target);
+  }
+  await guest.keyboard.press("Escape");
+  await wait(guest,"options");
+  await guest.mouse.click(520,425);
+  await wait(guest,"files");
+  await action(guest,"Include");
+  await guest.waitForFunction(() => JSON.parse(document.body.dataset.glasnostFiles).include);
+  const [download] = await Promise.all([guest.waitForEvent("download"),action(guest,"Save")]);
+  const buffer = fs.readFileSync(await download.path());
+  const manifest = JSON.parse(buffer.subarray(44,44+buffer.readUInt32LE(8)));
+  const tick = manifest.core.journal.ticks;
+  assert.ok(tick > 0 && manifest.parts.some(p => p.kind === "zip"));
+  await Promise.all([guest.close(),host.close()]);
+  console.log("Both peers closed after the guest saved at tick",tick);
+
+  [host,guest] = await Promise.all([player(),player()]);
+  await load(host);
+  await host.keyboard.press("ArrowUp");
+  await host.keyboard.press("Enter");
+  await wait(host,"files");
+  const [picker] = await Promise.all([host.waitForEvent("filechooser"),action(host,"Open")]);
+  await picker.setFiles({ name:"game.gsave",buffer,mimeType:"application/octet-stream" });
+  await wait(host,"review");
+  await action(host,"Host");
+  await waitState(host,"multiplayer");
+  await shot(host,"resume-host");
+  await host.mouse.click(520,295);
+  await waitState(host,"sharing");
+  await host.keyboard.press("ArrowDown");
+  await host.keyboard.press("Enter");
+  await host.locator("#browser-invite").waitFor();
+  await button(host,"Create invite");
+  await load(guest,await output(host));
+  await waitState(guest,"multiplayer");
+  await guest.mouse.click(660,295);
+  await button(guest,"Create reply");
+  await host.locator("#br-in").fill(await output(guest));
+  await button(host,"Connect");
+  await waitState(guest,"offer");
+  await shot(guest,"resume-offer");
+  await guest.keyboard.press("ArrowDown");
+  await guest.keyboard.press("Enter");
+  await Promise.all([host,guest].map(page => waitState(page,"lobby 2 0 0")));
+  await guest.mouse.click(735,723);
+  await waitState(host,"lobby 2 1 0");
+  await shot(host,"resume-lobby");
+  await host.mouse.click(735,723);
+  await agreed([host,guest]);
+  for (const page of [host,guest]) {
+    const info = await files(page);
+    assert.ok(info.tick > tick);
+    assert.equal(info.mods,manifest.core.mods.length);
+  }
+  await shot(guest,"resumed");
+  assert.equal(sockets.length,0);
+  console.log("The new browser room resumed from disk and agreed on two further checkpoints");
 }
 
 // Connect the release web game to the native test's loopback relay.
@@ -411,7 +483,7 @@ async function shortCodes() {
 try {
   if (mixed) {
     await relayGuest();
-  } else if (ordered || process.argv.includes("--mods")) {
+  } else if (ordered || resume || process.argv.includes("--mods")) {
     await sharedMod();
   } else {
     if (!process.argv.includes("--codes-only")) {

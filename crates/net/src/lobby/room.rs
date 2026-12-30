@@ -85,6 +85,8 @@ pub struct Room {
     map: MapChoice,
     setup: Setup,
     seats: [Option<MemberId>; MAX_SLOTS],
+    seat_revision: u64,
+    idle: [bool; MAX_SLOTS],
     members: BTreeMap<MemberId, Member>,
     host: MemberId,
     playing: bool,
@@ -197,6 +199,8 @@ impl Room {
                 ..setup.clone()
             },
             seats: [None; MAX_SLOTS],
+            seat_revision: u64::from(offer.as_ref().is_some_and(|o| o.resume.is_some())),
+            idle: [false; MAX_SLOTS],
             members: BTreeMap::new(),
             host,
             playing: false,
@@ -206,6 +210,11 @@ impl Room {
         for r in room.setup.slots.iter_mut().skip(rows) {
             *r = Row::closed();
         }
+        if let Some(saved) = room.resume()
+            && (saved.setup != room.setup || saved.map != room.map || *setup != saved.setup)
+        {
+            return Err(Refusal::Mismatch(Field::Content));
+        }
         room.check_game(room.setup.credits, room.setup.units, room.setup.speed)?;
         for i in 0..rows {
             let r = room.setup.slots[i];
@@ -213,7 +222,7 @@ impl Room {
                 room.check_choices(i, &r)?;
             }
         }
-        let row = room.open_row().ok_or(Refusal::Bad(Value::Row))?;
+        let row = room.open_row(&name).ok_or(Refusal::Bad(Value::Row))?;
         room.seats[row] = Some(host);
         room.members.insert(
             host,
@@ -294,13 +303,44 @@ impl Room {
         setup::rows(Some(&self.entry()))
     }
 
-    /// The first open person's row.
-    fn open_row(&self) -> Option<usize> {
+    fn resume(&self) -> Option<&super::content::Resume> {
+        self.offer.as_ref()?.resume.as_deref()
+    }
+
+    /// The initial period for grace calculations can differ from the
+    /// lobby speed when a player changed it before saving.
+    pub fn starting_speed(&self) -> u8 {
+        self.resume()
+            .map_or_else(|| self.setup.game_speed(), |s| s.speed)
+    }
+
+    /// Prefer the original name if vacant. A name is a convenience,
+    /// never a credential. Newly joined players may claim idle rows too.
+    fn open_row(&self, name: &str) -> Option<usize> {
+        let saved = self.resume();
         (0..self.rows())
-            .find(|&i| self.setup.slots[i].kind == SlotKind::Human && self.seats[i].is_none())
+            .filter(|&i| self.setup.slots[i].kind == SlotKind::Human && self.seats[i].is_none())
+            .min_by_key(|&i| {
+                let same = saved
+                    .and_then(|s| s.name(i))
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name));
+                (!same, self.idle[i], i)
+            })
+    }
+
+    fn check_seats(&self, revision: u64) -> Result<(), Refusal> {
+        if self.seat_revision != revision {
+            return Err(Refusal::SeatsChanged);
+        }
+        Ok(())
     }
 
     fn unready_all(&mut self) {
+        // A Ready sent before the swap may arrive after it. Even moving
+        // back to the same seat needs fresh consent for the new roster.
+        if self.resume().is_some() {
+            self.seat_revision += 1;
+        }
         for m in self.members.values_mut() {
             m.ready = false;
         }
@@ -393,6 +433,8 @@ impl Room {
             .collect();
         members.sort_by_key(|m| m.row);
         RoomView {
+            seat_revision: self.seat_revision,
+            idle: self.idle,
             content: self.offer.as_ref().map(|o| o.id),
             code: self.code.clone(),
             you,
@@ -442,7 +484,8 @@ impl Room {
             return Err(Refusal::Mismatch(Field::MapHash));
         }
         let name = clean_name(name).ok_or(Refusal::Bad(Value::Name))?;
-        let row = self.open_row().ok_or(Refusal::RoomFull)?;
+        let row = self.open_row(&name).ok_or(Refusal::RoomFull)?;
+        self.idle[row] = false;
         self.seats[row] = Some(id);
         self.members.insert(
             id,
@@ -465,7 +508,8 @@ impl Room {
         };
         let row = usize::from(m.row);
         self.seats[row] = None;
-        if !self.playing {
+        self.idle[row] = false;
+        if !self.playing && self.resume().is_none() {
             self.setup.slots[row] = Row {
                 kind: SlotKind::Human,
                 ..Row::closed()
@@ -492,7 +536,59 @@ impl Room {
             return Err(Refusal::Playing);
         }
         let host = id == self.host;
+        if self.resume().is_some() {
+            let human = |row: u8| {
+                let i = usize::from(row);
+                if i < self.rows() && self.setup.slots[i].kind == SlotKind::Human {
+                    Ok(i)
+                } else {
+                    Err(Refusal::Bad(Value::Row))
+                }
+            };
+            match *edit {
+                Edit::Seat { from, to, revision } => {
+                    self.check_seats(revision)?;
+                    let a = human(from)?;
+                    let b = human(to)?;
+                    if a == b || self.seats[a].is_none() {
+                        return Err(Refusal::Bad(Value::Row));
+                    }
+                    if !host && me != from {
+                        return Err(Refusal::NotYours(from));
+                    }
+                    if !host && self.seats[b].is_some() {
+                        return Err(Refusal::Seated(to));
+                    }
+                    self.seats.swap(a, b);
+                    for i in [a, b] {
+                        self.idle[i] = false;
+                        if let Some(occupant) = self.seats[i] {
+                            self.members.get_mut(&occupant).expect("seated member").row = i as u8;
+                        }
+                    }
+                }
+                Edit::Idle {
+                    row,
+                    idle,
+                    revision,
+                } => {
+                    self.check_seats(revision)?;
+                    if !host {
+                        return Err(Refusal::NotHost);
+                    }
+                    let i = human(row)?;
+                    if self.seats[i].is_some() {
+                        return Err(Refusal::Seated(row));
+                    }
+                    self.idle[i] = idle;
+                }
+                _ => return Err(Refusal::Mismatch(Field::Setup)),
+            }
+            self.unready_all();
+            return Ok(());
+        }
         match edit {
+            Edit::Idle { .. } | Edit::Seat { .. } => return Err(Refusal::Bad(Value::Row)),
             Edit::Map(map) => {
                 if !host {
                     return Err(Refusal::NotHost);
@@ -588,11 +684,18 @@ impl Room {
         Ok(())
     }
 
-    /// `id` says ready or not for the current setup, with its map hash.
-    pub fn set_ready(&mut self, id: MemberId, ready: bool, map_hash: &str) -> Result<(), Refusal> {
+    /// `id` confirms the map and the saved seats it saw, or retracts readiness.
+    pub fn set_ready(
+        &mut self,
+        id: MemberId,
+        ready: bool,
+        map_hash: &str,
+        seat_revision: u64,
+    ) -> Result<(), Refusal> {
         if self.playing {
             return Err(Refusal::Playing);
         }
+        self.check_seats(seat_revision)?;
         if ready && map_hash != self.map.hash {
             return Err(Refusal::Mismatch(Field::MapHash));
         }
@@ -603,7 +706,13 @@ impl Room {
 
     /// The host `id` starts the game with `seed` (the relay's host
     /// randomness) and the lockstep parameters `params`.
-    pub fn start(&mut self, id: MemberId, seed: u32, params: Params) -> Result<Started, Refusal> {
+    pub fn start(
+        &mut self,
+        id: MemberId,
+        seed: u32,
+        params: Params,
+        seat_revision: u64,
+    ) -> Result<Started, Refusal> {
         if !self.members.contains_key(&id) {
             return Err(Refusal::NotInRoom);
         }
@@ -613,6 +722,7 @@ impl Room {
         if id != self.host {
             return Err(Refusal::NotHost);
         }
+        self.check_seats(seat_revision)?;
         if let Some(p) = self
             .setup
             .check(usize::from(self.offered.countries), Some(&self.entry()))
@@ -622,7 +732,10 @@ impl Room {
         let persons_rows: Vec<usize> = (0..self.rows())
             .filter(|&i| self.setup.slots[i].kind == SlotKind::Human)
             .collect();
-        if let Some(&i) = persons_rows.iter().find(|&&i| self.seats[i].is_none()) {
+        if let Some(&i) = persons_rows
+            .iter()
+            .find(|&&i| self.seats[i].is_none() && !self.idle[i])
+        {
             return Err(Refusal::Open(i as u8));
         }
         if let Some(&i) = persons_rows
@@ -632,6 +745,7 @@ impl Room {
             return Err(Refusal::NotReady(i as u8));
         }
         // spec: S-0009 claim 19 (the colour draws come before the house order is fixed: every row on "random", person or computer, in increasing lobby-slot order, design)
+        let seed = self.resume().map_or(seed, |s| s.seed);
         let mut setup = self.setup.clone();
         setup.resolve_colours(seed);
         // spec: S-0009 claim 19 (the slot table follows the house order of the game setup)
@@ -642,8 +756,14 @@ impl Room {
         let mut ais = 0;
         for (slot, &row) in order.iter().enumerate() {
             let kind = self.setup.slots[row].kind;
-            if kind == SlotKind::Human {
-                let m = self.seats[row].expect("every person's row is taken");
+            if self.idle[row] {
+                let name = self
+                    .resume()
+                    .and_then(|s| s.name(row))
+                    .ok_or(Refusal::Mismatch(Field::Slots))?;
+                names.push(name.to_owned());
+            } else if kind == SlotKind::Human {
+                let m = self.seats[row].expect("every participating row is taken");
                 persons.push((m, slot as u8));
                 names.push(self.members[&m].name.clone());
             } else {
@@ -652,7 +772,9 @@ impl Room {
             }
             slots.push(Slot {
                 house: slot as u8,
-                kind: if kind == SlotKind::Human {
+                kind: if self.idle[row] {
+                    NetKind::Idle
+                } else if kind == SlotKind::Human {
                     NetKind::Human
                 } else {
                     // spec: S-0412 claim 12 (AI houses take the computer slots)

@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "min_reader": 1,
+  "core": {
+    "kind": "replay",
+    "writer": "Glasnost reader fixture 1",
+    "formats": [227, 211],
+    "map": { "hash": "map-0123456789abcdef", "label": "Test map", "starts": 2 },
+    "speed": 4,
+    "recording": {
+      "version": 227,
+      "rules_hash": "synthetic-skirmish",
+      "map": "map-0123456789abcdef",
+      "setup": {
+        "seed": 5,
+        "houses": [
+          { "name": "Alpha", "country": "Alphaland", "human": true, "start": 0, "role": "Player", "ai": false },
+          { "name": "Beta", "country": "Betaland", "human": true, "start": 1, "role": "Player", "ai": true }
+        ],
+        "alliances": [],
+        "sandbox": false,
+        "unit_count": 0,
+        "bases": true,
+        "skirmish": { "houses": [{}, {}] },
+        "speed": 6
+      },
+      "orders": [
+        [96, 0, {"GameSpeed": {"speed": 4}}],
+        [97, 0, "Cheer"],
+        [97, 0, {"GameSpeed": {"speed": 3}}]
+      ],
+      "ticks": 97
+    }
+  }
+}

@@ -807,6 +807,8 @@ pub enum SideKey {
 /// What the client must do after a gesture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionEvent {
+    /// The player wants the save or replay panel.
+    Files,
     /// Nothing else.
     None,
     /// Leave the game for the main menu.
@@ -909,6 +911,7 @@ impl Session {
             crate::game::mod_package::Content {
                 rules: rule_files,
                 art: None,
+                bind_base_sounds: false,
             },
         )
         .await
@@ -1406,7 +1409,15 @@ impl Session {
             // spec: S-0201 claim 17, Our engine (a network game is paced at the index in force in the game)
             self.speed = self.play.game.world.game_speed;
         }
-        self.catch_up();
+        let was = old.replay();
+        let now = self.play.game.replay();
+        let same_history = was.ticks <= now.ticks
+            && was.map == now.map
+            && was.rules_hash == now.rules_hash
+            && was.setup == now.setup
+            && now.orders.starts_with(&was.orders);
+        self.play.capture.restart(&self.play.game, same_history);
+        self.refresh_world();
         // design: render (#482): when the game put in place carries on the history of the one it replaces (a rejoin into a fresh game of the same setup), that history is replayed beside it, so that the radar's arrivals become the ones a peer that saw every tick keeps
         self.shadow = match (arrivals, self.play.local) {
             (Some(arrivals), Some(house)) if whole => {
@@ -1441,9 +1452,78 @@ impl Session {
     pub fn catch_up(&mut self) {
         // The pathing report's ring starts again from the game as it is,
         // with the game's layers (M8 step C7).
-        let layers = self.play.capture.layers;
-        self.play.capture = super::capture::Ring::new(&self.play.game);
-        self.play.capture.layers = layers;
+        self.play.capture.restart(&self.play.game, true);
+        self.refresh_world();
+    }
+
+    pub(super) fn restore_match(
+        &mut self,
+        game: Game,
+        index: super::capture::Index,
+        view: &super::recording::View,
+        speed: u8,
+    ) {
+        self.play.game.replace(game);
+        self.play.capture.index = index;
+        self.play.capture.restart(&self.play.game, true);
+        self.speed = speed;
+        self.play.clock_units = view.clock_units;
+        let w = &self.play.game.world;
+        self.play.selection = view
+            .selection
+            .iter()
+            .copied()
+            .map(ObjectId)
+            .filter(|&id| targeting::selectable_by(w, id, self.play.eye(id)))
+            .collect();
+        for &(id, group, by) in &view.groups {
+            if usize::from(group) < GROUPS
+                && usize::from(by.0) < w.houses.len()
+                && w.obj(ObjectId(id)).is_some()
+            {
+                self.play
+                    .groups
+                    .insert(ObjectId(id), super::play::GroupMark { group, by });
+            }
+        }
+        self.play.messages.clear();
+        self.play.restore_interface();
+        self.refresh_sight();
+        self.refresh_world();
+    }
+
+    /// Enter read-only Watch even if this recording has human players.
+    /// No local army and no outgoing lockstep queue belong to this client.
+    pub(super) fn watch_replay(&mut self) {
+        self.play.local = None;
+        self.play.replaying = true;
+        self.play.outbox = None;
+        self.network = false;
+        self.orders_live = false;
+        self.resources.loaded.covers.for_watch();
+        self.play.messages.clear();
+        self.refresh_sight();
+        self.refresh_world();
+    }
+
+    /// Seeking reconstructs the world, not a second radar replay or a
+    /// path-report snapshot at every drag. Retain the selected perspective.
+    pub(super) fn show_replay_frame(&mut self, game: Game) {
+        debug_assert!(self.play.replaying);
+        self.clear_inspection();
+        self.play.game.replace(game);
+        self.play.failed = None;
+        self.play.effects.clear();
+        self.play.cues.clear();
+        self.play.messages.clear();
+        self.play.follow_outcome();
+        self.observer.activity = Default::default();
+        self.frame_owed = false;
+        self.refresh_sight();
+        self.refresh_world();
+    }
+
+    fn refresh_world(&mut self) {
         self.with_live_redraw(|live, inputs, scene| {
             live.resume();
             live.redraw(inputs, scene);
@@ -1496,7 +1576,7 @@ impl Session {
         let lap = || clock.map_or(0.0, |c| c());
         let start = lap();
         let mut tick_ms = 0.0;
-        let was_blocked = glasnost_sim::orders::blocked(&self.play.game.world);
+        let was_blocked = self.order_block_hides_controls();
         let ran = self.play.step_by(|g| {
             let t = lap();
             let r = tick(g);
@@ -1508,7 +1588,7 @@ impl Session {
         }
         // spec: S-0214 r96 claim 35 (e) (the hover mark is cleared in every tick, and only a later lookup that finds the object gives it again)
         self.hover_mark = None;
-        if !was_blocked && glasnost_sim::orders::blocked(&self.play.game.world) {
+        if !was_blocked && self.order_block_hides_controls() {
             self.abandon_at_block();
         }
         if self.network {
@@ -2032,8 +2112,13 @@ impl Session {
     pub fn pan(&mut self, d: (i32, i32)) -> bool {
         let w = &self.play.game.world;
         // spec: S-0201 claim 14 (edge scrolling is suppressed during an order block): our pan follows the edge's rule
-        let allowed =
-            self.ticking() && scroll::edge_enabled(self.focused, w.tick, w.orders_blocked_through);
+        let allowed = if self.play.replaying {
+            // Viewer navigation is independent of simulated orders, even
+            // when paused on the opening or the frozen final frame.
+            self.focused && !self.paused
+        } else {
+            self.ticking() && scroll::edge_enabled(self.focused, w.tick, w.orders_blocked_through)
+        };
         if allowed {
             // spec: S-0101 claim 8 (every request is limited by F5)
             self.scroll(d);
@@ -2325,15 +2410,33 @@ impl Session {
         }
     }
 
+    /// A replay can stay on a blocked tick indefinitely. Only live play
+    /// should hide the pointer or refuse camera and inspection gestures.
+    /// The simulation still checks all recorded orders at their own tick.
+    fn order_block_hides_controls(&self) -> bool {
+        !self.play.replaying && glasnost_sim::orders::blocked(&self.play.game.world)
+    }
+
     /// Whether a view-arrow press or release made now is accepted (S-0213
     /// claim 23, S-0201 claim 14): not while orders are blocked, under
     /// `quirks.blocked_arrow_events`.
     pub fn arrow_event_accepted(&self) -> bool {
         let w = &self.play.game.world;
         scroll::arrow_event_accepted(
-            glasnost_sim::orders::blocked(w),
+            self.order_block_hides_controls(),
             w.rules().quirks.blocked_arrow_events,
         )
+    }
+
+    /// A replay can wait indefinitely between ticks. Keep the camera
+    /// active during a held drag and while edge momentum winds down.
+    pub(super) fn replay_pan_requested(&self, held: [bool; 4]) -> bool {
+        held.contains(&true)
+            || (self.right.is_some_and(|r| r.scrolling) && self.pointer.is_some())
+            || self
+                .edge
+                .shown_direction(self.edge_pointer(true), self.screen, self.scroll_index)
+                .is_some()
     }
 
     /// One unfrozen cycle's scrolling (S-0101 claims 12 to 14): the edge
@@ -2343,7 +2446,11 @@ impl Session {
     pub fn scroll_cycle(&mut self, now_ms: u64, held: [bool; 4], edge: bool) {
         let w = &self.play.game.world;
         // spec: S-0201 claim 14 (edge scrolling is suppressed during an order block; held arrows continue)
-        let edge = scroll::edge_enabled(edge, w.tick, w.orders_blocked_through);
+        let edge = if self.play.replaying {
+            edge
+        } else {
+            scroll::edge_enabled(edge, w.tick, w.orders_blocked_through)
+        };
         self.edge_live = edge;
         let blocked = self.scroll_blocked();
         // spec: S-0101 claims 16 and 17 (each unfrozen cycle of an active right drag samples the pointer once; order blocks suppress drag updates as they do edge updates)
@@ -2786,7 +2893,13 @@ impl Session {
         let model = watch::WatchModel {
             zoom,
             // spec: S-0201 F1 (900 ticks per game minute, at any speed)
-            seconds: key.ticks_run / glasnost_sim::deathmatch::SECOND,
+            seconds: if self.play.replaying {
+                (i64::from(key.ticks_run)
+                    * super::recording::period_ms(&self.play.game.replay().setup)
+                    / 1000) as i32
+            } else {
+                key.ticks_run / glasnost_sim::deathmatch::SECOND
+            },
             profile: key.house.map(|h| self.watch_profile(h, units, marker)),
             houses,
             view_box,
@@ -3003,7 +3116,7 @@ impl Session {
         // spec: S-0214 r96 claim 35 (e) (while a battlefield press, Terms, of either button is held the hover is not looked up again)
         let press = self.held_press().is_some();
         // spec: S-0214 r96 claim 35 (e) (during an order block, S-0201 Terms, the game makes no hover lookup in its drawn frames)
-        let block = glasnost_sim::orders::blocked(&self.play.game.world);
+        let block = self.order_block_hides_controls();
         // spec: S-0201 Terms (*stand-still*: no drawn frame of the game; in a single-player game while the options menu is open, claim 8, or the window lacks the focus, claim 9) and claims 15 and 16 (in a network game no new battlefield frame while the menu is open or the window lacks the focus), so no frame's lookup
         let still = self.paused || !self.focused;
         press || block || still
@@ -3397,7 +3510,7 @@ impl Session {
         if on_map
             && !self.paused
             && matches!(b, Button::Left | Button::Right)
-            && glasnost_sim::orders::blocked(&self.play.game.world)
+            && self.order_block_hides_controls()
         {
             self.press = None;
             self.view_button_held = false;
@@ -3918,6 +4031,7 @@ impl Session {
     /// An options-menu control pressed (a click or the keyboard).
     fn pause_hit(&mut self, hit: PauseHit) -> SessionEvent {
         match hit {
+            PauseHit::Files => SessionEvent::Files,
             PauseHit::Resume => {
                 self.close_options();
                 SessionEvent::None
@@ -4615,6 +4729,9 @@ impl Session {
 
     /// Whether the options menu may open now (S-0201 claim 15).
     pub fn menu_allowed(&self) -> bool {
+        if self.play.replaying {
+            return true;
+        }
         let w = &self.play.game.world;
         // spec: S-0201 claim 15 (in a skirmish and a network game alike the menu does not open from the end of the game on, S-0414 claim 6, and stays refused through the end delay, S-0414 claim 8)
         if victory::ended(w) {
@@ -4630,6 +4747,9 @@ impl Session {
     /// skirmish always, by our engine's rule also while the person watches
     /// on after the defeat.
     pub fn speed_offered(&self) -> bool {
+        if self.play.replaying {
+            return false;
+        }
         // spec: S-0201 claim 17 (in a network game the control is offered as long as the player's own house has not been defeated; in a skirmish watched on after the human player's defeat our engine shows it, and a change takes effect as in claim 8, by the project lead's ruling of 2026-10-24)
         // design: watch mode (lead request 2026-11-02, an extra not in the original): a watch game is a skirmish, so the control is offered
         !self.network
@@ -4824,7 +4944,7 @@ impl Session {
     pub fn update_cursor(&mut self, painter: &mut Painter) {
         self.cursor_shown = None;
         self.cursor_hidden = false;
-        if !self.paused && glasnost_sim::orders::blocked(&self.play.game.world) {
+        if !self.paused && self.order_block_hides_controls() {
             // spec: S-0214 r101 claim 35 (e) (during an order block the game hides the cursor, S-0111 claim 20) and S-0201 Terms (*order block*: the game hides the mouse pointer)
             // spec: S-0214 r101 claim 35 (e) (the cursor becomes the ordinary arrow and is then hidden, and it stays the arrow while hidden: an animated image after the block is a change of kind from the arrow, claim 22, and a kept image is the arrow)
             self.animator
@@ -5018,8 +5138,7 @@ impl Session {
             return;
         }
         // spec: S-0111 claim 20 (Blocked: a hidden cursor or locked input; an order block locks the input and hides the cursor, S-0201 claims 11 and 14): the ticks up to the world's last blocked tick
-        let w = &self.play.game.world;
-        let order_block = w.tick <= w.orders_blocked_through;
+        let order_block = self.order_block_hides_controls();
         let place = self.pointer.map_or(TipPlace::Off, |p| self.tip_place(p));
         let blocked = match place {
             // spec: S-0411 claim 20 (Buttons and blocks: of S-0111 claim 20's blocks only the hidden mouse cursor applies to sidebar tips, so an order block blocks them; a moving battlefield view blocks none, and a held button does not stop a movement over the slots) and claim 22 (the controls: claim 20's blocks here, the hidden cursor and the options menu)

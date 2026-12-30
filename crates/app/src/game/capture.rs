@@ -18,6 +18,7 @@
 
 use std::collections::VecDeque;
 
+use bytes::Bytes;
 use glasnost_ai::game::Game;
 use glasnost_map::CellXY;
 use glasnost_rules::layers::Layers;
@@ -85,15 +86,207 @@ pub fn spacing(speed: u8) -> i32 {
     ((w + k - 1) / k).max(1)
 }
 
-/// One snapshot: the game's save bytes right after a tick.
+// Compress a single frame when taken, never hundreds during export. The
+// block is optional and self-contained, so seeking reads at most one good
+// frame and old readers can just use the journal. Keep tiny frames raw.
+pub(super) fn pack(bytes: &[u8]) -> Option<Bytes> {
+    use flate2::{Compress, Compression, FlushCompress, Status};
+    if bytes.len() < 4096 {
+        return None;
+    }
+    let mut buffer = Vec::with_capacity(bytes.len());
+    buffer.extend_from_slice(&u32::try_from(bytes.len()).ok()?.to_le_bytes());
+    let mut encoder = Compress::new(Compression::fast(), true);
+    let status = encoder
+        .compress_vec(bytes, &mut buffer, FlushCompress::Finish)
+        .ok()?;
+    // Copy only the compressed range. Keeping the original capacity
+    // would defeat the byte limit on the index.
+    (status == Status::StreamEnd && buffer.len() < bytes.len())
+        .then(|| Bytes::copy_from_slice(&buffer))
+}
+
+/// Expand one bounded frame. No allocation based on an unchecked length,
+/// no partial reads or trailing compressed data.
+pub(super) fn unpack(bytes: &[u8], limit: usize) -> Option<Bytes> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    let (size, payload) = bytes.split_first_chunk::<4>()?;
+    let size = u32::from_le_bytes(*size) as usize;
+    if size == 0 || size > limit {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(size + 1);
+    let mut decoder = Decompress::new(true);
+    let status = decoder
+        .decompress_vec(payload, &mut decoded, FlushDecompress::Finish)
+        .ok()?;
+    (status == Status::StreamEnd
+        && decoded.len() == size
+        && decoder.total_in() == payload.len() as u64)
+        .then(|| decoded.into())
+}
+
+/// A compact seek point. The game's replay holds the shared journal.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     /// Ticks run when it was taken.
     pub ticks_run: i32,
     /// The world's tick number then (the tick the next orders belong to).
     pub tick: i32,
-    /// `Game::save`.
-    pub bytes: Vec<u8>,
+    /// Orders already accepted, including any pending at this boundary.
+    pub orders: usize,
+    /// `Game::checkpoint`, shared by the report ring and replay index.
+    pub bytes: Bytes,
+    /// Periodic frames may store a single zlib stream with a size prefix.
+    pub(super) packed: bool,
+}
+
+impl Snapshot {
+    pub(super) fn take(g: &Game) -> Self {
+        Self {
+            ticks_run: g.replay().ticks,
+            tick: g.world.tick,
+            orders: g.replay().orders.len(),
+            bytes: g.checkpoint().into(),
+            packed: false,
+        }
+    }
+
+    pub(super) fn periodic(g: &Game) -> Self {
+        let mut frame = Self::take(g);
+        if frame.ticks_run > 0
+            && frame.bytes.len() <= Index::BYTES
+            && let Some(data) = pack(&frame.bytes)
+        {
+            frame.packed = true;
+            frame.bytes = data;
+        }
+        frame
+    }
+
+    fn plain(&self) -> Option<Bytes> {
+        if self.packed {
+            unpack(&self.bytes, Index::BYTES)
+        } else {
+            Some(self.bytes.clone())
+        }
+    }
+
+    pub(super) fn restore(&self, like: &Game, replay: &glasnost_sim::save::Replay) -> Option<Game> {
+        let game = like
+            .restore_checkpoint(&self.plain()?, replay, self.orders)
+            .ok()?;
+        (self.ticks_run == game.replay().ticks && self.tick == game.world.tick).then_some(game)
+    }
+}
+
+/// A sparse seek index. The current game and a viewer's tick zero are
+/// separate. Trim the point whose removal opens the smallest gap, keeping
+/// recent history without allowing it to evict the entire early game.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Index {
+    points: Vec<Snapshot>,
+    bytes: usize,
+}
+
+impl Index {
+    pub(super) const BYTES: usize = 32 * 1024 * 1024;
+    pub(super) const COUNT: usize = 128;
+
+    pub(super) fn points(&self) -> &[Snapshot] {
+        &self.points
+    }
+
+    /// An incompatible point is optional. Drop it permanently so later
+    /// jumps and exports use only the remaining, potentially valid points.
+    pub(super) fn discard(&mut self, tick: i32) {
+        if let Ok(i) = self.points.binary_search_by_key(&tick, |p| p.ticks_run) {
+            self.bytes -= self.points.remove(i).bytes.len();
+        }
+    }
+
+    pub(super) fn insert(&mut self, frame: Snapshot) {
+        if frame.ticks_run <= 0 || frame.bytes.len() > Self::BYTES {
+            return;
+        }
+        let i = match self
+            .points
+            .binary_search_by_key(&frame.ticks_run, |p| p.ticks_run)
+        {
+            Ok(i) => {
+                self.bytes -= self.points.remove(i).bytes.len();
+                i
+            }
+            Err(i) => i,
+        };
+        self.bytes += frame.bytes.len();
+        self.points.insert(i, frame);
+        self.trim(Self::BYTES);
+    }
+
+    pub(super) fn trim(&mut self, byte_budget: usize) {
+        while self.bytes > byte_budget || self.points.len() > Self::COUNT {
+            let at = (0..self.points.len() - 1)
+                .min_by_key(|&i| {
+                    let before = if i == 0 {
+                        0
+                    } else {
+                        self.points[i - 1].ticks_run
+                    };
+                    self.points[i + 1].ticks_run - before
+                })
+                .unwrap_or(0);
+            self.bytes -= self.points.remove(at).bytes.len();
+        }
+    }
+}
+
+/// Pause the local seek index across a relay interruption. The reconnect
+/// ticket stays in the normal settings store. Neither this cache nor the
+/// fingerprint is sent to another player or put in settings.
+pub(super) struct Interrupted {
+    index: Index,
+    prefix: [u8; 32],
+}
+
+impl Interrupted {
+    /// Bind the latest local point to its exact journal prefix. A valid
+    /// transfer can still be older, or contain different commands.
+    fn fingerprint(g: &Game, last: &Snapshot) -> Option<[u8; 32]> {
+        let r = g.replay();
+        if last.ticks_run > r.ticks || r.orders.get(last.orders).is_some_and(|o| o.0 < last.tick) {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(postcard::to_allocvec(&(r.version, &r.map, &r.rules_hash, &r.setup)).ok()?);
+        // Keep the temporary buffer small even for hours of commands.
+        for batch in r.orders.get(..last.orders)?.chunks(1024) {
+            hash.update(postcard::to_allocvec(batch).ok()?);
+        }
+        Some(hash.finalize().into())
+    }
+
+    pub(super) fn take(index: &mut Index, g: &Game) -> Option<Self> {
+        let prefix = Self::fingerprint(g, index.points.last()?)?;
+        Some(Self {
+            index: std::mem::take(index),
+            prefix,
+        })
+    }
+
+    pub(super) fn restore(self, index: &mut Index, g: &Game) {
+        if self
+            .index
+            .points
+            .last()
+            .and_then(|last| Self::fingerprint(g, last))
+            == Some(self.prefix)
+        {
+            for frame in self.index.points {
+                index.insert(frame);
+            }
+        }
+    }
 }
 
 /// A battlefield click the person made.
@@ -296,6 +489,7 @@ impl From<BundleV1> for Bundle {
 #[derive(Clone, Debug, Default)]
 pub struct Ring {
     snapshots: VecDeque<Snapshot>,
+    pub(super) index: Index,
     marks: VecDeque<i32>,
     clicks: VecDeque<Click>,
     /// Reports made in this game.
@@ -319,20 +513,36 @@ impl Ring {
         r
     }
 
+    /// A discontinuity ends a path-report window. Preserve only seek
+    /// points whose journal still precedes the replacement.
+    pub(super) fn restart(&mut self, g: &Game, keep_history: bool) {
+        let mut next = Self {
+            index: if keep_history {
+                std::mem::take(&mut self.index)
+            } else {
+                Index::default()
+            },
+            layers: self.layers,
+            speed: g.world.game_speed,
+            ..Self::default()
+        };
+        next.take(g);
+        *self = next;
+    }
+
     /// Refresh the first snapshot when the client finishes choosing the
     /// local strategy. Keep the session's configured speed and rules layers.
     pub(crate) fn refresh_start(&mut self, g: &Game) {
         debug_assert_eq!(glasnost_sim::tick::ticks_run(&g.world), 0);
         self.snapshots.clear();
+        self.index = Index::default();
         self.take(g);
     }
 
     fn take(&mut self, g: &Game) {
-        self.snapshots.push_back(Snapshot {
-            ticks_run: glasnost_sim::tick::ticks_run(&g.world),
-            tick: g.world.tick,
-            bytes: g.save(),
-        });
+        let frame = Snapshot::periodic(g);
+        self.index.insert(frame.clone());
+        self.snapshots.push_back(frame);
     }
 
     /// After a tick ran: a snapshot when one is due at the ring's speed,
@@ -406,7 +616,14 @@ impl Ring {
     pub fn bundle(&self, g: &Game, network: bool, mut look: Look) -> Option<Bundle> {
         let s = self.snapshots.front()?;
         let replay = g.replay();
-        let from = replay.orders.partition_point(|o| o.0 < s.tick);
+        // A reloaded game may already have pending orders at the start
+        // of this report. Reattach the exact prefix only on request.
+        let from = s.orders;
+        let snapshot = if from == 0 {
+            s.plain()?.to_vec()
+        } else {
+            s.restore(g, replay)?.save()
+        };
         look.clicks = self.clicks.iter().copied().collect();
         Some(Bundle {
             build: build_id(),
@@ -417,7 +634,7 @@ impl Ring {
             network,
             snapshot_ticks_run: s.ticks_run,
             snapshot_tick: s.tick,
-            snapshot: s.bytes.clone(),
+            snapshot,
             orders: replay.orders[from..].to_vec(),
             capture_ticks_run: glasnost_sim::tick::ticks_run(&g.world),
             capture_tick: g.world.tick,
@@ -491,6 +708,59 @@ pub fn platform_save() -> Option<super::report::SaveReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_frames_need_a_bounded_exact_length_and_complete_stream() {
+        let bytes = vec![3; 64 * 1024];
+        let packed = pack(&bytes).unwrap();
+        assert!(packed.len() < bytes.len());
+        assert_eq!(unpack(&packed, bytes.len()).unwrap().as_ref(), bytes);
+        assert!(unpack(&packed, bytes.len() - 1).is_none());
+        assert!(unpack(&packed[..packed.len() - 1], bytes.len()).is_none());
+        let mut bad = packed.to_vec();
+        bad.push(0);
+        assert!(unpack(&bad, bytes.len()).is_none());
+        bad.truncate(packed.len());
+        bad[..4].copy_from_slice(&16u32.to_le_bytes());
+        assert!(unpack(&bad, bytes.len()).is_none());
+        bad[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(unpack(&bad, bytes.len()).is_none());
+    }
+
+    #[test]
+    fn seek_history_remains_distributed_and_bounded() {
+        let mut index = Index::default();
+        for ticks_run in 1..=4_000 {
+            index.insert(Snapshot {
+                ticks_run,
+                tick: ticks_run,
+                orders: 0,
+                bytes: Bytes::from_static(&[0]),
+                packed: false,
+            });
+        }
+        assert_eq!(index.points().len(), Index::COUNT);
+        assert!(index.points()[0].tick < 80);
+        assert!(
+            index
+                .points()
+                .windows(2)
+                .all(|p| p[1].tick - p[0].tick < 80)
+        );
+        assert_eq!(index.points().last().unwrap().tick, 4_000);
+        let large: Bytes = vec![0; Index::BYTES / 5].into();
+        for ticks_run in 4_001..=4_100 {
+            index.insert(Snapshot {
+                ticks_run,
+                tick: ticks_run,
+                orders: 0,
+                bytes: large.clone(),
+                packed: false,
+            });
+            assert!(index.bytes <= Index::BYTES);
+        }
+        assert_eq!(index.points().last().unwrap().tick, 4_100);
+    }
 
     fn bundle(layers: Layers) -> Bundle {
         Bundle {

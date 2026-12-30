@@ -101,6 +101,13 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
                 .map_err(|vfs| Box::new(Done::Prepared(*vfs, Err(LOCAL.into()))))?;
             Box::new(move || Job::Prepare(vfs.into_local(), rule_files))
         }
+        Job::Match(vfs, job) => {
+            let mount = match vfs.map(Vfs::into_shared).transpose() {
+                Ok(shared) => shared,
+                Err(_) => return Err(Box::new(Done::Match(job.failed(LOCAL.into())))),
+            };
+            Box::new(move || Job::Match(mount.map(SharedVfs::into_local), job))
+        }
         Job::Import(request) => Box::new(move || Job::Import(request)),
         Job::Mod {
             choice,
@@ -224,6 +231,7 @@ fn result(done: Done) -> ResultOnMain {
             package,
             menu,
         }),
+        Done::Match(reply) => Box::new(move || Done::Match(reply)),
         Done::Imported(reply) => Box::new(move || Done::Imported(reply)),
         Done::Generated(reply) => Box::new(move || Done::Generated(reply)),
         Done::Started(vfs, session, voices) => {
@@ -303,6 +311,7 @@ impl Loader {
                     package: None,
                     menu: Err(why),
                 },
+                Job::Match(_, job) => Done::Match(job.failed(why)),
                 Job::Import(request) => Done::Imported(request.failed(why)),
                 Job::Generate { request, .. } => Done::Generated(request.failed(why)),
                 Job::Start { vfs, .. } => Done::Started(vfs, Box::new(Err(why)), SoundBank::new()),

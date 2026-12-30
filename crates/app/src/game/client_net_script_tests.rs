@@ -203,7 +203,7 @@ fn member(k: usize) -> MemberId {
 fn begins(persons: &[&str], seed: u32) -> Vec<Begin> {
     let (mut room, host) = ready_room(persons);
     let started = room
-        .start(host, seed, glasnost_net::Params::default())
+        .start(host, seed, glasnost_net::Params::default(), 0)
         .expect("the room starts");
     (0..persons.len())
         .map(|k| started.begin_for(member(k)).expect("a person's start"))
@@ -265,7 +265,7 @@ fn ready_room(persons: &[&str]) -> (Room, MemberId) {
         room.join(member(k), &join).expect("the person joins");
     }
     for k in 1..n {
-        room.set_ready(member(k), true, MAP_HASH)
+        room.set_ready(member(k), true, MAP_HASH, 0)
             .expect("the person is ready");
     }
     (room, host)
@@ -748,7 +748,7 @@ fn a_host_without_the_room_s_map_cannot_start_it() {
     a.update(4);
     let (sent, _) = take_sent(&w);
     assert!(
-        !sent.contains(&ToRelay::Start),
+        !sent.iter().any(|m| matches!(m, ToRelay::Start { .. })),
         "no start is asked for: {sent:?}"
     );
 }

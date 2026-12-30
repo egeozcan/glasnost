@@ -207,9 +207,15 @@ pub(crate) fn on_folder_picked(mut f: impl FnMut(Vec<PickedFile>) + 'static) {
 /// Must run in the event that the player used to press Add ZIP or Replace ZIP.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn open_mod_picker(f: impl FnOnce(Option<web_sys::File>) + 'static) {
+    open_file_picker("glasnost-mod", f);
+}
+
+/// Use the hidden input from the host page during the user's click event.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn open_file_picker(id: &str, f: impl FnOnce(Option<web_sys::File>) + 'static) {
     use wasm_bindgen::{JsCast, closure::Closure};
 
-    let Some(input) = picker("glasnost-mod") else {
+    let Some(input) = picker(id) else {
         f(None);
         return;
     };

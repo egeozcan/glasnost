@@ -138,6 +138,16 @@ For the [free pack](docs/free-pack.md), choose **[Raptor](docs/dev/ai-scripts.md
 
 **Interface size** defaults to **Auto**. Menus and the sidebar grow with the window while the battlefield keeps its zoom. The setting shows the percentage in use. You can also pick a fixed size from 100% to 400%. If it gets too large for the window, the game uses the largest size that fits and restores your choice when there's room. **Display scale** adjusts the entire picture for your display's pixel density.
 
+## Saves and replays
+
+Open **Options → Save & replay** during a match. **Save game** writes a `.gsave` you can continue. **Export replay** writes a `.greplay` you can watch, including from the results screen. The browser requests a download. Check that you have the file before leaving.
+
+Both actions offer **Include current mods**. Leave it off for a smaller file that references your ZIPs. Turn it on to share the complete enabled ZIPs, including scripts and unused files. Everyone still needs a compatible base game.
+
+Choose **Saves & replays → Open file** on the main menu (**Files** on small screens). Review the map, players and mods. Use **Locate ZIP** to repair missing files. **Load game** starts paused. **Watch replay** opens either file at the start. Use **Space** to play, drag the timeline to jump and press **H** for shortcuts. Use **More** to navigate bookmarks or export an annotated copy.
+
+For a multiplayer save, choose **Host from save**, invite players and assign the saved armies. You can leave a missing player's army idle. [Resuming a room](docs/multiplayer.md#resume-from-a-save) · [File compatibility and playback controls](docs/match-files.md)
+
 ## Controls
 
 ### Mouse
@@ -249,7 +259,7 @@ When you report a bug, say what you did and what you expected. Also give the **b
 
 - Skirmish against our computer opponent, or several of them, on the multiplayer maps of your install. All three sides are playable, with their units, buildings and superweapons. This includes air and naval units, garrisons, engineers and spies, tech buildings, crates, mind control and the rest of the Yuri side's specials.
 - Network games with friends and computer players, chat, and reconnecting after a drop.
-- Watching an all-computer game.
+- Watching an all-computer game, making manual saves, resuming saved rooms and watching exported replays.
 - Settings and accessibility options: captions, colour-blind colours, keyboard-only menus and sidebar.
 - Sound, announcements and music, in the browser and on the desktop.
 - The right size on high-resolution (2x) screens: the game is drawn at your display's scale and stays sharp, so a HiDPI laptop or a browser on a 2x screen shows the same area as an ordinary screen (**Display scale** in the settings: Auto, 1x, 2x or 3x).
@@ -257,10 +267,9 @@ When you report a bug, say what you did and what you expected. Also give the **b
 **Not yet:**
 
 - The campaign is not playable.
-- You cannot save and load a game, and there is no replay viewer.
 - Windows and macOS desktop builds are untested.
 - The browser asks for your game folder on every visit.
-- Zoom is available while watching a local all-computer game.
+- Zoom is limited to Watch mode and replays.
 - Big late-game battles can stutter, especially in the browser.
 - Some things look or play differently from the original. The sidebar has our own layout, and some fights don't yet end the way they do in the original. We are still working on these.
 - On the desktop, the window does not respond for a few seconds while a map loads.

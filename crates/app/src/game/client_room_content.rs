@@ -20,6 +20,7 @@ use super::{Client, Intent, Job, Net};
 use crate::game::client::{Import, ModChoice, packages::ReadResult};
 use crate::game::install::{self, Install, LocalMap};
 use crate::game::mod_package::{self, ModSet};
+use crate::game::recording::{Inputs, MatchFile, SavedRoom};
 use crate::game::session::MapSource;
 
 const CHANGED: &str = "The shared mod or map changed. Join again.";
@@ -32,19 +33,31 @@ fn descriptions(set: Option<&ModSet>) -> impl Iterator<Item = ModInfo> {
 
 /// Immutable files approved for one room. No references to the local game folder.
 pub(in crate::game::client) struct Shared {
-    pub(super) offer: Offer,
+    pub(in crate::game::client) offer: Offer,
+    pub(super) saved: Option<Arc<SavedRoom>>,
     pub(super) package: Option<Arc<ModSet>>,
     generated: Option<Arc<LocalMap>>,
     maps: Vec<MapChoice>,
 }
 
 impl Shared {
+    pub(in crate::game::client) async fn host(
+        file: MatchFile,
+        inputs: Inputs,
+        work: &mut mod_package::Work,
+    ) -> Result<Arc<Self>, String> {
+        let (offer, saved) = SavedRoom::host(file, work).await?;
+        Self::new(offer, inputs.package, inputs.layout, Some(saved))
+    }
+
     fn new(
         offer: Offer,
         package: Option<Arc<ModSet>>,
         generated: Option<Arc<LocalMap>>,
+        saved: Option<Arc<SavedRoom>>,
     ) -> Result<Arc<Self>, String> {
-        if descriptions(package.as_deref()).ne(offer.mods.iter().cloned())
+        if saved.is_some() != offer.resume.is_some()
+            || descriptions(package.as_deref()).ne(offer.mods.iter().cloned())
             || generated.as_ref().map(|m| m.bytes.len()) != offer.layout.map(|m| m.len as usize)
         {
             return Err("The received mod does not match its description.".into());
@@ -69,6 +82,7 @@ impl Shared {
             offer,
             package,
             generated,
+            saved,
             maps,
         }))
     }
@@ -101,7 +115,8 @@ impl Shared {
             .iter()
             .flat_map(|p| &p.packages)
             .map(|p| &p.archive[..])
-            .chain(self.generated.iter().map(|m| &m.bytes[..]));
+            .chain(self.generated.iter().map(|m| &m.bytes[..]))
+            .chain(self.saved.iter().map(|s| &s.bytes[..]));
         let mut base = 0;
         for data in files {
             let from = start.saturating_sub(base).min(data.len());
@@ -168,6 +183,7 @@ enum Phase {
         code: String,
         offer: Offer,
         layout: Option<Arc<LocalMap>>,
+        saved: Option<Arc<SavedRoom>>,
         ticket: Arc<()>,
     },
     Refreshing {
@@ -186,18 +202,31 @@ struct Window {
     end: u32,
 }
 
-struct Rules {
-    setup: SetupRules,
+pub(in crate::game::client) struct Rules {
+    pub(super) setup: SetupRules,
     blind: SetupRules,
     names: SoundNames,
-    hash: String,
+    pub(super) hash: String,
+}
+
+impl Rules {
+    pub(in crate::game::client) fn new(i: Install) -> Arc<Self> {
+        let mut blind = i.setup.clone();
+        blind.colours = install::colour_blind_swatches();
+        Arc::new(Self {
+            setup: i.setup,
+            blind,
+            names: i.names,
+            hash: i.rules_hash,
+        })
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Sharing {
     phase: Phase,
     pub(super) active: Option<Arc<Shared>>,
-    rules: Option<Box<Rules>>,
+    pub(super) rules: Option<Arc<Rules>>,
     windows: VecDeque<Window>,
     last_window: Option<u64>,
 }
@@ -420,17 +449,76 @@ impl Client {
         };
     }
 
+    pub(in crate::game::client) fn resumed_game(
+        &self,
+    ) -> Option<&glasnost_net::lobby::content::Resume> {
+        self.net
+            .as_ref()?
+            .sharing
+            .active
+            .as_ref()?
+            .offer
+            .resume
+            .as_deref()
+    }
+
+    pub(in crate::game::client) fn room_has_programs(&self) -> bool {
+        self.net
+            .as_ref()
+            .and_then(|n| n.sharing.package())
+            .is_some_and(|p| p.ai.is_some() || !p.scripts.is_empty())
+    }
+
+    pub(in crate::game::client) fn room_files(
+        &self,
+        hash: &str,
+    ) -> (Option<Arc<ModSet>>, Option<Arc<LocalMap>>) {
+        let shared = self.net.as_ref().and_then(|n| n.sharing.active.as_ref());
+        let package = if let Some(shared) = shared
+            && shared.saved.is_some()
+        {
+            shared.package.clone()
+        } else {
+            shared
+                .and_then(|s| s.package.clone())
+                .or_else(|| self.package.clone())
+        };
+        let layout = shared
+            .and_then(|s| s.generated.clone())
+            .filter(|m| m.hash == hash);
+        (package, layout)
+    }
+
     /// The accepted list replaces local mod inputs for this match only.
     /// A shared layout on its own keeps the usual local rules and graphics.
     pub(in crate::game::client) fn match_package(&self) -> Option<&ModSet> {
+        if let Some(inputs) = &self.files.active {
+            return inputs.package.as_deref();
+        }
+        if self.resumed_game().is_some() {
+            return self.net.as_ref()?.sharing.package();
+        }
         self.net
             .as_ref()
             .and_then(|n| n.sharing.package())
             .or_else(|| self.active_mod())
     }
 
-    pub(in crate::game::client) fn match_rules(&self) -> &crate::game::RuleFiles {
-        self.match_package().map_or(&self.rule_files, |m| &m.rules)
+    pub(in crate::game::client) fn match_rules(&self) -> crate::game::RuleFiles {
+        if let Some(p) = self.match_package() {
+            return p.rules.clone();
+        }
+        if self.files.active.as_ref().is_some_and(|i| !i.loose_rules)
+            || self
+                .net
+                .as_ref()
+                .and_then(|n| n.sharing.active.as_ref())
+                .and_then(|s| s.saved.as_ref())
+                .is_some_and(|s| !s.file.core.loose_rules)
+        {
+            return Default::default();
+        }
+        self.rule_files.clone()
     }
 
     pub(in crate::game::client) fn reset_net_controls(&mut self) {
@@ -442,7 +530,8 @@ impl Client {
     }
 
     pub(super) fn host_choice(&mut self, intent: Intent) {
-        if self.package.is_none() && self.generation.selected.is_none() {
+        if self.files.host.is_none() && self.package.is_none() && self.generation.selected.is_none()
+        {
             return self.net_open(intent);
         }
         self.reset_net_controls();
@@ -450,6 +539,9 @@ impl Client {
     }
 
     fn share_selection(&self, with_layout: bool) -> Result<Arc<Shared>, String> {
+        if let Some(host) = &self.files.host {
+            return Ok(host.shared.clone());
+        }
         let (generated, layout) = if with_layout {
             let preview = self
                 .generation
@@ -462,7 +554,7 @@ impl Client {
         };
         let mods = descriptions(self.active_mod()).collect();
         let offer = Offer::new(mods, layout).ok_or("Cannot share these mods or map.")?;
-        Shared::new(offer, self.package.clone(), generated)
+        Shared::new(offer, self.package.clone(), generated, None)
     }
 
     pub(super) fn sharing_action(&mut self, hit: NetHit) {
@@ -473,7 +565,7 @@ impl Client {
                     Ok(s) => self.open_room(intent, Some(s)),
                     Err(why) => self.net_status = (mod_package::diagnostic(&why), true),
                 },
-                NetHit::Private => self.net_open(intent),
+                NetHit::Private if self.files.host.is_none() => self.net_open(intent),
                 _ => {}
             }
             return;
@@ -558,6 +650,7 @@ impl Client {
                                 info.code,
                                 offer,
                                 s.generated.clone(),
+                                s.saved.clone(),
                                 choice,
                             );
                         }
@@ -648,6 +741,7 @@ impl Client {
             code: d.code,
             offer: d.offer.clone(),
             layout: None,
+            saved: None,
             ticket: ticket.clone(),
         };
         let request = Import::room(d.offer, d.bytes, Arc::downgrade(&n.lifetime), ticket);
@@ -675,9 +769,9 @@ impl Client {
             return;
         }
         let (code, offer) = (code.clone(), offer.clone());
-        let next = result.and_then(|(library, layout)| {
-            let choice = library.resolve()?.map(ModChoice::Apply);
-            self.prepare_content(code, offer, layout, choice)
+        let next = result.and_then(|files| {
+            let choice = files.library.resolve()?.map(ModChoice::Apply);
+            self.prepare_content(code, offer, files.layout, files.saved, choice)
         });
         if let Err(why) = next {
             self.shared_files_error(why);
@@ -689,11 +783,25 @@ impl Client {
         code: String,
         offer: Offer,
         layout: Option<Arc<LocalMap>>,
+        saved: Option<Arc<SavedRoom>>,
         choice: Option<ModChoice>,
     ) -> Result<(), String> {
         let n = self.net.as_mut().ok_or(INTERRUPTED)?;
+        // A base-only save must not accidentally pick up unrelated menu
+        // mods. A private game with standalone rules needs those locally.
+        let choice = choice.or_else(|| {
+            saved
+                .as_ref()
+                .filter(|s| !s.file.core.loose_rules)
+                .map(|_| ModChoice::Remove)
+        });
         let Some(choice) = choice else {
-            self.refresh_content(code, Shared::new(offer, None, layout)?);
+            if saved.is_some() && (self.package.is_some() || self.rule_files.is_empty()) {
+                return Err(
+                    "Restore the original --rules files before joining this saved game.".into(),
+                );
+            }
+            self.refresh_content(code, Shared::new(offer, None, layout, saved)?);
             return Ok(());
         };
         let vfs = self.vfs.clone().ok_or("The install is busy.")?;
@@ -703,6 +811,7 @@ impl Client {
             code,
             offer,
             layout,
+            saved,
             ticket: ticket.clone(),
         };
         self.begin_job(Job::Mod {
@@ -741,12 +850,13 @@ impl Client {
             code,
             offer,
             layout,
+            saved,
             ..
         } = std::mem::take(&mut n.sharing.phase)
         else {
             unreachable!()
         };
-        let shared = match Shared::new(offer, package, layout) {
+        let shared = match Shared::new(offer, package, layout, saved) {
             Ok(s) => s,
             Err(why) => {
                 // A failed ZIP parse returned no package. Keep its diagnostic.
@@ -767,14 +877,7 @@ impl Client {
             }
             Err(why) => return self.shared_files_error(why),
         };
-        let mut blind = i.setup.clone();
-        blind.colours = install::colour_blind_swatches();
-        n.sharing.rules = Some(Box::new(Rules {
-            setup: i.setup,
-            blind,
-            names: i.names,
-            hash: i.rules_hash,
-        }));
+        n.sharing.rules = Some(Rules::new(*i));
         self.refresh_content(code, shared);
     }
 
@@ -792,9 +895,14 @@ impl Client {
         if s.map_id != b.map.hash || Some(shared.offer.id) != b.content {
             return Err(CHANGED.into());
         }
-        b.check_setup(&s.play.game.replay().setup)
+        b.check_saved_setup(&s.play.game.replay().setup, shared.saved.is_some())
             .map_err(|field| format!("The loaded game's {field} differs from the room."))?;
-        if let Some(p) = &shared.package
+        if shared
+            .offer
+            .resume
+            .as_ref()
+            .is_none_or(|r| r.shared_scripts)
+            && let Some(p) = &shared.package
             && (p.ai.is_some() || !p.scripts.is_empty())
         {
             s.play
@@ -802,6 +910,14 @@ impl Client {
                 .install_room_scripts(p.ai.as_ref(), &p.scripts)
                 .map_err(|e| format!("Cannot start the shared scripts. {e:?}"))?;
             s.play.capture.refresh_start(&s.play.game);
+        }
+        if let Some(saved) = &shared.saved {
+            let file = &saved.file;
+            file.core.check_start(&s.play.game)?;
+            let game = file.restore(&s.play.game).ok_or(
+                "Cannot verify the original saved state. Check the game folder, rules and build.",
+            )?;
+            s.restore_match(game, file.index.clone(), &file.core.view, file.core.speed);
         }
         Ok(())
     }
@@ -831,19 +947,40 @@ impl Client {
     }
 
     pub(super) fn content_dialog(&self) -> Option<Dialog> {
-        let (mods, layout, stage) = if self.share_host.is_some() {
+        let (mods, layout, stage, saved) = if self.share_host.is_some() && self.files.host.is_some()
+        {
+            let offer = &self.files.host.as_ref()?.shared.offer;
+            (
+                offer.mods.clone(),
+                offer.layout.map_or(0, |m| m.len),
+                Stage::Host,
+                offer.resume.as_deref(),
+            )
+        } else if self.share_host.is_some() {
             let mods = descriptions(self.active_mod()).collect();
             let layout = self
                 .generation
                 .selected
                 .as_ref()
                 .map_or(0, |p| p.map.bytes.len() as u32);
-            (mods, layout, Stage::Host)
+            (mods, layout, Stage::Host, None)
         } else {
             let (offer, stage) = self.room_offer()?;
-            (offer.mods.clone(), offer.layout.map_or(0, |m| m.len), stage)
+            (
+                offer.mods.clone(),
+                offer.layout.map_or(0, |m| m.len),
+                stage,
+                offer.resume.as_deref(),
+            )
         };
         Some(Dialog {
+            saved: saved.map(|s| glasnost_ui::netmenu::share::SavedGame {
+                map: s.map.label.clone(),
+                tick: s.tick,
+                bytes: s.file.len,
+                local_rules: s.local_rules,
+                scripts: s.shared_scripts,
+            }),
             mods: mods
                 .into_iter()
                 .map(|m| ShareMod {

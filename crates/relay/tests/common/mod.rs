@@ -248,6 +248,7 @@ pub fn join(code: &str, name: &str, build: &str, map_hash: &str) -> ToRelay {
 /// Ready for map `hash`.
 pub fn ready(hash: &str) -> ToRelay {
     ToRelay::Ready {
+        seat_revision: 0,
         ready: true,
         map_hash: hash.into(),
     }

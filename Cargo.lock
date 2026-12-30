@@ -1636,6 +1636,7 @@ dependencies = [
  "bytes",
  "egui",
  "egui-wgpu",
+ "flate2",
  "glam",
  "glasnost-ai",
  "glasnost-audio",

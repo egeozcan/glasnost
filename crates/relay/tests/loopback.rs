@@ -73,7 +73,7 @@ async fn game(addr: std::net::SocketAddr, persons: usize) -> Vec<Client> {
             break;
         }
     }
-    all[0].lobby(&ToRelay::Start);
+    all[0].lobby(&ToRelay::Start { seat_revision: 0 });
     let mut by_slot: Vec<Option<Client>> = (0..persons).map(|_| None).collect();
     for mut c in all {
         let you = loop {
@@ -139,7 +139,7 @@ async fn create_peek_join_leave_and_start_over_sockets() {
     b.lobby(&ready("m4"));
     let _ = b.next_lobby().await;
     let _ = host.next_lobby().await;
-    host.lobby(&ToRelay::Start);
+    host.lobby(&ToRelay::Start { seat_revision: 0 });
     let (FromRelay::Begin(hb), FromRelay::Begin(bb)) =
         (host.next_lobby().await, b.next_lobby().await)
     else {

@@ -20,6 +20,7 @@ pub mod menu;
 pub mod modes;
 pub mod mods;
 pub mod netmenu;
+pub mod records;
 pub mod settings;
 pub mod setup;
 pub mod shell;

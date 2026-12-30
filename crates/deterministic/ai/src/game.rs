@@ -738,8 +738,29 @@ impl Game {
         self.save_from(&save::save(&self.world))
     }
 
+    /// A replay seek point. The caller retains the journal once, separately,
+    /// and records its exact length here (possibly mid-tick). The bytes have
+    /// the ordinary save layout with an empty order list. Never distribute
+    /// one as a standalone save.
+    pub fn checkpoint(&self) -> Vec<u8> {
+        let r = &self.replay;
+        let header = Replay {
+            version: r.version,
+            rules_hash: r.rules_hash.clone(),
+            map: r.map.clone(),
+            setup: r.setup.clone(),
+            orders: Vec::new(),
+            ticks: r.ticks,
+        };
+        self.save_with(&save::save(&self.world), &header)
+    }
+
     /// The saved game around the world's saved bytes.
     fn save_from(&self, world: &[u8]) -> Vec<u8> {
+        self.save_with(world, &self.replay)
+    }
+
+    fn save_with(&self, world: &[u8], replay: &Replay) -> Vec<u8> {
         // The world's bytes and room for the rest, so the output grows
         // rarely (#131).
         let room = world.len() + SAVE_ROOM;
@@ -748,7 +769,7 @@ impl Game {
                 version: self.format_version(),
                 world: Bytes(world),
                 seats: &self.seats,
-                replay: &self.replay,
+                replay,
             },
             Vec::with_capacity(room),
         )
@@ -803,6 +824,57 @@ impl Game {
         catalogue: Arc<TileCatalogue>,
     ) -> Result<Self, SaveError> {
         self.check_regular(true)?;
+        self.restore_matching(bytes, catalogue, true)
+    }
+
+    /// Load a snapshot with the map, rules, programs and seats already
+    /// bound to this game. Neither a save nor a seek point selects code.
+    pub fn restore_snapshot(&self, bytes: &[u8]) -> Result<Self, SaveError> {
+        let catalogue = self
+            .world
+            .catalogue
+            .clone()
+            .ok_or_else(|| SaveError::Format("missing map catalogue".into()))?;
+        if self.replay.setup.skirmish.network {
+            self.restore_room(bytes, catalogue)
+        } else {
+            self.restore_matching(bytes, catalogue, false)
+        }
+    }
+
+    /// Attach exactly the recorded prefix to a compact checkpoint. Orders
+    /// accepted before a save can already be pending on the restored tick.
+    pub fn restore_checkpoint(
+        &self,
+        bytes: &[u8],
+        journal: &Replay,
+        count: usize,
+    ) -> Result<Self, SaveError> {
+        let mut game = self.restore_snapshot(bytes)?;
+        let r = &mut game.replay;
+        let t = r.ticks;
+        if !r.orders.is_empty()
+            || r.setup != journal.setup
+            || r.map != journal.map
+            || r.rules_hash != journal.rules_hash
+            || t != tick::ticks_run(&game.world)
+            || t > journal.ticks
+            || count > journal.orders.len()
+            || count > 0 && journal.orders[count - 1].0 > t
+            || journal.orders.get(count).is_some_and(|o| o.0 < t)
+        {
+            return Err(SaveError::Format("checkpoint and journal differ".into()));
+        }
+        r.orders.extend_from_slice(&journal.orders[..count]);
+        Ok(game)
+    }
+
+    fn restore_matching(
+        &self,
+        bytes: &[u8],
+        catalogue: Arc<TileCatalogue>,
+        network: bool,
+    ) -> Result<Self, SaveError> {
         let program = self.seats.iter().find_map(|seat| match seat.script() {
             ScriptState::Lua(lua) => Some(lua.program()),
             _ => None,
@@ -814,10 +886,12 @@ impl Game {
             catalogue,
             program,
             scripts,
-            true,
+            network,
         )?;
         let roster = |seat: &Seat| (seat.house(), seat.choice());
-        if game.replay.setup != self.replay.setup
+        if game.replay.version != self.replay.version
+            || game.replay.ticks != tick::ticks_run(&game.world)
+            || game.replay.setup != self.replay.setup
             || game.replay.map != self.replay.map
             || game.replay.rules_hash != self.replay.rules_hash
             || game
@@ -1087,6 +1161,44 @@ mod tests {
                 assert_eq!(bytes.capacity(), reserved);
             }
         }
+    }
+
+    #[test]
+    fn seek_points_share_one_journal_including_orders_on_the_saved_tick() {
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "synthetic",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .unwrap();
+        let initial_size = g.checkpoint().len();
+        // nocite: synthetic, long journal with no world growth
+        for _ in 0..50_000 {
+            g.replay.record(g.world.tick, HouseId(0), Order::Cheer);
+        }
+        assert_eq!(g.checkpoint().len(), initial_size);
+        assert!(g.save().len() > initial_size + g.replay.orders.len());
+        g.replay.orders.clear();
+        // spec: S-0213 claim 1 (no orders during the opening block)
+        while orders::blocked(&g.world) {
+            g.step();
+        }
+        assert!(g.issue(HouseId(0), Order::Cheer));
+        let frame = g.checkpoint();
+        let full = g.save();
+        let count = g.replay.orders.len();
+        assert!(g.issue(HouseId(1), Order::Cheer));
+        g.step();
+        assert!(g.restore_checkpoint(&frame, &g.replay, usize::MAX).is_err());
+        let mut back = g.restore_checkpoint(&frame, &g.replay, count).unwrap();
+        assert_eq!(back.save(), full);
+        assert!(back.issue(HouseId(1), Order::Cheer));
+        back.step();
+        assert_eq!(g.state_hash(), back.state_hash());
+        assert_eq!(g.replay, back.replay);
+        assert!(g.restore_checkpoint(&g.checkpoint(), &g.replay, 0).is_err());
     }
 
     #[test]

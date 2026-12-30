@@ -104,6 +104,7 @@
             <li><a href="#mods">Mods &amp; Downloads</a></li>
             <li><a href="#deathmatch">Deathmatch Mode</a></li>
             <li><a href="#watch-mode">Watch Mode (Spectator)</a></li>
+            <li><a href="#match-files">Saves &amp; Replays</a></li>
             <li><a href="#controls">Controls &amp; Accessibility</a></li>
           </ul>
         </div>
@@ -433,6 +434,25 @@ cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack</
             <li><strong>Camera tracking:</strong> Enable <strong>Following</strong> to jump automatically wherever the selected AI issues orders. Pan freely at any time; press <kbd>Home</kbd> to snap back to the player’s base.</li>
             <li><strong>Visibility modes:</strong> Switch between <strong>All</strong> (full map), <strong>Player</strong> (that AI’s explored terrain), and <strong>Fog</strong> (dims explored cells outside current sight and hides unseen enemies).</li>
           </ul>
+        </section>
+
+        <section class="doc-section" id="match-files" data-keywords="save load resume replay bookmark viewer rewind seek mods zip multiplayer idle missing gsave greplay">
+          <span class="section-kicker">Play · Match files</span>
+          <h2>Saves &amp; Replays</h2>
+          <p>Open <strong>Options → Save &amp; replay</strong> during play. Choose <strong>Save game</strong> for a <code>.gsave</code> you can continue, or <strong>Export replay</strong> for a <code>.greplay</code>. You can also export the whole match from the results screen. Check your browser’s downloads before leaving.</p>
+          <p>Both actions can <strong>Include current mods</strong>. This shares each enabled ZIP in full, including scripts and unused files. Leave it unchecked to save references. Keep private files out of the ZIPs. A compatible base game is still required.</p>
+          <p>Choose <strong>Saves &amp; replays → Open file</strong> on the main menu. On small screens look for <strong>Files</strong>. Check the map, players, version and mod list. <strong>Locate ZIP</strong> supplies missing mods. <strong>Add mod ZIP</strong> can supply a missing map. For a renamed mod, choose <strong>Place added ZIP</strong> and select the missing position so later overrides still apply. Only allow scripts from sources you trust. Files you allow apply to this match alone.</p>
+          <h3>Watch either file</h3>
+          <p>Choose <strong>Watch replay</strong>. Play starts paused. Drag the timeline to preview a time and release to jump. Use <strong>More</strong> for bookmarks, export and exit. The sidebar offers the same inspection, camera and fog controls as <a href="#watch-mode">Watch mode</a>.</p>
+          <ul>
+            <li><kbd>Space</kbd> plays or pauses. <kbd>S</kbd> and <kbd>F</kbd> change playback speed.</li>
+            <li><kbd>J</kbd> and <kbd>L</kbd> jump ten seconds. <kbd>A</kbd> and <kbd>D</kbd> step one tick. <kbd>Page Up</kbd> and <kbd>Page Down</kbd> jump to the beginning and end.</li>
+            <li><kbd>B</kbd> toggles a bookmark. <kbd>N</kbd> and <kbd>M</kbd> visit the previous and next marks. Export again to keep them.</li>
+            <li><kbd>H</kbd> shows help. <kbd>Esc</kbd> cancels a jump or opens Options.</li>
+          </ul>
+          <h3>Continue a saved game</h3>
+          <p><strong>Load game</strong> opens a local save paused. On an older file, Glasnost may rebuild the game from the recorded orders. A recovered local copy can have unverified AI details. If the state cannot be checked, try the original build or watch the recording.</p>
+          <p>For multiplayer, choose <strong>Host from save</strong>, select browser or relay hosting, then review <strong>Share and host</strong>. Guests receive the saved state, names, orders, map layout and resolved ZIPs. Invite them to claim their armies. Move or swap players, or choose <strong>Set idle</strong> to keep a missing player’s army without new orders. After guests choose <strong>Ready</strong>, press <strong>Resume</strong>. Live peers must use the same build. This works even after the original room closes.</p>
         </section>
 
         <!-- ── 6. Controls & Accessibility ───────────────────────────────────── -->
@@ -781,6 +801,7 @@ cargo run -p glasnost-freepack --example sheets -- target/unit-sounds units</cod
           <ul>
             <li>Full skirmish matches against fair-play AI across land, sea, and air—including garrisons, engineers, tech buildings, crates, superweapons, and psionic units.</li>
             <li>Original Deathmatch mode and full-map AI Spectator / Watch mode with zoom.</li>
+            <li><a href="#match-files">Manual saves, multiplayer resume and replay viewing</a> with optional bundled mods.</li>
             <li>Deterministic multiplayer over <code>glasnost-relay</code> with WebRTC direct links, chat, and mid-game reconnect.</li>
             <li>Stereo sound effects, 48 unit voice banks, 3 announcers, 9 original music tracks, HiDPI Auto scaling, and keyboard-only accessibility.</li>
           </ul>
@@ -788,7 +809,6 @@ cargo run -p glasnost-freepack --example sheets -- target/unit-sounds units</cod
           <h3>Not Yet Implemented</h3>
           <ul>
             <li>Single-player campaign and cinematics.</li>
-            <li>Manual save/load games and a standalone replay viewer.</li>
             <li>Heavy late-game battles can still stutter in browser software/WASM environments.</li>
           </ul>
 

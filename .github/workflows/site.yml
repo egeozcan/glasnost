@@ -85,6 +85,7 @@ jobs:
           export GLASNOST_FREE_PACK="$PWD/target/free-pack"
           export GLASNOST_MOD_ZIP="$PWD/$demos/Signal-Reach.zip"
           cargo test --locked -p glasnost-app --lib -- --ignored --nocapture \
+            client::records::tests::portable_mod_after_restart \
             mod_tests::free_pack::frost_and_ember mod_tests::free_pack::second_wind \
             mod_tests::free_pack::ordered_mods mod_tests::free_pack::signal_reach | tee "$RUNNER_TEMP/mod-native.log"
         shell: bash
@@ -111,7 +112,7 @@ jobs:
           node invites.mjs
           node signaling.mjs
           node browser-rooms.mjs
-          node browser-rooms.mjs --mods
+          node browser-rooms.mjs --mods --resume
           node browser-rooms.mjs --ordered "$RUNNER_TEMP/mod-native.log"
       - name: Play all three shared mods on a relay and join a native host from Chromium
         timeout-minutes: 12
@@ -124,6 +125,7 @@ jobs:
         timeout-minutes: 15
         run: |
           node site.mjs
+          node records.mjs
           node mods.mjs --site --standalone --out out/standalone
           node mods.mjs --site --duel --mod ../dist/site/mods/Frost-and-Ember.zip --native "$RUNNER_TEMP/mod-native.log" --out out/frost
           node mods.mjs --site --gameplay --mod ../dist/site/mods/Second-Wind.zip --native "$RUNNER_TEMP/mod-native.log" --out out/wind

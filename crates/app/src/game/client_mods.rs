@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Weak};
 
+use crate::game::recording::SavedRoom;
 use bytes::Bytes;
 use glasnost_net::lobby::content::Offer;
 
@@ -55,7 +56,12 @@ enum Source {
     Room(Offer, Bytes, Work),
 }
 
-pub(super) type ReadResult = Result<(ModLibrary, Option<Arc<install::LocalMap>>), String>;
+pub(super) struct FilesRead {
+    pub library: ModLibrary,
+    pub layout: Option<Arc<install::LocalMap>>,
+    pub saved: Option<Arc<SavedRoom>>,
+}
+pub(super) type ReadResult = Result<FilesRead, String>;
 
 /// A validated draft or a complete private room selection.
 pub struct Imported {
@@ -113,7 +119,11 @@ impl Import {
                         replaced = Some(i);
                     }
                     draft.reuse(&committed);
-                    (draft, None)
+                    FilesRead {
+                        library: draft,
+                        layout: None,
+                        saved: None,
+                    }
                 })
             }
             Source::Room(offer, bytes, work) => Self::receive(offer, bytes, work).await,
@@ -145,16 +155,28 @@ impl Import {
                 .map_err(|why| format!("ZIP {} / {} / {why}", i + 1, info.name))?;
             at = end;
         }
-        let layout = if offer.layout.is_some() {
+        let layout = if let Some(layout) = offer.layout {
             work.pause().await?;
-            let map = mod_package::shared_layout(bytes[at..].to_vec())
+            let start = at;
+            at += layout.len as usize;
+            let map = mod_package::shared_layout(bytes[start..at].to_vec())
                 .map_err(|why| format!("Generated map: {why}"))?;
             Some(Arc::new(map))
         } else {
             None
         };
         work.check()?;
-        Ok((library, layout))
+        let saved = if offer.resume.is_some() {
+            work.pause().await?;
+            Some(SavedRoom::receive(bytes.slice(at..), &offer, &mut work).await?)
+        } else {
+            None
+        };
+        Ok(FilesRead {
+            library,
+            layout,
+            saved,
+        })
     }
 }
 
@@ -294,7 +316,7 @@ impl Client {
             return;
         };
         match done.result {
-            Ok((draft, _)) => {
+            Ok(FilesRead { library: draft, .. }) => {
                 let row = done.replaced.unwrap_or(draft.entries.len() - 1);
                 editor.draft = draft;
                 self.edited_mods(Some(row));
@@ -309,19 +331,23 @@ impl Client {
         &self,
         session: &mut super::Session,
     ) -> Result<(), glasnost_sim::save::SaveError> {
+        Self::bind_local_scripts(session, self.active_mod(), self.lua_ai.as_ref())
+    }
+
+    pub(super) fn bind_local_scripts(
+        session: &mut super::Session,
+        package: Option<&ModSet>,
+        loose: Option<&glasnost_ai::lua::Program>,
+    ) -> Result<(), glasnost_sim::save::SaveError> {
         let game = &mut session.play.game;
         if game.replay().setup.sandbox || glasnost_sim::deathmatch::active(&game.world) {
             return Ok(());
         }
-        let package = self.active_mod();
-        let ai = package
-            .and_then(|m| m.ai.as_ref())
-            .or(self.lua_ai.as_ref())
-            .filter(|_| {
-                game.seats()
-                    .iter()
-                    .any(|s| s.choice().script == glasnost_ai::lua::ID)
-            });
+        let ai = package.and_then(|m| m.ai.as_ref()).or(loose).filter(|_| {
+            game.seats()
+                .iter()
+                .any(|s| s.choice().script == glasnost_ai::lua::ID)
+        });
         if let Some(program) = ai {
             game.set_lua_program(program)?;
         }

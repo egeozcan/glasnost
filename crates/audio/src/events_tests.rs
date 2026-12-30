@@ -846,9 +846,7 @@ fn bouncing_animation_start_sound_follows_it() {
     assert_eq!(heard(&mut a, 200), ["Whoosh"], "it plays on where it was");
 }
 
-// spec: S-0701 claim 23 (movement: one entry by F5 as an attached sound; grace 3; then finish looping)
-#[test]
-fn movement_sound_episode() {
+fn moving_tank() -> (World, ObjectId, Audio, Rng) {
     let mut w = world();
     let tank = spawn(&mut w, Kind::Vehicle, "CRUSHER", 1, 0, 0);
     let mut a = audio(&w, &["Rumble"]);
@@ -874,6 +872,29 @@ fn movement_sound_episode() {
     a.tick(&w, &[], &mut u);
     assert_eq!(u.taken(), 1);
     assert_eq!(heard(&mut a, 0), ["Rumble"]);
+    (w, tank, a, u)
+}
+
+#[test]
+fn a_replay_jump_stops_loops_and_forgets_the_old_positions() {
+    let (mut w, tank, mut a, mut u) = moving_tank();
+    assert_eq!(a.mixer().alive(), 1);
+    a.started.push("Previous frame".into());
+    a.reset_effects();
+    assert_eq!(a.mixer().alive(), 0);
+    assert!(a.take_started().is_empty());
+    w.obj_mut(tank).unwrap().pos.x += 200;
+    a.tick(&w, &[], &mut u);
+    assert_eq!(a.mixer().alive(), 0, "a seek is not vehicle movement");
+    w.obj_mut(tank).unwrap().pos.x += 10;
+    a.tick(&w, &[], &mut u);
+    assert_eq!(a.mixer().alive(), 1, "new movement is still audible");
+}
+
+// spec: S-0701 claim 23 (movement: one entry by F5 as an attached sound; grace 3; then finish looping)
+#[test]
+fn movement_sound_episode() {
+    let (mut w, tank, mut a, mut u) = moving_tank();
     w.obj_mut(tank).expect("tank").pos.x += 10;
     a.tick(&w, &[], &mut u);
     // Three updates count the grace down; the loop goes on.

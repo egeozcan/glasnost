@@ -1370,18 +1370,22 @@ impl Hub {
                     Err(r) => self.refuse(now_ms, conn, r),
                 }
             }
-            ToRelay::Ready { ready, map_hash } => {
+            ToRelay::Ready {
+                ready,
+                map_hash,
+                seat_revision,
+            } => {
                 let Some(id) = in_room else {
                     return self.refuse(now_ms, conn, Refusal::NotInRoom);
                 };
                 let e = self.rooms.get_mut(&id).expect("the room exists");
-                match e.room.set_ready(conn, ready, &map_hash) {
+                match e.room.set_ready(conn, ready, &map_hash, seat_revision) {
                     Ok(()) => self.broadcast(now_ms, id),
                     Err(r) => self.refuse(now_ms, conn, r),
                 }
             }
             ToRelay::Chat { text } => self.on_chat(now_ms, conn, in_room, &text),
-            ToRelay::Start => {
+            ToRelay::Start { seat_revision } => {
                 let Some(id) = in_room else {
                     return self.refuse(now_ms, conn, Refusal::NotInRoom);
                 };
@@ -1389,10 +1393,13 @@ impl Hub {
                 self.entropy.fill(&mut seed);
                 let mut params = self.limits.params;
                 let e = self.rooms.get_mut(&id).expect("the room exists");
-                let period = net_period_ms(e.room.setup().game_speed()).max(1) as u64;
+                let period = net_period_ms(e.room.starting_speed()).max(1) as u64;
                 params.grace_ticks =
                     (self.limits.grace_ms / period).min(u64::from(u32::MAX)) as u32;
-                match e.room.start(conn, u32::from_le_bytes(seed), params) {
+                match e
+                    .room
+                    .start(conn, u32::from_le_bytes(seed), params, seat_revision)
+                {
                     Ok(started) => self.begin(now_ms, id, started),
                     Err(r) => self.refuse(now_ms, conn, r),
                 }
@@ -1906,13 +1913,18 @@ mod tests {
             conns.push(c);
         }
         let rdy = lobby::wire::encode(&ToRelay::Ready {
+            seat_revision: 0,
             ready: true,
             map_hash: "m4".into(),
         });
         for &c in &conns[1..] {
             h.receive(0, c, &rdy);
         }
-        h.receive(0, host, &lobby::wire::encode(&ToRelay::Start));
+        h.receive(
+            0,
+            host,
+            &lobby::wire::encode(&ToRelay::Start { seat_revision: 0 }),
+        );
         let outs = h.take_out();
         let mut by_slot = vec![0; persons];
         for o in outs {

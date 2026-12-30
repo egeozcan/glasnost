@@ -16,6 +16,14 @@ pub(super) fn files() -> Vec<PickedFile> {
 }
 
 pub(super) fn files_with_rules(extra: &str) -> Vec<PickedFile> {
+    files_with_listings(extra, false)
+}
+
+pub(super) fn files_with_listings(extra: &str, include_solo: bool) -> Vec<PickedFile> {
+    files_with_title(extra, include_solo, "North")
+}
+
+pub(super) fn files_with_title(extra: &str, include_solo: bool, title: &str) -> Vec<PickedFile> {
     use std::fmt::Write as _;
     fn tile(terrain_type: u8) -> Vec<u8> {
         TmpWriter {
@@ -64,9 +72,10 @@ pub(super) fn files_with_rules(extra: &str) -> Vec<PickedFile> {
     }
     use glasnost_convert::map::synth::{MapText, Record, record_bytes};
     let installed = MapText {
-        ini: "[Basic]\nName=North\nNewINIFormat=4\n[Map]\nTheater=TEMPERATE\n\
+        ini: format!(
+            "[Basic]\nName={title}\nNewINIFormat=4\n[Map]\nTheater=TEMPERATE\n\
               Size=0,0,40,40\nLocalSize=2,4,36,32\n[Waypoints]\n0=30030\n1=50050\n"
-            .into(),
+        ),
         terrain: Some(record_bytes(&[Record {
             x: 30,
             y: 30,
@@ -82,6 +91,15 @@ pub(super) fn files_with_rules(extra: &str) -> Vec<PickedFile> {
         (id_hash("rulesmd.ini"), rules.into_bytes()),
         (id_hash("north.map"), installed.text().into_bytes()),
     ];
+    if include_solo {
+        // A map in the original full listing but absent from the lobby.
+        let solo = installed
+            .text()
+            .replace("North", "Solo")
+            .replace("1=50050", "");
+        // MixWriter sorts IDs as signed integers.
+        entries.push((i32::MIN as u32, solo.into_bytes()));
+    }
     for (name, ext) in [("temperatmd.ini", "tem"), ("snowmd.ini", "sno")] {
         entries.push((
             id_hash(name),

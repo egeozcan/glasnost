@@ -32,9 +32,25 @@ pub struct ShareMod {
     pub generators: bool,
 }
 
+/// Public data about a multiplayer game being shared.
+pub struct SavedGame {
+    /// Display name of the recorded map.
+    pub map: String,
+    /// Last completed simulation tick.
+    pub tick: u32,
+    /// Size of the save without mods or generated map.
+    pub bytes: u32,
+    /// The original game depended on matching local overrides.
+    pub local_rules: bool,
+    /// Run the shared scripts as in the original match.
+    pub scripts: bool,
+}
+
 /// Everything disclosed before a transfer. ZIP and generated layout sizes are
 /// separate because a host may choose to leave out the last generated layout.
 pub struct Dialog {
+    /// A verified game from disk, including the public player names and orders.
+    pub saved: Option<SavedGame>,
     /// Only the enabled packages.
     pub mods: Vec<ShareMod>,
     /// Optional accepted map size in bytes.
@@ -47,6 +63,14 @@ impl Dialog {
     fn actions(&self) -> Vec<(NetHit, &'static str)> {
         let mut actions = Vec::new();
         match self.stage {
+            Stage::Host if self.saved.is_some() => {
+                actions.push((
+                    NetHit::Share {
+                        layout: self.layout > 0,
+                    },
+                    "Share and host",
+                ));
+            }
             Stage::Host => {
                 if !self.mods.is_empty() {
                     actions.push((
@@ -108,6 +132,14 @@ impl Dialog {
         let inner = (width - 36).max(1);
         let actions = self.actions();
         let (heading, copy) = match self.stage {
+            Stage::Host if self.saved.is_some() => (
+                "HOST A SAVED GAME",
+                "Guests receive all players' names, orders, the saved state and each listed ZIP in full. Share only files you can distribute. This opens a new room.",
+            ),
+            Stage::Offer if self.saved.is_some() => (
+                "JOIN A SAVED GAME",
+                "Only accept files from a host you trust. Your game checks the save and uses these files for this room only. It can send them to others in the room.",
+            ),
             Stage::Host if !self.mods.is_empty() => (
                 "HOST A MODDED ROOM",
                 "Share only files you can distribute. Guests receive every listed ZIP in full, including extra files. Without sharing, everyone needs matching local rules and only installed maps are available.",
@@ -135,6 +167,23 @@ impl Dialog {
         let mut total = self.layout;
         let mut next = 1;
         if !progress {
+            if let Some(s) = &self.saved {
+                details.push((format!("{}   /   Tick {}", s.map, s.tick), colour::TEXT));
+                details.push((format!("Save   {}", file_size(s.bytes)), colour::ACCENT));
+                total += s.bytes;
+                if s.local_rules {
+                    details.push((
+                        "Also needs matching local --rules files.".into(),
+                        colour::ACCENT,
+                    ));
+                }
+                if !s.scripts && self.mods.iter().any(|m| m.ai || m.gameplay != 0) {
+                    details.push((
+                        "Package AI and gameplay scripts stay off in this match.".into(),
+                        colour::ACCENT,
+                    ));
+                }
+            }
             for (i, m) in self.mods.iter().enumerate() {
                 let name = if self.mods.len() > 1 {
                     format!("{}. {}", i + 1, m.name)
@@ -173,10 +222,13 @@ impl Dialog {
             if self.mods.is_empty() {
                 details.push(("No Lua scripts".into(), colour::ACCENT));
             }
-            if self.mods.len() > 1 || self.layout != 0 && !self.mods.is_empty() {
+            if self.mods.len() > 1
+                || self.layout != 0 && !self.mods.is_empty()
+                || self.saved.is_some()
+            {
                 details.push((format!("Total  {}", file_size(total)), colour::TEXT));
             }
-            if next > 1 {
+            if next > 1 && self.saved.as_ref().is_none_or(|s| s.scripts) {
                 details.push(("Gameplay Lua affects all sides.".to_owned(), colour::ACCENT));
             }
         }
@@ -296,6 +348,7 @@ mod tests {
             "Signal Reach Multiplayer Pack v3",
         ] {
             let dialog = Dialog {
+                saved: None,
                 mods: vec![ShareMod {
                     name: name.into(),
                     zip: 1024,
@@ -322,6 +375,7 @@ mod tests {
             left: 12,
         };
         let mut d = Dialog {
+            saved: None,
             mods: vec![ShareMod {
                 name: "W".repeat(32),
                 zip: 64 * 1024 * 1024,

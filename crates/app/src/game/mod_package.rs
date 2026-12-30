@@ -116,6 +116,8 @@ pub(super) struct Design {
 pub(crate) struct Content<'a> {
     pub rules: &'a RuleFiles,
     pub art: Option<&'a PackageArt>,
+    /// A separately opened file need not use the installed menu's rules.
+    pub bind_base_sounds: bool,
 }
 
 /// A checked, immutable snapshot. No VM, handles or host file names.
@@ -295,6 +297,21 @@ impl Work {
         Ok(())
     }
 
+    /// Match attachments and loose ZIPs use the same chunked checksum
+    /// and cancellation budget. Large embedded archives must not block
+    /// the browser while it is showing the file dialog.
+    pub(super) async fn file_info(&mut self, bytes: &[u8]) -> Result<FileInfo, String> {
+        let mut hash = Sha256::new();
+        for chunk in bytes.chunks(512 * 1024) {
+            hash.update(chunk);
+            self.checkpoint(chunk.len()).await?;
+        }
+        Ok(FileInfo {
+            len: bytes.len() as u32,
+            digest: hash.finalize().into(),
+        })
+    }
+
     /// Return whether this call reached a yield point.
     async fn checkpoint(&mut self, bytes: usize) -> Result<bool, String> {
         self.processed += bytes;
@@ -414,15 +431,7 @@ impl ModPackage {
         let file = if let Some(info) = verified {
             info.zip
         } else {
-            let mut hash = Sha256::new();
-            for chunk in bytes.chunks(512 * 1024) {
-                hash.update(chunk);
-                work.checkpoint(chunk.len()).await?;
-            }
-            FileInfo {
-                len: bytes.len() as u32,
-                digest: hash.finalize().into(),
-            }
+            work.file_info(&bytes).await?
         };
         let (files, usage) = Files::read(&bytes, prior.zip, work)
             .await

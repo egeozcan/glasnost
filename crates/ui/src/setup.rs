@@ -9,6 +9,8 @@
 //! for a room, so the model serializes; there a [`SlotKind::Human`] row is a
 //! person's row, taken by one member of the room or open.
 
+pub mod resume;
+
 use glasnost_ai::scripts::{self, REGISTRY};
 use glasnost_rules::layers::{Layers, PLAY_FIXES_NAME};
 use glasnost_sim::econ::setup::{self, HouseValues, LobbyChoice, Player, Settings};
@@ -2152,6 +2154,12 @@ type Cell = (i32, i32, String, fn(usize, i32) -> SetupHit);
 /// A target of the setup screen; the `i32` is the step (−1 or +1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupHit {
+    /// Select a member to move in a saved room, or cancel the selection.
+    Assign(usize),
+    /// Change which player operates an army in a saved room.
+    Seat(usize, usize),
+    /// Explicitly allow a vacant army to stay idle, or wait for it again.
+    Idle(usize, bool),
     /// Open the browser host's invitation dialog.
     Invite,
     /// The map choice.
@@ -2760,6 +2768,122 @@ mod tests {
         }
         // A closed slot offers no country.
         assert!(t.rect_of(&SetupHit::Country(3, 1)).is_none());
+    }
+
+    #[test]
+    fn saved_seats_keep_the_tick_team_and_both_names_on_small_screens() {
+        let r = rules();
+        let mut s = Setup::new(&r);
+        s.slots[0].team = Some(1);
+        let mut f = RoomFrame {
+            host: true,
+            host_row: Some(0),
+            mine: Some(0),
+            go: "Resume".into(),
+            ..Default::default()
+        };
+        let current = "M".repeat(24);
+        let old = "W".repeat(24);
+        let map = "Very long map title ".repeat(10);
+        f.names[0] = Some(current.clone());
+        let seats = resume::SavedSeats {
+            room: &f,
+            setup: &s,
+            rules: &r,
+            map: &map,
+            tick: 1234567,
+            original: [Some(&old); MAX_SLOTS],
+            idle: [false; MAX_SLOTS],
+            selected: None,
+        };
+        for width in [320, 490, 1024] {
+            let (screen, ..) = seats.view((width, 460), SafeArea::default(), None, 0);
+            let text = screen.texts().join(" ");
+            for detail in [
+                "Very long",
+                "Tick 1234567",
+                "Army 1",
+                "Team 1",
+                "Host",
+                &current,
+                &old,
+            ] {
+                assert!(text.contains(detail), "lost {detail} at {width} in {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn saved_seats_stay_reachable_by_keyboard_and_touch_above_the_footer() {
+        let r = rules();
+        let mut s = Setup::new(&r);
+        for slot in &mut s.slots {
+            slot.kind = SlotKind::Human;
+        }
+        s.slots[2].kind = SlotKind::Ai;
+        let mut f = RoomFrame {
+            host: true,
+            host_row: Some(0),
+            mine: Some(0),
+            invite: true,
+            go: "Resume".into(),
+            note: Some((
+                "Invite more players or set each open seat idle.".into(),
+                false,
+            )),
+            chat: Some(RoomChat::default()),
+            ..Default::default()
+        };
+        f.names[0] = Some("Ann".into());
+        f.names[1] = Some("Bob".into());
+        for size in [(320, 460), (640, 280), (1024, 720)] {
+            let safe = SafeArea {
+                top: 16,
+                bottom: 20,
+                left: 8,
+                right: 8,
+            };
+            let view = |scroll, selected| {
+                resume::SavedSeats {
+                    room: &f,
+                    setup: &s,
+                    rules: &r,
+                    map: "Map",
+                    tick: 630,
+                    original: [Some("Player"); MAX_SLOTS],
+                    idle: [false; MAX_SLOTS],
+                    selected,
+                }
+                .view(size, safe, None, scroll)
+            };
+            let (_, targets, metrics, _) = view(0, None);
+            let mut focus = widget::Focus::new();
+            assert!(!focus.set(&targets, &SetupHit::Start_));
+            assert!(!focus.set(&targets, &SetupHit::Seat(0, 2)));
+            assert!(!focus.set(&targets, &SetupHit::Idle(2, true)));
+            for row in 3..MAX_SLOTS {
+                for action in [SetupHit::Seat(0, row), SetupHit::Idle(row, true)] {
+                    assert!(focus.set(&targets, &action));
+                    assert_eq!(focus.nav(&targets, widget::Nav::Activate), Some(action));
+                    let rect = focus.rect(&targets).unwrap();
+                    let (_, scrolled, _, _) = view(rect.y - metrics.viewport.y, None);
+                    let visible = scrolled.rect_of(&action).unwrap();
+                    assert_eq!(visible.h, rect.h);
+                    assert_eq!(scrolled.hit(visible.centre()), Some(action));
+                }
+            }
+            let (_, end, _, chat) = view(i32::MAX, None);
+            assert!(metrics.viewport.contains(chat.unwrap().centre()));
+            for action in [SetupHit::Back, SetupHit::Invite] {
+                let b = end.rect_of(&action).unwrap();
+                assert!(b.y >= metrics.viewport.bottom() && b.bottom() <= size.1 - safe.bottom);
+                assert_eq!(end.hit(b.centre()), Some(action));
+            }
+            let (_, moving, _, _) = view(0, Some(0));
+            assert!(focus.set(&moving, &SetupHit::Seat(0, 1)));
+            assert!(focus.set(&moving, &SetupHit::Assign(0)));
+            assert!(!focus.set(&moving, &SetupHit::Idle(3, true)));
+        }
     }
 
     /// A network room: each member's targets are what it may change (our

@@ -656,6 +656,7 @@ mod tests {
         let reason = format!("unknown ID {}  v2. Remove an unused mod.", "X".repeat(140));
         m.error = Some(&reason);
         let share = Dialog {
+            saved: None,
             mods: m
                 .items
                 .iter()
@@ -720,6 +721,7 @@ mod tests {
             ];
             let manager = manager(&names);
             let consent = Dialog {
+                saved: None,
                 mods: names
                     .iter()
                     .map(|name| ShareMod {

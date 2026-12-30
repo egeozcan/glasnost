@@ -18,6 +18,8 @@ pub enum MenuHit {
     Settings,
     /// Open the local mod manager.
     Mod,
+    /// Open a saved match or a replay file.
+    Files,
     /// Edit the list, cancel the draft or apply it.
     Manage(crate::mods::Action),
     /// Leave the program.
@@ -53,6 +55,7 @@ impl ModMenu<'_> {
             Self::Hidden => {}
             Self::Load | Self::Active { .. } => buttons.push((MenuHit::Mod, "Mods", true)),
         }
+        buttons.push((MenuHit::Files, "Saves & replays", ready));
         if can_quit {
             buttons.push((MenuHit::Quit, "Quit", true));
         }
@@ -169,7 +172,7 @@ pub fn view_safe(
         if enabled {
             t.push(r, hit);
         }
-        y += 32;
+        y += if h < 520 { 30 } else { 32 };
     }
     // Keep the diagnostic visible even when a long local filename takes
     // up the first line. Four lines fit below Quit at the minimum size.
@@ -230,8 +233,7 @@ fn view_compact(
     let inner = safe.inset_rect(Rect::new(0, 0, w, h));
     let portrait = geom::is_portrait(size) && inner.h >= 450;
     let short = inner.h < 300;
-    // The manager adds a fifth action. Two rows of three keep it and
-    // Quit touch-sized even with the active badge in a landscape inset.
+    // Keep file actions touch-sized alongside the mod badge and Quit.
     let dense = inner.h < 240 && !matches!(package, ModMenu::Hidden);
 
     // On a short portrait screen keep the full-width buttons but use the
@@ -297,12 +299,21 @@ fn view_compact(
     let gap = if short { 4 } else { 10 };
     let cols = if portrait {
         1
+    } else if dense && buttons.len() > 6 {
+        4
     } else if dense {
         3
     } else {
         2
     };
-    let rows = buttons.len().div_ceil(cols) as i32;
+    // Keep Settings on the right, and fit Mods, Files and Quit in the
+    // last row on landscape phones. This keeps all three touch-sized.
+    let split_footer = cols == 2 && buttons.len() == 7 && inner.h < 365;
+    let rows = if split_footer {
+        3
+    } else {
+        buttons.len().div_ceil(cols) as i32
+    };
     let padding = if dense { 2 } else { 6 };
     let status_pad = if dense { 0 } else { 4 };
     let target_h = if dense { 44 } else { 36 };
@@ -326,16 +337,35 @@ fn view_compact(
     // moving the grid only when the badge or extra rows need the space.
     let height = |n: i32| n * (bh + gap) - gap;
     let footer = inner.bottom() - (13 + 2 * status_pad); // One status line.
-    let preferred = (header + footer - height(4_usize.div_ceil(cols) as i32)) / 2;
+    let preferred = (header + footer - height(4_usize.div_ceil(cols.min(3)) as i32)) / 2;
     let gy = preferred.clamp(
         top + padding,
         (status_top - height(rows) - padding).max(top + padding),
     );
     let scale = if bh >= 36 && bw >= 160 { 2 } else { 1 };
     for (i, (hit, label, enabled)) in buttons.into_iter().enumerate() {
-        let col = (i % cols) as i32;
-        let row = (i / cols) as i32;
+        // On very short phones the first three labels need a wider
+        // column. The four short labels share the second row.
+        let (gx, bw, col, row) = if split_footer && i >= 4 {
+            (gx, (grid_w - 2 * gap) / 3, i as i32 - 4, 2)
+        } else if cols == 4 && i < 3 {
+            (gx, (grid_w - 2 * gap) / 3, i as i32, 0)
+        } else if cols == 4 {
+            (gx, bw, i as i32 - 3, 1)
+        } else {
+            (gx, bw, (i % cols) as i32, (i / cols) as i32)
+        };
         let r = Rect::new(gx + col * (bw + gap), gy + row * (bh + gap), bw, bh);
+        let label = if hit == MenuHit::Files && bw < 132 {
+            "Files"
+        } else {
+            label
+        };
+        let scale = if 2 * font::text_width(label) + 10 <= bw {
+            scale
+        } else {
+            1
+        };
         if hit == MenuHit::Skirmish && enabled {
             widget::button_primary(&mut d, r, label, hot(r), true, scale);
         } else {

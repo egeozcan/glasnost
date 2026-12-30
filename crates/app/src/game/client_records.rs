@@ -1,0 +1,916 @@
+//! File dialogs and replay controls share one input layer. On return from
+//! native or browser I/O only the requesting dialog can use the result.
+//! A prepared game replaces the previous session only after verification.
+
+#[path = "client_records/controls.rs"]
+mod controls;
+#[path = "client_records/jobs.rs"]
+mod jobs;
+#[path = "client_records/panel.rs"]
+mod panel;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "client_records/tests.rs"]
+pub(super) mod tests;
+
+use std::sync::{Arc, Weak};
+
+use bytes::Bytes;
+use glasnost_net::lobby::MapChoice;
+use glasnost_ui::{
+    geom::Point,
+    records::Hit,
+    shell::Screen,
+    widget::{Focus, ScrollMetrics, Targets},
+};
+
+use super::{Client, Job, Session};
+use crate::game::{
+    mod_package,
+    recording::{Dependencies, Inputs, Kind, MatchFile, Origin, Playback, Roster, View, map_label},
+    session::SessionEvent,
+};
+use jobs::{Finished, Open, Staged, Task};
+pub use jobs::{MatchJob, MatchResult};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenAs {
+    Load,
+    Watch,
+    Host,
+}
+
+#[derive(Clone)]
+struct Review {
+    file: Arc<MatchFile>,
+    legacy_map: Option<glasnost_vfs::FileRef>,
+    deps: Dependencies,
+}
+
+impl Review {
+    /// An older headless replay may carry just the map fingerprint.
+    /// A locally selected map ZIP can supply a readable title.
+    fn map(&self) -> MapChoice {
+        let map = &self.file.core.map;
+        if map.label == map.hash
+            && let Some(local) = self
+                .deps
+                .extra
+                .iter()
+                .flat_map(|m| m.package.maps.iter())
+                .find(|m| m.hash == map.hash)
+        {
+            return MapChoice {
+                hash: map.hash.clone(),
+                label: map_label(local.entry.label.clone()),
+                starts: local.entry.starts,
+            };
+        }
+        map.clone()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Files,
+    Review,
+    Changes,
+    Position,
+    Replace(OpenAs),
+    SavedFirst(OpenAs),
+    Recovery,
+    Help,
+    Leave,
+    Quit,
+}
+
+pub(in crate::game) enum FileDialog {
+    Open,
+    Zip,
+    Write { name: String, data: Vec<u8> },
+}
+
+pub(in crate::game) struct FileRequest {
+    pub ticket: Weak<()>,
+    pub dialog: FileDialog,
+}
+
+pub(in crate::game) enum Answer {
+    /// A path has been chosen. Keep the ticket live through the transfer.
+    Chosen,
+    Cancelled,
+    Read(Bytes),
+    Written,
+}
+
+#[derive(Clone, Copy)]
+enum Pick {
+    Match,
+    Zip(bool),
+    Write(Kind, i32),
+}
+
+pub(super) struct Hosted {
+    pub shared: Arc<super::net::Shared>,
+    pub rules: Arc<super::net::Rules>,
+}
+
+#[derive(Default)]
+pub(super) struct Files {
+    pub(super) active: Option<Inputs>,
+    pub(super) viewer: Option<Box<Playback>>,
+    pub(super) host: Option<Box<Hosted>>,
+    page: Option<Page>,
+    review: Option<Review>,
+    staged: Option<Box<Staged>>,
+    include: bool,
+    note: String,
+    error: bool,
+    ticket: Option<Arc<()>>,
+    pick: Option<Pick>,
+    chosen: bool,
+    request: Option<FileRequest>,
+    writing: Option<(Kind, i32)>,
+    targets: Targets<Hit>,
+    focus: Focus<Hit>,
+    return_to: Option<(Focus<Hit>, i32)>,
+    metrics: ScrollMetrics,
+    scroll: i32,
+    expanded: bool,
+    preview: Option<i32>,
+    pressed: Option<(Hit, Point)>,
+    finger: Option<u64>,
+    last_pan: Option<i64>,
+}
+
+impl Files {
+    pub(super) fn pan_deadline(&self, s: &Session, held: [bool; 4], now: i64) -> Option<i64> {
+        s.replay_pan_requested(held)
+            .then(|| self.last_pan.map_or(now, |at| at + 16))
+    }
+
+    pub(super) fn modal(&self) -> bool {
+        self.page.is_some()
+    }
+
+    fn set(&mut self, page: Option<Page>) {
+        // A new export, backup or bookmark prompt needs its own consent
+        // to disclose whole archives. Retrying in the same prompt keeps it.
+        if matches!(
+            page,
+            Some(Page::Files | Page::Replace(_) | Page::Leave | Page::Quit)
+        ) {
+            self.include = false;
+        }
+        self.page = page;
+        self.return_to = None;
+        self.note.clear();
+        self.error = false;
+        self.reset_controls();
+    }
+
+    pub(super) fn reset_controls(&mut self) {
+        self.pressed = None;
+        self.finger = None;
+        self.preview = None;
+        self.targets = Targets::default();
+        self.focus = Focus::default();
+        self.scroll = 0;
+        self.metrics = ScrollMetrics::default();
+    }
+
+    fn note(&mut self, message: impl Into<String>) {
+        self.note = message.into();
+        self.error = false;
+        self.scroll = 0;
+    }
+
+    fn fail(&mut self, message: impl Into<String>) {
+        if self.return_to.is_some() {
+            self.restore_controls();
+        }
+        self.note(mod_package::diagnostic(&message.into()));
+        self.error = true;
+        self.staged = None;
+        self.writing = None;
+    }
+
+    pub(super) fn rebuilding(&self) -> bool {
+        self.staged.as_ref().is_some_and(|s| s.rebuild.is_some())
+    }
+
+    pub(super) fn blur(&mut self) {
+        self.reset_controls();
+        if let Some(v) = &mut self.viewer {
+            v.pause();
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        self.ticket.is_some() || self.staged.as_ref().is_some_and(|s| s.rebuild.is_some())
+    }
+
+    fn suspend_controls(&mut self) {
+        // The waiting screen has its own Cancel button. A picker can also
+        // take window focus, so keep the previous keyboard position aside.
+        // A rebuild can continue directly into preparing a room.
+        if self.return_to.is_none() {
+            self.return_to = Some((std::mem::take(&mut self.focus), self.scroll));
+        }
+        self.reset_controls();
+    }
+
+    fn begin(&mut self) -> Weak<()> {
+        self.suspend_controls();
+        self.ticket = Some(Arc::new(()));
+        Arc::downgrade(self.ticket.as_ref().unwrap())
+    }
+
+    fn owns(&self, ticket: &Weak<()>) -> bool {
+        self.ticket
+            .as_ref()
+            .is_some_and(|t| ticket.ptr_eq(&Arc::downgrade(t)))
+    }
+
+    fn consume(&mut self, ticket: &Weak<()>) -> bool {
+        if !self.owns(ticket) {
+            return false;
+        }
+        self.ticket = None;
+        self.restore_controls();
+        true
+    }
+
+    fn restore_controls(&mut self) {
+        self.reset_controls();
+        if let Some((focus, scroll)) = self.return_to.take() {
+            self.focus = focus;
+            self.scroll = scroll;
+        }
+    }
+
+    fn cancelled(&mut self, message: &str) {
+        // Cancellation needs no further action. Errors still scroll to
+        // the diagnostic at the top, with the original action focused.
+        self.note = message.into();
+        self.error = false;
+    }
+
+    fn dialog(&mut self, kind: Pick, dialog: FileDialog) {
+        self.pick = Some(kind);
+        self.chosen = false;
+        let ticket = self.begin();
+        self.request = Some(FileRequest { ticket, dialog });
+    }
+}
+
+impl Client {
+    /// Resolve the exact inputs of a just-started game once. A network
+    /// disconnect or later library edit must not change subsequent exports.
+    pub(super) fn match_inputs(&self, s: &Session) -> Option<Inputs> {
+        let hash = &s.map_id;
+        let begin = self.net.as_ref().and_then(|n| n.begin.as_ref());
+        let (package, mut layout) = self.room_files(hash);
+        let resumed = self.resumed_game();
+        if begin.is_none()
+            && let (Some(i), Some(setup)) = (&self.install, &self.shell.setup)
+            && setup.map == i.maps.len() + package.as_ref().map_or(0, |p| p.maps.len())
+        {
+            // Only the final, generated row carries a portable map. An
+            // identical hash on an installed or mod map is not consent
+            // to include that row's bytes.
+            layout = self
+                .generation
+                .selected
+                .as_ref()
+                .map(|p| p.map.clone())
+                .filter(|m| m.hash == *hash);
+        }
+        let entry = layout
+            .as_ref()
+            .map(|m| &m.entry)
+            .or_else(|| {
+                package
+                    .as_ref()?
+                    .maps
+                    .iter()
+                    .find(|m| m.hash == *hash)
+                    .map(|p| &p.entry)
+            })
+            .or_else(|| {
+                let i = self.install.as_ref()?;
+                let row = i.map_hashes.iter().position(|h| h == hash)?;
+                Some(&i.maps[row].1)
+            });
+        let mut map = begin.map(|b| b.map.clone()).unwrap_or_else(|| MapChoice {
+            hash: hash.clone(),
+            label: entry.map_or_else(|| "Skirmish".into(), |e| e.label.clone()),
+            starts: entry.map_or(0, |e| e.starts),
+        });
+        map.label = map_label(map.label);
+        let roster = begin.map(|b| Roster {
+            setup: b.setup.clone(),
+            names: b.names.clone(),
+            shared_scripts: resumed.map_or_else(
+                || b.content.is_some() && self.room_has_programs(),
+                |s| s.shared_scripts,
+            ),
+        });
+        Some(Inputs {
+            map,
+            layout,
+            roster,
+            loose_rules: package.is_none() && !self.match_rules().is_empty(),
+            loose_ai: begin.is_none()
+                && self.lua_ai.is_some()
+                && package.as_ref().is_none_or(|p| p.ai.is_none())
+                && s.play.game.replay().rules_hash.contains(":lua:"),
+            package,
+            origin: Origin::Exact,
+        })
+    }
+
+    pub(super) fn match_panel(&mut self) {
+        if self.busy || self.benchmark {
+            return;
+        }
+        if self.files.active.is_none() {
+            self.files.active = self.session.as_ref().and_then(|s| self.match_inputs(s));
+        }
+        self.cancel_game_gesture();
+        self.held = [false; 4];
+        self.netform.focus = None;
+        self.files.review = None;
+        self.files.set(Some(Page::Files));
+        if let Some(player) = self.files.viewer.as_mut() {
+            player.pause();
+        }
+    }
+
+    pub(in crate::game) fn request_window_close(&mut self) {
+        if !self.annotation_warning(true) {
+            self.quit = true;
+        }
+    }
+
+    pub(super) fn annotation_warning(&mut self, quit: bool) -> bool {
+        let Some(viewer) = self.files.viewer.as_mut().filter(|v| v.dirty) else {
+            return false;
+        };
+        viewer.pause();
+        // Keep the current export or an existing quit confirmation intact
+        // when the window manager sends another close request.
+        if self.files.waiting() || self.files.page == Some(Page::Quit) {
+            return true;
+        }
+        self.cancel_game_gesture();
+        self.held = [false; 4];
+        self.files
+            .set(Some(if quit { Page::Quit } else { Page::Leave }));
+        true
+    }
+
+    /// A relay disconnect can close the session while an export is
+    /// being encoded. Release only this file job, never a later job.
+    pub(super) fn clear_match_files(&mut self) {
+        if self.files.ticket.is_some() && self.files.pick.is_none() {
+            self.busy = false;
+            if matches!(self.job, Some(Job::Match(..))) {
+                self.job = None;
+            }
+        }
+        self.files = Files::default();
+    }
+
+    fn back_from_files(&mut self) {
+        let files = &mut self.files;
+        if files.waiting() {
+            if files.ticket.take().is_some() && files.pick.is_none() {
+                self.busy = false;
+                if matches!(self.job, Some(Job::Match(..))) {
+                    self.job = None;
+                }
+            }
+            files.staged = None;
+            files.pick = None;
+            files.request = None;
+            files.writing = None;
+            files.restore_controls();
+            files.cancelled("Cancelled. The current game is unchanged.");
+            return;
+        }
+        files.staged = None;
+        let next = match files.page {
+            Some(
+                Page::Replace(_)
+                | Page::SavedFirst(_)
+                | Page::Recovery
+                | Page::Changes
+                | Page::Position,
+            ) => Some(Page::Review),
+            Some(Page::Review) => {
+                files.review = None;
+                Some(Page::Files)
+            }
+            _ => None,
+        };
+        files.set(next);
+        self.cancel_game_gesture();
+    }
+
+    pub(in crate::game) fn take_file_request(&mut self) -> Option<FileRequest> {
+        self.files.request.take()
+    }
+
+    pub(in crate::game) fn file_answer(
+        &mut self,
+        ticket: Weak<()>,
+        answer: Result<Answer, String>,
+    ) {
+        if matches!(answer, Ok(Answer::Chosen)) {
+            if self.files.pick.is_some() && self.files.owns(&ticket) {
+                self.files.chosen = true;
+            }
+            return;
+        }
+        if !self.files.consume(&ticket) {
+            return;
+        }
+        let pick = self.files.pick.take();
+        match (pick, answer) {
+            (_, Err(why)) => self.files.fail(why),
+            (_, Ok(Answer::Cancelled)) => self.files.cancelled("Cancelled."),
+            (Some(Pick::Match), Ok(Answer::Read(bytes))) => self.file_job(Task::Read(bytes)),
+            (Some(Pick::Zip(extra)), Ok(Answer::Read(bytes))) => {
+                self.file_job(Task::Locate(bytes, extra))
+            }
+            (Some(Pick::Write(kind, tick)), Ok(Answer::Written)) => {
+                let label = if kind == Kind::Save { "Save" } else { "Replay" };
+                if kind == Kind::Replay
+                    && let Some(viewer) = &mut self.files.viewer
+                {
+                    viewer.dirty = false;
+                }
+                if let Some(Page::Replace(mode)) = self.files.page {
+                    self.files.set(Some(Page::SavedFirst(mode)));
+                }
+                let verb = if cfg!(target_arch = "wasm32") {
+                    "download requested"
+                } else {
+                    "written"
+                };
+                self.files.note(format!("{label} {verb} at tick {tick}."));
+            }
+            _ => self.files.fail("The file action changed. Try again."),
+        }
+    }
+
+    fn file_job(&mut self, task: Task) {
+        let mount = matches!(&task, Task::Open(_) | Task::Read(_))
+            .then(|| self.vfs.clone())
+            .flatten();
+        let ticket = self.files.begin();
+        self.begin_job(Job::Match(mount, Box::new(MatchJob { ticket, task })));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn match_job_failed(&mut self) -> bool {
+        if self.files.ticket.is_none() || self.files.pick.is_some() {
+            return false;
+        }
+        self.files.ticket = None;
+        self.busy = false;
+        self.files
+            .fail("The file could not be opened. The current game is unchanged.");
+        true
+    }
+
+    pub(super) fn match_done(&mut self, done: MatchResult) {
+        if !self.files.consume(&done.ticket) {
+            return;
+        }
+        self.busy = false;
+        match done.result {
+            Err(why) => self.files.fail(why),
+            Ok(Finished::Read(mut file, legacy_map)) => {
+                if file.core.origin == Origin::Unverified
+                    && file.core.map.label == file.core.map.hash
+                    && let Some(i) = &self.install
+                    && let Some(row) = i.map_hashes.iter().position(|h| *h == file.core.map.hash)
+                {
+                    let map = &mut Arc::make_mut(&mut file).core.map;
+                    map.label = map_label(i.maps[row].1.label.clone());
+                    map.starts = i.maps[row].1.starts;
+                }
+                let active = self
+                    .files
+                    .active
+                    .as_ref()
+                    .and_then(|i| i.package.as_deref());
+                let deps = Dependencies::new(&file, &self.library, active);
+                self.files.review = Some(Review {
+                    file,
+                    deps,
+                    legacy_map,
+                });
+                self.files.set(Some(Page::Review));
+            }
+            Ok(Finished::Located(package, extra)) => {
+                let Some(review) = self.files.review.as_mut() else {
+                    return;
+                };
+                match review.deps.accept(&review.file, package, extra) {
+                    Ok(()) => self
+                        .files
+                        .note("ZIP checked. Review the list before continuing."),
+                    Err(why) => self.files.fail(why),
+                }
+            }
+            Ok(Finished::SkipIncluded(i, why)) => {
+                let Some(review) = self.files.review.as_mut() else {
+                    return;
+                };
+                review.deps.skip_included(&review.file, &self.library, i);
+                let name = &review.file.core.mods[i].name;
+                let message =
+                    format!("Skipped {name}. Locate a compatible ZIP or try without it. {why}");
+                self.files.fail(message);
+            }
+            Ok(Finished::Encoded(name, data)) => {
+                if let Some((kind, tick)) = self.files.writing.take() {
+                    self.files
+                        .dialog(Pick::Write(kind, tick), FileDialog::Write { name, data });
+                }
+            }
+            Ok(Finished::Hosted(host)) => {
+                self.held = [false; 4];
+                self.cancel_game_gesture();
+                self.files = Files {
+                    host: Some(host),
+                    ..Files::default()
+                };
+                self.net_status = (String::new(), false);
+                self.shell.screen = Screen::Multiplayer;
+                self.reset_net_controls();
+            }
+            Ok(Finished::Opened(staged)) => {
+                let ready = staged.rebuild.is_none();
+                self.files.staged = Some(staged);
+                if ready {
+                    self.confirm_match();
+                } else {
+                    self.files.suspend_controls();
+                }
+            }
+        }
+    }
+
+    fn write_match(&mut self, kind: Kind) {
+        let Some(s) = &self.session else { return };
+        let Some(inputs) = &self.files.active else {
+            return;
+        };
+        if inputs
+            .layout
+            .as_ref()
+            .is_some_and(|m| m.bytes.len() > glasnost_net::lobby::content::MAX_LAYOUT as usize)
+        {
+            self.files
+                .fail("The generated map exceeds the portable layout limit.");
+            return;
+        }
+        if s.network && !self.net_orders_live() && self.shell.screen == Screen::Game {
+            self.files
+                .fail("Wait for the connection to catch up before saving.");
+            return;
+        }
+        let file = if let Some(viewer) = &self.files.viewer {
+            if kind != Kind::Replay {
+                return;
+            }
+            let mut file = viewer.file.clone();
+            file.core.kind = Kind::Replay;
+            file.core.view = View::clock_only(file.core.view.clock_units);
+            file.core.mods = inputs.mods();
+            file.core.loose_ai = inputs.loose_ai;
+            file.core.loose_rules = inputs.loose_rules;
+            file.zips = inputs.zips();
+            file
+        } else {
+            if kind == Kind::Save && s.play.game.outcome().is_some() {
+                return;
+            }
+            let view = if kind == Kind::Save && !s.network {
+                View {
+                    centre: Some(s.centre()),
+                    selection: s.play.selection.iter().map(|id| id.0).collect(),
+                    groups: s
+                        .play
+                        .groups
+                        .iter()
+                        .map(|(id, m)| (id.0, m.group, m.by))
+                        .collect(),
+                    ..View::clock_only(s.play.clock_units)
+                }
+            } else {
+                View::clock_only(s.play.clock_units)
+            };
+            MatchFile::capture(&s.play.game, &s.play.capture, inputs, kind, view, s.speed)
+        };
+        self.files.writing = Some((kind, file.core.journal.ticks));
+        self.file_job(Task::Encode(Box::new(file), self.files.include));
+    }
+
+    fn open_match(&mut self, mode: OpenAs) {
+        let Some(review) = self.files.review.clone() else {
+            return;
+        };
+        let Some(i) = self.install.as_ref() else {
+            return;
+        };
+        if self.net.is_some() || self.session.as_ref().is_some_and(|s| s.network) {
+            return;
+        }
+        if self.session.is_some() && self.files.page == Some(Page::Review) {
+            self.files.set(Some(Page::Replace(mode)));
+            return;
+        }
+        if mode == OpenAs::Host && self.session.is_some() {
+            self.files.fail("Leave this game before hosting a room.");
+            return;
+        }
+        let trial = !review.deps.exact();
+        let open = Open::new(self, i, review, mode, trial);
+        // Only a confirmed opening returns to the repair controls on
+        // failure. A failed Save first write stays on the retry prompt.
+        if self.files.page != Some(Page::Review) {
+            self.files.set(Some(Page::Review));
+        }
+        self.file_job(Task::Open(Box::new(open)));
+    }
+
+    /// Keep a cancellable rebuild on the staged session. The active
+    /// session is untouched even if the simulation can no longer agree.
+    pub(super) fn advance_rebuild(&mut self) {
+        let Some(staged) = self.files.staged.as_mut() else {
+            return;
+        };
+        let Some(seek) = staged.rebuild.as_mut() else {
+            return;
+        };
+        let Some(review) = self.files.review.as_ref() else {
+            return;
+        };
+        let core = &review.file.core;
+        let result = crate::mapview::live::guarded(|| seek.advance(&core.journal)).and_then(|r| r);
+        match result {
+            Ok(false) => return,
+            Err(e) => {
+                self.files.fail(e);
+                return;
+            }
+            Ok(true) => {}
+        }
+        let seek = staged.rebuild.take().expect("rebuilding");
+        let verified = core.verify(&seek.game);
+        if verified == Origin::Unverified
+            || seek.game.outcome().is_some()
+            || verified != Origin::Exact && staged.opening == OpenAs::Host
+        {
+            let writer = core.writer.clone();
+            self.files.fail(format!("This build cannot verify a continuation. Watch the recording or retry with {writer}."));
+            return;
+        }
+        staged.inputs.origin = verified;
+        staged
+            .session
+            .restore_match(seek.game, seek.index, &core.view, core.speed);
+        self.confirm_match();
+    }
+
+    fn confirm_match(&mut self) {
+        if self
+            .files
+            .staged
+            .as_ref()
+            .is_some_and(|s| s.opening == OpenAs::Load && s.inputs.origin == Origin::Recovered)
+        {
+            self.files.set(Some(Page::Recovery));
+        } else {
+            self.adopt_match();
+        }
+    }
+
+    fn adopt_match(&mut self) {
+        let Some(staged) = self.files.staged.take() else {
+            return;
+        };
+        if staged.opening == OpenAs::Host {
+            // Capture and encode a fresh network copy on the loader, even
+            // when an incremental rebuild just supplied the verified game.
+            self.file_job(Task::Host(staged));
+            return;
+        }
+        let Staged {
+            mut session,
+            inputs,
+            voices,
+            opening,
+            ..
+        } = *staged;
+        self.held = [false; 4];
+        self.cancel_game_gesture();
+        let mut file =
+            Arc::unwrap_or_clone(self.files.review.take().expect("file under review").file);
+        let centre = file.core.view.centre;
+        let viewer = if opening == OpenAs::Watch {
+            file.core.map = inputs.map.clone();
+            file.core.layers = session.play.capture.layers;
+            match Playback::start(file, &mut session) {
+                Ok(viewer) => Some(Box::new(viewer)),
+                Err(why) => {
+                    self.files.set(Some(Page::Files));
+                    self.files.fail(why);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.files = Files {
+            active: Some(inputs),
+            viewer,
+            ..Files::default()
+        };
+        self.enter_game(*session, voices, true);
+        if let Some(s) = self.session.as_mut()
+            && opening == OpenAs::Load
+        {
+            if let Some(centre) = centre {
+                s.set_centre(centre);
+            }
+            s.paused = true;
+        }
+    }
+
+    fn file_action(&mut self, hit: Hit) {
+        if hit == Hit::Back {
+            self.back_from_files();
+            return;
+        }
+        if self.files.waiting() {
+            return;
+        }
+        match hit {
+            Hit::Open => self.files.dialog(Pick::Match, FileDialog::Open),
+            Hit::Add | Hit::Locate => self
+                .files
+                .dialog(Pick::Zip(hit == Hit::Add), FileDialog::Zip),
+            Hit::Enabled => {
+                if let Some(r) = self.files.review.as_mut()
+                    && r.file.core.mods.is_empty()
+                    && r.deps.extra.is_empty()
+                {
+                    r.deps
+                        .extra
+                        .extend(self.library.active().cloned().map(Into::into));
+                    self.files.reset_controls();
+                    self.files
+                        .note("Review the enabled mods before continuing.");
+                }
+            }
+            Hit::Changes => self.files.set(Some(Page::Changes)),
+            Hit::Position => self.files.set(Some(Page::Position)),
+            Hit::Place(slot) => {
+                if let Some(review) = self.files.review.as_mut() {
+                    review.deps.place(slot);
+                    self.files.set(Some(Page::Review));
+                    self.files.note("Check the mod order before continuing.");
+                }
+            }
+            Hit::ToggleChanged(i) => {
+                if let Some(review) = self.files.review.as_mut() {
+                    if let Err(why) = review.deps.toggle(&review.file, i) {
+                        self.files.fail(why);
+                        return;
+                    }
+                    // The button stays in its slot. Preserve the player's
+                    // keyboard position while working through the list.
+                    self.files.note.clear();
+                    self.files.error = false;
+                }
+            }
+            Hit::RetryIncluded => {
+                if let Some(review) = self.files.review.as_mut() {
+                    if let Err(why) = review.deps.retry_included(&review.file) {
+                        self.files.fail(why);
+                        return;
+                    }
+                    self.files.set(Some(Page::Review));
+                    self.files
+                        .note("Review the included ZIPs before continuing.");
+                }
+            }
+            Hit::ForgetSkipped => {
+                if let Some(review) = self.files.review.as_mut() {
+                    review.deps.forget_skipped(&self.library);
+                    self.files.set(Some(Page::Review));
+                    self.files
+                        .note("Skipped picks removed. Other choices are unchanged.");
+                }
+            }
+            Hit::Undo => {
+                if let Some(r) = self.files.review.as_mut() {
+                    r.deps.extra.pop();
+                }
+                self.files.reset_controls();
+                self.files.note.clear();
+                self.files.error = false;
+            }
+            Hit::Page(direction) => {
+                self.file_scroll(direction * (self.files.metrics.viewport.h - 10).max(1));
+            }
+            Hit::Include => {
+                self.files.include = !self.files.include;
+                self.files.note.clear();
+            }
+            Hit::Save | Hit::SaveFirst => self.write_match(Kind::Save),
+            Hit::Export if self.files.page.is_some() => self.write_match(Kind::Replay),
+            Hit::Export => self.match_panel(),
+            Hit::Load => self.open_match(OpenAs::Load),
+            Hit::Watch => self.open_match(OpenAs::Watch),
+            Hit::Host => self.open_match(OpenAs::Host),
+            Hit::Continue => match self.files.page {
+                Some(Page::Replace(mode) | Page::SavedFirst(mode)) => self.open_match(mode),
+                Some(Page::Recovery) => self.adopt_match(),
+                _ => {}
+            },
+            Hit::Leave if self.files.page == Some(Page::Quit) => self.quit = true,
+            Hit::Leave => {
+                if self.files.page == Some(Page::Leave)
+                    && let Some(viewer) = self.files.viewer.as_mut()
+                {
+                    viewer.dirty = false;
+                }
+                self.session_event(SessionEvent::Leave);
+            }
+            _ => self.replay_action(hit),
+        }
+    }
+}
+
+/// Like the room and mod probes, only for the opt-in browser harness.
+/// Expose rendered button coordinates and progress, never file contents.
+#[cfg(target_arch = "wasm32")]
+impl Client {
+    pub(in crate::game) fn files_probe(&self) -> String {
+        use wasm_bindgen::JsCast;
+        let memory = wasm_bindgen::memory().unchecked_into::<js_sys::WebAssembly::Memory>();
+        let wasm_bytes = memory
+            .buffer()
+            .unchecked_into::<js_sys::ArrayBuffer>()
+            .byte_length();
+        let f = &self.files;
+        let s = self.session.as_ref();
+        let viewer = f.viewer.as_deref();
+        let state = match f.page {
+            Some(_) if f.waiting() => "busy",
+            Some(_) if f.error => "error",
+            Some(Page::Files) => "files",
+            Some(Page::Review) => "review",
+            Some(Page::Changes) => "changes",
+            Some(Page::Position) => "position",
+            Some(Page::Replace(_)) => "replace",
+            Some(Page::SavedFirst(_)) => "saved",
+            Some(Page::Help) => "help",
+            Some(Page::Leave | Page::Quit) => "leave",
+            Some(Page::Recovery) => "recover",
+            None if s.is_some_and(|s| s.paused) => "options",
+            None if viewer.is_some_and(|v| v.seek.is_some()) => "seeking",
+            None if viewer.is_some_and(|v| v.playing) => "playing",
+            None if viewer.is_some() => "paused",
+            None if s.is_some() => "game",
+            _ => "closed",
+        };
+        let buttons = f
+            .targets
+            .list
+            .iter()
+            .map(|(r, h)| {
+                let r = self.ui_scale().rect(*r);
+                (format!("{h:?}"), [r.x + r.w / 2, r.y + r.h / 2])
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        serde_json::json!({
+            "state": state,
+            "wasmBytes": wasm_bytes,
+            "tick": s.map(|s|s.play.game.replay().ticks),
+            "end": viewer.map(|v|v.end()),
+            "rate": viewer.map(|v|v.rate),
+            "verified": viewer.is_some_and(Playback::verified),
+            "marks": viewer.map(|v|v.file.core.bookmarks.len()),
+            "include": f.include,
+            "mods": f.active.as_ref().and_then(|i|i.package.as_ref()).map_or(0, |p| p.packages.len()),
+            "buttons": buttons,
+        }).to_string()
+    }
+}

@@ -9,6 +9,15 @@ use crate::draw::{DrawList, colour};
 use crate::geom::{self, Point, Rect, SafeArea};
 use crate::widget::{self, ScrollMetrics, Targets};
 
+/// Actions still available after the final tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndHit {
+    /// Return to the main menu.
+    Menu,
+    /// Export the complete match.
+    Export,
+}
+
 /// One player's row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndRow {
@@ -40,6 +49,12 @@ pub struct End {
     pub units: i64,
     /// The rows in house order (S-0414 claim 7).
     pub rows: Vec<EndRow>,
+}
+
+/// Shared by the results screen and the saved match preview.
+pub(crate) fn played_seconds(units: i64) -> i64 {
+    // spec: S-0414 Formulas, result duration (T = min(⌊E/60⌋, 359999))
+    (units.max(0) / 60).min(359_999)
 }
 
 impl End {
@@ -78,8 +93,7 @@ impl End {
     /// The displayed duration as hours, minutes and seconds (S-0414
     /// claim 23 and Formulas).
     pub fn duration(&self) -> (i64, i64, i64) {
-        // spec: S-0414 Formulas, result duration (T = min(⌊E/60⌋, 359999); hours ⌊T/3600⌋, minutes ⌊(T mod 3600)/60⌋, seconds T mod 60)
-        let t = (self.units.max(0) / 60).min(359_999);
+        let t = played_seconds(self.units);
         (t / 3600, (t % 3600) / 60, t % 60) // spec: S-0414 Formulas, result duration
     }
 
@@ -120,7 +134,7 @@ impl End {
     }
 
     /// Draws the screen.
-    pub fn view(&self, size: (i32, i32), hover: Option<Point>) -> (DrawList, Targets<()>) {
+    pub fn view(&self, size: (i32, i32), hover: Option<Point>) -> (DrawList, Targets<EndHit>) {
         let (d, t, _) = self.view_scrolled(size, hover, 0);
         (d, t)
     }
@@ -132,7 +146,7 @@ impl End {
         size: (i32, i32),
         hover: Option<Point>,
         scroll: i32,
-    ) -> (DrawList, Targets<()>, ScrollMetrics) {
+    ) -> (DrawList, Targets<EndHit>, ScrollMetrics) {
         self.view_safe(size, SafeArea::ZERO, hover, scroll)
     }
 
@@ -143,7 +157,7 @@ impl End {
         safe: SafeArea,
         hover: Option<Point>,
         scroll: i32,
-    ) -> (DrawList, Targets<()>, ScrollMetrics) {
+    ) -> (DrawList, Targets<EndHit>, ScrollMetrics) {
         if geom::is_compact(size) {
             return self.view_compact(size, safe.clamp_to(size), hover, scroll);
         }
@@ -225,7 +239,16 @@ impl End {
             hover.is_some_and(|p| go.contains(p)),
             true,
         );
-        t.push(go, ());
+        t.push(go, EndHit::Menu);
+        let replay = Rect::new(outer.x + 12, go.y, 136, go.h);
+        widget::button(
+            &mut d,
+            replay,
+            "Export replay",
+            hover.is_some_and(|p| replay.contains(p)),
+            true,
+        );
+        t.push(replay, EndHit::Export);
         (d, t, ScrollMetrics::default())
     }
 
@@ -235,7 +258,7 @@ impl End {
         safe: SafeArea,
         hover: Option<Point>,
         scroll: i32,
-    ) -> (DrawList, Targets<()>, ScrollMetrics) {
+    ) -> (DrawList, Targets<EndHit>, ScrollMetrics) {
         let (w, h) = size;
         let mut d = DrawList::new();
         let mut t = Targets::new();
@@ -360,17 +383,27 @@ impl End {
         );
         d.fill(footer, colour::PANEL);
         d.fill(Rect::new(footer.x, footer.y, footer.w, 1), colour::EDGE);
-        let go_w = (inner_span - 20).min(340);
-        let go = Rect::new(inner_x + (inner_span - go_w) / 2, footer.y + 6, go_w, 44);
+        let go_w = ((inner_span - 28) / 2).min(260);
+        let go = Rect::new(inner_x + inner_span / 2 + 4, footer.y + 6, go_w, 44);
         widget::button_primary(
             &mut d,
             go,
             "Main menu",
             hover.is_some_and(|p| go.contains(p)),
             true,
-            2,
+            if go_w >= 160 { 2 } else { 1 },
         );
-        t.push(go, ());
+        t.push(go, EndHit::Menu);
+        let replay = Rect::new(go.x - 8 - go_w, go.y, go_w, go.h);
+        widget::button_scaled(
+            &mut d,
+            replay,
+            "Export replay",
+            hover.is_some_and(|p| replay.contains(p)),
+            true,
+            1,
+        );
+        t.push(replay, EndHit::Export);
         (d, t, metrics)
     }
 }
@@ -467,7 +500,8 @@ mod tests {
         assert!(texts.contains(&"Computer"));
         assert!(texts.contains(&"Game time 0:00:00 (900 ticks)"));
         let r = t.list[0].0;
-        assert_eq!(t.hit(r.centre()), Some(()));
+        assert_eq!(t.hit(r.centre()), Some(EndHit::Menu));
+        assert!(t.rect_of(&EndHit::Export).is_some());
     }
 
     #[test]
@@ -480,7 +514,8 @@ mod tests {
             let r = t.list[0].0;
             assert!(r.x >= 0 && r.y >= 0 && r.right() <= size.0 && r.bottom() <= size.1);
             assert!(r.h >= 34);
-            assert_eq!(t.hit(r.centre()), Some(()));
+            assert_eq!(t.hit(r.centre()), Some(EndHit::Menu));
+            assert!(t.rect_of(&EndHit::Export).is_some());
         }
     }
 }

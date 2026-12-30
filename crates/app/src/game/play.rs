@@ -310,6 +310,9 @@ pub struct Play {
     /// The pathing report's ring of snapshots, marks and clicks (M8 A4,
     /// our own diagnostics; nothing of it reaches the simulation).
     pub capture: crate::game::capture::Ring,
+    /// File playback owns its own history. Even Watch speed orders are
+    /// disabled in a recording.
+    pub(super) replaying: bool,
     /// The route-mode key is held (S-0213 claim 16h): selecting a route
     /// holder then also selects the other holders of its route's last
     /// point.
@@ -356,6 +359,7 @@ impl Play {
         let capture = crate::game::capture::Ring::new(&game);
         Self {
             capture,
+            replaying: false,
             game: Tracked::new(game),
             local,
             selection: Vec::new(),
@@ -610,7 +614,9 @@ impl Play {
         self.show_script_sources();
         // The pathing report's ring (M8 A4) after the tick, before any
         // order of the next.
-        self.capture.after_tick(&self.game);
+        if !self.replaying {
+            self.capture.after_tick(&self.game);
+        }
         // design: watch mode (lead request 2026-11-02, an extra not in the original): no credit counter, radar sounds, sidebar cues or tools, since no house is played from here
         if let Some(house) = self.local {
             self.follow_house(house);
@@ -721,6 +727,19 @@ impl Play {
             }
             self.append_status_lines(split.lines);
             self.gameplay_quiet_until = Some(self.status_clock + MESSAGE_CLOCKS);
+        }
+    }
+
+    /// A loaded game has missed the counter and sidebar updates since
+    /// the opening. Present current values even on the first paused frame.
+    pub(super) fn restore_interface(&mut self) {
+        self.follow_world();
+        if let Some(house) = self.local {
+            // spec: S-0416 claims 1 and 5 (counter target, presentation only)
+            self.credits.shown = production::available_credits(&self.game.world, house).max(0);
+            self.follow_house(house);
+            // Radar and production may already have been ready at save time.
+            self.cues.clear();
         }
     }
 
@@ -904,6 +923,9 @@ impl Play {
     /// lockstep session; the order then runs on every peer at a later tick,
     /// and is taken as given here (the simulation judges it when it runs).
     fn give(&mut self, o: Order) -> bool {
+        if self.replaying {
+            return false;
+        }
         // design: watch mode (lead request 2026-11-02, an extra not in the original): no house is played from here, so no order is given, whatever input asks for one
         let Some(house) = self.local else {
             return false;
@@ -1675,6 +1697,9 @@ impl Play {
     /// watch game, which has no local house, the order goes in the name of
     /// the first player house in house order.
     pub fn change_speed(&mut self, speed: u8) -> bool {
+        if self.replaying {
+            return false;
+        }
         let order = Order::GameSpeed { speed };
         if self.local.is_some() {
             return self.give(order);

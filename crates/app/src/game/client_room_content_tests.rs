@@ -498,6 +498,17 @@ fn decline_cancel_leave_and_host_succession_do_not_replace_local_content() {
     agree(&mut b, &mut c, &clock, 5);
     unchanged(&b);
 
+    // Retain a real frame from before the disconnect. A fresh session's
+    // opening and the rejoin transfer are both at other positions.
+    let before_drop = {
+        let play = &mut b.session.as_mut().unwrap().play;
+        let point = crate::game::capture::Snapshot::periodic(&play.game);
+        let tick = point.ticks_run;
+        play.capture.index.insert(point);
+        tick
+    };
+    agree(&mut b, &mut c, &clock, before_drop + 8);
+
     // Return on the same client. Its local ZIP and last generated map
     // are different from the room files it just served as promoted host.
     b.net.as_mut().unwrap().close();
@@ -519,6 +530,17 @@ fn decline_cancel_leave_and_host_succession_do_not_replace_local_content() {
     check_order(&c);
     let after = tick_of(&b) + 5;
     agree(&mut b, &mut c, &clock, after);
+    assert!(
+        b.session
+            .as_ref()
+            .unwrap()
+            .play
+            .capture
+            .index
+            .points()
+            .iter()
+            .any(|p| p.ticks_run == before_drop)
+    );
     b.session_event(SessionEvent::Leave);
     assert!(b.rejoin_content.is_none() && b.settings.rejoin.is_none());
     assert!(b.idle_menu());
@@ -701,3 +723,6 @@ fn a_guest_sees_the_source_of_a_shared_script_fault_after_the_offer_closes() {
     }
     assert!(Arc::ptr_eq(&local, b.package.as_ref().unwrap()));
 }
+
+#[path = "client_saved_room_tests.rs"]
+mod saved;

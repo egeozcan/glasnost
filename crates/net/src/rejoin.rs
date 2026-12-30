@@ -31,8 +31,9 @@ pub const TRANSFER_MAGIC: [u8; 4] = *b"GRJN";
 /// The transfer format's version. Bump it whenever its layout changes.
 /// Version 2 (#488): a slot's life queues every drop reported after a
 /// readmission not yet run, not just one.
+/// Version 3 (M9): the sender's active play clock for results and saves.
 // nocite: our own netcode
-pub const TRANSFER_VERSION: u8 = 2;
+pub const TRANSFER_VERSION: u8 = 3;
 
 /// The largest part, in bytes: a part's lobby message stays under the
 /// relay's message limit (64 KiB) with room for its header.
@@ -52,6 +53,9 @@ pub struct Transfer {
     pub hash: Hash,
     /// The game's save bytes after those ticks.
     pub save: Vec<u8>,
+    /// Active time in 16-ms units at capture, zero for a headless peer.
+    /// Presentation only (S-0414 claim 23). Never used for lockstep.
+    pub clock_units: i64,
 }
 
 /// Why a transfer cannot be used.
@@ -100,6 +104,7 @@ impl Transfer {
             catchup,
             hash,
             save,
+            clock_units: 0,
         })
     }
 
@@ -138,6 +143,12 @@ impl Transfer {
     /// catalogue, those of `like` (its own copy of the game at the start),
     /// and checks that its tick and state hash match the sender's session.
     pub fn load(&self, like: &Game) -> Result<Game, RejoinError> {
+        self.load_at(like, 0)
+    }
+
+    /// A room resumed from disk starts a new frame sequence at zero.
+    /// Its simulation still counts all ticks from the original match.
+    pub fn load_at(&self, like: &Game, base: u32) -> Result<Game, RejoinError> {
         let g = crate::sim::load_snapshot(like, &self.save).map_err(RejoinError::Load)?;
         // A Lua replay binds the strategy and public map summary as well
         // as the rules. Check against the rejoining peer's own game.
@@ -147,9 +158,9 @@ impl Transfer {
         // spec: S-0201 claim 1. Count the final tick too. The game hash
         // does not cover the session's separate frame cursor.
         let ran = glasnost_sim::tick::ticks_run(&g.world) as u32;
-        if ran != self.catchup.ran {
+        if base.checked_add(self.catchup.ran) != Some(ran) {
             return Err(RejoinError::Load(format!(
-                "the save ran {ran} ticks but the session ran {}",
+                "the save ran {ran} ticks but the session ran {} from {base}",
                 self.catchup.ran
             )));
         }
@@ -292,8 +303,11 @@ mod tests {
         for i in 0..100 {
             session.step(i, &mut game).unwrap();
         }
-        let sent = Transfer::of(&session, &game).unwrap();
+        let mut sent = Transfer::of(&session, &game).unwrap();
+        assert_eq!(sent.clock_units, 0);
+        sent.clock_units = 72_000;
         let mut transfer = Transfer::from_bytes(&sent.to_bytes()).unwrap();
+        assert_eq!(transfer.clock_units, sent.clock_units);
         let mut other_map = fixture::map();
         other_map.preview = Some(glasnost_map::Preview {
             width: 1,
@@ -312,6 +326,15 @@ mod tests {
             transfer.load(&other_game),
             Err(RejoinError::Load(_))
         ));
+        let mut offset = Transfer::from_bytes(&sent.to_bytes()).unwrap();
+        let base = offset.catchup.ran / 2;
+        offset.catchup.ran -= base;
+        assert!(offset.load(&make()).is_err());
+        assert!(offset.load_at(&make(), base + 1).is_err());
+        assert_eq!(
+            offset.load_at(&make(), base).unwrap().state_hash(),
+            game.state_hash()
+        );
         let mut resumed = transfer.load(&make()).unwrap();
         for _ in 0..100 {
             resumed.step();
