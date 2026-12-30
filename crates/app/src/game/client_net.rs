@@ -1190,7 +1190,17 @@ impl Client {
                     self.setup_targets = Default::default();
                     self.setup_focus = Default::default();
                 }
+                let changed_seats = saved.is_some()
+                    && net
+                        .room
+                        .as_ref()
+                        .is_none_or(|old| old.seat_revision != v.seat_revision);
                 net.room = Some(v);
+                if changed_seats {
+                    // A button under a held finger or mouse can mean
+                    // Ready for a different army after the next redraw.
+                    self.cancel_game_gesture();
+                }
             }
             FromRelay::Info(info) => {
                 if let Err(why) = self.room_info(info, now_ms.max(0) as u64) {

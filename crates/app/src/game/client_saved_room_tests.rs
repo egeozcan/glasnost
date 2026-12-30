@@ -125,6 +125,61 @@ fn resume_after_shutdown_with_replacement_swap_recold_rejoin_and_idle_rehost() {
         check_host_start(&mut a, false);
         screen(&mut b, "saved-ready-again");
         screen(&mut a, "saved-swap");
+        // Hold the Not ready button while the host exchanges our army.
+        // On the next frame the same button means Ready for the new army.
+        for (finger, from, to, ack) in [(false, 0, 1, "mouse up"), (true, 1, 0, "finger up")] {
+            press_room(&mut b, SetupHit::Start_);
+            pump(&clock, &mut [&mut a, &mut b], "ready before swap", |c| {
+                c.iter().all(|p| {
+                    p.room()
+                        .unwrap()
+                        .members
+                        .iter()
+                        .any(|m| m.name == "Cy" && m.ready)
+                })
+            });
+            let _ = b.frame();
+            let button = b.setup_targets.rect_of(&SetupHit::Start_).unwrap().centre();
+            if finger {
+                b.touch(
+                    touch::Phase::Start,
+                    7,
+                    button,
+                    clock.now(),
+                    Modifiers::default(),
+                );
+            } else {
+                b.pointer_down(Button::Left, button);
+            }
+            press_room(&mut a, SetupHit::Assign(from));
+            press_room(&mut a, SetupHit::Seat(from, to));
+            pump(&clock, &mut [&mut a, &mut b], "swap during press", |c| {
+                c.iter()
+                    .all(|p| p.room().unwrap().members[to].name == "Bea")
+            });
+            let _ = b.frame();
+            assert_eq!(b.setup_targets.hit(button), Some(SetupHit::Start_));
+            if finger {
+                b.touch(
+                    touch::Phase::End,
+                    7,
+                    button,
+                    clock.now(),
+                    Modifiers::default(),
+                );
+            } else {
+                b.pointer_up(Button::Left, button, Modifiers::default());
+            }
+            // A later message on the same connection proves the relay
+            // has processed any readiness change sent upon release.
+            b.say(ack);
+            pump(&clock, &mut [&mut a, &mut b], "release delivered", |c| {
+                c.iter()
+                    .all(|p| p.chat_lines().iter().any(|l| l.text == ack))
+            });
+            assert!(!b.room().unwrap().members.iter().any(|m| m.ready), "{ack}");
+            check_host_start(&mut a, false);
+        }
         begin(&mut a, &mut b, &clock);
         for c in [&a, &b] {
             check_order(c);
