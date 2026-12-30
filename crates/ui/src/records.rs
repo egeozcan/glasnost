@@ -37,6 +37,8 @@ pub enum Hit {
     Position,
     /// Put the last addition at a missing or skipped position, or at the end.
     Place(Option<usize>),
+    /// Release skipped manual alternatives without clearing the other rows.
+    ForgetSkipped,
     /// Remove an additional ZIP.
     Undo,
     /// Restore the saved game.

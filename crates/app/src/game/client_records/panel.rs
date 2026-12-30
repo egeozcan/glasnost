@@ -415,6 +415,10 @@ impl Client {
                     if trial { "Try replay" } else { "Watch replay" },
                 );
                 p.button(Hit::Add, "Add mod ZIP");
+                if review.deps.has_skipped_picks() {
+                    p.line("Forget skipped frees space used by ZIPs you picked and then skipped. Your library stays unchanged.");
+                    p.button(Hit::ForgetSkipped, "Forget skipped");
+                }
                 if !review.deps.extra.is_empty() {
                     if (0..c.mods.len()).any(|i| review.deps.can_place(i)) {
                         p.button(Hit::Position, "Place added ZIP");

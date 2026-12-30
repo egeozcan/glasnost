@@ -790,6 +790,14 @@ impl Client {
                     self.files.error = false;
                 }
             }
+            Hit::ForgetSkipped => {
+                if let Some(review) = self.files.review.as_mut() {
+                    review.deps.forget_skipped(&self.library);
+                    self.files.set(Some(Page::Review));
+                    self.files
+                        .note("Skipped picks removed. Other choices are unchanged.");
+                }
+            }
             Hit::Undo => {
                 if let Some(r) = self.files.review.as_mut() {
                     r.deps.extra.pop();

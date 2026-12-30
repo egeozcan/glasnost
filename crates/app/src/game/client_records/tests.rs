@@ -1113,9 +1113,83 @@ fn a_changed_disabled_generator_can_be_skipped_for_a_finished_layout() {
     });
 }
 
+fn terrain_zip(name: &str) -> Bytes {
+    use crate::game::mod_package::tests::zip;
+    let manifest = serde_json::json!({
+        "schema": 1, "name": name,
+        "generators": [{"name": "Design", "file": "design.lua"}],
+    });
+    zip(&[
+        ("mod.json", manifest.to_string().as_bytes()),
+        ("design.lua", b"map.require_version(1)"),
+    ])
+    .into()
+}
+
+#[test]
+fn forget_a_skipped_pick_to_repair_the_last_slot_without_restarting() {
+    use crate::game::mod_package::ModPackage;
+    use glasnost_net::lobby::content::MAX_MODS;
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 80);
+        panel(&mut c);
+        let mut file = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+        let picks: Vec<_> = (0..MAX_MODS)
+            .map(|i| terrain_zip(&format!("Terrain {i}")))
+            .collect();
+        file.core.mods = picks
+            .iter()
+            .map(|b| ModPackage::parse(b).unwrap().info())
+            .collect();
+        file.core.mods[0].zip.digest[0] ^= 1;
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, file.encode(false, false).unwrap().into());
+        for zip in picks {
+            locate(&mut c, Hit::Locate, zip);
+            assert!(!c.files.error, "{}", c.files.note);
+        }
+        hit(&mut c, Hit::ToggleChanged(0));
+        let renamed = terrain_zip("Renamed");
+        locate(&mut c, Hit::Add, renamed.clone());
+        assert!(c.files.error);
+        assert!(
+            c.frame().0.texts().join(" ").contains("Forget skipped"),
+            "{}",
+            c.files.note
+        );
+        screen(&mut c, "skipped-pick");
+        hit(&mut c, Hit::ForgetSkipped);
+        let deps = &c.files.review.as_ref().unwrap().deps;
+        assert!(matches!(
+            deps.rows[0],
+            crate::game::recording::Source::Missing
+        ));
+        assert!(deps.rows[1..].iter().all(|row| row.exact()));
+        locate(&mut c, Hit::Add, renamed);
+        assert!(!c.files.error, "{}", c.files.note);
+        hit(&mut c, Hit::Position);
+        hit(&mut c, Hit::Place(Some(0)));
+        hit(&mut c, Hit::Watch);
+        assert!(c.files.viewer.is_some(), "{}", c.files.note);
+        let mods = c.files.active.as_ref().unwrap().mods();
+        assert_eq!(mods.len(), MAX_MODS);
+        assert_eq!(mods[0].name, "Renamed");
+        assert_eq!(mods[1..], file.core.mods[1..]);
+        key(&mut c, Key::PageDown);
+        settle(&mut c);
+        assert_eq!(
+            c.session.as_ref().unwrap().play.game.state_hash(),
+            file.core.hash
+        );
+        assert!(c.library.entries.is_empty());
+    });
+}
+
 #[test]
 fn choose_each_replacement_on_a_full_list_without_changing_the_library() {
-    use crate::game::mod_package::{ModPackage, tests::zip};
+    use crate::game::mod_package::ModPackage;
     use glasnost_net::lobby::content::MAX_MODS;
     on_stack(|| {
         let mut c = player(false);
@@ -1124,14 +1198,7 @@ fn choose_each_replacement_on_a_full_list_without_changing_the_library() {
         let mut recording = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
         let mut c = player(false);
         for i in 0..MAX_MODS {
-            let manifest = serde_json::json!({
-                "schema": 1, "name": format!("Terrain {}", i+1),
-                "generators": [{"name": "Design", "file": "design.lua"}],
-            });
-            let data = zip(&[
-                ("mod.json", manifest.to_string().as_bytes()),
-                ("design.lua", b"map.require_version(1)"),
-            ]);
+            let data = terrain_zip(&format!("Terrain {}", i + 1));
             let package = Arc::new(ModPackage::parse(&data).unwrap());
             let mut older = package.info();
             older.zip.digest[0] ^= 1;

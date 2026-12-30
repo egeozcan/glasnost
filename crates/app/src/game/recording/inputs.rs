@@ -66,6 +66,17 @@ impl Source {
         !matches!(self, Self::Changed { .. } | Self::Missing)
     }
 
+    fn skipped_pick(&self) -> Option<&ModPackage> {
+        match self {
+            Self::Changed {
+                package,
+                selected: false,
+                local: false,
+            } => Some(package),
+            _ => None,
+        }
+    }
+
     pub fn alternative(&self) -> Option<(&ModPackage, bool)> {
         match self {
             Self::Changed {
@@ -157,6 +168,33 @@ impl Dependencies {
             .map(|p| &p.package)
     }
 
+    pub fn has_skipped_picks(&self) -> bool {
+        self.rows.iter().any(|row| row.skipped_pick().is_some())
+    }
+
+    /// Relinquish only the unused manual alternatives. Keep previously
+    /// resolved rows and any replacements placed in those slots. A local
+    /// alternative, if available again, stays switched off.
+    pub fn forget_skipped(&mut self, library: &ModLibrary) {
+        for row in &mut self.rows {
+            let Some(pick) = row.skipped_pick() else {
+                continue;
+            };
+            *row = match library
+                .entries
+                .iter()
+                .find(|e| e.package.name().eq_ignore_ascii_case(pick.name()))
+            {
+                Some(e) => Source::Changed {
+                    package: e.package.clone(),
+                    selected: false,
+                    local: true,
+                },
+                None => Source::Missing,
+            };
+        }
+    }
+
     pub fn can_place(&self, slot: usize) -> bool {
         matches!(
             self.rows.get(slot),
@@ -201,7 +239,14 @@ impl Dependencies {
         // or rule budget. Keep the prior selection intact in that case.
         let mut next = self.clone();
         next.replace(file, package, extra)?;
-        next.check_budget(file)?;
+        if let Err(why) = next.check_budget(file) {
+            if self.has_skipped_picks() {
+                return Err(format!(
+                    "{why} Use Forget skipped to free space for another ZIP."
+                ));
+            }
+            return Err(why);
+        }
         *self = next;
         Ok(())
     }
