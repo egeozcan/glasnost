@@ -229,13 +229,24 @@ fn changing_affordability_or_crossing_a_row_while_held_cancels_the_purchase() {
 fn a_network_purchase_waits_for_its_lockstep_tick_before_allowing_another() {
     let mut c = game((960, 600));
     c.net = super::idle_loop_tests::network_game().net;
-    session_mut(&mut c).play.outbox = Some(Vec::new());
+    let s = session_mut(&mut c);
+    s.network = true;
+    s.play.outbox = Some(Vec::new());
     earn_kills(&mut c, 4);
     let badge = target(&c, Action::Toggle);
     click(&mut c, badge);
     let _ = c.frame();
     let speed = target(&c, Action::Buy(Effect::TankSpeed));
     let infantry = target(&c, Action::Buy(Effect::InfantryDiscount));
+    // A rejoining player may see an old frame while the room catches up.
+    // Reject that click and remove the purchase targets until readmission.
+    session_mut(&mut c).orders_live = false;
+    click(&mut c, speed);
+    assert!(session(&c).play.outbox.as_ref().unwrap().is_empty());
+    assert!(!c.frame().0.texts().contains(&"Buy"));
+    session_mut(&mut c).orders_live = true;
+    let _ = c.frame();
+    assert_eq!(target(&c, Action::Buy(Effect::TankSpeed)), speed);
     click(&mut c, speed);
     // Even stale targets in the same frame must not queue a second order.
     click(&mut c, speed);

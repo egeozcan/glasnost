@@ -3967,6 +3967,7 @@ impl Session {
                 let Some(h) = self.play.local else { return };
                 let w = &self.play.game.world;
                 if b != Button::Left
+                    || !self.orders_live
                     || self.paused
                     || self.resigned
                     || self.play.replaying
@@ -6216,6 +6217,7 @@ impl Session {
             ));
         }
         if let Some(h) = local
+            && self.orders_live
             && !self.paused
             && !self.resigned
             && !self.play.replaying

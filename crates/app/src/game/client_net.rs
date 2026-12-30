@@ -1468,6 +1468,7 @@ impl Client {
         };
         if matches!(net.intent, Intent::Rejoin(_)) {
             s.network = true;
+            s.orders_live = false;
             return self.net_resume();
         }
         let mut info =
