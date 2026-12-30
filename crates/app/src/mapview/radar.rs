@@ -680,8 +680,8 @@ impl Radar {
         }
     }
 
-    /// An issued order's position in the watch radar, within the image.
-    pub(crate) fn watch_marker(&self, pos: Pos) -> Option<(i32, i32)> {
+    /// An order or beacon's position within the radar image.
+    pub(crate) fn marker_pixel(&self, pos: Pos) -> Option<(i32, i32)> {
         // spec: S-0410 F4 (the unclamped pixel)
         let (x, y) = minimap::object_pixel(&self.grid, &self.img, pos.x, pos.y, false);
         ((0..self.img.width).contains(&x) && (0..self.img.height).contains(&y))
@@ -1529,7 +1529,7 @@ mod watch_unit_tests {
                 check(&|out| r.watch_rgba_into(&w, &sight, Some((1, 1)), out));
             }
             assert!(r.watch_pixels(&w).is_empty());
-            assert!(r.watch_marker(w.obj(id).unwrap().pos).is_none());
+            assert!(r.marker_pixel(w.obj(id).unwrap().pos).is_none());
             assert!((0..SIZE.1).all(|y| (0..SIZE.0).all(|x| r.cell_at(&w, x, y).is_none())));
         }
     }
@@ -1766,7 +1766,7 @@ mod watch_unit_tests {
             let mut pos = Pos::centre(cell, 0);
             pos.x += if shift { -64 } else { 64 };
             pos.y -= 64;
-            let (x, y) = fresh.watch_marker(pos).unwrap();
+            let (x, y) = fresh.marker_pixel(pos).unwrap();
             assert_eq!(fresh.cell_at(&w, x, y), Some(cell));
             assert_ne!(reused.cell_at(&original, x, y), Some(cell));
             let at = ((y * SIZE.0 + x) * 4) as usize;

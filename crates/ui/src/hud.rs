@@ -1,6 +1,11 @@
-//! The in-game sidebar and its overlays (our own layout): radar, credits,
+//! The in-game sidebar, command bar and overlays: radar, credits,
 //! power, the mode buttons, the four tabs of S-0411 claim 1 and the build
 //! icons of the shown tab.
+
+mod commands;
+mod desktop;
+
+pub use commands::{Command, CommandBar};
 
 use glasnost_sim::econ::TypeRef;
 use glasnost_sim::econ::production::{self, Hold, Line, LineKind};
@@ -165,8 +170,8 @@ pub fn tab_lit(t: i32, u: i32, extra: bool) -> bool {
     }
 }
 
-/// The power bar's display capacity in bands, one per pixel inside its
-/// frame (S-0405 F4's *N*, a design parameter).
+/// The power meter's capacity in logical bands. The full-width horizontal
+/// meter sets the reference length (S-0405 F4's *N*, a design parameter).
 pub const METER_BANDS: i32 = RADAR.0 - 2; // spec: S-0405 F4 (N > 1, the chosen display capacity: our bar's inner width)
 
 /// The power meter's part extents in whole bands (S-0405 claim 19, F4),
@@ -214,21 +219,29 @@ pub struct CompactHud {
     /// Active touch long-press on cameo `index`, with progress `0..=100`
     /// toward the hold/cancel threshold.
     pub hold_progress: Option<(usize, u8)>,
-    /// Bitmask of populated control groups 1..=4 (bit `g - 1` set when group
-    /// `g` holds live own units) so groups stay pinned and double-tappable.
-    pub populated_groups: u8,
-    /// Which populated control group `1..=4` (if any) matches the current
-    /// selection, highlighted on the persistent quick-recall strip.
+    /// Bit mask of groups with live own members, indexed by [`group_bit`].
+    pub populated_groups: u16,
+    /// Group matching the current selection, if any.
     pub active_group: Option<u8>,
+}
+
+/// Bit for a control group digit. The tenth group has digit 0 (S-0213 claim 22).
+pub fn group_bit(digit: u8) -> u16 {
+    match digit {
+        1..=9 => 1 << (digit - 1),
+        0 => 1 << 9,
+        _ => 0,
+    }
 }
 
 impl CompactHud {
     /// Whether the game HUD should use the compact mobile layout at `size`.
-    /// Portrait viewports (`w < 640`) always use it; short landscape viewports
-    /// (`h < 480`) use it when touch/mobile UI is active so desktop mouse
-    /// windows keep the classic sidebar.
+    /// Narrow screens and windows too short for a full build row always
+    /// use it. Other short landscape windows switch when touch is active.
     pub fn use_compact(self, size: (i32, i32)) -> bool {
-        size.0 < geom::MIN_UI.0 || (size.1 < geom::MIN_UI.1 && self.touch_ui)
+        size.0 < geom::MIN_UI.0
+            || size.1 < desktop::MIN_HEIGHT
+            || (size.1 < geom::MIN_UI.1 && self.touch_ui)
     }
 
     /// Whether the compact build drawer (portrait) or collapsible right
@@ -293,6 +306,8 @@ pub enum TouchAction {
 /// What the sidebar shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HudModel {
+    /// The command buttons and current interaction state for desktop play.
+    pub commands: CommandBar,
     /// The credits the display shows (S-0416).
     pub credits: i32,
     /// Power output and drain (S-0405 claim 4).
@@ -320,6 +335,8 @@ pub struct HudModel {
     pub flash_extra: bool,
     /// The battlefield view's outline on the radar (S-0410 claim 11).
     pub view_box: Option<ViewBox>,
+    /// Local map marker in logical radar pixels (S-0410 claim 11).
+    pub beacon: Option<Point>,
     /// The install's button images the client draws (S-0411 claim 19).
     pub buttons: ButtonArt,
     /// The scroll button (0 up, 1 down) whose press is in progress with the
@@ -341,7 +358,7 @@ pub struct HudModel {
 pub struct ButtonImage {
     /// The sprite id; frame *f* of the file is the sprite's frame *f*.
     pub id: u32,
-    /// The file's canvas size, which is the button's cell (our layout).
+    /// The file's canvas size in logical pixels.
     pub size: (i32, i32),
     /// Bit *f* set when frame *f* was read and registered.
     pub frames: u32,
@@ -367,11 +384,13 @@ pub struct ButtonArt {
     pub tabs: [Option<ButtonImage>; TABS],
     /// The scroll-up and scroll-down images.
     pub scroll: [Option<ButtonImage>; 2],
+    /// Backgrounds beneath the controls, build rows, scroll buttons and
+    /// the space left by an incomplete row (S-0411 claim 19).
+    pub shell: [Option<ButtonImage>; 4],
 }
 
 impl ButtonArt {
-    /// The image of mode button `m` (none for the power button: claim 19,
-    /// no install image is imported for it).
+    /// The image for mode `m`. Only repair and sell have HUD controls.
     pub fn mode(&self, m: Mode) -> Option<ButtonImage> {
         match m {
             Mode::Sell => self.sell,
@@ -924,6 +943,8 @@ pub enum HudHit {
     Map,
     /// The radar (the client maps the pixel through the radar).
     Radar,
+    /// A command along the bottom of the battlefield.
+    Command(Command),
     /// A tab button.
     Tab(usize),
     /// The n-th icon of the shown tab.
@@ -942,48 +963,24 @@ pub enum HudHit {
     Touch(TouchAction),
 }
 
-/// Our cell of a mode button without an image (our layout).
-const MODE_CELL: (i32, i32) = (44, 18);
-/// Our cell of a tab button without an image (our layout).
-const TAB_CELL: (i32, i32) = (32, 18);
-/// Our cell of a scroll button without an image (our layout).
-const SCROLL_CELL: (i32, i32) = (68, 18);
-/// The space between the buttons of a row, and below a row (our layout).
-const BUTTON_GAP: i32 = 4;
-/// The narrowest power button beside the sell and repair images: our
-/// symbol and a 2-pixel margin each side (our layout).
-const POWER_MIN_W: i32 = SYMBOL.0 + 4;
+/// A build slot includes both the clickable card and its surrounding gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot {
+    /// Width and height of a clickable card.
+    pub card: (i32, i32),
+    /// Offset to the next card in each direction.
+    pub pitch: (i32, i32),
+}
 
-/// Cells of `sizes` side by side from the top `y`, `BUTTON_GAP` apart,
-/// as many to a line as fit in `bar` and the rest on the lines below; each
-/// line centred in `bar` and each cell centred in its line's height. A
-/// cell wider than the bar is narrowed to it. Returns the cells and the
-/// top of the next row.
-fn row(bar: Rect, y: i32, sizes: &[(i32, i32)]) -> (Vec<Rect>, i32) {
-    let mut out = Vec::with_capacity(sizes.len());
-    let mut y = y;
-    let mut rest = sizes;
-    while !rest.is_empty() {
-        let mut n = 1;
-        let mut total = rest[0].0.min(bar.w);
-        while let Some(s) = rest.get(n)
-            && total + BUTTON_GAP + s.0 <= bar.w
-        {
-            total += BUTTON_GAP + s.0;
-            n += 1;
-        }
-        let (line, next) = rest.split_at(n);
-        let height = line.iter().map(|s| s.1).max().unwrap_or(0);
-        let mut x = bar.x + (bar.w - total) / 2;
-        for &(w, h) in line {
-            let w = w.min(bar.w);
-            out.push(Rect::new(x, y + (height - h) / 2, w, h));
-            x += w + BUTTON_GAP;
-        }
-        y += height + BUTTON_GAP;
-        rest = next;
+const STANDARD: Slot = Slot {
+    card: CAMEO,
+    pitch: (CAMEO.0 + 4, CAMEO.1 + 4),
+};
+
+impl Default for Slot {
+    fn default() -> Self {
+        STANDARD
     }
-    (out, y)
 }
 
 /// The game screen's fixed rectangles.
@@ -995,6 +992,8 @@ pub struct Layout {
     /// countdowns, Deathmatch banner, captions). Equal to `map` on desktop;
     /// inset past the compact top/bottom HUD bars on mobile.
     pub overlay_map: Rect,
+    /// The desktop command bar. Empty for observers and compact HUDs.
+    pub command_bar: Rect,
     /// The sidebar (or compact build drawer / collapsible sidebar).
     pub bar: Rect,
     /// The radar.
@@ -1003,12 +1002,14 @@ pub struct Layout {
     pub credits: Rect,
     /// The power bar.
     pub power: Rect,
-    /// The mode buttons: sell, repair, power.
-    pub modes: [Rect; 3],
+    /// Repair on the left, sell on the right.
+    pub modes: [Rect; 2],
     /// The tab buttons.
     pub tabs: [Rect; TABS],
     /// The icon grid.
     pub grid: Rect,
+    /// Geometry of one build slot, shared by drawing, scrolling and tips.
+    pub slot: Slot,
     /// Scroll up and down.
     pub scroll: [Rect; 2],
     /// The options button.
@@ -1104,9 +1105,8 @@ impl Layout {
                 Rect::new(gx, gy, 0, 0)
             };
             let modes = [
-                Rect::new(inner_x + 8, bar.y + 4, 44, 36),
-                Rect::new(inner_x + 58, bar.y + 4, 44, 36),
-                Rect::new(inner_x + 108, bar.y + 4, 44, 36),
+                Rect::new(inner_x + 8, bar.y + 4, 68, 36),
+                Rect::new(inner_x + 82, bar.y + 4, 68, 36),
             ];
             let scroll = [
                 Rect::new(inner_r - 110, bar.y + 4, 48, 36),
@@ -1125,6 +1125,8 @@ impl Layout {
             );
             return Self {
                 map: full_map,
+                command_bar: Rect::default(),
+                slot: STANDARD,
                 overlay_map,
                 bar,
                 radar,
@@ -1152,11 +1154,7 @@ impl Layout {
             let power = Rect::new(bx, credits.bottom() + 2, 156, 7);
             let my = power.bottom() + 4;
             let btn = 36;
-            let modes = [
-                Rect::new(bx, my, btn, btn),
-                Rect::new(bx + btn + 4, my, btn, btn),
-                Rect::new(bx + 2 * (btn + 4), my, btn, btn),
-            ];
+            let modes = [Rect::new(bx, my, 48, btn), Rect::new(bx + 52, my, 48, btn)];
             let ty = my + btn + 4;
             let tabs = std::array::from_fn(|i| Rect::new(bx + i as i32 * (btn + 4), ty, btn, btn));
             let gy = ty + btn + 5;
@@ -1182,6 +1180,8 @@ impl Layout {
             );
             Self {
                 map: full_map,
+                command_bar: Rect::default(),
+                slot: STANDARD,
                 overlay_map,
                 bar,
                 radar,
@@ -1229,12 +1229,14 @@ impl Layout {
             );
             Self {
                 map: full_map,
+                command_bar: Rect::default(),
+                slot: STANDARD,
                 overlay_map,
                 bar,
                 radar,
                 credits,
                 power,
-                modes: [zero; 3],
+                modes: [zero; 2],
                 tabs: [zero; TABS],
                 grid: zero,
                 scroll: [zero; 2],
@@ -1244,81 +1246,14 @@ impl Layout {
         }
     }
 
-    /// The layout for a window of `size` with the button images `art`.
-    ///
-    /// design: S-0411 claim 19 (*Layout*) leaves positions, spacing and
-    /// cells to us and gives no image sizes. A button with an image takes
-    /// its file's canvas as its cell, so the image is drawn whole and
-    /// unscaled. Each row (sell, repair and power; the four tabs; the two
-    /// scroll buttons) is centred in the sidebar with 4 pixels between its
-    /// cells and is as tall as its tallest cell; a row too wide for the
-    /// sidebar goes on over more lines, and a cell wider than the sidebar
-    /// is narrowed to it (its image clipped). The power button keeps our
-    /// width of 44, narrowed to what the row leaves (at least 16, else it
-    /// takes a line of its own), and the row's height. Without images every
-    /// rectangle is the one of our earlier layout.
-    pub fn with_buttons(size: (i32, i32), art: &ButtonArt) -> Self {
-        let (w, h) = size;
-        let bar = Rect::new(w - SIDEBAR_W, 0, SIDEBAR_W, h);
-        let x = bar.x + (SIDEBAR_W - RADAR.0) / 2;
-        let radar = Rect::new(x, 22, RADAR.0, RADAR.1);
-        let options = Rect::new(x, 2, RADAR.0, 16);
-        let credits = Rect::new(x, radar.bottom() + 4, RADAR.0, 14);
-        let power = Rect::new(x, credits.bottom() + 2, RADAR.0, 8);
-        let cell = |a: Option<ButtonImage>, own: (i32, i32)| a.map_or(own, |a| a.size);
-        let my = power.bottom() + 6;
-        let (sell, repair) = (cell(art.sell, MODE_CELL), cell(art.repair, MODE_CELL));
-        let mh = sell.1.max(repair.1);
-        let room = bar.w - 4 - sell.0 - repair.0 - 2 * BUTTON_GAP;
-        let (modes, ty) = if room >= POWER_MIN_W {
-            let pw = MODE_CELL.0.min(room);
-            let (r, bottom) = row(bar, my, &[sell, repair, (pw, mh)]);
-            ([r[0], r[1], r[2]], bottom)
-        } else {
-            let (r, bottom) = row(bar, my, &[sell, repair]);
-            let (p, bottom) = row(bar, bottom, &[MODE_CELL]);
-            ([r[0], r[1], p[0]], bottom)
-        };
-        let tab_cells: Vec<(i32, i32)> = art.tabs.iter().map(|a| cell(*a, TAB_CELL)).collect();
-        let (t, tb) = row(bar, ty, &tab_cells);
-        let tabs = [t[0], t[1], t[2], t[3]];
-        let gy = tb + 2;
-        let scroll_cells = [
-            cell(art.scroll[0], SCROLL_CELL),
-            cell(art.scroll[1], SCROLL_CELL),
-        ];
-        // The scroll buttons' height, on one line or two.
-        let sh = row(bar, 0, &scroll_cells).1 - BUTTON_GAP;
-        let rows = ((h - gy - sh - 8) / (CAMEO.1 + 4)).max(1);
-        let grid = Rect::new(x, gy, RADAR.0, rows * (CAMEO.1 + 4));
-        let sy = grid.bottom() + 2;
-        let (s, _) = row(bar, sy, &scroll_cells);
-        let scroll = [s[0], s[1]];
-        let map = Rect::new(0, 0, w - SIDEBAR_W, h);
-        Self {
-            map,
-            overlay_map: map,
-            bar,
-            radar,
-            credits,
-            power,
-            modes,
-            tabs,
-            grid,
-            scroll,
-            options,
-            cols: 2,
-        }
-    }
-
     /// The number of grid rows shown.
     pub fn rows(&self) -> usize {
-        (self.grid.h / Self::row_pitch()) as usize
+        (self.grid.h / self.row_pitch()) as usize
     }
 
     /// The height of one grid row with its gap, logical pixels.
-    pub const fn row_pitch() -> i32 {
-        CAMEO.1 + 4
+    pub const fn row_pitch(&self) -> i32 {
+        self.slot.pitch.1
     }
 
     /// The slot (S-0411 Terms: one place of the shown strip, filled or
@@ -1333,8 +1268,8 @@ impl Layout {
             return None;
         }
         let cols = self.cols.max(1);
-        let col = ((p.x - self.grid.x) / (CAMEO.0 + 4)).min(cols as i32 - 1);
-        let row = ((p.y - self.grid.y) / (CAMEO.1 + 4)) as usize;
+        let col = ((p.x - self.grid.x) / self.slot.pitch.0).min(cols as i32 - 1);
+        let row = ((p.y - self.grid.y) / self.row_pitch()) as usize;
         // spec: S-0411 Terms (Slot: only the places that are shown count)
         (row < self.rows()).then_some(row * cols + col as usize)
     }
@@ -1343,8 +1278,7 @@ impl Layout {
     /// the radar's frame to the sidebar's bottom edge.
     ///
     /// design: S-0411 Terms (in our layout the matching part of our sidebar):
-    /// below our radar's 1-pixel frame, so it holds the credits, the power
-    /// meter, the mode buttons, the tabs, the strip and its buttons.
+    /// below our radar's frame, including the meter, modes, tabs and strip.
     pub fn tip_area(&self) -> Rect {
         let top = if self.radar.is_empty() {
             self.bar.y
@@ -1365,10 +1299,10 @@ impl Layout {
         let col = (n % cols) as i32;
         let row = (n / cols) as i32;
         Rect::new(
-            self.grid.x + col * (CAMEO.0 + 4),
-            self.grid.y + row * (CAMEO.1 + 4),
-            CAMEO.0,
-            CAMEO.1,
+            self.grid.x + col * self.slot.pitch.0,
+            self.grid.y + row * self.row_pitch(),
+            self.slot.card.0,
+            self.slot.card.1,
         )
     }
 }
@@ -1405,19 +1339,6 @@ const REPAIR_SYMBOL: Symbol = [
     "..###.......",
     ".###........",
     ".##.........",
-];
-const POWER_SYMBOL: Symbol = [
-    ".....#####..",
-    "....#####...",
-    "...#####....",
-    "..#####.....",
-    ".#########..",
-    "....#####...",
-    "...#####....",
-    "..####......",
-    ".###........",
-    ".##.........",
-    "#...........",
 ];
 const BUILDINGS_SYMBOL: Symbol = [
     "..##........",
@@ -1525,11 +1446,8 @@ const TAB_BUTTONS: [Symbol; TABS] = [
 ];
 /// Each command button's mode and symbol (its tip is the client's, S-0411
 /// claim 22).
-const MODE_BUTTONS: [(Mode, Symbol); 3] = [
-    (Mode::Sell, SELL_SYMBOL),
-    (Mode::Repair, REPAIR_SYMBOL),
-    (Mode::Power, POWER_SYMBOL),
-];
+const MODE_BUTTONS: [(Mode, Symbol); 2] =
+    [(Mode::Repair, REPAIR_SYMBOL), (Mode::Sell, SELL_SYMBOL)];
 
 /// Draws `s` centred in `r`, one fill per run of drawn pixels in a row.
 fn symbol(d: &mut DrawList, r: Rect, s: &Symbol, ink: crate::draw::Rgba) {
@@ -1641,9 +1559,7 @@ pub fn view(
     let mut t = Targets::new();
     let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
     t.push_hit(l.map, HudHit::Map);
-    d.fill(l.bar, colour::PANEL);
-    d.fill(Rect::new(l.bar.x, 0, 1, l.bar.h), colour::ACCENT);
-    widget::button(&mut d, l.options, "Options", hot(l.options), true);
+    desktop::shell(&mut d, &l, m, hot(l.options));
     t.push(l.options, HudHit::Options);
 
     d.fill(l.radar, colour::BACKDROP);
@@ -1654,19 +1570,11 @@ pub fn view(
     match radar_image {
         Some(id) if m.radar => {
             d.image(id, l.radar);
-            // spec: S-0410 claim 11 (the outline that marks the battlefield view's part of the map is drawn over the radar map)
-            if let Some(b) = m.view_box {
-                for (a, c) in view_box_lines(b, Point::new(l.radar.x, l.radar.y)) {
-                    d.line(a, c, VIEW_BOX_INK);
-                }
-            }
+            radar_marks(&mut d, l.radar, m);
             t.push_hit(l.radar, HudHit::Radar);
         }
         _ => d.text_centred(l.radar, "No radar", colour::DIM),
     }
-
-    d.text_centred(l.credits, &format!("$ {}", m.credits), colour::ACCENT);
-    draw_power_bar(&mut d, l.power, m.power, m.meter);
 
     for (r, (mode, sym)) in l.modes.iter().zip(MODE_BUTTONS) {
         if !mode.available(m.deathmatch, m.tick) {
@@ -1675,7 +1583,7 @@ pub fn view(
         }
         let active = m.mode == Some(mode);
         if !image(&mut d, *r, m.buttons.mode(mode), mode_frame(active)) {
-            // design: S-0411 claim 19 (a file or frame that cannot be resolved, and the power button: our own symbol)
+            // design: S-0411 claim 19 (a file or frame that cannot be resolved: our own symbol)
             symbol_button(&mut d, *r, &sym, hot(*r) || active, true);
         }
         t.push(*r, HudHit::Mode(mode));
@@ -1702,7 +1610,6 @@ pub fn view(
         }
     }
 
-    d.fill(l.grid, colour::BACKDROP);
     let rows = l.rows();
     let first = m.scroll.min(max_scroll(m.cameos.len(), rows)) * 2;
     for (n, c) in m.cameos.iter().enumerate().skip(first).take(rows * 2) {
@@ -1726,6 +1633,7 @@ pub fn view(
             t.push(*r, HudHit::Scroll(if k == 0 { -1 } else { 1 }));
         }
     }
+    commands::draw(&mut d, &mut t, l.command_bar, m, hover);
     if m.compact.touch_ui {
         draw_touch_overlays(&mut d, &mut t, l.map, Rect::new(0, 0, 0, 0), m, hover);
         draw_touch_pills(
@@ -1742,34 +1650,42 @@ pub fn view(
     (d, t)
 }
 
-/// Draws the S-0405 power meter bar scaled into `r` (exact 1:1 bands when
-/// `r.w - 2 == METER_BANDS`, proportionally scaled on narrower compact bars).
+/// S-0405 claim 19, F4. The three extents follow the same scale on the
+/// vertical desktop meter and the horizontal compact meter.
 fn draw_power_bar(d: &mut DrawList, r: Rect, power: (i32, i32), meter: [i32; 3]) {
     if r.w < 4 || r.h < 4 {
         return;
     }
-    let inner = r.w - 2;
-    let scale = |v: i32| -> i32 {
-        if inner == METER_BANDS {
-            v
+    let vertical = r.h > r.w;
+    let inner = r.w.max(r.h) - 2;
+    let scale = |v: i32| (i64::from(v) * i64::from(inner) / i64::from(METER_BANDS)) as i32;
+    let band = |at, len| {
+        if vertical {
+            Rect::new(r.x + 1, r.bottom() - 1 - at - len, r.w - 2, len)
         } else {
-            (i64::from(v) * i64::from(inner) / i64::from(METER_BANDS.max(1))) as i32
+            Rect::new(r.x + 1 + at, r.y + 1, len, r.h - 2)
         }
     };
     d.fill(r, colour::BACKDROP);
-    let mut x = r.x + 1;
-    let max_x = r.right() - 1;
+    let mut total = 0;
     for (ext, ink) in meter
-        .iter()
+        .into_iter()
         .zip([colour::GOOD, colour::ACCENT, colour::BAD])
     {
-        let w = scale(*ext).min(max_x - x).max(0);
-        d.fill(Rect::new(x, r.y + 1, w, r.h - 2), ink);
-        x += w;
+        let start = scale(total);
+        total = (total + ext).clamp(total, METER_BANDS);
+        d.fill(band(start, scale(total) - start), ink);
+    }
+    if vertical {
+        let lit = band(0, scale(total));
+        d.fill(Rect::new(lit.x, lit.y, 2, lit.h), [255, 255, 255, 65]);
+        d.fill(Rect::new(lit.right() - 2, lit.y, 2, lit.h), [0, 0, 0, 75]);
+        for at in (0..lit.h).step_by(4) {
+            d.fill(band(at, 1), [0, 0, 0, 115]);
+        }
     }
     if let Some(at) = drain_mark(power, meter[0]) {
-        let dx = scale(at).clamp(0, (inner - 1).max(0));
-        d.fill(Rect::new(r.x + 1 + dx, r.y, 1, r.h), colour::TEXT);
+        d.fill(band(scale(at).clamp(0, inner - 1), 1), colour::TEXT);
     }
     d.frame(r, colour::EDGE);
 }
@@ -2027,7 +1943,7 @@ fn draw_touch_pills(
     //    (so a quick double-tap on `G1` centres on the squad and can never
     //    land on `Deploy` or `Stop`), while unit commands sit cleanly one row
     //    above. When no groups exist yet, commands occupy the single base row.
-    let has_groups = c.populated_groups != 0;
+    let has_groups = c.populated_groups & 0b1111 != 0;
     let base_h = if has_groups || !c.has_selection {
         42
     } else {
@@ -2248,6 +2164,22 @@ fn draw_grid_scrollbar(
     );
 }
 
+/// spec: S-0410 claim 11 (view outline and beacons over the radar map).
+fn radar_marks(d: &mut DrawList, r: Rect, m: &HudModel) {
+    if let Some(b) = m.view_box {
+        for (a, c) in view_box_lines(b, Point::new(r.x, r.y)) {
+            d.line(a, c, VIEW_BOX_INK);
+        }
+    }
+    if let Some(p) = m.beacon {
+        for (radius, colour) in [(4, colour::OUTLINE), (3, colour::ACCENT), (1, colour::TEXT)] {
+            let side = 2 * radius + 1;
+            let dot = Rect::new(r.x + p.x - radius, r.y + p.y - radius, side, side);
+            d.fill(dot.intersect(&r), colour);
+        }
+    }
+}
+
 fn draw_radar_overlay(
     d: &mut DrawList,
     t: &mut Targets<HudHit>,
@@ -2265,11 +2197,7 @@ fn draw_radar_overlay(
     match radar_image {
         Some(id) if m.radar => {
             d.image(id, r);
-            if let Some(b) = m.view_box {
-                for (a, c) in view_box_lines(b, Point::new(r.x, r.y)) {
-                    d.line(a, c, VIEW_BOX_INK);
-                }
-            }
+            radar_marks(d, r, m);
             t.push_hit(r, HudHit::Radar);
         }
         _ => {
@@ -2476,8 +2404,7 @@ fn view_compact(
             symbol_button(&mut d, *r, &sym, hot(*r) || active, true);
             t.push(*r, HudHit::Mode(mode));
         }
-        // 36×36 Radar toggle sits beside the 3 mode buttons (consistent "Radar" label).
-        let rbtn = Rect::new(l.modes[2].right() + 4, l.modes[0].y, 36, 36);
+        let rbtn = Rect::new(l.modes[1].right() + 4, l.modes[0].y, 52, 36);
         widget::button(
             &mut d,
             rbtn,
@@ -2594,8 +2521,8 @@ fn view_compact(
     (d, t)
 }
 
-/// Where the drain mark sits inside the power bar, in bands from its inner
-/// left edge, for totals `(O, D)` and the supplied extent `supplied`: at
+/// Where the drain mark sits inside the power bar, in bands from its
+/// bottom or left edge, for totals `(O, D)` and the supplied extent `supplied`: at
 /// ⌊supplied × D / O⌋ when 0 < D < O, none otherwise (with D ≥ O the
 /// occupied extent already shows the drain, S-0405 claim 19).
 // design: M8 A4 round 7 note 43 (our mark of the drain within the supplied part; the three parts' extents are F4's, unchanged)
@@ -2650,7 +2577,9 @@ fn cameo(d: &mut DrawList, r: Rect, c: &CameoView, hot: bool, hold_pct: Option<u
     // Keep the badges opposite the name: artwork carries it at the foot,
     // while our placeholder has its name and price at the top.
     let inner = r.inset(1);
-    let height = 12;
+    // Two single-line badges must fit below the placeholder price even
+    // in the shorter cards of a framed sidebar.
+    let height = font::LINE_HEIGHT;
     let y = if c.art.is_some() {
         inner.y
     } else {
@@ -2889,8 +2818,18 @@ mod tests {
         let l = Layout::new((1024, 768));
         // spec: S-0410 Constants (radar 140 × 108)
         assert_eq!((l.radar.w, l.radar.h), (140, 108));
-        assert_eq!(l.map, Rect::new(0, 0, 1024 - SIDEBAR_W, 768));
-        assert!(l.credits.y >= l.radar.bottom());
+        assert_eq!(
+            l.map,
+            Rect::new(0, 0, 1024 - SIDEBAR_W, 768 - commands::HEIGHT)
+        );
+        assert_eq!(l.map.bottom(), l.command_bar.y);
+        assert_eq!(l.command_bar.bottom(), l.bar.bottom());
+        assert_eq!(l.command_bar.right(), l.bar.x);
+        assert!(l.credits.bottom() <= l.options.y);
+        assert!(l.options.bottom() < l.radar.y);
+        assert!(l.radar.bottom() <= l.modes[0].y);
+        assert!(l.power.right() <= l.grid.x);
+        assert_eq!((l.power.y, l.power.h), (l.grid.y, l.grid.h));
         assert!(l.tabs[0].y > l.modes[0].bottom());
         assert!(l.grid.y > l.tabs[0].bottom());
         assert!(l.scroll[0].bottom() <= 768);
@@ -2918,7 +2857,7 @@ mod tests {
         let last_first = max_scroll(30, l.rows()) * 2;
         assert_eq!(t.hit(l.cameo(0).centre()), Some(HudHit::Cameo(last_first)));
         assert_eq!(t.hit(Point::new(10, 10)), Some(HudHit::Map));
-        assert_eq!(t.hit(l.modes[0].centre()), Some(HudHit::Mode(Mode::Sell)));
+        assert_eq!(t.hit(l.modes[0].centre()), Some(HudHit::Mode(Mode::Repair)));
         // A tab without icons is not a target.
         assert_eq!(t.hit(l.tabs[2].centre()), None);
         assert_eq!(t.hit(l.tabs[0].centre()), Some(HudHit::Tab(0)));
@@ -3244,7 +3183,6 @@ mod tests {
         for s in [
             SELL_SYMBOL,
             REPAIR_SYMBOL,
-            POWER_SYMBOL,
             BUILDINGS_SYMBOL,
             DEFENCES_SYMBOL,
             INFANTRY_SYMBOL,
@@ -3295,7 +3233,7 @@ mod tests {
         );
         // The hit targets are kept.
         let (_, t) = view(&m, size, None, None);
-        assert_eq!(t.hit(l.modes[1].centre()), Some(HudHit::Mode(Mode::Repair)));
+        assert_eq!(t.hit(l.modes[1].centre()), Some(HudHit::Mode(Mode::Sell)));
         assert_eq!(t.hit(l.tabs[0].centre()), Some(HudHit::Tab(0)));
         // A rest on a button draws no name here: its tip is the client's (S-0411 claim 22).
         assert_eq!(texts(&m, Some(l.modes[1].centre())), plain);
@@ -3340,6 +3278,7 @@ mod tests {
             repair: image(1),
             tabs: [image(2), image(3), image(4), image(5)],
             scroll: [image(6), image(7)],
+            shell: [None; 4],
         }
     }
 
@@ -3359,78 +3298,50 @@ mod tests {
         sprites(d).into_iter().find(|s| s.0 == id).map(|s| s.1)
     }
 
-    // design: S-0411 claim 19 (Layout: without images every rectangle is our earlier layout's)
+    // design: S-0411 claims 18 and 19. The footer stays attached to the
+    // bottom, even for replacement artwork and a partial last row.
     #[test]
-    fn claim19_layout_without_images_is_our_earlier_layout() {
-        for (w, h) in [(800, 600), (1024, 768), (640, 400)] {
-            let l = Layout::with_buttons((w, h), &ButtonArt::default());
-            assert_eq!(l, Layout::new((w, h)));
-            let x = w - SIDEBAR_W + 14;
-            let my = 22 + 108 + 4 + 14 + 2 + 8 + 6;
-            for i in 0..3 {
-                assert_eq!(l.modes[i as usize], Rect::new(x + i * 48, my, 44, 18));
-            }
-            let ty = my + 22;
-            for i in 0..4 {
-                assert_eq!(l.tabs[i as usize], Rect::new(x + i * 36, ty, 32, 18));
-            }
-            let gy = ty + 24;
-            let rows = ((h - gy - 26) / (CAMEO.1 + 4)).max(1);
-            assert_eq!(l.grid, Rect::new(x, gy, 140, rows * (CAMEO.1 + 4)));
-            let sy = l.grid.bottom() + 2;
-            assert_eq!(
-                l.scroll,
-                [Rect::new(x, sy, 68, 18), Rect::new(x + 72, sy, 68, 18)]
-            );
-        }
-    }
-
-    // design: S-0411 claim 19 (Layout: an image's canvas is its cell, each row centred in the sidebar)
-    #[test]
-    fn claim19_layout_with_images_takes_their_canvases() {
-        let size = (800, 600);
-        // (canvas, the power button on a line of its own, the tabs on more than one line)
-        for (cell, power_own_row, tabs_wrap) in [
-            ((30, 14), false, false),
-            ((50, 30), false, true),
-            ((70, 26), false, true),
-            ((72, 26), true, true),
-            ((200, 20), true, true),
-        ] {
-            let a = art(cell, 0b11111);
-            let l = Layout::with_buttons(size, &a);
-            let cells = [l.modes[0], l.modes[1]]
-                .into_iter()
-                .chain(l.tabs)
-                .chain(l.scroll);
-            for r in cells.clone() {
-                // A canvas wider than the sidebar is narrowed to it.
-                assert_eq!((r.w, r.h), (cell.0.min(SIDEBAR_W), cell.1), "{r:?}");
-            }
-            assert_eq!(l.tabs[3].y > l.tabs[0].y, tabs_wrap);
-            let all: Vec<Rect> = cells.chain([l.modes[2]]).collect();
-            for (i, r) in all.iter().enumerate() {
-                assert!(l.bar.intersect(r) == *r, "{r:?} inside the bar");
-                for s in &all[i + 1..] {
-                    assert!(
-                        r.intersect(s).w <= 0 || r.intersect(s).h <= 0,
-                        "{r:?} {s:?}"
-                    );
+    fn sidebar_bands_fit_without_overlapping_at_each_row_boundary() {
+        let mut framed = art((32, 24), 0b11111);
+        framed.shell[1] = Some(ButtonImage {
+            id: 920,
+            size: (SIDEBAR_W, 50),
+            frames: 1,
+        });
+        for buttons in [ButtonArt::default(), framed, art((200, 80), 1)] {
+            for h in 280..=800 {
+                let l = Layout::with_buttons((640, h), &buttons);
+                let cells: Vec<_> = l
+                    .modes
+                    .into_iter()
+                    .chain(l.tabs)
+                    .chain(l.scroll)
+                    .chain([l.credits, l.options, l.radar, l.grid, l.power])
+                    .collect();
+                for (i, r) in cells.iter().enumerate() {
+                    assert_eq!(l.bar.intersect(r), *r, "height {h}");
+                    for s in &cells[i + 1..] {
+                        assert!(r.intersect(s).is_empty(), "{r:?} meets {s:?} at {h}");
+                    }
+                }
+                assert_eq!(l.modes[0].y, l.modes[1].y);
+                assert_eq!(l.tabs[0].y, l.tabs[3].y);
+                assert!(l.rows() > 0, "height {h}");
+                assert_eq!(l.grid.h, l.rows() as i32 * l.row_pitch());
+                assert!(l.scroll[0].y - l.grid.bottom() < l.row_pitch());
+                for r in l.scroll {
+                    assert_eq!(r.bottom(), h - 1);
+                }
+                for n in 0..l.rows() * 2 {
+                    let r = l.cameo(n);
+                    assert_eq!(l.grid.intersect(&r), r);
+                    assert_eq!(l.slot_at(r.centre()), Some(n));
                 }
             }
-            // The power button keeps our symbol's room, beside them or on its own row.
-            assert!(l.modes[2].w >= POWER_MIN_W);
-            assert_eq!(l.modes[2].y >= l.modes[0].bottom(), power_own_row);
-            // The rows stack downwards and the grid holds whole rows of icons.
-            assert!(l.tabs[0].y >= l.modes[2].bottom());
-            assert!(l.grid.y > l.tabs[0].bottom());
-            assert_eq!(l.grid.h, l.rows() as i32 * (CAMEO.1 + 4));
-            assert!(l.scroll[0].y > l.grid.bottom());
-            assert!(l.scroll[1].bottom() <= size.1);
         }
     }
 
-    // spec: S-0411 claim 19 (each button draws the frame of its state; the power button has no image)
+    // spec: S-0411 claim 19 (each button draws the frame of its state)
     #[test]
     fn claim19_the_view_draws_each_buttons_frame() {
         let size = (800, 600);
@@ -3458,7 +3369,7 @@ mod tests {
         assert_eq!(frame_of(&d, 905), Some(2), "unavailable");
         assert_eq!(frame_of(&d, 906), Some(0), "scroll up, enabled");
         assert_eq!(frame_of(&d, 907), Some(0), "scroll down, enabled");
-        assert_eq!(sprites(&d).len(), 8, "no image for the power button");
+        assert_eq!(sprites(&d).len(), 8, "two modes, four tabs and two arrows");
         m.shown = 1;
         m.mode = Some(Mode::Repair);
         m.scroll_pressed = Some(1);
@@ -3488,9 +3399,9 @@ mod tests {
         // The image is centred in its cell, and the hit targets are kept.
         let l = Layout::with_buttons(size, &m.buttons);
         let s = sprites(&d).into_iter().find(|s| s.0 == 900).unwrap();
-        assert_eq!((s.2, s.3), (l.modes[0].x, l.modes[0].y));
-        assert_eq!(t.hit(l.modes[0].centre()), Some(HudHit::Mode(Mode::Sell)));
-        assert_eq!(t.hit(l.modes[2].centre()), Some(HudHit::Mode(Mode::Power)));
+        assert_eq!((s.2, s.3), (l.modes[1].x, l.modes[1].centre().y - 10));
+        assert_eq!(t.hit(l.modes[1].centre()), Some(HudHit::Mode(Mode::Sell)));
+        assert_eq!(t.rect_of(&HudHit::Mode(Mode::Power)), None);
         assert_eq!(t.hit(l.tabs[1].centre()), Some(HudHit::Tab(1)));
     }
 
@@ -3546,7 +3457,7 @@ mod tests {
         m.mode = Some(Mode::Sell);
         let (d, _) = view(&m, size, None, None);
         assert_eq!(frame_of(&d, 900), None, "sell active: frame 1 missing");
-        assert!(ink_rows_in(&d, l.modes[0]) >= 11);
+        assert!(ink_rows_in(&d, l.modes[1]) >= 11);
         assert_eq!(frame_of(&d, 901), Some(0), "repair unaffected");
         // No images at all: every button is ours, no sprite drawn.
         m.buttons = ButtonArt::default();
@@ -3570,7 +3481,11 @@ mod tests {
             ..HudModel::default()
         };
         let (d, _) = view(&m, size, None, None);
-        let mark = Rect::new(l.power.x + 1 + 25, l.power.y, 1, l.power.h);
+        let band = |start, end| {
+            let at = |v| l.power.bottom() - 1 - v * (l.power.h - 2) / METER_BANDS;
+            Rect::new(l.power.x + 1, at(end), l.power.w - 2, at(start) - at(end))
+        };
+        let mark = Rect::new(band(0, 25).x, band(0, 25).y - 1, l.power.w - 2, 1);
         assert!(d.prims.contains(&Prim::Fill {
             rect: mark,
             rgba: colour::TEXT
@@ -3583,10 +3498,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            parts,
-            [Rect::new(l.power.x + 1, l.power.y + 1, 100, l.power.h - 2)]
-        );
+        assert_eq!(parts, [band(0, 100)]);
         // The totals are the power meter's tip (S-0411 claim 22), the client's: none here.
         let hovered = view(&m, size, None, Some(l.power.centre())).0;
         assert_eq!(hovered.texts(), d.texts());
@@ -3650,7 +3562,19 @@ mod tests {
     /// clear of the picture's caption or the placeholder's name and price.
     #[test]
     fn cameo_badges_leave_the_caption_clear() {
-        let r = Rect::new(14, 300, CAMEO.0, CAMEO.1);
+        let mut framed = ButtonArt::default();
+        framed.shell[1] = Some(ButtonImage {
+            id: 900,
+            size: (SIDEBAR_W, 50),
+            frames: 1,
+        });
+        for buttons in [ButtonArt::default(), framed] {
+            let r = Layout::with_buttons((800, 600), &buttons).cameo(0);
+            check_cameo_badges(r);
+        }
+    }
+
+    fn check_cameo_badges(r: Rect) {
         for art in [Some((1, 0, 60, 48)), None] {
             for (ready, label, count) in [(true, "READY", 2), (false, "ON HOLD", 123)] {
                 let c = CameoView {

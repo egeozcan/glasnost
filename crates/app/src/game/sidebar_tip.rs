@@ -36,15 +36,11 @@ pub const MONEY_STAND_IN: &str = "%s %d";
 /// The stand-in of the power entry while no string table is read.
 // design: S-0015 claim 1 (only a game built without an install has no table): our stand-in, two number points
 pub const POWER_STAND_IN: &str = "%d %d";
-/// Our power-mode button's tip.
-// design: S-0411 claim 22 (our engine's power-mode button has a tip only if its design gives one): ours gives its name, as our earlier hover name did
-pub const POWER_MODE_TIP: &str = "Power on/off";
-
 const PERCENT: u16 = b'%' as u16;
 const SPACE: u16 = b' ' as u16;
 const LF: u16 = 10;
 
-/// A sidebar control of claim 22's table, and our power-mode button.
+/// A sidebar control of claim 22's table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
     /// The n-th tab button, in claim 1's order.
@@ -59,8 +55,6 @@ pub enum Control {
     PowerMeter,
     /// The options button.
     Options,
-    /// Our power-mode button.
-    PowerMode,
 }
 
 /// What lies under the pointer on the sidebar, for its tips.
@@ -83,7 +77,7 @@ pub fn place_at(l: &Layout, p: Point) -> Option<Place> {
     if let Some(k) = l.slot_at(p) {
         return Some(Place::Slot(k));
     }
-    let [sell, repair, power_mode] = l.modes;
+    let [repair, sell] = l.modes;
     let controls = l
         .tabs
         .iter()
@@ -98,7 +92,6 @@ pub fn place_at(l: &Layout, p: Point) -> Option<Place> {
         .chain([
             (sell, Control::Sell),
             (repair, Control::Repair),
-            (power_mode, Control::PowerMode),
             (l.power, Control::PowerMeter),
             (l.options, Control::Options),
         ]);
@@ -888,15 +881,11 @@ mod tests {
         );
         assert_eq!(
             place_at(&l, mid(l.modes[0])),
-            Some(Place::Control(Control::Sell))
-        );
-        assert_eq!(
-            place_at(&l, mid(l.modes[1])),
             Some(Place::Control(Control::Repair))
         );
         assert_eq!(
-            place_at(&l, mid(l.modes[2])),
-            Some(Place::Control(Control::PowerMode))
+            place_at(&l, mid(l.modes[1])),
+            Some(Place::Control(Control::Sell))
         );
         for i in 0..4 {
             assert_eq!(

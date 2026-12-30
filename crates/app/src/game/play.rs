@@ -52,6 +52,8 @@ pub enum Tool {
     Place(TypeRef),
     /// Sell, repair or power mode (S-0214 claim 13).
     Mode(Mode),
+    /// Target the next map beacon (S-0214 claim 28).
+    Beacon,
     /// Superweapon targeting (S-0512 claim 16, S-0513 claim 1): the armed
     /// type by its position in the type list; `from_source` when a source
     /// pick armed it (S-0513 claim 33) rather than its icon.
@@ -238,6 +240,10 @@ pub struct Play {
     pub sel_reset: bool,
     /// What a battlefield click does.
     pub tool: Tool,
+    /// One-click attack-move from the command bar, independent of held keys.
+    pub(super) attack_move_armed: bool,
+    /// Last map beacon placed by this player. Presentation only.
+    pub(super) beacon: Option<CellXY>,
     /// The sidebar tab asked for (S-0411 claim 2 picks the one shown).
     pub tab: usize,
     /// The icon grid's scroll position, in rows.
@@ -356,6 +362,8 @@ impl Play {
             groups: Tracked::new(BTreeMap::new()),
             sel_reset: false,
             tool: Tool::Select,
+            attack_move_armed: false,
+            beacon: None,
             tab: 0,
             scroll: 0,
             credits: CreditCounter::default(),
@@ -783,6 +791,7 @@ impl Play {
     /// The selection, the control groups and the outcome follow the tick.
     fn follow_world(&mut self) {
         let local = self.local;
+        let had_selection = !self.selection.is_empty();
         for e in &self.effects {
             if let Effect::Cloak { id, event } = *e
                 && glasnost_sim::cloak::view::deselects(&self.game.world, id, event, self.eye(id))
@@ -816,6 +825,11 @@ impl Play {
         let w = &self.game.world;
         self.selection
             .retain(|&id| targeting::selectable_by(w, id, eye_of(w, local, id)));
+        // spec: S-0214 claim 5 (losing the selection ends the mode, but
+        // it can also have been armed with an empty selection)
+        if had_selection && self.selection.is_empty() {
+            self.attack_move_armed = false;
+        }
         // spec: S-0214 claim 33 (an object leaves its group when it is destroyed and removed from play)
         self.groups.retain(|&id, _| w.obj(id).is_some());
         self.follow_outcome();
@@ -935,6 +949,27 @@ impl Play {
         self.markers.extend(at);
     }
 
+    /// spec: S-0214 claim 5 (an empty selection warns and still arms the
+    /// mode, an ineligible one warns without arming). The wording is ours.
+    pub(super) fn arm_attack_move(&mut self) {
+        if !targeting::can_attack_move(self.world(), &self.selection) {
+            self.say("Some selected units cannot attack-move.");
+            return;
+        }
+        if self.selection.is_empty() {
+            self.say("No units selected.");
+        }
+        self.tool = Tool::Select;
+        self.attack_move_armed = true;
+    }
+
+    /// spec: S-0214 claim 5 (the mode and the physical gesture are
+    /// independent, and only the mode is consumed by a click)
+    pub(super) fn click_modifiers(&self, mut mods: Modifiers) -> Modifiers {
+        mods.attack_move_mode |= self.attack_move_armed;
+        mods
+    }
+
     /// A click on the battlefield at `cell`, with `object` under the
     /// pointer.
     pub fn click_map(
@@ -944,6 +979,8 @@ impl Play {
         cell: CellXY,
         mods: Modifiers,
     ) {
+        let mods = self.click_modifiers(mods);
+        self.attack_move_armed = false;
         self.capture.click(crate::game::capture::Click {
             tick: self.game.world.tick,
             right: button == Button::Right,
@@ -972,8 +1009,19 @@ impl Play {
                     }
                 }
             }
-            // spec: S-0214 claim 28 (a right click cancels placement, repair, sell and power-switch mode with no order and no ordinary deselection; the placement item stays ready)
-            (Tool::Place(_) | Tool::Mode(_) | Tool::Superweapon { .. }, Button::Right) => {
+            // spec: S-0213 claim 16h (place at once, outside any pending route).
+            // design: Q-3491. Keep one local pin until replaced or cleared.
+            (Tool::Beacon, Button::Left) => {
+                if self.world().cells.usable(cell) {
+                    self.beacon = Some(cell);
+                    self.tool = Tool::Select;
+                }
+            }
+            // spec: S-0214 claim 28 (a right click cancels the tool with no order or deselection, leaving any placement item ready)
+            (
+                Tool::Place(_) | Tool::Mode(_) | Tool::Superweapon { .. } | Tool::Beacon,
+                Button::Right,
+            ) => {
                 self.tool = Tool::Select;
             }
             // spec: S-0513 claim 1 (a non-empty unit selection takes precedence: the click acts for the units)
@@ -1243,6 +1291,8 @@ impl Play {
     /// selection).
     pub fn clear_selection(&mut self) {
         self.selection.clear();
+        // spec: S-0214 claim 5 (clearing the selection ends one-click attack-move)
+        self.attack_move_armed = false;
         self.sel_reset = true;
     }
 
@@ -1341,7 +1391,7 @@ impl Play {
         if let [only] = self.selection[..]
             && !own(&self.game.world, only)
         {
-            self.selection.clear();
+            self.clear_selection();
         }
         let w = &self.game.world;
         let types = targeting::tap_types(w, &self.selection);
@@ -1446,12 +1496,12 @@ impl Play {
         }
     }
 
-    /// Ends sell, repair and power mode before *select group*, *add group*
+    /// Ends sell, repair, power and beacon mode before *select group*, *add group*
     /// and *centre group* (S-0214 claim 33). Superweapon targeting and
     /// building placement stay.
     fn end_group_modes(&mut self) {
-        // spec: S-0214 claim 33 (select, add and centre group end sell, repair and power mode; no group command ends superweapon targeting or a building's placement)
-        if matches!(self.tool, Tool::Mode(_)) {
+        // spec: S-0214 claim 33 (select, add and centre group end sell, repair, power and beacon mode; no group command ends superweapon targeting or a building's placement)
+        if matches!(self.tool, Tool::Mode(_) | Tool::Beacon) {
             self.tool = Tool::Select;
         }
     }
@@ -1563,43 +1613,27 @@ impl Play {
         out
     }
 
-    /// Allocation-free single-pass summary of compact/touch quick-recall
-    /// control groups `1..=4`: `(populated_mask, active_group)`.
-    pub(crate) fn quick_groups(&self) -> (u8, Option<u8>) {
-        let Some(local) = self.local else {
+    /// Summary for the command bar and the compact quick-recall controls.
+    /// Each unit belongs to at most one group (S-0214 claim 33), so only
+    /// the first selected unit's group can match the entire selection.
+    pub(crate) fn quick_groups(&self) -> (u16, Option<u8>) {
+        let Some(local) = self.local.filter(|_| !self.groups.is_empty()) else {
             return (0, None);
         };
-        if self.groups.is_empty() {
-            return (0, None);
-        }
         let w = &self.game.world;
-        let sel = &self.selection;
-        let sel_len = sel.len();
-        let mut counts = [0usize; 4];
-        let mut all_in_sel = [true; 4];
-        for (&id, &m) in &self.groups {
-            if !(1..=4).contains(&m.group) {
-                continue;
-            }
-            let Some(group) = own_group_member(w, local, id, m) else {
-                continue;
-            };
-            let idx = usize::from(group - 1);
-            counts[idx] += 1;
-            if sel_len > 0 && all_in_sel[idx] && !sel.contains(&id) {
-                all_in_sel[idx] = false;
+        let member = |id: &ObjectId| own_group_member(w, local, *id, *self.groups.get(id)?);
+        let candidate = self.selection.first().and_then(member);
+        let mut count = 0;
+        let mut mask = 0;
+        for (&id, &mark) in &self.groups {
+            if let Some(g) = own_group_member(w, local, id, mark) {
+                mask |= hud::group_bit(g);
+                count += usize::from(Some(g) == candidate);
             }
         }
-        let mut mask = 0u8;
-        let mut active = None;
-        for idx in 0..4 {
-            if counts[idx] > 0 {
-                mask |= 1 << idx;
-                if active.is_none() && sel_len > 0 && counts[idx] == sel_len && all_in_sel[idx] {
-                    active = Some(idx as u8 + 1);
-                }
-            }
-        }
+        let active = candidate.filter(|&g| {
+            count == self.selection.len() && self.selection.iter().all(|id| member(id) == Some(g))
+        });
         (mask, active)
     }
 
@@ -1921,7 +1955,7 @@ mod group_unit_tests {
     }
 
     // spec: S-0111 claim 17 (control-group digits), S-0213 claim 22 (digits 1..=9 and 0 for group 10), S-0214 claim 33 (membership: local owner and on-map)
-    // nocite: our own compact/touch quick-recall summary for groups 1..=4
+    // nocite: our own command bar and compact quick-recall summary
     #[test]
     fn single_pass_group_digits_and_quick_groups_match_reference() {
         let rules = fixture::rules();
@@ -1953,7 +1987,7 @@ mod group_unit_tests {
         play.selection = vec![ids[2], ids[3]];
         play.make_group(3);
 
-        // Group 0 displays digit 0 (group 10), outside quick-group mask 1..=4.
+        // Group 0 displays digit 0 and is the tenth bit.
         play.selection = vec![ids[4]];
         play.make_group(0);
 
@@ -1972,18 +2006,20 @@ mod group_unit_tests {
         assert_eq!(play.group(3), vec![ids[2], ids[3]]);
         assert_eq!(play.group(0), vec![ids[4]]);
 
-        // Mask bits 0 (group 1) and 2 (group 3) populated; active is None since group 0 is selected.
-        assert_eq!(play.quick_groups(), ((1 << 0) | (1 << 2), None));
+        let mask = (1 << 0) | (1 << 2) | (1 << 9);
+        assert_eq!(play.quick_groups(), (mask, Some(0)));
+        play.selection = vec![ids[0], ids[2]];
+        assert_eq!(play.quick_groups(), (mask, None));
 
         // Selecting exact members of group 3 activates pill 3.
         play.selection = vec![ids[3], ids[2]];
-        assert_eq!(play.quick_groups(), ((1 << 0) | (1 << 2), Some(3)));
+        assert_eq!(play.quick_groups(), (mask, Some(3)));
 
         // Taking an object off-map excludes it from group(), group_digits(), and quick_groups().
         play.game.world.obj_mut(ids[0]).unwrap().on_map = false;
         play.game.world.obj_mut(ids[1]).unwrap().on_map = false;
         assert!(play.group(1).is_empty());
-        assert_eq!(play.quick_groups(), (1 << 2, Some(3)));
+        assert_eq!(play.quick_groups(), ((1 << 2) | (1 << 9), Some(3)));
         assert_eq!(
             play.group_digits(),
             [(ids[2], 3u8), (ids[3], 3), (ids[4], 0)]

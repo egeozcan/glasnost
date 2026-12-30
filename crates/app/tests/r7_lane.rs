@@ -630,12 +630,12 @@ fn notes_41_to_43_the_sidebar_and_the_rally_point() {
         let (o, d) = glasnost_sim::econ::power::totals(w, local);
         let parts = glasnost_ui::hud::power_meter(w, local);
         println!("{name}: output {o}, drain {d}, meter parts {parts:?}");
-        let r = glasnost_ui::hud::Layout::new(c.size).power;
+        let r = s.ui_scale().rect(s.layout().power);
         shots.zoom(
             c,
             name,
             Point::new(r.x + r.w / 2, r.y + r.h / 2),
-            (170, 60, 4),
+            (60, r.h, 2),
         );
         c.pointer_moved(Point::new(r.x + r.w / 2, r.y + r.h / 2));
         let _ = c.frame();

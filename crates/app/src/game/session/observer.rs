@@ -462,7 +462,7 @@ impl Session {
 
     pub(super) fn watch_marker(&self) -> Option<Point> {
         self.marker_position()
-            .and_then(|pos| self.radar.as_ref()?.watch_marker(pos))
+            .and_then(|pos| self.radar.as_ref()?.marker_pixel(pos))
             .map(|(x, y)| Point::new(x, y))
     }
 

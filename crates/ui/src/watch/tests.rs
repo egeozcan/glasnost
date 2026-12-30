@@ -73,7 +73,9 @@ fn the_panel_offers_no_order() {
             "{hit:?}"
         );
     }
-    let l = Layout::new((800, 600));
+    let l = Layout::observer((800, 600));
+    assert!(l.command_bar.is_empty());
+    assert_eq!(l.map.bottom(), 600);
     assert_eq!(t.hit(l.radar.centre()), Some(HudHit::Radar));
     assert_eq!(t.hit(l.options.centre()), Some(HudHit::Options));
 }

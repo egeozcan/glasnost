@@ -61,6 +61,7 @@ use glasnost_sim::tick::ticks_run;
 
 mod activity;
 mod camera;
+mod commands;
 mod observer;
 
 /// Image id of the battlefield in the client's draw lists.
@@ -308,6 +309,8 @@ pub struct Session {
     /// The install's sidebar button images and palette, read at the game's
     /// start (S-0411 claim 19); `None` without the palette.
     sidebar_art: Option<SidebarArt>,
+    /// Configured skirmish and network command bars, in that order.
+    command_lists: [Option<std::sync::Arc<[hud::Command]>>; 2],
     /// The button images the sidebar draws and lays out (S-0411 claim 19).
     buttons: hud::ButtonArt,
     pointer: Option<Point>,
@@ -961,6 +964,7 @@ impl Session {
             let theater = glasnost_convert::map::to_vfs_theater(s.loaded.map.theater);
             sidebar_art::mount_side(vfs, theater, side).await;
         }
+        s.command_lists = sidebar_art::command_lists(vfs).await;
         s.set_sidebar_art(sidebar_art::read(vfs).await);
         Ok(s)
     }
@@ -1152,6 +1156,7 @@ impl Session {
             alt_icon_ids: BTreeMap::new(),
             icon_palette,
             sidebar_art: None,
+            command_lists: [None, None],
             buttons: hud::ButtonArt::default(),
             pointer: None,
             picks: Vec::new(),
@@ -1807,7 +1812,9 @@ impl Session {
                     radar,
                     credits: zero,
                     power: zero,
-                    modes: [zero; 3],
+                    modes: [zero; 2],
+                    command_bar: zero,
+                    slot: hud::Slot::default(),
                     tabs: [zero; hud::TABS],
                     grid: zero,
                     scroll: [zero; 2],
@@ -1815,7 +1822,7 @@ impl Session {
                     cols: 2,
                 }
             } else {
-                Layout::with_buttons(self.ui.ui, &self.buttons)
+                Layout::observer(self.ui.ui)
             }
         } else {
             Layout::for_view(self.ui.ui, &self.buttons, self.compact)
@@ -1850,14 +1857,11 @@ impl Session {
     }
 
     /// The battlefield's rectangle on the screen: the screen left of the
-    /// scaled sidebar, at the battlefield's own pixel scale.
+    /// scaled sidebar and above the command bar, at the battlefield's own pixel scale.
     pub fn map_rect(&self) -> Rect {
-        let l = self.layout();
-        if l.map.w == self.ui.ui.0 {
-            Rect::new(0, 0, self.screen.0, self.screen.1)
-        } else {
-            Rect::new(0, 0, self.ui.x(l.map.right()).max(0), self.screen.1)
-        }
+        self.ui
+            .rect(self.layout().map)
+            .intersect(&Rect::new(0, 0, self.screen.0, self.screen.1))
     }
 
     /// Sets the window size and the interface scale. The client's first
@@ -1873,6 +1877,8 @@ impl Session {
         self.ui = scale;
         self.screen = size;
         if resized || self.map_rect() != before {
+            // A held control must not turn into a map click on reflow.
+            self.abandon_press();
             self.fit_watch_zoom();
             let c = self.centre;
             self.set_centre(c);
@@ -2052,7 +2058,7 @@ impl Session {
     /// scale, for touch and touchpad scrolling (design: touch and touchpad
     /// scrolling (lead's request 2026-11-10)).
     pub fn strip_pitch(&self) -> i32 {
-        (Layout::row_pitch() * self.ui.percent / 100).max(1)
+        (self.layout().row_pitch() * self.ui.percent / 100).max(1)
     }
 
     /// Whether screen pixel `p` lies on the unobstructed battlefield view.
@@ -2158,7 +2164,7 @@ impl Session {
         if self.compact.use_compact(self.ui.ui) {
             self.compact.is_drawer_open(self.ui.ui) && self.layout().bar.contains(self.ui.to_ui(p))
         } else {
-            !self.map_rect().contains(p)
+            self.layout().bar.contains(self.ui.to_ui(p))
         }
     }
 
@@ -2843,7 +2849,14 @@ impl Session {
         }
         // Optional main cameos have their own storage. Keep the existing
         // alternate-icon choice and the original on registration failure.
+        // A registered sidebar frame can have smaller cards than the pack's
+        // standard canvas. Fit once here so changing window size never
+        // crops the image or requires registering it again.
+        let card = self.buttons.desktop_slot().card;
         for (id, (ty, img)) in (PACK_ICONS..).zip(&self.resources.loaded.assets.modern.icons) {
+            let fitted = (img.width() as i32 > card.0 || img.height() as i32 > card.1)
+                .then(|| crate::art::fit_icon(img, card));
+            let img = fitted.as_ref().unwrap_or(img);
             if painter.add_rgba_icon(id, img) {
                 self.icon_ids.insert(
                     hud::Entry::Type(*ty),
@@ -3535,13 +3548,22 @@ impl Session {
         let dragged = drag.is_some_and(|d| d.active) && b == Button::Left;
         let scrolled = right.is_some_and(|r| r.scrolling) && b == Button::Right;
         let pressed = self.route.pressed.take();
+        // Keep clicks on the strip (including its blank span) out of
+        // battlefield targeting, even at the boundary between the two.
+        let over_bar = !outside && self.layout().command_bar.contains(self.ui.to_ui(p));
+        if hit == Some(HudHit::Map) && !dragged && over_bar {
+            return SessionEvent::None;
+        }
+        let click_mods = self.play.click_modifiers(mods);
         if let Some(press) = pressed
             && self.route.held
             && b == Button::Left
             && !dragged
-            && self.hud_at(start) == Some(HudHit::Map)
-            && self.route_release(press, p, mods)
+            && hit == Some(HudHit::Map)
+            && self.route_release(press, p, click_mods)
         {
+            // spec: S-0214 claim 5. This click bypasses Play::click_map.
+            self.play.attack_move_armed = false;
             self.route_selection_changed();
             return SessionEvent::None;
         }
@@ -3553,7 +3575,7 @@ impl Session {
             && self.route.held
             && self.play.selection.is_empty()
             && short
-            && self.hud_at(start) == Some(HudHit::Map)
+            && hit == Some(HudHit::Map)
         {
             self.route.point = None;
         }
@@ -3576,7 +3598,7 @@ impl Session {
                     self.play.select_box(&inside, mods.force_select)
                 };
                 // spec: S-0214 claim 19 (an unmodified box without a live candidate continues as the ordinary release click at the final pixel)
-                if click {
+                if click && !over_bar {
                     // spec: S-0214 claim 34 (b) (outside the window, that click resolves as claim 34 (c) gives)
                     let at = if outside {
                         self.release_outside(b, raw)
@@ -3599,8 +3621,10 @@ impl Session {
                     self.route_selection_changed();
                     return SessionEvent::None;
                 };
-                match self.type_select_click(b, object, cell, mods) {
+                match self.type_select_click(b, object, cell, click_mods) {
                     Some((t, held)) => {
+                        // spec: S-0214 claim 5 (this click was handled here)
+                        self.play.attack_move_armed = false;
                         // spec: S-0214 claims 12 and 32 (with the role held, select and toggle select act on the clicked object's type as a whole within the reach the last tap left; silent, and the reach is not changed)
                         let pool = self.type_pool(self.type_select.reach == Reach::Map);
                         match held {
@@ -3634,21 +3658,23 @@ impl Session {
             }
             // spec: S-0411 claim 18 (a page button acts on release over the button after a press there)
             Some(HudHit::Scroll(d)) if self.hud_at(p) == Some(HudHit::Scroll(d)) => {
-                self.hud_hit(HudHit::Scroll(d), b, false);
+                self.hud_hit(HudHit::Scroll(d), b, mods);
             }
             Some(hit @ HudHit::Watch(_))
                 if !outside && mods == Modifiers::default() && self.hud_at(p) == Some(hit) =>
             {
-                self.hud_hit(hit, b, false)
+                self.hud_hit(hit, b, mods)
             }
-            Some(hit @ HudHit::Overdrive(_)) if self.hud_at(p) == Some(hit) => {
-                self.hud_hit(hit, b, false)
+            Some(hit @ (HudHit::Overdrive(_) | HudHit::Touch(_)))
+                if self.hud_at(p) == Some(hit) =>
+            {
+                self.hud_hit(hit, b, mods)
             }
-            Some(hit @ HudHit::Touch(_)) if self.hud_at(p) == Some(hit) => {
-                self.hud_hit(hit, b, false)
+            Some(hit @ HudHit::Command(_)) if !outside && self.hud_at(p) == Some(hit) => {
+                self.hud_hit(hit, b, mods)
             }
             Some(hit @ (HudHit::Tab(_) | HudHit::Cameo(_) | HudHit::Mode(_) | HudHit::Options)) => {
-                self.hud_hit(hit, b, mods.force_select)
+                self.hud_hit(hit, b, mods)
             }
             _ => {}
         }
@@ -3724,7 +3750,8 @@ impl Session {
 
     /// A sidebar control pressed with button `b` (a click, or the
     /// keyboard's press of the focused control).
-    fn hud_hit(&mut self, hit: HudHit, b: Button, shift: bool) {
+    fn hud_hit(&mut self, hit: HudHit, b: Button, mods: Modifiers) {
+        let shift = mods.force_select;
         if self.play.watching() && hit != HudHit::Options {
             if b == Button::Left && !shift && self.mods == Modifiers::default() {
                 match hit {
@@ -3748,6 +3775,7 @@ impl Session {
             return;
         }
         match hit {
+            HudHit::Command(cmd) => self.command(cmd, b, mods),
             HudHit::Overdrive(boost) => {
                 if b == Button::Left {
                     self.play
@@ -3827,10 +3855,7 @@ impl Session {
                 hud::TouchAction::Stop => self.key(KeyCommand::Stop),
                 hud::TouchAction::Guard => self.key(KeyCommand::Guard),
                 hud::TouchAction::Scatter => self.key(KeyCommand::Scatter),
-                hud::TouchAction::SelectType => {
-                    self.type_select_key(true);
-                    self.type_select_key(false);
-                }
+                hud::TouchAction::SelectType => self.type_select_tap(),
                 hud::TouchAction::ToggleMore => {
                     self.compact.more_open = !self.compact.more_open;
                     if !self.compact.more_open {
@@ -3950,7 +3975,14 @@ impl Session {
             SideKey::Press { shift } => {
                 if let Some(hit) = self.hud_focus.nav(&self.targets, Nav::Activate) {
                     let before = self.play.tool;
-                    self.hud_hit(hit, Button::Left, shift);
+                    self.hud_hit(
+                        hit,
+                        Button::Left,
+                        Modifiers {
+                            force_select: shift,
+                            ..self.mods
+                        },
+                    );
                     // A placement or an aim started from the keyboard aims
                     // with the keyboard cell.
                     let aims = matches!(self.play.tool, Tool::Place(_) | Tool::Superweapon { .. });
@@ -3966,7 +3998,7 @@ impl Session {
             }
             SideKey::Back => {
                 if let Some(hit @ HudHit::Cameo(_)) = self.hud_focus.target(&self.targets) {
-                    self.hud_hit(hit, Button::Right, false);
+                    self.hud_hit(hit, Button::Right, Modifiers::default());
                 }
             }
             SideKey::Tab(d) => self.sidebar_tab(d),
@@ -4179,12 +4211,18 @@ impl Session {
         }
         self.type_select.held = false;
         // spec: S-0214 claim 32 and Constants (a tap: release time minus press time, whole milliseconds, at most 500; a longer hold does nothing at its release; after the acting player's defeat a tap does nothing)
-        let tap = (0..=TYPE_SELECT_TAP_MS).contains(&(now - self.type_select.pressed));
+        if (0..=TYPE_SELECT_TAP_MS).contains(&(now - self.type_select.pressed)) {
+            self.type_select_tap();
+        }
+    }
+
+    /// The bar and touch controls also tap, without releasing a held key.
+    fn type_select_tap(&mut self) {
         // design: watch mode (lead request 2026-11-02, an extra not in the original): no acting player, so a tap does nothing
         let Some(local) = self.play.local else {
             return;
         };
-        if !tap || self.paused || victory::defeated(&self.play.game.world, local) {
+        if self.paused || victory::defeated(&self.play.game.world, local) {
             return;
         }
         // spec: S-0214 claim 32 (a tap keeps the reach only when nothing was added to the selection and it was not cleared since the last tap; otherwise it first sets it to screen)
@@ -4661,9 +4699,8 @@ impl Session {
             t => t,
         };
         let offer = match tool {
-            // Placement hover images belong to S-0406's placement display
-            // (S-0214 Open questions): the system pointer stays.
-            Tool::Place(_) => return None,
+            // Keep the system pointer for placement (S-0406) and beacons (Q-3491).
+            Tool::Place(_) | Tool::Beacon => return None,
             Tool::Superweapon { sw, .. } => {
                 if !self.play.sw_offered(sw, on) {
                     // spec: S-0513 claim 1 (over anything else the cursor shows the no-force-shield action) and S-0214 table CS (no-force-shield)
@@ -4694,7 +4731,7 @@ impl Session {
             }
             Tool::Select => {
                 let sel = &self.play.selection;
-                let mods = self.mods;
+                let mods = self.play.click_modifiers(self.mods);
                 if glasnost_sim::deathmatch::preparing(w) && !sel.is_empty() {
                     let orders = targeting::click(w, local, sel, on, mods).orders;
                     if !orders.is_empty()
@@ -5138,7 +5175,6 @@ impl Session {
                 sidebar_tip::power_text(entry, totals)
             }
             Control::Options => self.fixed_label(sidebar_tip::OPTIONS),
-            Control::PowerMode => sidebar_tip::POWER_MODE_TIP.encode_utf16().collect(),
         };
         // spec: S-0411 claim 22 (placed as S-0111 claim 24 places the name tip, by the pointer, with the tip area in place of the battlefield view)
         self.sidebar_tip(&text, now, |size, area| {
@@ -5785,6 +5821,14 @@ impl Session {
                 d.line(a, b, [r, g, bl, 255]);
             }
         }
+        // spec: S-0102 claim 2 (a beacon over the field and the objects).
+        if let Some(cell) = self.play.beacon {
+            let level = w.cells.cell(cell).map_or(0, |c| i32::from(c.level));
+            let (x, y) = cell_top(cell.x, cell.y);
+            // spec: S-0101 F1 (the cell centre is 15 pixels below its top)
+            let (x, y) = world_to_screen(x, y + 15 - TERRAIN_LIFT * level);
+            commands::draw_beacon(&mut d, Point::new(x, y), m);
+        }
         // The control rings (S-0601 claim 18) are the live view's animations (`Live::follow_rings`), drawn with the battlefield.
         if let Some(drag) = self.drag
             && drag.active
@@ -5850,12 +5894,8 @@ impl Session {
             }
         } else {
             self.watch_scroll_metrics = glasnost_ui::widget::ScrollMetrics::default();
-            let (populated_groups, active_group) =
-                if self.compact.touch_ui || self.compact.use_compact(self.ui.ui) {
-                    self.play.quick_groups()
-                } else {
-                    (0, None)
-                };
+            let (populated_groups, active_group) = self.play.quick_groups();
+            let commands = self.command_bar();
             let hud_key = self.hud_cache_key();
             let buttons = self.buttons;
             let scroll_pressed = self.scroll_pressed();
@@ -5910,6 +5950,13 @@ impl Session {
             model.aim_banner = aim_banner;
             model.hold_toast = hold_toast;
             model.compact = compact;
+            model.commands = commands;
+            // spec: S-0410 claim 11 (a beacon over the radar map).
+            model.beacon = self.play.beacon.and_then(|cell| {
+                let pos = glasnost_sim::world::Pos::centre(cell, 0);
+                let (x, y) = self.radar.as_ref()?.marker_pixel(pos)?;
+                Some(Point::new(x, y))
+            });
             hud::view(model, self.ui.ui, radar, hover)
         };
         ui.extend(hud_list);
@@ -7069,6 +7116,35 @@ pub(super) mod cache_and_deadline_tests {
         Session::bare(loaded, "test".into(), None).expect("bare session")
     }
 
+    // spec: S-0005 claim 16a. The game selects its own list once the
+    // network driver attaches. Press feedback follows the actual target.
+    #[test]
+    fn command_bar_uses_the_match_list_and_tracks_an_unreleased_press() {
+        use hud::Command;
+        let mut s = bare_session(fixture::rules(), false);
+        s.command_lists = [
+            Some(Arc::from([Command::Plan])),
+            Some(Arc::from([Command::Beacon])),
+        ];
+        let _ = s.draw(DrawList::new());
+        let plan = HudHit::Command(Command::Plan);
+        let beacon = HudHit::Command(Command::Beacon);
+        let p = s.ui.rect(s.targets.rect_of(&plan).unwrap()).centre();
+        assert_eq!(s.targets.rect_of(&beacon), None);
+        s.pointer_down(Button::Left, p);
+        assert_eq!(s.command_bar().pressed, Some(Command::Plan));
+        s.pointer_moved(s.map_rect().centre());
+        assert_eq!(s.command_bar().pressed, None);
+        s.pointer_moved(p);
+        assert_eq!(s.command_bar().pressed, Some(Command::Plan));
+        s.abandon_press();
+        assert_eq!(s.command_bar().pressed, None);
+        s.network = true;
+        let _ = s.draw(DrawList::new());
+        assert_eq!(s.hud_at(p), Some(beacon));
+        assert_eq!(s.targets.rect_of(&plan), None);
+    }
+
     /// Optional art registers without a legacy cameo, across painter
     /// recreation. Preserve the alternate-icon path (S-0007 claim 25).
     #[test]
@@ -7105,6 +7181,39 @@ pub(super) mod cache_and_deadline_tests {
         painter.palettes.resize(2016, [0; 1024]);
         s.register_art(&mut painter);
         assert_eq!(s.icon_ids[&hud::Entry::Type(ty)], (ICON_SPRITES, 2, 3));
+    }
+
+    // design: a custom art pack can accompany a side with a framed grid.
+    // Fit its whole image without cropping, even when the frame changes.
+    #[test]
+    fn modern_icons_fit_the_registered_sidebar_frame() {
+        let mut s = bare_session(fixture::rules(), false);
+        let ty = TypeRef {
+            kind: SKind::Vehicle,
+            index: 0,
+        };
+        s.loaded.assets.modern.icons.insert(
+            ty,
+            Arc::new(image::RgbaImage::from_pixel(
+                68,
+                52,
+                image::Rgba([6, 90, 120, 255]),
+            )),
+        );
+        for (frames, size) in [(1, (62, 47)), (0, (68, 52))] {
+            s.buttons.shell[1] = Some(hud::ButtonImage {
+                id: 21,
+                size: (hud::SIDEBAR_W, 50),
+                frames,
+            });
+            let mut painter = Painter::with_side(256);
+            s.register_art(&mut painter);
+            let (id, w, h) = s.icon_ids[&hud::Entry::Type(ty)];
+            assert_eq!(id, PACK_ICONS);
+            assert_eq!((w, h), size);
+            let r = s.layout().cameo(0);
+            assert!(w <= r.w && h <= r.h);
+        }
     }
 
     /// spec: S-0004 claim 17. Ordinary frames and ticks use the same

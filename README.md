@@ -154,6 +154,15 @@ For the [free pack](docs/free-pack.md), choose **[Raptor](docs/dev/ai-scripts.md
 | Wheel over the sidebar | Scroll the build icons |
 | Left click on the radar | Jump the view there |
 
+### Command bar
+
+The bar below the battlefield follows your game's button list. Hover over a button to see its action, or use **Tab** to focus it and **Space** to activate it.
+
+- Right-click a number or **Ctrl** + click it to assign the selection. Click to recall the group, **Shift** + click to add it, or **Alt** + click to centre on it.
+- **Plan a route** starts planning. Click destinations on the map, then click the button again to send the route.
+- **Attack-move**, when available, applies to the next battlefield click. You can also hold **Ctrl** + **Shift** while clicking.
+- **Local beacon** marks a spot on your map and radar. Right-click the button to clear it. Other players cannot see this marker.
+
 ### Keys
 
 You can change these on the settings screen (letters and digits only):

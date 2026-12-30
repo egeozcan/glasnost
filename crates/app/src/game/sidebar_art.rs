@@ -1,5 +1,5 @@
 //! The install's sidebar button images (S-0411 claim 19): the sell,
-//! repair, four tab and two scroll buttons, each from its own image file,
+//! repair, four tab and two scroll buttons and the shell beneath them,
 //! drawn with the dedicated sidebar palette.
 //!
 //! Drawing them is optional (S-0411 Summary); our engine draws them when
@@ -11,10 +11,13 @@
 //! the session is not claimed (S-0411 claim 19), so reading them per game
 //! is our design.
 
+use std::sync::Arc;
+
 use glasnost_fmt::image::{IndexedImage, Rgb8};
 use glasnost_fmt::pal::Palette6;
 use glasnost_fmt::shp::Shp;
-use glasnost_ui::hud::{ButtonArt, ButtonImage, TABS as TAB_COUNT};
+use glasnost_sim::targeting::KeyCommand;
+use glasnost_ui::hud::{ButtonArt, ButtonImage, Command, TABS as TAB_COUNT};
 use glasnost_vfs::Vfs;
 use glasnost_vfs::theater::Theater;
 
@@ -32,14 +35,27 @@ pub const SCROLL: [&str; 2] = ["R-UP.SHP", "R-DN.SHP"]; // spec: S-0411 Import m
 pub const PALETTE: &str = "SIDEBAR.PAL"; // spec: S-0411 Import mapping (SIDEBAR.PAL, fixed file name for every side, no rules selector)
 
 /// Every image file of claim 19, sell and repair first, then the tabs in
-/// order, then scroll up and down.
-pub const FILES: [&str; 8] = [
-    SELL, REPAIR, TABS[0], TABS[1], TABS[2], TABS[3], SCROLL[0], SCROLL[1],
+/// order, then scroll up and down, then the four shell images.
+pub const FILES: [&str; 12] = [
+    SELL,
+    REPAIR,
+    TABS[0],
+    TABS[1],
+    TABS[2],
+    TABS[3],
+    SCROLL[0],
+    SCROLL[1],
+    // spec: S-0411 claim 19, Import mapping (shell images, same side and palette)
+    "SIDE1.SHP",
+    "SIDE2.SHP",
+    "SIDE3.SHP",
+    "ADDON.SHP",
 ];
 
 /// The frames claim 19 uses of each file of [`FILES`]: 0 and 1 of the
 /// sell and repair images, 0 to 4 of a tab's, 0 to 2 of a scroll button's.
-const FRAMES_USED: [usize; 8] = [2, 2, 5, 5, 5, 5, 3, 3]; // spec: S-0411 claim 19 and Import mapping (sell, repair: frames 0 and 1; a tab: frames 0 to 4; scroll: frames 0 to 2)
+/// Our shell uses one still frame per background.
+const FRAMES_USED: [usize; FILES.len()] = [2, 2, 5, 5, 5, 5, 3, 3, 1, 1, 1, 1]; // spec: S-0411 claim 19 and Import mapping (sell, repair: frames 0 and 1; a tab: frames 0 to 4; scroll: frames 0 to 2)
 
 /// The palette file's size: 256 entries of a red, a green and a blue
 /// byte (S-0411 Import mapping).
@@ -62,7 +78,7 @@ pub struct SidebarArt {
     pub palette: [u8; 1024],
     /// The files of [`FILES`], in that order; `None` for one that does not
     /// resolve or parse.
-    pub files: [Option<ButtonFile>; 8],
+    pub files: [Option<ButtonFile>; FILES.len()],
 }
 
 /// The sidebar palette's colours from its file (S-0411 Import mapping:
@@ -101,6 +117,46 @@ async fn read_file(vfs: &Vfs, name: &str) -> Option<Vec<u8>> {
     vfs.read_resolved(&r).await.ok()
 }
 
+/// spec: S-0005 claim 16a (look up the command bar at every game start).
+/// Read both lists since the network driver attaches after loading. The
+/// interface file is independent of the sidebar art and its palette.
+pub(super) async fn command_lists(vfs: &Vfs) -> [Option<Arc<[Command]>>; 2] {
+    let Some(bytes) = read_file(vfs, "UIMD.INI").await else {
+        return [None, None];
+    };
+    let doc = glasnost_ini::Document::parse(&bytes, Default::default(), &mut Vec::new());
+    [
+        b"AdvancedCommandBar".as_slice(),
+        b"MultiplayerAdvancedCommandBar",
+    ]
+    .map(|section| {
+        let value = doc.value(section, b"ButtonList")?;
+        let mut buttons = Vec::new();
+        // design: keep the first instance of each supported action. Use
+        // our built-in strip when a section has no usable buttons.
+        for token in value.split(|&b| b == b',') {
+            let command = match token.trim_ascii().to_ascii_lowercase().as_slice() {
+                [b't', b'e', b'a', b'm', b'0', n @ b'1'..=b'9'] => Command::Group(n - b'0'),
+                b"team10" => Command::Group(0),
+                b"typeselect" => Command::SelectType,
+                b"deploy" => Command::Unit(KeyCommand::Deploy),
+                b"guard" => Command::Unit(KeyCommand::Guard),
+                b"planningmode" => Command::Plan,
+                b"beacon" => Command::Beacon,
+                b"attackmove" => Command::AttackMove,
+                b"stop" => Command::Unit(KeyCommand::Stop),
+                b"scatter" => Command::Unit(KeyCommand::Scatter),
+                b"cheer" => Command::Cheer,
+                _ => continue,
+            };
+            if !buttons.contains(&command) {
+                buttons.push(command);
+            }
+        }
+        (!buttons.is_empty()).then(|| Arc::from(buttons))
+    })
+}
+
 /// Reads one image file and the first `used` frames on its canvas.
 async fn read_button(vfs: &Vfs, name: &str, used: usize) -> Option<ButtonFile> {
     let bytes = read_file(vfs, name).await?;
@@ -123,7 +179,7 @@ async fn read_button(vfs: &Vfs, name: &str, used: usize) -> Option<ButtonFile> {
 pub async fn read(vfs: &Vfs) -> Option<SidebarArt> {
     // spec: S-0411 Import mapping (SIDEBAR.PAL: unresolved file, our engine's own symbols, claim 19)
     let palette = palette_rgba(&read_file(vfs, PALETTE).await?)?;
-    let mut files: [Option<ButtonFile>; 8] = Default::default();
+    let mut files: [Option<ButtonFile>; FILES.len()] = Default::default();
     for (slot, (name, used)) in files.iter_mut().zip(FILES.iter().zip(FRAMES_USED)) {
         // spec: S-0411 claim 19 (each file resolved by the ordinary precedence of S-0005 claims 1 and 7)
         *slot = read_button(vfs, name, used).await;
@@ -180,6 +236,7 @@ pub fn button_art(art: &SidebarArt, registered: impl Fn(usize, usize) -> bool) -
         out.tabs[t] = image(2 + t);
     }
     out.scroll = [image(6), image(7)];
+    out.shell = std::array::from_fn(|i| image(8 + i));
     out
 }
 
@@ -249,6 +306,59 @@ mod tests {
 
     fn palette() -> Vec<u8> {
         (0..768u32).map(|i| (i % 64) as u8).collect()
+    }
+
+    // spec: S-0005 claim 16a (the command list is resolved afresh
+    // with the local side mounted). Synthetic lists in invented orders.
+    #[test]
+    fn command_lists_follow_side_mounts_even_without_a_palette() {
+        let a = b"[AdvancedCommandBar]\nButtonList=Guard , Team10, Typeselect, Deploy\n\
+                  [MultiplayerAdvancedCommandBar]\nButtonList=Beacon, Team03, PlanningMode\n";
+        let b = b"[AdvancedCommandBar]\nButtonList=stop, odd, sToP, attackmove, , Team09, Cheer, Scatter\n";
+        let mut vfs = install(
+            &[],
+            &[("UIMD.INI", a.to_vec())],
+            &[("UIMD.INI", b.to_vec())],
+        );
+        assert_eq!(pollster::block_on(command_lists(&vfs)), [None, None]);
+        for side in [0, 1, 0] {
+            pollster::block_on(mount_side(&mut vfs, Theater::Temperate, side));
+            let [skirmish, network] = pollster::block_on(command_lists(&vfs));
+            if side == 0 {
+                assert_eq!(
+                    &*skirmish.unwrap(),
+                    &[
+                        Command::Unit(KeyCommand::Guard),
+                        Command::Group(0),
+                        Command::SelectType,
+                        Command::Unit(KeyCommand::Deploy)
+                    ]
+                );
+                assert_eq!(
+                    &*network.unwrap(),
+                    &[Command::Beacon, Command::Group(3), Command::Plan]
+                );
+            } else {
+                assert_eq!(
+                    &*skirmish.unwrap(),
+                    &[
+                        Command::Unit(KeyCommand::Stop),
+                        Command::AttackMove,
+                        Command::Group(9),
+                        Command::Cheer,
+                        Command::Unit(KeyCommand::Scatter)
+                    ]
+                );
+                assert!(network.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn empty_or_unsupported_lists_leave_the_fallback_in_place() {
+        let bytes = b"[AdvancedCommandBar]\nButtonList=\n[MultiplayerAdvancedCommandBar]\nButtonList=Team00,Team11,Other\n";
+        let vfs = install(&[("UIMD.INI", bytes.to_vec())], &[], &[]);
+        assert_eq!(pollster::block_on(command_lists(&vfs)), [None, None]);
     }
 
     /// spec: S-0411 Import mapping (SIDEBAR.PAL: 768 bytes, a file byte c gives the component (4·c) mod 256) and claim 19 Pixels (shown packed by S-0103 claim 9's 16-bit step)
@@ -321,6 +431,7 @@ mod tests {
                 (SELL, shp((11, 7), 1)),
                 (TABS[2], shp((9, 5), 9)),
                 (SCROLL[1], shp((13, 6), 3)),
+                (FILES[9], shp((23, 12), 2)),
             ],
             &[],
             &[],
@@ -349,6 +460,15 @@ mod tests {
         assert_eq!(b.tabs[2].unwrap().frames, 0b11111);
         assert_eq!(b.tabs[2].unwrap().id, BUTTON_SPRITES + 4);
         assert_eq!(b.scroll[1].unwrap().frames, 0b111);
+        assert_eq!(
+            b.shell[1],
+            Some(ButtonImage {
+                id: BUTTON_SPRITES + 9,
+                size: (23, 12),
+                frames: 1
+            })
+        );
+        assert_eq!(b.shell[0], None);
         let b = button_art(&art, |k, f| !(k == 4 && f == 3));
         assert_eq!(b.tabs[2].unwrap().frames, 0b10111, "a frame not registered");
         // No palette: no images at all.

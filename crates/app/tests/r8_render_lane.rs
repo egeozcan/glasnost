@@ -1114,7 +1114,7 @@ fn i115_the_sidebar_tips() {
     for (name, r) in [
         ("3-power-meter", l.power),
         ("4-first-tab", l.tabs[0]),
-        ("5-sell", l.modes[0]),
+        ("5-sell", l.modes[1]),
     ] {
         let p = centre(r);
         lane.c.pointer_moved(p);

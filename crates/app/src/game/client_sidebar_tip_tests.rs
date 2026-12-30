@@ -495,14 +495,12 @@ fn claim_22_the_controls() {
         (s.rect.x, s.rect.y),
         name_tip::place((p.x, p.y), size, (a.right(), a.bottom()))
     );
-    let (_, s) = rest(&mut c, l.modes[0]);
-    assert_eq!(s.unwrap().text, u("sell it"));
     let (_, s) = rest(&mut c, l.modes[1]);
+    assert_eq!(s.unwrap().text, u("sell it"));
+    let (_, s) = rest(&mut c, l.modes[0]);
     assert_eq!(s.unwrap().text, u("fix it"));
     let (_, s) = rest(&mut c, l.options);
     assert_eq!(s.unwrap().text, u("the menu"));
-    let (_, s) = rest(&mut c, l.modes[2]);
-    assert_eq!(s.unwrap().text, u(sidebar_tip::POWER_MODE_TIP));
     let empty_tab = (0..4)
         .find(|&i| {
             let s = session(&c);
@@ -530,7 +528,7 @@ fn claim_22_the_controls() {
     assert!(s.is_none());
     // A missing entry: the placeholder.
     session_mut(&mut c).strings = Some(StringTable::new(Vec::new()));
-    let (_, s) = rest(&mut c, l.modes[0]);
+    let (_, s) = rest(&mut c, l.modes[1]);
     assert_eq!(s.unwrap().text, u("MISSING:'TXT_SELL_MODE'"));
     let (_, s) = rest(&mut c, l.power);
     assert_eq!(s.unwrap().text, u("MISSING:'TXT_POWER_DRAIN'"));
@@ -562,12 +560,16 @@ fn claim_21_at_another_scale() {
             assert!(bar.intersect(&s.rect) == s.rect || s.clip == bar);
         }
     }
-    // The first slot, whose tip reaches right and down into the area.
+    // The first slot reaches right and down. Its tip may hit the
+    // sidebar's right edge after rounding at fractional scale.
     c.pointer_moved(mid(&c, l.cameo(0)));
     frame_at(&mut c, &mut t, 16);
     let s = shown(&c).expect("at once: a frame passed on the slots");
     let slot = screen(&c, l.cameo(0));
-    assert_eq!(s.rect.x, slot.right() - sidebar_tip::OVERLAP);
+    assert_eq!(
+        s.rect.x,
+        (slot.right() - sidebar_tip::OVERLAP).min(area(&c).1.right() - s.rect.w)
+    );
     assert_eq!(s.rect.y, slot.bottom() - sidebar_tip::OVERLAP);
 }
 

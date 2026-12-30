@@ -207,11 +207,11 @@ fn icon_type(rules: &SimRules, name: &str, requested: Option<&str>) -> Result<Ty
     )
 }
 
-/// Fit once, retaining aspect ratio. Filter premultiplied channels so
+/// Fit to a card, retaining aspect ratio. Filter premultiplied channels so
 /// transparent padding doesn't tint the visible edges.
-fn fit_icon(image: &Arc<RgbaImage>) -> Arc<RgbaImage> {
+pub(crate) fn fit_icon(image: &Arc<RgbaImage>, bounds: (i32, i32)) -> Arc<RgbaImage> {
     let (w, h) = image.dimensions();
-    let scale = (CAMEO.0 as f32 / w as f32).min(CAMEO.1 as f32 / h as f32);
+    let scale = (bounds.0 as f32 / w as f32).min(bounds.1 as f32 / h as f32);
     let fitted = |n: u32| ((n as f32 * scale).round() as u32).max(1);
     if (fitted(w), fitted(h)) == (w, h) {
         return image.clone();
@@ -346,7 +346,7 @@ impl Loader<'_> {
                 let fitted = self
                     .fitted
                     .entry(file.to_ascii_lowercase())
-                    .or_insert_with(|| fit_icon(&image));
+                    .or_insert_with(|| fit_icon(&image, CAMEO));
                 self.pack.icons.insert(ty, fitted.clone());
             }
         }

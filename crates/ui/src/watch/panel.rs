@@ -15,7 +15,7 @@ pub fn view(
     radar_image: Option<u32>,
     hover: Option<Point>,
 ) -> (DrawList, Targets<HudHit>) {
-    let l = Layout::new(size);
+    let l = Layout::observer(size);
     let mut panel = Panel {
         d: DrawList::new(),
         t: Targets::new(),

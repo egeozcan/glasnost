@@ -2346,6 +2346,15 @@ pub(crate) fn eligible(w: &World, id: ObjectId) -> bool {
         && !uflag(w, id, |u| u.raw.prevent_attack_move.unwrap_or(false))
 }
 
+/// The command bar, cursor and click all use the same test. An empty
+/// selection can arm the one-click mode, but gives no order.
+pub fn can_attack_move(w: &World, selection: &[ObjectId]) -> bool {
+    // spec: S-0214 claim 5 (every selected unit or building must be eligible)
+    selection
+        .iter()
+        .all(|&id| !unit_or_building(w, id) || eligible(w, id))
+}
+
 /// Whether the cursor shows an attack-move (S-0214 table C, claim 5): the
 /// gesture is on for the selection and the representative's order would
 /// be *move* or *attack*, so the click gives an attack-move order.
@@ -2357,10 +2366,7 @@ pub fn shows_attack_move(
     mods: Modifiers,
 ) -> bool {
     // spec: S-0214 claim 5 (the gesture only when every selected unit or building is eligible; it changes a move or attack order, not the action)
-    let am = mods.attack_move()
-        && selection
-            .iter()
-            .all(|&id| !unit_or_building(w, id) || eligible(w, id));
+    let am = mods.attack_move() && can_attack_move(w, selection);
     let Some(id) = am.then(|| representative(w, selection, on)).flatten() else {
         return false;
     };
@@ -2422,10 +2428,7 @@ pub fn click(
         _ => {}
     }
     // spec: S-0214 claim 5 (the gesture only when every selected unit or building is eligible)
-    let am = mods.attack_move()
-        && selection
-            .iter()
-            .all(|&id| !unit_or_building(w, id) || eligible(w, id));
+    let am = mods.attack_move() && can_attack_move(w, selection);
     let mut result = ClickResult::default();
     // spec: S-0214 claim 2 (every selected object in selection order resolves the click itself, all against the state at the click)
     for (i, &id) in selection.iter().enumerate() {

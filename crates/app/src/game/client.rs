@@ -2832,16 +2832,7 @@ impl Client {
                 if let Key::Char(c) = k
                     && let Some(g) = c.to_digit(10)
                 {
-                    let m = self.mods;
-                    let cmd = if m.force_fire || self.group_held {
-                        GroupCommand::Make
-                    } else if m.force_move {
-                        GroupCommand::Centre
-                    } else if m.force_select {
-                        GroupCommand::Add
-                    } else {
-                        GroupCommand::Select
-                    };
+                    let cmd = GroupCommand::from_modifiers(self.mods, self.group_held);
                     s.group_key(g as usize, cmd);
                 }
             }
@@ -4148,6 +4139,10 @@ mod tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "client_net_tests.rs"]
 mod net_tests;
+
+#[cfg(test)]
+#[path = "client_command_tests.rs"]
+mod command_tests;
 
 #[cfg(test)]
 #[path = "client_access_tests.rs"]

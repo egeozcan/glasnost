@@ -329,7 +329,7 @@ fn an_armed_superweapon_offers_its_aim_image() {
 
 /// Two GUNNER of the local house beside its base unit and one far off the
 /// screen, then a tick and a frame.
-fn three_gunrs(c: &mut Client) -> [ObjectId; 3] {
+pub(super) fn three_gunrs(c: &mut Client) -> [ObjectId; 3] {
     let base = *own(c, Kind::Vehicle).first().expect("a base unit");
     let s = session_mut(c);
     let local = s.play.me();

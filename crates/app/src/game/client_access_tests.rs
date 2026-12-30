@@ -296,12 +296,25 @@ fn targets_hit_at_every_scale() {
             click(&mut c, r);
             run_start(&mut c);
             // The game: the battlefield image fills the screen left of the
-            // scaled sidebar; the sidebar's targets hit.
+            // scaled sidebar and above the command bar.
             let (list, _) = c.frame();
             let s = session(&c);
             let m = s.map_rect();
             let layout = glasnost_ui::hud::Layout::new(scale.ui);
-            assert_eq!(m, Rect::new(0, 0, scale.x(layout.map.right()), size.1));
+            assert_eq!(
+                m,
+                Rect::new(
+                    0,
+                    0,
+                    scale.x(layout.map.right()),
+                    scale.y(layout.map.bottom())
+                )
+            );
+            let strip = scale.rect(layout.command_bar);
+            assert_eq!(strip.y, m.bottom());
+            assert_eq!(strip.right(), m.right());
+            assert!(strip.bottom() >= size.1);
+            assert!(!s.on_map(strip.centre()));
             assert!(matches!(
                 list.prims.first(),
                 Some(Prim::Image { id: MAP_IMAGE, rect }) if *rect == m
