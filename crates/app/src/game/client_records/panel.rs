@@ -503,6 +503,7 @@ impl Client {
                 preview: f.preview,
                 seeking: v.seek.as_ref().map(|q| q.progress()),
                 bookmarks: &v.file.core.bookmarks,
+                verification: v.verification(),
                 message: &v.message,
             }
             .view(

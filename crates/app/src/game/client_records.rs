@@ -867,7 +867,7 @@ impl Client {
             "tick": s.map(|s|s.play.game.replay().ticks),
             "end": viewer.map(|v|v.end()),
             "rate": viewer.map(|v|v.rate),
-            "verified": viewer.is_some_and(|v|v.message.contains("State verified")),
+            "verified": viewer.is_some_and(Playback::verified),
             "marks": viewer.map(|v|v.file.core.bookmarks.len()),
             "include": f.include,
             "mods": f.active.as_ref().and_then(|i|i.package.as_ref()).map_or(0, |p| p.packages.len()),

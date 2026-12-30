@@ -297,7 +297,9 @@ pub struct Transport<'a> {
     pub seeking: Option<(i32, i32)>,
     /// Ordered tick positions.
     pub bookmarks: &'a [i32],
-    /// Latest verification or playback notice.
+    /// Persistent provenance or a verified final state.
+    pub verification: &'a str,
+    /// Latest playback notice.
     pub message: &'a str,
 }
 
@@ -442,19 +444,25 @@ impl Transport<'_> {
             .preview
             .or(pointer)
             .map(|tick| format!("Jump to {}   /   Tick {tick}", elapsed(tick, self.period)));
-        let notice = preview.as_deref().unwrap_or(self.message);
+        let notice = match (
+            self.verification,
+            preview.as_deref().unwrap_or(self.message),
+        ) {
+            ("", text) | (text, "") => Cow::Borrowed(text),
+            (status, feedback) => Cow::Owned(format!("{status}   /   {feedback}")),
+        };
         if !notice.is_empty() {
             let room = header.w - used;
-            if font::text_width(notice) <= room - 8 {
+            if font::text_width(&notice) <= room - 8 {
                 d.text_left(
                     Rect::new(header.x + used, header.y, room, header.h),
-                    notice,
+                    &notice,
                     colour::TEXT,
                 );
             } else {
                 let note = Rect::new(bar.x, bar.y - 22, w, 20);
                 d.fill(note, colour::PANEL);
-                d.text_centred(note, &font::fit(notice, w - 6), colour::TEXT);
+                d.text_centred(note, &font::fit(&notice, w - 6), colour::TEXT);
             }
         }
         let x_at = |tick: i32| {
@@ -549,6 +557,7 @@ mod tests {
                 preview: None,
                 seeking: None,
                 bookmarks: &[29, 31],
+                verification: "",
                 message: "",
             }
             .view(area, true, None);

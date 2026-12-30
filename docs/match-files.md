@@ -42,7 +42,7 @@ Added ZIPs load last by default. To preserve the order of overrides, place each 
 
 ## Watching
 
-Playback starts paused. Click **Play**, drag or tap the timeline, or open **More**. The timeline previews the time under the pointer. Releasing commits one jump. Time uses the opening pace for the entire recording, so a ten-second jump always covers the same number of ticks. The tick label gives the exact position. Changing playback speed leaves recorded commands alone.
+Playback starts paused. Click **Play**, drag or tap the timeline, or open **More**. The timeline previews the time under the pointer. Releasing commits one jump. Time uses the opening pace for the entire recording, so a ten-second jump always covers the same number of ticks. The tick label gives the exact position. Changing playback speed leaves recorded commands alone. **Unverified** and **Recovered copy** stay visible while you play, seek or add bookmarks. **State verified** only appears at a matching final frame.
 
 | Key | Action |
 | --- | --- |

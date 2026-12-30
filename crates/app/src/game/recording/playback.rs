@@ -146,6 +146,9 @@ pub(in crate::game) struct Playback {
     pub rate: usize,
     pub dirty: bool,
     pub message: String,
+    /// Set only after comparing the displayed game with the recorded
+    /// final hash. A file's origin alone never verifies a playback.
+    verified_end: bool,
     next_quarter: Option<i64>,
 }
 
@@ -173,11 +176,6 @@ impl Playback {
         // layout so an included ZIP cannot pin the entire source file.
         file.zips.clear();
         file.layout = file.layout.as_deref().map(bytes::Bytes::copy_from_slice);
-        let message = if file.core.origin == Origin::Unverified {
-            "Unverified recording".into()
-        } else {
-            String::new()
-        };
         let mut player = Self {
             file,
             opening,
@@ -186,7 +184,8 @@ impl Playback {
             playing: false,
             rate: 2,
             dirty: false,
-            message,
+            message: String::new(),
+            verified_end: false,
             next_quarter: None,
         };
         if player.end() == 0 {
@@ -197,6 +196,21 @@ impl Playback {
 
     pub fn end(&self) -> i32 {
         self.file.core.journal.ticks
+    }
+
+    pub fn verified(&self) -> bool {
+        self.verified_end && self.seek.is_none()
+    }
+
+    /// The file's verification status is independent of temporary control
+    /// feedback. Only a verified final frame confirms an exact recording.
+    pub fn verification(&self) -> &'static str {
+        match self.file.core.origin {
+            Origin::Unverified => "Unverified",
+            Origin::Recovered => "Recovered copy",
+            Origin::Exact if self.verified() => "State verified",
+            Origin::Exact => "",
+        }
     }
 
     pub fn pause(&mut self) {
@@ -321,16 +335,16 @@ impl Playback {
     fn at_end(&mut self, game: &Game) {
         self.pause();
         let origin = self.file.core.verify(game);
+        self.verified_end = origin == Origin::Exact;
         self.file.core.origin = origin;
         self.message = match origin {
-            Origin::Exact => "End of replay   /   State verified",
-            Origin::Recovered => "End of replay   /   Recovered copy",
+            Origin::Exact | Origin::Recovered => "End of replay",
             Origin::Unverified
                 if self.file.core.hash.is_empty() && self.file.core.receipt_v1.is_none() =>
             {
-                "Unverified   /   No original state hash"
+                "No original state hash"
             }
-            Origin::Unverified => "Unverified ending   /   Try the original build",
+            Origin::Unverified => "Try the original build to confirm the ending",
         }
         .into();
     }
@@ -347,6 +361,7 @@ impl Playback {
     }
 
     fn tick(&mut self, s: &mut Session) -> Result<(), String> {
+        self.verified_end = false;
         let replay = &self.file.core.journal;
         issue_due(&mut s.play.game, replay)?;
         let previous = s.play.game.replay().ticks;
@@ -414,6 +429,7 @@ impl Playback {
                 if seek.target > 0 && seek.target != seek.start {
                     self.keep(Snapshot::take(&seek.game));
                 }
+                self.verified_end = false;
                 s.show_replay_frame(seek.game);
                 if s.play.game.replay().ticks == self.end() {
                     self.at_end(&s.play.game);

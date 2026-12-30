@@ -702,14 +702,7 @@ fn watch_and_deathmatch_keep_their_roles_on_load_and_are_read_only_in_replays() 
             key(&mut c, Key::PageDown);
             settle(&mut c);
             assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
-            assert!(
-                c.files
-                    .viewer
-                    .as_ref()
-                    .unwrap()
-                    .message
-                    .contains("State verified")
-            );
+            assert!(c.files.viewer.as_ref().unwrap().verified());
         }
     });
 }
@@ -754,11 +747,7 @@ fn results_export_reaches_the_final_score_and_stays_in_the_viewer() {
         assert_eq!(c.shell.screen, Screen::Game);
         assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
         let viewer = c.files.viewer.as_ref().unwrap();
-        assert!(
-            !viewer.playing && viewer.message.contains("State verified"),
-            "{}",
-            viewer.message
-        );
+        assert!(!viewer.playing && viewer.verified(), "{}", viewer.message);
         key(&mut c, Key::Char('a'));
         settle(&mut c);
         assert_eq!(
@@ -1269,6 +1258,59 @@ fn choose_each_replacement_on_a_full_list_without_changing_the_library() {
 }
 
 #[test]
+fn verification_survives_play_seek_and_bookmarks() {
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 80);
+        panel(&mut c);
+        let original = export(&mut c, Hit::Export);
+        for (origin, different_hash, label) in [
+            (Origin::Exact, false, "State verified"),
+            (Origin::Exact, true, "Unverified"),
+            (Origin::Unverified, false, "Unverified"),
+            (Origin::Recovered, false, "Recovered copy"),
+        ] {
+            let mut file = MatchFile::decode(original.clone()).unwrap();
+            file.core.origin = origin;
+            if different_hash {
+                file.core.hash = "0".repeat(64);
+            }
+            let mut c = player(false);
+            panel(&mut c);
+            read(&mut c, file.encode(false, false).unwrap().into());
+            hit(&mut c, Hit::Watch);
+            key(&mut c, Key::Space);
+            assert!(c.files.viewer.as_ref().unwrap().playing);
+            assert_eq!(
+                c.frame().0.texts().join(" ").contains(label),
+                origin != Origin::Exact
+            );
+            key(&mut c, Key::PageDown);
+            settle(&mut c);
+            for size in [(960, 600), (390, 770), (718, 324)] {
+                c.resize(size);
+                key(&mut c, Key::Char('b'));
+                let text = c.frame().0.texts().join(" ");
+                assert!(text.contains(label) && text.contains("Bookmark"), "{text}");
+                if origin == Origin::Unverified && size.0 == 960 {
+                    screen(&mut c, "status-after-mark");
+                }
+                c.files.preview = Some(20);
+                let text = c.frame().0.texts().join(" ");
+                assert!(text.contains(label) && text.contains("Jump to"), "{text}");
+                c.files.preview = None;
+            }
+            key(&mut c, Key::Char('a'));
+            settle(&mut c);
+            assert_eq!(
+                c.frame().0.texts().join(" ").contains(label),
+                different_hash || origin != Origin::Exact
+            );
+        }
+    });
+}
+
+#[test]
 fn an_opening_only_replay_verifies_without_a_play_button() {
     on_stack(|| {
         let mut c = player(false);
@@ -1293,11 +1335,7 @@ fn an_opening_only_replay_verifies_without_a_play_button() {
             key(&mut c, k);
             settle(&mut c);
             let player = c.files.viewer.as_ref().unwrap();
-            assert!(
-                player.message.contains("State verified"),
-                "{}",
-                player.message
-            );
+            assert!(player.verified(), "{}", player.message);
             assert!(!player.playing && player.seek.is_none());
         }
         let _ = c.frame();
