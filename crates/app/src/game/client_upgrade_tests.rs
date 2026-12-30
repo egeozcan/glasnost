@@ -451,8 +451,15 @@ fn the_current_frame_keeps_chat_input_history_and_captions_clear_of_upgrades() {
 #[test]
 fn the_smallest_landscape_panel_survives_insets_and_multiple_countdowns() {
     use glasnost_ui::draw::Prim;
-    for (bottom, timers) in [(16, false), (34, false), (0, true), (16, true), (34, true)] {
-        let mut c = game((320, 280));
+    for (bottom, timers, reward) in [
+        (16, false, 10),
+        (34, false, 10),
+        (0, true, 10),
+        (16, true, 10),
+        (34, true, 10),
+        (34, true, 999),
+    ] {
+        let mut c = game_with_reward((320, 280), reward);
         c.set_insets(
             SafeArea {
                 bottom,
@@ -462,6 +469,22 @@ fn the_smallest_landscape_panel_survives_insets_and_multiple_countdowns() {
         );
         if timers {
             let s = session_mut(&mut c);
+            // Real Free Pack label widths matter when deciding whether
+            // the panel can fit beside four simultaneous timers.
+            s.loaded.import = crate::game::session::cache_and_deadline_tests::make_import(
+                "[SuperWeaponTypes]\n0=MEGATON\n1=BEACON\n\
+                 [MEGATON]\nUIName=Name:First\n[BEACON]\nUIName=Name:Second\n",
+            );
+            s.set_strings(Some(crate::game::strings::StringTable::new(vec![
+                (
+                    b"Name:First".to_vec(),
+                    "Furnace Rocket".encode_utf16().collect(),
+                ),
+                (
+                    b"Name:Second".to_vec(),
+                    "Grand Chorus".encode_utf16().collect(),
+                ),
+            ])));
             let houses = [s.play.me(), s.play.game.ai_houses()[0]];
             for h in houses {
                 for sw in 0..2 {
@@ -474,7 +497,7 @@ fn the_smallest_landscape_panel_survives_insets_and_multiple_countdowns() {
             }
             s.step();
         }
-        earn(&mut c);
+        earn_kills(&mut c, if reward == 10 { 2 } else { 101 });
         let drawer = session(&c)
             .hud_targets()
             .rect_of(&HudHit::Touch(TouchAction::ToggleDrawer))
@@ -492,6 +515,9 @@ fn the_smallest_landscape_panel_survives_insets_and_multiple_countdowns() {
             assert!(r.bottom() <= 280 - bottom && r.intersect(&select).is_empty());
         }
         if timers {
+            for name in ["Furnace Rocket ", "Grand Chorus "] {
+                assert!(frame.texts().contains(&name), "missing {name}");
+            }
             let times: Vec<_> =
                 glasnost_sim::superweapons::charge::countdown_rows(session(&c).play.world())
                     .iter()
@@ -518,7 +544,11 @@ fn the_smallest_landscape_panel_survives_insets_and_multiple_countdowns() {
             "40 XP",
             "Tank speed +5%",
             "Infantry cost -10%",
-            "Need 20 XP",
+            if reward == 10 {
+                "Need 20 XP"
+            } else {
+                "100899 XP"
+            },
         ] {
             assert!(frame.texts().contains(&label), "{bottom} missing {label}");
         }

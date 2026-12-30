@@ -7410,7 +7410,7 @@ pub(super) mod cache_and_deadline_tests {
     use super::*;
     use crate::game::play::GroupMark;
 
-    fn make_import(ini: &str) -> glasnost_convert::Import {
+    pub(in crate::game) fn make_import(ini: &str) -> glasnost_convert::Import {
         let base = InputFile {
             name: "rules.ini".into(),
             origin: "test".into(),

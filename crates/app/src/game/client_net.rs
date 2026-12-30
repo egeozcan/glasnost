@@ -2244,7 +2244,7 @@ impl Net {
             Rect::new(
                 map.x + 8,
                 (map.bottom() - ch - 4).max(map.y),
-                (map.w - 16).clamp(100, 520),
+                (map.w - 16).clamp(if constrained { 0 } else { 100 }, 520),
                 ch,
             )
         } else {

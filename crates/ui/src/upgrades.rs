@@ -21,7 +21,10 @@ pub enum Action {
     Panel,
 }
 
-const MIN_PANEL_WIDTH: i32 = 218;
+// At this width the longest effect and "Need 999 XP" fit side by side
+// in the small font. It also leaves room for Free Pack countdown names
+// on a 320-pixel map.
+const MIN_PANEL_WIDTH: i32 = 184;
 const BADGE_HEIGHT: i32 = 42;
 const GOLD: Rgba = [249, 196, 88, 255];
 const INK: Rgba = [17, 22, 28, 248];
@@ -150,10 +153,11 @@ pub fn view(
     let n = rules.offers.len() as i32;
     let full_height = BADGE_HEIGHT + 32 + 6 + n * 44;
     let area = available(map, countdowns, targets, full_height);
-    let width = if a.xp >= 100_000 {
-        MIN_PANEL_WIDTH
+    let wide = a.xp >= 100_000;
+    let width = if wide {
+        218.min(area.w)
     } else {
-        184
+        MIN_PANEL_WIDTH
     };
     let roomy = area.h >= full_height;
     // A short landscape viewport can fit the badge beside Select even
@@ -196,11 +200,16 @@ pub fn view(
     d.fill(badge, if hot(badge) { colour::HOT } else { INK });
     d.frame(badge, if ready || open { GOLD } else { BORDER });
     let y = badge.centre().y - 2;
-    chevron(&mut d, badge.x + 17, y - 5, true, GOLD);
-    chevron(&mut d, badge.x + 17, y, true, GOLD);
+    let balance_x = if wide && width < 218 {
+        badge.x + 4
+    } else {
+        chevron(&mut d, badge.x + 17, y - 5, true, GOLD);
+        chevron(&mut d, badge.x + 17, y, true, GOLD);
+        badge.x + 27
+    };
     let split = badge.right() - 98;
     d.text_left_med(
-        Rect::new(badge.x + 27, y - 10, split - badge.x - 29, 20),
+        Rect::new(balance_x, y - 10, split - balance_x - 2, 20),
         &format!("{} XP", a.xp),
         GOLD,
     );
@@ -277,7 +286,11 @@ pub fn view(
         } else {
             "Pending".into()
         };
-        let status_w = if row.w >= 255 { 94 } else { 80 };
+        let status_w = match row.w {
+            255.. => 94,
+            210.. => 80,
+            _ => 66,
+        };
         let tag = Rect::new(
             row.right() - status_w - 6,
             row.y + (row.h - 30).max(4) / 2,
