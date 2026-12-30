@@ -7,7 +7,7 @@
   <title>Mods for Glasnost — Downloads and author guides</title>
   <meta name="description" content="Download Frost and Ember, Second Wind or Signal Reach for the Glasnost Free Pack. Make a ZIP with Lua abilities, opponents, rules, maps and graphics.">
   <meta property="og:title" content="Play and make Glasnost mods">
-  <meta property="og:description" content="Three original mods to play, edit and test on desktop and web.">
+  <meta property="og:description" content="Three original mods and an add-on to combine, play and edit on desktop and web.">
   <meta property="og:type" content="website">
   <meta property="og:image" content="https://egeozcan.github.io/glasnost/mods/narrows.png">
   <meta name="twitter:card" content="summary_large_image">
@@ -72,7 +72,7 @@
       <div class="container">
         <span class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Free Pack · Desktop &amp; browser</span>
         <h1>Play a mod</h1>
-        <p>Download one ZIP and leave it zipped. <a href="../play/">Open the game</a>, wait for the Free Pack and choose <strong>Load mod</strong>. Pick the file, check the <strong>Active mod</strong> name and open <strong>Skirmish</strong>.</p>
+        <p>Download a ZIP and leave it zipped. <a href="../play/">Open the game</a>, wait for the Free Pack and choose <strong>Mods → Add ZIP</strong>. Pick the file, choose <strong>Apply</strong> and open <strong>Skirmish</strong>.</p>
         <nav class="subnav-pills" aria-label="On this page">
           <a href="#downloads">Downloads</a>
           <a href="#make">Make a mod</a>
@@ -100,6 +100,7 @@
               <a class="btn btn-secondary" href="Second-Wind.zip" download aria-label="Download Second Wind ZIP">Download ZIP · 25 KiB</a>
               <a data-source-commit data-source-path="crates/app/examples/second_wind/" href="https://github.com/egeozcan/glasnost/tree/main/crates/app/examples/second_wind">Second Wind source →</a>
             </div>
+            <p><strong>Try two mods together.</strong> Already have Frost and Ember? Download the <a href="Second-Wind-Ability.zip" download>Second Wind Ability add-on</a>. In <strong>Mods</strong>, use <strong>Add ZIP</strong> for each file, keep both on and choose <strong>Apply</strong>. This gives you the same duel as Second Wind. Turn the add-on off to play without the ability.</p>
           </div>
         </div>
       </article>
@@ -118,8 +119,8 @@
       </article>
     </section>
     <aside class="container mod-local" aria-label="Changing mods">
-      <strong>Switch back anytime.</strong> Return to the main menu and choose <strong>Remove mod</strong> before picking another ZIP. Reloading the page also clears the selection. All three demos use the built-in Free Pack.
-      <p><strong>Play together.</strong> Only the host needs the ZIP. Choose <strong>Multiplayer</strong>, host a browser or relay room and select <strong>Share mod and host</strong>. Guests review the name, size and Lua notice, then choose <strong>Download and join</strong>. Share only a ZIP you can distribute. Guests receive every file in it. <a href="../docs/#multiplayer">How to play together</a></p>
+      <strong>Manage your list.</strong> Use <strong>Up</strong> and <strong>Down</strong> to change the order. Later rule changes win. <strong>Turn all off → Apply</strong> returns to the Free Pack and keeps the list until you change folders or reload. Removing a mod leaves its ZIP on your device.
+      <p><strong>Play together.</strong> Only the host needs the ZIPs. Choose <strong>Multiplayer</strong>, host a browser or relay room and share your active mods. Guests review the list, sizes and Lua notices, then choose <strong>Download and join</strong>. Share only ZIPs you can distribute. Guests receive every file inside each enabled ZIP. <a href="../docs/#multiplayer">How to play together</a></p>
     </aside>
 
     <section class="section section-tight section-band" id="make">
@@ -135,7 +136,7 @@
         <ol class="mod-steps">
           <li>Extract the demo into an empty folder. In <code>duel.jsonc</code> change <code>"unit_count": 4</code> to <code>"unit_count": 6</code>. Save as UTF-8.</li>
           <li>Change the name in <code>mod.json</code> to <code>Six a Side</code>. Zip the two edited files with <code>charge.lua</code> and <code>narrows.map</code>. Keep all four files at the ZIP root.</li>
-          <li>Load the new ZIP, check for <strong>Six a Side</strong> on the menu and choose Frost vs Ember again. Leave Units at 6. Start a game and count your squad.</li>
+          <li>Turn the other mods off, add the new ZIP, choose <strong>Apply</strong>, check for <strong>Six a Side</strong> on the menu and choose Frost vs Ember again. Leave Units at 6. Start a game and count your squad.</li>
         </ol>
         <p>Ready to make your own factions, maps, graphics, abilities or Lua opponent? The guide includes recipes for each, ZIP commands and ways to verify the result. See the <a data-source-commit data-source-path="docs/game/mod-packages.md" href="https://github.com/egeozcan/glasnost/blob/main/docs/game/mod-packages.md">format and limits</a> for allowed paths, multiplayer behavior and troubleshooting.</p>
       </div>

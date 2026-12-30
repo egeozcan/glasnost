@@ -11,7 +11,7 @@ Writing the pack takes about three minutes on four cores. The repository holds t
 
 The hosted game ([web.md](web.md), "Hosted site") comes with the pack built in.
 
-Try [Frost and Ember](game/mod-packages.md#play-frost-and-ember) to duel with two replacement armies, [Second Wind](game/mod-packages.md#play-second-wind) for a Lua ability that repairs a vehicle under fire, or [Signal Reach](game/mod-packages.md#play-signal-reach) for a new Lua opponent, map design, skirmish map, vehicle and artwork in one ZIP. Choose **Remove mod** to play the original pack again. [Make your own mod](game/mod-authoring.md) with the same files.
+Try [Frost and Ember](game/mod-packages.md#play-frost-and-ember) to duel with two replacement armies, [Second Wind](game/mod-packages.md#play-second-wind) for a Lua ability that repairs a vehicle under fire, or [Signal Reach](game/mod-packages.md#play-signal-reach) for a new Lua opponent, map design, skirmish map, vehicle and artwork in one ZIP. For a two-ZIP example, [combine Frost and Ember with Second Wind Ability](game/mod-packages.md#combine-mods). Choose **Mods → Turn all off → Apply** to play the original pack again. [Make your own mod](game/mod-authoring.md) with the same files.
 
 Try [custom game rules](game/rules-files.md) to change a unit, give a new variant its own weapon, or play a mobile skirmish with a complete replacement ruleset.
 

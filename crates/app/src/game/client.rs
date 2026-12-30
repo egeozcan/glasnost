@@ -45,7 +45,9 @@ use super::direct::{Ice, OpenPair, Shape, Timeouts, platform_direct};
 use super::display::Display;
 use super::install::{self, Install};
 use super::link::{BrowserConnect, Connect, DEFAULT_RELAY, platform_connect};
-use super::mod_package::{self, ModPackage, PackageArt};
+#[cfg(test)]
+use super::mod_package::ModPackage;
+use super::mod_package::{self, ModLibrary, ModSet, PackageArt};
 use super::paint::Painter;
 use super::play::Button;
 use super::report::{SaveReport, platform_save};
@@ -68,7 +70,9 @@ pub enum Job {
     Mount(Vec<PickedFile>),
     /// Read the menus' data from the mounted install.
     Prepare(Vfs, super::RuleFiles),
-    /// Validate a local selection and rebuild setup on a private mount.
+    /// Validate a local import or a verified room transfer.
+    Import(Import),
+    /// Rebuild setup on a private mount.
     Mod {
         /// Explicit selection.
         choice: ModChoice,
@@ -76,6 +80,8 @@ pub enum Job {
         vfs: Vfs,
         /// Identifies this request if a later job supersedes it.
         ticket: Arc<()>,
+        /// A menu draft or room can close while the worker is queued.
+        lifetime: Option<std::sync::Weak<()>>,
     },
     /// Generate a local preview using a cached palette or a private mount.
     Generate {
@@ -126,6 +132,8 @@ pub enum Done {
     Mounted(Result<Vfs, String>),
     /// The menus' data, with the file system back.
     Prepared(Vfs, Result<Box<Install>, String>),
+    /// Parsed archives for the draft or current room.
+    Imported(Imported),
     /// Commit the returned snapshot only together with a successful menu.
     Mod {
         /// Private search order.
@@ -133,7 +141,7 @@ pub enum Done {
         /// Request identity.
         ticket: Arc<()>,
         /// The proposed selection, empty on removal.
-        package: Option<Arc<ModPackage>>,
+        package: Option<Arc<ModSet>>,
         /// Menu or the reason the selection could not be applied.
         menu: Result<Box<Install>, String>,
     },
@@ -157,11 +165,13 @@ pub async fn run_job(job: Job) -> Done {
             Err(e) => Done::Mounted(Err(e)),
         },
         Job::Mount(files) => mount(files).await,
+        Job::Import(request) => Done::Imported(Box::pin(request.run()).await),
         Job::Mod {
             choice,
             vfs,
             ticket,
-        } => Box::pin(choice.run(vfs, ticket)).await,
+            lifetime,
+        } => Box::pin(choice.run(vfs, ticket, lifetime)).await,
         Job::Prepare(mut vfs, rule_files) => {
             let r = install::prepare_with_rules(&mut vfs, &rule_files)
                 .await
@@ -266,12 +276,14 @@ pub struct FrameImages {
     pub changed: Vec<(u32, u32, u32, Vec<u8>)>,
 }
 
-/// Remember the control the player actually saw. A wheel step or a
-/// relayout can put a different sharing choice at the same pixel.
+/// Remember the control the player actually saw. Scrolling, loading a
+/// folder or resizing can put a different action under a held pointer.
 #[derive(Clone, Copy)]
 struct PressOrigin {
     at: Point,
-    sharing: Option<NetHit>,
+    touch: bool,
+    net: Option<NetHit>,
+    menu: Option<MenuHit>,
 }
 
 /// A touch belongs to the build entry under the finger when it went down.
@@ -366,8 +378,10 @@ pub struct Client {
     pub session: Option<Session>,
     rule_files: super::RuleFiles,
     /// Live snapshot. Replaced together with the menu and local map list.
-    package: Option<Arc<ModPackage>>,
-    pub(super) startup_mod: Option<Arc<ModPackage>>,
+    package: Option<Arc<ModSet>>,
+    pub(super) startup_mod: Option<ModLibrary>,
+    library: ModLibrary,
+    editor: Option<packages::Editor>,
     pub(super) benchmark: bool,
     mod_ticket: Option<Arc<()>>,
     mod_picker: packages::Picker,
@@ -595,6 +609,8 @@ impl Client {
             rule_files,
             package: None,
             startup_mod: None,
+            library: ModLibrary::default(),
+            editor: None,
             benchmark: false,
             mod_ticket: None,
             mod_picker: Default::default(),
@@ -740,7 +756,10 @@ impl Client {
     /// Keep processing genuine pointer positions and key releases.
     pub(super) fn game_input_blocked(&self) -> bool {
         // spec: S-0201 claims 9 and 16.
-        !self.focused && (self.shell.screen == Screen::Game || self.sharing_dialog_open())
+        !self.focused
+            && (self.shell.screen == Screen::Game
+                || self.sharing_dialog_open()
+                || self.editor.is_some())
     }
 
     /// Text delivered by the window's keyboard event.
@@ -756,8 +775,8 @@ impl Client {
     /// the field is revealed inside the post-keyboard viewport.
     pub fn set_insets(&mut self, safe: SafeArea, keyboard_inset: i32) {
         let prev_kb = self.keyboard_inset;
-        if self.cameo_press.is_some() && self.insets() != (safe, keyboard_inset.max(0)) {
-            self.cancel_game_gesture();
+        if self.insets() != (safe, keyboard_inset.max(0)) {
+            self.invalidate_list_layout();
         }
         self.safe_insets = safe;
         self.keyboard_inset = keyboard_inset.max(0);
@@ -995,8 +1014,8 @@ impl Client {
         }
     }
 
-    /// Takes a pending short haptic pulse (triggered when cameo long-press
-    /// activates on touch).
+    /// Takes a pending short haptic pulse for a cameo long-press or a
+    /// successful touch edit in the mod manager.
     pub fn take_haptic_pulse(&mut self) -> bool {
         std::mem::take(&mut self.haptic_pulse)
     }
@@ -1166,6 +1185,7 @@ impl Client {
         self.mod_picker = Default::default();
         self.mod_ticket = match &job {
             Job::Mod { ticket, .. } => Some(ticket.clone()),
+            Job::Import(request) => Some(request.ticket.clone()),
             _ => None,
         };
         if !matches!(job, Job::Generate { .. }) {
@@ -1203,7 +1223,7 @@ impl Client {
             );
         }
         if self.mod_ticket.take().is_some() {
-            self.status = "Mod change failed. The previous game is still available.".into();
+            self.mod_error("Mod change failed. The previous game is still available.".into());
             return;
         }
         // The worker can also finish after the player cancelled a room
@@ -1229,7 +1249,7 @@ impl Client {
 
     /// The result of a job.
     pub fn done(&mut self, d: Done) {
-        if let Done::Mod { ticket, .. } = &d {
+        if let Done::Mod { ticket, .. } | Done::Imported(Imported { ticket, .. }) = &d {
             if !self
                 .mod_ticket
                 .as_ref()
@@ -1239,6 +1259,13 @@ impl Client {
             }
             self.mod_ticket = None;
         }
+        // A folder result can change the grid, even putting Quit where
+        // Settings was. Drop the gesture and its targets before redrawing.
+        if self.shell.screen == Screen::Menu
+            && matches!(d, Done::Prepared(..) | Done::Mounted(Err(_)))
+        {
+            self.reset_mod_controls();
+        }
         // A generation completion can be stale. Let its ticket decide
         // whether it finishes the current job.
         if !matches!(d, Done::Generated(_)) {
@@ -1246,6 +1273,7 @@ impl Client {
             self.mount_failed = matches!(d, Done::Mounted(Err(_)));
         }
         match d {
+            Done::Imported(done) => self.imported(done),
             Done::Mod {
                 ticket,
                 package,
@@ -1257,7 +1285,11 @@ impl Client {
             Done::Mod {
                 vfs, package, menu, ..
             } => match menu {
-                Ok(i) => self.installed(vfs, *i, package),
+                Ok(i) => {
+                    self.reset_mod_controls();
+                    self.installed(vfs, *i, package)
+                }
+                Err(e) if self.editor.is_some() => self.mod_error(e),
                 Err(e) => {
                     let action = if self.active_mod().is_some() {
                         "remove"
@@ -1283,7 +1315,10 @@ impl Client {
                 crate::status::publish_mount(None);
                 self.status = e;
             }
-            Done::Prepared(vfs, Ok(i)) => self.installed(vfs, *i, None),
+            Done::Prepared(vfs, Ok(i)) => {
+                self.editor = None;
+                self.installed(vfs, *i, None)
+            }
             Done::Prepared(vfs, Err(e)) => {
                 crate::status::publish_mount(None);
                 if self.install.is_none() {
@@ -1313,6 +1348,17 @@ impl Client {
                             self.status = e.to_string();
                             self.shell.start_failed();
                             return;
+                        }
+                        if s.play.game.gameplay_script_count() != 0
+                            && let Some(set) = self.match_package().filter(|m| m.packages.len() > 1)
+                        {
+                            s.play.script_sources = set
+                                .packages
+                                .iter()
+                                .flat_map(|p| {
+                                    (1..=p.scripts.len()).map(|n| (p.name().to_owned(), n))
+                                })
+                                .collect();
                         }
                         // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)
                         if s.strings.is_none() {
@@ -1345,8 +1391,8 @@ impl Client {
                         self.painter = Painter::with_side(self.atlas_side);
                         s.art_mod = self
                             .match_package()
-                            .filter(|m| m.art.is_some())
-                            .map(|m| m.name().to_owned());
+                            .and_then(ModSet::art_provider)
+                            .map(str::to_owned);
                         s.register_art(&mut self.painter);
                         // spec: S-0202 claim 8 (the unsynchronised stream takes the game's seed)
                         self.unsync = Rng::new(s.play.game.replay().setup.seed);
@@ -1383,7 +1429,7 @@ impl Client {
                         // design: net (#512): a network game's load stays on the multiplayer screen also when its link went while the map loaded; the setup screen may have no skirmish to show
                         if net_start || self.net.is_some() {
                             self.net_leave();
-                            self.net_status = (format!("The game did not start: {e}"), true);
+                            self.net_error(format!("The game did not start: {e}"));
                             self.shell.screen = Screen::Multiplayer;
                         } else {
                             if !self.rule_files.is_empty() || self.active_mod().is_some() {
@@ -1613,11 +1659,29 @@ impl Client {
         }
     }
 
+    fn invalidate_list_layout(&mut self) {
+        if self.cameo_press.is_some()
+            || self.shell.screen == Screen::Menu
+            || self.sharing_dialog_open()
+        {
+            self.cancel_game_gesture();
+        }
+        if self.shell.screen == Screen::Menu {
+            self.menu_targets = Default::default();
+            if let Some(editor) = &mut self.editor {
+                editor.reveal = self.menu_focus.shown
+                    && matches!(self.menu_focus.at, Some(MenuHit::Manage(a)) if a.in_list());
+            }
+        } else if self.sharing_dialog_open() {
+            self.net_targets = Default::default();
+        }
+    }
+
     fn resize_view(&mut self, size: (i32, i32)) {
         let size = (size.0.max(64), size.1.max(64));
         let resized = self.size != size;
-        if self.cameo_press.is_some() && resized {
-            self.cancel_game_gesture();
+        if resized {
+            self.invalidate_list_layout();
         }
         self.size = size;
         if resized && self.picker_scrolls() {
@@ -1696,9 +1760,25 @@ impl Client {
     /// Scrolls the current compact menu screen by `dy` logical pixels.
     pub(super) fn scroll_screen(&mut self, dy: i32) {
         if self.scroll_metrics.max_scroll() > 0 {
+            let before = self.screen_scroll;
             self.screen_scroll = self
                 .scroll_metrics
                 .clamp(self.screen_scroll.saturating_add(dy));
+            if self.screen_scroll != before {
+                // Input can arrive before the next frame. Invalidate the
+                // moving targets now, keeping the focus order for Tab.
+                if self.editor.is_some() {
+                    self.menu_targets.list.retain(
+                        |(_, hit)| !matches!(hit, MenuHit::Manage(action) if action.in_list()),
+                    );
+                } else if self.sharing_dialog_open() {
+                    self.net_targets.list.clear();
+                } else if self.shell.screen == Screen::Multiplayer {
+                    self.net_targets
+                        .list
+                        .retain(|(_, hit)| *hit == NetHit::Back);
+                }
+            }
         }
     }
 
@@ -1982,7 +2062,7 @@ impl Client {
                 self.touches.discard_gesture();
             }
             if first {
-                self.touch_start = Some((id, self.press_origin(p)));
+                self.touch_start = Some((id, self.press_origin(p, true)));
             }
             if on_key {
                 self.touches
@@ -2267,9 +2347,11 @@ impl Client {
                     self.pointer_left();
                     return;
                 }
-                // Ordinary taps click the starting pixel. For the sharing
-                // dialog use the real contact and lift, just like a mouse.
-                if self.sharing_dialog_open() {
+                // These menus can change while a finger is down. Check
+                // the real contact and lift against their respective frames.
+                if matches!(self.shell.screen, Screen::Menu | Screen::Multiplayer) {
+                    self.menu_focus.shown = false;
+                    self.net_focus.shown = false;
                     self.press = lifted.map(|origin| (b, origin));
                     self.pointer_up(b, p, mods);
                     self.pointer_left();
@@ -2307,13 +2389,18 @@ impl Client {
         self.shell.screen == Screen::Multiplayer && self.sharing_stage().is_some()
     }
 
-    fn press_origin(&self, at: Point) -> PressOrigin {
-        let sharing = if self.sharing_dialog_open() {
-            self.net_targets.hit(self.ui_scale().to_ui(at))
-        } else {
-            None
+    fn press_origin(&self, at: Point, touch: bool) -> PressOrigin {
+        let (menu, net) = match self.shell.screen {
+            Screen::Menu => (self.menu_targets.hit(self.ui_scale().to_ui(at)), None),
+            Screen::Multiplayer => (None, self.net_targets.hit(self.ui_scale().to_ui(at))),
+            _ => (None, None),
         };
-        PressOrigin { at, sharing }
+        PressOrigin {
+            at,
+            touch,
+            net,
+            menu,
+        }
     }
 
     /// A button went down at screen pixel `p`, limited to the window (a
@@ -2326,7 +2413,7 @@ impl Client {
         self.gesture();
         let p = super::band::limited(p, self.size);
         self.pointer = Some(p);
-        self.press = Some((b, self.press_origin(p)));
+        self.press = Some((b, self.press_origin(p, false)));
         // The pointer takes over from the keyboard: the focus marks go.
         self.menu_focus.shown = false;
         self.setup_focus.shown = false;
@@ -2397,9 +2484,20 @@ impl Client {
                     n.typing = true;
                 }
             }
-            _ if b != Button::Left || pressed.is_none() || self.busy => {}
+            _ if b != Button::Left || pressed.is_none() || (self.busy && self.editor.is_none()) => {
+            }
             Screen::Menu => {
                 if let Some(hit) = self.menu_targets.hit(q) {
+                    if !matches!(pressed, Some((Button::Left, origin)) if origin.menu == Some(hit))
+                    {
+                        return;
+                    }
+                    if !self.busy
+                        && matches!(pressed, Some((_, origin)) if origin.touch)
+                        && matches!(hit, MenuHit::Manage(a) if a.in_list() || a == glasnost_ui::mods::Action::AllOff)
+                    {
+                        self.haptic_pulse = true;
+                    }
                     self.menu_focus.at = Some(hit);
                     self.menu_press(hit);
                 }
@@ -2424,9 +2522,7 @@ impl Client {
             }
             Screen::Multiplayer => {
                 if let Some(hit) = self.net_targets.hit(q) {
-                    if self.sharing_dialog_open()
-                        && !matches!(pressed, Some((Button::Left, origin)) if origin.sharing == Some(hit))
-                    {
+                    if !matches!(pressed, Some((Button::Left, origin)) if origin.net == Some(hit)) {
                         return;
                     }
                     self.net_focus.at = Some(hit);
@@ -2521,15 +2617,18 @@ impl Client {
 
     /// A main-menu control pressed (a click or the keyboard).
     fn menu_press(&mut self, hit: MenuHit) {
-        // A new choice or leaving the menu retires any outstanding dialog.
-        self.mod_picker = Default::default();
+        if self.editor.is_some() {
+            if let MenuHit::Manage(action) = hit {
+                self.manage_mods(action);
+            }
+            return;
+        }
+        if matches!(hit, MenuHit::Manage(_)) {
+            return;
+        }
         if hit == MenuHit::Mod {
             if self.offer_mod() && self.idle_menu() {
-                if self.active_mod().is_some() {
-                    self.select_mod(ModChoice::Remove);
-                } else {
-                    self.mod_picker = packages::Picker::Requested;
-                }
+                self.open_mod_manager(self.library.clone());
             }
             return;
         }
@@ -2581,7 +2680,9 @@ impl Client {
     /// focus. They must never select or confirm a sharing choice.
     pub(super) fn key_event(&mut self, k: Key, down: bool, synthetic: bool) {
         if down {
-            if self.game_input_blocked() || (synthetic && self.sharing_dialog_open()) {
+            if self.game_input_blocked()
+                || (synthetic && (self.sharing_dialog_open() || self.editor.is_some()))
+            {
                 return;
             }
             self.gesture();
@@ -2636,7 +2737,7 @@ impl Client {
             return;
         }
         if self.shell.screen != Screen::Game {
-            if down && !self.busy {
+            if down && (!self.busy || self.editor.is_some()) {
                 self.menu_key(k);
                 self.check_keyboard_gesture();
             }
@@ -2812,10 +2913,19 @@ impl Client {
             self.menu_back();
             return;
         }
+        if (self.editor.is_some() || self.shell.screen == Screen::Multiplayer)
+            && matches!(k, Key::PageUp | Key::PageDown)
+        {
+            self.fling = None;
+            let step = (self.scroll_metrics.viewport.h - 18).max(1);
+            self.scroll_screen(if k == Key::PageUp { -step } else { step });
+            return;
+        }
         let Some(nav) = nav else {
             return;
         };
         match self.shell.screen {
+            Screen::Menu if self.editor.is_some() => self.mod_nav(nav),
             Screen::Menu => {
                 if let Some(hit) = self.menu_focus.nav(&self.menu_targets, nav) {
                     self.menu_press(hit);
@@ -2867,7 +2977,7 @@ impl Client {
                 // A manual scroll can hide the focused label. In that case
                 // reveal it first, then wait for a fresh activation.
                 if let Some(hit) = hit
-                    && (!sharing || self.net_targets.rect_of(&hit).is_some())
+                    && self.net_targets.rect_of(&hit).is_some()
                 {
                     self.net_menu(hit);
                 }
@@ -2903,7 +3013,8 @@ impl Client {
             Screen::Room => self.room_press(SetupHit::Back),
             Screen::Multiplayer => self.net_menu(NetHit::Back),
             Screen::End(_) => self.end_press(),
-            Screen::Menu | Screen::Settings | Screen::Game => {}
+            Screen::Menu => self.cancel_mods(),
+            Screen::Settings | Screen::Game => {}
         }
     }
 
@@ -2915,6 +3026,9 @@ impl Client {
             s.focused = on;
         }
         if !on {
+            if self.editor.is_some() {
+                self.menu_focus = Focus::new();
+            }
             if self.sharing_dialog_open() {
                 self.net_focus = Focus::new();
             }
@@ -3587,6 +3701,7 @@ impl Client {
         self.keyboard = self.keyboard_layout();
         let safe = self.effective_safe();
         let list = match &self.shell.screen {
+            Screen::Menu if self.editor.is_some() => self.mod_manager_frame(hover),
             Screen::Menu => {
                 self.reset_scroll();
                 let status = if self.busy {
@@ -4004,9 +4119,12 @@ pub(super) const MAP_SEED_FIELD: u8 = 7;
 mod generation;
 pub use generation::{Generated, Generation};
 
+#[path = "client_mod_manager.rs"]
+mod manager;
+
 #[path = "client_mods.rs"]
 mod packages;
-pub use packages::ModChoice;
+pub use packages::{Import, Imported, ModChoice};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "client_mod_check.rs"]
@@ -6867,8 +6985,8 @@ pub(super) mod idle_loop_tests {
         assert!(!c.redraw_due(11001), "the expiry has been drawn");
     }
 
-    // Both the previous Multiplayer targets and a new Reconnect button
-    // can be live at release time. Only a fresh press may use them.
+    // Disconnect must clear the old Multiplayer targets immediately.
+    // Even after the next draw, only a fresh press may use the new ones.
     fn disconnect_during_press(mut c: Client, action: NetHit, drawn: bool, touch: bool) {
         use crate::game::link::LinkState;
         use glasnost_net::lobby::{ToRelay, wire};
@@ -6895,7 +7013,7 @@ pub(super) mod idle_loop_tests {
         if drawn {
             let _ = c.frame();
         }
-        assert_eq!(c.net_targets.hit(at), Some(target));
+        assert_eq!(c.net_targets.hit(at), drawn.then_some(target));
         if touch {
             c.touch(touch::Phase::End, 1, at, 20, mods);
         } else {

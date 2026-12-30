@@ -4,7 +4,7 @@
 //! file-system importer and the game itself; the shell lives in `glasnost-app`
 //! and is shared with the web build.
 //!
-//! Usage: `glasnost [--game [--dummy] [--mod FILE.zip] [--lua-ai FILE] [--lua-map FILE] [--rules FILE]... [--check-rules] [--export-rules FILE] [--map NAME] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]`.
+//! Usage: `glasnost [--game [--dummy] [--mod FILE.zip]... [--lua-ai FILE] [--lua-map FILE] [--rules FILE]... [--check-rules] [--export-rules FILE] [--map NAME] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]`.
 //! `--dummy` starts the skirmish setup with our own *Dummy mode* on (#439,
 //! a testing tool: no computer attacks the person, who has no shroud).
 //! With `--game`, the game client (M5b: menu, skirmish setup, a game against
@@ -52,7 +52,7 @@ fn main() -> std::process::ExitCode {
     let mut dummy = false;
     let mut lua_ai = None;
     let mut lua_map = None;
-    let mut mod_file = None;
+    let mut mod_files = Vec::new();
     let mut rules = Vec::new();
     let mut check = false;
     let mut export = None;
@@ -88,8 +88,7 @@ fn main() -> std::process::ExitCode {
                 Ok(())
             }
             "--game-dir" => value("--game-dir").map(|v| game_dir = Some(v)),
-            "--mod" if mod_file.is_some() => Err("choose one --mod ZIP".into()),
-            "--mod" => value("--mod").map(|v| mod_file = Some(v)),
+            "--mod" => value("--mod").map(|v| mod_files.push(v)),
             "--lua-map" => value("--lua-map").map(|v| lua_map = Some(v)),
             "--lua-ai" => value("--lua-ai").map(|v| lua_ai = Some(v)),
             "--check-rules" => {
@@ -122,7 +121,7 @@ fn main() -> std::process::ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: glasnost [--game [--dummy] [--mod FILE.zip] [--lua-ai FILE] [--lua-map FILE] [--rules FILE]... [--check-rules] [--export-rules FILE] [--map NAME] [--bench SPEC [--offscreen]] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]\n  --mod FILE.zip       Load one local mod with --game --game-dir DIR.\n  --rules FILE         Apply a local JSONC file in argument order.\n  --check-rules        Check a skirmish without a window.\n  --export-rules FILE  Check and write a new, private replacement file.\n  Both commands need --game --game-dir DIR. Use --map NAME to select a map."
+                    "usage: glasnost [--game [--dummy] [--mod FILE.zip]... [--lua-ai FILE] [--lua-map FILE] [--rules FILE]... [--check-rules] [--export-rules FILE] [--map NAME] [--bench SPEC [--offscreen]] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]\n  --mod FILE.zip       Load a mod with --game --game-dir DIR. Repeat in load order.\n  --rules FILE         Apply a local JSONC file in argument order.\n  --check-rules        Check a skirmish without a window.\n  --export-rules FILE  Check and write a new, private replacement file.\n  Both commands need --game --game-dir DIR. Use --map NAME to select a map."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -150,7 +149,7 @@ fn main() -> std::process::ExitCode {
     #[cfg(not(debug_assertions))]
     let test = None;
 
-    let mod_package = if let Some(path) = mod_file {
+    let mod_package = if !mod_files.is_empty() {
         if !game || game_dir.is_none() || viewer || bench.is_some() || offscreen {
             eprintln!(
                 "glasnost: --mod requires --game --game-dir DIR without --viewer, --bench or --offscreen"
@@ -169,8 +168,8 @@ fn main() -> std::process::ExitCode {
             );
             return ExitCode::from(2);
         }
-        match glasnost_app::game::mod_package::ModPackage::read(std::path::Path::new(&path)) {
-            Ok(m) => Some(std::sync::Arc::new(m)),
+        match glasnost_app::game::mod_package::ModLibrary::read_files(&mod_files) {
+            Ok(m) => Some(m),
             Err(e) => {
                 eprintln!("glasnost: --mod: {e}");
                 return ExitCode::from(2);

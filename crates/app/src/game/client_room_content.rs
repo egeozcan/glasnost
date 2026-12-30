@@ -5,36 +5,35 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use glasnost_audio::names::SoundNames;
-use glasnost_net::lobby::content::{CHUNK_BYTES, Chunk, ContentId, Offer, Scripts, WINDOW_BYTES};
+use glasnost_net::lobby::content::{
+    CHUNK_BYTES, Chunk, ContentId, ModInfo, Offer, Verifier, WINDOW_BYTES,
+};
 use glasnost_net::lobby::{MapChoice, MemberId, RoomInfo, ToRelay};
 use glasnost_ui::netmenu::{
     NetHit,
-    share::{Dialog, Stage},
+    share::{Dialog, ShareMod, Stage},
 };
 use glasnost_ui::setup::{MAX_SLOTS, SetupRules};
 use glasnost_ui::shell::Screen;
 
 use super::{Client, Intent, Job, Net};
-use crate::game::client::ModChoice;
+use crate::game::client::{Import, ModChoice, packages::ReadResult};
 use crate::game::install::{self, Install, LocalMap};
-use crate::game::mod_package::{self, ModPackage};
-use crate::game::session::{MapSource, content_hash};
+use crate::game::mod_package::{self, ModSet};
+use crate::game::session::MapSource;
 
 const CHANGED: &str = "The shared mod or map changed. Join again.";
 const INTERRUPTED: &str = "The download stopped. Check the connection and join again.";
 
-fn scripts(p: &ModPackage) -> Scripts {
-    Scripts {
-        ai: p.ai.is_some(),
-        gameplay: !p.scripts.is_empty(),
-        generators: !p.generators.is_empty(),
-    }
+/// The disclosed list is exactly the one checked against the parsed files.
+fn descriptions(set: Option<&ModSet>) -> impl Iterator<Item = ModInfo> {
+    set.into_iter().flat_map(|p| &p.packages).map(|p| p.info())
 }
 
 /// Immutable files approved for one room. No references to the local game folder.
 pub(in crate::game::client) struct Shared {
     pub(super) offer: Offer,
-    pub(super) package: Option<Arc<ModPackage>>,
+    pub(super) package: Option<Arc<ModSet>>,
     generated: Option<Arc<LocalMap>>,
     maps: Vec<MapChoice>,
 }
@@ -42,26 +41,29 @@ pub(in crate::game::client) struct Shared {
 impl Shared {
     fn new(
         offer: Offer,
-        package: Option<Arc<ModPackage>>,
+        package: Option<Arc<ModSet>>,
         generated: Option<Arc<LocalMap>>,
     ) -> Result<Arc<Self>, String> {
-        if package.is_some() != (offer.zip_len > 0)
-            || generated.is_some() != (offer.layout_len > 0)
-            || package
-                .as_ref()
-                .is_some_and(|p| p.name() != offer.name || scripts(p) != offer.scripts)
+        if descriptions(package.as_deref()).ne(offer.mods.iter().cloned())
+            || generated.as_ref().map(|m| m.bytes.len()) != offer.layout.map(|m| m.len as usize)
         {
             return Err("The received mod does not match its description.".into());
         }
         let maps = package
             .iter()
-            .flat_map(|p| p.maps.iter())
-            .chain(generated.as_deref())
+            .flat_map(|p| p.maps.iter().map(Arc::as_ref))
             .map(|m| MapChoice {
-                hash: content_hash(&m.bytes),
+                hash: m.hash.clone(),
                 label: m.entry.label.clone(),
                 starts: m.entry.starts,
             })
+            // A host preview's local title includes its design and seed.
+            // Use the same public label on every peer.
+            .chain(generated.iter().map(|m| MapChoice {
+                hash: m.hash.clone(),
+                label: "Generated map".into(),
+                starts: m.entry.starts,
+            }))
             .collect();
         Ok(Arc::new(Self {
             offer,
@@ -94,14 +96,18 @@ impl Shared {
         let start = offset as usize;
         let end = (offset + CHUNK_BYTES).min(self.offer.size()) as usize;
         let mut bytes = Vec::with_capacity(end - start);
-        let boundary = self.offer.zip_len as usize;
-        if let Some(p) = &self.package {
-            bytes.extend_from_slice(&p.archive[start.min(boundary)..end.min(boundary)]);
-        }
-        if let Some(m) = &self.generated {
-            bytes.extend_from_slice(
-                &m.bytes[start.saturating_sub(boundary)..end.saturating_sub(boundary)],
-            );
+        let files = self
+            .package
+            .iter()
+            .flat_map(|p| &p.packages)
+            .map(|p| &p.archive[..])
+            .chain(self.generated.iter().map(|m| &m.bytes[..]));
+        let mut base = 0;
+        for data in files {
+            let from = start.saturating_sub(base).min(data.len());
+            let to = end.saturating_sub(base).min(data.len());
+            bytes.extend_from_slice(&data[from..to]);
+            base += data.len();
         }
         Chunk {
             id: self.offer.id,
@@ -115,6 +121,7 @@ struct Download {
     code: String,
     offer: Offer,
     bytes: Vec<u8>,
+    verifier: Verifier,
     end: u32,
     progress: u64,
 }
@@ -138,6 +145,9 @@ impl Download {
     fn add(&mut self, chunk: Chunk, now: u64) -> Result<(), String> {
         if !chunk.fits(&self.offer.id, self.bytes.len() as u32, self.end) {
             return Err("Received an invalid part of the shared mod or map.".into());
+        }
+        if !self.verifier.push(&self.offer, &chunk.bytes) {
+            return Err("The shared files failed verification. Ask the host to try again.".into());
         }
         self.bytes.extend_from_slice(&chunk.bytes);
         self.progress = now;
@@ -219,7 +229,7 @@ impl Sharing {
         }
     }
 
-    fn package(&self) -> Option<&ModPackage> {
+    fn package(&self) -> Option<&ModSet> {
         self.active.as_ref()?.package.as_deref()
     }
 
@@ -375,16 +385,22 @@ impl Net {
         Ok(())
     }
 
-    fn download(&mut self, code: String, offer: Offer, now: u64) {
+    fn download(&mut self, code: String, offer: Offer, now: u64) -> Result<(), String> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(offer.size() as usize)
+            .map_err(|_| "Not enough memory to download the room files.")?;
         let mut d = Download {
             code,
             offer,
-            bytes: Vec::new(),
+            bytes,
+            verifier: Verifier::default(),
             end: 0,
             progress: now,
         };
         self.send(&d.request(&self.intent));
         self.sharing.phase = Phase::Receiving(d);
+        Ok(())
     }
 }
 
@@ -404,9 +420,9 @@ impl Client {
         };
     }
 
-    /// The accepted ZIP replaces local mod inputs for this match only.
+    /// The accepted list replaces local mod inputs for this match only.
     /// A shared layout on its own keeps the usual local rules and graphics.
-    pub(in crate::game::client) fn match_package(&self) -> Option<&ModPackage> {
+    pub(in crate::game::client) fn match_package(&self) -> Option<&ModSet> {
         self.net
             .as_ref()
             .and_then(|n| n.sharing.package())
@@ -422,7 +438,7 @@ impl Client {
         self.net_focus = Default::default();
         self.net_targets = Default::default();
         self.netform.focus = None;
-        self.screen_scroll = 0;
+        self.reset_scroll();
     }
 
     pub(super) fn host_choice(&mut self, intent: Intent) {
@@ -434,22 +450,18 @@ impl Client {
     }
 
     fn share_selection(&self, with_layout: bool) -> Result<Arc<Shared>, String> {
-        let generated = if with_layout {
-            let map = self
+        let (generated, layout) = if with_layout {
+            let preview = self
                 .generation
                 .selected
                 .as_ref()
                 .ok_or("Generate a map first.")?;
-            Some(Arc::new(mod_package::shared_layout(map.bytes.clone())?))
+            (Some(preview.map.clone()), Some(preview.sharing.clone()?))
         } else {
-            None
+            (None, None)
         };
-        let (name, flags, zip) = match &self.package {
-            Some(p) => (p.name(), scripts(p), &p.archive[..]),
-            None => ("Generated map", Scripts::default(), &[][..]),
-        };
-        let layout = generated.as_ref().map_or(&[][..], |m| &m.bytes[..]);
-        let offer = Offer::new(name, flags, zip, layout).ok_or("Cannot share this mod or map.")?;
+        let mods = descriptions(self.active_mod()).collect();
+        let offer = Offer::new(mods, layout).ok_or("Cannot share these mods or map.")?;
         Shared::new(offer, self.package.clone(), generated)
     }
 
@@ -480,7 +492,9 @@ impl Client {
             return;
         }
         if let Phase::Consent { code, offer } = std::mem::take(&mut n.sharing.phase) {
-            n.download(code, offer, self.clock.max(0) as u64);
+            if let Err(why) = n.download(code, offer, self.clock.max(0) as u64) {
+                return self.content_error(why);
+            }
             self.reset_net_controls();
         }
     }
@@ -490,9 +504,8 @@ impl Client {
             return self.net_lost(&mod_package::diagnostic(&why));
         }
         self.net_leave();
-        self.reset_net_controls();
         self.shell.screen = Screen::Multiplayer;
-        self.net_status = (mod_package::diagnostic(&why), true);
+        self.net_error(mod_package::diagnostic(&why));
     }
 
     /// Check the room again after download. A map edit must not cause a stale
@@ -540,7 +553,7 @@ impl Client {
                         if let Some(s) = &self.rejoin_content
                             && s.offer == offer
                         {
-                            let choice = s.package.as_ref().map(|p| ModChoice::Loaded(p.clone()));
+                            let choice = s.package.as_ref().map(|p| ModChoice::Apply(p.clone()));
                             return self.prepare_content(
                                 info.code,
                                 offer,
@@ -548,7 +561,7 @@ impl Client {
                                 choice,
                             );
                         }
-                        n.download(info.code, offer, now);
+                        n.download(info.code, offer, now)?;
                     } else {
                         if info.open == 0 {
                             return Err("That room has no open seat.".into());
@@ -624,23 +637,51 @@ impl Client {
             n.send(&request);
             return Ok(());
         }
-        let Phase::Receiving(mut d) = std::mem::take(&mut n.sharing.phase) else {
+        let Phase::Receiving(d) = std::mem::take(&mut n.sharing.phase) else {
             unreachable!()
         };
-        let offer = d.offer;
-        let (zip, layout) = d.bytes.split_at(offer.zip_len as usize);
-        if Offer::new(&offer.name, offer.scripts, zip, layout).as_ref() != Some(&offer) {
-            return Err("The shared files failed verification. Ask the host to try again.".into());
+        if !d.verifier.complete(&d.offer) {
+            return Err(INTERRUPTED.into());
         }
-        let layout = if layout.is_empty() {
-            None
-        } else {
-            Some(Arc::new(mod_package::shared_layout(
-                d.bytes.split_off(offer.zip_len as usize),
-            )?))
+        let ticket = Arc::new(());
+        n.sharing.phase = Phase::Preparing {
+            code: d.code,
+            offer: d.offer.clone(),
+            layout: None,
+            ticket: ticket.clone(),
         };
-        let choice = (offer.zip_len > 0).then_some(ModChoice::Archive(d.bytes));
-        self.prepare_content(d.code, offer, layout, choice)
+        let request = Import::room(d.offer, d.bytes, Arc::downgrade(&n.lifetime), ticket);
+        self.begin_job(Job::Import(request));
+        self.busy = false;
+        Ok(())
+    }
+
+    fn shared_files_error(&mut self, reason: String) {
+        self.content_error(format!("Cannot use the shared files. {reason}"));
+    }
+
+    pub(in crate::game::client) fn imported_room(&mut self, ticket: Arc<()>, result: ReadResult) {
+        let Some(n) = self.net.as_ref() else { return };
+        let Phase::Preparing {
+            code,
+            offer,
+            ticket: expected,
+            ..
+        } = &n.sharing.phase
+        else {
+            return;
+        };
+        if !Arc::ptr_eq(expected, &ticket) {
+            return;
+        }
+        let (code, offer) = (code.clone(), offer.clone());
+        let next = result.and_then(|(library, layout)| {
+            let choice = library.resolve()?.map(ModChoice::Apply);
+            self.prepare_content(code, offer, layout, choice)
+        });
+        if let Err(why) = next {
+            self.shared_files_error(why);
+        }
     }
 
     fn prepare_content(
@@ -657,6 +698,7 @@ impl Client {
         };
         let vfs = self.vfs.clone().ok_or("The install is busy.")?;
         let ticket = Arc::new(());
+        let lifetime = Arc::downgrade(&n.lifetime);
         n.sharing.phase = Phase::Preparing {
             code,
             offer,
@@ -667,6 +709,7 @@ impl Client {
             choice,
             vfs,
             ticket,
+            lifetime: Some(lifetime),
         });
         // The private copy is never committed to the local menu. Keep Cancel
         // live while it loads and invalidate the ticket if the link drops.
@@ -681,7 +724,7 @@ impl Client {
     pub(in crate::game::client) fn prepared_content(
         &mut self,
         ticket: Arc<()>,
-        package: Option<Arc<ModPackage>>,
+        package: Option<Arc<ModSet>>,
         menu: Result<Box<Install>, String>,
     ) {
         let Some(n) = self.net.as_mut() else { return };
@@ -708,7 +751,7 @@ impl Client {
             Err(why) => {
                 // A failed ZIP parse returned no package. Keep its diagnostic.
                 let why = menu.err().unwrap_or(why);
-                return self.content_error(format!("Cannot use this mod. {why}"));
+                return self.shared_files_error(why);
             }
         };
         let i = match menu {
@@ -722,7 +765,7 @@ impl Client {
                     "Restore the original game folder and reconnect. {why}"
                 ));
             }
-            Err(why) => return self.content_error(format!("Cannot use this mod. {why}")),
+            Err(why) => return self.shared_files_error(why),
         };
         let mut blind = i.setup.clone();
         blind.colours = install::colour_blind_swatches();
@@ -788,37 +831,30 @@ impl Client {
     }
 
     pub(super) fn content_dialog(&self) -> Option<Dialog> {
-        let describe = |flags: Scripts| {
-            [
-                (flags.gameplay, "gameplay for all sides"),
-                (flags.ai, "AI"),
-                (flags.generators, "map designs"),
-            ]
-            .into_iter()
-            .filter_map(|(on, name)| on.then_some(name))
-            .collect::<Vec<_>>()
-            .join(", ")
+        let (mods, layout, stage) = if self.share_host.is_some() {
+            let mods = descriptions(self.active_mod()).collect();
+            let layout = self
+                .generation
+                .selected
+                .as_ref()
+                .map_or(0, |p| p.map.bytes.len() as u32);
+            (mods, layout, Stage::Host)
+        } else {
+            let (offer, stage) = self.room_offer()?;
+            (offer.mods.clone(), offer.layout.map_or(0, |m| m.len), stage)
         };
-        if self.share_host.is_some() {
-            let p = self.active_mod();
-            return Some(Dialog {
-                name: p.map_or("Generated map", ModPackage::name).to_owned(),
-                zip: p.map_or(0, |p| p.archive.len() as u32),
-                layout: self
-                    .generation
-                    .selected
-                    .as_ref()
-                    .map_or(0, |m| m.bytes.len() as u32),
-                scripts: describe(p.map(scripts).unwrap_or_default()),
-                stage: Stage::Host,
-            });
-        }
-        let (offer, stage) = self.room_offer()?;
         Some(Dialog {
-            name: offer.name.clone(),
-            zip: offer.zip_len,
-            layout: offer.layout_len,
-            scripts: describe(offer.scripts),
+            mods: mods
+                .into_iter()
+                .map(|m| ShareMod {
+                    name: m.name,
+                    zip: m.zip.len,
+                    gameplay: m.scripts.gameplay,
+                    ai: m.scripts.ai,
+                    generators: m.scripts.generators,
+                })
+                .collect(),
+            layout,
             stage,
         })
     }

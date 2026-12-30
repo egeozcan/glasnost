@@ -148,7 +148,7 @@
             <li><strong>Browsers:</strong> Requires WebGL2 (WebGPU is used automatically where available, falling back cleanly to WebGL2). Chromium-based browsers and Firefox are actively supported.</li>
             <li><strong>Audio:</strong> Sound and stereo music unlock on your first click or key press, following browser autoplay policy.</li>
             <li><strong>Backend query overrides:</strong> Append <code>?backend=webgl2</code> or <code>?backend=webgpu</code> to the game URL to force a specific graphics backend.</li>
-            <li>Choose <strong>Load mod</strong> on the main menu to play a local ZIP with rules, Lua opponents, map generators, skirmish maps or graphics. <strong>Remove mod</strong> restores the base game. See <a href="../mods/">mod downloads and author guides</a>.</li>
+            <li>Choose <strong>Mods → Add ZIP</strong> to combine rules, Lua opponents, abilities, map generators, skirmish maps or graphics. Choose <strong>Apply</strong> to play. See <a href="../mods/">mod downloads and author guides</a>.</li>
             <li><a href="../play/?rules=pick">Play with a local rules file</a> to change the Free Pack or your own installed game. A JSONC patch can change a price, disable an attack or add a new unit. A replacement supplies a complete ruleset. See the <a href="https://github.com/egeozcan/glasnost/blob/main/docs/game/rules-files.md">rules guide and examples</a>.</li>
             <li><strong>Use your own Red Alert 2: Yuri’s Revenge game files:</strong> Clicking <strong>Game folder</strong> on the main menu lets you select your installed <strong>Command &amp; Conquer: Red Alert 2 – Yuri’s Revenge</strong> directory (the folder containing its <code>.mix</code> archives). Files are read lazily on your machine via <code>File.slice</code>, are never uploaded, and are never modified. Reload the page to return to the built-in Free Pack.</li>
           </ul>
@@ -362,12 +362,13 @@ cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack</
 
         <section class="doc-section" id="mods" data-keywords="modding zip generator mod.json replacement custom factions units scripting gameplay abilities graphics agents">
           <span class="section-kicker">Skirmish · Mods</span>
-          <h2>Load or create a mod</h2>
+          <h2>Combine mods or create your own</h2>
           <p>Try <a href="../mods/#frost-and-ember">Frost and Ember</a> for two new armies without bases, <a href="../mods/#second-wind">Second Wind</a> for a Lua combat ability or <a href="../mods/#signal-reach">Signal Reach</a> for base building and map generation. All three use the Free Pack. Keep the download zipped.</p>
           <ol>
-            <li>Wait for the game to load, choose <strong>Load mod</strong> and pick the ZIP. Check the <strong>Active mod</strong> name and content list.</li>
+            <li>Wait for the game to load. Choose <strong>Mods → Add ZIP</strong> and pick your download. To try two together, add Frost and Ember and the <a href="../mods/#second-wind">Second Wind Ability add-on</a>.</li>
+            <li>Read the list from top to bottom. Use <strong>Up</strong> and <strong>Down</strong> to change the order. Later patches win. A replacement discards earlier rules. The last opponent and the last art pack win separately. Choose <strong>Apply</strong>.</li>
             <li>Open <strong>Skirmish</strong>. Keep the first computer on <strong>Lua</strong> for the mod opponent. Choose <strong>Start game</strong>.</li>
-            <li>Return to the menu and choose <strong>Remove mod</strong> to restore the original game. To play with friends, see <a href="#shared-mods">Share a mod</a>.</li>
+            <li>Return to the menu and choose <strong>Mods → Turn all off → Apply</strong> to restore the original game. Your list lasts until you quit, reload the page or load another game folder. To play with friends, see <a href="#shared-mods">Share a mod</a>.</li>
           </ol>
           <p>Start with a <a href="../mods/#make">four-file edit</a> or use the <a href="../mods/#agents">agent workflow and command-line checks</a>.</p>
         </section>
@@ -569,13 +570,13 @@ cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack</
             The clients exchange orders and compare state hashes as the game runs.
           </p>
           <h3 id="shared-mods">Share a mod</h3>
-          <p>Only the host needs to choose <strong>Load mod</strong>. In <strong>Multiplayer</strong>, host a browser or relay room and choose <strong>Share mod and host</strong>.
-            Everyone needs the same build and compatible game data. Guests see the name, size and Lua notice. Choose <strong>Download and join</strong> to use the files in this room.
+          <p>Only the host needs to select and apply the mods. In <strong>Multiplayer</strong>, host a browser or relay room and choose <strong>Share mods and host</strong> (<strong>Share mod and host</strong> for one ZIP).
+            Everyone needs the same build and compatible game data. Guests see every enabled mod in order with its size and Lua capabilities. Choose <strong>Download and join</strong> to use the files in this room.
             Cancel or leave to keep playing with your own selection.</p>
           <p>Use the map arrows to pick a packaged or installed map. For a generated layout, choose <strong>Skirmish → Choose map → Generate map → Use map</strong> before hosting.
-            Go back and choose <strong>Share ZIP and map</strong>, or <strong>Share map and host</strong> if you have no mod.
+            Go back and choose <strong>Share ZIPs and map</strong> (<strong>Share ZIP and map</strong> for one), or <strong>Share map and host</strong> if you have no mod.
             Use <strong>Mod Lua</strong> on a computer row for the package opponent. Gameplay scripts run automatically for all sides.</p>
-          <p>Trust the host before accepting. A shared ZIP can be up to 64 MiB. It travels in full, including extra files, over WebRTC or through the relay.
+          <p>Trust the host before accepting. The ZIPs can total up to 64 MiB. Every enabled ZIP travels in full, including extra files, over WebRTC or through the relay. Disabled mods stay on your device.
             Players can send the same files to others in the room. Share only files you can distribute.
             <strong>Host without sharing</strong> uses installed maps, matching local rules and the built-in Lua opponent. Your game folder stays on your device.</p>
           <h3>Host in your browser</h3>

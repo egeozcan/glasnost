@@ -32,7 +32,7 @@ For a desktop match, add `--lua-ai my-bot.lua` to your usual `glasnost --game`
 command. The native client reads one UTF-8 file at launch. Restart it after editing.
 All Lua seats in a local regular skirmish use that program with separate memory.
 For desktop or browser play, put the same file in a [mod package](../game/mod-packages.md)
-as `ai`. Choose **Load mod** and the first computer starts on **Lua**.
+as `ai`. Choose **Mods → Add ZIP → Apply** and the first computer starts on **Lua**. The last enabled ZIP declaring `ai` supplies the opponent.
 In [shared rooms](../multiplayer.md#play-with-a-mod) that include an opponent,
 choose **Mod Lua** for that strategy. Other rooms use the bundled strategy.
 The desktop `--lua-ai` override stays local. Deathmatch retains

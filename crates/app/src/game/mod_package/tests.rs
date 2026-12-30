@@ -68,7 +68,7 @@ fn one_snapshot_preserves_order_and_ignores_undeclared_members() {
     assert_eq!(m.name(), "Signal Reach");
     assert_eq!(m.scripts.len(), 1);
     assert_eq!(
-        m.summary,
+        m.contents().summary(None),
         "Rules / Gameplay Lua / Lua AI / Maps / Generators / Art"
     );
     let mut standalone = RuleFiles::default();
@@ -464,7 +464,7 @@ fn gameplay_only_packages_compile_declared_scripts_without_running_them() {
         ("ignored.lua", b"@"),
     ]))
     .unwrap();
-    assert_eq!(m.summary, "Gameplay Lua");
+    assert_eq!(m.contents().summary(None), "Gameplay Lua");
     assert_eq!(m.scripts.len(), 2);
     assert!(m.ai.is_none());
     for (source, reason) in [
@@ -532,4 +532,250 @@ fn gameplay_options_are_typed_and_members_cannot_be_shared() {
             .contains("already used")
         );
     }
+}
+
+fn packed(name: &str, title: &str, script: &[u8]) -> Arc<ModPackage> {
+    let manifest = json!({
+        "schema":1, "name":name, "ai":"ai.lua",
+        "scripts":[{"file":"game.lua","events":["start"]}],
+        "rules":["patch.jsonc"],
+        "generators":[{"name":title,"file":"g.lua"}],
+        "maps":[{"name":title,"file":"map.map"}],
+        "art":"glasnost-art/pack.json"
+    });
+    let bytes = zip(&[
+        ("mod.json", manifest.to_string().as_bytes()),
+        ("patch.jsonc", RULE),
+        ("ai.lua", script),
+        ("game.lua", script),
+        ("g.lua", b"return 1"),
+        ("map.map", tiny().text().as_bytes()),
+        ("glasnost-art/pack.json", ART),
+        ("glasnost-art/beam.obj", b"v 0 0 0"),
+    ]);
+    Arc::new(ModPackage::parse(&bytes).unwrap())
+}
+
+#[test]
+fn the_menu_badge_combines_only_the_enabled_rows() {
+    let ai = ModPackage::parse(&zip(&[("mod.json", AI), ("ai/first.lua", SIMPLE)])).unwrap();
+    let rules = br#"{"schema":1,"name":"Dusk","rules":["setup.jsonc"]}"#;
+    let patch = ModPackage::parse(&zip(&[("mod.json", rules), ("setup.jsonc", RULE)])).unwrap();
+    let mut list = ModLibrary::single(Arc::new(ai));
+    list.add(Arc::new(patch)).unwrap();
+    assert_eq!(list.resolve().unwrap().unwrap().summary, "Rules / Lua AI");
+    list.entries[0].enabled = false;
+    assert_eq!(list.resolve().unwrap().unwrap().summary, "Rules");
+}
+
+#[test]
+fn same_paths_stay_private_and_each_last_provider_wins_in_its_own_category() {
+    let a = packed("Day", "Dawn", b"memory.n = 1");
+    let b = packed("Night", "dAWn", b"memory.n = 2");
+    let c = packed("Evening", "Dusk", b"memory.n = 3");
+    let mut list = ModLibrary::single(a.clone());
+    list.add(c.clone()).unwrap();
+    list.add(b.clone()).unwrap();
+    for winner in [&b, &a] {
+        let set = list.resolve().unwrap().unwrap();
+        assert_eq!(set.name(), "3 mods");
+        assert_eq!(
+            set.ai.as_ref().unwrap().digest(),
+            winner.ai.as_ref().unwrap().digest()
+        );
+        assert_eq!(set.art_provider(), Some(winner.name()));
+        assert!(Arc::ptr_eq(
+            set.art.as_ref().unwrap(),
+            winner.art.as_ref().unwrap()
+        ));
+        assert_eq!(set.maps.len(), 2);
+        assert!(Arc::ptr_eq(&set.maps[0], &c.maps[0]));
+        assert!(Arc::ptr_eq(&set.maps[1], &winner.maps[0]));
+        assert_eq!(set.generators.len(), 2);
+        assert!(Arc::ptr_eq(&set.generators[1], &winner.generators[0]));
+        assert!(
+            set.overrides
+                .iter()
+                .any(|line| line.starts_with(winner.name()) && line.contains("map "))
+        );
+        assert!(
+            set.overrides
+                .iter()
+                .any(|line| line.starts_with(winner.name()) && line.contains("design "))
+        );
+        assert_eq!(set.scripts.len(), 3);
+        list.entries.reverse();
+    }
+    list.entries[2].enabled = false;
+    assert_eq!(
+        list.resolve().unwrap().unwrap().art_provider(),
+        Some("Evening")
+    );
+    // Day contains the file. The next ZIP must still declare its own copy.
+    let missing = zip(&[("mod.json", br#"{"schema":1,"name":"Other","ai":"ai.lua"}"#)]);
+    let result = pollster::block_on(Box::pin(list.import(
+        missing.into(),
+        None,
+        &mut Work::default(),
+    )));
+    assert!(result.unwrap_err().contains("ai.lua"));
+    assert_eq!(list.entries.len(), 3);
+}
+
+#[test]
+fn hard_library_limits_include_disabled_entries_and_active_limits_can_be_edited() {
+    let mut list = ModLibrary::default();
+    for i in 0..8 {
+        list.add(packed(&format!("Set {i}"), "Dawn", SIMPLE))
+            .unwrap();
+    }
+    assert!(list.resolve().is_err());
+    for row in &mut list.entries[4..] {
+        row.enabled = false;
+    }
+    assert_eq!(list.resolve().unwrap().unwrap().scripts.len(), 4);
+    assert!(list.remaining().unwrap_err().contains("8 mods"));
+    list.entries.remove(7);
+    assert!(
+        list.add(packed("sEt 6", "Dusk", SIMPLE))
+            .unwrap_err()
+            .contains("Remove")
+    );
+    for row in &mut list.entries {
+        row.enabled = false;
+    }
+    assert!(list.resolve().unwrap().is_none());
+}
+
+#[test]
+fn actual_import_charges_every_extra_entry_before_inflating_the_next_archive() {
+    let make = |name: &str, extra: usize| {
+        let manifest = json!({"schema":1,"name":name,"ai":"bot.lua"}).to_string();
+        let names = (0..extra).map(|i| format!("dir{i}/")).collect::<Vec<_>>();
+        let mut files = vec![("mod.json", manifest.as_bytes()), ("bot.lua", SIMPLE)];
+        files.extend(names.iter().map(|n| (n.as_str(), &b""[..])));
+        zip(&files)
+    };
+    let mut list = ModLibrary::default();
+    let mut add = |name, count| {
+        pollster::block_on(Box::pin(list.import(
+            make(name, count).into(),
+            None,
+            &mut Work::default(),
+        )))
+    };
+    add("A", 254).unwrap();
+    assert!(add("B", 255).unwrap_err().contains("512"));
+    add("B", 254).unwrap();
+    assert!(add("C", 0).unwrap_err().contains("512"));
+    assert_eq!(list.entries.len(), 2);
+}
+
+#[test]
+fn rule_read_failures_identify_the_package_and_layer_without_a_directory() {
+    let manifest = br#"{"schema":1,"name":"Dawn","rules":["patches/setup.jsonc"]}"#;
+    for (why, reason) in [
+        (error(&[("mod.json", manifest)]), "Missing"),
+        (
+            error(&[("mod.json", manifest), ("patches/setup.jsonc", b"\xff")]),
+            "UTF-8",
+        ),
+    ] {
+        assert!(why.contains("Dawn - Rules 1 setup.jsonc"), "{why}");
+        assert!(why.contains(reason) && !why.contains("patches/"), "{why}");
+    }
+}
+
+#[test]
+fn the_aggregate_rules_budget_is_checked_during_import_even_for_disabled_mods() {
+    let make = |name: &str, n: usize| {
+        let paths = (0..n).map(|i| format!("p{i}.jsonc")).collect::<Vec<_>>();
+        let manifest = json!({"schema":1,"name":name,"rules":paths}).to_string();
+        let mut files = vec![("mod.json", manifest.as_bytes())];
+        files.extend(paths.iter().map(|p| (p.as_str(), RULE)));
+        zip(&files)
+    };
+    let mut list = ModLibrary::single(Arc::new(ModPackage::parse(&make("A", 20)).unwrap()));
+    list.entries[0].enabled = false;
+    for n in [13, 12] {
+        let result = pollster::block_on(Box::pin(list.import(
+            make("B", n).into(),
+            None,
+            &mut Work::default(),
+        )));
+        if n == 13 {
+            let why = result.unwrap_err();
+            assert!(why.contains("B - Rules 13 p12.jsonc"), "{why}");
+            assert!(why.contains("32 rules"), "{why}");
+        } else {
+            result.unwrap();
+        }
+    }
+    list.entries[0].enabled = true;
+    assert!(list.resolve().is_ok());
+}
+
+#[test]
+fn overridden_maps_and_designs_count_towards_the_active_limits() {
+    for maps in [true, false] {
+        let make = |name: &str, n: usize| {
+            let category = if maps { "maps" } else { "generators" };
+            let ext = if maps { "map" } else { "lua" };
+            let source = if maps {
+                tiny().text()
+            } else {
+                "return 1".into()
+            };
+            let paths = (0..n).map(|i| format!("f{i}.{ext}")).collect::<Vec<_>>();
+            let entries: Vec<_> = paths
+                .iter()
+                .enumerate()
+                .map(|(i, path)| json!({"name":format!("M{i}"),"file":path}))
+                .collect();
+            let manifest = json!({"schema":1,"name":name,(category):entries}).to_string();
+            let mut files = vec![("mod.json", manifest.as_bytes())];
+            files.extend(paths.iter().map(|path| (path.as_str(), source.as_bytes())));
+            Arc::new(ModPackage::parse(&zip(&files)).unwrap())
+        };
+        let mut list = ModLibrary::single(make("A", 8));
+        list.add(make("B", 8)).unwrap();
+        assert_eq!(list.resolve().unwrap().unwrap().overrides.len(), 8);
+        list.add(make("C", 1)).unwrap();
+        assert!(list.resolve().err().unwrap().contains("16"));
+        list.entries[2].enabled = false;
+        assert!(list.resolve().is_ok());
+    }
+}
+
+#[test]
+fn an_unannounced_script_is_rejected_before_it_can_compile() {
+    let bad = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Extra","scripts":[{"file":"bad.lua","every":1}]}"#,
+        ),
+        ("bad.lua", b"local x = 1/2"),
+    ]);
+    assert!(ModPackage::parse(&bad).unwrap_err().contains("Lua line"));
+    let advertised = ModInfo {
+        name: "Extra".to_string(),
+        zip: FileInfo::of(&bad),
+        scripts: Scripts::default(),
+    };
+    let mut list = ModLibrary::default();
+    for i in 0..4 {
+        list.add(packed(&format!("Set {i}"), "Dawn", SIMPLE))
+            .unwrap();
+    }
+    let outcome = pollster::block_on(Box::pin(list.import(
+        bad.into(),
+        Some(&advertised),
+        &mut Work::default(),
+    )));
+    assert!(
+        outcome
+            .unwrap_err()
+            .contains("does not match its description")
+    );
+    assert_eq!(list.resolve().unwrap().unwrap().scripts.len(), 4);
 }

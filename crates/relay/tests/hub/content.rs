@@ -4,7 +4,16 @@ use glasnost_net::lobby::content::{CHUNK_BYTES, Chunk, MAX_ZIP, Offer, Scripts, 
 
 fn room(h: &mut Hub, size: u32) -> (String, ConnId, Offer) {
     let source = h.connect(0).unwrap();
-    let value = Offer::new("Example", Scripts::default(), &vec![7; size as usize], &[]).unwrap();
+    use glasnost_net::lobby::content::{FileInfo, ModInfo};
+    let value = Offer::new(
+        vec![ModInfo {
+            name: "Example".into(),
+            scripts: Scripts::default(),
+            zip: FileInfo::of(&vec![7; size as usize]),
+        }],
+        None,
+    )
+    .unwrap();
     let mut m: ToRelay = lobby::wire::decode(&create(&[SlotKind::Human; 2])).unwrap();
     let ToRelay::Create { offer, .. } = &mut m else {
         unreachable!()
@@ -163,10 +172,8 @@ fn no_skipped_bytes_or_unbounded_windows() {
     assert_eq!(lobby_out(&h.take_out()), mismatch);
     h.receive(3, host, &supply(guest, &offer, 1));
     assert_eq!(closes(&h.take_out())[0].0, guest);
-    let oversized = Offer {
-        zip_len: MAX_ZIP + 1,
-        ..offer.clone()
-    };
+    let mut oversized = offer.clone();
+    oversized.mods[0].zip.len = MAX_ZIP + 1;
     assert!(!oversized.valid());
     let mut m: ToRelay = lobby::wire::decode(&create(&[SlotKind::Human; 2])).unwrap();
     let ToRelay::Create { offer, .. } = &mut m else {

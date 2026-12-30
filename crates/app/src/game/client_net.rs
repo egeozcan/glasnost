@@ -568,6 +568,13 @@ impl Client {
             .index(self.install.as_ref()?, hash)
     }
 
+    // On small screens an error appears above the form. Reveal it once,
+    // discarding presses on the fields and buttons that just moved.
+    pub(super) fn net_error(&mut self, message: String) {
+        self.reset_net_controls();
+        self.net_status = (message, true);
+    }
+
     /// A click on a target of the multiplayer screen.
     pub(super) fn net_menu(&mut self, hit: NetHit) {
         if self.sharing_stage().is_some() {
@@ -592,10 +599,7 @@ impl Client {
             NetHit::Join => match normalise_code(&self.netform.code) {
                 Some(code) => self.net_open(Intent::Join(code)),
                 None => {
-                    self.net_status = (
-                        "That is not a room code (8 letters and digits).".into(),
-                        true,
-                    );
+                    self.net_error("That is not a room code (8 letters and digits).".into());
                 }
             },
             NetHit::Reconnect => {
@@ -695,20 +699,20 @@ impl Client {
         };
         let mut net = if let Intent::Browser(role) = intent {
             let Some(connect) = self.browser_connect else {
-                self.net_status = ("This browser cannot open WebRTC rooms.".into(), true);
+                self.net_error("This browser cannot open WebRTC rooms.".into());
                 return;
             };
             let link = match connect(role, &self.direct_setup().ice) {
                 Ok(link) => link,
                 Err(why) => {
-                    self.net_status = (why, true);
+                    self.net_error(why);
                     return;
                 }
             };
             Net::new(link, None, intent)
         } else {
             let Some(connect) = self.connect else {
-                self.net_status = ("This client cannot open a network connection.".into(), true);
+                self.net_error("This client cannot open a network connection.".into());
                 return;
             };
             let relay = if let Intent::Rejoin(r) = &intent {
@@ -810,7 +814,7 @@ impl Client {
         {
             net.closed = Some(why.clone());
             if matches!(self.shell.screen, Screen::Multiplayer | Screen::Room) {
-                self.net_status = (format!("The connection closed: {why}"), true);
+                self.net_error(format!("The connection closed: {why}"));
                 self.net_leave();
                 self.shell.screen = Screen::Multiplayer;
                 return;
@@ -927,7 +931,7 @@ impl Client {
         self.close_session();
         self.settings_from_game = false;
         self.rebinding = None;
-        self.net_status = (text, true);
+        self.net_error(text);
         self.shell.screen = Screen::Multiplayer;
     }
 
@@ -1157,7 +1161,7 @@ impl Client {
                     if matches!(net.intent, Intent::Rejoin(_)) && gone {
                         self.keep_rejoin(None);
                     }
-                    self.net_status = (why, true);
+                    self.net_error(why);
                     self.net_leave();
                 } else if self.shell.screen == Screen::Room {
                     net.note = Some((format!("Refused: {text}"), true));
@@ -1211,7 +1215,7 @@ impl Client {
                 };
                 net.closed = Some(why);
                 if matches!(self.shell.screen, Screen::Multiplayer | Screen::Room) {
-                    self.net_status = (message, true);
+                    self.net_error(message);
                     self.net_leave();
                     self.shell.screen = Screen::Multiplayer;
                 } else if lost {
@@ -1247,7 +1251,7 @@ impl Client {
             return;
         };
         let fail = |c: &mut Client, why: String| {
-            c.net_status = (why, true);
+            c.net_error(why);
             c.net_leave();
             c.shell.screen = Screen::Multiplayer;
         };
@@ -1884,8 +1888,13 @@ impl Client {
         };
         if let Some(shared) = &net.sharing.active {
             frame.title.push_str(" / ");
-            frame.title.push_str(&shared.offer.name);
-            frame.mod_ai = shared.offer.scripts.ai;
+            frame.title.push_str(
+                shared
+                    .package
+                    .as_ref()
+                    .map_or("Generated map", |p| p.name()),
+            );
+            frame.mod_ai = shared.package.as_ref().is_some_and(|p| p.ai.is_some());
         }
         for m in &v.members {
             let row = usize::from(m.row);

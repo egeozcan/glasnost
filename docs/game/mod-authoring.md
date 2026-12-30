@@ -20,12 +20,18 @@ On GitHub, if clicking a ZIP shows a file page, choose **Download raw file**. Al
 ## Play before you edit
 
 1. Open the [browser game](https://egeozcan.github.io/glasnost/play/) with the Free Pack or [start the desktop game](../../README.md#play-on-your-desktop) with a generated pack. If the hosted version predates this checkout, [run this revision locally](#build-the-tools-and-the-demos).
-2. Choose **Load mod**. Select the unopened ZIP. Read the name and content summary under **Active mod**. Choose **Skirmish** and keep Deathmatch off.
+2. Choose **Mods → Add ZIP**. Select the unopened ZIP. Read its name and content summary, then choose **Apply → Skirmish**. Keep Deathmatch off.
 3. For Frost and Ember or Second Wind, leave **Mod Narrows** selected. Change the **Country** in row one from Random to **Frost** and row two to **Ember**. Leave the second row on **AI** with **Script → Lua**. For a blue vs red match like the picture, pick colour slots 3 and 2. Colours are player choices, independent of countries.
 4. Choose **Start game**. Select your four Rimes and keep moving. Ember’s Kilns have more health and a shorter reach. For a hands-off test, switch the first player to **AI** too, set both scripts to **Lua** and choose **Watch game**.
-5. Press **Esc**, return to the menu and choose **Remove mod**. Check that the ordinary countries and maps are back. A ZIP is read once per selection. Remove and reload it after every edit.
+5. Press **Esc**, return to the menu and choose **Mods → Turn all off → Apply**. Check that the ordinary countries and maps are back. To try an edit, choose **Remove** on the old version, **Add ZIP** for the new copy and **Apply**.
 
 ![Frost and Ember vehicles fighting on the causeway on Narrows](../../site/mods/narrows.png)
+
+## Make an add-on
+
+A mod can supply just one part of a game. Try [Frost and Ember](../../site/mods/Frost-and-Ember.zip?raw=1) together with [Second Wind Ability](../../site/mods/Second-Wind-Ability.zip?raw=1). Choose **Add ZIP** twice, leave only these two entries on and choose **Apply**. The first provides the armies, opponent and map. The add-on contains only [its own manifest](../../crates/app/examples/second_wind/content/ability.json) and [wind.lua](../../crates/app/examples/second_wind/content/wind.lua). Turning it off leaves the original duel intact.
+
+Each ZIP must include all the files it names. A rules patch can change a type introduced earlier in the list. Tell players which mods to enable, in what order and which game version you tested. Try the [combined setup](mod-packages.md#combine-mods) in the game. The command-line checker evaluates one ZIP at a time.
 
 ## Your first edit
 
@@ -72,7 +78,7 @@ Save the following as `setup.jsonc`. A rules file allows comments and trailing c
 }
 ```
 
-Zip those two files together. Choose **Load mod → Skirmish**. Expect 13,500 credits and Crates off. Both remain editable, since they are defaults. If a custom amount fails validation, check the minimum, maximum and positive increment together.
+Zip those two files together. Choose **Mods → Add ZIP → Apply → Skirmish**. Expect 13,500 credits and Crates off. Both remain editable, since they are defaults. If a custom amount fails validation, check the minimum, maximum and positive increment together.
 
 ## Pack the files
 
@@ -98,10 +104,11 @@ Skip the second command if you have a matching generated pack there. Use an empt
 ```sh
 cargo run --locked -p glasnost-app --example frost_and_ember -- target/free-pack target/Frost-and-Ember.zip
 cargo run --locked -p glasnost-app --example second_wind -- target/free-pack target/Second-Wind.zip
+cargo run --locked -p glasnost-app --example second_wind -- --ability-only target/Second-Wind-Ability.zip
 cargo run --locked -p glasnost-app --example signal_reach -- target/free-pack target/Signal-Reach.zip
 ```
 
-The builders use fixed seeds and an explicit file list. Each verifies its ZIP in memory and refuses an existing output. The [site workflow](../../.github/workflows/site.yml) compares all three files byte for byte with the downloads. If you change a demo, rebuild it with the matching Free Pack and update the download from the verified output. Editing the ZIP alone will fail that check.
+The builders use fixed seeds and an explicit file list. Each verifies its ZIP in memory and refuses an existing output. The [site workflow](../../.github/workflows/site.yml) compares all four files byte for byte with the downloads. If you change a demo, rebuild it with the matching Free Pack and update the download from the verified output. Editing the ZIP alone will fail that check.
 
 Play the version from your checkout, even before a Pages update, with
 
@@ -249,7 +256,7 @@ end
 game.notify("Rally! The first unit on each side has extra armour.")
 ```
 
-Choose **Load mod → Skirmish**. Check **Gameplay Lua** on the menu and the Rally message in the match. The ability is active even with a non-Lua opponent. To check a change during battle, [try Field Repairs](../dev/lua-gameplay.md#try-it-with-two-files). For a timer, events and per-vehicle memory together, edit [Second Wind](../../crates/app/examples/second_wind/content/wind.lua). Increase `game.tick + 90` to `game.tick + 180` for a longer boost. Rebuild the ZIP and use **Watch game** to observe it. The [API reference](../dev/lua-gameplay.md) explains how to work within the event, command, roster and memory limits.
+Choose **Mods → Add ZIP → Apply → Skirmish**. Check **Gameplay Lua** on the menu and the Rally message in the match. The ability is active even with a non-Lua opponent. To check a change during battle, [try Field Repairs](../dev/lua-gameplay.md#try-it-with-two-files). For a timer, events and per-vehicle memory together, edit [Second Wind](../../crates/app/examples/second_wind/content/wind.lua). Increase `game.tick + 90` to `game.tick + 180` for a longer boost. Rebuild the ZIP and use **Watch game** to observe it. The [API reference](../dev/lua-gameplay.md) explains how to work within the event, command, roster and memory limits.
 
 ## Combine the components
 
@@ -370,7 +377,7 @@ A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an 
 
 | Symptom | Next step |
 | --- | --- |
-| No **Load mod** button | Wait for the base game. Start a regular game without separate `--rules`, `--lua-ai` or `--lua-map` overrides or a benchmark. Check that the build contains mod support. |
+| No **Mods** button | Wait for the base game. Start a regular game without separate `--rules`, `--lua-ai` or `--lua-map` overrides or a benchmark. Check that the build contains mod support. |
 | Missing `mod.json` or invalid ZIP entry | Inspect the ZIP root and the reported entry. Rezip only the needed files, with no outer directory, hidden files, links or backslashes. Check the [byte and count limits](mod-packages.md#package-limits). |
 | `mod.json` line and column, wrong field or type | Validate strict UTF-8 JSON. Use arrays for `rules`, `maps` and `generators`. `ai` and `art` are single strings. Omit unused fields. |
 | Missing or already used | Compare the manifest against the actual member list. Give each declaration its own file. Check spelling and extensions. |
@@ -381,7 +388,7 @@ A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an 
 | Gameplay Lua fails to load or stops in play | Find the numbered entry in `scripts`. For compilation errors, check the file and line. For runtime faults, check handle availability, integer ranges and `memory` limits. See [gameplay diagnostics](../dev/lua-gameplay.md#keep-state-and-stay-within-budget). |
 | AI loads but stands still | Look for **Lua AI stopped** during play or in the console. Run `mod_tool check` with the game folder. Verify **Lua**, regular Skirmish, compatible units, vision and available icons. Avoid storing tables in `memory`. Test in Watch mode. |
 | Missing MTL, wrong model or original sprite | Inspect the first `glasnost-art` warning after leaving. Check IDs, target kinds, sibling files, orientation, frame ranges and size. Ensure the object is actually on screen. |
-| Edits have no effect | Close the match, **Remove mod**, build a new ZIP and reload. Check the displayed name and defaults. Files are held in memory during play. |
+| Edits have no effect | Close the match, build a new ZIP and use **Mods → Remove → Add ZIP → Apply**. Check the displayed name and defaults. Files are held in memory during play. |
 
 For a successful change, try both desktop and web, return to the menu, remove the mod and start a base skirmish. If a selection fails, the current game stays usable. If only a particular map fails, try another or return to the menu and remove the mod. Tell players which build and base you used and how to reproduce a working matchup.
 

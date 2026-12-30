@@ -501,6 +501,42 @@ pub fn text_width_med(s: &str) -> i32 {
     if w > 0 { w - MED_SPACING } else { 0 }
 }
 
+/// Wrap medium text in a left-aligned text rectangle without losing
+/// characters. Two package names may differ only by a space or a suffix.
+pub(crate) fn lines_med(text: &str, rect_width: i32) -> Vec<&str> {
+    split_lines(text, rect_width - 6, advance_med, MED_SPACING)
+}
+
+/// Wrap a diagnostic for DrawList::text_left, including long IDs.
+pub(crate) fn lines_small(text: &str, rect_width: i32) -> Vec<&str> {
+    split_lines(text, rect_width - 4, advance, SPACING)
+}
+
+fn split_lines(mut text: &str, width: i32, advance: fn(char) -> i32, spacing: i32) -> Vec<&str> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    while !text.is_empty() {
+        let mut used = 0;
+        let mut end = text.len();
+        let mut word = None;
+        for (i, c) in text.char_indices() {
+            // Keep the entire separator with the following word. Spaces
+            // that trail a rendered line have no visible width.
+            if i > 0 && c == ' ' && !text[..i].ends_with(' ') {
+                word = Some(i);
+            }
+            used += advance(c);
+            if i > 0 && used - spacing > width {
+                end = word.unwrap_or(i);
+                break;
+            }
+        }
+        lines.push(&text[..end]);
+        text = &text[end..];
+    }
+    lines
+}
+
 /// Cuts `s` to fit in `width` logical pixels in the medium bitmap face,
 /// ending with `".."` when cut.
 pub fn fit_med(s: &str, width: i32) -> String {

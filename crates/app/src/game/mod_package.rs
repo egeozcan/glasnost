@@ -3,8 +3,16 @@
 
 mod archive;
 mod layout;
+mod library;
+use library::Budget;
+pub use library::{ModLibrary, ModSet};
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+
+use bytes::Bytes;
+use glasnost_net::lobby::content::{FileInfo, ModInfo, Scripts};
+use glasnost_ui::mods::Contents;
+use sha2::{Digest, Sha256};
 
 use glasnost_ai::{gameplay, lua::Program};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -75,14 +83,16 @@ pub(crate) struct Content<'a> {
 /// A checked, immutable snapshot. No VM, handles or host file names.
 pub struct ModPackage {
     /// Original validated bytes, never reopened by path when sharing.
-    pub(super) archive: Arc<[u8]>,
+    pub(super) archive: Bytes,
+    file: FileInfo,
+    usage: archive::Usage,
+    layouts: layout::Budget,
     name: String,
-    pub(super) summary: String,
     pub(super) rules: RuleFiles,
     pub(super) ai: Option<Program>,
     pub(super) scripts: Vec<gameplay::Program>,
-    pub(super) generators: Arc<[Design]>,
-    pub(super) maps: Arc<[LocalMap]>,
+    pub(super) generators: Vec<Arc<Design>>,
+    pub(super) maps: Vec<Arc<LocalMap>>,
     pub(super) art: Option<Arc<art::Bundle>>,
 }
 
@@ -95,13 +105,7 @@ impl std::fmt::Debug for ModPackage {
 }
 
 fn label(name: &str, max: usize) -> Result<(), String> {
-    if name.is_empty()
-        || name.trim() != name
-        || name.len() > max
-        || !name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b" _-.'()".contains(&c))
-    {
+    if !glasnost_net::lobby::content::valid_label(name, max) {
         return Err(format!(
             "Use a name of 1-{max} letters, digits, spaces or simple punctuation"
         ));
@@ -133,8 +137,14 @@ fn object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     })
 }
 
-fn named(raw: Vec<Box<RawValue>>, role: &str) -> Result<Vec<Named>, String> {
-    if raw.len() > 16 {
+const MAX_NAMED: usize = 16;
+
+fn parse_named_entries(
+    raw: Vec<Box<RawValue>>,
+    role: &str,
+    prior: usize,
+) -> Result<Vec<Named>, String> {
+    if raw.len() + prior > MAX_NAMED {
         return Err(format!("Use at most 16 {role}s"));
     }
     let mut entries: Vec<Named> = Vec::new();
@@ -165,7 +175,7 @@ pub(super) fn diagnostic(message: &str) -> String {
     // filename and line number on the first line of a compact menu.
     let message = message
         .strip_prefix("the rules did not resolve: ")
-        .filter(|s| s.starts_with("Rules "))
+        .filter(|s| s.starts_with("Rules ") || s.contains(" - Rules "))
         .unwrap_or(message);
 
     // An ID can occur on either side of the final separator. Preserve
@@ -197,6 +207,12 @@ pub(super) fn diagnostic(message: &str) -> String {
     result
 }
 
+/// Host previews use the same layout checks as downloaded maps. This
+/// also returns the picker facts so successful previews need only one parse.
+pub(super) fn check_layout(bytes: &[u8]) -> Result<(super::install::MapInfo, u32), String> {
+    layout::Budget::default().check(bytes)
+}
+
 /// Only the bounded layout grammar is allowed for shared generator results.
 pub(super) fn shared_layout(bytes: Vec<u8>) -> Result<LocalMap, String> {
     let mut map = layout::Budget::default().map("Generated", bytes)?;
@@ -204,15 +220,109 @@ pub(super) fn shared_layout(bytes: Vec<u8>) -> Result<LocalMap, String> {
     Ok(map)
 }
 
+/// Browser test milestones for the first ZIP of a room transfer.
+#[cfg(target_arch = "wasm32")]
+pub(super) enum Expansion {
+    Yielded,
+    Cancelled,
+    Complete,
+}
+
+/// A room or manager can close while a loader is expanding an archive.
+/// Limit uninterrupted browser work even for one large compressed member.
+#[derive(Default)]
+pub(super) struct Work {
+    lifetime: Option<Weak<()>>,
+    processed: usize,
+    #[cfg(target_arch = "wasm32")]
+    pub(super) on_expand: Option<Box<dyn Fn(Expansion)>>,
+}
+
+impl Work {
+    pub(super) fn until_cancelled(lifetime: Weak<()>) -> Self {
+        Self {
+            lifetime: Some(lifetime),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn check(&self) -> Result<(), String> {
+        if self
+            .lifetime
+            .as_ref()
+            .is_some_and(|t| t.upgrade().is_none())
+        {
+            return Err("Mod import cancelled.".into());
+        }
+        Ok(())
+    }
+
+    /// Return whether this call reached a yield point.
+    async fn checkpoint(&mut self, bytes: usize) -> Result<bool, String> {
+        self.processed += bytes;
+        if self.processed >= 2 * 1024 * 1024 {
+            self.pause().await?;
+            return Ok(true);
+        }
+        self.check()?;
+        Ok(false)
+    }
+
+    pub(super) async fn pause(&mut self) -> Result<(), String> {
+        self.processed = 0;
+        #[cfg(target_arch = "wasm32")]
+        if let Some(window) = web_sys::window() {
+            // A timer also runs in a background tab.
+            let turn = js_sys::Promise::new(&mut |resolve, reject| {
+                if let Err(e) =
+                    window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0)
+                {
+                    let _ = reject.call1(&wasm_bindgen::JsValue::UNDEFINED, &e);
+                }
+            });
+            let _ = wasm_bindgen_futures::JsFuture::from(turn).await;
+        }
+        self.check()
+    }
+}
+
 impl ModPackage {
-    /// Name displayed on the main menu.
+    /// Display name from the validated manifest.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Read the chosen file once, including a streaming limit if it grows.
+    pub(super) fn contents(&self) -> Contents {
+        Contents {
+            rules: !self.rules.is_empty(),
+            gameplay: self.scripts.len(),
+            ai: self.ai.is_some(),
+            maps: !self.maps.is_empty(),
+            generators: !self.generators.is_empty(),
+            art: self.art.is_some(),
+        }
+    }
+
+    pub(super) fn info(&self) -> ModInfo {
+        ModInfo {
+            name: self.name.clone(),
+            zip: self.file,
+            scripts: Scripts {
+                ai: self.ai.is_some(),
+                gameplay: self.scripts.len() as u8,
+                generators: !self.generators.is_empty(),
+            },
+        }
+    }
+
+    /// Read one standalone ZIP for the authoring tools.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(path: &std::path::Path) -> Result<Self, String> {
+        Self::standalone(Self::read_file(path, MAX_BYTES)?)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn read_file(path: &std::path::Path, limit: usize) -> Result<Bytes, String> {
         use std::{fs, io::Read};
 
         let io = |_| "Cannot read the selected mod ZIP";
@@ -220,27 +330,79 @@ impl ModPackage {
         if !info.is_file() {
             return Err("Choose a regular ZIP file".into());
         }
-        if info.len() > MAX_BYTES as u64 {
-            return Err("Choose a ZIP no larger than 64 MiB".into());
+        if info.len() > limit as u64 {
+            return Err("Use at most 64 MiB of ZIPs. Remove an unused mod.".into());
         }
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(info.len() as usize);
         fs::File::open(path)
             .map_err(io)?
-            .take(MAX_BYTES as u64 + 1)
+            .take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(io)?;
-        Self::parse(&bytes)
+        Ok(bytes.into())
     }
 
-    /// Validate the complete archive and compile scripts without running them.
-    /// Rules and media resolve later against the actual install and map.
+    /// Validate a borrowed ZIP and compile scripts without running them.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        Files::read(bytes)
-            .and_then(|files| Self::load(files, bytes))
+        if bytes.len() > MAX_BYTES {
+            return Err("Choose a ZIP no larger than 64 MiB".into());
+        }
+        Self::standalone(Bytes::copy_from_slice(bytes))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn standalone(bytes: Bytes) -> Result<Self, String> {
+        pollster::block_on(Box::pin(Self::parse_buffer(
+            bytes,
+            &Budget::default(),
+            None,
+            &mut Work::default(),
+        )))
+    }
+
+    /// Local inputs are hashed once here. A room has already checked each
+    /// digest incrementally as the transfer arrived.
+    async fn parse_buffer(
+        bytes: Bytes,
+        prior: &Budget,
+        verified: Option<&ModInfo>,
+        work: &mut Work,
+    ) -> Result<Self, String> {
+        work.check()?;
+        if bytes.len() > prior.remaining() {
+            return Err("Use at most 64 MiB of ZIPs. Remove an unused mod.".into());
+        }
+        let file = if let Some(info) = verified {
+            info.zip
+        } else {
+            let mut hash = Sha256::new();
+            for chunk in bytes.chunks(512 * 1024) {
+                hash.update(chunk);
+                work.checkpoint(chunk.len()).await?;
+            }
+            FileInfo {
+                len: bytes.len() as u32,
+                digest: hash.finalize().into(),
+            }
+        };
+        let (files, usage) = Files::read(&bytes, prior.zip, work)
+            .await
+            .map_err(|e| diagnostic(&e))?;
+        Self::load(files, bytes, file, usage, prior, verified, work)
+            .await
             .map_err(|e| diagnostic(&e))
     }
 
-    fn load(mut files: Files, bytes: &[u8]) -> Result<Self, String> {
+    async fn load(
+        mut files: Files,
+        bytes: Bytes,
+        file: FileInfo,
+        usage: archive::Usage,
+        prior: &Budget,
+        verified: Option<&ModInfo>,
+        work: &mut Work,
+    ) -> Result<Self, String> {
         let manifest = files
             .take("mod.json", ".json")
             .map_err(|_| "Put mod.json at the root of the ZIP")?;
@@ -249,6 +411,22 @@ impl ModPackage {
             return Err("mod.json: expected schema 1".into());
         }
         label(&m.name, 32).map_err(|why| format!("mod.json: {why}"))?;
+        // A validated offer bounds the combined script count. Compare
+        // declarations before parsing rules, compiling code or decoding maps.
+        if verified.is_some_and(|info| {
+            m.name != info.name
+                || m.ai.is_some() != info.scripts.ai
+                || m.scripts.len() != usize::from(info.scripts.gameplay)
+                || m.generators.is_empty() == info.scripts.generators
+        }) {
+            return Err("The received mod does not match its description.".into());
+        }
+        if m.scripts.len() > gameplay::MAX_SCRIPTS {
+            return Err(format!(
+                "Use at most {} gameplay scripts",
+                gameplay::MAX_SCRIPTS
+            ));
+        }
         if m.rules.is_empty()
             && m.ai.is_none()
             && m.scripts.is_empty()
@@ -260,25 +438,28 @@ impl ModPackage {
         }
         let mut rules = RuleFiles::default();
         for (i, path) in m.rules.iter().enumerate() {
-            let source = text(&mut files, path, ".jsonc")
-                .map_err(|why| format!("Rules {}: {why}", i + 1))?;
-            let base = path.rsplit('/').next().unwrap_or(path);
-            rules.push(&format!("Rules {} {base}", i + 1), source)?;
+            let file = path
+                .rsplit('/')
+                .next()
+                .filter(|s| crate::art::valid_name(s))
+                .unwrap_or("(invalid name)");
+            let layer = format!("{} - Rules {} {file:.48}", m.name, i + 1);
+            let source = files
+                .take_rule(path)
+                .map_err(|why| format!("{layer}: {why}"))?;
+            work.checkpoint(source.len()).await?;
+            rules.push_after(&prior.rules, &layer, source)?;
         }
+        work.checkpoint(64 * 1024).await?;
         let ai =
             m.ai.map(|path| {
                 let source = text(&mut files, &path, ".lua").map_err(|why| format!("AI: {why}"))?;
                 Program::compile(&source).map_err(|why| format!("AI: {why}"))
             })
             .transpose()?;
-        if m.scripts.len() > gameplay::MAX_SCRIPTS {
-            return Err(format!(
-                "Use at most {} gameplay scripts",
-                gameplay::MAX_SCRIPTS
-            ));
-        }
         let mut scripts = Vec::new();
         for (i, value) in m.scripts.iter().enumerate() {
+            work.checkpoint(64 * 1024).await?;
             let n = i + 1;
             let script: Script = object(value.get().as_bytes())
                 .map_err(|why| format!("mod.json script {n}: {why}"))?;
@@ -291,25 +472,27 @@ impl ModPackage {
             );
         }
         let mut generators = Vec::new();
-        for Named { name, file } in named(m.generators, "generator")? {
+        for Named { name, file } in parse_named_entries(m.generators, "generator", prior.designs)? {
             let source = text(&mut files, &file, ".lua").map_err(|why| format!("{name}: {why}"))?;
+            work.checkpoint(source.len().max(128 * 1024)).await?;
             glasnost_mapgen::check_script(&source).map_err(|why| format!("{name}: {why}"))?;
-            generators.push(Design {
+            generators.push(Arc::new(Design {
                 name: format!("Mod {name}"),
                 source,
-            });
+            }));
         }
         let mut maps = Vec::new();
-        let mut budget = layout::Budget::default();
-        for Named { name, file } in named(m.maps, "map")? {
+        let mut budget = prior.layouts;
+        for Named { name, file } in parse_named_entries(m.maps, "map", prior.maps)? {
             let bytes = files
                 .take(&file, ".map")
                 .map_err(|why| format!("{name}: {why}"))?;
-            maps.push(
+            work.checkpoint(bytes.len().max(256 * 1024)).await?;
+            maps.push(Arc::new(
                 budget
                     .map(&name, bytes)
                     .map_err(|why| format!("{name}: {why}"))?,
-            );
+            ));
         }
         let art = if let Some(path) = m.art {
             if !path.eq_ignore_ascii_case("glasnost-art/pack.json") {
@@ -319,27 +502,17 @@ impl ModPackage {
         } else {
             None
         };
-        let summary = [
-            (!rules.is_empty(), "Rules"),
-            (!scripts.is_empty(), "Gameplay Lua"),
-            (ai.is_some(), "Lua AI"),
-            (!maps.is_empty(), "Maps"),
-            (!generators.is_empty(), "Generators"),
-            (art.is_some(), "Art"),
-        ]
-        .into_iter()
-        .filter_map(|(has, label)| has.then_some(label))
-        .collect::<Vec<_>>()
-        .join(" / ");
         Ok(Self {
-            archive: Arc::from(bytes),
+            archive: bytes,
+            file,
+            usage,
+            layouts: budget.since(prior.layouts),
             name: m.name,
-            summary,
             rules,
             ai,
             scripts,
-            generators: generators.into(),
-            maps: maps.into(),
+            generators,
+            maps,
             art,
         })
     }

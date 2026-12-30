@@ -2,7 +2,7 @@
 
 [Download ZIP](../../../../site/mods/Signal-Reach.zip?raw=1) · [Play](../../../../docs/game/mod-packages.md#play-signal-reach) · [Author guide](../../../../docs/game/mod-authoring.md#combine-the-components) · [Agent instructions](../../../../docs/game/mods-for-agents.md)
 
-Use the Free Pack. Choose **Load mod → Skirmish** for **Mod Breakwater**, a Lua opponent, 14,500 credits and Crates off. Try **Choose map → Generate map** for **Mod Crosscurrent**.
+Use the Free Pack. Choose **Mods → Add ZIP → Apply → Skirmish** for **Mod Breakwater**, a Lua opponent, 14,500 credits and Crates off. Try **Choose map → Generate map** for **Mod Crosscurrent**.
 
 ![Signal Reach builder and escort](../../../../site/mods/breakwater.png)
 

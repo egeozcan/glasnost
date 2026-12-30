@@ -200,8 +200,8 @@ pub struct MapInfo {
 /// A playable layout outside the install and network catalogue. The picker
 /// facts and the actual match always describe the same snapshot.
 pub(super) struct LocalMap {
-    #[cfg(target_arch = "wasm32")]
-    pub(super) probe_id: std::sync::OnceLock<String>,
+    /// Computed off the input event, alongside validation.
+    pub(super) hash: String,
     pub(super) bytes: Vec<u8>,
     pub(super) info: MapInfo,
     pub(super) entry: MapEntry,

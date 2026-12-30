@@ -29,13 +29,13 @@ for _, hit in ipairs(game.events) do
 end
 ```
 
-Zip those two files at the root. Choose **Load mod → Skirmish** on desktop or web. No AI selection is required. To reset the ability, start a new match. To edit it, choose **Remove mod**, build a fresh ZIP and load it again.
+Zip those two files at the root. Choose **Mods → Add ZIP → Apply → Skirmish** on desktop or web. No AI selection is required. To reset the ability, start a new match. To edit it, remove the entry in **Mods**, add a fresh ZIP and choose **Apply**.
 
 The [Second Wind download](../../site/mods/Second-Wind.zip?raw=1) includes a complete duel with a per-vehicle version of this ability. See its [manifest](../../crates/app/examples/second_wind/content/mod.json), [Lua source](../../crates/app/examples/second_wind/content/wind.lua) and [play instructions](../game/mod-packages.md#play-second-wind).
 
 ## Choose when to run
 
-Add up to four entries to `scripts` in [mod.json](../game/mod-packages.md). Each entry names a distinct UTF-8 `.lua` file from the ZIP. Code runs at file scope once per batch. Only declared files compile, and selecting a package never executes its gameplay code.
+Add up to four entries to `scripts` in [mod.json](../game/mod-packages.md). The four-script limit also applies to the [combined active list](../game/mod-packages.md#combine-mods). Each entry names a distinct UTF-8 `.lua` file from the ZIP. Code runs at file scope once per batch. Only declared files compile, and selecting a package never executes its gameplay code.
 
 | Field | Meaning |
 | --- | --- |
@@ -61,7 +61,7 @@ Supply at least one event or an interval. This entry requests a separate start c
 
 Setup placement, buildings, terrain, healing, property setters and disappearance without a combat hit do not generate these unit events. A sinking or crashing unit is already lost, even if it retains HP. A death weapon can complete nested hits before the original killing hit completes.
 
-After each tick, including the final one, the engine delivers one batch to each interested script in manifest order. With no matching event or timer the script does no work. `start` is its own batch. The timer follows the simulation, so pausing also pauses it.
+After each tick, including the final one, the engine delivers one batch to each interested script in ZIP order, then manifest order. Each program has separate memory. With no matching event or timer the script does no work. `start` is its own batch. The timer follows the simulation, so pausing also pauses it.
 
 ## Read the batch
 
@@ -97,13 +97,13 @@ Only `memory` persists. Each script has its own table of up to 64 string keys wi
 * Each file is limited to 64 KiB, 16,384 compiled instructions, 2,048 constants and 128 functions. The compiler also bounds nesting.
 * Each invocation has 200,000 units of VM fuel, 8 MiB of logical Lua heap, 32,768 objects, 4,096 stack slots and a 16 KiB string limit. These limits bound work and allocations. They do not guarantee a frame time.
 * At most 128 commands per batch, including a notice. When reacting to many units, limit the number of changes, especially when making several calls per unit. Prefer event handles and infrequent timers. Request a roster only when needed.
-* A runtime error, exhausted limit, invalid command or invalid memory discards the **entire batch**, including its message and memory edits. Earlier batches remain committed. That script stops for the match and reports its one-based manifest position, batch tick and reason. Tick zero means the start batch. Narrow screens shorten the message to keep simultaneous errors visible. Check the game log for the full diagnostic. Other scripts keep running. Script messages are suppressed while a new fault is displayed. Messages never enter the game hash.
+* A runtime error, exhausted limit, invalid command or invalid memory discards the **entire batch**, including its message and memory edits. Earlier batches remain committed. That script stops for the match and reports its one-based position across all enabled ZIPs, batch tick and reason. In a multi-mod game the display also identifies the package and local script number. On a narrow screen, long package names can follow in a separate message. Tick zero means the start batch. Narrow screens shorten the message to keep simultaneous errors visible. Check the game log for the full diagnostic. Other scripts keep running. Script messages are suppressed while a new fault is displayed. Messages never enter the game hash.
 
 ## Check and reproduce
 
 Run [mod_tool check](../game/mod-authoring.md#run-the-checker) with a game folder to execute up to 90 ticks. A sampled script fault fails the check. The `scripts` count is separate from the `lua` opponent flag. Also play past the trigger and expiry of the ability, test several hits together and restart the match.
 
-Unshared rooms, Deathmatch and the map viewer exclude gameplay Lua. In shared rooms, the start handshake binds the ZIP and the ordered program identities. A reconnect uses the same accepted programs and restores the snapshot’s memory and faults. Saves retain the ordered program identifiers, memory and fault state. Replays identify the inputs and rerun the match. Neither carries executable code. Keep the same build, resolved rules, map, exact script sources, order, options and any AI strategy. For local skirmishes, the engine APIs `Game::load_with_scripts` and `Game::run_replay_with_scripts` require those programs from an explicit local selection. The headless replay and `path-report` commands cannot load a gameplay ZIP and reject these recordings. The `--lua-ai` option supplies only an opponent.
+Unshared rooms, Deathmatch and the map viewer exclude gameplay Lua. In shared rooms, the start handshake binds the exact ZIPs and the ordered program identities. A reconnect uses the same accepted programs and restores the snapshot’s memory and faults. Saves retain the ordered program identifiers, memory and fault state. Replays identify the inputs and rerun the match. Neither carries executable code. Keep the same build, resolved rules, map, exact script sources, order, options and any AI strategy. For local skirmishes, the engine APIs `Game::load_with_scripts` and `Game::run_replay_with_scripts` require those programs from an explicit local selection. The headless replay and `path-report` commands cannot load a gameplay ZIP and reject these recordings. The `--lua-ai` option supplies only an opponent.
 
 ## Measure the cost
 

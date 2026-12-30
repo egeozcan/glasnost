@@ -3,6 +3,7 @@
 // --codes-only skips the first match. --three-players adds a mixed-invite
 // game and checks that two peers can continue after the third drops.
 // --mods exercises a shared Second Wind ZIP over WebRTC with a fresh guest.
+// --ordered NATIVE_LOG reorders conflicting patches in the host manager.
 // --relay-guest PORT CODE is launched by the native mixed_room test.
 // --live uses the built site's real signaling URL with local Pages assets.
 import assert from "node:assert/strict";
@@ -11,11 +12,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { localCodes } from "./signal-fixture.mjs";
+import { needle, resident } from "./mod-fixture.mjs";
 
 const dist = fileURLToPath(new URL("../dist/site/", import.meta.url));
 const out = fileURLToPath(new URL("./out/", import.meta.url));
 const live = process.argv.includes("--live");
 const mixed = process.argv.includes("--relay-guest");
+const ordered = process.argv.includes("--ordered");
+const native = ordered ? fs.readFileSync(process.argv[process.argv.indexOf("--ordered") + 1], "utf8") : null;
 assert(!mixed || !live);
 const { signal } = JSON.parse(fs.readFileSync(path.join(dist, "site.json"), "utf8"));
 if (live) assert(signal, "Configure dist/site with node xtask/site-signal.mjs before using --live");
@@ -103,21 +107,50 @@ async function agreed(players) {
     ? "Browser agreed with the native host on two checkpoints"
     : games.length + " peers agreed on two checkpoints");
 }
-// Only the host chooses a local ZIP. Serve the whole room, including
-// the game, through manual invites without any signaling or file server.
+async function selectMods(page, files, reorder = false) {
+  async function list(state) {
+    await page.waitForFunction(value => document.body.dataset.glasnostMods === value, state);
+    await frames(page);
+  }
+  await page.waitForFunction(() => document.body.dataset.glasnostMod === "base");
+  await page.keyboard.press("ArrowUp");
+  await frames(page);
+  await page.keyboard.press("Enter");
+  await list("draft/0/0/0");
+  for (const [i, file] of files.entries()) {
+    const chooser = page.waitForEvent("filechooser");
+    await page.mouse.click(215, 80);
+    const dialog = await chooser;
+    await dialog.setFiles(typeof file === "string" ? path.join(dist, "mods", file) : file);
+    await list("draft/0/" + (i+1) + "/" + (i+1));
+  }
+  if (reorder) {
+    // Move Needle 57 below Needle 61. The result is checked in both games.
+    // From the last file picker, step back past Apply, Cancel and Remove
+    // to the last row's Up action. This also covers keyboard focus.
+    for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowUp");
+    await frames(page);
+    await page.keyboard.press("Enter");
+    await shot(page, "mods-ordered");
+    await page.setViewportSize({ width: 320, height: 600 });
+    await shot(page, "manager-phone");
+    await page.keyboard.press("PageDown");
+    await shot(page, "manager-phone-down");
+    await page.setViewportSize({ width: 1040, height: 760 });
+    await frames(page);
+  }
+  await page.mouse.click(820, 710);
+  await list("closed/" + files.length);
+  await page.waitForFunction(() => document.body.dataset.glasnostMod === "active");
+}
+
+// Serve the whole room, including the game, through manual invites
+// without any signaling or file server. Only the host has the ZIPs.
 async function sharedMod() {
   await load(host);
-  // Wait for the install to reach the menu and arm the picker before
-  // sending the keyboard gestures, even on a busy browser runner.
-  await host.waitForFunction(() => document.body.dataset.glasnostMod === "base");
-  const chooser = host.waitForEvent("filechooser");
-  await host.keyboard.press("ArrowUp");
-  await frames(host);
-  await host.keyboard.press("Enter");
-  const dialog = await chooser;
-  await dialog.setFiles(path.join(dist, "mods", "Second-Wind.zip"));
-  await host.waitForFunction(() => document.body.dataset.glasnostMod === "active");
-  await frames(host);
+  await selectMods(host, ordered
+    ? ["Frost-and-Ember.zip", "Second-Wind-Ability.zip", needle(57), needle(61)]
+    : ["Second-Wind.zip"], ordered);
   await multiplayer(host);
   await host.mouse.click(375, 295);
   await waitState(host, "sharing");
@@ -164,6 +197,15 @@ async function sharedMod() {
   console.log("Guest accepted the room ZIP and is ready");
   await host.mouse.click(825, 630);
   await agreed([host, guest]);
+  if (ordered) {
+    for (const page of [host, guest]) {
+      const hash = await page.evaluate(() => document.body.dataset.glasnostRules);
+      assert.match(hash, /^[0-9a-f]{64}$/);
+      assert(native.includes("damage 57 rules " + hash), "Expected last patch after reordering");
+      assert(!native.includes("damage 61 rules " + hash));
+    }
+    console.log("Both peers match native rules for the reordered four ZIPs");
+  }
   await shot(guest, "mod-game");
   await host.close();
   await waitState(guest, "multiplayer");
@@ -172,7 +214,7 @@ async function sharedMod() {
 }
 
 // Connect the release web game to the native test's loopback relay.
-// The test has its own Free Pack but no local ZIP.
+// Keep a local library mounted during cancellation and the full retry.
 async function relayGuest() {
   const [port, code] = process.argv.slice(process.argv.indexOf("--relay-guest") + 1);
   assert.match(port, /^[0-9]{1,5}$/);
@@ -182,25 +224,39 @@ async function relayGuest() {
   // local test origin permission to reach its loopback WebSocket.
   await guest.context().grantPermissions(["local-network-access"], { origin: new URL(root).origin });
   await load(guest, play + "?relay=" + encodeURIComponent(relay));
+  await selectMods(guest, [resident(), "Signal-Reach.zip"]);
   await multiplayer(guest);
   await guest.mouse.click(600, 377);
   await guest.keyboard.type(code);
   await frames(guest);
-  await guest.mouse.click(516, 438);
-  await waitState(guest, "offer");
-  await guest.keyboard.press("ArrowDown");
-  await guest.keyboard.press("Enter");
-  await guest.waitForFunction(() => {
-    const state = document.body.dataset.glasnostRoom || "";
-    return state.startsWith("downloading ") && Number(state.split(" ")[1]) >= 30;
-  }, null, { timeout: 90000 });
-  await shot(guest, "mod-transfer");
+  for (const cancel of [true, false]) {
+    await guest.mouse.click(516, 438);
+    await waitState(guest, "offer");
+    await guest.keyboard.press("ArrowDown");
+    await guest.keyboard.press("Enter");
+    await guest.waitForFunction(() => {
+      const state = document.body.dataset.glasnostRoom || "";
+      return state.startsWith("downloading ") && Number(state.split(" ")[1]) >= 30;
+    }, null, { timeout: 90000 });
+    if (cancel) {
+      await shot(guest, "mod-transfer");
+      // Wait until the first ZIP actually yielded in a 15 MiB member.
+      // The preparation screen also appears before dispatch and after parsing.
+      await guest.waitForFunction(() => document.body.dataset.glasnostExpansion === "expanding", null, { timeout: 90000 });
+      await guest.keyboard.press("Escape");
+      await waitState(guest, "multiplayer");
+      await guest.waitForFunction(() => document.body.dataset.glasnostExpansion === "cancelled");
+      assert.equal(await guest.evaluate(() => document.body.dataset.glasnostMods), "closed/2");
+      console.log("Cancelled during expansion of the first ZIP. Retrying with the local library intact.");
+    }
+  }
   await guest.waitForFunction(() => document.body.dataset.glasnostRoom === "lobby 2 0 0", null, { timeout: 150000 });
+  assert.equal(await guest.evaluate(() => document.body.dataset.glasnostExpansion), "complete");
   await frames(guest);
   await guest.mouse.click(825, 630);
   await agreed([guest]);
-  assert.equal(await guest.evaluate(() => document.body.dataset.glasnostMod), "base");
-  assert.deepEqual(sockets.map(socket => socket.url()), [relay]);
+  assert.equal(await guest.evaluate(() => document.body.dataset.glasnostMods), "closed/2");
+  assert.deepEqual(sockets.map(socket => socket.url()), [relay, relay]);
 }
 
 async function manual() {
@@ -340,7 +396,7 @@ async function shortCodes() {
 try {
   if (mixed) {
     await relayGuest();
-  } else if (process.argv.includes("--mods")) {
+  } else if (ordered || process.argv.includes("--mods")) {
     await sharedMod();
   } else {
     if (!process.argv.includes("--codes-only")) {

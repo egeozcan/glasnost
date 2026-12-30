@@ -52,7 +52,7 @@ pub fn write(out: PathBuf, files: &[(&str, &[u8])]) -> Result<(), Box<dyn std::e
     let package = ModPackage::parse(&bytes)?;
     File::create_new(out)?.write_all(&bytes)?;
     println!(
-        "Built {}. Choose Load mod in the Free Pack menu.",
+        "Built {}. Choose Mods, Add ZIP and Apply in the Free Pack menu.",
         package.name()
     );
     Ok(())

@@ -1,6 +1,6 @@
 # Optional art packs
 
-To share the same art in a ZIP or play it with the hosted Free Pack, put `glasnost-art` beside `mod.json` in a [mod package](game/mod-packages.md). Choose **Load mod** in the game. The mod supplies the entire art directory until you remove it.
+To share the same art in a ZIP or play it with the hosted Free Pack, put `glasnost-art` beside `mod.json` in a [mod package](game/mod-packages.md). Choose **Mods → Add ZIP → Apply** in the game. The last enabled mod that declares art supplies the entire art directory. Bundle each model and its sidecars in that ZIP. Art can target a unit introduced by another mod in the [same list](game/mod-packages.md#combine-mods).
 
 Add a folder named `glasnost-art` beside the game's `.mix` archives. Put a `pack.json` manifest and any replacement files inside it. Use the same game folder on desktop and in the browser. The browser's **Game folder** picker needs the **parent** folder with the archives.
 

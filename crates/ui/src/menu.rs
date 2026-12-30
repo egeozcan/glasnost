@@ -16,8 +16,10 @@ pub enum MenuHit {
     Install,
     /// Open the settings screen.
     Settings,
-    /// Choose a local package or remove the active one.
+    /// Open the local mod manager.
     Mod,
+    /// Edit the list, cancel the draft or apply it.
+    Manage(crate::mods::Action),
     /// Leave the program.
     Quit,
 }
@@ -28,11 +30,11 @@ pub enum ModMenu<'a> {
     /// No install, or a run with explicit standalone overrides.
     #[default]
     Hidden,
-    /// A ZIP may be chosen.
+    /// The manager is available with no active mods.
     Load,
-    /// The package remains active until the user removes it.
+    /// One or more mods are in use.
     Active {
-        /// Display name from the selected package.
+        /// Manifest name for one package, otherwise the enabled count.
         name: &'a str,
         /// The kinds of content it supplies.
         summary: &'a str,
@@ -49,8 +51,7 @@ impl ModMenu<'_> {
         ];
         match self {
             Self::Hidden => {}
-            Self::Load => buttons.push((MenuHit::Mod, "Load mod", true)),
-            Self::Active { .. } => buttons.push((MenuHit::Mod, "Remove mod", true)),
+            Self::Load | Self::Active { .. } => buttons.push((MenuHit::Mod, "Mods", true)),
         }
         if can_quit {
             buttons.push((MenuHit::Quit, "Quit", true));
@@ -58,21 +59,36 @@ impl ModMenu<'_> {
         buttons
     }
 
-    fn badge(self, d: &mut DrawList, area: Rect, top: i32) -> i32 {
+    fn badge(self, d: &mut DrawList, area: Rect, top: i32, dense: bool) -> i32 {
         let Self::Active { name, summary } = self else {
             return top;
         };
-        let w = (area.w - 16).clamp(1, 352);
-        let r = Rect::new(area.x + (area.w - w) / 2, top, w, 32);
+        let w = (area.w - 8).clamp(1, 352);
+        let mut title = format!("Active  /  {name}");
+        if font::text_width(&title) > w - 8 {
+            title = format!("On  /  {name}");
+        }
+        // Try shorter separators first. On a particularly narrow screen
+        // give the badge another line instead of dropping a content kind.
+        let compact = (font::text_width(summary) > w - 8).then(|| summary.replace(" / ", ", "));
+        let title = font::lines_small(&title, w - 4);
+        let kinds = font::lines_small(compact.as_deref().unwrap_or(summary), w - 4);
+        let (pitch, pad) = if dense {
+            (font::LINE_HEIGHT, 0)
+        } else {
+            (13, 3)
+        };
+        let height = pitch * (title.len() + kinds.len()) as i32 + 2 * pad;
+        let r = Rect::new(area.x + (area.w - w) / 2, top, w, height);
         d.fill(r, colour::PANEL);
         d.fill(Rect::new(r.x, top, 2, r.h), colour::GOOD);
-        let title = font::fit(&format!("Active mod  /  {name}"), w - 8);
-        d.text_centred(Rect::new(r.x, top + 2, w, 14), &title, colour::GOOD);
-        d.text_centred(
-            Rect::new(r.x, top + 16, w, 14),
-            &font::fit(summary, w - 8),
-            colour::TEXT,
-        );
+        let mut y = top + pad;
+        for (lines, ink) in [(title, colour::GOOD), (kinds, colour::TEXT)] {
+            for line in lines {
+                d.text_centred(Rect::new(r.x, y, w, pitch), line, ink);
+                y += pitch;
+            }
+        }
         r.bottom()
     }
 }
@@ -146,7 +162,7 @@ pub fn view_safe(
     let x = (w - bw) / 2;
     let mut y = h / 2 - 40;
     let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
-    package.badge(&mut d, band, y - 44);
+    package.badge(&mut d, band, y - 44, false);
     for (hit, label, enabled) in package.buttons(ready, can_quit) {
         let r = Rect::new(x, y, bw, 24);
         widget::button(&mut d, r, label, hot(r), enabled);
@@ -214,6 +230,9 @@ fn view_compact(
     let inner = safe.inset_rect(Rect::new(0, 0, w, h));
     let portrait = geom::is_portrait(size) && inner.h >= 450;
     let short = inner.h < 300;
+    // The manager adds a fifth action. Two rows of three keep it and
+    // Quit touch-sized even with the active badge in a landscape inset.
+    let dense = inner.h < 240 && !matches!(package, ModMenu::Hidden);
 
     // On a short portrait screen keep the full-width buttons but use the
     // smaller title band to leave four lines for the cause of an error.
@@ -223,7 +242,9 @@ fn view_compact(
     } else {
         safe.top
     };
-    let band_h = if tall {
+    let band_h = if dense && inner.h < 196 {
+        0
+    } else if tall {
         52
     } else if short {
         26
@@ -231,44 +252,71 @@ fn view_compact(
         38
     };
     let band = Rect::new(0, band_y, w, band_h);
-    d.fill(band, colour::PANEL);
-    d.hatch(band, 12, 11, colour::RAISED);
-    d.fill(Rect::new(0, band.bottom(), w, 1), colour::ACCENT);
-    d.text_centred_scaled(
-        Rect::new(inner.x, band.y, inner.w, band.h),
-        "GLASNOST",
-        colour::ACCENT,
-        2,
-    );
+    if band.h > 0 {
+        d.fill(band, colour::PANEL);
+        d.hatch(band, 12, 11, colour::RAISED);
+        d.fill(Rect::new(0, band.bottom(), w, 1), colour::ACCENT);
+        d.text_centred_scaled(
+            Rect::new(inner.x, band.y, inner.w, band.h),
+            "GLASNOST",
+            colour::ACCENT,
+            2,
+        );
+    }
 
     let disc_w = (inner.w - 24).max(80);
-    let disc_lines = font::wrap(DISCLAIMER, disc_w);
-    let mut disc_y = band.bottom() + if short { 3 } else { 8 };
+    // When the title band is gone, leave a full line for the disclaimer
+    // and up to three for the badge before shrinking any buttons.
+    let disclaimer = if band.h == 0 && font::text_width(DISCLAIMER) > disc_w {
+        "No publisher affiliation or endorsement."
+    } else {
+        DISCLAIMER
+    };
+    let disc_lines = font::wrap(disclaimer, disc_w);
+    let pitch = if dense { font::LINE_HEIGHT } else { 13 };
+    let mut disc_y = band.bottom()
+        + if dense {
+            0
+        } else if short {
+            3
+        } else {
+            8
+        };
     for line in &disc_lines {
         d.text_centred(
-            Rect::new(inner.x + 12, disc_y, disc_w, 12),
+            Rect::new(inner.x + 12, disc_y, disc_w, pitch),
             line,
             colour::DIM,
         );
-        disc_y += 13;
+        disc_y += pitch;
     }
 
     let buttons = package.buttons(ready, can_quit);
-    let header = disc_y + 4;
-    let top = package.badge(&mut d, inner, header);
+    let header = disc_y + if dense { 0 } else { 4 };
+    let top = package.badge(&mut d, inner, header, dense);
     let gap = if short { 4 } else { 10 };
-    let cols = if portrait { 1 } else { 2 };
+    let cols = if portrait {
+        1
+    } else if dense {
+        3
+    } else {
+        2
+    };
     let rows = buttons.len().div_ceil(cols) as i32;
-    let min_buttons = rows * 36 + (rows - 1) * gap + 12;
-    let room = (inner.bottom() - top - min_buttons - 8) / 13;
+    let padding = if dense { 2 } else { 6 };
+    let status_pad = if dense { 0 } else { 4 };
+    let target_h = if dense { 44 } else { 36 };
+    let min_buttons = rows * target_h + (rows - 1) * gap + 2 * padding;
+    let room = (inner.bottom() - top - min_buttons - 2 * status_pad) / 13;
     let status_lines = status_lines(status, disc_w, room);
-    let status_h = (status_lines.len().max(1) as i32) * 13 + 8;
+    let status_h = (status_lines.len().max(1) as i32) * 13 + 2 * status_pad;
     let status_top = inner.bottom() - status_h;
-    let avail_h = (status_top - top - 12).max(40);
+    let avail_h = (status_top - top - 2 * padding).max(40);
     let (bw, max_h) = if portrait {
         ((inner.w - 32).clamp(160, 340), 48)
     } else {
-        (((inner.w - 16 - gap) / 2).clamp(1, 240), 44)
+        let n = cols as i32;
+        (((inner.w - 16 - (n - 1) * gap) / n).clamp(1, 240), 44)
     };
     let bh = ((avail_h - gap * (rows - 1)) / rows).clamp(1, max_h);
     let grid_w = cols as i32 * (bw + gap) - gap;
@@ -277,9 +325,12 @@ fn view_compact(
     // Keep touch targets still as the folder loads or the status wraps,
     // moving the grid only when the badge or extra rows need the space.
     let height = |n: i32| n * (bh + gap) - gap;
-    let footer = inner.bottom() - (13 + 8); // One status line.
-    let preferred = (header + footer - height(4 / cols as i32)) / 2;
-    let gy = preferred.clamp(top + 6, (status_top - height(rows) - 6).max(top + 6));
+    let footer = inner.bottom() - (13 + 2 * status_pad); // One status line.
+    let preferred = (header + footer - height(4_usize.div_ceil(cols) as i32)) / 2;
+    let gy = preferred.clamp(
+        top + padding,
+        (status_top - height(rows) - padding).max(top + padding),
+    );
     let scale = if bh >= 36 && bw >= 160 { 2 } else { 1 };
     for (i, (hit, label, enabled)) in buttons.into_iter().enumerate() {
         let col = (i % cols) as i32;
@@ -298,7 +349,12 @@ fn view_compact(
     let status_ink = if ready { colour::TEXT } else { colour::BAD };
     for (i, line) in status_lines.iter().enumerate() {
         d.text_centred(
-            Rect::new(inner.x + 12, status_top + 4 + i as i32 * 13, disc_w, 12),
+            Rect::new(
+                inner.x + 12,
+                status_top + status_pad + i as i32 * 13,
+                disc_w,
+                12,
+            ),
             line,
             status_ink,
         );
@@ -322,7 +378,10 @@ mod tests {
         for size in [
             (640, 480),
             (960, 600),
+            (320, 175),
             (320, 280),
+            (360, 180),
+            (480, 208),
             (360, 480),
             (393, 733),
             (667, 320),
@@ -344,7 +403,7 @@ mod tests {
                 texts.iter().any(|t| t.contains(&name)),
                 "{size:?} {texts:?}"
             );
-            assert!(texts.contains(&summary) && texts.contains(&"Remove mod"));
+            assert!(texts.contains(&summary) && texts.contains(&"Mods"));
             let m = t.rect_of(&MenuHit::Mod).unwrap();
             assert_eq!(t.hit(m.centre()), Some(MenuHit::Mod));
             let bottom = t.rect_of(&MenuHit::Quit).unwrap().bottom();
@@ -361,6 +420,44 @@ mod tests {
             if geom::is_compact(size) {
                 assert!(m.h >= 36, "{size:?} {m:?}");
                 assert!(bottom <= size.1 - safe.bottom);
+            }
+        }
+    }
+
+    #[test]
+    fn all_active_content_kinds_fit_the_badge_on_an_inset_phone() {
+        let name = "W".repeat(32);
+        let summary = "Rules / Gameplay Lua / Lua AI / Maps / Generators / Art";
+        for side in [12, 24, 40] {
+            let safe = SafeArea {
+                left: side,
+                right: side,
+                top: 21,
+                bottom: 32,
+            };
+            for size in [(320, 480), (320, 208)] {
+                for title in ["2 mods", &name] {
+                    let package = ModMenu::Active {
+                        name: title,
+                        summary,
+                    };
+                    let (draw, targets) = view_safe(size, safe, "Ready", true, true, None, package);
+                    let copy = draw.texts().join(" ");
+                    for part in summary.split(" / ").chain([
+                        title,
+                        "Mods",
+                        "Multiplayer",
+                        "Game folder",
+                        "Ready",
+                    ]) {
+                        assert!(copy.contains(part), "{part} missing in {copy}");
+                    }
+                    let area = safe.inset_rect(Rect::new(0, 0, size.0, size.1));
+                    for (rect, hit) in &targets.list {
+                        assert_eq!(*rect, rect.intersect(&area), "{hit:?}");
+                        assert!(rect.h >= 44, "{size:?} {side} {hit:?} {rect:?} {copy}");
+                    }
+                }
             }
         }
     }

@@ -71,15 +71,17 @@ jobs:
           demos=dist/site/mods
           target/debug/examples/frost_and_ember target/free-pack "$RUNNER_TEMP/frost.zip"
           target/debug/examples/second_wind target/free-pack "$RUNNER_TEMP/wind.zip"
+          target/debug/examples/second_wind --ability-only "$RUNNER_TEMP/ability.zip"
           target/debug/examples/signal_reach target/free-pack "$RUNNER_TEMP/reach.zip"
           cmp "$RUNNER_TEMP/frost.zip" "$demos/Frost-and-Ember.zip"
           cmp "$RUNNER_TEMP/wind.zip" "$demos/Second-Wind.zip"
+          cmp "$RUNNER_TEMP/ability.zip" "$demos/Second-Wind-Ability.zip"
           cmp "$RUNNER_TEMP/reach.zip" "$demos/Signal-Reach.zip"
           export GLASNOST_FREE_PACK="$PWD/target/free-pack"
           export GLASNOST_MOD_ZIP="$PWD/$demos/Signal-Reach.zip"
           cargo test --locked -p glasnost-app --lib -- --ignored --nocapture \
             mod_tests::free_pack::frost_and_ember mod_tests::free_pack::second_wind \
-            mod_tests::free_pack::signal_reach | tee "$RUNNER_TEMP/mod-native.log"
+            mod_tests::free_pack::ordered_mods mod_tests::free_pack::signal_reach | tee "$RUNNER_TEMP/mod-native.log"
         shell: bash
       - uses: actions/setup-node@v5
         with:
@@ -105,6 +107,7 @@ jobs:
           node signaling.mjs
           node browser-rooms.mjs
           node browser-rooms.mjs --mods
+          node browser-rooms.mjs --ordered "$RUNNER_TEMP/mod-native.log"
       - name: Play all three shared mods on a relay and join a native host from Chromium
         timeout-minutes: 12
         env:
@@ -118,6 +121,7 @@ jobs:
           node site.mjs
           node mods.mjs --site --duel --mod ../dist/site/mods/Frost-and-Ember.zip --native "$RUNNER_TEMP/mod-native.log" --out out/frost
           node mods.mjs --site --gameplay --mod ../dist/site/mods/Second-Wind.zip --native "$RUNNER_TEMP/mod-native.log" --out out/wind
+          node mods.mjs --site --gameplay --mod ../dist/site/mods/Frost-and-Ember.zip --add-on ../dist/site/mods/Second-Wind-Ability.zip --native "$RUNNER_TEMP/mod-native.log" --out out/ordered
           node mods.mjs --site --mod ../dist/site/mods/Signal-Reach.zip --native "$RUNNER_TEMP/mod-native.log" --out out/reach
       - if: always()
         uses: actions/upload-artifact@v5

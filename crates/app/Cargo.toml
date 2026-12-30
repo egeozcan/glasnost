@@ -30,6 +30,8 @@ glasnost-vfs.workspace = true
 glasnost-ui.workspace = true
 # The lockstep session and the lobby's messages (no I/O of their own).
 glasnost-net.workspace = true
+# Keep validated slices of a room transfer without copying each ZIP.
+bytes = "1"
 # Development UI (PLAN.md 4.1). Default features off: egui's bundled fonts
 # carry licences outside our policy, so the viewer ships its own font.
 egui = { version = "0.36.2", default-features = false, optional = true }

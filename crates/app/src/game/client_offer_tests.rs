@@ -3,7 +3,7 @@
 use super::*;
 use crate::game::client::generation_tests::{files, finish};
 use crate::game::mod_package::tests::zip;
-use glasnost_net::lobby::content::{CHUNK_BYTES, Chunk, Offer, Scripts};
+use glasnost_net::lobby::content::{CHUNK_BYTES, Chunk, FileInfo, ModInfo, Offer, Scripts};
 use glasnost_ui::netmenu::share::Stage;
 
 #[test]
@@ -15,7 +15,9 @@ fn cancelled_downloads_make_room_for_replacements_before_the_host_pumps() {
     let host = hub.connect(0).unwrap();
     let mut c = scripted_client("Host");
     let (offer, bytes) = example();
-    c.package = Some(Arc::new(ModPackage::parse(&bytes).unwrap()));
+    c.package = ModLibrary::single(Arc::new(ModPackage::parse(&bytes).unwrap()))
+        .resolve()
+        .unwrap();
     c.shell.screen = Screen::Multiplayer;
     c.net_menu(NetHit::Host);
     c.net_menu(NetHit::Share { layout: false });
@@ -95,21 +97,30 @@ fn chunk(offer: &Offer, bytes: Vec<u8>) -> FromRelay {
     })
 }
 
+fn single(scripts: Scripts, bytes: &[u8]) -> Offer {
+    Offer::new(
+        vec![ModInfo {
+            name: "Dawn".into(),
+            zip: FileInfo::of(bytes),
+            scripts,
+        }],
+        None,
+    )
+    .unwrap()
+}
+
 fn example() -> (Offer, Vec<u8>) {
     let z = zip(&[
         ("mod.json", br#"{"schema":1,"name":"Dawn","ai":"bot.lua"}"#),
         ("bot.lua", b"memory.decisions = (memory.decisions or 0) + 1"),
     ]);
-    let o = Offer::new(
-        "Dawn",
+    let o = single(
         Scripts {
             ai: true,
             ..Default::default()
         },
         &z,
-        &[],
-    )
-    .unwrap();
+    );
     (o, z)
 }
 
@@ -138,10 +149,118 @@ fn failed(c: &Client) {
 }
 
 #[test]
+fn a_failed_join_reveals_the_error_after_scrolling_to_the_submit_button() {
+    use glasnost_net::lobby::Refusal;
+    use glasnost_ui::{draw::Prim, font};
+    for code in ["AB", "12345678"] {
+        let mut c = mounted_guest();
+        c.resize((320, 240));
+        c.netform.code = code.into();
+        let _ = c.frame();
+        c.scroll_screen(i32::MAX);
+        let _ = c.frame();
+        assert!(c.screen_scroll > 0);
+        let join = c.net_targets.rect_of(&NetHit::Join).unwrap();
+        crate::game::client::access_tests::click(&mut c, join);
+        let held = if code.len() == 8 {
+            c.update(0);
+            let _ = c.frame();
+            let back = c.net_targets.rect_of(&NetHit::Back).unwrap().centre();
+            c.pointer_down(Button::Left, back);
+            let wire = last_wire();
+            tell(&wire, &FromRelay::Refused(Refusal::NoRoom));
+            c.update(100);
+            Some(back)
+        } else {
+            None
+        };
+        failed(&c);
+        assert!(c.net_targets.list.is_empty(), "{code}");
+        let draw = c.frame().0;
+        let viewport = c.scroll_metrics.viewport;
+        let reason = &c.net_status.0;
+        assert!(draw.texts().concat().contains(reason));
+        let first = draw
+            .prims
+            .iter()
+            .find_map(|p| {
+                let Prim::Clip { rect, list } = p else {
+                    return None;
+                };
+                if *rect != viewport {
+                    return None;
+                }
+                list.prims.iter().find_map(|line| match line {
+                    Prim::Text { text, y, .. } if !text.is_empty() && reason.starts_with(text) => {
+                        Some(*y)
+                    }
+                    _ => None,
+                })
+            })
+            .expect("first error line in the scrolling form");
+        assert!(
+            first >= viewport.y && first + font::GLYPH_ROWS <= viewport.bottom(),
+            "{code} y={first} {viewport:?}"
+        );
+        assert_eq!(c.screen_scroll, 0, "{code}");
+        if let Some(back) = held {
+            assert_eq!(c.net_targets.hit(back), Some(NetHit::Back));
+            c.pointer_up(Button::Left, back, Modifiers::default());
+            failed(&c);
+        }
+    }
+}
+
+#[test]
+fn an_invalid_generated_map_is_identified_with_or_without_shared_mods() {
+    for include_mods in [false, true] {
+        let (mut c, w) = guest();
+        let (single, zip) = example();
+        let (mods, mut bytes) = if include_mods {
+            (single.mods, zip)
+        } else {
+            (vec![], vec![])
+        };
+        let invalid = b"no layout";
+        let offer = Offer::new(mods, Some(FileInfo::of(invalid))).unwrap();
+        bytes.extend_from_slice(invalid);
+        consent(&mut c, &w, &offer);
+        tell(&w, &chunk(&offer, bytes));
+        c.update(200);
+        run_start(&mut c);
+        failed(&c);
+        let reason = &c.net_status.0;
+        assert!(reason.contains("Generated map"), "{reason}");
+        assert!(!reason.contains("this mod"), "{reason}");
+    }
+}
+
+#[test]
+fn a_long_room_diagnostic_is_readable_with_only_the_keyboard() {
+    use crate::game::client::access_tests::key;
+    let (mut client, _) = guest();
+    client.resize((320, 240));
+    let reason = format!(
+        "Cannot use the shared files. {} - Rules 1 setup.jsonc: unknown ID {}",
+        "W".repeat(32),
+        "Q".repeat(87)
+    );
+    client.content_error(reason.clone());
+    let text = client.frame().0.texts().concat();
+    assert!(text.contains(&reason), "{text:?}");
+    assert!(client.scroll_metrics.overflows());
+    let first = client.screen_scroll;
+    key(&mut client, Key::PageDown);
+    assert!(client.screen_scroll > first);
+    key(&mut client, Key::PageUp);
+    assert_eq!(client.screen_scroll, first);
+}
+
+#[test]
 fn no_fetch_on_an_invite_or_an_old_press_and_no_seat_on_timeout() {
     let (mut c, w) = guest();
     let z = vec![2; CHUNK_BYTES as usize + 1];
-    let offer = Offer::new("Dawn", Scripts::default(), &z, &[]).unwrap();
+    let offer = single(Scripts::default(), &z);
     c.pointer_down(Button::Left, Point::new(500, 400));
     preview(&w, &offer);
     assert!(c.background_pump(10));
@@ -242,7 +361,9 @@ fn sharing_dialog(host: bool) -> (Client, NetHit, NetHit) {
     let (offer, bytes) = example();
     let mut c = if host {
         let mut c = mounted_guest();
-        c.package = Some(Arc::new(ModPackage::parse(&bytes).unwrap()));
+        c.package = ModLibrary::single(Arc::new(ModPackage::parse(&bytes).unwrap()))
+            .resolve()
+            .unwrap();
         c.net_menu(NetHit::Host);
         c
     } else {
@@ -507,7 +628,7 @@ fn rejects_unsolicited_incorrect_or_unverified_data_before_loading() {
         let mut bad = z.clone();
         let mut offer = o.clone();
         if case == 0 {
-            offer.zip_len = u32::MAX;
+            offer.mods[0].zip.len = u32::MAX;
             preview(&w, &offer);
         } else {
             if case != 1 {
@@ -534,17 +655,16 @@ fn rejects_unsolicited_incorrect_or_unverified_data_before_loading() {
 fn parse_failure_misleading_script_notice_and_changed_preview_never_join() {
     let (o, z) = example();
     for (scripts, bytes) in [
-        (o.scripts, b"broken zip".to_vec()),
+        (o.mods[0].scripts, b"broken zip".to_vec()),
         (Scripts::default(), z.clone()),
-        (o.scripts, z),
+        (o.mods[0].scripts, z),
     ] {
         let (mut c, w) = guest();
-        let mut offer = Offer::new("Dawn", scripts, &bytes, &[]).unwrap();
+        let mut offer = single(scripts, &bytes);
         consent(&mut c, &w, &offer);
         tell(&w, &chunk(&offer, bytes));
         c.update(250);
-        let done = pollster::block_on(run_job(c.job.take().unwrap()));
-        c.done(done);
+        finish(&mut c);
         if offer.id == o.id {
             assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
             offer.id[0] ^= 1;
@@ -577,6 +697,7 @@ fn a_cancelled_loader_cannot_install_or_join_even_during_another_acceptance() {
     assert!(c.preparing_content() && c.active_mod().is_none());
     assert!(take_sent(&w).0.is_empty());
     c.done(pollster::block_on(run_job(current)));
+    finish(&mut c);
     assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
     preview(&w, &o);
     c.update(250);
@@ -643,8 +764,7 @@ fn a_stall_after_verification_still_allows_retry() {
     consent(&mut c, &w, &o);
     tell(&w, &chunk(&o, z));
     c.update(200);
-    let job = c.job.take().unwrap();
-    c.done(pollster::block_on(run_job(job)));
+    finish(&mut c);
     assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
     c.update(30_200);
     failed(&c);
@@ -903,7 +1023,7 @@ fn reconnect_does_not_cache_a_broken_or_mislabelled_zip() {
     // comparison of declared scripts have to succeed before a retry.
     let (_, zip) = example(); // Contains a Lua opponent.
     for bytes in [b"invalid".to_vec(), zip] {
-        let o = Offer::new("Dawn", Scripts::default(), &bytes, &[]).unwrap();
+        let o = single(Scripts::default(), &bytes);
         let mut c = mounted_guest();
         let mut saved = rejoin_entry(1);
         saved.content = Some(o.id);
@@ -922,8 +1042,7 @@ fn reconnect_does_not_cache_a_broken_or_mislabelled_zip() {
         ));
         tell(&w, &chunk(&o, bytes));
         c.update(200);
-        let done = pollster::block_on(run_job(c.job.take().unwrap()));
-        c.done(done);
+        finish(&mut c);
         failed(&c);
         assert!(take_sent(&w).0.is_empty());
         assert!(c.rejoin_content.is_none());
@@ -996,4 +1115,106 @@ fn retrying_a_busy_rejoin_reuses_the_verified_download() {
     c.update(600);
     failed(&c);
     assert!(c.settings.rejoin.is_none() && c.rejoin_content.is_none());
+}
+
+#[test]
+fn no_prefix_can_join_if_a_later_zip_or_its_claims_are_wrong() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        InvalidZip,
+        WrongName,
+        WrongScriptCount,
+        CorruptBytes,
+        SwappedBytes,
+        ReorderedPreview,
+    }
+    use Case::*;
+
+    let (one, a) = example();
+    let b = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Dusk","scripts":[{"file":"game.lua","every":1}]}"#,
+        ),
+        ("game.lua", b"memory.n = 1"),
+    ]);
+    for case in [
+        InvalidZip,
+        WrongName,
+        WrongScriptCount,
+        CorruptBytes,
+        SwappedBytes,
+        ReorderedPreview,
+    ] {
+        let (mut c, w) = guest();
+        let second = if case == InvalidZip {
+            b"incomplete".as_slice()
+        } else {
+            b.as_slice()
+        };
+        let mut mods = one.mods.clone();
+        mods.push(ModInfo {
+            name: if case == WrongName {
+                "Other".into()
+            } else {
+                "Dusk".into()
+            },
+            scripts: Scripts {
+                gameplay: if case == WrongScriptCount { 2 } else { 1 },
+                ..Default::default()
+            },
+            zip: FileInfo::of(second),
+        });
+        let mut bytes = [a.as_slice(), second].concat();
+        if case == CorruptBytes {
+            bytes[a.len()] ^= 1;
+        }
+        if case == SwappedBytes {
+            bytes.rotate_left(a.len());
+        }
+        let offer = Offer::new(mods.clone(), None).unwrap();
+        consent(&mut c, &w, &offer);
+        tell(&w, &chunk(&offer, bytes));
+        c.update(200);
+        run_start(&mut c);
+        if case == ReorderedPreview {
+            // The refreshed preview has a new valid ID, but the reverse order.
+            assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
+            mods.reverse();
+            preview(&w, &Offer::new(mods, None).unwrap());
+            c.update(300);
+        } else if matches!(case, InvalidZip | WrongName | WrongScriptCount) {
+            assert!(
+                c.net_status.0.contains("ZIP 2"),
+                "{case:?}: {:?}",
+                c.net_status
+            );
+        }
+        failed(&c);
+        assert!(
+            c.rejoin_content.is_none() && take_sent(&w).0.is_empty(),
+            "{case:?}"
+        );
+    }
+}
+
+#[test]
+fn a_cancel_between_import_and_private_preparation_invalidates_both_tickets() {
+    let (offer, bytes) = example();
+    let (mut c, w) = guest();
+    consent(&mut c, &w, &offer);
+    tell(&w, &chunk(&offer, bytes));
+    c.update(200);
+    let imported = pollster::block_on(Box::pin(run_job(c.job.take().unwrap())));
+    assert!(matches!(imported, Done::Imported(_)));
+    c.done(imported);
+    let job = c.job.take().unwrap();
+    assert!(matches!(job, Job::Mod { .. }));
+    press_net(&mut c, NetHit::Back);
+    let reply = pollster::block_on(Box::pin(run_job(job)));
+    assert!(matches!(&reply, Done::Mod { menu: Err(why), .. } if why.contains("cancelled")));
+    c.done(reply);
+    assert!(!c.networked());
+    assert!(take_sent(&w).0.is_empty());
+    assert!(c.install.is_some() && c.active_mod().is_none());
 }

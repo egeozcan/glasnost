@@ -106,7 +106,7 @@ fn run(
                 c.generation.error.as_deref().unwrap_or("Missing preview")
             )
         })?;
-        let id = content_hash(&draft.bytes);
+        let id = content_hash(&draft.map.bytes);
         c.generate_press(GenHit::Use);
         samples.push(
             play(c, "generators", i + 1, &id, seats)

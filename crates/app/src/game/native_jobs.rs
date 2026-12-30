@@ -101,10 +101,12 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
                 .map_err(|vfs| Box::new(Done::Prepared(*vfs, Err(LOCAL.into()))))?;
             Box::new(move || Job::Prepare(vfs.into_local(), rule_files))
         }
+        Job::Import(request) => Box::new(move || Job::Import(request)),
         Job::Mod {
             choice,
             vfs,
             ticket,
+            lifetime,
         } => {
             let vfs = vfs.into_shared().map_err(|vfs| {
                 Box::new(Done::Mod {
@@ -118,6 +120,7 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
                 vfs: vfs.into_local(),
                 choice,
                 ticket,
+                lifetime,
             })
         }
         Job::Generate { request, vfs } => {
@@ -221,6 +224,7 @@ fn result(done: Done) -> ResultOnMain {
             package,
             menu,
         }),
+        Done::Imported(reply) => Box::new(move || Done::Imported(reply)),
         Done::Generated(reply) => Box::new(move || Done::Generated(reply)),
         Done::Started(vfs, session, voices) => {
             let vfs = share(vfs);
@@ -299,6 +303,7 @@ impl Loader {
                     package: None,
                     menu: Err(why),
                 },
+                Job::Import(request) => Done::Imported(request.failed(why)),
                 Job::Generate { request, .. } => Done::Generated(request.failed(why)),
                 Job::Start { vfs, .. } => Done::Started(vfs, Box::new(Err(why)), SoundBank::new()),
             });

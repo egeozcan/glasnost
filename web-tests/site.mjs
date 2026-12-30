@@ -491,7 +491,7 @@ try {
   await noJs.goto(`${rootUrl}mods/`);
   check(await noJs.locator("#make").isVisible() && await noJs.locator("#agents pre").first().isVisible()
     && !(await noJs.locator("#agents button").first().isVisible()), "mods: instructions usable without JavaScript");
-  for (const name of ["Frost-and-Ember.zip", "Second-Wind.zip", "Signal-Reach.zip"]) {
+  for (const name of ["Frost-and-Ember.zip", "Second-Wind.zip", "Second-Wind-Ability.zip", "Signal-Reach.zip"]) {
     const [download] = await Promise.all([
       noJs.waitForEvent("download"),
       noJs.locator(`[download][href="${name}"]`).click(),

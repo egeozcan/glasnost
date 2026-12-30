@@ -107,7 +107,7 @@ pub struct GameOptions {
     /// Explicit local skirmish generator or a recoverable file error.
     pub lua_map: Option<Result<String, String>>,
     /// Desktop mod snapshot to apply once the install is ready.
-    pub mod_package: Option<Arc<super::mod_package::ModPackage>>,
+    pub mod_package: Option<super::mod_package::ModLibrary>,
 }
 
 impl GameOptions {
@@ -231,6 +231,8 @@ pub fn run_game(mut options: GameOptions) -> Result<(), winit::error::EventLoopE
         map_probed: String::new(),
         #[cfg(target_arch = "wasm32")]
         room_probed: String::new(),
+        #[cfg(target_arch = "wasm32")]
+        mods_probed: String::new(),
         hidden: Hidden::default(),
         redraw_requested: false,
         recovery: Recovery::default(),
@@ -296,6 +298,8 @@ struct GameApp {
     map_probed: String,
     #[cfg(target_arch = "wasm32")]
     room_probed: String,
+    #[cfg(target_arch = "wasm32")]
+    mods_probed: String,
     /// Whether the window is hidden, so that it asks for no redraw (#99).
     hidden: Hidden,
     /// Whether a redraw has already been requested and has not yet started.
@@ -651,7 +655,7 @@ impl GameApp {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = now;
-            spawn_web_job(&self.proxy, &mut self.client);
+            spawn_web_job(&self.proxy, &mut self.client, self.options.probe);
             false
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -895,12 +899,6 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     if changed {
                         let state = if self.client.active_mod().is_some() {
                             "active"
-                        } else if self.client.status.starts_with("Could not load mod") {
-                            if self.client.status.contains(": Lua line ") {
-                                "rejected-lua"
-                            } else {
-                                "rejected"
-                            }
                         } else {
                             "base"
                         };
@@ -916,6 +914,12 @@ impl ApplicationHandler<GameEvent> for GameApp {
                             .map(|s| s.play.game.state_hash())
                             .unwrap_or_default();
                         let _ = data.set("glasnostStart", &start);
+                        let rules = self
+                            .client
+                            .session
+                            .as_ref()
+                            .map_or("", |s| s.play.game.world.rules().hash.as_str());
+                        let _ = data.set("glasnostRules", rules);
                     }
                 }
                 self.request_redraw_if_shown();
@@ -1187,6 +1191,15 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
+                        let mods = self.client.mods_probe();
+                        if mods != self.mods_probed
+                            && let Some(body) = web_sys::window()
+                                .and_then(|w| w.document())
+                                .and_then(|d| d.body())
+                        {
+                            let _ = body.dataset().set("glasnostMods", &mods);
+                            self.mods_probed = mods;
+                        }
                         let room = self.client.room_probe();
                         if room != self.room_probed
                             && let Some(body) = web_sys::window()
@@ -1317,7 +1330,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
             |client| {
                 #[cfg(target_arch = "wasm32")]
                 {
-                    spawn_web_job(proxy, client);
+                    spawn_web_job(proxy, client, self.options.probe);
                     false
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1353,15 +1366,35 @@ async fn next_animation_frame() {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn spawn_web_job(proxy: &EventLoopProxy<GameEvent>, client: &mut Client) {
-    if let Some(job) = client.job.take() {
+fn spawn_web_job(proxy: &EventLoopProxy<GameEvent>, client: &mut Client, probe: bool) {
+    if let Some(mut job) = client.job.take() {
+        if probe
+            && let super::client::Job::Import(request) = &mut job
+            && let Some(body) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.body())
+        {
+            // A preparation screen alone does not prove that the loader
+            // yielded within a ZIP member or observed a subsequent cancel.
+            request.observe_room_expansion(move |event| {
+                use super::mod_package::Expansion;
+                let state = match event {
+                    Expansion::Yielded => "expanding",
+                    Expansion::Cancelled => "cancelled",
+                    Expansion::Complete => "complete",
+                };
+                let _ = body.dataset().set("glasnostExpansion", state);
+            });
+        }
         let proxy = proxy.clone();
         wasm_bindgen_futures::spawn_local(async move {
             // A cached generator can finish without ever awaiting I/O.
             // Let the browser draw the busy state before taking the CPU.
             if matches!(
                 job,
-                super::client::Job::Generate { .. } | super::client::Job::Mod { .. }
+                super::client::Job::Generate { .. }
+                    | super::client::Job::Mod { .. }
+                    | super::client::Job::Import(_)
             ) {
                 next_animation_frame().await;
                 next_animation_frame().await;

@@ -1,0 +1,578 @@
+//! Exercise the real picker, draft and Apply boundary with tiny local files.
+use super::*;
+
+fn package(name: &str, rule: &[u8]) -> Arc<ModPackage> {
+    let manifest = json!({"schema":1,"name":name,"rules":["setup.jsonc"]});
+    Arc::new(
+        ModPackage::parse(&zip(&[
+            ("mod.json", manifest.to_string().as_bytes()),
+            ("setup.jsonc", rule),
+        ]))
+        .unwrap(),
+    )
+}
+
+fn money(name: &str, credits: u32) -> Arc<ModPackage> {
+    let rule = json!({"schema":1,"mode":"patch","sim":{"general":{"economy":{
+        "min_money":2000, "max_money":26000, "money":credits, "money_increment":500, "crates":false
+    }}}});
+    package(name, rule.to_string().as_bytes())
+}
+
+fn scripts(name: &str, text: &str, count: usize) -> Arc<ModPackage> {
+    let paths = (0..count).map(|i| format!("s{i}.lua")).collect::<Vec<_>>();
+    let entries = paths
+        .iter()
+        .map(|file| json!({"file":file, "events":["start"]}))
+        .collect::<Vec<_>>();
+    let manifest = json!({"schema":1,"name":name,"scripts": entries}).to_string();
+    let mut files = vec![("mod.json", manifest.as_bytes())];
+    files.extend(paths.iter().map(|p| (p.as_str(), text.as_bytes())));
+    Arc::new(ModPackage::parse(&zip(&files)).unwrap())
+}
+
+fn stage(c: &mut Client, p: Arc<ModPackage>) {
+    pick_mod(c);
+    let dialog = c.take_mod_picker().unwrap();
+    c.mod_picked(dialog, Some(ModChoice::Loaded(p)));
+    finish(c);
+}
+
+fn apply(c: &mut Client) {
+    click(c, Action::Apply);
+    finish(c);
+    assert!(c.idle_menu(), "{}", problem(c));
+}
+
+fn credits(c: &mut Client) -> i32 {
+    c.menu_press(MenuHit::Skirmish);
+    let result = c.shell.setup.as_ref().unwrap().credits;
+    c.setup_press(SetupHit::Back);
+    result
+}
+
+#[test]
+fn the_draft_controls_order_and_cancel_preserves_the_last_playable_setup() {
+    let mut c = base();
+    let original = credits(&mut c);
+    stage(&mut c, money("Shore", 12000));
+    stage(&mut c, money("Dawn", 15000));
+    assert!(c.active_mod().is_none());
+    apply(&mut c);
+    assert_eq!(credits(&mut c), 15000);
+    let both = c.package.as_ref().unwrap().clone();
+    stage(&mut c, money("dawn", 14000));
+    assert!(problem(&c).contains("already in the list"));
+    assert_eq!(c.editor.as_ref().unwrap().draft.entries.len(), 2);
+    click(&mut c, Action::Up(1));
+    click(&mut c, Action::Remove(1));
+    access_tests::key(&mut c, Key::Escape);
+    assert!(c.idle_menu());
+    assert!(Arc::ptr_eq(&both, c.package.as_ref().unwrap()));
+    assert_eq!(credits(&mut c), 15000);
+    open_manager(&mut c);
+    click(&mut c, Action::Down(0));
+    apply(&mut c);
+    assert_eq!(credits(&mut c), 12000);
+    open_manager(&mut c);
+    click(&mut c, Action::AllOff);
+    apply(&mut c);
+    assert_eq!(c.library.entries.len(), 2);
+    assert!(c.active_mod().is_none());
+    assert_eq!(credits(&mut c), original);
+    open_manager(&mut c);
+    click(&mut c, Action::Toggle(0));
+    apply(&mut c);
+    assert_eq!(c.active_mod().unwrap().name(), "Dawn");
+    assert_eq!(credits(&mut c), 15000);
+    c.mount(files());
+    finish(&mut c);
+    assert!(c.library.entries.is_empty() && c.active_mod().is_none());
+}
+
+#[test]
+fn disabled_edits_and_readding_identical_bytes_preserve_setup_and_generated_map() {
+    let mut c = base();
+    let first = money("Dawn", 12000);
+    let second = money("Dawn", 16000);
+    assert_eq!(first.archive.len(), second.archive.len());
+    stage(&mut c, first.clone());
+    apply(&mut c);
+    c.menu_press(MenuHit::Skirmish);
+    c.setup_press(SetupHit::OpenMaps);
+    press(&mut c, GenHit::Open);
+    press(&mut c, GenHit::Use);
+    let map = c.generation.selected.as_ref().unwrap().map.hash.clone();
+    c.shell.setup.as_mut().unwrap().credits = 4500;
+    c.setup_press(SetupHit::Back);
+    let selection = c.package.as_ref().unwrap().clone();
+    stage(&mut c, money("Evening", 14000));
+    click(&mut c, Action::Toggle(1));
+    apply(&mut c);
+    assert!(Arc::ptr_eq(&selection, c.package.as_ref().unwrap()));
+    assert_eq!(c.library.entries.len(), 2);
+    open_manager(&mut c);
+    click(&mut c, Action::Remove(0));
+    stage(&mut c, money("Dawn", 12000));
+    assert!(Arc::ptr_eq(
+        c.editor.as_ref().unwrap().draft.active().next().unwrap(),
+        &first
+    ));
+    apply(&mut c);
+    assert!(Arc::ptr_eq(&selection, c.package.as_ref().unwrap()));
+    assert!(Arc::ptr_eq(c.library.active().next().unwrap(), &first));
+    assert_eq!(c.generation.selected.as_ref().unwrap().map.hash, map);
+    assert_eq!(credits(&mut c), 4500);
+    open_manager(&mut c);
+    click(&mut c, Action::Remove(1));
+    stage(&mut c, second);
+    apply(&mut c);
+    assert!(c.generation.selected.is_none());
+    assert_eq!(credits(&mut c), 16000);
+}
+
+#[test]
+fn a_patch_can_be_added_before_its_dependency_and_fixed_in_place_after_apply() {
+    let mut c = base();
+    stage(&mut c, money("First", 12500));
+    apply(&mut c);
+    let saved = c.package.as_ref().unwrap().clone();
+    let patch = br#"{"schema":1,"mode":"patch","sim":{"weapons":{"Flare":{"damage":77}}}}"#;
+    let add =
+        br#"{"schema":1,"mode":"patch","sim":{"weapons":{"Flare":{"$new":true,"damage":31}}}}"#;
+    stage(&mut c, package("Brighter", patch));
+    assert!(c.editor.as_ref().unwrap().error.is_none());
+    click(&mut c, Action::Apply);
+    finish(&mut c);
+    assert!(
+        problem(&c).contains("Brighter - Rules 1 setup.jsonc") && problem(&c).contains("Flare"),
+        "{}",
+        problem(&c)
+    );
+    assert!(Arc::ptr_eq(&saved, c.package.as_ref().unwrap()));
+    assert_eq!(c.library.entries.len(), 1);
+    stage(&mut c, package("New weapons", add));
+    click(&mut c, Action::Up(2));
+    apply(&mut c);
+    c.menu_press(MenuHit::Skirmish);
+    start(&mut c);
+    assert_eq!(
+        c.session.as_ref().unwrap().play.game.world.rules().weapons["Flare"].damage,
+        Some(77)
+    );
+}
+
+#[test]
+fn cancelled_import_and_apply_replies_cannot_replace_the_next_draft_or_game() {
+    let mut c = base();
+    pick_mod(&mut c);
+    let ticket = c.take_mod_picker().unwrap();
+    c.mod_picked(ticket, Some(ModChoice::Loaded(money("Old", 5000))));
+    let old = c.job.take().unwrap();
+    access_tests::key(&mut c, Key::Escape);
+    stage(&mut c, money("New", 14000));
+    complete(&mut c, old);
+    assert_eq!(c.editor.as_ref().unwrap().draft.entries.len(), 1);
+    click(&mut c, Action::Apply);
+    let old = c.job.take().unwrap();
+    click(&mut c, Action::Cancel);
+    assert!(c.idle_menu());
+    stage(&mut c, money("Current", 16000));
+    click(&mut c, Action::Apply);
+    let reply = pollster::block_on(Box::pin(run_job(old)));
+    assert!(matches!(&reply, Done::Mod { menu: Err(why), .. } if why.contains("cancelled")));
+    c.done(reply);
+    assert!(c.busy() && c.active_mod().is_none());
+    finish(&mut c);
+    assert_eq!(credits(&mut c), 16000);
+}
+
+#[test]
+fn cli_combination_errors_do_not_commit_a_prefix_and_can_be_repaired_or_cancelled() {
+    for cancel in [true, false] {
+        let mut c = Client::new();
+        c.resize((960, 600));
+        let mut list = ModLibrary::single(scripts("West", "memory.n = 1", 3));
+        list.add(scripts("East", "memory.n = 2", 2)).unwrap();
+        c.startup_mod = Some(list);
+        c.mount(files());
+        finish(&mut c);
+        assert!(c.active_mod().is_none() && c.library.entries.is_empty());
+        assert!(c.frame().0.texts().join(" ").contains("5 gameplay scripts"));
+        assert!(
+            c.menu_targets
+                .rect_of(&MenuHit::Manage(Action::Apply))
+                .is_none()
+        );
+        if cancel {
+            click(&mut c, Action::Cancel);
+            assert!(c.idle_menu() && c.library.entries.is_empty());
+        } else {
+            click(&mut c, Action::Toggle(1));
+            apply(&mut c);
+            assert_eq!(c.active_mod().unwrap().scripts.len(), 3);
+            assert_eq!(c.library.entries.len(), 2);
+        }
+    }
+}
+
+// spec: S-0213 claim 25 (display capacity and expiry).
+#[test]
+fn four_simultaneous_faults_retain_the_global_number_and_the_full_package_source() {
+    let mut c = base();
+    let names = [
+        "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW1",
+        "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW2",
+    ];
+    for name in names {
+        stage(&mut c, scripts(name, "missing()", 2));
+    }
+    apply(&mut c);
+    c.menu_press(MenuHit::Skirmish);
+    start(&mut c);
+    let play = &mut c.session.as_mut().unwrap().play;
+    play.status_font = Some(idle_loop_tests::test_status_font());
+    play.status_view(320, false);
+    play.update_messages(0);
+    play.step();
+    let mut messages = play.visible_messages();
+    for n in 1..=4 {
+        assert!(
+            messages.contains(&format!("Script {n} stopped")),
+            "{messages}"
+        );
+    }
+    for t in 1..=4 {
+        play.update_messages(t * 8000);
+        messages.push_str(&play.visible_messages());
+    }
+    for n in 0..4 {
+        assert!(
+            messages.contains(&format!(
+                "Script {} / {} #{}",
+                n + 1,
+                names[n / 2],
+                n % 2 + 1
+            )),
+            "{messages}"
+        );
+    }
+    assert!(play.status_problems.is_empty());
+}
+
+#[test]
+fn narrow_script_labels_finish_and_surviving_programs_can_send_notices_again() {
+    let name = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+    for width in [22, 45] {
+        let mut c = base();
+        stage(&mut c, scripts(name, "missing()", 1));
+        let survivor = zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"East","scripts":[{"file":"alive.lua","every":1}]}"#,
+            ),
+            ("alive.lua", b"game.notify('Alive')"),
+        ]);
+        stage(&mut c, Arc::new(ModPackage::parse(&survivor).unwrap()));
+        apply(&mut c);
+        c.menu_press(MenuHit::Skirmish);
+        start(&mut c);
+        let play = &mut c.session.as_mut().unwrap().play;
+        play.status_font = Some(idle_loop_tests::test_status_font());
+        play.status_view(width, false);
+        play.update_messages(0);
+        play.step();
+        let mut label = String::new();
+        for page in 1..=6 {
+            play.update_messages(8000 * page);
+            label.push_str(&play.visible_messages());
+        }
+        // spec: S-0213 claim 25. The first width cannot fit a glyph.
+        // The second needs more than six lines for the attribution.
+        if width == 45 {
+            assert!(label.contains(&format!("Script 1 / {name} #1")), "{label}");
+        }
+        play.status_view(320, true);
+        play.step();
+        assert!(
+            play.visible_messages().contains("Mod / Alive"),
+            "{}",
+            play.visible_messages()
+        );
+        assert!(play.status_problems.iter().all(|msg| !msg.contains(name)));
+    }
+}
+
+#[test]
+fn gameplay_uses_load_order_and_separate_memory_across_packages() {
+    let mut c = base();
+    stage(&mut c, scripts("One", "memory.n = 1 game.notify('One')", 1));
+    stage(
+        &mut c,
+        scripts(
+            "Two",
+            "if memory.n then missing() end game.notify('Two')",
+            1,
+        ),
+    );
+    apply(&mut c);
+    let mut hashes = Vec::new();
+    for notices in [["One", "Two"], ["Two", "One"]] {
+        c.menu_press(MenuHit::Skirmish);
+        start(&mut c);
+        let play = &mut c.session.as_mut().unwrap().play;
+        hashes.push(play.game.state_hash());
+        play.step();
+        assert_eq!(play.game.gameplay_notices(), notices);
+        assert!(play.game.gameplay_faults().next().is_none());
+        leave(&mut c);
+        open_manager(&mut c);
+        click(&mut c, Action::Up(1));
+        apply(&mut c);
+    }
+    assert_ne!(hashes[0], hashes[1]);
+}
+
+const INSET: SafeArea = SafeArea {
+    top: 21,
+    bottom: 32,
+    left: 12,
+    right: 12,
+};
+
+fn full(c: &mut Client) {
+    let mut list = ModLibrary::default();
+    for i in 0..8 {
+        list.add(money(&format!("Mod {i}"), 10000 + i * 500))
+            .unwrap();
+    }
+    c.resize((320, 480));
+    c.set_insets(INSET, 0);
+    c.open_mod_manager(list);
+    let _ = c.frame();
+}
+
+fn press_across_redraw(c: &mut Client, touch: bool, at: Point, change: impl FnOnce(&mut Client)) {
+    let m = Modifiers::default();
+    if touch {
+        c.touch(touch::Phase::Start, 1, at, 10, m);
+    } else {
+        c.pointer_down(Button::Left, at);
+    }
+    change(c);
+    let _ = c.frame();
+    assert_eq!(c.menu_targets.hit(at), Some(MenuHit::Quit));
+    if touch {
+        c.touch(touch::Phase::End, 1, at, 30, m);
+    } else {
+        c.pointer_up(Button::Left, at, m);
+    }
+    assert!(!c.quit && c.idle_menu(), "touch={touch}");
+}
+
+#[test]
+fn a_press_across_the_folder_load_or_its_redraw_cannot_quit_the_game() {
+    for (touch, before) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut c = Client::new();
+        c.resize((480, 208));
+        c.mount(files());
+        let job = c.job.take().unwrap();
+        complete(&mut c, job);
+        let _ = c.frame();
+        assert!(c.busy());
+        let at = Point::new(356, 123);
+        assert_eq!(c.menu_targets.hit(at), Some(MenuHit::Settings));
+        if before {
+            press_across_redraw(&mut c, touch, at, finish);
+        } else {
+            // The folder is ready but the user still sees the previous frame.
+            finish(&mut c);
+            assert!(c.menu_targets.list.is_empty());
+            press_across_redraw(&mut c, touch, at, |_| {});
+        }
+    }
+}
+
+#[test]
+fn a_press_across_the_dense_menu_breakpoint_cannot_quit_the_game() {
+    for (touch, inset) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut c = base();
+        stage(&mut c, money("West", 12000));
+        apply(&mut c);
+        c.resize((480, 240));
+        let _ = c.frame();
+        let at = Point::new(356, 145);
+        assert_eq!(c.menu_targets.hit(at), Some(MenuHit::Settings));
+        press_across_redraw(&mut c, touch, at, |c| {
+            if inset {
+                c.set_insets(
+                    SafeArea {
+                        bottom: 1,
+                        ..SafeArea::ZERO
+                    },
+                    0,
+                );
+            } else {
+                c.resize((480, 239));
+            }
+        });
+    }
+}
+
+#[test]
+fn keyboard_and_pointer_can_edit_the_list_in_short_landscape_windows() {
+    use access_tests::key;
+    for (size, safe) in [((480, 208), INSET), ((360, 165), SafeArea::ZERO)] {
+        let mut c = base();
+        c.resize(size);
+        c.set_insets(safe, 0);
+        stage(&mut c, money("West", 12000));
+        apply(&mut c);
+        let _ = c.frame();
+        let entry = c.menu_targets.rect_of(&MenuHit::Mod).unwrap();
+        assert!(entry.h >= 44 && entry.w >= 44, "{size:?} {entry:?}");
+        let at = c.ui_scale().rect(entry).centre();
+        c.touch(touch::Phase::Start, 1, at, 10, Modifiers::default());
+        c.touch(touch::Phase::End, 1, at, 30, Modifiers::default());
+        assert!(c.editor.is_some());
+        let _ = c.frame();
+        for action in [Action::Add, Action::AllOff, Action::Toggle(0)] {
+            key(&mut c, Key::Tab);
+            assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(action)));
+            let rect = c.menu_targets.rect_of(&c.menu_focus.at.unwrap()).unwrap();
+            assert_eq!(rect.h, 44);
+            assert!(rect.y >= safe.top && rect.bottom() <= size.1 - safe.bottom);
+        }
+        key(&mut c, Key::Enter);
+        assert!(!c.editor.as_ref().unwrap().draft.entries[0].enabled);
+        click(&mut c, Action::Toggle(0));
+        assert!(c.editor.as_ref().unwrap().draft.entries[0].enabled);
+        click(&mut c, Action::Remove(0));
+        assert!(c.editor.as_ref().unwrap().draft.entries.is_empty());
+    }
+}
+
+#[test]
+fn moving_or_removing_a_row_keeps_focus_visible_while_over_the_script_limit() {
+    use access_tests::key;
+    let mut list = ModLibrary::default();
+    for i in 0..7 {
+        list.add(scripts(&format!("Entry {i}"), "memory.n = 1", 1))
+            .unwrap();
+    }
+    let mut c = base();
+    c.resize((320, 480));
+    c.set_insets(INSET, 0);
+    c.open_mod_manager(list);
+    let _ = c.frame();
+    for action in [Action::Up(6), Action::Remove(5)] {
+        let at = MenuHit::Manage(action);
+        for _ in 0..c.menu_targets.stops.len() {
+            key(&mut c, Key::Tab);
+            if c.menu_focus.at == Some(at) {
+                break;
+            }
+        }
+        assert_eq!(c.menu_focus.at, Some(at));
+        key(&mut c, Key::Enter);
+        let toggled = MenuHit::Manage(Action::Toggle(5));
+        assert!(c.editor.as_ref().unwrap().preview.is_err());
+        assert_eq!(c.menu_focus.at, Some(toggled));
+        assert_eq!(c.menu_targets.rect_of(&toggled).unwrap().h, 44);
+    }
+}
+
+#[test]
+fn keyboard_reveals_each_action_and_follows_moved_and_removed_rows() {
+    use access_tests::key;
+    let mut c = base();
+    full(&mut c);
+    let order: Vec<_> = c.menu_targets.stops.iter().map(|s| s.main).collect();
+    for stop in order {
+        key(&mut c, Key::Tab);
+        assert_eq!(c.menu_focus.at, Some(stop));
+        let rect = c.menu_targets.rect_of(&stop).unwrap();
+        assert_eq!(rect.h, 44);
+        assert!(rect.y >= 21 && rect.bottom() <= 480 - 32);
+    }
+    for _ in 0..3 {
+        key(&mut c, Key::Up);
+    }
+    assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(Action::Up(7))));
+    key(&mut c, Key::Enter);
+    assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(Action::Toggle(6))));
+    assert_eq!(
+        c.editor.as_ref().unwrap().draft.entries[6].package.name(),
+        "Mod 7"
+    );
+    key(&mut c, Key::PageUp);
+    assert!(c.menu_targets.rect_of(&c.menu_focus.at.unwrap()).is_none());
+    key(&mut c, Key::Enter);
+    assert!(c.editor.as_ref().unwrap().draft.entries[6].enabled);
+    key(&mut c, Key::Enter);
+    assert!(!c.editor.as_ref().unwrap().draft.entries[6].enabled);
+    for _ in 0..3 {
+        key(&mut c, Key::Tab);
+    }
+    assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(Action::Remove(6))));
+    key(&mut c, Key::Enter);
+    assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(Action::Toggle(6))));
+    assert_eq!(
+        c.editor.as_ref().unwrap().draft.entries[6].package.name(),
+        "Mod 6"
+    );
+    key(&mut c, Key::Escape);
+    assert!(c.library.entries.is_empty() && c.idle_menu());
+}
+
+#[test]
+fn gestures_stay_with_the_manager_and_focus_loss_cannot_confirm_pending_changes() {
+    use touch::Phase;
+    let mut c = base();
+    full(&mut c);
+    let action = |c: &Client, a| {
+        c.ui_scale()
+            .rect(c.menu_targets.rect_of(&MenuHit::Manage(a)).unwrap())
+            .centre()
+    };
+    let apply = action(&c, Action::Apply);
+    let toggle = action(&c, Action::Toggle(0));
+    c.pointer_down(Button::Left, toggle);
+    c.scroll_screen(120);
+    c.pointer_up(Button::Left, toggle, Modifiers::default());
+    assert!(c.editor.as_ref().unwrap().draft.entries[0].enabled);
+    c.scroll_screen(-120);
+    let _ = c.frame();
+    c.pointer_down(Button::Left, toggle);
+    c.pointer_up(Button::Left, apply, Modifiers::default());
+    c.touch(Phase::Start, 1, toggle, 10, Modifiers::default());
+    c.touch(Phase::End, 1, apply, 20, Modifiers::default());
+    assert!(!c.take_haptic_pulse(), "a drag must not confirm an edit");
+    assert!(c.job.is_none() && c.editor.is_some());
+    c.pointer_down(Button::Left, apply);
+    c.focus(false);
+    c.key(Key::Enter, true);
+    c.focus(true);
+    c.key_event(Key::Enter, true, true);
+    c.pointer_up(Button::Left, apply, Modifiers::default());
+    assert!(c.job.is_none() && c.editor.is_some());
+    c.pointer_down(Button::Left, apply);
+    c.resize((320, 490));
+    let _ = c.frame();
+    c.pointer_up(Button::Left, apply, Modifiers::default());
+    assert!(c.job.is_none() && c.editor.is_some());
+    c.touch(Phase::Start, 3, toggle, 80, Modifiers::default());
+    c.touch(Phase::End, 3, toggle, 90, Modifiers::default());
+    assert!(c.take_haptic_pulse());
+    assert!(!c.take_haptic_pulse(), "one pulse per edit");
+    assert!(!c.editor.as_ref().unwrap().draft.entries[0].enabled);
+    c.menu_press(MenuHit::Skirmish);
+    c.menu_press(MenuHit::Install);
+    assert!(c.shell.screen == Screen::Menu && !c.pick_install);
+    c.pointer_down(Button::Left, toggle);
+    c.key(Key::Escape, true);
+    let _ = c.frame();
+    let skirmish = c.menu_targets.rect_of(&MenuHit::Skirmish).unwrap();
+    c.pointer_up(Button::Left, skirmish.centre(), Modifiers::default());
+    assert!(c.idle_menu());
+}

@@ -191,7 +191,7 @@ fn user_rules_reach_the_generated_map_without_changing_the_preview() {
     let mut c = with_options(None, rules);
     assert_eq!(c.install.as_ref().unwrap().setup.money, 13500);
     press(&mut c, GenHit::Open);
-    let draft = content_hash(&c.generation.draft.as_ref().unwrap().bytes);
+    let draft = content_hash(&c.generation.draft.as_ref().unwrap().map.bytes);
     c.rules_error = Some((1, "Previous map".into()));
     press(&mut c, GenHit::Use);
     assert!(c.rules_error.is_none());
@@ -219,7 +219,7 @@ fn draft_and_accepted_map_have_separate_caches() {
     assert_eq!(c.shell.setup.as_ref().unwrap().map, 1);
     assert!(c.shell.picker.query.search.is_empty());
     assert!(upload(&mut c) == preview);
-    let first = content_hash(&c.generation.selected.as_ref().unwrap().bytes);
+    let first = content_hash(&c.generation.selected.as_ref().unwrap().map.bytes);
     c.setup_press(SetupHit::OpenMaps);
     c.setup_press(SetupHit::PickMap(0));
     assert_eq!(c.shell.setup.as_ref().unwrap().map, 0);
@@ -234,7 +234,7 @@ fn draft_and_accepted_map_have_separate_caches() {
     assert_eq!(c.shell.picker.query.search, "Switch");
     assert!(upload(&mut c) == preview);
     assert_eq!(
-        content_hash(&c.generation.selected.as_ref().unwrap().bytes),
+        content_hash(&c.generation.selected.as_ref().unwrap().map.bytes),
         first
     );
     assert_eq!(c.next_seed, seed);
@@ -332,7 +332,7 @@ fn invalid_custom_and_snow_cancel_leave_an_installed_map_playable() {
     press(&mut c, GenHit::Theater(1));
     press(&mut c, GenHit::Preview);
     assert_eq!(
-        c.generation.draft.as_ref().unwrap().info.facts.theater,
+        c.generation.draft.as_ref().unwrap().map.info.facts.theater,
         "Snow"
     );
     press(&mut c, GenHit::Back);
@@ -399,7 +399,7 @@ fn keyboard_custom_file_and_mobile_seed_edits() {
     let entry = &c.map_list.entries()[1];
     assert_eq!(entry.starts, 5);
     assert_eq!(entry.label, "Custom #4294967295");
-    let id = content_hash(&c.generation.selected.as_ref().unwrap().bytes);
+    let id = content_hash(&c.generation.selected.as_ref().unwrap().map.bytes);
     c.setup_press(SetupHit::Start_);
     finish(&mut c);
     assert_eq!(c.session.as_ref().unwrap().map_id, id);

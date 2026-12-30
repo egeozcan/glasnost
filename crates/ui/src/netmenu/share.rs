@@ -3,6 +3,7 @@
 use super::{
     DrawList, NetHit, Point, Rect, SafeArea, ScrollMetrics, Targets, colour, font, widget,
 };
+use crate::mods::{file_size, script_range};
 
 /// Only the actions for the current stage are available.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17,29 +18,29 @@ pub enum Stage {
     Preparing,
 }
 
+/// A manifest and the Lua capabilities a guest should expect.
+pub struct ShareMod {
+    /// Complete display name, in the host's load order.
+    pub name: String,
+    /// Size of this ZIP in bytes.
+    pub zip: u32,
+    /// Number of gameplay programs.
+    pub gameplay: u8,
+    /// Includes an opponent.
+    pub ai: bool,
+    /// Includes map generator programs.
+    pub generators: bool,
+}
+
 /// Everything disclosed before a transfer. ZIP and generated layout sizes are
 /// separate because a host may choose to leave out the last generated layout.
 pub struct Dialog {
-    /// Name from the manifest or generated map.
-    pub name: String,
-    /// ZIP size in bytes.
-    pub zip: u32,
+    /// Only the enabled packages.
+    pub mods: Vec<ShareMod>,
     /// Optional accepted map size in bytes.
     pub layout: u32,
-    /// Readable list of Lua uses, empty when there are none.
-    pub scripts: String,
     /// Current step.
     pub stage: Stage,
-}
-
-fn file_size(bytes: u32) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MiB", f64::from(bytes) / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", f64::from(bytes) / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 impl Dialog {
@@ -47,10 +48,16 @@ impl Dialog {
         let mut actions = Vec::new();
         match self.stage {
             Stage::Host => {
-                if self.zip > 0 {
+                if !self.mods.is_empty() {
                     actions.push((
                         NetHit::Share { layout: false },
-                        if self.layout > 0 {
+                        if self.mods.len() > 1 {
+                            if self.layout > 0 {
+                                "Share ZIPs only"
+                            } else {
+                                "Share mods and host"
+                            }
+                        } else if self.layout > 0 {
                             "Share ZIP only"
                         } else {
                             "Share mod and host"
@@ -60,7 +67,9 @@ impl Dialog {
                 if self.layout > 0 {
                     actions.push((
                         NetHit::Share { layout: true },
-                        if self.zip > 0 {
+                        if self.mods.len() > 1 {
+                            "Share ZIPs and map"
+                        } else if !self.mods.is_empty() {
                             "Share ZIP and map"
                         } else {
                             "Share map and host"
@@ -97,11 +106,11 @@ impl Dialog {
         d.fill(Rect::new(0, 0, size.0, size.1), colour::BACKDROP);
         let width = (size.0 - safe.left - safe.right).clamp(1, 484);
         let inner = (width - 36).max(1);
-        let mut actions = self.actions();
+        let actions = self.actions();
         let (heading, copy) = match self.stage {
-            Stage::Host if self.zip > 0 => (
+            Stage::Host if !self.mods.is_empty() => (
                 "HOST A MODDED ROOM",
-                "Share only files you can distribute. Guests receive the entire ZIP, including extra files. Without sharing, everyone needs matching local rules and only installed maps are available.",
+                "Share only files you can distribute. Guests receive every listed ZIP in full, including extra files. Without sharing, everyone needs matching local rules and only installed maps are available.",
             ),
             Stage::Host => (
                 "SHARE A MAP",
@@ -120,23 +129,66 @@ impl Dialog {
                 "Checking the shared files against your game.",
             ),
         };
-        let lines = font::wrap(copy, inner * 7 / 10);
-        let details = if self.scripts.is_empty() {
-            "No Lua scripts".to_string()
-        } else {
-            format!("Lua / {}", self.scripts)
-        };
-        let mut meta = Vec::new();
-        if self.zip > 0 {
-            meta.push(format!("ZIP  {}", file_size(self.zip)))
-        }
-        if self.layout > 0 {
-            meta.push(format!("Generated map  {}", file_size(self.layout)))
-        }
-        let mut details_lines = font::wrap(&meta.join("   +   "), inner * 7 / 10);
-        details_lines.extend(font::wrap(&details, inner * 7 / 10));
+        let lines = font::lines_med(copy, inner);
         let progress = matches!(self.stage, Stage::Receiving(_) | Stage::Preparing);
-        let height = 74
+        let mut details = Vec::new();
+        let mut total = self.layout;
+        let mut next = 1;
+        if !progress {
+            for (i, m) in self.mods.iter().enumerate() {
+                let name = if self.mods.len() > 1 {
+                    format!("{}. {}", i + 1, m.name)
+                } else {
+                    m.name.clone()
+                };
+                details.push((name, colour::TEXT));
+                let mut uses = Vec::new();
+                if m.gameplay != 0 {
+                    uses.push(script_range(next, usize::from(m.gameplay)));
+                    next += usize::from(m.gameplay);
+                }
+                if m.ai {
+                    uses.push("AI".to_owned());
+                }
+                if m.generators {
+                    uses.push("map designs".to_owned());
+                }
+                let scripts = if uses.is_empty() {
+                    "No Lua scripts".into()
+                } else {
+                    format!("Lua / {}", uses.join(", "))
+                };
+                details.push((
+                    format!("ZIP  {}   /   {scripts}", file_size(m.zip)),
+                    colour::ACCENT,
+                ));
+                total += m.zip;
+            }
+            if self.layout != 0 {
+                details.push((
+                    format!("Generated map  {}", file_size(self.layout)),
+                    colour::TEXT,
+                ));
+            }
+            if self.mods.is_empty() {
+                details.push(("No Lua scripts".into(), colour::ACCENT));
+            }
+            if self.mods.len() > 1 || self.layout != 0 && !self.mods.is_empty() {
+                details.push((format!("Total  {}", file_size(total)), colour::TEXT));
+            }
+            if next > 1 {
+                details.push(("Gameplay Lua affects all sides.".to_owned(), colour::ACCENT));
+            }
+        }
+        let details_lines: Vec<_> = details
+            .iter()
+            .flat_map(|(text, ink)| {
+                font::lines_med(text, inner)
+                    .into_iter()
+                    .map(move |line| (line, *ink))
+            })
+            .collect();
+        let height = 40
             + 18 * (details_lines.len() + lines.len()) as i32
             + if progress { 40 } else { 0 }
             + 50 * actions.len() as i32;
@@ -164,22 +216,15 @@ impl Dialog {
         let x = outer.x + 16;
         let mut y = top + 10 - scroll;
         let mut body = DrawList::new();
-        let name = Rect::new(x, y, inner, 24);
-        if DrawList::left_text_scale(inner, &self.name) == 2 {
-            body.text_left_scaled(name, &self.name, colour::TEXT, 2);
-        } else {
-            body.text_left_med(name, &self.name, colour::TEXT);
-        }
-        y += 30;
-        for line in details_lines {
-            body.text_left_med(Rect::new(x, y, inner, 18), &line, colour::ACCENT);
+        for (line, ink) in details_lines {
+            body.text_left_med(Rect::new(x, y, inner, 18), line, ink);
             y += 18;
         }
         y += 8;
         body.fill(Rect::new(x, y, inner, 1), colour::EDGE);
         y += 9;
         for line in lines {
-            body.text_left_med(Rect::new(x, y, inner, 18), &line, colour::TEXT);
+            body.text_left_med(Rect::new(x, y, inner, 18), line, colour::TEXT);
             y += 18;
         }
         if progress {
@@ -200,7 +245,7 @@ impl Dialog {
             y += 40;
         }
         y += 10;
-        for (i, (hit, label)) in actions.drain(..).enumerate() {
+        for (i, (hit, label)) in actions.into_iter().enumerate() {
             let r = Rect::new(x, y, inner, 44);
             // Keep the focus stop so Tab can reveal the action. An exposed
             // strip at either edge must not accept a click without its label.
@@ -251,10 +296,14 @@ mod tests {
             "Signal Reach Multiplayer Pack v3",
         ] {
             let dialog = Dialog {
-                name: name.into(),
-                zip: 1024,
+                mods: vec![ShareMod {
+                    name: name.into(),
+                    zip: 1024,
+                    gameplay: 0,
+                    ai: true,
+                    generators: false,
+                }],
                 layout: 0,
-                scripts: "AI".into(),
                 stage: Stage::Offer,
             };
             for width in 320..=390 {
@@ -273,10 +322,14 @@ mod tests {
             left: 12,
         };
         let mut d = Dialog {
-            name: "W".repeat(32),
-            zip: 64 * 1024 * 1024,
+            mods: vec![ShareMod {
+                name: "W".repeat(32),
+                zip: 64 * 1024 * 1024,
+                gameplay: 2,
+                ai: true,
+                generators: true,
+            }],
             layout: 4 * 1024 * 1024,
-            scripts: "gameplay for all sides, AI, map designs".into(),
             stage: Stage::Host,
         };
         let zip = NetHit::Share { layout: false };
@@ -303,8 +356,7 @@ mod tests {
             }
         }
         d.stage = Stage::Host;
-        d.scripts.clear();
-        d.zip = 0;
+        d.mods.clear();
         let (_, targets, _) = d.view((320, 680), safe, None, 0);
         assert!(targets.rect_of(&zip).is_none());
         assert!(targets.rect_of(&both).is_some());
