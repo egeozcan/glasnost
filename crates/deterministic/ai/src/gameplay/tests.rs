@@ -68,6 +68,71 @@ fn subscriptions_and_compiler_are_strict() {
     assert!(Program::compile("missing()", &[], Some(1), false).is_ok());
 }
 
+// spec: S-0301 claims 1, 10 and 11, S-0311 claim 1.
+#[test]
+fn roster_and_event_handles_expose_current_combat_state_without_granting_writes() {
+    let mut w = testkit::combat_game(193);
+    let id = cart(&w);
+    let other = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, testkit::cell(0, 0), 0);
+    let mode = w.rules().mode;
+    let combat = &mut w.obj_mut(id).unwrap().combat;
+    combat.ammo = -1;
+    combat.experience = glasnost_num::F32::ZERO;
+    let mut scripts = Scripts::new(&[
+        program(&format!(
+            r#"
+            for _, u in ipairs(game.units) do
+                if u.id == {} then
+                    if u.rank ~= "rookie" or u.ammo ~= -1 or u.reload_left ~= nil
+                        or u.rearm_until ~= 0 then missing() end
+                    u.rank = "elite"
+                    u.ammo = 8
+                    u.reload_left = 9
+                    u.rearm_until = 10
+                    memory.saw_unit = true
+                end
+            end
+            "#,
+            id.0
+        )),
+        Program::compile(
+            r#"
+            local e = game.events[1]
+            local u, a = e.unit, e.attacker
+            if game.units or u.rank ~= "veteran" or u.ammo ~= 0
+                or u.reload_left ~= 7 or u.rearm_until ~= 15 then missing() end
+            if a.rank ~= "elite" or a.ammo ~= 3 or a.reload_left ~= 0
+                or a.rearm_until ~= 1 then missing() end
+            memory.saw_hit = true
+            "#,
+            &["damaged"],
+            None,
+            false,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let before = glasnost_sim::save::state_hash(&w);
+    scripts.before_tick(&mut w);
+    assert_eq!(scripts.faults().next(), None);
+    assert_eq!(scripts.states[0].memory["saw_unit"], Scalar::Bool(true));
+    assert_eq!(glasnost_sim::save::state_hash(&w), before);
+
+    // Sample existing handles at dispatch, even if fields changed since the hit.
+    hit(&mut w, id, Some(other), 1);
+    for (unit, rank, ammo, reload, rearm) in [(id, 1, 0, 7, 15), (other, 2, 3, 0, 1)] {
+        let c = &mut w.obj_mut(unit).unwrap().combat;
+        c.experience = glasnost_num::F64::from_i64(rank, mode).to_f32(mode);
+        c.ammo = ammo;
+        c.reload_left = Some(reload);
+        c.rearm_until = rearm;
+    }
+    w.tick = 2;
+    scripts.after_tick(&mut w);
+    assert_eq!(scripts.faults().next(), None);
+    assert_eq!(scripts.states[1].memory["saw_hit"], Scalar::Bool(true));
+}
+
 // spec: S-0302 F1 and F2, S-0520 claims 19–20, S-0207 F2, S-0208.
 #[test]
 fn a_real_handle_controls_the_unit_even_after_mutating_its_lua_copy() {
@@ -179,6 +244,7 @@ fn entry_capture_and_hits_are_a_single_ordered_batch_with_live_handles() {
         Scalar::Text("entered captured captured damaged destroyed timer ".into())
     );
     assert_eq!(m["calls"], Scalar::Int(1));
+    assert_eq!(scripts.activations(), [1]); // Many events and a timer, one committed batch.
     assert_eq!(m["owners"], Scalar::Bool(true));
     assert_eq!(m["facts"], Scalar::Bool(true));
     assert_eq!(
@@ -452,6 +518,49 @@ fn the_roster_is_bounded_and_event_subjects_outside_it_still_work() {
     assert_eq!(w.obj(extra).unwrap().health, 5);
 }
 
+// spec: S-0301, S-0302. The fullest observation has a complete roster
+// plus a distinct subject and attacker outside it for each delivered hit.
+#[test]
+fn combat_snapshots_fit_the_vm_budget_at_both_observation_limits() {
+    let mut w = testkit::combat_game(193);
+    let ids: Vec<_> = (0..512)
+        .map(|_| {
+            let id = glasnost_sim::objects::create(&mut w, Kind::Vehicle, 0, Some(HouseId(0)));
+            let o = w.obj_mut(id).unwrap();
+            o.on_map = true;
+            o.combat.ammo = 9;
+            o.combat.reload_left = Some(7);
+            o.combat.rearm_until = 5;
+            id
+        })
+        .collect();
+    let mut scripts = Scripts::new(&[Program::compile(
+        r#"
+        if #game.units ~= 256 or #game.events ~= 128 then missing() end
+        local last = game.units[256].id
+        for _, e in ipairs(game.events) do
+            if e.unit.id <= last or e.attacker.id <= last or not e.unit.rank
+                or e.attacker.ammo ~= 9 or e.unit.reload_left ~= 7
+                or e.attacker.rearm_until ~= 5 then missing() end
+            unit.repair(e.unit, 1)
+        end
+        "#,
+        &["damaged"],
+        None,
+        true,
+    )
+    .unwrap()])
+    .unwrap();
+    scripts.before_tick(&mut w);
+    for &[subject, attacker] in ids[256..].as_chunks::<2>().0 {
+        hit(&mut w, subject, Some(attacker), 1);
+    }
+    w.tick += 1;
+    scripts.after_tick(&mut w);
+    assert_eq!(scripts.faults().next(), None);
+    assert_eq!(scripts.activations(), [1]);
+}
+
 fn load(bytes: &[u8], scripts: &[Program]) -> Result<Game, SaveError> {
     Game::load_with_scripts(bytes, fixture::rules(), fixture::catalogue(), None, scripts)
 }
@@ -528,9 +637,11 @@ fn runs_observation_saves_and_replay_agree_even_with_a_faulted_sibling() {
     ];
     let mut a = game();
     let mut b = game();
+    assert!(a.gameplay_activations().is_empty());
     let plain = a.state_hash();
     a.set_gameplay_scripts(&programs).unwrap();
     b.set_gameplay_scripts(&programs).unwrap();
+    assert_eq!(a.gameplay_activations(), [0, 0]);
     assert_ne!(a.state_hash(), plain);
     let mut c = load(&a.save(), &programs).unwrap();
     for tick in 1..=15 {
@@ -542,6 +653,9 @@ fn runs_observation_saves_and_replay_agree_even_with_a_faulted_sibling() {
         assert_eq!(a.state_hash(), hash);
         assert_eq!(b.state_hash(), hash);
         assert_eq!(c.state_hash(), hash);
+        // The start and successful timers count. A faulted batch never does.
+        assert_eq!(a.gameplay_activations(), [1 + tick / 3, 0]);
+        assert_eq!(b.gameplay_activations(), a.gameplay_activations());
         let expected: &[&str] = if tick == 1 {
             &["start"]
         } else if tick % 3 == 0 {
@@ -555,6 +669,9 @@ fn runs_observation_saves_and_replay_agree_even_with_a_faulted_sibling() {
         }
         if tick == 7 {
             c = load(&save, &programs).unwrap();
+            // Observation counters reset on load without affecting saves or hashes.
+            assert_eq!(c.gameplay_activations(), [0, 0]);
+            assert_eq!(c.state_hash(), hash);
             assert_eq!(c.save(), save);
             assert_eq!(
                 c.gameplay_faults().next(),
@@ -562,6 +679,7 @@ fn runs_observation_saves_and_replay_agree_even_with_a_faulted_sibling() {
             );
         }
     }
+    assert_eq!(c.gameplay_activations(), [3, 0]); // Timers at 9, 12 and 15.
     assert!(a.set_gameplay_scripts(&programs).is_err());
     let rerun = Game::run_replay_with_scripts(
         a.replay(),
@@ -574,6 +692,7 @@ fn runs_observation_saves_and_replay_agree_even_with_a_faulted_sibling() {
     )
     .unwrap();
     assert_eq!(a.state_hash(), rerun.state_hash());
+    assert_eq!(rerun.gameplay_activations(), a.gameplay_activations());
 }
 
 #[test]

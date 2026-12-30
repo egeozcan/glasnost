@@ -309,6 +309,12 @@ impl Game {
         self.gameplay.as_ref().map_or(0, |scripts| scripts.len())
     }
 
+    /// Successful batches per gameplay program, in execution order since
+    /// match start or restore. These diagnostics never enter saves or hashes.
+    pub fn gameplay_activations(&self) -> &[u64] {
+        self.gameplay.as_deref().map_or(&[], Scripts::activations)
+    }
+
     /// One-based manifest position, batch tick (zero at start) and reason
     /// for each stopped script.
     pub fn gameplay_faults(&self) -> impl Iterator<Item = (usize, i32, gameplay::Fault)> + '_ {

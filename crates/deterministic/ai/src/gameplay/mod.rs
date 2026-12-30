@@ -101,6 +101,12 @@ impl Program {
         })
     }
 
+    /// Identity of the API, exact source, subscriptions, timer and roster option.
+    // nocite: SHA-256
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+
     fn timer_due(&self, tick: i32) -> bool {
         tick > 0 && self.every.is_some_and(|n| (tick as u32).is_multiple_of(n))
     }
@@ -151,6 +157,8 @@ pub(crate) struct Scripts {
     programs: Vec<Program>,
     states: Vec<State>,
     buffer: Option<Box<Events>>,
+    // Local diagnostics only. A reload starts counting successful batches afresh.
+    activations: [u64; MAX_SCRIPTS],
     pub notices: Vec<String>,
 }
 
@@ -172,6 +180,7 @@ impl Scripts {
                 })
                 .collect(),
             buffer: None,
+            activations: [0; MAX_SCRIPTS],
             notices: Vec::new(),
         })
     }
@@ -227,6 +236,10 @@ impl Scripts {
         self.states.len()
     }
 
+    pub fn activations(&self) -> &[u64] {
+        &self.activations[..self.len()]
+    }
+
     pub fn before_tick(&mut self, w: &mut World) {
         self.notices.clear();
         if ticks_run(w) == 0 {
@@ -253,7 +266,7 @@ impl Scripts {
 
     fn dispatch(&mut self, w: &mut World, facts: Option<&Events>, start: bool) {
         let tick = ticks_run(w);
-        for (program, state) in self.programs.iter().zip(&mut self.states) {
+        for (index, (program, state)) in self.programs.iter().zip(&mut self.states).enumerate() {
             if state.fault.is_some() {
                 continue;
             }
@@ -277,6 +290,7 @@ impl Scripts {
                         change.apply(w, id);
                     }
                     state.memory = out.memory;
+                    self.activations[index] += 1;
                     if let Some(text) = out.notice {
                         self.notices.push(text);
                     }

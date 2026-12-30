@@ -4,6 +4,7 @@
 use std::{collections::BTreeMap, fmt};
 
 use glasnost_sim::combat::damage;
+use glasnost_sim::combat::veterancy::{Rank, rank_of};
 use glasnost_sim::econ::TypeRef;
 use glasnost_sim::gameplay::{
     Change, EVENT_LIMIT, Event, EventKind, Events, live_unit, percent, speed_supported,
@@ -158,6 +159,21 @@ impl Handles {
         self.set(rt, &t, "kind", kind)?;
         self.set(rt, &t, "health", o.health)?;
         self.set(rt, &t, "max_health", damage::strength(w, id))?;
+        // spec: S-0311 claim 1. Expose the derived rank, never raw experience.
+        let rank = match rank_of(o.combat.experience) {
+            Rank::Rookie => "rookie",
+            Rank::Veteran => "veteran",
+            Rank::Elite => "elite",
+        };
+        self.set(rt, &t, "rank", rank)?;
+        // spec: S-0301 claims 10 and 11. An unset countdown differs from zero.
+        self.set(rt, &t, "ammo", o.combat.ammo)?;
+        if let Some(left) = o.combat.reload_left {
+            self.set(rt, &t, "reload_left", left)?;
+        }
+        // spec: S-0301 claim 1. Report the first eligible tick, so a new
+        // unit starts at zero instead of exposing the internal sentinel.
+        self.set(rt, &t, "rearm_until", o.combat.rearm_until.max(0))?;
         let mode = w.rules().mode;
         if speed_supported(o) {
             self.set(rt, &t, "speed", percent(o.speed_bonus, mode))?;
