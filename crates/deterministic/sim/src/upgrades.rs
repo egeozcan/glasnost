@@ -287,6 +287,7 @@ mod tests {
 
     fn game() -> World {
         let mut r = testkit::ruleset();
+        r.globals.quirks.crossing_tracks_unchecked = false;
         r.sim.vehicles.get_mut("BUGGY").unwrap().locomotor = Some(Locomotor::Hover);
         r.sim.general.upgrades = Some(Upgrades {
             tanks: vec!["CART".into(), "BUGGY".into()],
@@ -345,6 +346,34 @@ mod tests {
             end_tick(&mut w);
             assert!(w.upgrades.as_ref().unwrap().destroyed.is_empty());
         }
+    }
+
+    #[test]
+    fn blocked_hover_keeps_its_fraction_until_it_can_advance() {
+        let mut w = game();
+        w.upgrades.as_mut().unwrap().accounts[0]
+            .owned
+            .insert(Effect::TankSpeed);
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, testkit::mid(32, 0, 0), 0);
+        let blocker = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, testkit::mid(32, 0, -1), 0);
+        let here = w.obj(id).unwrap().pos;
+        let goal = w.obj(blocker).unwrap().pos;
+        let one = glasnost_num::F64::from_i64(1, w.rules().mode);
+        let hover = w.obj_mut(id).unwrap().hover.as_mut().unwrap();
+        hover.point = Some(goal);
+        hover.phi = one;
+        hover.rho = one;
+        // A vehicle entered the committed leg after we chose the heading.
+        // Leave just one lepton before the two clearance radii meet.
+        w.obj_mut(blocker).unwrap().pos.y = here.y - 177;
+        step(&w, id, 19).commit(&mut w, id);
+        let mut clear = w.clone();
+        crate::objects::remove(&mut clear, blocker);
+        assert!(crate::hover::tick(&mut clear, id));
+        assert_ne!(clear.upgrades.as_ref().unwrap().carry.get(&id), Some(&95));
+        assert!(!crate::hover::tick(&mut w, id));
+        assert!(w.obj(id).unwrap().hover.as_ref().unwrap().point.is_none());
+        assert_eq!(w.upgrades.as_ref().unwrap().carry[&id], 95);
     }
 
     #[test]
