@@ -26,6 +26,8 @@ use sha2::{Digest, Sha256};
 
 use super::capture::{self, Index};
 
+const LAYOUT: (u32, u32) = (FORMAT_VERSION, GAME_FORMAT_VERSION);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Kind {
@@ -77,6 +79,10 @@ pub(super) struct Core {
     /// The binary layout belongs to the optional snapshot, not the journal.
     #[serde(default)]
     pub formats: Option<(u32, u32)>,
+    /// Re-exporting a legacy replay can add current checkpoints without
+    /// changing the original verification evidence or script provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint_formats: Option<(u32, u32)>,
     #[serde(default)]
     pub origin: Origin,
     pub map: MapChoice,
@@ -122,7 +128,7 @@ impl Core {
     }
 
     pub fn current_layout(&self) -> bool {
-        self.formats == Some((FORMAT_VERSION, GAME_FORMAT_VERSION))
+        self.formats == Some(LAYOUT)
     }
 
     pub fn period_ms(&self) -> i64 {
@@ -276,7 +282,8 @@ impl MatchFile {
         let core = Core {
             kind,
             writer: capture::build_id(),
-            formats: Some((FORMAT_VERSION, GAME_FORMAT_VERSION)),
+            formats: Some(LAYOUT),
+            checkpoint_formats: None,
             origin: inputs.origin,
             map: inputs.map.clone(),
             layers: ring.layers,

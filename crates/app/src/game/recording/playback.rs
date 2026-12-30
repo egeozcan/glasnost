@@ -162,6 +162,9 @@ impl Playback {
         }
         finish(game, &file.core.journal)?;
         file.snapshot = None;
+        // The reader discarded any incompatible points. Both retained
+        // and newly captured checkpoints now use this engine's layout.
+        file.core.checkpoint_formats = (!file.core.current_layout()).then_some(super::LAYOUT);
         // Re-export takes the active archives from Inputs. Detach the
         // layout so an included ZIP cannot pin the entire source file.
         file.zips.clear();
@@ -333,8 +336,22 @@ impl Playback {
             return Err("Playback stopped. Try the original build.".into());
         }
         finish(&mut s.play.game, replay)?;
-        if s.play.game.replay().ticks % HOT_INTERVAL == 0 && s.play.game.outcome().is_none() {
-            self.keep(Snapshot::take(&s.play.game));
+        let game = &s.play.game;
+        let tick = game.replay().ticks;
+        if tick < replay.ticks && tick % capture::spacing(replay.setup.game_speed) == 0 {
+            // Long, unindexed recordings need anchors even if the viewer
+            // has never scrubbed. Avoid recapturing points already on disk.
+            if self
+                .file
+                .index
+                .points()
+                .binary_search_by_key(&tick, |p| p.ticks_run)
+                .is_err()
+            {
+                self.file.index.insert(Snapshot::periodic(game));
+            }
+        } else if tick % HOT_INTERVAL == 0 && game.outcome().is_none() {
+            self.keep(Snapshot::take(game));
         }
         Ok(())
     }

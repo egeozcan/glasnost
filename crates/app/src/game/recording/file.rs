@@ -276,6 +276,7 @@ impl MatchFile {
         // compatibility rules. Bind a readable journal to the current engine.
         core.journal.version = FORMAT_VERSION;
         check(&core)?;
+        let current_index = core.checkpoint_formats.or(core.formats) == Some(super::LAYOUT);
         let mut index = Index::default();
         let mut zips = vec![None; core.mods.len()];
         let mut snapshot = None;
@@ -327,7 +328,7 @@ impl MatchFile {
                     zips[part.index] = Some(data);
                 }
                 "checkpoint" | "checkpoint-zlib"
-                    if core.current_layout()
+                    if current_index
                         && (1..core.journal.ticks).contains(&part.tick)
                         && part.index <= core.journal.orders.len()
                         && point_bytes + data.len() <= Index::BYTES =>
@@ -343,8 +344,8 @@ impl MatchFile {
                         packed: part.kind == "checkpoint-zlib",
                     });
                 }
-                "snapshot" | "snapshot-zlib" | "checkpoint" | "checkpoint-zlib"
-                    if !core.current_layout() => {}
+                "snapshot" | "snapshot-zlib" if !core.current_layout() => {}
+                "checkpoint" | "checkpoint-zlib" if !current_index => {}
                 _ => warnings.push("An unsupported or invalid attachment was skipped.".into()),
             }
         }
@@ -399,6 +400,7 @@ impl MatchFile {
             kind: Kind::Replay,
             writer,
             formats: None,
+            checkpoint_formats: None,
             origin: Origin::Unverified,
             map: MapChoice {
                 hash: journal.map.clone(),
@@ -466,14 +468,22 @@ fn read_manifest(header: &[u8], warnings: &mut Vec<String>) -> Result<Manifest<C
         // or binary layout hints. Only discard optional fields we cannot
         // read. Never drop a required input, a trust marker or an order.
         if let Some(fields) = v.as_object_mut() {
-            for name in ["view", "bookmarks", "formats", "receipt_v1"] {
+            for name in [
+                "view",
+                "bookmarks",
+                "formats",
+                "checkpoint_formats",
+                "receipt_v1",
+            ] {
                 let Some(value) = fields.get(name) else {
                     continue;
                 };
                 let usable = match name {
                     "view" => View::deserialize(value).is_ok(),
                     "bookmarks" => Vec::<i32>::deserialize(value).is_ok(),
-                    "formats" => Option::<(u32, u32)>::deserialize(value).is_ok(),
+                    "formats" | "checkpoint_formats" => {
+                        Option::<(u32, u32)>::deserialize(value).is_ok()
+                    }
                     _ => Option::<[u8; 32]>::deserialize(value).is_ok(),
                 };
                 if !usable {

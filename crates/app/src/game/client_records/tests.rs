@@ -653,6 +653,64 @@ fn base_save_and_replay_bind_sounds_independently_of_the_menu() {
 }
 
 #[test]
+fn continuous_legacy_playback_indexes_backward_jumps_and_re_exports() {
+    on_stack(|| {
+        let mut c = player(false);
+        start(&mut c, 80);
+        let s = c.session.as_mut().unwrap();
+        let stride = crate::game::capture::spacing(s.play.game.replay().setup.game_speed);
+        let anchor = stride * 2;
+        let target = anchor + 7;
+        for _ in 80..target {
+            s.step();
+        }
+        let wanted = s.play.game.state_hash();
+        // Keep watching past the short frame cache, without a single seek.
+        for _ in 0..500 {
+            s.step();
+        }
+        let legacy = s.play.game.replay().to_bytes();
+        drop(c);
+
+        let open = |bytes| {
+            let mut c = player(false);
+            panel(&mut c);
+            read(&mut c, bytes);
+            hit(&mut c, Hit::Watch);
+            assert!(c.files.viewer.is_some(), "{}", c.files.note);
+            c
+        };
+        let mut c = open(legacy.into());
+        let v = c.files.viewer.as_mut().unwrap();
+        let s = c.session.as_mut().unwrap();
+        assert!(v.file.index.points().is_empty());
+        v.playing = true;
+        for frame in 1..=v.end() {
+            if !v.playing {
+                break;
+            }
+            v.update(s, i64::from(frame) * 10_000).unwrap();
+        }
+        assert_eq!(s.play.game.replay().ticks, target + 500);
+        let check_jump = |c: &mut Client| {
+            let v = c.files.viewer.as_mut().unwrap();
+            assert!(v.file.core.formats.is_none());
+            assert_eq!(v.file.core.origin, Origin::Unverified);
+            v.seek_to(&c.session.as_ref().unwrap().play.game, target)
+                .unwrap();
+            assert_eq!(v.seek.as_ref().unwrap().progress(), (anchor, target));
+            settle(c);
+            assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), wanted);
+        };
+        check_jump(&mut c);
+        panel(&mut c);
+        let copy = export(&mut c, Hit::Export);
+        drop(c);
+        check_jump(&mut open(copy));
+    });
+}
+
+#[test]
 fn a_changed_disabled_generator_can_be_skipped_for_a_finished_layout() {
     use crate::game::mod_package::{ModLibrary, ModPackage, tests::zip};
     use glasnost_ui::mapgen::GenHit;
