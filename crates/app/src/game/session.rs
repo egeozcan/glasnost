@@ -34,7 +34,7 @@ use glasnost_ui::draw::{DrawList, colour};
 use glasnost_ui::geom::{Point, Rect, Scale};
 use glasnost_ui::hud::{self, HudHit, Layout, PauseHit};
 use glasnost_ui::modes::{self, Mode};
-use glasnost_ui::upgrades::Action as UpgradeAction;
+use glasnost_ui::upgrades::{Action as UpgradeAction, Panel as UpgradePanel};
 use glasnost_ui::watch;
 use glasnost_ui::widget::{Focus, Nav, Targets};
 use glasnost_vfs::{FileRef, Vfs};
@@ -453,7 +453,7 @@ pub struct Session {
     /// The keyboard focus on the sidebar.
     hud_focus: Focus<HudHit>,
     /// View-local only. Progress itself lives in the simulation.
-    upgrades_open: bool,
+    pub(super) upgrade_panel: UpgradePanel,
     upgrade_press: Option<UpgradeAction>,
     /// The keyboard focus on the options menu.
     pause_focus: Focus<PauseHit>,
@@ -1230,7 +1230,7 @@ impl Session {
             pause_targets: Targets::new(),
             ui: Scale::one((1024, 768)),
             hud_focus: Focus::new(),
-            upgrades_open: false,
+            upgrade_panel: UpgradePanel::default(),
             upgrade_press: None,
             pause_focus: Focus::new(),
             aim: None,
@@ -3975,12 +3975,18 @@ impl Session {
                     return;
                 }
                 match action {
-                    UpgradeAction::Toggle => self.upgrades_open = !self.upgrades_open,
+                    UpgradeAction::Toggle => self.upgrade_panel.open = !self.upgrade_panel.open,
                     UpgradeAction::Buy(effect)
-                        if self.upgrades_open && glasnost_sim::upgrades::can_buy(w, h, effect) =>
+                        if self.upgrade_panel.open
+                            && self.upgrade_panel.in_flight.is_none()
+                            && glasnost_sim::upgrades::can_buy(w, h, effect) =>
                     {
-                        self.play
+                        let given = self
+                            .play
                             .issue(vec![glasnost_sim::orders::Order::BuyUpgrade(effect)]);
+                        if given != 0 && self.play.outbox.is_some() {
+                            self.upgrade_panel.in_flight = Some(effect);
+                        }
                     }
                     _ => {}
                 }
@@ -4750,7 +4756,7 @@ impl Session {
         self.abandon_press();
         // spec: S-0213 claim 16h, End of route mode (in our engine route mode ends, with the commit, when the options menu is opened while it is on)
         self.route_key(false);
-        self.upgrades_open = false;
+        self.upgrade_panel.open = false;
         self.paused = true;
         // spec: S-0111 claim 20 (Options menu: opening it hides a tip that shows and stops the wait)
         self.name_tip.off();
@@ -6220,7 +6226,7 @@ impl Session {
                 h,
                 lm,
                 countdowns,
-                self.upgrades_open,
+                self.upgrade_panel,
                 hover,
                 &mut targets,
             ));

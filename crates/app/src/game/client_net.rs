@@ -1613,6 +1613,7 @@ impl Client {
             if let Some(out) = s.play.outbox.as_mut() {
                 out.clear();
             }
+            s.upgrade_panel.in_flight = None;
             let mut blocked = false;
             // design: render (#138): the update's one frame shows the catch-up's ticks; theirs are put off to it
             let put_off = std::mem::replace(&mut s.put_off_frames, true);
@@ -1680,6 +1681,7 @@ impl Client {
         let me = ls.me();
         let mut changed_by = Vec::new();
         let mut surrendered = false;
+        let mut purchase = s.upgrade_panel.in_flight;
         let ran = s.step_by(|g| {
             if let Some(ev) = ev.as_mut() {
                 ev.before_tick(ls.ran(), g);
@@ -1705,8 +1707,17 @@ impl Client {
                 .orders
                 .iter()
                 .any(|a| a.slot == me && matches!(a.order, glasnost_sim::orders::Order::Surrender));
+            // Accepted and rejected purchases both resolve the local
+            // request. Another seat buying the same upgrade does not.
+            if let Some(effect) = purchase && t.orders.iter().any(|a| {
+                a.slot == me
+                    && matches!(a.order, glasnost_sim::orders::Order::BuyUpgrade(e) if e == effect)
+            }) {
+                purchase = None;
+            }
             true
         });
+        s.upgrade_panel.in_flight = purchase;
         let leave = surrendered && s.leave_after_surrender;
         // spec: S-0201 claim 17, Our engine (from the cycle after a speed order is carried out, the cycles and the lockstep's delay go by the new index's period)
         let tick_ms = net_period_ms(s.speed).max(1) as u32;

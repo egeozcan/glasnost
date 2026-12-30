@@ -10,6 +10,16 @@ use crate::geom::{Point, Rect};
 use crate::hud::HudHit;
 use crate::widget::Targets;
 
+/// The local view can be opened or closed while a network order travels.
+/// Balance and ownership always come from the simulation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Panel {
+    /// Whether to show offers.
+    pub open: bool,
+    /// Our order, until lockstep accepts or rejects it.
+    pub in_flight: Option<Effect>,
+}
+
 /// A control as it was drawn at the time of a press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -140,7 +150,7 @@ pub fn view(
     h: HouseId,
     map: Rect,
     countdowns: Rect,
-    open: bool,
+    Panel { open, in_flight }: Panel,
     hover: Option<Point>,
     targets: &mut Targets<HudHit>,
 ) -> DrawList {
@@ -186,10 +196,8 @@ pub fn view(
     if area.w < MIN_PANEL_WIDTH || row_h < 20 {
         return d;
     }
-    let ready = rules
-        .offers
-        .iter()
-        .any(|o| upgrades::can_buy(w, h, o.effect));
+    let enabled = |effect| in_flight.is_none() && upgrades::can_buy(w, h, effect);
+    let ready = rules.offers.iter().any(|o| enabled(o.effect));
     let next = rules
         .offers
         .iter()
@@ -273,7 +281,7 @@ pub fn view(
             panel.w - 4,
             row_h,
         );
-        let can_buy = upgrades::can_buy(w, h, o.effect);
+        let can_buy = enabled(o.effect);
         let owned = a.owns(o.effect);
         let cost = u32::from(o.cost);
         let detail = label(o.effect, o.percent);
@@ -283,6 +291,8 @@ pub fn view(
             "Buy".into()
         } else if a.xp < cost {
             format!("Need {} XP", cost - a.xp)
+        } else if in_flight.is_some_and(|effect| effect != o.effect) {
+            "Wait".into()
         } else {
             "Pending".into()
         };

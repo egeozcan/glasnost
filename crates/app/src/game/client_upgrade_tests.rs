@@ -224,6 +224,44 @@ fn changing_affordability_or_crossing_a_row_while_held_cancels_the_purchase() {
 }
 
 #[test]
+fn a_network_purchase_waits_for_its_lockstep_tick_before_allowing_another() {
+    let mut c = game((960, 600));
+    c.net = super::idle_loop_tests::network_game().net;
+    session_mut(&mut c).play.outbox = Some(Vec::new());
+    earn_kills(&mut c, 4);
+    let badge = target(&c, Action::Toggle);
+    click(&mut c, badge);
+    let _ = c.frame();
+    let speed = target(&c, Action::Buy(Effect::TankSpeed));
+    let infantry = target(&c, Action::Buy(Effect::InfantryDiscount));
+    click(&mut c, speed);
+    // Even stale targets in the same frame must not queue a second order.
+    click(&mut c, speed);
+    click(&mut c, infantry);
+    assert_eq!(session(&c).play.outbox.as_ref().unwrap().len(), 1);
+    let mut drained = false;
+    for tick in 1..=32 {
+        let frame = c.frame().0;
+        if purchases(&c) != 0 {
+            assert!(drained);
+            assert_eq!(purchases(&c), 1);
+            assert!(frame.texts().contains(&"Owned"));
+            let _ = target(&c, Action::Buy(Effect::InfantryDiscount));
+            return;
+        }
+        assert!(frame.texts().contains(&"Pending"));
+        assert!(frame.texts().contains(&"Wait"));
+        assert!(!frame.texts().contains(&"Buy"));
+        let p = &session(&c).play;
+        assert_eq!(upgrades::account(p.world(), p.me()).unwrap().xp, 40);
+        drained |= p.outbox.as_ref().unwrap().is_empty();
+        click(&mut c, infantry);
+        c.net_tick(tick * 200);
+    }
+    panic!("the lockstep did not resolve the purchase");
+}
+
+#[test]
 fn compact_taps_leave_box_selection_and_aiming_alone() {
     let mut c = game((390, 844));
     let select = session(&c)
