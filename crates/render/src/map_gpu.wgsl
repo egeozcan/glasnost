@@ -386,13 +386,20 @@ fn fs_main(in: Varyings) -> Fragment {
         palette = texel.a;
         if shaded_palette {
             let base_c = sample_row_lit(base_row, count, gain, palette, true_color);
-            let mul = f32(texel.r) / 128.0;
-            let spec = f32(texel.g) / 255.0;
-            let lit = clamp(base_c.rgb * mul + vec3<f32>(spec), vec3<f32>(0.0), vec3<f32>(1.0));
+            // The highlight is light the surface returns, so it fades with
+            // the light: none in full shroud, its own strength from neutral
+            // brightness on (compose.rs `highlight`).
+            let spec_gain = min(gain, 127u * 127u);
             if true_color {
+                let mul = f32(texel.r) / 128.0;
+                let spec = f32(texel.g * spec_gain) / (127.0 * 127.0 * 255.0);
+                let lit = clamp(base_c.rgb * mul + vec3<f32>(spec), vec3<f32>(0.0), vec3<f32>(1.0));
                 out.color = vec4<f32>(lit, 0.0);
             } else {
-                let q = vec3<u32>(round(lit * 255.0));
+                // Integers throughout, as the CPU reference computes it.
+                let base8 = vec3<u32>(round(base_c.rgb * 255.0));
+                let spec = texel.g * spec_gain / (127u * 127u);
+                let q = min((base8 * texel.r + vec3<u32>(64u)) / 128u + vec3<u32>(spec), vec3<u32>(255u));
                 out.color = vec4<f32>(expand(q.r >> 3u, 5u), expand(q.g >> 2u, 6u), expand(q.b >> 3u, 5u), 0.0);
             }
         } else if palette == 0u {

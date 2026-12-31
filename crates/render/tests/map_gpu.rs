@@ -3400,3 +3400,120 @@ fn gpu_enhanced_true_color_shaded_palette_sharp_filter_and_hidpi_spots() {
         "HiDPI additive spot should preserve true-color channel ramp: {s_px:?}"
     );
 }
+
+/// The scene drawn at `scale` with `opts` on the GPU, as RGBA.
+fn drawn_with(
+    (device, queue): &(wgpu::Device, wgpu::Queue),
+    s: &Scene,
+    size: (u32, u32),
+    scale: u32,
+    opts: glasnost_render::map_gpu::RenderOptions,
+    alpha: Option<&[u8]>,
+) -> Vec<u8> {
+    let format = glasnost_render::map_gpu::COLOR_FORMAT;
+    let view = View {
+        origin: (0, 0),
+        size,
+        reference: DEPTH_REFERENCE,
+    };
+    let phys = (size.0 * scale, size.1 * scale);
+    let (color, depth) = targets(device, phys, format);
+    let mut r =
+        MapRenderer::new_scaled(device, queue, s, format, Default::default(), scale).unwrap();
+    r.sync_for_scale_opts(device, queue, s, scale, opts)
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    r.render_lit_scaled_opts_into(
+        device,
+        queue,
+        &mut encoder,
+        (&color, &color.create_view(&Default::default())),
+        &depth.create_view(&Default::default()),
+        s,
+        &view,
+        &Filter::default(),
+        &ComposeQuirks::default(),
+        alpha.map(|a| (a, None)),
+        scale,
+        opts,
+    );
+    queue.submit([encoder.finish()]);
+    read_texture(device, queue, &color, phys.0, phys.1)
+}
+
+/// Our own shading (enhanced visuals): an enhanced voxel's highlight fades
+/// with the light as its colour does. In full shroud nothing of the voxel
+/// shows, at every light the GPU draws what the CPU reference does, and
+/// normal light keeps the whole highlight.
+#[test]
+fn an_enhanced_highlight_fades_into_the_shroud_as_on_the_cpu() {
+    use glasnost_fmt::image::Rgb8;
+    use glasnost_render::compose::Shade;
+    use glasnost_render::map_gpu::RenderOptions;
+    let Some(gpu) = device() else {
+        return;
+    };
+    // A shade table from black through (100, 120, 90) at row 26 to twice it.
+    let mut s = Scene::default();
+    for r in 0..53u32 {
+        let c = |v: u32| (v * r / 26).min(255) as u8;
+        s.add_row_rgb([Rgb8::new(c(100), c(120), c(90)); 256]);
+    }
+    // Every light-alpha value along x; a strength of highlight per row.
+    let size = (256u32, 24u32);
+    let specs = [0u8, 1, 16, 51, 96, 255];
+    let brightness = [400, 1000, 1700, 2000];
+    for (k, &b) in brightness.iter().enumerate() {
+        for (j, &spec) in specs.iter().enumerate() {
+            let rgba = [128 + 16 * j as u8, spec, 0, 255].repeat(256);
+            let image = s
+                .put_shaded_palette_scaled(None, 256, 1, 1, rgba, &[1; 256])
+                .unwrap();
+            let mut item = flat_item(image, 0, (k * specs.len() + j) as i32);
+            item.paint = Paint::Lit(Shade::new(0, 53, b));
+            s.items.push(item);
+        }
+    }
+    let alpha: Vec<u8> = (0..size.1).flat_map(|_| 0..=255u8).collect();
+    let view = View {
+        origin: (0, 0),
+        size,
+        reference: DEPTH_REFERENCE,
+    };
+    let filter = Filter::default();
+    let quirks = ComposeQuirks::default();
+    let cpu = s
+        .compose_lit(&view, &filter, &quirks, Some(alpha.clone()))
+        .to_rgba();
+    let classic = drawn_with(&gpu, &s, size, 1, RenderOptions::default(), Some(&alpha));
+    let differing = (0..cpu.len())
+        .filter(|i| i % 4 != 3 && cpu[*i] != classic[*i])
+        .count();
+    assert_eq!(differing, 0, "the GPU and the CPU agree at every light");
+    let opts = RenderOptions {
+        true_color: true,
+        ..RenderOptions::default()
+    };
+    let smooth = drawn_with(&gpu, &s, size, 1, opts, Some(&alpha));
+    let at = |px: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * size.0 as usize + x) * 4;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+    for (what, px) in [("5-6-5", &classic), ("24-bit", &smooth)] {
+        for y in 0..size.1 as usize {
+            assert_eq!(
+                at(px, 0, y),
+                [0; 3],
+                "{what}, row {y}: full shroud is black"
+            );
+        }
+        // Brightness 1000, highlight 51 of 255 against none, at full light
+        // and at half (the rows differ in `mul` too, which only adds).
+        let gain = |x: usize| {
+            let (lit, plain) = (at(px, x, specs.len() + 3), at(px, x, specs.len()));
+            i32::from(lit[0]) - i32::from(plain[0])
+        };
+        assert!(gain(127) >= 48, "{what}: {} at normal light", gain(127));
+        assert!(gain(64) < gain(127) * 2 / 3, "{what}: {} at half", gain(64));
+    }
+}

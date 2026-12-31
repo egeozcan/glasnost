@@ -412,6 +412,16 @@ pub fn quantise_depth(v: i32) -> i32 {
     (v / QUANTUM) * QUANTUM
 }
 
+/// The highlight an enhanced voxel pixel adds, from its stored strength and
+/// the drawing's light-alpha value and ρ (`None`: a drawing that reads no
+/// light). It fades with the light, to nothing in full shroud, and is not
+/// raised above its stored strength (`fs_main` in `map_gpu.wgsl`).
+fn highlight(spec: u8, light: Option<(u8, u16)>) -> u32 {
+    const NEUTRAL: u32 = 127 * 127; // design: render (the light-alpha and ρ of normal light)
+    let gain = light.map_or(NEUTRAL, |(alpha, rho)| u32::from(alpha) * u32::from(rho));
+    u32::from(spec) * gain.min(NEUTRAL) / NEUTRAL
+}
+
 impl Frame {
     /// A cleared frame (claim 8: depth 65535) of `width × height` whose row 0
     /// shows world row `origin_row`, with depth reference `reference`.
@@ -665,9 +675,8 @@ impl Frame {
                 && let Some([mul, spec, _, _]) = rgba
             {
                 let (r, g, b) = expand565(row[usize::from(index)]);
-                let ch = |c: u8| {
-                    ((u32::from(c) * u32::from(mul) + 64) / 128 + u32::from(spec)).min(255) as u8
-                };
+                let spec = highlight(spec, shade.map(|s| (self.alpha[i], s.rho)));
+                let ch = |c: u8| ((u32::from(c) * u32::from(mul) + 64) / 128 + spec).min(255) as u8;
                 pack565(Rgb8::new(ch(r), ch(g), ch(b)))
             } else if index == 0
                 && let Some([r, g, b, _]) = rgba
