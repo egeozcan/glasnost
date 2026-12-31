@@ -1016,3 +1016,42 @@ fn xbrz_follows_what_the_game_loaded_not_the_setting() {
         assert_eq!(scale(&mut c, filter), 2, "{filter:?}");
     }
 }
+
+/// Our own client behaviour: the settings screen says what a chosen sprite
+/// filter waits for, and nothing when it shows already.
+#[test]
+fn the_settings_say_what_a_sprite_filter_waits_for() {
+    use glasnost_ui::settings::{Row, SettingsHit};
+    let mut c = client((800, 600), 100);
+    c.cpu_map = false;
+    let step = |c: &mut Client, row, d| {
+        c.settings_click(SettingsHit::Step(row, d));
+        (c.settings.sprite_filter, c.settings_note.clone())
+    };
+    use crate::settings::SpriteFilter::{Crisp, Sharp, Xbrz};
+    let scale = "Sprite filters show at a display scale of 2x or more.".to_owned();
+    let next = "xBRZ 2x upscaling changes from the next game on.".to_owned();
+    // At 1x no filter shows, in or out of a game.
+    let one = Row::SpriteFilter;
+    assert_eq!(step(&mut c, one, 1), (Sharp, scale.clone()));
+    assert_eq!(step(&mut c, one, 1), (Xbrz, scale.clone()));
+    // At 2x they do; with no game running there is none to wait out.
+    c.set_window((1600, 1200), 2.0);
+    assert_eq!(step(&mut c, one, -1), (Sharp, String::new()));
+    assert_eq!(step(&mut c, one, 1), (Xbrz, String::new()));
+    assert_eq!(step(&mut c, one, -1).0, Sharp);
+    assert_eq!(step(&mut c, one, -1), (Crisp, String::new()));
+
+    // A game loaded without the art waits for the next one; leaving xBRZ
+    // again changes nothing.
+    start_by_keyboard(&mut c);
+    c.cpu_map = false;
+    assert_eq!(step(&mut c, one, 1), (Sharp, String::new()));
+    assert_eq!(step(&mut c, one, 1), (Xbrz, next.clone()));
+    assert_eq!(step(&mut c, one, -1), (Sharp, String::new()));
+    // One loaded with it keeps it until then, after a reset as well.
+    session_mut(&mut c).loaded.options.xbrz_upscale = true;
+    assert_eq!(step(&mut c, one, 1), (Xbrz, String::new()));
+    c.settings_click(SettingsHit::Reset);
+    assert_eq!((c.settings.sprite_filter, &c.settings_note), (Crisp, &next));
+}
