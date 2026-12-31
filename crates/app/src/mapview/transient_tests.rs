@@ -421,3 +421,56 @@ fn enhanced_settled_poses_are_kept_within_the_budget() {
         assert!(first.iter().all(|&i| scene.logical_size(i).0 == 0));
     });
 }
+
+/// design: perf: many vehicles at once are drawn on the worker threads, few
+/// on this one. Both draw the same pictures in the same places, with the
+/// classic voxels and the enhanced ones.
+#[test]
+fn many_vehicles_at_once_look_as_drawn_one_by_one() {
+    type Picture = (i32, i32, (u32, u32), u8, bool, Vec<u8>, Vec<u8>);
+    let mobiles: Vec<Mobile> = (0..12u16)
+        .map(|k| {
+            let mut m = turned(2 * k, k, 0);
+            m.object = sim_code(ObjectId(5 + u32::from(k)));
+            m
+        })
+        .collect();
+    let pictures = |enhanced: bool, at_once: usize| -> Vec<Vec<Picture>> {
+        let mut out = Vec::new();
+        with_painter(|inputs, painter, scene| {
+            painter.render_scale = 2;
+            painter.sync_voxel_scale(scene, 2, enhanced, |_| Default::default());
+            for some in mobiles.chunks(at_once) {
+                let (entries, _) = painter.mobiles(inputs, scene, some);
+                out.extend(entries.iter().map(|e| {
+                    let picture = |i: &glasnost_render::scene::Item| {
+                        let (id, shaded) = (i.image, scene.is_shaded_palette(i.image));
+                        // An enhanced image's shading is the image after it.
+                        let shading = scene.images.get(id as usize + 1).filter(|_| shaded);
+                        (
+                            i.x,
+                            i.y,
+                            scene.logical_size(id),
+                            scene.image_scale(id),
+                            shaded,
+                            scene.images[id as usize].pixels().to_vec(),
+                            shading.map_or(Vec::new(), |s| s.pixels().to_vec()),
+                        )
+                    };
+                    e.items.iter().map(picture).collect()
+                }));
+            }
+        });
+        out
+    };
+    for enhanced in [false, true] {
+        let one_by_one = pictures(enhanced, 1);
+        assert_eq!(one_by_one.len(), mobiles.len());
+        for (k, p) in one_by_one.iter().enumerate() {
+            let shaded = p.iter().filter(|i| i.4).count();
+            assert_eq!(shaded, if enhanced { 2 } else { 0 }, "vehicle {k}");
+            assert!(p.iter().all(|i| i.3 == 2), "vehicle {k} at 2x");
+        }
+        assert!(pictures(enhanced, 12) == one_by_one, "enhanced: {enhanced}");
+    }
+}
