@@ -3578,3 +3578,81 @@ fn sharp_blends_texel_edges_at_whole_ratios_without_halos() {
         }
     }
 }
+
+/// Our own effect (HiDPI spots): only the outer corners of a beam are
+/// dimmed. A solid block is even inside and along its edges at every scale,
+/// and with the option off nothing changes.
+#[test]
+fn hidpi_spots_round_only_the_outer_corners() {
+    use glasnost_render::map_gpu::RenderOptions;
+    use glasnost_render::spots::{Spot, SpotGroup, SpotKind};
+    let Some(gpu) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    s.add_row([0; 256]);
+    // A 4 x 3 block at (2, 2) and, in a group of its own, a diagonal of two.
+    let spot = |(x, y)| Spot {
+        x,
+        y,
+        bias: -10,
+        kind: SpotKind::Additive {
+            rgb: [200, 200, 200],
+        },
+    };
+    let block = (0..12).map(|i| (2 + i % 4, 2 + i / 4));
+    for spots in [
+        block.map(spot).collect::<Vec<_>>(),
+        [(10, 2), (11, 3)].map(spot).to_vec(),
+    ] {
+        s.spots.push(SpotGroup {
+            at: 0,
+            group: Group::Effects,
+            provisional: false,
+            spots: std::sync::Arc::new(spots),
+        });
+    }
+    let size = (16, 8);
+    let on = RenderOptions {
+        true_color: true,
+        hidpi_spots: true,
+        ..RenderOptions::default()
+    };
+    let off = RenderOptions {
+        hidpi_spots: false,
+        ..on
+    };
+    for scale in 1..=4u32 {
+        let (soft, plain) = (
+            drawn_with(&gpu, &s, size, scale, on, None),
+            drawn_with(&gpu, &s, size, scale, off, None),
+        );
+        let red = |px: &[u8], x: u32, y: u32| px[((y * size.0 * scale + x) * 4) as usize];
+        let full = red(&plain, 3 * scale, 3 * scale);
+        assert!(full > 150);
+        let (x0, y0, x1, y1) = (2 * scale, 2 * scale, 6 * scale, 5 * scale);
+        let mut dimmed = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                assert_eq!(red(&plain, x, y), full, "{scale}x: the option off");
+                let corner =
+                    (x < x0 + scale || x >= x1 - scale) && (y < y0 + scale || y >= y1 - scale);
+                let now = red(&soft, x, y);
+                if !corner {
+                    assert_eq!(now, full, "{scale}x: even at ({x}, {y})");
+                }
+                dimmed += u32::from(now < full);
+            }
+        }
+        assert_eq!(dimmed > 0, scale > 1, "{scale}x: {dimmed} dimmed");
+        if scale > 1 {
+            for (x, y) in [(x0, y0), (x1 - 1, y0), (x0, y1 - 1), (x1 - 1, y1 - 1)] {
+                assert!(red(&soft, x, y) < full, "{scale}x: corner ({x}, {y})");
+            }
+            // Where the diagonal's two pixels meet it keeps its light.
+            assert_eq!(red(&soft, 11 * scale - 1, 3 * scale - 1), full);
+            assert_eq!(red(&soft, 11 * scale, 3 * scale), full);
+            assert!(red(&soft, 10 * scale, 2 * scale) < full);
+        }
+    }
+}

@@ -96,8 +96,8 @@ fn vs_main(@builtin(vertex_index) v: u32, inst: Instance) -> Varyings {
 
 // A spot's instance in the spot buffer (#117): world x, world y, depth
 // bias, and the kind in bits 0 to 7 with the offset's x and y as signed
-// bytes in bits 8 to 15 and 16 to 23; the colour, and the blended weights
-// or the wave's k.
+// bytes in bits 8 to 15 and 16 to 23 and the open corners in bits 24 to 27;
+// the colour, and the blended weights or the wave's k.
 struct SpotIn {
     @location(0) place: vec4<i32>,
     @location(1) paint: vec2<u32>,
@@ -120,7 +120,8 @@ fn vs_spot(@builtin(vertex_index) v: u32, s: SpotIn) -> Varyings {
     out.position = vec4<f32>(ndc, 0.5, 1.0);
     out.image = vec4<u32>(0u, 0u, 0xFFFFFFFFu, 1u | (1u << 16u));
     out.place = vec4<i32>(s.place.xyz, 0);
-    out.depth = vec4<u32>(0u, 0u, 0xFFFFFFFFu, 0u);
+    // w: the corners `fs_spot` may round off (`SpotInstance::place`).
+    out.depth = vec4<u32>(0u, 0u, 0xFFFFFFFFu, u32(w >> 24u) & 15u);
     out.paint = vec4<u32>(u32(w & 255), s.paint.x, s.paint.y, 0u);
     out.companion = vec4<i32>((w << 16u) >> 24u, (w << 8u) >> 24u, 0, 0);
     return out;
@@ -594,8 +595,14 @@ fn fs_spot(in: Varyings) -> Fragment {
     let a = textureLoad(light_alpha, world_px, 0).r;
     var sub_core = 1.0;
     if hidpi_spots && S > 1 {
+        // Dims the outer corners of the drawing only: a corner the group's
+        // other spots touch keeps its light, so a solid beam stays even.
         let sub_f = (vec2<f32>(px - world_px * S) + vec2<f32>(0.5)) / f32(S) - vec2<f32>(0.5);
-        sub_core = clamp(1.22 - length(sub_f) * 0.65, 0.72, 1.0);
+        let off = abs(sub_f);
+        let corner = select(0u, 1u, sub_f.x > 0.0) + select(0u, 2u, sub_f.y > 0.0);
+        if min(off.x, off.y) > 0.01 && ((in.depth.w >> corner) & 1u) == 1u {
+            sub_core = 1.0 - 0.5 * max(off.x + off.y - 0.25, 0.0);
+        }
     }
     let d_back = textureLoad(backdrop, px, 0).rgb * 255.0;
     let d = select(widened(px), vec3<u32>(round(d_back)), true_color);

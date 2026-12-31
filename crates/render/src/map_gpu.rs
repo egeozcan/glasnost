@@ -52,7 +52,7 @@ pub struct RenderOptions {
     /// Apply pure-`textureLoad` 2×2 sharp-bilinear filtering on upscaled 1×
     /// indexed sprites and tiles when `render_scale > asset_scale`.
     pub sharp_filter: bool,
-    /// Smooth subpixel corners on HiDPI additive beams, flashes, bolts, and
+    /// Round off the outer corners of additive beams, flashes, bolts and
     /// strike lines when `render_scale > 1`.
     pub hidpi_spots: bool,
 }
@@ -95,7 +95,9 @@ struct ViewUniform {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 struct SpotInstance {
     /// World x, world y, depth bias, and the kind in bits 0 to 7 with the
-    /// offset's x and y as signed bytes in bits 8 to 15 and 16 to 23.
+    /// offset's x and y as signed bytes in bits 8 to 15 and 16 to 23, and
+    /// the corners no other spot of the group touches in bits 24 to 27
+    /// ([`SpotLayout::open_corners`]).
     place: [i32; 4],
     /// The colour, and the blended weights or the wave's *k*.
     paint: [u32; 2],
@@ -3203,7 +3205,8 @@ impl MapRenderer {
         let filter_mask = filter.group_mask();
         // design: render (#117): the spot groups' instances, built and uploaded only when their
         // spots change; a frame picks the batches that meet its view
-        let spots = self.sync_spots(device, queue, scene, view, filter, filter_mask);
+        let soft = opts.hidpi_spots && scale > 1;
+        let spots = self.sync_spots(device, queue, scene, view, filter, filter_mask, soft);
         let mut spots_drawn = 0;
         let mut push_spots = |gi: usize, g: &SpotGroup, batches: &mut Vec<Batch>| {
             if filter.shows_spots_with_mask(g, filter_mask) {
@@ -3738,7 +3741,9 @@ impl MapRenderer {
 
     /// The scene's spot groups laid out for `view` (design: render
     /// (#117)): the groups it meets laid out if they are not, and the
-    /// instances the spot buffer does not hold yet uploaded.
+    /// instances the spot buffer does not hold yet uploaded. `soft` marks
+    /// the spots' open corners.
+    #[allow(clippy::too_many_arguments)]
     fn sync_spots(
         &mut self,
         device: &wgpu::Device,
@@ -3747,8 +3752,10 @@ impl MapRenderer {
         view: &View,
         filter: &Filter,
         filter_mask: u16,
+        soft: bool,
     ) -> SpotLayout {
         let mut layout = self.spot_layout.take().unwrap_or_default();
+        layout.set_soft(soft);
         layout.sync(scene);
         layout.lay_out_view(scene, view, filter, filter_mask);
         let n = layout.instances.len();
@@ -4153,6 +4160,9 @@ struct SpotLayout {
     covers: Vec<(Option<WorldRect>, Option<WorldRect>)>,
     /// The group's instances in layer order.
     sorted: Vec<SpotInstance>,
+    /// Whether instances carry their open corners
+    /// ([`RenderOptions::hidpi_spots`]).
+    soft: bool,
 }
 
 impl SpotLayout {
@@ -4204,12 +4214,46 @@ impl SpotLayout {
         // design: perf (#552): once the runs given up hold more than half the instances, every
         // group is laid out anew as views meet it
         if self.dropped * 2 > self.instances.len() {
-            self.instances.clear();
-            self.batches.clear();
-            self.uploaded = 0;
-            self.dropped = 0;
-            for e in &mut self.entries {
-                e.laid = None;
+            self.clear();
+        }
+    }
+
+    /// Gives up every run, so that every group is laid out anew.
+    fn clear(&mut self) {
+        self.instances.clear();
+        self.batches.clear();
+        self.uploaded = 0;
+        self.dropped = 0;
+        for e in &mut self.entries {
+            e.laid = None;
+        }
+    }
+
+    /// Whether instances carry their open corners from now on.
+    fn set_soft(&mut self, soft: bool) {
+        if self.soft != soft {
+            self.soft = soft;
+            self.clear();
+        }
+    }
+
+    /// Marks the open corners of the instances from `start` on, the group
+    /// just laid out inside `cover`: bit 24 the top left, 25 the top right,
+    /// 26 the bottom left and 27 the bottom right, set when none of the
+    /// three pixels around that corner is a spot of the group.
+    fn open_corners(&mut self, start: usize, cover: &WorldRect) {
+        let marks = &self.marks;
+        let taken = |x: i32, y: i32| {
+            (cover[0]..cover[2]).contains(&x)
+                && (cover[1]..cover[3]).contains(&y)
+                && marks.get(x, y).is_some()
+        };
+        for inst in &mut self.instances[start..] {
+            let [x, y, ..] = inst.place;
+            for (bit, (dx, dy)) in [(-1, -1), (1, -1), (-1, 1), (1, 1)].into_iter().enumerate() {
+                if !taken(x + dx, y) && !taken(x, y + dy) && !taken(x + dx, y + dy) {
+                    inst.place[3] |= 1 << (24 + bit);
+                }
             }
         }
     }
@@ -4230,6 +4274,7 @@ impl SpotLayout {
                 continue;
             }
             let first = self.batches.len();
+            let start = self.instances.len();
             self.marks.begin(cover, g.spots.len());
             if g.spots
                 .iter()
@@ -4238,6 +4283,9 @@ impl SpotLayout {
                 self.split(&g.spots);
             } else {
                 self.layered(&g.spots);
+            }
+            if self.soft {
+                self.open_corners(start, &cover);
             }
             // design: render (#448): end markers come in groups of their own, drawn with no depth
             // test (S-0519 claim 27)
