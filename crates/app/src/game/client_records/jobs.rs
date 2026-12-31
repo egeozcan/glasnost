@@ -214,7 +214,7 @@ impl Open {
                     layers,
                     Content {
                         rules,
-                        art: package.and_then(|m| m.art.as_deref()),
+                        art: package.map_or(&[], |m| m.art.as_slice()),
                         bind_base_sounds: true,
                     },
                 ))
@@ -237,6 +237,12 @@ impl Open {
                 play_fixes: !core.layers.play_fixes,
             };
             (session, mount) = Box::pin(start(vfs, source()?, other)).await?;
+        }
+        if let Some(p) = package
+            && !p.effects.is_empty()
+            && let Some(live) = &mut session.loaded.live
+        {
+            live.set_mod_effects(p.effects.clone());
         }
         work.check()?;
         if core.journal.setup.skirmish.network {

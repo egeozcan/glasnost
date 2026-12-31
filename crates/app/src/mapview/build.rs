@@ -5742,6 +5742,8 @@ impl<'a> Builder<'a> {
         };
         if let Some(model) = self.assets.modern.models.get(&(m.kind, m.idx)) {
             let heading = m.model_heading();
+            let turret = m.turret;
+            let elevation = m.elevation;
             // spec: S-0504 claim 16 (sinking).
             let shadow = model.shadow && !matches!(m.attitude, Attitude::Sinking { .. });
             let ground = self.shadow_point(m, point, model.ground_anchor);
@@ -5750,7 +5752,7 @@ impl<'a> Builder<'a> {
                 && outside(view, point, radius)
                 && (!shadow || outside(view, ground, radius))
             {
-                if self.p.poses.drawn(model, heading) {
+                if self.p.poses.drawn(model, heading, turret, elevation) {
                     return Vec::new();
                 }
                 // A failed pose can reveal a wider or displaced fallback.
@@ -5763,17 +5765,27 @@ impl<'a> Builder<'a> {
                 }) || self
                     .p
                     .poses
-                    .get_scaled(&mut self.built.scene, model, heading, 1, self.p.pool.now)
+                    .get_articulated_scaled(
+                        &mut self.built.scene,
+                        model,
+                        heading,
+                        turret,
+                        elevation,
+                        1,
+                        self.p.pool.now,
+                    )
                     .is_some()
                 {
                     return Vec::new();
                 }
                 return fallback;
             }
-            if let Some(pose) = self.p.poses.get_scaled(
+            if let Some(pose) = self.p.poses.get_articulated_scaled(
                 &mut self.built.scene,
                 model,
                 heading,
+                turret,
+                elevation,
                 self.p.render_scale,
                 self.p.pool.now,
             ) {
@@ -5966,10 +5978,12 @@ impl<'a> Builder<'a> {
                     && self
                         .p
                         .poses
-                        .get_scaled(
+                        .get_articulated_scaled(
                             &mut self.built.scene,
                             model,
                             m.model_heading(),
+                            m.turret,
+                            m.elevation,
                             1,
                             self.p.pool.now,
                         )
@@ -5982,7 +5996,7 @@ impl<'a> Builder<'a> {
                     &parts,
                     row,
                     self.p.pool.now,
-                    sheet.id,
+                    sheet,
                     in_view,
                 ) {
                     Composite::Draw(part) => {

@@ -9,6 +9,7 @@ pub mod pack;
 use library::Budget;
 pub use library::{ModLibrary, ModSet};
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
@@ -23,12 +24,61 @@ use serde_json::value::RawValue;
 
 use super::{RuleFiles, install::LocalMap};
 use crate::art;
-pub use crate::art::Bundle as PackageArt;
+pub use crate::art::{ArtLayers, Bundle as PackageArt};
 use archive::Files;
 pub use archive::MAX_BYTES;
 
 /// Maximum number of entries allowed in each dependency relation list.
 pub const MAX_RELATIONS: usize = 8;
+
+/// Maximum total declared mod effect entries across all enabled mods.
+pub(super) const MAX_EFFECTS: usize = 32;
+
+/// Trigger hook for a presentation-only mod effect sheet.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum EffectTrigger {
+    /// Default vehicle destruction effect (same slot as legacy `vehicle_destroyed`).
+    VehicleDestroyed,
+    /// Per-unit-type or building-type destruction effect (uppercase type ID).
+    UnitDestroyed(String),
+    /// Named animation / shot animation effect (uppercase anim name).
+    Anim(String),
+}
+
+/// Resolved presentation-only mod effect sheets layered across enabled mods.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModEffects {
+    /// Default vehicle destruction effect (`vehicle_destroyed` or `"on": "destroyed"` without `target`).
+    pub(crate) vehicle_destroyed: Option<art::Sheet>,
+    /// Per-unit-type destruction effects, keyed by uppercase type ID.
+    pub(crate) destroyed_by_type: BTreeMap<String, art::Sheet>,
+    /// Named animation / shot animation effects, keyed by uppercase anim name.
+    pub(crate) anims: BTreeMap<String, art::Sheet>,
+}
+
+impl ModEffects {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.vehicle_destroyed.is_none()
+            && self.destroyed_by_type.is_empty()
+            && self.anims.is_empty()
+    }
+
+    pub(crate) fn assign_ids(&mut self) {
+        let mut next = 0usize;
+        if let Some(sheet) = &mut self.vehicle_destroyed {
+            sheet.set_id(next);
+            next += 1;
+        }
+        for sheet in self.destroyed_by_type.values_mut() {
+            sheet.set_id(next);
+            next += 1;
+        }
+        for sheet in self.anims.values_mut() {
+            sheet.set_id(next);
+            next += 1;
+        }
+    }
+}
 
 /// Base installation targeted by a mod package.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -155,6 +205,8 @@ struct Manifest {
     art: Option<String>,
     #[serde(default, deserialize_with = "present")]
     vehicle_destroyed: Option<Box<RawValue>>,
+    #[serde(default)]
+    effects: Vec<Box<RawValue>>,
 }
 
 impl Manifest {
@@ -229,6 +281,9 @@ impl Manifest {
                 gameplay::MAX_SCRIPTS
             ));
         }
+        if m.effects.len() + usize::from(m.vehicle_destroyed.is_some()) > MAX_EFFECTS {
+            return Err(format!("Use at most {MAX_EFFECTS} mod effects"));
+        }
         if m.rules.is_empty()
             && m.ai.is_none()
             && m.scripts.is_empty()
@@ -236,9 +291,10 @@ impl Manifest {
             && m.maps.is_empty()
             && m.art.is_none()
             && m.vehicle_destroyed.is_none()
+            && m.effects.is_empty()
         {
             return Err(
-                "mod.json: declare rules, ai, scripts, generators, maps, art or vehicle_destroyed"
+                "mod.json: declare rules, ai, scripts, generators, maps, art, vehicle_destroyed or effects"
                     .into(),
             );
         }
@@ -248,6 +304,84 @@ impl Manifest {
 
 fn effect_grid(raw: &RawValue) -> Result<art::EffectGrid, String> {
     object(raw.get().as_bytes()).map_err(|why| format!("mod.json vehicle_destroyed: {why}"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModEffectSpec {
+    on: String,
+    #[serde(default, deserialize_with = "present")]
+    target: Option<String>,
+    file: String,
+    columns: u32,
+    rows: u32,
+    #[serde(default)]
+    offset: [i32; 2],
+    #[serde(default, deserialize_with = "present")]
+    scale: Option<u8>,
+}
+
+fn valid_effect_target(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0] != b' '
+        && bytes[bytes.len() - 1] != b' '
+        && bytes.iter().all(|b| (0x20..=0x7E).contains(b))
+}
+
+fn parse_effect_specs(
+    raw: &[Box<RawValue>],
+    has_vehicle_destroyed: bool,
+) -> Result<Vec<(EffectTrigger, art::EffectGrid)>, String> {
+    let mut parsed = Vec::with_capacity(raw.len());
+    let mut seen = std::collections::BTreeSet::new();
+    if has_vehicle_destroyed {
+        seen.insert(EffectTrigger::VehicleDestroyed);
+    }
+    for (i, value) in raw.iter().enumerate() {
+        let n = i + 1;
+        let spec: ModEffectSpec =
+            object(value.get().as_bytes()).map_err(|why| format!("mod.json effects {n}: {why}"))?;
+        let trigger = match spec.on.as_str() {
+            "destroyed" => match spec.target {
+                None => EffectTrigger::VehicleDestroyed,
+                Some(target) => {
+                    if !valid_effect_target(&target) {
+                        return Err(format!("mod.json effects {n}: invalid effect target"));
+                    }
+                    EffectTrigger::UnitDestroyed(target.to_ascii_uppercase())
+                }
+            },
+            "anim" => {
+                let Some(target) = spec.target else {
+                    return Err(format!(
+                        "mod.json effects {n}: 'anim' effect requires a target"
+                    ));
+                };
+                if !valid_effect_target(&target) {
+                    return Err(format!("mod.json effects {n}: invalid effect target"));
+                }
+                EffectTrigger::Anim(target.to_ascii_uppercase())
+            }
+            _ => {
+                return Err(format!(
+                    "mod.json effects {n}: 'on' must be 'destroyed' or 'anim'"
+                ));
+            }
+        };
+        if !seen.insert(trigger.clone()) {
+            return Err(format!("mod.json effects {n}: duplicate effect trigger"));
+        }
+        let grid = art::EffectGrid::new(
+            spec.file,
+            spec.columns,
+            spec.rows,
+            spec.offset,
+            spec.scale.unwrap_or(1),
+        );
+        parsed.push((trigger, grid));
+    }
+    Ok(parsed)
 }
 
 // Optional fields can be omitted. An explicit null is never valid.
@@ -284,7 +418,7 @@ pub(super) struct Design {
 /// The match loader receives just the shared rules and renderer inputs.
 pub(crate) struct Content<'a> {
     pub rules: &'a RuleFiles,
-    pub art: Option<&'a PackageArt>,
+    pub art: &'a [(String, Arc<PackageArt>)],
     /// A separately opened file need not use the installed menu's rules.
     pub bind_base_sounds: bool,
 }
@@ -306,6 +440,7 @@ pub struct ModPackage {
     pub(super) maps: Vec<Arc<LocalMap>>,
     pub(super) art: Option<Arc<art::Bundle>>,
     pub(super) vehicle_destroyed: Option<art::Sheet>,
+    pub(super) effects: Vec<(EffectTrigger, art::Sheet)>,
 }
 
 impl std::fmt::Debug for ModPackage {
@@ -632,6 +767,24 @@ impl ModPackage {
         &self.metadata
     }
 
+    pub(super) fn effect_sheets(&self) -> impl Iterator<Item = &art::Sheet> {
+        self.vehicle_destroyed
+            .iter()
+            .chain(self.effects.iter().map(|(_, s)| s))
+    }
+
+    /// Total decoded pixels retained across unique effect sheet images in this package.
+    pub(super) fn unique_effect_pixels(&self) -> u64 {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut total = 0u64;
+        for sheet in self.effect_sheets() {
+            if seen.insert(sheet.image_ptr()) {
+                total = total.saturating_add(sheet.image_pixels());
+            }
+        }
+        total
+    }
+
     pub(super) fn contents(&self) -> Contents {
         Contents {
             rules: !self.rules.is_empty(),
@@ -639,7 +792,7 @@ impl ModPackage {
             ai: self.ai.is_some(),
             maps: !self.maps.is_empty(),
             generators: !self.generators.is_empty(),
-            art: self.art.is_some() || self.vehicle_destroyed.is_some(),
+            art: self.art.is_some() || self.vehicle_destroyed.is_some() || !self.effects.is_empty(),
         }
     }
 
@@ -797,26 +950,45 @@ impl ModPackage {
                     .map_err(|why| format!("{name}: {why}"))?,
             ));
         }
+        let mut decoded_effects: BTreeMap<String, (usize, Arc<image::RgbaImage>)> = BTreeMap::new();
+        let mut effect_pixels = prior.effect_pixels;
         let vehicle_destroyed = if let Some(raw) = m.vehicle_destroyed {
             let grid = effect_grid(&raw)?;
+            let key = archive::key(&grid.file)?;
             let data = files.take(&grid.file, ".png")?;
             work.checkpoint(data.len()).await?;
+            let remaining = library::MAX_EFFECT_PIXELS.saturating_sub(effect_pixels);
             let sheet = grid
-                .decode(&data)
+                .decode_within(&data, remaining)
                 .map_err(|why| format!("vehicle_destroyed: {why}"))?;
-            if sheet.scale > 1 {
-                let pixels = sheet.image_pixels();
-                if prior.hd_effect_pixels.saturating_add(pixels) > library::MAX_HD_EFFECT_PIXELS {
-                    return Err(
-                        "vehicle_destroyed: combined HD effect sheets exceed 16M pixel budget"
-                            .into(),
-                    );
-                }
-            }
+            effect_pixels = effect_pixels.saturating_add(sheet.image_pixels());
+            decoded_effects.insert(key, (data.len(), sheet.image().clone()));
             Some(sheet)
         } else {
             None
         };
+        let mut effects = Vec::new();
+        for (i, (trigger, grid)) in parse_effect_specs(&m.effects, vehicle_destroyed.is_some())?
+            .into_iter()
+            .enumerate()
+        {
+            let key = archive::key(&grid.file)?;
+            let sheet = if let Some((byte_len, image)) = decoded_effects.get(&key) {
+                grid.with_decoded(image.clone(), *byte_len)
+                    .map_err(|why| format!("effects {}: {why}", i + 1))?
+            } else {
+                let data = files.take(&grid.file, ".png")?;
+                work.checkpoint(data.len()).await?;
+                let remaining = library::MAX_EFFECT_PIXELS.saturating_sub(effect_pixels);
+                let sheet = grid
+                    .decode_within(&data, remaining)
+                    .map_err(|why| format!("effects {}: {why}", i + 1))?;
+                effect_pixels = effect_pixels.saturating_add(sheet.image_pixels());
+                decoded_effects.insert(key, (data.len(), sheet.image().clone()));
+                sheet
+            };
+            effects.push((trigger, sheet));
+        }
         let art = if let Some(path) = m.art {
             if !path.eq_ignore_ascii_case("glasnost-art/pack.json") {
                 return Err("Set art to glasnost-art/pack.json".into());
@@ -851,6 +1023,7 @@ impl ModPackage {
             maps,
             art,
             vehicle_destroyed,
+            effects,
         })
     }
 }

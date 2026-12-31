@@ -927,7 +927,7 @@ impl Session {
             layers,
             crate::game::mod_package::Content {
                 rules: rule_files,
-                art: None,
+                art: &[],
                 bind_base_sounds: false,
             },
         )
@@ -3203,12 +3203,27 @@ impl Session {
     /// Art can fall back at import, during icon registration or on a live
     /// draw. Keep the menu message independent of the number of frames.
     pub(super) fn art_warning(&self) -> Option<&str> {
-        self.loaded
+        let mut selected: Option<&str> = None;
+        let mut selected_layer: Option<&str> = None;
+        for w in self
+            .loaded
             .map_warnings
             .iter()
             .chain(self.loaded.live.iter().flat_map(|live| &live.notes))
-            .find(|w| w.starts_with(crate::art::DIRECTORY))
-            .map(String::as_str)
+        {
+            if !crate::art::is_warning(w) {
+                continue;
+            }
+            if w.starts_with(crate::art::DIRECTORY) {
+                return Some(w.as_str());
+            }
+            let layer = w.split_once(": ").map(|(prefix, _)| prefix);
+            if selected.is_none() || selected_layer != layer {
+                selected = Some(w.as_str());
+                selected_layer = layer;
+            }
+        }
+        selected
     }
 
     fn world_point(&self, p: Point) -> (i32, i32) {

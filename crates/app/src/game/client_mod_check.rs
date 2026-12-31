@@ -283,7 +283,7 @@ fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, 
     c.setup_press(SetupHit::Start_);
     finish(c);
     let package = c.active_mod().ok_or("Mod lost during start")?;
-    let (lua, art) = (package.ai.is_some(), package.art.is_some());
+    let (lua, art) = (package.ai.is_some(), !package.art.is_empty());
     let scripts = package.scripts.len();
     let session = c.session.as_mut().ok_or_else(|| c.status.clone())?;
     if session.map_id != target.map {

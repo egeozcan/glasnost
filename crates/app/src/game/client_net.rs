@@ -1392,7 +1392,10 @@ impl Client {
             return fail(self, "The room gave this client no human slot.".into());
         };
         let rule_files = self.match_rules();
-        let package_art = self.match_package().and_then(|m| m.art.clone());
+        let package_art = self
+            .match_package()
+            .map(|m| m.art.clone())
+            .unwrap_or_default();
         let vfs = if sharing.active.is_some() {
             // A room load must never take the player's mounted install with it.
             self.room_start = Some(Arc::downgrade(&net.lifetime));

@@ -12,9 +12,10 @@ const MANIFEST_BYTES: u64 = 128 * 1024;
 const FILE_BYTES: u64 = 8 * 1024 * 1024;
 const INPUT_BYTES: u64 = 32 * 1024 * 1024;
 const IMAGE_PIXELS: u64 = 4 * 1024 * 1024;
-const PACK_PIXELS: u64 = 16 * 1024 * 1024;
+pub(super) const PACK_PIXELS: u64 = 16 * 1024 * 1024;
 const HD_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
-const HD_PACK_PIXELS: u64 = 64 * 1024 * 1024;
+pub(super) const HD_PACK_PIXELS: u64 = 64 * 1024 * 1024;
+pub(super) const PACK_TRIANGLES: usize = 131_072;
 const HD_EFFECT_MAX_PIXELS: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -54,6 +55,56 @@ pub(crate) fn resource_name(name: &str) -> bool {
 /// A mod's entire art directory. Even an external model buffer or texture
 /// must be a member of this snapshot.
 pub struct Bundle(BTreeMap<String, Arc<Vec<u8>>>);
+
+/// Ordered mod art bundles to layer from lowest to highest priority.
+#[derive(Clone, Default)]
+pub struct ArtLayers(Arc<[(String, Arc<Bundle>)]>);
+
+impl ArtLayers {
+    /// Create an ordered art layer stack from `(mod_name, bundle)` pairs.
+    pub fn from_layers(layers: Vec<(String, Arc<Bundle>)>) -> Self {
+        Self(layers.into())
+    }
+
+    /// Whether no packaged mod art layers are enabled.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Number of packaged mod art layers.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Ordered `(mod_name, bundle)` slice from lowest to highest priority.
+    pub fn as_slice(&self) -> &[(String, Arc<Bundle>)] {
+        &self.0
+    }
+
+    /// Last (highest-priority) layer, if any.
+    pub fn last(&self) -> Option<&(String, Arc<Bundle>)> {
+        self.0.last()
+    }
+
+    /// Name of the last (highest-priority) mod providing art, if any.
+    pub fn last_provider(&self) -> Option<&str> {
+        self.0.last().map(|(name, _)| name.as_str())
+    }
+
+    /// Comma-separated summary of all mods providing art, if any.
+    pub fn provider_summary(&self) -> Option<String> {
+        if self.0.is_empty() {
+            return None;
+        }
+        Some(
+            self.0
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    }
+}
 
 impl Bundle {
     pub(crate) fn new(
@@ -119,27 +170,59 @@ pub(super) struct Resources<'a> {
 }
 
 impl<'a> Resources<'a> {
-    /// A ZIP may supply one independent effect beside its art pack. It
-    /// stays decoded in the library, including while its row is disabled.
+    /// Per-image decoded pixel allowance for standalone effect sheets.
     /// Legacy (`scale == 1`) keeps the exact 1 Mi-pixel cap; HD effects
     /// (`scale > 1`) receive an explicit portable allowance up to `scale²` Mi-px.
-    pub(super) fn effect_png(bytes: &[u8], scale: u8) -> Result<Arc<RgbaImage>> {
-        let mut reader = Self::empty();
-        let cap = if scale <= 1 {
+    pub(super) fn effect_max_pixels(scale: u8) -> u64 {
+        if scale <= 1 {
             1024 * 1024
         } else {
             (1024 * 1024 * u64::from(scale) * u64::from(scale)).min(HD_EFFECT_MAX_PIXELS)
-        };
-        reader.pixels = cap;
-        reader.max_image_pixels = cap;
+        }
+    }
+
+    /// A ZIP may supply independent effect sheets beside its art pack. They
+    /// stay decoded in the library, including while their row is disabled.
+    pub(super) fn effect_png(bytes: &[u8], scale: u8) -> Result<Arc<RgbaImage>> {
+        Self::effect_png_within(bytes, scale, Self::effect_max_pixels(scale))
+    }
+
+    /// Like [`Self::effect_png`], also enforcing `remaining` from the aggregate
+    /// effect pixel budget before allocating decoded pixels.
+    pub(super) fn effect_png_within(
+        bytes: &[u8],
+        scale: u8,
+        remaining: u64,
+    ) -> Result<Arc<RgbaImage>> {
+        let mut reader = Self::empty();
+        reader.pixels = remaining;
+        reader.max_image_pixels = Self::effect_max_pixels(scale);
         reader.decode(bytes, ImageFormat::Png)
     }
 
-    /// Unlocks portable `version: 2` HD pixel budgets without altering `version: 1`.
-    pub(super) fn enable_v2_budgets(&mut self) {
+    /// Configures this layer's pixel and triangle budgets from a shared pool
+    /// across layered art packs.
+    pub(super) fn with_budgets(mut self, pixels: u64, triangles: usize) -> Self {
+        self.pixels = pixels;
+        self.triangles = triangles;
+        self
+    }
+
+    /// Returns the remaining `(decode_pixels, triangles)` after loading a layer.
+    pub(super) fn remaining_budgets(&self) -> (u64, usize) {
+        (self.pixels, self.triangles)
+    }
+
+    /// Unlocks portable `version: 2` per-image HD pixel limit without altering
+    /// `version: 1`, and upgrades the shared decode pixel pool at most once
+    /// across all layered art packs.
+    pub(super) fn enable_v2_budgets(&mut self, upgraded: &mut bool) {
         if self.max_image_pixels < HD_IMAGE_PIXELS {
             self.max_image_pixels = HD_IMAGE_PIXELS;
+        }
+        if !*upgraded {
             self.pixels = self.pixels.saturating_add(HD_PACK_PIXELS - PACK_PIXELS);
+            *upgraded = true;
         }
     }
 
@@ -212,7 +295,7 @@ impl<'a> Resources<'a> {
             remaining: INPUT_BYTES,
             pixels: PACK_PIXELS,
             max_image_pixels: IMAGE_PIXELS,
-            triangles: 131_072,
+            triangles: PACK_TRIANGLES,
         }
     }
 

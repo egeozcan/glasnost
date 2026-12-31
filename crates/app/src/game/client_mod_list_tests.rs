@@ -82,7 +82,7 @@ fn comic_boom_is_opt_in_and_remains_available_after_removal() {
     }
     let active = c.active_mod().unwrap();
     assert_eq!(active.name(), "Comic Boom");
-    assert!(active.vehicle_destroyed.is_some() && active.scripts.is_empty());
+    assert!(active.effects.vehicle_destroyed.is_some() && active.scripts.is_empty());
     open_manager(&mut c);
     click(&mut c, Action::Toggle(0));
     apply(&mut c);
@@ -90,7 +90,7 @@ fn comic_boom_is_opt_in_and_remains_available_after_removal() {
     open_manager(&mut c);
     click(&mut c, Action::Toggle(0));
     apply(&mut c);
-    assert!(c.active_mod().unwrap().vehicle_destroyed.is_some());
+    assert!(c.active_mod().unwrap().effects.vehicle_destroyed.is_some());
     remove_mod(&mut c);
     finish(&mut c);
     assert!(c.library.entries.is_empty() && c.active_mod().is_none());

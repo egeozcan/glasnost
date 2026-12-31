@@ -47,7 +47,7 @@ use super::install::{self, Install};
 use super::link::{BrowserConnect, Connect, DEFAULT_RELAY, platform_connect};
 #[cfg(test)]
 use super::mod_package::ModPackage;
-use super::mod_package::{self, ModLibrary, ModSet, PackageArt};
+use super::mod_package::{self, ArtLayers, ModLibrary, ModSet};
 use super::paint::Painter;
 use super::play::Button;
 use super::report::{SaveReport, platform_save};
@@ -101,7 +101,7 @@ pub enum Job {
         /// The same local files used to prepare the menu.
         rule_files: super::RuleFiles,
         /// Optional local renderer inputs, separate from gameplay lookup.
-        package_art: Option<Arc<PackageArt>>,
+        package_art: ArtLayers,
         /// The map file.
         file: MapSource,
         /// The setup screen's choices.
@@ -226,7 +226,7 @@ pub async fn run_job(job: Job) -> Done {
                 lobby.layers,
                 mod_package::Content {
                     rules: &rule_files,
-                    art: package_art.as_deref(),
+                    art: package_art.as_slice(),
                     bind_base_sounds: false,
                 },
             ))
@@ -1465,16 +1465,14 @@ impl Client {
         self.captions.clear();
         // A fresh atlas per game: the icons of the last one go.
         self.painter = Painter::with_side(self.atlas_side);
-        s.art_mod = self
+        s.art_mod = self.match_package().and_then(ModSet::art_provider_summary);
+        if let Some(effects) = self
             .match_package()
-            .and_then(ModSet::art_provider)
-            .map(str::to_owned);
-        if let Some(sheet) = self
-            .match_package()
-            .and_then(|m| m.vehicle_destroyed.as_ref())
+            .map(|m| &m.effects)
+            .filter(|e| !e.is_empty())
             && let Some(live) = &mut s.loaded.live
         {
-            live.set_vehicle_effect(sheet.clone());
+            live.set_mod_effects(effects.clone());
         }
         s.register_art(&mut self.painter);
         // spec: S-0202 claim 8 (the unsynchronised stream takes the game's seed)
@@ -1659,7 +1657,7 @@ impl Client {
         self.job = Some(Job::Start {
             vfs,
             rule_files: self.rule_files.clone(),
-            package_art: self.active_mod().and_then(|m| m.art.clone()),
+            package_art: self.active_mod().map(|m| m.art.clone()).unwrap_or_default(),
             file,
             lobby,
             offered: install.setup.countries.clone(),
@@ -2715,7 +2713,11 @@ impl Client {
             && let Some(name) = &s.art_mod
             && let Some(warning) = s.art_warning()
         {
-            self.status = mod_package::diagnostic(&format!("{name}: {warning}"));
+            self.status = mod_package::diagnostic(&if warning.starts_with(crate::art::DIRECTORY) {
+                format!("{name}: {warning}")
+            } else {
+                warning.to_owned()
+            });
         }
         self.captions.clear();
     }

@@ -90,7 +90,7 @@ fn install(
     let mut warnings = Vec::new();
     assets.modern = block_on(crate::art::load(
         &vfs,
-        None,
+        &[],
         import,
         assets,
         Some(&rules),
@@ -352,9 +352,10 @@ fn package_models_sheets_and_icons_use_only_the_packaged_resources() {
     let mut r = glasnost_rules::schema::Ruleset::default();
     r.registries.insert("vehicles".into(), vec!["CARX".into()]);
     let mut warnings = Vec::new();
+    let layers = [("Pack".to_owned(), Arc::new(bundle))];
     let pack = block_on(crate::art::load(
         &vfs,
-        Some(&bundle),
+        &layers,
         &import,
         &assets,
         Some(&SimRules::new(&r, "test")),
@@ -987,5 +988,1029 @@ fn oversized_turret_composition_falls_back_to_the_complete_original() {
             assert_eq!(scene.images[image as usize].width(), 8);
             assert_eq!(scene.images[image as usize].get(0, 0), Some(7));
         },
+    );
+}
+
+#[test]
+fn layered_art_packs_merge_per_target_clear_stale_hd_icons_and_isolate_namespaces() {
+    let (import, catalogue, mut assets) =
+        context_with(&format!("{RULES}\n[AircraftTypes]\n1=JETX\n"));
+    let mut r = glasnost_rules::schema::Ruleset::default();
+    for (group, name) in [
+        ("buildings", "HUTX"),
+        ("vehicles", "CARX"),
+        ("aircraft", "JETX"),
+        ("infantry", "MANX"),
+    ] {
+        r.registries.insert(group.into(), vec![name.into()]);
+    }
+    let rules = SimRules::new(&r, "test");
+
+    let solid_png = |w, h, rgba: [u8; 4]| {
+        let mut out = Cursor::new(Vec::new());
+        RgbaImage::from_pixel(w, h, image::Rgba(rgba))
+            .write_to(&mut out, ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    };
+    let obj_red = b"v -1 0 -1\nv 1 0 -1\nv 0 1 1\nf 1 2 3\n";
+    let obj_tall = b"v -1 0 -2\nv 1 0 -2\nv 0 2 2\nf 1 2 3\n";
+
+    // Layer A (v2): provides HD icon for HUTX, 1x icon for CARX, sprite MANX.SHP,
+    // model CARX, and a shared-name file `shared.png` (red).
+    let manifest_a = json!({"version": 2, "entries": [
+        {"icon": "HUTX", "file": "shared.png", "scale": 2},
+        {"icon": "CARX", "file": "shared.png"},
+        {"sprite": "MANX.SHP", "file": "sheet.png", "columns": 1, "rows": 1},
+        {"model": "CARX", "file": "hull.obj", "size": 24}
+    ]});
+    let bundle_a = Arc::new(
+        crate::art::Bundle::new(
+            [
+                ("pack.json".into(), manifest_a.to_string().into_bytes()),
+                ("shared.png".into(), solid_png(8, 8, [255, 0, 0, 255])),
+                ("sheet.png".into(), solid_png(4, 4, [200, 10, 10, 255])),
+                ("hull.obj".into(), obj_red.to_vec()),
+                ("only_in_a.png".into(), solid_png(4, 4, [1, 2, 3, 255])),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+
+    // Layer B (v1): overrides HUTX icon with 1x (must clear stale HD icon from A!),
+    // adds JETX model, overrides TREEX.SHP sprite (coexisting with MANX.SHP from A),
+    // uses the same filename `shared.png` (green) and `hull.obj` (different geometry)
+    // to prove per-ZIP isolation, plus one invalid entry referencing `only_in_a.png`
+    // which must fail with Layer B's mod-name prefix.
+    let manifest_b = json!({"version": 1, "entries": [
+        {"icon": "HUTX", "file": "shared.png"},
+        {"sprite": "TREEX.SHP", "file": "sheet.png", "columns": 1, "rows": 1},
+        {"model": "JETX", "file": "hull.obj", "size": 32},
+        {"icon": "MANX", "file": "shared.png"}
+    ]});
+    let bundle_b = Arc::new(
+        crate::art::Bundle::new(
+            [
+                ("pack.json".into(), manifest_b.to_string().into_bytes()),
+                ("shared.png".into(), solid_png(4, 4, [0, 255, 0, 255])),
+                ("sheet.png".into(), solid_png(4, 4, [10, 200, 10, 255])),
+                ("hull.obj".into(), obj_tall.to_vec()),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+
+    // Also test cross-layer warning prefix with a third layer referencing a bad target.
+    let manifest_c = json!({"version": 1, "entries": [
+        {"model": "NO_SUCH_UNIT", "file": "hull.obj"}
+    ]});
+    let bundle_c = Arc::new(
+        crate::art::Bundle::new(
+            [
+                ("pack.json".into(), manifest_c.to_string().into_bytes()),
+                ("hull.obj".into(), obj_red.to_vec()),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+
+    let vfs = Vfs::default();
+    let layers = [
+        ("LayerA".to_owned(), bundle_a),
+        ("LayerB".to_owned(), bundle_b),
+        ("LayerC".to_owned(), bundle_c),
+    ];
+    let mut warnings = Vec::new();
+    let pack = block_on(crate::art::load(
+        &vfs,
+        &layers,
+        &import,
+        &assets,
+        Some(&rules),
+        &mut warnings,
+    ));
+
+    // Warning from LayerC is prefixed with its mod name.
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("LayerC: glasnost-art entry 1"),
+        "{warnings:?}"
+    );
+
+    // Distinct targets coexist across layers.
+    let hut_ty = glasnost_sim::econ::TypeRef {
+        kind: SimKind::Building,
+        index: 0,
+    };
+    let car_ty = glasnost_sim::econ::TypeRef {
+        kind: SimKind::Vehicle,
+        index: 0,
+    };
+    let man_ty = glasnost_sim::econ::TypeRef {
+        kind: SimKind::Infantry,
+        index: 0,
+    };
+    assert_eq!(pack.icons.len(), 3);
+    // CARX icon comes from Layer A (red); HUTX & MANX icons come from Layer B (green).
+    assert_eq!(pack.icons[&car_ty].get_pixel(0, 0).0, [255, 0, 0, 255]);
+    assert_eq!(pack.icons[&hut_ty].get_pixel(0, 0).0, [0, 255, 0, 255]);
+    assert_eq!(pack.icons[&man_ty].get_pixel(0, 0).0, [0, 255, 0, 255]);
+    // Layer B's 1x icon for HUTX cleared Layer A's stale HD cameo!
+    assert!(
+        !pack.hd_icons.contains_key(&hut_ty),
+        "1x override must clear earlier layer's HD icon"
+    );
+
+    // Distinct sprites from both layers coexist and have unique Sheet IDs (no Frames collision!).
+    let manx_sheet = &pack.sprites[b"MANX.SHP".as_slice()];
+    let treex_sheet = &pack.sprites[b"TREEX.SHP".as_slice()];
+    assert_ne!(manx_sheet.id, treex_sheet.id);
+    let mut frames = crate::art::Frames::default();
+    let mut scene = Scene::default();
+    let manx_img = frames.get(&mut scene, manx_sheet, 0);
+    let treex_img = frames.get(&mut scene, treex_sheet, 0);
+    assert_ne!(manx_img, treex_img);
+    assert_eq!(pixels(&scene, manx_img)[0], [200, 10, 10, 255]);
+    assert_eq!(pixels(&scene, treex_img)[0], [10, 200, 10, 255]);
+
+    // Distinct models from both layers coexist with unique Model IDs (no Poses collision!).
+    let car_model = &pack.models[&(Kind::Vehicles, 0)];
+    let jet_model = &pack.models[&(Kind::Aircraft, 0)];
+    assert_eq!(car_model.size, 24);
+    assert_eq!(jet_model.size, 32);
+    let mut poses = crate::art::Poses::default();
+    let car_pose = poses.get(&mut scene, car_model, 0).unwrap();
+    let jet_pose = poses.get(&mut scene, jet_model, 0).unwrap();
+    assert_ne!(car_pose.body.0, jet_pose.body.0);
+
+    // Verify rendering with the merged pack works cleanly on the map.
+    assets.modern = pack;
+    let doc = Document::parse(&scene_map_text(), Quirks::default(), &mut Vec::new());
+    let map = decode(
+        &doc,
+        &DecodeContext {
+            catalogue: Some(&catalogue),
+            ..Default::default()
+        },
+    )
+    .map;
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &PaletteState::at_program_start(None, None, PaletteQuirks::default()),
+        assets: &assets,
+        options: &Options::default(),
+        rules: Some(&rules),
+        cells: None,
+    };
+    let (built, mut painter) = build_parts(&inputs, true);
+    let mut live_scene = built.scene;
+    let (entries, _) = painter.mobiles(&inputs, &mut live_scene, &[unit(Kind::Vehicles)]);
+    assert!(!entries[0].items.is_empty());
+}
+
+#[test]
+fn articulated_model_loads_turret_and_barrel_and_updates_pixels_with_aim() {
+    let body_obj = b"v -1 0 -1\nv 1 0 -1\nv 0 0.5 1.2\nf 1 2 3\n";
+    let turret_obj = b"v -0.4 0 -0.2\nv 0.4 0 -0.2\nv 0 0.4 0.8\nf 1 2 3\n";
+    let barrel_obj = b"v -0.1 0 0\nv 0.1 0 0\nv 0 0.15 1.4\nf 1 2 3\n";
+    on_map(
+        RULES,
+        json!([{
+            "model": "CARX",
+            "file": "body.obj",
+            "turret_file": "turret.obj",
+            "barrel_file": "barrel.obj",
+            "turret_offset": [0.0, 0.5, 0.0],
+            "barrel_offset": [0.0, 0.2, 0.4],
+            "size": 36
+        }]),
+        &[
+            ("body.obj", body_obj),
+            ("turret.obj", turret_obj),
+            ("barrel.obj", barrel_obj),
+        ],
+        |inputs| {
+            let (built, mut painter) = build_parts(inputs, true);
+            let mut scene = built.scene;
+            let mut draw = |turret, elevation| {
+                let mut m = unit(Kind::Vehicles);
+                m.turret = turret;
+                m.elevation = elevation;
+                let items = painter.mobiles(inputs, &mut scene, &[m]).0.remove(0).items;
+                let body_item = items.iter().find(|i| i.group == Group::Vehicles).unwrap();
+                (
+                    body_item.image,
+                    scene.images[body_item.image as usize].width(),
+                    scene.images[body_item.image as usize].height(),
+                    pixels(&scene, body_item.image),
+                )
+            };
+            let a = draw(0, 16384);
+            let b = draw(16384, 16384);
+            let c = draw(16384, 4096);
+            assert_ne!(a.3, b.3, "turret heading must alter rendered pixels");
+            assert_ne!(b.3, c.3, "barrel elevation must alter rendered pixels");
+        },
+    );
+}
+
+#[test]
+fn layered_art_packs_share_decoded_pixel_and_triangle_budgets() {
+    let mut types = String::from("[VehicleTypes]\n");
+    for i in 1..=5 {
+        types.push_str(&format!("{i}=UNIT{i}\n"));
+    }
+    let (import, _, assets) = context_with(&types);
+
+    // Helper: build a valid GLB with `tri_count` triangles reusing 3 vertices.
+    let glb_with_triangles = |tri_count: usize, tex_uri: Option<&str>| -> Vec<u8> {
+        let mut data = Vec::new();
+        for p in [[-1.0f32, 0.0, -1.0], [1.0, 0.0, -1.0], [0.0, 1.0, 1.0]] {
+            for c in p {
+                data.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let pos_len = data.len();
+        let uv_offset = data.len();
+        for uv in [[0.0f32, 0.0], [1.0, 0.0], [0.5, 1.0]] {
+            for c in uv {
+                data.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let uv_len = data.len() - uv_offset;
+        let idx_offset = data.len();
+        for _ in 0..tri_count {
+            for idx in [0u32, 1, 2] {
+                data.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+        let idx_len = data.len() - idx_offset;
+        let mut doc = json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": data.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": pos_len},
+                {"buffer": 0, "byteOffset": uv_offset, "byteLength": uv_len},
+                {"buffer": 0, "byteOffset": idx_offset, "byteLength": idx_len}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"},
+                {"bufferView": 2, "componentType": 5125, "count": tri_count * 3, "type": "SCALAR"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2}]}],
+            "nodes": [{"mesh": 0}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0
+        });
+        if let Some(uri) = tex_uri {
+            doc["images"] = json!([{"uri": uri}]);
+            doc["textures"] = json!([{"source": 0}]);
+            doc["materials"] = json!([{
+                "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}
+            }]);
+            doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+        }
+        crate::art::tests::glb(doc, data)
+    };
+
+    // 1. Shared triangle cap (131_072) across two layered art packs:
+    // LayerA consumes all 4 * 32_768 = 131_072 triangles; LayerB's 1-triangle model must fail.
+    let big_glb = glb_with_triangles(32_768, None);
+    let manifest_tri_a = json!({"version": 1, "entries": [
+        {"model": "UNIT1", "file": "m1.glb", "size": 16},
+        {"model": "UNIT2", "file": "m2.glb", "size": 16},
+        {"model": "UNIT3", "file": "m3.glb", "size": 16},
+        {"model": "UNIT4", "file": "m4.glb", "size": 16}
+    ]});
+    let bundle_tri_a = Arc::new(
+        crate::art::Bundle::new(
+            [
+                ("pack.json".into(), manifest_tri_a.to_string().into_bytes()),
+                ("m1.glb".into(), big_glb.clone()),
+                ("m2.glb".into(), big_glb.clone()),
+                ("m3.glb".into(), big_glb.clone()),
+                ("m4.glb".into(), big_glb),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    let manifest_tri_b = json!({"version": 1, "entries": [
+        {"model": "UNIT5", "file": "one.obj", "size": 16}
+    ]});
+    let bundle_tri_b = Arc::new(
+        crate::art::Bundle::new(
+            [
+                ("pack.json".into(), manifest_tri_b.to_string().into_bytes()),
+                ("one.obj".into(), WEDGE.to_vec()),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    let mut warnings = Vec::new();
+    let pack = block_on(crate::art::load(
+        &Vfs::default(),
+        &[
+            ("TriA".to_owned(), bundle_tri_a),
+            ("TriB".to_owned(), bundle_tri_b),
+        ],
+        &import,
+        &assets,
+        None,
+        &mut warnings,
+    ));
+    assert_eq!(pack.models.len(), 4, "warnings: {warnings:?}");
+    assert!(!pack.models.contains_key(&(Kind::Vehicles, 4)));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("TriB:") && warnings[0].contains("triangle limit"),
+        "{warnings:?}"
+    );
+
+    // 2. Shared v1 decoded pixel cap (16M) across two layered art packs:
+    // LayerA decodes 4 * (2048x2048 = 4M) = 16M pixels; LayerB's 2x2 texture must fail.
+    let tex_4m = crate::art::tests::png(2048, 2048, [120, 140, 160, 255]);
+    let tex_tiny = crate::art::tests::png(2, 2, [200, 100, 50, 255]);
+    let manifest_px1_a = json!({"version": 1, "entries": [
+        {"model": "UNIT1", "file": "m1.glb", "size": 16},
+        {"model": "UNIT2", "file": "m2.glb", "size": 16},
+        {"model": "UNIT3", "file": "m3.glb", "size": 16},
+        {"model": "UNIT4", "file": "m4.glb", "size": 16}
+    ]});
+    let bundle_px1_a = Arc::new(
+        crate::art::Bundle::new(
+            [
+                ("pack.json".into(), manifest_px1_a.to_string().into_bytes()),
+                ("m1.glb".into(), glb_with_triangles(1, Some("t1.png"))),
+                ("m2.glb".into(), glb_with_triangles(1, Some("t2.png"))),
+                ("m3.glb".into(), glb_with_triangles(1, Some("t3.png"))),
+                ("m4.glb".into(), glb_with_triangles(1, Some("t4.png"))),
+                ("t1.png".into(), tex_4m.clone()),
+                ("t2.png".into(), tex_4m.clone()),
+                ("t3.png".into(), tex_4m.clone()),
+                ("t4.png".into(), tex_4m),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    let manifest_px1_b = json!({"version": 1, "entries": [
+        {"model": "UNIT5", "file": "m5.glb", "size": 16}
+    ]});
+    let bundle_px1_b = Arc::new(
+        crate::art::Bundle::new(
+            [
+                ("pack.json".into(), manifest_px1_b.to_string().into_bytes()),
+                ("m5.glb".into(), glb_with_triangles(1, Some("t5.png"))),
+                ("t5.png".into(), tex_tiny.clone()),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    warnings.clear();
+    let pack = block_on(crate::art::load(
+        &Vfs::default(),
+        &[
+            ("PxA".to_owned(), bundle_px1_a),
+            ("PxB".to_owned(), bundle_px1_b),
+        ],
+        &import,
+        &assets,
+        None,
+        &mut warnings,
+    ));
+    assert_eq!(pack.models.len(), 4, "warnings: {warnings:?}");
+    assert!(!pack.models.contains_key(&(Kind::Vehicles, 4)));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("PxB:") && warnings[0].contains("pack pixel limit"),
+        "{warnings:?}"
+    );
+
+    // 3. Shared v2 decoded pixel cap (64M, upgraded at most once across v2 layers):
+    // LayerA (v2) decodes 4 * (4096x4096 = 16M) = 64M pixels; LayerB (v2) must NOT get another +48M.
+    let tex_16m = crate::art::tests::png(4096, 4096, [80, 90, 100, 255]);
+    let manifest_px2_a = json!({"version": 2, "entries": [
+        {"model": "UNIT1", "file": "m1.glb", "size": 16},
+        {"model": "UNIT2", "file": "m2.glb", "size": 16},
+        {"model": "UNIT3", "file": "m3.glb", "size": 16},
+        {"model": "UNIT4", "file": "m4.glb", "size": 16}
+    ]});
+    let bundle_px2_a = Arc::new(
+        crate::art::Bundle::new(
+            [
+                ("pack.json".into(), manifest_px2_a.to_string().into_bytes()),
+                ("m1.glb".into(), glb_with_triangles(1, Some("t1.png"))),
+                ("m2.glb".into(), glb_with_triangles(1, Some("t2.png"))),
+                ("m3.glb".into(), glb_with_triangles(1, Some("t3.png"))),
+                ("m4.glb".into(), glb_with_triangles(1, Some("t4.png"))),
+                ("t1.png".into(), tex_16m.clone()),
+                ("t2.png".into(), tex_16m.clone()),
+                ("t3.png".into(), tex_16m.clone()),
+                ("t4.png".into(), tex_16m),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    let manifest_px2_b = json!({"version": 2, "entries": [
+        {"model": "UNIT5", "file": "m5.glb", "size": 16}
+    ]});
+    let bundle_px2_b = Arc::new(
+        crate::art::Bundle::new(
+            [
+                ("pack.json".into(), manifest_px2_b.to_string().into_bytes()),
+                ("m5.glb".into(), glb_with_triangles(1, Some("t5.png"))),
+                ("t5.png".into(), tex_tiny),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    warnings.clear();
+    let pack = block_on(crate::art::load(
+        &Vfs::default(),
+        &[
+            ("V2A".to_owned(), bundle_px2_a),
+            ("V2B".to_owned(), bundle_px2_b),
+        ],
+        &import,
+        &assets,
+        None,
+        &mut warnings,
+    ));
+    assert_eq!(pack.models.len(), 4, "warnings: {warnings:?}");
+    assert!(!pack.models.contains_key(&(Kind::Vehicles, 4)));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("V2B:") && warnings[0].contains("pack pixel limit"),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn offscreen_articulated_model_probes_articulated_pose_before_sprite_turret_fallback() {
+    let body_obj = b"v -1 0 -1\nv 1 0 -1\nv 0 0.5 1.2\nf 1 2 3\n";
+    let turret_obj = b"v -0.4 0 -0.2\nv 0.4 0 -0.2\nv 0 0.4 0.8\nf 1 2 3\n";
+    let barrel_obj = b"v -0.1 0 0\nv 0.1 0 0\nv 0 0.15 1.4\nf 1 2 3\n";
+    on_map(
+        &format!("{RULES}\n[CARX]\nTurret=yes\n"),
+        json!([
+            {
+                "model": "CARX",
+                "file": "body.obj",
+                "turret_file": "turret.obj",
+                "barrel_file": "barrel.obj",
+                "size": 8
+            },
+            {"sprite": "carx.shp", "file": "paint.png", "first": 6, "offset": [40, 0]}
+        ]),
+        &[
+            ("body.obj", body_obj),
+            ("turret.obj", turret_obj),
+            ("barrel.obj", barrel_obj),
+        ],
+        |inputs| {
+            let (built, mut painter) = build_parts(inputs, true);
+            let mut scene = built.scene;
+            let mut m = unit(Kind::Vehicles);
+            m.turret = 16384;
+            m.elevation = 4096;
+            let (x, y, z) = m.pos;
+            let (x, y) = project_lifted(x, y, z);
+            let (x, y) = (i64::from(x), i64::from(y));
+            // Viewport covers only the displaced sprite fallback, not the model.
+            painter.object_view = Some([x + 39, y - 1, x + 41, y + 1]);
+            let (entries, _) = painter.mobiles(inputs, &mut scene, &[m.clone()]);
+            assert!(entries[0].items.is_empty());
+            let images_after_probe = scene.images.len();
+            // No wide mixed sprite composite was allocated.
+            assert!(
+                scene
+                    .images
+                    .iter()
+                    .enumerate()
+                    .all(|(id, img)| !scene.is_rgba(id as u32) || img.width() <= 40)
+            );
+            // Moving the unit on-screen reuses the exact articulated pose already probed
+            // for (heading, turret=16384, elevation=4096) without rasterizing a new image.
+            painter.object_view = Some([x - 100, y - 100, x + 100, y + 100]);
+            let (visible, _) = painter.mobiles(inputs, &mut scene, &[m]);
+            assert!(!visible[0].items.is_empty());
+            assert_eq!(scene.images.len(), images_after_probe);
+        },
+    );
+}
+
+#[test]
+fn layered_runtime_model_fallback_warning_uses_layer_name_and_local_entry_number() {
+    let (import, catalogue, mut assets) =
+        context_with(&format!("{RULES}\n[AircraftTypes]\n1=JETX\n"));
+    let invisible = b"mtllib zero.mtl\nusemtl glass\nv 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n";
+    let bundle_a = Arc::new(
+        crate::art::Bundle::new(
+            [
+                (
+                    "pack.json".into(),
+                    json!({"version": 1, "entries": [
+                        {"model": "CARX", "file": "wedge.obj"},
+                        {"model": "JETX", "file": "wedge.obj"}
+                    ]})
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("wedge.obj".into(), WEDGE.to_vec()),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    let bundle_b = Arc::new(
+        crate::art::Bundle::new(
+            [
+                (
+                    "pack.json".into(),
+                    json!({"version": 1, "entries": [
+                        {"model": "CARX", "file": "zero.obj"}
+                    ]})
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("zero.obj".into(), invisible.to_vec()),
+                ("zero.mtl".into(), b"newmtl glass\nd 0\n".to_vec()),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    let mut warnings = Vec::new();
+    assets.modern = block_on(crate::art::load(
+        &Vfs::default(),
+        &[
+            ("LayerA".to_owned(), bundle_a),
+            ("LayerB".to_owned(), bundle_b),
+        ],
+        &import,
+        &assets,
+        None,
+        &mut warnings,
+    ));
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let doc = Document::parse(&scene_map_text(), Quirks::default(), &mut Vec::new());
+    let map = decode(
+        &doc,
+        &DecodeContext {
+            catalogue: Some(&catalogue),
+            ..Default::default()
+        },
+    )
+    .map;
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &PaletteState::at_program_start(None, None, PaletteQuirks::default()),
+        assets: &assets,
+        options: &Options::default(),
+        rules: None,
+        cells: None,
+    };
+    let (built, mut painter) = build_parts(&inputs, true);
+    let mut scene = built.scene;
+    let (_, notes) = painter.mobiles(&inputs, &mut scene, &[unit(Kind::Vehicles)]);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let note = notes.iter().next().unwrap();
+    assert!(
+        note.starts_with("LayerB: glasnost-art entry 1 could not draw facing"),
+        "{notes:?}"
+    );
+    assert!(crate::art::is_warning(note));
+}
+
+#[test]
+fn layered_runtime_composite_fallback_warning_uses_layer_name_and_local_entry_number() {
+    let (import, catalogue, mut assets) = context_with(&format!(
+        "{RULES}\n[CARX]\nTurret=yes\n[AircraftTypes]\n1=JETX\n"
+    ));
+    let bundle_a = Arc::new(
+        crate::art::Bundle::new(
+            [
+                (
+                    "pack.json".into(),
+                    json!({"version": 1, "entries": [
+                        {"sprite": "MANX.SHP", "file": "paint.png"},
+                        {"sprite": "TREEX.SHP", "file": "paint.png"}
+                    ]})
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("paint.png".into(), picture(ImageFormat::Png)),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    let bundle_b = Arc::new(
+        crate::art::Bundle::new(
+            [
+                (
+                    "pack.json".into(),
+                    json!({"version": 1, "entries": [
+                        {"sprite": "CARX.SHP", "file": "paint.png", "first": 6, "offset": [512, 0]}
+                    ]})
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("paint.png".into(), picture(ImageFormat::Png)),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    let mut warnings = Vec::new();
+    assets.modern = block_on(crate::art::load(
+        &Vfs::default(),
+        &[
+            ("LayerA".to_owned(), bundle_a),
+            ("LayerB".to_owned(), bundle_b),
+        ],
+        &import,
+        &assets,
+        None,
+        &mut warnings,
+    ));
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let doc = Document::parse(&scene_map_text(), Quirks::default(), &mut Vec::new());
+    let map = decode(
+        &doc,
+        &DecodeContext {
+            catalogue: Some(&catalogue),
+            ..Default::default()
+        },
+    )
+    .map;
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &PaletteState::at_program_start(None, None, PaletteQuirks::default()),
+        assets: &assets,
+        options: &Options::default(),
+        rules: None,
+        cells: None,
+    };
+    let (built, mut painter) = build_parts(&inputs, true);
+    let mut scene = built.scene;
+    let (_, notes) = painter.mobiles(&inputs, &mut scene, &[unit(Kind::Vehicles)]);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let note = notes.iter().next().unwrap();
+    assert!(
+        note.starts_with("LayerB: glasnost-art entry 1 could not combine turret sprites"),
+        "{notes:?}"
+    );
+    assert!(crate::art::is_warning(note));
+}
+
+#[test]
+fn layered_v1_after_v2_enforces_v1_caps_while_v1_then_v2_upgrades_cleanly() {
+    let mut types = String::from("[VehicleTypes]\n");
+    for i in 1..=8 {
+        types.push_str(&format!("{i}=UNIT{i}\n"));
+    }
+    let (mut import, _, mut assets) = context_with(&types);
+    let shp16 = super::tests::shp((10, 10), 16, (2, 2), (4, 4));
+    for i in 1..=9 {
+        let name = format!("SPR{i}.SHP");
+        import.arts.insert(
+            (Kind::TerrainObjects, 100 + i),
+            super::tests::art_of(&format!("SPR{i}"), &name),
+        );
+        assets.insert(name.as_bytes(), shp16.clone());
+    }
+
+    let glb_with_tex = |tex_uri: &str| -> Vec<u8> {
+        let mut data = Vec::new();
+        for p in [[-1.0f32, 0.0, -1.0], [1.0, 0.0, -1.0], [0.0, 1.0, 1.0]] {
+            for c in p {
+                data.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let pos_len = data.len();
+        let uv_offset = data.len();
+        for uv in [[0.0f32, 0.0], [1.0, 0.0], [0.5, 1.0]] {
+            for c in uv {
+                data.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let uv_len = data.len() - uv_offset;
+        let idx_offset = data.len();
+        for idx in [0u32, 1, 2] {
+            data.extend_from_slice(&idx.to_le_bytes());
+        }
+        let idx_len = data.len() - idx_offset;
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": data.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": pos_len},
+                {"buffer": 0, "byteOffset": uv_offset, "byteLength": uv_len},
+                {"buffer": 0, "byteOffset": idx_offset, "byteLength": idx_len}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"},
+                {"bufferView": 2, "componentType": 5125, "count": 3, "type": "SCALAR"}
+            ],
+            "images": [{"uri": tex_uri}],
+            "textures": [{"source": 0}],
+            "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0}]}],
+            "nodes": [{"mesh": 0}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0
+        });
+        crate::art::tests::glb(doc, data)
+    };
+
+    let tex_tiny = crate::art::tests::png(2, 2, [200, 100, 50, 255]);
+    let tex_4m = crate::art::tests::png(2048, 2048, [120, 140, 160, 255]);
+    let tex_16m = crate::art::tests::png(4096, 4096, [80, 90, 100, 255]);
+
+    // 1. [v2, v1] decode cap: v2 spends 4 px (upgrades shared total to 64M - 4),
+    // but the following v1 layer is still capped at 16M decode pixels (4 * 4M succeeds, +4px fails).
+    let v2_small_decode = Arc::new(
+        crate::art::Bundle::new(
+            [
+                (
+                    "pack.json".into(),
+                    json!({"version": 2, "entries": [
+                        {"model": "UNIT1", "file": "m1.glb", "size": 16}
+                    ]})
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("m1.glb".into(), glb_with_tex("tiny.png")),
+                ("tiny.png".into(), tex_tiny.clone()),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    let v1_decode_16m_plus = Arc::new(
+        crate::art::Bundle::new(
+            [
+                (
+                    "pack.json".into(),
+                    json!({"version": 1, "entries": [
+                        {"model": "UNIT2", "file": "m2.glb", "size": 16},
+                        {"model": "UNIT3", "file": "m3.glb", "size": 16},
+                        {"model": "UNIT4", "file": "m4.glb", "size": 16},
+                        {"model": "UNIT5", "file": "m5.glb", "size": 16},
+                        {"model": "UNIT6", "file": "m6.glb", "size": 16}
+                    ]})
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("m2.glb".into(), glb_with_tex("t2.png")),
+                ("m3.glb".into(), glb_with_tex("t3.png")),
+                ("m4.glb".into(), glb_with_tex("t4.png")),
+                ("m5.glb".into(), glb_with_tex("t5.png")),
+                ("m6.glb".into(), glb_with_tex("t6.png")),
+                ("t2.png".into(), tex_4m.clone()),
+                ("t3.png".into(), tex_4m.clone()),
+                ("t4.png".into(), tex_4m.clone()),
+                ("t5.png".into(), tex_4m.clone()),
+                ("t6.png".into(), tex_tiny.clone()),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    let mut warnings = Vec::new();
+    let pack = block_on(crate::art::load(
+        &Vfs::default(),
+        &[
+            ("V2First".to_owned(), v2_small_decode),
+            ("V1Second".to_owned(), v1_decode_16m_plus),
+        ],
+        &import,
+        &assets,
+        None,
+        &mut warnings,
+    ));
+    assert_eq!(pack.models.len(), 5, "warnings: {warnings:?}");
+    assert!(!pack.models.contains_key(&(Kind::Vehicles, 5)));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("V1Second:") && warnings[0].contains("pack pixel limit"),
+        "{warnings:?}"
+    );
+
+    // 2. [v2, v1] sheet cap: v2 spends 4 sheet px (upgrades shared total to 32M - 4),
+    // but the following v1 layer is still capped at 4M sheet pixels (1 * 4M succeeds, +4px fails).
+    let v2_small_sheet = Arc::new(
+        crate::art::Bundle::new(
+            [
+                (
+                    "pack.json".into(),
+                    json!({"version": 2, "entries": [
+                        {"sprite": "SPR1.SHP", "file": "tiny.png"}
+                    ]})
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("tiny.png".into(), tex_tiny.clone()),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    let v1_sheet_4m_plus = Arc::new(
+        crate::art::Bundle::new(
+            [
+                (
+                    "pack.json".into(),
+                    json!({"version": 1, "entries": [
+                        {"sprite": "SPR2.SHP", "file": "s4m.png", "columns": 4, "rows": 4},
+                        {"sprite": "SPR3.SHP", "file": "tiny.png"}
+                    ]})
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("s4m.png".into(), tex_4m.clone()),
+                ("tiny.png".into(), tex_tiny.clone()),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    warnings.clear();
+    let pack = block_on(crate::art::load(
+        &Vfs::default(),
+        &[
+            ("V2First".to_owned(), v2_small_sheet),
+            ("V1Second".to_owned(), v1_sheet_4m_plus),
+        ],
+        &import,
+        &assets,
+        None,
+        &mut warnings,
+    ));
+    assert_eq!(pack.sprites.len(), 2, "warnings: {warnings:?}");
+    assert!(!pack.sprites.contains_key(b"SPR3.SHP".as_slice()));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("V1Second:") && warnings[0].contains("sheet pixel limit"),
+        "{warnings:?}"
+    );
+
+    // 3. [v1, v2] decode upgrade: v1 spends 4M decode pixels, then v2 upgrades cleanly
+    // to 64M - 4M = 60M (3 * 16M + 3 * 4M = 60M succeeds; +4px fails).
+    let v1_decode_4m = Arc::new(
+        crate::art::Bundle::new(
+            [
+                (
+                    "pack.json".into(),
+                    json!({"version": 1, "entries": [
+                        {"model": "UNIT1", "file": "m1.glb", "size": 16}
+                    ]})
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("m1.glb".into(), glb_with_tex("t1.png")),
+                ("t1.png".into(), tex_4m.clone()),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    let v2_decode_60m_plus = Arc::new(
+        crate::art::Bundle::new(
+            [
+                (
+                    "pack.json".into(),
+                    json!({"version": 2, "entries": [
+                        {"model": "UNIT2", "file": "m2.glb", "size": 16},
+                        {"model": "UNIT3", "file": "m3.glb", "size": 16},
+                        {"model": "UNIT4", "file": "m4.glb", "size": 16},
+                        {"model": "UNIT5", "file": "m5.glb", "size": 16},
+                        {"model": "UNIT6", "file": "m6.glb", "size": 16},
+                        {"model": "UNIT7", "file": "m7.glb", "size": 16},
+                        {"model": "UNIT8", "file": "m8.glb", "size": 16}
+                    ]})
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("m2.glb".into(), glb_with_tex("big1.png")),
+                ("m3.glb".into(), glb_with_tex("big2.png")),
+                ("m4.glb".into(), glb_with_tex("big3.png")),
+                ("m5.glb".into(), glb_with_tex("med1.png")),
+                ("m6.glb".into(), glb_with_tex("med2.png")),
+                ("m7.glb".into(), glb_with_tex("med3.png")),
+                ("m8.glb".into(), glb_with_tex("tiny.png")),
+                ("big1.png".into(), tex_16m.clone()),
+                ("big2.png".into(), tex_16m.clone()),
+                ("big3.png".into(), tex_16m),
+                ("med1.png".into(), tex_4m.clone()),
+                ("med2.png".into(), tex_4m.clone()),
+                ("med3.png".into(), tex_4m.clone()),
+                ("tiny.png".into(), tex_tiny.clone()),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    warnings.clear();
+    let pack = block_on(crate::art::load(
+        &Vfs::default(),
+        &[
+            ("V1First".to_owned(), v1_decode_4m),
+            ("V2Second".to_owned(), v2_decode_60m_plus),
+        ],
+        &import,
+        &assets,
+        None,
+        &mut warnings,
+    ));
+    assert_eq!(pack.models.len(), 7, "warnings: {warnings:?}");
+    assert!(!pack.models.contains_key(&(Kind::Vehicles, 7)));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("V2Second:") && warnings[0].contains("pack pixel limit"),
+        "{warnings:?}"
+    );
+
+    // 4. [v1, v2] sheet upgrade: v1 spends 4M sheet pixels, then v2 upgrades cleanly
+    // to 32M - 4M = 28M (7 * 4M = 28M succeeds; 8th sprite +4px fails with sheet pixel limit).
+    let v1_sheet_4m = Arc::new(
+        crate::art::Bundle::new(
+            [
+                (
+                    "pack.json".into(),
+                    json!({"version": 1, "entries": [
+                        {"sprite": "SPR1.SHP", "file": "s4m.png", "columns": 4, "rows": 4}
+                    ]})
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("s4m.png".into(), tex_4m.clone()),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    let v2_sheet_28m_plus = Arc::new(
+        crate::art::Bundle::new(
+            [
+                (
+                    "pack.json".into(),
+                    json!({"version": 2, "entries": [
+                        {"sprite": "SPR2.SHP", "file": "s4m.png", "columns": 4, "rows": 4},
+                        {"sprite": "SPR3.SHP", "file": "s4m.png", "columns": 4, "rows": 4},
+                        {"sprite": "SPR4.SHP", "file": "s4m.png", "columns": 4, "rows": 4},
+                        {"sprite": "SPR5.SHP", "file": "s4m.png", "columns": 4, "rows": 4},
+                        {"sprite": "SPR6.SHP", "file": "s4m.png", "columns": 4, "rows": 4},
+                        {"sprite": "SPR7.SHP", "file": "s4m.png", "columns": 4, "rows": 4},
+                        {"sprite": "SPR8.SHP", "file": "s4m.png", "columns": 4, "rows": 4},
+                        {"sprite": "SPR9.SHP", "file": "tiny.png"}
+                    ]})
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("s4m.png".into(), tex_4m),
+                ("tiny.png".into(), tex_tiny),
+            ]
+            .into_iter(),
+        )
+        .unwrap(),
+    );
+    warnings.clear();
+    let pack = block_on(crate::art::load(
+        &Vfs::default(),
+        &[
+            ("V1First".to_owned(), v1_sheet_4m),
+            ("V2Second".to_owned(), v2_sheet_28m_plus),
+        ],
+        &import,
+        &assets,
+        None,
+        &mut warnings,
+    ));
+    assert_eq!(pack.sprites.len(), 8, "warnings: {warnings:?}");
+    assert!(!pack.sprites.contains_key(b"SPR9.SHP".as_slice()));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("V2Second:") && warnings[0].contains("sheet pixel limit"),
+        "{warnings:?}"
     );
 }

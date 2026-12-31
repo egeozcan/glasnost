@@ -519,6 +519,89 @@ fn hd_vehicle_destroyed_rejects_bad_cells_and_scales() {
 }
 
 #[test]
+fn articulated_model_pack_follows_turret_and_barrel_sidecars() {
+    let dir = Folder::new();
+    dir.art(json!([{
+        "model": "Tank",
+        "file": "hull.obj",
+        "turret_file": "turret.obj",
+        "barrel_file": "barrel.obj",
+        "turret_offset": [0.0, 0.5, 0.0],
+        "barrel_offset": [0.0, 0.1, 0.4]
+    }]));
+    dir.put(
+        "glasnost-art/hull.obj",
+        "v -1 0 -1\nv 1 0 -1\nv 0 1 1\nf 1 2 3\n",
+    );
+    dir.put(
+        "glasnost-art/turret.obj",
+        "mtllib turret.mtl\nv -0.5 0 -0.5\nv 0.5 0 -0.5\nv 0 0.5 0.5\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl paint\nf 1/1 2/2 3/3\n",
+    );
+    dir.put(
+        "glasnost-art/turret.mtl",
+        "newmtl paint\nmap_Kd turret_tex.png\n",
+    );
+    dir.put("glasnost-art/turret_tex.png", png(2, 2, [50, 200, 50, 255]));
+    dir.put(
+        "glasnost-art/barrel.obj",
+        "v -0.1 0 0\nv 0.1 0 0\nv 0 0.1 1\nf 1 2 3\n",
+    );
+    assert_eq!(
+        dir.build("articulated.zip"),
+        json!([
+            "mod.json",
+            "glasnost-art/pack.json",
+            "glasnost-art/hull.obj",
+            "glasnost-art/turret.obj",
+            "glasnost-art/turret.mtl",
+            "glasnost-art/turret_tex.png",
+            "glasnost-art/barrel.obj"
+        ])
+    );
+
+    // Explicit null or out-of-range offsets must be rejected.
+    dir.art(json!([{
+        "model": "Tank",
+        "file": "hull.obj",
+        "turret_file": null
+    }]));
+    dir.rejects("invalid art entry");
+    dir.art(json!([{
+        "model": "Tank",
+        "file": "hull.obj",
+        "turret_offset": [2000.0, 0.0, 0.0]
+    }]));
+    dir.rejects("offset out of range");
+}
+
+#[test]
+fn effects_pack_supports_destroyed_and_anim_hooks_and_shared_pngs() {
+    let dir = Folder::new();
+    dir.put("boom.png", png(8, 4, [255, 80, 10, 255]));
+    dir.put("flash.png", png(16, 8, [40, 180, 255, 255]));
+    dir.manifest(json!({
+        "effects": [
+            {"on": "destroyed", "target": "MESKIFF", "file": "boom.png", "columns": 2, "rows": 1},
+            {"on": "destroyed", "target": "CARX", "file": "boom.png", "columns": 2, "rows": 1, "offset": [0, -8]},
+            {"on": "anim", "target": "ART-EXP1", "file": "flash.png", "columns": 2, "rows": 1, "scale": 2}
+        ]
+    }));
+    // `boom.png` is referenced twice but packed once in deterministic order.
+    assert_eq!(
+        dir.build("effects.zip"),
+        json!(["mod.json", "boom.png", "flash.png"])
+    );
+
+    // Missing target on `anim` effect is rejected.
+    dir.manifest(json!({
+        "effects": [
+            {"on": "anim", "file": "boom.png", "columns": 2, "rows": 1}
+        ]
+    }));
+    dir.rejects("requires a target");
+}
+
+#[test]
 fn pack_surfaces_optional_manifest_metadata_when_present() {
     let dir = Folder::new();
     dir.put("bot.lua", "return");

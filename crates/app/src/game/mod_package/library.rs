@@ -11,12 +11,15 @@ use glasnost_ai::{gameplay, lua::Program};
 use glasnost_mapgen::Pack;
 use glasnost_net::lobby::content::{MAX_MODS, ModInfo};
 
-use super::{Contents, Design, LocalMap, ModPackage, PackageArt, RuleFiles, Work, archive, layout};
+use super::{
+    ArtLayers, Contents, Design, EffectTrigger, LocalMap, MAX_EFFECTS, ModEffects, ModPackage,
+    RuleFiles, Work, archive, layout,
+};
 
-/// Aggregate retained pixel cap across all HD (`scale > 1`) mod effect sheets
+/// Aggregate retained pixel cap across all mod effect sheets (1x and HD)
 /// in a [`ModLibrary`] (64 MiB decoded RGBA across up to `MAX_MODS` packages).
-/// Legacy 1x (`scale == 1`) effect sheets are not charged against this cap.
-pub(super) const MAX_HD_EFFECT_PIXELS: u64 = 16 * 1024 * 1024;
+/// Unique decoded images within a package are charged once.
+pub(super) const MAX_EFFECT_PIXELS: u64 = 16 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Budget {
@@ -27,21 +30,19 @@ pub(super) struct Budget {
     pub(super) layouts: layout::Budget,
     pub(super) maps: usize,
     pub(super) designs: usize,
-    pub(super) hd_effect_pixels: u64,
+    pub(super) effect_pixels: u64,
 }
 
 impl Budget {
     fn include(&mut self, package: &ModPackage) -> Result<(), String> {
         self.zip.add(package.usage)?;
-        if let Some(sheet) = package.vehicle_destroyed.as_ref().filter(|s| s.scale > 1) {
-            let total = self.hd_effect_pixels.saturating_add(sheet.image_pixels());
-            if total > MAX_HD_EFFECT_PIXELS {
-                return Err(
-                    "vehicle_destroyed: combined HD effect sheets exceed 16M pixel budget".into(),
-                );
-            }
-            self.hd_effect_pixels = total;
+        let total = self
+            .effect_pixels
+            .saturating_add(package.unique_effect_pixels());
+        if total > MAX_EFFECT_PIXELS {
+            return Err("combined effect sheets exceed 16M pixel budget".into());
         }
+        self.effect_pixels = total;
         self.rules.append(&package.rules)
     }
 
@@ -397,8 +398,8 @@ pub struct ModSet {
     pub(in crate::game) duplicate_scripts: bool,
     pub(in crate::game) generators: Arc<[Arc<Design>]>,
     pub(in crate::game) maps: Arc<[Arc<LocalMap>]>,
-    pub(in crate::game) art: Option<Arc<PackageArt>>,
-    pub(in crate::game) vehicle_destroyed: Option<crate::art::Sheet>,
+    pub(in crate::game) art: ArtLayers,
+    pub(in crate::game) effects: ModEffects,
 }
 
 /// Retain the last occurrence in its own position. File names never
@@ -445,12 +446,13 @@ impl ModSet {
         &self.title
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::game) fn art_provider(&self) -> Option<&str> {
-        self.packages
-            .iter()
-            .rev()
-            .find(|p| p.art.is_some())
-            .map(|p| p.name())
+        self.art.last_provider()
+    }
+
+    pub(in crate::game) fn art_provider_summary(&self) -> Option<String> {
+        self.art.provider_summary()
     }
 
     /// Check that every enabled mod in this set targets the mounted base installation.
@@ -541,8 +543,9 @@ impl ModSet {
         let mut layouts = layout::Budget::default();
         let mut overrides = Vec::new();
         let mut ai = None;
-        let mut art = None;
-        let mut vehicle_destroyed = None;
+        let mut art_layers = Vec::new();
+        let mut effects = ModEffects::default();
+        let mut effect_count = 0usize;
         let mut contents = Contents::default();
         for package in &packages {
             contents.include(package.contents());
@@ -581,20 +584,73 @@ impl ModSet {
             {
                 overrides.push(format!("{} replaces the Lua opponent.", package.name));
             }
-            if let Some(bundle) = &package.art
-                && art.replace(bundle.clone()).is_some()
-            {
-                overrides.push(format!("{} replaces the whole art pack.", package.name));
+            if let Some(bundle) = &package.art {
+                if !art_layers.is_empty() {
+                    overrides.push(format!("{} layers art over earlier mods.", package.name));
+                }
+                art_layers.push((package.name.clone(), bundle.clone()));
             }
-            if let Some(sheet) = &package.vehicle_destroyed
-                && vehicle_destroyed.replace(sheet.clone()).is_some()
-            {
-                overrides.push(format!(
-                    "{} replaces the vehicle destruction effect.",
-                    package.name
-                ));
+            if let Some(sheet) = &package.vehicle_destroyed {
+                effect_count += 1;
+                if effect_count > MAX_EFFECTS {
+                    return Err(format!(
+                        "{} brings the total above {MAX_EFFECTS} mod effects. Disable a mod.",
+                        package.name
+                    ));
+                }
+                if effects.vehicle_destroyed.replace(sheet.clone()).is_some() {
+                    overrides.push(format!(
+                        "{} replaces the vehicle destruction effect.",
+                        package.name
+                    ));
+                }
+            }
+            for (trigger, sheet) in &package.effects {
+                effect_count += 1;
+                if effect_count > MAX_EFFECTS {
+                    return Err(format!(
+                        "{} brings the total above {MAX_EFFECTS} mod effects. Disable a mod.",
+                        package.name
+                    ));
+                }
+                match trigger {
+                    EffectTrigger::VehicleDestroyed => {
+                        if effects.vehicle_destroyed.replace(sheet.clone()).is_some() {
+                            overrides.push(format!(
+                                "{} replaces the vehicle destruction effect.",
+                                package.name
+                            ));
+                        }
+                    }
+                    EffectTrigger::UnitDestroyed(target) => {
+                        if effects
+                            .destroyed_by_type
+                            .insert(target.clone(), sheet.clone())
+                            .is_some()
+                        {
+                            overrides.push(format!(
+                                "{} replaces destruction effect {target}.",
+                                package.name
+                            ));
+                        }
+                    }
+                    EffectTrigger::Anim(target) => {
+                        if effects
+                            .anims
+                            .insert(target.clone(), sheet.clone())
+                            .is_some()
+                        {
+                            overrides.push(format!(
+                                "{} replaces animation effect {target}.",
+                                package.name
+                            ));
+                        }
+                    }
+                }
             }
         }
+        effects.assign_ids();
+        let art = ArtLayers::from_layers(art_layers);
         let maps = resolve_named_overrides(
             &packages,
             |p| &p.maps,
@@ -626,7 +682,7 @@ impl ModSet {
             generators,
             maps,
             art,
-            vehicle_destroyed,
+            effects,
         })
     }
 }

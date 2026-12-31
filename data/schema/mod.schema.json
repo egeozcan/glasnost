@@ -134,6 +134,59 @@
           "type": "integer", "minimum": 1, "maximum": 4, "default": 1
         }
       }
+    },
+    "effects": {
+      "description": "Presentation-only PNG sprite-sheet VFX hooks triggered by unit/building destruction or named animations. Up to 32 combined effects across enabled mods.",
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["on", "file", "columns", "rows"],
+        "properties": {
+          "on": {
+            "description": "Trigger hook: 'destroyed' (optional target unit/building ID, or omit for default vehicle destruction) or 'anim' (required animation/shot-animation name).",
+            "type": "string",
+            "enum": ["destroyed", "anim"]
+          },
+          "target": {
+            "description": "Case-insensitive unit/building type ID (for 'destroyed') or animation name (required for 'anim').",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[!-~]([ -~]{0,62}[!-~])?$",
+            "not": { "pattern": "[\\r\\n]" }
+          },
+          "file": { "$ref": "#/$defs/path", "pattern": "\\.[pP][nN][gG]$" },
+          "columns": { "type": "integer", "minimum": 1, "maximum": 64 },
+          "rows": { "type": "integer", "minimum": 1, "maximum": 64 },
+          "offset": {
+            "type": "array", "minItems": 2, "maxItems": 2, "default": [0, 0],
+            "items": { "type": "integer", "minimum": -512, "maximum": 512 }
+          },
+          "scale": {
+            "description": "Integer texel density relative to 1x logical map pixels.",
+            "type": "integer", "minimum": 1, "maximum": 4, "default": 1
+          }
+        },
+        "if": {
+          "properties": { "on": { "const": "anim" } },
+          "required": ["on"]
+        },
+        "then": {
+          "required": ["target"]
+        }
+      }
+    }
+  },
+  "if": {
+    "required": ["vehicle_destroyed"]
+  },
+  "then": {
+    "properties": {
+      "effects": {
+        "maxItems": 31
+      }
     }
   },
   "anyOf": [
@@ -143,7 +196,8 @@
     { "required": ["generators"], "properties": { "generators": { "minItems": 1 } } },
     { "required": ["maps"], "properties": { "maps": { "minItems": 1 } } },
     { "required": ["art"] },
-    { "required": ["vehicle_destroyed"] }
+    { "required": ["vehicle_destroyed"] },
+    { "required": ["effects"], "properties": { "effects": { "minItems": 1 } } }
   ],
   "$defs": {
     "label": {

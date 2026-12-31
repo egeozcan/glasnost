@@ -83,7 +83,7 @@ fn last_vehicle_effect_wins_independently_of_the_art_pack() {
             set.overrides,
             [format!("{name} replaces the vehicle destruction effect.")]
         );
-        let sheet = set.vehicle_destroyed.as_ref().unwrap();
+        let sheet = set.effects.vehicle_destroyed.as_ref().unwrap();
         assert_eq!((sheet.offset, sheet.logical_size), ((0, y), (2, 1)));
         assert_eq!((sheet.cell(3), sheet.cell(4)), (Some(3), None));
         list.entries.reverse();
@@ -703,8 +703,9 @@ fn same_paths_stay_private_and_each_last_provider_wins_in_its_own_category() {
             winner.ai.as_ref().unwrap().digest()
         );
         assert_eq!(set.art_provider(), Some(winner.name()));
+        assert_eq!(set.art.len(), 3);
         assert!(Arc::ptr_eq(
-            set.art.as_ref().unwrap(),
+            &set.art.last().unwrap().1,
             winner.art.as_ref().unwrap()
         ));
         assert_eq!(set.maps.len(), 2);
@@ -981,7 +982,8 @@ fn hd_vehicle_destroyed_scale_divisibility_and_aggregate_budget() {
     );
     assert_eq!(add_lib.entries.len(), 2);
 
-    // Legacy 1x effect sheets are not charged against the HD cap and can still be added.
+    // Combined 16M pixel cap covers 1x effect sheets as well: when the 16M cap is
+    // already full, adding another 1x effect sheet is rejected; when headroom remains, it fits.
     let legacy_png = make_fx_png(16, 16);
     let legacy_zip = zip(&[
         (
@@ -990,10 +992,19 @@ fn hd_vehicle_destroyed_scale_divisibility_and_aggregate_budget() {
         ),
         ("fx.png", &legacy_png),
     ]);
-    add_lib
-        .add(Arc::new(ModPackage::parse(&legacy_zip).unwrap()))
-        .unwrap();
-    assert_eq!(add_lib.entries.len(), 3);
+    let legacy_pkg = Arc::new(ModPackage::parse(&legacy_zip).unwrap());
+    assert!(
+        add_lib
+            .add(legacy_pkg.clone())
+            .unwrap_err()
+            .contains("16M pixel budget"),
+        "1x effect sheet must be charged against the combined 16M pixel budget"
+    );
+    assert_eq!(add_lib.entries.len(), 2);
+
+    let mut mixed_lib = ModLibrary::single(Arc::new(ModPackage::parse(&make_big("PreD")).unwrap()));
+    mixed_lib.add(legacy_pkg).unwrap();
+    assert_eq!(mixed_lib.entries.len(), 2);
 }
 
 #[test]
@@ -1456,4 +1467,369 @@ fn library_dependencies_conflicts_ordering_targets_and_stable_sort() {
     let any_lib = ModLibrary::single(any_mod);
     assert!(any_lib.resolve_for(Some(Pack::Free)).unwrap().is_some());
     assert!(any_lib.resolve_for(Some(Pack::Yuri)).unwrap().is_some());
+}
+
+#[test]
+fn layered_art_packs_record_layering_override_and_provider_summary() {
+    let a = packed("Alpha", "Dawn", SIMPLE);
+    let b = packed("Beta", "Dusk", SIMPLE);
+    let mut lib = ModLibrary::single(a.clone());
+    lib.add(b.clone()).unwrap();
+    let set = lib.resolve().unwrap().unwrap();
+    assert_eq!(set.art.len(), 2);
+    assert_eq!(set.art_provider(), Some("Beta"));
+    assert_eq!(set.art_provider_summary().as_deref(), Some("Alpha, Beta"));
+    assert!(
+        set.overrides
+            .iter()
+            .any(|line| line == "Beta layers art over earlier mods."),
+        "{:?}",
+        set.overrides
+    );
+}
+
+#[test]
+fn effects_validation_layering_cap_and_hd_budget() {
+    let png_a = art::tests::png(8, 4, [255, 0, 0, 255]);
+    let png_b = art::tests::png(16, 8, [0, 255, 0, 255]);
+    let png_c = art::tests::png(8, 4, [0, 0, 255, 255]);
+
+    // Reject unknown `on`, missing `anim` target, duplicate trigger within one mod,
+    // and declaring both `vehicle_destroyed` and default `on: destroyed`.
+    for bad in [
+        json!({"schema":1,"name":"Bad","effects":[{"on":"spawned","target":"X","file":"a.png","columns":1,"rows":1}]}),
+        json!({"schema":1,"name":"Bad","effects":[{"on":"anim","file":"a.png","columns":1,"rows":1}]}),
+        json!({"schema":1,"name":"Bad","effects":[
+            {"on":"anim","target":"EXP1","file":"a.png","columns":1,"rows":1},
+            {"on":"anim","target":"exp1","file":"a.png","columns":1,"rows":1}
+        ]}),
+        json!({"schema":1,"name":"Bad",
+            "vehicle_destroyed":{"file":"a.png","columns":1,"rows":1},
+            "effects":[{"on":"destroyed","file":"a.png","columns":1,"rows":1}]
+        }),
+    ] {
+        assert!(
+            ModPackage::parse(&zip(&[
+                ("mod.json", bad.to_string().as_bytes()),
+                ("a.png", &png_a),
+            ]))
+            .is_err(),
+            "should reject {bad}"
+        );
+    }
+
+    // Mod A declares MESKIFF destroyed + ART-EXP1 anim + default destroyed.
+    // Mod B overrides ART-EXP1 anim (HD scale 2) + adds CARX destroyed.
+    let mod_a = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "FxA",
+                    "effects": [
+                        {"on": "destroyed", "file": "a.png", "columns": 2, "rows": 1},
+                        {"on": "destroyed", "target": "meskiff", "file": "a.png", "columns": 2, "rows": 1, "offset": [0, -4]},
+                        {"on": "anim", "target": "art-exp1", "file": "a.png", "columns": 2, "rows": 1}
+                    ]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("a.png", &png_a),
+        ]))
+        .unwrap(),
+    );
+    let mod_b = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "FxB",
+                    "effects": [
+                        {"on": "destroyed", "target": "CARX", "file": "c.png", "columns": 2, "rows": 1},
+                        {"on": "anim", "target": "ART-EXP1", "file": "b.png", "columns": 2, "rows": 1, "scale": 2}
+                    ]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("b.png", &png_b),
+            ("c.png", &png_c),
+        ]))
+        .unwrap(),
+    );
+    let mut lib = ModLibrary::single(mod_a);
+    lib.add(mod_b).unwrap();
+    let set = lib.resolve().unwrap().unwrap();
+    assert!(set.effects.vehicle_destroyed.is_some());
+    assert!(set.effects.destroyed_by_type.contains_key("MESKIFF"));
+    assert!(set.effects.destroyed_by_type.contains_key("CARX"));
+    assert_eq!(set.effects.anims["ART-EXP1"].scale, 2);
+    assert!(
+        set.overrides
+            .iter()
+            .any(|o| o == "FxB replaces animation effect ART-EXP1."),
+        "{:?}",
+        set.overrides
+    );
+    // Every resolved sheet has a unique Sheet.id so Frames never collide.
+    let ids: std::collections::BTreeSet<usize> = set
+        .effects
+        .vehicle_destroyed
+        .iter()
+        .chain(set.effects.destroyed_by_type.values())
+        .chain(set.effects.anims.values())
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(ids.len(), 4);
+
+    // Aggregate 32-effect cap across enabled mods.
+    let make_many = |name: &str, count: usize| {
+        let entries: Vec<_> = (0..count)
+            .map(|i| {
+                json!({
+                    "on": "anim",
+                    "target": format!("{name}_A{i}"),
+                    "file": "a.png",
+                    "columns": 2,
+                    "rows": 1
+                })
+            })
+            .collect();
+        Arc::new(
+            ModPackage::parse(&zip(&[
+                (
+                    "mod.json",
+                    json!({"schema": 1, "name": name, "effects": entries})
+                        .to_string()
+                        .as_bytes(),
+                ),
+                ("a.png", &png_a),
+            ]))
+            .unwrap(),
+        )
+    };
+    let mut cap_lib = ModLibrary::single(make_many("ManyA", 20));
+    cap_lib.add(make_many("ManyB", 13)).unwrap();
+    assert!(
+        cap_lib
+            .resolve()
+            .err()
+            .unwrap()
+            .contains("above 32 mod effects")
+    );
+
+    // Aggregate 16M HD pixel budget applies across `effects` sheets as well.
+    let big_png = art::tests::png(4096, 2048, [255, 80, 20, 255]);
+    let make_big_fx = |name: &str| {
+        zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": name,
+                    "effects": [{
+                        "on": "anim",
+                        "target": "BIG_BOOM",
+                        "file": "fx.png",
+                        "columns": 4,
+                        "rows": 2,
+                        "scale": 4
+                    }]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("fx.png", &big_png),
+        ])
+    };
+    let mut hd_lib = ModLibrary::default();
+    hd_lib
+        .add(Arc::new(ModPackage::parse(&make_big_fx("BigFx1")).unwrap()))
+        .unwrap();
+    hd_lib
+        .add(Arc::new(ModPackage::parse(&make_big_fx("BigFx2")).unwrap()))
+        .unwrap();
+    assert!(
+        hd_lib
+            .add(Arc::new(ModPackage::parse(&make_big_fx("BigFx3")).unwrap()))
+            .unwrap_err()
+            .contains("16M pixel budget")
+    );
+}
+
+#[test]
+fn effect_image_deduplication_mixed_scale_and_1x_aggregate_budget() {
+    let png_1m = art::tests::png(1024, 1024, [200, 100, 50, 255]);
+
+    // (a) 32 `effects` entries sharing one 1M-pixel PNG decode once, share `Arc::ptr_eq`,
+    // and count its pixels only once against the 16M budget.
+    let shared_entries: Vec<_> = (0..32)
+        .map(|i| {
+            json!({
+                "on": "anim",
+                "target": format!("SHARED_{i}"),
+                "file": "shared.png",
+                "columns": 2,
+                "rows": 2
+            })
+        })
+        .collect();
+    let shared_pkg = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({"schema": 1, "name": "Shared32", "effects": shared_entries})
+                    .to_string()
+                    .as_bytes(),
+            ),
+            ("shared.png", &png_1m),
+        ]))
+        .unwrap(),
+    );
+    assert_eq!(shared_pkg.effects.len(), 32);
+    assert_eq!(shared_pkg.unique_effect_pixels(), 1024 * 1024);
+    let first_img = shared_pkg.effects[0].1.image();
+    assert!(
+        shared_pkg
+            .effects
+            .iter()
+            .all(|(_, sheet)| Arc::ptr_eq(first_img, sheet.image())),
+        "all 32 effect entries referencing one PNG must share the decoded Arc<RgbaImage>"
+    );
+
+    // Mixed scale on the same PNG validates per-entry dimensions and per-scale pixel caps.
+    let png_8x8 = art::tests::png(8, 8, [10, 20, 30, 255]);
+    let mixed_ok = ModPackage::parse(&zip(&[
+        (
+            "mod.json",
+            json!({
+                "schema": 1,
+                "name": "MixedOk",
+                "effects": [
+                    {"on": "anim", "target": "A1", "file": "fx.png", "columns": 2, "rows": 1, "scale": 1},
+                    {"on": "anim", "target": "A2", "file": "fx.png", "columns": 2, "rows": 1, "scale": 2}
+                ]
+            })
+            .to_string()
+            .as_bytes(),
+        ),
+        ("fx.png", &png_8x8),
+    ]))
+    .unwrap();
+    assert!(Arc::ptr_eq(
+        mixed_ok.effects[0].1.image(),
+        mixed_ok.effects[1].1.image()
+    ));
+
+    // Scale 2 on a shared 6x4 (2-col => 3x4 cell) PNG must be rejected even after scale 1 succeeds.
+    let png_6x4 = art::tests::png(6, 4, [10, 20, 30, 255]);
+    assert!(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "MixedBadDiv",
+                    "effects": [
+                        {"on": "anim", "target": "A1", "file": "fx.png", "columns": 2, "rows": 1, "scale": 1},
+                        {"on": "anim", "target": "A2", "file": "fx.png", "columns": 2, "rows": 1, "scale": 2}
+                    ]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("fx.png", &png_6x4),
+        ]))
+        .is_err()
+    );
+
+    // Scale 1 on a shared 2048x1024 (2M px) PNG must be rejected even after scale 2 succeeds.
+    let png_2m = art::tests::png(2048, 1024, [10, 20, 30, 255]);
+    assert!(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "MixedBadCap",
+                    "effects": [
+                        {"on": "anim", "target": "A1", "file": "fx.png", "columns": 4, "rows": 2, "scale": 2},
+                        {"on": "anim", "target": "A2", "file": "fx.png", "columns": 4, "rows": 2, "scale": 1}
+                    ]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("fx.png", &png_2m),
+        ]))
+        .is_err()
+    );
+
+    // (b) Distinct 1x PNGs exceeding the 16M aggregate pixel cap are rejected in ModPackage::load,
+    // ModLibrary::add, and ModLibrary::import.
+    let build_distinct_1x = |name: &str, count: usize| {
+        let entries: Vec<_> = (0..count)
+            .map(|i| {
+                json!({
+                    "on": "anim",
+                    "target": format!("{name}_FX{i}"),
+                    "file": format!("fx{i}.png"),
+                    "columns": 2,
+                    "rows": 2
+                })
+            })
+            .collect();
+        let manifest = json!({"schema": 1, "name": name, "effects": entries}).to_string();
+        let names: Vec<String> = (0..count).map(|i| format!("fx{i}.png")).collect();
+        let mut files: Vec<(&str, &[u8])> = Vec::with_capacity(count + 1);
+        files.push(("mod.json", manifest.as_bytes()));
+        for file_name in &names {
+            files.push((file_name.as_str(), &png_1m));
+        }
+        zip(&files)
+    };
+
+    // 16 distinct 1M-px 1x PNGs fit cleanly; 17 exceed the 16M cap in ModPackage::load.
+    let ok_16 = ModPackage::parse(&build_distinct_1x("Exact16", 16)).unwrap();
+    assert_eq!(ok_16.unique_effect_pixels(), 16 * 1024 * 1024);
+    assert!(
+        ModPackage::parse(&build_distinct_1x("Over17", 17))
+            .unwrap_err()
+            .contains("16M pixel budget")
+    );
+
+    // Two mods of 9 distinct 1M-px 1x PNGs each (18M > 16M) are rejected in ModLibrary::add.
+    let zip_9a = build_distinct_1x("NineA", 9);
+    let zip_9b = build_distinct_1x("NineB", 9);
+    let mut add_lib = ModLibrary::default();
+    add_lib
+        .add(Arc::new(ModPackage::parse(&zip_9a).unwrap()))
+        .unwrap();
+    assert!(
+        add_lib
+            .add(Arc::new(ModPackage::parse(&zip_9b).unwrap()))
+            .unwrap_err()
+            .contains("16M pixel budget")
+    );
+
+    // Same pair is rejected during ModLibrary::import before accepting the second package.
+    let mut import_lib = ModLibrary::default();
+    pollster::block_on(Box::pin(import_lib.import(
+        zip_9a.into(),
+        None,
+        &mut Work::default(),
+    )))
+    .unwrap();
+    assert!(
+        pollster::block_on(Box::pin(import_lib.import(
+            zip_9b.into(),
+            None,
+            &mut Work::default(),
+        )))
+        .unwrap_err()
+        .contains("16M pixel budget")
+    );
 }

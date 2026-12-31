@@ -105,12 +105,38 @@ impl Builder {
                 .map_err(|why| format!("mod.json script {}: {why}", i + 1))?;
             self.input(&script.file, ".lua", lua)?;
         }
+        let mut packed_effects: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let has_vehicle_destroyed = m.vehicle_destroyed.is_some();
         if let Some(raw) = m.vehicle_destroyed {
             let grid = super::effect_grid(&raw)?;
             let max_bytes = grid
                 .max_bytes()
                 .map_err(|why| format!("vehicle_destroyed: {why}"))?;
-            self.input(&grid.file, ".png", max_bytes)?;
+            let key = archive::key(&grid.file)?;
+            let len = self.input(&grid.file, ".png", max_bytes)?;
+            packed_effects.insert(key, len);
+        }
+        for (i, (_, grid)) in super::parse_effect_specs(&m.effects, has_vehicle_destroyed)?
+            .into_iter()
+            .enumerate()
+        {
+            let max_bytes = grid
+                .max_bytes()
+                .map_err(|why| format!("effects {}: {why}", i + 1))?;
+            let key = archive::key(&grid.file)?;
+            if let Some(&len) = packed_effects.get(&key) {
+                if len > max_bytes {
+                    return Err(format!(
+                        "effects {}: {} exceeds {max_bytes} bytes",
+                        i + 1,
+                        grid.file
+                    ));
+                }
+            } else {
+                let len = self.input(&grid.file, ".png", max_bytes)?;
+                packed_effects.insert(key, len);
+            }
         }
         if let Some(path) = m.art {
             self.art(&path)?;

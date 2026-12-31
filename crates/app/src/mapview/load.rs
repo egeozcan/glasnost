@@ -393,7 +393,7 @@ pub async fn load_with_rules(
         layers,
         crate::game::mod_package::Content {
             rules: rule_files,
-            art: None,
+            art: &[],
             bind_base_sounds: false,
         },
     )
@@ -1203,7 +1203,7 @@ mod session_palette_tests {
         invalid.reads.borrow_mut().clear();
         let done = pollster::block_on(crate::game::client::run_job(
             crate::game::client::Job::Start {
-                package_art: None,
+                package_art: crate::art::ArtLayers::default(),
                 vfs: vfs_start,
                 rule_files: Default::default(),
                 file: file.into(),

@@ -367,8 +367,13 @@ pub(crate) fn mark_killed(w: &mut World, id: ObjectId) {
     let Some(o) = w.obj(id).cloned() else { return };
     // Presentation only. The view can receive this after removal. Preserve
     // the first loss (S-0312 claim 10, S-0504 claim 13) and the cloak or
-    // disguise the house saw then (S-0516 claims 28 and 37).
-    let live_kind = (o.on_map && !o.combat.killed).then_some(o.kind);
+    // disguise the house saw then (S-0516 claims 28 and 37). A delayed-kill
+    // building enters its countdown with `killed = true` and `delay_kill_until = Some(_)`
+    // without calling `mark_killed`; allow its actual destruction to emit once.
+    let live_kind = (o.on_map
+        && (!o.combat.killed || (o.kind == Kind::Building && o.combat.delay_kill_until.is_some())))
+    .then_some(o.kind);
+    let type_index = live_kind.map(|_| o.type_index);
     let mut hidden_from = Vec::new();
     if live_kind.is_some()
         && (o.cloak.state != crate::cloak::CloakState::Uncloaked || o.cloak.disguise.is_some())
@@ -385,7 +390,6 @@ pub(crate) fn mark_killed(w: &mut World, id: ObjectId) {
     }
     if let Some(ob) = w.obj_mut(id) {
         ob.combat.killed = true;
-        ob.combat.delay_kill_until = None;
     }
     // spec: S-0306 claim 17 (a warp member killed by its landing check leaves the game before it appears: the cell it stood in at departure, or nothing when it counts as airborne by claim 17's count; quirks.warp_deck_departure_airborne)
     let airborne = crate::combat::projectile::target_airborne(w, id);
@@ -416,6 +420,7 @@ pub(crate) fn mark_killed(w: &mut World, id: ObjectId) {
         id,
         pos: o.pos,
         live_kind,
+        type_index,
         hidden_from,
     });
 }
@@ -1692,4 +1697,300 @@ pub fn terrain_destroyed(w: &mut World, id: ObjectId) {
     // spec: S-0302 claim 20 (any other terrain type crumbles and leaves play; its timing is not traced)
     leave_play(w, id);
     let _ = Rank::Rookie;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::combat::data::WarheadId;
+    use crate::testkit;
+    use glasnost_rules::sim::{
+        BuildingType, Decimal, LocomotionClass, Locomotor, MovementZone, UnitType, WarheadType,
+    };
+
+    // spec: S-0302 claim 16, S-0312 claim 10, S-0504 claim 13.
+    #[test]
+    fn delayed_kill_building_emits_live_killed_effect_once_and_sinking_repeat_stays_suppressed() {
+        let d = |s: &str| Decimal(s.into());
+        let mut r = testkit::combat_ruleset();
+        r.registries
+            .entry("buildings".into())
+            .or_default()
+            .extend(["DEPOT".into(), "BOOM".into()]);
+        r.sim.buildings.insert(
+            "DEPOT".into(),
+            BuildingType {
+                strength: Some(100),
+                eligible_for_delay_kill: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut boom_type = BuildingType {
+            strength: Some(100),
+            eligible_for_delay_kill: Some(true),
+            ..Default::default()
+        };
+        boom_type.combat.explodes = Some(true);
+        r.sim.buildings.insert("BOOM".into(), boom_type);
+        r.registries
+            .entry("vehicles".into())
+            .or_default()
+            .push("BOAT".into());
+        let mut boat_type = UnitType {
+            strength: Some(100),
+            locomotion_class: Some(LocomotionClass::Float),
+            locomotor: Some(Locomotor::Ship),
+            movement_zone: Some(MovementZone::Water),
+            weight: Some(d("4")),
+            ..Default::default()
+        };
+        boat_type.combat.naval = Some(true);
+        r.sim.vehicles.insert("BOAT".into(), boat_type);
+        r.sim.general.ship_sinking_weight = Some(d("3"));
+        r.sim.warheads.insert(
+            "DELAYWH".into(),
+            WarheadType {
+                causes_delay_kill: Some(true),
+                delay_kill_frames: Some(2),
+                delay_kill_at_max: Some(d("1")),
+                ..Default::default()
+            },
+        );
+        r.sim
+            .warheads
+            .insert("DEMOWH".into(), WarheadType::default());
+        r.sim.general.c4_warhead = Some("DEMOWH".into());
+
+        let delay_wh: WarheadId = r
+            .sim
+            .warheads
+            .keys()
+            .position(|k| k == "DELAYWH")
+            .expect("DELAYWH registered") as u32;
+        let mut w = testkit::game_with(&r, 40, 3);
+        let depot_idx = w
+            .rules()
+            .index_of(Kind::Building, "DEPOT")
+            .expect("DEPOT registered");
+        let boom_idx = w
+            .rules()
+            .index_of(Kind::Building, "BOOM")
+            .expect("BOOM registered");
+        let boat_idx = w
+            .rules()
+            .index_of(Kind::Vehicle, "BOAT")
+            .expect("BOAT registered");
+
+        // 1. Normal delayed-kill building: initial hit starts countdown without emitting Effect::Killed;
+        // expiry emits Effect::Killed with live_kind=Some(Kind::Building) and type_index=Some(depot_idx),
+        // while preserving delay_kill_until=Some(...) on the building in w.leftovers.
+        let depot_cell = testkit::mid(40, -3, 0);
+        let depot = testkit::spawn(&mut w, Kind::Building, "DEPOT", 0, depot_cell, 0);
+        let delay_hit = Hit {
+            amount: 1000,
+            warhead: Some(delay_wh),
+            distance: 0,
+            attacker: None,
+            house: None,
+            ignore_defences: true,
+            no_escape: false,
+        };
+        w.effects.clear();
+        damage::apply(&mut w, depot, delay_hit);
+        let depot_until = w.obj(depot).and_then(|o| o.combat.delay_kill_until);
+        assert!(
+            depot_until.is_some(),
+            "delayed-kill building must enter countdown"
+        );
+        assert!(
+            !w.effects
+                .iter()
+                .any(|e| matches!(e, Effect::Killed { id, .. } if *id == depot)),
+            "countdown start must not emit Effect::Killed yet"
+        );
+        // Advance ticks until expiry destroys the building and inspect w.leftovers on that exact tick.
+        let mut killed_events = Vec::new();
+        let mut saw_leftover_delay_kill = false;
+        for _ in 0..5 {
+            w.effects.clear();
+            crate::tick::step(&mut w);
+            for e in &w.effects {
+                if let Effect::Killed {
+                    id,
+                    live_kind,
+                    type_index,
+                    ..
+                } = e
+                    && *id == depot
+                {
+                    killed_events.push((*live_kind, *type_index));
+                }
+            }
+            if let Some(leftover) = w.leftovers.get(&depot) {
+                assert_eq!(
+                    leftover.object.combat.delay_kill_until, depot_until,
+                    "mark_killed must preserve delay_kill_until on w.leftovers"
+                );
+                saw_leftover_delay_kill = true;
+            }
+        }
+        assert!(
+            saw_leftover_delay_kill,
+            "expected DEPOT in w.leftovers on expiry tick"
+        );
+        assert_eq!(
+            killed_events,
+            vec![(Some(Kind::Building), Some(depot_idx))],
+            "delayed-kill building must emit exactly one live Effect::Killed on expiry"
+        );
+        assert!(w.obj(depot).is_none());
+
+        // 2. Exploding delayed-kill building: on expiry it stays in w.objects awaiting removal_turn
+        // with delay_kill_until still Some(...), emits Effect::Killed once, and removal_turn removes it
+        // without emitting a second Effect::Killed.
+        let boom_cell = testkit::mid(40, -3, 3);
+        let boom = testkit::spawn(&mut w, Kind::Building, "BOOM", 0, boom_cell, 0);
+        w.effects.clear();
+        damage::apply(&mut w, boom, delay_hit);
+        let boom_until = w.obj(boom).and_then(|o| o.combat.delay_kill_until);
+        assert!(
+            boom_until.is_some(),
+            "exploding delayed-kill building must enter countdown"
+        );
+        assert!(
+            !w.effects
+                .iter()
+                .any(|e| matches!(e, Effect::Killed { id, .. } if *id == boom)),
+            "countdown start must not emit Effect::Killed yet"
+        );
+        let mut boom_killed_events = Vec::new();
+        let mut saw_awaiting_removal = false;
+        let mut saw_boom_leftover = false;
+        for _ in 0..6 {
+            w.effects.clear();
+            crate::tick::step(&mut w);
+            for e in &w.effects {
+                if let Effect::Killed {
+                    id,
+                    live_kind,
+                    type_index,
+                    ..
+                } = e
+                    && *id == boom
+                {
+                    boom_killed_events.push((*live_kind, *type_index));
+                }
+            }
+            if let Some(o) = w.obj(boom)
+                && o.health == 0
+            {
+                assert!(o.combat.killed);
+                assert_eq!(
+                    o.combat.delay_kill_until, boom_until,
+                    "exploding delayed-kill building awaiting removal_turn must keep delay_kill_until in w.objects"
+                );
+                saw_awaiting_removal = true;
+                // A further lethal hit while awaiting removal_turn must be rejected without emitting Effect::Killed.
+                w.effects.clear();
+                damage::apply(
+                    &mut w,
+                    boom,
+                    Hit {
+                        amount: 1000,
+                        warhead: None,
+                        distance: 0,
+                        attacker: None,
+                        house: None,
+                        ignore_defences: true,
+                        no_escape: true,
+                    },
+                );
+                assert!(
+                    !w.effects
+                        .iter()
+                        .any(|e| matches!(e, Effect::Killed { id, .. } if *id == boom)),
+                    "repeat hit on exploding building awaiting removal_turn must not emit Effect::Killed"
+                );
+                assert_eq!(
+                    w.obj(boom).and_then(|o| o.combat.delay_kill_until),
+                    boom_until
+                );
+            }
+            if let Some(leftover) = w.leftovers.get(&boom) {
+                assert_eq!(
+                    leftover.object.combat.delay_kill_until, boom_until,
+                    "removal_turn leftover must preserve delay_kill_until"
+                );
+                saw_boom_leftover = true;
+            }
+        }
+        assert!(
+            saw_awaiting_removal,
+            "expected exploding delayed-kill building to remain in w.objects awaiting removal_turn"
+        );
+        assert!(
+            saw_boom_leftover,
+            "expected BOOM in w.leftovers on removal_turn"
+        );
+        assert!(w.obj(boom).is_none());
+        assert_eq!(
+            boom_killed_events,
+            vec![(Some(Kind::Building), Some(boom_idx))],
+            "exploding delayed-kill building must emit exactly one live Effect::Killed"
+        );
+
+        // 3. Sinking vessel: first lethal hit emits live_kind=Some(Kind::Vehicle),
+        // while a repeat lethal hit while already sinking keeps live_kind=None.
+        let water_cell = testkit::mid(40, 3, 0);
+        let boat = testkit::spawn(&mut w, Kind::Vehicle, "BOAT", 1, water_cell, 0);
+        // Set water after placing because `objects::place` recomputes land from the tile.
+        w.cells.grid.get_mut(water_cell).unwrap().land = glasnost_map::terrain::land::WATER;
+        let lethal = Hit {
+            amount: 1000,
+            warhead: None,
+            distance: 0,
+            attacker: None,
+            house: None,
+            ignore_defences: true,
+            no_escape: true,
+        };
+        w.effects.clear();
+        damage::apply(&mut w, boat, lethal);
+        assert!(crate::naval::sinking(&w, boat), "vessel must start sinking");
+        let first: Vec<_> = w
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Killed {
+                    id,
+                    live_kind,
+                    type_index,
+                    ..
+                } if *id == boat => Some((*live_kind, *type_index)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(first, vec![(Some(Kind::Vehicle), Some(boat_idx))]);
+
+        w.effects.clear();
+        damage::apply(&mut w, boat, lethal);
+        let repeat: Vec<_> = w
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Killed {
+                    id,
+                    live_kind,
+                    type_index,
+                    ..
+                } if *id == boat => Some((*live_kind, *type_index)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            repeat,
+            vec![(None, None)],
+            "repeat hit on already-sinking vessel must suppress live_kind"
+        );
+    }
 }

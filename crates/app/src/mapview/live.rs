@@ -2888,6 +2888,17 @@ impl Live {
         self.vehicle_effects = Some(VehicleEffects::new(sheet, self.setup.skirmish.network));
     }
 
+    pub(crate) fn set_mod_effects(&mut self, effects: crate::game::mod_package::ModEffects) {
+        if effects.is_empty() {
+            self.vehicle_effects = None;
+        } else {
+            self.vehicle_effects = Some(VehicleEffects::from_mod_effects(
+                effects,
+                self.setup.skirmish.network,
+            ));
+        }
+    }
+
     /// Sets the house whose eyes the cloak drawing uses (S-0516 claims 28
     /// and 29); `None` draws every object as its owner sees it.
     pub fn set_viewer(&mut self, viewer: Option<HouseId>) {
