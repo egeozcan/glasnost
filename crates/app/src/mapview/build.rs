@@ -5333,8 +5333,6 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// The unit depth adjustment *U* = −L(z) + s + F (S-0102 claim 14) for a
-    /// unit of `kind`/`idx` standing on cell `c` at world height `z`, on a
     /// Cached static drawing metadata for mobile type `(kind, idx)`.
     fn mobile_meta(&mut self, kind: Kind, idx: usize) -> MobileMeta {
         if let Some(&meta) = self.p.mobile_meta.get(&(kind, idx)) {
@@ -5346,11 +5344,14 @@ impl<'a> Builder<'a> {
             .get(&(kind, idx))
             .is_some_and(|a| a.voxels.contains_key("body"));
         let turret = rule_bool(self.import, kind, idx, b"Turret", false);
+        // spec: S-0102 claim 21 (no own shadow with the no-shadow flag or either visceroid flag)
         let no_shadow = rule_bool(self.import, kind, idx, b"NoShadow", false);
         let sprite_shadowed = !no_shadow
             && !rule_bool(self.import, kind, idx, b"SmallVisceroid", false)
             && !rule_bool(self.import, kind, idx, b"LargeVisceroid", false);
+        // spec: S-0102 Import mapping (IdleRate absent: 0)
         let idle_rate = rule_int(self.import, kind, idx, b"IdleRate", 0);
+        // spec: S-0102 Import mapping (WalkFrames 12, FiringFrames 0)
         let walk_frames = self
             .art_value(kind, idx, b"WalkFrames")
             .and_then(value::integer)
@@ -5359,6 +5360,7 @@ impl<'a> Builder<'a> {
             .art_value(kind, idx, b"FiringFrames")
             .and_then(value::integer)
             .unwrap_or(0);
+        // spec: S-0102 Import mapping (Facings 8, but 1 without firing frames and turret)
         let facings = self
             .art_value(kind, idx, b"Facings")
             .and_then(value::integer)
@@ -5379,6 +5381,8 @@ impl<'a> Builder<'a> {
         meta
     }
 
+    /// The unit depth adjustment *U* = −L(z) + s + F (S-0102 claim 14) for a
+    /// unit of `kind`/`idx` standing on cell `c` at world height `z`, on a
     /// high bridge's deck when `deck`. Only the cliff fudge can be judged:
     /// bridges, columns and tunnels need specs not written yet, so their
     /// factors are 0.

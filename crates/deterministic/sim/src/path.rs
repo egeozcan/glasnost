@@ -163,7 +163,6 @@ fn base_cost_indexed(
     w: &World,
     req: &Request,
     v: Outcome,
-    cell: CellXY,
     c_idx: usize,
     layer: Layer,
     train: bool,
@@ -185,7 +184,7 @@ fn base_cost_indexed(
             // spec: S-0212 claim 8 (moving blocker: mode 2 1000, mode 1 4, mode 0 the blocker chain)
             Mode::Avoid => 1000,
             Mode::Blocked => 4,
-            Mode::Fresh => blocker_chain_indexed(w, cell, c_idx, layer, cell_info),
+            Mode::Fresh => blocker_chain_indexed(w, c_idx, layer, cell_info),
         },
     }
 }
@@ -227,14 +226,12 @@ fn heading_from(w: &World, o: &Object, moving: bool) -> Option<CellXY> {
 /// dense indices and `cell_info` with a single `w.obj` lookup per hop.
 fn blocker_chain_indexed(
     w: &World,
-    first: CellXY,
     first_idx: usize,
     first_layer: Layer,
     cell_info: &[CellInfo],
 ) -> i64 {
     let mut c_idx = Some(first_idx);
     let mut layer = first_layer;
-    let _ = first;
     // spec: S-0212 claim 8 (a chain of at most 10 cells)
     for i in 1..=10 {
         let Some(ci) = c_idx else {
@@ -1236,8 +1233,6 @@ fn cached_outcome(
     v
 }
 
-/// An entry of the search's pending set: ordered by f, then by recording.
-/// Packed into 16 bytes with a single `u64` ordering key.
 /// trunc24 of a double (S-0212 F1: storing in single precision).
 #[inline]
 fn t24(x: F64, mode: Rounding) -> F32 {
@@ -1635,7 +1630,7 @@ fn counted_search(
                 } else {
                     1
                 };
-                let b = base_cost_indexed(w, req, v, c, c_idx, cl, train, cell_info) * tau;
+                let b = base_cost_indexed(w, req, v, c_idx, cl, train, cell_info) * tau;
                 // nocite: small_costs lookup table covers b in 1..=16
                 let cost = if (1..=16).contains(&b) {
                     small_costs[(b - 1) as usize][d]

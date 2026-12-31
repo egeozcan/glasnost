@@ -4460,10 +4460,6 @@ struct SpotBatch {
     ignore: bool,
 }
 
-/// The last spot at each world pixel of a group being laid out (design:
-/// render (#117)): a grid over the group's rectangle, marked by generation
-/// so that a new group needs no clearing, or an ordered map for a group
-/// spread too thinly for one.
 /// Fast non-cryptographic integer hasher for [`PixelMarks`]'s sparse fallback
 /// map (never iterated; lookup/insert only).
 #[derive(Default)]
@@ -4487,12 +4483,18 @@ impl std::hash::Hasher for FastCoordHasher {
 
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        // The low bits of the product hold the column alone; the map picks a
+        // bucket by them, so the row is folded in.
+        self.0 ^ (self.0 >> 32)
     }
 }
 
 type FastCoordBuildHasher = std::hash::BuildHasherDefault<FastCoordHasher>;
 
+/// The last spot at each world pixel of a group being laid out (design:
+/// render (#117)): a grid over the group's rectangle, marked by generation
+/// so that a new group needs no clearing, or an ordered map for a group
+/// spread too thinly for one.
 #[derive(Default)]
 struct PixelMarks {
     cells: Vec<(u32, u32)>,
