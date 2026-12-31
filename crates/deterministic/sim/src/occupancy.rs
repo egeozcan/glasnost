@@ -41,14 +41,18 @@ pub enum Outcome {
 /// The cell layer that counts for an asked cell (S-0209 Terms, *cell
 /// layer*): (layer whose objects are listed, layer whose record is read).
 pub fn layers_for(w: &World, c: CellXY, reference_level: i32) -> (Layer, Layer) {
-    let Some(cell) = w.cells.cell(c) else {
+    let Some(i) = w.cells.idx(c) else {
         return (Layer::Ground, Layer::Ground);
     };
-    let deck = w.cells.idx(c).is_some_and(|i| w.cells.deck[i]);
-    if !deck {
+    layers_for_idx(w, i, reference_level)
+}
+
+#[inline]
+fn layers_for_idx(w: &World, i: usize, reference_level: i32) -> (Layer, Layer) {
+    if !w.cells.deck[i] {
         return (Layer::Ground, Layer::Ground);
     }
-    let lv = i32::from(cell.level);
+    let lv = i32::from(w.cells.grid.cells()[i].level);
     // spec: S-0209 Terms (deck objects when the reference differs by more than 1; deck record when exactly 4 above)
     let objects = if (reference_level - lv).abs() > 1 {
         Layer::Deck
@@ -76,22 +80,27 @@ pub fn reference_level(w: &World, id: ObjectId) -> i32 {
 /// Whether an object has movement in progress (S-0107 Terms) or a
 /// destination.
 pub fn moving_or_dest(w: &World, id: ObjectId) -> bool {
-    w.obj(id)
-        .is_some_and(|o| o.dest.is_some() || in_progress(w, id))
+    w.obj(id).is_some_and(|o| moving_or_dest_obj(w, o))
+}
+
+#[inline]
+fn moving_or_dest_obj(w: &World, o: &Object) -> bool {
+    o.dest.is_some() || in_progress_obj(w, o)
 }
 
 /// Whether a unit has movement in progress (S-0107 Terms).
 pub fn in_progress(w: &World, id: ObjectId) -> bool {
-    moving_on_tick(w, id)
-        || w.obj(id).is_some_and(|o| {
-            // spec: S-0107 Terms (movement in progress: true while the unit still has movement to carry out, so for the walk locomotor from the moment a destination reaches it, before any path is found, and while it waits for a running retry delay)
-            // spec: S-0417 claim 17 (No path: a failed search ends the walk locomotor's movement in progress although the destination is kept, S-0212 claim 23)
-            o.walk.is_some() && o.dest.is_some() && o.path.failed_for != o.dest
-        })
+    w.obj(id).is_some_and(|o| in_progress_obj(w, o))
+}
+
+#[inline]
+fn in_progress_obj(w: &World, o: &Object) -> bool {
+    moving_on_tick_obj(w, o)
+        // spec: S-0107 Terms (movement in progress: true while the unit still has movement to carry out, so for the walk locomotor from the moment a destination reaches it, before any path is found, and while it waits for a running retry delay)
+        // spec: S-0417 claim 17 (No path: a failed search ends the walk locomotor's movement in progress although the destination is kept, S-0212 claim 23)
+        || (o.walk.is_some() && o.dest.is_some() && o.path.failed_for != o.dest)
         // spec: S-0208 Terms and claim 6 (r67: a walker whose destination was lost without its locomotor being told walks on towards the kept locomotor destination; S-0507 claim 6a)
-        || w.obj(id)
-            .and_then(|o| o.walk.as_ref())
-            .is_some_and(|s| s.kept.is_some())
+        || o.walk.as_ref().is_some_and(|s| s.kept.is_some())
 }
 
 /// Movement in progress without a walker's destination that has no path
@@ -101,17 +110,20 @@ pub fn in_progress(w: &World, id: ObjectId) -> bool {
 /// with no walking target and no stored steps, has movement in progress but
 /// is not moving now (S-0107 Terms: the two differ while a unit starts).
 pub fn moving_on_tick(w: &World, id: ObjectId) -> bool {
-    w.obj(id).is_some_and(|o| {
-        o.walk.as_ref().is_some_and(|s| s.target.is_some())
-            || o.drive
-                .as_ref()
-                .is_some_and(|d| d.track.is_some() || d.turning_in_place)
-            // spec: S-0503 Terms (a hovering vehicle with a heading point is moving)
-            || o.hover.as_ref().is_some_and(|h| h.point.is_some())
-            // spec: S-0502 Terms and claim 20 (a jumpjet's locomotor is moving it in every jumpjet state except grounded and hovering)
-            || crate::jump::moving_now(w, o.id)
-            || !o.path.steps.is_empty()
-    })
+    w.obj(id).is_some_and(|o| moving_on_tick_obj(w, o))
+}
+
+#[inline]
+fn moving_on_tick_obj(w: &World, o: &Object) -> bool {
+    o.walk.as_ref().is_some_and(|s| s.target.is_some())
+        || o.drive
+            .as_ref()
+            .is_some_and(|d| d.track.is_some() || d.turning_in_place)
+        // spec: S-0503 Terms (a hovering vehicle with a heading point is moving)
+        || o.hover.as_ref().is_some_and(|h| h.point.is_some())
+        // spec: S-0502 Terms and claim 20 (a jumpjet's locomotor is moving it in every jumpjet state except grounded and hovering)
+        || (o.jump.is_some() && crate::jump::moving_now(w, o.id))
+        || !o.path.steps.is_empty()
 }
 
 /// Whether a vehicle is *moving now* as its own locomotor's spec answers
@@ -137,12 +149,16 @@ pub fn locomotor_moving_now(w: &World, id: ObjectId) -> bool {
 /// Whether a unit counts as moving in the sense of S-0212 claim 27: it has a
 /// destination, is turning, or its locomotor reports it moving.
 pub fn counts_as_moving(w: &World, id: ObjectId) -> bool {
-    let Some(o) = w.obj(id) else { return false };
+    w.obj(id).is_some_and(|o| counts_as_moving_obj(w, o))
+}
+
+#[inline]
+fn counts_as_moving_obj(w: &World, o: &Object) -> bool {
     if o.kind == Kind::Building {
         // spec: S-0212 claim 27 (a building never counts as moving)
         return false;
     }
-    o.dest.is_some() || o.body.turning(w.tick) || in_progress(w, id)
+    o.dest.is_some() || o.body.turning(w.tick) || in_progress_obj(w, o)
 }
 
 /// The two named weapons at the current rank (S-0209 Terms), independent
@@ -288,14 +304,6 @@ pub fn reads_queued_enter(w: &World, mover: ObjectId) -> bool {
         && behaviour_target(w, o, o.beh.seen()).is_none()
 }
 
-/// Whether the wall in `c` belongs to a house allied with the mover's
-/// house (the mover's view). A wall without an owner is allied with no
-/// house (S-0209 Terms; S-0210 claim 14).
-fn wall_allied(w: &World, mover: ObjectId, c: CellXY) -> bool {
-    let owner = w.cells.idx(c).and_then(|i| w.cells.wall_owner[i]);
-    owner.is_some() && w.obj(mover).is_some_and(|m| w.allied(m.owner, owner))
-}
-
 /// What the entry outcomes read of their mover and not of the cell, read
 /// once. A path search asks the outcome of thousands of cells for one
 /// mover on a world that does not change meanwhile; reading these once
@@ -315,6 +323,74 @@ pub struct Mover<'a> {
     /// What the outcomes read of its primary weapon, read when first
     /// asked (a single outcome need not read it at all).
     primary: std::cell::OnceCell<Primary>,
+    /// What its unit type alone decides of an entry.
+    pub(crate) entry: UnitEntry,
+    /// Precomputed `o.beh.seen()`.
+    beh_seen: Option<Behaviour>,
+    /// Precomputed `o.owner.is_some_and(|h| !w.houses[usize::from(h.0)].human)`.
+    not_human: bool,
+    /// Precomputed `eight_direction(o.body.value(w.tick))` for [`close_case_objs`].
+    fm8: u8,
+    /// Precomputed facing reversal turn (`32767` or `32768`) for [`close_case_objs`].
+    close_turn: u16,
+    /// Precomputed alliance bitmask for houses `0..32` (`w.allied(o.owner, Some(HouseId(h)))`).
+    allied_mask: u32,
+    /// Precomputed `w.allied(o.owner, None)`.
+    allied_none: bool,
+}
+
+/// What the entry outcomes read of a mover's unit type and of nothing else
+/// of it, worked out once ([`UnitEntry::of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnitEntry {
+    /// Whether an empty non-deck non-wall ground cell can be decided solely
+    /// by `enterable_land_mask` (true for infantry and non-naval unrestricted vehicles).
+    pub(crate) fast_ground_ok: bool,
+    /// Bitmask over land indices `0..16`: bit `l` is set iff a non-wall ground
+    /// cell with `cell.land == l` passes `enterable_by_class`.
+    enterable_land_mask: u16,
+    /// Precomputed `!r.quirks.unchecked_unit_placement && crate::naval::water_only(u)`.
+    water_only_checked: bool,
+}
+
+impl UnitEntry {
+    /// The entry facts of an object of `kind` with the unit type `unit`.
+    fn of(r: &crate::rules::SimRules, kind: Kind, unit: Option<&UnitRules>) -> Self {
+        // The land types whose multiplier for `class` lets a unit in.
+        let enterable = |class| {
+            // nocite: 16-bit mask over land type indices 0..16
+            (0u8..16)
+                .filter(|&land| (r.multiplier(land, class).0 & 0x7fff_ffff) != 0)
+                .fold(0u16, |m, land| m | (1u16 << land))
+        };
+        let (fast_ground_ok, enterable_land_mask) = match (kind, unit) {
+            (Kind::Aircraft, _) => (true, u16::MAX),
+            (Kind::Infantry, unit) => {
+                let mask = match unit.and_then(|u| u.class) {
+                    None | Some(glasnost_rules::sim::LocomotionClass::Winged) => u16::MAX,
+                    Some(class) => enterable(class),
+                };
+                (true, mask)
+            }
+            (_, None) => (true, 0),
+            (_, Some(u)) => {
+                let ok = (r.quirks.unchecked_unit_placement || !crate::naval::water_only(u))
+                    && u.restricted_to.is_none();
+                let mask = match u.class {
+                    None => 0,
+                    Some(glasnost_rules::sim::LocomotionClass::Winged) => u16::MAX,
+                    Some(class) => enterable(class),
+                };
+                (ok, mask)
+            }
+        };
+        Self {
+            fast_ground_ok,
+            enterable_land_mask,
+            water_only_checked: !r.quirks.unchecked_unit_placement
+                && unit.is_some_and(crate::naval::water_only),
+        }
+    }
 }
 
 /// What the entry outcomes read of a mover's primary weapon (S-0209
@@ -364,7 +440,26 @@ impl<'a> Mover<'a> {
     /// The mover `id` of `w`; none when it does not exist.
     pub fn of(w: &'a World, id: ObjectId) -> Option<Self> {
         let o = w.obj(id)?;
-        let unit = w.rules().unit(o.kind, o.type_index);
+        let r = w.rules();
+        let unit = r.unit(o.kind, o.type_index);
+        let entry = UnitEntry::of(r, o.kind, unit);
+        let not_human = o.owner.is_some_and(|h| !w.houses[usize::from(h.0)].human);
+        let fm8 = glasnost_num::geom::eight_direction(o.body.value(w.tick));
+        // spec: S-0212 claim 27 (the occupant's facing turned by 32767, or 32768 with quirks.opposite_facing_reversal off)
+        let close_turn: u16 = if r.quirks.opposite_facing_reversal {
+            32767
+        } else {
+            32768
+        };
+        let mut allied_mask = 0u32;
+        // nocite: 32-bit house alliance bitmask for houses 0..32
+        let nh = w.houses.len().min(32);
+        for hi in 0..nh {
+            if w.allied(o.owner, Some(crate::world::HouseId(hi as u8))) {
+                allied_mask |= 1u32 << hi;
+            }
+        }
+        let allied_none = w.allied(o.owner, None);
         Some(Self {
             id,
             o,
@@ -378,7 +473,45 @@ impl<'a> Mover<'a> {
                 )
             }),
             primary: std::cell::OnceCell::new(),
+            entry,
+            beh_seen: o.beh.seen(),
+            not_human,
+            fm8,
+            close_turn,
+            allied_mask,
+            allied_none,
         })
+    }
+
+    /// The same mover taken as one of the unit type `unit`.
+    fn with_unit(self, w: &World, unit: &'a UnitRules) -> Self {
+        Self {
+            unit: Some(unit),
+            entry: UnitEntry::of(w.rules(), self.o.kind, Some(unit)),
+            primary: std::cell::OnceCell::new(),
+            ..self
+        }
+    }
+
+    #[inline]
+    fn allied_to(&self, w: &World, other: Option<crate::world::HouseId>) -> bool {
+        match other {
+            None => self.allied_none,
+            // nocite: 32-bit inline alliance bitmask width
+            Some(h) if usize::from(h.0) < 32 => (self.allied_mask >> h.0) & 1 != 0,
+            Some(_) => w.allied(self.o.owner, other),
+        }
+    }
+
+    /// O(1) entry outcome for an empty, non-deck, non-wall/non-crate ground
+    /// cell with `land < 16` when `self.entry.fast_ground_ok` is true.
+    #[inline]
+    pub(crate) fn fast_ground_outcome(&self, land: u8) -> Outcome {
+        if (self.entry.enterable_land_mask >> land) & 1 != 0 {
+            Outcome::Clear
+        } else {
+            Outcome::Blocked
+        }
     }
 
     /// The mover's [`Primary`] in `w` (the world it was read from).
@@ -434,13 +567,37 @@ pub fn infantry_outcome(w: &World, mover: ObjectId, c: CellXY, reference: i32) -
     })
 }
 
+#[inline]
+fn wall_allied_at(w: &World, m: &Object, c_idx: usize) -> bool {
+    let owner = w.cells.wall_owner[c_idx];
+    owner.is_some() && w.allied(m.owner, owner)
+}
+
 /// [`infantry_outcome`] for a mover read once.
 pub fn infantry_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32) -> Outcome {
+    let Some(c_idx) = w.cells.idx(c) else {
+        return Outcome::Blocked;
+    };
+    infantry_outcome_at(w, mv, c, c_idx, reference, None)
+}
+
+/// Fast-path [`infantry_outcome_of`] with pre-resolved dense cell index `c_idx`
+/// and optional `plain_ground_land` (`Some(land)` when the cell is known to be
+/// non-deck, non-wall, non-crate, and `land < 16`).
+pub(crate) fn infantry_outcome_at(
+    w: &World,
+    mv: &Mover<'_>,
+    c: CellXY,
+    c_idx: usize,
+    reference: i32,
+    plain_ground_land: Option<u8>,
+) -> Outcome {
     let (mover, m) = (mv.id, mv.o);
     let r = w.rules();
-    let (obj_layer, rec_layer) = layers_for(w, c, reference);
-    let Some(cell) = w.cells.cell(c) else {
-        return Outcome::Blocked;
+    let (obj_layer, rec_layer) = if plain_ground_land.is_some() {
+        (Layer::Ground, Layer::Ground)
+    } else {
+        layers_for_idx(w, c_idx, reference)
     };
     let (armed, mission, master) = mv.walker.unwrap_or_else(|| {
         (
@@ -451,50 +608,55 @@ pub fn infantry_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32)
     });
     // 4b: overlays (ahead of every occupant).
     let mut overlay_value = None;
-    let not_human = m.owner.is_some_and(|h| !w.houses[usize::from(h.0)].human);
-    if cell.overlay != NO_OVERLAY
-        && let Some(o) = r.overlays.get(usize::from(cell.overlay))
-        && o.crate_
-        && not_human
-    {
-        // spec: S-0209 claim 4 (row WO1: a crate blocks a walker whose owner is not human-controlled; in our engine the neutral and special houses' walkers, an AI house counting as human-controlled)
-        overlay_value = Some(Outcome::Blocked);
-    } else if cell.overlay != NO_OVERLAY
-        && let Some(o) = r.overlays.get(usize::from(cell.overlay))
-        && o.wall
-    {
-        // spec: S-0209 claim 4 (rows WO2 to WO4: walls by primary weapon and owner)
-        overlay_value = Some(if !(mv.primary(w).has && mv.primary(w).wall) {
-            Outcome::Blocked
-        } else if wall_allied(w, mover, c) {
-            // spec: S-0209 claim 4 (row WO3: a wall owned by an allied house)
-            Outcome::FriendlyObstacle
-        } else {
-            // spec: S-0209 claim 4 (row WO4: a wall of another house, or without an owner)
-            Outcome::EnemyObstacle
-        });
-    }
-    // 4c: occupants, listing order; overrides.
-    // spec: S-0209 claim 4 (row WP4: a building in the cell that is the walker's mission target, or has its reference point, S-0204 claim 4, in the mission-target cell)
-    let wp4 = w.cells.list(c, obj_layer).iter().copied().find(|&b| {
-        w.obj(b).is_some_and(|o| o.kind == Kind::Building)
-            && match mission {
-                Some(Target::Object(t)) => t == b,
-                Some(Target::Cell(t)) => w.reference_point(b).cell() == t,
-                None => false,
+    let cell_opt = if plain_ground_land.is_some() {
+        None
+    } else {
+        let cell = &w.cells.grid.cells()[c_idx];
+        if cell.overlay != NO_OVERLAY
+            && let Some(o) = r.overlays.get(usize::from(cell.overlay))
+        {
+            if o.crate_ && mv.not_human {
+                // spec: S-0209 claim 4 (row WO1: a crate blocks a walker whose owner is not human-controlled; in our engine the neutral and special houses' walkers, an AI house counting as human-controlled)
+                overlay_value = Some(Outcome::Blocked);
+            } else if o.wall {
+                // spec: S-0209 claim 4 (rows WO2 to WO4: walls by primary weapon and owner)
+                overlay_value = Some(if !(mv.primary(w).has && mv.primary(w).wall) {
+                    Outcome::Blocked
+                } else if wall_allied_at(w, m, c_idx) {
+                    // spec: S-0209 claim 4 (row WO3: a wall owned by an allied house)
+                    Outcome::FriendlyObstacle
+                } else {
+                    // spec: S-0209 claim 4 (row WO4: a wall of another house, or without an owner)
+                    Outcome::EnemyObstacle
+                });
             }
+        }
+        Some(cell)
+    };
+    // 4c: occupants, listing order; overrides.
+    let obj_li = usize::from(obj_layer == Layer::Deck);
+    let list = &w.cells.lists[c_idx][obj_li];
+    // spec: S-0209 claim 4 (row WP4: a building in the cell that is the walker's mission target, or has its reference point, S-0204 claim 4, in the mission-target cell)
+    let wp4 = mission.and_then(|mis| {
+        list.iter().copied().find(|&b| {
+            w.obj(b).is_some_and(|o| o.kind == Kind::Building)
+                && match mis {
+                    Target::Object(t) => t == b,
+                    Target::Cell(t) => w.reference_point(b).cell() == t,
+                }
+        })
     });
     let mut override_value: Option<Outcome> = None;
     let mut earlier_blocked = false;
     let mut later_blocked = false;
     let mut cval = overlay_value.unwrap_or(Outcome::Clear);
     let mut excused = false;
-    for &oid in w.cells.list(c, obj_layer) {
+    for &oid in list {
         if oid == mover {
             continue;
         }
         let Some(o) = w.obj(oid) else { continue };
-        let allied = w.allied(m.owner, o.owner);
+        let allied = mv.allied_to(w, o.owner);
         let in_cell_target = mission == Some(Target::Object(oid))
             || mission == Some(Target::Cell(c)) && o.pos.cell() == c;
         let wp2 = master == Some(oid) && crate::econ::slaves::unloading_cell(w, oid) == Some(c);
@@ -553,15 +715,15 @@ pub fn infantry_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32)
         } else if allied {
             match o.kind {
                 Kind::Vehicle => {
-                    let guarding = m.beh.seen() == Some(Behaviour::AreaGuard)
+                    let guarding = mv.beh_seen == Some(Behaviour::AreaGuard)
                         && m.guard_spot == Some(Target::Object(oid));
                     if guarding {
                         // spec: S-0209 claim 4 (row WP5: a vehicle the walker guards)
                         (false, Some(Outcome::Blocked))
-                    } else if !moving_or_dest(w, oid) {
+                    } else if !moving_or_dest_obj(w, o) {
                         // spec: S-0209 claim 4 (row WP16: allied vehicle at rest)
                         (false, Some(Outcome::StationaryFriendly))
-                    } else if crate::drive::between_steps_or_chain(w, oid) {
+                    } else if crate::drive::between_steps_or_chain_obj(w, o) {
                         // spec: S-0209 claim 4 (row WP17: moving, between steps or at a chain point)
                         (false, Some(Outcome::MovingBlocker))
                     } else {
@@ -605,10 +767,20 @@ pub fn infantry_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32)
         }
     }
     // spec: S-0209 claim 4 (4a: the zero walker speed check applies outside the listed cases, also when the mission-target override WP3 decides)
-    if let Some(u) = mv.unit
+    if let Some(land) = plain_ground_land {
+        if ((mv.entry.enterable_land_mask >> land) & 1) == 0 {
+            return Outcome::Blocked;
+        }
+    } else if obj_layer == Layer::Ground
+        && let Some(u) = mv.unit
         && let Some(class) = u.class
-        && !passability::enterable_by_class(r, w, c, Some(class), u.zone, false)
-        && obj_layer == Layer::Ground
+        && !passability::enterable_by_class_cell(
+            r,
+            cell_opt.expect("cell fetched when not plain ground"),
+            Some(class),
+            u.zone,
+            false,
+        )
     {
         return Outcome::Blocked;
     }
@@ -623,9 +795,7 @@ pub fn infantry_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32)
             value
         };
     }
-    let Some(rec) = w.cells.occ(c, rec_layer) else {
-        return Outcome::Blocked;
-    };
+    let rec = &w.cells.occ[c_idx][usize::from(rec_layer == Layer::Deck)];
     // 4d: the record table.
     if rec.vehicle_present() && !excused && cval == Outcome::Clear {
         // spec: S-0209 claim 4 (row WR1)
@@ -642,9 +812,7 @@ pub fn infantry_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32)
             };
         }
         if rec.full() && matches!(cval, Outcome::Clear | Outcome::CloakedBlocker) {
-            let still = w
-                .cells
-                .list(c, obj_layer)
+            let still = list
                 .iter()
                 .filter(|&&id| {
                     w.obj(id).is_some_and(|o| {
@@ -692,212 +860,230 @@ pub(crate) fn packing_outcome(
     c: CellXY,
     reference: i32,
 ) -> Outcome {
-    let Some(mut mover) = Mover::of(w, building) else {
+    let Some(mover) = Mover::of(w, building) else {
         return Outcome::Blocked;
     };
-    mover.unit = Some(vehicle);
-    vehicle_outcome_of(w, &mover, c, reference)
+    vehicle_outcome_of(w, &mover.with_unit(w, vehicle), c, reference)
 }
 
 /// [`vehicle_outcome`] for a mover read once.
 pub fn vehicle_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32) -> Outcome {
+    let Some(c_idx) = w.cells.idx(c) else {
+        return Outcome::Blocked;
+    };
+    vehicle_outcome_at(w, mv, c, c_idx, reference, None)
+}
+
+/// Fast-path [`vehicle_outcome_of`] with pre-resolved dense cell index `c_idx`
+/// and optional `plain_ground_land` (`Some(land)` when the cell is known to be
+/// non-deck, non-wall, non-crate, and `land < 16`).
+pub(crate) fn vehicle_outcome_at(
+    w: &World,
+    mv: &Mover<'_>,
+    c: CellXY,
+    c_idx: usize,
+    reference: i32,
+    plain_ground_land: Option<u8>,
+) -> Outcome {
     let (mover, m) = (mv.id, mv.o);
     let r = w.rules();
     let Some(u) = mv.unit else {
         return Outcome::Blocked;
     };
-    let (obj_layer, rec_layer) = layers_for(w, c, reference);
+    let (obj_layer, rec_layer) = if plain_ground_land.is_some() {
+        (Layer::Ground, Layer::Ground)
+    } else {
+        layers_for_idx(w, c_idx, reference)
+    };
     // design: C7-P7 (S-0211 claims 10 and 12). A ship may use the
     // channel under a bridge, never the deck. Apply this before any
     // entry override, also for placement by a crate or a free unit.
-    if !r.quirks.unchecked_unit_placement
-        && crate::naval::water_only(u)
-        && !crate::passability::suitable_surface(w, u, c, obj_layer)
-    {
+    if mv.entry.water_only_checked && !crate::passability::suitable_surface(w, u, c, obj_layer) {
         return Outcome::Blocked;
     }
-    let Some(cell) = w.cells.cell(c) else {
-        return Outcome::Blocked;
-    };
     let crusher = mv.crusher;
     // spec: S-0209 Terms (a ground vehicle is armed when it has a primary weapon at its current veterancy rank, or its type is a train)
     let armed = mv.primary(w).has || u.train;
-    let crushes_wall =
-        |crushable: bool| (crushable && crusher) || u.zone == MovementZone::CrusherAll;
     let mut overlay_value = None;
-    if cell.overlay != NO_OVERLAY
-        && let Some(o) = r.overlays.get(usize::from(cell.overlay))
-        && o.wall
-    {
-        let allied_wall = wall_allied(w, mover, c);
-        overlay_value = if crushes_wall(o.crushable) {
-            if allied_wall {
-                // spec: S-0209 claim 5 (row VO2: a wall it crushes, allied owner: friendly obstacle)
-                Some(Outcome::FriendlyObstacle)
+    let cell_opt = if plain_ground_land.is_some() {
+        None
+    } else {
+        let cell = &w.cells.grid.cells()[c_idx];
+        if cell.overlay != NO_OVERLAY
+            && let Some(o) = r.overlays.get(usize::from(cell.overlay))
+            && o.wall
+        {
+            let crushes_wall = (o.crushable && crusher) || u.zone == MovementZone::CrusherAll;
+            let allied_wall = wall_allied_at(w, m, c_idx);
+            overlay_value = if crushes_wall {
+                if allied_wall {
+                    // spec: S-0209 claim 5 (row VO2: a wall it crushes, allied owner: friendly obstacle)
+                    Some(Outcome::FriendlyObstacle)
+                } else {
+                    // spec: S-0209 claim 5 (row VO3: a wall it crushes, other owner or none: none)
+                    None
+                }
+            } else if !mv.primary(w).has {
+                // spec: S-0209 claim 5 (row VO4: no primary weapon at the current veterancy rank)
+                Some(Outcome::Blocked)
+            } else if mv.primary(w).wall || (o.wood && mv.primary(w).wood) {
+                // spec: S-0209 claim 5 (row VO5: friendly obstacle for an allied owner, enemy obstacle for another)
+                Some(if allied_wall {
+                    Outcome::FriendlyObstacle
+                } else {
+                    Outcome::EnemyObstacle
+                })
             } else {
-                // spec: S-0209 claim 5 (row VO3: a wall it crushes, other owner or none: none)
-                None
-            }
-        } else if !mv.primary(w).has {
-            // spec: S-0209 claim 5 (row VO4: no primary weapon at the current veterancy rank)
-            Some(Outcome::Blocked)
-        } else if mv.primary(w).wall || (o.wood && mv.primary(w).wood) {
-            // spec: S-0209 claim 5 (row VO5: friendly obstacle for an allied owner, enemy obstacle for another)
-            Some(if allied_wall {
-                Outcome::FriendlyObstacle
-            } else {
-                Outcome::EnemyObstacle
-            })
-        } else {
-            // spec: S-0209 claim 5 (row VO6)
-            Some(Outcome::Blocked)
-        };
-    }
+                // spec: S-0209 claim 5 (row VO6)
+                Some(Outcome::Blocked)
+            };
+        }
+        Some(cell)
+    };
     let mut crushable_occupant = false;
     let mut self_listed = false;
     let mut override_value: Option<Outcome> = None;
     let mut earlier_blocked = false;
     let mut later_blocked = false;
     let mut cval = overlay_value.unwrap_or(Outcome::Clear);
-    for &oid in w.cells.list(c, obj_layer) {
-        let Some(o) = w.obj(oid) else { continue };
+    let obj_li = usize::from(obj_layer == Layer::Deck);
+    let beh_seen = mv.beh_seen;
+    let area_guard = beh_seen == Some(Behaviour::AreaGuard);
+    for &oid in &w.cells.lists[c_idx][obj_li] {
         if oid == mover {
             // spec: S-0209 claim 5 (row VP1: itself; excused from the vehicle-present flag)
             self_listed = true;
             continue;
         }
-        let allied = w.allied(m.owner, o.owner);
+        let Some(o) = w.obj(oid) else { continue };
+        let allied = mv.allied_to(w, o.owner);
         let v: Option<Outcome>;
         let mut over = false;
-        if m.beh.seen() == Some(Behaviour::Enter)
-            && m.dest == Some(Target::Object(oid))
-            && o.kind == Kind::Vehicle
-        {
-            // spec: S-0209 claim 5 (row VP17: the vehicle it enters)
-            over = true;
-            v = Some(Outcome::Clear);
-        } else if o.kind == Kind::Building && m.contact == Some(oid) && !blocking_cell(w, oid, c) {
-            // spec: S-0209 claim 5 (row VP3: a building the vehicle is in contact with, on a cell that is not one of its blocking cells: none; part 5d: the first matching row from the top, so VP3 comes before rows VP5 to VP7)
-            v = None;
-        } else if o.kind == Kind::Building
-            && r.buildings[o.type_index as usize].absorb.vehicle
-            && m.beh.seen() == Some(Behaviour::Enter)
-            && m.dest == Some(Target::Object(oid))
-            && !crate::econ::power::being_erased(w, oid)
-        {
-            // spec: S-0209 claim 5 (row VP5: a building that absorbs units, the vehicle's behaviour enter and its destination that building, unless being erased: overrides, clear)
-            over = true;
-            v = Some(Outcome::Clear);
-        } else if o.kind == Kind::Building
-            && r.buildings[o.type_index as usize]
-                .raw
-                .grinding
-                .unwrap_or(false)
-            && m.beh.seen() == Some(Behaviour::Eaten)
-            && m.dest == Some(Target::Object(oid))
-            && !crate::econ::power::being_erased(w, oid)
-        {
-            // spec: S-0209 claim 5 (row VP6: a building that grinds units, the vehicle's behaviour eaten and its destination that building, unless being erased: overrides, clear) and S-0603 claim 4
-            over = true;
-            v = Some(Outcome::Clear);
-        } else if o.kind == Kind::Building
-            && r.buildings[o.type_index as usize]
-                .raw
-                .grinding
-                .unwrap_or(false)
-            && w.cells.list(m.pos.cell(), Layer::Ground).contains(&oid)
-        {
-            // spec: S-0209 claim 5 (row VP7: a building that grinds units and is also listed in the cell the vehicle stands in: overrides, clear) and S-0603 claim 4
-            over = true;
-            v = Some(Outcome::Clear);
-        } else if o.kind == Kind::Building {
-            let b = &r.buildings[o.type_index as usize];
-            if b.gate && crate::process::gate_open(w, oid) {
-                // spec: S-0209 claim 5 (row VP8: an open gate gives none; open or closed by S-0215 claim 35)
-                v = None;
-            } else if b.gate && w.allied(o.owner, m.owner) {
-                // spec: S-0209 claim 5 (row VP9: a closed gate allied with the vehicle, the gate owner's view)
-                v = Some(Outcome::ClosedFriendlyGate);
-            } else if b.gate {
-                // spec: S-0209 claim 5 (rows VP10 and VP11: any other closed gate: enemy obstacle with a primary weapon, else blocked)
-                v = Some(if armed {
+        match o.kind {
+            Kind::Building => {
+                let b = &r.buildings[o.type_index as usize];
+                if m.contact == Some(oid) && !blocking_cell(w, oid, c) {
+                    // spec: S-0209 claim 5 (row VP3: a building the vehicle is in contact with, on a cell that is not one of its blocking cells: none; part 5d: the first matching row from the top, so VP3 comes before rows VP5 to VP7)
+                    v = None;
+                } else if b.absorb.vehicle
+                    && beh_seen == Some(Behaviour::Enter)
+                    && m.dest == Some(Target::Object(oid))
+                    && !crate::econ::power::being_erased(w, oid)
+                {
+                    // spec: S-0209 claim 5 (row VP5: a building that absorbs units, the vehicle's behaviour enter and its destination that building, unless being erased: overrides, clear)
+                    over = true;
+                    v = Some(Outcome::Clear);
+                } else if b.raw.grinding.unwrap_or(false)
+                    && beh_seen == Some(Behaviour::Eaten)
+                    && m.dest == Some(Target::Object(oid))
+                    && !crate::econ::power::being_erased(w, oid)
+                {
+                    // spec: S-0209 claim 5 (row VP6: a building that grinds units, the vehicle's behaviour eaten and its destination that building, unless being erased: overrides, clear) and S-0603 claim 4
+                    over = true;
+                    v = Some(Outcome::Clear);
+                } else if b.raw.grinding.unwrap_or(false)
+                    && w.cells.list(m.pos.cell(), Layer::Ground).contains(&oid)
+                {
+                    // spec: S-0209 claim 5 (row VP7: a building that grinds units and is also listed in the cell the vehicle stands in: overrides, clear) and S-0603 claim 4
+                    over = true;
+                    v = Some(Outcome::Clear);
+                } else if b.gate && crate::process::gate_open(w, oid) {
+                    // spec: S-0209 claim 5 (row VP8: an open gate gives none; open or closed by S-0215 claim 35)
+                    v = None;
+                } else if b.gate && w.allied(o.owner, m.owner) {
+                    // spec: S-0209 claim 5 (row VP9: a closed gate allied with the vehicle, the gate owner's view)
+                    v = Some(Outcome::ClosedFriendlyGate);
+                } else if b.gate {
+                    // spec: S-0209 claim 5 (rows VP10 and VP11: any other closed gate: enemy obstacle with a primary weapon, else blocked)
+                    v = Some(if armed {
+                        Outcome::EnemyObstacle
+                    } else {
+                        Outcome::Blocked
+                    });
+                } else if b.invisible || b.raw.firestorm_wall.unwrap_or(false) {
+                    // spec: S-0209 claim 5 (rows VP13, VP15: invisible, firestorm off: none)
+                    v = None;
+                } else if (b.raw.unit_repair.unwrap_or(false) || b.raw.bunker.unwrap_or(false))
+                    && !blocking_cell(w, oid, c)
+                {
+                    // spec: S-0209 claim 5 (row VP12: repair or bunker building off its blocking cells)
+                    v = None;
+                } else if b.raw.bib.unwrap_or(false) && c.x - o.pos.cell().x == o.foundation.0 - 1 {
+                    // spec: S-0209 claim 5 (row VP16: the last column along x of a building with a bib)
+                    v = None;
+                } else if allied {
+                    // spec: S-0209 claim 5 (row VP19)
+                    v = Some(Outcome::Blocked);
+                } else if crate::cloak::fully_cloaked(w, oid) {
+                    // spec: S-0209 claim 5 (row VP24: cloaked enemy object; the cloak state alone, Terms *cloaked*)
+                    v = Some(Outcome::CloakedBlocker);
+                } else if crusher && crushable_by(w, mover, oid) {
+                    crushable_occupant = true;
+                    v = None;
+                } else if !armed {
+                    // spec: S-0209 claim 5 (row VP26)
+                    v = Some(Outcome::Blocked);
+                } else if b.raw.bridge_repair_hut.unwrap_or(false) {
+                    // spec: S-0209 claim 5 (row VP27)
+                    v = Some(Outcome::Blocked);
+                } else {
+                    // spec: S-0209 claim 5 (row VP28)
+                    v = Some(Outcome::EnemyObstacle);
+                }
+            }
+            Kind::Terrain => {
+                // spec: S-0209 claim 5 (rows VP26 and VP29: unarmed blocked; the weapon against wood decides)
+                v = Some(if !armed {
+                    Outcome::Blocked
+                } else if mv.primary(w).wood {
                     Outcome::EnemyObstacle
                 } else {
                     Outcome::Blocked
                 });
-            } else if b.invisible || b.raw.firestorm_wall.unwrap_or(false) {
-                // spec: S-0209 claim 5 (rows VP13, VP15: invisible, firestorm off: none)
-                v = None;
-            } else if (b.raw.unit_repair.unwrap_or(false) || b.raw.bunker.unwrap_or(false))
-                && !blocking_cell(w, oid, c)
-            {
-                // spec: S-0209 claim 5 (row VP12: repair or bunker building off its blocking cells)
-                v = None;
-            } else if b.raw.bib.unwrap_or(false) && c.x - o.pos.cell().x == o.foundation.0 - 1 {
-                // spec: S-0209 claim 5 (row VP16: the last column along x of a building with a bib)
-                v = None;
-            } else if allied {
-                // spec: S-0209 claim 5 (row VP19)
-                v = Some(Outcome::Blocked);
-            } else if crate::cloak::fully_cloaked(w, oid) {
-                // spec: S-0209 claim 5 (row VP24: cloaked enemy object; the cloak state alone, Terms *cloaked*)
-                v = Some(Outcome::CloakedBlocker);
-            } else if crusher && crushable_by(w, mover, oid) {
-                crushable_occupant = true;
-                v = None;
-            } else if !armed {
-                // spec: S-0209 claim 5 (row VP26)
-                v = Some(Outcome::Blocked);
-            } else if b.raw.bridge_repair_hut.unwrap_or(false) {
-                // spec: S-0209 claim 5 (row VP27)
-                v = Some(Outcome::Blocked);
-            } else {
-                // spec: S-0209 claim 5 (row VP28)
-                v = Some(Outcome::EnemyObstacle);
             }
-        } else if o.kind == Kind::Terrain {
-            // spec: S-0209 claim 5 (rows VP26 and VP29: unarmed blocked; the weapon against wood decides)
-            v = Some(if !armed {
-                Outcome::Blocked
-            } else if mv.primary(w).wood {
-                Outcome::EnemyObstacle
-            } else {
-                Outcome::Blocked
-            });
-        } else if m.beh.seen() == Some(Behaviour::AreaGuard)
-            && m.guard_spot == Some(Target::Object(oid))
-        {
-            // spec: S-0209 claim 5 (row VP18)
-            v = Some(Outcome::Blocked);
-        } else if allied {
-            if !counts_as_moving(w, oid) {
-                // spec: S-0209 claim 5 (row VP20)
-                v = Some(Outcome::StationaryFriendly);
-            } else if close_case(w, mover, oid) {
-                // spec: S-0209 claim 5 (row VP21: the close case of S-0212 claim 27)
-                v = Some(Outcome::Blocked);
-            } else if (o.kind != Kind::Infantry && crate::drive::between_steps_or_chain(w, oid))
-                || crate::drive::at_chain_point(w, oid)
-            {
-                // spec: S-0209 claim 5 (row VP22) and S-0212 claim 27 (a moving allied vehicle between steps, or any unit at a chain point: moving blocker)
-                v = Some(Outcome::MovingBlocker);
-            } else {
-                // spec: S-0209 claim 5 (row VP23) and S-0212 claim 27 (any other moving allied unit, moving infantry among them, gives no outcome of its own)
-                v = None;
+            _ => {
+                if beh_seen == Some(Behaviour::Enter)
+                    && m.dest == Some(Target::Object(oid))
+                    && o.kind == Kind::Vehicle
+                {
+                    // spec: S-0209 claim 5 (row VP17: the vehicle it enters)
+                    over = true;
+                    v = Some(Outcome::Clear);
+                } else if area_guard && m.guard_spot == Some(Target::Object(oid)) {
+                    // spec: S-0209 claim 5 (row VP18)
+                    v = Some(Outcome::Blocked);
+                } else if allied {
+                    if !counts_as_moving_obj(w, o) {
+                        // spec: S-0209 claim 5 (row VP20)
+                        v = Some(Outcome::StationaryFriendly);
+                    } else if close_case_mover(w, mv, o) {
+                        // spec: S-0209 claim 5 (row VP21: the close case of S-0212 claim 27)
+                        v = Some(Outcome::Blocked);
+                    } else if (o.kind != Kind::Infantry
+                        && crate::drive::between_steps_or_chain_obj(w, o))
+                        || crate::drive::at_chain_point_obj(o)
+                    {
+                        // spec: S-0209 claim 5 (row VP22) and S-0212 claim 27 (a moving allied vehicle between steps, or any unit at a chain point: moving blocker)
+                        v = Some(Outcome::MovingBlocker);
+                    } else {
+                        // spec: S-0209 claim 5 (row VP23) and S-0212 claim 27 (any other moving allied unit, moving infantry among them, gives no outcome of its own)
+                        v = None;
+                    }
+                } else if crate::cloak::fully_cloaked(w, oid) {
+                    // spec: S-0209 claim 5 (row VP24: cloaked enemy object; the cloak state alone, Terms *cloaked*)
+                    v = Some(Outcome::CloakedBlocker);
+                } else if crusher && crushable_by(w, mover, oid) {
+                    // spec: S-0209 claim 5 (row VP25: a crushable occupant)
+                    crushable_occupant = true;
+                    v = None;
+                } else if !armed {
+                    // spec: S-0209 claim 5 (row VP26)
+                    v = Some(Outcome::Blocked);
+                } else {
+                    // spec: S-0209 claim 5 (row VP30)
+                    v = Some(Outcome::EnemyObstacle);
+                }
             }
-        } else if crate::cloak::fully_cloaked(w, oid) {
-            // spec: S-0209 claim 5 (row VP24: cloaked enemy object; the cloak state alone, Terms *cloaked*)
-            v = Some(Outcome::CloakedBlocker);
-        } else if crusher && crushable_by(w, mover, oid) {
-            // spec: S-0209 claim 5 (row VP25: a crushable occupant)
-            crushable_occupant = true;
-            v = None;
-        } else if !armed {
-            // spec: S-0209 claim 5 (row VP26)
-            v = Some(Outcome::Blocked);
-        } else {
-            // spec: S-0209 claim 5 (row VP30)
-            v = Some(Outcome::EnemyObstacle);
         }
         if over && override_value.is_none() {
             override_value = Some(v.unwrap_or(Outcome::Clear));
@@ -926,17 +1112,33 @@ pub fn vehicle_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32) 
         };
     }
     // spec: S-0209 claim 5 (5a: the zero speed check applies outside the listed cases)
-    if obj_layer == Layer::Ground
-        && !passability::enterable_by_class(r, w, c, u.class, u.zone, false)
+    if let Some(land) = plain_ground_land {
+        if ((mv.entry.enterable_land_mask >> land) & 1) == 0 {
+            return Outcome::Blocked;
+        }
+    } else if obj_layer == Layer::Ground
+        && !passability::enterable_by_class_cell(
+            r,
+            cell_opt.expect("cell fetched when not plain ground"),
+            u.class,
+            u.zone,
+            false,
+        )
     {
         return Outcome::Blocked;
     }
-    if !passability::restricted_allows(w, c, u.restricted_to, obj_layer == Layer::Deck) {
+    if u.restricted_to.is_some()
+        && !passability::restricted_allows_at(
+            w,
+            cell_opt.unwrap_or_else(|| &w.cells.grid.cells()[c_idx]),
+            c_idx,
+            u.restricted_to,
+            obj_layer == Layer::Deck,
+        )
+    {
         return Outcome::Blocked;
     }
-    let Some(rec) = w.cells.occ(c, rec_layer) else {
-        return Outcome::Blocked;
-    };
+    let rec = &w.cells.occ[c_idx][usize::from(rec_layer == Layer::Deck)];
     let flag = rec.vehicle_present() && !self_listed;
     // 5e: the record table.
     if cval != Outcome::Clear {
@@ -1022,6 +1224,50 @@ pub fn close_case(w: &World, mover: ObjectId, occupant: ObjectId) -> bool {
     let (Some(m), Some(o)) = (w.obj(mover), w.obj(occupant)) else {
         return false;
     };
+    close_case_objs(w, m, o)
+}
+
+/// Fast-path [`close_case`] for an already-constructed [`Mover`]: rejects
+/// occupants farther than 520 leptons on x or y before computing the
+/// occupant's interpolated facing (`o.body.value(w.tick)`).
+#[inline]
+fn close_case_mover(w: &World, mv: &Mover<'_>, o: &Object) -> bool {
+    let m = mv.o;
+    let dx = i64::from(o.pos.x - m.pos.x);
+    let dy = i64::from(o.pos.y - m.pos.y);
+    // nocite: safe upper bound (> 511 even under 14-bit table-root truncation)
+    if dx.abs() > 520 || dy.abs() > 520 {
+        return false;
+    }
+    let t = w.tick;
+    let fo = o.body.value(t);
+    if glasnost_num::geom::eight_direction(fo.wrapping_add(mv.close_turn)) != mv.fm8 {
+        return false;
+    }
+    let dz = i64::from(o.pos.z - m.pos.z);
+    let q = w.rules().quirks;
+    // spec: S-0212 claim 27 (spatial distance of F6c at most 511 leptons)
+    let d = glasnost_num::geom::root_floor(
+        (dx * dx + dy * dy + dz * dz) as u64,
+        q.table_root_distance,
+        w.rules().mode,
+    );
+    // spec: S-0212 claim 27 (at most 511 leptons)
+    if d > 511 {
+        return false;
+    }
+    glasnost_num::geom::eight_direction(glasnost_num::geom::direction(dx, dy, q.table_direction))
+        == mv.fm8
+}
+
+#[inline]
+fn close_case_objs(w: &World, m: &Object, o: &Object) -> bool {
+    let dx = i64::from(o.pos.x - m.pos.x);
+    let dy = i64::from(o.pos.y - m.pos.y);
+    // nocite: safe upper bound (> 511 even under 14-bit table-root truncation)
+    if dx.abs() > 520 || dy.abs() > 520 {
+        return false;
+    }
     let t = w.tick;
     let q = w.rules().quirks;
     let fm = m.body.value(t);
@@ -1032,10 +1278,10 @@ pub fn close_case(w: &World, mover: ObjectId, occupant: ObjectId) -> bool {
     } else {
         32768
     };
-    let opposite = glasnost_num::geom::eight_direction(fo.wrapping_add(turn))
-        == glasnost_num::geom::eight_direction(fm);
-    let dx = i64::from(o.pos.x - m.pos.x);
-    let dy = i64::from(o.pos.y - m.pos.y);
+    let fm8 = glasnost_num::geom::eight_direction(fm);
+    if glasnost_num::geom::eight_direction(fo.wrapping_add(turn)) != fm8 {
+        return false;
+    }
     let dz = i64::from(o.pos.z - m.pos.z);
     // spec: S-0212 claim 27 (spatial distance of F6c at most 511 leptons)
     let d = glasnost_num::geom::root_floor(
@@ -1043,12 +1289,12 @@ pub fn close_case(w: &World, mover: ObjectId, occupant: ObjectId) -> bool {
         q.table_root_distance,
         w.rules().mode,
     );
-    let ahead = glasnost_num::geom::eight_direction(glasnost_num::geom::direction(
-        dx,
-        dy,
-        q.table_direction,
-    )) == glasnost_num::geom::eight_direction(fm);
-    opposite && d <= 511 && ahead // spec: S-0212 claim 27 (at most 511 leptons)
+    // spec: S-0212 claim 27 (at most 511 leptons)
+    if d > 511 {
+        return false;
+    }
+    glasnost_num::geom::eight_direction(glasnost_num::geom::direction(dx, dy, q.table_direction))
+        == fm8
 }
 
 /// The free side positions of a cell layer's record, by S-0208's table O
@@ -1282,6 +1528,41 @@ mod weapon_tests {
             assert!(p.has && !p.wood);
             assert_eq!(p.wall, missing_projectile);
             assert_eq!(p.ground, missing_projectile);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::Locomotor;
+    use crate::testkit;
+
+    // design: C7-P7 (S-0211 claims 10 and 12): a building that packs up into
+    // a water-only vehicle is asked with that vehicle's restrictions, not
+    // with those of the building (which has no unit type). Its land class
+    // alone would let it onto dry land.
+    #[test]
+    fn a_packed_ship_is_not_sent_onto_land() {
+        for unchecked in [false, true] {
+            let mut r = testkit::combat_ruleset();
+            r.globals.quirks.unchecked_unit_placement = unchecked;
+            let mut w = testkit::game_with(&r, 20, 7);
+            let yard = testkit::spawn(&mut w, Kind::Building, "TOWER", 0, CellXY::new(24, 24), 0);
+            let car = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, CellXY::new(20, 20), 0);
+            let to = CellXY::new(22, 22);
+            let o = w.obj(car).unwrap();
+            let driven = w.rules().unit(o.kind, o.type_index).unwrap().clone();
+            let mut sailed = driven.clone();
+            sailed.locomotor = Locomotor::Ship;
+            let ask = |u: &UnitRules| packing_outcome(&w, yard, u, to, reference_level(&w, yard));
+            assert_eq!(ask(&driven), Outcome::Clear, "unchecked {unchecked}");
+            let want = if unchecked {
+                Outcome::Clear
+            } else {
+                Outcome::Blocked
+            };
+            assert_eq!(ask(&sailed), want, "unchecked {unchecked}");
         }
     }
 }

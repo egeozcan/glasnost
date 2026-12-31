@@ -196,6 +196,69 @@ pub struct Cells {
     /// at the first recalculation of its cell). Not state: `None` after.
     #[serde(skip)]
     pub anim_first: Option<Vec<bool>>,
+    /// Derived dirty tracker for `lists` mutations, used by the corridor
+    /// exemption cache (`crate::path::SearchScratch`). Not state: rebuilt
+    /// lazily after a clone or deserialize.
+    #[serde(skip)]
+    pub(crate) list_dirty: std::cell::RefCell<DirtyCells>,
+}
+
+/// Dense cell indices whose [`Cells::lists`] changed since the last sync of
+/// the derived corridor-exemption cache. Never saved or hashed; ignored by
+/// state equality (`PartialEq` always true).
+#[derive(Debug)]
+pub(crate) struct DirtyCells {
+    pub(crate) cells: Vec<u32>,
+    pub(crate) marks: Vec<u8>,
+    pub(crate) reset: bool,
+}
+
+/// A copy asks for a rebuild: the cache that syncs with it next may have
+/// followed other cells.
+impl Clone for DirtyCells {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for DirtyCells {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DirtyCells {}
+
+impl Default for DirtyCells {
+    fn default() -> Self {
+        Self {
+            cells: Vec::new(),
+            marks: Vec::new(),
+            reset: true,
+        }
+    }
+}
+
+impl DirtyCells {
+    #[inline]
+    pub(crate) fn mark(&mut self, idx: usize) {
+        if self.reset {
+            return;
+        }
+        if let Some(m) = self.marks.get_mut(idx)
+            && *m == 0
+        {
+            *m = 1;
+            self.cells.push(idx as u32);
+        }
+    }
+
+    pub(crate) fn init(&mut self, len: usize) {
+        self.cells.clear();
+        self.marks.clear();
+        self.marks.resize(len, 0);
+        self.reset = false;
+    }
 }
 
 impl Cells {
@@ -222,6 +285,7 @@ impl Cells {
             wall_owner,
             anim_started,
             anim_first: _,
+            list_dirty: _,
         } = self;
         let n = grid.len();
         grid.is_consistent()
@@ -311,6 +375,7 @@ impl Cells {
             wall_owner: vec![None; n],
             anim_started: vec![false; n],
             anim_first: None,
+            list_dirty: std::cell::RefCell::new(DirtyCells::default()),
         }
     }
 
@@ -343,6 +408,7 @@ impl Cells {
                 self.bridge_axis[i] = axis;
                 // spec: S-0212 Terms (deck-entry mark set one step against d, on its own cell and one step along d; cleared two steps along d)
                 self.deck_entry[i] = k < 2;
+                self.list_dirty.get_mut().mark(i);
                 if k == 0 {
                     // spec: S-0211 claim 15 (a) (a cell marked as a section's own cell selects itself, even after another section covers it)
                     self.section_self[i] = true;
@@ -377,6 +443,7 @@ impl Cells {
                 self.deck[i] = false;
                 self.deck_entry[i] = false;
                 self.bridge_body[i] = true;
+                self.list_dirty.get_mut().mark(i);
             }
         }
     }
@@ -460,6 +527,7 @@ impl Cells {
     /// A cell layer's occupancy record, for writing.
     pub fn occ_mut(&mut self, c: CellXY, l: Layer) -> Option<&mut Occupancy> {
         let i = self.idx(c)?;
+        self.list_dirty.get_mut().mark(i);
         Some(&mut self.occ[i][li(l)])
     }
 
@@ -485,6 +553,7 @@ impl Cells {
             } else {
                 list.insert(0, id);
             }
+            self.list_dirty.get_mut().mark(i);
         }
     }
 
@@ -495,6 +564,7 @@ impl Cells {
             let list = &mut self.lists[i][li(l)];
             if !list.contains(&id) {
                 list.insert(at.min(list.len()), id);
+                self.list_dirty.get_mut().mark(i);
             }
         }
     }
@@ -509,7 +579,12 @@ impl Cells {
     /// An object leaves a cell layer.
     pub fn leave(&mut self, c: CellXY, l: Layer, id: ObjectId) {
         if let Some(i) = self.idx(c) {
-            self.lists[i][li(l)].retain(|o| *o != id);
+            let list = &mut self.lists[i][li(l)];
+            let before = list.len();
+            list.retain(|o| *o != id);
+            if list.len() != before {
+                self.list_dirty.get_mut().mark(i);
+            }
         }
     }
 

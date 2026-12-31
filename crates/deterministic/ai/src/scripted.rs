@@ -1307,7 +1307,7 @@ impl OwnSummary {
         let mut s = Self::default();
         let mut inside: usize = 0;
         let buildings = &w.rules().buildings;
-        for o in w.objects.values() {
+        for o in w.objects.non_terrain_values() {
             if o.owner != Some(house) {
                 continue;
             }
@@ -2325,7 +2325,7 @@ impl Script {
     pub(crate) fn ally_base_at(&self, w: &World, c: CellXY) -> bool {
         let me = &w.houses[usize::from(self.house.0)];
         let r = i64::from(ALLY_BASE) * i64::from(ALLY_BASE);
-        w.objects.values().any(|o| {
+        w.objects.non_terrain_values().any(|o| {
             o.on_map
                 && o.kind == Kind::Building
                 && o.owner.is_some_and(|h| {

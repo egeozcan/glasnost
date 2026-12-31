@@ -1423,7 +1423,8 @@ fn matching_user_rules_reach_both_network_games() {
     let clock = Clock::new();
     let (mut a, mut b) = rules_peers(&relay, &clock, true, false);
     pump(&clock, &mut [&mut a, &mut b], "join", |c| {
-        c[1].shell.screen == Screen::Room
+        c.iter()
+            .all(|c| c.room().is_some_and(|v| v.members.len() == 2))
     });
     press_room(&mut b, SetupHit::Start_);
     pump(&clock, &mut [&mut a, &mut b], "ready", |c| {
@@ -1512,7 +1513,8 @@ fn an_unshared_package_uses_only_installed_room_maps_and_bundled_lua() {
     let clock = Clock::new();
     let (mut host, mut guest) = rules_peers(&relay, &clock, true, true);
     pump(&clock, &mut [&mut host, &mut guest], "join", |c| {
-        c[1].shell.screen == Screen::Room
+        c.iter()
+            .all(|c| c.room().is_some_and(|v| v.members.len() == 2))
     });
     let installed = host.install.as_ref().unwrap().map_hashes[0].clone();
     assert_eq!(host.room().unwrap().map.hash, installed);

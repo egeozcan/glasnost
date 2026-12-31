@@ -11,7 +11,7 @@
 //! 13 to 14, the estimate E of claim 24) is in [`crate::corridor`]; the
 //! searches of a path computation with it are `corridor_search`'s.
 
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use glasnost_map::CellXY;
 use glasnost_num::geom::{root_floor, table_root};
@@ -155,8 +155,19 @@ fn epsilon(d: usize) -> F64 {
     crate::consts::EPSILON[d % 8]
 }
 
-/// The base cost b(v) of S-0212 claim 8 and table T2.
-fn base_cost(w: &World, req: &Request, v: Outcome, cell: CellXY, layer: Layer, train: bool) -> i64 {
+/// The base cost b(v) of S-0212 claim 8 and table T2, using precomputed
+/// dense cell metadata for `blocker_chain`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn base_cost_indexed(
+    w: &World,
+    req: &Request,
+    v: Outcome,
+    c_idx: usize,
+    layer: Layer,
+    train: bool,
+    cell_info: &[CellInfo],
+) -> i64 {
     if train {
         // spec: S-0212 claim 8 (a train: every outcome but blocked costs 1)
         return 1;
@@ -173,12 +184,13 @@ fn base_cost(w: &World, req: &Request, v: Outcome, cell: CellXY, layer: Layer, t
             // spec: S-0212 claim 8 (moving blocker: mode 2 1000, mode 1 4, mode 0 the blocker chain)
             Mode::Avoid => 1000,
             Mode::Blocked => 4,
-            Mode::Fresh => blocker_chain(w, cell, layer),
+            Mode::Fresh => blocker_chain_indexed(w, c_idx, layer, cell_info),
         },
     }
 }
 
 /// Current speed for the heading cell and remaining stored steps.
+#[inline]
 fn has_speed(o: &Object) -> bool {
     // spec: S-0212 claims 8 and 19
     o.drive.as_ref().is_some_and(|d| d.track.is_some())
@@ -193,6 +205,7 @@ fn heading_cell(w: &World, id: ObjectId) -> Option<CellXY> {
     heading_from(w, o, has_speed(o))
 }
 
+#[inline]
 fn heading_from(w: &World, o: &Object, moving: bool) -> Option<CellXY> {
     let here = o.pos.cell();
     if moving {
@@ -209,14 +222,23 @@ fn heading_from(w: &World, o: &Object, moving: bool) -> Option<CellXY> {
     }
 }
 
-/// The blocker chain of S-0212 claim 8 (mode 0 moving blocker cost), from
-/// the step's target cell on the step's search layer.
-fn blocker_chain(w: &World, first: CellXY, first_layer: Layer) -> i64 {
-    let mut c = first;
+/// The blocker chain of S-0212 claim 8 (mode 0 moving blocker cost), using
+/// dense indices and `cell_info` with a single `w.obj` lookup per hop.
+fn blocker_chain_indexed(
+    w: &World,
+    first_idx: usize,
+    first_layer: Layer,
+    cell_info: &[CellInfo],
+) -> i64 {
+    let mut c_idx = Some(first_idx);
     let mut layer = first_layer;
     // spec: S-0212 claim 8 (a chain of at most 10 cells)
     for i in 1..=10 {
-        let Some(&oid) = w.cells.list(c, layer).first() else {
+        let Some(ci) = c_idx else {
+            return 1;
+        };
+        let li = usize::from(layer == Layer::Deck);
+        let Some(&oid) = w.cells.lists[ci][li].first() else {
             // spec: S-0212 claim 8 (last cell holds no object: 1)
             return 1;
         };
@@ -225,7 +247,7 @@ fn blocker_chain(w: &World, first: CellXY, first_layer: Layer) -> i64 {
             // spec: S-0212 claim 8 (its object is not a unit: 4)
             return 4;
         }
-        match heading_cell(w, oid) {
+        match heading_from(w, o, has_speed(o)) {
             // spec: S-0212 claim 8 (a unit heading nowhere ends the chain as an empty cell: 1)
             None => return 1,
             Some(next) => {
@@ -233,14 +255,25 @@ fn blocker_chain(w: &World, first: CellXY, first_layer: Layer) -> i64 {
                     // spec: S-0212 claim 8 (i = 10 and still heading on: 4)
                     return 4;
                 }
+                let next_idx = w.cells.idx(next);
                 // spec: S-0212 claim 8 (a further bridge cell is read on its deck when the unit heading into it is on a deck or stands at least 3 levels higher)
-                let higher = level(w, o.pos.cell()) - level(w, next) >= 3;
-                layer = if is_bridge(w, next) && (o.layer == Layer::Deck || higher) {
-                    Layer::Deck
+                layer = if let Some(ni) = next_idx
+                    && (cell_info[ni].flags & FLAG_DECK) != 0
+                {
+                    let o_lv = w
+                        .cells
+                        .idx(o.pos.cell())
+                        .map_or(0, |oi| i32::from(cell_info[oi].level));
+                    let higher = o_lv - i32::from(cell_info[ni].level) >= 3;
+                    if o.layer == Layer::Deck || higher {
+                        Layer::Deck
+                    } else {
+                        Layer::Ground
+                    }
                 } else {
                     Layer::Ground
                 };
-                c = next;
+                c_idx = next_idx;
             }
         }
     }
@@ -349,53 +382,750 @@ pub fn step_outcome_of(
     }
 }
 
+/// Fast-path [`step_outcome_of`] when dense indices `from_idx`, `to_idx`,
+/// cached cell levels, flags, and `quick_ground` summaries are resolved in the
+/// cell search.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn step_outcome_indexed(
+    w: &World,
+    m: &occupancy::Mover<'_>,
+    from_flags: u8,
+    from_level: i8,
+    to: CellXY,
+    to_idx: usize,
+    to_flags: u8,
+    to_level: i8,
+    to_quick: u8,
+    reference: i32,
+) -> Outcome {
+    // spec: S-0212 Terms (a pair 4 levels above its bridge cell is on the deck)
+    let from_deck = (from_flags & FLAG_DECK) != 0 && reference - i32::from(from_level) >= 4;
+    // spec: S-0212 claim 10 (height rule, using precomputed dense level & slope flags)
+    let delta = i32::from(to_level) - i32::from(from_level);
+    let ok = match delta {
+        0 => !from_deck || (to_flags & FLAG_DECK_ENTRY) != 0,
+        1 | -1 => {
+            let lower_slope = if delta > 0 {
+                (from_flags & FLAG_SLOPE) != 0
+            } else {
+                (to_flags & FLAG_SLOPE) != 0
+            };
+            lower_slope
+                && (!from_deck
+                    || (to_flags & FLAG_DECK) != 0
+                    || w.rules().quirks.deck_side_step_ground_level)
+        }
+        // spec: S-0212 claim 10 (Δ = +4 off deck, Δ = −4 onto marked bridge)
+        4 => from_deck,
+        -4 => (to_flags & FLAG_DECK_ENTRY) != 0,
+        _ => false,
+    };
+    if !ok {
+        return Outcome::Blocked;
+    }
+    // spec: S-0211 Terms (a unit inside the usable area may not step outside it)
+    if (from_flags & FLAG_USABLE) != 0 && (to_flags & FLAG_USABLE) == 0 {
+        return Outcome::Blocked;
+    }
+    // Fast path for empty, non-deck, non-wall/non-crate ground cells (the vast
+    // majority of A* expansions): avoids touching `lists` (3 MB), `occ` (5.7 MB),
+    // and `grid.cells` (1 MB).
+    // nocite: low 4 bits of quick_ground are 0 iff ground cell is empty/non-deck/non-wall/land<16
+    if (to_quick & 0x0F) == 0 && m.entry.fast_ground_ok {
+        // nocite: land index packed in high 4 bits of quick_ground
+        return m.fast_ground_outcome(to_quick >> 4);
+    }
+    // Even for occupied ground cells, if neither QUICK_SPECIAL nor QUICK_DECK
+    // is set, the outcome functions can skip `layers_for_idx`, `grid.cells` (1 MB),
+    // overlay checks, and `enterable_by_class_cell`.
+    // nocite: QUICK_SPECIAL | QUICK_DECK mask check; land packed in high 4 bits
+    let plain_ground_land =
+        ((to_quick & (QUICK_SPECIAL | QUICK_DECK)) == 0).then_some(to_quick >> 4);
+    match m.o.kind {
+        Kind::Infantry => {
+            occupancy::infantry_outcome_at(w, m, to, to_idx, reference, plain_ground_land)
+        }
+        // spec: S-0209 claim 14 (an aircraft gets clear everywhere in skirmish games)
+        Kind::Aircraft => Outcome::Clear,
+        _ => occupancy::vehicle_outcome_at(w, m, to, to_idx, reference, plain_ground_land),
+    }
+}
+
+/// Static cache of step costs `trunc₂₄(b + ε(d))` for `b` in `1..=16` and
+/// `d` in `0..8`, indexed by `Rounding` mode so `counted_search` never
+/// recomputes 128 soft-float operations per search call.
+// nocite: small-b cache table covering 8 directions and b in 1..=16
+fn small_costs_table(mode: Rounding) -> &'static [[F32; 8]; 16] {
+    use std::sync::OnceLock;
+    // nocite: one table per Rounding variant (TowardZero, Nearest)
+    static TABLES: [OnceLock<[[F32; 8]; 16]>; 2] = [OnceLock::new(), OnceLock::new()];
+    let idx = match mode {
+        Rounding::TowardZero => 0,
+        Rounding::Nearest => 1,
+    };
+    TABLES[idx].get_or_init(|| {
+        // spec: S-0212 F1 (c = trunc₂₄(b × τ + ε(d)))
+        // nocite: small-b cache table covering common base_cost * tau values (1..=16)
+        std::array::from_fn(|bi| {
+            let b = (bi + 1) as i64;
+            std::array::from_fn(|d| t24(F64::from_i64(b, mode).add(epsilon(d), mode), mode))
+        })
+    })
+}
+
+/// Compact 8-byte search node payload (`g`, `pred`), separated from the 2-byte
+/// `seen` stamp array so neighbor seen-checks pack 32 cells per cache line.
+#[derive(Clone, Copy, Debug, Default)]
+struct NodeData {
+    g: F32,
+    /// `(pred_pair << 3) | pred_dir`.
+    pred: u32,
+}
+
+/// Compact 8-byte per-cell search summary combining flags, height level,
+/// empty-ground fast-path metadata, and level-0 sector index in a single
+/// 64-bit load (avoids separate 256 KB `of_cell` cache misses during A*).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CellInfo {
+    flags: u8,
+    level: i8,
+    quick: u8,
+    _pad: u8,
+    sec0: u32,
+}
+
+/// Compact 1-bit-per-sector membership set for the level-0 corridor (~1 KB in
+/// L1 cache instead of 32 KB `u32` stamps), cleared in O(chain.len()).
+#[derive(Debug, Default)]
+struct SectorBits {
+    bits: Vec<u64>,
+    set_words: Vec<u32>,
+}
+
+impl SectorBits {
+    fn set_chain(&mut self, len: usize, chain: &[u32]) {
+        for &w in &self.set_words {
+            self.bits[w as usize] = 0;
+        }
+        self.set_words.clear();
+        // nocite: 64-bit word count for `len` bits
+        let words = (len + 63) >> 6;
+        if self.bits.len() < words {
+            self.bits.resize(words, 0);
+        }
+        for &s in chain {
+            let si = s as usize;
+            if si < len {
+                // nocite: 64-bit word index and bit position
+                let wi = si >> 6;
+                // nocite: 64-bit bit position mask (`si & 63`)
+                let mask = 1u64 << (si & 63);
+                if self.bits[wi] == 0 {
+                    self.set_words.push(wi as u32);
+                }
+                self.bits[wi] |= mask;
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(&self, sector: u32) -> bool {
+        let si = sector as usize;
+        // nocite: 64-bit word index and bit position
+        let wi = si >> 6;
+        // nocite: 64-bit bit position mask (`si & 63`)
+        wi < self.bits.len() && ((self.bits[wi] >> (si & 63)) & 1) != 0
+    }
+}
+
+/// SoA 4-ary min-heap on packed `key = (f << 32) | seq`: stores 4 child keys
+/// in 32 contiguous bytes (half a cache line) and avoids touching `hs` when
+/// `quirks.path_no_reopen` is enabled.
+#[derive(Debug, Default)]
+struct MinHeap4 {
+    keys: Vec<u64>,
+    pairs: Vec<u32>,
+    hs: Vec<F32>,
+}
+
+impl MinHeap4 {
+    #[inline]
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.pairs.clear();
+        self.hs.clear();
+    }
+
+    #[inline]
+    fn push_fast(&mut self, f: u32, seq: u32, pair: usize) {
+        // nocite: bit-packing (f, seq) into a single u64 min-heap key
+        let key = (u64::from(f) << 32) | u64::from(seq);
+        let pair = pair as u32;
+        let mut i = self.keys.len();
+        self.keys.push(key);
+        self.pairs.push(pair);
+        while i > 0 {
+            // nocite: 4-ary heap parent index `(i - 1) >> 2`
+            let p = (i - 1) >> 2;
+            let pk = self.keys[p];
+            if pk <= key {
+                break;
+            }
+            self.keys[i] = pk;
+            self.pairs[i] = self.pairs[p];
+            i = p;
+        }
+        self.keys[i] = key;
+        self.pairs[i] = pair;
+    }
+
+    #[inline]
+    fn pop_fast(&mut self) -> Option<u32> {
+        let last_key = self.keys.pop()?;
+        let last_pair = self.pairs.pop()?;
+        if self.keys.is_empty() {
+            return Some(last_pair);
+        }
+        let top_pair = self.pairs[0];
+        let n = self.keys.len();
+        let mut i: usize = 0;
+        loop {
+            // nocite: 4-ary heap first child `(i << 2) + 1`
+            let c0 = (i << 2) + 1;
+            if c0 >= n {
+                break;
+            }
+            let end = (c0 + 4).min(n); // nocite: 4-ary branching factor
+            let mut best = c0;
+            let mut best_key = self.keys[c0];
+            let mut j = c0 + 1;
+            while j < end {
+                let k = self.keys[j];
+                if k < best_key {
+                    best_key = k;
+                    best = j;
+                }
+                j += 1;
+            }
+            if last_key <= best_key {
+                break;
+            }
+            self.keys[i] = best_key;
+            self.pairs[i] = self.pairs[best];
+            i = best;
+        }
+        self.keys[i] = last_key;
+        self.pairs[i] = last_pair;
+        Some(top_pair)
+    }
+
+    #[inline]
+    fn push_with_h(&mut self, f: u32, seq: u32, pair: usize, h: F32) {
+        // nocite: bit-packing (f, seq) into a single u64 min-heap key
+        let key = (u64::from(f) << 32) | u64::from(seq);
+        let pair = pair as u32;
+        let mut i = self.keys.len();
+        self.keys.push(key);
+        self.pairs.push(pair);
+        self.hs.push(h);
+        while i > 0 {
+            // nocite: 4-ary heap parent index `(i - 1) >> 2`
+            let p = (i - 1) >> 2;
+            let pk = self.keys[p];
+            if pk <= key {
+                break;
+            }
+            self.keys[i] = pk;
+            self.pairs[i] = self.pairs[p];
+            self.hs[i] = self.hs[p];
+            i = p;
+        }
+        self.keys[i] = key;
+        self.pairs[i] = pair;
+        self.hs[i] = h;
+    }
+
+    #[inline]
+    fn pop_with_h(&mut self) -> Option<(u32, u32, F32)> {
+        let last_key = self.keys.pop()?;
+        let last_pair = self.pairs.pop()?;
+        let last_h = self.hs.pop()?;
+        if self.keys.is_empty() {
+            // nocite: unpacking f from high 32 bits of key
+            return Some(((last_key >> 32) as u32, last_pair, last_h));
+        }
+        let top_key = self.keys[0];
+        let top_pair = self.pairs[0];
+        let top_h = self.hs[0];
+        let n = self.keys.len();
+        let mut i: usize = 0;
+        loop {
+            // nocite: 4-ary heap first child `(i << 2) + 1`
+            let c0 = (i << 2) + 1;
+            if c0 >= n {
+                break;
+            }
+            let end = (c0 + 4).min(n); // nocite: 4-ary branching factor
+            let mut best = c0;
+            let mut best_key = self.keys[c0];
+            let mut j = c0 + 1;
+            while j < end {
+                let k = self.keys[j];
+                if k < best_key {
+                    best_key = k;
+                    best = j;
+                }
+                j += 1;
+            }
+            if last_key <= best_key {
+                break;
+            }
+            self.keys[i] = best_key;
+            self.pairs[i] = self.pairs[best];
+            self.hs[i] = self.hs[best];
+            i = best;
+        }
+        self.keys[i] = last_key;
+        self.pairs[i] = last_pair;
+        self.hs[i] = last_h;
+        // nocite: unpacking f from high 32 bits of key
+        Some(((top_key >> 32) as u32, top_pair, top_h))
+    }
+}
+
 /// Reusable working memory of the cell search, indexed by search pair
-/// (twice the dense cell index, plus 1 for a deck).
+/// (`c_idx` for ground, `n_cells + c_idx` for deck so ground cells sit
+/// contiguously for cache locality).
 /// Not game state: a search starts from a fresh stamp, so nothing carries
 /// over from one search to the next.
 ///
-/// It also keeps what one path computation with the corridor has asked of
-/// the world: the claim 13 exemption and the estimate h by dense cell
-/// index, the entry outcome of a step by search pair and direction (our
-/// tooling for speed, M8 C4 part 5). A computation's searches all read the
-/// one world it was asked on (the world does not change while it runs), so
-/// an answer kept is the answer asked again. A computation starts from a
-/// fresh stamp of its own, so nothing carries over from one computation to
-/// the next; a loaded or copied game starts empty, and nothing here is
-/// saved or hashed.
+/// Also maintains the incremental corridor-exemption & cell-flag cache
+/// across searches, and on corridor retries caches step entry outcomes per
+/// search pair and direction in nibble-packed `u32` words (our tooling for
+/// speed, M8 C4 part 5). Nothing here is saved or hashed.
 #[derive(Debug, Default)]
 pub struct SearchScratch {
-    stamp: u32,
-    /// `seen[i] == stamp`: pair i has a recorded g.
-    seen: Vec<u32>,
-    /// `closed[i] == stamp`: pair i has been expanded.
-    closed: Vec<u32>,
-    g: Vec<F32>,
-    /// The predecessor pair and the step direction from it.
-    pred: Vec<(CellXY, Layer, u8)>,
-    /// Reusable priority queue for cell search.
-    heap: BinaryHeap<Pending>,
-    /// Membership of the level-0 corridor in this search.
-    corridor_on: corridor::SectorMarks,
-    /// Reusable coarse-search working memory ([`corridor::coarse_why`]).
-    pub(crate) coarse: corridor::CoarseScratch,
+    stamp: u16,
+    /// 2-byte per-pair seen stamp (128 KB for 65,536 ground cells = 32 cells/cache line).
+    seen: Vec<u16>,
+    /// 2-byte per-pair closed stamp (only touched when `!quirks.path_no_reopen`).
+    closed: Vec<u16>,
+    /// Compact 8-byte per-pair `(g, pred)` payload, only touched for recorded/expanded pairs.
+    nodes: Vec<NodeData>,
+    /// Reusable 4-ary priority queue for cell search.
+    heap: MinHeap4,
+    /// Membership of the level-0 corridor in this search (1-bit L1 bitset).
+    corridor_on: SectorBits,
+    /// Reusable coarse-search working memory ([`corridor::coarse_why`]),
+    /// heap-boxed so `World` stays compact on debug test stacks.
+    pub(crate) coarse: Box<corridor::CoarseScratch>,
     /// The current path computation's stamp; 0 before the first.
     computation: u32,
-    /// Whether a path computation is running (its memory may be kept).
+    /// Whether outcome caching is active (enabled lazily on retry #2+).
     open: bool,
-    /// `exempt_at[i] == computation`: `exempt[i]` is cell i's
-    /// [`corridor::exempt`] in this computation's world.
-    exempt_at: Vec<u32>,
-    exempt: Vec<bool>,
-    /// `outcome_at[i] == computation`: `outcomes[i][d]` is the entry
-    /// outcome of the step from pair i in direction d, once asked.
-    outcome_at: Vec<u32>,
-    // spec: S-0212 claim 7 (candidates in step directions 0 through 7)
-    outcomes: Vec<[Option<Outcome>; 8]>,
-    /// `estimate_at[i] == computation`: `estimates[i]` is cell i's
-    /// estimate h towards the computation's destination.
-    estimate_at: Vec<u32>,
-    estimates: Vec<F32>,
+    /// Persistent incremental cache of cell legality, usability, deck/slope/level,
+    /// empty-ground fast-path summary, and [`corridor::exempt`] across searches.
+    exempt_cache: Box<ExemptCache>,
+    /// Per-pair `(computation_stamp, packed_outcomes)` where nibble `d` (bits
+    /// `4*d..4*d+4`) holds `0` for uncached or `1..=8` for `Outcome`.
+    outcomes: Vec<(u32, u32)>,
+}
+
+/// Packed bit flags in [`ExemptCache::cell_flags`].
+// nocite: bitmask constants for derived per-cell search flags
+const FLAG_LEGAL: u8 = 1;
+// nocite: bitmask constants for derived per-cell search flags
+const FLAG_USABLE: u8 = 2;
+// nocite: bitmask constants for derived per-cell search flags
+const FLAG_EXEMPT: u8 = 4;
+// nocite: bitmask constants for derived per-cell search flags
+const FLAG_DECK: u8 = 8;
+// nocite: bitmask constants for derived per-cell search flags
+const FLAG_SLOPE: u8 = 16;
+// nocite: bitmask constants for derived per-cell search flags
+const FLAG_DECK_ENTRY: u8 = 32;
+
+/// Packed bit flags in [`ExemptCache::quick_ground`] (low 4 bits = slow-path
+/// reasons; high 4 bits = `cell.land`).
+// nocite: bitmask constants for derived per-cell ground fast-path summary
+const QUICK_LIST: u8 = 1;
+// nocite: bitmask constants for derived per-cell ground fast-path summary
+const QUICK_OCC: u8 = 2;
+// nocite: bitmask constants for derived per-cell ground fast-path summary
+const QUICK_SPECIAL: u8 = 4;
+// nocite: bitmask constants for derived per-cell ground fast-path summary
+const QUICK_DECK: u8 = 8;
+
+/// Incremental per-cell cache of legality, usability, deck/slope/level,
+/// empty-ground fast-path summary, and [`corridor::exempt`] sources. Never
+/// saved or hashed.
+#[derive(Debug)]
+struct ExemptCache {
+    len: usize,
+    threat_gen: u64,
+    grid_cursor: u64,
+    regions_rev: u64,
+    /// 256-bit mask of overlay indices with `wall == true`.
+    wall_mask: [u64; 4], // nocite: 256-bit bitset for u8 overlay indices (4 * 64)
+    /// 256-bit mask of overlay indices with `wall == true || crate_ == true`.
+    special_ov_mask: [u64; 4], // nocite: 256-bit bitset for u8 overlay indices (4 * 64)
+    has_wall_types: bool,
+    /// Whether dense cell `i` holds any listed Vehicle, Infantry or Terrain.
+    obj_has: Vec<u8>,
+    /// Count (0..=8) of neighbours of cell `i` with `obj_has == 1`.
+    obj_around: Vec<u8>,
+    /// Whether dense cell `i` lies in any building exemption rect.
+    rect: Vec<u8>,
+    /// Count of neighbours of cell `i` present in `ThreatWorld::aircraft`.
+    air_around: Vec<u8>,
+    /// Whether dense cell `i` currently holds a wall overlay.
+    wall_has: Vec<u8>,
+    /// Count (0..=8) of neighbours of cell `i` with `wall_has == 1`.
+    wall_around: Vec<u8>,
+    /// Packed 4-byte `(flags, level, quick_ground)` per dense cell index.
+    cell_info: Vec<CellInfo>,
+    /// Reusable buffer for draining `CellGrid` dirty cell indices.
+    grid_dirty: Vec<u32>,
+}
+
+impl Default for ExemptCache {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            threat_gen: u64::MAX,
+            grid_cursor: 0,
+            regions_rev: u64::MAX,
+            wall_mask: [0; 4], // nocite: 256-bit bitset for u8 overlay indices
+            special_ov_mask: [0; 4], // nocite: 256-bit bitset for u8 overlay indices
+            has_wall_types: false,
+            obj_has: Vec::new(),
+            obj_around: Vec::new(),
+            rect: Vec::new(),
+            air_around: Vec::new(),
+            wall_has: Vec::new(),
+            wall_around: Vec::new(),
+            cell_info: Vec::new(),
+            grid_dirty: Vec::new(),
+        }
+    }
+}
+
+impl ExemptCache {
+    #[inline]
+    fn is_wall_overlay(&self, ov: u8) -> bool {
+        if !self.has_wall_types || ov == glasnost_map::NO_OVERLAY {
+            return false;
+        }
+        let b = usize::from(ov);
+        // nocite: 64-bit word index and bit shift into wall_mask
+        (self.wall_mask[b >> 6] >> (b & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn is_special_overlay(&self, ov: u8) -> bool {
+        if ov == glasnost_map::NO_OVERLAY {
+            return false;
+        }
+        let b = usize::from(ov);
+        // nocite: 64-bit word index and bit shift into special_ov_mask
+        (self.special_ov_mask[b >> 6] >> (b & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn compute_quick_cell(&self, w: &World, cell: &glasnost_map::Cell, i: usize) -> u8 {
+        let mut q = 0u8;
+        if !w.cells.lists[i][0].is_empty() {
+            q |= QUICK_LIST;
+        }
+        let occ = &w.cells.occ[i][0];
+        if !occ.empty() || occ.house.is_some() {
+            q |= QUICK_OCC;
+        }
+        // nocite: land index packed in high 4 bits (0..16); land >= 16 takes slow path
+        if cell.land >= 16 || self.is_special_overlay(cell.overlay) {
+            q |= QUICK_SPECIAL;
+        } else {
+            q |= cell.land << 4;
+        }
+        if w.cells.deck[i] {
+            q |= QUICK_DECK;
+        }
+        q
+    }
+
+    #[inline]
+    fn refresh_cell_dyn(&mut self, w: &World, i: usize) {
+        let info = &mut self.cell_info[i];
+        let mut fl = info.flags & !(FLAG_DECK | FLAG_DECK_ENTRY);
+        if w.cells.deck[i] {
+            fl |= FLAG_DECK;
+            if w.cells.deck_entry[i] {
+                fl |= FLAG_DECK_ENTRY;
+            }
+        }
+        info.flags = fl;
+        let mut q = info.quick & !(QUICK_LIST | QUICK_OCC | QUICK_DECK);
+        if !w.cells.lists[i][0].is_empty() {
+            q |= QUICK_LIST;
+        }
+        let occ = &w.cells.occ[i][0];
+        if !occ.empty() || occ.house.is_some() {
+            q |= QUICK_OCC;
+        }
+        if w.cells.deck[i] {
+            q |= QUICK_DECK;
+        }
+        info.quick = q;
+    }
+
+    #[inline]
+    fn cell_has_exempt_obj(w: &World, i: usize) -> u8 {
+        let lists = &w.cells.lists[i];
+        for list in lists {
+            for &id in list {
+                if w.obj(id).is_some_and(|x| {
+                    matches!(x.kind, Kind::Vehicle | Kind::Infantry | Kind::Terrain)
+                }) {
+                    return 1;
+                }
+            }
+        }
+        0
+    }
+
+    #[inline]
+    fn refresh_exempt_bit(&mut self, i: usize) {
+        if (self.rect[i] | self.obj_around[i] | self.air_around[i] | self.wall_around[i]) != 0 {
+            self.cell_info[i].flags |= FLAG_EXEMPT;
+        } else {
+            self.cell_info[i].flags &= !FLAG_EXEMPT;
+        }
+    }
+
+    #[inline]
+    fn adjust_obj_neighbors(&mut self, grid: &glasnost_map::CellGrid, idx: usize, delta: i8) {
+        let side = grid.side();
+        let x = (idx % side) as i32;
+        let y = (idx / side) as i32;
+        for &(dx, dy) in &STEPS {
+            if let Some(ni) = grid.index(CellXY::new(x + dx, y + dy)) {
+                if delta > 0 {
+                    self.obj_around[ni] = self.obj_around[ni].saturating_add(1);
+                    self.cell_info[ni].flags |= FLAG_EXEMPT;
+                } else {
+                    self.obj_around[ni] = self.obj_around[ni].saturating_sub(1);
+                    if self.obj_around[ni] == 0 {
+                        self.refresh_exempt_bit(ni);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn adjust_wall_neighbors(&mut self, grid: &glasnost_map::CellGrid, idx: usize, delta: i8) {
+        let side = grid.side();
+        let x = (idx % side) as i32;
+        let y = (idx / side) as i32;
+        for &(dx, dy) in &STEPS {
+            if let Some(ni) = grid.index(CellXY::new(x + dx, y + dy)) {
+                if delta > 0 {
+                    self.wall_around[ni] = self.wall_around[ni].saturating_add(1);
+                    self.cell_info[ni].flags |= FLAG_EXEMPT;
+                } else {
+                    self.wall_around[ni] = self.wall_around[ni].saturating_sub(1);
+                    if self.wall_around[ni] == 0 {
+                        self.refresh_exempt_bit(ni);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync(&mut self, w: &World) {
+        let n = w.cells.grid.len();
+        let mut dirty = w.cells.list_dirty.borrow_mut();
+        let mut refresh_all_exempt = false;
+        let mut rebuild_grid = false;
+        if self.len != n || dirty.reset {
+            self.len = n;
+            self.threat_gen = u64::MAX;
+            self.grid_cursor = 0;
+            // (the sectors kept in `cell_info` go with it below)
+            self.regions_rev = u64::MAX;
+            self.wall_mask = [0; 4]; // nocite: 256-bit bitset for u8 overlay indices
+            self.special_ov_mask = [0; 4]; // nocite: 256-bit bitset for u8 overlay indices
+            self.has_wall_types = false;
+            for (idx, ov) in w.rules().overlays.iter().enumerate() {
+                // nocite: u8 overlay indices 0..256 packed into 4 x u64
+                if idx < 256 {
+                    if ov.wall {
+                        self.wall_mask[idx >> 6] |= 1u64 << (idx & 63); // nocite: 64-bit word index and bit shift
+                        self.special_ov_mask[idx >> 6] |= 1u64 << (idx & 63);
+                        self.has_wall_types = true;
+                    } else if ov.crate_ {
+                        self.special_ov_mask[idx >> 6] |= 1u64 << (idx & 63); // nocite: 64-bit word index and bit shift
+                    }
+                }
+            }
+            self.obj_has.clear();
+            self.obj_has.resize(n, 0);
+            self.obj_around.clear();
+            self.obj_around.resize(n, 0);
+            self.rect.clear();
+            self.rect.resize(n, 0);
+            self.air_around.clear();
+            self.air_around.resize(n, 0);
+            self.wall_has.clear();
+            self.wall_has.resize(n, 0);
+            self.wall_around.clear();
+            self.wall_around.resize(n, 0);
+            self.cell_info.clear();
+            self.cell_info.resize(n, CellInfo::default());
+            for i in 0..n {
+                if !w.cells.lists[i][0].is_empty() || !w.cells.lists[i][1].is_empty() {
+                    let has = Self::cell_has_exempt_obj(w, i);
+                    if has != 0 {
+                        self.obj_has[i] = 1;
+                        self.adjust_obj_neighbors(&w.cells.grid, i, 1);
+                    }
+                }
+            }
+            dirty.init(n);
+            refresh_all_exempt = true;
+            rebuild_grid = true;
+        } else if !dirty.cells.is_empty() {
+            let cells = std::mem::take(&mut dirty.cells);
+            for idx_u32 in cells {
+                let i = idx_u32 as usize;
+                dirty.marks[i] = 0;
+                self.refresh_cell_dyn(w, i);
+                let now = Self::cell_has_exempt_obj(w, i);
+                let prev = self.obj_has[i];
+                if now != prev {
+                    self.obj_has[i] = now;
+                    self.adjust_obj_neighbors(&w.cells.grid, i, if now != 0 { 1 } else { -1 });
+                }
+            }
+        }
+        drop(dirty);
+
+        if self.threat_gen != w.threat.exempt_gen.0 {
+            self.threat_gen = w.threat.exempt_gen.0;
+            self.rect.fill(0);
+            for &c in w.threat.rects.keys() {
+                if let Some(i) = w.cells.idx(c) {
+                    self.rect[i] = 1;
+                }
+            }
+            self.air_around.fill(0);
+            for &ac in w.threat.aircraft.keys() {
+                for &(dx, dy) in &STEPS {
+                    if let Some(ni) = w.cells.idx(CellXY::new(ac.x + dx, ac.y + dy)) {
+                        self.air_around[ni] = self.air_around[ni].saturating_add(1);
+                    }
+                }
+            }
+            refresh_all_exempt = true;
+        }
+
+        self.grid_dirty.clear();
+        let grid_all = w
+            .cells
+            .grid
+            .dirty_since(&mut self.grid_cursor, &mut self.grid_dirty)
+            || rebuild_grid;
+        if grid_all {
+            let grid = &w.cells.grid;
+            let fp = grid.footprint();
+            let side = grid.side();
+            let cells = grid.cells();
+            self.wall_has.fill(0);
+            self.wall_around.fill(0);
+            for (i, cell) in cells.iter().enumerate() {
+                let c = CellXY::new((i % side) as i32, (i / side) as i32);
+                if fp.is_legal(c) {
+                    let mut fl = FLAG_LEGAL;
+                    if fp.is_usable(c, i32::from(cell.level), cell.slope != 0) {
+                        fl |= FLAG_USABLE;
+                    }
+                    if cell.slope != 0 {
+                        fl |= FLAG_SLOPE;
+                    }
+                    if w.cells.deck[i] {
+                        fl |= FLAG_DECK;
+                        if w.cells.deck_entry[i] {
+                            fl |= FLAG_DECK_ENTRY;
+                        }
+                    }
+                    let quick = self.compute_quick_cell(w, cell, i);
+                    let exempt = self.cell_info[i].flags & FLAG_EXEMPT;
+                    self.cell_info[i] = CellInfo {
+                        flags: exempt | fl,
+                        level: cell.level,
+                        quick,
+                        _pad: 0,
+                        sec0: self.cell_info[i].sec0,
+                    };
+                    if self.is_wall_overlay(cell.overlay) {
+                        self.wall_has[i] = 1;
+                        self.adjust_wall_neighbors(grid, i, 1);
+                    }
+                } else {
+                    self.cell_info[i] = CellInfo {
+                        flags: 0,
+                        level: cell.level,
+                        quick: QUICK_SPECIAL,
+                        _pad: 0,
+                        sec0: self.cell_info[i].sec0,
+                    };
+                }
+            }
+            refresh_all_exempt = true;
+        } else if !self.grid_dirty.is_empty() {
+            let grid = &w.cells.grid;
+            let fp = grid.footprint();
+            let side = grid.side();
+            let cells = grid.cells();
+            let dirty_cells = std::mem::take(&mut self.grid_dirty);
+            for idx_u32 in dirty_cells {
+                let i = idx_u32 as usize;
+                let cell = &cells[i];
+                let c = CellXY::new((i % side) as i32, (i / side) as i32);
+                let mut fl = self.cell_info[i].flags & !(FLAG_USABLE | FLAG_SLOPE);
+                if fp.is_usable(c, i32::from(cell.level), cell.slope != 0) {
+                    fl |= FLAG_USABLE;
+                }
+                if cell.slope != 0 {
+                    fl |= FLAG_SLOPE;
+                }
+                let quick = self.compute_quick_cell(w, cell, i);
+                self.cell_info[i] = CellInfo {
+                    flags: fl,
+                    level: cell.level,
+                    quick,
+                    _pad: 0,
+                    sec0: self.cell_info[i].sec0,
+                };
+                if self.has_wall_types {
+                    let now = u8::from(self.is_wall_overlay(cell.overlay));
+                    let prev = self.wall_has[i];
+                    if now != prev {
+                        self.wall_has[i] = now;
+                        self.adjust_wall_neighbors(grid, i, if now != 0 { 1 } else { -1 });
+                    }
+                }
+            }
+        }
+
+        if refresh_all_exempt {
+            for i in 0..n {
+                self.refresh_exempt_bit(i);
+            }
+        }
+    }
 }
 
 /// A copy of the world starts with empty working memory: nothing in it is
@@ -406,31 +1136,61 @@ impl Clone for SearchScratch {
     }
 }
 
+#[inline]
+fn encode_outcome(v: Outcome) -> u32 {
+    // nocite: nibble encoding 1..=8 (0 reserved for uncached)
+    match v {
+        Outcome::Clear => 1,
+        Outcome::CloakedBlocker => 2,
+        Outcome::MovingBlocker => 3,
+        Outcome::ClosedFriendlyGate => 4,
+        Outcome::FriendlyObstacle => 5,
+        Outcome::EnemyObstacle => 6,
+        Outcome::StationaryFriendly => 7,
+        Outcome::Blocked => 8,
+    }
+}
+
+#[inline]
+fn decode_outcome(nibble: u32) -> Outcome {
+    // nocite: decoding nibble 1..=8 back to Outcome
+    match nibble {
+        1 => Outcome::Clear,
+        2 => Outcome::CloakedBlocker,
+        3 => Outcome::MovingBlocker,
+        4 => Outcome::ClosedFriendlyGate,
+        5 => Outcome::FriendlyObstacle,
+        6 => Outcome::EnemyObstacle,
+        7 => Outcome::StationaryFriendly,
+        _ => Outcome::Blocked,
+    }
+}
+
 impl SearchScratch {
-    fn begin(&mut self, len: usize) {
-        if self.seen.len() != len || self.stamp == u32::MAX {
+    fn begin(&mut self, len: usize, need_closed: bool) {
+        if self.seen.len() != len || self.stamp == u16::MAX {
             self.stamp = 0;
-            self.seen = vec![0; len];
-            self.closed = vec![0; len];
-            self.g = vec![F32::ZERO; len];
-            self.pred = vec![(CellXY::new(0, 0), Layer::Ground, 0); len];
+            self.seen.clear();
+            self.seen.resize(len, 0);
+            self.nodes.resize(len, NodeData::default());
+            if !self.closed.is_empty() {
+                self.closed.fill(0);
+            }
+        }
+        if need_closed && self.closed.len() != len {
+            self.closed.clear();
+            self.closed.resize(len, 0);
         }
         self.stamp += 1;
     }
 
-    /// Starts a path computation's memory for a map of `cells` cells: what
-    /// earlier computations kept is forgotten.
+    /// Starts outcome caching for retries within a path computation.
     fn begin_computation(&mut self, cells: usize) {
-        if self.exempt_at.len() != cells || self.computation == u32::MAX {
+        // spec: S-0212 Terms (two search layers per cell: ground and deck)
+        let pairs = 2 * cells;
+        if self.outcomes.len() != pairs || self.computation == u32::MAX {
             self.computation = 0;
-            self.exempt_at = vec![0; cells];
-            self.exempt = vec![false; cells];
-            // spec: S-0212 Terms (two search layers per cell: ground and deck)
-            self.outcome_at = vec![0; 2 * cells];
-            // spec: S-0212 Terms and claim 7 (two search layers per cell; step directions 0 through 7)
-            self.outcomes = vec![[None; 8]; 2 * cells];
-            self.estimate_at = vec![0; cells];
-            self.estimates = vec![F32::ZERO; cells];
+            self.outcomes = vec![(0, 0); pairs];
         }
         self.computation += 1;
         self.open = true;
@@ -441,93 +1201,40 @@ impl SearchScratch {
     fn end_computation(&mut self) {
         self.open = false;
     }
-
-    /// [`corridor::exempt`] for cell `c` of `w`, the world of the current
-    /// path computation: asked once per cell and computation.
-    fn exempt(&mut self, w: &World, c: CellXY) -> bool {
-        let Some(i) = w.cells.idx(c).filter(|_| self.open) else {
-            return corridor::exempt(w, c);
-        };
-        if self.exempt_at.get(i) == Some(&self.computation) {
-            return self.exempt[i];
-        }
-        let v = corridor::exempt(w, c);
-        if let Some(at) = self.exempt_at.get_mut(i) {
-            *at = self.computation;
-            self.exempt[i] = v;
-        }
-        v
-    }
-
-    /// The entry outcome of the step from search pair `pair` in direction
-    /// `d`, in the world of the current path computation: `ask` is asked
-    /// once per step and computation.
-    fn outcome(&mut self, pair: usize, d: usize, ask: impl FnOnce() -> Outcome) -> Outcome {
-        if !self.open {
-            return ask();
-        }
-        let Some(at) = self.outcome_at.get_mut(pair) else {
-            return ask();
-        };
-        if *at != self.computation {
-            *at = self.computation;
-            // spec: S-0212 claim 7 (step directions 0 through 7)
-            self.outcomes[pair] = [None; 8];
-        }
-        *self.outcomes[pair][d].get_or_insert_with(ask)
-    }
-
-    /// The estimate h of cell `c` of `w` towards the current path
-    /// computation's destination (all its searches share it): `ask` is
-    /// asked once per cell and computation.
-    fn estimate(&mut self, w: &World, c: CellXY, ask: impl FnOnce() -> F32) -> F32 {
-        let Some(i) = w.cells.idx(c).filter(|_| self.open) else {
-            return ask();
-        };
-        match self.estimate_at.get_mut(i) {
-            Some(at) if *at == self.computation => self.estimates[i],
-            Some(at) => {
-                *at = self.computation;
-                let h = ask();
-                self.estimates[i] = h;
-                h
-            }
-            None => ask(),
-        }
-    }
-
-    fn g(&self, i: usize) -> Option<F32> {
-        (self.seen[i] == self.stamp).then(|| self.g[i])
-    }
 }
 
-/// An entry of the search's pending set: ordered by f, then by recording.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Pending {
-    f: u32,
-    seq: u32,
-    cell: CellXY,
-    layer: Layer,
-    /// The cell's estimate h, kept so that the stale test on taking the
-    /// entry does not work it out again (the same value: h depends on the
-    /// cell alone).
-    h: F32,
-}
-
-impl Ord for Pending {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Min-heap on (f, seq).
-        (other.f, other.seq).cmp(&(self.f, self.seq))
+#[inline]
+fn cached_outcome(
+    open: bool,
+    computation: u32,
+    outcomes: &mut [(u32, u32)],
+    pair: usize,
+    d: usize,
+    ask: impl FnOnce() -> Outcome,
+) -> Outcome {
+    if !open {
+        return ask();
     }
-}
-
-impl PartialOrd for Pending {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
+    let Some(slot) = outcomes.get_mut(pair) else {
+        return ask();
+    };
+    if slot.0 != computation {
+        *slot = (computation, 0);
     }
+    // nocite: 4-bit nibble shift for direction d in 0..8
+    let shift = (d as u32) << 2;
+    // nocite: 4-bit nibble mask
+    let nib = (slot.1 >> shift) & 0xF;
+    if nib != 0 {
+        return decode_outcome(nib);
+    }
+    let v = ask();
+    slot.1 |= encode_outcome(v) << shift;
+    v
 }
 
 /// trunc24 of a double (S-0212 F1: storing in single precision).
+#[inline]
 fn t24(x: F64, mode: Rounding) -> F32 {
     x.to_f32(mode)
 }
@@ -639,42 +1346,81 @@ fn counted_search(
             // spec: S-0212 F2 (h = r((x − xₜ)² + (y − yₜ)²) in cells, the table root whatever the switch; the search layer does not enter h)
             table_root((dx * dx + dy * dy) as u64, mode)
         };
-        let mut sc = w.scratch.borrow_mut();
+        let n_cells = w.cells.grid.len();
+        let no_reopen = q.path_no_reopen;
+        let mut sc_guard = w.scratch.borrow_mut();
+        let sc = &mut *sc_guard;
         // spec: S-0212 Terms (a bridge cell is two places for the search: its ground and its deck)
-        sc.begin(2 * w.cells.grid.len());
+        sc.begin(2 * n_cells, !no_reopen);
+        sc.exempt_cache.sync(w);
         if let Some(cf) = corr {
             sc.corridor_on.set_chain(cf.level0.category.len(), cf.chain);
+            if sc.exempt_cache.regions_rev != w.regions.rev
+                && w.regions
+                    .sectors
+                    .levels
+                    .first()
+                    .is_some_and(|lv0| std::ptr::eq(lv0, cf.level0))
+            {
+                sc.exempt_cache.regions_rev = w.regions.rev;
+                let of_cell = &cf.level0.of_cell;
+                for (i, info) in sc.exempt_cache.cell_info.iter_mut().enumerate() {
+                    info.sec0 = of_cell.get(i).copied().unwrap_or(corridor::NONE);
+                }
+            }
         }
-        // spec: S-0212 Terms (two search layers per cell: ground and deck)
+        let use_cached_sec0 = corr.is_some_and(|cf| {
+            sc.exempt_cache.regions_rev == w.regions.rev
+                && w.regions
+                    .sectors
+                    .levels
+                    .first()
+                    .is_some_and(|lv0| std::ptr::eq(lv0, cf.level0))
+        });
+        // Ground pairs occupy [0..n_cells] contiguously for L1/L2 cache density;
+        // Deck pairs occupy [n_cells..2*n_cells].
         let ix = |c: CellXY, l: Layer| {
             w.cells
                 .idx(c)
-                .map(|i| 2 * i + usize::from(l == Layer::Deck))
+                .map(|i| if l == Layer::Deck { n_cells + i } else { i })
         };
+        let side = w.cells.grid.side();
+        // spec: S-0204 Constants (eight neighbour steps)
+        let step_offsets: [isize; 8] =
+            STEPS.map(|(dx, dy)| (dy as isize) * (side as isize) + (dx as isize));
+        let has_avoided = !req.avoided.is_empty();
+        let has_congested = !req.congested.is_empty();
         let to_level = pair_level(w, to, to_layer);
+        let to_cell_idx = w.cells.idx(to).unwrap_or(usize::MAX);
+        let to_pair = ix(to, to_layer);
         let fi = ix(from, from_layer)?;
-        sc.heap.clear();
-        let mut seq = 0u32;
+        // Split disjoint fields of `SearchScratch` once outside the A* loop so
+        // LLVM keeps all slice pointers in registers with zero reloads.
         let stamp = sc.stamp;
-        sc.seen[fi] = stamp;
-        sc.g[fi] = F32::ZERO;
+        let open = sc.open;
+        let computation = sc.computation;
+        let seen = &mut sc.seen[..];
+        let closed = &mut sc.closed[..];
+        let nodes = &mut sc.nodes[..];
+        let heap = &mut sc.heap;
+        let outcomes = &mut sc.outcomes[..];
+        let cell_info = &sc.exempt_cache.cell_info[..];
+        let corridor_on = &sc.corridor_on;
+        heap.clear();
+        let mut seq = 0u32;
+        seen[fi] = stamp;
+        nodes[fi].g = F32::ZERO;
         // spec: S-0212 F1 (recorded-pair margin μ = 1.009, the double nearest)
         let mu = crate::consts::PATH_MARGIN;
-        // The step cost of F1 below for b × τ = 1 (a clear cell without a
-        // congestion mark, the usual step), worked out once per direction:
-        // the same arithmetic, asked once instead of once per step.
-        // spec: S-0212 F1 (c = trunc₂₄(b × τ + ε(d)), here for b × τ = 1)
-        let unit_cost: [F32; 8] =
-            std::array::from_fn(|d| t24(F64::from_i64(1, mode).add(epsilon(d), mode), mode));
+        let small_costs = small_costs_table(mode);
         // spec: S-0212 claim 12a (the start pair is recorded first)
         let h_from = est(from);
-        sc.heap.push(Pending {
-            f: t24(h_from.to_f64(), mode).0,
-            seq,
-            cell: from,
-            layer: from_layer,
-            h: h_from,
-        });
+        let f_from = t24(h_from.to_f64(), mode).0;
+        if no_reopen {
+            heap.push_fast(f_from, seq, fi);
+        } else {
+            heap.push_with_h(f_from, seq, fi, h_from);
+        }
         let expansions = &mut size.expansions;
         let recorded = &mut size.recorded;
         // spec: S-0212 claim 13 (progress: e₀ is the start cell)
@@ -698,114 +1444,158 @@ fn counted_search(
         };
         loop {
             // spec: S-0212 claims 12 and 12a (the smallest f; among equal f the pair recorded first)
-            let next = sc.heap.pop()?;
-            let Some(ni) = ix(next.cell, next.layer) else {
-                continue;
-            };
-            if sc.closed[ni] == stamp {
-                continue;
-            }
-            if !q.path_no_reopen {
-                // A stale entry superseded by a cheaper record.
-                let cur = sc.g(ni).unwrap_or(F32::ZERO);
-                if t24(cur.to_f64().add(next.h.to_f64(), mode), mode).0 != next.f {
+            let ni = if no_reopen {
+                heap.pop_fast()? as usize
+            } else {
+                let (next_f, next_pair, next_h) = heap.pop_with_h()?;
+                let ni = next_pair as usize;
+                if closed[ni] == stamp {
                     continue;
                 }
-            }
-            if next.cell == to && next.layer == to_layer {
+                // A stale entry superseded by a cheaper record.
+                let cur = if seen[ni] == stamp {
+                    nodes[ni].g
+                } else {
+                    F32::ZERO
+                };
+                if cur.add_via_f64(next_h, mode).0 != next_f {
+                    continue;
+                }
+                ni
+            };
+            let (next_idx, next_layer) = if ni >= n_cells {
+                (ni - n_cells, Layer::Deck)
+            } else {
+                (ni, Layer::Ground)
+            };
+            let next_cell = CellXY::new((next_idx % side) as i32, (next_idx / side) as i32);
+            if Some(ni) == to_pair {
                 // spec: S-0212 claim 12 (reaching the destination after exactly 10000 expansions fails)
                 if q.path_search_10000_failure && *expansions == 10000 {
                     return None;
                 }
-                size.cost_bits = sc.g(ni).map(|g| g.0);
-                return Some(reconstruct(&sc, &ix, (from, from_layer), (to, to_layer)));
+                size.cost_bits = (seen[ni] == stamp).then_some(nodes[ni].g.0);
+                return Some(reconstruct_pairs(seen, nodes, stamp, fi, ni));
             }
             // spec: S-0212 claim 12 (at most 65527 expansions)
             if *expansions >= 65527 {
                 return None;
             }
             // design: C7-P4 stalled blockers (a search round stalled units looks near: a bounded detour)
-            if !req.avoided.is_empty() && *expansions >= DETOUR_EXPANSIONS {
+            if has_avoided && *expansions >= DETOUR_EXPANSIONS {
                 return None;
             }
             *expansions += 1;
-            sc.closed[ni] = stamp;
-            let ge = sc.g(ni).unwrap_or(F32::ZERO);
-            let here_level = if (next.cell, next.layer) == (from, from_layer) {
+            if !no_reopen {
+                closed[ni] = stamp;
+            }
+            let ge = nodes[ni].g;
+            let next_info = cell_info[next_idx];
+            let here_level = if ni == fi {
                 start_level
             } else {
-                pair_level(w, next.cell, next.layer)
+                // spec: S-0212 Terms (the deck layer sits 4 height levels above the cell's height level)
+                i32::from(next_info.level) + if next_layer == Layer::Deck { 4 } else { 0 }
             };
-            for (d, (dx, dy)) in STEPS.iter().enumerate() {
-                let c = CellXY::new(next.cell.x + dx, next.cell.y + dy);
-                let cl = candidate_layer(w, here_level, c);
-                let Some(ci) = ix(c, cl) else { continue };
+            let interior = next_cell.x > 0
+                && next_cell.y > 0
+                && (next_cell.x as usize) + 1 < side
+                && (next_cell.y as usize) + 1 < side;
+            for (d, &(dx, dy)) in STEPS.iter().enumerate() {
+                let c = CellXY::new(next_cell.x + dx, next_cell.y + dy);
+                let (c_idx, c_info) = if interior {
+                    let idx = (next_idx as isize + step_offsets[d]) as usize;
+                    let info = cell_info[idx];
+                    if (info.flags & FLAG_LEGAL) == 0 {
+                        continue;
+                    }
+                    (idx, info)
+                } else {
+                    let Some(idx) = w.cells.idx(c) else {
+                        continue;
+                    };
+                    (idx, cell_info[idx])
+                };
+                // spec: S-0212 claim 7 (onto a bridge cell: its ground when within 1 level of the pair being expanded, its deck otherwise)
+                let (cl, ci) = if (c_info.flags & FLAG_DECK) != 0
+                    && (here_level - i32::from(c_info.level)).abs() > 1
+                {
+                    (Layer::Deck, n_cells + c_idx)
+                } else {
+                    (Layer::Ground, c_idx)
+                };
                 // spec: S-0212 claim 11 (with quirks.path_no_reopen a recorded pair is never recorded again)
-                // Such a candidate leads nowhere below unless it is the
-                // destination (claim 15's blocked destination), so it is
-                // passed over before its outcome is asked: the same search
-                // with less work.
-                if q.path_no_reopen && c != to && sc.seen[ci] == stamp {
+                if no_reopen && seen[ci] == stamp && c_idx != to_cell_idx {
                     continue;
                 }
-                if w.cells.cell(c).is_none() || behind.contains(&(c, cl)) {
+                if train && behind.contains(&(c, cl)) {
                     continue;
                 }
                 // design: C7-P4 stalled blockers (a stalled unit's cell is not entered, the destination aside)
-                if c != to && req.avoided.contains(&c) {
+                if has_avoided && c_idx != to_cell_idx && req.avoided.contains(&c) {
                     continue;
                 }
                 // A candidate outside the corridor that is not the
-                // destination leads nowhere below whatever its outcome, so
-                // it is passed over before its outcome is asked: the same
-                // search with less work. The destination's outcome comes
-                // first (claim 15's blocked destination).
-                if c != to && outside_corridor(w, corr, &mut sc, c, cl) {
-                    continue;
+                // destination leads nowhere below whatever its outcome.
+                if c_idx != to_cell_idx
+                    && let Some(cf) = corr
+                    && cl == Layer::Ground
+                    && (c_info.flags & FLAG_EXEMPT) == 0
+                {
+                    let sec = if use_cached_sec0 {
+                        c_info.sec0
+                    } else {
+                        cf.level0.sector_at(c_idx)
+                    };
+                    if !corridor_on.contains(sec) {
+                        continue;
+                    }
                 }
-                // spec: S-0209 Terms (reference height level in a path search: the expanded pair's, plus 4 on its deck layer, with the start-pair adjustment of S-0212 claim 7; the step starts from that pair's cell)
-                // The step from a pair in a direction has one outcome in the
-                // computation's one world (the start pair's level is the
-                // computation's too): asked once for all its searches.
-                let v = sc.outcome(ni, d, || {
-                    step_outcome_of(w, &mover, next.cell, c, here_level)
+                // spec: S-0209 Terms (reference height level in a path search)
+                let v = cached_outcome(open, computation, outcomes, ni, d, || {
+                    step_outcome_indexed(
+                        w,
+                        &mover,
+                        next_info.flags,
+                        next_info.level,
+                        c,
+                        c_idx,
+                        c_info.flags,
+                        c_info.level,
+                        c_info.quick,
+                        here_level,
+                    )
                 });
-                // design: C7-P7, S-0209 claim 10. After a prolonged wait
-                // route around an obstructed first step and corners
-                // a parked unit would block later on the detour. When a
-                // standing off-centre peer blocks the destination's centre
-                // itself, handle `c == to` as a blocked destination below
-                // rather than looping around it.
                 let detour = check_exit
                     && v == Outcome::Clear
                     && crate::drive::clearance::blocked_detour(
-                        w, req.unit, next.cell, d as u8, c, cl,
+                        w, req.unit, next_cell, d as u8, c, cl,
                     );
                 let centre_shut =
                     detour && crate::drive::clearance::cell_centre_blocked(w, req.unit, c, cl);
                 if check_exit
                     && !centre_shut
-                    && ((next.cell == from && v == Outcome::MovingBlocker) || detour)
+                    && ((next_cell == from && v == Outcome::MovingBlocker) || detour)
                 {
                     continue;
                 }
-                // design: C7-P7. A detour cannot go through an idle
-                // guard. Approach from a neighbour for a blocked goal.
                 if v == Outcome::Blocked
                     || centre_shut
                     || (check_exit && v == Outcome::StationaryFriendly)
                 {
                     // spec: S-0212 claim 15 (a blocked destination is approached from a neighbour whose search layer is within 1 level of the destination's; not for passive vehicles)
-                    if c == to && !passive && (here_level - to_level).abs() <= 1 {
-                        if next.cell == from {
+                    if c_idx == to_cell_idx && !passive && (here_level - to_level).abs() <= 1 {
+                        if next_cell == from {
                             // spec: S-0212 claim 15 (already next to it: a path needs a step, claim 12, so the search fails)
                             return None;
                         }
-                        let margin_ok = match ix(to, to_layer).and_then(|ti| sc.g(ti)) {
+                        let margin_ok = match to_pair
+                            .and_then(|ti| (seen[ti] == stamp).then_some(nodes[ti].g))
+                        {
                             None => true,
                             Some(gr) => {
                                 // spec: S-0212 F1 (recorded-pair margin: g_r ≥ trunc₅₃(g_e + 1.009))
-                                !q.path_no_reopen
+                                !no_reopen
                                     || gr.to_f64().ge(ge.to_f64().add(mu, Rounding::TowardZero))
                             }
                         };
@@ -814,42 +1604,45 @@ fn counted_search(
                                 return None;
                             }
                             size.cost_bits = Some(ge.0);
-                            return Some(reconstruct(
-                                &sc,
-                                &ix,
-                                (from, from_layer),
-                                (next.cell, next.layer),
-                            ));
+                            return Some(reconstruct_pairs(seen, nodes, stamp, fi, ni));
                         }
                     }
                     continue;
                 }
-                if c == to && outside_corridor(w, corr, &mut sc, c, cl) {
-                    continue;
+                if c_idx == to_cell_idx
+                    && let Some(cf) = corr
+                    && cl == Layer::Ground
+                    && (c_info.flags & FLAG_EXEMPT) == 0
+                {
+                    let sec = if use_cached_sec0 {
+                        c_info.sec0
+                    } else {
+                        cf.level0.sector_at(c_idx)
+                    };
+                    if !corridor_on.contains(sec) {
+                        continue;
+                    }
                 }
-                // design: C7-P7, S-0212 claim 19. A reachable standing
-                // position is usable even if another position in the
-                // cell is occupied. Prefer it to circling the group.
-                let open_exit = check_exit && next.cell == from && v == Outcome::Clear;
+                let open_exit = check_exit && next_cell == from && v == Outcome::Clear;
                 // spec: S-0212 F1 (c = trunc₂₄(b × τ + ε(d)), τ = 4 on a congestion mark)
-                let tau = if !open_exit && req.congested.contains(&c) {
+                let tau = if has_congested && !open_exit && req.congested.contains(&c) {
                     4
                 } else {
                     1
                 };
-                let b = base_cost(w, req, v, c, cl, train) * tau;
-                let cost = if b == 1 {
-                    unit_cost[d]
+                let b = base_cost_indexed(w, req, v, c_idx, cl, train, cell_info) * tau;
+                // nocite: small_costs lookup table covers b in 1..=16
+                let cost = if (1..=16).contains(&b) {
+                    small_costs[(b - 1) as usize][d]
                 } else {
                     t24(F64::from_i64(b, mode).add(epsilon(d), mode), mode)
                 };
                 // spec: S-0212 F1 (g(new) = trunc₂₄(g(current) + c))
-                let gn = t24(ge.to_f64().add(cost.to_f64(), mode), mode);
-                let recorded_g = sc.g(ci);
-                let fresh = recorded_g.is_none();
+                let gn = ge.add_via_f64(cost, mode);
+                let fresh = seen[ci] != stamp;
                 // spec: S-0212 claim 11 (a pair is recorded once; quirks.path_no_reopen)
-                let better =
-                    recorded_g.is_some_and(|old| !q.path_no_reopen && gn.to_f64().lt(old.to_f64()));
+                // For non-negative finite F32, unsigned bit order equals numeric order.
+                let better = !fresh && !no_reopen && gn.0 < nodes[ci].g.0;
                 if !fresh && !better {
                     continue;
                 }
@@ -861,52 +1654,41 @@ fn counted_search(
                     }
                 }
                 if better {
-                    sc.closed[ci] = 0;
+                    closed[ci] = 0;
                 }
-                sc.seen[ci] = stamp;
-                sc.g[ci] = gn;
-                sc.pred[ci] = (next.cell, next.layer, d as u8);
+                seen[ci] = stamp;
+                nodes[ci] = NodeData {
+                    g: gn,
+                    // nocite: packing predecessor pair index and 3-bit direction into u32
+                    pred: ((ni as u32) << 3) | (d as u32),
+                };
                 seq += 1;
                 // spec: S-0212 F2 (f = trunc₂₄(g + h))
-                let h = sc.estimate(w, c, || est(c));
-                let f = t24(gn.to_f64().add(h.to_f64(), mode), mode).0;
+                let h = est(c);
+                let f = gn.add_via_f64(h, mode).0;
                 // spec: S-0212 claim 12a (pairs recorded in expansion order, an expansion's candidates in generation order)
-                sc.heap.push(Pending {
-                    f,
-                    seq,
-                    cell: c,
-                    layer: cl,
-                    h,
-                });
+                if no_reopen {
+                    heap.push_fast(f, seq, ci);
+                } else {
+                    heap.push_with_h(f, seq, ci, h);
+                }
                 // spec: S-0212 claim 13 (progress: the first recorded candidate in the next corridor sector)
                 if let Some(cf) = corr
                     && fresh
-                    && cf.chain.get(next_sector).copied() == Some(cf.level0.sector(w, c))
                 {
-                    next_sector += 1;
-                    *progress = c;
+                    let sec = if use_cached_sec0 {
+                        c_info.sec0
+                    } else {
+                        cf.level0.sector_at(c_idx)
+                    };
+                    if cf.chain.get(next_sector).copied() == Some(sec) {
+                        next_sector += 1;
+                        *progress = c;
+                    }
                 }
             }
         }
     }
-}
-
-/// Whether candidate `c` on search layer `cl` lies outside the corridor
-/// `corr` (S-0212 claims 7 and 13). Without a corridor nothing is outside.
-fn outside_corridor(
-    w: &World,
-    corr: Option<&CorridorView<'_>>,
-    sc: &mut SearchScratch,
-    c: CellXY,
-    cl: Layer,
-) -> bool {
-    let Some(cf) = corr else { return false };
-    // spec: S-0212 claim 7 (with a corridor, a ground-layer candidate only in a corridor sector or with the exemption; deck candidates are not restricted)
-    if cl != Layer::Ground {
-        return false;
-    }
-    let sec = cf.level0.sector(w, c);
-    !sc.corridor_on.contains(sec) && !sc.exempt(w, c)
 }
 
 /// The start pair of a search from `from` (S-0212 claim 7): its search layer
@@ -954,21 +1736,24 @@ fn behind_cells(w: &World, id: ObjectId, from: CellXY) -> Vec<CellXY> {
         .collect()
 }
 
-fn reconstruct(
-    sc: &SearchScratch,
-    ix: &dyn Fn(CellXY, Layer) -> Option<usize>,
-    from: (CellXY, Layer),
-    to: (CellXY, Layer),
+fn reconstruct_pairs(
+    seen: &[u16],
+    nodes: &[NodeData],
+    stamp: u16,
+    from_pair: usize,
+    to_pair: usize,
 ) -> Vec<u8> {
     let mut steps = Vec::new();
-    let mut c = to;
-    while c != from {
-        let Some(i) = ix(c.0, c.1).filter(|&i| sc.seen[i] == sc.stamp) else {
+    let mut cur = to_pair;
+    while cur != from_pair {
+        if seen[cur] != stamp {
             break;
-        };
-        let (p, pl, d) = sc.pred[i];
-        steps.push(d);
-        c = (p, pl);
+        }
+        let pred = nodes[cur].pred;
+        // nocite: unpacking 3-bit step direction and predecessor pair index
+        steps.push((pred & 7) as u8);
+        // nocite: unpacking predecessor pair index (`pred >> 3`)
+        cur = (pred >> 3) as usize;
     }
     steps.reverse();
     steps
@@ -2171,7 +2956,7 @@ pub fn coarse_estimate_layers(
     let found_end = coarse_end(w, found, found_deck);
     let dest_end = coarse_end(w, dest, dest_deck);
     // spec: S-0212 claim 24 (the coarse search alone, between the coarse end cells; when it fails the cell is not adopted; the threat term of `threat` as in a path computation, F5)
-    let chains = corridor::coarse_why(
+    let chains = corridor::coarse_why_arc(
         w,
         &w.regions.sectors,
         zone,
@@ -2262,9 +3047,7 @@ fn corridor_search(
     start_end: CellXY,
     dest_end: CellXY,
 ) -> Option<Vec<u8>> {
-    // One world for all the computation's searches: what they ask of it may
-    // be kept for the computation (our tooling for speed, M8 C4 part 5).
-    w.scratch.borrow_mut().begin_computation(w.cells.grid.len());
+    // Enable outcome caching lazily only if search #1 fails and a retry runs.
     let found = corridor_searches(w, req, coarse_zone, own_zone, start_end, dest_end);
     w.scratch.borrow_mut().end_computation();
     found
@@ -2287,7 +3070,7 @@ fn corridor_searches(
     loop {
         // spec: S-0212 claim 13 and F5 (the coarse search adds the threat term of the unit's owner's records when its coefficient exceeds the binary64 value nearest 0.00001)
         let threat = corridor::threat_of(w, req.unit);
-        let chains = match corridor::coarse_why(
+        let chains = match corridor::coarse_why_arc(
             w,
             secs,
             coarse_zone,
@@ -2326,6 +3109,10 @@ fn corridor_searches(
         // spec: S-0212 claim 13 (at most 5 cell searches per path computation)
         if searches >= 5 {
             return None;
+        }
+        // Enable retry outcome caching once search #1 fails.
+        if searches == 1 {
+            w.scratch.borrow_mut().begin_computation(w.cells.grid.len());
         }
         let mut abandoned = false;
         // spec: S-0212 claim 13 (the retry table applies at each level; the free part uses the unit's own zone, claim 13a)
@@ -2472,9 +3259,9 @@ pub fn reachable_near(w: &World, id: ObjectId) -> Option<CellXY> {
     let mover = occupancy::Mover::of(w, id)?;
     let taken: BTreeSet<CellXY> = w
         .objects
-        .iter()
-        .filter(|(oid, x)| **oid != id && x.owner == o.owner)
-        .filter_map(|(_, x)| match x.dest {
+        .non_terrain_values()
+        .filter(|x| x.id != id && x.owner == o.owner)
+        .filter_map(|x| match x.dest {
             Some(Target::Cell(c)) => Some(c),
             _ => None,
         })
@@ -2924,9 +3711,9 @@ fn refuge(
     let mover = occupancy::Mover::of(w, y)?;
     let taken: BTreeSet<CellXY> = w
         .objects
-        .iter()
-        .filter(|(x, p)| **x != y && p.owner == o.owner)
-        .filter_map(|(_, p)| match p.dest {
+        .non_terrain_values()
+        .filter(|p| p.id != y && p.owner == o.owner)
+        .filter_map(|p| match p.dest {
             Some(Target::Cell(c)) => Some(c),
             _ => None,
         })
@@ -3124,7 +3911,7 @@ fn holds(w: &World, id: ObjectId) -> bool {
     // design: C7-P6 hold (held while blocked for less than the first hold; after it, up to the longest hold, only while a unit within the yield's reach gives way, so a unit waiting behind a yield is not given up before the other side has passed, and one in a crowd no yield settles gives up as the original does)
     let here = o.pos.cell();
     let yield_near = || {
-        w.objects.values().any(|p| {
+        w.objects.non_terrain_values().any(|p| {
             p.path.yielding.is_some() && p.on_map && {
                 let c = p.pos.cell();
                 (c.x - here.x).abs().max((c.y - here.y).abs()) <= YIELD_RADIUS
@@ -4031,5 +4818,105 @@ mod tests {
     fn epsilons() {
         let e = epsilon(0);
         assert_eq!(e.to_f32(Rounding::TowardZero).to_f64(), e);
+    }
+
+    // Derived ExemptCache and step_outcome_indexed agree with uncached
+    // corridor::exempt, usable, and step_outcome_of across mutations and clones.
+    #[test]
+    fn exempt_cache_and_step_outcome_indexed_match_slow_path() {
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 20, 7);
+        let mover_id = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, CellXY::new(20, 20), 0);
+        let other = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 1, CellXY::new(22, 22), 0);
+        let bld = testkit::spawn(&mut w, Kind::Building, "TOWER", 0, CellXY::new(24, 24), 0);
+        crate::threat::entered(&mut w, bld);
+
+        let verify_all = |world: &World| {
+            let mut sc = world.scratch.borrow_mut();
+            sc.exempt_cache.sync(world);
+            let mover = occupancy::Mover::of(world, mover_id).unwrap();
+            let from = CellXY::new(20, 20);
+            let fi = world.cells.idx(from).unwrap();
+            let f_info = sc.exempt_cache.cell_info[fi];
+            let reference = i32::from(f_info.level);
+            for (c, cell) in world.cells.grid.iter() {
+                let i = world.cells.idx(c).unwrap();
+                let info = sc.exempt_cache.cell_info[i];
+                assert_eq!(
+                    (info.flags & FLAG_EXEMPT) != 0,
+                    corridor::exempt(world, c),
+                    "exempt mismatch at {c:?}"
+                );
+                assert_eq!(
+                    (info.flags & FLAG_USABLE) != 0,
+                    world.cells.usable(c),
+                    "usable mismatch at {c:?}"
+                );
+                assert_eq!(info.level, cell.level, "level mismatch at {c:?}");
+                if (c.x - from.x).abs() <= 1 && (c.y - from.y).abs() <= 1 && c != from {
+                    let fast = step_outcome_indexed(
+                        world,
+                        &mover,
+                        f_info.flags,
+                        f_info.level,
+                        c,
+                        i,
+                        info.flags,
+                        info.level,
+                        info.quick,
+                        reference,
+                    );
+                    let slow = step_outcome_of(world, &mover, from, c, reference);
+                    assert_eq!(fast, slow, "step_outcome mismatch at {c:?}");
+                }
+            }
+        };
+
+        verify_all(&w);
+        // Mutate grid cell level/slope and move an occupant via cell list.
+        if let Some(cell) = w.cells.grid.get_mut(CellXY::new(21, 20)) {
+            cell.level = 1;
+            cell.slope = 1;
+        }
+        w.cells.leave(CellXY::new(22, 22), Layer::Ground, other);
+        w.cells
+            .enter(CellXY::new(21, 21), Layer::Ground, other, false);
+        verify_all(&w);
+
+        // Save/load clone parity (cloned world starts with fresh scratch).
+        let cloned = w.clone();
+        assert_eq!(w.cells, cloned.cells);
+        assert_eq!(w.threat, cloned.threat);
+        verify_all(&cloned);
+    }
+
+    // spec: S-0212 claim 13 (the corridor's sectors of the cells): when the
+    // world's cells are replaced and the regions stay, the cache is built
+    // anew, with the sectors it keeps.
+    #[test]
+    fn replaced_cells_rebuild_the_search_cache() {
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 20, 7);
+        let from = CellXY::new(20, 20);
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, from, 0);
+        let to = CellXY::new(20, 27);
+        let path = corridor_find(&w, id, to);
+        assert!(path.is_some());
+        // The cells of another copy, where a unit has joined in between.
+        let mut other = w.clone();
+        assert_eq!(corridor_find(&other, id, to), path);
+        let at = CellXY::new(23, 20);
+        other.cells.enter(at, Layer::Ground, id, false);
+        assert_eq!(corridor_find(&other, id, to), path);
+        w.cells = other.cells.clone();
+        assert_eq!(corridor_find(&w, id, to), path);
+        assert!(corridor::exempt(&w, CellXY::new(24, 21)));
+        let sc = w.scratch.borrow();
+        let of_cell = &w.regions.sectors.levels[0].of_cell;
+        for (info, sector) in sc.exempt_cache.cell_info.iter().zip(of_cell) {
+            assert_eq!(info.sec0, *sector);
+        }
+        for (c, _) in w.cells.grid.iter() {
+            let flags = sc.exempt_cache.cell_info[w.cells.idx(c).unwrap()].flags;
+            assert_eq!((flags & FLAG_EXEMPT) != 0, corridor::exempt(&w, c), "{c:?}");
+        }
     }
 }

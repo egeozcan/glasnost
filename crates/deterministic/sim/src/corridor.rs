@@ -8,7 +8,8 @@
 //! connections; the coarse end cells of bridge cells are
 //! [`crate::path`]'s.
 
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use glasnost_map::CellXY;
 use glasnost_num::{F32, F64};
@@ -60,6 +61,12 @@ impl SectorLevel {
             .idx(c)
             .and_then(|i| self.of_cell.get(i).copied())
             .unwrap_or(NONE)
+    }
+
+    /// The sector of dense cell index `i`, or [`NONE`].
+    #[inline]
+    pub fn sector_at(&self, i: usize) -> u32 {
+        self.of_cell.get(i).copied().unwrap_or(NONE)
     }
 }
 
@@ -301,24 +308,80 @@ fn kappa(cat: u8) -> i64 {
     }
 }
 
-/// A pending route of the coarse search: ordered by cost, then by
-/// recording (claim 12a).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Route {
-    cost: u32,
-    seq: u32,
+/// A pending route of the coarse search packed as `(cost << 32) | seq`
+/// for single-instruction 4-ary min-heap ordering (claim 12a).
+#[derive(Debug, Default)]
+struct RouteHeap4 {
+    data: Vec<u64>,
 }
 
-impl Ord for Route {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Min-heap on (cost, seq).
-        (other.cost, other.seq).cmp(&(self.cost, self.seq))
+impl RouteHeap4 {
+    #[inline]
+    fn clear(&mut self) {
+        self.data.clear();
     }
-}
 
-impl PartialOrd for Route {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
+    #[inline]
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline]
+    fn push(&mut self, cost: u32, seq: u32) {
+        // nocite: bit-packing (cost, seq) into a single u64 min-heap key
+        let item = (u64::from(cost) << 32) | u64::from(seq);
+        let mut i = self.data.len();
+        self.data.push(item);
+        while i > 0 {
+            // nocite: 4-ary heap parent index `(i - 1) >> 2`
+            let p = (i - 1) >> 2;
+            if self.data[p] <= item {
+                break;
+            }
+            self.data[i] = self.data[p];
+            i = p;
+        }
+        self.data[i] = item;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<(u32, u32)> {
+        let last = self.data.pop()?;
+        if self.data.is_empty() {
+            // nocite: unpacking (cost, seq) from u64 key
+            return Some(((last >> 32) as u32, last as u32));
+        }
+        let top = self.data[0];
+        let n = self.data.len();
+        let mut i: usize = 0;
+        loop {
+            // nocite: 4-ary heap first child `(i << 2) + 1`
+            let c0 = (i << 2) + 1;
+            if c0 >= n {
+                break;
+            }
+            // nocite: 4-ary heap branching factor
+            let end = (c0 + 4).min(n);
+            let mut best = c0;
+            let mut best_key = self.data[c0];
+            let mut j = c0 + 1;
+            while j < end {
+                let k = self.data[j];
+                if k < best_key {
+                    best_key = k;
+                    best = j;
+                }
+                j += 1;
+            }
+            if last <= best_key {
+                break;
+            }
+            self.data[i] = self.data[best];
+            i = best;
+        }
+        self.data[i] = last;
+        // nocite: unpacking (cost, seq) from u64 key
+        Some(((top >> 32) as u32, top as u32))
     }
 }
 
@@ -429,7 +492,7 @@ struct LevelScratch {
     reached: SectorMarks,
     recorded: Vec<F32>,
     routes: Vec<(u32, u32)>,
-    heap: BinaryHeap<Route>,
+    heap: RouteHeap4,
 }
 
 impl LevelScratch {
@@ -443,6 +506,140 @@ impl LevelScratch {
     }
 }
 
+/// Key for memoizing exact coarse corridor searches when no connections are
+/// closed (invalidated whenever `threat.records_gen`, `regions.gen`, the
+/// `Sectors` identity, or coarse rules flags change).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoarseKey {
+    zone: u8,
+    threat_house: u8,
+    start_sec: u32,
+    dest_sec: u32,
+    threat_k: u64,
+}
+
+impl CoarseKey {
+    #[inline]
+    fn new(zone: MovementZone, start_sec: u32, dest_sec: u32, threat: Option<Threat>) -> Self {
+        let (threat_house, threat_k) = match threat {
+            // nocite: sentinel u8::MAX denotes no threat term
+            None => (u8::MAX, 0u64),
+            Some(th) => (th.house.0, th.k.0),
+        };
+        Self {
+            zone: zone as u8,
+            threat_house,
+            start_sec,
+            dest_sec,
+            threat_k,
+        }
+    }
+
+    #[inline]
+    fn slot(self, mask: usize) -> usize {
+        // nocite: deterministic multiplicative mixing for direct-mapped derived cache
+        let mut h = u64::from(self.start_sec).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ u64::from(self.dest_sec).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ self.threat_k.wrapping_mul(0x94d0_49bb_1331_11eb)
+            ^ (u64::from(self.zone) << 8)
+            ^ u64::from(self.threat_house);
+        // nocite: avalanche shift
+        h ^= h >> 32;
+        (h as usize) & mask
+    }
+}
+
+/// Direct-mapped derived cache of exact coarse corridor results (full 3-level
+/// chains and level-2 chains) valid within one `(regions_rev, secs_ptr,
+/// rules_flags)` geometry epoch, with per-entry house threat generation so
+/// `threat == None` entries persist across unit movement and each house's
+/// entries only invalidate when that house's own threat records change.
+/// Never saved, hashed, or iterated.
+#[derive(Debug, Default)]
+struct CoarseCache {
+    epoch: (u64, usize, u8),
+    stamp: u32,
+    full_stamp: Vec<u32>,
+    full_tgen: Vec<u64>,
+    full_key: Vec<CoarseKey>,
+    full_val: Vec<Result<Arc<Chains>, CoarseFail>>,
+    l2_stamp: Vec<u32>,
+    l2_tgen: Vec<u64>,
+    l2_key: Vec<CoarseKey>,
+    l2_val: Vec<Option<Arc<[u32]>>>,
+}
+
+// nocite: direct-mapped derived cache capacities (powers of two)
+const COARSE_FULL_CAP: usize = 2048;
+// nocite: direct-mapped derived cache capacities (powers of two)
+const COARSE_L2_CAP: usize = 512;
+
+impl CoarseCache {
+    fn sync(&mut self, epoch: (u64, usize, u8)) {
+        if self.full_stamp.is_empty() {
+            let empty_key = CoarseKey {
+                zone: 0,
+                threat_house: u8::MAX,
+                start_sec: NONE,
+                dest_sec: NONE,
+                threat_k: 0,
+            };
+            self.full_stamp = vec![0; COARSE_FULL_CAP];
+            self.full_tgen = vec![0; COARSE_FULL_CAP];
+            self.full_key = vec![empty_key; COARSE_FULL_CAP];
+            self.full_val = vec![Err(CoarseFail::NoChain); COARSE_FULL_CAP];
+            self.l2_stamp = vec![0; COARSE_L2_CAP];
+            self.l2_tgen = vec![0; COARSE_L2_CAP];
+            self.l2_key = vec![empty_key; COARSE_L2_CAP];
+            self.l2_val = vec![None; COARSE_L2_CAP];
+            self.epoch = epoch;
+            self.stamp = 1;
+            return;
+        }
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            if self.stamp == u32::MAX {
+                self.full_stamp.fill(0);
+                self.l2_stamp.fill(0);
+                self.stamp = 0;
+            }
+            self.stamp += 1;
+        }
+    }
+
+    #[inline]
+    fn get_full(&self, key: CoarseKey, tgen: u64) -> Option<&Result<Arc<Chains>, CoarseFail>> {
+        let i = key.slot(COARSE_FULL_CAP - 1);
+        (self.full_stamp[i] == self.stamp && self.full_tgen[i] == tgen && self.full_key[i] == key)
+            .then(|| &self.full_val[i])
+    }
+
+    #[inline]
+    fn put_full(&mut self, key: CoarseKey, tgen: u64, val: Result<Arc<Chains>, CoarseFail>) {
+        let i = key.slot(COARSE_FULL_CAP - 1);
+        self.full_stamp[i] = self.stamp;
+        self.full_tgen[i] = tgen;
+        self.full_key[i] = key;
+        self.full_val[i] = val;
+    }
+
+    #[inline]
+    fn get_l2(&self, key: CoarseKey, tgen: u64) -> Option<&Option<Arc<[u32]>>> {
+        let i = key.slot(COARSE_L2_CAP - 1);
+        (self.l2_stamp[i] == self.stamp && self.l2_tgen[i] == tgen && self.l2_key[i] == key)
+            .then(|| &self.l2_val[i])
+    }
+
+    #[inline]
+    fn put_l2(&mut self, key: CoarseKey, tgen: u64, val: Option<Arc<[u32]>>) {
+        let i = key.slot(COARSE_L2_CAP - 1);
+        self.l2_stamp[i] = self.stamp;
+        self.l2_tgen[i] = tgen;
+        self.l2_key[i] = key;
+        self.l2_val[i] = val;
+    }
+}
+
 /// Reusable working memory of [`coarse_why`], held in
 /// [`crate::path::SearchScratch`]. Not game state: every level starts from a
 /// fresh generation stamp.
@@ -450,6 +647,33 @@ impl LevelScratch {
 pub(crate) struct CoarseScratch {
     level: LevelScratch,
     upper: SectorMarks,
+    cache: CoarseCache,
+}
+
+/// Precomputed 8-bit bitmask of sector categories with `zone_table(zone, cat) == Answer::Yes`.
+#[inline]
+fn zone_cat_mask(zone: MovementZone) -> u8 {
+    let mut mask = 0u8;
+    // nocite: 8-bit mask covering passability category codes 0..8
+    for cat in 0u8..8 {
+        if passability::zone_table(zone, cat) == Answer::Yes {
+            mask |= 1u8 << cat;
+        }
+    }
+    mask
+}
+
+/// Whether sector `x` is allowed at this coarse level given precomputed
+/// `zone_mask` and optional upper-level corridor membership `upper`.
+#[inline]
+fn sector_allowed(lv: &SectorLevel, x: u32, zone_mask: u8, upper: Option<&SectorMarks>) -> bool {
+    let cat = lv.category[x as usize];
+    // spec: S-0212 claim 13 (on a corridor only with zone answer yes; below level 2 only with the parent on the corridor above, or crushable)
+    ((zone_mask >> cat) & 1) != 0
+        && match upper {
+            None => true,
+            Some(up) => up.contains(lv.parent[x as usize]) || cat == category::CRUSHABLE,
+        }
 }
 
 /// The coarse search of one level (S-0212 claim 13, F9): the chain of
@@ -461,7 +685,8 @@ fn coarse_level(
     l: usize,
     start: u32,
     dest: u32,
-    allowed: &dyn Fn(u32) -> bool,
+    zone_mask: u8,
+    upper: Option<&SectorMarks>,
     closed: &BTreeSet<(u32, u32)>,
     threat: Option<Threat>,
     scratch: &mut LevelScratch,
@@ -479,13 +704,16 @@ fn coarse_level(
     scratch.recorded[start as usize] = F32::ZERO;
     scratch.routes.push((start, NONE));
     // spec: S-0212 claim 12a (the route to the start's sector is recorded first)
-    scratch.heap.push(Route { cost: 0, seq: 0 });
-    while let Some(rt) = scratch.heap.pop() {
-        let (s, _) = scratch.routes[rt.seq as usize];
+    scratch.heap.push(0, 0);
+    let has_closed = !closed.is_empty();
+    // nocite: exact IEEE 754 binary32 representation of 1.0 (kappa is 0 or 1)
+    const F32_ONE: F32 = F32(0x3f80_0000);
+    while let Some((rt_cost, rt_seq)) = scratch.heap.pop() {
+        let (s, _) = scratch.routes[rt_seq as usize];
         if s == dest {
             // spec: S-0212 claim 13 (the level's search ends when the pending route taken next is a route to the destination's sector; its chain is the corridor)
             let mut chain = Vec::new();
-            let mut k = rt.seq;
+            let mut k = rt_seq;
             while k != NONE {
                 let (sec, pred) = scratch.routes[k as usize];
                 chain.push(sec);
@@ -494,38 +722,54 @@ fn coarse_level(
             chain.reverse();
             return Some(chain);
         }
-        let cq = F32(rt.cost);
+        let cq = F32(rt_cost);
         // spec: S-0212 claim 12a (new routes recorded in the order of the sectors they enter, by first cell)
         for &(t, diagonal) in &lv.conns[s as usize] {
             // spec: S-0212 claim 13 (connections closed by a retry are not used)
-            if closed.contains(&pair(s, t)) || !allowed(t) {
+            if (has_closed && closed.contains(&pair(s, t)))
+                || !sector_allowed(lv, t, zone_mask, upper)
+            {
                 continue;
             }
             // spec: S-0212 F5 (T = trunc(trunc₅₃(t × k)); 0 when the coefficient test fails, F9)
-            let big_t = threat.map_or(F64::ZERO, |th| {
-                let t = coarse_threat(w, lv, l, s, t, th.house);
-                let tk = F64::from_i64(t, mode).mul(th.k, mode);
-                // An integer, added back as a double (F9).
+            let big_t_i64 = threat.map_or(0i64, |th| {
+                let tv = coarse_threat(w, lv, l, s, t, th.house);
+                if tv == 0 {
+                    return 0;
+                }
+                let tk = F64::from_i64(tv, mode).mul(th.k, mode);
                 let whole = tk.trunc_i128().unwrap_or(0);
-                F64::from_i64(i64::try_from(whole).unwrap_or(0), mode)
+                i64::try_from(whole).unwrap_or(0)
             });
             // spec: S-0212 F9 (cost(s) = trunc₂₄(trunc₅₃(trunc₅₃(κ + cost(q)) + T) + λ))
-            let lambda = if diagonal {
-                crate::consts::DIAGONAL_CONNECTION
+            let kv = kappa(lv.category[t as usize]);
+            let cost = if big_t_i64 == 0 && !diagonal {
+                if kv == 0 {
+                    cq
+                } else {
+                    F32_ONE.add_via_f64(cq, mode)
+                }
             } else {
-                F64::ZERO
+                let mut sum = if kv == 0 {
+                    cq.to_f64()
+                } else {
+                    crate::consts::ONE.add(cq.to_f64(), mode)
+                };
+                if big_t_i64 != 0 {
+                    sum = sum.add(F64::from_i64(big_t_i64, mode), mode);
+                }
+                if diagonal {
+                    sum = sum.add(crate::consts::DIAGONAL_CONNECTION, mode);
+                }
+                sum.to_f32(mode)
             };
-            let cost = F64::from_i64(kappa(lv.category[t as usize]), mode)
-                .add(cq.to_f64(), mode)
-                .add(big_t, mode)
-                .add(lambda, mode)
-                .to_f32(mode);
             let ti = t as usize;
             let better = if scratch.reached.seen[ti] != stamp {
                 true
             } else {
                 // spec: S-0212 F9 (a reached sector takes a new route only when strictly cheaper, an exact comparison)
-                cost.to_f64().lt(scratch.recorded[ti].to_f64())
+                // Both `cost` and `recorded[ti]` are non-negative finite F32s.
+                cost.0 < scratch.recorded[ti].0
             };
             if !better {
                 continue;
@@ -542,8 +786,8 @@ fn coarse_level(
             scratch.reached.seen[ti] = stamp;
             scratch.recorded[ti] = cost;
             let seq = scratch.routes.len() as u32;
-            scratch.routes.push((t, rt.seq));
-            scratch.heap.push(Route { cost: cost.0, seq });
+            scratch.routes.push((t, rt_seq));
+            scratch.heap.push(cost.0, seq);
         }
     }
     None
@@ -586,39 +830,128 @@ pub fn coarse_why(
     closed: &Closed,
     threat: Option<Threat>,
 ) -> Result<Chains, CoarseFail> {
-    let mut chains: Chains = Default::default();
+    coarse_why_arc(w, secs, zone, start, dest, closed, threat).map(|c| (*c).clone())
+}
+
+/// Shared-chain variant of [`coarse_why`] that avoids cloning cached `Chains`
+/// across units searching the same corridor within one threat/region epoch.
+pub(crate) fn coarse_why_arc(
+    w: &World,
+    secs: &Sectors,
+    zone: MovementZone,
+    start: CellXY,
+    dest: CellXY,
+    closed: &Closed,
+    threat: Option<Threat>,
+) -> Result<Arc<Chains>, CoarseFail> {
+    if secs.levels.len() < LEVELS {
+        return Err(CoarseFail::NoChain);
+    }
+    let (Some(start_i), Some(dest_i)) = (w.cells.idx(start), w.cells.idx(dest)) else {
+        return Err(CoarseFail::NoChain);
+    };
+    let s0 = secs.levels[0].sector_at(start_i);
+    let t0 = secs.levels[0].sector_at(dest_i);
+    let s2 = secs.levels[LEVELS - 1].sector_at(start_i);
+    let t2 = secs.levels[LEVELS - 1].sector_at(dest_i);
+    if s0 == NONE || t0 == NONE || s2 == NONE || t2 == NONE {
+        return Err(CoarseFail::NoChain);
+    }
+    let r = w.rules();
+    let rules_flags = u8::from(matches!(r.mode, glasnost_num::Rounding::Nearest))
+        | (u8::from(r.quirks.coarse_limit_records_cost) << 1);
+    let epoch = (
+        w.regions.rev,
+        std::ptr::from_ref(secs) as usize,
+        rules_flags,
+    );
+    let tgen = threat.map_or(0, |th| w.threat.records_gen.get(th.house));
+    let all_open = closed.iter().all(BTreeSet::is_empty);
+    let full_key = CoarseKey::new(zone, s0, t0, threat);
+    let l2_key = CoarseKey::new(zone, s2, t2, threat);
+
     let mut scratch = w.scratch.borrow_mut();
     let cs = &mut scratch.coarse;
-    for l in (0..LEVELS).rev() {
-        let lv = secs.levels.get(l).ok_or(CoarseFail::NoChain)?;
-        let s = lv.sector(w, start);
-        let t = lv.sector(w, dest);
-        if s == NONE || t == NONE {
-            return Err(CoarseFail::NoChain);
-        }
-        let top = l == LEVELS - 1;
-        let upper = &cs.upper;
-        let allowed = |x: u32| {
-            let cat = lv.category[x as usize];
-            // spec: S-0212 claim 13 (on a corridor only with zone answer yes; below level 2 only with the parent on the corridor above, or crushable)
-            passability::zone_table(zone, cat) == Answer::Yes
-                && (top || upper.contains(lv.parent[x as usize]) || cat == category::CRUSHABLE)
-        };
-        if !allowed(s) || !allowed(t) {
-            return Err(CoarseFail::NoChain);
-        }
-        let chain = coarse_level(w, lv, l, s, t, &allowed, &closed[l], threat, &mut cs.level)
-            .ok_or(CoarseFail::NoChain)?;
-        // spec: S-0212 Constants and departure D2 (a chain of more than 500 sectors: a failed coarse search)
-        if chain.len() > 500 {
-            return Err(CoarseFail::ChainLength);
-        }
-        if l > 0 {
-            cs.upper.set_chain(lv.category.len(), &chain);
-        }
-        chains[l] = chain;
+    cs.cache.sync(epoch);
+    if all_open && let Some(hit) = cs.cache.get_full(full_key, tgen) {
+        return hit.clone();
     }
-    Ok(chains)
+
+    let zone_mask = zone_cat_mask(zone);
+    let mut chains: Chains = Default::default();
+    let res: Result<Arc<Chains>, CoarseFail> = (|| {
+        for l in (0..LEVELS).rev() {
+            let lv = secs.levels.get(l).ok_or(CoarseFail::NoChain)?;
+            let s = lv.sector_at(start_i);
+            let t = lv.sector_at(dest_i);
+            if s == NONE || t == NONE {
+                return Err(CoarseFail::NoChain);
+            }
+            let upper = (l < LEVELS - 1).then_some(&cs.upper);
+            let chain = if l == LEVELS - 1 && closed[l].is_empty() {
+                if let Some(cached_l2) = cs.cache.get_l2(l2_key, tgen) {
+                    match cached_l2 {
+                        Some(arc) => arc.to_vec(),
+                        None => return Err(CoarseFail::NoChain),
+                    }
+                } else {
+                    let computed = if !sector_allowed(lv, s, zone_mask, None)
+                        || !sector_allowed(lv, t, zone_mask, None)
+                    {
+                        None
+                    } else {
+                        coarse_level(
+                            w,
+                            lv,
+                            l,
+                            s,
+                            t,
+                            zone_mask,
+                            None,
+                            &closed[l],
+                            threat,
+                            &mut cs.level,
+                        )
+                    };
+                    let arc: Option<Arc<[u32]>> = computed.as_deref().map(Arc::from);
+                    cs.cache.put_l2(l2_key, tgen, arc);
+                    computed.ok_or(CoarseFail::NoChain)?
+                }
+            } else {
+                if !sector_allowed(lv, s, zone_mask, upper)
+                    || !sector_allowed(lv, t, zone_mask, upper)
+                {
+                    return Err(CoarseFail::NoChain);
+                }
+                coarse_level(
+                    w,
+                    lv,
+                    l,
+                    s,
+                    t,
+                    zone_mask,
+                    upper,
+                    &closed[l],
+                    threat,
+                    &mut cs.level,
+                )
+                .ok_or(CoarseFail::NoChain)?
+            };
+            // spec: S-0212 Constants and departure D2 (a chain of more than 500 sectors: a failed coarse search)
+            if chain.len() > 500 {
+                return Err(CoarseFail::ChainLength);
+            }
+            if l > 0 {
+                cs.upper.set_chain(lv.category.len(), &chain);
+            }
+            chains[l] = chain;
+        }
+        Ok(Arc::new(chains))
+    })();
+    if all_open {
+        cs.cache.put_full(full_key, tgen, res.clone());
+    }
+    res
 }
 
 /// Whether a ground-layer cell has the corridor exemption (S-0212 claim
@@ -995,5 +1328,70 @@ mod build_tests {
             );
         }
         assert!(conns > 0);
+    }
+
+    /// Derived `CoarseCache` matches uncached `coarse_why` across repeated
+    /// no-threat queries, per-house threat mutations, and region rebuilds.
+    #[test]
+    fn coarse_cache_matches_uncached_across_threat_and_region_changes() {
+        const SIZE: i32 = 24; // nocite: synthetic test map size
+        let mut w = testkit::game_with(&testkit::ruleset(), SIZE, 7);
+        crate::regions::ensure(&mut w);
+        let start = CellXY::new(4, 4);
+        let dest = CellXY::new(18, 18);
+        let empty: Closed = Default::default();
+        let zone = MovementZone::Normal;
+        let k = F64::from_i64(1, w.rules().mode);
+        let th0 = Some(Threat {
+            house: HouseId(0),
+            k,
+        });
+        let th1 = Some(Threat {
+            house: HouseId(1),
+            k,
+        });
+
+        let fresh_uncached = |world: &World, threat: Option<Threat>| {
+            let copy = world.clone();
+            // Cloned world has a fresh empty SearchScratch.
+            coarse_why(
+                &copy,
+                &copy.regions.sectors,
+                zone,
+                start,
+                dest,
+                &empty,
+                threat,
+            )
+        };
+
+        // 1. No-threat query caches and matches uncached across repeated calls.
+        let a = coarse_why(&w, &w.regions.sectors, zone, start, dest, &empty, None);
+        let b = coarse_why(&w, &w.regions.sectors, zone, start, dest, &empty, None);
+        assert_eq!(a, b);
+        assert_eq!(a, fresh_uncached(&w, None));
+
+        // 2. Per-house threat query caches, then invalidates when threat records mutate.
+        let t0_before = coarse_why(&w, &w.regions.sectors, zone, start, dest, &empty, th0);
+        let t1_before = coarse_why(&w, &w.regions.sectors, zone, start, dest, &empty, th1);
+        assert_eq!(t0_before, fresh_uncached(&w, th0));
+        assert_eq!(t1_before, fresh_uncached(&w, th1));
+
+        // Spawn an enemy of house 0 in the middle of the map to change house 0's threat records.
+        let enemy = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 1, CellXY::new(11, 11), 0);
+        crate::threat::entered(&mut w, enemy);
+        let t0_after = coarse_why(&w, &w.regions.sectors, zone, start, dest, &empty, th0);
+        let t1_after = coarse_why(&w, &w.regions.sectors, zone, start, dest, &empty, th1);
+        assert_eq!(t0_after, fresh_uncached(&w, th0));
+        assert_eq!(t1_after, fresh_uncached(&w, th1));
+
+        // 3. Region rebuild invalidates cached corridors even for threat == None.
+        let mid = CellXY::new(11, 11);
+        if let Some(i) = w.cells.idx(mid) {
+            w.cells.category[i] = category::BLOCKED;
+        }
+        crate::regions::rebuild(&mut w);
+        let a_after = coarse_why(&w, &w.regions.sectors, zone, start, dest, &empty, None);
+        assert_eq!(a_after, fresh_uncached(&w, None));
     }
 }

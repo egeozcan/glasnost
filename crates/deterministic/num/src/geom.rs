@@ -38,6 +38,36 @@ fn isqrt_wide(n: u128) -> u128 {
     }
 }
 
+/// Precomputed 14-bit-normalized table-root mantissas (`[u32; 16384]`, 64 KB):
+/// index `((len & 1) << 13) | (top_norm - 8192)` gives `(top_norm << (32 + (len - 2*z))).isqrt()`.
+/// Every positive `u64` maps to one of these 16,384 exact roots.
+#[inline]
+// nocite: 16384 = 2 parities * 8192 normalized 14-bit significands (64 KB lookup table)
+fn table_root_lut() -> &'static [u32; 16384] {
+    // nocite: 16384 = 2 parities * 8192 normalized 14-bit significands (64 KB lookup table)
+    static LUT: std::sync::OnceLock<Box<[u32; 16384]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        // nocite: 16384 entries = 2 parities * 2^13 normalized top-14-bit buckets
+        let mut table = vec![0u32; 16384].into_boxed_slice();
+        for parity in 0..2 {
+            // When `len` is odd (`parity == 1`), `len - 2*z == 1`, so `shift = 33`.
+            // When `len` is even (`parity == 0`), `len - 2*z == 2`, so `shift = 34`.
+            // nocite: derived from S-0204 F1 (46 - 14 + (len - 2*z))
+            let shift = if parity == 1 { 33u32 } else { 34u32 };
+            let base = parity << 13; // nocite: 2^13 = 8192 entries per parity
+            // nocite: 8192 = 2^13 normalized top-14-bit buckets per parity
+            for k in 0..8192u64 {
+                // nocite: 8192 = 2^13, normalized 14-bit top significand in [2^13, 2^14)
+                let top = k + 8192;
+                table[base + k as usize] = (top << shift).isqrt() as u32;
+            }
+        }
+        table
+            .try_into()
+            .expect("table_root_lut has exactly 16384 entries")
+    })
+}
+
 /// The table square root r(n) of S-0204 F1 as `(R, z)` with
 /// r(n) = R × 2^(z − 23), 2^23 ≤ R < 2^24; `None` for n = 0.
 ///
@@ -45,6 +75,7 @@ fn isqrt_wide(n: u128) -> u128 {
 /// (S-0204 F1, `quirks.chop_rounding` of S-0205): toward zero it changes
 /// nothing; to nearest it rounds `n` to 24 significant bits first.
 // spec: S-0204 F1 (table square root: 14 significant digits of n / 4^z, root to 24 digits)
+#[inline]
 pub fn table_root_parts(n: u64, mode: Rounding) -> Option<(u32, u32)> {
     if n == 0 {
         return None;
@@ -62,15 +93,14 @@ pub fn table_root_parts(n: u64, mode: Rounding) -> Option<(u32, u32)> {
         Rounding::Nearest => single_top14_nearest(n),
     };
     let z = (len - 1) / 2;
-    // spec: S-0204 F1 (n / 4^z truncated toward zero to 14 significant binary digits;
-    // root truncated to 24 significant digits: 2^46 scale for 2^23 ≤ R < 2^24; radicand < 2^48)
-    let shift = if len > 14 {
-        len - 14 + 46 - 2 * z
-    } else {
-        46 - 2 * z
-    };
-    let r = (top << shift).isqrt();
-    Some((r as u32, z))
+    // Normalize `top` into [2^13, 2^14) so both `len > 14` and `len <= 14`
+    // share the exact same 16,384-entry lookup table.
+    // nocite: 14-bit significand normalization into [8192, 16384)
+    let top_norm = if len < 14 { top << (14 - len) } else { top };
+    // nocite: LUT index = ((len & 1) << 13) | (top_norm - 8192)
+    let idx = (((len & 1) as usize) << 13) | ((top_norm as usize) - 8192);
+    let r = table_root_lut()[idx];
+    Some((r, z))
 }
 
 /// Returns `(len, top)` for `n > 0` after rounding to single precision (24
@@ -102,6 +132,7 @@ fn single_top14_nearest(n: u64) -> (u32, u64) {
 }
 
 /// r(n) as a single-precision value (S-0204 F1).
+#[inline]
 pub fn table_root(n: u64, mode: Rounding) -> F32 {
     match table_root_parts(n, mode) {
         None => F32::ZERO,
@@ -163,6 +194,7 @@ pub fn table_root_real(x: F64, table: bool, mode: Rounding) -> F64 {
 
 /// ⌊r(n)⌋, the distance term of S-0204 claim 5; with `table` false
 /// (`quirks.table_root_distance` off) ⌊√n⌋.
+#[inline]
 pub fn root_floor(n: u64, table: bool, mode: Rounding) -> u64 {
     if !table {
         return isqrt(u128::from(n)) as u64;
@@ -980,5 +1012,54 @@ mod tests {
         }
         assert_eq!(count, ATAN_EXCEPTIONS.len());
         assert!(!is_atan_exception(u32::MAX));
+    }
+
+    // spec: S-0204 F1 (table_root_lut agrees with direct 128-bit isqrt across all 16,384 buckets)
+    #[test]
+    fn table_root_lut_matches_direct_isqrt() {
+        let lut = table_root_lut();
+        for parity in 0..2usize {
+            // nocite: S-0204 F1 shift (33 for odd bit-length, 34 for even bit-length)
+            let shift = if parity == 1 { 33u32 } else { 34u32 };
+            let base = parity << 13;
+            for k in 0..8192u64 {
+                let top = k + 8192;
+                let want = isqrt(u128::from(top) << shift) as u32;
+                assert_eq!(lut[base + k as usize], want, "parity={parity} k={k}");
+            }
+        }
+        // Spot-check table_root_parts across len <= 14, len == 14, len > 14, and u64::MAX.
+        // nocite: representative integer inputs covering all bit lengths
+        for &n in &[
+            1u64,
+            2,
+            3,
+            15,
+            16,
+            8191,
+            8192,
+            16383,
+            16384,
+            16385,
+            1 << 24,
+            (1 << 24) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            for mode in [RZ, Rounding::Nearest] {
+                let (r, z) = table_root_parts(n, mode).expect("nonzero input");
+                let (len, top) = match mode {
+                    Rounding::TowardZero => {
+                        let l = 64 - n.leading_zeros();
+                        (l, if l > 14 { n >> (l - 14) } else { n })
+                    }
+                    Rounding::Nearest => single_top14_nearest(n),
+                };
+                let want_z = (len - 1) / 2;
+                let shift = 46 + len.saturating_sub(14) - 2 * want_z;
+                let want_r = isqrt(u128::from(top) << shift) as u32;
+                assert_eq!((r, z), (want_r, want_z), "n={n} mode={mode:?}");
+            }
+        }
     }
 }

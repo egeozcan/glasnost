@@ -526,11 +526,13 @@ impl F64 {
     }
 
     /// `self + other`.
+    #[inline]
     pub fn add(self, other: F64, mode: Rounding) -> F64 {
         F64(add_f64(self.0, other.0, mode))
     }
 
     /// `self − other`.
+    #[inline]
     pub fn sub(self, other: F64, mode: Rounding) -> F64 {
         F64(add_f64(self.0, other.negated().0, mode))
     }
@@ -556,6 +558,7 @@ impl F64 {
     }
 
     /// The narrowing to single precision (S-0205 claim 5).
+    #[inline]
     pub fn to_f32(self, mode: Rounding) -> F32 {
         let bits = self.0;
         let sign = ((bits >> 32) as u32) & 0x8000_0000;
@@ -700,6 +703,7 @@ impl F32 {
     pub const ZERO: F32 = F32(0);
 
     /// The exact widening to double precision (S-0205 claim 4).
+    #[inline]
     pub fn to_f64(self) -> F64 {
         let exp = (self.0 >> 23) & 0xff;
         if (1..0xff).contains(&exp) {
@@ -726,6 +730,86 @@ impl F32 {
     #[inline]
     pub fn is_nan(self) -> bool {
         (self.0 & F32_MAG_MASK) > F32_INF_MAG
+    }
+
+    /// Computes `self.to_f64().add(rhs.to_f64(), mode).to_f32(mode)` directly
+    /// in `u64` integer arithmetic for non-negative normal operands (the
+    /// common case in path search), falling back to the full binary64 path
+    /// for zeros, negatives, subnormals, infinities, NaNs and overflow.
+    ///
+    /// Exact bit-for-bit proof: for two positive normal `F32`s with `a >= b`
+    /// and exponent difference `d = ea - eb`:
+    /// - If `d >= 25`, `0 < b < 0.5 * ulp_f32(a)`, so neither `TowardZero` nor
+    ///   `Nearest` changes `a` (even through an exact intermediate `F64` sum).
+    /// - If `d <= 24`, `(ma << d) + mb` has at most `24 + 24 + 1 = 49 <= 53`
+    ///   bits, so the binary64 sum is mathematically exact with zero rounding
+    ///   error, and rounding directly to 24 bits is bit-identical to rounding
+    ///   via binary64.
+    #[inline]
+    pub fn add_via_f64(self, rhs: F32, mode: Rounding) -> F32 {
+        let a = self.0;
+        let b = rhs.0;
+        // Fast path: both non-negative normal finite binary32 values.
+        // nocite: IEEE 754 binary32 sign bit, exponent mask and field layout
+        if ((a | b) & 0x8000_0000) == 0 {
+            let ea = a >> 23; // nocite: IEEE 754 binary32 fraction width
+            let eb = b >> 23; // nocite: IEEE 754 binary32 fraction width
+            // nocite: IEEE 754 binary32 normal biased exponent range [1, 254]
+            if ea.wrapping_sub(1) < 254 && eb.wrapping_sub(1) < 254 {
+                let (big, e_big, small, e_small) = if a >= b {
+                    (a, ea, b, eb)
+                } else {
+                    (b, eb, a, ea)
+                };
+                let d = e_big - e_small;
+                // nocite: IEEE 754 binary32 significand width + 1 (d >= 25 => b < 0.5 ulp(a))
+                if d >= 25 {
+                    return F32(big);
+                }
+                // nocite: IEEE 754 binary32 fraction mask and implicit leading bit
+                let m_big = u64::from((big & 0x7f_ffff) | 0x80_0000);
+                // nocite: IEEE 754 binary32 fraction mask and implicit leading bit
+                let m_small = u64::from((small & 0x7f_ffff) | 0x80_0000);
+                let sum = (m_big << d) + m_small;
+                // `sum` has top bit at bit `23 + d` or `24 + d` (carry).
+                let carry = u32::from((sum >> (24 + d)) != 0); // nocite: IEEE 754 binary32 significand width
+                let shift = d + carry;
+                let mut e_out = e_big + carry;
+                let mut q = (sum >> shift) as u32;
+                if mode == Rounding::Nearest && shift > 0 {
+                    let rem = sum & ((1u64 << shift) - 1);
+                    let half = 1u64 << (shift - 1);
+                    if rem > half || (rem == half && (q & 1) == 1) {
+                        q += 1;
+                        // nocite: IEEE 754 binary32 significand carry threshold (2^24)
+                        if q >= 0x0100_0000 {
+                            q >>= 1;
+                            e_out += 1;
+                        }
+                    }
+                }
+                // nocite: IEEE 754 binary32 max finite biased exponent is 254
+                if e_out >= 255 {
+                    return match mode {
+                        // nocite: IEEE 754 binary32 max finite and +infinity bit patterns
+                        Rounding::TowardZero => F32(0x7f7f_ffff),
+                        Rounding::Nearest => F32(F32_INF_MAG),
+                    };
+                }
+                // nocite: IEEE 754 binary32 exponent shift and fraction mask
+                return F32((e_out << 23) | (q & 0x7f_ffff));
+            }
+            // Fast handle for +0.0 + finite (or +0.0 + +0.0).
+            if a == 0 && eb < 255 {
+                // nocite: IEEE 754 binary32 non-NaN/Inf biased exponent check
+                return rhs;
+            }
+            if b == 0 && ea < 255 {
+                // nocite: IEEE 754 binary32 non-NaN/Inf biased exponent check
+                return self;
+            }
+        }
+        self.to_f64().add(rhs.to_f64(), mode).to_f32(mode)
     }
 }
 
@@ -1322,6 +1406,80 @@ mod tests {
             assert_eq!(neg_inf.add(pos_inf, mode).0, CANON_F64_QNAN);
             assert_eq!(pos_inf.sub(pos_inf, mode).0, CANON_F64_QNAN);
             assert_eq!(neg_inf.sub(neg_inf, mode).0, CANON_F64_QNAN);
+        }
+    }
+
+    // spec: S-0205 claims 4 and 5 (F32::add_via_f64 matches widening to F64, adding, and narrowing to F32 bit-for-bit)
+    #[test]
+    fn add_via_f64_matches_full_f64_matrix() {
+        let check = |a: u32, b: u32| {
+            for mode in [RZ, RN] {
+                let fa = F32(a);
+                let fb = F32(b);
+                let got = fa.add_via_f64(fb, mode);
+                let want = fa.to_f64().add(fb.to_f64(), mode).to_f32(mode);
+                assert_eq!(
+                    got.0, want.0,
+                    "add_via_f64 mismatch ({mode:?}): a={a:#010x} b={b:#010x}"
+                );
+            }
+        };
+
+        // Special, zero, subnormal, negative, boundary, and overflow values.
+        // nocite: IEEE 754 binary32 test vectors
+        let specials: [u32; 16] = [
+            0x0000_0000,
+            0x8000_0000,
+            0x0000_0001,
+            0x007f_ffff,
+            0x0080_0000,
+            0x3f80_0000,
+            0xbf80_0000,
+            0x3f80_0001,
+            0x3fff_ffff,
+            0x7f00_0000,
+            0x7f7f_fffe,
+            0x7f7f_ffff,
+            0xff7f_ffff,
+            0x7f80_0000,
+            0xff80_0000,
+            0x7fc0_0000,
+        ];
+        for &a in &specials {
+            for &b in &specials {
+                check(a, b);
+            }
+        }
+
+        // Every exponent difference d in 0..=28 across tie, tie±1, carry, and odd/even fractions.
+        // nocite: IEEE 754 binary32 fraction boundary patterns
+        let fracs: [u32; 9] = [
+            0, 1, 2, 0x3f_ffff, 0x40_0000, 0x40_0001, 0x7f_fffd, 0x7f_fffe, 0x7f_ffff,
+        ];
+        // nocite: representative binary32 biased exponents including min/max normal
+        for e_big in [1u32, 2, 25, 26, 127, 130, 253, 254] {
+            for d in 0u32..=28 {
+                if e_big <= d {
+                    continue;
+                }
+                let e_small = e_big - d;
+                for &fa in &fracs {
+                    for &fb in &fracs {
+                        let a = (e_big << 23) | fa;
+                        let b = (e_small << 23) | fb;
+                        check(a, b);
+                        check(b, a);
+                    }
+                }
+            }
+        }
+
+        // Deterministic PRNG sweep across all positive normal pairs.
+        let mut g = Lcg(0xadd3_2f64_0000_0001);
+        for _ in 0..50_000 {
+            let a = (g.next() as u32) & 0x7fff_ffff;
+            let b = (g.next() as u32) & 0x7fff_ffff;
+            check(a, b);
         }
     }
 }

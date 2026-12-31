@@ -260,7 +260,7 @@ pub(crate) fn wave_slots(list: &[Entrant], afters: impl Iterator<Item = u32>) ->
 // ---------------------------------------------------------------------------
 
 /// Something in the ground layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Entrant {
     /// A static entry of the built scene ([`Built::ground`]).
     Static(usize),
@@ -336,27 +336,31 @@ impl GroundLayer {
     /// takes its current key, newcomers go after the existing members, and
     /// the whole list is sorted by key, stably.
     pub fn update(&mut self, members: &[(Entrant, i64)]) {
-        // design: render (#146) (one ordered map of the members instead of a scan per entry;
+        // design: render (#146) (one map of the members instead of a scan per entry;
         // a member listed twice takes its last key, and only an entrant's first entry is
-        // re-keyed, as the scans did)
-        let mut keys: BTreeMap<Entrant, i64> = BTreeMap::new();
+        // re-keyed, as the scans did). Neither map is iterated, so FastHashMap preserves exact order.
+        let mut keys: super::FastHashMap<Entrant, (i64, bool)> =
+            super::FastHashMap::with_capacity_and_hasher(members.len(), Default::default());
         for &(e, key) in members {
-            keys.insert(e, key);
+            keys.insert(e, (key, false));
         }
-        let mut kept: BTreeSet<Entrant> = BTreeSet::new();
         self.list.retain_mut(|(e, k)| {
-            let Some(&key) = keys.get(e) else {
+            let Some(entry) = keys.get_mut(e) else {
                 return false;
             };
-            if kept.insert(*e) {
-                *k = key;
+            if !entry.1 {
+                entry.1 = true;
+                *k = entry.0;
             }
             true
         });
         for &(e, _) in members {
-            if kept.insert(e) {
+            if let Some(entry) = keys.get_mut(&e)
+                && !entry.1
+            {
+                entry.1 = true;
                 // spec: S-0102 claim 6 (a newcomer follows existing equal-key objects)
-                self.list.push((e, keys[&e]));
+                self.list.push((e, entry.0));
             }
         }
         self.sort();
@@ -506,7 +510,10 @@ pub struct Live {
     /// Owner names whose country was substituted (sandbox setup).
     pub substituted: Vec<String>,
     /// Import registration index of each simulation type (by name).
-    types: BTreeMap<(SimKind, u32), Option<usize>>,
+    types: super::FastHashMap<(SimKind, u32), Option<usize>>,
+    /// Cached static `(fire_angle, tilt_crash_jumpjet)` per import mobile type
+    /// `(Kind, idx)` so [`Live::mobile`] avoids per-unit INI lookups.
+    mobile_meta: super::FastHashMap<(Kind, usize), (i32, bool)>,
     /// Identity of the current body drawing for picking (#555).
     body_stamp: u64,
     /// Static object index (buildings of the built scene) → simulation
@@ -576,9 +583,14 @@ pub struct Live {
     /// order: the overlay comparison walks these instead of the whole
     /// coordinate square (M8 step C4 part 4).
     legal_cells: Vec<(CellXY, usize)>,
-    /// Each of [`Live::legal_cells`]' height level when last looked at, so
-    /// that a level changed in play is seen on its tick (S-0104 claim 20).
+    /// Each dense cell's height level when last looked at, so that a level
+    /// changed in play is seen on its tick (S-0104 claim 20).
     cell_levels: Vec<i8>,
+    /// Cursor into `CellGrid::dirty_since` so `scan_cells` inspects only
+    /// mutated cells on typical ticks.
+    grid_scan_cursor: u64,
+    /// Reusable buffer for `CellGrid::dirty_since`.
+    grid_scan_dirty: Vec<u32>,
     /// The cells whose overlay changed since the start (S-0112 claim 7,
     /// S-0210 claim 8, S-0406 claim 10, S-0408 claim 12, harvesting), with
     /// their overlay and data value as last drawn.
@@ -1439,7 +1451,7 @@ impl Live {
                 })
             })
             .collect();
-        let mut types = BTreeMap::new();
+        let mut types = super::FastHashMap::default();
         let mut undrawn = BTreeSet::new();
         for o in world.objects.values() {
             types.entry((o.kind, o.type_index)).or_insert_with(|| {
@@ -1519,12 +1531,12 @@ impl Live {
         let grid = &world.cells.grid;
         let mut start_overlays = vec![(0, 0); grid.len()];
         let mut legal_cells = Vec::new();
-        let mut cell_levels = Vec::new();
+        let mut cell_levels = vec![0i8; grid.len()];
         for (c, cell) in grid.iter() {
             if let Some(i) = grid.index(c) {
                 start_overlays[i] = (cell.overlay, cell.overlay_data);
                 legal_cells.push((c, i));
-                cell_levels.push(cell.level);
+                cell_levels[i] = cell.level;
             }
         }
         let static_ground = std::mem::take(&mut built.ground);
@@ -1642,12 +1654,24 @@ impl Live {
             .map(|h| Arc::from(h.name.as_bytes()))
             .collect();
         let empty_owner: Arc<[u8]> = Arc::from(&[][..]);
+        let mut mobile_meta = super::FastHashMap::default();
+        for (&(sim_kind, _), &found) in &types {
+            if let (Some(k), Some(idx)) = (import_kind(sim_kind), found) {
+                mobile_meta.entry((k, idx)).or_insert_with(|| {
+                    (
+                        super::build::fire_angle(inputs, k, idx),
+                        super::build::rule_bool(inputs.import, k, idx, b"TiltCrashJumpjet", false),
+                    )
+                });
+            }
+        }
         let mut live = Self {
             world,
             rules,
             setup,
             substituted,
             types,
+            mobile_meta,
             body_stamp: 0, // the initial redraw gives it its first stamp
             building_ids,
             house_names,
@@ -1679,6 +1703,8 @@ impl Live {
             start_overlays,
             legal_cells,
             cell_levels,
+            grid_scan_cursor: 0,
+            grid_scan_dirty: Vec::new(),
             changed_overlays: BTreeMap::new(),
             live_overlays: Vec::new(),
             kept_overlays: BTreeMap::new(),
@@ -1843,24 +1869,39 @@ impl Live {
     /// Finds the import type of every simulation type on the map that has
     /// none yet (types the game created after the start).
     fn learn_types(&mut self, inputs: &Inputs) {
-        let missing: Vec<(SimKind, u32)> = self
-            .world
-            .objects
-            .values()
-            .flat_map(|o| {
-                // The deployed image type is drawn in place of its vehicle (S-0517 claim 12).
-                let image = glasnost_sim::econ::inplace::deployed_image(&self.world, o.id)
-                    .map(|i| (o.kind, i));
-                std::iter::once((o.kind, o.type_index)).chain(image)
-            })
-            .filter(|k| !self.types.contains_key(k))
-            .collect();
+        let mut missing: Vec<(SimKind, u32)> = Vec::new();
+        for o in self.world.objects.non_terrain_values() {
+            let k = (o.kind, o.type_index);
+            if !self.types.contains_key(&k) {
+                missing.push(k);
+            }
+            // The deployed image type is drawn in place of its vehicle (S-0517 claim 12).
+            if o.kind == SimKind::Vehicle
+                && let Some(i) = glasnost_sim::econ::inplace::deployed_image(&self.world, o.id)
+            {
+                let dk = (o.kind, i);
+                if !self.types.contains_key(&dk) {
+                    missing.push(dk);
+                }
+            }
+        }
         for (kind, index) in missing {
+            if self.types.contains_key(&(kind, index)) {
+                continue;
+            }
             let name = type_name(&self.rules, kind, index);
-            let found =
-                import_kind(kind).and_then(|k| find_type(inputs.import, k, &name_bytes(&name)));
+            let ik = import_kind(kind);
+            let found = ik.and_then(|k| find_type(inputs.import, k, &name_bytes(&name)));
             if found.is_none() {
                 self.undrawn_types.insert(name);
+            }
+            if let (Some(k), Some(idx)) = (ik, found) {
+                self.mobile_meta.entry((k, idx)).or_insert_with(|| {
+                    (
+                        super::build::fire_angle(inputs, k, idx),
+                        super::build::rule_bool(inputs.import, k, idx, b"TiltCrashJumpjet", false),
+                    )
+                });
             }
             self.types.insert((kind, index), found);
         }
@@ -2014,6 +2055,9 @@ impl Live {
         self.drawn_lines = None;
         // design: render (#139)
         self.kept_status_order = None;
+        // The game put in place may be another world, whose grid numbers its
+        // changes afresh: the next walk looks at every cell.
+        self.grid_scan_cursor = 0;
         self.layer_moments.clear();
         self.transients.clear();
         if let Some(effects) = &mut self.vehicle_effects {
@@ -4009,7 +4053,7 @@ impl Live {
     pub(super) fn protected_cells(&self) -> BTreeMap<CellXY, super::protection::SlotCell> {
         let mut cells = BTreeMap::new();
         let has_strikes = !self.world.strike.strikes.is_empty();
-        for o in self.world.objects.values() {
+        for o in self.world.objects.non_terrain_values() {
             if o.kind != SimKind::Building || !o.on_map {
                 continue;
             }
@@ -4236,7 +4280,26 @@ impl Live {
                 },
             }
         });
-        let fire_angle = super::build::fire_angle(inputs, kind, idx);
+        let (fire_angle, tilt_crash_jumpjet) = self
+            .mobile_meta
+            .get(&(kind, idx))
+            .copied()
+            .unwrap_or_else(|| {
+                (
+                    super::build::fire_angle(inputs, kind, idx),
+                    super::build::rule_bool(inputs.import, kind, idx, b"TiltCrashJumpjet", false),
+                )
+            });
+        // Note: `tilt_crash_jumpjet` follows `self.types[(o.kind, o.type_index)]`
+        // when deployed-image substitution changed `idx`.
+        let tilt_crash = match self.types.get(&(o.kind, o.type_index)).copied().flatten() {
+            Some(i) if i == idx => tilt_crash_jumpjet,
+            Some(i) => self.mobile_meta.get(&(kind, i)).map_or_else(
+                || super::build::rule_bool(inputs.import, kind, i, b"TiltCrashJumpjet", false),
+                |&(_, t)| t,
+            ),
+            None => false,
+        };
         Some(Mobile {
             kind,
             idx,
@@ -4260,18 +4323,7 @@ impl Live {
             shadow: (kind == Kind::Aircraft || kind == Kind::Vehicles).then(|| shadow_anchor(w, o)),
             // spec: S-0105 claim 12 (alternative body: a spawner none of whose spawned aircraft is docked)
             alternative: glasnost_sim::spawn::any_docked(w, id) == Some(false),
-            attitude: jumpjet_tilt(
-                attitude_with(w, o, &self.rocking),
-                w,
-                o,
-                self.types
-                    .get(&(o.kind, o.type_index))
-                    .copied()
-                    .flatten()
-                    .is_some_and(|i| {
-                        super::build::rule_bool(inputs.import, kind, i, b"TiltCrashJumpjet", false)
-                    }),
-            ),
+            attitude: jumpjet_tilt(attitude_with(w, o, &self.rocking), w, o, tilt_crash),
             // spec: S-0104 claim 13 (Deactivated voxel vehicles) and S-0405 claims 13 and 20
             disabled: kind == Kind::Vehicles && glasnost_sim::econ::power::unit_disabled(w, id),
             // spec: S-0107 claim 19 and Terms (height above the surface; 0 on a bridge deck)
@@ -4319,6 +4371,10 @@ impl Live {
     pub fn put_off_frame(&mut self, inputs: &Inputs, scene: &mut Scene) {
         self.learn_types(inputs);
         let (moved, joins) = self.scan_cells();
+        // Noted before the redraw below can run: the walk sees a changed cell
+        // once, so that redraw's own walk no longer finds these.
+        self.joined_overlays
+            .extend(joins.into_iter().map(|(c, _)| c));
         let buildings = self.building_light_sources(inputs);
         let buildings_changed = self.painter.set_building_lights(buildings);
         let fields_changed = self.painter.set_field_lights(self.field_light_sources());
@@ -4345,8 +4401,6 @@ impl Live {
         }
         self.sort_upper_layers();
         self.note_posed();
-        self.joined_overlays
-            .extend(joins.into_iter().map(|(c, _)| c));
         self.load_slot_defs(inputs);
         self.take_line_draws(inputs);
     }
@@ -4358,19 +4412,51 @@ impl Live {
     /// design: perf (#548)).
     fn scan_cells(&mut self) -> (bool, OverlayJoins) {
         let grid = &self.world.cells.grid;
+        let cells = grid.cells();
+        let side = grid.side();
+        self.grid_scan_dirty.clear();
+        let full = grid.dirty_since(&mut self.grid_scan_cursor, &mut self.grid_scan_dirty);
+        if !full && self.grid_scan_dirty.is_empty() {
+            return (false, Vec::new());
+        }
         let mut moved = false;
         let mut joins = Vec::new();
-        for (k, &(c, i)) in self.legal_cells.iter().enumerate() {
-            let Some(cell) = grid.get(c) else { continue };
-            if let Some(level) = self.cell_levels.get_mut(k)
-                && *level != cell.level
-            {
-                *level = cell.level;
-                moved = true;
+        if full || self.cell_levels.len() != cells.len() {
+            if self.cell_levels.len() != cells.len() {
+                self.cell_levels = cells.iter().map(|c| c.level).collect();
             }
-            let now = (cell.overlay, cell.overlay_data);
-            if self.start_overlays.get(i) != Some(&now) && !self.changed_overlays.contains_key(&c) {
-                joins.push((c, now));
+            for &(c, i) in &self.legal_cells {
+                let Some(cell) = cells.get(i) else { continue };
+                if let Some(level) = self.cell_levels.get_mut(i)
+                    && *level != cell.level
+                {
+                    *level = cell.level;
+                    moved = true;
+                }
+                let now = (cell.overlay, cell.overlay_data);
+                if self.start_overlays.get(i) != Some(&now)
+                    && !self.changed_overlays.contains_key(&c)
+                {
+                    joins.push((c, now));
+                }
+            }
+        } else {
+            for &idx_u32 in &self.grid_scan_dirty {
+                let i = idx_u32 as usize;
+                let Some(cell) = cells.get(i) else { continue };
+                let c = CellXY::new((i % side) as i32, (i / side) as i32);
+                if let Some(level) = self.cell_levels.get_mut(i)
+                    && *level != cell.level
+                {
+                    *level = cell.level;
+                    moved = true;
+                }
+                let now = (cell.overlay, cell.overlay_data);
+                if self.start_overlays.get(i) != Some(&now)
+                    && !self.changed_overlays.contains_key(&c)
+                {
+                    joins.push((c, now));
+                }
             }
         }
         (moved, joins)
@@ -4609,15 +4695,14 @@ impl Live {
             .map(|(id, m)| (m, view.filter(|_| !self.target_lines.contains_key(id))));
         let (entries, notes) = self.painter.mobiles_in_view(inputs, scene, drawings);
         self.notes.extend(notes);
-        let mut by_code: BTreeMap<u32, GroundEntry> = mobiles
-            .iter()
-            .zip(entries)
-            .filter(|(_, entry)| !entry.items.is_empty())
-            .map(|((id, m), mut e)| {
+        let mut by_code: super::FastHashMap<u32, GroundEntry> =
+            super::FastHashMap::with_capacity_and_hasher(mobiles.len(), Default::default());
+        for ((id, m), mut e) in mobiles.iter().zip(entries) {
+            if !e.items.is_empty() {
                 self.apply_cloak(*id, &mut e.items);
-                (m.object, e)
-            })
-            .collect();
+                by_code.insert(m.object, e);
+            }
+        }
         self.draw_target_lines(inputs, scene, &mut by_code);
         if view.is_some() {
             by_code.retain(|_, entry| self.meets_drawn_view(scene, &entry.items));
@@ -4825,7 +4910,7 @@ impl Live {
         let own: Vec<(ObjectId, LiveBuilding)> = self
             .world
             .objects
-            .values()
+            .non_terrain_values()
             .filter(|o| o.kind == SimKind::Building && o.on_map && !kept_map.contains(&o.id))
             .filter(|o| {
                 self.watch_sight
@@ -4955,7 +5040,8 @@ impl Live {
         }
         let (drawn, notes) = self.painter.anims(inputs, scene, &anim_draws);
         self.notes.extend(notes);
-        let mut anim_items: BTreeMap<u32, (super::slots::Layer, Vec<Item>)> = BTreeMap::new();
+        let mut anim_items: super::FastHashMap<u32, (super::slots::Layer, Vec<Item>)> =
+            super::FastHashMap::with_capacity_and_hasher(anim_meta.len(), Default::default());
         for ((serial, layer), d) in anim_meta.into_iter().zip(drawn) {
             if let Some((_, _, items)) = d
                 && !items.is_empty()
@@ -4974,6 +5060,8 @@ impl Live {
             self.anim_keys
                 .extend(items.iter().map(|i| (i.image, i.x, i.y, *serial)));
         }
+        // (in serial order, an animation's items as drawn: the map has none)
+        self.anim_keys.sort_by_key(|k| k.3);
         self.painter.object_view = view;
         let mut particle_items = self.particle_items(inputs, scene);
         // A debug marker belongs at the origin only when the projectile
@@ -5450,7 +5538,7 @@ impl Live {
         &mut self,
         inputs: &Inputs,
         scene: &mut Scene,
-        by_code: &mut BTreeMap<u32, GroundEntry>,
+        by_code: &mut super::FastHashMap<u32, GroundEntry>,
     ) {
         let t = self.shown_tick();
         let world = &self.world;
@@ -5503,7 +5591,7 @@ impl Live {
     /// (S-0102 claim 5), for `quirks.unsorted_upper_layers` off.
     fn upper_keys(&self) -> BTreeMap<Entrant, i64> {
         let mut keys = BTreeMap::new();
-        for o in self.world.objects.values() {
+        for o in self.world.objects.non_terrain_values() {
             if o.kind.is_mobile() {
                 keys.insert(Entrant::Object(o.id), mobile_key(o));
             }
@@ -5552,9 +5640,9 @@ impl Live {
     fn draw_layers(
         &self,
         scene: &mut Scene,
-        anims: &BTreeMap<u32, (super::slots::Layer, Vec<Item>)>,
+        anims: &super::FastHashMap<u32, (super::slots::Layer, Vec<Item>)>,
         particles: &BTreeMap<ObjectId, Vec<Item>>,
-        mobiles: &mut BTreeMap<u32, GroundEntry>,
+        mobiles: &mut super::FastHashMap<u32, GroundEntry>,
         waves: &mut [(u32, Vec<Spot>)],
         own: &[(super::slots::Layer, OwnItems)],
         which: impl Fn(super::slots::Layer) -> bool,

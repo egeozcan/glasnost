@@ -141,6 +141,59 @@ impl Cell {
     }
 }
 
+/// Derived ring-buffer dirty-cell log for [`CellGrid`], ignored by equality
+/// and serde. Allows multiple independent consumers (e.g. pathfinding cache and
+/// renderer cell scanner) to drain only cells mutated since their own cursor.
+#[derive(Debug, Eq)]
+struct DirtyLog {
+    seq: u64,
+    full_seq: u64,
+    /// Lazily allocated 256-entry power-of-two ring buffer (heap-backed so
+    /// `CellGrid` stays small on debug test stacks).
+    ring: Vec<(u64, u32)>,
+}
+
+impl Default for DirtyLog {
+    fn default() -> Self {
+        Self {
+            seq: 1,
+            full_seq: 1,
+            ring: Vec::new(),
+        }
+    }
+}
+
+impl Clone for DirtyLog {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for DirtyLog {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl DirtyLog {
+    #[inline]
+    fn mark(&mut self, idx: usize) {
+        if self.ring.is_empty() {
+            // nocite: 256-entry power-of-two ring buffer for derived mutation tracking
+            self.ring.resize(256, (0, 0));
+        }
+        self.seq = self.seq.wrapping_add(1);
+        // nocite: power-of-two ring buffer mask (256 - 1)
+        self.ring[(self.seq as usize) & 255] = (self.seq, idx as u32);
+    }
+
+    #[inline]
+    fn mark_all(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.full_seq = self.seq;
+    }
+}
+
 /// The cells of a map, stored densely over the coordinate square that holds
 /// every legal cell (S-0009 claim 2: 1 ≤ x, y ≤ W + H − 1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +201,8 @@ pub struct CellGrid {
     footprint: Footprint,
     side: u16,
     cells: Vec<Cell>,
+    #[serde(skip)]
+    dirty: DirtyLog,
 }
 
 impl CellGrid {
@@ -159,12 +214,59 @@ impl CellGrid {
             footprint,
             side,
             cells: vec![Cell::BLANK; n],
+            dirty: DirtyLog::default(),
         }
+    }
+
+    /// Collects dense indices of cells mutated since `*cursor` into `out` and
+    /// advances `*cursor` to the current mutation sequence. Returns `true` if
+    /// the caller must perform a full scan (initial sync, `set_local`, clone,
+    /// deserialize, or more than 256 mutations since `*cursor`).
+    /// Derived bookkeeping only; never saved or hashed.
+    pub fn dirty_since(&self, cursor: &mut u64, out: &mut Vec<u32>) -> bool {
+        let cur = self.dirty.seq;
+        if *cursor == cur {
+            return false;
+        }
+        let prev = *cursor;
+        *cursor = cur;
+        let delta = cur.wrapping_sub(prev);
+        // nocite: ring buffer capacity (256 entries)
+        if prev == 0
+            || cur.wrapping_sub(self.dirty.full_seq) < delta
+            || delta > 256
+            || self.dirty.ring.is_empty()
+        {
+            return true;
+        }
+        for step in 1..=delta {
+            let s = prev.wrapping_add(step);
+            // nocite: power-of-two ring buffer mask (256 - 1)
+            let (entry_seq, idx) = self.dirty.ring[(s as usize) & 255];
+            if entry_seq != s {
+                out.clear();
+                return true;
+            }
+            out.push(idx);
+        }
+        false
     }
 
     /// The number of dense indices (the coordinate square's area).
     pub fn len(&self) -> usize {
         self.cells.len()
+    }
+
+    /// The coordinate square's side length (row stride of dense indices).
+    #[inline]
+    pub fn side(&self) -> usize {
+        usize::from(self.side)
+    }
+
+    /// All cells in dense row-major order.
+    #[inline]
+    pub fn cells(&self) -> &[Cell] {
+        &self.cells
     }
 
     /// Whether the grid holds together, as [`CellGrid::new`] makes it: its
@@ -191,6 +293,7 @@ impl CellGrid {
     // spec: S-0524 claim 8 (four items: left, top, width, height)
     pub fn set_local(&mut self, local: [i32; 4]) {
         self.footprint.local = local;
+        self.dirty.mark_all();
     }
 
     /// The dense index of a legal cell (row-major over the coordinate
@@ -213,6 +316,7 @@ impl CellGrid {
     /// The cell at `c` for writing, if it is legal.
     pub fn get_mut(&mut self, c: CellXY) -> Option<&mut Cell> {
         let i = self.index(c)?;
+        self.dirty.mark(i);
         self.cells.get_mut(i)
     }
 

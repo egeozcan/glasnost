@@ -1228,9 +1228,11 @@ fn offered_in(
 fn map_wide_ids(w: &World, a: ObjectId) -> Vec<ObjectId> {
     let mut ids = Vec::with_capacity(w.objects.len().saturating_sub(1));
     // spec: S-0309 claim 7 and table C (legal target, exists, self)
-    ids.extend(w.objects.iter().filter_map(|(&id, o)| {
-        (id != a && o.kind != Kind::Terrain && o.on_map && o.health > 0).then_some(id)
-    }));
+    ids.extend(
+        w.objects
+            .non_terrain_values()
+            .filter_map(|o| (o.id != a && o.on_map && o.health > 0).then_some(o.id)),
+    );
     ids
 }
 
