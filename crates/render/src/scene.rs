@@ -12,11 +12,11 @@
 
 use std::ops::Range;
 
-use glasnost_fmt::image::IndexedImage;
+use glasnost_fmt::image::{IndexedImage, Rgb8};
 
 use crate::compose::{
     self, ComposeQuirks, DepthSource, DepthTest, Drawing, Frame, Paint, Profile, Row565,
-    SignedImage,
+    SignedImage, expand565, row565,
 };
 use crate::spots::{self, SpotGroup};
 
@@ -303,6 +303,10 @@ pub struct Scene {
     /// followed in the atlas by RGB and a palette index. The flag
     /// says whether any pixel needs to sample the backdrop.
     pub(crate) colours: std::collections::BTreeMap<u32, bool>,
+    /// Subset of `colours` whose RGBA plane stores `[mul_u8, spec_u8, 0,
+    /// palette_index]` (enhanced smooth-lit palette shading) instead of
+    /// literal RGB.
+    pub(crate) shaded_palette: std::collections::BTreeSet<u32>,
     /// Integer texel density (`2..=4`) for images whose physical texels are a
     /// multiple of their logical 1× world dimensions (omitted means `1`).
     /// Keyed by image ID (for RGBA pairs, keyed only by the primary ID).
@@ -312,8 +316,12 @@ pub struct Scene {
     generations: std::collections::BTreeMap<u32, u64>,
     /// Signed companion depth images.
     pub signed: Vec<SignedImage>,
-    /// Palette rows.
+    /// Palette rows (canonical 5-6-5 hi-colour).
     pub rows: Vec<Row565>,
+    /// Parallel 24-bit RGB palette rows (un-quantized, for opt-in true-color
+    /// presentation mode). Always matches `rows.len()` for rows added via
+    /// [`Self::add_row`] / [`Self::add_row_rgb`].
+    pub rows_rgb: Vec<[Rgb8; 256]>,
     /// Items in draw order: the cell pass, then the object pass.
     pub items: Vec<Item>,
     /// Number of leading items that belong to the cell pass.
@@ -495,12 +503,40 @@ impl Scene {
             id
         };
         self.colours.insert(id, partial);
+        self.shaded_palette.remove(&id);
         if n == 0 || scale == 1 {
             self.scales.remove(&id);
         } else {
             self.scales.insert(id, scale);
         }
         Some(id)
+    }
+
+    /// Stores an enhanced smooth-shaded palette image pair (`rgba` holds
+    /// `[mul_u8, spec_u8, 0, coverage_alpha]`, `indices` holds the base
+    /// palette index `1..=255` for each opaque pixel) at density `scale`
+    /// (`1..=4`). Reuses an existing RGBA pair slot when `reuse` is `Some`.
+    pub fn put_shaded_palette_scaled(
+        &mut self,
+        reuse: Option<u32>,
+        width: u32,
+        height: u32,
+        scale: u8,
+        rgba: Vec<u8>,
+        indices: &[u8],
+    ) -> Option<u32> {
+        let id = self.put_rgba_scaled(reuse, width, height, scale, rgba, Some(indices))?;
+        if width > 0 && height > 0 {
+            self.shaded_palette.insert(id);
+        } else {
+            self.shaded_palette.remove(&id);
+        }
+        Some(id)
+    }
+
+    /// Whether `id` is an enhanced shaded-palette RGBA pair.
+    pub fn is_shaded_palette(&self, id: u32) -> bool {
+        self.shaded_palette.contains(&id)
     }
 
     /// Integer texel density (`1..=4`) of image `id`.
@@ -646,7 +682,34 @@ impl Scene {
     /// Adds a palette row and returns its index.
     pub fn add_row(&mut self, row: Row565) -> usize {
         self.rows.push(row);
+        self.rows_rgb.push(std::array::from_fn(|i| {
+            let (r, g, b) = expand565(row[i]);
+            Rgb8::new(r, g, b)
+        }));
         self.rows.len() - 1
+    }
+
+    /// Adds a palette row with its full 24-bit RGB entries alongside the
+    /// canonical 5-6-5 row, returning its index.
+    pub fn add_row_rgb(&mut self, rgb: [Rgb8; 256]) -> usize {
+        self.rows.push(row565(&rgb));
+        self.rows_rgb.push(rgb);
+        self.rows.len() - 1
+    }
+
+    /// Returns the 24-bit RGB entries for row `r`, falling back to expanded
+    /// 5-6-5 when `rows_rgb` was not populated directly.
+    pub fn row_rgb(&self, r: usize) -> [Rgb8; 256] {
+        if let Some(rgb) = self.rows_rgb.get(r) {
+            *rgb
+        } else if let Some(row) = self.rows.get(r) {
+            std::array::from_fn(|i| {
+                let (r, g, b) = expand565(row[i]);
+                Rgb8::new(r, g, b)
+            })
+        } else {
+            [Rgb8::default(); 256]
+        }
     }
 
     /// Replaces the rows from `base` on with `rows` in place, and records
@@ -657,15 +720,57 @@ impl Scene {
             return false;
         };
         old.copy_from_slice(rows);
+        if self.rows_rgb.len() < self.rows.len() {
+            let start = self.rows_rgb.len();
+            for row in &self.rows[start..] {
+                self.rows_rgb.push(std::array::from_fn(|i| {
+                    let (r, g, b) = expand565(row[i]);
+                    Rgb8::new(r, g, b)
+                }));
+            }
+        }
+        for (dst, src) in self.rows_rgb[base..base + rows.len()].iter_mut().zip(rows) {
+            *dst = std::array::from_fn(|i| {
+                let (r, g, b) = expand565(src[i]);
+                Rgb8::new(r, g, b)
+            });
+        }
+        self.record_row_rewrites(base, rows.len());
+        true
+    }
+
+    /// Replaces the rows from `base` on with full 24-bit RGB rows (updating
+    /// canonical 5-6-5 rows in lockstep).
+    pub fn replace_rows_rgb(&mut self, base: usize, rows: &[[Rgb8; 256]]) -> bool {
+        let Some(old) = self.rows.get_mut(base..base + rows.len()) else {
+            return false;
+        };
+        for (dst, src) in old.iter_mut().zip(rows) {
+            *dst = row565(src);
+        }
+        if self.rows_rgb.len() < self.rows.len() {
+            let start = self.rows_rgb.len();
+            for row in &self.rows[start..] {
+                self.rows_rgb.push(std::array::from_fn(|i| {
+                    let (r, g, b) = expand565(row[i]);
+                    Rgb8::new(r, g, b)
+                }));
+            }
+        }
+        self.rows_rgb[base..base + rows.len()].copy_from_slice(rows);
+        self.record_row_rewrites(base, rows.len());
+        true
+    }
+
+    fn record_row_rewrites(&mut self, base: usize, len: usize) {
         self.row_rewrites += 1;
-        for r in base..base + rows.len() {
+        for r in base..base + len {
             let r = r as u32;
             if let Some(was) = self.rows_rewritten.insert(r, self.row_rewrites) {
                 self.row_rewrite_order.remove(&(was, r));
             }
             self.row_rewrite_order.insert((self.row_rewrites, r));
         }
-        true
     }
 
     /// The world rectangle (left, top, right, bottom; right and bottom
@@ -823,7 +928,8 @@ impl Scene {
             None
         };
         let logical = self.logical_size(item.image);
-        frame.draw_with_rgba_scaled(&d, &self.rows, quirks, colours, logical)
+        let shaded_palette = self.is_shaded_palette(item.image);
+        frame.draw_with_rgba_scaled_mode(&d, &self.rows, quirks, colours, shaded_palette, logical)
     }
 
     /// Every item (index into [`Scene::items`], draw order) whose image has a

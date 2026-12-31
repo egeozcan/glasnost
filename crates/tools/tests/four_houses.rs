@@ -107,6 +107,7 @@ fn start(c: &mut Client, map: usize, seed: u32, ai: bool) -> Result<(), String> 
         cursor: install.cursor_palette.clone(),
         palettes: c.palettes.clone(),
         colour_blind: false,
+        xbrz_upscale: false,
         watch: ai,
     };
     c.begin_job(job);

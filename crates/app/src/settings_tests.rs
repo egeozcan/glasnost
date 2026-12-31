@@ -17,6 +17,8 @@ fn custom() -> Settings {
         scroll_index: 0,
         ui_scale: 150,
         display_scale: 2,
+        enhanced_visuals: true,
+        sprite_filter: SpriteFilter::Sharp,
         captions: false,
         colour_blind: true,
         bindings: b,
@@ -493,4 +495,35 @@ fn the_web_storage_layer_round_trips_and_survives_a_block() {
         Settings::from_text(&blocked.read().unwrap_or_default()),
         Settings::default()
     );
+}
+
+#[test]
+fn enhanced_visuals_and_sprite_filter_default_step_and_round_trip() {
+    let def = Settings::default();
+    assert!(!def.enhanced_visuals);
+    assert_eq!(def.sprite_filter, SpriteFilter::Crisp);
+    let def_text = def.to_text();
+    assert!(!def_text.contains("enhanced_visuals="), "{def_text}");
+    assert!(!def_text.contains("sprite_filter="), "{def_text}");
+
+    let mut s = Settings::default();
+    s.step_sprite_filter(1);
+    assert_eq!(s.sprite_filter, SpriteFilter::Sharp);
+    s.step_sprite_filter(1);
+    assert_eq!(s.sprite_filter, SpriteFilter::Xbrz);
+    s.step_sprite_filter(1);
+    assert_eq!(s.sprite_filter, SpriteFilter::Xbrz);
+    s.step_sprite_filter(-1);
+    assert_eq!(s.sprite_filter, SpriteFilter::Sharp);
+    s.enhanced_visuals = true;
+
+    let text = s.to_text();
+    assert!(text.contains("enhanced_visuals=1\n"), "{text}");
+    assert!(text.contains("sprite_filter=sharp\n"), "{text}");
+    assert_eq!(Settings::from_text(&text), s);
+
+    // Unknown or invalid values keep defaults.
+    let bad = Settings::from_text("enhanced_visuals=maybe\nsprite_filter=blurry\n");
+    assert!(!bad.enhanced_visuals);
+    assert_eq!(bad.sprite_filter, SpriteFilter::Crisp);
 }

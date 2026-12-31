@@ -29,6 +29,7 @@ pub mod shroud;
 pub mod spots;
 pub mod tilt;
 pub mod timer;
+pub mod upscale;
 pub mod voxel;
 
 pub use wgpu;

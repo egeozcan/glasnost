@@ -940,3 +940,43 @@ fn fixed_display_survives_enter_game_and_keeps_one_to_one_ui_scale() {
     assert_eq!(c.display().factor, crate::game::display::MAX_FACTOR);
     assert_ne!(c.ui_scale(), Scale::one(c.size));
 }
+
+#[test]
+fn enhanced_visuals_and_sprite_filter_activate_hidpi_render_scale_on_1x_assets() {
+    let mut c = client((800, 600), 100);
+    start_by_keyboard(&mut c);
+    c.cpu_map = false;
+    c.set_window((1600, 1200), 2.0);
+
+    // Default (classic 1× assets, enhanced_visuals = false, Crisp): stays at 1×.
+    let _ = c.prepare_frame_with_limit(Some(4096));
+    assert_eq!(session(&c).render_scale(), 1);
+    assert_eq!(
+        session(&c).render_options(),
+        glasnost_render::map_gpu::RenderOptions::default()
+    );
+
+    // Enabling enhanced_visuals immediately enables 2× HiDPI map rendering & true-color options.
+    c.settings.enhanced_visuals = true;
+    c.apply_settings();
+    let _ = c.prepare_frame_with_limit(Some(4096));
+    assert_eq!(session(&c).render_scale(), 2);
+    assert!(session(&c).render_options().true_color);
+    assert!(session(&c).render_options().hidpi_spots);
+    assert!(!session(&c).render_options().sharp_filter);
+
+    // Disabling enhanced_visuals and enabling Sharp sprite filter keeps 2× for sharp-bilinear filtering.
+    c.settings.enhanced_visuals = false;
+    c.settings.sprite_filter = crate::settings::SpriteFilter::Sharp;
+    c.apply_settings();
+    let _ = c.prepare_frame_with_limit(Some(4096));
+    assert_eq!(session(&c).render_scale(), 2);
+    assert!(!session(&c).render_options().true_color);
+    assert!(session(&c).render_options().sharp_filter);
+
+    // Returning to Crisp drops cleanly back to 1×.
+    c.settings.sprite_filter = crate::settings::SpriteFilter::Crisp;
+    c.apply_settings();
+    let _ = c.prepare_frame_with_limit(Some(4096));
+    assert_eq!(session(&c).render_scale(), 1);
+}

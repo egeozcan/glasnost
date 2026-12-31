@@ -63,6 +63,7 @@ pub(super) struct Open {
     cursor: CursorPaletteKeep,
     palettes: Option<glasnost_render::palette::PaletteState>,
     blind: bool,
+    xbrz_upscale: bool,
     speech: SpeechCatalog,
     loose: RuleFiles,
     strategy: Option<glasnost_ai::lua::Program>,
@@ -90,6 +91,7 @@ impl Open {
             cursor: i.cursor_palette.clone(),
             palettes: client.palettes.clone(),
             blind: client.settings.colour_blind,
+            xbrz_upscale: client.settings.sprite_filter == crate::settings::SpriteFilter::Xbrz,
             speech: i
                 .speech
                 .as_ref()
@@ -200,6 +202,7 @@ impl Open {
                     cursor,
                     palettes,
                     self.blind,
+                    self.xbrz_upscale,
                     false,
                     layers,
                     Content {

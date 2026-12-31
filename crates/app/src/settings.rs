@@ -213,6 +213,52 @@ pub const SCROLL_RANGE: (i32, i32) = (0, 6);
 // nocite: our own client setting (matches the multiplayer screen's field)
 const RELAY_CHARS: usize = 200;
 
+/// 2D sprite and terrain tile scaling filter (presentation-only).
+// nocite: our own client visual presentation setting
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SpriteFilter {
+    /// Exact nearest-neighbour integer pixels (classic default).
+    #[default]
+    Crisp,
+    /// GPU sharp-bilinear subpixel edge smoothing when upscaled (`render_scale > 1`).
+    Sharp,
+    /// Load-time palette-aware 2× pixel-art upscaling (`upscale_2x_indexed`) for 1× sprites and tiles.
+    Xbrz,
+}
+
+impl SpriteFilter {
+    /// All choices in settings step order.
+    pub const ALL: [Self; 3] = [Self::Crisp, Self::Sharp, Self::Xbrz];
+
+    /// Display label on the settings screen.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Crisp => "Crisp",
+            Self::Sharp => "Sharp",
+            Self::Xbrz => "xBRZ 2x",
+        }
+    }
+
+    /// Serialized key value.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Crisp => "crisp",
+            Self::Sharp => "sharp",
+            Self::Xbrz => "xbrz",
+        }
+    }
+
+    /// Parses a persisted key value.
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s.trim() {
+            "crisp" => Some(Self::Crisp),
+            "sharp" => Some(Self::Sharp),
+            "xbrz" => Some(Self::Xbrz),
+            _ => None,
+        }
+    }
+}
+
 /// The settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -233,6 +279,11 @@ pub struct Settings {
     /// picture, one of `game::display::CHOICES` (0 Auto, from the
     /// display's scale factor; 1, 2 or 3 fixed).
     pub display_scale: u8,
+    /// Presentation-only enhanced visuals: native 2×–4× smooth-lit + 3D AO
+    /// voxels, true 24-bit colour lighting/blending, and HiDPI beams/effects.
+    pub enhanced_visuals: bool,
+    /// Presentation-only 2D sprite and terrain filter (`Crisp`, `Sharp`, or `xBRZ 2x`).
+    pub sprite_filter: SpriteFilter,
     /// Whether announcements are shown as captions.
     pub captions: bool,
     /// Whether house colours use our colour-blind palette (from the next
@@ -337,6 +388,10 @@ impl Default for Settings {
             ui_scale: AUTO_SCALE,
             // design: readable text and display scale (lead's request 2026-11-10): Auto by default
             display_scale: crate::game::display::AUTO,
+            // nocite: our own client setting (enhanced visuals off by default for canonical parity)
+            enhanced_visuals: false,
+            // nocite: our own client setting (crisp integer pixels by default)
+            sprite_filter: SpriteFilter::Crisp,
             // nocite: our own client setting (captions shown by default)
             captions: true,
             // nocite: our own client setting (the colour-blind palette is off by default)
@@ -380,6 +435,12 @@ impl Settings {
         }
         // design: readable text and display scale (lead's request 2026-11-10): `display=auto`, `1`, `2` or `3`; a file without it reads as Auto
         s += &format!("display={}\n", self.display_label());
+        if self.enhanced_visuals {
+            s += "enhanced_visuals=1\n";
+        }
+        if self.sprite_filter != SpriteFilter::Crisp {
+            s += &format!("sprite_filter={}\n", self.sprite_filter.key());
+        }
         s += &format!(
             "captions={}\ncolour_blind={}\n",
             u8::from(self.captions),
@@ -465,6 +526,10 @@ impl Settings {
                             .filter(|n| *n != 0 && crate::game::display::CHOICES.contains(n)),
                     };
                     s.display_scale = d.unwrap_or(s.display_scale);
+                }
+                "enhanced_visuals" => s.enhanced_visuals = flag().unwrap_or(s.enhanced_visuals),
+                "sprite_filter" => {
+                    s.sprite_filter = SpriteFilter::from_key(v).unwrap_or(s.sprite_filter);
                 }
                 "captions" => s.captions = flag().unwrap_or(s.captions),
                 "colour_blind" => s.colour_blind = flag().unwrap_or(s.colour_blind),
@@ -578,6 +643,16 @@ impl Settings {
     pub fn step_scale(&mut self, d: i32) {
         let at = SCALES.iter().position(|x| *x == self.ui_scale).unwrap_or(0) as i32;
         self.ui_scale = SCALES[(at + d).clamp(0, SCALES.len() as i32 - 1) as usize];
+    }
+
+    /// Steps the 2D sprite filter through [`SpriteFilter::ALL`].
+    pub fn step_sprite_filter(&mut self, d: i32) {
+        let all = SpriteFilter::ALL;
+        let at = all
+            .iter()
+            .position(|x| *x == self.sprite_filter)
+            .unwrap_or(0) as i32;
+        self.sprite_filter = all[(at + d).clamp(0, all.len() as i32 - 1) as usize];
     }
 }
 

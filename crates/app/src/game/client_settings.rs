@@ -42,6 +42,17 @@ impl Client {
                     // design: readable text and display scale (lead's request 2026-11-10): the factor changes at once (`apply_settings`)
                     Row::Display => s.step_display(d),
                     Row::Scale => s.step_scale(d),
+                    Row::Enhanced => s.enhanced_visuals = !s.enhanced_visuals,
+                    Row::SpriteFilter => {
+                        let prev = s.sprite_filter;
+                        s.step_sprite_filter(d);
+                        let involves_xbrz = prev == settings::SpriteFilter::Xbrz
+                            || s.sprite_filter == settings::SpriteFilter::Xbrz;
+                        if involves_xbrz && prev != s.sprite_filter && self.session.is_some() {
+                            self.settings_note =
+                                "xBRZ 2x upscaling changes from the next game on.".into();
+                        }
+                    }
                     Row::Captions => s.captions = !s.captions,
                     // spec: S-0111 claim 20 (both options menus change the tooltip option: the main menu's settings and the game's options menu reach this screen) and claim 26 (turning it off hides a tip)
                     Row::ToolTips => s.tool_tips = !s.tool_tips,
@@ -183,6 +194,8 @@ impl Client {
                 } else {
                     format!("{}% ({fits}% fits)", s.ui_scale)
                 },
+                on(s.enhanced_visuals),
+                s.sprite_filter.label().to_owned(),
                 on(s.captions),
                 on(s.colour_blind),
                 on(s.tool_tips),

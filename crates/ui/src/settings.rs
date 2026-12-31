@@ -24,6 +24,10 @@ pub enum Row {
     Display,
     /// Size of the interface (the sidebar and the menus).
     Scale,
+    /// Presentation-only enhanced visuals (HD voxels, 24-bit lighting, HiDPI effects).
+    Enhanced,
+    /// 2D sprite/tile scaling filter (Crisp, Sharp, xBRZ 2x).
+    SpriteFilter,
     /// Captions for announcements, on or off.
     Captions,
     /// House colours for colour-blind players, on or off.
@@ -35,7 +39,7 @@ pub enum Row {
 }
 
 /// All rows in the order drawn.
-pub const ROWS: [Row; 10] = [
+pub const ROWS: [Row; 12] = [
     Row::Sound,
     Row::Voices,
     Row::Music,
@@ -43,6 +47,8 @@ pub const ROWS: [Row; 10] = [
     // design: readable text and display scale (lead's request 2026-11-10): the display scale's row above the interface size's
     Row::Display,
     Row::Scale,
+    Row::Enhanced,
+    Row::SpriteFilter,
     Row::Captions,
     Row::Colours,
     Row::ToolTips,
@@ -67,7 +73,7 @@ pub enum SettingsHit {
 /// What the screen shows.
 pub struct Page<'a> {
     /// The value text of each row, in [`ROWS`] order.
-    pub values: [String; 10],
+    pub values: [String; 12],
     /// Each rebindable action and the key it has now.
     pub bindings: Vec<(String, String)>,
     /// The binding waiting for a key press.
@@ -92,6 +98,8 @@ fn label(r: Row) -> &'static str {
         // design: readable text and display scale (lead's request 2026-11-10): "Display scale" now names the whole picture's factor; the interface-only scale is "Interface size"
         Row::Display => "Display scale",
         Row::Scale => "Interface size",
+        Row::Enhanced => "Enhanced visuals",
+        Row::SpriteFilter => "Sprite filter",
         Row::Captions => "Captions",
         Row::Colours => "Colour-blind houses",
         Row::ToolTips => "Name tips",
@@ -139,7 +147,8 @@ pub fn view_safe(
     let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
     let pw = 620;
     let cw = 290;
-    let left_h = 24 * ROWS.len() as i32;
+    let row_pitch = 20;
+    let left_h = row_pitch * ROWS.len() as i32;
     // Fit all 11 bindings, both columns of fixed keys and the note even
     // when the interface has just 480 logical pixels of height.
     let key_pitch = 20;
@@ -161,7 +170,7 @@ pub fn view_safe(
             b,
             SettingsHit::Step(*row, 1),
         );
-        y += 24;
+        y += row_pitch;
     }
     let mut y = r.y + 26;
     d.text_left(Rect::new(x1, y, cw, 14), "Keys", colour::ACCENT);
@@ -519,6 +528,8 @@ mod tests {
                 "4 of 7".into(),
                 "Auto (2x)".into(),
                 "100%".into(),
+                "Off".into(),
+                "Crisp".into(),
                 "On".into(),
                 "Off".into(),
                 "On".into(),
@@ -544,6 +555,8 @@ mod tests {
             SettingsHit::Step(Row::Music, 1),
             SettingsHit::Step(Row::Display, 1),
             SettingsHit::Step(Row::Scale, -1),
+            SettingsHit::Step(Row::Enhanced, 1),
+            SettingsHit::Step(Row::SpriteFilter, 1),
             SettingsHit::Step(Row::Colours, 1),
             SettingsHit::Step(Row::ToolTips, -1),
             SettingsHit::Step(Row::Touchpad, 1),

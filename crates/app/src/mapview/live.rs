@@ -694,11 +694,14 @@ pub struct Live {
     /// A frame put off set new light sources, so the redraw it falls back
     /// on relights (design: render (#138)).
     relight_owed: bool,
-    /// Target HD render density (`1..=4`) requested by the client vs. the
-    /// density last installed by [`Live::redraw`]. Kept separate from `owed`
-    /// so paused/unfocused network suppression is never bypassed.
+    /// Target HD render density (`1..=4`) and enhanced-voxel mode requested by
+    /// the client vs. the values last installed by [`Live::redraw`]. Kept
+    /// separate from `owed` so paused/unfocused network suppression is never
+    /// bypassed.
     requested_density: u32,
     installed_density: u32,
+    requested_enhanced: bool,
+    installed_enhanced: bool,
     /// The cells whose overlay left its start value in a tick whose frame
     /// was put off: they join the changed overlays at the next redraw, as
     /// that tick's redraw would have joined them (design: render (#138)).
@@ -1714,6 +1717,8 @@ impl Live {
             relight_owed: false,
             requested_density: 1,
             installed_density: 1,
+            requested_enhanced: false,
+            installed_enhanced: false,
             joined_overlays: BTreeSet::new(),
             battlefield: None,
             keep_all_objects: false,
@@ -4378,9 +4383,16 @@ impl Live {
         self.requested_density = density.clamp(1, 4);
     }
 
-    /// Whether a density change awaits a gated body redraw.
+    /// Sets whether presentation-only enhanced smooth-lit + 3D AO voxels are
+    /// requested (consumed through the gated body-redraw path).
+    pub(crate) fn set_requested_enhanced(&mut self, enhanced: bool) {
+        self.requested_enhanced = enhanced;
+    }
+
+    /// Whether a density or enhanced-voxel change awaits a gated body redraw.
     pub(crate) fn density_stale(&self) -> bool {
         self.requested_density != self.installed_density
+            || self.requested_enhanced != self.installed_enhanced
     }
 
     /// Whether a frame put off ([`Live::put_off_frame`]) waits for a
@@ -4428,7 +4440,7 @@ impl Live {
         self.owed = false;
         self.painter.render_scale = self.requested_density;
         self.painter
-            .sync_voxel_scale(scene, inputs.assets.hd.voxel_scale);
+            .sync_voxel_scale(scene, inputs.assets.hd.voxel_scale, self.requested_enhanced);
         // design: render (#145) (the benchmark's parts of the scene update)
         let mut lap = self.lap_start();
         // design: render (#139) (the redraw finds the status order afresh)
@@ -4995,6 +5007,7 @@ impl Live {
         // design: render (#104): the transient voxel images no redraw has used for a while are released
         self.painter.end_redraw(scene);
         self.installed_density = self.requested_density;
+        self.installed_enhanced = self.requested_enhanced;
         self.laps.status += self.lap_end(&mut lap);
     }
 

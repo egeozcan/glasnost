@@ -3227,3 +3227,176 @@ fn scaled_indexed_sprite_and_diamond_tile_resolve_2x_subpixels() {
         "outside 2x diamond must stay transparent"
     );
 }
+
+#[test]
+fn gpu_enhanced_true_color_shaded_palette_sharp_filter_and_hidpi_spots() {
+    use glasnost_fmt::image::Rgb8;
+    use glasnost_render::map_gpu::RenderOptions;
+    use glasnost_render::spots::{Spot, SpotGroup, SpotKind};
+
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    // Row 0 and row 1 have exact 24-bit values that cannot be represented in RGB565
+    // (101, 102, 103) and (201, 202, 203).
+    let mut row0 = [Rgb8::default(); 256];
+    let mut row1 = [Rgb8::default(); 256];
+    row0[1] = Rgb8::new(101, 102, 103);
+    row0[2] = Rgb8::new(20, 40, 220);
+    row1[1] = Rgb8::new(201, 202, 203);
+    row1[2] = Rgb8::new(40, 80, 240);
+    let r0 = s.add_row_rgb(row0);
+    let _r1 = s.add_row_rgb(row1);
+
+    // 1. A 2×1 indexed sprite for sharp-bilinear filtering (left = index 1, right = index 2).
+    let sharp_img = s.add_image(IndexedImage::new(2, 1, vec![1, 2]).unwrap());
+    s.items.push(Item {
+        image: sharp_img,
+        x: 2,
+        y: 2,
+        test: DepthTest::Writer,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 0,
+            companion: None,
+        },
+        paint: Paint::Row(r0),
+        group: Group::Buildings,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+
+    // 2. A 1×1 shaded-palette voxel pixel (index 1, mul = 192 (1.5×), spec = 20).
+    let shaded_id = s
+        .put_shaded_palette_scaled(None, 2, 2, 2, [192, 20, 0, 255].repeat(4), &[1; 4])
+        .unwrap();
+    s.items.push(Item {
+        image: shaded_id,
+        x: 8,
+        y: 2,
+        test: DepthTest::Writer,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 0,
+            companion: None,
+        },
+        paint: Paint::Row(r0),
+        group: Group::Vehicles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+
+    // 3. An additive HiDPI beam spot at logical (12, 2) over black.
+    s.spots.push(SpotGroup {
+        at: s.items.len(),
+        group: Group::Effects,
+        provisional: false,
+        spots: std::sync::Arc::new(vec![Spot {
+            x: 12,
+            y: 2,
+            bias: -10,
+            kind: SpotKind::Additive {
+                rgb: [101, 151, 201],
+            },
+        }]),
+    });
+
+    let view = View {
+        origin: (0, 0),
+        size: (16, 8),
+        reference: DEPTH_REFERENCE,
+    };
+    let phys = (view.size.0 * 2, view.size.1 * 2);
+    let (color, depth) = targets(&device, phys, glasnost_render::map_gpu::COLOR_FORMAT);
+    let cv = color.create_view(&Default::default());
+    let dv = depth.create_view(&Default::default());
+
+    let mut r = MapRenderer::new_scaled(
+        &device,
+        &queue,
+        &s,
+        glasnost_render::map_gpu::COLOR_FORMAT,
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        2,
+    )
+    .unwrap();
+
+    // First draw classic (5-6-5, nearest): (101, 102, 103) quantizes via 5-6-5.
+    let classic_opts = RenderOptions::default();
+    let mut enc = device.create_command_encoder(&Default::default());
+    r.render_lit_scaled_opts_into(
+        &device,
+        &queue,
+        &mut enc,
+        (&color, &cv),
+        &dv,
+        &s,
+        &view,
+        &Filter::default(),
+        &ComposeQuirks::default(),
+        None,
+        2,
+        classic_opts,
+    );
+    queue.submit([enc.finish()]);
+    let classic_px = read_texture(&device, &queue, &color, phys.0, phys.1);
+    let at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * phys.0 as usize + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    // Leftmost pixel of sharp_img at logical (2, 2) -> phys (4, 4) is 5-6-5 quantized.
+    let c_left = at(&classic_px, 4, 4);
+    assert_ne!([c_left[0], c_left[1], c_left[2]], [101, 102, 103]);
+
+    // Now sync & draw with true_color + sharp_filter + hidpi_spots!
+    let enh_opts = RenderOptions {
+        true_color: true,
+        sharp_filter: true,
+        hidpi_spots: true,
+    };
+    r.sync_for_scale_opts(&device, &queue, &s, 2, enh_opts)
+        .unwrap();
+    let mut enc = device.create_command_encoder(&Default::default());
+    r.render_lit_scaled_opts_into(
+        &device,
+        &queue,
+        &mut enc,
+        (&color, &cv),
+        &dv,
+        &s,
+        &view,
+        &Filter::default(),
+        &ComposeQuirks::default(),
+        None,
+        2,
+        enh_opts,
+    );
+    queue.submit([enc.finish()]);
+    let enh_px = read_texture(&device, &queue, &color, phys.0, phys.1);
+
+    // 1. Exact 24-bit RGB preserved at the outer texel of sharp_img: (101, 102, 103).
+    let e_left = at(&enh_px, 4, 4);
+    assert_eq!(
+        [e_left[0], e_left[1], e_left[2]],
+        [101, 102, 103],
+        "true_color must upload and sample exact 24-bit RGB rows"
+    );
+
+    // 2. Shaded-palette voxel at logical (8, 2) -> phys (16, 4):
+    //    base (101, 102, 103) * 1.5 + 20 = (172, 173, 175).
+    let v_px = at(&enh_px, 16, 4);
+    assert!(
+        v_px[0] >= 169 && v_px[0] <= 174 && v_px[2] >= 172 && v_px[2] <= 177,
+        "shaded-palette voxel pixel was {v_px:?}, expected ~(172, 173, 175)"
+    );
+
+    // 3. HiDPI additive spot at logical (12, 2) -> phys (24, 4) produces smooth non-zero 24-bit light.
+    let s_px = at(&enh_px, 24, 4);
+    assert!(
+        s_px[2] > s_px[1] && s_px[1] > s_px[0] && s_px[0] > 50,
+        "HiDPI additive spot should preserve true-color channel ramp: {s_px:?}"
+    );
+}

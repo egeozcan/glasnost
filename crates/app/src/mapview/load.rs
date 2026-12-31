@@ -1215,6 +1215,7 @@ mod session_palette_tests {
                 cursor: Default::default(),
                 palettes: None,
                 colour_blind: false,
+                xbrz_upscale: false,
                 watch: false,
             },
         ));

@@ -122,6 +122,9 @@ pub enum Job {
         /// The player houses show our colour-blind colours (the person's
         /// setting; presentation only).
         colour_blind: bool,
+        /// Load-time palette-aware 2× pixel-art upscaling for 1× sprites and
+        /// terrain tiles (presentation only).
+        xbrz_upscale: bool,
         /// `local` is an AI house the client watches (the performance
         /// benchmark, M8 step C4).
         watch: bool,
@@ -197,6 +200,7 @@ pub async fn run_job(job: Job) -> Done {
             cursor,
             palettes,
             colour_blind,
+            xbrz_upscale,
             watch,
         } => {
             let make = |rules: &glasnost_sim::rules::SimRules| {
@@ -214,6 +218,7 @@ pub async fn run_job(job: Job) -> Done {
                 &cursor,
                 palettes,
                 colour_blind,
+                xbrz_upscale,
                 watch,
                 lobby.layers,
                 mod_package::Content {
@@ -1203,6 +1208,7 @@ impl Client {
         }
         if let Some(s) = self.session.as_mut() {
             s.scroll_index = self.settings.scroll_index;
+            s.set_presentation(self.settings.enhanced_visuals, self.settings.sprite_filter);
             s.resize(self.size, scale);
         }
     }
@@ -1664,6 +1670,7 @@ impl Client {
             cursor: install.cursor_palette.clone(),
             palettes: self.palettes.clone(),
             colour_blind: self.settings.colour_blind,
+            xbrz_upscale: self.settings.sprite_filter == crate::settings::SpriteFilter::Xbrz,
             watch: false,
         });
         self.loading_music();

@@ -3146,6 +3146,472 @@ fn raster_section_scaled(
 }
 
 // ---------------------------------------------------------------------------
+// Enhanced smooth true-color + 3D AO voxel rasterisation (presentation-only)
+// ---------------------------------------------------------------------------
+
+/// A voxel part rasterised with continuous smooth Blinn-Phong lighting and
+/// 3D voxel-grid ambient occlusion, preserving base palette indices so house
+/// colours, named palettes, lighting tints, and shroud apply cleanly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnhancedPartImage {
+    /// Width in physical pixels.
+    pub width: u32,
+    /// Height in physical pixels.
+    pub height: u32,
+    /// Four bytes per pixel: `[mul_u8, spec_u8, 0, alpha]` (`alpha == 0` is
+    /// transparent; `alpha == 255` is opaque; `mul_u8 = 128` is `1.0×`).
+    pub rgba: Vec<u8>,
+    /// Base palette index (`1..=255` for opaque pixels, `0` for transparent).
+    pub indices: Vec<u8>,
+    /// Top-left corner relative to the draw point, in canonical 1× logical
+    /// pixels.
+    pub offset: [i64; 2],
+    /// Unclamped 1× copy rectangle dimensions.
+    pub copy_size: [i64; 2],
+}
+
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-6 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+/// Smooth continuous Blinn-Phong `(diffuse_mul, specular_add)` per normal index
+/// for enhanced presentation mode (never touches simulation or canonical draws).
+fn enhanced_shade_table(rot: &Mat34, mode: u8, specular: bool) -> [(f32, f32); 256] {
+    let l = normalize3(rot.transpose_apply(LIGHT_VIEW));
+    let e = normalize3(rot.transpose_apply(EYE_MODEL));
+    let h = normalize3([l[0] + e[0], l[1] + e[1], l[2] + e[2]]);
+    let table = normal_table(mode);
+    let mut out = [(1.0f32, 0.0f32); 256];
+    for (i, slot) in out.iter_mut().enumerate() {
+        if let Some(&n) = table.get(i) {
+            let ndotl = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).max(0.0);
+            let diff = 0.44 + 0.88 * ndotl;
+            let spec = if specular {
+                let ndoth = (n[0] * h[0] + n[1] * h[1] + n[2] * h[2]).max(0.0);
+                ndoth.powf(18.0) * 0.24
+            } else {
+                0.0
+            };
+            *slot = (diff, spec);
+        }
+    }
+    out
+}
+
+/// Builds a compact `nx * ny * nz` occupancy grid for 3D neighbor ambient
+/// occlusion on a voxel limb (capped at 262,144 cells).
+fn section_occupancy(sec: &Section, depth_buffered: bool, quirks: &VoxelQuirks) -> Option<Vec<u8>> {
+    let [sx, sy, sz] = sec.size;
+    let (nx, ny, nz) = (usize::from(sx), usize::from(sy), usize::from(sz));
+    let total = nx.checked_mul(ny)?.checked_mul(nz)?;
+    if total == 0 || total > 262_144 {
+        return None;
+    }
+    let mut occ = vec![0u8; total];
+    let mut steps = Vec::new();
+    for j in 0..ny {
+        for i in 0..nx {
+            let Some(data) = sec.columns.get(j * nx + i).and_then(Option::as_deref) else {
+                continue;
+            };
+            fill_column_steps(
+                data,
+                sz,
+                false,
+                sec.normal_mode,
+                depth_buffered,
+                quirks,
+                &mut steps,
+            );
+            let mut z: usize = 0;
+            for &st in &steps {
+                match st {
+                    Step::Empty(e) => z = z.saturating_add(e as usize),
+                    Step::Voxel { .. } => {
+                        if z < nz {
+                            occ[(j * nx + i) * nz + z] = 1;
+                        }
+                        z = z.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    Some(occ)
+}
+
+/// Hemisphere + lateral 3D neighbor AO factor (`[0.64, 1.0]`) at voxel `(x, y, z)`.
+#[inline]
+fn voxel_ao(occ: &[u8], nx: usize, ny: usize, nz: usize, x: usize, y: usize, z: usize) -> f32 {
+    let mut solid = 0u32;
+    let x0 = x.saturating_sub(1);
+    let x1 = (x + 1).min(nx - 1);
+    let y0 = y.saturating_sub(1);
+    let y1 = (y + 1).min(ny - 1);
+    let z1 = (z + 1).min(nz - 1);
+    for ny_i in y0..=y1 {
+        for nx_i in x0..=x1 {
+            let base = (ny_i * nx + nx_i) * nz;
+            for nz_i in z..=z1 {
+                if nx_i == x && ny_i == y && nz_i == z {
+                    continue;
+                }
+                solid += u32::from(occ[base + nz_i]);
+            }
+        }
+    }
+    1.0 - 0.36 * (solid as f32 / 17.0)
+}
+
+struct EnhancedRaster {
+    copy: CopyRect,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    rgba: Vec<u8>,
+    indices: Vec<u8>,
+    grid: Option<Vec<i64>>,
+    depth: BTreeMap<(i64, i64), i64>,
+}
+
+impl EnhancedRaster {
+    fn new_scaled(bounds: &Bounds, scale: u8) -> (Self, u8) {
+        let copy = copy_rect(bounds);
+        let [x0, y0, w, h] = copy;
+        let (u, v) = (w.min(IMAGE_LIMIT), h.min(IMAGE_LIMIT));
+        let sx0 = x0.saturating_add((w - u).div_euclid(2));
+        let sy0 = y0.saturating_add((h - v).div_euclid(2));
+        let (sx1, sy1) = (sx0.saturating_add(u), sy0.saturating_add(v));
+        let mut s = scale.clamp(1, 4);
+        while s > 1
+            && (u.saturating_mul(i64::from(s)) > IMAGE_LIMIT
+                || v.saturating_mul(i64::from(s)) > IMAGE_LIMIT)
+        {
+            s -= 1;
+        }
+        let sf = i64::from(s);
+        let rx0 = sx0.saturating_mul(sf);
+        let ry0 = sy0.saturating_mul(sf);
+        let rx1 = sx1.saturating_mul(sf);
+        let ry1 = sy1.saturating_mul(sf);
+        let len = ((rx1 - rx0) * (ry1 - ry0)) as usize;
+        (
+            Self {
+                copy,
+                x0: rx0,
+                y0: ry0,
+                x1: rx1,
+                y1: ry1,
+                rgba: vec![0; len * 4],
+                indices: vec![0; len],
+                grid: None,
+                depth: BTreeMap::new(),
+            },
+            s,
+        )
+    }
+
+    fn index(&self, x: i64, y: i64) -> Option<usize> {
+        ((self.x0..self.x1).contains(&x) && (self.y0..self.y1).contains(&y))
+            .then(|| ((y - self.y0) * (self.x1 - self.x0) + (x - self.x0)) as usize)
+    }
+
+    fn put(&mut self, x: i64, y: i64, mul: u8, spec: u8, palette_idx: u8) {
+        if palette_idx == 0 {
+            return;
+        }
+        if let Some(i) = self.index(x, y) {
+            self.indices[i] = palette_idx;
+            let o = i * 4;
+            self.rgba[o] = mul;
+            self.rgba[o + 1] = spec;
+            self.rgba[o + 2] = 0;
+            self.rgba[o + 3] = 255;
+        }
+    }
+
+    fn depth_at(&self, x: i64, y: i64) -> i64 {
+        if let (Some(grid), Some(i)) = (&self.grid, self.index(x, y)) {
+            return grid[i];
+        }
+        self.depth.get(&(y, x)).copied().unwrap_or(EMPTY_DEPTH)
+    }
+
+    fn put_depth(&mut self, x: i64, y: i64, mul: u8, spec: u8, palette_idx: u8, depth: i64) {
+        if palette_idx == 0 {
+            return;
+        }
+        let Some(i) = self.index(x, y) else {
+            if (self.y0..self.y1).contains(&y) && x < self.x1 {
+                self.depth.insert((y, x), depth);
+            }
+            return;
+        };
+        self.indices[i] = palette_idx;
+        let o = i * 4;
+        self.rgba[o] = mul;
+        self.rgba[o + 1] = spec;
+        self.rgba[o + 2] = 0;
+        self.rgba[o + 3] = 255;
+        if self.grid.is_none() && self.indices.len() <= DEPTH_GRID_LIMIT {
+            self.grid = Some(vec![EMPTY_DEPTH; self.indices.len()]);
+        }
+        match &mut self.grid {
+            Some(grid) => grid[i] = depth,
+            None => {
+                self.depth.insert((y, x), depth);
+            }
+        }
+    }
+
+    fn finish_scaled(self, centre: [f32; 3], scale: u8) -> EnhancedPartImage {
+        let [x0, y0, w, h] = self.copy;
+        let sf = i64::from(scale.max(1));
+        let ox = trunc_i64(f64::from(centre[0])).saturating_sub(w.div_euclid(2));
+        let oy = trunc_i64(f64::from(centre[1])).saturating_sub(h.div_euclid(2));
+        let logical_x0 = self.x0.div_euclid(sf);
+        let logical_y0 = self.y0.div_euclid(sf);
+        EnhancedPartImage {
+            width: (self.x1 - self.x0) as u32,
+            height: (self.y1 - self.y0) as u32,
+            rgba: self.rgba,
+            indices: self.indices,
+            offset: [
+                ox.saturating_add(logical_x0.saturating_sub(x0)),
+                oy.saturating_add(logical_y0.saturating_sub(y0)),
+            ],
+            copy_size: [w, h],
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_section_enhanced(
+    sec: &Section,
+    corners: &[[f32; 3]; 8],
+    centre: [f32; 3],
+    shades: &[(f32, f32); 256],
+    depth_buffered: bool,
+    quirks: &VoxelQuirks,
+    scale: i64,
+    img: &mut EnhancedRaster,
+) {
+    let [sx, sy, sz] = sec.size;
+    let (nx, ny, nz) = (usize::from(sx), usize::from(sy), usize::from(sz));
+    let mut far = FAR_CORNER_ORDER[0];
+    for &k in &FAR_CORNER_ORDER[1..] {
+        if corners[k][2] < corners[far][2] {
+            far = k;
+        }
+    }
+    let p0 = corners[far];
+    let o: [i64; 3] = [0, 1, 2].map(|a| origin_units(p0[a], centre[a]));
+    let step = |axis_bit: usize, n: u8| -> [i64; 3] {
+        let p = corners[far ^ axis_bit];
+        [0, 1, 2].map(|a| step_units(p[a], p0[a], n))
+    };
+    let (dx, dy, dz) = (step(1, sx), step(2, sy), step(4, sz));
+    let max_x = dx[0].abs().max(dy[0].abs()).max(dz[0].abs());
+    let max_y = dx[1].abs().max(dy[1].abs()).max(dz[1].abs());
+    let sw = if scale <= 1 {
+        1
+    } else {
+        ((max_x.saturating_mul(scale) + 255) >> 8).clamp(1, scale)
+    };
+    let sh = if scale <= 1 {
+        1
+    } else {
+        ((max_y.saturating_mul(scale) + 255) >> 8).clamp(1, scale)
+    };
+    let off_x = (sw - 1) / 2;
+    let off_y = (sh - 1) / 2;
+    let top_down = far & 4 != 0;
+    let occ = section_occupancy(sec, depth_buffered, quirks);
+    let mut steps = Vec::new();
+    for n_y in 0..ny {
+        let j = if far & 2 != 0 { ny - 1 - n_y } else { n_y };
+        for n_x in 0..nx {
+            let i = if far & 1 != 0 { nx - 1 - n_x } else { n_x };
+            let Some(data) = sec.columns.get(j * nx + i).and_then(Option::as_deref) else {
+                continue;
+            };
+            let mut n_z: i64 = 0;
+            fill_column_steps(
+                data,
+                sz,
+                top_down,
+                sec.normal_mode,
+                depth_buffered,
+                quirks,
+                &mut steps,
+            );
+            for &st in &steps {
+                match st {
+                    Step::Empty(e) => {
+                        n_z = n_z.saturating_add(i64::from(e));
+                    }
+                    Step::Voxel { value, normal } => {
+                        if value != 0 {
+                            let p: [i64; 3] = [0, 1, 2].map(|a| {
+                                position(
+                                    o[a],
+                                    &[(n_y as i64, dy[a]), (n_x as i64, dx[a]), (n_z, dz[a])],
+                                )
+                            });
+                            let px = pixel_of(p[0].saturating_mul(scale)) - off_x;
+                            let py = pixel_of(p[1].saturating_mul(scale)) - off_y;
+                            let grid_z = if top_down {
+                                (nz as i64 - 1 - n_z).clamp(0, (nz.saturating_sub(1)) as i64)
+                                    as usize
+                            } else {
+                                n_z.clamp(0, (nz.saturating_sub(1)) as i64) as usize
+                            };
+                            let ao = match &occ {
+                                Some(grid) if nz > 0 => voxel_ao(grid, nx, ny, nz, i, j, grid_z),
+                                _ => 1.0,
+                            };
+                            let (mul, spec) = if crate::palette::TINT_EXEMPT.contains(&value) {
+                                // Keep headlights/glowing strips bright and self-lit.
+                                (128u8, 0u8)
+                            } else {
+                                match normal {
+                                    Some(n) => {
+                                        let (diff, sp) = shades[usize::from(n)];
+                                        let m =
+                                            (diff * ao * 128.0).round().clamp(28.0, 240.0) as u8;
+                                        let s = (sp * ao * 255.0).round().clamp(0.0, 96.0) as u8;
+                                        (m, s)
+                                    }
+                                    None => {
+                                        let m = (ao * 128.0).round().clamp(28.0, 240.0) as u8;
+                                        (m, 0u8)
+                                    }
+                                }
+                            };
+                            if depth_buffered {
+                                let depth = p[2];
+                                for oy in 0..sh {
+                                    for ox in 0..sw {
+                                        let (tx, ty) =
+                                            (px.saturating_add(ox), py.saturating_add(oy));
+                                        if depth > img.depth_at(tx, ty) {
+                                            img.put_depth(tx, ty, mul, spec, value, depth);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for oy in 0..sh {
+                                    for ox in 0..sw {
+                                        img.put(
+                                            px.saturating_add(ox),
+                                            py.saturating_add(oy),
+                                            mul,
+                                            spec,
+                                            value,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        n_z = n_z.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Presentation-only enhanced rasterisation of a voxel model at up to `scale`
+/// (`1..=4`) physical density with continuous smooth Blinn-Phong lighting and
+/// 3D neighbor ambient occlusion, preserving base palette indices.
+pub fn draw_model_enhanced(
+    model: &VoxelModel,
+    frame: u32,
+    draw: &Mat34,
+    depth_buffered: bool,
+    quirks: &VoxelQuirks,
+    scale: u8,
+) -> Option<(EnhancedPartImage, u8)> {
+    draw_with_enhanced(model, frame, draw, depth_buffered, quirks, scale, true)
+}
+
+/// Diffuse-only variant of [`draw_model_enhanced`] (for voxel projectiles and
+/// tumbling debris pieces).
+pub fn draw_model_shaded_enhanced(
+    model: &VoxelModel,
+    frame: u32,
+    draw: &Mat34,
+    quirks: &VoxelQuirks,
+    scale: u8,
+) -> Option<(EnhancedPartImage, u8)> {
+    draw_with_enhanced(model, frame, draw, false, quirks, scale, false)
+}
+
+fn draw_with_enhanced(
+    model: &VoxelModel,
+    frame: u32,
+    draw: &Mat34,
+    depth_buffered: bool,
+    quirks: &VoxelQuirks,
+    scale: u8,
+    specular: bool,
+) -> Option<(EnhancedPartImage, u8)> {
+    let sections = &model.sections;
+    let transforms: Vec<Mat34> = (0..sections.len())
+        .map(|i| draw.then(&model.section_transform(frame, i)))
+        .collect();
+    let corners: Vec<[[f32; 3]; 8]> = sections
+        .iter()
+        .zip(&transforms)
+        .map(|(s, g)| {
+            std::array::from_fn(|k| {
+                let p = g.apply(s.corner(k));
+                [p[0], -p[1], p[2]]
+            })
+        })
+        .collect();
+    if !transforms.iter().all(Mat34::is_finite)
+        || !corners.iter().flatten().flatten().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let bounds = Bounds::of(corners.iter().flatten())?;
+    let centre = bounds.centre();
+    if !centre.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let near: Vec<f32> = corners
+        .iter()
+        .map(|c| c.iter().fold(f32::NEG_INFINITY, |m, p| m.max(p[2])))
+        .collect();
+    let mut order = section_order(&near, quirks);
+    if depth_buffered {
+        order.reverse();
+    }
+    let (mut img, eff_scale) = EnhancedRaster::new_scaled(&bounds, scale);
+    for s in order {
+        let table = enhanced_shade_table(&transforms[s], sections[s].normal_mode, specular);
+        raster_section_enhanced(
+            &sections[s],
+            &corners[s],
+            centre,
+            &table,
+            depth_buffered,
+            quirks,
+            i64::from(eff_scale),
+            &mut img,
+        );
+    }
+    Some((img.finish_scaled(centre, eff_scale), eff_scale))
+}
+
+// ---------------------------------------------------------------------------
 // Shadows (claims 29–31, F10)
 // ---------------------------------------------------------------------------
 
@@ -3627,6 +4093,21 @@ impl VoxelCanvas {
         scale: u8,
     ) -> Option<(PartImage, u8)> {
         draw_model_scaled(model, frame, draw, vpl, depth_option, quirks, scale)
+    }
+
+    /// Presentation-only enhanced variant of [`Self::draw_part_scaled`] with
+    /// continuous Blinn-Phong lighting and 3D voxel ambient occlusion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_part_enhanced(
+        &self,
+        model: &VoxelModel,
+        frame: u32,
+        draw: &Mat34,
+        depth_option: bool,
+        quirks: &VoxelQuirks,
+        scale: u8,
+    ) -> Option<(EnhancedPartImage, u8)> {
+        draw_model_enhanced(model, frame, draw, depth_option, quirks, scale)
     }
 
     /// A fresh draw of a shadow (S-0105 claims 29–32, 34, S2); the
@@ -7116,6 +7597,80 @@ mod tests {
         assert!(
             after < before,
             "body must exclude overlapping scaled shadow"
+        );
+    }
+
+    #[test]
+    fn enhanced_voxel_preserves_bounds_applies_ao_and_keeps_exempt_bright() {
+        // Build a synthetic 3×3×3 voxel block containing an exposed top voxel,
+        // an occluded lower-interior voxel, and a tint-exempt headlight voxel (245).
+        let mut limb = synthetic_model().limbs.remove(0);
+        limb.size = [3, 3, 3];
+        limb.normals_mode = 4;
+        limb.voxels.clear();
+        limb.columns.clear();
+        for y in 0..3u8 {
+            for x in 0..3u8 {
+                for z in 0..3u8 {
+                    let color = if (x, y, z) == (2, 2, 2) { 245 } else { 18 };
+                    let normal = if z == 2 { 1 } else { 0 };
+                    limb.voxels.push(glasnost_fmt::vxl::Voxel {
+                        x,
+                        y,
+                        z,
+                        color,
+                        normal,
+                    });
+                }
+            }
+        }
+        let sec = Section::from_limb(&limb);
+        let quirks = VoxelQuirks::default();
+        let model = VoxelModel::from_sections(vec![sec], None, &quirks);
+        let pose = vehicle_parts(0x2000, 0x2000, 0, ELEVATION_LEVEL, &quirks);
+        let canvas = VoxelCanvas::new();
+
+        let img1 = canvas
+            .draw_part(&model, 0, &pose.body, None, false, &quirks)
+            .unwrap();
+        let (enh2, scale2) = canvas
+            .draw_part_enhanced(&model, 0, &pose.body, false, &quirks, 2)
+            .unwrap();
+        assert_eq!(scale2, 2);
+        assert_eq!(enh2.offset, img1.offset);
+        assert_eq!(enh2.copy_size, img1.copy_size);
+        assert_eq!(enh2.width, img1.width * 2);
+        assert_eq!(enh2.height, img1.height * 2);
+
+        // Exposed and occluded voxels both emit base palette indices with
+        // valid smooth shade multipliers; tint-exempt index 245 stays neutral (128, 0).
+        let mut saw_regular = false;
+        let mut saw_exempt = false;
+        for (i, &idx) in enh2.indices.iter().enumerate() {
+            let px = &enh2.rgba[i * 4..i * 4 + 4];
+            if idx == 0 {
+                assert_eq!(px[3], 0);
+            } else if idx == 245 {
+                assert_eq!(px, &[128, 0, 0, 255]);
+                saw_exempt = true;
+            } else {
+                assert_eq!(idx, 18);
+                assert_eq!(px[3], 255);
+                assert!((28..=240).contains(&px[0]));
+                saw_regular = true;
+            }
+        }
+        assert!(saw_regular, "expected shaded regular voxels");
+        assert!(saw_exempt, "expected unshaded tint-exempt headlight voxel");
+
+        // Verify 3D AO directly: interior cell (1,1,1) has more upper/side
+        // neighbours than exposed top corner (0,0,2), so its AO factor is lower.
+        let occ = section_occupancy(&model.sections[0], false, &quirks).unwrap();
+        let ao_inner = voxel_ao(&occ, 3, 3, 3, 1, 1, 1);
+        let ao_corner = voxel_ao(&occ, 3, 3, 3, 0, 0, 2);
+        assert!(
+            ao_inner < ao_corner,
+            "interior AO ({ao_inner}) should be darker than exposed top corner ({ao_corner})"
         );
     }
 }

@@ -468,6 +468,21 @@ impl Frame {
         rgb_indices: Option<&[[u8; 4]]>,
         logical_size: (u32, u32),
     ) -> usize {
+        self.draw_with_rgba_scaled_mode(d, rows, q, rgb_indices, false, logical_size)
+    }
+
+    /// Like [`Self::draw_with_rgba_scaled`], with `shaded_palette` indicating
+    /// that `rgb_indices` stores `[mul_u8, spec_u8, 0, palette_index]` rather
+    /// than literal RGB (enhanced smooth-lit voxels).
+    pub(crate) fn draw_with_rgba_scaled_mode(
+        &mut self,
+        d: &Drawing<'_>,
+        rows: &[Row565],
+        q: &ComposeQuirks,
+        rgb_indices: Option<&[[u8; 4]]>,
+        shaded_palette: bool,
+        logical_size: (u32, u32),
+    ) -> usize {
         let (tw, th) = (d.image.width(), d.image.height());
         let (lw, lh) = logical_size;
         if lw == 0 || lh == 0 || tw == 0 || th == 0 {
@@ -537,7 +552,15 @@ impl Frame {
                         }
                         // spec: S-0102 claim 9 (tiles without depth data do not touch the buffer)
                         None => {
-                            painted += usize::from(self.paint(x, y, index, d.paint, rows, colour));
+                            painted += usize::from(self.paint(
+                                x,
+                                y,
+                                index,
+                                d.paint,
+                                rows,
+                                colour,
+                                shaded_palette,
+                            ));
                             continue;
                         }
                     },
@@ -564,7 +587,15 @@ impl Frame {
                     DepthTest::Writer | DepthTest::Reader => depth < stored,
                     // spec: S-0102 claim 25 (a smudge neither reads nor writes depth)
                     DepthTest::Ignore => {
-                        painted += usize::from(self.paint(x, y, index, d.paint, rows, colour));
+                        painted += usize::from(self.paint(
+                            x,
+                            y,
+                            index,
+                            d.paint,
+                            rows,
+                            colour,
+                            shaded_palette,
+                        ));
                         continue;
                     }
                 };
@@ -573,7 +604,7 @@ impl Frame {
                 }
                 // A pixel the paint does not draw (its shade row missing, a
                 // pixel particle in full shroud) stores no depth either.
-                if !self.paint(x, y, index, d.paint, rows, colour) {
+                if !self.paint(x, y, index, d.paint, rows, colour, shaded_palette) {
                     continue;
                 }
                 painted += 1;
@@ -616,6 +647,7 @@ impl Frame {
     }
 
     /// Paints pixel (`x`, `y`); whether it drew it.
+    #[allow(clippy::too_many_arguments)]
     fn paint(
         &mut self,
         x: i32,
@@ -624,10 +656,20 @@ impl Frame {
         paint: Paint,
         rows: &[Row565],
         rgba: Option<[u8; 4]>,
+        shaded_palette: bool,
     ) -> bool {
         let i = (y as u32 * self.width + x as u32) as usize;
         let source = |row: &Row565, shade: Option<Shade>| {
-            if index == 0
+            if shaded_palette
+                && index != 0
+                && let Some([mul, spec, _, _]) = rgba
+            {
+                let (r, g, b) = expand565(row[usize::from(index)]);
+                let ch = |c: u8| {
+                    ((u32::from(c) * u32::from(mul) + 64) / 128 + u32::from(spec)).min(255) as u8
+                };
+                pack565(Rgb8::new(ch(r), ch(g), ch(b)))
+            } else if index == 0
                 && let Some([r, g, b, _]) = rgba
             {
                 // At normal brightness and normal visibility both factors

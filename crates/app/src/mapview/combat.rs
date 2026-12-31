@@ -31,7 +31,7 @@ use glasnost_fmt::image::{IndexedImage, Rgb8};
 use glasnost_fmt::pal::Palette6;
 use glasnost_fmt::shp::Shp;
 use glasnost_num::{F32, F64, Rounding};
-use glasnost_render::compose::{DepthTest, Paint, Profile, Shade, pack565, row565};
+use glasnost_render::compose::{DepthTest, Paint, Profile, Shade, pack565};
 use glasnost_render::palette::{PaletteQuirks, palette_from_file};
 use glasnost_render::projection::height_lift;
 use glasnost_render::scene::{Group, Item, ItemDepth, Scene};
@@ -960,7 +960,7 @@ impl Cache {
             let pal = Palette6::parse(assets.get(OVERLAY_PALETTE)?).ok()?;
             // spec: S-0103 claim 1 (a palette file's components are loaded ×4)
             let pal = palette_from_file(&pal, &PaletteQuirks::default());
-            Some(scene.add_row(row565(&pal.colors)))
+            Some(scene.add_row_rgb(pal.colors))
         })
     }
 
@@ -971,7 +971,7 @@ impl Cache {
         *self.mouse_row.get_or_insert_with(|| {
             // spec: S-0111 claim 19a (the wrench and the bomb icon are drawn through the cursor palette)
             let pal = cursor_palette(assets.get(CURSOR_PALETTE)?, &PaletteQuirks::default())?;
-            Some(scene.add_row(row565(&pal.colors)))
+            Some(scene.add_row_rgb(pal.colors))
         })
     }
 
@@ -981,8 +981,8 @@ impl Cache {
         // spec: S-0104 claims 6 and 15 (the untinted table; the light-alpha value picks the row), S-0111 claim 2 (neutral brightness)
         let t = glasnost_render::light::untinted_table(pal);
         let base = scene.rows.len();
-        for row in &t {
-            scene.add_row(row565(row));
+        for &row in &t {
+            scene.add_row_rgb(row);
         }
         Shade::new(base, t.len(), NEUTRAL_BRIGHTNESS)
     }
@@ -1133,7 +1133,7 @@ impl Cache {
             pal[usize::from(GROUP_INK)] = Rgb8 { r, g, b };
             // spec: S-0111 claim 17 and Constants (the box's fill: black, opaque)
             pal[usize::from(GROUP_FILL)] = Rgb8 { r: 0, g: 0, b: 0 };
-            scene.add_row(row565(&pal))
+            scene.add_row_rgb(pal)
         });
         let (image, (ox, oy)) = (*self.group_digits.entry(digit).or_insert_with(|| {
             let (img, off) = group_number_image(font.mask(digit), font.pitch())?;

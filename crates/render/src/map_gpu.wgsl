@@ -17,7 +17,11 @@ struct View {
     wave_margin: i32,
     // Physical pixels per logical view pixel (1..=4).
     render_scale: i32,
-    _pad: i32,
+    // Presentation flags:
+    //   bit 0: true-colour 24-bit rows, smooth light interpolation & blending
+    //   bit 1: sharp-bilinear filtering for upscaled 1× indexed sprites/tiles
+    //   bit 2: HiDPI anti-aliased spots / beams / bolts
+    flags: u32,
     // Physical target dimensions (size * render_scale).
     target_size: vec2<i32>,
 };
@@ -185,6 +189,48 @@ fn in_diamond_scaled(c: i32, r: i32, tw: i32, th: i32) -> bool {
 // design: render (#114) (the factor is the shadow's source alpha, not a blend constant)
 const SHADOW_FACTOR: f32 = 127.0 / 255.0;
 
+// Fetch a palette row entry from the rows texture.
+fn fetch_row(row_idx: i32, palette: u32) -> vec4<f32> {
+    let column = row_idx / view.rows_per_column;
+    let y = row_idx - column * view.rows_per_column;
+    return textureLoad(rows, vec2<i32>(column * 256 + i32(palette), y), 0);
+}
+
+// Look up a lit palette entry, interpolating smoothly between adjacent shade
+// rows when `true_color` is active and `count > 0`.
+fn sample_row_lit(base_row: i32, count: u32, gain: u32, palette: u32, true_color: bool) -> vec4<f32> {
+    if count == 0u {
+        return fetch_row(base_row, palette);
+    }
+    let span = i32(count) - 1;
+    if !true_color || span <= 0 {
+        let r = base_row + min(span, (i32(gain) * span) / 32258);
+        return fetch_row(r, palette);
+    }
+    let pos = clamp(f32(gain) * f32(span) / 32258.0, 0.0, f32(span));
+    let r0 = i32(floor(pos));
+    let r1 = min(r0 + 1, span);
+    let frac = pos - f32(r0);
+    let c0 = fetch_row(base_row + r0, palette);
+    if r1 == r0 || base_row + r1 >= view.rows {
+        return c0;
+    }
+    let c1 = fetch_row(base_row + r1, palette);
+    return mix(c0, c1, frac);
+}
+
+// Whether texel `(c, r)` is valid for sharp-bilinear filtering of an indexed
+// sprite or tile diamond.
+fn texel_valid(c: i32, r: i32, idx: u32, is_diamond: bool, asset_scale: i32, tex_size: vec2<i32>) -> bool {
+    if !is_diamond {
+        return idx != 0u;
+    }
+    if asset_scale > 1 {
+        return in_diamond_scaled(c, r, tex_size.x, tex_size.y);
+    }
+    return in_diamond(c, r);
+}
+
 struct Fragment {
     @location(0) color: vec4<f32>,
     @builtin(frag_depth) depth: f32,
@@ -193,6 +239,8 @@ struct Fragment {
 @fragment
 fn fs_main(in: Varyings) -> Fragment {
     let S = view.render_scale;
+    let true_color = (view.flags & 1u) != 0u;
+    let sharp_filter = (view.flags & 2u) != 0u;
     let px = vec2<i32>(floor(in.position.xy));
     let world_px = px / S;
     let top_left = in.place.xy - view.origin;
@@ -207,12 +255,13 @@ fn fs_main(in: Varyings) -> Fragment {
         tex_size - vec2<i32>(1),
     );
     let index = textureLoad(atlas, vec2<i32>(in.image.xy) + tex, i32(in.image.z), 0).r;
+    let is_diamond = (in.paint.y & 1u) == 1u;
     let in_dia = select(
         in_diamond(local.x, local.y),
         in_diamond_scaled(tex.x, tex.y, tex_size.x, tex_size.y),
         asset_scale > 1,
     );
-    if index == 0u && !((in.paint.y & 1u) == 1u && in_dia) {
+    if index == 0u && !(is_diamond && in_dia) {
         discard;
     }
 
@@ -293,33 +342,37 @@ fn fs_main(in: Varyings) -> Fragment {
             c = (c * a) / 128u;
         }
         var pix: Fragment;
-        pix.color = vec4<f32>(expand(c.r >> 3u, 5u), expand(c.g >> 2u, 6u), expand(c.b >> 3u, 5u), 0.0);
+        if true_color {
+            pix.color = vec4<f32>(vec3<f32>(c) / 255.0, 0.0);
+        } else {
+            pix.color = vec4<f32>(expand(c.r >> 3u, 5u), expand(c.g >> 2u, 6u), expand(c.b >> 3u, 5u), 0.0);
+        }
         pix.depth = f32(depth) / 65536.0;
         return pix;
     }
     let direct = (in.paint.y & 32u) != 0u;
-    var row = i32(in.paint.x);
+    let shaded_palette = (in.paint.y & 64u) != 0u;
+    var base_row = i32(in.paint.x);
     var count = in.paint.z;
     var rho = in.paint.w;
     if direct {
-        row = i32(in.paint.x & 65535u);
+        base_row = i32(in.paint.x & 65535u);
         count = in.paint.x >> 16u;
         rho = in.paint.w & 65535u;
     }
+    var row = base_row;
     var gain = 127u * 127u;
     if count > 0u {
         // S-0104 claim 15: row = min(N - 1, floor(a * rho * (N - 1) / 32258)),
         // a the pixel's light-alpha value after the covers (S-0110 claim 5).
         gain = textureLoad(light_alpha, world_px, 0).r * rho;
         let span = i32(count) - 1;
-        row = row + min(span, (i32(gain) * span) / 32258);
+        row = base_row + min(span, (i32(gain) * span) / 32258);
     }
     // design: render (#151): a pixel whose row is past the scene's rows is not drawn and stores no depth, as on the CPU
     if row >= view.rows {
         discard;
     }
-    let column = row / view.rows_per_column;
-    let y = row - column * view.rows_per_column;
     var out: Fragment;
     var coverage = 255u;
     var palette = index;
@@ -331,14 +384,76 @@ fn fs_main(in: Varyings) -> Fragment {
         let layer = i32(in.paint.w >> 16u);
         let texel = textureLoad(rgba_atlas, origin + tex, layer, 0);
         palette = texel.a;
-        if palette == 0u {
-            let rgb = texel.rgb;
-            let c = min(rgb * gain / (127u * 127u), vec3<u32>(255u));
-            out.color = vec4<f32>(expand(c.r >> 3u, 5u), expand(c.g >> 2u, 6u), expand(c.b >> 3u, 5u), 0.0);
+        if shaded_palette {
+            let base_c = sample_row_lit(base_row, count, gain, palette, true_color);
+            let mul = f32(texel.r) / 128.0;
+            let spec = f32(texel.g) / 255.0;
+            let lit = clamp(base_c.rgb * mul + vec3<f32>(spec), vec3<f32>(0.0), vec3<f32>(1.0));
+            if true_color {
+                out.color = vec4<f32>(lit, 0.0);
+            } else {
+                let q = vec3<u32>(round(lit * 255.0));
+                out.color = vec4<f32>(expand(q.r >> 3u, 5u), expand(q.g >> 2u, 6u), expand(q.b >> 3u, 5u), 0.0);
+            }
+        } else if palette == 0u {
+            if true_color {
+                let c = min(vec3<f32>(texel.rgb) * (f32(gain) / (127.0 * 127.0)), vec3<f32>(255.0)) / 255.0;
+                out.color = vec4<f32>(c, 0.0);
+            } else {
+                let rgb = texel.rgb;
+                let c = min(rgb * gain / (127u * 127u), vec3<u32>(255u));
+                out.color = vec4<f32>(expand(c.r >> 3u, 5u), expand(c.g >> 2u, 6u), expand(c.b >> 3u, 5u), 0.0);
+            }
         }
     }
-    if !direct || palette != 0u {
-        out.color = textureLoad(rows, vec2<i32>(column * 256 + i32(palette), y), 0);
+    if !direct || (!shaded_palette && palette != 0u) {
+        if sharp_filter && !direct && asset_scale < S && S > 1 {
+            // Pure textureLoad 2×2 sharp-bilinear filter: keeps texel interiors
+            // crisp while softening pixel-grid stair-stepping without samplers.
+            let src_pos = (vec2<f32>(local_phys) + vec2<f32>(0.5)) * vec2<f32>(tex_size)
+                / vec2<f32>(logical_size * S) - vec2<f32>(0.5);
+            let t0 = vec2<i32>(floor(src_pos));
+            let frac = src_pos - vec2<f32>(t0);
+            let sharpness = f32(S) / f32(asset_scale);
+            let w = clamp((frac - vec2<f32>(0.5)) * sharpness + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+            let c0 = clamp(t0, vec2<i32>(0), tex_size - vec2<i32>(1));
+            let c1 = clamp(t0 + vec2<i32>(1), vec2<i32>(0), tex_size - vec2<i32>(1));
+            let atlas_o = vec2<i32>(in.image.xy);
+            let atlas_l = i32(in.image.z);
+            let i00 = textureLoad(atlas, atlas_o + vec2<i32>(c0.x, c0.y), atlas_l, 0).r;
+            let i10 = textureLoad(atlas, atlas_o + vec2<i32>(c1.x, c0.y), atlas_l, 0).r;
+            let i01 = textureLoad(atlas, atlas_o + vec2<i32>(c0.x, c1.y), atlas_l, 0).r;
+            let i11 = textureLoad(atlas, atlas_o + vec2<i32>(c1.x, c1.y), atlas_l, 0).r;
+            var sum_rgb = vec3<f32>(0.0);
+            var sum_w = 0.0;
+            let w00 = (1.0 - w.x) * (1.0 - w.y);
+            let w10 = w.x * (1.0 - w.y);
+            let w01 = (1.0 - w.x) * w.y;
+            let w11 = w.x * w.y;
+            if texel_valid(c0.x, c0.y, i00, is_diamond, asset_scale, tex_size) {
+                sum_rgb += sample_row_lit(base_row, count, gain, i00, true_color).rgb * w00;
+                sum_w += w00;
+            }
+            if texel_valid(c1.x, c0.y, i10, is_diamond, asset_scale, tex_size) {
+                sum_rgb += sample_row_lit(base_row, count, gain, i10, true_color).rgb * w10;
+                sum_w += w10;
+            }
+            if texel_valid(c0.x, c1.y, i01, is_diamond, asset_scale, tex_size) {
+                sum_rgb += sample_row_lit(base_row, count, gain, i01, true_color).rgb * w01;
+                sum_w += w01;
+            }
+            if texel_valid(c1.x, c1.y, i11, is_diamond, asset_scale, tex_size) {
+                sum_rgb += sample_row_lit(base_row, count, gain, i11, true_color).rgb * w11;
+                sum_w += w11;
+            }
+            if sum_w > 0.0 {
+                out.color = vec4<f32>(sum_rgb / sum_w, 0.0);
+            } else {
+                out.color = sample_row_lit(base_row, count, gain, palette, true_color);
+            }
+        } else {
+            out.color = sample_row_lit(base_row, count, gain, palette, true_color);
+        }
     }
     let code = (in.paint.y >> 1u) & 3u;
     let mask = in.paint.y >> 16u;
@@ -355,22 +470,38 @@ fn fs_main(in: Varyings) -> Fragment {
         );
     }
     if code != 0u {
-        // S-0102 claim 32 and F8: blend the packed source channels with the
-        // packed channels already drawn there, each channel by itself.
-        let s = packed(out.color);
-        let d = packed(textureLoad(backdrop, px, 0));
-        out.color = vec4<f32>(
-            expand(blend(s.r, d.r, code), 5u),
-            expand(blend(s.g, d.g, code), 6u),
-            expand(blend(s.b, d.b, code), 5u),
-            1.0,
-        );
+        if true_color {
+            let d = textureLoad(backdrop, px, 0).rgb;
+            var factor = 0.25;
+            if code == 1u {
+                factor = 0.75;
+            } else if code == 2u {
+                factor = 0.5;
+            }
+            out.color = vec4<f32>(mix(d, out.color.rgb, factor), 1.0);
+        } else {
+            // S-0102 claim 32 and F8: blend the packed source channels with the
+            // packed channels already drawn there, each channel by itself.
+            let s = packed(out.color);
+            let d = packed(textureLoad(backdrop, px, 0));
+            out.color = vec4<f32>(
+                expand(blend(s.r, d.r, code), 5u),
+                expand(blend(s.g, d.g, code), 6u),
+                expand(blend(s.b, d.b, code), 5u),
+                1.0,
+            );
+        }
     }
     if coverage < 255u {
-        let s = packed(out.color);
-        let d = packed(textureLoad(backdrop, px, 0));
-        let c = (s * coverage + d * (255u - coverage) + vec3<u32>(127u)) / 255u;
-        out.color = vec4<f32>(expand(c.r, 5u), expand(c.g, 6u), expand(c.b, 5u), 0.0);
+        if true_color {
+            let d = textureLoad(backdrop, px, 0).rgb;
+            out.color = vec4<f32>(mix(d, out.color.rgb, f32(coverage) / 255.0), 0.0);
+        } else {
+            let s = packed(out.color);
+            let d = packed(textureLoad(backdrop, px, 0));
+            let c = (s * coverage + d * (255u - coverage) + vec3<u32>(127u)) / 255u;
+            out.color = vec4<f32>(expand(c.r, 5u), expand(c.g, 6u), expand(c.b, 5u), 0.0);
+        }
     }
     // Alpha 0 keeps an opaque drawing's own colour under the blend (design:
     // render (#114)); the translucent pipelines do not blend.
@@ -433,6 +564,8 @@ fn unpack_rgb(w: u32) -> vec3<u32> {
 @fragment
 fn fs_spot(in: Varyings) -> Fragment {
     let S = view.render_scale;
+    let true_color = (view.flags & 1u) != 0u;
+    let hidpi_spots = (view.flags & 4u) != 0u;
     let px = vec2<i32>(floor(in.position.xy));
     let world_px = px / S;
     let kind = in.paint.x;
@@ -448,7 +581,13 @@ fn fs_spot(in: Varyings) -> Fragment {
     }
     depth = clamp(depth, 0, 65535);
     let a = textureLoad(light_alpha, world_px, 0).r;
-    let d = widened(px);
+    var sub_core = 1.0;
+    if hidpi_spots && S > 1 {
+        let sub_f = (vec2<f32>(px - world_px * S) + vec2<f32>(0.5)) / f32(S) - vec2<f32>(0.5);
+        sub_core = clamp(1.22 - length(sub_f) * 0.65, 0.72, 1.0);
+    }
+    let d_back = textureLoad(backdrop, px, 0).rgb * 255.0;
+    let d = select(widened(px), vec3<u32>(round(d_back)), true_color);
     var c: vec3<u32>;
     if kind == 0u {
         // S-0518 claim 23: opaque, light-alpha does not apply.
@@ -458,7 +597,8 @@ fn fs_spot(in: Varyings) -> Fragment {
         return out0;
     } else if kind == 1u {
         // S-0518 F7.
-        let l = unpack_rgb(in.paint.y);
+        let l_raw = unpack_rgb(in.paint.y);
+        let l = select(l_raw, vec3<u32>(round(vec3<f32>(l_raw) * sub_core)), hidpi_spots && S > 1);
         var t = d + (l * a) / 128u;
         var k = 0u;
         var x = 0u;
@@ -502,7 +642,7 @@ fn fs_spot(in: Varyings) -> Fragment {
             discard;
         }
         let l = unpack_rgb(in.paint.y);
-        let al = in.paint.z;
+        let al = select(in.paint.z, u32(round(f32(in.paint.z) * sub_core)), hidpi_spots && S > 1);
         c = min((((d * (256u - al)) / 256u + (l * al) / 256u) * a) / 128u, vec3<u32>(255u));
     } else if kind == 6u {
         // S-0519 claim 27: the end marker, opaque, no light-alpha shading;
@@ -521,11 +661,17 @@ fn fs_spot(in: Varyings) -> Fragment {
             discard;
         }
         let p = unpack_rgb(in.paint.y);
-        let l = vec3<u32>((p.r >> 3u) << 3u, (p.g >> 2u) << 2u, (p.b >> 3u) << 3u);
-        if a == 127u {
-            c = l;
+        if true_color {
+            let pf = vec3<f32>(p) * sub_core;
+            let scaled = select(pf * (f32(a) / 128.0), pf, a == 127u);
+            c = min(vec3<u32>(round(scaled)), vec3<u32>(255u));
         } else {
-            c = min((l * a) / 128u, vec3<u32>(255u));
+            let l = vec3<u32>((p.r >> 3u) << 3u, (p.g >> 2u) << 2u, (p.b >> 3u) << 3u);
+            if a == 127u {
+                c = l;
+            } else {
+                c = min((l * a) / 128u, vec3<u32>(255u));
+            }
         }
     } else {
         // S-0607 F5: the source pixel as before the wave drew, boosted; a
@@ -533,12 +679,16 @@ fn fs_spot(in: Varyings) -> Fragment {
         // (#151), spots.rs wave_source), preserving the subpixel within it.
         let src_world = clamp(world_px + in.companion.xy, vec2<i32>(0), view.size - vec2<i32>(1));
         let src_px = src_world * S + (px - world_px * S);
-        let s = widened(src_px);
+        let s = select(widened(src_px), vec3<u32>(round(textureLoad(backdrop, src_px, 0).rgb * 255.0)), true_color);
         let k = in.paint.z;
         c = vec3<u32>(min(s.r + ((k / 2u) * s.r) / 256u, 255u), s.g, min(s.b + (4u * k * s.b) / 256u, 255u));
     }
     var out: Fragment;
-    out.color = colour565(pack565(c));
+    if true_color {
+        out.color = vec4<f32>(vec3<f32>(c) / 255.0, 1.0);
+    } else {
+        out.color = colour565(pack565(c));
+    }
     out.depth = f32(depth) / 65536.0;
     return out;
 }

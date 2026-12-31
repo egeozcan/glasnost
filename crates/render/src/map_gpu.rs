@@ -39,6 +39,34 @@ pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 const NO_IMAGE: u32 = u32::MAX;
 
+/// Presentation-only enhancement options for the GPU map pass.
+///
+/// All fields default to `false` for exact canonical S-0102/S-0103/S-0104
+/// pixel parity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RenderOptions {
+    /// Upload full 24-bit RGB palette rows, interpolate continuously between
+    /// adjacent shade rows, and blend translucency/particles/spots without
+    /// 5-6-5 truncation.
+    pub true_color: bool,
+    /// Apply pure-`textureLoad` 2×2 sharp-bilinear filtering on upscaled 1×
+    /// indexed sprites and tiles when `render_scale > asset_scale`.
+    pub sharp_filter: bool,
+    /// Smooth subpixel corners on HiDPI additive beams, flashes, bolts, and
+    /// strike lines when `render_scale > 1`.
+    pub hidpi_spots: bool,
+}
+
+impl RenderOptions {
+    /// Bitmask passed to `ViewUniform::flags`.
+    #[inline]
+    pub const fn flags(self) -> u32 {
+        (self.true_color as u32)
+            | ((self.sharp_filter as u32) << 1)
+            | ((self.hidpi_spots as u32) << 2)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 struct ViewUniform {
@@ -54,7 +82,8 @@ struct ViewUniform {
     wave_margin: i32,
     /// Physical pixels per logical view pixel (`1..=4`).
     render_scale: i32,
-    _pad: i32,
+    /// Presentation flags ([`RenderOptions::flags`]).
+    flags: u32,
     /// Physical target dimensions (`size * render_scale`).
     target_size: [i32; 2],
 }
@@ -752,6 +781,9 @@ pub struct MapRenderer {
     /// The scene's [`Scene::row_rewrites`] when last uploaded or synced
     /// (design: render (#107)).
     row_rewrites_seen: u64,
+    /// Whether `rows` currently holds full 24-bit RGB (`true`) or canonical
+    /// expanded 5-6-5 (`false`).
+    rows_true_color: bool,
     rows: wgpu::Texture,
     /// The light-alpha texture and its logical 1× view size.
     alpha: (wgpu::Texture, (u32, u32)),
@@ -1474,7 +1506,8 @@ impl MapRenderer {
                 bytemuck::cast_slice::<i8, u8>(&img.values),
             );
         }
-        let (rows_texture, rows_per_column) = rows_texture(device, queue, scene, row_side(device))?;
+        let (rows_texture, rows_per_column) =
+            rows_texture(device, queue, scene, row_side(device), false)?;
         let view_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("map view"),
             size: std::mem::size_of::<ViewUniform>() as u64,
@@ -1707,6 +1740,7 @@ impl MapRenderer {
             row_count: scene.rows.len(),
             rewrites_seen: scene.rewrites,
             row_rewrites_seen: scene.row_rewrites,
+            rows_true_color: false,
             rows: rows_texture,
             alpha: (alpha, (1, 1)),
             alpha_default: true,
@@ -1863,6 +1897,19 @@ impl MapRenderer {
         scene: &Scene,
         render_scale: u32,
     ) -> Result<(), UploadError> {
+        self.sync_for_scale_opts(device, queue, scene, render_scale, RenderOptions::default())
+    }
+
+    /// [`Self::sync_for_scale`] with presentation [`RenderOptions`] (re-uploads
+    /// palette rows when `opts.true_color` changes).
+    pub fn sync_for_scale_opts(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        render_scale: u32,
+        opts: RenderOptions,
+    ) -> Result<(), UploadError> {
         if scene.images.len() < self.slots.len() || scene.signed.len() < self.signed_slots.len() {
             return Err(UploadError("the scene lost images".into()));
         }
@@ -1871,6 +1918,8 @@ impl MapRenderer {
         let scale_changed = scale != prev_scale;
         self.render_scale = scale;
         let mut repacked_this_sync = false;
+        let row_mode_changed = opts.true_color != self.rows_true_color;
+        self.rows_true_color = opts.true_color;
 
         if scene.rewrites != self.rewrites_seen {
             let rewritten = scene.rewritten_since(self.rewrites_seen);
@@ -2069,13 +2118,20 @@ impl MapRenderer {
             self.row_rewrites_seen = scene.row_rewrites;
         }
         let room = (self.rows.width() / 256 * self.rows_per_column) as usize;
-        if scene.rows.len() > self.row_count && scene.rows.len() <= room {
+        if row_mode_changed && scene.rows.len() <= room {
+            if !scene.rows.is_empty() {
+                self.write_row_range(queue, scene, 0, scene.rows.len());
+            }
+            self.row_count = scene.rows.len();
+            self.row_rewrites_seen = scene.row_rewrites;
+        } else if scene.rows.len() > self.row_count && scene.rows.len() <= room {
             // design: render (#107): rows appended within the texture's room are written on
             // their own
             self.write_row_range(queue, scene, self.row_count, scene.rows.len());
             self.row_count = scene.rows.len();
-        } else if scene.rows.len() != self.row_count {
-            let (rows, per_column) = rows_texture(device, queue, scene, row_side(device))?;
+        } else if scene.rows.len() != self.row_count || row_mode_changed {
+            let (rows, per_column) =
+                rows_texture(device, queue, scene, row_side(device), self.rows_true_color)?;
             self.stats.uploads += 1;
             self.stats.upload_bytes += u64::from(rows.width()) * u64::from(rows.height()) * 4;
             self.rows = rows;
@@ -2758,7 +2814,13 @@ impl MapRenderer {
         while r < last {
             let (col, y) = (r / per_column, r % per_column);
             let end = last.min((col + 1) * per_column);
-            let bytes: Vec<u8> = scene.rows[r..end].iter().flat_map(row_texels).collect();
+            let bytes: Vec<u8> = if self.rows_true_color {
+                (r..end)
+                    .flat_map(|idx| row_rgb_texels(scene.row_rgb(idx)))
+                    .collect()
+            } else {
+                scene.rows[r..end].iter().flat_map(row_texels).collect()
+            };
             let n = (end - r) as u32;
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -3079,6 +3141,39 @@ impl MapRenderer {
         alpha: Option<(&[u8], Option<u64>)>,
         render_scale: u32,
     ) -> usize {
+        self.render_lit_scaled_opts_into(
+            device,
+            queue,
+            encoder,
+            target,
+            depth,
+            scene,
+            view,
+            filter,
+            q,
+            alpha,
+            render_scale,
+            RenderOptions::default(),
+        )
+    }
+
+    /// [`Self::render_lit_scaled_into`] with presentation [`RenderOptions`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_lit_scaled_opts_into(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: (&wgpu::Texture, &wgpu::TextureView),
+        depth: &wgpu::TextureView,
+        scene: &Scene,
+        view: &View,
+        filter: &Filter,
+        q: &ComposeQuirks,
+        alpha: Option<(&[u8], Option<u64>)>,
+        render_scale: u32,
+        opts: RenderOptions,
+    ) -> usize {
         let (target, target_view) = target;
         let scale = render_scale.clamp(1, 4);
         let physical = (
@@ -3099,7 +3194,7 @@ impl MapRenderer {
             // spec: S-0607 claim 25 (no wave pixel within the margin of the view's edges)
             wave_margin: crate::spots::WAVE_MARGIN,
             render_scale: scale as i32,
-            _pad: 0,
+            flags: opts.flags(),
             target_size: [physical.0 as i32, physical.1 as i32],
         };
         queue.write_buffer(&self.view_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -3339,9 +3434,14 @@ impl MapRenderer {
                 // A 4096² row texture has at most 65536 rows. Pack their
                 // base and count together to leave room for the RGBA slot
                 // without growing every instance or adding a sampler.
+                let shaded_flag = if scene.is_shaded_palette(item.image) {
+                    1u32 << 6
+                } else {
+                    0u32
+                };
                 paint = [
                     row | (shade_rows << 16),
-                    diamond | (1 << 5),
+                    diamond | (1 << 5) | shaded_flag,
                     colour.x | (colour.y << 16),
                     rho | (colour.layer << 16),
                 ];
@@ -4743,12 +4843,17 @@ fn row_layout(rows: usize, side: u32) -> Option<(u32, u32)> {
     Some((per_column, (room as u32).div_ceil(per_column)))
 }
 
-/// The texels of palette row `row`, as the row texture holds them.
+/// The texels of palette row `row`, as the row texture holds them (canonical 5-6-5).
 fn row_texels(row: &[u16; 256]) -> impl Iterator<Item = u8> + '_ {
     row.iter().flat_map(|&c| {
         let (r, g, b) = expand565(c);
         [r, g, b, 255]
     })
+}
+
+/// The texels of a full 24-bit RGB palette row.
+fn row_rgb_texels(row: [glasnost_fmt::image::Rgb8; 256]) -> impl Iterator<Item = u8> {
+    row.into_iter().flat_map(|c| [c.r, c.g, c.b, 255])
 }
 
 /// The palette-row texture of `scene` and its rows per column, with room
@@ -4760,15 +4865,28 @@ fn rows_texture(
     queue: &wgpu::Queue,
     scene: &Scene,
     side: u32,
+    true_color: bool,
 ) -> Result<(wgpu::Texture, u32), UploadError> {
     let (rows_per_column, columns) = row_layout(scene.rows.len(), side)
         .ok_or_else(|| UploadError("too many palette rows".into()))?;
     let mut row_bytes = vec![0u8; (columns * 256 * rows_per_column * 4) as usize];
-    for (r, row) in scene.rows.iter().enumerate() {
+    for r in 0..scene.rows.len() {
         let (col, y) = (r as u32 / rows_per_column, r as u32 % rows_per_column);
         let at = ((y * columns * 256 + col * 256) * 4) as usize;
-        for (to, from) in row_bytes[at..at + 256 * 4].iter_mut().zip(row_texels(row)) {
-            *to = from;
+        if true_color {
+            for (to, from) in row_bytes[at..at + 256 * 4]
+                .iter_mut()
+                .zip(row_rgb_texels(scene.row_rgb(r)))
+            {
+                *to = from;
+            }
+        } else {
+            for (to, from) in row_bytes[at..at + 256 * 4]
+                .iter_mut()
+                .zip(row_texels(&scene.rows[r]))
+            {
+                *to = from;
+            }
         }
     }
     let texture = device.create_texture_with_data(
@@ -5321,7 +5439,7 @@ mod tests {
     fn view_uniform_is_48_bytes_with_wgsl_offsets() {
         assert_eq!(std::mem::size_of::<ViewUniform>(), 48);
         assert_eq!(std::mem::offset_of!(ViewUniform, render_scale), 32);
-        assert_eq!(std::mem::offset_of!(ViewUniform, _pad), 36);
+        assert_eq!(std::mem::offset_of!(ViewUniform, flags), 36);
         assert_eq!(std::mem::offset_of!(ViewUniform, target_size), 40);
     }
 
