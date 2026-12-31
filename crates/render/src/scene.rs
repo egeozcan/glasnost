@@ -1632,7 +1632,7 @@ mod tests {
 
         // 4 × 4 physical at 2× => 2 × 2 logical; centre texel of (1, 0) is (3, 1).
         let mut px = vec![0u8; 16];
-        px[1 * 4 + 3] = 5;
+        px[4 + 3] = 5;
         let id = s
             .add_image_scaled(IndexedImage::new(4, 4, px).unwrap(), 2)
             .unwrap();
@@ -1662,8 +1662,8 @@ mod tests {
             reference: compose::DEPTH_REFERENCE,
         };
         let frame = s.compose(&view, &Filter::default(), &ComposeQuirks::default());
-        assert_eq!(frame.color[1 * 4 + 2], 0x07E0);
-        assert_eq!(frame.color[1 * 4 + 1], 0);
+        assert_eq!(frame.color[4 + 2], 0x07E0);
+        assert_eq!(frame.color[4 + 1], 0);
         assert_eq!(
             s.object_at(2, 1, &view, &Filter::default(), &ComposeQuirks::default()),
             Some(9)

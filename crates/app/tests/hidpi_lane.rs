@@ -544,7 +544,10 @@ fn hd_free_pack_renders_at_2x_on_gpu() {
 
     if let Some(shot) = std::env::var_os("GLASNOST_HD_SHOT") {
         std::fs::write(&shot, png::png(w, h, &rgba)).unwrap();
-        println!("wrote HD screenshot to {}", std::path::Path::new(&shot).display());
+        println!(
+            "wrote HD screenshot to {}",
+            std::path::Path::new(&shot).display()
+        );
     }
 
     let m = c.session.as_ref().unwrap().map_rect();
@@ -562,7 +565,15 @@ fn hd_free_pack_renders_at_2x_on_gpu() {
             }
         }
     }
-    println!("HD Free Pack 2x GPU diff vs 1x-upscaled CPU: map={map_differ} px, sidebar={sidebar_differ} px");
-    assert!(map_differ > 10_000, "2x HD battlefield must resolve crisp subpixels");
-    assert!(sidebar_differ > 1_000, "2x HD sidebar icons must resolve crisp subpixels");
+    println!(
+        "HD Free Pack 2x GPU diff vs 1x-upscaled CPU: map={map_differ} px, sidebar={sidebar_differ} px"
+    );
+    assert!(
+        map_differ > 10_000,
+        "2x HD battlefield must resolve crisp subpixels"
+    );
+    assert!(
+        sidebar_differ > 1_000,
+        "2x HD sidebar icons must resolve crisp subpixels"
+    );
 }

@@ -646,8 +646,22 @@ fn building(
     let whole = lens.body(&at_rest);
     let (seed, dmg_models) = damage_models(&lens, &at_rest, size, name);
     let [[hurt, hurt_shadow], [gone, gone_shadow]] = [
-        wreck(&lens, dmg_models[0].1.clone(), size, dmg_models[0].0, seed, name),
-        wreck(&lens, dmg_models[1].1.clone(), size, dmg_models[1].0, seed, name),
+        wreck(
+            &lens,
+            dmg_models[0].1.clone(),
+            size,
+            dmg_models[0].0,
+            seed,
+            name,
+        ),
+        wreck(
+            &lens,
+            dmg_models[1].1.clone(),
+            size,
+            dmg_models[1].0,
+            seed,
+            name,
+        ),
     ];
     let shadow = lens.shadow(&at_rest);
     let ar = |n: String, b: Vec<u8>| ("conquer.mix".to_owned(), n, b);
@@ -991,7 +1005,10 @@ fn jobs(hd_scale: i32) -> Vec<Job> {
         let a = archive.clone();
         add(Box::new(move || {
             let (base_tiles, hd_tiles) = terrain::tiles_pair(th, maps::banks_ref(th), hd_scale);
-            let mut out: Vec<Item> = base_tiles.into_iter().map(|(n, b)| (a.clone(), n, b)).collect();
+            let mut out: Vec<Item> = base_tiles
+                .into_iter()
+                .map(|(n, b)| (a.clone(), n, b))
+                .collect();
             for (n, b) in hd_tiles {
                 out.push((HD_ARCHIVE.to_owned(), n, b));
             }
@@ -2301,12 +2318,19 @@ mod tests {
     #[test]
     fn hd_generators_produce_aligned_2x_assets() {
         let icons = cameo::hd_icons(HD_SCALE);
-        assert!(icons.len() >= 100, "expected full cameo set, got {}", icons.len());
+        assert!(
+            icons.len() >= 100,
+            "expected full cameo set, got {}",
+            icons.len()
+        );
         assert!(icons.iter().any(|(n, _)| n == "XXICON.PNG"));
         assert!(icons.iter().any(|(n, _)| n == "MEYARDIC.PNG"));
         for (name, png) in &icons {
             assert!(name.ends_with(".PNG"), "unexpected icon name {name}");
-            assert!(png.len() > 24 && &png[..8] == b"\x89PNG\r\n\x1a\n", "invalid PNG header for {name}");
+            assert!(
+                png.len() > 24 && &png[..8] == b"\x89PNG\r\n\x1a\n",
+                "invalid PNG header for {name}"
+            );
             let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
             let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
             assert_eq!((w, h), (120, 96), "unexpected HD icon size for {name}");
@@ -2315,7 +2339,11 @@ mod tests {
         let check_shp = |label: &str, lo_bytes: &[u8], hi_bytes: &[u8]| {
             let lo = Shp::parse(lo_bytes).unwrap();
             let hi = Shp::parse(hi_bytes).unwrap();
-            assert_eq!(lo.frames.len(), hi.frames.len(), "{label} frame count mismatch");
+            assert_eq!(
+                lo.frames.len(),
+                hi.frames.len(),
+                "{label} frame count mismatch"
+            );
             assert_eq!(
                 (hi.width, hi.height),
                 (lo.width * HD_SCALE as u16, lo.height * HD_SCALE as u16),
@@ -2324,8 +2352,16 @@ mod tests {
             for (i, f) in hi.frames.iter().enumerate() {
                 assert_eq!(f.x % HD_SCALE as u16, 0, "{label} frame {i} x not aligned");
                 assert_eq!(f.y % HD_SCALE as u16, 0, "{label} frame {i} y not aligned");
-                assert_eq!(f.width % HD_SCALE as u16, 0, "{label} frame {i} w not aligned");
-                assert_eq!(f.height % HD_SCALE as u16, 0, "{label} frame {i} h not aligned");
+                assert_eq!(
+                    f.width % HD_SCALE as u16,
+                    0,
+                    "{label} frame {i} w not aligned"
+                );
+                assert_eq!(
+                    f.height % HD_SCALE as u16,
+                    0,
+                    "{label} frame {i} h not aligned"
+                );
             }
         };
 

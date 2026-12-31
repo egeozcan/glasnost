@@ -1099,19 +1099,18 @@ pub fn first_bank() -> i32 {
     SETS.iter().map(|s| s.2 as i32).sum()
 }
 
+/// Named encoded terrain files produced for a theater.
+pub type TileFiles = Vec<(String, Vec<u8>)>;
+
 /// The tile files of a theater: name and bytes; `banks` are the hill cells
 /// its maps need, slopes first.
-pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
+pub fn tiles(th: Theater, banks: &[Bank]) -> TileFiles {
     tiles_pair(th, banks, 1).0
 }
 
 /// Generates 1× tile files and (when `hd_scale > 1`) matching `hd_scale`×
 /// tile files for `glasnost-hd.mix` in one pass.
-pub fn tiles_pair(
-    th: Theater,
-    banks: &[Bank],
-    hd_scale: i32,
-) -> (Vec<(String, Vec<u8>)>, Vec<(String, Vec<u8>)>) {
+pub fn tiles_pair(th: Theater, banks: &[Bank], hd_scale: i32) -> (TileFiles, TileFiles) {
     COATS.take();
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     let mut hd_out: Vec<(String, Vec<u8>)> = Vec::new();
@@ -2799,7 +2798,10 @@ mod tests {
         for shape in [0usize, 1] {
             let (lo, hi) = tile_lit_pair(shape, 0, None, &paint, 2);
             let solo = tile_lit_pair(shape, 0, None, &paint, 1).0;
-            assert_eq!(lo, solo, "1x tile output changed when generating 2x pair (shape {shape})");
+            assert_eq!(
+                lo, solo,
+                "1x tile output changed when generating 2x pair (shape {shape})"
+            );
             let hi = hi.expect("expected 2x TMP output");
             let t1 = Tmp::parse(&lo).unwrap();
             let t2 = Tmp::parse(&hi).unwrap();

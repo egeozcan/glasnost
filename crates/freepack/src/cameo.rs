@@ -4155,7 +4155,8 @@ fn render_hd_cameo(src: &[Rgb], title: &Title<'_>, scale: i32) -> Vec<u8> {
         for px in 0..sw {
             let i = (py * sw + px) as usize;
             if glyph(px, py) {
-                let row_in_line = ((py - title.top() * s).rem_euclid(7 * s)) as f32 / (5 * s) as f32;
+                let row_in_line =
+                    ((py - title.top() * s).rem_euclid(7 * s)) as f32 / (5 * s) as f32;
                 pic[i] = mix([1.0, 1.0, 1.0], [0.84, 0.865, 0.89], row_in_line);
             } else if (-halo_r..=halo_r)
                 .any(|dy| (-halo_r..=halo_r).any(|dx| glyph(px + dx, py + dy)))
@@ -4166,7 +4167,11 @@ fn render_hd_cameo(src: &[Rgb], title: &Title<'_>, scale: i32) -> Vec<u8> {
                 let edge = if px == 0 || py == 0 { 0.48 } else { 0.22 };
                 pic[i] = mix(pic[i], [0.82, 0.84, 0.86], edge);
             } else if px >= sw - s || py >= sh - s {
-                let edge = if px == sw - 1 || py == sh - 1 { 0.30 } else { 0.58 };
+                let edge = if px == sw - 1 || py == sh - 1 {
+                    0.30
+                } else {
+                    0.58
+                };
                 pic[i] = scaled(pic[i], edge);
             }
         }

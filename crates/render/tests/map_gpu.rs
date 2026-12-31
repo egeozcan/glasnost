@@ -3208,8 +3208,22 @@ fn scaled_indexed_sprite_and_diamond_tile_resolve_2x_subpixels() {
     assert_ne!(s10, s11);
 
     // 2× diamond boundary at row 0: in_diamond_scaled(120, 60) paints cols 58..62, not 57 or 62.
-    assert_eq!(px_at(57, 0)[2], 0, "outside 2x diamond must stay transparent");
-    assert!(px_at(58, 0)[2] > 200, "inside 2x diamond row 0 must paint blue");
-    assert!(px_at(61, 0)[2] > 200, "inside 2x diamond row 0 must paint blue");
-    assert_eq!(px_at(62, 0)[2], 0, "outside 2x diamond must stay transparent");
+    assert_eq!(
+        px_at(57, 0)[2],
+        0,
+        "outside 2x diamond must stay transparent"
+    );
+    assert!(
+        px_at(58, 0)[2] > 200,
+        "inside 2x diamond row 0 must paint blue"
+    );
+    assert!(
+        px_at(61, 0)[2] > 200,
+        "inside 2x diamond row 0 must paint blue"
+    );
+    assert_eq!(
+        px_at(62, 0)[2],
+        0,
+        "outside 2x diamond must stay transparent"
+    );
 }

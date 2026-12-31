@@ -221,9 +221,9 @@ pub(crate) async fn load_icons<K: Ord>(
             if seen_names[&png_name].len() == 1 {
                 unique_names.push(png_name);
                 refs.push(Resolved::Member(FileRef {
-                archive,
-                entry: *entry,
-            }));
+                    archive,
+                    entry: *entry,
+                }));
             }
         }
     }
@@ -267,10 +267,7 @@ mod tests {
     fn mount_hd(entries: Vec<(&str, Vec<u8>)>) -> Vfs {
         let mix = MixWriter {
             layout: WriteLayout::Plain,
-            files: entries
-                .into_iter()
-                .map(|(n, b)| (id_hash(n), b))
-                .collect(),
+            files: entries.into_iter().map(|(n, b)| (id_hash(n), b)).collect(),
         }
         .write();
         let mut vfs = Vfs::default();
@@ -309,7 +306,10 @@ mod tests {
 
         let (icon_scale, icons) = pollster::block_on(load_icons(
             &vfs,
-            vec![(0u32, "MEYARDIC.SHP".to_owned()), (1u32, "MISSING.SHP".to_owned())],
+            vec![
+                (0u32, "MEYARDIC.SHP".to_owned()),
+                (1u32, "MISSING.SHP".to_owned()),
+            ],
         ));
         assert_eq!(icon_scale, 2);
         assert_eq!(icons.len(), 1);
@@ -319,7 +319,10 @@ mod tests {
     #[test]
     fn invalid_manifest_disables_hd_pack_cleanly() {
         let vfs = mount_hd(vec![
-            (MANIFEST_NAME, br#"{"version":99,"sprite_scale":2}"#.to_vec()),
+            (
+                MANIFEST_NAME,
+                br#"{"version":99,"sprite_scale":2}"#.to_vec(),
+            ),
             ("MEYARD.SHP", b"hd-yard".to_vec()),
         ]);
         let wanted: BTreeSet<Vec<u8>> = [b"MEYARD.SHP".to_vec()].into_iter().collect();

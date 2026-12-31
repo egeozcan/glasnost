@@ -4165,8 +4165,15 @@ impl<'a> Builder<'a> {
             let vpl = b.vpl();
             // spec: S-0306 claim 30 (motion-file frame 0)
             let vscale = b.voxel_scale();
-            let (img, s) =
-                voxel::draw_model_shaded_scaled(&model, 0, &draw, vpl.as_deref(), &shades, &q, vscale)?;
+            let (img, s) = voxel::draw_model_shaded_scaled(
+                &model,
+                0,
+                &draw,
+                vpl.as_deref(),
+                &shades,
+                &q,
+                vscale,
+            )?;
             b.limit_checked(&file, "projectile", key, Some(img))
                 .map(|i| (i, s))
         });
@@ -6002,9 +6009,7 @@ impl<'a> Builder<'a> {
         }
         let part = img.and_then(|(img, s)| match rocked {
             None => self.add_part_scaled(&img, s),
-            Some(_) => {
-                add_transient_image_scaled(&mut self.built.scene, &mut self.p.pool, &img, s)
-            }
+            Some(_) => add_transient_image_scaled(&mut self.built.scene, &mut self.p.pool, &img, s),
         });
         self.image_cache_mut(kind, idx, rocked).insert(key, part);
         part

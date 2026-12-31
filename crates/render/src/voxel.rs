@@ -3300,8 +3300,8 @@ fn footprint_scaled(
                 }
                 // spec: S-0105 Formulas F10 (p = o + iΔ_i + jΔ_j per component, exact, no wrap
                 // or carry; pixel ⌊p / 256⌋)
-                let [x, y] =
-                    [0, 1].map(|a| pixel_of(position(o[a], &[(i as i64, di[a]), (j as i64, dj[a])])));
+                let [x, y] = [0, 1]
+                    .map(|a| pixel_of(position(o[a], &[(i as i64, di[a]), (j as i64, dj[a])])));
                 img.put(x, y, SHADOW_MARK);
                 // spec: S-0105 claim 30, Formulas F10 (quirks.shadow_double_width; the second
                 // pixel is (x + 1, y), never another row)
@@ -3459,8 +3459,8 @@ pub fn exclude_own_image_slices_scaled(
             continue;
         }
         for y in y0..y1 {
-            let py = (((2 * (y - py0_s) + 1) * ps) / (2 * ss))
-                .clamp(0, i64::from(part.height) - 1) as usize;
+            let py = (((2 * (y - py0_s) + 1) * ps) / (2 * ss)).clamp(0, i64::from(part.height) - 1)
+                as usize;
             let s_row = (y - sy0) as usize * sw_u;
             let p_row = py * pw_u;
             for x in x0..x1 {
@@ -7113,6 +7113,9 @@ mod tests {
         };
         exclude_own_image_slices_scaled(&mut sh2, sh_scale, &[(slice, scale2)]);
         let after = sh2.pixels.iter().filter(|&&p| p != 0).count();
-        assert!(after < before, "body must exclude overlapping scaled shadow");
+        assert!(
+            after < before,
+            "body must exclude overlapping scaled shadow"
+        );
     }
 }

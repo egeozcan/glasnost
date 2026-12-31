@@ -39,7 +39,9 @@ fn frame_aligned(p: &Picture, foot: i32, scale: i32) -> WriteFrame {
             compression: 0,
         };
     }
-    let px = (0..w * h).map(|i| p.get(ax0 + i % w, ay0 + i / w)).collect();
+    let px = (0..w * h)
+        .map(|i| p.get(ax0 + i % w, ay0 + i / w))
+        .collect();
     WriteFrame {
         x: ax0 as u16,
         y: ay0 as u16,
@@ -86,11 +88,7 @@ pub fn shp_shadowed(mut bodies: Vec<Picture>, shadows: Vec<Picture>) -> Vec<u8> 
 }
 
 /// Scaled variant of [`shp_shadowed`].
-pub fn shp_shadowed_scaled(
-    mut bodies: Vec<Picture>,
-    shadows: Vec<Picture>,
-    scale: i32,
-) -> Vec<u8> {
+pub fn shp_shadowed_scaled(mut bodies: Vec<Picture>, shadows: Vec<Picture>, scale: i32) -> Vec<u8> {
     bodies.extend(shadows);
     shp_scaled(&bodies, scale)
 }
