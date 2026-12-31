@@ -3811,3 +3811,83 @@ fn hidpi_spots_round_only_the_outer_corners() {
         }
     }
 }
+
+/// A frame that gets no surface texture drops the encoder it recorded into
+/// (design: render (#130)). The images its sync gave the atlas must still be
+/// there for the next frame, which has nothing left to upload; so must those
+/// of two syncs before one frame.
+#[test]
+fn synced_images_survive_a_dropped_frame() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    for row in 1..4u16 {
+        s.add_row(std::array::from_fn(|i| {
+            (i as u16).wrapping_mul(97 * row) | 1
+        }));
+    }
+    let first = s.add_image(image(16, 16, 3));
+    s.items.push(flat_item(first, 0, 0));
+    let mut r = MapRenderer::new(&device, &queue, &s, glasnost_render::map_gpu::COLOR_FORMAT)
+        .expect("scene uploads");
+    let size = (64u32, 64u32);
+    let view = View {
+        origin: (0, 0),
+        size,
+        reference: DEPTH_REFERENCE,
+    };
+    let filter = Filter::default();
+    let q = ComposeQuirks::default();
+    let (color, depth) = targets(&device, size, glasnost_render::map_gpu::COLOR_FORMAT);
+    let record = |r: &mut MapRenderer, s: &Scene| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        r.render_lit(
+            &device,
+            &queue,
+            &mut encoder,
+            &color,
+            &depth.create_view(&Default::default()),
+            s,
+            &view,
+            &filter,
+            &q,
+            None,
+        );
+        encoder
+    };
+    let check = |r: &mut MapRenderer, s: &Scene, what: &str| {
+        let encoder = record(r, s);
+        queue.submit([encoder.finish()]);
+        let cpu = s.compose_lit(&view, &filter, &q, None).to_rgba();
+        assert!(cpu.chunks(4).any(|p| p[..3] != [0; 3]), "{what}: drawn");
+        let gpu = read_texture(&device, &queue, &color, size.0, size.1);
+        let differing = cpu
+            .chunks(4)
+            .zip(gpu.chunks(4))
+            .filter(|(a, b)| a[..3] != b[..3])
+            .count();
+        assert_eq!(differing, 0, "{what}");
+    };
+    check(&mut r, &s, "the first frame");
+
+    // Several images at once, so that they go up as a batch.
+    for k in 0..4 {
+        let added = s.add_image(image(13 + k, 9, 21 + k as u8 * 17));
+        s.items.push(flat_item(added, 16, k as i32 * 12));
+    }
+    r.sync(&device, &queue, &s).expect("the scene syncs");
+    drop(record(&mut r, &s));
+    r.sync(&device, &queue, &s).expect("the scene syncs");
+    check(&mut r, &s, "the frame after a dropped one");
+
+    for batch in 0..2 {
+        for k in 0..3 {
+            let added = s.add_image(image(11 + k, 10, 60 + batch * 40 + k as u8 * 9));
+            s.items
+                .push(flat_item(added, 34 + batch as i32 * 14, k as i32 * 12));
+        }
+        r.sync(&device, &queue, &s).expect("the scene syncs");
+    }
+    check(&mut r, &s, "two syncs before a frame");
+}

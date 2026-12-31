@@ -1933,6 +1933,22 @@ impl MapRenderer {
         render_scale: u32,
         opts: RenderOptions,
     ) -> Result<(), UploadError> {
+        let synced = self.sync_images(device, queue, scene, render_scale, opts);
+        // design: render (#130): the uploads go to the queue here, never onto a frame's encoder: a frame that gets no surface texture drops its encoder, and the images were already counted as uploaded
+        self.flush_atlas_uploads(device, queue);
+        synced
+    }
+
+    /// [`Self::sync_for_scale_opts`], with indexed-atlas images left in
+    /// [`Self::pending_uploads`].
+    fn sync_images(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        render_scale: u32,
+        opts: RenderOptions,
+    ) -> Result<(), UploadError> {
         if scene.images.len() < self.slots.len() || scene.signed.len() < self.signed_slots.len() {
             return Err(UploadError("the scene lost images".into()));
         }
@@ -2117,10 +2133,6 @@ impl MapRenderer {
             let bytes = bytemuck::cast_slice::<i8, u8>(&img.values);
             self.write(queue, slot, img.width, img.height, bytes);
         }
-        // Leave batched indexed-atlas uploads queued for `render_lit_scaled_into`
-        // to encode onto the frame's own `CommandEncoder` (avoiding a separate
-        // Metal command buffer submission per frame). `grow` and `sync_rgba_primary`
-        // flush early whenever strict queue ordering is needed.
         if scene.row_rewrites != self.row_rewrites_seen {
             // design: render (#107): rows rewritten in place (a freed table's rows taken by
             // another) are written again, in runs of neighbouring rows
@@ -3063,15 +3075,11 @@ impl MapRenderer {
             .push((slot, w, h, offset as u64, padded_bpr as u32));
     }
 
-    /// Flushes queued indexed-atlas image uploads onto an existing `encoder`
-    /// (zero extra command buffer submission) or via a standalone encoder when
-    /// `encoder` is `None`.
-    fn encode_atlas_uploads(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: Option<&mut wgpu::CommandEncoder>,
-    ) {
+    /// Hands the pending indexed-atlas images to the queue: one buffer write
+    /// and one submission of its own for the batch, so they are in the atlas
+    /// for whatever is submitted next and in order with the queue's other
+    /// writes. The staging buffer is free again once this returns.
+    fn flush_atlas_uploads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if self.pending_uploads.is_empty() {
             return;
         }
@@ -3135,21 +3143,11 @@ impl MapRenderer {
         }
         let (buf, _) = self.staging_buf.as_ref().expect("staging buffer allocated");
         queue.write_buffer(buf, 0, &self.staging_bytes);
-        let mut owned_enc = if encoder.is_none() {
-            Some(
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("map atlas batch upload"),
-                }),
-            )
-        } else {
-            None
-        };
-        let enc = match encoder {
-            Some(e) => e,
-            None => owned_enc.as_mut().expect("owned encoder"),
-        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("map atlas batch upload"),
+        });
         for (slot, w, h, offset, padded_bpr) in self.pending_uploads.drain(..) {
-            enc.copy_buffer_to_texture(
+            encoder.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: buf,
                     layout: wgpu::TexelCopyBufferLayout {
@@ -3175,14 +3173,8 @@ impl MapRenderer {
                 },
             );
         }
-        if let Some(e) = owned_enc {
-            queue.submit([e.finish()]);
-        }
+        queue.submit([encoder.finish()]);
         self.staging_bytes.clear();
-    }
-
-    fn flush_atlas_uploads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        self.encode_atlas_uploads(device, queue, None);
     }
 
     /// Records the scene for `view` into `encoder`, rendering into `target`
@@ -3365,9 +3357,6 @@ impl MapRenderer {
             view.size.0.saturating_mul(scale).max(1),
             view.size.1.saturating_mul(scale).max(1),
         );
-        // Encode any queued indexed-atlas uploads onto this frame's encoder
-        // before any render pass samples the atlas.
-        self.encode_atlas_uploads(device, queue, Some(encoder));
         // Ensure both logical light-alpha and physical backdrop are sized
         // before any alpha-tag early return.
         self.set_backdrop(device, physical);
