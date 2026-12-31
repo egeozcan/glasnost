@@ -323,14 +323,8 @@ pub struct Mover<'a> {
     /// What the outcomes read of its primary weapon, read when first
     /// asked (a single outcome need not read it at all).
     primary: std::cell::OnceCell<Primary>,
-    /// Whether an empty non-deck non-wall ground cell can be decided solely
-    /// by `enterable_land_mask` (true for infantry and non-naval unrestricted vehicles).
-    pub(crate) fast_ground_ok: bool,
-    /// Bitmask over land indices `0..16`: bit `l` is set iff a non-wall ground
-    /// cell with `cell.land == l` passes `enterable_by_class`.
-    enterable_land_mask: u16,
-    /// Precomputed `!r.quirks.unchecked_unit_placement && crate::naval::water_only(u)`.
-    water_only_checked: bool,
+    /// What its unit type alone decides of an entry.
+    pub(crate) entry: UnitEntry,
     /// Precomputed `o.beh.seen()`.
     beh_seen: Option<Behaviour>,
     /// Precomputed `o.owner.is_some_and(|h| !w.houses[usize::from(h.0)].human)`.
@@ -343,6 +337,60 @@ pub struct Mover<'a> {
     allied_mask: u32,
     /// Precomputed `w.allied(o.owner, None)`.
     allied_none: bool,
+}
+
+/// What the entry outcomes read of a mover's unit type and of nothing else
+/// of it, worked out once ([`UnitEntry::of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnitEntry {
+    /// Whether an empty non-deck non-wall ground cell can be decided solely
+    /// by `enterable_land_mask` (true for infantry and non-naval unrestricted vehicles).
+    pub(crate) fast_ground_ok: bool,
+    /// Bitmask over land indices `0..16`: bit `l` is set iff a non-wall ground
+    /// cell with `cell.land == l` passes `enterable_by_class`.
+    enterable_land_mask: u16,
+    /// Precomputed `!r.quirks.unchecked_unit_placement && crate::naval::water_only(u)`.
+    water_only_checked: bool,
+}
+
+impl UnitEntry {
+    /// The entry facts of an object of `kind` with the unit type `unit`.
+    fn of(r: &crate::rules::SimRules, kind: Kind, unit: Option<&UnitRules>) -> Self {
+        // The land types whose multiplier for `class` lets a unit in.
+        let enterable = |class| {
+            // nocite: 16-bit mask over land type indices 0..16
+            (0u8..16)
+                .filter(|&land| (r.multiplier(land, class).0 & 0x7fff_ffff) != 0)
+                .fold(0u16, |m, land| m | (1u16 << land))
+        };
+        let (fast_ground_ok, enterable_land_mask) = match (kind, unit) {
+            (Kind::Aircraft, _) => (true, u16::MAX),
+            (Kind::Infantry, unit) => {
+                let mask = match unit.and_then(|u| u.class) {
+                    None | Some(glasnost_rules::sim::LocomotionClass::Winged) => u16::MAX,
+                    Some(class) => enterable(class),
+                };
+                (true, mask)
+            }
+            (_, None) => (true, 0),
+            (_, Some(u)) => {
+                let ok = (r.quirks.unchecked_unit_placement || !crate::naval::water_only(u))
+                    && u.restricted_to.is_none();
+                let mask = match u.class {
+                    None => 0,
+                    Some(glasnost_rules::sim::LocomotionClass::Winged) => u16::MAX,
+                    Some(class) => enterable(class),
+                };
+                (ok, mask)
+            }
+        };
+        Self {
+            fast_ground_ok,
+            enterable_land_mask,
+            water_only_checked: !r.quirks.unchecked_unit_placement
+                && unit.is_some_and(crate::naval::water_only),
+        }
+    }
 }
 
 /// What the entry outcomes read of a mover's primary weapon (S-0209
@@ -394,49 +442,7 @@ impl<'a> Mover<'a> {
         let o = w.obj(id)?;
         let r = w.rules();
         let unit = r.unit(o.kind, o.type_index);
-        let (fast_ground_ok, enterable_land_mask) = match o.kind {
-            Kind::Aircraft => (true, u16::MAX),
-            Kind::Infantry => {
-                let mask = match unit.and_then(|u| u.class) {
-                    None | Some(glasnost_rules::sim::LocomotionClass::Winged) => u16::MAX,
-                    Some(class) => {
-                        let mut m = 0u16;
-                        // nocite: 16-bit mask over land type indices 0..16
-                        for land in 0u8..16 {
-                            if (r.multiplier(land, class).0 & 0x7fff_ffff) != 0 {
-                                m |= 1u16 << land;
-                            }
-                        }
-                        m
-                    }
-                };
-                (true, mask)
-            }
-            _ => match unit {
-                None => (true, 0u16),
-                Some(u) => {
-                    let ok = (r.quirks.unchecked_unit_placement || !crate::naval::water_only(u))
-                        && u.restricted_to.is_none();
-                    let mask = match u.class {
-                        None => 0u16,
-                        Some(glasnost_rules::sim::LocomotionClass::Winged) => u16::MAX,
-                        Some(class) => {
-                            let mut m = 0u16;
-                            // nocite: 16-bit mask over land type indices 0..16
-                            for land in 0u8..16 {
-                                if (r.multiplier(land, class).0 & 0x7fff_ffff) != 0 {
-                                    m |= 1u16 << land;
-                                }
-                            }
-                            m
-                        }
-                    };
-                    (ok, mask)
-                }
-            },
-        };
-        let water_only_checked =
-            !r.quirks.unchecked_unit_placement && unit.is_some_and(crate::naval::water_only);
+        let entry = UnitEntry::of(r, o.kind, unit);
         let not_human = o.owner.is_some_and(|h| !w.houses[usize::from(h.0)].human);
         let fm8 = glasnost_num::geom::eight_direction(o.body.value(w.tick));
         // spec: S-0212 claim 27 (the occupant's facing turned by 32767, or 32768 with quirks.opposite_facing_reversal off)
@@ -467,9 +473,7 @@ impl<'a> Mover<'a> {
                 )
             }),
             primary: std::cell::OnceCell::new(),
-            fast_ground_ok,
-            enterable_land_mask,
-            water_only_checked,
+            entry,
             beh_seen: o.beh.seen(),
             not_human,
             fm8,
@@ -477,6 +481,16 @@ impl<'a> Mover<'a> {
             allied_mask,
             allied_none,
         })
+    }
+
+    /// The same mover taken as one of the unit type `unit`.
+    fn with_unit(self, w: &World, unit: &'a UnitRules) -> Self {
+        Self {
+            unit: Some(unit),
+            entry: UnitEntry::of(w.rules(), self.o.kind, Some(unit)),
+            primary: std::cell::OnceCell::new(),
+            ..self
+        }
     }
 
     #[inline]
@@ -490,10 +504,10 @@ impl<'a> Mover<'a> {
     }
 
     /// O(1) entry outcome for an empty, non-deck, non-wall/non-crate ground
-    /// cell with `land < 16` when `self.fast_ground_ok` is true.
+    /// cell with `land < 16` when `self.entry.fast_ground_ok` is true.
     #[inline]
     pub(crate) fn fast_ground_outcome(&self, land: u8) -> Outcome {
-        if (self.enterable_land_mask >> land) & 1 != 0 {
+        if (self.entry.enterable_land_mask >> land) & 1 != 0 {
             Outcome::Clear
         } else {
             Outcome::Blocked
@@ -754,7 +768,7 @@ pub(crate) fn infantry_outcome_at(
     }
     // spec: S-0209 claim 4 (4a: the zero walker speed check applies outside the listed cases, also when the mission-target override WP3 decides)
     if let Some(land) = plain_ground_land {
-        if ((mv.enterable_land_mask >> land) & 1) == 0 {
+        if ((mv.entry.enterable_land_mask >> land) & 1) == 0 {
             return Outcome::Blocked;
         }
     } else if obj_layer == Layer::Ground
@@ -846,11 +860,10 @@ pub(crate) fn packing_outcome(
     c: CellXY,
     reference: i32,
 ) -> Outcome {
-    let Some(mut mover) = Mover::of(w, building) else {
+    let Some(mover) = Mover::of(w, building) else {
         return Outcome::Blocked;
     };
-    mover.unit = Some(vehicle);
-    vehicle_outcome_of(w, &mover, c, reference)
+    vehicle_outcome_of(w, &mover.with_unit(w, vehicle), c, reference)
 }
 
 /// [`vehicle_outcome`] for a mover read once.
@@ -885,7 +898,7 @@ pub(crate) fn vehicle_outcome_at(
     // design: C7-P7 (S-0211 claims 10 and 12). A ship may use the
     // channel under a bridge, never the deck. Apply this before any
     // entry override, also for placement by a crate or a free unit.
-    if mv.water_only_checked && !crate::passability::suitable_surface(w, u, c, obj_layer) {
+    if mv.entry.water_only_checked && !crate::passability::suitable_surface(w, u, c, obj_layer) {
         return Outcome::Blocked;
     }
     let crusher = mv.crusher;
@@ -1100,7 +1113,7 @@ pub(crate) fn vehicle_outcome_at(
     }
     // spec: S-0209 claim 5 (5a: the zero speed check applies outside the listed cases)
     if let Some(land) = plain_ground_land {
-        if ((mv.enterable_land_mask >> land) & 1) == 0 {
+        if ((mv.entry.enterable_land_mask >> land) & 1) == 0 {
             return Outcome::Blocked;
         }
     } else if obj_layer == Layer::Ground
@@ -1515,6 +1528,41 @@ mod weapon_tests {
             assert!(p.has && !p.wood);
             assert_eq!(p.wall, missing_projectile);
             assert_eq!(p.ground, missing_projectile);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::Locomotor;
+    use crate::testkit;
+
+    // design: C7-P7 (S-0211 claims 10 and 12): a building that packs up into
+    // a water-only vehicle is asked with that vehicle's restrictions, not
+    // with those of the building (which has no unit type). Its land class
+    // alone would let it onto dry land.
+    #[test]
+    fn a_packed_ship_is_not_sent_onto_land() {
+        for unchecked in [false, true] {
+            let mut r = testkit::combat_ruleset();
+            r.globals.quirks.unchecked_unit_placement = unchecked;
+            let mut w = testkit::game_with(&r, 20, 7);
+            let yard = testkit::spawn(&mut w, Kind::Building, "TOWER", 0, CellXY::new(24, 24), 0);
+            let car = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, CellXY::new(20, 20), 0);
+            let to = CellXY::new(22, 22);
+            let o = w.obj(car).unwrap();
+            let driven = w.rules().unit(o.kind, o.type_index).unwrap().clone();
+            let mut sailed = driven.clone();
+            sailed.locomotor = Locomotor::Ship;
+            let ask = |u: &UnitRules| packing_outcome(&w, yard, u, to, reference_level(&w, yard));
+            assert_eq!(ask(&driven), Outcome::Clear, "unchecked {unchecked}");
+            let want = if unchecked {
+                Outcome::Clear
+            } else {
+                Outcome::Blocked
+            };
+            assert_eq!(ask(&sailed), want, "unchecked {unchecked}");
         }
     }
 }

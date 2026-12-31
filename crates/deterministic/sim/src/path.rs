@@ -435,7 +435,7 @@ fn step_outcome_indexed(
     // majority of A* expansions): avoids touching `lists` (3 MB), `occ` (5.7 MB),
     // and `grid.cells` (1 MB).
     // nocite: low 4 bits of quick_ground are 0 iff ground cell is empty/non-deck/non-wall/land<16
-    if (to_quick & 0x0F) == 0 && m.fast_ground_ok {
+    if (to_quick & 0x0F) == 0 && m.entry.fast_ground_ok {
         // nocite: land index packed in high 4 bits of quick_ground
         return m.fast_ground_outcome(to_quick >> 4);
     }
