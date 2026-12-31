@@ -6692,7 +6692,6 @@ impl<'a> Builder<'a> {
 
 /// One voxel rasterization task executed by [`VoxelPool`].
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone)]
 enum VoxelJob {
     Part {
         key: PrerenderKey,
@@ -6708,6 +6707,81 @@ enum VoxelJob {
         draw: voxel::Mat34,
         aircraft_like: bool,
     },
+    /// A drawing that panics.
+    #[cfg(test)]
+    Panics { key: PrerenderKey },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl VoxelJob {
+    /// Where the drawn image goes.
+    fn key(&self) -> PrerenderKey {
+        match self {
+            VoxelJob::Part { key, .. } | VoxelJob::Shadow { key, .. } => *key,
+            #[cfg(test)]
+            VoxelJob::Panics { key } => *key,
+        }
+    }
+
+    /// Draws the image on `canvas`.
+    fn draw(&self, canvas: &voxel::VoxelCanvas, with: &VoxelPens) -> PrerenderImage {
+        match self {
+            VoxelJob::Part {
+                model,
+                frame,
+                draw,
+                depth_buffered,
+                ..
+            } => canvas.draw_part_scaled(
+                model,
+                *frame,
+                draw,
+                with.vpl.as_deref(),
+                *depth_buffered,
+                &with.quirks,
+                with.voxel_scale,
+            ),
+            VoxelJob::Shadow {
+                model,
+                section,
+                draw,
+                aircraft_like,
+                ..
+            } => canvas.draw_shadow_scaled(
+                model,
+                *section,
+                draw,
+                0,
+                *aircraft_like,
+                &with.quirks,
+                with.voxel_scale,
+            ),
+            #[cfg(test)]
+            VoxelJob::Panics { .. } => panic!("a drawing that panics"),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type PrerenderImage = Option<(voxel::PartImage, u8)>;
+
+/// What every job of one [`VoxelPool::run`] is drawn with.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct VoxelPens {
+    vpl: Option<Arc<Vpl>>,
+    quirks: VoxelQuirks,
+    voxel_scale: u8,
+}
+
+/// One worker's share of a [`VoxelPool::run`]. Every run has its own
+/// `done`: runs of several threads share nothing, and a worker that gives a
+/// share up drops its sender, so no run waits for it.
+#[cfg(not(target_arch = "wasm32"))]
+struct VoxelBatch {
+    jobs: Vec<VoxelJob>,
+    pens: VoxelPens,
+    done: std::sync::mpsc::Sender<Vec<(PrerenderKey, PrerenderImage)>>,
 }
 
 /// Persistent worker pool for parallel voxel rasterization so worker threads
@@ -6715,23 +6789,8 @@ enum VoxelJob {
 /// process instead of spawning threads and calling `madvise` every frame.
 #[cfg(not(target_arch = "wasm32"))]
 struct VoxelPool {
-    workers: usize,
-    state: Arc<(std::sync::Mutex<VoxelPoolState>, std::sync::Condvar)>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-type PrerenderResult = (PrerenderKey, Option<(voxel::PartImage, u8)>);
-
-#[cfg(not(target_arch = "wasm32"))]
-struct VoxelPoolState {
-    gen_id: u64,
-    jobs: Vec<VoxelJob>,
-    vpl: Option<Arc<Vpl>>,
-    quirks: VoxelQuirks,
-    voxel_scale: u8,
-    results: Vec<Vec<PrerenderResult>>,
-    done: usize,
-    active_workers: usize,
+    /// The queue of each worker thread.
+    workers: Vec<std::sync::mpsc::Sender<VoxelBatch>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6739,150 +6798,81 @@ impl VoxelPool {
     fn global() -> &'static Self {
         static POOL: std::sync::OnceLock<VoxelPool> = std::sync::OnceLock::new();
         POOL.get_or_init(|| {
-            let workers = std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .clamp(1, 6);
-            let state = Arc::new((
-                std::sync::Mutex::new(VoxelPoolState {
-                    gen_id: 0,
-                    jobs: Vec::new(),
-                    vpl: None,
-                    quirks: VoxelQuirks::default(),
-                    voxel_scale: 1,
-                    results: vec![Vec::new(); workers],
-                    done: workers,
-                    active_workers: 0,
-                }),
-                std::sync::Condvar::new(),
-            ));
-            for wid in 0..workers {
-                let shared = Arc::clone(&state);
-                std::thread::Builder::new()
-                    .name(format!("voxel-worker-{wid}"))
-                    .spawn(move || {
-                        let canvas = voxel::VoxelCanvas::new();
-                        let mut last_gen = 0u64;
-                        let (lock, cvar) = &*shared;
-                        loop {
-                            let (gen_id, active, range, vpl, quirks, vscale) = {
-                                let mut st = lock.lock().unwrap();
-                                while st.gen_id == last_gen || wid >= st.active_workers {
-                                    st = cvar.wait(st).unwrap();
-                                }
-                                let n = st.jobs.len();
-                                let active = st.active_workers;
-                                let chunk = n.div_ceil(active);
-                                let start = (wid * chunk).min(n);
-                                let end = ((wid + 1) * chunk).min(n);
-                                (
-                                    st.gen_id,
-                                    active,
-                                    start..end,
-                                    st.vpl.clone(),
-                                    st.quirks,
-                                    st.voxel_scale,
-                                )
-                            };
-                            last_gen = gen_id;
-                            let _ = active;
-                            // Safety: main thread blocks on `st.done == st.active_workers`
-                            // before mutating or clearing `st.jobs`, so reading disjoint
-                            // ranges while `gen_id` is active is strictly read-only.
-                            let mut out = Vec::with_capacity(range.len());
-                            let vpl_ref = vpl.as_deref();
-                            {
-                                let st = lock.lock().unwrap();
-                                // Clone lightweight Arc handles for our slice under lock,
-                                // then release the mutex before rasterizing.
-                                let slice_jobs = st.jobs[range].to_vec();
-                                drop(st);
-                                for job in slice_jobs {
-                                    let (key, img) = match job {
-                                        VoxelJob::Part {
-                                            key,
-                                            model,
-                                            frame,
-                                            draw,
-                                            depth_buffered,
-                                        } => (
-                                            key,
-                                            canvas.draw_part_scaled(
-                                                &model,
-                                                frame,
-                                                &draw,
-                                                vpl_ref,
-                                                depth_buffered,
-                                                &quirks,
-                                                vscale,
-                                            ),
-                                        ),
-                                        VoxelJob::Shadow {
-                                            key,
-                                            model,
-                                            section,
-                                            draw,
-                                            aircraft_like,
-                                        } => (
-                                            key,
-                                            canvas.draw_shadow_scaled(
-                                                &model,
-                                                section,
-                                                &draw,
-                                                0,
-                                                aircraft_like,
-                                                &quirks,
-                                                vscale,
-                                            ),
-                                        ),
-                                    };
-                                    out.push((key, img));
-                                }
-                            }
-                            let mut st = lock.lock().unwrap();
-                            st.results[wid] = out;
-                            st.done += 1;
-                            if st.done == st.active_workers {
-                                cvar.notify_all();
-                            }
-                        }
-                    })
-                    .expect("failed to spawn voxel worker");
-            }
-            VoxelPool { workers, state }
+            Self::new(
+                std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .clamp(1, 6),
+            )
         })
     }
 
+    /// A pool of up to `workers` threads: fewer where the system gives no
+    /// more.
+    fn new(workers: usize) -> Self {
+        let workers = (0..workers)
+            .filter_map(|wid| {
+                let (queue, batches) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name(format!("voxel-worker-{wid}"))
+                    .spawn(move || Self::work(&batches))
+                    .map_err(|e| log::warn!("no voxel worker {wid}: {e}"))
+                    .ok()
+                    .map(|_| queue)
+            })
+            .collect();
+        VoxelPool { workers }
+    }
+
+    /// A worker thread: draws the batches of its queue until the pool goes.
+    fn work(batches: &std::sync::mpsc::Receiver<VoxelBatch>) {
+        let mut canvas = voxel::VoxelCanvas::new();
+        while let Ok(batch) = batches.recv() {
+            let mut out = Vec::with_capacity(batch.jobs.len());
+            for job in &batch.jobs {
+                // A drawing that panics is left out and meets the caller's
+                // own thread when the sequential pass draws it. Its canvas
+                // may hold anything, so the next one gets a new canvas.
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    job.draw(&canvas, &batch.pens)
+                })) {
+                    Ok(image) => out.push((job.key(), image)),
+                    Err(_) => canvas = voxel::VoxelCanvas::new(),
+                }
+            }
+            let _ = batch.done.send(out);
+        }
+    }
+
+    /// Draws `jobs` on the workers and puts their images into `out_map`. A
+    /// job no worker drew is left out: the sequential pass draws it.
     fn run(
         &self,
         jobs: Vec<VoxelJob>,
-        vpl: Option<Arc<Vpl>>,
-        quirks: VoxelQuirks,
-        voxel_scale: u8,
-        out_map: &mut super::FastHashMap<PrerenderKey, Option<(voxel::PartImage, u8)>>,
+        pens: &VoxelPens,
+        out_map: &mut super::FastHashMap<PrerenderKey, PrerenderImage>,
     ) {
-        let active = self.workers.min(jobs.len());
+        let active = self.workers.len().min(jobs.len());
         if active <= 1 {
             return;
         }
-        let (lock, cvar) = &*self.state;
-        let mut st = lock.lock().unwrap();
-        st.jobs = jobs;
-        st.vpl = vpl;
-        st.quirks = quirks;
-        st.voxel_scale = voxel_scale;
-        st.active_workers = active;
-        st.done = 0;
-        st.gen_id = st.gen_id.wrapping_add(1);
-        cvar.notify_all();
-        while st.done < active {
-            st = cvar.wait(st).unwrap();
-        }
-        st.jobs.clear();
-        st.vpl = None;
-        for wid in 0..active {
-            for (k, v) in st.results[wid].drain(..) {
-                out_map.insert(k, v);
+        let share = jobs.len().div_ceil(active);
+        let (done, images) = std::sync::mpsc::channel();
+        let mut jobs = jobs.into_iter();
+        for queue in &self.workers[..active] {
+            let batch: Vec<_> = jobs.by_ref().take(share).collect();
+            if batch.is_empty() {
+                break;
             }
+            let _ = queue.send(VoxelBatch {
+                jobs: batch,
+                pens: pens.clone(),
+                done: done.clone(),
+            });
+        }
+        // The images end when the last batch's sender is gone.
+        drop(done);
+        for batch in images {
+            out_map.extend(batch);
         }
     }
 }
@@ -7153,10 +7143,13 @@ impl Builder<'_> {
         if jobs.len() < 2 {
             return;
         }
-        let vpl = self.vpl();
-        let vscale = self.voxel_scale();
+        let pens = VoxelPens {
+            vpl: self.vpl(),
+            quirks: q,
+            voxel_scale: self.voxel_scale(),
+        };
         self.p.prerendered.reserve(jobs.len());
-        VoxelPool::global().run(jobs, vpl, q, vscale, &mut self.p.prerendered);
+        VoxelPool::global().run(jobs, &pens, &mut self.p.prerendered);
     }
 }
 
@@ -9509,5 +9502,90 @@ pub fn sprite_vehicle_frame(
     } else {
         // spec: S-0102 claim 22 (otherwise: S_w + d·F_w)
         walk_start + d * walk_frames
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod voxel_pool_tests {
+    use super::*;
+
+    fn key(facing: u16, idx: usize) -> PrerenderKey {
+        let image = voxel::body_key(voxel::RAMP_FLAT, facing, false, 0);
+        (Kind::Vehicles, idx, None, image, false)
+    }
+
+    /// The synthetic model's body at each 32-step facing, as type `idx`.
+    fn parts(idx: usize) -> Vec<VoxelJob> {
+        let q = VoxelQuirks::default();
+        let model = Arc::new(voxel::VoxelModel::new(
+            &glasnost_fmt::vxl::synthetic_model(),
+            None,
+            &q,
+        ));
+        (0..32u16)
+            .map(|k| {
+                let facing = k * 2048 + idx as u16;
+                VoxelJob::Part {
+                    key: key(facing, idx),
+                    model: model.clone(),
+                    frame: 0,
+                    draw: voxel::vehicle_parts(facing, facing, 0, 0, &q).body,
+                    depth_buffered: k % 2 == 0,
+                }
+            })
+            .collect()
+    }
+
+    fn pens() -> VoxelPens {
+        VoxelPens {
+            vpl: None,
+            quirks: VoxelQuirks::default(),
+            voxel_scale: 1,
+        }
+    }
+
+    /// What the sequential pass draws for `jobs`.
+    fn one_by_one(jobs: &[VoxelJob]) -> super::super::FastHashMap<PrerenderKey, PrerenderImage> {
+        let canvas = voxel::VoxelCanvas::new();
+        jobs.iter()
+            .map(|j| (j.key(), j.draw(&canvas, &pens())))
+            .collect()
+    }
+
+    /// Several threads drawing at once each get their own images, all of
+    /// them.
+    #[test]
+    fn runs_at_once_keep_their_images_apart() {
+        let pool = VoxelPool::new(3);
+        std::thread::scope(|s| {
+            for idx in 0..4 {
+                let pool = &pool;
+                s.spawn(move || {
+                    let want = one_by_one(&parts(idx));
+                    assert_eq!(want.len(), 32);
+                    for _ in 0..20 {
+                        let mut got = super::super::FastHashMap::default();
+                        pool.run(parts(idx), &pens(), &mut got);
+                        assert!(got == want, "the images of type {idx}");
+                    }
+                });
+            }
+        });
+    }
+
+    /// A drawing that panics is left out for the sequential pass; the run
+    /// ends, with every other image, and the workers go on.
+    #[test]
+    fn a_panicking_drawing_is_left_out() {
+        let pool = VoxelPool::new(2);
+        let want = one_by_one(&parts(0));
+        for _ in 0..3 {
+            let mut jobs = parts(0);
+            jobs.insert(3, VoxelJob::Panics { key: key(0, 7) });
+            jobs.push(VoxelJob::Panics { key: key(0, 8) });
+            let mut got = super::super::FastHashMap::default();
+            pool.run(jobs, &pens(), &mut got);
+            assert!(got == want, "the other images");
+        }
     }
 }
