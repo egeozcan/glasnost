@@ -12101,3 +12101,92 @@ fn probe_voxel_mobiles() {
         }
     });
 }
+
+/// design: render (#138) (a frame put off notes the overlays that left their start value): when
+/// that tick also changes the light, the frame is drawn at once instead, and the walls built in
+/// the tick are in it, as in one drawn without being put off; spec: S-0112 claims 1 to 9 (drawn
+/// from the game's cells), S-0104 claim 5
+#[test]
+fn walls_built_as_the_light_changes_are_drawn_when_the_frame_is_put_off() {
+    let (import, catalogue, assets) = context();
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let change = |live: &mut Live| {
+        for c in wall_cells() {
+            put_wall(live, c, 1);
+        }
+        // An invented change of the current ambient, hundredths.
+        live.world.lighting.current += 37;
+    };
+    let (mut live, mut scene) = synthetic_live();
+    live.redraw(&inputs, &mut scene);
+    change(&mut live);
+    live.put_off_frame(&inputs, &mut scene);
+    assert!(!live.owes_frame(), "the relight is drawn at once");
+    let (mut drawn, mut scene_drawn) = synthetic_live();
+    drawn.redraw(&inputs, &mut scene_drawn);
+    change(&mut drawn);
+    drawn.redraw(&inputs, &mut scene_drawn);
+    let picture = overlay_picture(&scene_drawn);
+    assert!(picture.len() >= 3, "the walls are drawn");
+    assert_eq!(overlay_picture(&scene), picture);
+}
+
+/// design: render (#98) (a game put in place is drawn as it stands): another world's grid numbers
+/// its changes from the start again, so the walls it holds must not be taken for cells already
+/// looked at; spec: S-0112 claims 1 to 9 (drawn from the game's cells)
+#[test]
+fn walls_of_a_game_put_in_place_are_drawn() {
+    let (import, catalogue, assets) = context();
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let (mut live, mut scene) = synthetic_live();
+    // The game shown and the one put in place are both copies, as games
+    // read back from a recording are.
+    live.world = live.world.clone();
+    live.resume();
+    live.redraw(&inputs, &mut scene);
+    assert!(overlay_picture(&scene).is_empty(), "no walls yet");
+    let shown = live.world.clone();
+    for c in wall_cells() {
+        put_wall(&mut live, c, 1);
+    }
+    let later = live.world.clone();
+    live.world = shown;
+    live.resume();
+    live.redraw(&inputs, &mut scene);
+    live.world = later;
+    live.resume();
+    live.redraw(&inputs, &mut scene);
+    let (mut once, mut scene_once) = synthetic_live();
+    once.redraw(&inputs, &mut scene_once);
+    for c in wall_cells() {
+        put_wall(&mut once, c, 1);
+    }
+    once.redraw(&inputs, &mut scene_once);
+    let picture = overlay_picture(&scene_once);
+    assert!(picture.len() >= 3, "the walls are drawn");
+    assert_eq!(overlay_picture(&scene), picture);
+}
