@@ -4998,6 +4998,8 @@ impl Live {
             self.anim_keys
                 .extend(items.iter().map(|i| (i.image, i.x, i.y, *serial)));
         }
+        // (in serial order, an animation's items as drawn: the map has none)
+        self.anim_keys.sort_by_key(|k| k.3);
         self.painter.object_view = view;
         let mut particle_items = self.particle_items(inputs, scene);
         // A debug marker belongs at the origin only when the projectile

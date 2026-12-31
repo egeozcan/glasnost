@@ -2679,9 +2679,13 @@ impl Raster {
         {
             let ix = (x - self.x0) as usize;
             let i = ((y - self.y0) as usize) * self.w + ix;
+            // spec: S-0105 claim 24 (passes an empty coordinate or a strictly
+            // smaller stored depth; only the left pixel is tested)
             if depth > grid[i] {
                 grid[i] = depth;
                 self.colour[i] = colour;
+                // spec: S-0105 claim 24 (quirks.voxel_depth_double_width;
+                // the right-hand pixel is (x + 1, y), never another row)
                 if double_width && ix + 1 < self.w {
                     grid[i + 1] = depth;
                     self.colour[i + 1] = colour;
@@ -2892,6 +2896,7 @@ fn draw_with(
     }
     let reuse_grid = scratch
         .as_deref_mut()
+        .filter(|_| depth_buffered)
         .map(|s| std::mem::take(&mut s.depth_grid));
     let mut img = Raster::new_for(&bounds, depth_buffered, reuse_grid);
     let mut local_steps = Vec::new();
