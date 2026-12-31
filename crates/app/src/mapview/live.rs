@@ -37,7 +37,7 @@ use super::anims::{self, AnimQuirks, Playback, Player};
 use super::beams;
 use super::build::{
     AnimDraw, Attitude, Buildup, Built, GameMode, GroundEntry, InfantryFrame, Inputs, LiveBuilding,
-    LiveDrawn, Mobile, Options, Painter, ShadowAnchor, find_type, rule_int,
+    LiveDrawn, Mobile, Options, Painter, ShadowAnchor, enhanced_pose_budget, find_type, rule_int,
 };
 use super::combat::{self, Cache, Counts, Marker, Ratios, Transient, TransientKind};
 use super::pip_scale;
@@ -4393,6 +4393,12 @@ impl Live {
     /// requested (consumed through the gated body-redraw path).
     pub(crate) fn set_requested_enhanced(&mut self, enhanced: bool) {
         self.requested_enhanced = enhanced;
+    }
+
+    /// Keeps the unused enhanced poses to what a renderer whose direct-colour
+    /// atlas may take `atlas` bytes has room for.
+    pub(crate) fn fit_poses(&mut self, atlas: u64) {
+        self.painter.pose_budget = enhanced_pose_budget(atlas);
     }
 
     /// Whether a density or enhanced-voxel change awaits a gated body redraw.

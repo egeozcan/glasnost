@@ -413,5 +413,11 @@ fn enhanced_settled_poses_are_kept_within_the_budget() {
             draw(painter, scene, 12);
         }
         assert_eq!(draw(painter, scene, 4), first, "the kept images");
+        // A renderer with no room to spare: only the poses in use stay.
+        painter.pose_budget = 0;
+        for _ in 0..8 {
+            draw(painter, scene, 12);
+        }
+        assert!(first.iter().all(|&i| scene.logical_size(i).0 == 0));
     });
 }

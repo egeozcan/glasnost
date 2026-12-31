@@ -1983,6 +1983,9 @@ impl GpuDraw {
         let start = self.lap();
         // design: render (#103): the painter's atlas takes the GPU atlas's side (a no-op once it has)
         client.fit_atlas(self.batch.atlas_side());
+        if let Some(m) = &self.map {
+            client.fit_poses(m.renderer.rgba_budget());
+        }
         let serial = client.game_serial;
         let in_game = client.shell.screen == Screen::Game && client.session.is_some();
         let goes = renderer_goes(self.map.as_ref().map(|m| m.serial), in_game, serial);

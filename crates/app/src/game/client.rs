@@ -4151,6 +4151,14 @@ impl Client {
         self.previews.forget_upload();
     }
 
+    /// Keeps the running game's enhanced voxel images to what a renderer
+    /// whose direct-colour atlas may take `atlas` bytes has room for.
+    pub fn fit_poses(&mut self, atlas: u64) {
+        if let Some(live) = self.session.as_mut().and_then(|s| s.loaded.live.as_mut()) {
+            live.fit_poses(atlas);
+        }
+    }
+
     /// Gives the painter an atlas of `side` × `side`, the device's sprite
     /// atlas side, from now on (design: render (#103)). A painter of
     /// another side is replaced: the running game's art is registered in

@@ -402,6 +402,16 @@ pub const DEFAULT_RGBA_ATLAS_BUDGET: u64 = 96 * 1024 * 1024;
 
 const WEBGL_RGBA_ATLAS_BUDGET: u64 = 96 * 1024 * 1024;
 
+/// GPU byte budget of the direct-colour map atlas on `device`: the web's on
+/// any OpenGL backend, native ones included.
+fn rgba_atlas_budget(device: &wgpu::Device) -> u64 {
+    if matches!(device.adapter_info().backend, wgpu::Backend::Gl) {
+        WEBGL_RGBA_ATLAS_BUDGET
+    } else {
+        DEFAULT_RGBA_ATLAS_BUDGET
+    }
+}
+
 /// Bytes consumed by a square `Rgba8Uint` 2D array texture.
 fn rgba_atlas_bytes(side: u32, layers: u32) -> u64 {
     u64::from(side) * u64::from(side) * u64::from(layers) * 4
@@ -1222,19 +1232,13 @@ impl MapRenderer {
         retired_bytes: Arc<AtomicU64>,
         render_scale: u32,
     ) -> Result<Self, UploadError> {
-        let gl = matches!(device.adapter_info().backend, wgpu::Backend::Gl);
-        let budget = if gl {
-            WEBGL_RGBA_ATLAS_BUDGET
-        } else {
-            DEFAULT_RGBA_ATLAS_BUDGET
-        };
         Self::with_side_and_budget(
             device,
             queue,
             scene,
             target_format,
             ATLAS_SIDE,
-            budget,
+            rgba_atlas_budget(device),
             retired_bytes,
             render_scale,
         )
@@ -1249,19 +1253,13 @@ impl MapRenderer {
         target_format: wgpu::TextureFormat,
         side: u32,
     ) -> Result<Self, UploadError> {
-        let gl = matches!(device.adapter_info().backend, wgpu::Backend::Gl);
-        let budget = if gl {
-            WEBGL_RGBA_ATLAS_BUDGET
-        } else {
-            DEFAULT_RGBA_ATLAS_BUDGET
-        };
         Self::with_side_and_budget(
             device,
             queue,
             scene,
             target_format,
             side,
-            budget,
+            rgba_atlas_budget(device),
             Arc::new(AtomicU64::new(0)),
             1,
         )
@@ -1833,6 +1831,11 @@ impl MapRenderer {
         } else {
             rgba_atlas_bytes(self.rgba_side, self.rgba_layers)
         }
+    }
+
+    /// The most bytes the direct-colour atlas may take on this device.
+    pub fn rgba_budget(&self) -> u64 {
+        self.rgba_budget
     }
 
     fn indexed_atlas_bytes(&self) -> u64 {

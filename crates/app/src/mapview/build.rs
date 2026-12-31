@@ -530,7 +530,7 @@ impl RasterPart {
     }
 
     /// The scene bytes of an enhanced part that is not large, which count
-    /// against [`ENHANCED_POSE_BUDGET`]; 0 for any other part.
+    /// against [`enhanced_pose_budget`]; 0 for any other part.
     fn budget_bytes(&self) -> u64 {
         match self {
             // Four bytes of shading and palette index, one of coverage.
@@ -540,14 +540,19 @@ impl RasterPart {
     }
 }
 
-/// The bytes of settled enhanced poses kept while no redraw uses them, our
-/// own choice: well inside the renderer's direct-colour atlas budget (256
-/// MiB, 96 MiB on the web), so that a long match with many types, facings
-/// and slopes does not fill the atlas and repack it for every new pose.
-#[cfg(not(target_arch = "wasm32"))]
-const ENHANCED_POSE_BUDGET: u64 = 96 << 20;
-#[cfg(target_arch = "wasm32")]
-const ENHANCED_POSE_BUDGET: u64 = 24 << 20;
+/// The bytes of settled enhanced poses kept while no redraw uses them, for a
+/// renderer whose direct-colour atlas may take `atlas` bytes: a quarter, our
+/// own choice. The atlas grows by copying, so the old and the new one must
+/// fit together, and it holds the poses in use and other art as well. Within
+/// this a long match with many types, facings and slopes does not fill it
+/// and repack it for every new pose.
+pub(crate) fn enhanced_pose_budget(atlas: u64) -> u64 {
+    atlas / 4
+}
+
+/// The smallest atlas budget, in use until the client knows its device's
+/// ([`Painter::pose_budget`]).
+const SMALLEST_ATLAS_BUDGET: u64 = 96 << 20;
 
 /// A settled voxel image kept apart from its type's cache
 /// ([`Painter::large`]).
@@ -1621,6 +1626,8 @@ pub struct Painter {
     /// caches. When `render_scale` or `hd.voxel_scale` changes, caches flush
     /// cleanly back into `pool.free`.
     voxel_scale_cached: u8,
+    /// The bytes of unused enhanced poses kept ([`enhanced_pose_budget`]).
+    pub(crate) pose_budget: u64,
     /// Whether cached voxel parts use enhanced smooth Blinn-Phong + 3D AO
     /// shading (`true`) or canonical VPL palette shading (`false`).
     enhanced_voxels_cached: bool,
@@ -1686,7 +1693,7 @@ pub struct Painter {
     /// redraws, so that a model drawn very large keeps no image per pose for
     /// ever (design: render (#108)). Enhanced parts, many times the bytes of
     /// ordinary ones, are here at any size, and are released, longest
-    /// unused first, only over [`ENHANCED_POSE_BUDGET`].
+    /// unused first, only over [`Painter::pose_budget`].
     large: BTreeMap<(Kind, usize, voxel::ImageKey), KeptPart>,
     /// The settled vehicle shadow footprints whose image is large, by their
     /// key in `footprints`, each with the last redraw that used it: released
@@ -7619,6 +7626,7 @@ impl Painter {
             poses: crate::art::Poses::default(),
             render_scale: 1,
             voxel_scale_cached: 1,
+            pose_budget: enhanced_pose_budget(SMALLEST_ATLAS_BUDGET),
             enhanced_voxels_cached: false,
             lights: Lights {
                 side: 0,
@@ -8542,6 +8550,7 @@ impl Painter {
             large,
             large_footprints,
             composed,
+            pose_budget,
             ..
         } = self;
         let now = pool.now;
@@ -8582,7 +8591,7 @@ impl Painter {
             }
             keep
         });
-        released.extend(trim_enhanced(large, ENHANCED_POSE_BUDGET, stale));
+        released.extend(trim_enhanced(large, *pose_budget, stale));
         let mut gone_composed = Vec::new();
         composed.retain(|parts, image| {
             let keep = parts.iter().all(|p| !released.contains(&p.0));
