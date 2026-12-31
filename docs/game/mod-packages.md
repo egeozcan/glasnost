@@ -2,7 +2,7 @@
 
 A Glasnost mod is one local ZIP. It can change just one thing, such as the computer opponent, or bring its own rules, gameplay scripts, opponents, maps, generators and art together. You still need the [Free Pack](../free-pack.md) or a compatible installation of Yuri’s Revenge. Ask the author which game and version they used.
 
-[Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [Second Wind ZIP](../../site/mods/Second-Wind.zip?raw=1) · [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [Author guide](mod-authoring.md) · [Agent instructions](mods-for-agents.md) · [Manifest schema](../../data/schema/mod.schema.json)
+[Field Command ZIP](../../site/mods/Field-Command.zip?raw=1) · [Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [Second Wind ZIP](../../site/mods/Second-Wind.zip?raw=1) · [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [Author guide](mod-authoring.md) · [Agent instructions](mods-for-agents.md) · [Manifest schema](../../data/schema/mod.schema.json)
 
 1. Open the game on [desktop](../../README.md#play-on-your-desktop) or [web](../../README.md#play-in-your-browser). Wait for the Free Pack or choose your own **Game folder**.
 2. Choose **Mods → Add ZIP**, pick the file and leave it zipped. Repeat **Add ZIP** to combine mods. Read the names, sizes, content types and load order notices. Choose **Apply**.
@@ -44,6 +44,10 @@ The game reads each selection once and keeps it in memory. Applying a change to 
 ## Play together
 
 Choose **Multiplayer** after applying your selection. In a browser or relay room choose **Share mods and host** (**Share mod and host** for one ZIP). Each guest reviews the offer and chooses **Download and join**. The game checks every ZIP and uses the list for this room, keeping each guest’s local choices intact. Share only distributable files. All files in every enabled ZIP travel together, including unused extras and overridden content. Disabled ZIPs stay local. See the [multiplayer guide](../multiplayer.md#play-with-a-mod) for generated maps, private rooms and reconnects.
+
+## Play Field Command
+
+[Download Field Command](../../site/mods/Field-Command.zip?raw=1) for the Free Pack and start a standard skirmish. Each enemy unit you destroy earns your army 10 XP. Click or tap **Upgrades** at the lower left. After two kills choose +5% tank speed or 10% cheaper infantry, or save 40 XP for 8% cheaper tanks. Each purchase lasts for this match. The computer earns and spends its own XP. See [eligible units, controls and editable rules](../../crates/app/examples/field_command/).
 
 ## Play Frost and Ember
 
@@ -186,7 +190,7 @@ node web-tests/mods.mjs --free-pack free-pack --gameplay --mod site/mods/Frost-a
 
 The test executable runs from the app crate, so the three environment variables use absolute paths. See [browser test setup](../web.md) for Chromium. After `cargo xtask site`, replace `--free-pack free-pack` with `--site` to check the hosted build. The browser test compares native map and game hashes at the start and after 16 ticks, removes the mod, reloads the same ZIP, then plays a base skirmish. Signal Reach also exercises a generated layout. The `--duel` and `--gameplay` runs select Frost and Ember on Narrows. The latter also checks rejection of a ZIP with invalid gameplay Lua. The native Second Wind test follows a Watch match through combat and expiry.
 
-To compare the four standalone downloads as a group, build the site and [the native checker](mod-authoring.md#build-the-tools-and-the-demos), then run `node web-tests/mods.mjs --site --standalone`. This compares the rules and simulation hashes from `mod_tool check` with the browser on both Breakwater and a generated Crosscurrent map.
+To compare the four standalone Signal Reach downloads together with Field Command, build the site and [the native checker](mod-authoring.md#build-the-tools-and-the-demos), then run `node web-tests/mods.mjs --site --standalone`. This compares the rules and simulation hashes from `mod_tool check` with the browser on both Breakwater and a generated Crosscurrent map.
 
 ## Check shared rooms
 

@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "mode": "patch",
+  "sim": {
+    "general": {
+      "upgrades": {
+        "xp_per_kill": 10,
+        // Light and heavy armor for each Free Pack faction.
+        "tanks": ["MESKIFF", "MEHALO", "KIRIVET", "KIANVIL", "VCBEETLE", "VCBEHEM"],
+        // The panel and computer commanders use this order.
+        "offers": [
+          {"effect": "tank_speed", "cost": 20, "percent": 5},
+          {"effect": "infantry_discount", "cost": 20, "percent": 10},
+          {"effect": "tank_discount", "cost": 40, "percent": 8}
+        ]
+      }
+    }
+  }
+}

@@ -153,16 +153,19 @@ const reach = run(["check", signal, base]);
 assert.equal(reach.scope, "skirmish");
 assert.equal(reach.name, "Signal Reach");
 assert.deepEqual(reach.matches.map((m) => m.source), ["maps", "generators"]);
-const parts = ["Opening-Funds", "Lookout", "Crosscurrent", "Breakwater"]
+const parts = ["Opening-Funds", "Lookout", "Crosscurrent", "Breakwater", "Field-Command"]
   .map(name => "dist/site/mods/" + name + ".zip");
-const [funds, lookout, design, layout] = parts.map(file => run(["check", file, base]));
+const [funds, lookout, design, layout, command] = parts.map(file => run(["check", file, base]));
 assert.equal(funds.matches[0].credits_setting, 13500);
 assert.equal(lookout.matches[0].lua, true);
+const [reward] = run(["explain", "sim.general.upgrades.xp_per_kill", parts[4], base]).matches;
+assert.equal(reward.rules_hash, command.matches[0].rules_hash);
+assert.equal(reward.value, 10);
 assert.deepEqual(design.matches.map(m => m.source), ["installed", "generators"]);
 assert.equal(layout.matches[0].map, reach.matches[0].map);
 assert.equal(design.matches[1].map, reach.matches[1].map);
 const together = run(["check", ...parts.flatMap(file => ["--mod", file]), base]);
-assert.deepEqual(together.mods, ["Opening Funds", "Lookout", "Crosscurrent", "Breakwater"]);
+assert.deepEqual(together.mods, ["Opening Funds", "Lookout", "Crosscurrent", "Breakwater", "Field Command"]);
 assert.deepEqual(together.matches.map(m => m.map), reach.matches.map(m => m.map));
 assert.ok(together.matches.every(m => m.lua && m.credits_setting === 13500));
 const money = "sim.general.economy.money";
@@ -175,4 +178,4 @@ for (const [index, m] of reachValues.matches.entries()) {
   assert.deepEqual(m.history.map(w => w.value), [13500, 14500]);
   assert.equal(m.value, reach.matches[index].credits_setting);
 }
-console.log("Verified all eight downloads, ordered skirmishes, rule history, packaging and map generation.");
+console.log("Verified all nine downloads, ordered skirmishes, rule history, packaging and map generation.");

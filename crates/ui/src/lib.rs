@@ -25,5 +25,6 @@ pub mod settings;
 pub mod setup;
 pub mod shell;
 pub mod status;
+pub mod upgrades;
 pub mod watch;
 pub mod widget;

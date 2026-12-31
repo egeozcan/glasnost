@@ -492,7 +492,7 @@ try {
   check(await noJs.locator("#make").isVisible() && await noJs.locator("#agents pre").first().isVisible()
     && !(await noJs.locator("#agents button").first().isVisible()), "mods: instructions usable without JavaScript");
   for (const name of [
-    "Frost-and-Ember.zip", "Second-Wind.zip", "Second-Wind-Ability.zip", "Signal-Reach.zip",
+    "Field-Command.zip", "Frost-and-Ember.zip", "Second-Wind.zip", "Second-Wind-Ability.zip", "Signal-Reach.zip",
     "Opening-Funds.zip", "Lookout.zip", "Crosscurrent.zip", "Breakwater.zip",
   ]) {
     const [download] = await Promise.all([

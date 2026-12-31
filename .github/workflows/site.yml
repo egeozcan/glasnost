@@ -70,6 +70,8 @@ jobs:
           cargo build --locked -p glasnost-app --example frost_and_ember --example second_wind --example signal_reach --example mod_tool
           cargo test --locked -p glasnost-app --example mod_tool
           demos=dist/site/mods
+          target/debug/examples/mod_tool pack crates/app/examples/field_command/content "$RUNNER_TEMP/field.zip"
+          cmp "$RUNNER_TEMP/field.zip" "$demos/Field-Command.zip"
           target/debug/examples/frost_and_ember target/free-pack "$RUNNER_TEMP/frost.zip"
           target/debug/examples/second_wind target/free-pack "$RUNNER_TEMP/wind.zip"
           target/debug/examples/second_wind --ability-only "$RUNNER_TEMP/ability.zip"
@@ -87,6 +89,7 @@ jobs:
           cargo test --locked -p glasnost-app --lib -- --ignored --nocapture \
             client::records::tests::portable_mod_after_restart \
             mod_tests::free_pack::comic_boom \
+            mod_tests::free_pack::field_command \
             mod_tests::free_pack::frost_and_ember mod_tests::free_pack::second_wind \
             mod_tests::free_pack::ordered_mods mod_tests::free_pack::signal_reach | tee "$RUNNER_TEMP/mod-native.log"
         shell: bash

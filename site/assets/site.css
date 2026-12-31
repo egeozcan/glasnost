@@ -1463,6 +1463,36 @@ kbd {
   margin: 0 0 12px;
 }
 
+.mod-command {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  align-items: center;
+}
+
+.mod-command dl {
+  margin: 0 clamp(16px, 2.4vw, 26px) clamp(16px, 2.4vw, 26px);
+  padding-top: clamp(16px, 2.4vw, 26px);
+}
+
+.mod-command dl div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.mod-command strong {
+  color: var(--ink-primary);
+}
+
+.mod-command dd {
+  margin: 0;
+  color: var(--amber-bright);
+  font: 700 16px var(--font-mono);
+}
+
 .mod-variant {
   border-top: 1px solid var(--border-subtle);
   margin-top: 20px;

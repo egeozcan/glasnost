@@ -661,6 +661,10 @@ pub struct World {
     /// drains these before any checkpoint. Absent outside a subscribed tick.
     #[serde(skip)]
     pub gameplay_events: Option<Box<crate::gameplay::Events>>,
+    /// Optional skirmish progress. Saved and hashed by the versioned
+    /// extension in `save` so standard matches keep their exact bytes.
+    #[serde(skip)]
+    pub upgrades: Option<Box<crate::upgrades::Progress>>,
 }
 
 impl World {

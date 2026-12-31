@@ -191,6 +191,8 @@ pub enum Order {
     Routed(RoutedOrder),
     /// A private Deathmatch last-call commitment.
     Overdrive(crate::deathmatch::Boost),
+    /// Spend the issuing house's XP on an offer in the match rules.
+    BuyUpgrade(crate::upgrades::Effect),
 }
 
 /// The behaviour order a route issued for its point (S-0213 claim 16c):
@@ -249,6 +251,7 @@ impl Order {
             | Order::Surrender
             | Order::FireSuperweapon { .. }
             | Order::Overdrive(_)
+            | Order::BuyUpgrade(_)
             | Order::GameSpeed { .. }
             | Order::RouteCommit
             | Order::RouteDelete { .. }
@@ -297,6 +300,11 @@ pub fn issue(w: &mut World, house: HouseId, order: Order) -> bool {
         if ob.owner != Some(house) && !checked_later {
             return false;
         }
+    }
+    if let Order::BuyUpgrade(effect) = order
+        && !crate::upgrades::can_buy(w, house, effect)
+    {
+        return false;
     }
     crate::deathmatch::allows(w, house, &order) && admit(w, house, order)
 }
@@ -375,6 +383,7 @@ fn order_cells(o: &Order) -> [Option<CellXY>; 3] {
         | Order::Alliance { .. }
         | Order::Detonate { .. }
         | Order::Overdrive(_)
+        | Order::BuyUpgrade(_)
         | Order::GameSpeed { .. }
         | Order::RouteCommit
         | Order::RouteDelete { .. } => [None, None, None],
@@ -758,6 +767,7 @@ fn apply_other(w: &mut World, house: HouseId, o: &Order) {
             crate::superweapons::launch::fire(w, house, sw, cell)
         }
         Order::Overdrive(boost) => crate::deathmatch::overdrive(w, house, boost),
+        Order::BuyUpgrade(effect) => crate::upgrades::buy(w, house, effect),
         Order::GameSpeed { speed } => {
             // spec: S-0201 claim 8 (the control's seven positions give indices 0 to 6; an index outside that range, which no menu sends, is ignored)
             if speed <= 6 {

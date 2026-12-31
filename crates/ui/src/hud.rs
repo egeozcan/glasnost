@@ -909,7 +909,14 @@ pub fn countdown_blink_on(clock_ms: i64) -> bool {
 /// from the status lines at its top-left, one row a line on a dark band,
 /// in our interface font; a blinking time is left out in its off state.
 pub fn countdown_view(rows: &[CountdownRow], map: Rect, clock_ms: i64) -> DrawList {
+    countdown_overlay(rows, map, clock_ms).0
+}
+
+/// Draw the countdowns and report the space occupied by their bands so
+/// other overlays can stay clear, even with translated weapon names.
+pub fn countdown_overlay(rows: &[CountdownRow], map: Rect, clock_ms: i64) -> (DrawList, Rect) {
     let mut d = DrawList::new();
+    let mut left = map.right();
     let mut y = map.y + 4;
     for r in rows {
         let time = countdown_time(r.seconds);
@@ -921,6 +928,7 @@ pub fn countdown_view(rows: &[CountdownRow], map: Rect, clock_ms: i64) -> DrawLi
             nw + tw + 6,
             font::LINE_HEIGHT + 2,
         );
+        left = left.min(band.x);
         d.fill(band, [0, 0, 0, 150]);
         let [cr, cg, cb] = r.colour;
         // The outline is our look (claim 18 leaves it to us); it keeps a
@@ -933,7 +941,7 @@ pub fn countdown_view(rows: &[CountdownRow], map: Rect, clock_ms: i64) -> DrawLi
         }
         y += font::LINE_HEIGHT + 3;
     }
-    d
+    (d, Rect::new(left, map.y, map.right() - left, y - map.y))
 }
 
 /// A target of the game screen.
@@ -955,6 +963,8 @@ pub enum HudHit {
     Mode(Mode),
     /// Lock the final-minute production choice in a Deathmatch.
     Overdrive(glasnost_sim::deathmatch::Boost),
+    /// An optional experience panel control.
+    Upgrade(crate::upgrades::Action),
     /// A presentation control in an all-computer game.
     Watch(crate::watch::Action),
     /// The options menu (pause).

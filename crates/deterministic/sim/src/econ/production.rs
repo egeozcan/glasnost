@@ -704,8 +704,21 @@ pub fn free_unit(w: &World, b: u32) -> Option<TypeRef> {
     .free_unit
 }
 
-/// The price *P* of an item of type `t` for a house (S-0404 claim 2, F1).
+/// Price for a new production item, including any house upgrade.
 pub fn price(w: &World, house: HouseId, t: TypeRef) -> i32 {
+    let p = regular_price(w, house, t);
+    if p > 0
+        && let Some(percent) = crate::upgrades::discount(w, house, t)
+    {
+        // nocite: design: round the discounted price down, keeping a positive cost.
+        return ((i64::from(p) * (100 - i64::from(percent)) / 100) as i32).max(1);
+    }
+    p
+}
+
+/// The price *P* before upgrades (S-0404 claim 2, F1). Building
+/// components and the result screen retain this valuation.
+pub(crate) fn regular_price(w: &World, house: HouseId, t: TypeRef) -> i32 {
     let Some(lk) = line_kind(w, t) else { return 0 };
     let p = tp(w, t);
     if t.kind != Kind::Building {
@@ -714,14 +727,14 @@ pub fn price(w: &World, house: HouseId, t: TypeRef) -> i32 {
     let own = base_price(w, house, super::sell::adjusted_cost(w, t.index), lk);
     // spec: S-0404 claim 2 (the pad term (P₁ + P₂) ÷ 2 when the pad deduction applies; a missing entry counts as price 0)
     let pad_term = if pad_term_applies(w, t.index) {
-        let pp = |i| pad(w, i).map_or(0, |a| price(w, house, a));
+        let pp = |i| pad(w, i).map_or(0, |a| regular_price(w, house, a));
         // spec: S-0404 Formulas and S-0205 claim 1 (32-bit arithmetic wraps)
         pp(0).wrapping_add(pp(1)) / 2
     } else {
         0
     };
     // spec: S-0404 claim 2 (Pₑ, the price of the free unit type for the same house)
-    let free = p.free_unit.map_or(0, |f| price(w, house, f));
+    let free = p.free_unit.map_or(0, |f| regular_price(w, house, f));
     // spec: S-0404 Formulas and S-0205 claim 1 (32-bit arithmetic wraps)
     let total = own.wrapping_add(pad_term).wrapping_add(free);
     // spec: S-0404 claim 2 (limited below by 0 only when the type names a free unit type)
@@ -912,6 +925,21 @@ fn start_next(w: &mut World, li: usize, exclude: Option<ObjectId>) {
     }
 }
 
+/// The refund for cancelling a production item. A discount bought while
+/// work is underway must never reduce the amount already paid.
+pub fn refund(w: &World, house: HouseId, item: &Item) -> i32 {
+    // spec: S-0404 F4 (refund = P′ − B; quirks.refund_at_current_price off: P − B, the amount paid)
+    let p = if w.rules().quirks.refund_at_current_price
+        && crate::upgrades::discount(w, house, item.t).is_none()
+    {
+        price(w, house, item.t)
+    } else {
+        item.start_price
+    };
+    // spec: S-0205 claim 1 (signed 32-bit arithmetic wraps)
+    p.wrapping_sub(item.owed)
+}
+
 /// Cancels the item of line `li` with the refund of S-0404 claim 6; its
 /// object is deleted.
 fn cancel_item(w: &mut World, li: usize) {
@@ -919,13 +947,7 @@ fn cancel_item(w: &mut World, li: usize) {
     let Some(item) = w.econ.lines.lines[li].item.take() else {
         return;
     };
-    // spec: S-0404 F4 (refund = P′ − B; quirks.refund_at_current_price off: P − B, the amount paid)
-    // spec: S-0205 claim 1 (signed 32-bit arithmetic wraps)
-    let refund = if w.rules().quirks.refund_at_current_price {
-        price(w, house, item.t).wrapping_sub(item.owed)
-    } else {
-        item.start_price.wrapping_sub(item.owed)
-    };
+    let refund = refund(w, house, &item);
     let h = &mut w.houses[usize::from(house.0)];
     // spec: S-0404 claim 6 (the refund is added with no upper or lower limit, wrapping as S-0205 claim 1 states)
     h.credits = h.credits.wrapping_add(refund);

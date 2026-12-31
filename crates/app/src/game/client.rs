@@ -297,6 +297,7 @@ struct PressOrigin {
     net: Option<NetHit>,
     menu: Option<MenuHit>,
     room: Option<SetupHit>,
+    upgrade: Option<glasnost_ui::upgrades::Action>,
 }
 
 /// A touch belongs to the build entry under the finger when it went down.
@@ -2397,6 +2398,18 @@ impl Client {
                     self.pointer_left();
                     return;
                 }
+                // The recognizer clicks the start coordinate. For purchases
+                // also require the original action and the actual lift to
+                // agree, even when crossing a row stays within touch slop.
+                if self.shell.screen == Screen::Game
+                    && let Some(s) = &self.session
+                {
+                    let before = lifted.and_then(|origin| origin.upgrade);
+                    if before != s.upgrade_at(at) || before != s.upgrade_at(p) {
+                        self.pointer_left();
+                        return;
+                    }
+                }
                 // Two-step touch aiming for buildings and superweapons: never commit unseen.
                 if b == Button::Left
                     && self.shell.screen == Screen::Game
@@ -2465,6 +2478,7 @@ impl Client {
             net,
             menu,
             room,
+            upgrade: self.session.as_ref().and_then(|s| s.upgrade_at(at)),
         }
     }
 
@@ -3880,8 +3894,6 @@ impl Client {
                     || glasnost_ui::hud::Layout::new(size).map,
                     Session::overlay_map,
                 );
-                self.net_overlay(&mut overlay, map);
-                self.captions.draw(&mut overlay, map);
                 if let Some(KeyboardBar {
                     bar,
                     done: br,
@@ -3975,7 +3987,21 @@ impl Client {
                         self.painter
                             .set_image_size(RADAR_IMAGE, glasnost_ui::hud::RADAR);
                         // The session scales its own interface layer.
-                        let list = s.draw(overlay);
+                        let list = s.draw_with_notices(overlay, |ui, space| {
+                            let area = space.unwrap_or(map);
+                            let strip = space.is_some() && area.h < 320;
+                            let chat = if strip {
+                                self.captions.draw_in_strip(ui, area)
+                            } else {
+                                area
+                            };
+                            if let Some(net) = &self.net {
+                                net.overlay(ui, chat, size, self.clock, space.is_some());
+                            }
+                            if !strip {
+                                self.captions.draw(ui, area);
+                            }
+                        });
                         s.end_frame();
                         self.pending_typing_scroll = false;
                         return (list, FrameImages { changed }, radar_changed);
@@ -4266,6 +4292,10 @@ mod tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "client_net_tests.rs"]
 mod net_tests;
+
+#[cfg(test)]
+#[path = "client_upgrade_tests.rs"]
+mod upgrade_tests;
 
 #[cfg(test)]
 #[path = "client_command_tests.rs"]

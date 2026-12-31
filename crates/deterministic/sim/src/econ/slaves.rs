@@ -393,6 +393,7 @@ fn end_group(w: &mut World, g: SlaveGroup, how: End<'_>) {
                     // spec: S-0312 claim 30 (a slave inside is destroyed, credited to the killing hit's known attacker; claim 29's common group of notifications)
                     crate::combat::death::destruction_raises(w, s, h);
                     // spec: S-0312 claim 30 (credited to the killing hit's known attacker, if any) and S-0414 claim 21 (a destruction that is not a hit counts for the house of the credited object)
+                    crate::upgrades::destroyed(w, s, attacker_house);
                     super::stats::destruction(w, s, super::stats::Credit::object(attacker));
                 }
                 // spec: S-0312 claim 31 (destroyed without attacker credit, with claim 30's common destruction notifications; no death effects of its own)

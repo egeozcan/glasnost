@@ -103,6 +103,7 @@ pub mod triggers;
 pub mod turning;
 pub mod turret;
 pub mod update;
+pub mod upgrades;
 pub mod walk;
 pub mod walker;
 pub mod walls;

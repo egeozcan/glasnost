@@ -1024,6 +1024,8 @@ const LAND_TYPES: [LandType; 12] = [
 /// The resolved rules of one game.
 #[derive(Clone, Debug)]
 pub struct SimRules {
+    /// Optional house upgrades with vehicle IDs resolved once.
+    pub(crate) upgrades: Option<Box<crate::upgrades::Catalog>>,
     /// Quirk switches.
     pub quirks: Quirks,
     /// Rounding of floating-point results (S-0205 claim 5).
@@ -1657,6 +1659,16 @@ impl SimRules {
             buildings,
             overlays,
             terrain,
+            upgrades: g.upgrades.as_ref().map(|u| {
+                Box::new(crate::upgrades::Catalog {
+                    rules: u.clone(),
+                    tanks: u
+                        .tanks
+                        .iter()
+                        .filter_map(|id| names.get(&(Kind::Vehicle, id.clone())).copied())
+                        .collect(),
+                })
+            }),
             weapons: s.weapons.clone(),
             projectiles: s.projectiles.clone(),
             warheads: s.warheads.clone(),

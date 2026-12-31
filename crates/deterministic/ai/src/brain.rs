@@ -791,15 +791,7 @@ impl Brain {
         if w.houses[usize::from(h.0)].credits >= need {
             return None;
         }
-        let refund = |i: &production::Item| {
-            // spec: S-0404 claim 6 and F4 (refund = P′ − B; quirks.refund_at_current_price off: P − B)
-            let p = if w.rules().quirks.refund_at_current_price {
-                production::price(w, h, i.t)
-            } else {
-                i.start_price
-            };
-            p - i.owed
-        };
+        let refund = |i: &production::Item| production::refund(w, h, i);
         let refinery_line = production::line_kind(w, t);
         let mut best: Option<(i32, ObjectId)> = None;
         for l in mine().filter(|l| Some(l.kind) != refinery_line) {

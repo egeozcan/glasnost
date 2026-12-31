@@ -34,6 +34,7 @@ use glasnost_ui::draw::{DrawList, colour};
 use glasnost_ui::geom::{Point, Rect, Scale};
 use glasnost_ui::hud::{self, HudHit, Layout, PauseHit};
 use glasnost_ui::modes::{self, Mode};
+use glasnost_ui::upgrades::{Action as UpgradeAction, Panel as UpgradePanel};
 use glasnost_ui::watch;
 use glasnost_ui::widget::{Focus, Nav, Targets};
 use glasnost_vfs::{FileRef, Vfs};
@@ -451,6 +452,9 @@ pub struct Session {
     ui: Scale,
     /// The keyboard focus on the sidebar.
     hud_focus: Focus<HudHit>,
+    /// View-local only. Progress itself lives in the simulation.
+    pub(super) upgrade_panel: UpgradePanel,
+    upgrade_press: Option<UpgradeAction>,
     /// The keyboard focus on the options menu.
     pause_focus: Focus<PauseHit>,
     /// The keyboard's placement or aiming cell, while the keyboard aims.
@@ -1226,6 +1230,8 @@ impl Session {
             pause_targets: Targets::new(),
             ui: Scale::one((1024, 768)),
             hud_focus: Focus::new(),
+            upgrade_panel: UpgradePanel::default(),
+            upgrade_press: None,
             pause_focus: Focus::new(),
             aim: None,
             compact: hud::CompactHud::default(),
@@ -3094,7 +3100,10 @@ impl Session {
     /// again unless [`Session::hover_held`] keeps the last one; `None` with
     /// the pointer off the battlefield view.
     fn frame_hover(&mut self) -> Option<Picked> {
-        let Some(p) = self.pointer.filter(|&p| self.map_rect().contains(p)) else {
+        let Some(p) = self
+            .pointer
+            .filter(|&p| self.map_rect().contains(p) && self.upgrade_at(p).is_none())
+        else {
             // spec: S-0214 claim 35 (e) (the cursor's object is found while the pointer is over the battlefield view)
             self.hover = None;
             return None;
@@ -3318,6 +3327,9 @@ impl Session {
     /// What screen pixel `p` lies on for the tips: the battlefield view, a
     /// place of the sidebar (S-0411 claims 20 to 22) or neither.
     fn tip_place(&self, p: Point) -> TipPlace {
+        if self.upgrade_at(p).is_some() {
+            return TipPlace::Off;
+        }
         if self.map_rect().contains(p) {
             return TipPlace::View;
         }
@@ -3407,6 +3419,7 @@ impl Session {
         self.radar_drag = false;
         // spec: S-0214 claim 34 (f) (with either host, the window losing the input focus while a press is held abandons it, as in (e); the next press starts afresh)
         self.press = None;
+        self.upgrade_press = None;
         self.observer.pressed = None;
         self.observer.touched = None;
         self.drag = None;
@@ -3470,6 +3483,17 @@ impl Session {
         self.targets.hit(self.ui.to_ui(p))
     }
 
+    /// The action visible on this frame, including an inert panel area.
+    pub(super) fn upgrade_at(&self, p: Point) -> Option<UpgradeAction> {
+        if self.paused || self.play.game.world.upgrades.is_none() {
+            return None;
+        }
+        match self.hud_at(p) {
+            Some(HudHit::Upgrade(action)) => Some(action),
+            _ => None,
+        }
+    }
+
     /// A button went down.
     pub fn pointer_down(&mut self, b: Button, p: Point) {
         // design: watch mode. A radar drag can move the camera on the
@@ -3481,6 +3505,7 @@ impl Session {
         // spec: S-0111 claim 20 (pressing the left or right mouse button hides the tip and stops the wait)
         self.name_tip.button();
         self.press = Some((p, b));
+        self.upgrade_press = self.upgrade_at(p);
         let hit = self.hud_at(p);
         if self.play.watching() {
             self.observer.pressed = self.watch_press_target(p, self.mods);
@@ -3690,6 +3715,23 @@ impl Session {
             };
         }
         let hit = self.hud_at(start);
+        // A held pointer must not buy a newly affordable offer or click
+        // through a panel which appeared or disappeared under it.
+        let original = self.upgrade_press.take();
+        if original.is_some()
+            || matches!(hit, Some(HudHit::Upgrade(_)))
+            || self.upgrade_at(p).is_some()
+        {
+            if let Some(action) = original
+                && !outside
+                && hit == Some(HudHit::Upgrade(action))
+                && self.upgrade_at(p) == original
+            {
+                self.hud_hit(HudHit::Upgrade(action), b, mods);
+            }
+            self.route.pressed = None;
+            return SessionEvent::None;
+        }
         let dragged = drag.is_some_and(|d| d.active) && b == Button::Left;
         let scrolled = right.is_some_and(|r| r.scrolling) && b == Button::Right;
         let pressed = self.route.pressed.take();
@@ -3921,6 +3963,35 @@ impl Session {
         }
         match hit {
             HudHit::Command(cmd) => self.command(cmd, b, mods),
+            HudHit::Upgrade(action) => {
+                let Some(h) = self.play.local else { return };
+                let w = &self.play.game.world;
+                if b != Button::Left
+                    || !self.orders_live
+                    || self.paused
+                    || self.resigned
+                    || self.play.replaying
+                    || !glasnost_sim::upgrades::active_for(w, h)
+                {
+                    return;
+                }
+                match action {
+                    UpgradeAction::Toggle => self.upgrade_panel.open = !self.upgrade_panel.open,
+                    UpgradeAction::Buy(effect)
+                        if self.upgrade_panel.open
+                            && self.upgrade_panel.in_flight.is_none()
+                            && glasnost_sim::upgrades::can_buy(w, h, effect) =>
+                    {
+                        let given = self
+                            .play
+                            .issue(vec![glasnost_sim::orders::Order::BuyUpgrade(effect)]);
+                        if given != 0 && self.play.outbox.is_some() {
+                            self.upgrade_panel.in_flight = Some(effect);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             HudHit::Overdrive(boost) => {
                 if b == Button::Left {
                     self.play
@@ -4686,6 +4757,7 @@ impl Session {
         self.abandon_press();
         // spec: S-0213 claim 16h, End of route mode (in our engine route mode ends, with the commit, when the options menu is opened while it is on)
         self.route_key(false);
+        self.upgrade_panel.open = false;
         self.paused = true;
         // spec: S-0111 claim 20 (Options menu: opening it hides a tip that shows and stops the wait)
         self.name_tip.off();
@@ -5678,6 +5750,16 @@ impl Session {
     /// sidebar, the options menu and the client's `overlay` (notices in the
     /// interface's logical pixels, drawn with the sidebar at its scale).
     pub fn draw(&mut self, overlay: DrawList) -> DrawList {
+        self.draw_with_notices(overlay, |_, _| {})
+    }
+
+    /// Place notices using this frame's HUD, including a panel that just
+    /// opened, resized or moved to accommodate touch controls.
+    pub(super) fn draw_with_notices(
+        &mut self,
+        overlay: DrawList,
+        notices: impl FnOnce(&mut DrawList, Option<Rect>),
+    ) -> DrawList {
         let size = self.screen;
         let m = self.map_rect();
         let mut d = DrawList::new();
@@ -6000,17 +6082,6 @@ impl Session {
             // spec: S-0214 claim 18 and claim 34 (b) (the box from the press pixel to its moving endpoint as last updated)
             d.frame(Rect::spanning(drag.press, drag.end), colour::ACCENT);
         }
-        if let Some(font) = &self.play.status_font {
-            // The status lines keep the battlefield's pixels: S-0213 claim
-            // 25 fixes their width budget and places in screen pixels. On
-            // compact layouts keep them below the top status bar.
-            let status_m = if self.compact.use_compact(self.ui.ui) {
-                self.ui.rect(self.layout().overlay_map).intersect(&m)
-            } else {
-                m
-            };
-            status_font::draw(&mut d, font, &self.play.messages, status_m);
-        }
         self.last_dash_step = drew_dashes.then(|| self.clock_ms.div_euclid(DASH_MS));
         // The interface over the battlefield, in logical pixels at the
         // interface scale.
@@ -6021,10 +6092,11 @@ impl Session {
             // design: readable text and display scale (lead's request 2026-11-10)
             ui.text_outlined(lm.x + 4, lm.bottom() - 13, f.clone(), colour::BAD, lm);
         }
-        let blinks = {
+        let (blinks, countdowns) = {
             let timers = self.countdowns();
-            ui.extend(hud::countdown_view(&timers.rows, lm, self.clock_ms));
-            timers.blinks
+            let (list, bands) = hud::countdown_overlay(&timers.rows, lm, self.clock_ms);
+            ui.extend(list);
+            (timers.blinks, bands)
         };
         self.last_countdown_sec = blinks.then(|| self.clock_ms.div_euclid(1000));
         let mut ensured_names: Option<u64> = None;
@@ -6133,7 +6205,54 @@ impl Session {
                 &mut targets,
             ));
         }
+        if let Some(h) = local
+            && self.orders_live
+            && !self.paused
+            && !self.resigned
+            && !self.play.replaying
+            && world.upgrades.is_some()
+        {
+            ui.extend(glasnost_ui::upgrades::view(
+                world,
+                h,
+                lm,
+                countdowns,
+                self.upgrade_panel,
+                hover,
+                &mut targets,
+            ));
+        }
         self.targets = targets;
+        if let Some(font) = &self.play.status_font {
+            // The status lines keep the battlefield's pixels: S-0213 claim
+            // 25 fixes their width budget and places in screen pixels. On
+            // compact layouts keep them below the top status bar.
+            let mut status_m = if self.compact.use_compact(self.ui.ui) {
+                self.ui.rect(lm).intersect(&m)
+            } else {
+                m
+            };
+            let mut messages = self.play.messages.as_slice();
+            // The newest lines should stay visible while the upgrade
+            // panel is open. Retain the full log and its expiry times.
+            if world.upgrades.is_some()
+                && !messages.is_empty()
+                && let Some(control) = self
+                    .targets
+                    .rect_of(&HudHit::Upgrade(UpgradeAction::Panel))
+                    .or_else(|| {
+                        self.targets
+                            .rect_of(&HudHit::Upgrade(UpgradeAction::Toggle))
+                    })
+            {
+                let top = self.ui.rect(control).y;
+                status_m.h = status_m.h.min((top - status_m.y).max(0));
+                let rows = font.painted_rows().min(status_m.h as u64) as i32;
+                let fit = 1 + (status_m.h - rows) / status_font::LINE_STEP;
+                messages = &messages[messages.len().saturating_sub(fit as usize)..];
+            }
+            status_font::draw(&mut d, font, messages, status_m);
+        }
         if self.paused {
             let speed = self.speed_offered().then(|| self.menu_speed());
             let leaves = self.leave_choices();
@@ -6151,6 +6270,11 @@ impl Session {
         } else {
             self.hud_focus.mark(&mut ui, &self.targets);
         }
+        let space = world
+            .upgrades
+            .as_ref()
+            .and_then(|_| glasnost_ui::upgrades::notice_area(lm, countdowns, &self.targets));
+        notices(&mut ui, space);
         ui.extend(overlay);
         d.scaled(self.ui, ui);
         // spec: S-0111 claim 25 (the name tip on top of everything else on the battlefield view, never over the sidebar: kept inside the view) and claim 20 (Options menu: no tip shows while the menu is open); S-0411 claim 21 (a sidebar tip drawn over the sidebar, on top of everything drawn there, cut at the sidebar's edges)
@@ -6732,6 +6856,7 @@ fn placeholder(w: &glasnost_sim::world::World) -> glasnost_sim::world::World {
         after_turn_pass: false,
         trace: Default::default(),
         gameplay_events: None,
+        upgrades: None,
         houses: Default::default(),
         objects: Default::default(),
         update: Default::default(),
@@ -7312,7 +7437,7 @@ pub(super) mod cache_and_deadline_tests {
     use super::*;
     use crate::game::play::GroupMark;
 
-    fn make_import(ini: &str) -> glasnost_convert::Import {
+    pub(in crate::game) fn make_import(ini: &str) -> glasnost_convert::Import {
         let base = InputFile {
             name: "rules.ini".into(),
             origin: "test".into(),

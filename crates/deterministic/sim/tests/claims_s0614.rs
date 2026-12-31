@@ -2240,3 +2240,37 @@ fn deathmatch_counts_survivors_after_the_surrendering_host_is_gone() {
     assert!(w.houses[0].econ.result.defeated);
     assert!(w.houses[1].econ.result.defeated);
 }
+
+/// Cull credit for a mod is independent of the stock veterancy switch.
+#[test]
+fn culling_a_ship_earns_upgrade_xp_only_once_even_after_a_second_lethal_hit() {
+    use glasnost_sim::upgrades::{self, Effect, UpgradeOffer, Upgrades};
+    for on in [true, false] {
+        let mut r = quirks(|q| q.cull_experience_path = on);
+        r.sim.general.upgrades = Some(Upgrades {
+            tanks: vec![],
+            xp_per_kill: 10,
+            offers: vec![UpgradeOffer {
+                effect: Effect::InfantryDiscount,
+                cost: 10,
+                percent: 5,
+            }],
+        });
+        let (mut w, squid, boat, _) = grappled(&r);
+        // Keep both armies in play while the parasite is inside the host.
+        spawn(&mut w, Kind::Vehicle, "CART", 0, cell(-10, -5), 0);
+        spawn(&mut w, Kind::Vehicle, "CART", 1, cell(10, 5), 0);
+        w.econ.settings.short_game = Some(false);
+        glasnost_sim::econ::setup::start_game(&mut w);
+        w.obj_mut(boat).unwrap().health = 50;
+        testkit::run(&mut w, 70);
+        assert!(naval::sinking(&w, boat));
+        assert_eq!(upgrades::account(&w, ALPHA).unwrap().xp, 10);
+        let mut w =
+            save::load(&save::save(&w), w.rules_arc(), w.catalogue.clone().unwrap()).unwrap();
+        let mut fatal = hit(1000, None, Some(squid));
+        fatal.ignore_defences = true;
+        damage::apply(&mut w, boat, fatal);
+        assert_eq!(upgrades::account(&w, ALPHA).unwrap().xp, 10);
+    }
+}

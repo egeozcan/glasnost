@@ -139,6 +139,7 @@ pub fn owner_changed(w: &mut World, id: ObjectId, old: Option<HouseId>) {
     if old != new {
         // spec: S-0309 r149 claim 32 (Q-3298: a target that changes owner to another house, whatever the cause, is dropped by every holder at that moment, inside the change; a change to the same house drops nothing)
         crate::combat::held::owner_change_drop(w, id);
+        crate::upgrades::forget_carry(w, id);
     }
     // spec: S-0414 claim 4 (a change of owner on the map: a leaving for the old owner, an entry for the new)
     crate::econ::victory::owner_changed(w, id, old);

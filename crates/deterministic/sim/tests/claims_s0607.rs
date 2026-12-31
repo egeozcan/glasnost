@@ -1205,3 +1205,35 @@ fn claim_4_temporary_harvester() {
     );
     assert!(lift::gripped_unit(&w, l).is_none());
 }
+
+// S-0607 claim 18 may credit the same victim twice in stock tallies.
+// A modded skirmish still awards XP for just one lost unit.
+#[test]
+fn a_double_impact_credit_only_pays_for_one_kill() {
+    use glasnost_sim::upgrades::{self, UpgradeOffer, Upgrades};
+    use glasnost_sim::world::HouseId;
+    for double in [true, false] {
+        let (mut w, l, v) = seized_world(
+            |r| {
+                deadly(double)(r);
+                r.sim.general.upgrades = Some(Upgrades {
+                    tanks: vec![],
+                    xp_per_kill: 10,
+                    offers: vec![UpgradeOffer {
+                        effect: upgrades::Effect::InfantryDiscount,
+                        cost: 10,
+                        percent: 5,
+                    }],
+                });
+            },
+            "QUARRY",
+        );
+        spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(10, 5));
+        w.econ.settings.short_game = Some(false);
+        glasnost_sim::econ::setup::start_game(&mut w);
+        drop_on_blocker(&mut w, l, v);
+        assert!(w.obj(v).is_none_or(|o| o.health <= 0));
+        assert_eq!(w.houses[1].combat.losses, if double { 2 } else { 1 });
+        assert_eq!(upgrades::account(&w, HouseId(0)).unwrap().xp, 10);
+    }
+}

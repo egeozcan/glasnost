@@ -72,8 +72,9 @@ pub const MAGIC: [u8; 2] = *b"GN";
 /// room content offers, explicit download requests and pinned rejoin content.
 /// Version 16 binds each ZIP in an ordered offer to its length and digest.
 /// Version 17 adds saved rooms, seat changes and idle human slots.
+/// Version 18 adds the optional skirmish upgrade purchase order.
 // nocite: our own netcode
-pub const WIRE_VERSION: u8 = 17;
+pub const WIRE_VERSION: u8 = 18;
 
 /// The sender byte of the relay's own messages. No slot table has this many
 /// slots (a game has at most eight players), so no peer has this slot.
@@ -893,6 +894,7 @@ mod tests {
                 dest: None,
             }),
             Order::Overdrive(glasnost_sim::deathmatch::Boost::Vehicles),
+            Order::BuyUpgrade(glasnost_sim::upgrades::Effect::TankSpeed),
         ]
     }
 

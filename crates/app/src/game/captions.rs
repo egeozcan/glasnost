@@ -68,7 +68,34 @@ impl Captions {
         } else {
             map.bottom() - 230
         };
-        for (i, (text, _)) in self.shown.iter().enumerate() {
+        self.draw_at(d, map, bottom, n);
+    }
+
+    /// The panel can leave only a strip at the top. Reserve separate space
+    /// for the latest chat lines, beside the captions on very short screens.
+    pub(super) fn draw_in_strip(&self, d: &mut DrawList, strip: Rect) -> Rect {
+        let n = (self.shown.len() as i32).min(((strip.h - 4) / 18).max(0));
+        if n == 0 {
+            return strip;
+        }
+        let mut chat = strip;
+        let mut captions = strip;
+        if strip.h < n * 18 + 36 {
+            chat.w /= 2;
+            captions.x = chat.right();
+            captions.w = strip.right() - captions.x;
+        } else {
+            chat.h = (strip.h - n * 18 - 4).min(124);
+            chat.y = strip.bottom() - chat.h;
+            captions.h = chat.y - strip.y;
+        }
+        self.draw_at(d, captions, captions.bottom(), n);
+        chat
+    }
+
+    fn draw_at(&self, d: &mut DrawList, map: Rect, bottom: i32, n: i32) {
+        let latest = &self.shown[self.shown.len() - n as usize..];
+        for (i, (text, _)) in latest.iter().enumerate() {
             let t = font::fit(text, (map.w - 24).max(40));
             let w = font::text_width(&t) + 16;
             let y = (bottom - (n - i as i32) * 18).max(map.y + 4);

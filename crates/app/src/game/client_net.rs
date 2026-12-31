@@ -1468,6 +1468,7 @@ impl Client {
         };
         if matches!(net.intent, Intent::Rejoin(_)) {
             s.network = true;
+            s.orders_live = false;
             return self.net_resume();
         }
         let mut info =
@@ -1613,6 +1614,7 @@ impl Client {
             if let Some(out) = s.play.outbox.as_mut() {
                 out.clear();
             }
+            s.upgrade_panel.in_flight = None;
             let mut blocked = false;
             // design: render (#138): the update's one frame shows the catch-up's ticks; theirs are put off to it
             let put_off = std::mem::replace(&mut s.put_off_frames, true);
@@ -1680,6 +1682,7 @@ impl Client {
         let me = ls.me();
         let mut changed_by = Vec::new();
         let mut surrendered = false;
+        let mut purchase = s.upgrade_panel.in_flight;
         let ran = s.step_by(|g| {
             if let Some(ev) = ev.as_mut() {
                 ev.before_tick(ls.ran(), g);
@@ -1705,8 +1708,17 @@ impl Client {
                 .orders
                 .iter()
                 .any(|a| a.slot == me && matches!(a.order, glasnost_sim::orders::Order::Surrender));
+            // Accepted and rejected purchases both resolve the local
+            // request. Another seat buying the same upgrade does not.
+            if let Some(effect) = purchase && t.orders.iter().any(|a| {
+                a.slot == me
+                    && matches!(a.order, glasnost_sim::orders::Order::BuyUpgrade(e) if e == effect)
+            }) {
+                purchase = None;
+            }
             true
         });
+        s.upgrade_panel.in_flight = purchase;
         let leave = surrendered && s.leave_after_surrender;
         // spec: S-0201 claim 17, Our engine (from the cycle after a speed order is carried out, the cycles and the lockstep's delay go by the new index's period)
         let tick_ms = net_period_ms(s.speed).max(1) as u32;
@@ -2220,19 +2232,23 @@ impl Client {
         }
         d
     }
+}
 
-    /// The network game's notices over the battlefield: chat, whom the game
-    /// waits for, why it cannot start.
-    pub(super) fn net_overlay(&self, d: &mut DrawList, map: Rect) {
-        let Some(net) = self.net.as_ref() else {
-            return;
-        };
-        let (w, h) = self.ui_size();
-        let compact = glasnost_ui::geom::is_compact((w, h));
-        let recent: Vec<Line> = net
+impl Net {
+    /// Chat, whom the game waits for and why it cannot start.
+    pub(super) fn overlay(
+        &self,
+        d: &mut DrawList,
+        map: Rect,
+        (w, h): (i32, i32),
+        clock: i64,
+        constrained: bool,
+    ) {
+        let compact = constrained || glasnost_ui::geom::is_compact((w, h));
+        let recent: Vec<Line> = self
             .chat
             .iter()
-            .filter(|(at, _)| self.clock - at < CHAT_SHOWN_MS)
+            .filter(|(at, _)| clock - at < CHAT_SHOWN_MS)
             .map(|(_, l)| l.clone())
             .collect();
         let r = if compact {
@@ -2240,24 +2256,24 @@ impl Client {
             Rect::new(
                 map.x + 8,
                 (map.bottom() - ch - 4).max(map.y),
-                (map.w - 16).clamp(100, 520),
+                (map.w - 16).clamp(if constrained { 0 } else { 100 }, 520),
                 ch,
             )
         } else {
             Rect::new(8, (h - 200).max(0), (w - 220).clamp(100, 520), 150)
         };
-        glasnost_ui::chat::overlay(d, r, &recent, net.typing.then_some(net.input.as_str()));
-        let banner = net
+        glasnost_ui::chat::overlay(d, r, &recent, self.typing.then_some(self.input.as_str()));
+        let banner = self
             .refused
             .clone()
             .or_else(|| {
-                net.waiting
+                self.waiting
                     .as_ref()
                     .map(|names| format!("Waiting for {names}..."))
             })
-            .or_else(|| net.rejoin_banner())
+            .or_else(|| self.rejoin_banner())
             .or_else(|| {
-                net.lockstep
+                self.lockstep
                     .as_ref()
                     .filter(|ls| ls.phase() == Phase::Handshake)
                     .map(|_| "Waiting for the other players to load...".into())
@@ -2274,7 +2290,9 @@ impl Client {
             d.text_centred_outlined(r, &text, colour::ACCENT);
         }
     }
+}
 
+impl Client {
     /// The multiplayer screen.
     pub(super) fn net_menu_frame(&mut self, hover: Option<Point>) -> DrawList {
         if let Some(dialog) = self.content_dialog() {
