@@ -561,6 +561,11 @@ pub struct Live {
     /// unloading that ends does not move them back and forth between the
     /// passes (#97).
     map_posed: BTreeSet<u32>,
+    /// The map's buildings ([`Built::objects`] indices) whose voxel parts
+    /// were drawn anew at another density or in another voxel mode: their
+    /// static entries name images since released, so they are drawn live
+    /// from then on.
+    restyled: BTreeSet<u32>,
     /// Each cell's static overlay objects ([`Built::objects`] indices).
     overlay_codes: BTreeMap<CellXY, Vec<u32>>,
     /// Each cell's overlay and overlay data value when the game started, by
@@ -1669,6 +1674,7 @@ impl Live {
             map_start,
             map_start_pose,
             map_posed: BTreeSet::new(),
+            restyled: BTreeSet::new(),
             overlay_codes,
             start_overlays,
             legal_cells,
@@ -4432,15 +4438,51 @@ impl Live {
         })
     }
 
+    /// Brings the voxel images to the requested density and voxel mode.
+    ///
+    /// The static entries hold items built with the map, which name the
+    /// images a change releases. A building the game placed is drawn live
+    /// from then on, with its new parts; an entry with no object to draw
+    /// keeps the images it has.
+    fn sync_voxels(&mut self, inputs: &Inputs, scene: &mut Scene) {
+        let Self {
+            painter,
+            cell_pass,
+            static_ground,
+            static_layered,
+            building_ids,
+            restyled,
+            ..
+        } = self;
+        painter.render_scale = self.requested_density;
+        let max = inputs.assets.hd.voxel_scale;
+        painter.sync_voxel_scale(scene, max, self.requested_enhanced, |cached| {
+            let mut keep = BTreeSet::new();
+            let statics = cell_pass
+                .iter()
+                .chain(static_ground.iter().flat_map(|g| g.items.iter()))
+                .chain(static_layered.iter().flat_map(|(_, g)| g.items.iter()));
+            for item in statics.filter(|i| cached.contains(&i.image)) {
+                match item.object.filter(|o| building_ids.get(o).is_some()) {
+                    Some(code) => {
+                        restyled.insert(code);
+                    }
+                    None => {
+                        keep.insert(item.image);
+                    }
+                }
+            }
+            keep
+        });
+    }
+
     /// Rebuilds the object pass of `scene`: the cell pass stays, the static
     /// ground entries are reused and the mobile objects are drawn from the
     /// game, all in ground-layer order.
     pub fn redraw(&mut self, inputs: &Inputs, scene: &mut Scene) {
         // design: render (#138) (this redraw draws every frame put off before it)
         self.owed = false;
-        self.painter.render_scale = self.requested_density;
-        self.painter
-            .sync_voxel_scale(scene, inputs.assets.hd.voxel_scale, self.requested_enhanced);
+        self.sync_voxels(inputs, scene);
         // design: render (#145) (the benchmark's parts of the scene update)
         let mut lap = self.lap_start();
         // design: render (#139) (the redraw finds the status order afresh)
@@ -4602,6 +4644,8 @@ impl Live {
                     let prot = self.building_look_active(o) || self.erased_code(o.id).is_some();
                     let chg = self.map_start.get(&code) != Some(&(o.owner, o.health))
                         || self.map_posed.contains(&code)
+                        // design: render (a building whose static voxel parts are out of date)
+                        || self.restyled.contains(&code)
                         // spec: S-0516 claims 28 and 29 (a cloak state other than uncloaked: drawn by its look, and no shadow); design: render (#527)
                         || o.cloak.state != glasnost_sim::cloak::CloakState::Uncloaked
                         // spec: S-0108 Terms and claim 2 (occupied: at least one occupant; the occupiable frame); design: render (#527)

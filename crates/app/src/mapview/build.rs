@@ -8362,12 +8362,15 @@ impl Painter {
     /// Updates the native voxel rasterisation density (`1..=4`) and enhanced
     /// smooth-lighting mode. On any change, releases cached voxel
     /// part/shadow/turret scene slots back into `self.pool` so repeated
-    /// switches reuse slots without unbounded growth.
+    /// switches reuse slots without unbounded growth. `keep` is given the
+    /// cached images and picks those to leave in the scene, because an item
+    /// that outlives the redraw still names them.
     pub(crate) fn sync_voxel_scale(
         &mut self,
         scene: &mut Scene,
         max_voxel_scale: u8,
         enhanced_voxels: bool,
+        keep: impl FnOnce(&BTreeSet<u32>) -> BTreeSet<u32>,
     ) {
         let cap = if enhanced_voxels {
             max_voxel_scale.max(4)
@@ -8410,7 +8413,8 @@ impl Painter {
         self.composed.clear();
         // Force cached buildings with voxel turrets to re-emit at the new scale/mode.
         self.buildings.clear();
-        for id in released {
+        let kept = keep(&released);
+        for &id in released.difference(&kept) {
             release_scene_image(scene, &mut self.pool, id);
         }
         self.voxel_scale_cached = target;
