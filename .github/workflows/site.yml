@@ -125,11 +125,21 @@ jobs:
         run: |
           export GLASNOST_FREE_PACK="$PWD/target/free-pack"
           cargo test --locked -p glasnost-app --lib net_tests::content::demos -- --ignored --nocapture --test-threads=1
-      - working-directory: web-tests
+      # These draw in software, and runners differ much in speed. Each part has
+      # its own limit with room for a slow one, so that only a hang ends it and
+      # the log names the part.
+      - name: Check the hosted pages and start skirmishes in Chromium
+        working-directory: web-tests
         timeout-minutes: 15
+        run: node site.mjs
+      - name: Save, replay and resume games in Chromium
+        working-directory: web-tests
+        timeout-minutes: 10
+        run: node records.mjs
+      - name: Load, play and remove the shared mods in Chromium
+        working-directory: web-tests
+        timeout-minutes: 20
         run: |
-          node site.mjs
-          node records.mjs
           node mods.mjs --site --standalone --out out/standalone
           node mods.mjs --site --duel --mod ../dist/site/mods/Frost-and-Ember.zip --native "$RUNNER_TEMP/mod-native.log" --out out/frost
           node mods.mjs --site --gameplay --mod ../dist/site/mods/Second-Wind.zip --native "$RUNNER_TEMP/mod-native.log" --out out/wind
