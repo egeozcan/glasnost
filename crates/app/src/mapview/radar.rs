@@ -587,7 +587,7 @@ impl Radar {
         }
 
         // The objects in id order, a later one painting over an earlier.
-        for o in w.objects.values() {
+        for o in w.objects.non_terrain_values() {
             if !watch_listed(w, o) {
                 continue;
             }
@@ -1559,7 +1559,7 @@ mod watch_unit_tests {
                 }
             })
             .collect();
-        for o in w.objects.values() {
+        for o in w.objects.non_terrain_values() {
             if !watch_listed(w, o) {
                 continue;
             }

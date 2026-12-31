@@ -3,7 +3,7 @@
 
 use glasnost_map::terrain::land;
 use glasnost_map::{CellXY, NO_OVERLAY};
-use glasnost_num::{F32, F64};
+use glasnost_num::F32;
 use glasnost_rules::sim::{LocomotionClass, MovementZone};
 
 use crate::rules::{Kind, SimRules, UnitRules};
@@ -70,9 +70,11 @@ pub fn zone_table(zone: MovementZone, cat: u8) -> Answer {
     }
 }
 
+#[inline]
 fn nonzero(m: F32) -> bool {
     // spec: S-0211 Formulas (zero tests are exact on the single-precision value)
-    !m.to_f64().eq_num(F64::ZERO)
+    // nocite: IEEE 754 binary32 zero check (magnitude bits != 0; matches !m.to_f64().eq_num(F64::ZERO) for all bit patterns including ±0 and NaN)
+    (m.0 & 0x7fff_ffff) != 0
 }
 
 /// The passability category of a cell (S-0211 claim 11), from its land type,
@@ -187,6 +189,18 @@ pub fn enterable_by_class(
     let Some(cell) = w.cells.cell(c) else {
         return false;
     };
+    enterable_by_class_cell(r, cell, class, zone, deck)
+}
+
+/// Fast-path [`enterable_by_class`] with a pre-fetched `&Cell`.
+#[inline]
+pub(crate) fn enterable_by_class_cell(
+    r: &SimRules,
+    cell: &glasnost_map::Cell,
+    class: Option<LocomotionClass>,
+    zone: MovementZone,
+    deck: bool,
+) -> bool {
     // spec: S-0211 claim 3 (departure: a type with no class reads as if the key were absent; no class enters nothing)
     let Some(class) = class else {
         return false;
@@ -253,8 +267,23 @@ pub fn restricted_allows(w: &World, c: CellXY, restricted: Option<u8>, on_deck: 
     let Some(want) = restricted else {
         return true;
     };
-    let Some(cell) = w.cells.cell(c) else {
+    let Some(i) = w.cells.idx(c) else {
         return false;
+    };
+    restricted_allows_at(w, &w.cells.grid.cells()[i], i, Some(want), on_deck)
+}
+
+/// Fast-path [`restricted_allows`] with pre-resolved dense cell index and `&Cell`.
+#[inline]
+pub(crate) fn restricted_allows_at(
+    w: &World,
+    cell: &glasnost_map::Cell,
+    c_idx: usize,
+    restricted: Option<u8>,
+    on_deck: bool,
+) -> bool {
+    let Some(want) = restricted else {
+        return true;
     };
     // spec: S-0211 claim 14 (the restricted land type itself)
     if cell.land == want {
@@ -273,8 +302,7 @@ pub fn restricted_allows(w: &World, c: CellXY, restricted: Option<u8>, on_deck: 
     on_deck
         && ((w.rules().quirks.restricted_deck_overlay_indices
             && (cell.overlay == 237 || cell.overlay == 238))
-            || (!w.rules().quirks.restricted_deck_overlay_indices
-                && w.cells.idx(c).is_some_and(|i| w.cells.deck[i])))
+            || (!w.rules().quirks.restricted_deck_overlay_indices && w.cells.deck[c_idx]))
 }
 
 #[cfg(test)]

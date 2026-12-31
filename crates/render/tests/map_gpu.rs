@@ -2169,6 +2169,161 @@ fn cell_pass_prefix_cache_reuses_prefix_and_invalidates_on_paint_rev() {
 }
 
 #[test]
+fn cell_pass_prefix_miss_with_translucent_objects_matches_cpu() {
+    use glasnost_render::compose::{Shade, Translucency};
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    s.add_row(std::array::from_fn(|i| (i as u16).wrapping_mul(97) | 1));
+    s.add_row(std::array::from_fn(|i| (i as u16).wrapping_mul(311) | 7));
+    s.add_row(std::array::from_fn(|i| (i as u16).wrapping_mul(419) | 5));
+    let tile = s.add_image(image(16, 16, 3));
+    let unit_a = s.add_image(image(10, 10, 19));
+    let unit_b = s.add_image(image(10, 10, 37));
+    let smoke = s.add_image(image(12, 12, 53));
+    for y in 0..4i32 {
+        for x in 0..4i32 {
+            s.items.push(flat_item(tile, x * 16, y * 16));
+        }
+    }
+    // Cell pass ends with a Writer item; the object pass begins with another
+    // Writer item so prefix-miss frames must not merge across `cell_pass_len`.
+    s.items.push(Item {
+        image: unit_a,
+        x: 2,
+        y: 2,
+        test: DepthTest::Writer,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: -5,
+            companion: None,
+        },
+        paint: Paint::Row(0),
+        group: Group::Tiles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    s.cell_pass_len = s.items.len();
+    let first_obj = s.items.len();
+    // 1. Opaque Writer (same Role as the last cell-pass item).
+    s.items.push(Item {
+        image: unit_a,
+        x: 8,
+        y: 8,
+        test: DepthTest::Writer,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: -10,
+            companion: None,
+        },
+        paint: Paint::Row(1),
+        group: Group::Vehicles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    // 2. Translucent smoke overlapping item 1 (forces multi-pass scheduling).
+    s.items.push(Item {
+        image: smoke,
+        x: 8,
+        y: 8,
+        test: DepthTest::Reader,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: -12,
+            companion: None,
+        },
+        paint: Paint::Translucent(Shade::new(1, 1, 1000), Translucency::from_code(2).unwrap()),
+        group: Group::Effects,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    // 3. Disjoint opaque Writer hoisted into Pass 0 by `schedule_passes`.
+    s.items.push(Item {
+        image: unit_b,
+        x: 42,
+        y: 42,
+        test: DepthTest::Writer,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: -10,
+            companion: None,
+        },
+        paint: Paint::Row(2),
+        group: Group::Vehicles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    // 4. Translucent smoke overlapping item 3.
+    s.items.push(Item {
+        image: smoke,
+        x: 40,
+        y: 40,
+        test: DepthTest::Reader,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: -12,
+            companion: None,
+        },
+        paint: Paint::Translucent(Shade::new(2, 1, 1000), Translucency::from_code(1).unwrap()),
+        group: Group::Effects,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+
+    let mut r = MapRenderer::new(&device, &queue, &s, glasnost_render::map_gpu::COLOR_FORMAT)
+        .expect("scene uploads");
+    let size = (64u32, 64u32);
+    let view = View {
+        origin: (0, 0),
+        size,
+        reference: DEPTH_REFERENCE,
+    };
+    let filter = Filter::default();
+    let q = ComposeQuirks::default();
+    let (color, depth) = targets(&device, size, glasnost_render::map_gpu::COLOR_FORMAT);
+
+    let check = |r: &mut MapRenderer, s: &Scene, what: &str| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        r.render_lit(
+            &device,
+            &queue,
+            &mut encoder,
+            &color,
+            &depth.create_view(&Default::default()),
+            s,
+            &view,
+            &filter,
+            &q,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        let cpu = s.compose_lit(&view, &filter, &q, None).to_rgba();
+        let gpu = read_texture(&device, &queue, &color, size.0, size.1);
+        let differing = cpu
+            .chunks(4)
+            .zip(gpu.chunks(4))
+            .filter(|(a, b)| a[..3] != b[..3])
+            .count();
+        assert_eq!(differing, 0, "{what}");
+    };
+
+    check(&mut r, &s, "initial prefix-miss frame");
+    s.items[first_obj].x = 12;
+    check(&mut r, &s, "prefix-hit frame");
+    assert_eq!(r.cell_prefix_hits(), 1);
+    // Simulate radiation / cell lighting tick invalidating the cell prefix.
+    s.items[0].paint = Paint::Row(1);
+    s.cell_pass_paint_rev += 1;
+    check(&mut r, &s, "prefix-miss frame after cell_pass_paint_rev");
+}
+
+#[test]
 fn object_only_atlas_updates_keep_cell_pass_prefix_cache_hit() {
     use glasnost_render::compose::SignedImage;
     let Some((device, queue)) = device() else {

@@ -466,7 +466,7 @@ const PITCH_SPEED_DEFAULT: f64 = 0.25;
 /// draws (S-0105 claims 26 and 41, S-0106 claim 13, S-0113 claim 20), kept
 /// apart from the settled ones and released once no redraw has used them
 /// for [`TRANSIENT_REDRAWS`] redraws.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Pose {
     /// A rocking or sinking body's exact drawn pitch and roll bits.
     Rocked(u32, u32),
@@ -1457,14 +1457,14 @@ pub struct Painter {
     /// for a missing or unreadable file). A file's bytes do not change
     /// during a game ([`Assets`] changes only when it is loaded, and for the
     /// cursor's palette, which is no sprite).
-    shps: BTreeMap<Vec<u8>, Option<ShpHeads>>,
+    shps: super::FastHashMap<Vec<u8>, Option<ShpHeads>>,
     /// Animation types' drawing fields, read from their own art sections
     /// (S-0007 claim 34) once, by import registration index: the art file
     /// does not change during a game.
     anim_types: BTreeMap<usize, Arc<slots::AnimType>>,
     /// Each type's image cache of voxel part and shadow images (S-0105
     /// claims 26, 31), as scene images with their offsets.
-    voxels: BTreeMap<(Kind, usize), voxel::ImageCache<Option<PlacedPart>>>,
+    voxels: super::FastHashMap<(Kind, usize), voxel::ImageCache<Option<PlacedPart>>>,
     /// The images of rocking bodies (a sinking vehicle's lean, S-0504
     /// claims 15 and 16), crashing bodies and rockets' fresh pitches, by
     /// type and [`Pose`]. S-0105 claims 26 and 41, S-0106 claim 13 and
@@ -1472,12 +1472,12 @@ pub struct Painter {
     /// key and its angles alone, so these keep it under them, apart from
     /// the settled images, while redraws use it (design: render (#104)):
     /// each group with the last redraw that used it.
-    rocked: BTreeMap<(Kind, usize, Pose), PoseImages>,
+    rocked: super::FastHashMap<(Kind, usize, Pose), PoseImages>,
     /// The unmasked vehicle shadow footprints (S-0105 claims 31, 39), by
     /// type, pose (`None` for the settled images) and shadow key: kept here,
     /// not in the scene, as no item draws them (design: render (#106)). A
     /// pose's go with its images (design: render (#104)).
-    footprints: BTreeMap<(Kind, usize, Option<Pose>, voxel::ImageKey), Option<Footprint>>,
+    footprints: super::FastHashMap<(Kind, usize, Option<Pose>, voxel::ImageKey), Option<Footprint>>,
     /// The number the next footprint takes, for the cutouts' keys.
     next_footprint: u32,
     /// Vehicle shadows with the current part image excluded, by footprint,
@@ -1512,7 +1512,7 @@ pub struct Painter {
     /// depth-option part draw.
     canvas: voxel::VoxelCanvas,
     /// Parsed voxel models by file.
-    models: BTreeMap<Vec<u8>, Option<Arc<voxel::VoxelModel>>>,
+    models: super::FastHashMap<Vec<u8>, Option<Arc<voxel::VoxelModel>>>,
     /// The voxel lighting table, once read. Shared, so that handing it to
     /// a part draw is not a copy of its rows.
     // design: render (#134)
@@ -1581,7 +1581,14 @@ pub struct Painter {
     /// and registration index: its index in `named`, or `None` for a type
     /// with none in the current theater. Settled at a type's first use:
     /// the art and the game's files do not change during a game.
-    named_of: BTreeMap<(Kind, usize), Option<u16>>,
+    named_of: super::FastHashMap<(Kind, usize), Option<u16>>,
+    /// Static per-type drawing metadata for mobile units (rules/art flags read
+    /// once per type instead of repeating INI lookups per unit per frame).
+    mobile_meta: super::FastHashMap<(Kind, usize), MobileMeta>,
+    /// Temporary per-redraw map of voxel parts/shadows pre-rasterized in
+    /// parallel during [`Painter::mobiles_in_view`], drained sequentially in
+    /// exact object order so scene image IDs and warnings stay identical.
+    prerendered: super::FastHashMap<PrerenderKey, Option<(voxel::PartImage, u8)>>,
     /// The named palette files read, by upper-case name: their index in
     /// `named`, or `None` for a missing or unreadable file.
     named_files: BTreeMap<Vec<u8>, Option<u16>>,
@@ -1591,7 +1598,7 @@ pub struct Painter {
     /// drawn from (design: render (#145)): a building drawn again from the
     /// same [`BuildingKey`] in the same [`BuildingContext`] takes it as it
     /// is.
-    buildings: BTreeMap<u32, CachedBuilding>,
+    buildings: super::FastHashMap<u32, CachedBuilding>,
     /// Monotonic stamp used to retain only buildings present in the latest
     /// [`Painter::buildings_drawn_shared`] call without rebuilding the map.
     building_stamp: u64,
@@ -1605,14 +1612,30 @@ pub struct Painter {
     /// first drawing: they come from the import, the art, the game's files
     /// and the typed rules, none of which changes during a game.
     // design: render (#133)
-    voxel_types: BTreeMap<(Kind, usize), Arc<VoxelType>>,
+    voxel_types: super::FastHashMap<(Kind, usize), Arc<VoxelType>>,
     /// Each owner's colour definition and whether it is ours
     /// ([`owner_definition`]), by owner name, under the options they were
     /// read with: an owner's colour depends on the import, which does not
     /// change during a game, and on the person's options, which can.
     // design: render (#135)
-    owners: BTreeMap<Vec<u8>, ([u8; 3], bool)>,
+    owners: super::FastHashMap<Vec<u8>, ([u8; 3], bool)>,
     owner_options: Option<Options>,
+}
+
+/// Cached per-type rules/art fields read by [`Builder::mobile`],
+/// [`Builder::infantry_items`], [`Builder::sprite_vehicle`], and
+/// [`Builder::unit_depth`] (never changes during a game).
+#[derive(Clone, Copy, Debug)]
+struct MobileMeta {
+    has_voxel_body: bool,
+    turret: bool,
+    no_shadow: bool,
+    sprite_shadowed: bool,
+    idle_rate: i32,
+    walk_frames: i32,
+    firing_frames: i32,
+    facings: i32,
+    cliff_fudge: i32,
 }
 
 /// Whether a square of inclusive radius `r` misses the half-open view.
@@ -1765,7 +1788,11 @@ type SpriteFrame = (u32, (i32, i32), (i32, i32));
 /// The vehicle-shadow cutout memo of [`Painter`]: by footprint number,
 /// part images ([`NO_PART`] after the last) and the parts' shift from the
 /// shadow's draw point, with the last redraw that used each.
-type Cutouts = BTreeMap<(u32, [u32; MAX_PARTS], (i32, i32)), (Cut, u64)>;
+type Cutouts = super::FastHashMap<(u32, [u32; MAX_PARTS], (i32, i32)), (Cut, u64)>;
+
+/// Key for a voxel part or shadow pre-rasterized in parallel during
+/// [`Painter::mobiles_in_view`]: `(kind, idx, pose_list, image_key, is_footprint)`.
+type PrerenderKey = (Kind, usize, Option<Pose>, voxel::ImageKey, bool);
 
 /// The most part images a voxel vehicle draws: body, turret and barrel
 /// (S-0105 claims 4, 8, 12).
@@ -5039,10 +5066,54 @@ impl<'a> Builder<'a> {
 
     /// The unit depth adjustment *U* = −L(z) + s + F (S-0102 claim 14) for a
     /// unit of `kind`/`idx` standing on cell `c` at world height `z`, on a
+    /// Cached static drawing metadata for mobile type `(kind, idx)`.
+    fn mobile_meta(&mut self, kind: Kind, idx: usize) -> MobileMeta {
+        if let Some(&meta) = self.p.mobile_meta.get(&(kind, idx)) {
+            return meta;
+        }
+        let has_voxel_body = self
+            .import
+            .arts
+            .get(&(kind, idx))
+            .is_some_and(|a| a.voxels.contains_key("body"));
+        let turret = rule_bool(self.import, kind, idx, b"Turret", false);
+        let no_shadow = rule_bool(self.import, kind, idx, b"NoShadow", false);
+        let sprite_shadowed = !no_shadow
+            && !rule_bool(self.import, kind, idx, b"SmallVisceroid", false)
+            && !rule_bool(self.import, kind, idx, b"LargeVisceroid", false);
+        let idle_rate = rule_int(self.import, kind, idx, b"IdleRate", 0);
+        let walk_frames = self
+            .art_value(kind, idx, b"WalkFrames")
+            .and_then(value::integer)
+            .unwrap_or(12);
+        let firing_frames = self
+            .art_value(kind, idx, b"FiringFrames")
+            .and_then(value::integer)
+            .unwrap_or(0);
+        let facings = self
+            .art_value(kind, idx, b"Facings")
+            .and_then(value::integer)
+            .unwrap_or(if firing_frames == 0 && !turret { 1 } else { 8 });
+        let cliff_fudge = rule_int(self.import, kind, idx, b"ZFudgeCliff", DEFAULT_CLIFF_FUDGE);
+        let meta = MobileMeta {
+            has_voxel_body,
+            turret,
+            no_shadow,
+            sprite_shadowed,
+            idle_rate,
+            walk_frames,
+            firing_frames,
+            facings,
+            cliff_fudge,
+        };
+        self.p.mobile_meta.insert((kind, idx), meta);
+        meta
+    }
+
     /// high bridge's deck when `deck`. Only the cliff fudge can be judged:
     /// bridges, columns and tunnels need specs not written yet, so their
     /// factors are 0.
-    fn unit_depth(&self, kind: Kind, idx: usize, c: CellXY, z: i32, deck: bool) -> i32 {
+    fn unit_depth(&mut self, kind: Kind, idx: usize, c: CellXY, z: i32, deck: bool) -> i32 {
         // spec: S-0010 claim 12 (the cells after map load, when a game was set up: the grid the tiles are drawn from)
         let grid = self.cells_loaded.unwrap_or(&self.map.cells);
         let level = |dx: i32| {
@@ -5058,9 +5129,14 @@ impl<'a> Builder<'a> {
         } else {
             cliff_factor(high(1), high(2), &self.p.view_quirks)
         };
-        let fudge = rule_int(self.import, kind, idx, b"ZFudgeCliff", DEFAULT_CLIFF_FUDGE);
+        let cliff = if factor == 0 {
+            0
+        } else {
+            let fudge = self.mobile_meta(kind, idx).cliff_fudge;
+            (factor * fudge).max(0)
+        };
         // spec: S-0102 claim 14 (U = −L(z) + s + F, F the largest fudge)
-        -height_lift(z) + SITUATIONAL + (factor * fudge).max(0)
+        -height_lift(z) + SITUATIONAL + cliff
     }
 
     /// The protection colour masks of the import's selectors (S-0102 claim
@@ -5143,7 +5219,8 @@ impl<'a> Builder<'a> {
         // spec: S-0104 claim 13 (the height above the surface, from the deck on a bridge deck)
         let height = m.above;
         // spec: S-0104 Terms and claim 13 (the shadowed-cell rows: the cell holding the position, as the live game marks it)
-        let shadowed_cell = self.p.shadowed_cells.contains(&cell);
+        let shadowed_cell =
+            !self.p.shadowed_cells.is_empty() && self.p.shadowed_cells.contains(&cell);
         let object = match m.kind {
             Kind::Infantry => light::LitObject::Infantry {
                 on_bridge_deck: m.deck,
@@ -5179,11 +5256,8 @@ impl<'a> Builder<'a> {
             let row = self.house_row(Remap { hsv, named }, lit).with_mask(mask);
             self.infantry_items(m, point, u, row)
         } else {
-            let voxel = self
-                .import
-                .arts
-                .get(&(m.kind, m.idx))
-                .is_some_and(|a| a.voxels.contains_key("body"));
+            let meta = self.mobile_meta(m.kind, m.idx);
+            let voxel = meta.has_voxel_body;
             let b = if m.disabled && m.kind == Kind::Vehicles && voxel {
                 // spec: S-0104 claim 13 (Deactivated voxel vehicles: trunc(b / 2) ‰, before claim 15's shade-row mapping)
                 lit / 2
@@ -5211,11 +5285,7 @@ impl<'a> Builder<'a> {
                 // spec: S-0103 claim 16 (a vehicle drawn as a voxel model or as a sprite with a
                 // turret keeps its owner's ordinary palette; one drawn as a sprite without a turret
                 // takes its named palette)
-                Kind::Vehicles
-                    if voxel || rule_bool(self.import, m.kind, m.idx, b"Turret", false) =>
-                {
-                    None
-                }
+                Kind::Vehicles if voxel || meta.turret => None,
                 // spec: S-0103 claim 16 (aircraft, their voxel parts included)
                 _ => named,
             };
@@ -5349,7 +5419,7 @@ impl<'a> Builder<'a> {
         // suppressed; any other height: no body-sprite shadow, the generic shadow above instead);
         // S-0102 claims 20 and 28 (drawn right after the body; it darkens the body's own pixels)
         if m.above == 0
-            && !rule_bool(self.import, m.kind, m.idx, b"NoShadow", false)
+            && !self.mobile_meta(m.kind, m.idx).no_shadow
             && let Some(item) = self.place_sprite(
                 &sprite,
                 frame + n / 2,
@@ -5493,14 +5563,13 @@ impl<'a> Builder<'a> {
     ) -> Vec<Item> {
         let (k, i) = (m.kind, m.idx);
         let n = self.sprite_frames(sprite).unwrap_or(0);
-        let art_int = |b: &Self, key: &[u8]| b.art_value(k, i, key).and_then(value::integer);
-        let turret = rule_bool(self.import, k, i, b"Turret", false);
+        let meta = self.mobile_meta(k, i);
+        let turret = meta.turret;
         // spec: S-0102 Import mapping (WalkFrames 12, FiringFrames 0)
-        let walk_frames = art_int(self, b"WalkFrames").unwrap_or(12);
-        let firing_frames = art_int(self, b"FiringFrames").unwrap_or(0);
+        let walk_frames = meta.walk_frames;
+        let firing_frames = meta.firing_frames;
         // spec: S-0102 Import mapping (Facings 8, but 1 without firing frames and turret)
-        let facings =
-            art_int(self, b"Facings").unwrap_or(if firing_frames == 0 && !turret { 1 } else { 8 });
+        let facings = meta.facings;
         // spec: S-0102 Import mapping (standing frames 0, or 1 with firing frames; walking start 0;
         // standing start F_w·n with standing frames, else the walking start)
         let standing_frames = i32::from(firing_frames > 0);
@@ -5513,7 +5582,7 @@ impl<'a> Builder<'a> {
         // spec: S-0102 claim 22 (facing part; quirks.sprite_vehicle_eight_facings_only)
         let d = sprite_vehicle_facing_part(facings, m.body, &self.p.view_quirks);
         // spec: S-0102 Import mapping (IdleRate absent: 0)
-        let idle_rate = rule_int(self.import, k, i, b"IdleRate", 0);
+        let idle_rate = meta.idle_rate;
         // spec: S-0102 claim 22 (frame table: nothing fires or dies; the standing-pose state is on
         // from creation until a movement step starts and again once it ends, so the row d never
         // applies to a vehicle that is not part-way through a step)
@@ -5533,9 +5602,7 @@ impl<'a> Builder<'a> {
         };
         let lz = height_lift(m.pos.2);
         // spec: S-0102 claim 21 (no own shadow with the no-shadow flag or either visceroid flag)
-        let shadowed = !rule_bool(self.import, k, i, b"NoShadow", false)
-            && !rule_bool(self.import, k, i, b"SmallVisceroid", false)
-            && !rule_bool(self.import, k, i, b"LargeVisceroid", false);
+        let shadowed = meta.sprite_shadowed;
         let shadow_item = |b: &mut Self, bias: i32| {
             if !shadowed {
                 return None;
@@ -6374,22 +6441,6 @@ impl<'a> Builder<'a> {
         // spec: S-0105 claim 31 (shadow key: ramp, 32-step body facing; bodies stand on flat ground), claims 41 and 42 (the 32-step flight drawing heading for a flying-locomotor aircraft, no pitch or bank class)
         let shadow_key = voxel::shadow_key(voxel::RAMP_FLAT, heading);
         let shadow_model = &t.main_model;
-        let draw_shadow = |b: &mut Self, (section, aircraft_like): (usize, bool)| {
-            let body = shadow_model.as_ref()?;
-            // spec: S-0105 claim 32 (a shadow never enables depth mode, whatever the type's option)
-            let vscale = b.voxel_scale();
-            let (img, s) = b.p.canvas.draw_shadow_scaled(
-                body,
-                section,
-                &pose().shadow,
-                0,
-                aircraft_like,
-                &q,
-                vscale,
-            )?;
-            b.limit_checked(main_file, "shadow", shadow_key, Some(img))
-                .map(|i| (i, s))
-        };
         // spec: S-0113 claim 20 (a crashing body's shadow follows only the heading and the slope shape, and its image key is S-0105 claim 42's), so it is the level flying body's image, not one kept apart under the angles.
         // spec: S-0105 claim 41 (a rocket's shadow is unpitched): it is the settled image, not one kept apart under the fresh pitch
         let unpitched = match list {
@@ -6401,11 +6452,34 @@ impl<'a> Builder<'a> {
         } else {
             unpitched
         };
+        let draw_shadow =
+            |b: &mut Self, (section, aircraft_like): (usize, bool), pkey: PrerenderKey| {
+                let (img, s) = match b.p.prerendered.remove(&pkey) {
+                    Some(res) => res?,
+                    None => {
+                        let body = shadow_model.as_ref()?;
+                        // spec: S-0105 claim 32 (a shadow never enables depth mode, whatever the type's option)
+                        let vscale = b.voxel_scale();
+                        b.p.canvas.draw_shadow_scaled(
+                            body,
+                            section,
+                            &pose().shadow,
+                            0,
+                            aircraft_like,
+                            &q,
+                            vscale,
+                        )?
+                    }
+                };
+                b.limit_checked(main_file, "shadow", shadow_key, Some(img))
+                    .map(|i| (i, s))
+            };
         // An aircraft's shadow comes before the body, which covers it.
         if kind != Kind::Vehicles
             && let Some(s) = shadow
-            && let Some(part) =
-                self.cached_part_in(kind, idx, shadow_list, shadow_key, |b| draw_shadow(b, s))
+            && let Some(part) = self.cached_part_in(kind, idx, shadow_list, shadow_key, |b| {
+                draw_shadow(b, s, (kind, idx, shadow_list, shadow_key, false))
+            })
         {
             // spec: S-0102 claim 18 (the voxel shadow: bias U, upright, a reader, in the object's
             // own drawing; it never paints over its own aircraft)
@@ -6434,18 +6508,23 @@ impl<'a> Builder<'a> {
             }
         };
         if let Some(part) = self.cached_part_in(kind, idx, list, key, |b| {
-            let body = b.voxel_model(body_file)?;
-            let vpl = b.vpl();
-            let vscale = b.voxel_scale();
-            let (img, s) = b.p.canvas.draw_part_scaled(
-                &body,
-                body_frame,
-                &pose().body,
-                vpl.as_deref(),
-                depth_buffered,
-                &q,
-                vscale,
-            )?;
+            let (img, s) = match b.p.prerendered.remove(&(kind, idx, list, key, false)) {
+                Some(res) => res?,
+                None => {
+                    let body = b.voxel_model(body_file)?;
+                    let vpl = b.vpl();
+                    let vscale = b.voxel_scale();
+                    b.p.canvas.draw_part_scaled(
+                        &body,
+                        body_frame,
+                        &pose().body,
+                        vpl.as_deref(),
+                        depth_buffered,
+                        &q,
+                        vscale,
+                    )?
+                }
+            };
             b.limit_checked(body_file, "body", key, Some(img))
                 .map(|i| (i, s))
         }) {
@@ -6512,24 +6591,29 @@ impl<'a> Builder<'a> {
                     continue;
                 };
                 if let Some(part) = self.cached_part_in(kind, idx, list, key, |b| {
-                    let model = b.voxel_model(file)?;
-                    let vpl = b.vpl();
-                    let p = pose();
-                    let (draw, frame) = if is_barrel {
-                        (p.barrel, barrel_frame)
-                    } else {
-                        (p.turret, turret_frame)
+                    let (img, s) = match b.p.prerendered.remove(&(kind, idx, list, key, false)) {
+                        Some(res) => res?,
+                        None => {
+                            let model = b.voxel_model(file)?;
+                            let vpl = b.vpl();
+                            let p = pose();
+                            let (draw, frame) = if is_barrel {
+                                (p.barrel, barrel_frame)
+                            } else {
+                                (p.turret, turret_frame)
+                            };
+                            let vscale = b.voxel_scale();
+                            b.p.canvas.draw_part_scaled(
+                                &model,
+                                frame,
+                                &draw,
+                                vpl.as_deref(),
+                                depth_buffered,
+                                &q,
+                                vscale,
+                            )?
+                        }
                     };
-                    let vscale = b.voxel_scale();
-                    let (img, s) = b.p.canvas.draw_part_scaled(
-                        &model,
-                        frame,
-                        &draw,
-                        vpl.as_deref(),
-                        depth_buffered,
-                        &q,
-                        vscale,
-                    )?;
                     b.limit_checked(file, part_name, key, Some(img))
                         .map(|i| (i, s))
                 }) {
@@ -6555,7 +6639,8 @@ impl<'a> Builder<'a> {
             let fkey = (kind, idx, unpitched, shadow_key);
             if !self.p.footprints.contains_key(&fkey) {
                 // spec: S-0105 claims 31, 39 (cache only the unmasked footprint)
-                let image = draw_shadow(self, s).filter(|(i, _)| i.width > 0 && i.height > 0);
+                let image = draw_shadow(self, s, (kind, idx, unpitched, shadow_key, true))
+                    .filter(|(i, _)| i.width > 0 && i.height > 0);
                 let id = self.p.next_footprint;
                 self.p.next_footprint = id.wrapping_add(1);
                 let footprint = image.map(|(image, scale)| Footprint {
@@ -6602,6 +6687,476 @@ impl<'a> Builder<'a> {
             }
         }
         items
+    }
+}
+
+/// One voxel rasterization task executed by [`VoxelPool`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+enum VoxelJob {
+    Part {
+        key: PrerenderKey,
+        model: Arc<voxel::VoxelModel>,
+        frame: u32,
+        draw: voxel::Mat34,
+        depth_buffered: bool,
+    },
+    Shadow {
+        key: PrerenderKey,
+        model: Arc<voxel::VoxelModel>,
+        section: usize,
+        draw: voxel::Mat34,
+        aircraft_like: bool,
+    },
+}
+
+/// Persistent worker pool for parallel voxel rasterization so worker threads
+/// and their reusable `VoxelCanvas` scratch buffers are created once per
+/// process instead of spawning threads and calling `madvise` every frame.
+#[cfg(not(target_arch = "wasm32"))]
+struct VoxelPool {
+    workers: usize,
+    state: Arc<(std::sync::Mutex<VoxelPoolState>, std::sync::Condvar)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type PrerenderResult = (PrerenderKey, Option<(voxel::PartImage, u8)>);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct VoxelPoolState {
+    gen_id: u64,
+    jobs: Vec<VoxelJob>,
+    vpl: Option<Arc<Vpl>>,
+    quirks: VoxelQuirks,
+    voxel_scale: u8,
+    results: Vec<Vec<PrerenderResult>>,
+    done: usize,
+    active_workers: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl VoxelPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<VoxelPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .clamp(1, 6);
+            let state = Arc::new((
+                std::sync::Mutex::new(VoxelPoolState {
+                    gen_id: 0,
+                    jobs: Vec::new(),
+                    vpl: None,
+                    quirks: VoxelQuirks::default(),
+                    voxel_scale: 1,
+                    results: vec![Vec::new(); workers],
+                    done: workers,
+                    active_workers: 0,
+                }),
+                std::sync::Condvar::new(),
+            ));
+            for wid in 0..workers {
+                let shared = Arc::clone(&state);
+                std::thread::Builder::new()
+                    .name(format!("voxel-worker-{wid}"))
+                    .spawn(move || {
+                        let canvas = voxel::VoxelCanvas::new();
+                        let mut last_gen = 0u64;
+                        let (lock, cvar) = &*shared;
+                        loop {
+                            let (gen_id, active, range, vpl, quirks, vscale) = {
+                                let mut st = lock.lock().unwrap();
+                                while st.gen_id == last_gen || wid >= st.active_workers {
+                                    st = cvar.wait(st).unwrap();
+                                }
+                                let n = st.jobs.len();
+                                let active = st.active_workers;
+                                let chunk = n.div_ceil(active);
+                                let start = (wid * chunk).min(n);
+                                let end = ((wid + 1) * chunk).min(n);
+                                (
+                                    st.gen_id,
+                                    active,
+                                    start..end,
+                                    st.vpl.clone(),
+                                    st.quirks,
+                                    st.voxel_scale,
+                                )
+                            };
+                            last_gen = gen_id;
+                            let _ = active;
+                            // Safety: main thread blocks on `st.done == st.active_workers`
+                            // before mutating or clearing `st.jobs`, so reading disjoint
+                            // ranges while `gen_id` is active is strictly read-only.
+                            let mut out = Vec::with_capacity(range.len());
+                            let vpl_ref = vpl.as_deref();
+                            {
+                                let st = lock.lock().unwrap();
+                                // Clone lightweight Arc handles for our slice under lock,
+                                // then release the mutex before rasterizing.
+                                let slice_jobs = st.jobs[range].to_vec();
+                                drop(st);
+                                for job in slice_jobs {
+                                    let (key, img) = match job {
+                                        VoxelJob::Part {
+                                            key,
+                                            model,
+                                            frame,
+                                            draw,
+                                            depth_buffered,
+                                        } => (
+                                            key,
+                                            canvas.draw_part_scaled(
+                                                &model,
+                                                frame,
+                                                &draw,
+                                                vpl_ref,
+                                                depth_buffered,
+                                                &quirks,
+                                                vscale,
+                                            ),
+                                        ),
+                                        VoxelJob::Shadow {
+                                            key,
+                                            model,
+                                            section,
+                                            draw,
+                                            aircraft_like,
+                                        } => (
+                                            key,
+                                            canvas.draw_shadow_scaled(
+                                                &model,
+                                                section,
+                                                &draw,
+                                                0,
+                                                aircraft_like,
+                                                &quirks,
+                                                vscale,
+                                            ),
+                                        ),
+                                    };
+                                    out.push((key, img));
+                                }
+                            }
+                            let mut st = lock.lock().unwrap();
+                            st.results[wid] = out;
+                            st.done += 1;
+                            if st.done == st.active_workers {
+                                cvar.notify_all();
+                            }
+                        }
+                    })
+                    .expect("failed to spawn voxel worker");
+            }
+            VoxelPool { workers, state }
+        })
+    }
+
+    fn run(
+        &self,
+        jobs: Vec<VoxelJob>,
+        vpl: Option<Arc<Vpl>>,
+        quirks: VoxelQuirks,
+        voxel_scale: u8,
+        out_map: &mut super::FastHashMap<PrerenderKey, Option<(voxel::PartImage, u8)>>,
+    ) {
+        let active = self.workers.min(jobs.len());
+        if active <= 1 {
+            return;
+        }
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        st.jobs = jobs;
+        st.vpl = vpl;
+        st.quirks = quirks;
+        st.voxel_scale = voxel_scale;
+        st.active_workers = active;
+        st.done = 0;
+        st.gen_id = st.gen_id.wrapping_add(1);
+        cvar.notify_all();
+        while st.done < active {
+            st = cvar.wait(st).unwrap();
+        }
+        st.jobs.clear();
+        st.vpl = None;
+        for wid in 0..active {
+            for (k, v) in st.results[wid].drain(..) {
+                out_map.insert(k, v);
+            }
+        }
+    }
+}
+
+impl Builder<'_> {
+    /// Collects uncached voxel part and shadow draws across `mobiles` and
+    /// rasterizes them in parallel across the persistent [`VoxelPool`],
+    /// storing the raw `PartImage`s in `self.p.prerendered` so the sequential
+    /// [`Builder::mobile`] pass consumes them in exact deterministic order.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prerender_mobile_voxels(&mut self, mobiles: &[(&Mobile, Option<[i64; 4]>)]) {
+        if mobiles.len() < 8 {
+            return;
+        }
+        let q = VoxelQuirks::default();
+        let mut seen: super::FastHashSet<PrerenderKey> = super::FastHashSet::default();
+        let mut jobs: Vec<VoxelJob> = Vec::new();
+        for &(m, view) in mobiles {
+            if m.kind == Kind::Infantry || self.assets.modern.models.contains_key(&(m.kind, m.idx))
+            {
+                continue;
+            }
+            if !self.mobile_meta(m.kind, m.idx).has_voxel_body {
+                continue;
+            }
+            let Some(art) = self.import.arts.get(&(m.kind, m.idx)) else {
+                continue;
+            };
+            let Some(t) = self.voxel_type(m.kind, m.idx, art) else {
+                continue;
+            };
+            let (kind, idx) = (m.kind, m.idx);
+            let point = project_lifted(m.pos.0, m.pos.1, m.pos.2);
+            let alt = t.alt.as_ref().filter(|_| m.alternative);
+            let alt_drawn = alt.is_some();
+            let (body_file, body_frames) = match alt {
+                Some((file, frames)) => (file, *frames),
+                None => (&t.main_file, t.main_frames),
+            };
+            let (offset, depth_buffered) = (t.offset, t.depth_buffered);
+            let (body_raw, turret_raw, elevation) = (m.body, m.turret, m.elevation);
+            let tilt = Self::tilt(m, t.flight, &q);
+            let heading = if matches!(tilt, Tilt::Flying(_) | Tilt::Tumbling { .. }) {
+                turret_raw
+            } else {
+                body_raw
+            };
+            let rocking = match tilt {
+                Tilt::Rocked {
+                    pitch,
+                    roll,
+                    drawn: true,
+                    ..
+                } => t
+                    .main_model
+                    .as_ref()
+                    .and_then(|b| b.sections.first().map(|s| s.size))
+                    .map(|size| voxel::Rocking::new(pitch, roll, size))
+                    .filter(voxel::Rocking::rocks),
+                _ => None,
+            };
+            let sinking = matches!(tilt, Tilt::Rocked { sinking: true, .. });
+            let shadow = t.shadow.filter(|_| !sinking);
+            let shadow_point =
+                self.shadow_point(m, point, kind == Kind::Aircraft || t.hunter_seeker);
+            let body_frame = body_frames.map_or(0, |n| voxel::body_frame(m.walk.counter, n));
+            let make_pose = move || match tilt {
+                Tilt::Plain => voxel::vehicle_parts(body_raw, turret_raw, offset, elevation, &q),
+                Tilt::Rocked { .. } => match rocking {
+                    Some(r) => voxel::vehicle_parts_rocking(
+                        body_raw, turret_raw, offset, elevation, &r, &q,
+                    ),
+                    None => voxel::vehicle_parts(body_raw, turret_raw, offset, elevation, &q),
+                },
+                Tilt::Rocket { pitch, .. } => voxel::rocket_body_pose(body_raw, pitch, &q),
+                Tilt::Flying(a) => voxel::flying_body_pose(heading, &a, &q),
+                Tilt::Tumbling { pitch, roll } => {
+                    voxel::crashing_body_pose(heading, roll, pitch, &q)
+                }
+            };
+            let drawing = std::cell::OnceCell::new();
+            let pose = || drawing.get_or_init(make_pose);
+            let settled = body_frame == 0
+                && rocking.is_none()
+                && matches!(tilt, Tilt::Plain | Tilt::Rocked { .. });
+            if let Some(view) = view
+                && t.turret.is_none()
+                && !alt_drawn
+                && outside(view, point, 0)
+                && (shadow.is_none() || outside(view, shadow_point, 0))
+                && let Some(model) = &t.main_model
+                && let Some(radius) = (if settled {
+                    *t.settled_radius[usize::from(voxel::facing32(body_raw))]
+                        .get_or_init(|| model.draw_radius(0, &pose().body))
+                } else {
+                    model.draw_radius(body_frame, &pose().body)
+                })
+                && outside(view, point, radius)
+                && shadow.is_none_or(|_| {
+                    if settled || (body_frame == 0 && pose().body == pose().shadow) {
+                        outside(view, shadow_point, radius)
+                    } else {
+                        model
+                            .draw_radius(0, &pose().shadow)
+                            .is_some_and(|r| outside(view, shadow_point, r))
+                    }
+                })
+            {
+                continue;
+            }
+            let list = match tilt {
+                Tilt::Tumbling { pitch, roll } => Some(Pose::Tumble(
+                    voxel::table_step(f64::from(pitch), &q),
+                    voxel::table_step(f64::from(roll), &q),
+                )),
+                Tilt::Rocket {
+                    class: voxel::RocketPitch::Fresh(step),
+                    ..
+                } => Some(Pose::Rocket(step)),
+                _ => rocking.map(|r| Pose::Rocked(r.pitch.to_bits(), r.roll.to_bits())),
+            };
+            let unpitched = match list {
+                Some(Pose::Rocket(_)) => None,
+                l => l,
+            };
+            let shadow_list = if matches!(tilt, Tilt::Tumbling { .. }) {
+                None
+            } else {
+                unpitched
+            };
+            let shadow_key = voxel::shadow_key(voxel::RAMP_FLAT, heading);
+            // Helper: whether a cached_part_in entry is already present.
+            let has_cached = |b: &Self, rocked: Option<Pose>, key: voxel::ImageKey| -> bool {
+                (rocked.is_none() && b.p.large.contains_key(&(kind, idx, key)))
+                    || b.image_cache(kind, idx, rocked)
+                        .is_some_and(|c| c.get(&key).is_some())
+            };
+            // Aircraft shadow
+            if kind != Kind::Vehicles
+                && let Some((section, aircraft_like)) = shadow
+                && !has_cached(self, shadow_list, shadow_key)
+                && let Some(model) = t.main_model.clone()
+            {
+                let pkey = (kind, idx, shadow_list, shadow_key, false);
+                if seen.insert(pkey) {
+                    jobs.push(VoxelJob::Shadow {
+                        key: pkey,
+                        model,
+                        section,
+                        draw: pose().shadow,
+                        aircraft_like,
+                    });
+                }
+            }
+            // Body
+            let body_key = match tilt {
+                Tilt::Plain | Tilt::Rocked { .. } => {
+                    voxel::body_key(voxel::RAMP_FLAT, body_raw, alt_drawn, body_frame)
+                }
+                Tilt::Rocket { class, .. } => voxel::rocket_body_key(body_raw, body_frame, class),
+                Tilt::Flying(a) => voxel::flying_body_key(heading, body_frame, &a),
+                Tilt::Tumbling { .. } => {
+                    voxel::flying_body_key(heading, body_frame, &voxel::FlightAttitude::LEVEL)
+                }
+            };
+            if !has_cached(self, list, body_key) {
+                let pkey = (kind, idx, list, body_key, false);
+                if seen.insert(pkey)
+                    && let Some(model) = self.voxel_model(body_file)
+                {
+                    jobs.push(VoxelJob::Part {
+                        key: pkey,
+                        model,
+                        frame: body_frame,
+                        draw: pose().body,
+                        depth_buffered,
+                    });
+                }
+            }
+            // Turret & Barrel
+            if let Some(tp) = &t.turret {
+                let multi = tp.multi;
+                let index = if multi {
+                    m.turret_index
+                        .filter(|k| (0..tp.count).contains(k))
+                        .and_then(|k| u8::try_from(k).ok())
+                } else {
+                    None
+                };
+                let [turret_part, barrel_part] = match (multi, index) {
+                    (true, Some(k)) => &tp.parts[usize::from(k)],
+                    (true, None) => &tp.unselected,
+                    (false, _) => &tp.parts[0],
+                };
+                let turret_frame = if multi {
+                    body_frame
+                } else {
+                    voxel::vehicle_turret_frame(body_frame, m.anim, tp.turret_frames)
+                };
+                let barrel_frame = voxel::barrel_frame_with_turret(turret_frame, &q);
+                let turret_key = voxel::vehicle_turret_key(
+                    voxel::RAMP_FLAT,
+                    body_raw,
+                    turret_raw,
+                    offset,
+                    index,
+                    false,
+                    turret_frame,
+                );
+                let mut parts = [
+                    (false, &turret_part.1, voxel::ImageKey::Turret(turret_key)),
+                    (
+                        true,
+                        &barrel_part.1,
+                        voxel::barrel_key(turret_key, elevation),
+                    ),
+                ];
+                if !voxel::turret_drawn_first(m.turret) {
+                    parts.reverse();
+                }
+                for (is_barrel, file, key) in parts {
+                    let Some(file) = file else {
+                        continue;
+                    };
+                    if !has_cached(self, list, key) {
+                        let pkey = (kind, idx, list, key, false);
+                        if seen.insert(pkey)
+                            && let Some(model) = self.voxel_model(file)
+                        {
+                            let p = pose();
+                            let (draw, frame) = if is_barrel {
+                                (p.barrel, barrel_frame)
+                            } else {
+                                (p.turret, turret_frame)
+                            };
+                            jobs.push(VoxelJob::Part {
+                                key: pkey,
+                                model,
+                                frame,
+                                draw,
+                                depth_buffered,
+                            });
+                        }
+                    }
+                }
+            }
+            // Vehicle shadow footprint
+            if kind == Kind::Vehicles
+                && let Some((section, aircraft_like)) = shadow
+                && !self
+                    .p
+                    .footprints
+                    .contains_key(&(kind, idx, unpitched, shadow_key))
+                && let Some(model) = t.main_model.clone()
+            {
+                let pkey = (kind, idx, unpitched, shadow_key, true);
+                if seen.insert(pkey) {
+                    jobs.push(VoxelJob::Shadow {
+                        key: pkey,
+                        model,
+                        section,
+                        draw: pose().shadow,
+                        aircraft_like,
+                    });
+                }
+            }
+        }
+        if jobs.len() < 2 {
+            return;
+        }
+        let vpl = self.vpl();
+        let vscale = self.voxel_scale();
+        self.p.prerendered.reserve(jobs.len());
+        VoxelPool::global().run(jobs, vpl, q, vscale, &mut self.p.prerendered);
     }
 }
 
@@ -7260,7 +7815,8 @@ impl Painter {
     /// A sprite file's headers, read from `assets` the first time it is
     /// asked for.
     fn shp_heads(&mut self, assets: &Assets, file: &[u8]) -> Option<&mut ShpHeads> {
-        if !with_upper(file, |k| self.shps.contains_key(k)) {
+        let missing = !with_upper(file, |k| self.shps.contains_key(k));
+        if missing {
             let heads = assets
                 .get(file)
                 .and_then(|b| Shp::parse(b).ok())
@@ -7326,19 +7882,19 @@ impl Painter {
             target_line_image: None,
             pixel_image: None,
             object_view: None,
-            shps: BTreeMap::new(),
+            shps: super::FastHashMap::default(),
             anim_types: BTreeMap::new(),
-            voxels: BTreeMap::new(),
-            rocked: BTreeMap::new(),
-            footprints: BTreeMap::new(),
+            voxels: super::FastHashMap::default(),
+            rocked: super::FastHashMap::default(),
+            footprints: super::FastHashMap::default(),
             next_footprint: 0,
-            cutouts: BTreeMap::new(),
+            cutouts: super::FastHashMap::default(),
             pool: TransientPool::default(),
             composed: BTreeMap::new(),
             large: BTreeMap::new(),
             large_footprints: BTreeMap::new(),
             canvas,
-            models: BTreeMap::new(),
+            models: super::FastHashMap::default(),
             vpl: None,
             masks: None,
             extra_light: None,
@@ -7357,15 +7913,17 @@ impl Painter {
             shadowed_cells: BTreeSet::new(),
             effect_tint: None,
             view_quirks: ViewQuirks::default(),
-            named_of: BTreeMap::new(),
+            named_of: super::FastHashMap::default(),
+            mobile_meta: super::FastHashMap::default(),
+            prerendered: super::FastHashMap::default(),
             named_files: BTreeMap::new(),
             named: Vec::new(),
-            buildings: BTreeMap::new(),
+            buildings: super::FastHashMap::default(),
             building_stamp: 0,
             building_context: None,
             relights: 0,
-            voxel_types: BTreeMap::new(),
-            owners: BTreeMap::new(),
+            voxel_types: super::FastHashMap::default(),
+            owners: super::FastHashMap::default(),
             owner_options: None,
         }
     }
@@ -7950,12 +8508,17 @@ impl Painter {
             owners_checked: false,
         };
         let previous = b.p.object_view;
-        let entries = mobiles
+        let mobile_list: Vec<(&'a Mobile, Option<[i64; 4]>)> = mobiles.collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        b.prerender_mobile_voxels(&mobile_list);
+        let entries = mobile_list
+            .into_iter()
             .map(|(m, view)| {
                 b.p.object_view = view;
                 b.mobile(m)
             })
             .collect();
+        b.p.prerendered.clear();
         b.p.object_view = previous;
         // A valid model can fail only when a particular facing is drawn.
         // Surface these late replacements alongside the other live notes.
@@ -8785,7 +9348,7 @@ mod shadow_tests {
     fn cutouts_follow_the_current_parts() {
         let mut scene = Scene::default();
         let mut f = kept();
-        let mut cutouts = BTreeMap::new();
+        let mut cutouts = Cutouts::default();
         let a = add_part_image(&mut scene, &img(1, 1, [1, 0], &[9])).unwrap();
         let b = add_part_image(&mut scene, &img(2, 1, [2, 0], &[0, 9])).unwrap();
         let m = voxel::SHADOW_MARK;
@@ -8816,7 +9379,7 @@ mod shadow_tests {
     fn a_lowered_shadow_excludes_the_parts_where_they_land() {
         let mut scene = Scene::default();
         let mut f = kept();
-        let mut cutouts = BTreeMap::new();
+        let mut cutouts = Cutouts::default();
         let m = voxel::SHADOW_MARK;
         // A part pixel at x = 1, drawn one pixel to the right of the shadow's point.
         let a = add_part_image(&mut scene, &img(1, 1, [1, 0], &[9])).unwrap();
@@ -8837,7 +9400,7 @@ mod shadow_tests {
     fn an_exclusion_that_changes_nothing_is_the_footprint_itself() {
         let mut scene = Scene::default();
         let mut f = kept();
-        let mut cutouts = BTreeMap::new();
+        let mut cutouts = Cutouts::default();
         let m = voxel::SHADOW_MARK;
         let a = add_part_image(&mut scene, &img(1, 1, [1, 0], &[9])).unwrap();
         let clear = add_part_image(&mut scene, &img(2, 1, [1, 0], &[0, 0])).unwrap();

@@ -450,17 +450,26 @@ impl Default for DriveState {
 
 /// Whether a vehicle is between steps or at a chain point (S-0209 Terms).
 pub fn between_steps_or_chain(w: &World, id: ObjectId) -> bool {
-    w.obj(id)
-        .and_then(|o| o.drive.as_ref())
-        .is_some_and(|d| d.between_steps)
-        || crate::hover::between_steps(w, id)
-        || crate::lift::stand_in_between_steps(w, id)
-        || at_chain_point(w, id)
+    w.obj(id).is_some_and(|o| between_steps_or_chain_obj(w, o))
+}
+
+/// [`between_steps_or_chain`] for an already-resolved object reference.
+#[inline]
+pub(crate) fn between_steps_or_chain_obj(w: &World, o: &crate::world::Object) -> bool {
+    o.drive.as_ref().is_some_and(|d| d.between_steps)
+        || (o.hover.is_some() && crate::hover::between_steps(w, o.id))
+        || (o.lift.seized && crate::lift::stand_in_between_steps(w, o.id))
+        || at_chain_point_obj(o)
 }
 
 /// Whether a vehicle is at a chain point (S-0209 Terms).
 pub fn at_chain_point(w: &World, id: ObjectId) -> bool {
-    let Some(o) = w.obj(id) else { return false };
+    w.obj(id).is_some_and(at_chain_point_obj)
+}
+
+/// [`at_chain_point`] for an already-resolved object reference.
+#[inline]
+pub(crate) fn at_chain_point_obj(o: &crate::world::Object) -> bool {
     let Some(d) = o.drive.as_ref() else {
         return false;
     };
@@ -468,15 +477,16 @@ pub fn at_chain_point(w: &World, id: ObjectId) -> bool {
         return false;
     };
     let Some(e) = t.e else { return false };
+    if !o.path.steps.first().is_some_and(|&g| g != e) {
+        return false;
+    }
     let Some(cp) = tracks::chain_point(t.d, e) else {
         return false;
     };
     // At the chain point: its position is that point (the step after the curve turns again: next stored step).
-    let (pts, _) = tracks::track(t.d, Some(e));
-    let p = pts[cp];
-    let at = (t.target.0 + p.0, t.target.1 + p.1) == (o.pos.x, o.pos.y);
-    let turns_again = o.path.steps.first().is_some_and(|&g| g != e);
-    at && turns_again
+    let (shape, _) = tracks::shape(t.d, Some(e));
+    let p = shape.get(cp);
+    (t.target.0 + p.0, t.target.1 + p.1) == (o.pos.x, o.pos.y)
 }
 
 /// Releases every vehicle-present claim of a vehicle.

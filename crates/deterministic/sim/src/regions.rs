@@ -44,6 +44,9 @@ pub struct Regions {
     pub dirty: bool,
     /// The sectors and connections of the corridor (S-0212 claim 13b).
     pub sectors: crate::corridor::Sectors,
+    /// Derived revision counter bumped on every rebuild, for coarse corridor
+    /// cache invalidation. Never saved or hashed.
+    pub(crate) rev: u64,
 }
 
 /// Where a cell lies for one zone, as claim 4 compares them.
@@ -204,11 +207,13 @@ pub fn rebuild(w: &mut World) {
             }
         }
     }
+    let next_rev = w.regions.rev.wrapping_add(1);
     w.regions = Regions {
         region,
         reach,
         dirty: false,
         sectors: Default::default(),
+        rev: next_rev,
     };
     w.regions.sectors = crate::corridor::build(w);
 }
