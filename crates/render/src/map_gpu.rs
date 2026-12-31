@@ -6225,6 +6225,80 @@ mod tests {
         assert!(blended.reads());
     }
 
+    /// The HiDPI look rounds off the corners no other spot of the group
+    /// touches, in a group with a wave too, whose spots in row order need no
+    /// marks otherwise.
+    #[test]
+    fn a_wave_groups_open_corners_are_those_its_spots_leave() {
+        let wave = SpotKind::Wave {
+            shift: (0, 0),
+            k: 130,
+        };
+        let line = SpotKind::Additive { rgb: [9, 9, 9] };
+        // In row order: a 3 x 2 block, a pixel at its corner, one far off.
+        let places = [
+            (4, 4, wave),
+            (5, 4, line),
+            (6, 4, wave),
+            (4, 5, line),
+            (5, 5, wave),
+            (6, 5, line),
+            (7, 6, line),
+            (12, 9, wave),
+        ];
+        let spots: Vec<Spot> = places
+            .iter()
+            .map(|&(x, y, kind)| Spot {
+                x,
+                y,
+                bias: 0,
+                kind,
+            })
+            .collect();
+        let group = |spots: Vec<Spot>| SpotGroup {
+            at: 0,
+            group: crate::scene::Group::Effects,
+            provisional: false,
+            spots: Arc::new(spots),
+        };
+        let mut scene = Scene::default();
+        // A group laid out before, whose marks must not be read for the next.
+        let filled = (0..12).flat_map(|y| (0..16).map(move |x| (x, y)));
+        scene.spots.push(group(
+            filled
+                .map(|(x, y)| Spot {
+                    x,
+                    y,
+                    bias: 0,
+                    kind: line,
+                })
+                .collect(),
+        ));
+        scene.spots.push(group(spots.clone()));
+        let view = View {
+            origin: (0, 0),
+            size: (64, 64),
+            reference: crate::compose::DEPTH_REFERENCE,
+        };
+        let filter = Filter::default();
+        let mut layout = SpotLayout::default();
+        layout.set_soft(true);
+        layout.sync(&scene);
+        layout.lay_out_view(&scene, &view, &filter, filter.group_mask());
+        let laid = &layout.instances[layout.instances.len() - spots.len()..];
+        let taken = |x: i32, y: i32| places.iter().any(|p| (p.0, p.1) == (x, y));
+        for (inst, &(x, y, _)) in laid.iter().zip(&places) {
+            assert_eq!((inst.place[0], inst.place[1]), (x, y));
+            let mut open = 0;
+            for (bit, (dx, dy)) in [(-1, -1), (1, -1), (-1, 1), (1, 1)].into_iter().enumerate() {
+                if !taken(x + dx, y) && !taken(x, y + dy) && !taken(x + dx, y + dy) {
+                    open |= 1 << bit;
+                }
+            }
+            assert_eq!((inst.place[3] >> 24) & 15, open, "corners of ({x}, {y})");
+        }
+    }
+
     #[test]
     fn schedule_passes_coalesces_disjoint_runs_and_preserves_hazards() {
         let view = View {
