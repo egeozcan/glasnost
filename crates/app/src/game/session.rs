@@ -424,6 +424,11 @@ pub struct Session {
     /// Active battlefield render density (`1..=4`), chosen after layout and
     /// watch zoom are finalized for the frame.
     render_scale: u32,
+    /// Presentation-only enhanced visuals (HD smooth-lit/AO voxels, 24-bit
+    /// colour lighting & blending, HiDPI beams/effects).
+    enhanced_visuals: bool,
+    /// Presentation-only 2D sprite/tile scaling filter.
+    sprite_filter: crate::settings::SpriteFilter,
     /// Pre-resolved per-type raw names, UTF-16/UTF-8 display names, and import
     /// flags for O(1) lookup across HUD, watch, countdowns, and tips.
     name_cache: RefCell<NameCache>,
@@ -917,6 +922,7 @@ impl Session {
             cursor,
             palettes,
             colour_blind,
+            false,
             watch,
             layers,
             crate::game::mod_package::Content {
@@ -937,6 +943,7 @@ impl Session {
         cursor: &CursorPaletteKeep,
         palettes: Option<glasnost_render::palette::PaletteState>,
         colour_blind: bool,
+        xbrz_upscale: bool,
         watch: bool,
         layers: Layers,
         content: crate::game::mod_package::Content<'_>,
@@ -947,6 +954,7 @@ impl Session {
             skirmish: true,
             game: GameMode::Skirmish,
             colour_blind,
+            xbrz_upscale,
             local: Some(LocalChoice {
                 house: local,
                 watch,
@@ -1225,6 +1233,8 @@ impl Session {
             tip_wait_until: None,
             art_rev: 0,
             render_scale: 1,
+            enhanced_visuals: false,
+            sprite_filter: crate::settings::SpriteFilter::Crisp,
             name_cache: RefCell::new(NameCache::default()),
             hud_cache: RefCell::new(None),
             intent_cache: RefCell::new(None),
@@ -1977,6 +1987,28 @@ impl Session {
         self.render_scale
     }
 
+    /// Updates presentation-only visual enhancement settings on this session.
+    pub fn set_presentation(
+        &mut self,
+        enhanced_visuals: bool,
+        sprite_filter: crate::settings::SpriteFilter,
+    ) {
+        self.enhanced_visuals = enhanced_visuals;
+        self.sprite_filter = sprite_filter;
+        if let Some(live) = self.resources.loaded.live.as_mut() {
+            live.set_requested_enhanced(enhanced_visuals);
+        }
+    }
+
+    /// GPU presentation options derived from the session's visual settings.
+    pub fn render_options(&self) -> glasnost_render::map_gpu::RenderOptions {
+        glasnost_render::map_gpu::RenderOptions {
+            true_color: self.enhanced_visuals,
+            sharp_filter: self.sprite_filter == crate::settings::SpriteFilter::Sharp,
+            hidpi_spots: self.enhanced_visuals,
+        }
+    }
+
     /// Attaches a decoded HD vehicle-destroyed effect PNG at `scale` (`1..=4`)
     /// so external HiDPI integration tests can exercise the HD GPU path.
     #[doc(hidden)]
@@ -1996,10 +2028,16 @@ impl Session {
         Ok(())
     }
 
-    /// Whether any loaded pack or mod asset provides higher-resolution (> 1x)
-    /// battlefield art.
+    /// Whether any loaded pack, mod asset, or active presentation enhancement
+    /// benefits from higher-resolution (> 1x) battlefield rendering.
     pub(crate) fn has_hd_map_art(&self) -> bool {
-        self.resources.loaded.assets.modern.has_hd_map_art()
+        self.enhanced_visuals
+            || self.sprite_filter == crate::settings::SpriteFilter::Sharp
+            // The images this game was loaded with, not the setting: a
+            // switch to or from xBRZ applies from the next game on, and 2x
+            // images drawn at 1x lose every second pixel.
+            || self.resources.loaded.options.xbrz_upscale
+            || self.resources.loaded.assets.modern.has_hd_map_art()
             || self.resources.loaded.assets.hd.has_hd_map_art()
             || self
                 .resources

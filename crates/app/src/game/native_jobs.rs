@@ -153,6 +153,7 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
             cursor,
             palettes,
             colour_blind,
+            xbrz_upscale,
             watch,
         } => {
             let vfs = vfs.into_shared().map_err(|vfs| {
@@ -175,6 +176,7 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
                 cursor,
                 palettes,
                 colour_blind,
+                xbrz_upscale,
                 watch,
             })
         }

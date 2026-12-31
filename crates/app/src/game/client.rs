@@ -122,6 +122,9 @@ pub enum Job {
         /// The player houses show our colour-blind colours (the person's
         /// setting; presentation only).
         colour_blind: bool,
+        /// Palette-aware 2× pixel-art upscaling for this game's 1× sprites and
+        /// terrain tiles (presentation only).
+        xbrz_upscale: bool,
         /// `local` is an AI house the client watches (the performance
         /// benchmark, M8 step C4).
         watch: bool,
@@ -197,6 +200,7 @@ pub async fn run_job(job: Job) -> Done {
             cursor,
             palettes,
             colour_blind,
+            xbrz_upscale,
             watch,
         } => {
             let make = |rules: &glasnost_sim::rules::SimRules| {
@@ -214,6 +218,7 @@ pub async fn run_job(job: Job) -> Done {
                 &cursor,
                 palettes,
                 colour_blind,
+                xbrz_upscale,
                 watch,
                 lobby.layers,
                 mod_package::Content {
@@ -1203,6 +1208,7 @@ impl Client {
         }
         if let Some(s) = self.session.as_mut() {
             s.scroll_index = self.settings.scroll_index;
+            s.set_presentation(self.settings.enhanced_visuals, self.settings.sprite_filter);
             s.resize(self.size, scale);
         }
     }
@@ -1664,9 +1670,19 @@ impl Client {
             cursor: install.cursor_palette.clone(),
             palettes: self.palettes.clone(),
             colour_blind: self.settings.colour_blind,
+            xbrz_upscale: self.loads_xbrz(),
             watch: false,
         });
         self.loading_music();
+    }
+
+    /// Whether a game loaded now takes the xBRZ 2x art: the setting asks for
+    /// it and the battlefield can be drawn above 1x, where its detail shows.
+    /// At 1x it would only cost memory and drop every second pixel.
+    pub(super) fn loads_xbrz(&self) -> bool {
+        self.settings.sprite_filter == crate::settings::SpriteFilter::Xbrz
+            && !self.cpu_map
+            && self.display().factor > 1
     }
 
     /// The window as the host gave it, with the display factor in use; one
@@ -4133,6 +4149,14 @@ impl Client {
         self.painter.touch_icon_pages();
         self.radar_key = None;
         self.previews.forget_upload();
+    }
+
+    /// Keeps the running game's enhanced voxel images to what a renderer
+    /// whose direct-colour atlas may take `atlas` bytes has room for.
+    pub fn fit_poses(&mut self, atlas: u64) {
+        if let Some(live) = self.session.as_mut().and_then(|s| s.loaded.live.as_mut()) {
+            live.fit_poses(atlas);
+        }
     }
 
     /// Gives the painter an atlas of `side` × `side`, the device's sprite

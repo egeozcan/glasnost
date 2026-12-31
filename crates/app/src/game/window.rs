@@ -1614,6 +1614,7 @@ struct MapDrawn {
     view: glasnost_render::scene::View,
     filter: glasnost_render::scene::Filter,
     render_scale: u32,
+    render_opts: glasnost_render::map_gpu::RenderOptions,
 }
 
 /// Ensures a CPU-composed RGBA map buffer fits within the device's
@@ -1982,6 +1983,9 @@ impl GpuDraw {
         let start = self.lap();
         // design: render (#103): the painter's atlas takes the GPU atlas's side (a no-op once it has)
         client.fit_atlas(self.batch.atlas_side());
+        if let Some(m) = &self.map {
+            client.fit_poses(m.renderer.rgba_budget());
+        }
         let serial = client.game_serial;
         let in_game = client.shell.screen == Screen::Game && client.session.is_some();
         let goes = renderer_goes(self.map.as_ref().map(|m| m.serial), in_game, serial);
@@ -2134,6 +2138,7 @@ impl GpuDraw {
         let start = self.lap();
         let v = s.view();
         let scale = s.render_scale().clamp(1, 4);
+        let render_opts = s.render_options();
         let max_tex = device.limits().max_texture_dimension_2d;
         let phys = (
             v.size.0.saturating_mul(scale),
@@ -2151,7 +2156,7 @@ impl GpuDraw {
         let synced = match self.map.as_mut() {
             Some(m) if m.serial == serial => m
                 .renderer
-                .sync_for_scale(device, queue, s.scene(), scale)
+                .sync_for_scale_opts(device, queue, s.scene(), scale, render_opts)
                 .is_ok(),
             _ => false,
         };
@@ -2160,7 +2165,7 @@ impl GpuDraw {
             // design: render (#102): the old renderer and its target go before the new one is built, so the two atlases never exist at once
             self.retire_map(queue);
             self.batch.remove_image(MAP_IMAGE);
-            let renderer = MapRenderer::new_scaled(
+            let mut renderer = MapRenderer::new_scaled(
                 device,
                 queue,
                 s.scene(),
@@ -2169,6 +2174,11 @@ impl GpuDraw {
                 scale,
             )
             .map_err(|e| e.to_string())?;
+            if render_opts.true_color {
+                renderer
+                    .sync_for_scale_opts(device, queue, s.scene(), scale, render_opts)
+                    .map_err(|e| e.to_string())?;
+            }
             self.map = Some(MapGpu {
                 serial,
                 renderer,
@@ -2223,13 +2233,14 @@ impl GpuDraw {
                     && d.view == v
                     && d.filter == *s.filter()
                     && d.render_scale == scale
+                    && d.render_opts == render_opts
             })
         {
             self.kept += 1;
             self.laps.map = lap() - drawn;
             return Ok((phys, scale));
         }
-        m.renderer.render_lit_scaled_into(
+        m.renderer.render_lit_scaled_opts_into(
             device,
             queue,
             encoder,
@@ -2241,12 +2252,14 @@ impl GpuDraw {
             &glasnost_render::compose::ComposeQuirks::default(),
             alpha,
             scale,
+            render_opts,
         );
         m.drawn = Some(MapDrawn {
             stamp,
             view: v,
             filter: s.filter().clone(),
             render_scale: scale,
+            render_opts,
         });
         // design: render (#521): recorded, not yet shown: a frame dropped before it is drawn leaves the next frame to record it again
         m.shown.set(false);

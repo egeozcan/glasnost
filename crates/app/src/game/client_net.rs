@@ -1420,6 +1420,7 @@ impl Client {
             cursor: install.cursor_palette.clone(),
             palettes: self.palettes.clone(),
             colour_blind: self.settings.colour_blind,
+            xbrz_upscale: self.loads_xbrz(),
             watch: false,
         };
         self.begun();

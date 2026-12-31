@@ -29,8 +29,8 @@ use glasnost_map::{CellGrid, CellXY, LightingSet, Map, NO_OVERLAY};
 use glasnost_num::geom::n_step;
 use glasnost_num::{F64, Rounding};
 use glasnost_render::compose::{
-    CompanionBody, DIAMOND_WIDTH, DepthTest, Paint, Profile, Row565, Shade, SignedImage,
-    Translucency, companion_origin, row565,
+    CompanionBody, DIAMOND_WIDTH, DepthTest, Paint, Profile, Shade, SignedImage, Translucency,
+    companion_origin,
 };
 
 use glasnost_render::light::{self, DetailLevel, LightQuirks, LightSource, TileTable};
@@ -120,6 +120,10 @@ pub struct Options {
     /// ([`COLOUR_BLIND_SLOTS`]) instead of their slots' definitions: the
     /// person's presentation choice (M8 step C3), never game data.
     pub colour_blind: bool,
+    /// Palette-aware 2× pixel-art upscaling for 1× indexed sprites (`.SHP`)
+    /// and terrain tiles (`.TMP`) when no HD pack already supplies them, done
+    /// once for each image, when the scene first needs it (presentation-only).
+    pub xbrz_upscale: bool,
     /// The house a client game is played or watched from, as the session
     /// asks for it; `None` outside the client's games. The loader resolves
     /// it to the local house and gives the placeholder human house that
@@ -180,6 +184,7 @@ impl Default for Options {
             unresolved_owners: Vec::new(),
             game: GameMode::Sandbox,
             colour_blind: false,
+            xbrz_upscale: false,
             local: None,
         }
     }
@@ -493,12 +498,163 @@ fn large_image(img: &voxel::PartImage) -> bool {
     u64::from(img.width) * u64::from(img.height) > LARGE_PART_PIXELS
 }
 
+/// Either a canonical indexed voxel part or a presentation-only enhanced
+/// smooth-lit + 3D AO voxel part.
+enum RasterPart {
+    Indexed(voxel::PartImage),
+    Enhanced(voxel::EnhancedPartImage),
+}
+
+impl RasterPart {
+    fn is_large(&self) -> bool {
+        match self {
+            Self::Indexed(i) => large_image(i),
+            Self::Enhanced(i) => u64::from(i.width) * u64::from(i.height) > LARGE_PART_PIXELS,
+        }
+    }
+
+    fn exceeds_limit(&self) -> bool {
+        match self {
+            Self::Indexed(i) => i.exceeds_limit(),
+            Self::Enhanced(i) => {
+                i.copy_size[0] > voxel::IMAGE_LIMIT || i.copy_size[1] > voxel::IMAGE_LIMIT
+            }
+        }
+    }
+
+    fn copy_size(&self) -> [i64; 2] {
+        match self {
+            Self::Indexed(i) => i.copy_size,
+            Self::Enhanced(i) => i.copy_size,
+        }
+    }
+
+    /// The scene bytes of an enhanced part that is not large, which count
+    /// against [`enhanced_pose_budget`]; 0 for any other part.
+    fn budget_bytes(&self) -> u64 {
+        match self {
+            // Four bytes of shading and palette index, one of coverage.
+            Self::Enhanced(i) if !self.is_large() => u64::from(i.width) * u64::from(i.height) * 5,
+            _ => 0,
+        }
+    }
+}
+
+/// The bytes of settled enhanced poses kept while no redraw uses them, for a
+/// renderer whose direct-colour atlas may take `atlas` bytes: a quarter, our
+/// own choice. The atlas grows by copying, so the old and the new one must
+/// fit together, and it holds the poses in use and other art as well. Within
+/// this a long match with many types, facings and slopes does not fill it
+/// and repack it for every new pose.
+pub(crate) fn enhanced_pose_budget(atlas: u64) -> u64 {
+    atlas / 4
+}
+
+/// The smallest atlas budget, in use until the client knows its device's
+/// ([`Painter::pose_budget`]).
+const SMALLEST_ATLAS_BUDGET: u64 = 96 << 20;
+
+/// A settled voxel image kept apart from its type's cache
+/// ([`Painter::large`]).
+#[derive(Clone, Copy, Debug)]
+struct KeptPart {
+    part: PlacedPart,
+    /// The last redraw that used it.
+    used: u64,
+    /// [`RasterPart::budget_bytes`]: 0 for a large image, released as soon
+    /// as it is unused for [`TRANSIENT_REDRAWS`] redraws.
+    bytes: u64,
+}
+
 /// The scene images released by the painter, for its next transient images
 /// to take (design: render (#104)), and the redraws ended so far.
 #[derive(Clone, Debug, Default)]
 struct TransientPool {
     free: Vec<u32>,
+    free_rgba: Vec<u32>,
     now: u64,
+}
+
+/// The colours `paint` gives the palette indices of an image at normal
+/// light, `None` for a paint that takes no colour from its image.
+fn paint_colours(scene: &Scene, paint: Paint) -> Option<Palette> {
+    let row = match paint {
+        Paint::Row(r) | Paint::Diamond(r) => r,
+        Paint::Lit(s) | Paint::LitDiamond(s) | Paint::Translucent(s, _) => {
+            // spec: S-0104 claim 15 (1000 ‰ at the default light-alpha is a table's normal row)
+            let normal = Shade::new(s.base as usize, usize::from(s.rows), 1000);
+            normal.row(light::DEFAULT_LIGHT_ALPHA as u8)
+        }
+        Paint::Shadow | Paint::Pixel(_) => return None,
+    };
+    Some(Palette {
+        colors: scene.row_rgb(row),
+    })
+}
+
+/// Releases a scene image back into the appropriate free pool (indexed vs RGBA
+/// pair), ensuring RGBA pair IDs never enter `pool.free`.
+fn release_scene_image(scene: &mut Scene, pool: &mut TransientPool, id: u32) {
+    if scene.is_rgba(id) {
+        if scene
+            .put_rgba_scaled(Some(id), 0, 0, 1, Vec::new(), None)
+            .is_some()
+        {
+            pool.free_rgba.push(id);
+        }
+    } else if scene.resize_image(id, IndexedImage::empty()) {
+        pool.free.push(id);
+    }
+}
+
+/// Takes unused enhanced poses out of `large`, longest unused first, until
+/// the rest hold at most `budget` bytes, and gives their images. A pose that
+/// is not `stale` stays, whatever it holds.
+fn trim_enhanced(
+    large: &mut BTreeMap<(Kind, usize, voxel::ImageKey), KeptPart>,
+    budget: u64,
+    stale: impl Fn(u64) -> bool,
+) -> Vec<u32> {
+    let mut held: u64 = large.values().map(|k| k.bytes).sum();
+    if held <= budget {
+        return Vec::new();
+    }
+    let mut idle: Vec<_> = large
+        .iter()
+        .filter(|(_, k)| k.bytes > 0 && stale(k.used))
+        .map(|(key, k)| (k.used, *key))
+        .collect();
+    idle.sort_unstable();
+    let mut out = Vec::new();
+    for (_, key) in idle {
+        if held <= budget {
+            break;
+        }
+        if let Some(k) = large.remove(&key) {
+            held -= k.bytes;
+            out.push(k.part.0);
+        }
+    }
+    out
+}
+
+/// [`trim_enhanced`] on invented poses `(image, last use, bytes)`, stale when
+/// last used before `now`.
+#[cfg(test)]
+pub(super) fn trim_enhanced_for_test(poses: &[(u32, u64, u64)], budget: u64, now: u64) -> Vec<u32> {
+    let mut large = poses
+        .iter()
+        .map(|&(image, used, bytes)| {
+            let kept = KeptPart {
+                part: (image, [0, 0]),
+                used,
+                bytes,
+            };
+            let key = voxel::ImageKey::Turret(voxel::building_turret_key(0, 0));
+            ((Kind::Vehicles, image as usize, key), kept)
+        })
+        .collect();
+    trim_enhanced(&mut large, budget, |used| used < now)
 }
 
 /// Adds a transient voxel part or shadow image to `scene`, in a released
@@ -526,6 +682,35 @@ fn add_transient_image_scaled(
         None => scene.add_image_scaled(image, scale)?,
     };
     Some((id, [img.offset[0] as i32, img.offset[1] as i32]))
+}
+
+/// Adds a `RasterPart` (indexed or enhanced shaded-palette) to `scene`,
+/// reusing an idle slot from `pool` when available.
+fn add_raster_part_scaled(
+    scene: &mut Scene,
+    pool: &mut TransientPool,
+    part: RasterPart,
+    scale: u8,
+) -> Option<PlacedPart> {
+    match part {
+        RasterPart::Indexed(img) => add_transient_image_scaled(scene, pool, &img, scale),
+        RasterPart::Enhanced(img) => {
+            if img.width == 0 || img.height == 0 {
+                return None;
+            }
+            let scale = scale.clamp(1, 4);
+            let reuse = pool.free_rgba.pop();
+            let id = scene.put_shaded_palette_scaled(
+                reuse,
+                img.width,
+                img.height,
+                scale,
+                img.rgba,
+                &img.indices,
+            )?;
+            Some((id, [img.offset[0] as i32, img.offset[1] as i32]))
+        }
+    }
 }
 
 /// A type's drawing angle in radians (S-0105 Import mapping): the degrees
@@ -1362,18 +1547,18 @@ struct Rows {
 }
 
 impl Rows {
-    /// Puts the table `rows` into `scene`: into the rows of a freed table
-    /// of its size, or after the last row (design: render (#107)). Returns
-    /// its first row.
-    fn place(&mut self, scene: &mut Scene, rows: &[Row565]) -> usize {
+    /// Puts the full 24-bit RGB table `rows` into `scene` (keeping canonical
+    /// 5-6-5 rows in lockstep): into the rows of a freed table of its size, or
+    /// after the last row (design: render (#107)). Returns its first row.
+    fn place_rgb(&mut self, scene: &mut Scene, rows: &[[Rgb8; 256]]) -> usize {
         if let Some(base) = self.free.get_mut(&rows.len()).and_then(Vec::pop)
-            && scene.replace_rows(base, rows)
+            && scene.replace_rows_rgb(base, rows)
         {
             return base;
         }
         let base = scene.rows.len();
         for &row in rows {
-            scene.add_row(row);
+            scene.add_row_rgb(row);
         }
         base
     }
@@ -1441,6 +1626,11 @@ pub struct Painter {
     /// caches. When `render_scale` or `hd.voxel_scale` changes, caches flush
     /// cleanly back into `pool.free`.
     voxel_scale_cached: u8,
+    /// The bytes of unused enhanced poses kept ([`enhanced_pose_budget`]).
+    pub(crate) pose_budget: u64,
+    /// Whether cached voxel parts use enhanced smooth Blinn-Phong + 3D AO
+    /// shading (`true`) or canonical VPL palette shading (`false`).
+    enhanced_voxels_cached: bool,
     lights: Lights,
     rows: Rows,
     /// The shared 1 × 1 images of the target lines and of the pixel
@@ -1501,8 +1691,10 @@ pub struct Painter {
     /// last redraw that used it: kept apart from the types' image caches as
     /// transient images and released once unused for [`TRANSIENT_REDRAWS`]
     /// redraws, so that a model drawn very large keeps no image per pose for
-    /// ever (design: render (#108)).
-    large: BTreeMap<(Kind, usize, voxel::ImageKey), (PlacedPart, u64)>,
+    /// ever (design: render (#108)). Enhanced parts, many times the bytes of
+    /// ordinary ones, are here at any size, and are released, longest
+    /// unused first, only over [`Painter::pose_budget`].
+    large: BTreeMap<(Kind, usize, voxel::ImageKey), KeptPart>,
     /// The settled vehicle shadow footprints whose image is large, by their
     /// key in `footprints`, each with the last redraw that used it: released
     /// with their images once unused, as `large` (design: render (#108)).
@@ -2166,13 +2358,15 @@ impl<'a> Builder<'a> {
     }
 
     /// An image of a sprite file's frame, decoded once, with its frame
-    /// rectangle's offset on the canvas and the canvas size.
+    /// rectangle's offset on the canvas and the canvas size. `paint` is what
+    /// it is first drawn with: xBRZ art takes its edges from those colours.
     fn sprite_frame(
         &mut self,
         file: &[u8],
         frame: usize,
         point: Option<(i32, i32)>,
         colour: bool,
+        paint: Paint,
     ) -> Option<SpriteFrame> {
         let assets = self.assets;
         let scene = &mut self.built.scene;
@@ -2239,12 +2433,27 @@ impl<'a> Builder<'a> {
                     None
                 };
                 let id = hd_id.or_else(|| {
-                    assets
+                    let img = assets
                         .get(file)
                         .and_then(|b| Shp::parse(b).ok())
                         .and_then(|shp| shp.decode_frame(frame).ok())
-                        .filter(|i| i.width() > 0 && i.height() > 0)
-                        .map(|i| scene.add_image(i))
+                        .filter(|i| i.width() > 0 && i.height() > 0)?;
+                    if self.options.xbrz_upscale
+                        && let Some(up) = glasnost_render::upscale::upscale_2x_indexed(
+                            &img,
+                            paint_colours(scene, paint)
+                                .as_ref()
+                                .unwrap_or(&self.palettes.unit),
+                            glasnost_render::upscale::UpscaleOptions {
+                                is_diamond: false,
+                                preserve_remap: true,
+                            },
+                        )
+                        && let Some(scaled_id) = scene.add_image_scaled(up, 2)
+                    {
+                        return Some(scaled_id);
+                    }
+                    Some(scene.add_image(img))
                 });
                 heads.images[frame] = Some(id);
                 id
@@ -2274,7 +2483,7 @@ impl<'a> Builder<'a> {
         object: Option<u32>,
     ) -> Option<Item> {
         let (image, (fx, fy), (cw, ch)) =
-            self.sprite_frame(file, frame, Some(p), !matches!(paint, Paint::Shadow))?;
+            self.sprite_frame(file, frame, Some(p), !matches!(paint, Paint::Shadow), paint)?;
         Some(Item {
             image,
             // spec: S-0102 F6 (⌊W/2⌋ and ⌊H/2⌋: W and H are positive, so truncation is the floor)
@@ -2348,6 +2557,22 @@ impl<'a> Builder<'a> {
                                 .scene
                                 .add_image_scaled(h.diamond.image.clone(), hd_scale)
                         })
+                        .or_else(|| {
+                            self.options
+                                .xbrz_upscale
+                                .then(|| {
+                                    glasnost_render::upscale::upscale_2x_indexed(
+                                        &dia.image,
+                                        &self.palettes.tile,
+                                        glasnost_render::upscale::UpscaleOptions {
+                                            is_diamond: true,
+                                            preserve_remap: false,
+                                        },
+                                    )
+                                })
+                                .flatten()
+                                .and_then(|up| self.built.scene.add_image_scaled(up, 2))
+                        })
                         .unwrap_or_else(|| self.built.scene.add_image(dia.image.clone()));
                     let dep = dia.depth.clone().map(|i| self.built.scene.add_image(i));
                     let extra = d.extra.as_ref().map(|e| {
@@ -2362,6 +2587,22 @@ impl<'a> Builder<'a> {
                                 self.built
                                     .scene
                                     .add_image_scaled(he.image.clone(), hd_scale)
+                            })
+                            .or_else(|| {
+                                self.options
+                                    .xbrz_upscale
+                                    .then(|| {
+                                        glasnost_render::upscale::upscale_2x_indexed(
+                                            &e.image,
+                                            &self.palettes.tile,
+                                            glasnost_render::upscale::UpscaleOptions {
+                                                is_diamond: false,
+                                                preserve_remap: false,
+                                            },
+                                        )
+                                    })
+                                    .flatten()
+                                    .and_then(|up| self.built.scene.add_image_scaled(up, 2))
                             })
                             .unwrap_or_else(|| self.built.scene.add_image(e.image.clone()));
                         let ed = e.depth.clone().map(|i| self.built.scene.add_image(i));
@@ -2573,8 +2814,8 @@ impl<'a> Builder<'a> {
                 };
                 let t = light::untinted_table(pal);
                 let base = self.built.scene.rows.len();
-                for row in &t {
-                    self.built.scene.add_row(row565(row));
+                for &row in &t {
+                    self.built.scene.add_row_rgb(row);
                 }
                 self.p.rows.startup.insert(mine, (base, t.len()));
                 (base, t.len())
@@ -4165,17 +4406,23 @@ impl<'a> Builder<'a> {
             let vpl = b.vpl();
             // spec: S-0306 claim 30 (motion-file frame 0)
             let vscale = b.voxel_scale();
-            let (img, s) = voxel::draw_model_shaded_scaled(
-                &model,
-                0,
-                &draw,
-                vpl.as_deref(),
-                &shades,
-                &q,
-                vscale,
-            )?;
-            b.limit_checked(&file, "projectile", key, Some(img))
-                .map(|i| (i, s))
+            let part = if b.p.enhanced_voxels_cached {
+                let (img, s) = voxel::draw_model_shaded_enhanced(&model, 0, &draw, &q, vscale)?;
+                (RasterPart::Enhanced(img), s)
+            } else {
+                let (img, s) = voxel::draw_model_shaded_scaled(
+                    &model,
+                    0,
+                    &draw,
+                    vpl.as_deref(),
+                    &shades,
+                    &q,
+                    vscale,
+                )?;
+                (RasterPart::Indexed(img), s)
+            };
+            b.limit_checked_part(&file, "projectile", key, part.0)
+                .map(|p| (p, part.1))
         });
         let Some(part) = part else {
             return Vec::new();
@@ -4413,8 +4660,8 @@ impl<'a> Builder<'a> {
         // spec: S-0103 claim 5 (a single-shade palette has one shade row)
         let t = light::shade_table(&pal, WHITE, 1, None);
         let base = self.built.scene.rows.len();
-        for row in &t {
-            self.built.scene.add_row(row565(row));
+        for &row in &t {
+            self.built.scene.add_row_rgb(row);
         }
         self.p.rows.single.insert(hsv, (base, t.len()));
         (base, t.len())
@@ -4440,8 +4687,8 @@ impl<'a> Builder<'a> {
                 // spec: S-0306 Terms and S-0104 claim 6 (a 53-row table built like the anim palette's, never tinted)
                 let t = light::untinted_table(&pal);
                 let base = self.built.scene.rows.len();
-                for row in &t {
-                    self.built.scene.add_row(row565(row));
+                for &row in &t {
+                    self.built.scene.add_row_rgb(row);
                 }
                 (base, t.len())
             });
@@ -4689,8 +4936,8 @@ impl<'a> Builder<'a> {
                     let pal = house_palette(&self.palettes.unit, first);
                     let t = light::shade_table(&pal, WHITE, 1, None);
                     let base = self.built.scene.rows.len();
-                    for row in &t {
-                        self.built.scene.add_row(row565(row));
+                    for &row in &t {
+                        self.built.scene.add_row_rgb(row);
                     }
                     self.p.rows.alt = Some((base, t.len()));
                     (base, t.len())
@@ -4712,8 +4959,8 @@ impl<'a> Builder<'a> {
                 // spec: S-0103 claim 8 row 5, S-0104 claim 6 (the anim palette's untinted table)
                 let t = light::untinted_table(&self.palettes.anim);
                 let base = self.built.scene.rows.len();
-                for row in &t {
-                    self.built.scene.add_row(row565(row));
+                for &row in &t {
+                    self.built.scene.add_row_rgb(row);
                 }
                 self.p.rows.anim = Some((base, t.len()));
                 (base, t.len())
@@ -4835,16 +5082,29 @@ impl<'a> Builder<'a> {
                     Pose::BarrelOnly => voxel::building_barrel_only(facing, elevation, &q),
                 };
                 let vscale = b.voxel_scale();
-                let (img, s) = b.p.canvas.draw_part_scaled(
-                    &m,
-                    frame,
-                    &draw,
-                    vpl.as_deref(),
-                    depth_buffered,
-                    &q,
-                    vscale,
-                )?;
-                b.limit_checked(&file, role, key, Some(img)).map(|i| (i, s))
+                let (part, s) = if b.p.enhanced_voxels_cached {
+                    let (img, s) = b.p.canvas.draw_part_enhanced(
+                        &m,
+                        frame,
+                        &draw,
+                        depth_buffered,
+                        &q,
+                        vscale,
+                    )?;
+                    (RasterPart::Enhanced(img), s)
+                } else {
+                    let (img, s) = b.p.canvas.draw_part_scaled(
+                        &m,
+                        frame,
+                        &draw,
+                        vpl.as_deref(),
+                        depth_buffered,
+                        &q,
+                        vscale,
+                    )?;
+                    (RasterPart::Indexed(img), s)
+                };
+                b.limit_checked_part(&file, role, key, part).map(|p| (p, s))
             }) {
                 items.push(Self::part_item(
                     part,
@@ -5589,7 +5849,7 @@ impl<'a> Builder<'a> {
             }
             // A sprite frame as a part placed relative to the draw point (S-0102 F6).
             let sprite_part = |b: &mut Self, f: usize, colour: bool| {
-                b.sprite_frame(sprite, f, None, colour)
+                b.sprite_frame(sprite, f, None, colour, Paint::Lit(row))
                     .map(|(id, (fx, fy), (cw, ch))| (id, [-cw / 2 + fx, -ch / 2 + fy]))
             };
             let body_part = sprite_part(self, frame, true);
@@ -5743,7 +6003,7 @@ impl<'a> Builder<'a> {
                 vscale,
             )?;
             b.limit_checked(&file, "barrel", key, Some(img))
-                .map(|i| (i, s))
+                .map(|i| (RasterPart::Indexed(i), s))
         })
     }
 
@@ -5825,6 +6085,24 @@ impl<'a> Builder<'a> {
             .map(|vxl| Arc::new(voxel::VoxelModel::new(&vxl, None, &VoxelQuirks::default())));
         self.p.models.insert(key, m.clone());
         m
+    }
+
+    /// [`Self::limit_checked`] for a classic or enhanced part.
+    fn limit_checked_part(
+        &mut self,
+        file: &[u8],
+        role: &str,
+        key: impl std::fmt::Debug,
+        part: RasterPart,
+    ) -> Option<RasterPart> {
+        if part.exceeds_limit()
+            // spec: S-0105 claim 22, Import mapping (one warning per model, not per pose, appearance or image role)
+            && self.p.oversized.insert(upper(file))
+        {
+            let note = notes::voxel_too_large(file, role, &format!("{key:?}"), part.copy_size());
+            self.note(&note);
+        }
+        Some(part)
     }
 
     /// `img`, drawn from the model `file` in the role `role` at the image
@@ -5920,8 +6198,8 @@ impl<'a> Builder<'a> {
 
     /// Adds a voxel part image to the scene: its index and offset from the
     /// draw point (S-0105 claim 25, F6).
-    fn add_part_scaled(&mut self, img: &voxel::PartImage, scale: u8) -> Option<(u32, [i32; 2])> {
-        add_transient_image_scaled(&mut self.built.scene, &mut self.p.pool, img, scale)
+    fn add_raster_part(&mut self, part: RasterPart, scale: u8) -> Option<(u32, [i32; 2])> {
+        add_raster_part_scaled(&mut self.built.scene, &mut self.p.pool, part, scale)
     }
 
     /// A voxel part image placed at `point` (S-0105 claim 25, F6; S-0102 F2:
@@ -5962,7 +6240,7 @@ impl<'a> Builder<'a> {
         kind: Kind,
         idx: usize,
         key: voxel::ImageKey,
-        draw: impl FnOnce(&mut Self) -> Option<(voxel::PartImage, u8)>,
+        draw: impl FnOnce(&mut Self) -> Option<(RasterPart, u8)>,
     ) -> Option<(u32, [i32; 2])> {
         self.cached_part_in(kind, idx, None, key, draw)
     }
@@ -5976,15 +6254,15 @@ impl<'a> Builder<'a> {
         idx: usize,
         rocked: Option<Pose>,
         key: voxel::ImageKey,
-        draw: impl FnOnce(&mut Self) -> Option<(voxel::PartImage, u8)>,
+        draw: impl FnOnce(&mut Self) -> Option<(RasterPart, u8)>,
     ) -> Option<(u32, [i32; 2])> {
         let now = self.p.pool.now;
         // design: render (#108): a large settled image, marked used in this redraw
         if rocked.is_none()
-            && let Some((p, used)) = self.p.large.get_mut(&(kind, idx, key))
+            && let Some(kept) = self.p.large.get_mut(&(kind, idx, key))
         {
-            *used = now;
-            return Some(*p);
+            kept.used = now;
+            return Some(kept.part);
         }
         if let Some(p) = self
             .image_cache(kind, idx, rocked)
@@ -5995,24 +6273,27 @@ impl<'a> Builder<'a> {
         let img = draw(self);
         // A building's drawing is kept and drawn again from its inputs (#145), not looked up per
         // redraw, so its images stay settled.
-        if rocked.is_none()
-            && kind != Kind::Buildings
-            && let Some((img, s)) = &img
-            && large_image(img)
-        {
-            // design: render (#108): kept as a transient image, not in the type's cache
-            let part = add_transient_image_scaled(&mut self.built.scene, &mut self.p.pool, img, *s);
-            if let Some(p) = part {
-                self.p.large.insert((kind, idx, key), (p, now));
+        if let Some((img, s)) = img {
+            let bytes = img.budget_bytes();
+            if rocked.is_none() && kind != Kind::Buildings && (img.is_large() || bytes > 0) {
+                // design: render (#108): kept as a transient image, not in the type's cache
+                let part = add_raster_part_scaled(&mut self.built.scene, &mut self.p.pool, img, s);
+                if let Some(part) = part {
+                    let kept = KeptPart {
+                        part,
+                        used: now,
+                        bytes,
+                    };
+                    self.p.large.insert((kind, idx, key), kept);
+                }
+                return part;
             }
+            let part = self.add_raster_part(img, s);
+            self.image_cache_mut(kind, idx, rocked).insert(key, part);
             return part;
         }
-        let part = img.and_then(|(img, s)| match rocked {
-            None => self.add_part_scaled(&img, s),
-            Some(_) => add_transient_image_scaled(&mut self.built.scene, &mut self.p.pool, &img, s),
-        });
-        self.image_cache_mut(kind, idx, rocked).insert(key, part);
-        part
+        self.image_cache_mut(kind, idx, rocked).insert(key, None);
+        None
     }
 
     /// The image cache of type `(kind, idx)` for `rocked` (`None`: settled).
@@ -6404,8 +6685,9 @@ impl<'a> Builder<'a> {
         // An aircraft's shadow comes before the body, which covers it.
         if kind != Kind::Vehicles
             && let Some(s) = shadow
-            && let Some(part) =
-                self.cached_part_in(kind, idx, shadow_list, shadow_key, |b| draw_shadow(b, s))
+            && let Some(part) = self.cached_part_in(kind, idx, shadow_list, shadow_key, |b| {
+                draw_shadow(b, s).map(|(i, sc)| (RasterPart::Indexed(i), sc))
+            })
         {
             // spec: S-0102 claim 18 (the voxel shadow: bias U, upright, a reader, in the object's
             // own drawing; it never paints over its own aircraft)
@@ -6437,17 +6719,30 @@ impl<'a> Builder<'a> {
             let body = b.voxel_model(body_file)?;
             let vpl = b.vpl();
             let vscale = b.voxel_scale();
-            let (img, s) = b.p.canvas.draw_part_scaled(
-                &body,
-                body_frame,
-                &pose().body,
-                vpl.as_deref(),
-                depth_buffered,
-                &q,
-                vscale,
-            )?;
-            b.limit_checked(body_file, "body", key, Some(img))
-                .map(|i| (i, s))
+            let (part, s) = if b.p.enhanced_voxels_cached {
+                let (img, s) = b.p.canvas.draw_part_enhanced(
+                    &body,
+                    body_frame,
+                    &pose().body,
+                    depth_buffered,
+                    &q,
+                    vscale,
+                )?;
+                (RasterPart::Enhanced(img), s)
+            } else {
+                let (img, s) = b.p.canvas.draw_part_scaled(
+                    &body,
+                    body_frame,
+                    &pose().body,
+                    vpl.as_deref(),
+                    depth_buffered,
+                    &q,
+                    vscale,
+                )?;
+                (RasterPart::Indexed(img), s)
+            };
+            b.limit_checked_part(body_file, "body", key, part)
+                .map(|p| (p, s))
         }) {
             placed.push(part);
             // spec: S-0102 claim 13 (a voxel vehicle: bias U, upright, a reader)
@@ -6521,17 +6816,30 @@ impl<'a> Builder<'a> {
                         (p.turret, turret_frame)
                     };
                     let vscale = b.voxel_scale();
-                    let (img, s) = b.p.canvas.draw_part_scaled(
-                        &model,
-                        frame,
-                        &draw,
-                        vpl.as_deref(),
-                        depth_buffered,
-                        &q,
-                        vscale,
-                    )?;
-                    b.limit_checked(file, part_name, key, Some(img))
-                        .map(|i| (i, s))
+                    let (part, s) = if b.p.enhanced_voxels_cached {
+                        let (img, s) = b.p.canvas.draw_part_enhanced(
+                            &model,
+                            frame,
+                            &draw,
+                            depth_buffered,
+                            &q,
+                            vscale,
+                        )?;
+                        (RasterPart::Enhanced(img), s)
+                    } else {
+                        let (img, s) = b.p.canvas.draw_part_scaled(
+                            &model,
+                            frame,
+                            &draw,
+                            vpl.as_deref(),
+                            depth_buffered,
+                            &q,
+                            vscale,
+                        )?;
+                        (RasterPart::Indexed(img), s)
+                    };
+                    b.limit_checked_part(file, part_name, key, part)
+                        .map(|p| (p, s))
                 }) {
                     placed.push(part);
                     items.push(Self::part_item(
@@ -7318,6 +7626,8 @@ impl Painter {
             poses: crate::art::Poses::default(),
             render_scale: 1,
             voxel_scale_cached: 1,
+            pose_budget: enhanced_pose_budget(SMALLEST_ATLAS_BUDGET),
+            enhanced_voxels_cached: false,
             lights: Lights {
                 side: 0,
                 cells: Vec::new(),
@@ -7573,8 +7883,7 @@ impl Painter {
             None => {
                 // spec: S-0103 claim 8 (terrain tiles use the tile palette, shaded by their cell's table)
                 let t = light::shade_table(palette, table.tint(), table.rows(), None);
-                let rows: Vec<Row565> = t.iter().map(row565).collect();
-                let base = self.rows.place(scene, &rows);
+                let base = self.rows.place_rgb(scene, &t);
                 self.rows.tiles.insert(table, (base, t.len()));
                 (base, t.len())
             }
@@ -7647,8 +7956,7 @@ impl Painter {
         let pal = house_palette(source, remap.hsv);
         // spec: S-0103 claims 7 and 17 (indices 240 … 254 are tint-exempt in house-colour and named palettes)
         let t = light::shade_table(&pal, tint, HOUSE_ROWS, Some(TINT_EXEMPT));
-        let rows: Vec<Row565> = t.iter().map(row565).collect();
-        let base = self.rows.place(scene, &rows);
+        let base = self.rows.place_rgb(scene, &t);
         self.rows.houses.insert((remap, tint), (base, t.len()));
         (base, t.len())
     }
@@ -8170,15 +8478,26 @@ impl Painter {
     /// 0 × 0 and its index is given to the next transient image. The items
     /// of the redraw just ended name only images it used, none released
     /// here.
-    /// Updates the native voxel rasterisation density (`1..=4`) to match
-    /// `min(self.render_scale, max_voxel_scale)`. On density changes, releases
-    /// cached voxel part/shadow/turret scene slots back into `self.pool.free`
-    /// so repeated switches reuse slots without unbounded growth.
-    pub(crate) fn sync_voxel_scale(&mut self, scene: &mut Scene, max_voxel_scale: u8) {
-        let target = (self.render_scale as u8)
-            .min(max_voxel_scale.max(1))
-            .clamp(1, 4);
-        if target == self.voxel_scale_cached {
+    /// Updates the native voxel rasterisation density (`1..=4`) and enhanced
+    /// smooth-lighting mode. On any change, releases cached voxel
+    /// part/shadow/turret scene slots back into `self.pool` so repeated
+    /// switches reuse slots without unbounded growth. `keep` is given the
+    /// cached images and picks those to leave in the scene, because an item
+    /// that outlives the redraw still names them.
+    pub(crate) fn sync_voxel_scale(
+        &mut self,
+        scene: &mut Scene,
+        max_voxel_scale: u8,
+        enhanced_voxels: bool,
+        keep: impl FnOnce(&BTreeSet<u32>) -> BTreeSet<u32>,
+    ) {
+        let cap = if enhanced_voxels {
+            max_voxel_scale.max(4)
+        } else {
+            max_voxel_scale.max(1)
+        };
+        let target = (self.render_scale as u8).min(cap).clamp(1, 4);
+        if target == self.voxel_scale_cached && enhanced_voxels == self.enhanced_voxels_cached {
             return;
         }
         let mut released = BTreeSet::new();
@@ -8190,9 +8509,7 @@ impl Painter {
             released.extend(cache.values().flatten().map(|p| p.0));
         }
         self.rocked.clear();
-        for (part, _) in self.large.values() {
-            released.insert(part.0);
-        }
+        released.extend(self.large.values().map(|k| k.part.0));
         self.large.clear();
         for fp in self.footprints.values().flatten() {
             if let Some(Some(p)) = fp.as_is {
@@ -8211,14 +8528,14 @@ impl Painter {
             released.insert(p.0);
         }
         self.composed.clear();
-        // Force cached buildings with voxel turrets to re-emit at the new scale.
+        // Force cached buildings with voxel turrets to re-emit at the new scale/mode.
         self.buildings.clear();
-        for id in released {
-            if scene.resize_image(id, IndexedImage::empty()) {
-                self.pool.free.push(id);
-            }
+        let kept = keep(&released);
+        for &id in released.difference(&kept) {
+            release_scene_image(scene, &mut self.pool, id);
         }
         self.voxel_scale_cached = target;
+        self.enhanced_voxels_cached = enhanced_voxels;
     }
 
     /// Finishes one redraw: retires unused transient voxel poses, cutouts and
@@ -8233,6 +8550,7 @@ impl Painter {
             large,
             large_footprints,
             composed,
+            pose_budget,
             ..
         } = self;
         let now = pool.now;
@@ -8266,13 +8584,14 @@ impl Painter {
         large_footprints.retain(|_, used| !stale(*used));
         // design: render (#108): a large settled image goes when unused, and a composed image
         // made from one goes with it
-        large.retain(|_, (part, used)| {
-            let keep = !stale(*used);
+        large.retain(|_, kept| {
+            let keep = kept.bytes > 0 || !stale(kept.used);
             if !keep {
-                released.insert(part.0);
+                released.insert(kept.part.0);
             }
             keep
         });
+        released.extend(trim_enhanced(large, *pose_budget, stale));
         let mut gone_composed = Vec::new();
         composed.retain(|parts, image| {
             let keep = parts.iter().all(|p| !released.contains(&p.0));
@@ -8292,9 +8611,7 @@ impl Painter {
             keep
         });
         for id in released {
-            let empty = IndexedImage::new(0, 0, Vec::new()).expect("an empty image");
-            scene.resize_image(id, empty);
-            pool.free.push(id);
+            release_scene_image(scene, pool, id);
         }
     }
 

@@ -344,6 +344,7 @@ fn landscapes_after_terrain_and_region_passes() {
                     cursor: install.cursor_palette.clone(),
                     palettes: None,
                     colour_blind: false,
+                    xbrz_upscale: false,
                     watch: false,
                 };
                 let Done::Started(vfs, result, voices) = pollster::block_on(run_job(job)) else {

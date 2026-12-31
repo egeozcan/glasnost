@@ -3,12 +3,21 @@
 //! keeping the relay address last used. Nothing here reaches the simulation.
 
 use super::{Client, Key};
-use crate::settings::{self, ACTIONS, Action, BindError, FIXED_KEYS, KEYBOARD_KEYS, Settings};
+use crate::settings::{
+    self, ACTIONS, Action, BindError, FIXED_KEYS, KEYBOARD_KEYS, Settings, SpriteFilter,
+};
 use glasnost_audio::output::OutputState;
 use glasnost_ui::draw::DrawList;
 use glasnost_ui::geom::Point;
 use glasnost_ui::settings::{Page, Row, SettingsHit};
 use glasnost_ui::shell::Screen;
+
+/// The note when the game being played keeps the xBRZ art, or the lack of
+/// it, that it was loaded with.
+const XBRZ_NEXT_GAME: &str = "xBRZ 2x upscaling changes from the next game on.";
+
+/// The note when a sprite filter is chosen but the picture is drawn at 1x.
+const FILTER_NEEDS_SCALE: &str = "Sprite filters show at a display scale of 2x or more.";
 
 impl Client {
     /// Shows the settings screen; `from_game` returns to the paused game.
@@ -42,6 +51,8 @@ impl Client {
                     // design: readable text and display scale (lead's request 2026-11-10): the factor changes at once (`apply_settings`)
                     Row::Display => s.step_display(d),
                     Row::Scale => s.step_scale(d),
+                    Row::Enhanced => s.enhanced_visuals = !s.enhanced_visuals,
+                    Row::SpriteFilter => s.step_sprite_filter(d),
                     Row::Captions => s.captions = !s.captions,
                     // spec: S-0111 claim 20 (both options menus change the tooltip option: the main menu's settings and the game's options menu reach this screen) and claim 26 (turning it off hides a tip)
                     Row::ToolTips => s.tool_tips = !s.tool_tips,
@@ -56,6 +67,11 @@ impl Client {
                     }
                 }
                 self.settings_changed();
+                if row == Row::SpriteFilter
+                    || row == Row::Display && self.settings.sprite_filter != SpriteFilter::Crisp
+                {
+                    self.note_sprite_filter();
+                }
             }
             SettingsHit::Rebind(i) => {
                 self.rebinding = Some(i);
@@ -78,11 +94,29 @@ impl Client {
                     ..Settings::default()
                 };
                 self.settings_changed();
+                self.note_sprite_filter();
             }
             SettingsHit::ToggleKeys => {
                 self.settings_show_keys = !self.settings_show_keys;
             }
             SettingsHit::Back => self.close_settings(),
+        }
+    }
+
+    /// Says why the sprite filter in the settings does not show yet, unless
+    /// there is a note already.
+    fn note_sprite_filter(&mut self) {
+        let loaded = self.session.as_ref().map(|s| s.loaded.options.xbrz_upscale);
+        let note =
+            if self.settings.sprite_filter != SpriteFilter::Crisp && self.display().factor <= 1 {
+                FILTER_NEEDS_SCALE
+            } else if loaded.is_some_and(|l| l != self.loads_xbrz()) {
+                XBRZ_NEXT_GAME
+            } else {
+                return;
+            };
+        if self.settings_note.is_empty() {
+            self.settings_note = note.into();
         }
     }
 
@@ -183,6 +217,8 @@ impl Client {
                 } else {
                     format!("{}% ({fits}% fits)", s.ui_scale)
                 },
+                on(s.enhanced_visuals),
+                s.sprite_filter.label().to_owned(),
                 on(s.captions),
                 on(s.colour_blind),
                 on(s.tool_tips),

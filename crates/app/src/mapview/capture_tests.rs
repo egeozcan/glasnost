@@ -674,7 +674,19 @@ fn with_map_building_rules(
         ""
     };
     let rules_text = format!("{RULES}[Animations]\n0=SLOTL\n{extra}");
-    let (import, catalogue, assets) = context_full(&rules_text, ART);
+    with_map_building_in(context_full(&rules_text, ART), rules, f);
+}
+
+/// [`with_map_building_rules`] with the given import, catalogue and assets.
+fn with_map_building_in(
+    (import, catalogue, assets): (
+        glasnost_convert::Import,
+        glasnost_convert::theater::Catalogue,
+        Assets,
+    ),
+    rules: Arc<SimRules>,
+    f: impl FnOnce(&mut Live, &mut Scene, &Inputs, ObjectId, u32),
+) {
     let mut map = testkit::empty_map(SIZE);
     let at = testkit::mid(SIZE, 2, 0);
     map.objects.structures.push(Structure {
@@ -2411,4 +2423,87 @@ fn a_slot_animation_is_drawn_as_its_follow_up_type_after_the_switch() {
             .all(|w| *w == BTreeSet::from([FOLLOW_UP_FRAME])),
         "SLOTN from the switch on: {widths:?}"
     );
+}
+
+/// Our own view behaviour (enhanced visuals): a change of the render density
+/// or of the voxel mode draws the voxel images anew and releases the old
+/// ones, which the static drawing of an unchanged map building still names.
+/// The building keeps its voxel turret through every change, there and back.
+#[test]
+fn a_map_buildings_voxel_turret_survives_density_and_enhanced_changes() {
+    let ctx = voxel_turret_context();
+    with_map_building_in(ctx, rules(true), |live, scene, inputs, b, code| {
+        // The building's body frames are 4 x 4; the turret's image is not.
+        let turret = |scene: &Scene| -> Vec<(u32, u32)> {
+            [items_of(scene, code), items_of(scene, sim_code(b))]
+                .concat()
+                .iter()
+                .filter(|i| i.paint != Paint::Shadow)
+                .map(|i| scene.logical_size(i.image))
+                .filter(|size| *size != (BODY_FRAME, BODY_FRAME))
+                .collect()
+        };
+        let before = turret(scene);
+        assert_eq!(before.len(), 1, "one turret: {before:?}");
+        assert!(before[0].0 > 0 && before[0].1 > 0, "{before:?}");
+        assert!(!items_of(scene, code).is_empty(), "drawn in the cell pass");
+        let steps = [(2, true), (2, false), (1, false), (3, true), (1, true)];
+        for (density, enhanced) in steps {
+            live.set_requested_density(density);
+            live.set_requested_enhanced(enhanced);
+            for redraw in 0..2 {
+                live.redraw(inputs, scene);
+                let now = turret(scene);
+                assert_eq!(now, before, "{density}x, {enhanced}, redraw {redraw}");
+                for i in items_of(scene, sim_code(b)) {
+                    let shaded = scene.is_shaded_palette(i.image);
+                    let body = scene.logical_size(i.image) == (BODY_FRAME, BODY_FRAME);
+                    assert_eq!(shaded, enhanced && !body && i.paint != Paint::Shadow);
+                }
+            }
+        }
+    });
+}
+
+/// Our own view behaviour: a static entry whose building the game did not
+/// place cannot be drawn live, so a density or voxel mode change leaves it
+/// the images it was built with.
+#[test]
+fn an_unplaced_map_building_keeps_its_voxel_turret_images() {
+    let turret_art = voxel_turret_context();
+    with_map_building_in(turret_art, rules(true), |live, scene, inputs, _, code| {
+        let shown = |scene: &Scene| -> Vec<(u32, Vec<u8>)> {
+            items_of(scene, code)
+                .iter()
+                .map(|i| (i.image, scene.images[i.image as usize].pixels().to_vec()))
+                .collect()
+        };
+        let before = shown(scene);
+        assert!(before.iter().any(|(_, px)| px.len() == 20 * 19), "a turret");
+        live.building_ids.remove(&code);
+        for (density, enhanced) in [(2, true), (3, false), (1, false)] {
+            live.set_requested_density(density);
+            live.set_requested_enhanced(enhanced);
+            live.redraw(inputs, scene);
+            live.redraw(inputs, scene);
+            assert_eq!(shown(scene), before, "{density}x, {enhanced}");
+        }
+    });
+}
+
+/// [`with_map_building_in`]'s context with a synthetic voxel turret on HUTX.
+fn voxel_turret_context() -> (
+    glasnost_convert::Import,
+    glasnost_convert::theater::Catalogue,
+    Assets,
+) {
+    use glasnost_fmt::vxl::{VxlWriter, synthetic_model};
+    let rules_text = format!("{RULES}[Animations]\n0=SLOTL\n[HUTX]\nTurretAnimIsVoxel=yes\n");
+    let mut ctx = context_full(&rules_text, ART);
+    let hut = ctx.0.arts.get_mut(&(Kind::Buildings, 0)).unwrap();
+    hut.voxels.insert("turret".into(), b"tur.vxl".to_vec());
+    let model = synthetic_model();
+    ctx.2
+        .insert(b"tur.vxl", VxlWriter { model: &model }.write());
+    ctx
 }

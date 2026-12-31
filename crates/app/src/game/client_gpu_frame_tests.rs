@@ -940,3 +940,118 @@ fn fixed_display_survives_enter_game_and_keeps_one_to_one_ui_scale() {
     assert_eq!(c.display().factor, crate::game::display::MAX_FACTOR);
     assert_ne!(c.ui_scale(), Scale::one(c.size));
 }
+
+#[test]
+fn enhanced_visuals_and_sprite_filter_activate_hidpi_render_scale_on_1x_assets() {
+    let mut c = client((800, 600), 100);
+    start_by_keyboard(&mut c);
+    c.cpu_map = false;
+    c.set_window((1600, 1200), 2.0);
+
+    // Default (classic 1× assets, enhanced_visuals = false, Crisp): stays at 1×.
+    let _ = c.prepare_frame_with_limit(Some(4096));
+    assert_eq!(session(&c).render_scale(), 1);
+    assert_eq!(
+        session(&c).render_options(),
+        glasnost_render::map_gpu::RenderOptions::default()
+    );
+
+    // Enabling enhanced_visuals immediately enables 2× HiDPI map rendering & true-color options.
+    c.settings.enhanced_visuals = true;
+    c.apply_settings();
+    let _ = c.prepare_frame_with_limit(Some(4096));
+    assert_eq!(session(&c).render_scale(), 2);
+    assert!(session(&c).render_options().true_color);
+    assert!(session(&c).render_options().hidpi_spots);
+    assert!(!session(&c).render_options().sharp_filter);
+
+    // Disabling enhanced_visuals and enabling Sharp sprite filter keeps 2× for sharp-bilinear filtering.
+    c.settings.enhanced_visuals = false;
+    c.settings.sprite_filter = crate::settings::SpriteFilter::Sharp;
+    c.apply_settings();
+    let _ = c.prepare_frame_with_limit(Some(4096));
+    assert_eq!(session(&c).render_scale(), 2);
+    assert!(!session(&c).render_options().true_color);
+    assert!(session(&c).render_options().sharp_filter);
+
+    // Returning to Crisp drops cleanly back to 1×.
+    c.settings.sprite_filter = crate::settings::SpriteFilter::Crisp;
+    c.apply_settings();
+    let _ = c.prepare_frame_with_limit(Some(4096));
+    assert_eq!(session(&c).render_scale(), 1);
+}
+
+/// Our own client behaviour: xBRZ art is loaded only where the battlefield
+/// can be drawn above 1x, and a game keeps the density its art was loaded
+/// for until the next game, whatever the setting becomes.
+#[test]
+fn xbrz_follows_what_the_game_loaded_not_the_setting() {
+    use crate::settings::SpriteFilter;
+    let mut c = client((800, 600), 100);
+    c.cpu_map = false;
+    c.settings.sprite_filter = SpriteFilter::Xbrz;
+    assert!(!c.loads_xbrz(), "nothing to gain at 1x");
+    c.set_window((1600, 1200), 2.0);
+    assert!(c.loads_xbrz());
+    c.cpu_map = true;
+    assert!(!c.loads_xbrz(), "the CPU battlefield is drawn at 1x");
+    c.cpu_map = false;
+    c.settings.sprite_filter = SpriteFilter::Sharp;
+    assert!(!c.loads_xbrz());
+
+    // A game loaded without the art gains nothing from the setting alone.
+    c.settings.sprite_filter = SpriteFilter::Crisp;
+    start_by_keyboard(&mut c);
+    c.cpu_map = false;
+    let scale = |c: &mut Client, filter| {
+        c.settings.sprite_filter = filter;
+        c.apply_settings();
+        let _ = c.prepare_frame_with_limit(Some(4096));
+        session(c).render_scale()
+    };
+    assert_eq!(scale(&mut c, SpriteFilter::Xbrz), 1);
+    // One loaded with it keeps 2x, where every pixel of the art shows.
+    session_mut(&mut c).loaded.options.xbrz_upscale = true;
+    for filter in SpriteFilter::ALL {
+        assert_eq!(scale(&mut c, filter), 2, "{filter:?}");
+    }
+}
+
+/// Our own client behaviour: the settings screen says what a chosen sprite
+/// filter waits for, and nothing when it shows already.
+#[test]
+fn the_settings_say_what_a_sprite_filter_waits_for() {
+    use glasnost_ui::settings::{Row, SettingsHit};
+    let mut c = client((800, 600), 100);
+    c.cpu_map = false;
+    let step = |c: &mut Client, row, d| {
+        c.settings_click(SettingsHit::Step(row, d));
+        (c.settings.sprite_filter, c.settings_note.clone())
+    };
+    use crate::settings::SpriteFilter::{Crisp, Sharp, Xbrz};
+    let scale = "Sprite filters show at a display scale of 2x or more.".to_owned();
+    let next = "xBRZ 2x upscaling changes from the next game on.".to_owned();
+    // At 1x no filter shows, in or out of a game.
+    let one = Row::SpriteFilter;
+    assert_eq!(step(&mut c, one, 1), (Sharp, scale.clone()));
+    assert_eq!(step(&mut c, one, 1), (Xbrz, scale.clone()));
+    // At 2x they do; with no game running there is none to wait out.
+    c.set_window((1600, 1200), 2.0);
+    assert_eq!(step(&mut c, one, -1), (Sharp, String::new()));
+    assert_eq!(step(&mut c, one, 1), (Xbrz, String::new()));
+    assert_eq!(step(&mut c, one, -1).0, Sharp);
+    assert_eq!(step(&mut c, one, -1), (Crisp, String::new()));
+
+    // A game loaded without the art waits for the next one; leaving xBRZ
+    // again changes nothing.
+    start_by_keyboard(&mut c);
+    c.cpu_map = false;
+    assert_eq!(step(&mut c, one, 1), (Sharp, String::new()));
+    assert_eq!(step(&mut c, one, 1), (Xbrz, next.clone()));
+    assert_eq!(step(&mut c, one, -1), (Sharp, String::new()));
+    // One loaded with it keeps it until then, after a reset as well.
+    session_mut(&mut c).loaded.options.xbrz_upscale = true;
+    assert_eq!(step(&mut c, one, 1), (Xbrz, String::new()));
+    c.settings_click(SettingsHit::Reset);
+    assert_eq!((c.settings.sprite_filter, &c.settings_note), (Crisp, &next));
+}

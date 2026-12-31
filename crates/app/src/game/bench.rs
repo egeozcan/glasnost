@@ -627,6 +627,7 @@ impl Bench {
             cursor: install.cursor_palette.clone(),
             palettes: c.palettes.clone(),
             colour_blind: false,
+            xbrz_upscale: false,
             watch: true,
         };
         self.map_hash = install

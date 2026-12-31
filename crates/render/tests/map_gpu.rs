@@ -3227,3 +3227,432 @@ fn scaled_indexed_sprite_and_diamond_tile_resolve_2x_subpixels() {
         "outside 2x diamond must stay transparent"
     );
 }
+
+#[test]
+fn gpu_enhanced_true_color_shaded_palette_sharp_filter_and_hidpi_spots() {
+    use glasnost_fmt::image::Rgb8;
+    use glasnost_render::map_gpu::RenderOptions;
+    use glasnost_render::spots::{Spot, SpotGroup, SpotKind};
+
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    // Row 0 and row 1 have exact 24-bit values that cannot be represented in RGB565
+    // (101, 102, 103) and (201, 202, 203).
+    let mut row0 = [Rgb8::default(); 256];
+    let mut row1 = [Rgb8::default(); 256];
+    row0[1] = Rgb8::new(101, 102, 103);
+    row0[2] = Rgb8::new(20, 40, 220);
+    row1[1] = Rgb8::new(201, 202, 203);
+    row1[2] = Rgb8::new(40, 80, 240);
+    let r0 = s.add_row_rgb(row0);
+    let _r1 = s.add_row_rgb(row1);
+
+    // 1. A 2×1 indexed sprite for sharp-bilinear filtering (left = index 1, right = index 2).
+    let sharp_img = s.add_image(IndexedImage::new(2, 1, vec![1, 2]).unwrap());
+    s.items.push(Item {
+        image: sharp_img,
+        x: 2,
+        y: 2,
+        test: DepthTest::Writer,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 0,
+            companion: None,
+        },
+        paint: Paint::Row(r0),
+        group: Group::Buildings,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+
+    // 2. A 1×1 shaded-palette voxel pixel (index 1, mul = 192 (1.5×), spec = 20).
+    let shaded_id = s
+        .put_shaded_palette_scaled(None, 2, 2, 2, [192, 20, 0, 255].repeat(4), &[1; 4])
+        .unwrap();
+    s.items.push(Item {
+        image: shaded_id,
+        x: 8,
+        y: 2,
+        test: DepthTest::Writer,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 0,
+            companion: None,
+        },
+        paint: Paint::Row(r0),
+        group: Group::Vehicles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+
+    // 3. An additive HiDPI beam spot at logical (12, 2) over black.
+    s.spots.push(SpotGroup {
+        at: s.items.len(),
+        group: Group::Effects,
+        provisional: false,
+        spots: std::sync::Arc::new(vec![Spot {
+            x: 12,
+            y: 2,
+            bias: -10,
+            kind: SpotKind::Additive {
+                rgb: [101, 151, 201],
+            },
+        }]),
+    });
+
+    let view = View {
+        origin: (0, 0),
+        size: (16, 8),
+        reference: DEPTH_REFERENCE,
+    };
+    let phys = (view.size.0 * 2, view.size.1 * 2);
+    let (color, depth) = targets(&device, phys, glasnost_render::map_gpu::COLOR_FORMAT);
+    let cv = color.create_view(&Default::default());
+    let dv = depth.create_view(&Default::default());
+
+    let mut r = MapRenderer::new_scaled(
+        &device,
+        &queue,
+        &s,
+        glasnost_render::map_gpu::COLOR_FORMAT,
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        2,
+    )
+    .unwrap();
+
+    // First draw classic (5-6-5, nearest): (101, 102, 103) quantizes via 5-6-5.
+    let classic_opts = RenderOptions::default();
+    let mut enc = device.create_command_encoder(&Default::default());
+    r.render_lit_scaled_opts_into(
+        &device,
+        &queue,
+        &mut enc,
+        (&color, &cv),
+        &dv,
+        &s,
+        &view,
+        &Filter::default(),
+        &ComposeQuirks::default(),
+        None,
+        2,
+        classic_opts,
+    );
+    queue.submit([enc.finish()]);
+    let classic_px = read_texture(&device, &queue, &color, phys.0, phys.1);
+    let at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * phys.0 as usize + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    // Leftmost pixel of sharp_img at logical (2, 2) -> phys (4, 4) is 5-6-5 quantized.
+    let c_left = at(&classic_px, 4, 4);
+    assert_ne!([c_left[0], c_left[1], c_left[2]], [101, 102, 103]);
+
+    // Now sync & draw with true_color + sharp_filter + hidpi_spots!
+    let enh_opts = RenderOptions {
+        true_color: true,
+        sharp_filter: true,
+        hidpi_spots: true,
+    };
+    r.sync_for_scale_opts(&device, &queue, &s, 2, enh_opts)
+        .unwrap();
+    let mut enc = device.create_command_encoder(&Default::default());
+    r.render_lit_scaled_opts_into(
+        &device,
+        &queue,
+        &mut enc,
+        (&color, &cv),
+        &dv,
+        &s,
+        &view,
+        &Filter::default(),
+        &ComposeQuirks::default(),
+        None,
+        2,
+        enh_opts,
+    );
+    queue.submit([enc.finish()]);
+    let enh_px = read_texture(&device, &queue, &color, phys.0, phys.1);
+
+    // 1. Exact 24-bit RGB preserved at the outer texel of sharp_img: (101, 102, 103).
+    let e_left = at(&enh_px, 4, 4);
+    assert_eq!(
+        [e_left[0], e_left[1], e_left[2]],
+        [101, 102, 103],
+        "true_color must upload and sample exact 24-bit RGB rows"
+    );
+
+    // 2. Shaded-palette voxel at logical (8, 2) -> phys (16, 4):
+    //    base (101, 102, 103) * 1.5 + 20 = (172, 173, 175).
+    let v_px = at(&enh_px, 16, 4);
+    assert!(
+        v_px[0] >= 169 && v_px[0] <= 174 && v_px[2] >= 172 && v_px[2] <= 177,
+        "shaded-palette voxel pixel was {v_px:?}, expected ~(172, 173, 175)"
+    );
+
+    // 3. HiDPI additive spot at logical (12, 2) -> phys (24, 4) produces smooth non-zero 24-bit light.
+    let s_px = at(&enh_px, 24, 4);
+    assert!(
+        s_px[2] > s_px[1] && s_px[1] > s_px[0] && s_px[0] > 50,
+        "HiDPI additive spot should preserve true-color channel ramp: {s_px:?}"
+    );
+}
+
+/// The scene drawn at `scale` with `opts` on the GPU, as RGBA.
+fn drawn_with(
+    (device, queue): &(wgpu::Device, wgpu::Queue),
+    s: &Scene,
+    size: (u32, u32),
+    scale: u32,
+    opts: glasnost_render::map_gpu::RenderOptions,
+    alpha: Option<&[u8]>,
+) -> Vec<u8> {
+    let format = glasnost_render::map_gpu::COLOR_FORMAT;
+    let view = View {
+        origin: (0, 0),
+        size,
+        reference: DEPTH_REFERENCE,
+    };
+    let phys = (size.0 * scale, size.1 * scale);
+    let (color, depth) = targets(device, phys, format);
+    let mut r =
+        MapRenderer::new_scaled(device, queue, s, format, Default::default(), scale).unwrap();
+    r.sync_for_scale_opts(device, queue, s, scale, opts)
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    r.render_lit_scaled_opts_into(
+        device,
+        queue,
+        &mut encoder,
+        (&color, &color.create_view(&Default::default())),
+        &depth.create_view(&Default::default()),
+        s,
+        &view,
+        &Filter::default(),
+        &ComposeQuirks::default(),
+        alpha.map(|a| (a, None)),
+        scale,
+        opts,
+    );
+    queue.submit([encoder.finish()]);
+    read_texture(device, queue, &color, phys.0, phys.1)
+}
+
+/// Our own shading (enhanced visuals): an enhanced voxel's highlight fades
+/// with the light as its colour does. In full shroud nothing of the voxel
+/// shows, at every light the GPU draws what the CPU reference does, and
+/// normal light keeps the whole highlight.
+#[test]
+fn an_enhanced_highlight_fades_into_the_shroud_as_on_the_cpu() {
+    use glasnost_fmt::image::Rgb8;
+    use glasnost_render::compose::Shade;
+    use glasnost_render::map_gpu::RenderOptions;
+    let Some(gpu) = device() else {
+        return;
+    };
+    // A shade table from black through (100, 120, 90) at row 26 to twice it.
+    let mut s = Scene::default();
+    for r in 0..53u32 {
+        let c = |v: u32| (v * r / 26).min(255) as u8;
+        s.add_row_rgb([Rgb8::new(c(100), c(120), c(90)); 256]);
+    }
+    // Every light-alpha value along x; a strength of highlight per row.
+    let size = (256u32, 24u32);
+    let specs = [0u8, 1, 16, 51, 96, 255];
+    let brightness = [400, 1000, 1700, 2000];
+    for (k, &b) in brightness.iter().enumerate() {
+        for (j, &spec) in specs.iter().enumerate() {
+            let rgba = [128 + 16 * j as u8, spec, 0, 255].repeat(256);
+            let image = s
+                .put_shaded_palette_scaled(None, 256, 1, 1, rgba, &[1; 256])
+                .unwrap();
+            let mut item = flat_item(image, 0, (k * specs.len() + j) as i32);
+            item.paint = Paint::Lit(Shade::new(0, 53, b));
+            s.items.push(item);
+        }
+    }
+    let alpha: Vec<u8> = (0..size.1).flat_map(|_| 0..=255u8).collect();
+    let view = View {
+        origin: (0, 0),
+        size,
+        reference: DEPTH_REFERENCE,
+    };
+    let filter = Filter::default();
+    let quirks = ComposeQuirks::default();
+    let cpu = s
+        .compose_lit(&view, &filter, &quirks, Some(alpha.clone()))
+        .to_rgba();
+    let classic = drawn_with(&gpu, &s, size, 1, RenderOptions::default(), Some(&alpha));
+    let differing = (0..cpu.len())
+        .filter(|i| i % 4 != 3 && cpu[*i] != classic[*i])
+        .count();
+    assert_eq!(differing, 0, "the GPU and the CPU agree at every light");
+    let opts = RenderOptions {
+        true_color: true,
+        ..RenderOptions::default()
+    };
+    let smooth = drawn_with(&gpu, &s, size, 1, opts, Some(&alpha));
+    let at = |px: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * size.0 as usize + x) * 4;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+    for (what, px) in [("5-6-5", &classic), ("24-bit", &smooth)] {
+        for y in 0..size.1 as usize {
+            assert_eq!(
+                at(px, 0, y),
+                [0; 3],
+                "{what}, row {y}: full shroud is black"
+            );
+        }
+        // Brightness 1000, highlight 51 of 255 against none, at full light
+        // and at half (the rows differ in `mul` too, which only adds).
+        let gain = |x: usize| {
+            let (lit, plain) = (at(px, x, specs.len() + 3), at(px, x, specs.len()));
+            i32::from(lit[0]) - i32::from(plain[0])
+        };
+        assert!(gain(127) >= 48, "{what}: {} at normal light", gain(127));
+        assert!(gain(64) < gain(127) * 2 / 3, "{what}: {} at half", gain(64));
+    }
+}
+
+/// Our own filter (Sharp): at every whole-number ratio the pixels beside an
+/// edge between two texels take some of the neighbour, texel interiors stay
+/// exact from 3x on, and a transparent neighbour lends nothing.
+#[test]
+fn sharp_blends_texel_edges_at_whole_ratios_without_halos() {
+    use glasnost_fmt::image::Rgb8;
+    use glasnost_render::map_gpu::RenderOptions;
+    let Some(gpu) = device() else {
+        return;
+    };
+    let mut row = [Rgb8::default(); 256];
+    row[1] = Rgb8::new(200, 40, 0);
+    row[2] = Rgb8::new(40, 200, 0);
+    // Blue would be the halo: the transparent entry's own colour.
+    row[0] = Rgb8::new(0, 0, 255);
+    let mut s = Scene::default();
+    s.add_row_rgb(row);
+    let image = s.add_image(IndexedImage::new(4, 1, vec![0, 1, 2, 0]).unwrap());
+    let mut item = flat_item(image, 2, 1);
+    item.paint = Paint::Row(0);
+    s.items.push(item);
+    let sharp = RenderOptions {
+        true_color: true,
+        sharp_filter: true,
+        ..RenderOptions::default()
+    };
+    let crisp = RenderOptions {
+        sharp_filter: false,
+        ..sharp
+    };
+    let size = (8, 3);
+    for scale in 1..=4u32 {
+        let line = |opts| -> Vec<[u8; 3]> {
+            let px = drawn_with(&gpu, &s, size, scale, opts, None);
+            let y = scale + scale / 2;
+            (2 * scale..6 * scale)
+                .map(|x| ((y * size.0 * scale + x) * 4) as usize)
+                .map(|i| [px[i], px[i + 1], px[i + 2]])
+                .collect()
+        };
+        let (soft, hard) = (line(sharp), line(crisp));
+        if scale == 1 {
+            assert_eq!(soft, hard, "nothing to filter at 1x");
+            continue;
+        }
+        let n = scale as usize;
+        // The transparent columns stay empty, and the sprite's outer edge
+        // is its own colour, exact.
+        assert_eq!(soft[..=n], hard[..=n], "{scale}x: left edge");
+        assert_eq!(soft[3 * n - 1..], hard[3 * n - 1..], "{scale}x: right edge");
+        let (a, b) = (soft[2 * n - 1], soft[2 * n]);
+        assert!((150..170).contains(&a[0]), "{scale}x: blended {a:?}");
+        assert!((70..90).contains(&a[1]), "{scale}x: blended {a:?}");
+        assert!((70..90).contains(&b[0]), "{scale}x: blended {b:?}");
+        assert!(soft.iter().all(|c| c[2] == 0), "{scale}x: no halo {soft:?}");
+        if scale >= 3 {
+            assert_eq!(soft[n + 1], [200, 40, 0], "{scale}x: exact interior");
+        }
+    }
+}
+
+/// Our own effect (HiDPI spots): only the outer corners of a beam are
+/// dimmed. A solid block is even inside and along its edges at every scale,
+/// and with the option off nothing changes.
+#[test]
+fn hidpi_spots_round_only_the_outer_corners() {
+    use glasnost_render::map_gpu::RenderOptions;
+    use glasnost_render::spots::{Spot, SpotGroup, SpotKind};
+    let Some(gpu) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    s.add_row([0; 256]);
+    // A 4 x 3 block at (2, 2) and, in a group of its own, a diagonal of two.
+    let spot = |(x, y)| Spot {
+        x,
+        y,
+        bias: -10,
+        kind: SpotKind::Additive {
+            rgb: [200, 200, 200],
+        },
+    };
+    let block = (0..12).map(|i| (2 + i % 4, 2 + i / 4));
+    for spots in [
+        block.map(spot).collect::<Vec<_>>(),
+        [(10, 2), (11, 3)].map(spot).to_vec(),
+    ] {
+        s.spots.push(SpotGroup {
+            at: 0,
+            group: Group::Effects,
+            provisional: false,
+            spots: std::sync::Arc::new(spots),
+        });
+    }
+    let size = (16, 8);
+    let on = RenderOptions {
+        true_color: true,
+        hidpi_spots: true,
+        ..RenderOptions::default()
+    };
+    let off = RenderOptions {
+        hidpi_spots: false,
+        ..on
+    };
+    for scale in 1..=4u32 {
+        let (soft, plain) = (
+            drawn_with(&gpu, &s, size, scale, on, None),
+            drawn_with(&gpu, &s, size, scale, off, None),
+        );
+        let red = |px: &[u8], x: u32, y: u32| px[((y * size.0 * scale + x) * 4) as usize];
+        let full = red(&plain, 3 * scale, 3 * scale);
+        assert!(full > 150);
+        let (x0, y0, x1, y1) = (2 * scale, 2 * scale, 6 * scale, 5 * scale);
+        let mut dimmed = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                assert_eq!(red(&plain, x, y), full, "{scale}x: the option off");
+                let corner =
+                    (x < x0 + scale || x >= x1 - scale) && (y < y0 + scale || y >= y1 - scale);
+                let now = red(&soft, x, y);
+                if !corner {
+                    assert_eq!(now, full, "{scale}x: even at ({x}, {y})");
+                }
+                dimmed += u32::from(now < full);
+            }
+        }
+        assert_eq!(dimmed > 0, scale > 1, "{scale}x: {dimmed} dimmed");
+        if scale > 1 {
+            for (x, y) in [(x0, y0), (x1 - 1, y0), (x0, y1 - 1), (x1 - 1, y1 - 1)] {
+                assert!(red(&soft, x, y) < full, "{scale}x: corner ({x}, {y})");
+            }
+            // Where the diagonal's two pixels meet it keeps its light.
+            assert_eq!(red(&soft, 11 * scale - 1, 3 * scale - 1), full);
+            assert_eq!(red(&soft, 11 * scale, 3 * scale), full);
+            assert!(red(&soft, 10 * scale, 2 * scale) < full);
+        }
+    }
+}
