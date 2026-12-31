@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::mapview::load::Loaded;
-use crate::settings::SCALES;
+use crate::settings::{SCALES, SpriteFilter};
 use glasnost_ai::fixture;
 use glasnost_convert::find::Listing;
 use glasnost_fmt::mix::MixEntry;
@@ -383,16 +383,17 @@ fn keyboard_reaches_every_control_of_the_screens() {
     assert!(c.menu_focus.rect(&c.menu_targets).is_none());
     c.pointer_up(Button::Left, Point::new(0, 0), Modifiers::default());
 
-    // The settings screen: 10 values (the name tips' since M8 A4 round 8b,
-    // touch scrolling's and the display scale's since 2026-11-10), 11
-    // bindings (the trace key's since #442), Reset and Back.
+    // The settings screen: 12 values (the name tips' since M8 A4 round 8b,
+    // touch scrolling's and the display scale's since 2026-11-10, enhanced
+    // visuals' and the sprite filter's since #628), 11 bindings (the trace
+    // key's since #442), Reset and Back.
     while c.menu_focus.target(&c.menu_targets) != Some(MenuHit::Settings) {
         key(&mut c, Key::Down);
     }
     key(&mut c, Key::Enter);
     assert_eq!(c.shell.screen, Screen::Settings);
     let _ = c.frame();
-    assert_eq!(c.settings_targets.stops.len(), 23);
+    assert_eq!(c.settings_targets.stops.len(), 25);
     key(&mut c, Key::Tab);
     assert_eq!(
         c.settings_focus.target(&c.settings_targets),
@@ -402,11 +403,18 @@ fn keyboard_reaches_every_control_of_the_screens() {
     assert_eq!(c.settings.sound, 90, "Left steps the focused value down");
     key(&mut c, Key::Right);
     assert_eq!(c.settings.sound, 100);
-    // Down to the captions, colours and name tips rows (past the display
-    // scale and the interface size); Enter toggles them.
+    // Down to the enhanced visuals and sprite filter rows (past the display
+    // scale and the interface size): Enter toggles or steps them.
     for _ in 0..6 {
         key(&mut c, Key::Down);
     }
+    key(&mut c, Key::Enter);
+    assert!(c.settings.enhanced_visuals);
+    key(&mut c, Key::Down);
+    key(&mut c, Key::Enter);
+    assert_eq!(c.settings.sprite_filter, SpriteFilter::Sharp);
+    // The captions, colours and name tips rows; Enter toggles them.
+    key(&mut c, Key::Down);
     key(&mut c, Key::Enter);
     assert!(!c.settings.captions);
     key(&mut c, Key::Down);
