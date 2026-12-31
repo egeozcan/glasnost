@@ -1973,6 +1973,22 @@ impl Lens {
         }
     }
 
+    /// The same view at `scale`× physical resolution (`1..=4`). Keeps total
+    /// rays per logical pixel roughly constant (`samples / scale`, minimum 1)
+    /// so HD rendering stays fast while resolving crisp subpixel detail.
+    pub fn scaled(&self, scale: i32) -> Self {
+        let s = scale.clamp(1, 4);
+        Self {
+            w: self.w * s,
+            h: self.h * s,
+            ox: self.ox * s as f32,
+            oy: self.oy * s as f32,
+            zoom: self.zoom * s as f32,
+            samples: (self.samples / s).max(1),
+            figure: self.figure,
+        }
+    }
+
     /// The ground point seen at a screen point.
     fn ground(&self, sx: f32, sy: f32) -> V {
         let (u, v) = (

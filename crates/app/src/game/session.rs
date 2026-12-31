@@ -77,6 +77,8 @@ const ICON_SPRITES: u32 = 1000;
 /// First sprite id of the alternate sidebar icons (S-0007 claim 25).
 // nocite: our own sprite id, above the main icons'
 const ALT_ICON_SPRITES: u32 = 6000;
+/// Separate range for optional base-pack HD direct-colour cameos (`glasnost-hd.mix`).
+const HD_BASE_ICONS: u32 = 500_000;
 /// Separate range for optional direct-colour main cameos.
 const PACK_ICONS: u32 = 1_000_000;
 /// The 64-bit FNV-1a hash of a map file: the map's name in replays, so
@@ -299,6 +301,8 @@ pub struct Session {
     /// Decoded icon frames by type and superweapon (S-0007 claims 22, 25
     /// and 31).
     icons: BTreeMap<hud::Entry, IndexedImage>,
+    /// Optional HD RGBA cameos from `glasnost-hd.mix` (underneath `glasnost-art`).
+    hd_base_icons: BTreeMap<hud::Entry, (std::sync::Arc<image::RgbaImage>, u8)>,
     /// Sprite ids and actual registered dimensions of the main icons.
     icon_ids: BTreeMap<hud::Entry, (u32, i32, i32)>,
     /// Decoded alternate icon frames by type (S-0007 claim 25).
@@ -969,6 +973,7 @@ impl Session {
             l.note_cursor_palette(&loaded.assets);
         }
         let (icons, alt_icons) = read_icons(vfs, &loaded).await;
+        let hd_base_icons = read_hd_base_icons(vfs, &loaded).await;
         let cursor_art = read_cursor(vfs, palette.as_deref()).await;
         let status_font = status_font::read(vfs).await;
         let mut s = Self::assemble(
@@ -979,6 +984,7 @@ impl Session {
             local,
             watch,
         )?;
+        s.hd_base_icons = hd_base_icons;
         s.play.capture.layers = layers;
         // spec: S-0411 claim 19 (the button images resolved with the local player's side group mounted, S-0005 claims 13 and 13a)
         if let Some(side) = s.local_side(watch) {
@@ -1172,6 +1178,7 @@ impl Session {
                 provisional: true,
             },
             icons,
+            hd_base_icons: BTreeMap::new(),
             icon_ids: BTreeMap::new(),
             alt_icons,
             alt_icon_ids: BTreeMap::new(),
@@ -1993,6 +2000,7 @@ impl Session {
     /// battlefield art.
     pub(crate) fn has_hd_map_art(&self) -> bool {
         self.resources.loaded.assets.modern.has_hd_map_art()
+            || self.resources.loaded.assets.hd.has_hd_map_art()
             || self
                 .resources
                 .loaded
@@ -3094,6 +3102,28 @@ impl Session {
         // standard canvas. Fit once here so changing window size never
         // crops the image or requires registering it again.
         let card = self.buttons.desktop_slot().card;
+        // Optional HD cameos from `glasnost-hd.mix` sit underneath `glasnost-art`
+        // so mods and user art packs always take precedence.
+        for (id, (entry, (hd_src, scale))) in (HD_BASE_ICONS..).zip(&self.hd_base_icons) {
+            let (log_w, log_h) = self
+                .icon_ids
+                .get(entry)
+                .map(|&(_, w, h)| (w, h))
+                .unwrap_or((card.0.min(60), card.1.min(48)));
+            let s = i32::from(*scale).clamp(2, super::display::MAX_COMPACT_FACTOR);
+            let max_cap = super::display::MAX_COMPACT_FACTOR;
+            let hd_bounds = (
+                (log_w * s).min(glasnost_ui::hud::CAMEO.0 * max_cap),
+                (log_h * s).min(glasnost_ui::hud::CAMEO.1 * max_cap),
+            );
+            let hd_fitted = (hd_src.width() as i32 > hd_bounds.0
+                || hd_src.height() as i32 > hd_bounds.1)
+                .then(|| crate::art::fit_icon(hd_src, hd_bounds));
+            let hd_img = hd_fitted.as_ref().unwrap_or(hd_src);
+            if painter.add_hd_rgba_icon(id, (log_w, log_h), hd_img) {
+                self.icon_ids.insert(*entry, (id, log_w, log_h));
+            }
+        }
         for (id, (ty, img)) in (PACK_ICONS..).zip(&self.resources.loaded.assets.modern.icons) {
             let fitted = (img.width() as i32 > card.0 || img.height() as i32 > card.1)
                 .then(|| crate::art::fit_icon(img, card));
@@ -6941,6 +6971,74 @@ async fn read_icons(
         }
     }
     (out, alt)
+}
+
+/// Reads optional true-colour HD cameos from `glasnost-hd.mix` for all
+/// buildable types and superweapons.
+async fn read_hd_base_icons(
+    vfs: &Vfs,
+    loaded: &Loaded,
+) -> BTreeMap<hud::Entry, (std::sync::Arc<image::RgbaImage>, u8)> {
+    let Some(rules) = loaded.rules.as_deref() else {
+        return BTreeMap::new();
+    };
+    let mut requests: Vec<(hud::Entry, String)> = Vec::new();
+    for kind in [
+        SimKind::Building,
+        SimKind::Vehicle,
+        SimKind::Infantry,
+        SimKind::Aircraft,
+    ] {
+        let count = match kind {
+            SimKind::Building => rules.buildings.len(),
+            SimKind::Vehicle => rules.vehicles.len(),
+            SimKind::Infantry => rules.infantry.len(),
+            _ => rules.aircraft.len(),
+        } as u32;
+        for index in 0..count {
+            let name = live::type_name(rules, kind, index);
+            let Some(ik) = live::import_kind(kind) else {
+                continue;
+            };
+            let Some(i) = build::find_type(&loaded.import, ik, &live::name_bytes(&name)) else {
+                continue;
+            };
+            let Some(file) = loaded
+                .import
+                .arts
+                .get(&(ik, i))
+                .and_then(|a| a.icon.as_ref())
+            else {
+                continue;
+            };
+            if let Ok(text) = std::str::from_utf8(file) {
+                requests.push((hud::Entry::Type(TypeRef { kind, index }), text.to_owned()));
+            }
+        }
+    }
+    for (i, t) in rules.superweapons.types.iter().enumerate() {
+        let name = t
+            .sidebar_image
+            .as_deref()
+            .or_else(|| {
+                loaded
+                    .import
+                    .superweapon_alias_icon(i)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+            })
+            .unwrap_or(&t.name);
+        let cut = &name.as_bytes()[..name.len().min(24)];
+        let file = format!("{}.shp", String::from_utf8_lossy(cut));
+        requests.push((hud::Entry::Superweapon(i as u32), file));
+    }
+    let (scale, loaded_icons) = crate::hd::load_icons(vfs, requests).await;
+    if scale <= 1 {
+        return BTreeMap::new();
+    }
+    loaded_icons
+        .into_iter()
+        .map(|(entry, img)| (entry, (img, scale)))
+        .collect()
 }
 
 /// The drawing uses the game's world only inside [`Session::with_live`].

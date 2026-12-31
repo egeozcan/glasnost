@@ -4427,6 +4427,8 @@ impl Live {
         // design: render (#138) (this redraw draws every frame put off before it)
         self.owed = false;
         self.painter.render_scale = self.requested_density;
+        self.painter
+            .sync_voxel_scale(scene, inputs.assets.hd.voxel_scale);
         // design: render (#145) (the benchmark's parts of the scene update)
         let mut lap = self.lap_start();
         // design: render (#139) (the redraw finds the status order afresh)

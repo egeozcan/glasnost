@@ -7,8 +7,11 @@ use crate::palette;
 use crate::solid::Picture;
 
 /// A frame of the file: the picture cut to its opaque pixels, but down to
-/// the row `foot` at the least.
-fn frame(p: &Picture, foot: i32) -> WriteFrame {
+/// the row `foot` at the least. When `scale > 1`, rounds the bounding box
+/// outward to exact multiples of `scale` so logical placement and dimensions
+/// stay exact integers on the 1× world grid.
+fn frame_aligned(p: &Picture, foot: i32, scale: i32) -> WriteFrame {
+    let s = scale.max(1);
     let used = |x: i32, y: i32| p.get(x, y) != 0;
     let rows: Vec<i32> = (0..p.h).filter(|&y| (0..p.w).any(|x| used(x, y))).collect();
     let cols: Vec<i32> = (0..p.w).filter(|&x| (0..p.h).any(|y| used(x, y))).collect();
@@ -22,11 +25,24 @@ fn frame(p: &Picture, foot: i32) -> WriteFrame {
             compression: 0,
         };
     };
-    let (w, h) = (x1 - x0 + 1, y1.max(foot.min(p.h - 1)) - y0 + 1);
-    let px = (0..w * h).map(|i| p.get(x0 + i % w, y0 + i / w)).collect();
+    let y1 = y1.max(foot.min(p.h - 1));
+    let ax0 = (x0 / s) * s;
+    let ay0 = (y0 / s) * s;
+    let ax1 = ((x1 + 1 + s - 1) / s * s).min(p.w);
+    let ay1 = ((y1 + 1 + s - 1) / s * s).min(p.h);
+    let (w, h) = (ax1 - ax0, ay1 - ay0);
+    if w <= 0 || h <= 0 {
+        return WriteFrame {
+            x: 0,
+            y: 0,
+            image: IndexedImage::empty(),
+            compression: 0,
+        };
+    }
+    let px = (0..w * h).map(|i| p.get(ax0 + i % w, ay0 + i / w)).collect();
     WriteFrame {
-        x: x0 as u16,
-        y: y0 as u16,
+        x: ax0 as u16,
+        y: ay0 as u16,
         image: IndexedImage::new(w as u32, h as u32, px).expect("the cut picture has its size"),
         compression: 3,
     }
@@ -34,7 +50,13 @@ fn frame(p: &Picture, foot: i32) -> WriteFrame {
 
 /// The sprite file of `frames`, which all have one size.
 pub fn shp(frames: &[Picture]) -> Vec<u8> {
-    shp_from(frames, 0)
+    shp_from_scaled(frames, 0, 1)
+}
+
+/// The same for an HD sprite whose canvas and frame rectangles are multiples
+/// of `scale`.
+pub fn shp_scaled(frames: &[Picture], scale: i32) -> Vec<u8> {
+    shp_from_scaled(frames, 0, scale)
 }
 
 /// The same for what stands on the row `foot` with nothing between: the game
@@ -42,11 +64,17 @@ pub fn shp(frames: &[Picture]) -> Vec<u8> {
 /// stand behind the tower that bears it.
 // spec: S-0102 F2 (the depth of an upright image, from its bottom row)
 pub fn shp_from(frames: &[Picture], foot: i32) -> Vec<u8> {
-    let (w, h) = frames.first().map_or((1, 1), |f| (f.w, f.h));
+    shp_from_scaled(frames, foot, 1)
+}
+
+/// Scaled variant of [`shp_from`]: aligns every frame box to multiples of `scale`.
+pub fn shp_from_scaled(frames: &[Picture], foot: i32, scale: i32) -> Vec<u8> {
+    let s = scale.max(1);
+    let (w, h) = frames.first().map_or((s, s), |f| (f.w, f.h));
     ShpWriter {
         width: w as u16,
         height: h as u16,
-        frames: frames.iter().map(|p| frame(p, foot)).collect(),
+        frames: frames.iter().map(|p| frame_aligned(p, foot, s)).collect(),
     }
     .write()
 }
@@ -55,6 +83,16 @@ pub fn shp_from(frames: &[Picture], foot: i32) -> Vec<u8> {
 pub fn shp_shadowed(mut bodies: Vec<Picture>, shadows: Vec<Picture>) -> Vec<u8> {
     bodies.extend(shadows);
     shp(&bodies)
+}
+
+/// Scaled variant of [`shp_shadowed`].
+pub fn shp_shadowed_scaled(
+    mut bodies: Vec<Picture>,
+    shadows: Vec<Picture>,
+    scale: i32,
+) -> Vec<u8> {
+    bodies.extend(shadows);
+    shp_scaled(&bodies, scale)
 }
 
 /// Pictures side by side on a grey ground, as a PNG file.

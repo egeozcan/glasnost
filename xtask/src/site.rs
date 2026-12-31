@@ -140,7 +140,7 @@ fn build(reuse_pack: bool) -> Result<PathBuf, String> {
 /// earlier one. Callers must hold `target_dir/.free-pack.lock`.
 fn free_pack(root: &Path, target_dir: &Path, reuse: bool) -> Result<PathBuf, String> {
     let dir = target_dir.join("free-pack");
-    if reuse && dir.join("README.txt").exists() {
+    if reuse && dir.join("README.txt").exists() && dir.join("glasnost-hd.mix").exists() {
         println!("reusing {}", dir.display());
         return Ok(dir);
     }

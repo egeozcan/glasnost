@@ -559,6 +559,10 @@ try {
   await ready();
   const pack = await mounted();
   check(/^mounted:\d+$/.test(pack), `the pack loads by itself (${pack})`);
+  check(
+    site.pack.some((a) => a.name === "glasnost-hd.mix"),
+    "site.json bundles glasnost-hd.mix for HiDPI rendering",
+  );
   check(packRequests() === site.pack.length, `each archive is downloaded once (${packRequests()} of ${site.pack.length})`);
   const visible = `${await page.title()} ${await page.locator("body").innerText()}`;
   check(!/electronic arts|command & conquer|red alert|yuri/i.test(visible), "the play page names no other game");
@@ -645,6 +649,42 @@ try {
     .then(() => true, () => false);
   await shot("duel");
   check(duel, "the replacement skirmish starts");
+
+  // HiDPI 2× check on the hosted site: verifies glasnost-hd.mix activates
+  // native 2× battlefield rendering in the browser.
+  const hidpiCtx = await browser.newContext({ viewport: size, deviceScaleFactor: 2 });
+  try {
+    const hdPage = await hidpiCtx.newPage();
+    hdPage.on("pageerror", (e) => check(false, `hidpi page error: ${e.message}`));
+    await hdPage.goto(playUrl);
+    await hdPage.waitForFunction(
+      () => document.getElementById("loader").hidden || !document.getElementById("retry").hidden,
+      null,
+      { timeout: 180_000 },
+    );
+    if (!(await hdPage.locator("#loader").isHidden())) {
+      throw new Error(await hdPage.locator("#message").innerText());
+    }
+    await hdPage.locator("canvas").focus();
+    await hdPage.keyboard.press("Enter");
+    await hdPage.keyboard.press("Enter");
+    await hdPage.waitForTimeout(800);
+    await hdPage.keyboard.press("Shift+Tab");
+    await hdPage.keyboard.press("Space");
+    const hdStarted = await hdPage
+      .waitForFunction(() => (document.body.dataset.glasnostView ?? "") !== "", null, { timeout: 120_000 })
+      .then(() => true, () => false);
+    await hdPage.waitForTimeout(500);
+    const hdScale = await hdPage.evaluate(() => document.body.dataset.glasnostRenderScale ?? "");
+    const hdDisplay = await hdPage.evaluate(() => document.body.dataset.glasnostDisplay ?? "");
+    await hdPage.screenshot({ path: path.join(outDir, "site-game-2x.png") });
+    check(
+      hdStarted && hdScale === "2",
+      `hosted HiDPI skirmish renders at 2x (render_scale=${hdScale}, display=${hdDisplay})`,
+    );
+  } finally {
+    await hidpiCtx.close();
+  }
 
   const plain = await launch(["--disable-gpu", "--disable-3d-apis"]);
   try {

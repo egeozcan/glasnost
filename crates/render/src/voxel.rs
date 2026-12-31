@@ -2518,6 +2518,14 @@ impl Raster {
     /// A fresh image for the overall bounding box `bounds` (claim 34: fully
     /// transparent, every depth empty).
     fn new(bounds: &Bounds) -> Self {
+        Self::new_scaled(bounds, 1).0
+    }
+
+    /// A fresh scaled image covering the exact canonical 1× retained window
+    /// of `bounds` at up to `scale` (`1..=4`) physical pixels per logical
+    /// pixel, clamping the returned scale so physical dimensions never exceed
+    /// [`IMAGE_LIMIT`].
+    fn new_scaled(bounds: &Bounds, scale: u8) -> (Self, u8) {
         let copy = copy_rect(bounds);
         let [x0, y0, w, h] = copy;
         // spec: S-0105 claim 22, Formulas F6 (retained window: u = min(w, 4096), v = min(h, 4096),
@@ -2527,7 +2535,26 @@ impl Raster {
         let sx0 = x0.saturating_add((w - u).div_euclid(2));
         let sy0 = y0.saturating_add((h - v).div_euclid(2));
         let (sx1, sy1) = (sx0.saturating_add(u), sy0.saturating_add(v));
-        Self::with_region(copy, [sx0, sy0, sx1, sy1])
+        let mut s = scale.clamp(1, 4);
+        while s > 1
+            && (u.saturating_mul(i64::from(s)) > IMAGE_LIMIT
+                || v.saturating_mul(i64::from(s)) > IMAGE_LIMIT)
+        {
+            s -= 1;
+        }
+        let sf = i64::from(s);
+        (
+            Self::with_region(
+                copy,
+                [
+                    sx0.saturating_mul(sf),
+                    sy0.saturating_mul(sf),
+                    sx1.saturating_mul(sf),
+                    sy1.saturating_mul(sf),
+                ],
+            ),
+            s,
+        )
     }
 
     /// A fresh image storing columns `x0 .. x1` and rows `y0 .. y1` of
@@ -2599,17 +2626,27 @@ impl Raster {
     /// The finished image: the stored region of the copy rectangle, placed
     /// around the draw point by F6.
     fn finish(self, centre: [f32; 3]) -> PartImage {
+        self.finish_scaled(centre, 1)
+    }
+
+    /// Like [`Self::finish`] for a raster rendered at integer density `scale`
+    /// (`1..=4`): physical dimensions are `scale`× logical dimensions while
+    /// `offset` and `copy_size` stay in canonical 1× logical pixels.
+    fn finish_scaled(self, centre: [f32; 3], scale: u8) -> PartImage {
         let [x0, y0, w, h] = self.copy;
+        let sf = i64::from(scale.max(1));
         // spec: S-0105 claim 25, Formulas F6 (lands at (trunc(c_x) − ⌊w/2⌋, trunc(c_y) − ⌊h/2⌋))
         let ox = trunc_i64(f64::from(centre[0])).saturating_sub(w.div_euclid(2));
         let oy = trunc_i64(f64::from(centre[1])).saturating_sub(h.div_euclid(2));
+        let logical_x0 = self.x0.div_euclid(sf);
+        let logical_y0 = self.y0.div_euclid(sf);
         PartImage {
             width: (self.x1 - self.x0) as u32,
             height: (self.y1 - self.y0) as u32,
             pixels: self.colour,
             offset: [
-                ox.saturating_add(self.x0.saturating_sub(x0)),
-                oy.saturating_add(self.y0.saturating_sub(y0)),
+                ox.saturating_add(logical_x0.saturating_sub(x0)),
+                oy.saturating_add(logical_y0.saturating_sub(y0)),
             ],
             copy_size: [w, h],
         }
@@ -2645,6 +2682,24 @@ pub fn draw_model(
     draw_with(model, frame, draw, vpl, depth_buffered, quirks, None)
 }
 
+/// Like [`draw_model`], rasterising into a physical pixel grid up to `scale`
+/// (`1..=4`) times the canonical 1× logical bounds while keeping exact 1×
+/// `offset` and `copy_size`. Returns `(image, effective_scale)`.
+pub fn draw_model_scaled(
+    model: &VoxelModel,
+    frame: u32,
+    draw: &Mat34,
+    vpl: Option<&Vpl>,
+    depth_buffered: bool,
+    quirks: &VoxelQuirks,
+    scale: u8,
+) -> Option<(PartImage, u8)> {
+    if scale <= 1 {
+        return draw_model(model, frame, draw, vpl, depth_buffered, quirks).map(|i| (i, 1));
+    }
+    draw_with_scaled(model, frame, draw, vpl, depth_buffered, quirks, None, scale)
+}
+
 /// [`draw_model`] with one fixed shade table for every section instead of
 /// S-0105 claim 18's: a voxel projectile's table of
 /// [`projectile_shade_table`] (S-0306 claim 30), whose rasterising is
@@ -2658,6 +2713,23 @@ pub fn draw_model_shaded(
     quirks: &VoxelQuirks,
 ) -> Option<PartImage> {
     draw_with(model, frame, draw, vpl, false, quirks, Some(shades))
+}
+
+/// Like [`draw_model_shaded`], rasterising at up to `scale` (`1..=4`) physical
+/// density while keeping exact 1× logical bounds and offset.
+pub fn draw_model_shaded_scaled(
+    model: &VoxelModel,
+    frame: u32,
+    draw: &Mat34,
+    vpl: Option<&Vpl>,
+    shades: &[u8; 256],
+    quirks: &VoxelQuirks,
+    scale: u8,
+) -> Option<(PartImage, u8)> {
+    if scale <= 1 {
+        return draw_model_shaded(model, frame, draw, vpl, shades, quirks).map(|i| (i, 1));
+    }
+    draw_with_scaled(model, frame, draw, vpl, false, quirks, Some(shades), scale)
 }
 
 fn draw_with(
@@ -2751,6 +2823,105 @@ fn draw_with(
         );
     }
     Some(img.finish(centre))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_with_scaled(
+    model: &VoxelModel,
+    frame: u32,
+    draw: &Mat34,
+    vpl: Option<&Vpl>,
+    depth_buffered: bool,
+    quirks: &VoxelQuirks,
+    fixed: Option<&[u8; 256]>,
+    scale: u8,
+) -> Option<(PartImage, u8)> {
+    let sections = &model.sections;
+    let transforms: Vec<Mat34> = (0..sections.len())
+        .map(|i| draw.then(&model.section_transform(frame, i)))
+        .collect();
+    let corners: Vec<[[f32; 3]; 8]> = sections
+        .iter()
+        .zip(&transforms)
+        .map(|(s, g)| {
+            std::array::from_fn(|k| {
+                let p = g.apply(s.corner(k));
+                [p[0], -p[1], p[2]]
+            })
+        })
+        .collect();
+    if !transforms.iter().all(Mat34::is_finite)
+        || !corners.iter().flatten().flatten().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let bounds = Bounds::of(corners.iter().flatten())?;
+    let centre = bounds.centre();
+    if !centre.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+
+    let shared = quirks.voxel_light_first_section_mode && quirks.voxel_light_ignores_hva;
+    let first_mode = sections[0].normal_mode;
+    let table_for = |i: usize| {
+        let rot = if quirks.voxel_light_ignores_hva {
+            draw
+        } else {
+            &transforms[i]
+        };
+        let mode = if quirks.voxel_light_first_section_mode {
+            first_mode
+        } else {
+            sections[i].normal_mode
+        };
+        shade_table(rot, mode, quirks)
+    };
+    let shared = shared || fixed.is_some();
+    let shades: Vec<[u8; 256]> = if let Some(t) = fixed {
+        vec![*t]
+    } else if shared {
+        vec![table_for(0)]
+    } else {
+        (0..sections.len()).map(table_for).collect()
+    };
+
+    let near: Vec<f32> = corners
+        .iter()
+        .map(|c| c.iter().fold(f32::NEG_INFINITY, |m, p| m.max(p[2])))
+        .collect();
+    let mut order = section_order(&near, quirks);
+    if depth_buffered {
+        order.reverse();
+    }
+    let (mut img, eff_scale) = Raster::new_scaled(&bounds, scale);
+    for s in order {
+        let table = &shades[if shared { 0 } else { s }];
+        if eff_scale <= 1 {
+            raster_section(
+                &sections[s],
+                &corners[s],
+                centre,
+                table,
+                vpl,
+                depth_buffered,
+                quirks,
+                &mut img,
+            );
+        } else {
+            raster_section_scaled(
+                &sections[s],
+                &corners[s],
+                centre,
+                table,
+                vpl,
+                depth_buffered,
+                quirks,
+                i64::from(eff_scale),
+                &mut img,
+            );
+        }
+    }
+    Some((img.finish_scaled(centre, eff_scale), eff_scale))
 }
 
 /// [`draw_model`] from a parsed VXL and HVA (lossy for claims 30 and 35,
@@ -2874,6 +3045,106 @@ fn raster_section(
     }
 }
 
+/// Scaled variant of [`raster_section`] (`scale` in `2..=4`): projects each
+/// voxel in physical pixel coordinates with an adaptive geometric footprint
+/// `(sw, sh)` derived from the section's screen-space step vectors so dense
+/// voxels (`FINE = 2.0`) render at 1×1 physical pixels at 2× while coarser
+/// grids or higher scales avoid interior pinholes.
+#[allow(clippy::too_many_arguments)]
+fn raster_section_scaled(
+    sec: &Section,
+    corners: &[[f32; 3]; 8],
+    centre: [f32; 3],
+    shades: &[u8; 256],
+    vpl: Option<&Vpl>,
+    depth_buffered: bool,
+    quirks: &VoxelQuirks,
+    scale: i64,
+    img: &mut Raster,
+) {
+    let [sx, sy, sz] = sec.size;
+    let (nx, ny) = (usize::from(sx), usize::from(sy));
+    let mut far = FAR_CORNER_ORDER[0];
+    for &k in &FAR_CORNER_ORDER[1..] {
+        if corners[k][2] < corners[far][2] {
+            far = k;
+        }
+    }
+    let p0 = corners[far];
+    let o: [i64; 3] = [0, 1, 2].map(|a| origin_units(p0[a], centre[a]));
+    let step = |axis_bit: usize, n: u8| -> [i64; 3] {
+        let p = corners[far ^ axis_bit];
+        [0, 1, 2].map(|a| step_units(p[a], p0[a], n))
+    };
+    let (dx, dy, dz) = (step(1, sx), step(2, sy), step(4, sz));
+    let max_x = dx[0].abs().max(dy[0].abs()).max(dz[0].abs());
+    let max_y = dx[1].abs().max(dy[1].abs()).max(dz[1].abs());
+    let sw = ((max_x.saturating_mul(scale) + 255) >> 8).clamp(1, scale);
+    let sh = ((max_y.saturating_mul(scale) + 255) >> 8).clamp(1, scale);
+    let off_x = (sw - 1) / 2;
+    let off_y = (sh - 1) / 2;
+    let top_down = far & 4 != 0;
+    let mut steps = Vec::new();
+    for n_y in 0..ny {
+        let j = if far & 2 != 0 { ny - 1 - n_y } else { n_y };
+        for n_x in 0..nx {
+            let i = if far & 1 != 0 { nx - 1 - n_x } else { n_x };
+            let Some(data) = sec.columns.get(j * nx + i).and_then(Option::as_deref) else {
+                continue;
+            };
+            let mut n_z: i64 = 0;
+            fill_column_steps(
+                data,
+                sz,
+                top_down,
+                sec.normal_mode,
+                depth_buffered,
+                quirks,
+                &mut steps,
+            );
+            for &st in &steps {
+                match st {
+                    Step::Empty(e) => {
+                        n_z = n_z.saturating_add(i64::from(e));
+                    }
+                    Step::Voxel { value, normal } => {
+                        let p: [i64; 3] = [0, 1, 2].map(|a| {
+                            position(
+                                o[a],
+                                &[(n_y as i64, dy[a]), (n_x as i64, dx[a]), (n_z, dz[a])],
+                            )
+                        });
+                        let px = pixel_of(p[0].saturating_mul(scale)) - off_x;
+                        let py = pixel_of(p[1].saturating_mul(scale)) - off_y;
+                        let colour = match normal {
+                            Some(n) => lit_colour(vpl, shades[usize::from(n)], value),
+                            None => value,
+                        };
+                        if depth_buffered {
+                            let depth = p[2];
+                            for oy in 0..sh {
+                                for ox in 0..sw {
+                                    let (tx, ty) = (px.saturating_add(ox), py.saturating_add(oy));
+                                    if depth > img.depth_at(tx, ty) {
+                                        img.put_depth(tx, ty, colour, depth);
+                                    }
+                                }
+                            }
+                        } else {
+                            for oy in 0..sh {
+                                for ox in 0..sw {
+                                    img.put(px.saturating_add(ox), py.saturating_add(oy), colour);
+                                }
+                            }
+                        }
+                        n_z = n_z.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shadows (claims 29–31, F10)
 // ---------------------------------------------------------------------------
@@ -2909,6 +3180,30 @@ pub fn draw_shadow(
     aircraft_like: bool,
     quirks: &VoxelQuirks,
 ) -> Option<PartImage> {
+    draw_shadow_scaled(
+        model,
+        shadow_section,
+        shadow_draw,
+        body_frame,
+        aircraft_like,
+        quirks,
+        1,
+    )
+    .map(|(img, _)| img)
+}
+
+/// Like [`draw_shadow`], rasterising the shadow footprint at up to `scale`
+/// (`1..=4`) physical pixels per logical pixel while preserving exact 1×
+/// logical bounds and `offset`.
+pub fn draw_shadow_scaled(
+    model: &VoxelModel,
+    shadow_section: usize,
+    shadow_draw: &Mat34,
+    body_frame: u32,
+    aircraft_like: bool,
+    quirks: &VoxelQuirks,
+    scale: u8,
+) -> Option<(PartImage, u8)> {
     let sec = model.sections.get(shadow_section)?;
     // spec: S-0105 claim 29 (quirks.shadow_frame_zero)
     let frame = if quirks.shadow_frame_zero {
@@ -2925,7 +3220,7 @@ pub fn draw_shadow(
         1.0
     };
     // spec: S-0105 Formulas F10 (the corners of the section's bottom face)
-    footprint(sec, &g, mu, sec.min[2], quirks)
+    footprint_scaled(sec, &g, mu, sec.min[2], quirks, scale)
 }
 
 /// A debris piece's shadow footprint (S-0317 claim 27, F11): S-0105 F10
@@ -2945,6 +3240,17 @@ pub fn draw_piece_shadow(
 /// S-0105 F10's footprint of `sec` under `g`, scale `mu`, with the
 /// bottom-face corners at model height `z`.
 fn footprint(sec: &Section, g: &Mat34, mu: f64, z: f32, quirks: &VoxelQuirks) -> Option<PartImage> {
+    footprint_scaled(sec, g, mu, z, quirks, 1).map(|(img, _)| img)
+}
+
+fn footprint_scaled(
+    sec: &Section,
+    g: &Mat34,
+    mu: f64,
+    z: f32,
+    quirks: &VoxelQuirks,
+    scale: u8,
+) -> Option<(PartImage, u8)> {
     let q = |xmax: bool, ymax: bool| -> [f32; 3] {
         let k = [
             if xmax { sec.max[0] } else { sec.min[0] },
@@ -2983,27 +3289,60 @@ fn footprint(sec: &Section, g: &Mat34, mu: f64, z: f32, quirks: &VoxelQuirks) ->
     let di = [0, 1].map(|a| step_units(q10[a], q00[a], sx));
     let dj = [0, 1].map(|a| step_units(q01[a], q00[a], sy));
     // spec: S-0105 claim 34 (a fresh shadow starts completely transparent)
-    let mut img = Raster::new(&bounds);
+    let (mut img, eff_scale) = Raster::new_scaled(&bounds, scale);
     let (nx, ny) = (usize::from(sx), usize::from(sy));
+    if eff_scale <= 1 {
+        for j in 0..ny {
+            for i in 0..nx {
+                // spec: S-0105 claim 30 (present columns only, voxels or not)
+                if sec.columns.get(j * nx + i).is_none_or(Option::is_none) {
+                    continue;
+                }
+                // spec: S-0105 Formulas F10 (p = o + iΔ_i + jΔ_j per component, exact, no wrap
+                // or carry; pixel ⌊p / 256⌋)
+                let [x, y] =
+                    [0, 1].map(|a| pixel_of(position(o[a], &[(i as i64, di[a]), (j as i64, dj[a])])));
+                img.put(x, y, SHADOW_MARK);
+                // spec: S-0105 claim 30, Formulas F10 (quirks.shadow_double_width; the second
+                // pixel is (x + 1, y), never another row)
+                if quirks.shadow_double_width {
+                    img.put(x.saturating_add(1), y, SHADOW_MARK);
+                }
+            }
+        }
+        return Some((img.finish(centre), 1));
+    }
+    let sf = i64::from(eff_scale);
+    let max_x = di[0].abs().max(dj[0].abs());
+    let max_y = di[1].abs().max(dj[1].abs());
+    let sw = ((max_x.saturating_mul(sf) + 255) >> 8).clamp(1, sf);
+    let sh = ((max_y.saturating_mul(sf) + 255) >> 8).clamp(1, sf);
+    let sw_eff = if quirks.shadow_double_width {
+        sw.max(sf)
+    } else {
+        sw
+    };
+    let off_y = (sh - 1) / 2;
     for j in 0..ny {
         for i in 0..nx {
-            // spec: S-0105 claim 30 (present columns only, voxels or not)
             if sec.columns.get(j * nx + i).is_none_or(Option::is_none) {
                 continue;
             }
-            // spec: S-0105 Formulas F10 (p = o + iΔ_i + jΔ_j per component, exact, no wrap
-            // or carry; pixel ⌊p / 256⌋)
-            let [x, y] =
-                [0, 1].map(|a| pixel_of(position(o[a], &[(i as i64, di[a]), (j as i64, dj[a])])));
-            img.put(x, y, SHADOW_MARK);
-            // spec: S-0105 claim 30, Formulas F10 (quirks.shadow_double_width; the second
-            // pixel is (x + 1, y), never another row)
-            if quirks.shadow_double_width {
-                img.put(x.saturating_add(1), y, SHADOW_MARK);
+            let [px, py] = [0, 1].map(|a| {
+                pixel_of(position(o[a], &[(i as i64, di[a]), (j as i64, dj[a])]).saturating_mul(sf))
+            });
+            for oy in 0..sh {
+                for ox in 0..sw_eff {
+                    img.put(
+                        px.saturating_add(ox),
+                        py.saturating_sub(off_y).saturating_add(oy),
+                        SHADOW_MARK,
+                    );
+                }
             }
         }
     }
-    Some(img.finish(centre))
+    Some((img.finish_scaled(centre, eff_scale), eff_scale))
 }
 
 /// Borrowed view of a placed voxel part image (`pixels` slice, dimensions and
@@ -3030,6 +3369,109 @@ pub struct PartImageSlice<'a> {
 /// (S-0105 claim 39).
 pub fn exclude_own_image_slices(shadow: &mut PartImage, parts: &[PartImageSlice<'_>]) {
     exclude_parts(shadow, parts.iter().copied());
+}
+
+/// Scale-aware variant of [`exclude_own_image_slices`]: `shadow` has integer
+/// texel density `shadow_scale` (`1..=4`) and each part slice carries its own
+/// integer density (`1..=4`). Offsets remain in canonical 1× logical pixels.
+pub fn exclude_own_image_slices_scaled(
+    shadow: &mut PartImage,
+    shadow_scale: u8,
+    parts: &[(PartImageSlice<'_>, u8)],
+) {
+    let ss = i64::from(shadow_scale.clamp(1, 4));
+    let (Ok(sw_u), Ok(sh_u)) = (
+        usize::try_from(shadow.width),
+        usize::try_from(shadow.height),
+    ) else {
+        return;
+    };
+    let Some(s_len) = sw_u.checked_mul(sh_u) else {
+        return;
+    };
+    if s_len == 0 || shadow.pixels.len() < s_len {
+        return;
+    }
+    let sx0 = shadow.offset[0].saturating_mul(ss);
+    let sy0 = shadow.offset[1].saturating_mul(ss);
+    let (Some(sx1), Some(sy1)) = (
+        sx0.checked_add(i64::from(shadow.width)),
+        sy0.checked_add(i64::from(shadow.height)),
+    ) else {
+        return;
+    };
+    for &(part, part_scale) in parts {
+        let ps = i64::from(part_scale.clamp(1, 4));
+        let (Ok(pw_u), Ok(ph_u)) = (usize::try_from(part.width), usize::try_from(part.height))
+        else {
+            continue;
+        };
+        let Some(p_len) = pw_u.checked_mul(ph_u) else {
+            continue;
+        };
+        if p_len == 0 || part.pixels.len() < p_len {
+            continue;
+        }
+        if ps == ss {
+            let px0 = part.offset[0].saturating_mul(ps);
+            let py0 = part.offset[1].saturating_mul(ps);
+            let (Some(px1), Some(py1)) = (
+                px0.checked_add(i64::from(part.width)),
+                py0.checked_add(i64::from(part.height)),
+            ) else {
+                continue;
+            };
+            let x0 = sx0.max(px0);
+            let y0 = sy0.max(py0);
+            let x1 = sx1.min(px1);
+            let y1 = sy1.min(py1);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let n = (x1 - x0) as usize;
+            let s_col = (x0 - sx0) as usize;
+            let p_col = (x0 - px0) as usize;
+            for y in y0..y1 {
+                let s_off = (y - sy0) as usize * sw_u + s_col;
+                let p_off = (y - py0) as usize * pw_u + p_col;
+                for (spx, &ppx) in shadow.pixels[s_off..s_off + n]
+                    .iter_mut()
+                    .zip(&part.pixels[p_off..p_off + n])
+                {
+                    if ppx != 0 {
+                        *spx = 0;
+                    }
+                }
+            }
+            continue;
+        }
+        let plw = i64::from(part.width) / ps;
+        let plh = i64::from(part.height) / ps;
+        let px0_s = part.offset[0].saturating_mul(ss);
+        let py0_s = part.offset[1].saturating_mul(ss);
+        let px1_s = part.offset[0].saturating_add(plw).saturating_mul(ss);
+        let py1_s = part.offset[1].saturating_add(plh).saturating_mul(ss);
+        let x0 = sx0.max(px0_s);
+        let y0 = sy0.max(py0_s);
+        let x1 = sx1.min(px1_s);
+        let y1 = sy1.min(py1_s);
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        for y in y0..y1 {
+            let py = (((2 * (y - py0_s) + 1) * ps) / (2 * ss))
+                .clamp(0, i64::from(part.height) - 1) as usize;
+            let s_row = (y - sy0) as usize * sw_u;
+            let p_row = py * pw_u;
+            for x in x0..x1 {
+                let px = (((2 * (x - px0_s) + 1) * ps) / (2 * ss))
+                    .clamp(0, i64::from(part.width) - 1) as usize;
+                if part.pixels[p_row + px] != 0 {
+                    shadow.pixels[s_row + (x - sx0) as usize] = 0;
+                }
+            }
+        }
+    }
 }
 
 fn exclude_parts<'a>(shadow: &mut PartImage, parts: impl Iterator<Item = PartImageSlice<'a>>) {
@@ -3171,6 +3613,22 @@ impl VoxelCanvas {
         draw_model(model, frame, draw, vpl, depth_option, quirks)
     }
 
+    /// Scaled variant of [`Self::draw_part`] at up to `scale` (`1..=4`)
+    /// physical density. Returns `(image, effective_scale)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_part_scaled(
+        &self,
+        model: &VoxelModel,
+        frame: u32,
+        draw: &Mat34,
+        vpl: Option<&Vpl>,
+        depth_option: bool,
+        quirks: &VoxelQuirks,
+        scale: u8,
+    ) -> Option<(PartImage, u8)> {
+        draw_model_scaled(model, frame, draw, vpl, depth_option, quirks, scale)
+    }
+
     /// A fresh draw of a shadow (S-0105 claims 29–32, 34, S2); the
     /// arguments as for [`draw_shadow`]. A shadow never turns the
     /// depth-buffered mode on, whatever its type's depth option (claim 32).
@@ -3192,6 +3650,30 @@ impl VoxelCanvas {
             body_frame,
             aircraft_like,
             quirks,
+        )
+    }
+
+    /// Scaled variant of [`Self::draw_shadow`] at up to `scale` (`1..=4`)
+    /// physical density. Returns `(image, effective_scale)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_shadow_scaled(
+        &self,
+        model: &VoxelModel,
+        shadow_section: usize,
+        shadow_draw: &Mat34,
+        body_frame: u32,
+        aircraft_like: bool,
+        quirks: &VoxelQuirks,
+        scale: u8,
+    ) -> Option<(PartImage, u8)> {
+        draw_shadow_scaled(
+            model,
+            shadow_section,
+            shadow_draw,
+            body_frame,
+            aircraft_like,
+            quirks,
+            scale,
         )
     }
 }
@@ -6581,5 +7063,56 @@ mod tests {
         };
         exclude_own_image_slices(&mut huge_empty_shadow, &slices);
         assert!(huge_empty_shadow.pixels.is_empty());
+    }
+
+    #[test]
+    fn scaled_voxel_draw_shadow_and_exclusion_preserve_logical_bounds() {
+        let vxl = Vxl::parse(
+            &VxlWriter {
+                model: &synthetic_model(),
+            }
+            .write(),
+        )
+        .unwrap();
+        let quirks = VoxelQuirks::default();
+        let model = VoxelModel::new(&vxl, None, &quirks);
+        let pose = vehicle_parts(0x2000, 0x2000, 0, ELEVATION_LEVEL, &quirks);
+        let canvas = VoxelCanvas::new();
+
+        let img1 = canvas
+            .draw_part(&model, 0, &pose.body, None, false, &quirks)
+            .unwrap();
+        let (img2, scale2) = canvas
+            .draw_part_scaled(&model, 0, &pose.body, None, false, &quirks, 2)
+            .unwrap();
+        assert_eq!(scale2, 2);
+        assert_eq!(img2.offset, img1.offset);
+        assert_eq!(img2.copy_size, img1.copy_size);
+        assert_eq!(img2.width, img1.width * 2);
+        assert_eq!(img2.height, img1.height * 2);
+        assert!(img2.pixels.iter().any(|&p| p != 0));
+
+        let sh1 = canvas
+            .draw_shadow(&model, 0, &pose.shadow, 0, false, &quirks)
+            .unwrap();
+        let (mut sh2, sh_scale) = canvas
+            .draw_shadow_scaled(&model, 0, &pose.shadow, 0, false, &quirks, 2)
+            .unwrap();
+        assert_eq!(sh_scale, 2);
+        assert_eq!(sh2.offset, sh1.offset);
+        assert_eq!(sh2.copy_size, sh1.copy_size);
+        assert_eq!(sh2.width, sh1.width * 2);
+        assert_eq!(sh2.height, sh1.height * 2);
+        let before = sh2.pixels.iter().filter(|&&p| p != 0).count();
+        assert!(before > 0);
+        let slice = PartImageSlice {
+            width: img2.width,
+            height: img2.height,
+            pixels: &img2.pixels,
+            offset: img2.offset,
+        };
+        exclude_own_image_slices_scaled(&mut sh2, sh_scale, &[(slice, scale2)]);
+        let after = sh2.pixels.iter().filter(|&&p| p != 0).count();
+        assert!(after < before, "body must exclude overlapping scaled shadow");
     }
 }

@@ -1,15 +1,15 @@
 # The free pack
 
-`crates/freepack` makes a complete set of our own game data, so that Glasnost can be played, tested and shown without an install of the game. It writes a folder of archives in the original file formats, and the ordinary importer reads that folder like an install. Nothing in the engine knows about the pack.
+`crates/freepack` makes a complete set of our own game data, so that Glasnost can be played, tested and shown without an install of the game. It writes a folder of archives in the original file formats, plus an optional presentation-only `glasnost-hd.mix` companion archive (2× terrain tiles, buildings, infantry, terrain objects, ore, walls and 2× true-colour sidebar icons, paired with native 2× voxel rasterisation on HiDPI displays). The ordinary importer reads the standard archives like any install, and `glasnost-hd.mix` stays strictly in the presentation layer so rules, saves, replays, lockstep and mods are unaffected.
 
 ```
 cargo run --release -p glasnost-freepack -- free-pack
 cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack
 ```
 
-Writing the pack takes about three minutes on four cores. The repository holds the generator, its sidebar artwork and its voice recordings. The generated game archives stay out of version control.
+Writing the pack takes about one to three minutes depending on core count. The repository holds the generator, its sidebar artwork and its voice recordings. The generated game archives stay out of version control.
 
-The hosted game ([web.md](web.md), "Hosted site") comes with the pack built in.
+The hosted game ([web.md](web.md), "Hosted site") comes with the pack and its 2× HD companion archive built in.
 
 Try [Frost and Ember](game/mod-packages.md#play-frost-and-ember) to duel with two replacement armies, [Second Wind](game/mod-packages.md#play-second-wind) for a Lua ability that repairs a vehicle under fire, or [Signal Reach](game/mod-packages.md#play-signal-reach) for a new Lua opponent, map design, skirmish map, vehicle and artwork in one ZIP. For a two-ZIP example, [combine Frost and Ember with Second Wind Ability](game/mod-packages.md#combine-mods). Choose **Mods → Turn all off → Apply** to play the original pack again. [Make your own mod](game/mod-authoring.md) with the same files.
 

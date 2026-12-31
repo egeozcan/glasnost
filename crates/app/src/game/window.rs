@@ -295,8 +295,8 @@ struct GameApp {
     /// Keeps a network game going while no frames are drawn (the M9 exit
     /// run).
     pump: Pump,
-    /// The probe last published ([`GameOptions::probe`]).
-    probed: Option<((i32, i32), usize)>,
+    /// The probe last published ([`GameOptions::probe`]): `(view, selected, render_scale)`.
+    probed: Option<((i32, i32), usize, u32)>,
     /// The display probe last published ([`publish_display`]).
     display_probed: String,
     /// The insets probe last published ([`publish_insets`]).
@@ -2574,10 +2574,13 @@ impl Gfx {
 }
 
 /// Mirrors the client's probe into the page when it changed (web only):
-/// `data-glasnost-view` (`x,y`) and `data-glasnost-selected`, both empty
-/// outside a game.
-fn publish_probe(client: &Client, last: &mut Option<((i32, i32), usize)>) {
-    let now = client.probe();
+/// `data-glasnost-view` (`x,y`), `data-glasnost-selected`, and
+/// `data-glasnost-render-scale`, all empty outside a game.
+fn publish_probe(client: &Client, last: &mut Option<((i32, i32), usize, u32)>) {
+    let now = client.probe().map(|(view, selected)| {
+        let scale = client.session.as_ref().map_or(1, Session::render_scale);
+        (view, selected, scale)
+    });
     if now == *last {
         return;
     }
@@ -2588,11 +2591,13 @@ fn publish_probe(client: &Client, last: &mut Option<((i32, i32), usize)>) {
         .and_then(|d| d.body())
     {
         let data = body.dataset();
-        let (view, selected) = now.map_or((String::new(), String::new()), |((x, y), n)| {
-            (format!("{x},{y}"), n.to_string())
-        });
+        let (view, selected, scale) = now.map_or(
+            (String::new(), String::new(), String::new()),
+            |((x, y), n, s)| (format!("{x},{y}"), n.to_string(), s.to_string()),
+        );
         let _ = data.set("glasnostView", &view);
         let _ = data.set("glasnostSelected", &selected);
+        let _ = data.set("glasnostRenderScale", &scale);
     }
 }
 

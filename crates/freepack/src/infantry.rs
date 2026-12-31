@@ -1978,14 +1978,20 @@ fn views(id: &str) -> Vec<Model> {
 
 /// The sprite of an infantry type: bodies, then shadows.
 pub fn sprite(id: &str) -> Vec<u8> {
+    sprite_scaled(id, 1)
+}
+
+/// Scaled variant of [`sprite`] for `glasnost-hd.mix` (`scale` in `1..=4`).
+pub fn sprite_scaled(id: &str, scale: i32) -> Vec<u8> {
     let lens = Lens {
         figure: true,
         ..Lens::centred(W, H)
-    };
+    }
+    .scaled(scale);
     let views = views(id);
     let bodies = views.iter().map(|m| edged(&lens.body(m))).collect();
     let shadows = views.iter().map(|m| lens.shadow(m)).collect();
-    sprite::shp_shadowed(bodies, shadows)
+    sprite::shp_shadowed_scaled(bodies, shadows, scale)
 }
 
 fn on_shadow(m: &Model) -> Picture {

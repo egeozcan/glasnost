@@ -157,6 +157,23 @@ fn in_diamond(c: i32, r: i32) -> bool {
     return c >= f && c < f + n;
 }
 
+// Scaled tile diamond test matching `glasnost_fmt::tmp::diamond_rows(tw, th)`
+// for HD terrain tiles (`asset_scale > 1`).
+fn in_diamond_scaled(c: i32, r: i32, tw: i32, th: i32) -> bool {
+    let half = th / 2;
+    if r < 0 || r >= th - 1 {
+        return false;
+    }
+    var n: i32;
+    if r < half {
+        n = 4 * (r + 1);
+    } else {
+        n = 4 * (th - 1 - r);
+    }
+    let f = (tw - n) / 2;
+    return c >= f && c < f + n;
+}
+
 // The source alpha a shadow multiplies the target's 8-bit channels by. With
 // c = 127/255, round(v c) = floor(v / 2) for every v in 0 ... 255 (v / 2 -
 // v / 510 is within 1/2 - 1/510 of floor(v / 2)), and 127/255 is exact in an
@@ -190,7 +207,12 @@ fn fs_main(in: Varyings) -> Fragment {
         tex_size - vec2<i32>(1),
     );
     let index = textureLoad(atlas, vec2<i32>(in.image.xy) + tex, i32(in.image.z), 0).r;
-    if index == 0u && !((in.paint.y & 1u) == 1u && in_diamond(local.x, local.y)) {
+    let in_dia = select(
+        in_diamond(local.x, local.y),
+        in_diamond_scaled(tex.x, tex.y, tex_size.x, tex_size.y),
+        asset_scale > 1,
+    );
+    if index == 0u && !((in.paint.y & 1u) == 1u && in_dia) {
         discard;
     }
 

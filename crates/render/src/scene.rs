@@ -379,6 +379,27 @@ impl Scene {
         (self.images.len() - 1) as u32
     }
 
+    /// Adds a palette-indexed image whose physical dimensions are `scale`
+    /// times (`1..=4`) its logical 1× world dimensions.
+    ///
+    /// Returns `None` without mutating the scene when `scale` is outside
+    /// `1..=4` or either physical dimension is not divisible by `scale`.
+    pub fn add_image_scaled(&mut self, image: IndexedImage, scale: u8) -> Option<u32> {
+        if !(1..=4).contains(&scale) {
+            return None;
+        }
+        let s = u32::from(scale);
+        let (w, h) = (image.width(), image.height());
+        if (w > 0 || h > 0) && (!w.is_multiple_of(s) || !h.is_multiple_of(s)) {
+            return None;
+        }
+        let id = self.add_image(image);
+        if w > 0 && h > 0 && scale > 1 {
+            self.scales.insert(id, scale);
+        }
+        Some(id)
+    }
+
     /// Adds a straight-alpha RGBA frame. A missing or zero palette index
     /// means literal RGB. Indices 1–255 select the item's palette instead
     /// (for instance, an owner's colours), keeping the source alpha.
@@ -557,14 +578,33 @@ impl Scene {
     /// render (#104, #105)). A 0 × 0 `image` releases the old one's pixels.
     /// Returns false for a missing image or either half of a direct-colour pair.
     pub fn resize_image(&mut self, id: u32, image: IndexedImage) -> bool {
-        if self.immutable(id) {
+        self.resize_image_scaled(id, image, 1)
+    }
+
+    /// Replaces image `id` in place with a palette-indexed `image` at integer
+    /// texel density `scale` (`1..=4`), and records the rewrite. A 0 × 0
+    /// `image` releases the old one's pixels and resets density to 1×.
+    /// Returns false without mutating the scene for an invalid `scale`,
+    /// non-divisible dimensions, a missing image, or either half of a
+    /// direct-colour pair.
+    pub fn resize_image_scaled(&mut self, id: u32, image: IndexedImage, scale: u8) -> bool {
+        if !(1..=4).contains(&scale) || self.immutable(id) {
+            return false;
+        }
+        let s = u32::from(scale);
+        let (w, h) = (image.width(), image.height());
+        if (w > 0 || h > 0) && (!w.is_multiple_of(s) || !h.is_multiple_of(s)) {
             return false;
         }
         let Some(old) = self.images.get_mut(id as usize) else {
             return false;
         };
         *old = image;
-        self.scales.remove(&id);
+        if w == 0 || h == 0 || scale == 1 {
+            self.scales.remove(&id);
+        } else {
+            self.scales.insert(id, scale);
+        }
         self.note_rewrite(id);
         true
     }
@@ -1566,5 +1606,77 @@ mod tests {
         assert_eq!(s.image_scale(id), 1);
         assert_eq!(s.logical_size(id), (0, 0));
         assert!(s.image_generation(id) > gen_before);
+    }
+
+    #[test]
+    fn scaled_indexed_validation_resize_and_cpu_compose() {
+        let mut s = Scene::default();
+        let mut row_px = [0u16; 256];
+        row_px[5] = 0x07E0;
+        let row = s.add_row(row_px);
+
+        // Reject invalid scales and non-divisible dimensions without mutation.
+        assert_eq!(
+            s.add_image_scaled(IndexedImage::new(4, 4, vec![5; 16]).unwrap(), 0),
+            None
+        );
+        assert_eq!(
+            s.add_image_scaled(IndexedImage::new(4, 4, vec![5; 16]).unwrap(), 5),
+            None
+        );
+        assert_eq!(
+            s.add_image_scaled(IndexedImage::new(3, 4, vec![5; 12]).unwrap(), 2),
+            None
+        );
+        assert!(s.images.is_empty());
+
+        // 4 × 4 physical at 2× => 2 × 2 logical; centre texel of (1, 0) is (3, 1).
+        let mut px = vec![0u8; 16];
+        px[1 * 4 + 3] = 5;
+        let id = s
+            .add_image_scaled(IndexedImage::new(4, 4, px).unwrap(), 2)
+            .unwrap();
+        assert_eq!(s.image_scale(id), 2);
+        assert_eq!(s.logical_size(id), (2, 2));
+        assert!(!s.is_rgba(id));
+
+        s.items.push(Item {
+            image: id,
+            x: 1,
+            y: 1,
+            test: DepthTest::Writer,
+            depth: ItemDepth::Profile {
+                profile: Profile::Flat,
+                bias: 0,
+                companion: None,
+            },
+            paint: Paint::Row(row),
+            group: Group::Vehicles,
+            provisional: false,
+            object: Some(9),
+            stack: None,
+        });
+        let view = View {
+            origin: (0, 0),
+            size: (4, 4),
+            reference: compose::DEPTH_REFERENCE,
+        };
+        let frame = s.compose(&view, &Filter::default(), &ComposeQuirks::default());
+        assert_eq!(frame.color[1 * 4 + 2], 0x07E0);
+        assert_eq!(frame.color[1 * 4 + 1], 0);
+        assert_eq!(
+            s.object_at(2, 1, &view, &Filter::default(), &ComposeQuirks::default()),
+            Some(9)
+        );
+
+        // Resize in place from 2× to 1× and then release to 0×0.
+        assert!(!s.resize_image_scaled(id, IndexedImage::new(3, 2, vec![5; 6]).unwrap(), 2));
+        assert_eq!(s.image_scale(id), 2);
+        assert!(s.resize_image_scaled(id, IndexedImage::new(2, 2, vec![5; 4]).unwrap(), 1));
+        assert_eq!(s.image_scale(id), 1);
+        assert_eq!(s.logical_size(id), (2, 2));
+        assert!(s.resize_image_scaled(id, IndexedImage::empty(), 2));
+        assert_eq!(s.image_scale(id), 1);
+        assert_eq!(s.logical_size(id), (0, 0));
     }
 }

@@ -725,46 +725,72 @@ const STEP: f32 = 0.07;
 /// their corners, so that a hill is round and shows no cell.
 pub type Bank = ([u8; 4], [i8; 4]);
 
-/// A bank's file.
-fn bank(th: Theater, (c, light): Bank, k: i32) -> Vec<u8> {
+/// A bank's 1× file and optional scaled HD file (`scale > 1`), evaluated in one pass.
+fn bank_pair(th: Theater, (c, light): Bank, k: i32, hd_scale: i32) -> (Vec<u8>, Option<Vec<u8>>) {
     let shape = CORNERS.iter().position(|s| *s == c).unwrap_or(0);
     let light = light.map(|l| if l > 0 { 1.45 } else { 1.10 } * STEP * f32::from(l));
     let glow = |u: f32, v: f32| {
         1.0 + (light[0] * (1.0 - u) + light[1] * u) * (1.0 - v)
             + (light[3] * (1.0 - u) + light[2] * u) * v
     };
-    tile_lit(shape, land::CLEAR, Some(&glow), &|u, v| {
-        if shape == 0 {
-            th.ground(Ground::Clear, u, v, k)
-        } else {
-            th.hillside(c, u, v, k)
-        }
-    })
+    tile_lit_pair(
+        shape,
+        land::CLEAR,
+        Some(&glow),
+        &|u, v| {
+            if shape == 0 {
+                th.ground(Ground::Clear, u, v, k)
+            } else {
+                th.hillside(c, u, v, k)
+            }
+        },
+        hd_scale,
+    )
 }
 
-/// One tile's file: a slope shape painted by `paint(u, v)`, with a land
-/// code.
-fn tile(shape: usize, land: u8, paint: &dyn Fn(f32, f32) -> Rgb) -> Vec<u8> {
-    tile_lit(shape, land, None, paint)
+/// One tile's 1× file and optional `hd_scale`× file, evaluated in one `POINTS × POINTS` pass.
+fn tile_pair(
+    shape: usize,
+    land: u8,
+    paint: &dyn Fn(f32, f32) -> Rgb,
+    hd_scale: i32,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    tile_lit_pair(shape, land, None, paint, hd_scale)
 }
 
-/// The same with its light given.
-fn tile_lit(
+/// The same with its light given, emitting 1× and (when `hd_scale > 1`)
+/// `hd_scale`× TMP bytes from a single `POINTS × POINTS` evaluation so 1×
+/// output stays byte-identical and HD extra-image bounds match `scale ×` 1×.
+fn tile_lit_pair(
     shape: usize,
     land: u8,
     glow: Option<&dyn Fn(f32, f32) -> f32>,
     paint: &dyn Fn(f32, f32) -> Rgb,
-) -> Vec<u8> {
+    hd_scale: i32,
+) -> (Vec<u8>, Option<Vec<u8>>) {
     const RISE: i32 = 30;
     let (w, h) = (60, 30 + RISE);
+    let s = hd_scale.clamp(1, 4);
+    let make_hd = s > 1;
+    let (hw, hh, hrise) = (w * s, h * s, RISE * s);
     let c = CORNERS[shape];
-    let s = sun();
-    let flat = s.2;
+    let sun_dir = sun();
+    let flat = sun_dir.2;
     let n = POINTS;
     // Front points come last and win; the sum of a pixel's front points
     // smooths it.
     let mut sum = vec![[0.0f32; 4]; (w * h) as usize];
     let mut depth = vec![-1.0f32; (w * h) as usize];
+    let mut hsum = if make_hd {
+        vec![[0.0f32; 4]; (hw * hh) as usize]
+    } else {
+        Vec::new()
+    };
+    let mut hdepth = if make_hd {
+        vec![-1.0f32; (hw * hh) as usize]
+    } else {
+        Vec::new()
+    };
     let mut average = [0.0f32; 3];
     for j in 0..n {
         for i in 0..n {
@@ -776,7 +802,7 @@ fn tile_lit(
             // Slopes that fall away from the viewer show only their crest;
             // a deep shade there would read as a seam.
             let away = (1.6 * (zx + zy)).clamp(0.0, 1.0);
-            let lean = normal.dot(s) - flat;
+            let lean = normal.dot(sun_dir) - flat;
             let light = 1.0
                 + 1.12
                     * if lean < 0.0 {
@@ -787,23 +813,41 @@ fn tile_lit(
             let light = glow.map_or(light, |g| g(u, v));
             let rgb = scale(paint(u, v), light);
             average = [0, 1, 2].map(|k| average[k] + rgb[k]);
-            let x = (30.0 + (u - v) * 30.0).floor() as i32;
-            let y = ((u + v) * 15.0 - 15.0 * z).floor() as i32 + RISE;
-            if !(0..w).contains(&x) || !(0..h).contains(&y) {
-                continue;
-            }
-            let at = (y * w + x) as usize;
+            let xf = 30.0 + (u - v) * 30.0;
+            let yf = (u + v) * 15.0 - 15.0 * z;
+            let x = xf.floor() as i32;
+            let y = yf.floor() as i32 + RISE;
             let d = u + v;
-            if d > depth[at] + 0.10 {
-                sum[at] = [0.0; 4];
-                depth[at] = d;
-            } else if d < depth[at] - 0.10 {
-                continue;
+            if (0..w).contains(&x) && (0..h).contains(&y) {
+                let at = (y * w + x) as usize;
+                if d > depth[at] + 0.10 {
+                    sum[at] = [0.0; 4];
+                    depth[at] = d;
+                }
+                if d >= depth[at] - 0.10 {
+                    for k in 0..3 {
+                        sum[at][k] += rgb[k];
+                    }
+                    sum[at][3] += 1.0;
+                }
             }
-            for k in 0..3 {
-                sum[at][k] += rgb[k];
+            if make_hd {
+                let hx = (xf * s as f32).floor() as i32;
+                let hy = (yf * s as f32).floor() as i32 + hrise;
+                if (0..hw).contains(&hx) && (0..hh).contains(&hy) {
+                    let at = (hy * hw + hx) as usize;
+                    if d > hdepth[at] + 0.10 {
+                        hsum[at] = [0.0; 4];
+                        hdepth[at] = d;
+                    }
+                    if d >= hdepth[at] - 0.10 {
+                        for k in 0..3 {
+                            hsum[at][k] += rgb[k];
+                        }
+                        hsum[at][3] += 1.0;
+                    }
+                }
             }
-            sum[at][3] += 1.0;
         }
     }
     let px = |x: i32, y: i32| {
@@ -859,8 +903,9 @@ fn tile_lit(
         radar_right: average,
     };
     let top = over.iter().map(|o| o.1).min();
+    let low_1x = over.iter().map(|o| o.1).max().unwrap_or(0) + 1;
     let extra = top.filter(|_| c != [0; 4]).map(|top| {
-        let low = over.iter().map(|o| o.1).max().unwrap_or(top) + 1;
+        let low = low_1x;
         header.extra_y = top - RISE;
         header.extra_width = w;
         header.extra_height = low - top;
@@ -870,7 +915,7 @@ fn tile_lit(
         }
         (e, None)
     });
-    TmpWriter {
+    let base_bytes = TmpWriter {
         cells_x: 1,
         cells_y: 1,
         tile_width: 60,
@@ -882,7 +927,82 @@ fn tile_lit(
             extra,
         })],
     }
-    .write()
+    .write();
+
+    let hd_bytes = make_hd.then(|| {
+        let hpx = |x: i32, y: i32| {
+            let cell = hsum[(y * hw + x) as usize];
+            (cell[3] > 0.0).then(|| {
+                let d = 1.0 + 0.025 * (noise(x, y, 97) - 0.5);
+                palette::nearest([0, 1, 2].map(|k| cell[k] / cell[3] * d))
+            })
+        };
+        let th = 30 * s;
+        let half = th / 2;
+        let mut hdiamond = Vec::with_capacity((hw * th / 2) as usize);
+        for r in 0..th - 1 {
+            let row_w = if r < half {
+                4 * (r + 1)
+            } else {
+                4 * (th - 1 - r)
+            };
+            let first = (hw - row_w) / 2;
+            for x in first..first + row_w {
+                let col = hpx(x, r + hrise)
+                    .or_else(|| (1..=hrise).find_map(|d| hpx(x, r + hrise - d)))
+                    .or_else(|| px(x / s, (r + hrise) / s))
+                    .unwrap_or_else(|| palette::nearest(paint(0.5, 0.5)));
+                hdiamond.push(col);
+            }
+        }
+        let in_hd_diamond = |x: i32, y: i32| {
+            let r = y - hrise;
+            if !(0..th - 1).contains(&r) {
+                return false;
+            }
+            let row_w = if r < half {
+                4 * (r + 1)
+            } else {
+                4 * (th - 1 - r)
+            };
+            let first = (hw - row_w) / 2;
+            (first..first + row_w).contains(&x)
+        };
+        let mut hheader = header;
+        let hextra = top.filter(|_| c != [0; 4]).map(|top1| {
+            let htop = top1 * s;
+            let hlow = low_1x * s;
+            let eh = hlow - htop;
+            hheader.extra_y = htop - hrise;
+            hheader.extra_width = hw;
+            hheader.extra_height = eh;
+            let mut e = vec![0u8; (hw * eh) as usize];
+            for y in htop..hlow {
+                for x in 0..hw {
+                    if !in_hd_diamond(x, y)
+                        && let Some(col) = hpx(x, y)
+                    {
+                        e[((y - htop) * hw + x) as usize] = col;
+                    }
+                }
+            }
+            (e, None)
+        });
+        TmpWriter {
+            cells_x: 1,
+            cells_y: 1,
+            tile_width: hw as u32,
+            tile_height: th as u32,
+            tiles: vec![Some(WriteTile {
+                header: hheader,
+                diamond: hdiamond,
+                depth: None,
+                extra: hextra,
+            })],
+        }
+        .write()
+    });
+    (base_bytes, hd_bytes)
 }
 
 /// The land codes used.
@@ -982,17 +1102,36 @@ pub fn first_bank() -> i32 {
 /// The tile files of a theater: name and bytes; `banks` are the hill cells
 /// its maps need, slopes first.
 pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
+    tiles_pair(th, banks, 1).0
+}
+
+/// Generates 1× tile files and (when `hd_scale > 1`) matching `hd_scale`×
+/// tile files for `glasnost-hd.mix` in one pass.
+pub fn tiles_pair(
+    th: Theater,
+    banks: &[Bank],
+    hd_scale: i32,
+) -> (Vec<(String, Vec<u8>)>, Vec<(String, Vec<u8>)>) {
     COATS.take();
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut hd_out: Vec<(String, Vec<u8>)> = Vec::new();
     let e = th.suffix();
-    let mut put = |stem: &str, n: usize, variant: usize, data: Vec<u8>| {
+    let mut put = |stem: &str, n: usize, variant: usize, data: (Vec<u8>, Option<Vec<u8>>)| {
         let letter = if variant == 0 {
             String::new()
         } else {
             char::from(b'a' + variant as u8 - 1).to_string()
         };
-        out.push((format!("{stem}{n:02}{letter}.{e}"), data));
+        let name = format!("{stem}{n:02}{letter}.{e}");
+        if let Some(hd) = data.1 {
+            hd_out.push((name.clone(), hd));
+        }
+        out.push((name, data.0));
     };
+    let tile = |shape: usize, land: u8, paint: &dyn Fn(f32, f32) -> Rgb| {
+        tile_pair(shape, land, paint, hd_scale)
+    };
+    let bank = |th: Theater, b: Bank, k: i32| bank_pair(th, b, k, hd_scale);
     use Ground::{Clear, Green, Pave, Rough, Sand};
     for k in 0..8 {
         put(
@@ -1496,7 +1635,7 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
         };
         put("mrk", i + 1, 0, tile(0, land::ROAD, &paint));
     }
-    out
+    (out, hd_out)
 }
 
 fn rock_tone(th: Theater) -> Rgb {
@@ -1992,28 +2131,33 @@ pub fn lode() -> Model {
 }
 
 /// A body with its shadow as a sprite file.
-fn still(m: &Model, w: i32, h: i32) -> Vec<u8> {
-    let lens = Lens::centred(w, h);
-    sprite::shp_shadowed(vec![lens.body(m)], vec![lens.shadow(m)])
+fn still_scaled(m: &Model, w: i32, h: i32, scale: i32) -> Vec<u8> {
+    let lens = Lens::centred(w, h).scaled(scale);
+    sprite::shp_shadowed_scaled(vec![lens.body(m)], vec![lens.shadow(m)], scale)
 }
 
 /// The theater's terrain-object files.
 pub fn objects(th: Theater) -> Vec<(String, Vec<u8>)> {
+    objects_scaled(th, 1)
+}
+
+/// Scaled variant of [`objects`] for `glasnost-hd.mix`.
+pub fn objects_scaled(th: Theater, scale: i32) -> Vec<(String, Vec<u8>)> {
     let e = th.suffix();
     let mut out = Vec::new();
     for i in 0..PLANTS {
         out.push((
             format!("TREE{:02}.{e}", i + 1),
-            still(&plant(th, i).scale(1.22), 240, 180),
+            still_scaled(&plant(th, i).scale(1.22), 240, 180, scale),
         ));
     }
     for i in 0..3 {
         out.push((
             format!("ROCK{:02}.{e}", i + 1),
-            still(&rock(th, i), 160, 110),
+            still_scaled(&rock(th, i), 160, 110, scale),
         ));
     }
-    out.push((format!("LODE.{e}"), still(&lode(), 100, 100)));
+    out.push((format!("LODE.{e}"), still_scaled(&lode(), 100, 100, scale)));
     out
 }
 
@@ -2055,8 +2199,8 @@ fn gem(r: f32, tone: Mat, turn: f32, lean: f32) -> Model {
 }
 
 /// One ore sprite: `rich` crystals of `tone`, lying on slope shape `s`.
-fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
-    let lens = Lens::centred(60, 60);
+fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32, scale: i32) -> Vec<u8> {
+    let lens = Lens::centred(60, 60).scaled(scale);
     let (mut body, mut shade) = (Vec::new(), Vec::new());
     for stage in 0..STAGES {
         let mut m = Model::new();
@@ -2167,11 +2311,16 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
         body.push(lens.body(&m));
         shade.push(lens.shadow(&m));
     }
-    sprite::shp_shadowed(body, shade)
+    sprite::shp_shadowed_scaled(body, shade, scale)
 }
 
 /// Ore (`A`) and crystal (`B`) overlays: twelve flat and eight sloped.
 pub fn resources() -> Vec<(String, Vec<u8>)> {
+    resources_scaled(1)
+}
+
+/// Scaled variant of [`resources`] for `glasnost-hd.mix`.
+pub fn resources_scaled(scale: i32) -> Vec<(String, Vec<u8>)> {
     let gold = [
         mat(0.52, 0.38, 0.09).metal(0.75),
         mat(0.34, 0.26, 0.11).metal(0.55),
@@ -2187,7 +2336,7 @@ pub fn resources() -> Vec<(String, Vec<u8>)> {
             let s = if k < 12 { 0 } else { (k - 12) / 2 + 1 };
             out.push((
                 format!("{stem}{:02}.SHP", k + 1),
-                ore(tone, sharp, s, k as i32),
+                ore(tone, sharp, s, k as i32, scale),
             ));
         }
     }
@@ -2197,7 +2346,12 @@ pub fn resources() -> Vec<(String, Vec<u8>)> {
 /// A side's wall: sixteen connections in three states of repair.
 // spec: S-0112 claim 7 (frame = 16 × damage stage + connection bits)
 pub fn wall(style: Style) -> Vec<u8> {
-    let lens = Lens::centred(90, 90);
+    wall_scaled(style, 1)
+}
+
+/// Scaled variant of [`wall`] for `glasnost-hd.mix`.
+pub fn wall_scaled(style: Style, scale: i32) -> Vec<u8> {
+    let lens = Lens::centred(90, 90).scaled(scale);
     let (mut body, mut shade) = (Vec::new(), Vec::new());
     for stage in 0..3 {
         for bits in 0..16 {
@@ -2206,7 +2360,7 @@ pub fn wall(style: Style) -> Vec<u8> {
             shade.push(lens.shadow(&m));
         }
     }
-    sprite::shp_shadowed(body, shade)
+    sprite::shp_shadowed_scaled(body, shade, scale)
 }
 
 /// The wall in one cell, about its middle: `bits` tells to which sides it
@@ -2464,6 +2618,11 @@ pub fn wall_piece(style: Style, bits: i32, stage: usize) -> Model {
 
 /// The crates: on land, a wooden one, and afloat.
 pub fn crate_box(kind: usize) -> Vec<u8> {
+    crate_box_scaled(kind, 1)
+}
+
+/// Scaled variant of [`crate_box`] for `glasnost-hd.mix`.
+pub fn crate_box_scaled(kind: usize, scale: i32) -> Vec<u8> {
     let mut m = Model::new();
     let wood = soft(0.62, 0.44, 0.24).with(Pattern::Ribs(0.08));
     let steel = soft(0.52, 0.56, 0.62).with(Pattern::Panels(0.14));
@@ -2477,18 +2636,27 @@ pub fn crate_box(kind: usize) -> Vec<u8> {
     m.slab(V(-0.19, -0.19, 0.02), V(0.38, 0.38, 0.32), tone);
     m.slab(V(-0.20, -0.05, 0.02), V(0.40, 0.10, 0.33), band);
     m.slab(V(-0.05, -0.20, 0.02), V(0.10, 0.40, 0.33), band);
-    still(&m, 60, 60)
+    still_scaled(&m, 60, 60, scale)
 }
 
 /// A crater or scorch over `n` cells a side.
 pub fn smudge(th: Theater, n: i32, scorch: bool, k: i32) -> Vec<u8> {
-    let (w, h) = (60 * n, 30 * n);
+    smudge_scaled(th, n, scorch, k, 1)
+}
+
+/// Scaled variant of [`smudge`] for `glasnost-hd.mix`.
+pub fn smudge_scaled(th: Theater, n: i32, scorch: bool, k: i32, scale_factor: i32) -> Vec<u8> {
+    let sf = scale_factor.clamp(1, 4);
+    let (w, h) = (60 * n * sf, 30 * n * sf);
     let mut frames = Vec::new();
     let mut p = Picture::new(w, h);
     let base = th.ground(Ground::Clear, 0.5, 0.5, 0);
     for y in 0..h {
         for x in 0..w {
-            let (sx, sy) = ((x - w / 2) as f32 / 30.0, (y - h / 2) as f32 / 15.0);
+            let (sx, sy) = (
+                (x - w / 2) as f32 / (30.0 * sf as f32),
+                (y - h / 2) as f32 / (15.0 * sf as f32),
+            );
             let (u, v) = ((sx + sy) / 2.0, (sy - sx) / 2.0);
             let r = 0.40 * n as f32;
             let a = v.atan2(u);
@@ -2515,7 +2683,7 @@ pub fn smudge(th: Theater, n: i32, scorch: bool, k: i32) -> Vec<u8> {
         }
     }
     frames.push(p);
-    sprite::shp(&frames)
+    sprite::shp_scaled(&frames, sf)
 }
 
 /// The edge and corner neighbours each cover picture shows covered, as bits:
@@ -2616,4 +2784,33 @@ pub fn shroud(fog: bool) -> Vec<u8> {
         })
         .collect();
     sprite::shp(&frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glasnost_fmt::tmp::Tmp;
+
+    #[test]
+    fn tile_lit_pair_produces_exact_1x_and_aligned_2x_tmp() {
+        let th = Theater::Temperate;
+        let paint = |u: f32, v: f32| th.ground(Ground::Clear, u, v, 0);
+        // Flat tile (no extra image) and raised ramp tile (with extra image).
+        for shape in [0usize, 1] {
+            let (lo, hi) = tile_lit_pair(shape, 0, None, &paint, 2);
+            let solo = tile_lit_pair(shape, 0, None, &paint, 1).0;
+            assert_eq!(lo, solo, "1x tile output changed when generating 2x pair (shape {shape})");
+            let hi = hi.expect("expected 2x TMP output");
+            let t1 = Tmp::parse(&lo).unwrap();
+            let t2 = Tmp::parse(&hi).unwrap();
+            assert_eq!((t1.tile_width, t1.tile_height), (60, 30));
+            assert_eq!((t2.tile_width, t2.tile_height), (120, 60));
+            assert_eq!(t1.tiles.len(), t2.tiles.len());
+            let c1 = t1.tiles[0].as_ref().unwrap();
+            let c2 = t2.tiles[0].as_ref().unwrap();
+            assert_eq!(c1.extra_width > 0, c2.extra_width > 0);
+            assert_eq!(c2.extra_width, c1.extra_width * 2);
+            assert_eq!(c2.extra_height, c1.extra_height * 2);
+        }
+    }
 }

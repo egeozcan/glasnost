@@ -492,16 +492,37 @@ fn breaks(lens: &Lens, model: &Model, size: (i32, i32), name: &str) -> (i32, [Mo
     (best.1, best.2)
 }
 
+/// Filename of the presentation-only HD companion archive written alongside
+/// the standard archives.
+pub const HD_ARCHIVE: &str = "glasnost-hd.mix";
+/// Integer texel density of the Free Pack's HD companion archive.
+pub const HD_SCALE: i32 = 2;
+const HD_MANIFEST: &[u8] =
+    br#"{"version":1,"sprite_scale":2,"voxel_scale":2,"tile_scale":2,"icon_scale":2}"#;
+
 /// Draw the two degrees of damage, reusing the winning models unless a
 /// lighting change could alter the picture used to choose the breaks.
 fn damage(lens: &Lens, model: &Model, size: (i32, i32), name: &str) -> (i32, [[Picture; 2]; 2]) {
+    let (seed, models) = damage_models(lens, model, size, name);
+    let pictures = models.map(|(k, m)| wreck(lens, m, size, k, seed, name));
+    (seed, pictures)
+}
+
+/// Computes the two damaged models (hurt and nearly gone) once so both 1× and
+/// HD renders share the exact same damage geometry and seed.
+fn damage_models(
+    lens: &Lens,
+    model: &Model,
+    size: (i32, i32),
+    name: &str,
+) -> (i32, [(f32, Model); 2]) {
     let (seed, [hurt, gone]) = breaks(lens, model, size, name);
     let leak = match &name[..2] {
         "ME" => Some([0.35, 1.0, 0.95]),
         "VC" => Some([0.45, 1.0, 0.30]),
         _ => None,
     };
-    let pictures = [(0.54, hurt), (0.68, gone)].map(|(k, selected)| {
+    let models = [(0.54, hurt), (0.68, gone)].map(|(k, selected)| {
         // Its windows go dark, most of them once it is nearly gone.
         let dark = model.doused_if_changed(if k > 0.6 { 0.85 } else { 0.55 }, seed);
         let m = if dark.is_none() && model.leak == leak {
@@ -512,9 +533,9 @@ fn damage(lens: &Lens, model: &Model, size: (i32, i32), name: &str) -> (i32, [[P
             dark.leak = leak;
             broken(lens, &dark, size.0 * size.1 == 1, k, seed)
         };
-        wreck(lens, m, size, k, seed, name)
+        (k, m)
     });
-    (seed, pictures)
+    (seed, models)
 }
 
 /// A building of which the share `k` is lost, among its own rubble.
@@ -611,16 +632,23 @@ pub fn wrecks(side: usize) -> Vec<Picture> {
 }
 
 /// A building's sprites: itself, its moving parts, and its rising.
+/// When `hd_scale > 1`, also renders matching `hd_scale`× sprites for
+/// [`HD_ARCHIVE`] from the exact same damage seed and models.
 fn building(
     name: &str,
     size: (i32, i32),
     buildup: bool,
+    hd_scale: i32,
     model: impl Fn(f32) -> Model,
 ) -> Vec<Item> {
     let lens = building_lens(size);
     let at_rest = model(0.0);
     let whole = lens.body(&at_rest);
-    let (seed, [[hurt, hurt_shadow], [gone, gone_shadow]]) = damage(&lens, &at_rest, size, name);
+    let (seed, dmg_models) = damage_models(&lens, &at_rest, size, name);
+    let [[hurt, hurt_shadow], [gone, gone_shadow]] = [
+        wreck(&lens, dmg_models[0].1.clone(), size, dmg_models[0].0, seed, name),
+        wreck(&lens, dmg_models[1].1.clone(), size, dmg_models[1].0, seed, name),
+    ];
     let shadow = lens.shadow(&at_rest);
     let ar = |n: String, b: Vec<u8>| ("conquer.mix".to_owned(), n, b);
     let mut views = Vec::with_capacity(PHASES);
@@ -638,7 +666,8 @@ fn building(
         .rev()
         .find(|&y| (0..lens.w).any(|x| views[0].get(x, y) != 0))
         .unwrap_or(0);
-    if shows(&parts) {
+    let has_moving = shows(&parts);
+    if has_moving {
         out.push(ar(format!("{name}A.SHP"), sprite::shp_from(&parts, foot)));
     } else {
         // A still building keeps an empty sprite for its setting.
@@ -668,7 +697,7 @@ fn building(
         format!("{name}GL.SHP"),
         sprite::shp(&[at_rest.pool(mid)]),
     ));
-    if buildup {
+    let up_models: Vec<Model> = if buildup {
         let smoke = |veil| {
             (0..PHASES)
                 .map(|i| {
@@ -699,11 +728,54 @@ fn building(
                 up.iter().map(|m| lens.shadow(m)).collect(),
             ),
         ));
+        up
+    } else {
+        Vec::new()
+    };
+    if hd_scale > 1 {
+        let hlens = lens.scaled(hd_scale);
+        let hd = |n: String, b: Vec<u8>| (HD_ARCHIVE.to_owned(), n, b);
+        let [(k0, m0), (k1, m1)] = dmg_models;
+        let [[hhurt, hhurt_shadow], [hgone, hgone_shadow]] = [
+            wreck(&hlens, m0, size, k0, seed, name),
+            wreck(&hlens, m1, size, k1, seed, name),
+        ];
+        let hshadow = hlens.shadow(&at_rest);
+        let hviews: Vec<Picture> = (0..PHASES)
+            .map(|i| hlens.body(&model(i as f32 / PHASES as f32)))
+            .collect();
+        let hparts = moving(&hviews);
+        let hwhole = still(&hviews[0], &hparts, &hviews);
+        out.push(hd(
+            format!("{name}.SHP"),
+            sprite::shp_shadowed_scaled(
+                vec![hwhole.clone(), hhurt, hwhole, hgone],
+                vec![hshadow.clone(), hhurt_shadow, hshadow, hgone_shadow],
+                hd_scale,
+            ),
+        ));
+        if has_moving && shows(&hparts) {
+            let hfoot = (foot * hd_scale + hd_scale - 1).min(hlens.h - 1);
+            out.push(hd(
+                format!("{name}A.SHP"),
+                sprite::shp_from_scaled(&hparts, hfoot, hd_scale),
+            ));
+        }
+        if buildup && !up_models.is_empty() {
+            out.push(hd(
+                format!("{name}MK.SHP"),
+                sprite::shp_shadowed_scaled(
+                    up_models.iter().map(|m| hlens.body(m)).collect(),
+                    up_models.iter().map(|m| hlens.shadow(m)).collect(),
+                    hd_scale,
+                ),
+            ));
+        }
     }
     out
 }
 
-fn jobs() -> Vec<Job> {
+fn jobs(hd_scale: i32) -> Vec<Job> {
     let mut v: Vec<Job> = Vec::new();
     let mut add = |f: Box<dyn Fn() -> Vec<Item> + Send + Sync>| v.push(f);
     let to = |a: &'static str| move |(n, b): (String, Vec<u8>)| (a.to_owned(), n, b);
@@ -786,7 +858,7 @@ fn jobs() -> Vec<Job> {
         out
     }));
     add(Box::new(move || {
-        cameo::gallery()
+        let mut out: Vec<Item> = cameo::gallery()
             .icons
             .iter()
             .map(|(n, p)| {
@@ -796,7 +868,18 @@ fn jobs() -> Vec<Job> {
                     sprite::shp(std::slice::from_ref(p)),
                 )
             })
-            .collect()
+            .collect();
+        if hd_scale > 1 {
+            out.push((
+                HD_ARCHIVE.to_owned(),
+                "HD.JSON".to_owned(),
+                HD_MANIFEST.to_vec(),
+            ));
+            for (n, png) in cameo::hd_icons(hd_scale) {
+                out.push((HD_ARCHIVE.to_owned(), n, png));
+            }
+        }
+        out
     }));
 
     // Effects.
@@ -817,6 +900,13 @@ fn jobs() -> Vec<Job> {
                 format!("{n}.SHP"),
                 terrain::crate_box(k),
             ));
+            if hd_scale > 1 {
+                out.push((
+                    HD_ARCHIVE.into(),
+                    format!("{n}.SHP"),
+                    terrain::crate_box_scaled(k, hd_scale),
+                ));
+            }
         }
         out.push((
             "conquer.mix".into(),
@@ -836,33 +926,47 @@ fn jobs() -> Vec<Job> {
         add(Box::new(move || {
             let st = rules::style_of(side);
             // The guns turn as voxels of their own.
-            building(&name, role.size(), true, |t| role.model(st, t))
+            building(&name, role.size(), true, hd_scale, |t| role.model(st, t))
         }));
     }
     for (c, name) in CIVILS {
         add(Box::new(move || {
             let c: Civil = c;
-            building(name, c.size(), false, |t| c.model(t))
+            building(name, c.size(), false, hd_scale, |t| c.model(t))
         }));
     }
     for s in SIDES {
         add(Box::new(move || {
             let w = terrain::wall(s.2);
-            vec![
+            let mut out = vec![
                 ("conquer.mix".into(), format!("WALL{}.SHP", s.0), w.clone()),
                 ("conquer.mix".into(), format!("{}WALL.SHP", s.0), w),
-            ]
+            ];
+            if hd_scale > 1 {
+                let hw = terrain::wall_scaled(s.2, hd_scale);
+                out.push((HD_ARCHIVE.into(), format!("WALL{}.SHP", s.0), hw.clone()));
+                out.push((HD_ARCHIVE.into(), format!("{}WALL.SHP", s.0), hw));
+            }
+            out
         }));
     }
 
     // Units.
     for id in infantry::IDS {
         add(Box::new(move || {
-            vec![(
+            let mut out = vec![(
                 "conquer.mix".into(),
                 format!("{id}.SHP"),
                 infantry::sprite(id),
-            )]
+            )];
+            if hd_scale > 1 {
+                out.push((
+                    HD_ARCHIVE.into(),
+                    format!("{id}.SHP"),
+                    infantry::sprite_scaled(id, hd_scale),
+                ));
+            }
+            out
         }));
     }
     for id in units::IDS {
@@ -886,10 +990,11 @@ fn jobs() -> Vec<Job> {
         let archive = format!("{}.mix", c.to_lowercase());
         let a = archive.clone();
         add(Box::new(move || {
-            let mut out: Vec<Item> = terrain::tiles(th, maps::banks_ref(th))
-                .into_iter()
-                .map(|(n, b)| (a.clone(), n, b))
-                .collect();
+            let (base_tiles, hd_tiles) = terrain::tiles_pair(th, maps::banks_ref(th), hd_scale);
+            let mut out: Vec<Item> = base_tiles.into_iter().map(|(n, b)| (a.clone(), n, b)).collect();
+            for (n, b) in hd_tiles {
+                out.push((HD_ARCHIVE.to_owned(), n, b));
+            }
             let s = th.suffix();
             for i in 1..=4 {
                 let (n, k) = (1 + (i - 1) / 2, i);
@@ -903,14 +1008,32 @@ fn jobs() -> Vec<Job> {
                     format!("SCORCH{i}.{s}"),
                     terrain::smudge(th, n, true, k),
                 ));
+                if hd_scale > 1 {
+                    out.push((
+                        HD_ARCHIVE.to_owned(),
+                        format!("CRATER{i}.{s}"),
+                        terrain::smudge_scaled(th, n, false, k, hd_scale),
+                    ));
+                    out.push((
+                        HD_ARCHIVE.to_owned(),
+                        format!("SCORCH{i}.{s}"),
+                        terrain::smudge_scaled(th, n, true, k, hd_scale),
+                    ));
+                }
             }
             out
         }));
         add(Box::new(move || {
-            terrain::objects(th)
+            let mut out: Vec<Item> = terrain::objects(th)
                 .into_iter()
                 .map(|(n, b)| (archive.clone(), n, b))
-                .collect()
+                .collect();
+            if hd_scale > 1 {
+                for (n, b) in terrain::objects_scaled(th, hd_scale) {
+                    out.push((HD_ARCHIVE.to_owned(), n, b));
+                }
+            }
+            out
         }));
     }
     add(Box::new(move || {
@@ -929,10 +1052,16 @@ fn jobs() -> Vec<Job> {
             .collect()
     }));
     add(Box::new(move || {
-        terrain::resources()
+        let mut out: Vec<Item> = terrain::resources()
             .into_iter()
             .map(to("conquer.mix"))
-            .collect()
+            .collect();
+        if hd_scale > 1 {
+            for (n, b) in terrain::resources_scaled(hd_scale) {
+                out.push((HD_ARCHIVE.to_owned(), n, b));
+            }
+        }
+        out
     }));
 
     // Maps.
@@ -1041,9 +1170,19 @@ fn spread<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     v.into_iter().map(|e| e.1).collect()
 }
 
-/// Makes every file of the pack.
+/// Makes every canonical 1× file of the pack (without [`HD_ARCHIVE`]).
 pub fn build() -> Archives {
-    let jobs = jobs();
+    build_inner(1)
+}
+
+/// Makes every file of the pack, including the presentation-only 2× HD
+/// companion archive [`HD_ARCHIVE`].
+pub fn build_with_hd() -> Archives {
+    build_inner(HD_SCALE)
+}
+
+fn build_inner(hd_scale: i32) -> Archives {
+    let jobs = jobs(hd_scale);
     let mut out: Archives = BTreeMap::new();
     for items in spread(jobs.len(), |i| jobs[i]()) {
         for (archive, name, bytes) in items {
@@ -1120,6 +1259,7 @@ fn loose(name: &str) -> bool {
         "multimd.mix",
         "thememd.mix",
         "movmd03.mix",
+        HD_ARCHIVE,
     ]
     .contains(&name)
 }
@@ -1129,9 +1269,10 @@ const README_BYTES: &[u8] =
       Everything in it is original work under GPL-3.0-or-later; it holds no file\r\n\
       of any commercial game.\r\n";
 
-/// Writes the pack into a folder. Gives each file's name and size.
+/// Writes the pack (including [`HD_ARCHIVE`]) into a folder. Gives each
+/// file's name and size.
 pub fn write(dir: &Path) -> std::io::Result<Vec<(String, usize)>> {
-    save_owned(build(), dir)
+    save_owned(build_with_hd(), dir)
 }
 
 /// Writes what [`build`] made into a folder.
@@ -2154,6 +2295,54 @@ mod tests {
         eprintln!(
             "{} archives, {models} VXL, {sprites} sprites, {other} byte-identical entries",
             names.len()
+        );
+    }
+
+    #[test]
+    fn hd_generators_produce_aligned_2x_assets() {
+        let icons = cameo::hd_icons(HD_SCALE);
+        assert!(icons.len() >= 100, "expected full cameo set, got {}", icons.len());
+        assert!(icons.iter().any(|(n, _)| n == "XXICON.PNG"));
+        assert!(icons.iter().any(|(n, _)| n == "MEYARDIC.PNG"));
+        for (name, png) in &icons {
+            assert!(name.ends_with(".PNG"), "unexpected icon name {name}");
+            assert!(png.len() > 24 && &png[..8] == b"\x89PNG\r\n\x1a\n", "invalid PNG header for {name}");
+            let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
+            let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
+            assert_eq!((w, h), (120, 96), "unexpected HD icon size for {name}");
+        }
+
+        let check_shp = |label: &str, lo_bytes: &[u8], hi_bytes: &[u8]| {
+            let lo = Shp::parse(lo_bytes).unwrap();
+            let hi = Shp::parse(hi_bytes).unwrap();
+            assert_eq!(lo.frames.len(), hi.frames.len(), "{label} frame count mismatch");
+            assert_eq!(
+                (hi.width, hi.height),
+                (lo.width * HD_SCALE as u16, lo.height * HD_SCALE as u16),
+                "{label} canvas dimensions not scaled by {HD_SCALE}"
+            );
+            for (i, f) in hi.frames.iter().enumerate() {
+                assert_eq!(f.x % HD_SCALE as u16, 0, "{label} frame {i} x not aligned");
+                assert_eq!(f.y % HD_SCALE as u16, 0, "{label} frame {i} y not aligned");
+                assert_eq!(f.width % HD_SCALE as u16, 0, "{label} frame {i} w not aligned");
+                assert_eq!(f.height % HD_SCALE as u16, 0, "{label} frame {i} h not aligned");
+            }
+        };
+
+        check_shp(
+            "crate_box",
+            &terrain::crate_box(0),
+            &terrain::crate_box_scaled(0, HD_SCALE),
+        );
+        check_shp(
+            "smudge",
+            &terrain::smudge(Theater::Temperate, 1, false, 0),
+            &terrain::smudge_scaled(Theater::Temperate, 1, false, 0, HD_SCALE),
+        );
+        check_shp(
+            "infantry MEWARD",
+            &infantry::sprite("MEWARD"),
+            &infantry::sprite_scaled("MEWARD", HD_SCALE),
         );
     }
 }

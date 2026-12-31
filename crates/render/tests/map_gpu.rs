@@ -3095,3 +3095,121 @@ fn promote_rgba_dummy_steps_down_4x_at_render_scale_1_and_2() {
         "4x -> 2x -> 1x promoted dummy must match CPU parity"
     );
 }
+
+#[test]
+fn scaled_indexed_sprite_and_diamond_tile_resolve_2x_subpixels() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    let mut row_px = [0u16; 256];
+    row_px[0] = 0x001F; // blue (index 0 inside diamond)
+    row_px[1] = 0xF800; // red
+    row_px[2] = 0x07E0; // green
+    row_px[3] = 0xFFE0; // yellow
+    row_px[4] = 0xFFFF; // white
+    let row = s.add_row(row_px);
+
+    // 2× scaled indexed sprite: 4 × 4 physical -> 2 × 2 logical at (10, 10).
+    let mut sprite_px = vec![0u8; 16];
+    // Top-left logical pixel (0, 0) has 4 distinct physical subpixels.
+    sprite_px[0] = 1;
+    sprite_px[1] = 2;
+    sprite_px[4] = 3;
+    sprite_px[5] = 4;
+    let sprite_id = s
+        .add_image_scaled(IndexedImage::new(4, 4, sprite_px).unwrap(), 2)
+        .unwrap();
+    // 2× scaled diamond tile: 120 × 60 physical -> 60 × 30 logical at (0, 0).
+    let tile_px = vec![0u8; 120 * 60];
+    let tile_id = s
+        .add_image_scaled(IndexedImage::new(120, 60, tile_px).unwrap(), 2)
+        .unwrap();
+
+    s.items.push(Item {
+        image: tile_id,
+        x: 0,
+        y: 0,
+        test: DepthTest::Tile,
+        depth: ItemDepth::Tile {
+            depth: None,
+            reference_row: 0,
+        },
+        paint: Paint::Diamond(row),
+        group: Group::Tiles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    s.cell_pass_len = 1;
+    s.items.push(Item {
+        image: sprite_id,
+        x: 10,
+        y: 10,
+        test: DepthTest::Writer,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: -100,
+            companion: None,
+        },
+        paint: Paint::Row(row),
+        group: Group::Vehicles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+
+    let mut r = MapRenderer::new_scaled(
+        &device,
+        &queue,
+        &s,
+        glasnost_render::map_gpu::COLOR_FORMAT,
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        2,
+    )
+    .unwrap();
+    let view = View {
+        origin: (0, 0),
+        size: (64, 32),
+        reference: DEPTH_REFERENCE,
+    };
+    let phys = (view.size.0 * 2, view.size.1 * 2);
+    let (color, depth) = targets(&device, phys, glasnost_render::map_gpu::COLOR_FORMAT);
+    let cv = color.create_view(&Default::default());
+    let dv = depth.create_view(&Default::default());
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    r.render_lit_scaled_into(
+        &device,
+        &queue,
+        &mut enc,
+        (&color, &cv),
+        &dv,
+        &s,
+        &view,
+        &Filter::default(),
+        &ComposeQuirks::default(),
+        None,
+        2,
+    );
+    queue.submit([enc.finish()]);
+    let gpu = read_texture(&device, &queue, &color, phys.0, phys.1);
+    let px_at = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * phys.0 as usize + x) * 4;
+        [gpu[i], gpu[i + 1], gpu[i + 2], gpu[i + 3]]
+    };
+
+    // Distinct 2× physical subpixels of the indexed sprite at logical (10, 10) -> phys (20, 20).
+    let s00 = px_at(20, 20);
+    let s10 = px_at(21, 20);
+    let s01 = px_at(20, 21);
+    let s11 = px_at(21, 21);
+    assert_ne!(s00, s10);
+    assert_ne!(s00, s01);
+    assert_ne!(s10, s11);
+
+    // 2× diamond boundary at row 0: in_diamond_scaled(120, 60) paints cols 58..62, not 57 or 62.
+    assert_eq!(px_at(57, 0)[2], 0, "outside 2x diamond must stay transparent");
+    assert!(px_at(58, 0)[2] > 200, "inside 2x diamond row 0 must paint blue");
+    assert!(px_at(61, 0)[2] > 200, "inside 2x diamond row 0 must paint blue");
+    assert_eq!(px_at(62, 0)[2], 0, "outside 2x diamond must stay transparent");
+}

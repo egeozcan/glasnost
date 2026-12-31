@@ -23,6 +23,7 @@ use winit::window::{Window, WindowId};
 mod art;
 pub(crate) mod files;
 pub mod game;
+pub(crate) mod hd;
 pub mod mapview;
 mod redraw;
 pub mod settings;

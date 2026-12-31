@@ -845,7 +845,7 @@ impl Vfs {
             },
             index,
         });
-        let nested = if self.options.scan_nested {
+        let nested = if self.options.scan_nested && !name.eq_ignore_ascii_case("glasnost-hd.mix") {
             self.scan_nested(id).await
         } else {
             NestedReport::default()

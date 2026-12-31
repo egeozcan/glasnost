@@ -58,6 +58,7 @@ use super::unload::{self, Unloading};
 pub struct Assets {
     files: BTreeMap<Vec<u8>, Vec<u8>>,
     pub(crate) modern: crate::art::Pack,
+    pub(crate) hd: crate::hd::HdAssets,
 }
 
 impl Assets {
@@ -383,6 +384,9 @@ struct ShpHeads {
     canvas: (i32, i32),
     /// x, y, width and height in the sprite canvas.
     frames: Vec<[u16; 4]>,
+    /// Optional HD sprite density (`> 1`) and frame boxes from `glasnost-hd.mix`.
+    hd_scale: u8,
+    hd_frames: Option<Vec<[u16; 4]>>,
     images: Vec<Option<Option<u32>>>,
 }
 
@@ -501,21 +505,25 @@ struct TransientPool {
 /// image of `pool` when there is one (design: render (#104)): its index and
 /// offset from the draw point (S-0105 claim 25, F6). An empty image adds
 /// nothing.
-fn add_transient_image(
+fn add_transient_image_scaled(
     scene: &mut Scene,
     pool: &mut TransientPool,
     img: &voxel::PartImage,
+    scale: u8,
 ) -> Option<PlacedPart> {
     let image = IndexedImage::new(img.width, img.height, img.pixels.clone()).ok()?;
     if image.width() == 0 || image.height() == 0 {
         return None;
     }
+    let scale = scale.clamp(1, 4);
     let id = match pool.free.pop() {
         Some(id) => {
-            scene.resize_image(id, image);
+            if !scene.resize_image_scaled(id, image, scale) {
+                return None;
+            }
             id
         }
-        None => scene.add_image(image),
+        None => scene.add_image_scaled(image, scale)?,
     };
     Some((id, [img.offset[0] as i32, img.offset[1] as i32]))
 }
@@ -1429,6 +1437,10 @@ pub struct Painter {
     poses: crate::art::Poses,
     /// Target map render density (`1..=4`) passed to HD model rasterization.
     pub(crate) render_scale: u32,
+    /// Active native voxel rasterisation density (`1..=4`) stored in the voxel
+    /// caches. When `render_scale` or `hd.voxel_scale` changes, caches flush
+    /// cleanly back into `pool.free`.
+    voxel_scale_cached: u8,
     lights: Lights,
     rows: Rows,
     /// The shared 1 × 1 images of the target lines and of the pixel
@@ -1768,6 +1780,7 @@ const NO_PART: u32 = u32::MAX;
 struct Footprint {
     id: u32,
     image: voxel::PartImage,
+    scale: u8,
     as_is: Option<Option<PlacedPart>>,
 }
 
@@ -2184,8 +2197,20 @@ impl<'a> Builder<'a> {
             return Some((id, sheet.offset, sheet.logical_size));
         }
         let heads = self.p.shp_heads(assets, file)?;
-        let &[x, y, w, h] = heads.frames.get(frame)?;
-        let offset = (i32::from(x), i32::from(y));
+        let hd_scale = heads.hd_scale;
+        let (offset, vis_size) = if hd_scale > 1
+            && let Some(hd_frames) = heads.hd_frames.as_ref()
+            && let Some(&[hx, hy, hw, hh]) = hd_frames.get(frame)
+        {
+            let s = u16::from(hd_scale);
+            (
+                (i32::from(hx / s), i32::from(hy / s)),
+                (u32::from(hw / s), u32::from(hh / s)),
+            )
+        } else {
+            let &[x, y, w, h] = heads.frames.get(frame)?;
+            ((i32::from(x), i32::from(y)), (u32::from(w), u32::from(h)))
+        };
         let canvas = heads.canvas;
         // spec: S-0102 F6. Test the actual frame at its draw point.
         // Parts of a composite have no independent placement here.
@@ -2194,7 +2219,7 @@ impl<'a> Builder<'a> {
                 view,
                 point,
                 [offset.0 - canvas.0 / 2, offset.1 - canvas.1 / 2],
-                (u32::from(w), u32::from(h)),
+                vis_size,
             )
         {
             return None;
@@ -2202,12 +2227,25 @@ impl<'a> Builder<'a> {
         let id = match heads.images[frame] {
             Some(id) => id,
             None => {
-                let id = assets
-                    .get(file)
-                    .and_then(|b| Shp::parse(b).ok())
-                    .and_then(|shp| shp.decode_frame(frame).ok())
-                    .filter(|i| i.width() > 0 && i.height() > 0)
-                    .map(|i| scene.add_image(i));
+                let hd_id = if hd_scale > 1 {
+                    assets
+                        .hd
+                        .get(file)
+                        .and_then(|b| Shp::parse(b).ok())
+                        .and_then(|shp| shp.decode_frame(frame).ok())
+                        .filter(|i| i.width() > 0 && i.height() > 0)
+                        .and_then(|i| scene.add_image_scaled(i, hd_scale))
+                } else {
+                    None
+                };
+                let id = hd_id.or_else(|| {
+                    assets
+                        .get(file)
+                        .and_then(|b| Shp::parse(b).ok())
+                        .and_then(|shp| shp.decode_frame(frame).ok())
+                        .filter(|i| i.width() > 0 && i.height() > 0)
+                        .map(|i| scene.add_image(i))
+                });
                 heads.images[frame] = Some(id);
                 id
             }
@@ -2279,16 +2317,53 @@ impl<'a> Builder<'a> {
     /// Decodes the tile file of upper-case name `key`, adding its images to
     /// the scene.
     fn decode_tile_file(&mut self, key: &[u8]) -> Option<TileFile> {
+        let hd_scale = self.assets.hd.tile_scale;
         self.assets.get(key).and_then(|bytes| {
             let tmp = Tmp::parse(bytes).ok()?;
+            let hd_tmp = (hd_scale > 1)
+                .then(|| self.assets.hd.get(key))
+                .flatten()
+                .and_then(|b| Tmp::parse(b).ok())
+                .filter(|h| {
+                    let s = u32::from(hd_scale);
+                    h.cells_x == tmp.cells_x
+                        && h.cells_y == tmp.cells_y
+                        && h.tile_width == tmp.tile_width * s
+                        && h.tile_height == tmp.tile_height * s
+                });
             let mut cells = Vec::new();
             for i in 0..tmp.tiles.len() {
                 cells.push(tmp.decode_tile(i).ok().map(|d| {
                     let dia = &d.diamond;
-                    let img = self.built.scene.add_image(dia.image.clone());
+                    let hd_cell = hd_tmp.as_ref().and_then(|h| h.decode_tile(i).ok());
+                    let s = u32::from(hd_scale);
+                    let img = hd_cell
+                        .as_ref()
+                        .filter(|h| {
+                            h.diamond.image.width() == dia.image.width() * s
+                                && h.diamond.image.height() == dia.image.height() * s
+                        })
+                        .and_then(|h| {
+                            self.built
+                                .scene
+                                .add_image_scaled(h.diamond.image.clone(), hd_scale)
+                        })
+                        .unwrap_or_else(|| self.built.scene.add_image(dia.image.clone()));
                     let dep = dia.depth.clone().map(|i| self.built.scene.add_image(i));
                     let extra = d.extra.as_ref().map(|e| {
-                        let ei = self.built.scene.add_image(e.image.clone());
+                        let ei = hd_cell
+                            .as_ref()
+                            .and_then(|h| h.extra.as_ref())
+                            .filter(|he| {
+                                he.image.width() == e.image.width() * s
+                                    && he.image.height() == e.image.height() * s
+                            })
+                            .and_then(|he| {
+                                self.built
+                                    .scene
+                                    .add_image_scaled(he.image.clone(), hd_scale)
+                            })
+                            .unwrap_or_else(|| self.built.scene.add_image(e.image.clone()));
                         let ed = e.depth.clone().map(|i| self.built.scene.add_image(i));
                         // spec: S-0010 claim 23 (only the difference of the two stored positions matters)
                         (ei, ed, e.x - dia.x, e.y - dia.y)
@@ -4089,8 +4164,11 @@ impl<'a> Builder<'a> {
             let shades = voxel::projectile_shade_table(&draw, mode, &q);
             let vpl = b.vpl();
             // spec: S-0306 claim 30 (motion-file frame 0)
-            let img = voxel::draw_model_shaded(&model, 0, &draw, vpl.as_deref(), &shades, &q);
-            b.limit_checked(&file, "projectile", key, img)
+            let vscale = b.voxel_scale();
+            let (img, s) =
+                voxel::draw_model_shaded_scaled(&model, 0, &draw, vpl.as_deref(), &shades, &q, vscale)?;
+            b.limit_checked(&file, "projectile", key, Some(img))
+                .map(|i| (i, s))
         });
         let Some(part) = part else {
             return Vec::new();
@@ -4749,10 +4827,17 @@ impl<'a> Builder<'a> {
                     }
                     Pose::BarrelOnly => voxel::building_barrel_only(facing, elevation, &q),
                 };
-                let img =
-                    b.p.canvas
-                        .draw_part(&m, frame, &draw, vpl.as_deref(), depth_buffered, &q);
-                b.limit_checked(&file, role, key, img)
+                let vscale = b.voxel_scale();
+                let (img, s) = b.p.canvas.draw_part_scaled(
+                    &m,
+                    frame,
+                    &draw,
+                    vpl.as_deref(),
+                    depth_buffered,
+                    &q,
+                    vscale,
+                )?;
+                b.limit_checked(&file, role, key, Some(img)).map(|i| (i, s))
             }) {
                 items.push(Self::part_item(
                     part,
@@ -5640,15 +5725,18 @@ impl<'a> Builder<'a> {
             // projectile's distorted elevation is an original glitch fixed without a switch)
             let pose =
                 voxel::sprite_body_barrel_pose(body_facing, turret_facing, offset, elevation, &q);
-            let img = b.p.canvas.draw_part(
+            let vscale = b.voxel_scale();
+            let (img, s) = b.p.canvas.draw_part_scaled(
                 &model,
                 barrel_frame,
                 &pose,
                 vpl.as_deref(),
                 depth_buffered,
                 &q,
-            );
-            b.limit_checked(&file, "barrel", key, img)
+                vscale,
+            )?;
+            b.limit_checked(&file, "barrel", key, Some(img))
+                .map(|i| (i, s))
         })
     }
 
@@ -5673,8 +5761,9 @@ impl<'a> Builder<'a> {
         let placed = match self.p.composed.get(&key) {
             Some(p) => *p,
             None => {
-                let p = compose_parts(&self.built.scene, parts)
-                    .and_then(|img| add_part_image(&mut self.built.scene, &img));
+                let p = compose_parts_scaled(&self.built.scene, parts).and_then(|(img, s)| {
+                    add_transient_image_scaled(&mut self.built.scene, &mut self.p.pool, &img, s)
+                });
                 self.p.composed.insert(key, p);
                 p
             }
@@ -5818,10 +5907,14 @@ impl<'a> Builder<'a> {
         r.unit(sim, t).map(|u| u.combat.turret_offset)
     }
 
+    fn voxel_scale(&self) -> u8 {
+        self.p.voxel_scale_cached.max(1)
+    }
+
     /// Adds a voxel part image to the scene: its index and offset from the
     /// draw point (S-0105 claim 25, F6).
-    fn add_part(&mut self, img: &voxel::PartImage) -> Option<(u32, [i32; 2])> {
-        add_part_image(&mut self.built.scene, img)
+    fn add_part_scaled(&mut self, img: &voxel::PartImage, scale: u8) -> Option<(u32, [i32; 2])> {
+        add_transient_image_scaled(&mut self.built.scene, &mut self.p.pool, img, scale)
     }
 
     /// A voxel part image placed at `point` (S-0105 claim 25, F6; S-0102 F2:
@@ -5862,7 +5955,7 @@ impl<'a> Builder<'a> {
         kind: Kind,
         idx: usize,
         key: voxel::ImageKey,
-        draw: impl FnOnce(&mut Self) -> Option<voxel::PartImage>,
+        draw: impl FnOnce(&mut Self) -> Option<(voxel::PartImage, u8)>,
     ) -> Option<(u32, [i32; 2])> {
         self.cached_part_in(kind, idx, None, key, draw)
     }
@@ -5876,7 +5969,7 @@ impl<'a> Builder<'a> {
         idx: usize,
         rocked: Option<Pose>,
         key: voxel::ImageKey,
-        draw: impl FnOnce(&mut Self) -> Option<voxel::PartImage>,
+        draw: impl FnOnce(&mut Self) -> Option<(voxel::PartImage, u8)>,
     ) -> Option<(u32, [i32; 2])> {
         let now = self.p.pool.now;
         // design: render (#108): a large settled image, marked used in this redraw
@@ -5897,19 +5990,21 @@ impl<'a> Builder<'a> {
         // redraw, so its images stay settled.
         if rocked.is_none()
             && kind != Kind::Buildings
-            && let Some(img) = &img
+            && let Some((img, s)) = &img
             && large_image(img)
         {
             // design: render (#108): kept as a transient image, not in the type's cache
-            let part = add_transient_image(&mut self.built.scene, &mut self.p.pool, img);
+            let part = add_transient_image_scaled(&mut self.built.scene, &mut self.p.pool, img, *s);
             if let Some(p) = part {
                 self.p.large.insert((kind, idx, key), (p, now));
             }
             return part;
         }
-        let part = img.and_then(|img| match rocked {
-            None => self.add_part(&img),
-            Some(_) => add_transient_image(&mut self.built.scene, &mut self.p.pool, &img),
+        let part = img.and_then(|(img, s)| match rocked {
+            None => self.add_part_scaled(&img, s),
+            Some(_) => {
+                add_transient_image_scaled(&mut self.built.scene, &mut self.p.pool, &img, s)
+            }
         });
         self.image_cache_mut(kind, idx, rocked).insert(key, part);
         part
@@ -6277,10 +6372,18 @@ impl<'a> Builder<'a> {
         let draw_shadow = |b: &mut Self, (section, aircraft_like): (usize, bool)| {
             let body = shadow_model.as_ref()?;
             // spec: S-0105 claim 32 (a shadow never enables depth mode, whatever the type's option)
-            let img =
-                b.p.canvas
-                    .draw_shadow(body, section, &pose().shadow, 0, aircraft_like, &q);
-            b.limit_checked(main_file, "shadow", shadow_key, img)
+            let vscale = b.voxel_scale();
+            let (img, s) = b.p.canvas.draw_shadow_scaled(
+                body,
+                section,
+                &pose().shadow,
+                0,
+                aircraft_like,
+                &q,
+                vscale,
+            )?;
+            b.limit_checked(main_file, "shadow", shadow_key, Some(img))
+                .map(|i| (i, s))
         };
         // spec: S-0113 claim 20 (a crashing body's shadow follows only the heading and the slope shape, and its image key is S-0105 claim 42's), so it is the level flying body's image, not one kept apart under the angles.
         // spec: S-0105 claim 41 (a rocket's shadow is unpitched): it is the settled image, not one kept apart under the fresh pitch
@@ -6328,15 +6431,18 @@ impl<'a> Builder<'a> {
         if let Some(part) = self.cached_part_in(kind, idx, list, key, |b| {
             let body = b.voxel_model(body_file)?;
             let vpl = b.vpl();
-            let img = b.p.canvas.draw_part(
+            let vscale = b.voxel_scale();
+            let (img, s) = b.p.canvas.draw_part_scaled(
                 &body,
                 body_frame,
                 &pose().body,
                 vpl.as_deref(),
                 depth_buffered,
                 &q,
-            );
-            b.limit_checked(body_file, "body", key, img)
+                vscale,
+            )?;
+            b.limit_checked(body_file, "body", key, Some(img))
+                .map(|i| (i, s))
         }) {
             placed.push(part);
             // spec: S-0102 claim 13 (a voxel vehicle: bias U, upright, a reader)
@@ -6409,15 +6515,18 @@ impl<'a> Builder<'a> {
                     } else {
                         (p.turret, turret_frame)
                     };
-                    let img = b.p.canvas.draw_part(
+                    let vscale = b.voxel_scale();
+                    let (img, s) = b.p.canvas.draw_part_scaled(
                         &model,
                         frame,
                         &draw,
                         vpl.as_deref(),
                         depth_buffered,
                         &q,
-                    );
-                    b.limit_checked(file, part_name, key, img)
+                        vscale,
+                    )?;
+                    b.limit_checked(file, part_name, key, Some(img))
+                        .map(|i| (i, s))
                 }) {
                     placed.push(part);
                     items.push(Self::part_item(
@@ -6441,12 +6550,13 @@ impl<'a> Builder<'a> {
             let fkey = (kind, idx, unpitched, shadow_key);
             if !self.p.footprints.contains_key(&fkey) {
                 // spec: S-0105 claims 31, 39 (cache only the unmasked footprint)
-                let image = draw_shadow(self, s).filter(|i| i.width > 0 && i.height > 0);
+                let image = draw_shadow(self, s).filter(|(i, _)| i.width > 0 && i.height > 0);
                 let id = self.p.next_footprint;
                 self.p.next_footprint = id.wrapping_add(1);
-                let footprint = image.map(|image| Footprint {
+                let footprint = image.map(|(image, scale)| Footprint {
                     id,
                     image,
+                    scale,
                     as_is: None,
                 });
                 self.p.footprints.insert(fkey, footprint);
@@ -6516,10 +6626,18 @@ pub(super) fn sprite_turret_parts(
 /// added past the lowest or rightmost part (the original's one-row
 /// extension is not reproduced); transparent pixels (index 0) paint
 /// nothing and a later opaque pixel wins. `None` without a part.
+#[cfg(test)]
 pub(super) fn compose_parts(scene: &Scene, parts: &[PlacedPart]) -> Option<voxel::PartImage> {
+    compose_parts_scaled(scene, parts).map(|(img, _)| img)
+}
+
+pub(super) fn compose_parts_scaled(
+    scene: &Scene,
+    parts: &[PlacedPart],
+) -> Option<(voxel::PartImage, u8)> {
     let rect = |&(id, [x, y]): &PlacedPart| {
-        let img = &scene.images[id as usize];
-        (x, y, x + img.width() as i32, y + img.height() as i32)
+        let (lw, lh) = scene.logical_size(id);
+        (x, y, x + lw as i32, y + lh as i32)
     };
     // spec: S-0105 claim 12 (Depth: the smallest rectangle holding the rectangles of all its parts;
     // the exact rectangle, fixed without a switch)
@@ -6527,34 +6645,64 @@ pub(super) fn compose_parts(scene: &Scene, parts: &[PlacedPart]) -> Option<voxel
         .iter()
         .map(rect)
         .reduce(|a, c| (a.0.min(c.0), a.1.min(c.1), a.2.max(c.2), a.3.max(c.3)))?;
-    let (w, h) = ((r - l) as u32, (b - t) as u32);
+    let (lw, lh) = ((r - l) as u32, (b - t) as u32);
+    let out_scale = parts
+        .iter()
+        .map(|&(id, _)| scene.image_scale(id))
+        .max()
+        .unwrap_or(1)
+        .clamp(1, 4);
+    let os = u32::from(out_scale);
+    let (w, h) = (lw * os, lh * os);
     let mut pixels = vec![0u8; w as usize * h as usize];
     for &(id, [x, y]) in parts {
         let img = &scene.images[id as usize];
-        for iy in 0..img.height() {
-            for ix in 0..img.width() {
-                // spec: S-0105 claim 12 (One image: transparent pixels paint nothing; later pixels win)
-                match img.get(ix, iy) {
-                    Some(0) | None => {}
-                    Some(p) => {
-                        let (cx, cy) = ((x - l) as u32 + ix, (y - t) as u32 + iy);
-                        pixels[(cy * w + cx) as usize] = p;
+        let ps = u32::from(scene.image_scale(id));
+        let (plw, plh) = scene.logical_size(id);
+        let dx0 = (x - l) as u32 * os;
+        let dy0 = (y - t) as u32 * os;
+        let (dw, dh) = (plw * os, plh * os);
+        if ps == os {
+            for iy in 0..img.height() {
+                for ix in 0..img.width() {
+                    // spec: S-0105 claim 12 (One image: transparent pixels paint nothing; later pixels win)
+                    match img.get(ix, iy) {
+                        Some(0) | None => {}
+                        Some(p) => {
+                            pixels[((dy0 + iy) * w + (dx0 + ix)) as usize] = p;
+                        }
+                    }
+                }
+            }
+        } else {
+            for oy in 0..dh {
+                let py = (((2 * oy + 1) * ps) / (2 * os)).min(img.height().saturating_sub(1));
+                for ox in 0..dw {
+                    let px = (((2 * ox + 1) * ps) / (2 * os)).min(img.width().saturating_sub(1));
+                    if let Some(p) = img.get(px, py)
+                        && p != 0
+                    {
+                        pixels[((dy0 + oy) * w + (dx0 + ox)) as usize] = p;
                     }
                 }
             }
         }
     }
-    Some(voxel::PartImage {
-        width: w,
-        height: h,
-        pixels,
-        offset: [i64::from(l), i64::from(t)],
-        copy_size: [i64::from(w), i64::from(h)],
-    })
+    Some((
+        voxel::PartImage {
+            width: w,
+            height: h,
+            pixels,
+            offset: [i64::from(l), i64::from(t)],
+            copy_size: [i64::from(lw), i64::from(lh)],
+        },
+        out_scale,
+    ))
 }
 
 /// Adds a voxel part or shadow image to `scene`: its index and offset from
 /// the draw point (S-0105 claim 25, F6). An empty image adds nothing.
+#[cfg(test)]
 fn add_part_image(scene: &mut Scene, img: &voxel::PartImage) -> Option<PlacedPart> {
     let image = IndexedImage::new(img.width, img.height, img.pixels.clone()).ok()?;
     if image.width() == 0 || image.height() == 0 {
@@ -6606,27 +6754,25 @@ fn vehicle_shadow(
     // design: render (#106): the footprint as it is, made once (transient with a pose's images)
     let mut as_is = |scene: &mut Scene, pool: &mut TransientPool| {
         *footprint.as_is.get_or_insert_with(|| {
-            if transient {
-                add_transient_image(scene, pool, &footprint.image)
-            } else {
-                add_part_image(scene, &footprint.image)
-            }
+            let _ = transient;
+            add_transient_image_scaled(scene, pool, &footprint.image, footprint.scale)
         })
     };
     // design: render (#106): no part rectangle meets the footprint's, so the exclusion changes
     // no pixel
     let unmasked = &footprint.image;
+    let fscale = u32::from(footprint.scale.max(1));
     let span = |at: i64, len: u32| at..at + i64::from(len);
     let meets =
         |a: &std::ops::Range<i64>, b: &std::ops::Range<i64>| a.start < b.end && b.start < a.end;
     let (fx, fy) = (
-        span(unmasked.offset[0], unmasked.width),
-        span(unmasked.offset[1], unmasked.height),
+        span(unmasked.offset[0], unmasked.width / fscale),
+        span(unmasked.offset[1], unmasked.height / fscale),
     );
     let met = parts.iter().any(|&(id, [x, y])| {
-        let image = &scene.images[id as usize];
-        let px = span(i64::from(x) + i64::from(shift.0), image.width());
-        let py = span(i64::from(y) + i64::from(shift.1), image.height());
+        let (lw, lh) = scene.logical_size(id);
+        let px = span(i64::from(x) + i64::from(shift.0), lw);
+        let py = span(i64::from(y) + i64::from(shift.1), lh);
         meets(&px, &fx) && meets(&py, &fy)
     });
     if !met {
@@ -6653,33 +6799,39 @@ fn vehicle_shadow(
     }
     let mut img = unmasked.clone();
     // spec: S-0105 claim 39 (at the same screen position: the parts placed relative to the shadow's draw point)
-    let mut slices = [voxel::PartImageSlice {
-        width: 0,
-        height: 0,
-        pixels: &[],
-        offset: [0, 0],
-    }; MAX_PARTS];
+    let mut slices = [(
+        voxel::PartImageSlice {
+            width: 0,
+            height: 0,
+            pixels: &[],
+            offset: [0, 0],
+        },
+        1u8,
+    ); MAX_PARTS];
     let n_parts = parts.len();
     for (slot, &(id, offset)) in slices[..n_parts].iter_mut().zip(parts) {
         let image = &scene.images[id as usize];
-        *slot = voxel::PartImageSlice {
-            width: image.width(),
-            height: image.height(),
-            pixels: image.pixels(),
-            offset: [
-                i64::from(offset[0]) + i64::from(shift.0),
-                i64::from(offset[1]) + i64::from(shift.1),
-            ],
-        };
+        *slot = (
+            voxel::PartImageSlice {
+                width: image.width(),
+                height: image.height(),
+                pixels: image.pixels(),
+                offset: [
+                    i64::from(offset[0]) + i64::from(shift.0),
+                    i64::from(offset[1]) + i64::from(shift.1),
+                ],
+            },
+            scene.image_scale(id),
+        );
     }
-    voxel::exclude_own_image_slices(&mut img, &slices[..n_parts]);
+    voxel::exclude_own_image_slices_scaled(&mut img, footprint.scale, &slices[..n_parts]);
     // design: render (#106): an exclusion that changes no pixel is the footprint as it is
     if img.pixels == unmasked.pixels {
         cutouts.insert(ids, (Cut::AsIs, now));
         return as_is(scene, pool);
     }
     // design: render (#104): a cutout is transient
-    let part = add_transient_image(scene, pool, &img);
+    let part = add_transient_image_scaled(scene, pool, &img, footprint.scale);
     cutouts.insert(ids, (Cut::Own(part), now));
     part
 }
@@ -7107,14 +7259,46 @@ impl Painter {
             let heads = assets
                 .get(file)
                 .and_then(|b| Shp::parse(b).ok())
-                .map(|shp| ShpHeads {
-                    canvas: (i32::from(shp.width), i32::from(shp.height)),
-                    frames: shp
-                        .frames
-                        .iter()
-                        .map(|f| [f.x, f.y, f.width, f.height])
-                        .collect(),
-                    images: vec![None; shp.frames.len()],
+                .map(|shp| {
+                    let s = assets.hd.sprite_scale;
+                    let (hd_scale, hd_frames) = if s > 1
+                        && let Some(hd_bytes) = assets.hd.get(file)
+                        && let Ok(hd_shp) = Shp::parse(hd_bytes)
+                        && hd_shp.frames.len() == shp.frames.len()
+                        && i32::from(hd_shp.width) == i32::from(shp.width) * i32::from(s)
+                        && i32::from(hd_shp.height) == i32::from(shp.height) * i32::from(s)
+                        && hd_shp.frames.iter().all(|f| {
+                            let su = u16::from(s);
+                            (f.width == 0 || f.height == 0)
+                                || (f.x.is_multiple_of(su)
+                                    && f.y.is_multiple_of(su)
+                                    && f.width.is_multiple_of(su)
+                                    && f.height.is_multiple_of(su))
+                        }) {
+                        (
+                            s,
+                            Some(
+                                hd_shp
+                                    .frames
+                                    .iter()
+                                    .map(|f| [f.x, f.y, f.width, f.height])
+                                    .collect(),
+                            ),
+                        )
+                    } else {
+                        (1, None)
+                    };
+                    ShpHeads {
+                        canvas: (i32::from(shp.width), i32::from(shp.height)),
+                        frames: shp
+                            .frames
+                            .iter()
+                            .map(|f| [f.x, f.y, f.width, f.height])
+                            .collect(),
+                        hd_scale,
+                        hd_frames,
+                        images: vec![None; shp.frames.len()],
+                    }
                 });
             self.shps.insert(upper(file), heads);
         }
@@ -7128,6 +7312,7 @@ impl Painter {
             mixed: crate::art::Composites::default(),
             poses: crate::art::Poses::default(),
             render_scale: 1,
+            voxel_scale_cached: 1,
             lights: Lights {
                 side: 0,
                 cells: Vec::new(),
@@ -7980,6 +8165,59 @@ impl Painter {
     /// 0 × 0 and its index is given to the next transient image. The items
     /// of the redraw just ended name only images it used, none released
     /// here.
+    /// Updates the native voxel rasterisation density (`1..=4`) to match
+    /// `min(self.render_scale, max_voxel_scale)`. On density changes, releases
+    /// cached voxel part/shadow/turret scene slots back into `self.pool.free`
+    /// so repeated switches reuse slots without unbounded growth.
+    pub(crate) fn sync_voxel_scale(&mut self, scene: &mut Scene, max_voxel_scale: u8) {
+        let target = (self.render_scale as u8)
+            .min(max_voxel_scale.max(1))
+            .clamp(1, 4);
+        if target == self.voxel_scale_cached {
+            return;
+        }
+        let mut released = BTreeSet::new();
+        for cache in self.voxels.values() {
+            released.extend(cache.values().flatten().map(|p| p.0));
+        }
+        self.voxels.clear();
+        for (cache, _) in self.rocked.values() {
+            released.extend(cache.values().flatten().map(|p| p.0));
+        }
+        self.rocked.clear();
+        for (part, _) in self.large.values() {
+            released.insert(part.0);
+        }
+        self.large.clear();
+        for fp in self.footprints.values().flatten() {
+            if let Some(Some(p)) = fp.as_is {
+                released.insert(p.0);
+            }
+        }
+        self.footprints.clear();
+        self.large_footprints.clear();
+        for (cut, _) in self.cutouts.values() {
+            if let Cut::Own(Some(p)) = *cut {
+                released.insert(p.0);
+            }
+        }
+        self.cutouts.clear();
+        for p in self.composed.values().flatten() {
+            released.insert(p.0);
+        }
+        self.composed.clear();
+        // Force cached buildings with voxel turrets to re-emit at the new scale.
+        self.buildings.clear();
+        for id in released {
+            if scene.resize_image(id, IndexedImage::empty()) {
+                self.pool.free.push(id);
+            }
+        }
+        self.voxel_scale_cached = target;
+    }
+
+    /// Finishes one redraw: retires unused transient voxel poses, cutouts and
+    /// large images back into `self.pool.free`.
     pub fn end_redraw(&mut self, scene: &mut Scene) {
         self.object_view = None;
         let Painter {
@@ -8512,6 +8750,7 @@ mod shadow_tests {
         Footprint {
             id: 0,
             image: footprint(),
+            scale: 1,
             as_is: None,
         }
     }

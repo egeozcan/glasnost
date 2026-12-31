@@ -451,3 +451,118 @@ fn synthetic_hd_battlefield_resolves_physical_subpixels_at_2x() {
         "2x HD GPU battlefield must differ from 1x-upscaled CPU pixels inside map_rect()"
     );
 }
+
+/// Verifies that a generated Free Pack containing `glasnost-hd.mix` activates
+/// `render_scale == 2` on a 2× HiDPI display and renders distinct physical 2×
+/// subpixels on both the battlefield (2× tiles, 2× sprites, 2× voxels) and the
+/// sidebar (2× true-colour HD icons).
+#[test]
+#[ignore = "requires GLASNOST_FREE_PACK"]
+fn hd_free_pack_renders_at_2x_on_gpu() {
+    use glasnost_render::gpu;
+    use glasnost_render::offscreen::{OFFSCREEN_FORMAT, render_rgba};
+    use glasnost_render::wgpu;
+
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("GLASNOST_FREE_PACK").expect("set GLASNOST_FREE_PACK"),
+    );
+    assert!(
+        dir.join("glasnost-hd.mix").exists(),
+        "expected glasnost-hd.mix in {}",
+        dir.display()
+    );
+    let Some((device, queue)) = gpu::shared_device().ok().map(|g| (g.device, g.queue)) else {
+        println!("no GPU adapter: skipped");
+        return;
+    };
+
+    let mut c = window(2);
+    c.mount(files(&dir));
+    run_jobs(&mut c);
+    assert!(c.install.is_some(), "install failed: {}", c.status);
+    let _ = c.frame();
+    let r = c.menu_targets.rect_of(&MenuHit::Skirmish).unwrap();
+    click(&mut c, r);
+    assert_eq!(c.shell.screen, Screen::Setup);
+    let _ = c.frame();
+    let r = c.setup_targets.rect_of(&SetupHit::Start_).unwrap();
+    c.next_seed = 12345;
+    click(&mut c, r);
+    run_jobs(&mut c);
+    assert_eq!(c.shell.screen, Screen::Game, "game failed: {}", c.status);
+
+    // Deploy the starting MCV so both HD buildings, HD vehicles/voxels, HD
+    // terrain tiles, and HD buildable sidebar icons are on screen together.
+    let mut clock = 0i64;
+    ticks(&mut c, &mut clock, 5);
+    {
+        let s = c.session.as_mut().unwrap();
+        let local = s.play.me();
+        let mcv = s
+            .play
+            .world()
+            .objects
+            .values()
+            .find(|o| o.owner == Some(local) && o.kind == Kind::Vehicle && o.on_map)
+            .map(|o| o.id);
+        if let Some(id) = mcv {
+            s.play.select_box(&[id], false);
+        }
+    }
+    c.key(glasnost_app::game::client::Key::Char('d'), true);
+    c.key(glasnost_app::game::client::Key::Char('d'), false);
+    ticks(&mut c, &mut clock, 80);
+
+    let f = c.display().factor as u32;
+    assert_eq!(f, 2);
+    let view = (c.size.0 as u32, c.size.1 as u32);
+    let (w, h) = (view.0 * f, view.1 * f);
+
+    c.cpu_map = true;
+    let cpu = upscale(&c.frame_rgba(), view, f);
+    c.cpu_map = false;
+    c.painter.dirty = true;
+
+    let mut draw = glasnost_app::game::GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    draw.set_screen(f, (w, h));
+    // Two frames so the initial density transition settles cleanly.
+    let mut rgba = Vec::new();
+    for _ in 0..2 {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("hd free pack frame"),
+        });
+        draw.prepare(&device, &queue, &mut c, view, &mut encoder);
+        queue.submit([encoder.finish()]);
+        rgba = render_rgba(&device, &queue, w, h, |pass| draw.draw(pass));
+    }
+    assert!(!c.cpu_map, "GPU battlefield must succeed");
+    assert_eq!(
+        c.session.as_ref().unwrap().render_scale(),
+        2,
+        "HD Free Pack at display factor 2 must render at 2x"
+    );
+
+    if let Some(shot) = std::env::var_os("GLASNOST_HD_SHOT") {
+        std::fs::write(&shot, png::png(w, h, &rgba)).unwrap();
+        println!("wrote HD screenshot to {}", std::path::Path::new(&shot).display());
+    }
+
+    let m = c.session.as_ref().unwrap().map_rect();
+    let (mut map_differ, mut sidebar_differ) = (0u64, 0u64);
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let v = Point::new(x / f as i32, y / f as i32);
+            let at = ((y * w as i32 + x) * 4) as usize;
+            if rgba[at..at + 3] != cpu[at..at + 3] {
+                if m.contains(v) {
+                    map_differ += 1;
+                } else if v.x >= m.x + m.w {
+                    sidebar_differ += 1;
+                }
+            }
+        }
+    }
+    println!("HD Free Pack 2x GPU diff vs 1x-upscaled CPU: map={map_differ} px, sidebar={sidebar_differ} px");
+    assert!(map_differ > 10_000, "2x HD battlefield must resolve crisp subpixels");
+    assert!(sidebar_differ > 1_000, "2x HD sidebar icons must resolve crisp subpixels");
+}

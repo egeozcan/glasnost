@@ -4083,6 +4083,140 @@ pub fn gallery() -> &'static Gallery {
     })
 }
 
+/// Catmull-Rom cubic kernel weight for distance `t`.
+fn catmull_rom(t: f32) -> f32 {
+    let x = t.abs();
+    if x < 1.0 {
+        1.5 * x * x * x - 2.5 * x * x + 1.0
+    } else if x < 2.0 {
+        -0.5 * x * x * x + 2.5 * x * x - 4.0 * x + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Smoothly upscales the 60 × 40 RGB illustration into `(60 * s) × (48 * s)`
+/// true-colour RGB and renders crisp `s`× caption lettering, shadow bar and
+/// metallic bevel on top (no 256-colour shared palette quantisation or dither).
+fn render_hd_cameo(src: &[Rgb], title: &Title<'_>, scale: i32) -> Vec<u8> {
+    let s = scale.clamp(1, 4);
+    let (sw, sh) = (W * s, H * s);
+    let art_h = 40 * s;
+    let mut pic = vec![[0.06f32, 0.07, 0.08]; (sw * sh) as usize];
+    for py in 0..art_h {
+        let fy = (py as f32 + 0.5) / s as f32 - 0.5;
+        let iy = fy.floor() as i32;
+        let wy = [-1, 0, 1, 2].map(|k| catmull_rom(fy - (iy + k) as f32));
+        for px in 0..sw {
+            let fx = (px as f32 + 0.5) / s as f32 - 0.5;
+            let ix = fx.floor() as i32;
+            let wx = [-1, 0, 1, 2].map(|k| catmull_rom(fx - (ix + k) as f32));
+            let mut acc = [0.0f32; 3];
+            for (ky, &wy_k) in wy.iter().enumerate() {
+                let sy = (iy + ky as i32 - 1).clamp(0, 39);
+                for (kx, &wx_k) in wx.iter().enumerate() {
+                    let sx = (ix + kx as i32 - 1).clamp(0, W - 1);
+                    let w = wx_k * wy_k;
+                    let c = src[(sy * W + sx) as usize];
+                    for ch in 0..3 {
+                        acc[ch] += c[ch] * w;
+                    }
+                }
+            }
+            pic[(py * sw + px) as usize] = acc.map(|v| v.clamp(0.0, 1.0));
+        }
+    }
+    // Crisp caption mask at 1× logical coordinates, expanded cleanly with a
+    // crisp 1-physical-pixel dark halo at `scale`×.
+    let mut ink = Picture::new(W, H);
+    if !title.lower.is_empty() {
+        let top_px = title.top() * s;
+        for py in (top_px - 3 * s).max(0)..sh {
+            let k = 1.0 - 0.69 * step(-3.0 * s as f32, 0.0, (py - top_px) as f32);
+            for px in 0..sw {
+                let i = (py * sw + px) as usize;
+                pic[i] = scaled(pic[i], k);
+            }
+        }
+        for (line, y) in [(title.upper, H - 14), (title.lower, H - 7)] {
+            let width = tiny_width(line);
+            assert!(width <= W - 2, "caption too wide: {line}");
+            tiny(&mut ink, (W - width) / 2, y, line, 1);
+        }
+    }
+    let glyph = |px: i32, py: i32| {
+        if !(0..sw).contains(&px) || !(0..sh).contains(&py) {
+            return false;
+        }
+        ink.get(px / s, py / s) != 0
+    };
+    let halo_r = (s / 2).max(1);
+    for py in 0..sh {
+        for px in 0..sw {
+            let i = (py * sw + px) as usize;
+            if glyph(px, py) {
+                let row_in_line = ((py - title.top() * s).rem_euclid(7 * s)) as f32 / (5 * s) as f32;
+                pic[i] = mix([1.0, 1.0, 1.0], [0.84, 0.865, 0.89], row_in_line);
+            } else if (-halo_r..=halo_r)
+                .any(|dy| (-halo_r..=halo_r).any(|dx| glyph(px + dx, py + dy)))
+            {
+                pic[i] = [0.0; 3];
+            }
+            if px < s || py < s {
+                let edge = if px == 0 || py == 0 { 0.48 } else { 0.22 };
+                pic[i] = mix(pic[i], [0.82, 0.84, 0.86], edge);
+            } else if px >= sw - s || py >= sh - s {
+                let edge = if px == sw - 1 || py == sh - 1 { 0.30 } else { 0.58 };
+                pic[i] = scaled(pic[i], edge);
+            }
+        }
+    }
+    let mut rgb = Vec::with_capacity((sw * sh * 3) as usize);
+    for c in pic {
+        for v in c {
+            rgb.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+    }
+    crate::sprite::png(sw as u32, sh as u32, &rgb)
+}
+
+/// True-colour HD RGBA/RGB PNGs for every sidebar icon (`<NAME>.PNG`) at
+/// `scale`× (`60*scale × 48*scale`), including all units, buildings, walls and
+/// superweapons.
+pub fn hd_icons(scale: i32) -> Vec<(String, Vec<u8>)> {
+    let mut art = sheets::artwork();
+    let buildings = rules::side_buildings().into_iter().map(|(id, ..)| id);
+    let walls = SIDES.iter().map(|s| format!("{}WALL", s.0));
+    let soldiers = crate::infantry::IDS.into_iter().map(str::to_owned);
+    let fleet = SIDES
+        .iter()
+        .flat_map(|s| units::fleet(s.0))
+        .map(str::to_owned);
+    let types = buildings.chain(walls).chain(soldiers).chain(fleet);
+    let entries = types
+        .map(|id| {
+            let file = format!("{id}IC");
+            (id, file)
+        })
+        .chain(rules::super_icons());
+
+    let mut out = Vec::new();
+    for (id, file) in entries {
+        let picture = art
+            .remove(id.as_str())
+            .unwrap_or_else(|| panic!("missing cameo for {id}"));
+        let png = render_hd_cameo(&picture, &Title::new(rules::name_of(&id)), scale);
+        out.push((format!("{file}.PNG"), png));
+    }
+    assert!(art.is_empty(), "unused cameos: {:?}", art.keys());
+    let blank_src = blank();
+    out.push((
+        "XXICON.PNG".into(),
+        render_hd_cameo(&blank_src, &Title::new(""), scale),
+    ));
+    out
+}
+
 /// The first index that pictures may use: 0 is transparent and 1 is kept
 /// free, as in the other palettes.
 const FIRST: usize = 2;

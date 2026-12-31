@@ -487,16 +487,16 @@ pub(crate) async fn load_with_content(
     }
     let mut names = Vec::new();
     let mut files = Vec::new();
-    for name in wanted {
-        let Ok(text) = std::str::from_utf8(&name) else {
+    for name in &wanted {
+        let Ok(text) = std::str::from_utf8(name) else {
             continue;
         };
-        if let Some(b) = retained_tiles.remove(&name) {
-            assets.insert(&name, b);
+        if let Some(b) = retained_tiles.remove(name) {
+            assets.insert(name, b);
             continue;
         }
         if let Some(r) = vfs.resolve(text) {
-            names.push(name);
+            names.push(name.clone());
             files.push(r);
         }
     }
@@ -508,6 +508,7 @@ pub(crate) async fn load_with_content(
             assets.insert(&name, bytes);
         }
     }
+    assets.hd = crate::hd::load_map_assets(vfs, &wanted).await;
     let rules = resolved
         .as_ref()
         .ok()
