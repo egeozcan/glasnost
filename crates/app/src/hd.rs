@@ -16,9 +16,7 @@ use glasnost_vfs::{ArchiveId, FileRef, Resolved, Vfs};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use serde::Deserialize;
 
-/// Filename of the optional presentation-only HD base archive.
-pub const ARCHIVE_NAME: &str = "glasnost-hd.mix";
-/// Manifest entry inside [`ARCHIVE_NAME`].
+/// Manifest entry inside [`glasnost_vfs::HD_ARCHIVE`].
 pub const MANIFEST_NAME: &str = "HD.JSON";
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -97,10 +95,11 @@ impl HdAssets {
 }
 
 fn find_archive(vfs: &Vfs) -> Option<ArchiveId> {
-    vfs.archives().iter().enumerate().find_map(|(i, a)| {
-        (a.parent.is_none() && a.name.eq_ignore_ascii_case(ARCHIVE_NAME))
-            .then_some(ArchiveId(i as u32))
-    })
+    let i = vfs
+        .archives()
+        .iter()
+        .position(glasnost_vfs::Archive::is_hd)?;
+    Some(ArchiveId(i as u32))
 }
 
 async fn read_manifest(vfs: &Vfs, archive: ArchiveId) -> Option<Manifest> {
@@ -253,7 +252,7 @@ mod tests {
     use std::rc::Rc;
 
     use glasnost_fmt::mix::{MixWriter, WriteLayout, id_hash};
-    use glasnost_vfs::{GameOptions, MemSource, PickedFile, Vfs};
+    use glasnost_vfs::{GameOptions, HD_ARCHIVE, MemSource, PickedFile, Vfs};
 
     use super::*;
 
@@ -272,7 +271,7 @@ mod tests {
         .write();
         let mut vfs = Vfs::default();
         pollster::block_on(vfs.mount_install(vec![PickedFile {
-            path: ARCHIVE_NAME.into(),
+            path: HD_ARCHIVE.into(),
             source: Rc::new(MemSource(mix)),
         }]));
         pollster::block_on(vfs.mount_startup(GameOptions::default()));

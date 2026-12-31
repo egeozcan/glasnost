@@ -39,7 +39,8 @@ pub struct Listing {
 }
 
 /// Every map in `vfs`, in archive and entry order. Nested archives are not
-/// themselves read as maps.
+/// themselves read as maps, and the archive of high-resolution pictures
+/// ([`glasnost_vfs::HD_ARCHIVE`]) is not looked through.
 pub async fn find_maps(vfs: &Vfs) -> Vec<Listing> {
     find_maps_with(vfs, |_, _, _| {}).await
 }
@@ -168,6 +169,11 @@ pub async fn find_maps_with(
     let mut out = Vec::new();
     let mut chunk = Vec::with_capacity(PROBE_BATCH_COUNT);
     for (i, archive) in vfs.archives().iter().enumerate() {
+        // Tens of thousands of pictures: in a browser, a read for each took
+        // seconds at every mount and every change of mods.
+        if archive.is_hd() {
+            continue;
+        }
         let aid = ArchiveId(i as u32);
         for entry in archive.index.entries.iter().copied() {
             if nested.contains(&(aid, entry.id)) || entry.size > MAX_MAP || entry.size < MIN_MAP_LEN
@@ -385,6 +391,41 @@ mod tests {
         assert_eq!(ids, [1, 3]);
         assert_eq!(found[0].name, "maps.mix #0");
         assert_eq!(found[1].name, "maps.mix #1");
+    }
+
+    /// The archive of high-resolution pictures is mounted, but the search
+    /// reads nothing of it, and the maps of the others stay as they were.
+    #[test]
+    fn the_hd_archive_is_not_searched() {
+        let mix = |files| {
+            MixWriter {
+                layout: WriteLayout::Plain,
+                files,
+            }
+            .write()
+        };
+        let hd = Rc::new(CountingSource {
+            inner: MemSource(mix((1..=600).map(|id| (id, vec![0x89; 64])).collect())),
+            ..Default::default()
+        });
+        let maps = mix(vec![(1, make_map(None, "TEMPERATE", true, 0))]);
+        let mut vfs = Vfs::default();
+        pollster::block_on(vfs.mount_install(vec![
+            PickedFile {
+                path: "Glasnost-HD.mix".into(),
+                source: hd.clone(),
+            },
+            PickedFile {
+                path: "maps.mix".into(),
+                source: Rc::new(MemSource(maps)),
+            },
+        ]));
+        assert_eq!(vfs.archives().len(), 2);
+        hd.reset();
+        let found = pollster::block_on(find_maps(&vfs));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "maps.mix #0");
+        assert!(hd.reads.borrow().is_empty());
     }
 
     /// Overlapping MIX entries referencing the same 1 MiB text body are
