@@ -65,7 +65,7 @@ pub(crate) fn holders_drop(w: &mut World, gone: ObjectId, how: Leaving) {
     // spec: S-0309 claim 27 (no exception for the holder's owner or for what covers the cell); claim 27 and Terms (several holders draw in creation order, whatever their update order or distances: object keys are given out in creation order and never reused, so key order is creation order)
     let mut census = crate::census::Census::default();
     let mut ids: Vec<ObjectId> = Vec::new();
-    for o in w.objects.values() {
+    for o in w.objects.non_terrain_values() {
         census.add(o);
         if o.target == Some(Target::Object(gone)) {
             ids.push(o.id);
@@ -154,7 +154,7 @@ pub(crate) fn holders_drop(w: &mut World, gone: ObjectId, how: Leaving) {
                 crate::world::AttackMoveMemory::Dest(Target::Cell(o.pos.cell())),
             )
         });
-        for ob in w.objects.values_mut() {
+        for ob in w.objects.non_terrain_values_mut() {
             // spec: S-0309 claim 27a (r140, Q-3061: then every holder whose override goes on loses the object from its put-aside target and destination; no exception)
             if let Some((t, d)) = ob.beh.aside
                 && (t == it || d == it)
@@ -197,7 +197,7 @@ pub(crate) fn aside_lost(
     // spec: S-0309 claim 27a (r140, Q-3061: every holder, in key order; a slot that names another object or a cell is kept)
     let changes: Vec<(ObjectId, Slots)> = w
         .objects
-        .values()
+        .non_terrain_values()
         .filter_map(|o| {
             let (t, d) = o.beh.aside?;
             if t != it && d != it {

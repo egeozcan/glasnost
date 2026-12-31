@@ -1007,10 +1007,46 @@ pub fn ripple(dist_sq: u64, c: i32, mode: Rounding) -> (i32, u16) {
     ripple_of(d, c, mode)
 }
 
+type RippleTable = [(i32, u16); 2048];
+
+/// Precomputed `ripple_of` table for `x = d + c` in `0..2048` per `Rounding`
+/// mode (covers every screen-distance ripple without repeated soft-float trig).
+fn ripple_lut(mode: Rounding) -> &'static RippleTable {
+    use std::sync::OnceLock;
+    static LUTS: [OnceLock<Box<RippleTable>>; 2] = [OnceLock::new(), OnceLock::new()];
+    let idx = match mode {
+        Rounding::TowardZero => 0,
+        Rounding::Nearest => 1,
+    };
+    LUTS[idx].get_or_init(|| {
+        let mut table = Vec::with_capacity(2048);
+        for x in 0..2048i64 {
+            // spec: S-0607 F5 (j = min(|W(D + c)|, 9))
+            let j = ripple_wave(x, mode).abs().min(9);
+            // spec: S-0607 F5 (s = 0 for j ≤ 1, 1 for 2 ≤ j ≤ 6, 2 for 7 ≤ j ≤ 9; k = 110 + 8j)
+            let s = match j {
+                0 | 1 => 0,
+                2..=6 => 1,
+                _ => 2,
+            };
+            table.push((s, (110 + 8 * j) as u16));
+        }
+        table
+            .into_boxed_slice()
+            .try_into()
+            .expect("ripple_lut has 2048 entries")
+    })
+}
+
 /// [`ripple`] for the distance *D* already found.
+#[inline]
 fn ripple_of(d: i64, c: i32, mode: Rounding) -> (i32, u16) {
+    let x = d + i64::from(c);
+    if (0..2048).contains(&x) {
+        return ripple_lut(mode)[x as usize];
+    }
     // spec: S-0607 F5 (j = min(|W(D + c)|, 9))
-    let j = ripple_wave(d + i64::from(c), mode).abs().min(9);
+    let j = ripple_wave(x, mode).abs().min(9);
     // spec: S-0607 F5 (s = 0 for j ≤ 1, 1 for 2 ≤ j ≤ 6, 2 for 7 ≤ j ≤ 9; k = 110 + 8j)
     let s = match j {
         0 | 1 => 0,

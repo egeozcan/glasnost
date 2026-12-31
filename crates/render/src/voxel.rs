@@ -1331,7 +1331,7 @@ impl ShadeFrame {
         let den = add_rz(sub_rz(k, mul_rz(eta, k)), eta);
         let g = f64::from(to_f32_rz(div_rz(eta, den))).max(0.0);
         let q = trunc_i64(mul_pow2_rz(add_rz(a, g), SHADE_LEVELS));
-        q.rem_euclid(256) as u8
+        (q & 255) as u8
     }
 }
 
@@ -2409,9 +2409,11 @@ fn position(o: i64, terms: &[(i64, i64)]) -> i64 {
 
 /// The image pixel or depth level of a position in 1/256 pixel:
 /// *⌊p / 256⌋*, toward negative infinity (F5, F10).
+#[inline]
 fn pixel_of(p: i64) -> i64 {
     // spec: S-0105 Formulas F5 (floors toward negative infinity, negative coordinates included)
-    p.div_euclid(256)
+    // Arithmetic right shift by 8 is exact floor division by 256 for all signed i64 values.
+    p >> 8
 }
 
 /// The sections of a part from lowest to highest overlap priority (claim
@@ -2498,6 +2500,8 @@ struct Raster {
     y0: i64,
     x1: i64,
     y1: i64,
+    /// Precomputed width of the stored region (`x1 - x0`).
+    w: usize,
     /// Colour of the stored region, row-major; 0 is transparent.
     colour: Vec<u8>,
     /// Comparison depths of the stored region, row-major like `colour`,
@@ -2516,9 +2520,20 @@ const DEPTH_GRID_LIMIT: usize = 1 << 20;
 
 impl Raster {
     /// A fresh image for the overall bounding box `bounds` (claim 34: fully
-    /// transparent, every depth empty).
-    fn new(bounds: &Bounds) -> Self {
-        Self::new_scaled(bounds, 1).0
+    /// transparent, every depth empty), pre-allocating (or reusing from
+    /// `reuse_grid`) the flat depth grid when `depth_buffered` is true and
+    /// the region fits within [`DEPTH_GRID_LIMIT`].
+    fn new_for(bounds: &Bounds, depth_buffered: bool, reuse_grid: Option<Vec<i64>>) -> Self {
+        let copy = copy_rect(bounds);
+        let [x0, y0, w, h] = copy;
+        // spec: S-0105 claim 22, Formulas F6 (retained window: u = min(w, 4096), v = min(h, 4096),
+        // corner (a + ⌊(w − u)/2⌋, b + ⌊(h − v)/2⌋); an odd extra pixel is discarded on the right
+        // or bottom)
+        let (u, v) = (w.min(IMAGE_LIMIT), h.min(IMAGE_LIMIT));
+        let sx0 = x0.saturating_add((w - u).div_euclid(2));
+        let sy0 = y0.saturating_add((h - v).div_euclid(2));
+        let (sx1, sy1) = (sx0.saturating_add(u), sy0.saturating_add(v));
+        Self::with_region_for(copy, [sx0, sy0, sx1, sy1], depth_buffered, reuse_grid)
     }
 
     /// A fresh scaled image covering the exact canonical 1× retained window
@@ -2544,7 +2559,7 @@ impl Raster {
         }
         let sf = i64::from(s);
         (
-            Self::with_region(
+            Self::with_region_for(
                 copy,
                 [
                     sx0.saturating_mul(sf),
@@ -2552,6 +2567,8 @@ impl Raster {
                     sx1.saturating_mul(sf),
                     sy1.saturating_mul(sf),
                 ],
+                false,
+                None,
             ),
             s,
         )
@@ -2559,30 +2576,54 @@ impl Raster {
 
     /// A fresh image storing columns `x0 .. x1` and rows `y0 .. y1` of
     /// `copy`.
-    fn with_region(copy: CopyRect, [x0, y0, x1, y1]: [i64; 4]) -> Self {
-        let len = ((x1 - x0) * (y1 - y0)) as usize;
+    #[cfg(test)]
+    fn with_region(copy: CopyRect, region: [i64; 4]) -> Self {
+        Self::with_region_for(copy, region, false, None)
+    }
+
+    fn with_region_for(
+        copy: CopyRect,
+        [x0, y0, x1, y1]: [i64; 4],
+        depth_buffered: bool,
+        reuse_grid: Option<Vec<i64>>,
+    ) -> Self {
+        let w = (x1 - x0) as usize;
+        let h = (y1 - y0) as usize;
+        let len = w * h;
+        let grid = (depth_buffered && len <= DEPTH_GRID_LIMIT).then(|| {
+            let mut g = reuse_grid.unwrap_or_default();
+            g.clear();
+            g.resize(len, EMPTY_DEPTH);
+            g
+        });
         Self {
             copy,
             x0,
             y0,
             x1,
             y1,
+            w,
             // spec: S-0105 claim 34 (every fresh draw starts completely transparent)
             colour: vec![0; len],
             // spec: S-0105 claims 24, 34 (every coordinate starts empty)
-            grid: None,
+            grid,
             depth: BTreeMap::new(),
         }
     }
 
     /// The colour index of a stored pixel.
+    #[inline]
     fn index(&self, x: i64, y: i64) -> Option<usize> {
-        ((self.x0..self.x1).contains(&x) && (self.y0..self.y1).contains(&y))
-            .then(|| ((y - self.y0) * (self.x1 - self.x0) + (x - self.x0)) as usize)
+        if x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1 {
+            Some(((y - self.y0) as usize) * self.w + ((x - self.x0) as usize))
+        } else {
+            None
+        }
     }
 
     /// Writes `value` at `(x, y)`; pixels outside the stored region never
     /// reach the screen (claims 22, 25).
+    #[inline]
     fn put(&mut self, x: i64, y: i64, value: u8) {
         if let Some(i) = self.index(x, y) {
             self.colour[i] = value;
@@ -2590,11 +2631,13 @@ impl Raster {
     }
 
     /// Whether the depth at `(x, y)` can matter to a stored pixel.
+    #[inline]
     fn depth_kept(&self, x: i64, y: i64) -> bool {
         (self.y0..self.y1).contains(&y) && x < self.x1
     }
 
     /// The comparison depth at `(x, y)`, [`EMPTY_DEPTH`] if none was written.
+    #[inline]
     fn depth_at(&self, x: i64, y: i64) -> i64 {
         if let (Some(grid), Some(i)) = (&self.grid, self.index(x, y)) {
             return grid[i];
@@ -2603,6 +2646,7 @@ impl Raster {
     }
 
     /// A depth-mode write of `value` and `depth` at `(x, y)`.
+    #[inline]
     fn put_depth(&mut self, x: i64, y: i64, value: u8, depth: i64) {
         let Some(i) = self.index(x, y) else {
             if self.depth_kept(x, y) {
@@ -2612,13 +2656,43 @@ impl Raster {
         };
         self.colour[i] = value;
         if self.grid.is_none() && self.colour.len() <= DEPTH_GRID_LIMIT {
-            // spec: S-0105 claims 24, 34 (every coordinate starts empty)
             self.grid = Some(vec![EMPTY_DEPTH; self.colour.len()]);
         }
         match &mut self.grid {
             Some(grid) => grid[i] = depth,
             None => {
                 self.depth.insert((y, x), depth);
+            }
+        }
+    }
+
+    /// Combined depth test and write for one voxel in depth-buffered mode
+    /// (S-0105 claim 24), avoiding redundant bounds/index/map work in the
+    /// common in-grid case.
+    #[inline]
+    fn write_depth_voxel(&mut self, x: i64, y: i64, colour: u8, depth: i64, double_width: bool) {
+        if let Some(grid) = self.grid.as_mut()
+            && x >= self.x0
+            && x < self.x1
+            && y >= self.y0
+            && y < self.y1
+        {
+            let ix = (x - self.x0) as usize;
+            let i = ((y - self.y0) as usize) * self.w + ix;
+            if depth > grid[i] {
+                grid[i] = depth;
+                self.colour[i] = colour;
+                if double_width && ix + 1 < self.w {
+                    grid[i + 1] = depth;
+                    self.colour[i + 1] = colour;
+                }
+            }
+            return;
+        }
+        if depth > self.depth_at(x, y) {
+            self.put_depth(x, y, colour, depth);
+            if double_width {
+                self.put_depth(x.saturating_add(1), y, colour, depth);
             }
         }
     }
@@ -2679,7 +2753,7 @@ pub fn draw_model(
     depth_buffered: bool,
     quirks: &VoxelQuirks,
 ) -> Option<PartImage> {
-    draw_with(model, frame, draw, vpl, depth_buffered, quirks, None)
+    draw_with(model, frame, draw, vpl, depth_buffered, quirks, None, None)
 }
 
 /// Like [`draw_model`], rasterising into a physical pixel grid up to `scale`
@@ -2712,7 +2786,7 @@ pub fn draw_model_shaded(
     shades: &[u8; 256],
     quirks: &VoxelQuirks,
 ) -> Option<PartImage> {
-    draw_with(model, frame, draw, vpl, false, quirks, Some(shades))
+    draw_with(model, frame, draw, vpl, false, quirks, Some(shades), None)
 }
 
 /// Like [`draw_model_shaded`], rasterising at up to `scale` (`1..=4`) physical
@@ -2732,6 +2806,13 @@ pub fn draw_model_shaded_scaled(
     draw_with_scaled(model, frame, draw, vpl, false, quirks, Some(shades), scale)
 }
 
+#[derive(Debug, Default)]
+struct VoxelScratch {
+    depth_grid: Vec<i64>,
+    steps: Vec<Step>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_with(
     model: &VoxelModel,
     frame: u32,
@@ -2740,6 +2821,7 @@ fn draw_with(
     depth_buffered: bool,
     quirks: &VoxelQuirks,
     fixed: Option<&[u8; 256]>,
+    mut scratch: Option<&mut VoxelScratch>,
 ) -> Option<PartImage> {
     let sections = &model.sections;
     // spec: S-0105 claim 13 (each section drawn with M · H(f, i))
@@ -2808,7 +2890,15 @@ fn draw_with(
         // of the painter priority)
         order.reverse();
     }
-    let mut img = Raster::new(&bounds);
+    let reuse_grid = scratch
+        .as_deref_mut()
+        .map(|s| std::mem::take(&mut s.depth_grid));
+    let mut img = Raster::new_for(&bounds, depth_buffered, reuse_grid);
+    let mut local_steps = Vec::new();
+    let steps = match scratch.as_deref_mut() {
+        Some(s) => &mut s.steps,
+        None => &mut local_steps,
+    };
     for s in order {
         let table = &shades[if shared { 0 } else { s }];
         raster_section(
@@ -2820,7 +2910,11 @@ fn draw_with(
             depth_buffered,
             quirks,
             &mut img,
+            steps,
         );
+    }
+    if let (Some(s), Some(g)) = (scratch, img.grid.take()) {
+        s.depth_grid = g;
     }
     Some(img.finish(centre))
 }
@@ -2894,6 +2988,7 @@ fn draw_with_scaled(
         order.reverse();
     }
     let (mut img, eff_scale) = Raster::new_scaled(&bounds, scale);
+    let mut steps = Vec::new();
     for s in order {
         let table = &shades[if shared { 0 } else { s }];
         if eff_scale <= 1 {
@@ -2906,6 +3001,7 @@ fn draw_with_scaled(
                 depth_buffered,
                 quirks,
                 &mut img,
+                &mut steps,
             );
         } else {
             raster_section_scaled(
@@ -2956,6 +3052,7 @@ fn raster_section(
     depth_buffered: bool,
     quirks: &VoxelQuirks,
     img: &mut Raster,
+    steps: &mut Vec<Step>,
 ) {
     let [sx, sy, sz] = sec.size;
     let (nx, ny) = (usize::from(sx), usize::from(sy));
@@ -2977,17 +3074,27 @@ fn raster_section(
     // spec: S-0105 claim 21 (bottom-up when the farthest corner is on the
     // bottom face, top-down when it is on the top face)
     let top_down = far & 4 != 0;
-    // One buffer for every column's steps (design: render (#143)).
-    let mut steps = Vec::new();
+    let double_width = quirks.voxel_depth_double_width;
+    // Check whether all `o + ny*dy + nx*dx + nz*dz` values stay well inside
+    // signed 64-bit arithmetic (always true for normal models; malformed extreme
+    // models fall back to the exact saturating path).
+    const SAFE_BOUND: u64 = 1u64 << 46;
+    let fast_arith = o.iter().all(|&v| v.unsigned_abs() < SAFE_BOUND)
+        && dx.iter().all(|&v| v.unsigned_abs() < (1u64 << 32))
+        && dy.iter().all(|&v| v.unsigned_abs() < (1u64 << 32))
+        && dz.iter().all(|&v| v.unsigned_abs() < (1u64 << 32));
     // spec: S-0105 claim 21 (ascending (n_y, n_x, n_z))
     for n_y in 0..ny {
         let j = if far & 2 != 0 { ny - 1 - n_y } else { n_y };
+        let row_off = j * nx;
+        let row_x = o[0].saturating_add((n_y as i64).saturating_mul(dy[0]));
+        let row_y = o[1].saturating_add((n_y as i64).saturating_mul(dy[1]));
+        let row_z = o[2].saturating_add((n_y as i64).saturating_mul(dy[2]));
         for n_x in 0..nx {
             let i = if far & 1 != 0 { nx - 1 - n_x } else { n_x };
-            let Some(data) = sec.columns.get(j * nx + i).and_then(Option::as_deref) else {
+            let Some(data) = sec.columns.get(row_off + i).and_then(Option::as_deref) else {
                 continue;
             };
-            let mut n_z: i64 = 0;
             fill_column_steps(
                 data,
                 sz,
@@ -2995,49 +3102,71 @@ fn raster_section(
                 sec.normal_mode,
                 depth_buffered,
                 quirks,
-                &mut steps,
+                steps,
             );
-            for &st in &steps {
-                match st {
-                    Step::Empty(e) => {
-                        // spec: S-0105 Formulas F5 (empty cells advance n_z)
-                        n_z = n_z.saturating_add(i64::from(e));
-                    }
-                    Step::Voxel { value, normal } => {
-                        // spec: S-0105 Formulas F5 (p = o + n_x Δ_x + n_y Δ_y + n_z Δ_z per
-                        // component, exact, no wrap, no carry into y)
-                        let p: [i64; 3] = [0, 1, 2].map(|a| {
-                            position(
-                                o[a],
-                                &[(n_y as i64, dy[a]), (n_x as i64, dx[a]), (n_z, dz[a])],
-                            )
-                        });
-                        // spec: S-0105 claim 22, Formulas F5 (pixel (⌊px / 256⌋, ⌊py / 256⌋))
-                        let (x, y) = (pixel_of(p[0]), pixel_of(p[1]));
-                        let colour = match normal {
-                            // spec: S-0105 claims 18, 19
-                            Some(n) => lit_colour(vpl, shades[usize::from(n)], value),
-                            None => value,
-                        };
-                        if depth_buffered {
-                            // spec: S-0105 claim 24 (comparison depth ⌊pz / 256⌋, unwrapped)
-                            let depth = pixel_of(p[2]);
-                            // spec: S-0105 claim 24 (passes an empty coordinate or a strictly
-                            // smaller stored depth; only the left pixel is tested)
-                            if depth > img.depth_at(x, y) {
-                                img.put_depth(x, y, colour, depth);
-                                // spec: S-0105 claim 24 (quirks.voxel_depth_double_width;
-                                // the right-hand pixel is (x + 1, y), never another row)
-                                if quirks.voxel_depth_double_width {
-                                    img.put_depth(x.saturating_add(1), y, colour, depth);
-                                }
-                            }
-                        } else {
-                            // spec: S-0105 claims 21, 22 (one pixel; later voxels overwrite)
-                            img.put(x, y, colour);
+            if fast_arith {
+                let mut px = row_x + (n_x as i64) * dx[0];
+                let mut py = row_y + (n_x as i64) * dx[1];
+                let mut pz = row_z + (n_x as i64) * dx[2];
+                for &st in steps.iter() {
+                    match st {
+                        Step::Empty(e) => {
+                            let e = i64::from(e);
+                            px += e * dz[0];
+                            py += e * dz[1];
+                            pz += e * dz[2];
                         }
-                        // spec: S-0105 Formulas F5 (Δ_z per voxel drawn before)
-                        n_z = n_z.saturating_add(1);
+                        Step::Voxel { value, normal } => {
+                            let x = pixel_of(px);
+                            let y = pixel_of(py);
+                            let colour = match normal {
+                                Some(n) => lit_colour(vpl, shades[usize::from(n)], value),
+                                None => value,
+                            };
+                            if depth_buffered {
+                                img.write_depth_voxel(x, y, colour, pixel_of(pz), double_width);
+                            } else {
+                                img.put(x, y, colour);
+                            }
+                            px += dz[0];
+                            py += dz[1];
+                            pz += dz[2];
+                        }
+                    }
+                }
+            } else {
+                let mut n_z: i64 = 0;
+                for &st in steps.iter() {
+                    match st {
+                        Step::Empty(e) => {
+                            // spec: S-0105 Formulas F5 (empty cells advance n_z)
+                            n_z = n_z.saturating_add(i64::from(e));
+                        }
+                        Step::Voxel { value, normal } => {
+                            // spec: S-0105 Formulas F5 (p = o + n_x Δ_x + n_y Δ_y + n_z Δ_z per
+                            // component, exact, no wrap, no carry into y)
+                            let p: [i64; 3] = [0, 1, 2].map(|a| {
+                                position(
+                                    o[a],
+                                    &[(n_y as i64, dy[a]), (n_x as i64, dx[a]), (n_z, dz[a])],
+                                )
+                            });
+                            // spec: S-0105 claim 22, Formulas F5 (pixel (⌊px / 256⌋, ⌊py / 256⌋))
+                            let (x, y) = (pixel_of(p[0]), pixel_of(p[1]));
+                            let colour = match normal {
+                                // spec: S-0105 claims 18, 19
+                                Some(n) => lit_colour(vpl, shades[usize::from(n)], value),
+                                None => value,
+                            };
+                            if depth_buffered {
+                                img.write_depth_voxel(x, y, colour, pixel_of(p[2]), double_width);
+                            } else {
+                                // spec: S-0105 claims 21, 22 (one pixel; later voxels overwrite)
+                                img.put(x, y, colour);
+                            }
+                            // spec: S-0105 Formulas F5 (Δ_z per voxel drawn before)
+                            n_z = n_z.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -3761,21 +3890,25 @@ fn footprint_scaled(
     // spec: S-0105 claim 34 (a fresh shadow starts completely transparent)
     let (mut img, eff_scale) = Raster::new_scaled(&bounds, scale);
     let (nx, ny) = (usize::from(sx), usize::from(sy));
+    let double_width = quirks.shadow_double_width;
     if eff_scale <= 1 {
         for j in 0..ny {
+            let row_off = j * nx;
+            let row_x = o[0].saturating_add((j as i64).saturating_mul(dj[0]));
+            let row_y = o[1].saturating_add((j as i64).saturating_mul(dj[1]));
             for i in 0..nx {
                 // spec: S-0105 claim 30 (present columns only, voxels or not)
-                if sec.columns.get(j * nx + i).is_none_or(Option::is_none) {
+                if sec.columns.get(row_off + i).is_none_or(Option::is_none) {
                     continue;
                 }
                 // spec: S-0105 Formulas F10 (p = o + iΔ_i + jΔ_j per component, exact, no wrap
                 // or carry; pixel ⌊p / 256⌋)
-                let [x, y] = [0, 1]
-                    .map(|a| pixel_of(position(o[a], &[(i as i64, di[a]), (j as i64, dj[a])])));
+                let x = pixel_of(row_x.saturating_add((i as i64).saturating_mul(di[0])));
+                let y = pixel_of(row_y.saturating_add((i as i64).saturating_mul(di[1])));
                 img.put(x, y, SHADOW_MARK);
                 // spec: S-0105 claim 30, Formulas F10 (quirks.shadow_double_width; the second
                 // pixel is (x + 1, y), never another row)
-                if quirks.shadow_double_width {
+                if double_width {
                     img.put(x.saturating_add(1), y, SHADOW_MARK);
                 }
             }
@@ -3787,20 +3920,26 @@ fn footprint_scaled(
     let max_y = di[1].abs().max(dj[1].abs());
     let sw = ((max_x.saturating_mul(sf) + 255) >> 8).clamp(1, sf);
     let sh = ((max_y.saturating_mul(sf) + 255) >> 8).clamp(1, sf);
-    let sw_eff = if quirks.shadow_double_width {
-        sw.max(sf)
-    } else {
-        sw
-    };
+    let sw_eff = if double_width { sw.max(sf) } else { sw };
     let off_y = (sh - 1) / 2;
     for j in 0..ny {
+        let row_off = j * nx;
+        let row_x = o[0].saturating_add((j as i64).saturating_mul(dj[0]));
+        let row_y = o[1].saturating_add((j as i64).saturating_mul(dj[1]));
         for i in 0..nx {
-            if sec.columns.get(j * nx + i).is_none_or(Option::is_none) {
+            if sec.columns.get(row_off + i).is_none_or(Option::is_none) {
                 continue;
             }
-            let [px, py] = [0, 1].map(|a| {
-                pixel_of(position(o[a], &[(i as i64, di[a]), (j as i64, dj[a])]).saturating_mul(sf))
-            });
+            let px = pixel_of(
+                row_x
+                    .saturating_add((i as i64).saturating_mul(di[0]))
+                    .saturating_mul(sf),
+            );
+            let py = pixel_of(
+                row_y
+                    .saturating_add((i as i64).saturating_mul(di[1]))
+                    .saturating_mul(sf),
+            );
             for oy in 0..sh {
                 for ox in 0..sw_eff {
                     img.put(
@@ -3998,13 +4137,12 @@ fn exclude_parts<'a>(shadow: &mut PartImage, parts: impl Iterator<Item = PartIma
             let s_off = (y - sy0) as usize * sw_u + s_col;
             let p_off = (y - py0) as usize * pw_u + p_col;
             // spec: S-0105 claim 39 (a non-transparent part pixel at the same screen position excludes the shadow pixel)
+            // Branchless mask enables SIMD auto-vectorization over overlapping rows.
             for (spx, &ppx) in shadow.pixels[s_off..s_off + n]
                 .iter_mut()
                 .zip(&part.pixels[p_off..p_off + n])
             {
-                if ppx != 0 {
-                    *spx = 0;
-                }
+                *spx &= if ppx == 0 { 0xff } else { 0 };
             }
         }
     }
@@ -4047,9 +4185,18 @@ pub fn exclude_own_image(shadow: &mut PartImage, parts: &[&PartImage]) {
 /// canvas keeps no state between draws: a draw's result never depends on
 /// earlier draws. The canvas stays a value so that it can still be carried
 /// from one game to the next.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct VoxelCanvas {
-    _private: (),
+    /// Reusable depth grid & column-step buffers to avoid per-draw allocations
+    /// and `madvise` syscalls when rasterising rocking/transient voxel poses.
+    /// Every draw clears what it uses before reading, so no state carries over.
+    scratch: std::cell::RefCell<VoxelScratch>,
+}
+
+impl Clone for VoxelCanvas {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl VoxelCanvas {
@@ -4080,7 +4227,17 @@ impl VoxelCanvas {
     ) -> Option<PartImage> {
         // spec: S-0105 claims 32, 33, S2 (the mode is on only during a fresh
         // depth-option part draw, selected by the part's own type option)
-        draw_model(model, frame, draw, vpl, depth_option, quirks)
+        let mut scratch = self.scratch.borrow_mut();
+        draw_with(
+            model,
+            frame,
+            draw,
+            vpl,
+            depth_option,
+            quirks,
+            None,
+            Some(&mut scratch),
+        )
     }
 
     /// Scaled variant of [`Self::draw_part`] at up to `scale` (`1..=4`)
@@ -4096,6 +4253,11 @@ impl VoxelCanvas {
         quirks: &VoxelQuirks,
         scale: u8,
     ) -> Option<(PartImage, u8)> {
+        if scale <= 1 {
+            return self
+                .draw_part(model, frame, draw, vpl, depth_option, quirks)
+                .map(|i| (i, 1));
+        }
         draw_model_scaled(model, frame, draw, vpl, depth_option, quirks, scale)
     }
 

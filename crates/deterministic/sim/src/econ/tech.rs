@@ -567,7 +567,7 @@ impl Presence {
         let mut secrets = BTreeSet::new();
         let mut factories = Vec::new();
         let mut qualifies_kind = [false; KIND_COUNT];
-        for o in w.objects.values() {
+        for o in w.objects.non_terrain_values() {
             if o.owner != Some(house) {
                 continue;
             }

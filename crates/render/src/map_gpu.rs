@@ -815,12 +815,18 @@ pub struct MapRenderer {
     backdrop: (wgpu::Texture, (u32, u32)),
     /// The counters since the last [`MapRenderer::take_stats`].
     stats: MapStats,
-    /// The last frame's instance list, as the instance buffer holds it, and
-    /// their view rectangles, kept for their room.
+    /// The last frame's cell-pass prefix (or full frame when `prefix_hit` is
+    /// false) as held in the instance buffer, and view rectangles.
     list: Vec<Instance>,
+    /// The last frame's object-pass instances after `cell_prefix.instances`,
+    /// swapped in O(1) on `prefix_hit` frames to avoid copying the object pass
+    /// into `list`.
+    obj_list: Vec<Instance>,
     rects: Vec<[u32; 4]>,
     /// The list before the last, kept for its room.
     spare: Vec<Instance>,
+    /// Reusable scratch buffer for packing object-pass instances in pass order.
+    ordered: Vec<Instance>,
     /// Whether the instance buffer holds `list` (false for a new buffer).
     list_held: bool,
     /// Invalidates [`Self::cell_prefix`] when a cell-pass primary image,
@@ -842,6 +848,13 @@ pub struct MapRenderer {
     resized: Vec<u32>,
     /// A frame's cell-pass items near the view, kept for its room.
     near: Vec<u32>,
+    /// Reusable staging buffer (`(buffer, byte_capacity)`) and pending queue
+    /// for batching indexed-atlas uploads into a single `write_buffer` +
+    /// `CommandEncoder` per [`Self::sync_for_scale`] (eliminates per-image
+    /// staging buffer allocation/deallocation churn).
+    staging_buf: Option<(wgpu::Buffer, u64)>,
+    staging_bytes: Vec<u8>,
+    pending_uploads: Vec<(Slot, u32, u32, u64, u32)>,
     /// The scene's spot groups laid out in world pixels, as the spot buffer
     /// holds them, kept while their spots stay (design: render (#117)).
     spot_layout: Option<SpotLayout>,
@@ -1750,8 +1763,10 @@ impl MapRenderer {
             backdrop: (backdrop, (1, 1)),
             stats: MapStats::default(),
             list: Vec::new(),
+            obj_list: Vec::new(),
             rects: Vec::new(),
             spare: Vec::new(),
+            ordered: Vec::new(),
             list_held: false,
             atlas_slot_rev: 0,
             next_cull_id: 0,
@@ -1760,6 +1775,9 @@ impl MapRenderer {
             cell_prefix_hits: 0,
             resized: Vec::new(),
             near: Vec::new(),
+            staging_buf: None,
+            staging_bytes: Vec::new(),
+            pending_uploads: Vec::new(),
             spot_layout: None,
         })
     }
@@ -1967,6 +1985,7 @@ impl MapRenderer {
                     continue;
                 }
                 if scene.is_rgba(id) {
+                    self.flush_atlas_uploads(device, queue);
                     if self.sync_rgba_primary(device, queue, scene, id)? {
                         repacked_this_sync = true;
                     }
@@ -2033,6 +2052,7 @@ impl MapRenderer {
                     continue;
                 }
                 if scene.is_rgba(i as u32) {
+                    self.flush_atlas_uploads(device, queue);
                     if self.sync_rgba_primary(device, queue, scene, i as u32)? {
                         repacked_this_sync = true;
                     }
@@ -2097,6 +2117,10 @@ impl MapRenderer {
             let bytes = bytemuck::cast_slice::<i8, u8>(&img.values);
             self.write(queue, slot, img.width, img.height, bytes);
         }
+        // Leave batched indexed-atlas uploads queued for `render_lit_scaled_into`
+        // to encode onto the frame's own `CommandEncoder` (avoiding a separate
+        // Metal command buffer submission per frame). `grow` and `sync_rgba_primary`
+        // flush early whenever strict queue ordering is needed.
         if scene.row_rewrites != self.row_rewrites_seen {
             // design: render (#107): rows rewritten in place (a freed table's rows taken by
             // another) are written again, in runs of neighbouring rows
@@ -2898,6 +2922,7 @@ impl MapRenderer {
         queue: &wgpu::Queue,
         scene: &Scene,
     ) -> Result<(), UploadError> {
+        self.flush_atlas_uploads(device, queue);
         let layers = grown_layers_for(self.atlas_layers, self.max_layers, self.gl_backend);
         if layers <= self.atlas_layers {
             return Err(UploadError(format!(
@@ -2997,12 +3022,167 @@ impl MapRenderer {
     }
 
     /// Writes a `w` × `h` image of bytes `pixels` into the atlas at `slot`.
+    /// On non-GL backends, batches writes into a reusable staging buffer so
+    /// frames with many new voxel/cutout images avoid allocating and freeing
+    /// hundreds of tiny per-image staging buffers.
     fn write(&mut self, queue: &wgpu::Queue, slot: Slot, w: u32, h: u32, pixels: &[u8]) {
-        if w > 0 && h > 0 && slot.present() {
-            self.stats.uploads += 1;
-            self.stats.upload_bytes += u64::from(w) * u64::from(h);
-            write_image(queue, &self.atlas, slot, w, h, pixels);
+        if w == 0 || h == 0 || !slot.present() {
+            return;
         }
+        self.stats.uploads += 1;
+        self.stats.upload_bytes += u64::from(w) * u64::from(h);
+        if self.gl_backend {
+            write_image(queue, &self.atlas, slot, w, h, pixels);
+            return;
+        }
+        // WebGPU `copy_buffer_to_texture` requires 256-byte row alignment
+        // (except for single-row images where `bytes_per_row` may be omitted,
+        // still align buffer offset to 4 bytes / 256 bytes cleanly).
+        const ALIGN: usize = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let offset = (self.staging_bytes.len() + (ALIGN - 1)) & !(ALIGN - 1);
+        self.staging_bytes.resize(offset, 0);
+        let wu = w as usize;
+        let hu = h as usize;
+        let padded_bpr = if hu > 1 {
+            (wu + (ALIGN - 1)) & !(ALIGN - 1)
+        } else {
+            wu
+        };
+        if padded_bpr == wu {
+            self.staging_bytes.extend_from_slice(&pixels[..wu * hu]);
+        } else {
+            let need = offset + padded_bpr * hu;
+            self.staging_bytes.resize(need, 0);
+            for row in 0..hu {
+                let dst = offset + row * padded_bpr;
+                let src = row * wu;
+                self.staging_bytes[dst..dst + wu].copy_from_slice(&pixels[src..src + wu]);
+            }
+        }
+        self.pending_uploads
+            .push((slot, w, h, offset as u64, padded_bpr as u32));
+    }
+
+    /// Flushes queued indexed-atlas image uploads onto an existing `encoder`
+    /// (zero extra command buffer submission) or via a standalone encoder when
+    /// `encoder` is `None`.
+    fn encode_atlas_uploads(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: Option<&mut wgpu::CommandEncoder>,
+    ) {
+        if self.pending_uploads.is_empty() {
+            return;
+        }
+        if self.pending_uploads.len() == 1 {
+            let (slot, w, h, offset, padded_bpr) = self.pending_uploads.pop().unwrap();
+            let start = offset as usize;
+            let hu = h as usize;
+            let wu = w as usize;
+            let bpr = padded_bpr as usize;
+            if bpr == wu {
+                write_image(
+                    queue,
+                    &self.atlas,
+                    slot,
+                    w,
+                    h,
+                    &self.staging_bytes[start..start + wu * hu],
+                );
+            } else {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.atlas,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: slot.x,
+                            y: slot.y,
+                            z: slot.layer,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &self.staging_bytes[start..start + bpr * hu],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bpr),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            self.staging_bytes.clear();
+            return;
+        }
+        // Pad to 4-byte multiple for `queue.write_buffer`.
+        let aligned_len = (self.staging_bytes.len() + 3) & !3;
+        self.staging_bytes.resize(aligned_len, 0);
+        let need = aligned_len as u64;
+        let cap = self.staging_buf.as_ref().map_or(0, |(_, c)| *c);
+        if cap < need {
+            let next_cap = need.max(256 * 1024).next_power_of_two();
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("map atlas staging"),
+                size: next_cap,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.staging_buf = Some((buf, next_cap));
+        }
+        let (buf, _) = self.staging_buf.as_ref().expect("staging buffer allocated");
+        queue.write_buffer(buf, 0, &self.staging_bytes);
+        let mut owned_enc = if encoder.is_none() {
+            Some(
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("map atlas batch upload"),
+                }),
+            )
+        } else {
+            None
+        };
+        let enc = match encoder {
+            Some(e) => e,
+            None => owned_enc.as_mut().expect("owned encoder"),
+        };
+        for (slot, w, h, offset, padded_bpr) in self.pending_uploads.drain(..) {
+            enc.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset,
+                        bytes_per_row: (h > 1).then_some(padded_bpr),
+                        rows_per_image: (h > 1).then_some(h),
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.atlas,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: slot.x,
+                        y: slot.y,
+                        z: slot.layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        if let Some(e) = owned_enc {
+            queue.submit([e.finish()]);
+        }
+        self.staging_bytes.clear();
+    }
+
+    fn flush_atlas_uploads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.encode_atlas_uploads(device, queue, None);
     }
 
     /// Records the scene for `view` into `encoder`, rendering into `target`
@@ -3185,6 +3365,9 @@ impl MapRenderer {
             view.size.0.saturating_mul(scale).max(1),
             view.size.1.saturating_mul(scale).max(1),
         );
+        // Encode any queued indexed-atlas uploads onto this frame's encoder
+        // before any render pass samples the atlas.
+        self.encode_atlas_uploads(device, queue, Some(encoder));
         // Ensure both logical light-alpha and physical backdrop are sized
         // before any alpha-tag early return.
         self.set_backdrop(device, physical);
@@ -3277,6 +3460,7 @@ impl MapRenderer {
         let emit_item = |base: &crate::scene::Item,
                          j: i32,
                          base_index: usize,
+                         obj_boundary: Option<u32>,
                          items_seen: &mut usize,
                          out_list: &mut Vec<Instance>,
                          rects: &mut Vec<[u32; 4]>,
@@ -3483,9 +3667,23 @@ impl MapRenderer {
                 batches.push(Batch::item(role, idx..n, Some(rect), aabb));
                 return;
             }
+            let allow_merge = match obj_boundary {
+                None => true,
+                Some(min_start) => batches.last().is_some_and(|last| {
+                    let nx0 = last.aabb[0].min(x0);
+                    let ny0 = last.aabb[1].min(y0);
+                    let nx1 = last.aabb[2].max(x1);
+                    let ny1 = last.aabb[3].max(y1);
+                    last.range.start >= min_start
+                        && last.range.end - last.range.start < 64
+                        && (nx1 - nx0) <= 384
+                        && (ny1 - ny0) <= 384
+                }),
+            };
             match batches.last_mut() {
                 Some(last)
-                    if last.copy.is_none()
+                    if allow_merge
+                        && last.copy.is_none()
                         && !last.role.spot()
                         && last.role == role
                         && last.range.end == idx =>
@@ -3528,6 +3726,7 @@ impl MapRenderer {
                         base,
                         j,
                         0,
+                        None,
                         &mut items_seen,
                         &mut work,
                         &mut rects,
@@ -3552,6 +3751,7 @@ impl MapRenderer {
             });
             0
         };
+        let split_at = self.cell_prefix.as_ref().map_or(0, |p| p.instances);
         for n in cell_len..scene.items.len() {
             while let Some((gi, g)) = spot_groups.next_if(|(_, g)| g.at <= n) {
                 push_spots(gi, g, &mut batches);
@@ -3562,6 +3762,7 @@ impl MapRenderer {
                     base,
                     j,
                     prefix_instances,
+                    Some(split_at as u32),
                     &mut items_seen,
                     &mut work,
                     &mut rects,
@@ -3572,6 +3773,47 @@ impl MapRenderer {
         for (gi, g) in spot_groups {
             push_spots(gi, g, &mut batches);
         }
+        let mut scheduled = schedule_passes(batches, &rects, &spots, view);
+        // Pack object-pass instances in scheduled pass order using `self.ordered`
+        // (zero per-frame heap allocation) so hoisted opaque batches in Pass 0
+        // become contiguous ranges and merge into single draw calls.
+        let obj_start_in_work = split_at.saturating_sub(prefix_instances);
+        let mut ordered_obj = std::mem::take(&mut self.ordered);
+        ordered_obj.clear();
+        if obj_start_in_work < work.len() && scheduled.len() > 1 {
+            let obj_len = work.len() - obj_start_in_work;
+            let split_u32 = split_at as u32;
+            let work_base = prefix_instances as u32;
+            let packable = scheduled
+                .iter()
+                .flat_map(|(_, run)| run.iter())
+                .all(|b| b.role.spot() || b.range.end <= split_u32 || b.range.start >= split_u32);
+            debug_assert!(packable, "batch straddles cell/object boundary");
+            if packable {
+                if ordered_obj.capacity() < obj_len {
+                    ordered_obj.reserve(obj_len - ordered_obj.len());
+                }
+                for (_, run) in &mut scheduled {
+                    for b in run.iter_mut() {
+                        if !b.role.spot() && b.range.start >= split_u32 {
+                            let new_start = (split_at + ordered_obj.len()) as u32;
+                            let s = (b.range.start - work_base) as usize;
+                            let e = (b.range.end - work_base) as usize;
+                            ordered_obj.extend_from_slice(&work[s..e]);
+                            b.range = new_start..(split_at + ordered_obj.len()) as u32;
+                        }
+                    }
+                }
+                debug_assert_eq!(ordered_obj.len(), obj_len);
+                if obj_start_in_work == 0 {
+                    std::mem::swap(&mut work, &mut ordered_obj);
+                } else {
+                    work.truncate(obj_start_in_work);
+                    work.extend_from_slice(&ordered_obj);
+                }
+            }
+        }
+        self.ordered = ordered_obj;
         let total = prefix_instances + work.len();
         if total > self.instance_capacity {
             self.instance_capacity = total.next_power_of_two();
@@ -3585,36 +3827,83 @@ impl MapRenderer {
         }
         // design: render (#113): the instances the buffer already holds at their places (the
         // last frame's, up to the first that differs) are not written again
-        let same = if self.list_held {
-            prefix_instances
-                + work
+        let total_drawn = if prefix_instances > 0 {
+            if !self.list_held {
+                let mut combined = std::mem::take(&mut self.obj_list);
+                combined.clear();
+                combined.extend_from_slice(&self.list);
+                combined.extend_from_slice(&work);
+                if !combined.is_empty() {
+                    queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&combined));
+                    self.stats.uploads += 1;
+                    self.stats.upload_bytes += std::mem::size_of_val(&combined[..]) as u64;
+                }
+                self.obj_list = work;
+                self.spare = combined;
+            } else {
+                let same_obj = work
                     .iter()
-                    .zip(&self.list[prefix_instances..])
+                    .zip(&self.obj_list)
                     .take_while(|(a, b)| bytemuck::bytes_of(*a) == bytemuck::bytes_of(*b))
-                    .count()
+                    .count();
+                self.spare = std::mem::replace(&mut self.obj_list, work);
+                if same_obj < self.obj_list.len() {
+                    let at =
+                        ((prefix_instances + same_obj) * std::mem::size_of::<Instance>()) as u64;
+                    queue.write_buffer(
+                        &self.instances,
+                        at,
+                        bytemuck::cast_slice(&self.obj_list[same_obj..]),
+                    );
+                    self.stats.uploads += 1;
+                    self.stats.upload_bytes +=
+                        std::mem::size_of_val(&self.obj_list[same_obj..]) as u64;
+                }
+            }
+            prefix_instances + self.obj_list.len()
         } else {
-            0
+            let split = self.cell_prefix.as_ref().map_or(0, |p| p.instances);
+            let same = if self.list_held {
+                let n1 = self.list.len().min(work.len());
+                let k = work[..n1]
+                    .iter()
+                    .zip(&self.list[..n1])
+                    .take_while(|(a, b)| bytemuck::bytes_of(*a) == bytemuck::bytes_of(*b))
+                    .count();
+                if k == self.list.len() && k < work.len() {
+                    k + work[k..]
+                        .iter()
+                        .zip(&self.obj_list)
+                        .take_while(|(a, b)| bytemuck::bytes_of(*a) == bytemuck::bytes_of(*b))
+                        .count()
+                } else {
+                    k
+                }
+            } else {
+                0
+            };
+            if same < work.len() {
+                let at = (same * std::mem::size_of::<Instance>()) as u64;
+                queue.write_buffer(&self.instances, at, bytemuck::cast_slice(&work[same..]));
+                self.stats.uploads += 1;
+                self.stats.upload_bytes += std::mem::size_of_val(&work[same..]) as u64;
+            }
+            let total_len = work.len();
+            if split > 0 && split <= total_len {
+                self.obj_list.clear();
+                self.obj_list.extend_from_slice(&work[split..]);
+                self.list.clear();
+                self.list.extend_from_slice(&work[..split]);
+                self.spare = work;
+            } else {
+                self.obj_list.clear();
+                self.spare = std::mem::replace(&mut self.list, work);
+            }
+            total_len
         };
-        if prefix_instances > 0 {
-            self.list.truncate(prefix_instances);
-            self.list.extend_from_slice(&work);
-            self.spare = work;
-        } else {
-            self.spare = std::mem::replace(&mut self.list, work);
-        }
-        if same < self.list.len() {
-            let at = (same * std::mem::size_of::<Instance>()) as u64;
-            queue.write_buffer(
-                &self.instances,
-                at,
-                bytemuck::cast_slice(&self.list[same..]),
-            );
-            self.stats.uploads += 1;
-            self.stats.upload_bytes += std::mem::size_of_val(&self.list[same..]) as u64;
-        }
         self.list_held = true;
         self.stats.items += items_seen;
-        self.stats.instances += self.list.len() + spots_drawn;
+        self.stats.instances += total_drawn + spots_drawn;
         let begin = |encoder: &mut wgpu::CommandEncoder, first: bool| {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3655,24 +3944,7 @@ impl MapRenderer {
             pass
         };
         let mut first = true;
-        let drawn_meets = |b: &Batch, c: &[u32; 4]| {
-            if b.role.spot() {
-                spots.meets_batch(b.spot_batch as usize, c, view)
-            } else {
-                let cx1 = c[0] + c[2];
-                let cy1 = c[1] + c[3];
-                if b.aabb[2] <= c[0] || cx1 <= b.aabb[0] || b.aabb[3] <= c[1] || cy1 <= b.aabb[1] {
-                    return false;
-                }
-                if b.range.end - b.range.start == 1 {
-                    return true;
-                }
-                rects[b.range.start as usize..b.range.end as usize]
-                    .iter()
-                    .any(|d| meets(d, c))
-            }
-        };
-        for (mut copies, run) in passes_by(batches, drawn_meets) {
+        for (mut copies, run) in scheduled {
             coalesce_copies(&mut copies);
             for [x, y, cw, ch] in copies {
                 let (px, py, pw, ph) = (x * scale, y * scale, cw * scale, ch * scale);
@@ -3736,7 +4008,7 @@ impl MapRenderer {
                 self.stats.draws += 1;
             }
         }
-        let drawn = self.list.len() + spots_drawn;
+        let drawn = total_drawn + spots_drawn;
         self.spot_layout = Some(spots);
         self.rects = rects;
         drawn
@@ -3818,12 +4090,13 @@ impl Batch {
         range: std::ops::Range<u32>,
         copy: Option<[u32; 4]>,
         spot_batch: u32,
+        aabb: [u32; 4],
     ) -> Self {
         Self {
             role,
             range,
             copy,
-            aabb: [0; 4],
+            aabb,
             spot_batch,
         }
     }
@@ -3908,6 +4181,144 @@ fn passes(batches: Vec<Batch>, rects: &[[u32; 4]]) -> Vec<(Vec<[u32; 4]>, Vec<Ba
     })
 }
 
+/// Exact spatial dependency pass scheduler: places each batch into the
+/// earliest render pass `p` that preserves every pixel-level RAW, WAW, and WAR
+/// dependency against earlier batches. Disjoint opaque and translucent runs
+/// across the viewport coalesce into far fewer passes while producing
+/// bit-for-bit identical colour and depth output.
+fn schedule_passes(
+    batches: Vec<Batch>,
+    rects: &[[u32; 4]],
+    spots: &SpotLayout,
+    view: &View,
+) -> Vec<(Vec<[u32; 4]>, Vec<Batch>)> {
+    #[inline]
+    fn aabb_meets(a: &[u32; 4], b: &[u32; 4]) -> bool {
+        a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+    }
+    #[inline]
+    fn rect_to_aabb(r: &[u32; 4]) -> [u32; 4] {
+        [r[0], r[1], r[0] + r[2], r[1] + r[3]]
+    }
+    // 16 x 8 screen-tile bitmask (128 bits) for O(1) spatial overlap rejection
+    // across viewport regions.
+    let tile_w = (view.size.0.max(16) + 15) >> 4;
+    let tile_h = (view.size.1.max(8) + 7) >> 3;
+    let tile_mask = |a: &[u32; 4]| -> u128 {
+        if a[0] >= a[2] || a[1] >= a[3] {
+            return 0;
+        }
+        let x0 = (a[0] / tile_w).min(15);
+        let x1 = ((a[2] - 1) / tile_w).min(15);
+        let y0 = (a[1] / tile_h).min(7);
+        let y1 = ((a[3] - 1) / tile_h).min(7);
+        let row_bits: u128 = ((1u128 << (x1 - x0 + 1)) - 1) << x0;
+        let mut m = 0u128;
+        for y in y0..=y1 {
+            m |= row_bits << (y * 16);
+        }
+        m
+    };
+    let drawn_meets = |b: &Batch, c: &[u32; 4]| -> bool {
+        if b.role.spot() {
+            spots.meets_batch(b.spot_batch as usize, c, view)
+        } else {
+            let cx1 = c[0] + c[2];
+            let cy1 = c[1] + c[3];
+            if b.aabb[2] <= c[0] || cx1 <= b.aabb[0] || b.aabb[3] <= c[1] || cy1 <= b.aabb[1] {
+                return false;
+            }
+            if b.range.end - b.range.start == 1 {
+                return true;
+            }
+            rects[b.range.start as usize..b.range.end as usize]
+                .iter()
+                .any(|d| meets(d, c))
+        }
+    };
+    let batches_overlap = |d: &Batch, b: &Batch| -> bool {
+        if !aabb_meets(&d.aabb, &b.aabb) {
+            return false;
+        }
+        if !b.role.spot() && b.range.end - b.range.start == 1 {
+            return drawn_meets(d, &rects[b.range.start as usize]);
+        }
+        if !d.role.spot() && d.range.end - d.range.start == 1 {
+            return drawn_meets(b, &rects[d.range.start as usize]);
+        }
+        if !d.role.spot() && !b.role.spot() {
+            let dr = &rects[d.range.start as usize..d.range.end as usize];
+            let br = &rects[b.range.start as usize..b.range.end as usize];
+            if dr.len().saturating_mul(br.len()) > 32 {
+                return true;
+            }
+            return br.iter().any(|r| dr.iter().any(|x| meets(x, r)));
+        }
+        // Conservative fallback when a multi-instance spot batch's AABB overlaps.
+        true
+    };
+
+    let mut out: Vec<(Vec<[u32; 4]>, Vec<Batch>)> = vec![(Vec::new(), Vec::new())];
+    let mut pass_draw_mask: Vec<u128> = vec![0];
+    let mut pass_copy_mask: Vec<u128> = vec![0];
+    let mut pass_entry_masks: Vec<Vec<(u128, u128)>> = vec![Vec::new()];
+    for b in batches {
+        let b_draw_mask = tile_mask(&b.aabb);
+        let b_copy_mask = b.copy.map_or(0u128, |c| tile_mask(&rect_to_aabb(&c)));
+        let b_union_mask = b_draw_mask | b_copy_mask;
+        let mut min_p: usize = usize::from(b.copy.is_some());
+        // Pass 0 never needs scanning:
+        // - it holds no copies (no WAR),
+        // - WAW against Pass 0 requires p >= 0 (already satisfied),
+        // - RAW against Pass 0 requires p >= 1 (already satisfied when copy.is_some()).
+        let mut q = out.len();
+        while q > 1 {
+            q -= 1;
+            let raw_need = q + usize::from(b.copy.is_some());
+            if raw_need <= min_p {
+                break;
+            }
+            if ((pass_draw_mask[q] & b_union_mask) | (pass_copy_mask[q] & b_draw_mask)) == 0 {
+                continue;
+            }
+            for (d, &(d_draw_mask, d_copy_mask)) in out[q].1.iter().zip(&pass_entry_masks[q]) {
+                if let Some(cb) = b.copy
+                    && min_p <= q
+                    && (d_draw_mask & b_copy_mask) != 0
+                    && drawn_meets(d, &cb)
+                {
+                    min_p = q + 1;
+                    break;
+                }
+                if min_p < q {
+                    if (d_draw_mask & b_draw_mask) != 0 && batches_overlap(d, &b) {
+                        min_p = q;
+                    } else if let Some(cd) = d.copy
+                        && (d_copy_mask & b_draw_mask) != 0
+                        && drawn_meets(&b, &cd)
+                    {
+                        min_p = q;
+                    }
+                }
+            }
+        }
+        if min_p == out.len() {
+            out.push((Vec::new(), Vec::new()));
+            pass_draw_mask.push(0);
+            pass_copy_mask.push(0);
+            pass_entry_masks.push(Vec::new());
+        }
+        if let Some(cb) = b.copy {
+            out[min_p].0.push(cb);
+            pass_copy_mask[min_p] |= b_copy_mask;
+        }
+        pass_draw_mask[min_p] |= b_draw_mask;
+        pass_entry_masks[min_p].push((b_draw_mask, b_copy_mask));
+        out[min_p].1.push(b);
+    }
+    out
+}
+
 /// The render passes of a frame's `batches` (`drawn_meets`: whether a
 /// run draws a pixel of a view rectangle), each with the backdrop copies
 /// taken before it begins.
@@ -3919,6 +4330,7 @@ fn passes(batches: Vec<Batch>, rects: &[[u32; 4]]) -> Vec<(Vec<[u32; 4]>, Vec<Ba
 /// run. So runs that do not meet what was drawn since share one pass break
 /// instead of one each (M8 step C4); the first pass, which clears the
 /// target, takes no copy. There is always at least one pass.
+#[cfg(test)]
 fn passes_by(
     batches: Vec<Batch>,
     drawn_meets: impl Fn(&Batch, &[u32; 4]) -> bool,
@@ -3951,6 +4363,7 @@ const SPOT_MARKER: i32 = 6; // design: render (#448)
 
 /// A spot's instance: its world pixel, bias, kind code, offset (a blended
 /// spot's light-alpha pixel, a wave's source pixel) and paint.
+#[inline(always)]
 fn spot_instance(s: &Spot) -> SpotInstance {
     let (kind, colour, weights, (dx, dy)) = match s.kind {
         SpotKind::Opaque { colour } => (SPOT_OPAQUE, u32::from(colour), 0u32, (0, 0)),
@@ -4062,6 +4475,35 @@ struct SpotBatch {
 /// render (#117)): a grid over the group's rectangle, marked by generation
 /// so that a new group needs no clearing, or an ordered map for a group
 /// spread too thinly for one.
+/// Fast non-cryptographic integer hasher for [`PixelMarks`]'s sparse fallback
+/// map (never iterated; lookup/insert only).
+#[derive(Default)]
+struct FastCoordHasher(u64);
+
+impl std::hash::Hasher for FastCoordHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self
+                .0
+                .wrapping_mul(0x517c_c1b7_2722_0a95)
+                .wrapping_add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FastCoordBuildHasher = std::hash::BuildHasherDefault<FastCoordHasher>;
+
 #[derive(Default)]
 struct PixelMarks {
     cells: Vec<(u32, u32)>,
@@ -4069,10 +4511,16 @@ struct PixelMarks {
     generation: u32,
     /// The grid's world corner and width, if the group uses the grid.
     grid: Option<(i32, i32, usize)>,
-    map: std::collections::BTreeMap<(i32, i32), u32>,
+    /// Sparse fallback keyed by packed `((y as u32 as u64) << 32) | (x as u32 as u64)`.
+    map: std::collections::HashMap<u64, u32, FastCoordBuildHasher>,
 }
 
 impl PixelMarks {
+    #[inline]
+    fn pack(x: i32, y: i32) -> u64 {
+        (u64::from(y as u32) << 32) | u64::from(x as u32)
+    }
+
     /// The most grid cells a group of `n` spots uses (design: render
     /// (#117)): a thick beam's rectangle; a group spread wider uses the map.
     fn grid_limit(n: usize) -> usize {
@@ -4104,23 +4552,25 @@ impl PixelMarks {
     }
 
     /// What was last marked at pixel (x, y) in this group, if anything.
+    #[inline]
     fn get(&self, x: i32, y: i32) -> Option<u32> {
         match self.grid {
             Some((x0, y0, w)) => {
                 let c = self.cells[(y - y0) as usize * w + (x - x0) as usize];
                 (c.0 == self.generation).then_some(c.1)
             }
-            None => self.map.get(&(y, x)).copied(),
+            None => self.map.get(&Self::pack(x, y)).copied(),
         }
     }
 
+    #[inline]
     fn set(&mut self, x: i32, y: i32, v: u32) {
         match self.grid {
             Some((x0, y0, w)) => {
                 self.cells[(y - y0) as usize * w + (x - x0) as usize] = (self.generation, v);
             }
             None => {
-                self.map.insert((y, x), v);
+                self.map.insert(Self::pack(x, y), v);
             }
         }
     }
@@ -4278,13 +4728,13 @@ impl SpotLayout {
             }
             let first = self.batches.len();
             let start = self.instances.len();
-            self.marks.begin(cover, g.spots.len());
             if g.spots
                 .iter()
                 .any(|s| matches!(s.kind, SpotKind::Wave { .. }))
             {
-                self.split(&g.spots);
+                self.split(cover, &g.spots);
             } else {
+                self.marks.begin(cover, g.spots.len());
                 self.layered(&g.spots);
             }
             if self.soft {
@@ -4315,24 +4765,46 @@ impl SpotLayout {
     /// overlapping spots apply in order as on the CPU
     /// ([`crate::spots::apply`]); a run reads the target at its pixels and
     /// their offsets (S-0607 claim 25).
-    fn split(&mut self, spots: &[Spot]) {
+    fn split(&mut self, group_cover: [i32; 4], spots: &[Spot]) {
+        // Fast path: magnetic waves generated in row-major order have strictly
+        // increasing `(y, x)`, so every pixel is unique and `PixelMarks` is
+        // unnecessary. Fall back to `PixelMarks` lazily if order ever breaks.
         let mut start = self.instances.len();
         let mut first = 0;
         let mut cover: Option<[i32; 4]> = None;
         let mut reads: Option<[i32; 4]> = None;
         let mut wave = false;
+        // The open corners are read from the marks.
+        let mut marks_active = self.soft;
+        if marks_active {
+            self.marks.begin(group_cover, spots.len());
+        }
+        let mut prev = (i32::MIN, i32::MIN);
         for (k, s) in spots.iter().enumerate() {
-            if self
-                .marks
-                .get(s.x, s.y)
-                .is_some_and(|j| j as usize >= first)
-            {
-                self.close_split(start, cover.take(), reads.take(), wave);
-                start = self.instances.len();
-                first = k;
-                wave = false;
+            if !marks_active {
+                if s.y < prev.0 || (s.y == prev.0 && s.x <= prev.1) {
+                    marks_active = true;
+                    self.marks.begin(group_cover, spots.len());
+                    for (j, earlier) in spots[..k].iter().enumerate() {
+                        self.marks.set(earlier.x, earlier.y, j as u32);
+                    }
+                } else {
+                    prev = (s.y, s.x);
+                }
             }
-            self.marks.set(s.x, s.y, k as u32);
+            if marks_active {
+                if self
+                    .marks
+                    .get(s.x, s.y)
+                    .is_some_and(|j| j as usize >= first)
+                {
+                    self.close_split(start, cover.take(), reads.take(), wave);
+                    start = self.instances.len();
+                    first = k;
+                    wave = false;
+                }
+                self.marks.set(s.x, s.y, k as u32);
+            }
             let inst = spot_instance(s);
             let (dx, dy) = inst.offset();
             widen(&mut cover, s.x, s.y);
@@ -4475,7 +4947,13 @@ impl SpotLayout {
                 } else {
                     Role::Spot
                 };
-                batches.push(Batch::spot(role, b.range.clone(), copy, bi as u32));
+                let aabb = [
+                    (b.cover[0].max(v[0]) - v[0]) as u32,
+                    (b.cover[1].max(v[1]) - v[1]) as u32,
+                    (b.cover[2].min(v[2]) - v[0]) as u32,
+                    (b.cover[3].min(v[3]) - v[1]) as u32,
+                ];
+                batches.push(Batch::spot(role, b.range.clone(), copy, bi as u32, aabb));
                 drawn += b.range.len();
             }
         }
@@ -5184,7 +5662,7 @@ mod tests {
             Batch::item(Role::Tile, 0..1, None, aabb(rects[0])),
             Batch::item(Role::BlendWriter, 1..2, Some(rects[1]), aabb(rects[1])),
             Batch::item(Role::BlendIgnore, 2..3, Some(rects[2]), aabb(rects[2])),
-            Batch::spot(Role::Spot, 3..4, Some(rects[3]), 0),
+            Batch::spot(Role::Spot, 3..4, Some(rects[3]), 0, aabb(rects[3])),
         ];
         let p = passes(batches, &rects);
         assert_eq!(
@@ -5202,7 +5680,13 @@ mod tests {
         // A frame that starts with a blending run, and one with no runs.
         let rects = [r(0, 0, 1, 1)];
         let p = passes(
-            vec![Batch::spot(Role::Spot, 0..1, Some(rects[0]), 0)],
+            vec![Batch::spot(
+                Role::Spot,
+                0..1,
+                Some(rects[0]),
+                0,
+                aabb(rects[0]),
+            )],
             &rects,
         );
         assert_eq!(p.len(), 2);
@@ -5748,5 +6232,53 @@ mod tests {
             (SPOT_BLENDED, (127, -128), [0x030201, 5 | (6 << 16)])
         );
         assert!(blended.reads());
+    }
+
+    #[test]
+    fn schedule_passes_coalesces_disjoint_runs_and_preserves_hazards() {
+        let view = View {
+            origin: (0, 0),
+            size: (640, 480),
+            reference: crate::compose::DEPTH_REFERENCE,
+        };
+        let spots = SpotLayout::default();
+        // Two disjoint regions: left [10..60, 10..60] and right [400..450, 300..350].
+        // Interleave opaque -> translucent -> opaque -> translucent across the two regions.
+        // The naive linear `passes` splits into 3 passes; `schedule_passes` packs all
+        // disjoint opaques into Pass 0 and both disjoint translucents into Pass 1.
+        let rects = [
+            [10, 10, 50, 50],   // 0: opaque left
+            [10, 10, 50, 50],   // 1: translucent left (RAW on 0)
+            [400, 300, 50, 50], // 2: opaque right (disjoint from 0 & 1)
+            [400, 300, 50, 50], // 3: translucent right (RAW on 2)
+            [10, 10, 50, 50],   // 4: translucent left again (RAW on 1 -> must be Pass 2)
+        ];
+        let aabb = |r: [u32; 4]| [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+        let batches = vec![
+            Batch::item(Role::Writer, 0..1, None, aabb(rects[0])),
+            Batch::item(Role::BlendReader, 1..2, Some(rects[1]), aabb(rects[1])),
+            Batch::item(Role::Writer, 2..3, None, aabb(rects[2])),
+            Batch::item(Role::BlendReader, 3..4, Some(rects[3]), aabb(rects[3])),
+            Batch::item(Role::BlendReader, 4..5, Some(rects[4]), aabb(rects[4])),
+        ];
+        let sched = schedule_passes(batches, &rects, &spots, &view);
+        assert_eq!(sched.len(), 3, "expected 3 passes, got {}", sched.len());
+        let pass_of = |idx: u32| -> usize {
+            sched
+                .iter()
+                .position(|(_, run)| run.iter().any(|b| b.range.start == idx))
+                .expect("batch scheduled")
+        };
+        // Both disjoint opaques hoist into Pass 0.
+        assert_eq!(pass_of(0), 0);
+        assert_eq!(pass_of(2), 0);
+        // Both disjoint first-layer translucents share Pass 1.
+        assert_eq!(pass_of(1), 1);
+        assert_eq!(pass_of(3), 1);
+        // Second overlapping translucent on the left strictly follows Pass 1.
+        assert_eq!(pass_of(4), 2);
+        assert_eq!(sched[0].0.len(), 0);
+        assert_eq!(sched[1].0.len(), 2);
+        assert_eq!(sched[2].0.len(), 1);
     }
 }

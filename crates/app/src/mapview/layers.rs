@@ -124,7 +124,7 @@ fn set_c_phase(w: &World, id: ObjectId) -> Option<RocketPhase> {
 #[derive(Clone, Debug, Default)]
 pub struct Layers {
     /// Each mobile object's layer and moment state.
-    tracks: BTreeMap<ObjectId, Track>,
+    tracks: super::FastHashMap<ObjectId, Track>,
     /// The underground, surface, air and top lists, in entering order.
     lists: BTreeMap<Layer, Vec<super::live::Entrant>>,
 }
@@ -273,22 +273,21 @@ impl Layers {
         }
         // Objects in their turn order; objects kept that are not in play
         // (none in practice) after them, by ID.
-        let mut ids: Vec<ObjectId> = w
-            .update
-            .order
-            .iter()
-            .copied()
-            .filter(|&id| kept(id))
-            .collect();
-        // design: render (#146) (a set for the membership test, not a scan of `ids`)
-        let in_order: std::collections::BTreeSet<ObjectId> = ids.iter().copied().collect();
-        let mut rest: Vec<ObjectId> = w
-            .objects
-            .values()
-            .filter(|o| kept(o.id) && !in_order.contains(&o.id))
-            .map(|o| o.id)
-            .collect();
-        ids.append(&mut rest);
+        let mut ids: Vec<ObjectId> = Vec::with_capacity(w.update.order.len());
+        // design: render (#146) (a set for the membership test, not a scan of `ids`; never iterated)
+        let mut in_order: super::FastHashSet<ObjectId> =
+            super::FastHashSet::with_capacity_and_hasher(w.update.order.len(), Default::default());
+        for &id in &w.update.order {
+            if kept(id) {
+                ids.push(id);
+                in_order.insert(id);
+            }
+        }
+        for o in w.objects.non_terrain_values() {
+            if kept(o.id) && !in_order.contains(&o.id) {
+                ids.push(o.id);
+            }
+        }
         let mut placed = Vec::new();
         for &id in &ids {
             if self.tracks.contains_key(&id) {

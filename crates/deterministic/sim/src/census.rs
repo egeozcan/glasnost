@@ -29,16 +29,29 @@ use crate::world::{Object, World};
 /// Whether any object holds a reference of each kind (see the module).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Census {
-    aircraft: bool,
-    heading_pad: bool,
-    spawners: bool,
-    bombs: bool,
-    chargers: bool,
-    dropped: bool,
-    aside: bool,
-    attack_move: bool,
-    eaten: bool,
+    bits: u16,
 }
+
+// nocite: bitmask constants for the 9 Held variants
+const BIT_AIRCRAFT: u16 = 1 << 0;
+// nocite: bitmask constants for the 9 Held variants
+const BIT_HEADING_PAD: u16 = 1 << 1;
+// nocite: bitmask constants for the 9 Held variants
+const BIT_SPAWNER: u16 = 1 << 2;
+// nocite: bitmask constants for the 9 Held variants
+const BIT_BOMB: u16 = 1 << 3;
+// nocite: bitmask constants for the 9 Held variants
+const BIT_CHARGERS: u16 = 1 << 4;
+// nocite: bitmask constants for the 9 Held variants
+const BIT_DROPPED: u16 = 1 << 5;
+// nocite: bitmask constants for the 9 Held variants
+const BIT_ASIDE: u16 = 1 << 6;
+// nocite: bitmask constants for the 9 Held variants
+const BIT_ATTACK_MOVE: u16 = 1 << 7;
+// nocite: bitmask constants for the 9 Held variants
+const BIT_EATEN: u16 = 1 << 8;
+// nocite: union of all 9 Held bits for early-out in Census::add
+const ALL_BITS: u16 = (1 << 9) - 1;
 
 /// The kinds of reference the census notes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,30 +99,61 @@ fn holds(o: &Object, h: Held) -> bool {
 
 impl Census {
     /// Notes object `o`.
+    #[inline]
     pub(crate) fn add(&mut self, o: &Object) {
-        self.aircraft |= holds(o, Held::Aircraft);
-        self.heading_pad |= holds(o, Held::HeadingPad);
-        self.spawners |= holds(o, Held::Spawner);
-        self.bombs |= holds(o, Held::Bomb);
-        self.chargers |= holds(o, Held::Chargers);
-        self.dropped |= holds(o, Held::Dropped);
-        self.aside |= holds(o, Held::Aside);
-        self.attack_move |= holds(o, Held::AttackMove);
-        self.eaten |= holds(o, Held::Eaten);
+        if self.bits == ALL_BITS {
+            return;
+        }
+        let mut b = self.bits;
+        if o.kind == Kind::Aircraft {
+            b |= BIT_AIRCRAFT;
+        }
+        if let Some(a) = o.air.as_ref()
+            && a.heading_pad.is_some()
+        {
+            b |= BIT_HEADING_PAD;
+        }
+        if o.spawn.is_some() {
+            b |= BIT_SPAWNER;
+        }
+        if o.combat.bomb.is_some() {
+            b |= BIT_BOMB;
+        }
+        if !o.combat.chargers.is_empty() {
+            b |= BIT_CHARGERS;
+        }
+        if o.lift.dropper.is_some() {
+            b |= BIT_DROPPED;
+        }
+        if o.beh.aside.is_some() {
+            b |= BIT_ASIDE;
+        }
+        if o.attack_move.is_some() {
+            b |= BIT_ATTACK_MOVE;
+        }
+        if o.beh.current == Some(Behaviour::Eaten)
+            || o.beh.queued == Some(Behaviour::Eaten)
+            || o.beh.suspended == Some(Behaviour::Eaten)
+        {
+            b |= BIT_EATEN;
+        }
+        self.bits = b;
     }
 
+    #[inline]
     fn has(self, h: Held) -> bool {
-        match h {
-            Held::Aircraft => self.aircraft,
-            Held::HeadingPad => self.heading_pad,
-            Held::Spawner => self.spawners,
-            Held::Bomb => self.bombs,
-            Held::Chargers => self.chargers,
-            Held::Dropped => self.dropped,
-            Held::Aside => self.aside,
-            Held::AttackMove => self.attack_move,
-            Held::Eaten => self.eaten,
-        }
+        let bit = match h {
+            Held::Aircraft => BIT_AIRCRAFT,
+            Held::HeadingPad => BIT_HEADING_PAD,
+            Held::Spawner => BIT_SPAWNER,
+            Held::Bomb => BIT_BOMB,
+            Held::Chargers => BIT_CHARGERS,
+            Held::Dropped => BIT_DROPPED,
+            Held::Aside => BIT_ASIDE,
+            Held::AttackMove => BIT_ATTACK_MOVE,
+            Held::Eaten => BIT_EATEN,
+        };
+        (self.bits & bit) != 0
     }
 }
 

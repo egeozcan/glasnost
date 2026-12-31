@@ -15,6 +15,7 @@ use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::rules::Kind;
 use crate::world::{Object, ObjectId};
 
 /// Sentinel slot index in `index_of` marking an absent object ID.
@@ -69,6 +70,8 @@ pub struct ObjectStore {
     slots: Vec<Option<Object>>,
     /// Bitset over `slots`: bit `i` is set iff `slots[i].is_some()`.
     live_bits: Vec<u64>,
+    /// Bitset over `slots`: bit `i` is set iff `slots[i]` holds a non-terrain object.
+    non_terrain_bits: Vec<u64>,
     /// Number of live objects in `slots`.
     dense_len: usize,
     /// Overflow IDs and older keys with no available dense slot. A temporary
@@ -90,6 +93,7 @@ impl ObjectStore {
             keys: Vec::with_capacity(cap),
             slots: Vec::with_capacity(cap),
             live_bits: Vec::with_capacity(words),
+            non_terrain_bits: Vec::with_capacity(words),
             dense_len: 0,
             overflow: BTreeMap::new(),
         }
@@ -102,6 +106,10 @@ impl ObjectStore {
         let words = target.div_ceil(u64::BITS as usize);
         if words > self.live_bits.capacity() {
             self.live_bits.reserve(words - self.live_bits.len());
+        }
+        if words > self.non_terrain_bits.capacity() {
+            self.non_terrain_bits
+                .reserve(words - self.non_terrain_bits.len());
         }
     }
 
@@ -175,7 +183,13 @@ impl ObjectStore {
             match slot {
                 ABSENT => {}
                 STAGED => return self.overflow.insert(id, value),
-                _ => return self.slots[slot as usize].replace(value),
+                _ => {
+                    let s = slot as usize;
+                    let nt = value.kind != Kind::Terrain;
+                    let old = self.slots[s].replace(value);
+                    self.set_non_terrain_bit(s, nt);
+                    return old;
+                }
             }
         }
         // The usual case: IDs are allocated in increasing order.
@@ -194,9 +208,11 @@ impl ObjectStore {
             }
         };
         debug_assert!(self.slots[slot].is_none());
+        let nt = value.kind != Kind::Terrain;
         self.keys[slot] = id;
         self.slots[slot] = Some(value);
         self.set_live_bit(slot);
+        self.set_non_terrain_bit(slot, nt);
         self.index_of[idx] = slot as u32;
         self.dense_len += 1;
         None
@@ -218,6 +234,7 @@ impl ObjectStore {
         }
         let slot = slot as usize;
         self.live_bits[slot >> WORD_SHIFT] &= !(1u64 << (slot & WORD_MASK));
+        self.non_terrain_bits[slot >> WORD_SHIFT] &= !(1u64 << (slot & WORD_MASK));
         let val = self.slots[slot].take();
         self.dense_len -= 1;
         self.maybe_compact();
@@ -230,6 +247,7 @@ impl ObjectStore {
         self.keys.clear();
         self.slots.clear();
         self.live_bits.clear();
+        self.non_terrain_bits.clear();
         self.dense_len = 0;
         self.overflow.clear();
     }
@@ -252,6 +270,7 @@ impl ObjectStore {
                 if !keep {
                     self.slots[slot] = None;
                     self.live_bits[word_idx] &= !(1u64 << tz);
+                    self.non_terrain_bits[word_idx] &= !(1u64 << tz);
                     self.index_of[key.0 as usize] = ABSENT;
                     self.dense_len -= 1;
                 }
@@ -300,6 +319,31 @@ impl ObjectStore {
     pub fn values_mut(&mut self) -> ValuesMut<'_> {
         ValuesMut {
             inner: self.iter_mut(),
+        }
+    }
+
+    /// Iterates live non-terrain `&Object` values in ascending [`ObjectId`]
+    /// order, skipping `Kind::Terrain` slots in O(1) via `non_terrain_bits`.
+    pub fn non_terrain_values(&self) -> NonTerrainValues<'_> {
+        NonTerrainValues {
+            keys: &self.keys,
+            slots: &self.slots,
+            bits: BitIter::new(&self.non_terrain_bits, 0, self.slots.len()),
+            interleaved: self.has_staged(),
+            overflow: self.overflow.iter(),
+        }
+    }
+
+    /// Iterates live non-terrain `&mut Object` values in ascending [`ObjectId`]
+    /// order, skipping `Kind::Terrain` slots in O(1) via `non_terrain_bits`.
+    pub fn non_terrain_values_mut(&mut self) -> NonTerrainValuesMut<'_> {
+        self.merge_staged();
+        let end = self.slots.len();
+        NonTerrainValuesMut {
+            slots: &mut self.slots,
+            base: 0,
+            bits: BitIter::new(&self.non_terrain_bits, 0, end),
+            overflow: self.overflow.values_mut(),
         }
     }
 
@@ -358,6 +402,31 @@ impl ObjectStore {
     }
 
     #[inline]
+    fn set_non_terrain_bit(&mut self, slot: usize, non_terrain: bool) {
+        let word = slot >> WORD_SHIFT;
+        if word >= self.non_terrain_bits.len() {
+            self.non_terrain_bits.resize(word + 1, 0);
+        }
+        let mask = 1u64 << (slot & WORD_MASK);
+        if non_terrain {
+            self.non_terrain_bits[word] |= mask;
+        } else {
+            self.non_terrain_bits[word] &= !mask;
+        }
+    }
+
+    fn rebuild_non_terrain_bits(&mut self) {
+        let words = self.slots.len().div_ceil(u64::BITS as usize);
+        self.non_terrain_bits.clear();
+        self.non_terrain_bits.resize(words, 0);
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.as_ref().is_some_and(|o| o.kind != Kind::Terrain) {
+                self.non_terrain_bits[i >> WORD_SHIFT] |= 1u64 << (i & WORD_MASK);
+            }
+        }
+    }
+
+    #[inline]
     fn maybe_compact(&mut self) {
         if self.slots.len() >= COMPACT_MIN_SLOTS
             && self.dense_len * COMPACT_RATIO < self.slots.len()
@@ -388,6 +457,7 @@ impl ObjectStore {
         self.keys.truncate(write);
         self.slots.truncate(write);
         self.fill_live_bits(write);
+        self.rebuild_non_terrain_bits();
     }
 
     fn fill_live_bits(&mut self, count: usize) {
@@ -409,9 +479,11 @@ impl ObjectStore {
             self.index_of.resize(idx + 1, ABSENT);
         }
         let slot = self.slots.len();
+        let nt = value.kind != Kind::Terrain;
         self.keys.push(id);
         self.slots.push(Some(value));
         self.set_live_bit(slot);
+        self.set_non_terrain_bit(slot, nt);
         self.index_of[idx] = slot as u32;
         self.dense_len += 1;
     }
@@ -454,6 +526,7 @@ impl ObjectStore {
         }
         debug_assert_eq!(write, read);
         self.fill_live_bits(self.dense_len);
+        self.rebuild_non_terrain_bits();
     }
 
     /// Ordered sources append directly. Unsorted entries use the same
@@ -938,6 +1011,78 @@ impl DoubleEndedIterator for Range<'_> {
 }
 
 impl FusedIterator for Range<'_> {}
+
+/// Iterator over non-terrain `&Object` values of an [`ObjectStore`] in
+/// ascending [`ObjectId`] order.
+#[derive(Clone)]
+pub struct NonTerrainValues<'a> {
+    keys: &'a [ObjectId],
+    slots: &'a [Option<Object>],
+    bits: BitIter<'a>,
+    interleaved: bool,
+    overflow: std::collections::btree_map::Iter<'a, ObjectId, Object>,
+}
+
+impl<'a> Iterator for NonTerrainValues<'a> {
+    type Item = &'a Object;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.interleaved
+                && let Some((id, _)) = self.overflow.clone().next()
+                && self
+                    .bits
+                    .peek_front()
+                    .is_none_or(|idx| *id < self.keys[idx])
+            {
+                let (_, v) = self.overflow.next()?;
+                if v.kind != Kind::Terrain {
+                    return Some(v);
+                }
+                continue;
+            }
+            if let Some(idx) = self.bits.next_front() {
+                return self.slots[idx].as_ref();
+            }
+            let (_, v) = self.overflow.next()?;
+            if v.kind != Kind::Terrain {
+                return Some(v);
+            }
+        }
+    }
+}
+
+impl FusedIterator for NonTerrainValues<'_> {}
+
+/// Mutable iterator over non-terrain `&mut Object` values of an [`ObjectStore`]
+/// in ascending [`ObjectId`] order.
+pub struct NonTerrainValuesMut<'a> {
+    slots: &'a mut [Option<Object>],
+    base: usize,
+    bits: BitIter<'a>,
+    overflow: std::collections::btree_map::ValuesMut<'a, ObjectId, Object>,
+}
+
+impl<'a> Iterator for NonTerrainValuesMut<'a> {
+    type Item = &'a mut Object;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(idx) = self.bits.next_front() {
+            let rel = idx - self.base;
+            let rest = std::mem::take(&mut self.slots);
+            let (_, tail) = rest.split_at_mut(rel);
+            let (slot, after) = tail.split_first_mut()?;
+            self.slots = after;
+            self.base = idx + 1;
+            return slot.as_mut();
+        }
+        self.overflow.by_ref().find(|v| v.kind != Kind::Terrain)
+    }
+}
+
+impl FusedIterator for NonTerrainValuesMut<'_> {}
 
 /// Owning iterator over `(ObjectId, Object)` entries of an [`ObjectStore`] in
 /// ascending [`ObjectId`] order.
@@ -1859,5 +2004,79 @@ mod tests {
             postcard::to_allocvec(&collected_store).unwrap(),
             postcard::to_allocvec(&collected_map).unwrap()
         );
+    }
+
+    #[test]
+    fn non_terrain_values_matches_filtered_values_across_states() {
+        let mut store = ObjectStore::new();
+        let make = |n: u32, kind: Kind| {
+            let mut o = sample_object(ObjectId(n));
+            o.kind = kind;
+            o
+        };
+        // Dense monotonic insertions mixing terrain and non-terrain across multiple 64-bit words.
+        // nocite: synthetic test IDs covering >2 bitset words
+        for i in 0..160u32 {
+            let kind = if i % 3 == 0 {
+                Kind::Terrain
+            } else {
+                Kind::Vehicle
+            };
+            store.insert(ObjectId(i), make(i, kind));
+        }
+        // Out-of-order staged dense insertion + overflow entries.
+        store.insert(
+            ObjectId(DENSE_LIMIT + 1),
+            make(DENSE_LIMIT + 1, Kind::Terrain),
+        );
+        store.insert(
+            ObjectId(DENSE_LIMIT + 2),
+            make(DENSE_LIMIT + 2, Kind::Infantry),
+        );
+        store.insert(ObjectId(5), make(5, Kind::Terrain)); // overwrite Vehicle -> Terrain
+        store.insert(ObjectId(6), make(6, Kind::Building)); // overwrite Terrain -> Building
+        // Remove many entries to trigger compaction and test both before and after.
+        for i in (0..120u32).step_by(2) {
+            store.remove(&ObjectId(i));
+        }
+        // Stage an out-of-order dense ID below max key.
+        store.insert(ObjectId(4), make(4, Kind::Aircraft));
+        store.insert(ObjectId(8), make(8, Kind::Terrain));
+
+        let check_parity = |s: &ObjectStore| {
+            let want: Vec<ObjectId> = s
+                .values()
+                .filter(|o| o.kind != Kind::Terrain)
+                .map(|o| o.id)
+                .collect();
+            let got: Vec<ObjectId> = s.non_terrain_values().map(|o| o.id).collect();
+            assert_eq!(got, want, "non_terrain_values mismatch");
+        };
+        check_parity(&store);
+
+        // Mutate through non_terrain_values_mut and verify exact ID set and health update.
+        let mut mut_ids = Vec::new();
+        for o in store.non_terrain_values_mut() {
+            o.health = 777;
+            mut_ids.push(o.id);
+        }
+        let want_ids: Vec<ObjectId> = store
+            .values()
+            .filter(|o| o.kind != Kind::Terrain)
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(mut_ids, want_ids);
+        for o in store.values() {
+            if o.kind == Kind::Terrain {
+                assert_ne!(o.health, 777);
+            } else {
+                assert_eq!(o.health, 777);
+            }
+        }
+
+        // Round-trip through serde (deserialized store rebuilds non_terrain_bits).
+        let bytes = postcard::to_allocvec(&store).unwrap();
+        let loaded: ObjectStore = postcard::from_bytes(&bytes).unwrap();
+        check_parity(&loaded);
     }
 }
