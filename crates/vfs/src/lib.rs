@@ -39,6 +39,11 @@ pub use game::{GameOptions, GameQuirks, Resolved, SearchRank, StartupReport};
 pub use names::Names;
 pub use source::{ByteSource, MemSource, ReadFuture};
 
+/// File name of the optional top-level archive of high-resolution art. It
+/// holds pictures alone: it is mounted for the drawing to read, and takes no
+/// part in the search order or in looking through archives by content.
+pub const HD_ARCHIVE: &str = "glasnost-hd.mix";
+
 /// Index of a picked file in a [`Vfs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SourceId(pub u32);
@@ -77,6 +82,11 @@ pub struct Archive {
 }
 
 impl Archive {
+    /// Whether this is the top-level [`HD_ARCHIVE`].
+    pub fn is_hd(&self) -> bool {
+        self.parent.is_none() && self.name.eq_ignore_ascii_case(HD_ARCHIVE)
+    }
+
     /// Whether the header was encrypted.
     pub fn encrypted(&self) -> bool {
         matches!(
@@ -845,7 +855,7 @@ impl Vfs {
             },
             index,
         });
-        let nested = if self.options.scan_nested && !name.eq_ignore_ascii_case("glasnost-hd.mix") {
+        let nested = if self.options.scan_nested && !name.eq_ignore_ascii_case(HD_ARCHIVE) {
             self.scan_nested(id).await
         } else {
             NestedReport::default()
