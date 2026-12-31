@@ -246,13 +246,26 @@ pub fn upscale_2x_indexed(
             //   a b c
             //   d e f
             //   g h i
-            let a = sample(sx - 1, sy - 1);
             let b = sample(sx, sy - 1);
-            let c = sample(sx + 1, sy - 1);
             let d = sample(sx - 1, sy);
             let f = sample(sx + 1, sy);
-            let g = sample(sx - 1, sy + 1);
             let h = sample(sx, sy + 1);
+
+            let dx = (sx * 2) as usize;
+            let dy = (sy * 2) as usize;
+            let stride = dw as usize;
+            // `pick_corner` keeps `e` beside a neighbour equal to it, so a
+            // pixel inside a line or a flat area, as most of a sprite is,
+            // needs no more work.
+            if b == e_opt && h == e_opt || d == e_opt && f == e_opt {
+                out[dy * stride + dx..][..2].fill(e);
+                out[(dy + 1) * stride + dx..][..2].fill(e);
+                continue;
+            }
+
+            let a = sample(sx - 1, sy - 1);
+            let c = sample(sx + 1, sy - 1);
+            let g = sample(sx - 1, sy + 1);
             let i = sample(sx + 1, sy + 1);
 
             let tl = pick_corner(e, b, d, h, f, a, c, g, i);
@@ -260,9 +273,6 @@ pub fn upscale_2x_indexed(
             let bl = pick_corner(e, h, d, b, f, g, i, a, c);
             let br = pick_corner(e, h, f, b, d, i, g, c, a);
 
-            let dx = (sx * 2) as usize;
-            let dy = (sy * 2) as usize;
-            let stride = dw as usize;
             out[dy * stride + dx] = tl;
             out[dy * stride + dx + 1] = tr;
             out[(dy + 1) * stride + dx] = bl;
