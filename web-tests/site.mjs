@@ -163,6 +163,14 @@ const checkDisclosuresAndClean = async (page, label, { requireImages = true, fre
   check((!requireImages || imgs.length > 0) && broken.length === 0, `${label}: all ${imgs.length} images loaded (${broken.map((b) => b.src).join(", ")})`);
 };
 
+// The page's own address. page.url() is a copy that can lag behind an
+// address the page has just changed.
+const addressOf = (page) => page.evaluate(() => location.href);
+
+// The battlefields page takes no input until it has its catalogue, which can
+// be later than a quiet network.
+const mapsListed = (page) => page.waitForFunction(() => document.querySelectorAll("#maps-grid .map-card").length > 0);
+
 try {
   fs.mkdirSync(outDir, { recursive: true });
   const page = await browser.newPage({ viewport: size });
@@ -204,7 +212,7 @@ try {
 
   // Dossier-only sharing regression test (Round 3 P1.1): #kiln -> Choir tab -> reload -> restores Choir at #dossiers
   await page.locator("#dossier-tabs [data-side='VC']").click();
-  const dossierOnlyUrl = page.url();
+  const dossierOnlyUrl = await addressOf(page);
   await page.goto(rootUrl, { waitUntil: "networkidle" });
   await page.goto(dossierOnlyUrl, { waitUntil: "networkidle" });
   await page.waitForFunction(() => document.querySelector("#dossier-panel h3")?.textContent === "Verdant Choir");
@@ -225,7 +233,7 @@ try {
   // Round-trip filtered URL test: Choir -> Filter Arsenal -> Vehicles -> reload
   await page.locator("[data-filter-this-side='VC']").click();
   await page.locator("#cat-filters [data-cat='vehicle']").click();
-  const filteredUrl = page.url();
+  const filteredUrl = await addressOf(page);
   const countBeforeReload = await page.locator("#roster-grid .roster-card").count();
   await page.goto(filteredUrl, { waitUntil: "networkidle" });
   await page.waitForFunction(() => document.querySelectorAll("#roster-grid .roster-card").length === 6);
@@ -360,6 +368,7 @@ try {
   // Fresh 320px visit directly to battlefields/#soundtrack lands accurately
   await page.setViewportSize({ width: 320, height: 844 });
   await page.goto(`${rootUrl}battlefields/#soundtrack`, { waitUntil: "networkidle" });
+  await mapsListed(page);
   await page.waitForTimeout(200);
   const st320Top = await page.evaluate(() => document.getElementById("soundtrack")?.getBoundingClientRect().top ?? 9999);
   check(st320Top >= -40 && st320Top < 220, `battlefields: 320px fresh #soundtrack lands directly on soundtrack (top=${Math.round(st320Top)})`);
@@ -367,9 +376,10 @@ try {
 
   // Stale #soundtrack hash does NOT poison filtered map URLs
   await page.fill("#map-search", "weir");
-  const mapFilteredUrl = page.url();
+  const mapFilteredUrl = await addressOf(page);
   await page.goto(rootUrl, { waitUntil: "networkidle" });
   await page.goto(mapFilteredUrl, { waitUntil: "networkidle" });
+  await mapsListed(page);
   await page.waitForTimeout(150);
   const mapReloadTop = await page.evaluate(() => document.getElementById("atlas")?.getBoundingClientRect().top ?? 9999);
   check(
