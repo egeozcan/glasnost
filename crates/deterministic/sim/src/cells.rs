@@ -206,11 +206,19 @@ pub struct Cells {
 /// Dense cell indices whose [`Cells::lists`] changed since the last sync of
 /// the derived corridor-exemption cache. Never saved or hashed; ignored by
 /// state equality (`PartialEq` always true).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct DirtyCells {
     pub(crate) cells: Vec<u32>,
     pub(crate) marks: Vec<u8>,
     pub(crate) reset: bool,
+}
+
+/// A copy asks for a rebuild: the cache that syncs with it next may have
+/// followed other cells.
+impl Clone for DirtyCells {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl PartialEq for DirtyCells {

@@ -864,9 +864,9 @@ impl ExemptCache {
         let mut fl = info.flags & !(FLAG_DECK | FLAG_DECK_ENTRY);
         if w.cells.deck[i] {
             fl |= FLAG_DECK;
-        }
-        if w.cells.deck_entry[i] {
-            fl |= FLAG_DECK_ENTRY;
+            if w.cells.deck_entry[i] {
+                fl |= FLAG_DECK_ENTRY;
+            }
         }
         info.flags = fl;
         let mut q = info.quick & !(QUICK_LIST | QUICK_OCC | QUICK_DECK);
@@ -956,6 +956,8 @@ impl ExemptCache {
             self.len = n;
             self.threat_gen = u64::MAX;
             self.grid_cursor = 0;
+            // (the sectors kept in `cell_info` go with it below)
+            self.regions_rev = u64::MAX;
             self.wall_mask = [0; 4]; // nocite: 256-bit bitset for u8 overlay indices
             self.special_ov_mask = [0; 4]; // nocite: 256-bit bitset for u8 overlay indices
             self.has_wall_types = false;
@@ -1057,9 +1059,9 @@ impl ExemptCache {
                     }
                     if w.cells.deck[i] {
                         fl |= FLAG_DECK;
-                    }
-                    if w.cells.deck_entry[i] {
-                        fl |= FLAG_DECK_ENTRY;
+                        if w.cells.deck_entry[i] {
+                            fl |= FLAG_DECK_ENTRY;
+                        }
                     }
                     let quick = self.compute_quick_cell(w, cell, i);
                     let exempt = self.cell_info[i].flags & FLAG_EXEMPT;
@@ -4890,5 +4892,36 @@ mod tests {
         assert_eq!(w.cells, cloned.cells);
         assert_eq!(w.threat, cloned.threat);
         verify_all(&cloned);
+    }
+
+    // spec: S-0212 claim 13 (the corridor's sectors of the cells): when the
+    // world's cells are replaced and the regions stay, the cache is built
+    // anew, with the sectors it keeps.
+    #[test]
+    fn replaced_cells_rebuild_the_search_cache() {
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 20, 7);
+        let from = CellXY::new(20, 20);
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, from, 0);
+        let to = CellXY::new(20, 27);
+        let path = corridor_find(&w, id, to);
+        assert!(path.is_some());
+        // The cells of another copy, where a unit has joined in between.
+        let mut other = w.clone();
+        assert_eq!(corridor_find(&other, id, to), path);
+        let at = CellXY::new(23, 20);
+        other.cells.enter(at, Layer::Ground, id, false);
+        assert_eq!(corridor_find(&other, id, to), path);
+        w.cells = other.cells.clone();
+        assert_eq!(corridor_find(&w, id, to), path);
+        assert!(corridor::exempt(&w, CellXY::new(24, 21)));
+        let sc = w.scratch.borrow();
+        let of_cell = &w.regions.sectors.levels[0].of_cell;
+        for (info, sector) in sc.exempt_cache.cell_info.iter().zip(of_cell) {
+            assert_eq!(info.sec0, *sector);
+        }
+        for (c, _) in w.cells.grid.iter() {
+            let flags = sc.exempt_cache.cell_info[w.cells.idx(c).unwrap()].flags;
+            assert_eq!((flags & FLAG_EXEMPT) != 0, corridor::exempt(&w, c), "{c:?}");
+        }
     }
 }
