@@ -91,7 +91,7 @@ impl Open {
             cursor: i.cursor_palette.clone(),
             palettes: client.palettes.clone(),
             blind: client.settings.colour_blind,
-            xbrz_upscale: client.settings.sprite_filter == crate::settings::SpriteFilter::Xbrz,
+            xbrz_upscale: client.loads_xbrz(),
             speech: i
                 .speech
                 .as_ref()

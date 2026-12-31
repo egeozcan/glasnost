@@ -1670,10 +1670,19 @@ impl Client {
             cursor: install.cursor_palette.clone(),
             palettes: self.palettes.clone(),
             colour_blind: self.settings.colour_blind,
-            xbrz_upscale: self.settings.sprite_filter == crate::settings::SpriteFilter::Xbrz,
+            xbrz_upscale: self.loads_xbrz(),
             watch: false,
         });
         self.loading_music();
+    }
+
+    /// Whether a game loaded now takes the xBRZ 2x art: the setting asks for
+    /// it and the battlefield can be drawn above 1x, where its detail shows.
+    /// At 1x it would only cost memory and drop every second pixel.
+    pub(super) fn loads_xbrz(&self) -> bool {
+        self.settings.sprite_filter == crate::settings::SpriteFilter::Xbrz
+            && !self.cpu_map
+            && self.display().factor > 1
     }
 
     /// The window as the host gave it, with the display factor in use; one

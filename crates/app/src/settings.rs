@@ -222,7 +222,8 @@ pub enum SpriteFilter {
     Crisp,
     /// GPU sharp-bilinear subpixel edge smoothing when upscaled (`render_scale > 1`).
     Sharp,
-    /// Load-time palette-aware 2× pixel-art upscaling (`upscale_2x_indexed`) for 1× sprites and tiles.
+    /// Load-time palette-aware 2× pixel-art upscaling (`upscale_2x_indexed`) for 1× sprites and
+    /// tiles, in a game started while the display factor is above 1.
     Xbrz,
 }
 

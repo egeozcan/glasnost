@@ -84,6 +84,16 @@ impl HdAssets {
             || ((self.sprite_scale > 1 || self.tile_scale > 1) && !self.files.is_empty())
     }
 
+    /// A pack of 2x sprites `files` (upper-case names), for tests.
+    #[cfg(test)]
+    pub(crate) fn of_sprites(files: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+        Self {
+            sprite_scale: 2,
+            files,
+            ..Self::default()
+        }
+    }
+
     /// Reads an HD asset by original filename (ASCII case-insensitive).
     pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
         if self.files.is_empty() {

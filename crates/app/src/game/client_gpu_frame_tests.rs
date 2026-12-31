@@ -980,3 +980,39 @@ fn enhanced_visuals_and_sprite_filter_activate_hidpi_render_scale_on_1x_assets()
     let _ = c.prepare_frame_with_limit(Some(4096));
     assert_eq!(session(&c).render_scale(), 1);
 }
+
+/// Our own client behaviour: xBRZ art is loaded only where the battlefield
+/// can be drawn above 1x, and a game keeps the density its art was loaded
+/// for until the next game, whatever the setting becomes.
+#[test]
+fn xbrz_follows_what_the_game_loaded_not_the_setting() {
+    use crate::settings::SpriteFilter;
+    let mut c = client((800, 600), 100);
+    c.cpu_map = false;
+    c.settings.sprite_filter = SpriteFilter::Xbrz;
+    assert!(!c.loads_xbrz(), "nothing to gain at 1x");
+    c.set_window((1600, 1200), 2.0);
+    assert!(c.loads_xbrz());
+    c.cpu_map = true;
+    assert!(!c.loads_xbrz(), "the CPU battlefield is drawn at 1x");
+    c.cpu_map = false;
+    c.settings.sprite_filter = SpriteFilter::Sharp;
+    assert!(!c.loads_xbrz());
+
+    // A game loaded without the art gains nothing from the setting alone.
+    c.settings.sprite_filter = SpriteFilter::Crisp;
+    start_by_keyboard(&mut c);
+    c.cpu_map = false;
+    let scale = |c: &mut Client, filter| {
+        c.settings.sprite_filter = filter;
+        c.apply_settings();
+        let _ = c.prepare_frame_with_limit(Some(4096));
+        session(c).render_scale()
+    };
+    assert_eq!(scale(&mut c, SpriteFilter::Xbrz), 1);
+    // One loaded with it keeps 2x, where every pixel of the art shows.
+    session_mut(&mut c).loaded.options.xbrz_upscale = true;
+    for filter in SpriteFilter::ALL {
+        assert_eq!(scale(&mut c, filter), 2, "{filter:?}");
+    }
+}

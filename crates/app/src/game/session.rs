@@ -2032,7 +2032,11 @@ impl Session {
     /// benefits from higher-resolution (> 1x) battlefield rendering.
     pub(crate) fn has_hd_map_art(&self) -> bool {
         self.enhanced_visuals
-            || self.sprite_filter != crate::settings::SpriteFilter::Crisp
+            || self.sprite_filter == crate::settings::SpriteFilter::Sharp
+            // The images this game was loaded with, not the setting: a
+            // switch to or from xBRZ applies from the next game on, and 2x
+            // images drawn at 1x lose every second pixel.
+            || self.resources.loaded.options.xbrz_upscale
             || self.resources.loaded.assets.modern.has_hd_map_art()
             || self.resources.loaded.assets.hd.has_hd_map_art()
             || self

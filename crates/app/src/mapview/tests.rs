@@ -2711,3 +2711,70 @@ fn a_reversed_slot_animation_without_a_loop_end_starts_where_the_sprite_switch_s
         assert_eq!(px, frame + 1, "switch {on}: first image frame");
     }
 }
+
+/// Our own presentation (the xBRZ 2x filter): sprites and terrain tiles load
+/// at twice the density in the same places and sizes, with no index the
+/// source lacks; a sprite an HD pack supplies is left to the pack.
+#[test]
+fn xbrz_doubles_1x_art_in_place_and_yields_to_an_hd_pack() {
+    let text = scene_map_text();
+    let plain = build_text(&text, &Options::default()).0.scene;
+    let options = Options {
+        xbrz_upscale: true,
+        ..Options::default()
+    };
+    let doubled = build_text(&text, &options).0.scene;
+    assert!(!plain.has_scaled_images() && doubled.has_scaled_images());
+    assert_eq!(plain.items.len(), doubled.items.len());
+    let mut kinds = std::collections::BTreeSet::new();
+    for (a, b) in plain.items.iter().zip(&doubled.items) {
+        assert_eq!((a.x, a.y, a.paint), (b.x, b.y, b.paint));
+        assert_eq!(plain.logical_size(a.image), doubled.logical_size(b.image));
+        if doubled.image_scale(b.image) == 2 {
+            kinds.insert(format!("{:?}", b.group));
+            let indices = |s: &glasnost_render::scene::Scene, id: u32| {
+                let px = s.images[id as usize].pixels();
+                px.iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            assert!(indices(&doubled, b.image).is_subset(&indices(&plain, a.image)));
+        }
+    }
+    for kind in ["Tiles", "Buildings", "Infantry"] {
+        assert!(kinds.contains(kind), "{kind} in {kinds:?}");
+    }
+
+    // The same building from an HD pack, told apart by its pixel value.
+    let mut ctx = context();
+    let name = b"HUTX.SHP".to_vec();
+    let source = glasnost_fmt::shp::Shp::parse(ctx.2.get(&name).unwrap()).unwrap();
+    let frames = source.frames.iter().map(|f| WriteFrame {
+        x: f.x * 2,
+        y: f.y * 2,
+        image: IndexedImage::new(
+            u32::from(f.width) * 2,
+            u32::from(f.height) * 2,
+            vec![222; usize::from(f.width) * usize::from(f.height) * 4],
+        )
+        .unwrap(),
+        compression: 1,
+    });
+    let pack = ShpWriter {
+        width: source.width * 2,
+        height: source.height * 2,
+        frames: frames.collect(),
+    }
+    .write();
+    ctx.2.hd = crate::hd::HdAssets::of_sprites([(name, pack)].into());
+    let built = build_in(ctx, &text, &options).0;
+    let bodies = items_of(&built, "building");
+    assert!(!bodies.is_empty());
+    assert!(
+        bodies.iter().any(|i| {
+            let px = built.scene.images[i.image as usize].pixels();
+            built.scene.image_scale(i.image) == 2 && px.iter().all(|&p| p == 222)
+        }),
+        "the pack's image is the one drawn"
+    );
+}

@@ -10,6 +10,9 @@ use glasnost_ui::geom::Point;
 use glasnost_ui::settings::{Page, Row, SettingsHit};
 use glasnost_ui::shell::Screen;
 
+/// The note after a switch to or from the xBRZ art during a game.
+const XBRZ_NEXT_GAME: &str = "xBRZ 2x upscaling changes from the next game on.";
+
 impl Client {
     /// Shows the settings screen; `from_game` returns to the paused game.
     pub(super) fn open_settings(&mut self, from_game: bool) {
@@ -49,8 +52,7 @@ impl Client {
                         let involves_xbrz = prev == settings::SpriteFilter::Xbrz
                             || s.sprite_filter == settings::SpriteFilter::Xbrz;
                         if involves_xbrz && prev != s.sprite_filter && self.session.is_some() {
-                            self.settings_note =
-                                "xBRZ 2x upscaling changes from the next game on.".into();
+                            self.settings_note = XBRZ_NEXT_GAME.into();
                         }
                     }
                     Row::Captions => s.captions = !s.captions,
@@ -82,6 +84,11 @@ impl Client {
                 let relay = std::mem::take(&mut self.settings.relay);
                 let rejoin = self.settings.rejoin.take();
                 let maps = std::mem::take(&mut self.settings.maps);
+                if self.settings.sprite_filter == settings::SpriteFilter::Xbrz
+                    && self.session.is_some()
+                {
+                    self.settings_note = XBRZ_NEXT_GAME.into();
+                }
                 self.settings = Settings {
                     relay,
                     rejoin,
