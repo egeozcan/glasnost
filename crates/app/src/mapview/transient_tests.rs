@@ -368,3 +368,50 @@ fn oversized_images_drawn_again_show_the_same_pictures() {
         assert_eq!(first, again);
     });
 }
+
+/// Our own bound (enhanced visuals): settled enhanced poses stay for their
+/// next use while they fit the budget; over it the longest unused go first,
+/// and a pose still in use stays whatever it holds.
+#[test]
+fn enhanced_poses_over_the_budget_go_longest_unused_first() {
+    use super::build::trim_enhanced_for_test as trim;
+    // (image, last use, bytes); uses before redraw 10 are stale.
+    let poses = [(1, 5, 40), (2, 3, 40), (3, 12, 40), (4, 4, 40)];
+    assert_eq!(
+        trim(&poses, 160, 10),
+        Vec::<u32>::new(),
+        "within the budget"
+    );
+    assert_eq!(trim(&poses, 159, 10), vec![2]);
+    assert_eq!(trim(&poses, 80, 10), vec![2, 4]);
+    assert_eq!(trim(&poses, 0, 10), vec![2, 4, 1], "the pose in use stays");
+    // A large image (0 budget bytes) is not the budget's to release.
+    assert_eq!(trim(&[(1, 1, 0), (2, 2, 50)], 10, 10), vec![2]);
+}
+
+/// Our own view behaviour (enhanced visuals): an enhanced vehicle's settled
+/// images are kept when it turns away and used again when it turns back.
+#[test]
+fn enhanced_settled_poses_are_kept_within_the_budget() {
+    with_painter(|inputs, painter, scene| {
+        painter.render_scale = 2;
+        painter.sync_voxel_scale(scene, 1, true, |_| Default::default());
+        let draw = |painter: &mut Painter, scene: &mut Scene, facing: u16| -> Vec<u32> {
+            let (entries, _) = painter.mobiles(inputs, scene, &[turned(facing, 0, 0)]);
+            painter.end_redraw(scene);
+            let items = entries.iter().flat_map(|e| &e.items);
+            let ids: Vec<u32> = items
+                .map(|i| i.image)
+                .filter(|&i| scene.is_shaded_palette(i))
+                .collect();
+            assert!(ids.iter().all(|&i| scene.logical_size(i).0 > 0));
+            ids
+        };
+        let first = draw(painter, scene, 4);
+        assert_eq!(first.len(), 2, "an enhanced body and turret");
+        for _ in 0..8 {
+            draw(painter, scene, 12);
+        }
+        assert_eq!(draw(painter, scene, 4), first, "the kept images");
+    });
+}

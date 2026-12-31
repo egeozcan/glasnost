@@ -528,6 +528,37 @@ impl RasterPart {
             Self::Enhanced(i) => i.copy_size,
         }
     }
+
+    /// The scene bytes of an enhanced part that is not large, which count
+    /// against [`ENHANCED_POSE_BUDGET`]; 0 for any other part.
+    fn budget_bytes(&self) -> u64 {
+        match self {
+            // Four bytes of shading and palette index, one of coverage.
+            Self::Enhanced(i) if !self.is_large() => u64::from(i.width) * u64::from(i.height) * 5,
+            _ => 0,
+        }
+    }
+}
+
+/// The bytes of settled enhanced poses kept while no redraw uses them, our
+/// own choice: well inside the renderer's direct-colour atlas budget (256
+/// MiB, 96 MiB on the web), so that a long match with many types, facings
+/// and slopes does not fill the atlas and repack it for every new pose.
+#[cfg(not(target_arch = "wasm32"))]
+const ENHANCED_POSE_BUDGET: u64 = 96 << 20;
+#[cfg(target_arch = "wasm32")]
+const ENHANCED_POSE_BUDGET: u64 = 24 << 20;
+
+/// A settled voxel image kept apart from its type's cache
+/// ([`Painter::large`]).
+#[derive(Clone, Copy, Debug)]
+struct KeptPart {
+    part: PlacedPart,
+    /// The last redraw that used it.
+    used: u64,
+    /// [`RasterPart::budget_bytes`]: 0 for a large image, released as soon
+    /// as it is unused for [`TRANSIENT_REDRAWS`] redraws.
+    bytes: u64,
 }
 
 /// The scene images released by the painter, for its next transient images
@@ -552,6 +583,56 @@ fn release_scene_image(scene: &mut Scene, pool: &mut TransientPool, id: u32) {
     } else if scene.resize_image(id, IndexedImage::empty()) {
         pool.free.push(id);
     }
+}
+
+/// Takes unused enhanced poses out of `large`, longest unused first, until
+/// the rest hold at most `budget` bytes, and gives their images. A pose that
+/// is not `stale` stays, whatever it holds.
+fn trim_enhanced(
+    large: &mut BTreeMap<(Kind, usize, voxel::ImageKey), KeptPart>,
+    budget: u64,
+    stale: impl Fn(u64) -> bool,
+) -> Vec<u32> {
+    let mut held: u64 = large.values().map(|k| k.bytes).sum();
+    if held <= budget {
+        return Vec::new();
+    }
+    let mut idle: Vec<_> = large
+        .iter()
+        .filter(|(_, k)| k.bytes > 0 && stale(k.used))
+        .map(|(key, k)| (k.used, *key))
+        .collect();
+    idle.sort_unstable();
+    let mut out = Vec::new();
+    for (_, key) in idle {
+        if held <= budget {
+            break;
+        }
+        if let Some(k) = large.remove(&key) {
+            held -= k.bytes;
+            out.push(k.part.0);
+        }
+    }
+    out
+}
+
+/// [`trim_enhanced`] on invented poses `(image, last use, bytes)`, stale when
+/// last used before `now`.
+#[cfg(test)]
+pub(super) fn trim_enhanced_for_test(poses: &[(u32, u64, u64)], budget: u64, now: u64) -> Vec<u32> {
+    let mut large = poses
+        .iter()
+        .map(|&(image, used, bytes)| {
+            let kept = KeptPart {
+                part: (image, [0, 0]),
+                used,
+                bytes,
+            };
+            let key = voxel::ImageKey::Turret(voxel::building_turret_key(0, 0));
+            ((Kind::Vehicles, image as usize, key), kept)
+        })
+        .collect();
+    trim_enhanced(&mut large, budget, |used| used < now)
 }
 
 /// Adds a transient voxel part or shadow image to `scene`, in a released
@@ -1586,8 +1667,10 @@ pub struct Painter {
     /// last redraw that used it: kept apart from the types' image caches as
     /// transient images and released once unused for [`TRANSIENT_REDRAWS`]
     /// redraws, so that a model drawn very large keeps no image per pose for
-    /// ever (design: render (#108)).
-    large: BTreeMap<(Kind, usize, voxel::ImageKey), (PlacedPart, u64)>,
+    /// ever (design: render (#108)). Enhanced parts, many times the bytes of
+    /// ordinary ones, are here at any size, and are released, longest
+    /// unused first, only over [`ENHANCED_POSE_BUDGET`].
+    large: BTreeMap<(Kind, usize, voxel::ImageKey), KeptPart>,
     /// The settled vehicle shadow footprints whose image is large, by their
     /// key in `footprints`, each with the last redraw that used it: released
     /// with their images once unused, as `large` (design: render (#108)).
@@ -6147,10 +6230,10 @@ impl<'a> Builder<'a> {
         let now = self.p.pool.now;
         // design: render (#108): a large settled image, marked used in this redraw
         if rocked.is_none()
-            && let Some((p, used)) = self.p.large.get_mut(&(kind, idx, key))
+            && let Some(kept) = self.p.large.get_mut(&(kind, idx, key))
         {
-            *used = now;
-            return Some(*p);
+            kept.used = now;
+            return Some(kept.part);
         }
         if let Some(p) = self
             .image_cache(kind, idx, rocked)
@@ -6162,11 +6245,17 @@ impl<'a> Builder<'a> {
         // A building's drawing is kept and drawn again from its inputs (#145), not looked up per
         // redraw, so its images stay settled.
         if let Some((img, s)) = img {
-            if rocked.is_none() && kind != Kind::Buildings && img.is_large() {
+            let bytes = img.budget_bytes();
+            if rocked.is_none() && kind != Kind::Buildings && (img.is_large() || bytes > 0) {
                 // design: render (#108): kept as a transient image, not in the type's cache
                 let part = add_raster_part_scaled(&mut self.built.scene, &mut self.p.pool, img, s);
-                if let Some(p) = part {
-                    self.p.large.insert((kind, idx, key), (p, now));
+                if let Some(part) = part {
+                    let kept = KeptPart {
+                        part,
+                        used: now,
+                        bytes,
+                    };
+                    self.p.large.insert((kind, idx, key), kept);
                 }
                 return part;
             }
@@ -8390,9 +8479,7 @@ impl Painter {
             released.extend(cache.values().flatten().map(|p| p.0));
         }
         self.rocked.clear();
-        for (part, _) in self.large.values() {
-            released.insert(part.0);
-        }
+        released.extend(self.large.values().map(|k| k.part.0));
         self.large.clear();
         for fp in self.footprints.values().flatten() {
             if let Some(Some(p)) = fp.as_is {
@@ -8466,13 +8553,14 @@ impl Painter {
         large_footprints.retain(|_, used| !stale(*used));
         // design: render (#108): a large settled image goes when unused, and a composed image
         // made from one goes with it
-        large.retain(|_, (part, used)| {
-            let keep = !stale(*used);
+        large.retain(|_, kept| {
+            let keep = kept.bytes > 0 || !stale(kept.used);
             if !keep {
-                released.insert(part.0);
+                released.insert(kept.part.0);
             }
             keep
         });
+        released.extend(trim_enhanced(large, ENHANCED_POSE_BUDGET, stale));
         let mut gone_composed = Vec::new();
         composed.retain(|parts, image| {
             let keep = parts.iter().all(|p| !released.contains(&p.0));
