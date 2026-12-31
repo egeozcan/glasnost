@@ -120,9 +120,9 @@ pub struct Options {
     /// ([`COLOUR_BLIND_SLOTS`]) instead of their slots' definitions: the
     /// person's presentation choice (M8 step C3), never game data.
     pub colour_blind: bool,
-    /// Load-time palette-aware 2× pixel-art upscaling for 1× indexed sprites
-    /// (`.SHP`) and terrain tiles (`.TMP`) when no HD pack already supplies
-    /// them (presentation-only).
+    /// Palette-aware 2× pixel-art upscaling for 1× indexed sprites (`.SHP`)
+    /// and terrain tiles (`.TMP`) when no HD pack already supplies them, done
+    /// once for each image, when the scene first needs it (presentation-only).
     pub xbrz_upscale: bool,
     /// The house a client game is played or watched from, as the session
     /// asks for it; `None` outside the client's games. The loader resolves
@@ -568,6 +568,23 @@ struct TransientPool {
     free: Vec<u32>,
     free_rgba: Vec<u32>,
     now: u64,
+}
+
+/// The colours `paint` gives the palette indices of an image at normal
+/// light, `None` for a paint that takes no colour from its image.
+fn paint_colours(scene: &Scene, paint: Paint) -> Option<Palette> {
+    let row = match paint {
+        Paint::Row(r) | Paint::Diamond(r) => r,
+        Paint::Lit(s) | Paint::LitDiamond(s) | Paint::Translucent(s, _) => {
+            // spec: S-0104 claim 15 (1000 ‰ at the default light-alpha is a table's normal row)
+            let normal = Shade::new(s.base as usize, usize::from(s.rows), 1000);
+            normal.row(light::DEFAULT_LIGHT_ALPHA as u8)
+        }
+        Paint::Shadow | Paint::Pixel(_) => return None,
+    };
+    Some(Palette {
+        colors: scene.row_rgb(row),
+    })
 }
 
 /// Releases a scene image back into the appropriate free pool (indexed vs RGBA
@@ -2334,13 +2351,15 @@ impl<'a> Builder<'a> {
     }
 
     /// An image of a sprite file's frame, decoded once, with its frame
-    /// rectangle's offset on the canvas and the canvas size.
+    /// rectangle's offset on the canvas and the canvas size. `paint` is what
+    /// it is first drawn with: xBRZ art takes its edges from those colours.
     fn sprite_frame(
         &mut self,
         file: &[u8],
         frame: usize,
         point: Option<(i32, i32)>,
         colour: bool,
+        paint: Paint,
     ) -> Option<SpriteFrame> {
         let assets = self.assets;
         let scene = &mut self.built.scene;
@@ -2415,7 +2434,9 @@ impl<'a> Builder<'a> {
                     if self.options.xbrz_upscale
                         && let Some(up) = glasnost_render::upscale::upscale_2x_indexed(
                             &img,
-                            &self.palettes.unit,
+                            paint_colours(scene, paint)
+                                .as_ref()
+                                .unwrap_or(&self.palettes.unit),
                             glasnost_render::upscale::UpscaleOptions {
                                 is_diamond: false,
                                 preserve_remap: true,
@@ -2455,7 +2476,7 @@ impl<'a> Builder<'a> {
         object: Option<u32>,
     ) -> Option<Item> {
         let (image, (fx, fy), (cw, ch)) =
-            self.sprite_frame(file, frame, Some(p), !matches!(paint, Paint::Shadow))?;
+            self.sprite_frame(file, frame, Some(p), !matches!(paint, Paint::Shadow), paint)?;
         Some(Item {
             image,
             // spec: S-0102 F6 (⌊W/2⌋ and ⌊H/2⌋: W and H are positive, so truncation is the floor)
@@ -5821,7 +5842,7 @@ impl<'a> Builder<'a> {
             }
             // A sprite frame as a part placed relative to the draw point (S-0102 F6).
             let sprite_part = |b: &mut Self, f: usize, colour: bool| {
-                b.sprite_frame(sprite, f, None, colour)
+                b.sprite_frame(sprite, f, None, colour, Paint::Lit(row))
                     .map(|(id, (fx, fy), (cw, ch))| (id, [-cw / 2 + fx, -ch / 2 + fy]))
             };
             let body_part = sprite_part(self, frame, true);
@@ -6059,9 +6080,7 @@ impl<'a> Builder<'a> {
         m
     }
 
-    /// `img`, drawn from the model `file` in the role `role` at the image
-    /// key `key`, after warning once per model when its copy rectangle is
-    /// larger than the retained limit (S-0105 claim 22, Import mapping).
+    /// [`Self::limit_checked`] for a classic or enhanced part.
     fn limit_checked_part(
         &mut self,
         file: &[u8],
@@ -6079,6 +6098,9 @@ impl<'a> Builder<'a> {
         Some(part)
     }
 
+    /// `img`, drawn from the model `file` in the role `role` at the image
+    /// key `key`, after warning once per model when its copy rectangle is
+    /// larger than the retained limit (S-0105 claim 22, Import mapping).
     fn limit_checked(
         &mut self,
         file: &[u8],

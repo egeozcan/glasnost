@@ -2712,6 +2712,76 @@ fn a_reversed_slot_animation_without_a_loop_end_starts_where_the_sprite_switch_s
     }
 }
 
+/// Our own presentation (the xBRZ 2x filter): a sprite's edges are judged by
+/// the colours it is drawn with, not by those of another palette. The unit
+/// palette shows no edge between these two indices, the others do.
+#[test]
+fn xbrz_judges_a_sprite_by_the_palette_it_is_drawn_with() {
+    use glasnost_render::upscale::{UpscaleOptions, upscale_2x_indexed};
+    let stair = vec![1, 1, 2, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2];
+    let source = IndexedImage::new(4, 4, stair).unwrap();
+    let frame = || WriteFrame {
+        x: 3,
+        y: 3,
+        image: source.clone(),
+        compression: 1,
+    };
+    let sheet = ShpWriter {
+        width: 10,
+        height: 10,
+        frames: (0..32).map(|_| frame()).collect(),
+    }
+    .write();
+    let (import, catalogue, mut assets) = context();
+    for f in [&b"orex.shp"[..], b"cratex.shp", b"hutx.shp", b"manx.shp"] {
+        assets.insert(f, sheet.clone());
+    }
+    let mut p = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let grey = |v| glasnost_fmt::image::Rgb8::new(v, v, v);
+    for pal in [&mut p.theater, &mut p.resource, &mut p.mine] {
+        (pal.colors[1], pal.colors[2]) = (grey(200), grey(30));
+    }
+    (p.unit.colors[1], p.unit.colors[2]) = (grey(100), grey(100));
+    let text = scene_map_text();
+    let doc = Document::parse(&text, Quirks::default(), &mut Vec::new());
+    let decoding = DecodeContext {
+        catalogue: Some(&catalogue),
+        ..Default::default()
+    };
+    let map = decode(&doc, &decoding).map;
+    let options = Options {
+        xbrz_upscale: true,
+        ..Options::default()
+    };
+    let b = build(&map, &import, &catalogue, &p, &assets, &options);
+    let upscaled = |pal| {
+        let opts = UpscaleOptions {
+            is_diamond: false,
+            preserve_remap: true,
+        };
+        upscale_2x_indexed(&source, pal, opts).unwrap()
+    };
+    let (edge, no_edge) = (upscaled(&p.resource), upscaled(&p.unit));
+    assert_ne!(edge, no_edge);
+    let mut seen = [0, 0];
+    for i in &b.scene.items {
+        let image = &b.scene.images[i.image as usize];
+        let Paint::Lit(shade) = i.paint else {
+            continue;
+        };
+        // The scene's other sprites are each of one index.
+        let ours = [1, 2].iter().all(|p| image.pixels().contains(p));
+        if b.scene.image_scale(i.image) != 2 || !ours {
+            continue;
+        }
+        let row = b.scene.rows[shade.row(255)];
+        let flat = row[1] == row[2];
+        assert_eq!(image, if flat { &no_edge } else { &edge }, "{:?}", i.group);
+        seen[usize::from(flat)] += 1;
+    }
+    assert!(seen[0] > 0 && seen[1] > 0, "both palettes drawn: {seen:?}");
+}
+
 /// Our own presentation (the xBRZ 2x filter): sprites and terrain tiles load
 /// at twice the density in the same places and sizes, with no index the
 /// source lacks; a sprite an HD pack supplies is left to the pack.
