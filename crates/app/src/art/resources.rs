@@ -115,6 +115,14 @@ pub(super) struct Resources<'a> {
 }
 
 impl<'a> Resources<'a> {
+    /// A ZIP may supply one independent effect beside its art pack. It
+    /// stays decoded in the library, including while its row is disabled.
+    pub(super) fn effect_png(bytes: &[u8]) -> Result<Arc<RgbaImage>> {
+        let mut reader = Self::empty();
+        reader.pixels = 1024 * 1024;
+        reader.decode(bytes, ImageFormat::Png)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn staging(read: &'a mut StagingRead<'a>) -> Self {
         Self {

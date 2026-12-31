@@ -38,6 +38,59 @@ const RULE: &[u8] = br#"{"schema":1,"mode":"patch","sim":{"general":{"economy":{
 const ART: &[u8] = br#"{"version":1,"entries":[{"model":"BEAM","file":"beam.obj"}]}"#;
 
 #[test]
+fn vehicle_effects_require_a_bounded_png_grid() {
+    let png = art::tests::png(4, 2, [255; 4]);
+    let invalid = |grid, data: &[u8]| {
+        let manifest = json!({"schema":1,"name":"Flash","vehicle_destroyed":grid});
+        error(&[
+            ("mod.json", manifest.to_string().as_bytes()),
+            ("fx.png", data),
+        ])
+    };
+    for grid in [
+        json!(null),
+        json!(["fx.png", 1, 1]),
+        json!({"file":"fx.png","columns":1,"rows":1,"repeat":true}),
+        json!({"file":"fx.png","columns":1,"rows":0}),
+        json!({"file":"fx.png","columns":13,"rows":5}),
+        json!({"file":"fx.png","columns":1,"rows":1,"offset":[0,-513]}),
+        json!({"file":"fx.png","columns":3,"rows":2}),
+    ] {
+        assert!(invalid(grid, &png).contains("vehicle_destroyed"));
+    }
+    let grid = json!({"file":"fx.png","columns":1,"rows":1});
+    assert!(invalid(grid.clone(), b"fake").contains("header"));
+    let wide = art::tests::png(513, 4, [255; 4]);
+    assert!(invalid(grid, &wide).contains("512 pixels"));
+}
+
+#[test]
+fn last_vehicle_effect_wins_independently_of_the_art_pack() {
+    let mut list = ModLibrary::single(packed("Day", "Dawn", SIMPLE));
+    for (name, y) in [("Flash", -12), ("Pop", -24)] {
+        let m = json!({"schema":1,"name":name,"vehicle_destroyed":{
+            "file":"FX.png","columns":2,"rows":2,"offset":[0,y]
+        }});
+        let png = art::tests::png(4, 2, [255; 4]);
+        let files = zip(&[("mod.json", m.to_string().as_bytes()), ("fx.png", &png)]);
+        list.add(Arc::new(ModPackage::parse(&files).unwrap()))
+            .unwrap();
+    }
+    for (name, y) in [("Pop", -24), ("Flash", -12)] {
+        let set = list.resolve().unwrap().unwrap();
+        assert_eq!(set.art_provider(), Some("Day"));
+        assert_eq!(
+            set.overrides,
+            [format!("{name} replaces the vehicle destruction effect.")]
+        );
+        let sheet = set.vehicle_destroyed.as_ref().unwrap();
+        assert_eq!((sheet.offset, sheet.size), ((0, y), (2, 1)));
+        assert_eq!((sheet.cell(3), sheet.cell(4)), (Some(3), None));
+        list.entries.reverse();
+    }
+}
+
+#[test]
 fn one_snapshot_preserves_order_and_ignores_undeclared_members() {
     let manifest = json!({
         "schema":1, "name":"Signal Reach", "ai":"ai/first.lua",

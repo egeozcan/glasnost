@@ -43,6 +43,8 @@ struct Manifest {
     maps: Vec<Box<RawValue>>,
     #[serde(default, deserialize_with = "present")]
     art: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    vehicle_destroyed: Option<Box<RawValue>>,
 }
 
 impl Manifest {
@@ -74,11 +76,19 @@ impl Manifest {
             && m.generators.is_empty()
             && m.maps.is_empty()
             && m.art.is_none()
+            && m.vehicle_destroyed.is_none()
         {
-            return Err("mod.json: declare rules, ai, scripts, generators, maps or art".into());
+            return Err(
+                "mod.json: declare rules, ai, scripts, generators, maps, art or vehicle_destroyed"
+                    .into(),
+            );
         }
         Ok(m)
     }
+}
+
+fn effect_grid(raw: &RawValue) -> Result<art::EffectGrid, String> {
+    object(raw.get().as_bytes()).map_err(|why| format!("mod.json vehicle_destroyed: {why}"))
 }
 
 // Optional fields can be omitted. An explicit null is never valid.
@@ -134,6 +144,7 @@ pub struct ModPackage {
     pub(super) generators: Vec<Arc<Design>>,
     pub(super) maps: Vec<Arc<LocalMap>>,
     pub(super) art: Option<Arc<art::Bundle>>,
+    pub(super) vehicle_destroyed: Option<art::Sheet>,
 }
 
 impl std::fmt::Debug for ModPackage {
@@ -354,7 +365,7 @@ impl ModPackage {
             ai: self.ai.is_some(),
             maps: !self.maps.is_empty(),
             generators: !self.generators.is_empty(),
-            art: self.art.is_some(),
+            art: self.art.is_some() || self.vehicle_destroyed.is_some(),
         }
     }
 
@@ -512,6 +523,17 @@ impl ModPackage {
                     .map_err(|why| format!("{name}: {why}"))?,
             ));
         }
+        let vehicle_destroyed = if let Some(raw) = m.vehicle_destroyed {
+            let grid = effect_grid(&raw)?;
+            let data = files.take(&grid.file, ".png")?;
+            work.checkpoint(data.len()).await?;
+            Some(
+                grid.decode(&data)
+                    .map_err(|why| format!("vehicle_destroyed: {why}"))?,
+            )
+        } else {
+            None
+        };
         let art = if let Some(path) = m.art {
             if !path.eq_ignore_ascii_case("glasnost-art/pack.json") {
                 return Err("Set art to glasnost-art/pack.json".into());
@@ -532,6 +554,7 @@ impl ModPackage {
             generators,
             maps,
             art,
+            vehicle_destroyed,
         })
     }
 }

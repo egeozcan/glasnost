@@ -7,7 +7,57 @@ use glasnost_render::scene::Scene;
 use image::RgbaImage;
 use serde::Deserialize;
 
-use super::resources::Result;
+use super::resources::{Resources, Result};
+
+/// A one-shot animation has its own frame range and no SHP or team colours.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EffectGrid {
+    pub file: String,
+    columns: u32,
+    rows: u32,
+    #[serde(default)]
+    offset: [i32; 2],
+}
+
+impl EffectGrid {
+    pub(crate) const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+    pub(crate) fn decode(self, bytes: &[u8]) -> Result<Sheet> {
+        let count = u64::from(self.columns) * u64::from(self.rows);
+        if !(1..=64).contains(&count) || self.offset.iter().any(|v| v.unsigned_abs() > 512) {
+            return Err("use 1-64 effect frames and offsets within 512 pixels");
+        }
+        if bytes.len() > Self::MAX_BYTES {
+            return Err("effect PNG exceeds 4 MiB");
+        }
+        let image = Resources::effect_png(bytes)?;
+        let (w, h) = frame_size(&image, self.columns, self.rows)?;
+        Ok(Sheet {
+            id: 0, // A separate frame cache for this one effect.
+            image,
+            columns: self.columns,
+            start: 0,
+            end: count as usize,
+            repeat: false,
+            size: (w as i32, h as i32),
+            offset: (self.offset[0], self.offset[1]),
+            team: None,
+        })
+    }
+}
+
+fn frame_size(image: &RgbaImage, columns: u32, rows: u32) -> Result<(u32, u32)> {
+    let (w, h) = image.dimensions();
+    if !w.is_multiple_of(columns) || !h.is_multiple_of(rows) {
+        return Err("grid must divide image dimensions exactly");
+    }
+    let (cw, ch) = (w / columns, h / rows);
+    if cw > 512 || ch > 512 {
+        return Err("sprite frame or offset exceeds 512 pixels");
+    }
+    Ok((cw, ch))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,16 +75,8 @@ pub(super) struct Grid {
 impl Grid {
     /// The frame grid can be checked without knowing the target SHP.
     pub(super) fn cell_size(&self, image: &RgbaImage) -> Result<(u32, u32)> {
-        let (w, h) = image.dimensions();
         let (columns, rows) = self.dimensions()?;
-        if !w.is_multiple_of(columns) || !h.is_multiple_of(rows) {
-            return Err("grid must divide image dimensions exactly");
-        }
-        let (cw, ch) = (w / columns, h / rows);
-        if cw > 512 || ch > 512 {
-            return Err("sprite frame or offset exceeds 512 pixels");
-        }
-        Ok((cw, ch))
+        frame_size(image, columns, rows)
     }
 
     /// Validate what we know before opening the image or the target SHP.

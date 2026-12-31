@@ -99,6 +99,7 @@ fn he(w: &World) -> u32 {
 // destroys a live unit for gameplay scripts, even when it retains 1 HP.
 #[test]
 fn gameplay_does_not_offer_a_sinking_ship_for_repair_or_count_it_twice() {
+    use glasnost_sim::combat::effects::Effect;
     use glasnost_sim::gameplay::{Change, EventKind, Events, Interests, live_unit};
     let mut w = world();
     let skiff = testkit::spawn(&mut w, Kind::Vehicle, "SKIFF", 0, cell(0, 0), 0);
@@ -113,6 +114,12 @@ fn gameplay_does_not_offer_a_sinking_ship_for_repair_or_count_it_twice() {
     assert!(live_unit(&w, skiff).is_none());
     assert!(!Change::Repair(50).valid(&w, skiff));
     damage::apply(&mut w, skiff, lethal());
+    // The presentation also sees just one live vehicle destruction.
+    let losses = w.effects.iter().filter_map(|e| match e {
+        Effect::Killed { id, live_kind, .. } if *id == skiff => *live_kind,
+        _ => None,
+    });
+    assert!(losses.eq([Kind::Vehicle]));
     let events = w.gameplay_events.unwrap();
     assert_eq!(events.count(interests), 1);
     let event = events.matching(interests).next().unwrap();

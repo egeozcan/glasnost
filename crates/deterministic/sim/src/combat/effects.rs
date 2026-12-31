@@ -201,6 +201,12 @@ pub enum Effect {
         id: ObjectId,
         /// Where.
         pos: Pos,
+        /// Its kind on the first kill while on the map. A later hit on
+        /// a sinking wreck or a loss inside a carrier has no live body.
+        live_kind: Option<crate::rules::Kind>,
+        /// Houses for which the body was hidden or disguised at the kill.
+        /// The drawing checks terrain visibility separately.
+        hidden_from: Vec<HouseId>,
     },
     /// A sound or announcement of the structures topics (S-0406, S-0408,
     /// S-0415). Which sound it is, from the rules data, and whether the

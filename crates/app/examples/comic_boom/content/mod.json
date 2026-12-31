@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "name": "Comic Boom",
+  "vehicle_destroyed": {
+    "file": "boom.png",
+    "columns": 5,
+    "rows": 4,
+    "offset": [0, -14]
+  }
+}

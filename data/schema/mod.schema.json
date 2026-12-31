@@ -69,6 +69,21 @@
       "$ref": "#/$defs/path",
       "pattern": "^[gG][lL][aA][sS][nN][oO][sS][tT]-[aA][rR][tT]/[pP][aA][cC][kK]\\.[jJ][sS][oO][nN]$",
       "examples": ["glasnost-art/pack.json"]
+    },
+    "vehicle_destroyed": {
+      "description": "Play this PNG grid once at each visible vehicle loss. Up to 64 frames in row-major order, 48 ms per frame.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "columns", "rows"],
+      "properties": {
+        "file": { "$ref": "#/$defs/path", "pattern": "\\.[pP][nN][gG]$" },
+        "columns": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "rows": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "offset": {
+          "type": "array", "minItems": 2, "maxItems": 2, "default": [0, 0],
+          "items": { "type": "integer", "minimum": -512, "maximum": 512 }
+        }
+      }
     }
   },
   "anyOf": [
@@ -77,7 +92,8 @@
     { "required": ["scripts"], "properties": { "scripts": { "minItems": 1 } } },
     { "required": ["generators"], "properties": { "generators": { "minItems": 1 } } },
     { "required": ["maps"], "properties": { "maps": { "minItems": 1 } } },
-    { "required": ["art"] }
+    { "required": ["art"] },
+    { "required": ["vehicle_destroyed"] }
   ],
   "$defs": {
     "label": {

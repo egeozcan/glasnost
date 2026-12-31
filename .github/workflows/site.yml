@@ -86,6 +86,7 @@ jobs:
           export GLASNOST_MOD_ZIP="$PWD/$demos/Signal-Reach.zip"
           cargo test --locked -p glasnost-app --lib -- --ignored --nocapture \
             client::records::tests::portable_mod_after_restart \
+            mod_tests::free_pack::comic_boom \
             mod_tests::free_pack::frost_and_ember mod_tests::free_pack::second_wind \
             mod_tests::free_pack::ordered_mods mod_tests::free_pack::signal_reach | tee "$RUNNER_TEMP/mod-native.log"
         shell: bash

@@ -1254,7 +1254,7 @@ impl Cache {
     }
 }
 
-fn flat() -> ItemDepth {
+pub(super) fn flat() -> ItemDepth {
     ItemDepth::Profile {
         profile: Profile::Flat,
         bias: 0,

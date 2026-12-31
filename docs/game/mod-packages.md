@@ -9,6 +9,12 @@ A Glasnost mod is one local ZIP. It can change just one thing, such as the compu
 3. Choose **Skirmish**. If the selection includes maps, the first is selected. If it has an opponent, the first computer starts on **Lua**. **Gameplay Lua** runs automatically in regular local matches, including Watch, with any opponent. Choose **Start game** or adjust the setup as usual.
 4. To play the original game again, return to **Mods → Turn all off → Apply**. Your list stays available. **Remove** forgets a ZIP in memory and leaves the file on your device.
 
+## Play Comic Boom
+
+The desktop and browser games include **Comic Boom**, switched off by default. Choose **Mods → Comic Boom → Enable → Apply**. When a vehicle you can see is destroyed, a pair of eyes blinks in the **BOOM!** above it. The animation lasts about a second. It leaves combat and sound unchanged.
+
+The built-in offer uses no space in the list. Enabling it adds one ordinary ZIP. To switch it off, click **On** on its row and choose **Apply**. **Remove** restores the built-in offer. [Editable artwork and rebuilding instructions](../../crates/app/examples/comic_boom/).
+
 ## Combine mods
 
 Try [Frost and Ember](../../site/mods/Frost-and-Ember.zip?raw=1) and the [Second Wind Ability add-on](../../site/mods/Second-Wind-Ability.zip?raw=1) together. Enable both and choose **Apply**. The result plays like standalone Second Wind. To try the same duel without the boost, switch the add-on from **On** to **Off** and apply again. Use either the standalone version or the pair. Enabling both copies of the ability shows a duplicate script notice. Both scripts still run. The manager compares the program source, event subscriptions and settings, so two scripts with the same filename can be different.
@@ -26,6 +32,7 @@ cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack \
 | Gameplay Lua | All enabled scripts run in order, each with its own memory. Numbers start at 1 across the list. The manager and the room offer show the numbers for each ZIP. |
 | Lua opponent | The last enabled mod declaring an opponent supplies the Lua seats. |
 | Art | The last enabled art pack supplies the entire set of overrides. Its targets can refer to types from other mods. |
+| Vehicle destruction | The last enabled `vehicle_destroyed` animation wins independently of the art pack. |
 | Maps and designs | Each category keeps the last entry with a given title, ignoring ASCII case. Other entries keep their relative order. |
 
 Each file path, including a model’s textures, refers only to the ZIP that declared it. Two ZIPs can both contain `setup.jsonc`. Give each mod a distinct manifest name, ignoring ASCII case. To update a mod, choose **Replace ZIP** (**Replace** on narrow screens) on its row. Pick the new file and choose **Apply**. The row keeps its position and On/Off setting. Cancelling the picker or choosing an invalid ZIP leaves the original in place.
@@ -120,6 +127,7 @@ To use an individual component, keep just its line alongside `schema` and `name`
 | `generators` | Named [Lua map designs](../dev/lua-mapgen.md), such as `crosscurrent.lua` | **Choose map → Generate map** opens on your first design. Cycle designs with the arrows. |
 | `maps` | Named skirmish layouts, such as `maps/breakwater.map` from the example ZIP | **Choose map** lists each with a **Mod** prefix alongside installed maps and the last accepted generated map. |
 | `art` | [Art pack](../art-packs.md) with its manifest, models, images and sidecars directly in `glasnost-art/` | For builders alone, keep the first three entries of the example `pack.json` and include `beacon.obj` and `beacon.mtl`. |
+| `vehicle_destroyed` | A PNG sprite sheet and its grid, as in [Comic Boom](../../crates/app/examples/comic_boom/content/mod.json) | Any visible vehicle destruction in a match, including Watch. |
 
 To rebuild Signal Reach, edit a copy of the [nine files in the example](mod-authoring.md#combine-the-components). From the folder containing `mod.json`, list the files explicitly to leave out backups and hidden metadata. Choose a new output name each time so old entries cannot carry over.
 
@@ -128,6 +136,8 @@ zip -X ../My-Reach.zip mod.json rules/setup.jsonc rules/lantern.jsonc lookout.lu
 ```
 
 ### How the parts fit
+
+**Vehicle destruction** plays one animation at the vehicle’s last position on the map. Set `file` to a PNG and specify positive `columns` and `rows`. The grid must divide the image exactly into 1–64 frames of at most 512 × 512 pixels each. The PNG limit is 4 MiB, 4,096 pixels per side and 1,048,576 pixels total. Frames run left to right, then top to bottom, at 48 ms per frame on the game clock. Optional `offset` moves the centre in pixels, right then down, from −512 to 512 per axis. The default is `[0, 0]`.
 
 **Rules** follow the same patch and replacement semantics as `--rules`. A replacement discards earlier layers. Use a private `--export-rules` snapshot to find gameplay IDs and `--check-rules` on the separate files to diagnose errors. Targets must resolve at menu time and on the chosen map. Generation uses the game folder’s terrain palette. The match uses your final rules. Keep numeric references, especially overlay registry positions, compatible with the layouts you supply or generate.
 

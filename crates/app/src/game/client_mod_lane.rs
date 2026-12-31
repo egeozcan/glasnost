@@ -574,3 +574,65 @@ fn ordered_mods() {
         assert_ne!(first.2, reversed.2);
     });
 }
+
+// spec: S-0308, S-0312. Compare the first vehicle loss in real combat,
+// including the tick after removal when only the effect has its position.
+#[test]
+#[ignore = "uses the generated Free Pack"]
+fn comic_boom() {
+    use glasnost_render::{projection::project_lifted, scene::Group};
+    use glasnost_sim::combat::effects::Effect;
+
+    fn duel(c: &mut Client, enabled: bool) -> String {
+        c.menu_press(MenuHit::Skirmish);
+        c.setup_press(SetupHit::Kind(0, 1));
+        let slots = &mut c.shell.setup.as_mut().unwrap().slots;
+        slots[0].ai.script = glasnost_ai::lua::ID;
+        slots[0].country = Some(0);
+        slots[1].country = Some(1);
+        start(c);
+        let s = c.session.as_mut().unwrap();
+        let mut loss = None;
+        for _ in 0..600 {
+            s.step();
+            let bursts: Vec<_> = s
+                .scene()
+                .items
+                .iter()
+                .filter(|i| i.group == Group::Effects && s.scene().is_rgba(i.image))
+                .map(|i| (i.x + 88, i.y + 86))
+                .collect();
+            let next = s.play.effects.iter().find_map(|e| match e {
+                Effect::Killed {
+                    live_kind: Some(Kind::Vehicle),
+                    pos,
+                    ..
+                } => Some(project_lifted(pos.x, pos.y, pos.z)),
+                _ => None,
+            });
+            let point = loss.or(next);
+            assert_eq!(bursts, point.filter(|_| enabled).as_slice());
+            if loss.is_some() {
+                let hash = s.play.game.state_hash();
+                leave(c);
+                return hash;
+            }
+            loss = next;
+        }
+        panic!("no vehicle destroyed in the duel");
+    }
+
+    with_client("GLASNOST_FREE_PACK", |mut c| {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../site/mods/Frost-and-Ember.zip");
+        enter(&mut c, ModChoice::File(zip));
+        c.setup_press(SetupHit::Back);
+        let original = duel(&mut c, false);
+        open_manager(&mut c);
+        click(&mut c, Action::AddBundled);
+        finish(&mut c);
+        click(&mut c, Action::Apply);
+        finish(&mut c);
+        assert_eq!(duel(&mut c, true), original);
+    });
+}

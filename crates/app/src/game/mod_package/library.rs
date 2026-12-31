@@ -195,6 +195,7 @@ pub struct ModSet {
     pub(in crate::game) generators: Arc<[Arc<Design>]>,
     pub(in crate::game) maps: Arc<[Arc<LocalMap>]>,
     pub(in crate::game) art: Option<Arc<PackageArt>>,
+    pub(in crate::game) vehicle_destroyed: Option<crate::art::Sheet>,
 }
 
 /// Retain the last occurrence in its own position. File names never
@@ -257,6 +258,7 @@ impl ModSet {
         let mut overrides = Vec::new();
         let mut ai = None;
         let mut art = None;
+        let mut vehicle_destroyed = None;
         let mut contents = Contents::default();
         for package in &packages {
             contents.include(package.contents());
@@ -300,6 +302,14 @@ impl ModSet {
             {
                 overrides.push(format!("{} replaces the whole art pack.", package.name));
             }
+            if let Some(sheet) = &package.vehicle_destroyed
+                && vehicle_destroyed.replace(sheet.clone()).is_some()
+            {
+                overrides.push(format!(
+                    "{} replaces the vehicle destruction effect.",
+                    package.name
+                ));
+            }
         }
         let maps = resolve_named_overrides(
             &packages,
@@ -332,6 +342,7 @@ impl ModSet {
             generators,
             maps,
             art,
+            vehicle_destroyed,
         })
     }
 }

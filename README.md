@@ -14,6 +14,8 @@ You can add an optional [local art pack](docs/art-packs.md) with glTF, GLB or OB
 
 ## Play a mod
 
+**Comic Boom** comes with the game and starts off. Choose **Mods → Comic Boom → Enable → Apply** to see a cartoon **BOOM!** over each visible vehicle loss. [Edit the animation](crates/app/examples/comic_boom/).
+
 [Open the browser game](https://egeozcan.github.io/glasnost/play/) or [run this checkout locally](docs/game/mod-authoring.md#build-the-tools-and-the-demos). With the Free Pack ready, choose **Mods → Add ZIP**. Pick a download below and leave it zipped. Repeat **Add ZIP** to combine mods. Check the order, choose **Apply**, then open **Skirmish**.
 
 **Try two together.** Add Frost and Ember and the [Second Wind Ability add-on](site/mods/Second-Wind-Ability.zip?raw=1). This gives you the Second Wind duel below. Switch the add-on off to play without the ability. **Mods → Turn all off → Apply** restores the base game and keeps the list for this session. [How load order works](docs/game/mod-packages.md#combine-mods).

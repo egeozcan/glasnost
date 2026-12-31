@@ -30,6 +30,8 @@ pub enum ModChoice {
     /// A browser file chosen on this device.
     #[cfg(target_arch = "wasm32")]
     File(web_sys::File),
+    /// An embedded mod, subject to the same checks as a picked ZIP.
+    Bundled(&'static [u8]),
     /// A checked ZIP snapshot.
     Loaded(Arc<ModPackage>),
     /// Prepared, ordered inputs from the manager or the room.
@@ -185,6 +187,7 @@ impl ModChoice {
         work.check()?;
         let limit = library.remaining()?;
         let bytes = match self {
+            Self::Bundled(bytes) => Bytes::from_static(bytes),
             Self::Loaded(m) => return library.add(m),
             Self::Apply(_) | Self::Remove => return Err("Choose a mod ZIP.".into()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -397,21 +400,27 @@ impl Client {
             && Arc::ptr_eq(t, &ticket)
         {
             self.mod_picker = Picker::Closed;
-            if let Some(choice) = choice
-                && let Some(editor) = &self.editor
-                && !self.busy
-            {
-                self.begin_job(Job::Import(Import {
-                    ticket: Arc::new(()),
-                    source: Source::Local {
-                        draft: editor.draft.clone(),
-                        committed: self.library.clone(),
-                        replace,
-                        choice,
-                        lifetime: Arc::downgrade(&editor.lifetime),
-                    },
-                }));
+            if let Some(choice) = choice {
+                self.import_mod(choice, replace);
             }
+        }
+    }
+
+    pub(super) fn import_mod(&mut self, choice: ModChoice, replace: Option<usize>) {
+        if let Some(editor) = &self.editor
+            && !self.busy
+        {
+            self.mod_picker = Picker::Closed;
+            self.begin_job(Job::Import(Import {
+                ticket: Arc::new(()),
+                source: Source::Local {
+                    draft: editor.draft.clone(),
+                    committed: self.library.clone(),
+                    replace,
+                    choice,
+                    lifetime: Arc::downgrade(&editor.lifetime),
+                },
+            }));
         }
     }
 

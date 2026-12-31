@@ -69,5 +69,6 @@ mod tree_depth_tests;
 #[cfg(test)]
 mod turret_index_tests;
 pub mod unload;
+mod vehicle_effects;
 pub mod walk;
 pub(crate) mod watch;

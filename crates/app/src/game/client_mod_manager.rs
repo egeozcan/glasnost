@@ -8,6 +8,19 @@ use super::{
     Client, DrawList, Focus, MenuHit, ModChoice, ModLibrary, Nav, Point, mod_package, packages,
 };
 
+const COMIC_BOOM: &[u8] = include_bytes!("../../../../site/mods/Comic-Boom.zip");
+
+// The offer itself costs no ZIP slot. Once selected, the regular row owns
+// the toggle, load order and removal. Removing it brings back this offer.
+fn bundled(draft: &ModLibrary) -> Option<(&'static str, &'static str)> {
+    let name = "Comic Boom";
+    (!draft
+        .entries
+        .iter()
+        .any(|e| e.package.name().eq_ignore_ascii_case(name)))
+    .then_some((name, "Adds a BOOM! when a vehicle is destroyed."))
+}
+
 impl Client {
     pub(super) fn reset_mod_controls(&mut self) {
         self.cancel_game_gesture();
@@ -96,6 +109,12 @@ impl Client {
         let Some(editor) = &mut self.editor else {
             return;
         };
+        if action == Action::AddBundled {
+            if editor.draft.entries.len() < MAX_MODS && bundled(&editor.draft).is_some() {
+                return self.import_mod(ModChoice::Bundled(COMIC_BOOM), None);
+            }
+            return;
+        }
         let rows = &mut editor.draft.entries;
         let at = match action {
             Action::Add if rows.len() < MAX_MODS => {
@@ -176,6 +195,7 @@ impl Client {
         };
         let (mut draw, targets, metrics, scroll) = Manager {
             items,
+            bundled: bundled(&editor.draft),
             capacity: MAX_MODS,
             pending: !editor.draft.same_list(&self.library),
             reset: !editor.draft.same_active(&self.library),

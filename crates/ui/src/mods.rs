@@ -12,6 +12,8 @@ use crate::widget::{self, ScrollMetrics, Targets};
 pub enum Action {
     /// Choose a file on this device.
     Add,
+    /// Add and enable the bundled ZIP offered below the load order.
+    AddBundled,
     /// Keep all the ZIPs, use the base game.
     AllOff,
     /// Enable or disable a row.
@@ -33,7 +35,7 @@ pub enum Action {
 impl Action {
     /// Whether this action scrolls with the mod list.
     pub fn in_list(self) -> bool {
-        self.row().is_some()
+        self.row().is_some() || self == Self::AddBundled
     }
 
     fn row(self) -> Option<usize> {
@@ -113,6 +115,8 @@ pub struct Item<'a> {
 pub struct Manager<'a> {
     /// Top to bottom, including disabled ZIPs.
     pub items: Vec<Item<'a>>,
+    /// Name and description of an optional built-in ZIP outside the library.
+    pub bundled: Option<(&'a str, &'a str)>,
     /// Maximum number of ZIPs retained.
     pub capacity: usize,
     /// Does Apply change the list?
@@ -238,10 +242,32 @@ struct Row {
 }
 
 impl Row {
+    fn new(name: String, description: String, text_width: i32, layout: Layout) -> Self {
+        let text_h = LINE
+            * (font::lines_med(&name, text_width).len()
+                + font::lines_med(&description, text_width).len()) as i32;
+        let height = 2 * GAP
+            + match layout {
+                Layout::Inline => text_h.max(BUTTON),
+                Layout::Below => text_h + GAP + BUTTON,
+                Layout::Split => text_h + 2 * (GAP + BUTTON),
+            };
+        Self {
+            name,
+            description,
+            height,
+        }
+    }
+
     fn button_y(&self, layout: Layout, action: Action) -> i32 {
         match layout {
             Layout::Inline => (self.height - BUTTON) / 2,
-            Layout::Split if !matches!(action, Action::Replace(_) | Action::Remove(_)) => {
+            Layout::Split
+                if !matches!(
+                    action,
+                    Action::Replace(_) | Action::Remove(_) | Action::AddBundled
+                ) =>
+            {
                 self.height - 2 * (GAP + BUTTON)
             }
             _ => self.height - GAP - BUTTON,
@@ -280,13 +306,9 @@ impl Manager<'_> {
             intro.push((message, colour::TEXT));
         }
         if count == 0 {
-            intro.push(("YOUR MOD LIST IS EMPTY", colour::ACCENT));
+            intro.push(("CHOOSE MODS", colour::ACCENT));
             intro.push((
-                "Choose Add ZIP for each mod you want to use. Leave the files zipped.",
-                colour::TEXT,
-            ));
-            intro.push((
-                "Move a mod down to give its rules priority. Choose Apply when you are ready.",
+                "Enable a built-in mod or add a ZIP, then choose Apply.",
                 colour::TEXT,
             ));
             intro.push((
@@ -328,7 +350,8 @@ impl Manager<'_> {
 
     fn rows(&self, text_width: i32, layout: Layout) -> Vec<Row> {
         let mut next = 1;
-        self.items
+        let mut rows: Vec<_> = self
+            .items
             .iter()
             .enumerate()
             .map(|(i, m)| {
@@ -338,23 +361,22 @@ impl Manager<'_> {
                 if m.enabled {
                     next += m.contents.gameplay;
                 }
-                let text_h = LINE
-                    * (font::lines_med(&name, text_width).len()
-                        + font::lines_med(&description, text_width).len())
-                        as i32;
-                let height = 2 * GAP
-                    + match layout {
-                        Layout::Inline => text_h.max(BUTTON),
-                        Layout::Below => text_h + GAP + BUTTON,
-                        Layout::Split => text_h + 2 * (GAP + BUTTON),
-                    };
-                Row {
-                    name,
-                    description,
-                    height,
-                }
+                Row::new(name, description, text_width, layout)
             })
-            .collect()
+            .collect();
+        if let Some((name, description)) = self.bundled {
+            rows.push(Row::new(
+                format!("{name}   /   Built in   /   Off"),
+                description.into(),
+                text_width,
+                if layout == Layout::Split {
+                    Layout::Below
+                } else {
+                    layout
+                },
+            ));
+        }
+        rows
     }
 
     /// Draw a draft with persistent file and commit controls. The middle
@@ -518,12 +540,12 @@ impl Manager<'_> {
             content_h: intro_h + rows.iter().map(|r| r.height + GAP).sum::<i32>(),
         };
         let mut scroll = metrics.clamp(scroll);
-        if let Some(action) = reveal
-            && let Some(i) = action.row()
-            && let Some(row) = rows.get(i)
-        {
-            let y = intro_h + rows[..i].iter().map(|r| r.height + GAP).sum::<i32>();
-            scroll = metrics.clamp(row.reveal(y, layout, action, viewport.h, scroll));
+        if let Some(action) = reveal.filter(|a| a.in_list()) {
+            let i = action.row().unwrap_or(count);
+            if let Some(row) = rows.get(i) {
+                let y = intro_h + rows[..i].iter().map(|r| r.height + GAP).sum::<i32>();
+                scroll = metrics.clamp(row.reveal(y, layout, action, viewport.h, scroll));
+            }
         }
         let mut body = DrawList::new();
         let mut y = start - scroll + GAP;
@@ -534,7 +556,7 @@ impl Manager<'_> {
         y += 2 * GAP;
         for (i, row) in rows.into_iter().enumerate() {
             let height = row.height;
-            let on = self.items[i].enabled;
+            let on = self.items.get(i).is_some_and(|item| item.enabled);
             let ink = if on { colour::GOOD } else { colour::DIM };
             body.fill(Rect::new(x, y, inner, height), colour::BACKDROP);
             body.fill(Rect::new(x, y, 3, height), ink);
@@ -546,6 +568,22 @@ impl Manager<'_> {
                 }
             }
             let left = x + inner - actions_width - 5;
+            if i == count {
+                let width = if layout == Layout::Inline {
+                    130
+                } else {
+                    actions_width
+                };
+                let ay = y + row.button_y(layout, Action::AddBundled);
+                c.button(
+                    &mut body,
+                    Rect::new(x + inner - width - 5, ay, width, BUTTON),
+                    Action::AddBundled,
+                    "Enable",
+                    count < self.capacity,
+                );
+                break;
+            }
             let mut ax = left;
             let replace = if widths[3] >= font::text_width_med("Replace ZIP") + 4 {
                 "Replace ZIP"
@@ -621,6 +659,7 @@ mod tests {
 
     fn manager(names: &[String]) -> Manager<'_> {
         Manager {
+            bundled: Some(("Comic Boom", "Adds a BOOM! when a vehicle is destroyed.")),
             items: names
                 .iter()
                 .enumerate()
@@ -743,6 +782,22 @@ mod tests {
         let (two, offered_two) = positions(2);
         assert_ne!(one, two);
         assert_ne!(offered_one, offered_two);
+    }
+
+    #[test]
+    fn bundled_mod_is_reachable_on_short_screens_and_respects_the_zip_limit() {
+        let names = vec!["One".into(), "Two".into(), "Three".into()];
+        let mut m = manager(&names);
+        let action = Action::AddBundled;
+        for size in [(264, 195), (320, 480), (960, 600)] {
+            let (_, targets, metrics, _) = m.view(size, inset(), None, 0, Some(action));
+            let r = targets.rect_of(&MenuHit::Manage(action)).unwrap();
+            assert_eq!(r.h, BUTTON);
+            assert!(r.y >= metrics.viewport.y && r.bottom() <= metrics.viewport.bottom());
+        }
+        m.capacity = names.len();
+        let (_, targets, ..) = m.view((960, 600), inset(), None, 0, Some(action));
+        assert!(targets.rect_of(&MenuHit::Manage(action)).is_none());
     }
 
     #[test]

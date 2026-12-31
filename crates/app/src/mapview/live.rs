@@ -43,6 +43,7 @@ use super::combat::{self, Cache, Counts, Marker, Ratios, Transient, TransientKin
 use super::pip_scale;
 use super::slot_play;
 use super::unload::{self, Unloading};
+use super::vehicle_effects::VehicleEffects;
 
 #[path = "live_trace.rs"]
 mod trace;
@@ -618,6 +619,8 @@ pub struct Live {
     cache: Cache,
     /// Shots, detonations and animations still shown.
     transients: Vec<Transient>,
+    /// Optional vehicle destruction artwork from the active mod list.
+    vehicle_effects: Option<VehicleEffects>,
     /// The beams, beam flashes and magnetic waves shown (S-0518 claims 17
     /// to 23, S-0514 claims 23 to 26, S-0607 claims 25 and 26).
     lines: beams::Lines,
@@ -1677,6 +1680,7 @@ impl Live {
             view_quirks: super::quirks::ViewQuirks::default(),
             cache: Cache::default(),
             transients: Vec::new(),
+            vehicle_effects: None,
             lines,
             double_thick,
             counts: Counts::default(),
@@ -1994,6 +1998,9 @@ impl Live {
         self.kept_status_order = None;
         self.layer_moments.clear();
         self.transients.clear();
+        if let Some(effects) = &mut self.vehicle_effects {
+            effects.clear();
+        }
         self.target_lines.clear();
         self.lines.beams.clear();
         self.lines.flashes.clear();
@@ -2815,12 +2822,20 @@ impl Live {
         }
     }
 
+    pub(crate) fn set_vehicle_effect(&mut self, sheet: crate::art::Sheet) {
+        self.vehicle_effects = Some(VehicleEffects::new(sheet, self.setup.skirmish.network));
+    }
+
     /// Sets the house whose eyes the cloak drawing uses (S-0516 claims 28
     /// and 29); `None` draws every object as its owner sees it.
     pub fn set_viewer(&mut self, viewer: Option<HouseId>) {
         if self.viewer != viewer {
             // spec: S-0513 claim 33 (a source marker belongs to its viewer)
             self.drop_source_marker();
+            // Don't carry losses seen from one viewpoint into another.
+            if let Some(effects) = &mut self.vehicle_effects {
+                effects.clear();
+            }
         }
         self.viewer = viewer;
     }
@@ -3467,6 +3482,9 @@ impl Live {
     fn take_effects(&mut self) {
         let now = self.shown_tick();
         let at = |p: glasnost_sim::world::Pos| project_lifted(p.x, p.y, p.z);
+        if let Some(effects) = &mut self.vehicle_effects {
+            effects.tick(&self.world, self.viewer, self.watch_sight.as_ref());
+        }
         let effects = std::mem::take(&mut self.world.effects);
         // spec: S-0113 claim 19 and State and ordering (the rocking step is the first part of a body's turn, once per game tick and not per drawn frame; the tick's pushes then set the rates, which show from the next step)
         self.rocking.advance(&self.world);
@@ -4944,6 +4962,9 @@ impl Live {
             }
             scene.spots.retain(|g| !g.spots.is_empty());
         }
+        if let Some(effects) = &mut self.vehicle_effects {
+            effects.after_lines(scene);
+        }
         self.draw_status(inputs, scene);
         // design: render (#104): the transient voxel images no redraw has used for a while are released
         self.painter.end_redraw(scene);
@@ -6203,6 +6224,9 @@ impl Live {
         }
         self.kept_status_order = Some((stamp, order));
         scene.items.extend(items);
+        if let Some(effects) = &mut self.vehicle_effects {
+            effects.draw(scene, &self.world, self.viewer, self.watch_sight.as_ref());
+        }
     }
 
     /// The simulation object an item code names: a live object, or a static

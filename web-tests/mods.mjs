@@ -312,6 +312,27 @@ try {
   const restored = await baseGame();
   if (afterRejection) assert.deepEqual(restored, afterRejection);
   await shot("base-game");
+  if (values.duel) {
+    // Comic Boom is built in. Enable it from an empty list without
+    // opening a picker, then play the same seed and switch it off again.
+    await leave();
+    await openEmpty();
+    await click(806, 188);
+    await waitList("draft/0/1/1");
+    await shot("comic-boom");
+    await click(780, 570);
+    await waitList("closed/1");
+    await waitMod("active");
+    assert.deepEqual(await baseGame(), restored);
+    await leave();
+    await click(480, 400);
+    await waitList("draft/1/1/1");
+    await click(542, 170);
+    await waitList("draft/1/1/0");
+    await click(780, 570);
+    await waitList("closed/0");
+    await waitMod("base");
+  }
   // Two full imports, the initial cancel and bad ZIP, plus five edits in the add-on case.
   assert.equal(choosers, 2 * packages.length + 2 + (values["add-on"] ? 5 : 0));
   assert.deepEqual(errors, []);

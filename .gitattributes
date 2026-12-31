@@ -3,6 +3,8 @@ crates/deterministic/ai/src/lua/*.lua text eol=lf
 crates/mapgen/**/*.lua text eol=lf
 
 # Keep the downloadable mod examples reproducible on CRLF checkouts.
+crates/app/examples/comic_boom/content/mod.json text eol=lf
+crates/app/examples/comic_boom/content/boom.png binary
 crates/app/examples/frost_and_ember/narrows.lua text eol=lf
 crates/app/examples/frost_and_ember/content/** text eol=lf
 crates/app/examples/second_wind/content/** text eol=lf

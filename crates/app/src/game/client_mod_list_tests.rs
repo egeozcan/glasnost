@@ -59,6 +59,46 @@ fn credits(c: &mut Client) -> i32 {
 }
 
 #[test]
+fn comic_boom_is_opt_in_and_remains_available_after_removal() {
+    let mut c = base();
+    assert!(c.library.entries.is_empty() && c.active_mod().is_none());
+    for cancel in [true, false] {
+        open_manager(&mut c);
+        let menu = c.frame().0.texts().join(" ");
+        assert!(menu.contains("Comic Boom") && menu.contains("Off") && menu.contains("Enable"));
+        click(&mut c, Action::AddBundled);
+        finish(&mut c);
+        assert!(c.take_mod_picker().is_none());
+        assert!(c.library.entries.is_empty() && c.active_mod().is_none());
+        assert_eq!(
+            c.frame().0.texts().join(" ").matches("Comic Boom").count(),
+            1
+        );
+        if cancel {
+            click(&mut c, Action::Cancel);
+        } else {
+            apply(&mut c);
+        }
+    }
+    let active = c.active_mod().unwrap();
+    assert_eq!(active.name(), "Comic Boom");
+    assert!(active.vehicle_destroyed.is_some() && active.scripts.is_empty());
+    open_manager(&mut c);
+    click(&mut c, Action::Toggle(0));
+    apply(&mut c);
+    assert!(c.active_mod().is_none() && !c.library.entries[0].enabled);
+    open_manager(&mut c);
+    click(&mut c, Action::Toggle(0));
+    apply(&mut c);
+    assert!(c.active_mod().unwrap().vehicle_destroyed.is_some());
+    remove_mod(&mut c);
+    finish(&mut c);
+    assert!(c.library.entries.is_empty() && c.active_mod().is_none());
+    open_manager(&mut c);
+    assert!(c.frame().0.texts().contains(&"Enable"));
+}
+
+#[test]
 fn the_draft_controls_order_and_cancel_preserves_the_last_playable_setup() {
     let mut c = base();
     let original = credits(&mut c);

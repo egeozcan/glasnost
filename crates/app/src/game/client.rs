@@ -1454,6 +1454,13 @@ impl Client {
             .match_package()
             .and_then(ModSet::art_provider)
             .map(str::to_owned);
+        if let Some(sheet) = self
+            .match_package()
+            .and_then(|m| m.vehicle_destroyed.as_ref())
+            && let Some(live) = &mut s.loaded.live
+        {
+            live.set_vehicle_effect(sheet.clone());
+        }
         s.register_art(&mut self.painter);
         // spec: S-0202 claim 8 (the unsynchronised stream takes the game's seed)
         self.unsync = Rng::new(s.play.game.replay().setup.seed);

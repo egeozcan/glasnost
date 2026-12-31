@@ -105,6 +105,10 @@ impl Builder {
                 .map_err(|why| format!("mod.json script {}: {why}", i + 1))?;
             self.input(&script.file, ".lua", lua)?;
         }
+        if let Some(raw) = m.vehicle_destroyed {
+            let grid = super::effect_grid(&raw)?;
+            self.input(&grid.file, ".png", art::EffectGrid::MAX_BYTES)?;
+        }
         if let Some(path) = m.art {
             self.art(&path)?;
         }

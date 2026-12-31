@@ -5,6 +5,17 @@ use super::*;
 use crate::art::tests::{glb, png, triangle};
 use crate::game::mod_package::tests::tiny;
 
+#[test]
+fn comic_boom_bundle_matches_its_source() {
+    let app = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let temp = tempfile::tempdir().unwrap();
+    let zip = temp.path().join("Comic-Boom.zip");
+    let report = pack(&app.join("examples/comic_boom/content"), &zip).unwrap();
+    assert_eq!(report["files"], json!(["mod.json", "boom.png"]));
+    let shipped = fs::read(app.join("../../site/mods/Comic-Boom.zip")).unwrap();
+    assert!(fs::read(zip).unwrap() == shipped, "repack Comic-Boom.zip");
+}
+
 struct Folder(tempfile::TempDir);
 
 impl Folder {

@@ -29,8 +29,7 @@ pub use resources::Bundle;
 pub(crate) use resources::resource_name;
 pub(crate) use resources::{MANIFEST, valid_name};
 use resources::{Resources, Result};
-pub(crate) use sheet::Frames;
-use sheet::Sheet;
+pub(crate) use sheet::{EffectGrid, Frames, Sheet};
 
 pub(crate) const DIRECTORY: &str = "glasnost-art";
 const MAX_ENTRIES: usize = 256;

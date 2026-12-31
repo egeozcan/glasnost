@@ -365,6 +365,24 @@ fn exploding(w: &World, id: ObjectId) -> bool {
 /// 17).
 pub(crate) fn mark_killed(w: &mut World, id: ObjectId) {
     let Some(o) = w.obj(id).cloned() else { return };
+    // Presentation only. The view can receive this after removal. Preserve
+    // the first loss (S-0312 claim 10, S-0504 claim 13) and the cloak or
+    // disguise the house saw then (S-0516 claims 28 and 37).
+    let live_kind = (o.on_map && !o.combat.killed).then_some(o.kind);
+    let mut hidden_from = Vec::new();
+    if live_kind.is_some()
+        && (o.cloak.state != crate::cloak::CloakState::Uncloaked || o.cloak.disguise.is_some())
+    {
+        use crate::cloak::view;
+        for i in 0..w.houses.len() {
+            let h = crate::world::HouseId(i as u8);
+            if view::look(w, id, Some(h)) == view::Look::Hidden
+                || (o.owner != Some(h) && view::shown_disguise(w, id, Some(h)).is_some())
+            {
+                hidden_from.push(h);
+            }
+        }
+    }
     if let Some(ob) = w.obj_mut(id) {
         ob.combat.killed = true;
         ob.combat.delay_kill_until = None;
@@ -394,7 +412,12 @@ pub(crate) fn mark_killed(w: &mut World, id: ObjectId) {
         // spec: S-0501 claim 21 (r176, Q-2866: the recorded building destroyed leaves no pad recorded)
         crate::air::heading_pad_gone(w, id);
     }
-    w.effects.push(Effect::Killed { id, pos: o.pos });
+    w.effects.push(Effect::Killed {
+        id,
+        pos: o.pos,
+        live_kind,
+        hidden_from,
+    });
 }
 
 /// Takes a dead object out of play (S-0203 claim 6). A transport's
