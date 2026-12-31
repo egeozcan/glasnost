@@ -112,6 +112,7 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
         Job::Mod {
             choice,
             vfs,
+            pack,
             ticket,
             lifetime,
         } => {
@@ -126,6 +127,7 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
             Box::new(move || Job::Mod {
                 vfs: vfs.into_local(),
                 choice,
+                pack,
                 ticket,
                 lifetime,
             })

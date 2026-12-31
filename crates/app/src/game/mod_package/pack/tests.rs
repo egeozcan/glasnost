@@ -517,3 +517,32 @@ fn hd_vehicle_destroyed_rejects_bad_cells_and_scales() {
         dir.rejects("scale must be between 1 and 4");
     }
 }
+
+#[test]
+fn pack_surfaces_optional_manifest_metadata_when_present() {
+    let dir = Folder::new();
+    dir.put("bot.lua", "return");
+    dir.manifest(json!({
+        "id": "gate-ai",
+        "version": "1.0.0",
+        "author": "Test Author",
+        "description": "Custom AI opponent.",
+        "target_game": "free",
+        "requires": ["core-rules"],
+        "conflicts": ["old-ai"],
+        "load_after": ["base-ai"],
+        "ai": "bot.lua"
+    }));
+    let out = dir.0.path().join("meta.zip");
+    let report = pack(&dir.source(), &out).unwrap();
+    assert_eq!(report["ok"], json!(true));
+    assert_eq!(report["name"], json!("Gate"));
+    assert_eq!(report["id"], json!("gate-ai"));
+    assert_eq!(report["version"], json!("1.0.0"));
+    assert_eq!(report["author"], json!("Test Author"));
+    assert_eq!(report["description"], json!("Custom AI opponent."));
+    assert_eq!(report["target_game"], json!("free"));
+    assert_eq!(report["requires"], json!(["core-rules"]));
+    assert_eq!(report["conflicts"], json!(["old-ai"]));
+    assert_eq!(report["load_after"], json!(["base-ai"]));
+}

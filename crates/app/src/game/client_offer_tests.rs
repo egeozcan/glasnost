@@ -1218,3 +1218,99 @@ fn a_cancel_between_import_and_private_preparation_invalidates_both_tickets() {
     assert!(take_sent(&w).0.is_empty());
     assert!(c.install.is_some() && c.active_mod().is_none());
 }
+
+#[test]
+fn reconnect_preserves_rejoin_content_on_target_game_mismatch_while_join_rejects() {
+    let free_zip = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Dawn","target_game":"free","ai":"bot.lua"}"#,
+        ),
+        ("bot.lua", b"memory.decisions = (memory.decisions or 0) + 1"),
+    ]);
+    let offer = single(
+        Scripts {
+            ai: true,
+            ..Default::default()
+        },
+        &free_zip,
+    );
+
+    // 1. Cold rejoin on mismatched install (mounted_guest is classified as Yuri's Revenge):
+    // must construct Shared, preserve `rejoin_content`, and instruct the player to restore the folder.
+    let mut c = mounted_guest();
+    let mut saved = rejoin_entry(1);
+    saved.content = Some(offer.id);
+    c.settings.rejoin = Some(saved.clone());
+    c.net_menu(NetHit::Reconnect);
+    let w = last_wire();
+    take_sent(&w);
+    let mut playing = ready_room(&["A", "B"]).0.info();
+    playing.offer = Some(offer.clone());
+    playing.playing = true;
+    tell(&w, &FromRelay::Info(playing.clone()));
+    c.update(100);
+    assert!(matches!(
+        take_sent(&w).0.as_slice(),
+        [ToRelay::Fetch {
+            resume: Some((1, _)),
+            ..
+        }]
+    ));
+    tell(&w, &chunk(&offer, free_zip.clone()));
+    c.update(200);
+    run_start(&mut c);
+    failed(&c);
+    assert!(
+        c.net_status
+            .0
+            .contains("Restore the original game folder and reconnect.")
+            && c.net_status
+                .0
+                .contains("Dawn targets Free Pack, not Yuri's Revenge."),
+        "{:?}",
+        c.net_status
+    );
+    assert!(c.rejoin_content.is_some());
+    assert!(take_sent(&w).0.is_empty());
+
+    // 2. Warm rejoin using cached `rejoin_content` while still on the mismatched install:
+    // skips Fetch, still preserves `rejoin_content`, and reports the same restore message.
+    c.settings.rejoin = Some(saved);
+    c.net_menu(NetHit::Reconnect);
+    let w2 = last_wire();
+    take_sent(&w2);
+    tell(&w2, &FromRelay::Info(playing));
+    c.update(300);
+    assert!(take_sent(&w2).0.is_empty(), "warm rejoin must not re-fetch");
+    run_start(&mut c);
+    failed(&c);
+    assert!(
+        c.net_status
+            .0
+            .contains("Restore the original game folder and reconnect.")
+            && c.net_status
+                .0
+                .contains("Dawn targets Free Pack, not Yuri's Revenge."),
+        "{:?}",
+        c.net_status
+    );
+    assert!(c.rejoin_content.is_some());
+
+    // 3. Normal room Join on mismatched install rejects cleanly without caching `rejoin_content`.
+    let (mut g, wg) = guest();
+    consent(&mut g, &wg, &offer);
+    tell(&wg, &chunk(&offer, free_zip));
+    g.update(200);
+    run_start(&mut g);
+    failed(&g);
+    assert!(
+        g.net_status.0.contains("Cannot use the shared files.")
+            && g.net_status
+                .0
+                .contains("Dawn targets Free Pack, not Yuri's Revenge."),
+        "{:?}",
+        g.net_status
+    );
+    assert!(g.rejoin_content.is_none());
+}

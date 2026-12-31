@@ -2,10 +2,13 @@
 //! has only the enabled inputs and their single interpretation for play and
 //! sharing. Reordering or previewing a choice never reopens a file.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use glasnost_ai::{gameplay, lua::Program};
+use glasnost_mapgen::Pack;
 use glasnost_net::lobby::content::{MAX_MODS, ModInfo};
 
 use super::{Contents, Design, LocalMap, ModPackage, PackageArt, RuleFiles, Work, archive, layout};
@@ -145,6 +148,20 @@ impl ModLibrary {
                 package.name
             ));
         }
+        let incoming_id = package.effective_id();
+        if !incoming_id.is_empty()
+            && let Some(existing) = self.entries.iter().find(|e| {
+                let existing_id = e.package.effective_id();
+                !existing_id.is_empty()
+                    && (package.id().is_some() || e.package.id().is_some())
+                    && existing_id.eq_ignore_ascii_case(incoming_id)
+            })
+        {
+            return Err(format!(
+                "Mod id '{}' is already in the list ({}). Use Replace on its row to update it.",
+                incoming_id, existing.package.name
+            ));
+        }
         self.budget()?.include(&package)?;
         self.entries.push(Entry {
             package,
@@ -188,11 +205,182 @@ impl ModLibrary {
     }
 
     pub(in crate::game) fn resolve(&self) -> Result<Option<Arc<ModSet>>, String> {
+        self.resolve_for(None)
+    }
+
+    pub(in crate::game) fn resolve_for(
+        &self,
+        pack: Option<Pack>,
+    ) -> Result<Option<Arc<ModSet>>, String> {
         let packages: Vec<_> = self.active().cloned().collect();
         if packages.is_empty() {
             return Ok(None);
         }
-        ModSet::compose(packages).map(Arc::new).map(Some)
+        let disabled: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| !e.enabled)
+            .map(|e| &e.package)
+            .collect();
+        let set = ModSet::compose_with_disabled(packages, &disabled)?;
+        if let Some(pack) = pack {
+            set.check_target(pack)?;
+        }
+        Ok(Some(Arc::new(set)))
+    }
+
+    /// Deterministically reorder enabled mods to satisfy `requires` and `load_after`
+    /// constraints while preserving the relative order of unrelated mods and leaving
+    /// disabled rows in place.
+    ///
+    /// Returns `Ok(true)` if the load order changed, `Ok(false)` if it was already
+    /// satisfied, or `Err` if enabled mods form a circular dependency.
+    pub fn sort_by_dependencies(&mut self) -> Result<bool, String> {
+        let Some(order) = self.dependency_order()? else {
+            return Ok(false);
+        };
+        let active_slots: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.enabled.then_some(i))
+            .collect();
+        let active_entries: Vec<Entry> = active_slots
+            .iter()
+            .map(|&slot| self.entries[slot].clone())
+            .collect();
+        for (slot, ordered_idx) in active_slots.into_iter().zip(order) {
+            self.entries[slot] = active_entries[ordered_idx].clone();
+        }
+        Ok(true)
+    }
+
+    pub(in crate::game) fn can_sort_by_dependencies(&self) -> bool {
+        matches!(self.dependency_order(), Ok(Some(_)))
+    }
+
+    fn dependency_order(&self) -> Result<Option<Vec<usize>>, String> {
+        let packages: Vec<_> = self.active().cloned().collect();
+        dependency_order(&packages)
+    }
+}
+
+/// Return all provider indices matching `target_id` (excluding `exclude`),
+/// preferring explicit `id` declarations over fallback slugs derived from `name`.
+fn providers_excluding(
+    packages: &[Arc<ModPackage>],
+    target_id: &str,
+    exclude: Option<usize>,
+) -> Vec<usize> {
+    let explicit: Vec<usize> = packages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, p)| {
+            (Some(idx) != exclude && p.id().is_some_and(|id| id.eq_ignore_ascii_case(target_id)))
+                .then_some(idx)
+        })
+        .collect();
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    packages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, p)| {
+            (Some(idx) != exclude
+                && p.id().is_none()
+                && p.effective_id().eq_ignore_ascii_case(target_id))
+            .then_some(idx)
+        })
+        .collect()
+}
+
+fn has_disabled_provider(disabled: &[&Arc<ModPackage>], target_id: &str) -> bool {
+    disabled.iter().any(|p| {
+        p.id().is_some_and(|id| id.eq_ignore_ascii_case(target_id))
+            || (p.id().is_none() && p.effective_id().eq_ignore_ascii_case(target_id))
+    })
+}
+
+/// Stable Kahn's topological sort over `packages` using `requires` and `load_after` edges.
+fn dependency_order(packages: &[Arc<ModPackage>]) -> Result<Option<Vec<usize>>, String> {
+    let n = packages.len();
+    if n <= 1 {
+        return Ok(None);
+    }
+    let mut adj = vec![Vec::<usize>::new(); n];
+    let mut in_degree = vec![0usize; n];
+    for (i, package) in packages.iter().enumerate() {
+        for dep in package.requires().iter().chain(package.load_after()) {
+            for u in providers_excluding(packages, dep, Some(i)) {
+                if !adj[u].contains(&i) {
+                    adj[u].push(i);
+                    in_degree[i] += 1;
+                }
+            }
+        }
+    }
+    let mut ready = BinaryHeap::new();
+    for (i, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse(i));
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse(u)) = ready.pop() {
+        order.push(u);
+        for &v in &adj[u] {
+            in_degree[v] -= 1;
+            if in_degree[v] == 0 {
+                ready.push(Reverse(v));
+            }
+        }
+    }
+    if order.len() != n {
+        // Peel downstream dependents (out_degree == 0 in the remaining subgraph)
+        // so the diagnostic only lists actual cycle members.
+        let mut in_cycle: Vec<bool> = in_degree.iter().map(|&deg| deg > 0).collect();
+        let mut out_degree = vec![0usize; n];
+        let mut rev = vec![Vec::<usize>::new(); n];
+        for (u, edges) in adj.iter().enumerate() {
+            if !in_cycle[u] {
+                continue;
+            }
+            for &v in edges {
+                if in_cycle[v] {
+                    out_degree[u] += 1;
+                    rev[v].push(u);
+                }
+            }
+        }
+        let mut sinks: Vec<usize> = (0..n)
+            .filter(|&i| in_cycle[i] && out_degree[i] == 0)
+            .collect();
+        while let Some(v) = sinks.pop() {
+            in_cycle[v] = false;
+            for &u in &rev[v] {
+                if in_cycle[u] {
+                    out_degree[u] -= 1;
+                    if out_degree[u] == 0 {
+                        sinks.push(u);
+                    }
+                }
+            }
+        }
+        let cycle: Vec<&str> = packages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| in_cycle[i].then_some(p.name()))
+            .collect();
+        return Err(format!(
+            "Circular dependency between: {}.",
+            cycle.join(", ")
+        ));
+    }
+    if order.iter().enumerate().all(|(pos, &idx)| pos == idx) {
+        Ok(None)
+    } else {
+        Ok(Some(order))
     }
 }
 
@@ -265,7 +453,88 @@ impl ModSet {
             .map(|p| p.name())
     }
 
-    fn compose(packages: Vec<Arc<ModPackage>>) -> Result<Self, String> {
+    /// Check that every enabled mod in this set targets the mounted base installation.
+    pub(in crate::game) fn check_target(&self, pack: Pack) -> Result<(), String> {
+        let active = match pack {
+            Pack::Free => "Free Pack",
+            Pack::Yuri => "Yuri's Revenge",
+        };
+        for package in &self.packages {
+            if !package.target_game().matches(pack) {
+                return Err(format!(
+                    "{} targets {}, not {}.",
+                    package.name,
+                    package.target_game().label(),
+                    active
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_relations(
+        packages: &[Arc<ModPackage>],
+        disabled: &[&Arc<ModPackage>],
+    ) -> Result<(), String> {
+        // 1. Check that all required mods are present and enabled.
+        for (i, package) in packages.iter().enumerate() {
+            for dep in package.requires() {
+                if providers_excluding(packages, dep, Some(i)).is_empty() {
+                    if has_disabled_provider(disabled, dep) {
+                        return Err(format!(
+                            "{} requires '{dep}' (currently off).",
+                            package.name
+                        ));
+                    }
+                    return Err(format!("{} requires '{dep}'.", package.name));
+                }
+            }
+        }
+        // 2. Check that no two enabled mods conflict in either direction.
+        for (i, package) in packages.iter().enumerate() {
+            for conflict in package.conflicts() {
+                if let Some(other) = providers_excluding(packages, conflict, Some(i))
+                    .into_iter()
+                    .next()
+                {
+                    return Err(format!(
+                        "{} conflicts with '{}'.",
+                        package.name, packages[other].name
+                    ));
+                }
+            }
+        }
+        // 3. Check load order for `requires` and `load_after`.
+        let mut out_of_order = None;
+        for (i, package) in packages.iter().enumerate() {
+            for dep in package.requires().iter().chain(package.load_after()) {
+                for dep_idx in providers_excluding(packages, dep, Some(i)) {
+                    if dep_idx > i {
+                        out_of_order.get_or_insert((
+                            package.name(),
+                            packages[dep_idx].name(),
+                            dep.as_str(),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((name, provider, dep)) = out_of_order {
+            // Surface circular dependencies directly rather than suggesting an impossible reorder.
+            let _ = dependency_order(packages)?;
+            if provider.eq_ignore_ascii_case(dep) {
+                return Err(format!("{name} must load after '{provider}'."));
+            }
+            return Err(format!("{name} must load after '{provider}' ({dep})."));
+        }
+        Ok(())
+    }
+
+    fn compose_with_disabled(
+        packages: Vec<Arc<ModPackage>>,
+        disabled: &[&Arc<ModPackage>],
+    ) -> Result<Self, String> {
+        Self::check_relations(&packages, disabled)?;
         let mut rules = RuleFiles::default();
         let mut scripts = Vec::new();
         let mut first_script = std::collections::BTreeMap::new();

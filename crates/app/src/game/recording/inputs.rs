@@ -407,6 +407,7 @@ impl Dependencies {
         &self,
         file: &MatchFile,
         try_available: bool,
+        pack: Option<glasnost_mapgen::Pack>,
         work: &mut Work,
     ) -> Result<Inputs, InputError> {
         if !self.exact() && !try_available {
@@ -455,7 +456,7 @@ impl Dependencies {
             .transpose()?;
         Ok(Inputs {
             map: file.core.map.clone(),
-            package: library.resolve()?,
+            package: library.resolve_for(pack)?,
             layout,
             roster: file.core.roster.clone(),
             loose_rules: file.core.loose_rules,

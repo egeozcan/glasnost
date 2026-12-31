@@ -791,3 +791,101 @@ fn gestures_stay_with_the_manager_and_focus_loss_cannot_confirm_pending_changes(
     c.pointer_up(Button::Left, skirmish.centre(), Modifiers::default());
     assert!(c.idle_menu());
 }
+
+#[test]
+fn mod_manager_enforces_target_game_renders_metadata_and_auto_sorts() {
+    let make = |mut m: serde_json::Value, credits: u32| -> Arc<ModPackage> {
+        m["schema"] = json!(1);
+        m["rules"] = json!(["setup.jsonc"]);
+        let rule = json!({"schema":1,"mode":"patch","sim":{"general":{"economy":{
+            "min_money":2000, "max_money":26000, "money":credits, "money_increment":500, "crates":false
+        }}}});
+        Arc::new(
+            ModPackage::parse(&zip(&[
+                ("mod.json", m.to_string().as_bytes()),
+                ("setup.jsonc", rule.to_string().as_bytes()),
+            ]))
+            .unwrap(),
+        )
+    };
+
+    // Synthetic base() install is classified as Yuri's Revenge (countries West/East).
+    let mut c = base();
+    let free_only = make(
+        json!({
+            "name": "Free Exclusive",
+            "version": "2.0.0",
+            "author": "Dev",
+            "description": "Only for Free Pack.",
+            "target_game": "free"
+        }),
+        14000,
+    );
+    stage(&mut c, free_only);
+    let text = c.frame().0.texts().join(" ");
+    assert!(text.contains("Free Exclusive  v2.0.0"), "{text}");
+    assert!(text.contains("by Dev"), "{text}");
+    assert!(text.contains("Free Pack"), "{text}");
+    assert!(text.contains("Only for Free Pack."), "{text}");
+    assert!(
+        text.contains("Free Exclusive targets Free Pack, not Yuri's Revenge."),
+        "{text}"
+    );
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::Apply))
+            .is_none()
+    );
+    click(&mut c, Action::Remove(0));
+
+    // Dependency ordering error offers Action::Sort and resolves on click.
+    let core = make(
+        json!({
+            "name": "Core Rules",
+            "id": "core-rules",
+            "target_game": "yr"
+        }),
+        12000,
+    );
+    let addon = make(
+        json!({
+            "name": "Addon Rules",
+            "requires": ["core-rules"],
+            "target_game": "any"
+        }),
+        15000,
+    );
+    stage(&mut c, addon);
+    stage(&mut c, core);
+    let text = c.frame().0.texts().join(" ");
+    assert!(
+        text.contains("Addon Rules must load after 'Core Rules' (core-rules)."),
+        "{text}"
+    );
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::Apply))
+            .is_none()
+    );
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::Sort))
+            .is_some()
+    );
+
+    click(&mut c, Action::Sort);
+    let _ = c.frame();
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::Sort))
+            .is_none()
+    );
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::Apply))
+            .is_some()
+    );
+    apply(&mut c);
+    // Core Rules (12000) loads before Addon Rules (15000), so Addon wins.
+    assert_eq!(credits(&mut c), 15000);
+}

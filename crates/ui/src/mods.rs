@@ -16,6 +16,8 @@ pub enum Action {
     AddBundled,
     /// Keep all the ZIPs, use the base game.
     AllOff,
+    /// Reorder enabled mods to satisfy declared dependencies.
+    Sort,
     /// Enable or disable a row.
     Toggle(usize),
     /// Load this row earlier.
@@ -35,7 +37,7 @@ pub enum Action {
 impl Action {
     /// Whether this action scrolls with the mod list.
     pub fn in_list(self) -> bool {
-        self.row().is_some() || self == Self::AddBundled
+        self.row().is_some() || matches!(self, Self::AddBundled | Self::Sort)
     }
 
     fn row(self) -> Option<usize> {
@@ -103,6 +105,14 @@ impl Contents {
 pub struct Item<'a> {
     /// Full manifest label.
     pub name: &'a str,
+    /// Optional version string from the manifest.
+    pub version: Option<&'a str>,
+    /// Optional author name from the manifest.
+    pub author: Option<&'a str>,
+    /// Optional short single-line summary from the manifest.
+    pub description: Option<&'a str>,
+    /// Optional base-game target label (omitted when compatible with any base game).
+    pub target: Option<&'a str>,
     /// Original byte length.
     pub bytes: u32,
     /// Content types present in the archive.
@@ -129,6 +139,8 @@ pub struct Manager<'a> {
     pub error: Option<&'a str>,
     /// A ZIP is being read or an install is being prepared.
     pub busy: bool,
+    /// Whether auto-sorting enabled mods by declared dependencies would fix load order.
+    pub can_sort: bool,
 }
 
 pub(crate) fn file_size(bytes: u32) -> String {
@@ -237,14 +249,24 @@ impl Layout {
 
 struct Row {
     name: String,
+    summary: Option<String>,
     description: String,
     height: i32,
 }
 
 impl Row {
-    fn new(name: String, description: String, text_width: i32, layout: Layout) -> Self {
+    fn new(
+        name: String,
+        summary: Option<String>,
+        description: String,
+        text_width: i32,
+        layout: Layout,
+    ) -> Self {
         let text_h = LINE
             * (font::lines_med(&name, text_width).len()
+                + summary
+                    .as_deref()
+                    .map_or(0, |s| font::lines_med(s, text_width).len())
                 + font::lines_med(&description, text_width).len()) as i32;
         let height = 2 * GAP
             + match layout {
@@ -254,6 +276,7 @@ impl Row {
             };
         Self {
             name,
+            summary,
             description,
             height,
         }
@@ -355,18 +378,33 @@ impl Manager<'_> {
             .iter()
             .enumerate()
             .map(|(i, m)| {
-                let name = format!("{}. {}", i + 1, m.name);
+                let name = match m.version {
+                    Some(v) if v.starts_with(['v', 'V']) => format!("{}. {}  {v}", i + 1, m.name),
+                    Some(v) => format!("{}. {}  v{v}", i + 1, m.name),
+                    None => format!("{}. {}", i + 1, m.name),
+                };
+                let summary = m.description.map(str::to_owned);
                 let kinds = m.contents.summary(m.enabled.then_some(next));
-                let description = format!("{}   /   {kinds}", file_size(m.bytes));
+                let mut meta = Vec::with_capacity(4);
+                if let Some(author) = m.author {
+                    meta.push(format!("by {author}"));
+                }
+                if let Some(target) = m.target {
+                    meta.push(target.to_owned());
+                }
+                meta.push(file_size(m.bytes));
+                meta.push(kinds);
+                let description = meta.join("   /   ");
                 if m.enabled {
                     next += m.contents.gameplay;
                 }
-                Row::new(name, description, text_width, layout)
+                Row::new(name, summary, description, text_width, layout)
             })
             .collect();
         if let Some((name, description)) = self.bundled {
             rows.push(Row::new(
                 format!("{name}   /   Built in   /   Off"),
+                None,
                 description.into(),
                 text_width,
                 if layout == Layout::Split {
@@ -533,7 +571,13 @@ impl Manager<'_> {
                     .map(move |line| (line, ink))
             })
             .collect();
-        let intro_h = lines.len() as i32 * LINE + GAP * 3;
+        let intro_text_h = lines.len() as i32 * LINE;
+        let sort_y = GAP + intro_text_h + GAP;
+        let intro_h = if self.can_sort {
+            sort_y + BUTTON + 2 * GAP
+        } else {
+            intro_text_h + GAP * 3
+        };
         let rows = self.rows(text_width, layout);
         let metrics = ScrollMetrics {
             viewport,
@@ -541,10 +585,21 @@ impl Manager<'_> {
         };
         let mut scroll = metrics.clamp(scroll);
         if let Some(action) = reveal.filter(|a| a.in_list()) {
-            let i = action.row().unwrap_or(count);
-            if let Some(row) = rows.get(i) {
-                let y = intro_h + rows[..i].iter().map(|r| r.height + GAP).sum::<i32>();
-                scroll = metrics.clamp(row.reveal(y, layout, action, viewport.h, scroll));
+            if action == Action::Sort {
+                if self.can_sort {
+                    let margin = GAP.min((viewport.h - BUTTON).max(0) / 2);
+                    if sort_y < scroll {
+                        scroll = metrics.clamp(sort_y - margin);
+                    } else if sort_y + BUTTON > scroll + viewport.h {
+                        scroll = metrics.clamp(sort_y + BUTTON + margin - viewport.h);
+                    }
+                }
+            } else {
+                let i = action.row().unwrap_or(count);
+                if let Some(row) = rows.get(i) {
+                    let y = intro_h + rows[..i].iter().map(|r| r.height + GAP).sum::<i32>();
+                    scroll = metrics.clamp(row.reveal(y, layout, action, viewport.h, scroll));
+                }
             }
         }
         let mut body = DrawList::new();
@@ -553,7 +608,25 @@ impl Manager<'_> {
             body.text_left_med(Rect::new(x, y, inner - 6, LINE), line, ink);
             y += LINE;
         }
-        y += 2 * GAP;
+        if self.can_sort {
+            y += GAP;
+            let sort_label = if inner >= font::text_width_med("Auto-sort load order") + 24 {
+                "Auto-sort load order"
+            } else {
+                "Auto-sort"
+            };
+            let sort_w = inner.min(220);
+            c.button(
+                &mut body,
+                Rect::new(x, y, sort_w, BUTTON),
+                Action::Sort,
+                sort_label,
+                true,
+            );
+            y += BUTTON + 2 * GAP;
+        } else {
+            y += 2 * GAP;
+        }
         for (i, row) in rows.into_iter().enumerate() {
             let height = row.height;
             let on = self.items.get(i).is_some_and(|item| item.enabled);
@@ -561,11 +634,31 @@ impl Manager<'_> {
             body.fill(Rect::new(x, y, inner, height), colour::BACKDROP);
             body.fill(Rect::new(x, y, 3, height), ink);
             let mut line_y = y + GAP;
-            for (text, colour) in [(&row.name, colour::TEXT), (&row.description, colour::DIM)] {
-                for line in font::lines_med(text, text_width) {
-                    body.text_left_med(Rect::new(x + 6, line_y, text_width, LINE), line, colour);
+            for line in font::lines_med(&row.name, text_width) {
+                body.text_left_med(
+                    Rect::new(x + 6, line_y, text_width, LINE),
+                    line,
+                    colour::TEXT,
+                );
+                line_y += LINE;
+            }
+            if let Some(summary) = &row.summary {
+                for line in font::lines_med(summary, text_width) {
+                    body.text_left_med(
+                        Rect::new(x + 6, line_y, text_width, LINE),
+                        line,
+                        colour::DIM,
+                    );
                     line_y += LINE;
                 }
+            }
+            for line in font::lines_med(&row.description, text_width) {
+                body.text_left_med(
+                    Rect::new(x + 6, line_y, text_width, LINE),
+                    line,
+                    colour::DIM,
+                );
+                line_y += LINE;
             }
             let left = x + inner - actions_width - 5;
             if i == count {
@@ -665,6 +758,10 @@ mod tests {
                 .enumerate()
                 .map(|(i, name)| Item {
                     name,
+                    version: None,
+                    author: None,
+                    description: None,
+                    target: None,
                     contents: Contents {
                         rules: true,
                         gameplay: 1,
@@ -683,6 +780,7 @@ mod tests {
             preview: Ok(&[]),
             error: None,
             busy: false,
+            can_sort: false,
         }
     }
 
@@ -936,5 +1034,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn metadata_and_auto_sort_render_cleanly_on_phone_and_desktop() {
+        let mut m = Manager {
+            bundled: None,
+            items: vec![
+                Item {
+                    name: "Alpha Overhaul",
+                    version: Some("1.2.0"),
+                    author: Some("Jane Doe"),
+                    description: Some("Rebalances naval units and opening credits."),
+                    target: Some("Free Pack"),
+                    contents: Contents {
+                        rules: true,
+                        ..Contents::default()
+                    },
+                    bytes: 2048,
+                    enabled: true,
+                },
+                Item {
+                    name: "Legacy Patch",
+                    version: None,
+                    author: None,
+                    description: None,
+                    target: None,
+                    contents: Contents {
+                        ai: true,
+                        ..Contents::default()
+                    },
+                    bytes: 512,
+                    enabled: true,
+                },
+            ],
+            capacity: 8,
+            pending: true,
+            reset: true,
+            preview: Err("Alpha Overhaul must load after 'legacy-patch'."),
+            error: None,
+            busy: false,
+            can_sort: true,
+        };
+        for size in [(264, 195), (320, 480), (960, 600)] {
+            for initial_scroll in [0, i32::MAX] {
+                let (draw, targets, metrics, _) =
+                    m.view(size, inset(), None, initial_scroll, Some(Action::Sort));
+                let text = draw.texts().concat();
+                assert!(text.contains("Alpha Overhaul  v1.2.0"), "{text}");
+                assert!(text.contains("by Jane Doe"), "{text}");
+                assert!(text.contains("Free Pack"), "{text}");
+                assert!(
+                    text.contains("Rebalances naval units and opening credits."),
+                    "{text}"
+                );
+                assert!(text.contains("Legacy Patch"), "{text}");
+                assert!(targets.rect_of(&MenuHit::Manage(Action::Apply)).is_none());
+                let sort = targets.rect_of(&MenuHit::Manage(Action::Sort)).unwrap();
+                assert_eq!(sort.h, BUTTON);
+                assert_eq!(sort.intersect(&metrics.viewport), sort);
+                assert_eq!(
+                    targets.hit(sort.centre()),
+                    Some(MenuHit::Manage(Action::Sort))
+                );
+            }
+        }
+        // Very narrow viewport (inner < BUTTON) must not overflow or panic.
+        let (_, _, narrow_metrics, _) =
+            m.view((60, 240), SafeArea::default(), None, 0, Some(Action::Sort));
+        assert!(narrow_metrics.viewport.w > 0);
+        // When `can_sort` is false, revealing `Action::Sort` must not fall through
+        // to the bundled mod row at `rows[count]`.
+        m.can_sort = false;
+        m.bundled = Some(("Comic Boom", "Adds a BOOM! when a vehicle is destroyed."));
+        let (_, targets, _, scroll) = m.view((264, 195), inset(), None, 0, Some(Action::Sort));
+        assert_eq!(scroll, 0);
+        assert!(targets.rect_of(&MenuHit::Manage(Action::Sort)).is_none());
     }
 }

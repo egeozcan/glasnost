@@ -80,6 +80,8 @@ pub enum Job {
         choice: ModChoice,
         /// Private search order with the same install files.
         vfs: Vfs,
+        /// Base installation pack for target compatibility checks.
+        pack: Option<glasnost_mapgen::Pack>,
         /// Identifies this request if a later job supersedes it.
         ticket: Arc<()>,
         /// A menu draft or room can close while the worker is queued.
@@ -177,9 +179,10 @@ pub async fn run_job(job: Job) -> Done {
         Job::Mod {
             choice,
             vfs,
+            pack,
             ticket,
             lifetime,
-        } => Box::pin(choice.run(vfs, ticket, lifetime)).await,
+        } => Box::pin(choice.run(vfs, pack, ticket, lifetime)).await,
         Job::Prepare(mut vfs, rule_files) => {
             let r = install::prepare_with_rules(&mut vfs, &rule_files)
                 .await

@@ -17,7 +17,8 @@ use glasnost_ui::mods::Contents;
 use sha2::{Digest, Sha256};
 
 use glasnost_ai::{gameplay, lua::Program};
-use serde::{Deserialize, de::DeserializeOwned};
+use glasnost_mapgen::Pack;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
 use super::{RuleFiles, install::LocalMap};
@@ -26,11 +27,120 @@ pub use crate::art::Bundle as PackageArt;
 use archive::Files;
 pub use archive::MAX_BYTES;
 
+/// Maximum number of entries allowed in each dependency relation list.
+pub const MAX_RELATIONS: usize = 8;
+
+/// Base installation targeted by a mod package.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetGame {
+    /// Compatible with any supported base installation.
+    #[default]
+    Any,
+    /// Targets the Glasnost Free Pack.
+    Free,
+    /// Targets an installed copy of Yuri's Revenge.
+    Yr,
+}
+
+impl TargetGame {
+    /// Whether this mod declares no base-game restriction.
+    pub fn is_any(&self) -> bool {
+        *self == Self::Any
+    }
+
+    /// Lowercase manifest value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Free => "free",
+            Self::Yr => "yr",
+        }
+    }
+
+    /// Human-readable target label for UI and diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any",
+            Self::Free => "Free Pack",
+            Self::Yr => "Yuri's Revenge",
+        }
+    }
+
+    /// Whether this target matches the mounted base installation pack.
+    pub fn matches(self, pack: Pack) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Free => pack == Pack::Free,
+            Self::Yr => pack == Pack::Yuri,
+        }
+    }
+}
+
+/// Optional manifest metadata, compatibility, and dependency declarations.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Metadata {
+    /// Optional stable lowercase slug for dependency matching.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Optional ASCII version string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional author string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Optional short single-line summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Base installation targeted by this mod.
+    #[serde(skip_serializing_if = "TargetGame::is_any")]
+    pub target_game: TargetGame,
+    /// Mod IDs that must be enabled and loaded before this mod.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// Mod IDs that cannot be enabled together with this mod.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+    /// Mod IDs that, if also enabled, must load before this mod.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub load_after: Vec<String>,
+}
+
+impl Metadata {
+    /// Whether no optional metadata, compatibility, or dependency field was declared.
+    pub fn is_empty(&self) -> bool {
+        self.id.is_none()
+            && self.version.is_none()
+            && self.author.is_none()
+            && self.description.is_none()
+            && self.target_game.is_any()
+            && self.requires.is_empty()
+            && self.conflicts.is_empty()
+            && self.load_after.is_empty()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     schema: u32,
     name: String,
+    #[serde(default, deserialize_with = "present")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    version: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    author: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    target_game: Option<TargetGame>,
+    #[serde(default)]
+    requires: Vec<String>,
+    #[serde(default)]
+    conflicts: Vec<String>,
+    #[serde(default)]
+    load_after: Vec<String>,
     #[serde(default)]
     rules: Vec<String>,
     #[serde(default, deserialize_with = "present")]
@@ -54,6 +164,55 @@ impl Manifest {
             return Err("mod.json: expected schema 1".into());
         }
         label(&m.name, 32).map_err(|why| format!("mod.json: {why}"))?;
+        if let Some(id) = &m.id
+            && !valid_slug(id)
+        {
+            return Err(
+                "mod.json id: use 1-48 lowercase letters, digits, dots, underscores or hyphens starting with a letter or digit"
+                    .into(),
+            );
+        }
+        if let Some(version) = &m.version
+            && !valid_version(version)
+        {
+            return Err(
+                "mod.json version: use 1-32 ASCII version characters starting with a letter or digit"
+                    .into(),
+            );
+        }
+        if let Some(author) = &m.author
+            && !valid_metadata_text(author, 48)
+        {
+            return Err(
+                "mod.json author: use 1-48 printable ASCII characters without leading or trailing spaces"
+                    .into(),
+            );
+        }
+        if let Some(description) = &m.description
+            && !valid_metadata_text(description, 160)
+        {
+            return Err(
+                "mod.json description: use 1-160 printable ASCII characters without leading or trailing spaces"
+                    .into(),
+            );
+        }
+        let fallback = fallback_id(&m.name);
+        let self_id = m.id.as_deref().unwrap_or(&fallback);
+        validate_relations("requires", &m.requires, self_id)?;
+        validate_relations("conflicts", &m.conflicts, self_id)?;
+        validate_relations("load_after", &m.load_after, self_id)?;
+        for conflict in &m.conflicts {
+            if m.requires.iter().any(|r| r == conflict) {
+                return Err(format!(
+                    "mod.json conflicts: '{conflict}' cannot also be in requires"
+                ));
+            }
+            if m.load_after.iter().any(|l| l == conflict) {
+                return Err(format!(
+                    "mod.json conflicts: '{conflict}' cannot also be in load_after"
+                ));
+            }
+        }
         // A validated offer bounds the combined script count. Compare
         // declarations before parsing rules, compiling code or decoding maps.
         if verified.is_some_and(|info| {
@@ -138,6 +297,8 @@ pub struct ModPackage {
     usage: archive::Usage,
     layouts: layout::Budget,
     name: String,
+    fallback_id: String,
+    metadata: Metadata,
     pub(super) rules: RuleFiles,
     pub(super) ai: Option<Program>,
     pub(super) scripts: Vec<gameplay::Program>,
@@ -160,6 +321,69 @@ fn label(name: &str, max: usize) -> Result<(), String> {
         return Err(format!(
             "Use a name of 1-{max} letters, digits, spaces or simple punctuation"
         ));
+    }
+    Ok(())
+}
+
+fn valid_slug(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..=48).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..].iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+fn valid_version(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'-'))
+}
+
+fn valid_metadata_text(s: &str, max: usize) -> bool {
+    let bytes = s.as_bytes();
+    (1..=max).contains(&bytes.len())
+        && bytes[0] != b' '
+        && bytes[bytes.len() - 1] != b' '
+        && bytes.iter().all(|b| (0x20..=0x7E).contains(b))
+}
+
+fn fallback_id(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut dash = false;
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() {
+            if dash && !out.is_empty() {
+                out.push('-');
+            }
+            out.push(b.to_ascii_lowercase() as char);
+            dash = false;
+        } else {
+            dash = true;
+        }
+    }
+    out
+}
+
+fn validate_relations(field: &str, items: &[String], self_id: &str) -> Result<(), String> {
+    if items.len() > MAX_RELATIONS {
+        return Err(format!(
+            "mod.json {field}: use at most {MAX_RELATIONS} entries"
+        ));
+    }
+    for (i, item) in items.iter().enumerate() {
+        if !valid_slug(item) {
+            return Err(format!("mod.json {field}: invalid mod id"));
+        }
+        if !self_id.is_empty() && item == self_id {
+            return Err(format!("mod.json {field}: a mod cannot reference itself"));
+        }
+        if items[..i].iter().any(|prev| prev == item) {
+            return Err(format!("mod.json {field}: duplicate mod id '{item}'"));
+        }
     }
     Ok(())
 }
@@ -358,6 +582,56 @@ impl ModPackage {
         &self.name
     }
 
+    /// Explicit stable slug from the validated manifest, if declared.
+    pub fn id(&self) -> Option<&str> {
+        self.metadata.id.as_deref()
+    }
+
+    /// Explicit `id` if present, otherwise the normalized fallback slug derived from `name`.
+    pub fn effective_id(&self) -> &str {
+        self.metadata.id.as_deref().unwrap_or(&self.fallback_id)
+    }
+
+    /// Optional version string from the validated manifest.
+    pub fn version(&self) -> Option<&str> {
+        self.metadata.version.as_deref()
+    }
+
+    /// Optional author string from the validated manifest.
+    pub fn author(&self) -> Option<&str> {
+        self.metadata.author.as_deref()
+    }
+
+    /// Optional short single-line summary from the validated manifest.
+    pub fn description(&self) -> Option<&str> {
+        self.metadata.description.as_deref()
+    }
+
+    /// Target base installation declared by the manifest (defaults to [`TargetGame::Any`]).
+    pub fn target_game(&self) -> TargetGame {
+        self.metadata.target_game
+    }
+
+    /// Declared required mod IDs.
+    pub fn requires(&self) -> &[String] {
+        &self.metadata.requires
+    }
+
+    /// Declared conflicting mod IDs.
+    pub fn conflicts(&self) -> &[String] {
+        &self.metadata.conflicts
+    }
+
+    /// Declared load-order dependencies.
+    pub fn load_after(&self) -> &[String] {
+        &self.metadata.load_after
+    }
+
+    /// Optional metadata, compatibility, and dependency declarations.
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
     pub(super) fn contents(&self) -> Contents {
         Contents {
             rules: !self.rules.is_empty(),
@@ -551,12 +825,25 @@ impl ModPackage {
         } else {
             None
         };
+        let fallback_id = fallback_id(&m.name);
+        let metadata = Metadata {
+            id: m.id,
+            version: m.version,
+            author: m.author,
+            description: m.description,
+            target_game: m.target_game.unwrap_or_default(),
+            requires: m.requires,
+            conflicts: m.conflicts,
+            load_after: m.load_after,
+        };
         Ok(Self {
             archive: bytes,
             file,
             usage,
             layouts: budget.since(prior.layouts),
             name: m.name,
+            fallback_id,
+            metadata,
             rules,
             ai,
             scripts,

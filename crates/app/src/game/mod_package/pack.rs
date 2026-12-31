@@ -136,13 +136,22 @@ pub fn pack(dir: &Path, output: &Path) -> Result<Value, String> {
         .into_inner();
     let package = ModPackage::standalone(bytes.into())?;
     publish_new(output, |file| file.write_all(&package.archive))?;
-    Ok(json!({
+    let mut report = json!({
         "ok": true,
         "scope": "pack",
         "name": package.name(),
         "files": builder.names,
         "bytes": package.archive.len()
-    }))
+    });
+    if !package.metadata().is_empty()
+        && let (Some(dst), Ok(Value::Object(meta))) = (
+            report.as_object_mut(),
+            serde_json::to_value(package.metadata()),
+        )
+    {
+        dst.extend(meta);
+    }
+    Ok(report)
 }
 
 // A full disk or interrupted write must not leave a partial ZIP under the

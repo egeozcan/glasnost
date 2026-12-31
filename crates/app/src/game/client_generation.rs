@@ -92,7 +92,7 @@ pub(super) struct State {
     designs: Arc<[Arc<Design>]>,
     pub(super) open: bool,
     picker_size: (i32, i32),
-    pack: Pack,
+    pub(super) pack: Pack,
     design: usize,
     players: u8,
     size: usize,

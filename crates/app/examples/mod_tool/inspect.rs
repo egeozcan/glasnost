@@ -84,6 +84,9 @@ pub fn run(args: &[String], query: Option<&str>) -> Result<Value, String> {
         "mods": selection.names(),
         "notices": selection.notices(),
     });
+    if let Some(metadata) = selection.metadata() {
+        report["metadata"] = json!(metadata);
+    }
     let (scope, matches) = match (input.base, query) {
         (Some(base), Some(query)) => {
             report["query"] = json!(query);

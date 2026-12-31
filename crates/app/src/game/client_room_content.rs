@@ -817,6 +817,7 @@ impl Client {
         self.begin_job(Job::Mod {
             choice,
             vfs,
+            pack: self.active_pack(),
             ticket,
             lifetime: Some(lifetime),
         });

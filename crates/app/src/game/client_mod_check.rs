@@ -6,7 +6,10 @@ use super::{
     Client, GenHit, Job, MenuHit, ModChoice, ModLibrary, ModSet, Session, SessionEvent, SetupHit,
     run_job,
 };
-use crate::game::{mod_package::ModPackage, session::content_hash};
+use crate::game::{
+    mod_package::{Metadata, ModPackage},
+    session::content_hash,
+};
 use glasnost_sim::{
     econ::{production::available_credits, setup::credits_setting},
     rules::Kind,
@@ -19,6 +22,16 @@ use std::sync::Arc;
 #[path = "client_mod_explain.rs"]
 mod explain;
 pub use explain::Explanation;
+
+/// Manifest name and optional metadata for one package in a selection.
+#[derive(Debug, Serialize)]
+pub struct PackageReport {
+    /// Display name from the manifest.
+    pub name: String,
+    /// Optional metadata, compatibility, and dependency declarations.
+    #[serde(flatten)]
+    pub metadata: Metadata,
+}
 
 /// The same ordered, validated ZIPs, budgets and winner selection used by the manager.
 pub struct Selection(Arc<ModSet>);
@@ -71,6 +84,24 @@ impl Selection {
     /// The same non-blocking notices shown before Apply.
     pub fn notices(&self) -> &[String] {
         &self.0.overrides
+    }
+
+    /// Optional per-package metadata in load order, present when any selected mod declares
+    /// optional metadata, compatibility, or dependency fields.
+    pub fn metadata(&self) -> Option<Vec<PackageReport>> {
+        if self.0.packages.iter().all(|p| p.metadata().is_empty()) {
+            return None;
+        }
+        Some(
+            self.0
+                .packages
+                .iter()
+                .map(|p| PackageReport {
+                    name: p.name().to_owned(),
+                    metadata: p.metadata().clone(),
+                })
+                .collect(),
+        )
     }
 
     /// Start one game per effective layout, including each design's preview.
@@ -156,6 +187,9 @@ impl Selection {
         mut sample: impl FnMut(&mut Client, Target) -> Result<T, String>,
     ) -> Result<Vec<T>, String> {
         let package = &self.0;
+        if let Some(pack) = c.active_pack() {
+            package.check_target(pack)?;
+        }
         c.select_mod(ModChoice::Apply(package.clone()));
         finish(c);
         if c.active_mod().is_none() {
@@ -716,5 +750,47 @@ mod tests {
             .unwrap_err();
             assert!(why.contains(expected), "{why}");
         }
+    }
+
+    #[test]
+    fn check_rejects_mismatched_target_game_and_exposes_metadata() {
+        let free_only = zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Free Pack Mod","id":"fp-mod","version":"1.0.0","target_game":"free","rules":["p.jsonc"]}"#,
+            ),
+            (
+                "p.jsonc",
+                br#"{"schema":1,"mode":"patch","sim":{"vehicles":{"Cart":{"sight":8}}}}"#,
+            ),
+        ]);
+        let pkg = Arc::new(ModPackage::parse(&free_only).unwrap());
+        let selection = Selection::resolve(&ModLibrary::single(pkg)).unwrap();
+        let meta = selection.metadata().unwrap();
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].name, "Free Pack Mod");
+        assert_eq!(meta[0].metadata.id.as_deref(), Some("fp-mod"));
+        assert_eq!(meta[0].metadata.version.as_deref(), Some("1.0.0"));
+        assert_eq!(
+            meta[0].metadata.target_game,
+            crate::game::mod_package::TargetGame::Free
+        );
+
+        // Synthetic client() install is Yuri's Revenge, so a Free Pack mod is refused.
+        let mut c = client();
+        let err = selection.run(&mut c, Options::default()).unwrap_err();
+        assert!(
+            err.contains("Free Pack Mod targets Free Pack, not Yuri's Revenge."),
+            "{err}"
+        );
+        assert!(c.idle_menu() && c.active_mod().is_none());
+
+        // A legacy mod with no metadata returns None from Selection::metadata().
+        let legacy = Selection::resolve(&ModLibrary::single(patch(
+            "Plain",
+            json!({"vehicles":{"Cart":{"sight":8}}}),
+        )))
+        .unwrap();
+        assert!(legacy.metadata().is_none());
     }
 }

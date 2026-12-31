@@ -32,7 +32,8 @@ impl Client {
 
     pub(super) fn open_mod_manager(&mut self, draft: ModLibrary) {
         self.reset_mod_controls();
-        self.editor = Some(packages::Editor::new(draft));
+        let pack = self.active_pack();
+        self.editor = Some(packages::Editor::new(draft, pack));
     }
 
     pub(super) fn cancel_mods(&mut self) {
@@ -78,11 +79,12 @@ impl Client {
         self.cancel_game_gesture();
         self.menu_targets = Default::default();
         self.mod_picker = Default::default();
+        let pack = self.active_pack();
         let Some(editor) = &mut self.editor else {
             return;
         };
         let was_valid = editor.preview.is_ok();
-        editor.preview = editor.draft.resolve();
+        editor.preview = editor.draft.resolve_for(pack);
         editor.error = None;
         let next = match (at, editor.draft.entries.len()) {
             (_, 0) => Action::Add,
@@ -131,6 +133,14 @@ impl Client {
                 }
                 None
             }
+            Action::Sort => match editor.draft.sort_by_dependencies() {
+                Ok(true) => Some(0),
+                Ok(false) => return,
+                Err(why) => {
+                    self.mod_error(why);
+                    return;
+                }
+            },
             Action::Toggle(i) if i < rows.len() => {
                 rows[i].enabled = !rows[i].enabled;
                 Some(i)
@@ -183,6 +193,11 @@ impl Client {
             .iter()
             .map(|e| Item {
                 name: e.package.name(),
+                version: e.package.version(),
+                author: e.package.author(),
+                description: e.package.description(),
+                target: (!e.package.target_game().is_any())
+                    .then(|| e.package.target_game().label()),
                 contents: e.package.contents(),
                 bytes: e.package.archive.len() as u32,
                 enabled: e.enabled,
@@ -193,6 +208,7 @@ impl Client {
             Ok(None) => Ok(&[][..]),
             Err(why) => Err(why.as_str()),
         };
+        let can_sort = editor.draft.can_sort_by_dependencies();
         let (mut draw, targets, metrics, scroll) = Manager {
             items,
             bundled: bundled(&editor.draft),
@@ -202,6 +218,7 @@ impl Client {
             preview,
             error: editor.error.as_deref(),
             busy: self.busy,
+            can_sort,
         }
         .view(size, safe, hover, self.screen_scroll, reveal);
         self.screen_scroll = scroll;

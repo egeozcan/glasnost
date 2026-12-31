@@ -223,6 +223,7 @@ impl ModChoice {
     pub(super) async fn run(
         self,
         mut vfs: Vfs,
+        pack: Option<glasnost_mapgen::Pack>,
         ticket: Arc<()>,
         lifetime: Option<Weak<()>>,
     ) -> Done {
@@ -238,6 +239,17 @@ impl ModChoice {
                 };
             }
         };
+        if let Some(p) = &package
+            && let Some(pack) = pack
+            && let Err(why) = p.check_target(pack)
+        {
+            return Done::Mod {
+                vfs,
+                ticket,
+                package,
+                menu: Err(why),
+            };
+        }
         // A previous game may have left a theater or a side mounted.
         let options = *vfs.game_options();
         vfs.mount_startup(options).await;
@@ -299,10 +311,10 @@ pub(super) struct Editor {
 }
 
 impl Editor {
-    pub(super) fn new(draft: ModLibrary) -> Self {
+    pub(super) fn new(draft: ModLibrary, pack: Option<glasnost_mapgen::Pack>) -> Self {
         Self {
             lifetime: Arc::new(()),
-            preview: draft.resolve(),
+            preview: draft.resolve_for(pack),
             draft,
             error: None,
             reveal: false,
@@ -361,6 +373,11 @@ impl Client {
             session.play.capture.refresh_start(game);
         }
         Ok(())
+    }
+
+    /// The base installation pack of the currently mounted install, if any.
+    pub(super) fn active_pack(&self) -> Option<glasnost_mapgen::Pack> {
+        self.install.as_ref().map(|_| self.generation.pack)
     }
 
     /// The current local selection, including while a removal is in flight.
@@ -449,6 +466,7 @@ impl Client {
         self.begin_job(Job::Mod {
             choice,
             vfs,
+            pack: self.active_pack(),
             ticket: Arc::new(()),
             lifetime: self.editor.as_ref().map(|e| Arc::downgrade(&e.lifetime)),
         });

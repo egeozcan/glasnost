@@ -2036,3 +2036,45 @@ fn legacy_lua_uses_a_matching_local_strategy_only_when_needed() {
         }
     });
 }
+
+#[test]
+fn opening_a_recording_enforces_target_game_compatibility() {
+    use crate::game::mod_package::{ModPackage, tests::zip};
+    on_stack(|| {
+        let mut source = player(false);
+        start(&mut source, 20);
+        panel(&mut source);
+        let raw = export(&mut source, Hit::Save);
+        drop(source);
+
+        let free_zip = zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Free Save Mod","target_game":"free","ai":"bot.lua"}"#,
+            ),
+            ("bot.lua", b"memory.n = 1"),
+        ]);
+        let pkg = ModPackage::parse(&free_zip).unwrap();
+        let mut file = MatchFile::decode(raw).unwrap();
+        file.core.mods = vec![pkg.info()];
+        file.zips = vec![Some(free_zip.into())];
+        let encoded: Bytes = file.encode(true, false).unwrap().into();
+
+        // Synthetic `player(false)` is classified as Yuri's Revenge, so opening a save
+        // whose mod targets Free Pack must fail cleanly through `Open::new` -> `Dependencies::prepare`.
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, encoded);
+        assert!(c.files.page == Some(Page::Review), "{}", c.files.note);
+        hit(&mut c, Hit::Load);
+        assert!(
+            c.files.error
+                && c.files
+                    .note
+                    .contains("Free Save Mod targets Free Pack, not Yuri's Revenge."),
+            "{}",
+            c.files.note
+        );
+        assert!(c.session.is_none());
+    });
+}

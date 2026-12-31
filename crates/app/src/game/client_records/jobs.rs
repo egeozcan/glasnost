@@ -59,6 +59,7 @@ pub(super) struct Staged {
 pub(super) struct Open {
     review: Review,
     opening: OpenAs,
+    pack: Option<glasnost_mapgen::Pack>,
     installed: Option<FileRef>,
     cursor: CursorPaletteKeep,
     palettes: Option<glasnost_render::palette::PaletteState>,
@@ -87,6 +88,7 @@ impl Open {
         });
         let explicit = client.package.is_none() && c.loose_rules;
         Self {
+            pack: client.active_pack(),
             installed,
             cursor: i.cursor_palette.clone(),
             palettes: client.palettes.clone(),
@@ -116,7 +118,12 @@ impl Open {
     async fn stage(self, mut vfs: Vfs, work: &mut Work) -> Result<Finished, String> {
         let file = &self.review.file;
         let core = &file.core;
-        let mut inputs = match self.review.deps.prepare(file, self.trial, work).await {
+        let mut inputs = match self
+            .review
+            .deps
+            .prepare(file, self.trial, self.pack, work)
+            .await
+        {
             Ok(inputs) => inputs,
             Err(InputError::Included(i, why)) => return Ok(Finished::SkipIncluded(i, why)),
             Err(InputError::Other(why)) => return Err(why),

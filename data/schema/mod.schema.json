@@ -8,6 +8,52 @@
   "properties": {
     "schema": { "type": "integer", "const": 1 },
     "name": { "$ref": "#/$defs/label", "maxLength": 32 },
+    "id": {
+      "description": "Optional stable lowercase identifier for dependency matching.",
+      "$ref": "#/$defs/slug"
+    },
+    "version": {
+      "description": "Optional ASCII version string.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9.+_-]{0,31}$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "author": {
+      "description": "Optional author name.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48,
+      "pattern": "^[!-~]([ -~]{0,46}[!-~])?$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "description": {
+      "description": "Optional short single-line summary.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "pattern": "^[!-~]([ -~]{0,158}[!-~])?$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "target_game": {
+      "description": "Base installation targeted by this mod.",
+      "type": "string",
+      "enum": ["any", "free", "yr"],
+      "default": "any"
+    },
+    "requires": {
+      "description": "Mod IDs that must be enabled and loaded before this mod.",
+      "$ref": "#/$defs/relations"
+    },
+    "conflicts": {
+      "description": "Mod IDs that cannot be enabled together with this mod.",
+      "$ref": "#/$defs/relations"
+    },
+    "load_after": {
+      "description": "Mod IDs that, if also enabled, must load before this mod.",
+      "$ref": "#/$defs/relations"
+    },
     "rules": {
       "description": "Apply these rules files in order.",
       "type": "array",
@@ -122,6 +168,19 @@
         "name": { "$ref": "#/$defs/label", "maxLength": 24 },
         "file": { "type": "string" }
       }
+    },
+    "slug": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48,
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,47}$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "relations": {
+      "type": "array",
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/slug" }
     }
   }
 }

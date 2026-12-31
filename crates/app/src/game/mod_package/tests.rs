@@ -995,3 +995,465 @@ fn hd_vehicle_destroyed_scale_divisibility_and_aggregate_budget() {
         .unwrap();
     assert_eq!(add_lib.entries.len(), 3);
 }
+
+#[test]
+fn manifest_metadata_compatibility_and_relations_validation() {
+    let parse_manifest = |mut m: serde_json::Value| {
+        m["schema"] = json!(1);
+        m["rules"] = json!(["r.jsonc"]);
+        ModPackage::parse(&zip(&[
+            ("mod.json", m.to_string().as_bytes()),
+            ("r.jsonc", RULE),
+        ]))
+    };
+
+    // Valid full metadata manifest.
+    let full = parse_manifest(json!({
+        "name": "Signal Pack",
+        "id": "signal.pack_1-beta",
+        "version": "1.2.0-beta.1+42",
+        "author": "Jane Doe",
+        "description": "Balances scouts and adds new opening funds.",
+        "target_game": "free",
+        "requires": ["core-lib", "shared.rules"],
+        "conflicts": ["old-mod"],
+        "load_after": ["base-tune", "core-lib"]
+    }))
+    .unwrap();
+    assert_eq!(full.id(), Some("signal.pack_1-beta"));
+    assert_eq!(full.effective_id(), "signal.pack_1-beta");
+    assert_eq!(full.version(), Some("1.2.0-beta.1+42"));
+    assert_eq!(full.author(), Some("Jane Doe"));
+    assert_eq!(
+        full.description(),
+        Some("Balances scouts and adds new opening funds.")
+    );
+    assert_eq!(full.target_game(), TargetGame::Free);
+    assert_eq!(full.requires(), ["core-lib", "shared.rules"]);
+    assert_eq!(full.conflicts(), ["old-mod"]);
+    assert_eq!(full.load_after(), ["base-tune", "core-lib"]);
+    assert!(!full.metadata().is_empty());
+
+    // Omitted metadata defaults cleanly and derives fallback ID from name.
+    let minimal = parse_manifest(json!({"name": "Frost's Ember (v2.0)"})).unwrap();
+    assert_eq!(minimal.id(), None);
+    assert_eq!(minimal.effective_id(), "frost-s-ember-v2-0");
+    assert_eq!(minimal.version(), None);
+    assert_eq!(minimal.author(), None);
+    assert_eq!(minimal.description(), None);
+    assert_eq!(minimal.target_game(), TargetGame::Any);
+    assert!(minimal.requires().is_empty());
+    assert!(minimal.conflicts().is_empty());
+    assert!(minimal.load_after().is_empty());
+    assert!(minimal.metadata().is_empty());
+
+    // Explicit target_game values.
+    assert_eq!(
+        parse_manifest(json!({"name": "AnyMod", "target_game": "any"}))
+            .unwrap()
+            .target_game(),
+        TargetGame::Any
+    );
+    assert_eq!(
+        parse_manifest(json!({"name": "YrMod", "target_game": "yr"}))
+            .unwrap()
+            .target_game(),
+        TargetGame::Yr
+    );
+
+    // Explicit null rejection for every optional field.
+    for field in [
+        "id",
+        "version",
+        "author",
+        "description",
+        "target_game",
+        "requires",
+        "conflicts",
+        "load_after",
+    ] {
+        let mut m = json!({"name": "NullTest"});
+        m[field] = json!(null);
+        assert!(parse_manifest(m).is_err(), "{field}: null must be rejected");
+    }
+
+    // Invalid `id` values.
+    for bad_id in [
+        "",
+        "-leading",
+        ".leading",
+        "_leading",
+        "Upper",
+        "has space",
+        "bad/slash",
+        &"a".repeat(49),
+    ] {
+        assert!(
+            parse_manifest(json!({"name": "BadId", "id": bad_id})).is_err(),
+            "id={bad_id:?}"
+        );
+    }
+
+    // Invalid `version` values.
+    for bad_ver in [
+        "",
+        ".1.0",
+        "-1.0",
+        "1.0 beta",
+        "1.0\n",
+        "1.0 ",
+        " 1.0",
+        &"1".repeat(33),
+    ] {
+        assert!(
+            parse_manifest(json!({"name": "BadVer", "version": bad_ver})).is_err(),
+            "version={bad_ver:?}"
+        );
+    }
+
+    // Invalid `author` and `description` values (empty, untrimmed, control chars, non-ASCII, too long).
+    for bad_author in [
+        "",
+        " ",
+        " Alice",
+        "Alice ",
+        "A\nb",
+        "A\tb",
+        "Élan",
+        &"a".repeat(49),
+    ] {
+        assert!(
+            parse_manifest(json!({"name": "BadAuthor", "author": bad_author})).is_err(),
+            "author={bad_author:?}"
+        );
+    }
+    for bad_desc in [
+        "",
+        "  ",
+        " Leading",
+        "Trailing ",
+        "Line 1\nLine 2",
+        "Non-ASCII — dash",
+        &"d".repeat(161),
+    ] {
+        assert!(
+            parse_manifest(json!({"name": "BadDesc", "description": bad_desc})).is_err(),
+            "description={bad_desc:?}"
+        );
+    }
+
+    // Invalid `target_game`.
+    assert!(parse_manifest(json!({"name": "BadTarget", "target_game": "ra2"})).is_err());
+
+    // Self-reference rejection (both explicit id and derived fallback id).
+    for field in ["requires", "conflicts", "load_after"] {
+        assert!(
+            parse_manifest(json!({"name": "My Mod", field: ["my-mod"]}))
+                .unwrap_err()
+                .contains("reference itself"),
+            "fallback self-ref in {field}"
+        );
+        assert!(
+            parse_manifest(json!({"name": "Other Name", "id": "custom-id", field: ["custom-id"]}))
+                .unwrap_err()
+                .contains("reference itself"),
+            "explicit self-ref in {field}"
+        );
+    }
+
+    // Duplicate entries and >8 relation limit.
+    let nine: Vec<String> = (0..9).map(|i| format!("dep-{i}")).collect();
+    for field in ["requires", "conflicts", "load_after"] {
+        assert!(
+            parse_manifest(json!({"name": "Dup", field: ["dep-a", "dep-a"]}))
+                .unwrap_err()
+                .contains("duplicate"),
+            "duplicate in {field}"
+        );
+        assert!(
+            parse_manifest(json!({"name": "TooMany", field: nine}))
+                .unwrap_err()
+                .contains("at most 8"),
+            "budget in {field}"
+        );
+        assert!(
+            parse_manifest(json!({"name": "BadSlug", field: ["NotValid"]})).is_err(),
+            "invalid slug in {field}"
+        );
+    }
+
+    // Overlap between `conflicts` and `requires` or `load_after`.
+    assert!(
+        parse_manifest(json!({"name": "Overlap1", "requires": ["a"], "conflicts": ["a"]}))
+            .unwrap_err()
+            .contains("cannot also be in requires")
+    );
+    assert!(
+        parse_manifest(json!({"name": "Overlap2", "load_after": ["a"], "conflicts": ["a"]}))
+            .unwrap_err()
+            .contains("cannot also be in load_after")
+    );
+}
+
+#[test]
+fn library_dependencies_conflicts_ordering_targets_and_stable_sort() {
+    let make = |mut m: serde_json::Value| -> Arc<ModPackage> {
+        m["schema"] = json!(1);
+        m["rules"] = json!(["r.jsonc"]);
+        Arc::new(
+            ModPackage::parse(&zip(&[
+                ("mod.json", m.to_string().as_bytes()),
+                ("r.jsonc", RULE),
+            ]))
+            .unwrap(),
+        )
+    };
+
+    // Duplicate explicit `id` is rejected in ModLibrary::add even if names differ.
+    let mut dup_lib = ModLibrary::default();
+    dup_lib
+        .add(make(json!({"name": "Core One", "id": "core"})))
+        .unwrap();
+    assert!(
+        dup_lib
+            .add(make(json!({"name": "Core Two", "id": "core"})))
+            .unwrap_err()
+            .contains("Mod id 'core' is already in the list")
+    );
+
+    // `requires`: missing, disabled, out-of-order, satisfied (via explicit id and fallback id).
+    let core = make(json!({"name": "Core Base"})); // fallback id: "core-base"
+    let addon = make(json!({"name": "Addon", "requires": ["core-base"]}));
+
+    let mut lib = ModLibrary::single(addon.clone());
+    assert!(
+        lib.resolve()
+            .err()
+            .unwrap()
+            .contains("requires 'core-base'")
+    );
+
+    lib.add(core.clone()).unwrap();
+    // Currently [Addon, Core Base] -> out of order.
+    assert_eq!(
+        lib.resolve().err().unwrap(),
+        "Addon must load after 'Core Base' (core-base)."
+    );
+
+    // Disabled dependency reports clearly.
+    lib.entries[1].enabled = false;
+    let disabled_err = lib.resolve().err().unwrap();
+    assert!(
+        disabled_err.contains("Addon requires 'core-base'") && disabled_err.contains("off"),
+        "{disabled_err}"
+    );
+    lib.entries[1].enabled = true;
+
+    // Auto-sort fixes order cleanly and returns true, then false when already sorted.
+    assert!(lib.sort_by_dependencies().unwrap());
+    assert_eq!(
+        lib.entries
+            .iter()
+            .map(|e| e.package.name())
+            .collect::<Vec<_>>(),
+        ["Core Base", "Addon"]
+    );
+    assert!(!lib.sort_by_dependencies().unwrap());
+    assert!(lib.resolve().unwrap().is_some());
+
+    // `conflicts` detected in both directions.
+    let alpha = make(json!({"name": "Alpha", "id": "alpha"}));
+    let beta = make(json!({"name": "Beta", "conflicts": ["alpha"]}));
+    for pair in [[alpha.clone(), beta.clone()], [beta.clone(), alpha.clone()]] {
+        let mut c_lib = ModLibrary::default();
+        for p in pair {
+            c_lib.add(p).unwrap();
+        }
+        let err = c_lib.resolve().err().unwrap();
+        assert!(err.contains("Beta conflicts with 'Alpha'"), "{err}");
+    }
+
+    // `load_after`: satisfied, violated, and ignored when target is disabled/absent.
+    let early = make(json!({"name": "Early", "id": "early"}));
+    let late = make(json!({"name": "Late", "load_after": ["early"]}));
+    let mut order_lib = ModLibrary::single(late.clone());
+    assert!(order_lib.resolve().unwrap().is_some()); // ignored when absent
+    order_lib.add(early.clone()).unwrap();
+    assert_eq!(
+        order_lib.resolve().err().unwrap(),
+        "Late must load after 'Early'."
+    );
+    order_lib.entries[1].enabled = false;
+    assert!(order_lib.resolve().unwrap().is_some()); // ignored when disabled
+    order_lib.entries[1].enabled = true;
+    assert!(order_lib.sort_by_dependencies().unwrap());
+    assert!(order_lib.resolve().unwrap().is_some());
+
+    // Stable topological sort preserves relative order of unrelated mods and keeps disabled rows in place.
+    let u1 = make(json!({"name": "Unrelated 1"}));
+    let u2 = make(json!({"name": "Unrelated 2"}));
+    let off = make(json!({"name": "Disabled Mid"}));
+    let a = make(json!({"name": "A", "id": "a"}));
+    let b = make(json!({"name": "B", "id": "b", "requires": ["a"]}));
+    let c = make(json!({"name": "C", "id": "c", "load_after": ["b"]}));
+    let mut stable = ModLibrary::default();
+    for p in [c, u1, off, b, u2, a] {
+        stable.add(p).unwrap();
+    }
+    stable.entries[2].enabled = false;
+    assert!(stable.sort_by_dependencies().unwrap());
+    assert_eq!(
+        stable
+            .entries
+            .iter()
+            .map(|e| (e.package.name(), e.enabled))
+            .collect::<Vec<_>>(),
+        [
+            ("Unrelated 1", true),
+            ("Unrelated 2", true),
+            ("Disabled Mid", false),
+            ("A", true),
+            ("B", true),
+            ("C", true),
+        ]
+    );
+    assert!(stable.resolve().unwrap().is_some());
+
+    // Cycle detection in both `resolve()` and `sort_by_dependencies()`.
+    // Downstream dependents of a cycle and upstream prerequisites are excluded
+    // from the reported cycle members.
+    let upstream = make(json!({"name": "Upstream", "id": "upstream"}));
+    let cyc_a = make(json!({"name": "Cycle A", "id": "cyc-a", "requires": ["upstream", "cyc-b"]}));
+    let cyc_b = make(json!({"name": "Cycle B", "id": "cyc-b", "load_after": ["cyc-a"]}));
+    let downstream_1 = make(json!({"name": "Downstream 1", "id": "down-1", "requires": ["cyc-a"]}));
+    let downstream_2 =
+        make(json!({"name": "Downstream 2", "id": "down-2", "load_after": ["down-1"]}));
+    let mut cyc = ModLibrary::default();
+    for p in [upstream, cyc_a, cyc_b, downstream_1, downstream_2] {
+        cyc.add(p).unwrap();
+    }
+    let cyc_err = cyc.resolve().err().unwrap();
+    assert_eq!(cyc_err, "Circular dependency between: Cycle A, Cycle B.");
+    assert_eq!(cyc.sort_by_dependencies().unwrap_err(), cyc_err);
+    assert!(!cyc.can_sort_by_dependencies());
+
+    // Explicit `id` vs derived fallback `id` collisions are rejected in both insertion orders.
+    let fallback_foo = make(json!({"name": "Foo Bar"})); // fallback id: "foo-bar"
+    let explicit_foo = make(json!({"name": "Custom Name", "id": "foo-bar"}));
+    for pair in [
+        [fallback_foo.clone(), explicit_foo.clone()],
+        [explicit_foo.clone(), fallback_foo.clone()],
+    ] {
+        let mut coll = ModLibrary::default();
+        coll.add(pair[0].clone()).unwrap();
+        let err = coll.add(pair[1].clone()).unwrap_err();
+        assert!(
+            err.contains("Mod id 'foo-bar' is already in the list"),
+            "{err}"
+        );
+    }
+
+    // Multiple mods with colliding derived fallback IDs ("Foo Bar" and "Foo-Bar")
+    // are both checked by `requires`, `load_after`, and `conflicts`.
+    let foo_space = make(json!({"name": "Foo Bar"})); // fallback id: "foo-bar"
+    let foo_dash = make(json!({"name": "Foo-Bar"})); // fallback id: "foo-bar"
+
+    // `load_after` must load after BOTH matching fallback providers.
+    let after_foo = make(json!({"name": "After Foo", "load_after": ["foo-bar"]}));
+    let mut dup_fb = ModLibrary::default();
+    dup_fb.add(foo_space.clone()).unwrap();
+    dup_fb.add(after_foo).unwrap();
+    dup_fb.add(foo_dash.clone()).unwrap();
+    assert_eq!(
+        dup_fb.resolve().err().unwrap(),
+        "After Foo must load after 'Foo-Bar'."
+    );
+    assert!(dup_fb.sort_by_dependencies().unwrap());
+    assert_eq!(
+        dup_fb
+            .entries
+            .iter()
+            .map(|e| e.package.name())
+            .collect::<Vec<_>>(),
+        ["Foo Bar", "Foo-Bar", "After Foo"]
+    );
+    assert!(dup_fb.resolve().unwrap().is_some());
+
+    // `requires` must also load after BOTH matching fallback providers.
+    let req_foo = make(json!({"name": "Req Foo", "requires": ["foo-bar"]}));
+    let mut dup_req = ModLibrary::default();
+    dup_req.add(foo_space.clone()).unwrap();
+    dup_req.add(req_foo).unwrap();
+    dup_req.add(foo_dash.clone()).unwrap();
+    assert_eq!(
+        dup_req.resolve().err().unwrap(),
+        "Req Foo must load after 'Foo-Bar'."
+    );
+    assert!(dup_req.sort_by_dependencies().unwrap());
+    assert_eq!(
+        dup_req
+            .entries
+            .iter()
+            .map(|e| e.package.name())
+            .collect::<Vec<_>>(),
+        ["Foo Bar", "Foo-Bar", "Req Foo"]
+    );
+    assert!(dup_req.resolve().unwrap().is_some());
+
+    // `conflicts` matches every enabled fallback provider even if the first is disabled.
+    let conf_foo = make(json!({"name": "Conf Foo", "conflicts": ["foo-bar"]}));
+    let mut dup_conf = ModLibrary::default();
+    dup_conf.add(foo_space).unwrap();
+    dup_conf.add(foo_dash).unwrap();
+    dup_conf.add(conf_foo).unwrap();
+    assert_eq!(
+        dup_conf.resolve().err().unwrap(),
+        "Conf Foo conflicts with 'Foo Bar'."
+    );
+    dup_conf.entries[0].enabled = false;
+    assert_eq!(
+        dup_conf.resolve().err().unwrap(),
+        "Conf Foo conflicts with 'Foo-Bar'."
+    );
+    dup_conf.entries[1].enabled = false;
+    assert!(dup_conf.resolve().unwrap().is_some());
+
+    // Out-of-order diagnostic includes display name and slug when they differ.
+    let custom_core = make(json!({"name": "My Core Pack", "id": "core-id"}));
+    let custom_addon = make(json!({"name": "My Addon", "requires": ["core-id"]}));
+    let mut custom_order = ModLibrary::single(custom_addon);
+    custom_order.add(custom_core).unwrap();
+    assert_eq!(
+        custom_order.resolve().err().unwrap(),
+        "My Addon must load after 'My Core Pack' (core-id)."
+    );
+
+    // `target_game` compatibility checks: Free Pack vs Yuri's Revenge vs Any.
+    let free_mod = make(json!({"name": "Free Mod", "target_game": "free"}));
+    let yr_mod = make(json!({"name": "YR Mod", "target_game": "yr"}));
+    let any_mod = make(json!({"name": "Any Mod", "target_game": "any"}));
+
+    let free_lib = ModLibrary::single(free_mod);
+    assert!(free_lib.resolve_for(Some(Pack::Free)).unwrap().is_some());
+    assert!(
+        free_lib
+            .resolve_for(Some(Pack::Yuri))
+            .err()
+            .unwrap()
+            .contains("Free Mod targets Free Pack, not Yuri's Revenge")
+    );
+
+    let yr_lib = ModLibrary::single(yr_mod);
+    assert!(yr_lib.resolve_for(Some(Pack::Yuri)).unwrap().is_some());
+    assert!(
+        yr_lib
+            .resolve_for(Some(Pack::Free))
+            .err()
+            .unwrap()
+            .contains("YR Mod targets Yuri's Revenge, not Free Pack")
+    );
+
+    let any_lib = ModLibrary::single(any_mod);
+    assert!(any_lib.resolve_for(Some(Pack::Free)).unwrap().is_some());
+    assert!(any_lib.resolve_for(Some(Pack::Yuri)).unwrap().is_some());
+}
