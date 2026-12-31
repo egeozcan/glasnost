@@ -122,7 +122,7 @@ pub enum Job {
         /// The player houses show our colour-blind colours (the person's
         /// setting; presentation only).
         colour_blind: bool,
-        /// Load-time palette-aware 2× pixel-art upscaling for 1× sprites and
+        /// Palette-aware 2× pixel-art upscaling for this game's 1× sprites and
         /// terrain tiles (presentation only).
         xbrz_upscale: bool,
         /// `local` is an AI house the client watches (the performance

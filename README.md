@@ -137,9 +137,11 @@ For the [free pack](docs/free-pack.md), choose **[Raptor](docs/dev/ai-scripts.md
 
 **The end screen** shows victory or defeat and, for each player, what they built, killed and lost, and a score.
 
-**Settings** (from the main menu, or from the options menu outside network games) has sound effects, voices and music volume, scroll speed, captions for announcements, colour-blind house colours, name tips over units, touchpad scrolling, **Display scale** and **Interface size**, and the command keys. Settings are kept between sessions.
+**Settings** (from the main menu, or from the options menu outside network games) has sound effects, voices and music volume, scroll speed, captions for announcements, colour-blind house colours, name tips over units, touchpad scrolling, **Display scale** and **Interface size**, **Enhanced visuals**, **Sprite filter**, and the command keys. Settings are kept between sessions.
 
 **Interface size** defaults to **Auto**. Menus and the sidebar grow with the window while the battlefield keeps its zoom. The setting shows the percentage in use. You can also pick a fixed size from 100% to 400%. If it gets too large for the window, the game uses the largest size that fits and restores your choice when there's room. **Display scale** adjusts the entire picture for your display's pixel density.
+
+**Enhanced visuals** draws vehicles and aircraft with smoother shading, lights the battlefield in full colour and softens beams and flashes. **Sprite filter** smooths the edges of 2D art: **Sharp** at once, **xBRZ 2x** from the next game on. The filters need a **Display scale** of 2x or more to show. Both settings are off by default and change only the picture.
 
 ## Saves and replays
 
