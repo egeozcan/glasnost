@@ -3517,3 +3517,64 @@ fn an_enhanced_highlight_fades_into_the_shroud_as_on_the_cpu() {
         assert!(gain(64) < gain(127) * 2 / 3, "{what}: {} at half", gain(64));
     }
 }
+
+/// Our own filter (Sharp): at every whole-number ratio the pixels beside an
+/// edge between two texels take some of the neighbour, texel interiors stay
+/// exact from 3x on, and a transparent neighbour lends nothing.
+#[test]
+fn sharp_blends_texel_edges_at_whole_ratios_without_halos() {
+    use glasnost_fmt::image::Rgb8;
+    use glasnost_render::map_gpu::RenderOptions;
+    let Some(gpu) = device() else {
+        return;
+    };
+    let mut row = [Rgb8::default(); 256];
+    row[1] = Rgb8::new(200, 40, 0);
+    row[2] = Rgb8::new(40, 200, 0);
+    // Blue would be the halo: the transparent entry's own colour.
+    row[0] = Rgb8::new(0, 0, 255);
+    let mut s = Scene::default();
+    s.add_row_rgb(row);
+    let image = s.add_image(IndexedImage::new(4, 1, vec![0, 1, 2, 0]).unwrap());
+    let mut item = flat_item(image, 2, 1);
+    item.paint = Paint::Row(0);
+    s.items.push(item);
+    let sharp = RenderOptions {
+        true_color: true,
+        sharp_filter: true,
+        ..RenderOptions::default()
+    };
+    let crisp = RenderOptions {
+        sharp_filter: false,
+        ..sharp
+    };
+    let size = (8, 3);
+    for scale in 1..=4u32 {
+        let line = |opts| -> Vec<[u8; 3]> {
+            let px = drawn_with(&gpu, &s, size, scale, opts, None);
+            let y = scale + scale / 2;
+            (2 * scale..6 * scale)
+                .map(|x| ((y * size.0 * scale + x) * 4) as usize)
+                .map(|i| [px[i], px[i + 1], px[i + 2]])
+                .collect()
+        };
+        let (soft, hard) = (line(sharp), line(crisp));
+        if scale == 1 {
+            assert_eq!(soft, hard, "nothing to filter at 1x");
+            continue;
+        }
+        let n = scale as usize;
+        // The transparent columns stay empty, and the sprite's outer edge
+        // is its own colour, exact.
+        assert_eq!(soft[..=n], hard[..=n], "{scale}x: left edge");
+        assert_eq!(soft[3 * n - 1..], hard[3 * n - 1..], "{scale}x: right edge");
+        let (a, b) = (soft[2 * n - 1], soft[2 * n]);
+        assert!((150..170).contains(&a[0]), "{scale}x: blended {a:?}");
+        assert!((70..90).contains(&a[1]), "{scale}x: blended {a:?}");
+        assert!((70..90).contains(&b[0]), "{scale}x: blended {b:?}");
+        assert!(soft.iter().all(|c| c[2] == 0), "{scale}x: no halo {soft:?}");
+        if scale >= 3 {
+            assert_eq!(soft[n + 1], [200, 40, 0], "{scale}x: exact interior");
+        }
+    }
+}

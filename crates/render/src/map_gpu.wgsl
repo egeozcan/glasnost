@@ -421,7 +421,11 @@ fn fs_main(in: Varyings) -> Fragment {
                 / vec2<f32>(logical_size * S) - vec2<f32>(0.5);
             let t0 = vec2<i32>(floor(src_pos));
             let frac = src_pos - vec2<f32>(t0);
-            let sharpness = f32(S) / f32(asset_scale);
+            // The blend ramp spans two physical pixels (a whole texel at
+            // under 2x), so the pixels beside a texel edge take a quarter of
+            // the neighbour. A one-pixel ramp falls between the pixel
+            // centres of every whole-number ratio and blends nothing there.
+            let sharpness = max(0.5 * f32(S) / f32(asset_scale), 1.0);
             let w = clamp((frac - vec2<f32>(0.5)) * sharpness + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
             let c0 = clamp(t0, vec2<i32>(0), tex_size - vec2<i32>(1));
             let c1 = clamp(t0 + vec2<i32>(1), vec2<i32>(0), tex_size - vec2<i32>(1));
