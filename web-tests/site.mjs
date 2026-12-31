@@ -665,10 +665,17 @@ try {
     if (!(await hdPage.locator("#loader").isHidden())) {
       throw new Error(await hdPage.locator("#message").innerText());
     }
+    // A key is lost on a screen that is not drawn yet, and a 2x frame in
+    // software can take longer than any fixed wait, or than steady() allows.
+    const drawn = () => hdPage.evaluate(
+      () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+    );
+    await drawn();
     await hdPage.locator("canvas").focus();
     await hdPage.keyboard.press("Enter");
     await hdPage.keyboard.press("Enter");
-    await hdPage.waitForTimeout(800);
+    await hdPage.waitForFunction(() => document.body.dataset.glasnostMap === "setup", null, { timeout: 120_000 });
+    await drawn();
     await hdPage.keyboard.press("Shift+Tab");
     await hdPage.keyboard.press("Space");
     const hdStarted = await hdPage
