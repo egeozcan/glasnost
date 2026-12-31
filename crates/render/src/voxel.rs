@@ -3502,6 +3502,11 @@ fn raster_section_enhanced(
                                             (px.saturating_add(ox), py.saturating_add(oy));
                                         if depth > img.depth_at(tx, ty) {
                                             img.put_depth(tx, ty, mul, spec, value, depth);
+                                            // spec: S-0105 claim 24 (quirks.voxel_depth_double_width: the right-hand pixel, untested); above 1× the footprint covers it, as in raster_section_scaled
+                                            if scale <= 1 && quirks.voxel_depth_double_width {
+                                                let right = tx.saturating_add(1);
+                                                img.put_depth(right, ty, mul, spec, value, depth);
+                                            }
                                         }
                                     }
                                 }
@@ -3541,8 +3546,7 @@ pub fn draw_model_enhanced(
     draw_with_enhanced(model, frame, draw, depth_buffered, quirks, scale, true)
 }
 
-/// Diffuse-only variant of [`draw_model_enhanced`] (for voxel projectiles and
-/// tumbling debris pieces).
+/// Diffuse-only variant of [`draw_model_enhanced`] (for voxel projectiles).
 pub fn draw_model_shaded_enhanced(
     model: &VoxelModel,
     frame: u32,
@@ -7662,6 +7666,23 @@ mod tests {
         }
         assert!(saw_regular, "expected shaded regular voxels");
         assert!(saw_exempt, "expected unshaded tint-exempt headlight voxel");
+
+        // spec: S-0105 claim 24 (quirks.voxel_depth_double_width): at 1x the enhanced
+        // depth-buffered drawing covers the pixels the classic one does.
+        for on in [true, false] {
+            let quirks = VoxelQuirks {
+                voxel_depth_double_width: on,
+                ..VoxelQuirks::default()
+            };
+            let classic = canvas
+                .draw_part(&model, 0, &pose.body, None, true, &quirks)
+                .unwrap();
+            let (enhanced, _) = canvas
+                .draw_part_enhanced(&model, 0, &pose.body, true, &quirks, 1)
+                .unwrap();
+            let covered = |px: &[u8]| px.iter().map(|&p| p != 0).collect::<Vec<_>>();
+            assert_eq!(covered(&enhanced.indices), covered(&classic.pixels), "{on}");
+        }
 
         // Verify 3D AO directly: interior cell (1,1,1) has more upper/side
         // neighbours than exposed top corner (0,0,2), so its AO factor is lower.
