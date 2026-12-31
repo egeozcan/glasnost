@@ -143,9 +143,9 @@ async function selectMods(page, files, reorder = false) {
     await frames(page);
     await list("draft/0/4/4");
     // Move Needle 57 below Needle 61. The result is checked in both games.
-    // From the last file picker, step back past Apply, Cancel, Remove
-    // and Replace ZIP to the last row's Up action.
-    for (let i = 0; i < 5; i++) await page.keyboard.press("ArrowUp");
+    // Step back past Apply, Cancel, Comic Boom's Enable button, Remove
+    // and Replace ZIP to the last loaded ZIP's Up action.
+    for (let i = 0; i < 6; i++) await page.keyboard.press("ArrowUp");
     await frames(page);
     await page.keyboard.press("Enter");
     await shot(page, "mods-ordered");
