@@ -2055,6 +2055,9 @@ impl Live {
         self.drawn_lines = None;
         // design: render (#139)
         self.kept_status_order = None;
+        // The game put in place may be another world, whose grid numbers its
+        // changes afresh: the next walk looks at every cell.
+        self.grid_scan_cursor = 0;
         self.layer_moments.clear();
         self.transients.clear();
         if let Some(effects) = &mut self.vehicle_effects {
@@ -4368,6 +4371,10 @@ impl Live {
     pub fn put_off_frame(&mut self, inputs: &Inputs, scene: &mut Scene) {
         self.learn_types(inputs);
         let (moved, joins) = self.scan_cells();
+        // Noted before the redraw below can run: the walk sees a changed cell
+        // once, so that redraw's own walk no longer finds these.
+        self.joined_overlays
+            .extend(joins.into_iter().map(|(c, _)| c));
         let buildings = self.building_light_sources(inputs);
         let buildings_changed = self.painter.set_building_lights(buildings);
         let fields_changed = self.painter.set_field_lights(self.field_light_sources());
@@ -4394,8 +4401,6 @@ impl Live {
         }
         self.sort_upper_layers();
         self.note_posed();
-        self.joined_overlays
-            .extend(joins.into_iter().map(|(c, _)| c));
         self.load_slot_defs(inputs);
         self.take_line_draws(inputs);
     }
