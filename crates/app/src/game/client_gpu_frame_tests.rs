@@ -383,3 +383,560 @@ fn watch_zoom_and_vision_match_a_new_gpu_drawer_before_the_next_tick() {
         assert!(again == got, "{action:?} not stable");
     }
 }
+
+/// Builds a synthetic 2× HD vehicle-destroyed effect sheet so `has_hd_map_art()`
+/// is active on a synthetic session.
+fn synthetic_hd_effect_sheet() -> crate::art::Sheet {
+    use crate::art::EffectGrid;
+    let mut fx_img = image::RgbaImage::new(8, 8);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            fx_img.put_pixel(
+                x,
+                y,
+                image::Rgba([(x * 30 + 10) as u8, (y * 30 + 10) as u8, 220, 255]),
+            );
+        }
+    }
+    let mut fx_png = std::io::Cursor::new(Vec::new());
+    fx_img
+        .write_to(&mut fx_png, image::ImageFormat::Png)
+        .unwrap();
+    let grid: EffectGrid =
+        serde_json::from_str(r#"{"file":"fx.png","columns":1,"rows":1,"scale":2}"#).unwrap();
+    grid.decode(fx_png.get_ref()).unwrap()
+}
+
+/// Renders one frame at the client's physical display factor (`size * factor`).
+fn draw_phys(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    draw: &mut GpuDraw,
+    c: &mut Client,
+) -> (Vec<u8>, crate::game::DrawStats) {
+    let f = c.display().factor.max(1) as u32;
+    let view = (c.size.0 as u32, c.size.1 as u32);
+    let phys = (view.0 * f, view.1 * f);
+    draw.set_screen(f, phys);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("hd frame"),
+    });
+    draw.prepare(device, queue, c, view, &mut encoder);
+    queue.submit([encoder.finish()]);
+    let rgba = render_rgba(device, queue, phys.0, phys.1, |pass| draw.draw(pass));
+    (rgba, draw.take_stats())
+}
+
+/// Renders one physical-resolution frame through a brand-new `GpuDraw`.
+fn fresh_phys(device: &wgpu::Device, queue: &wgpu::Queue, c: &mut Client) -> Vec<u8> {
+    let mut draw = GpuDraw::new(device, OFFSCREEN_FORMAT);
+    c.new_device();
+    draw_phys(device, queue, &mut draw, c).0
+}
+
+/// Prepares one physical-resolution frame and drops its encoder unsubmitted.
+fn dropped_phys(device: &wgpu::Device, queue: &wgpu::Queue, draw: &mut GpuDraw, c: &mut Client) {
+    let f = c.display().factor.max(1) as u32;
+    let view = (c.size.0 as u32, c.size.1 as u32);
+    let phys = (view.0 * f, view.1 * f);
+    draw.set_screen(f, phys);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("dropped hd frame"),
+    });
+    draw.prepare(device, queue, c, view, &mut encoder);
+    drop(encoder);
+}
+
+/// Injects an `S=2` HD RGBA sprite (`w*2` × `h*2` physical pixels, `w` × `h`
+/// logical pixels) with distinct adjacent physical subpixels at `offset` inside
+/// the current view origin.
+fn add_hd_2x_rgba_item(s: &mut Session, offset: (i32, i32), logical: (u32, u32), seed: u8) -> u32 {
+    let o = s.view().origin;
+    let pw = logical.0 * 2;
+    let ph = logical.1 * 2;
+    let row = s.scene_mut().add_row([0; 256]);
+    let mut rgba = Vec::with_capacity((pw * ph * 4) as usize);
+    for y in 0..ph {
+        for x in 0..pw {
+            rgba.extend_from_slice(&[
+                ((x * 70 + u32::from(seed) * 19 + 15) & 0xff) as u8,
+                ((y * 70 + u32::from(seed) * 31 + 15) & 0xff) as u8,
+                240u8.wrapping_sub(seed.wrapping_mul(17)),
+                255,
+            ]);
+        }
+    }
+    let id = s
+        .scene_mut()
+        .add_rgba_scaled(pw, ph, 2, rgba, None)
+        .unwrap();
+    s.scene_mut().items.push(Item {
+        image: id,
+        x: o.0 + offset.0,
+        y: o.1 + offset.1,
+        test: DepthTest::Ignore,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 0,
+            companion: None,
+        },
+        paint: Paint::Row(row),
+        group: Group::Effects,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    id
+}
+
+#[test]
+fn hd_layout_first_density_selection_network_suppression_and_gpu_cpu_roundtrip() {
+    use crate::game::window::fit_cpu_rgba_to_limit;
+    let Some((device, queue)) = device() else {
+        return;
+    };
+
+    let hd_sheet = synthetic_hd_effect_sheet();
+
+    // 1. Round 3 P0 regression check: observer desktop -> compact layout switch at 2048px limit.
+    // Desktop logical (1100, 550): observer sidebar reduces map width to <= 1024 so 2x fits 2048.
+    let mut c = client((1100, 550), 100);
+    super::watch_tests::start_watch(&mut c);
+    c.cpu_map = false;
+    c.set_window((2200, 1100), 2.0);
+    {
+        let s = session_mut(&mut c);
+        s.loaded
+            .live
+            .as_mut()
+            .unwrap()
+            .set_vehicle_effect(hd_sheet.clone());
+    }
+    let _ = c.prepare_frame_with_limit(Some(2048));
+    let s1 = session(&c).render_scale();
+    let v1 = session(&c).view();
+    assert_eq!(
+        s1, 2,
+        "desktop observer map {}x{} should fit 2x within 2048",
+        v1.size.0, v1.size.1
+    );
+    assert!(
+        v1.size.0 <= 1024 && v1.size.0 * s1 <= 2048 && v1.size.1 * s1 <= 2048,
+        "initial observer layout {}x{} @ {}x must fit 2048",
+        v1.size.0,
+        v1.size.1,
+        s1
+    );
+
+    // Shrink height from 550 -> 400 logical at host_scale 2.0 -> triggers compact full-width map
+    // (width 1100 > 1024), so 2x > 2048 must clamp down to s2 == 1.
+    c.set_window((2200, 800), 2.0);
+    let _ = c.prepare_frame_with_limit(Some(2048));
+    let s2 = session(&c).render_scale();
+    let v2 = session(&c).view();
+    assert_eq!(
+        s2, 1,
+        "compact full-width observer map {}x{} must clamp to 1x within 2048",
+        v2.size.0, v2.size.1
+    );
+    assert!(
+        v2.size.0 > 1024 && v2.size.0 * s2 <= 2048 && v2.size.1 * s2 <= 2048,
+        "post-compact-switch layout {}x{} @ {}x must fit 2048",
+        v2.size.0,
+        v2.size.1,
+        s2
+    );
+
+    // 2. Paused and unfocused network suppression keep pending density gated
+    //    and isolated from `owes_frame()` until both active and focused.
+    let mut net_c = client((800, 600), 100);
+    start_by_keyboard(&mut net_c);
+    net_c.cpu_map = false;
+    net_c.set_window((1600, 1200), 2.0);
+    {
+        let s = session_mut(&mut net_c);
+        s.loaded
+            .live
+            .as_mut()
+            .unwrap()
+            .set_vehicle_effect(hd_sheet.clone());
+        s.network = true;
+        s.paused = true;
+        s.focused = true;
+    }
+    let _ = net_c.prepare_frame_with_limit(Some(4096));
+    assert_eq!(session(&net_c).render_scale(), 2);
+    {
+        let live = session(&net_c).loaded.live.as_ref().unwrap();
+        assert!(
+            live.density_stale(),
+            "paused network session must defer density redraw"
+        );
+        assert!(
+            !live.owes_frame(),
+            "pending density alone must not trigger owes_frame()"
+        );
+    }
+    // Unpause while unfocused: unfocused network suppression must STILL defer density redraw.
+    {
+        let s = session_mut(&mut net_c);
+        s.paused = false;
+        s.focused = false;
+    }
+    let _ = net_c.prepare_frame_with_limit(Some(4096));
+    {
+        let live = session(&net_c).loaded.live.as_ref().unwrap();
+        assert!(
+            live.density_stale(),
+            "unfocused network session must defer density redraw"
+        );
+        assert!(
+            !live.owes_frame(),
+            "unfocused pending density must remain isolated from owes_frame()"
+        );
+    }
+    // Regain focus: pending density redraw is now consumed cleanly.
+    session_mut(&mut net_c).focused = true;
+    let _ = net_c.prepare_frame_with_limit(Some(4096));
+    assert!(
+        !session(&net_c)
+            .loaded
+            .live
+            .as_ref()
+            .unwrap()
+            .density_stale(),
+        "focused unpaused network session must consume pending density"
+    );
+
+    // 3. Density-only transition (1x -> 2x -> 1x), kept S=2 frame subpixels,
+    //    and GPU -> CPU -> GPU ownership roundtrip.
+    let mut hd_c = client((800, 600), 100);
+    start_by_keyboard(&mut hd_c);
+    hd_c.cpu_map = false;
+    hd_c.set_window((1600, 1200), 2.0);
+    {
+        let s = session_mut(&mut hd_c);
+        s.play.local = None; // Uncover the battlefield so shroud does not mask test pixels.
+        s.loaded.live.as_mut().unwrap().set_vehicle_effect(hd_sheet);
+    }
+    let mut draw = GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    // Settle the initial density=2 redraw first so subsequent manual scene injection stays intact.
+    let _ = draw_phys(&device, &queue, &mut draw, &mut hd_c);
+    assert_eq!(session(&hd_c).render_scale(), 2);
+    add_hd_2x_rgba_item(session_mut(&mut hd_c), (40, 40), (2, 2), 0);
+    let (pic2x, stats_2x_drawn) = draw_phys(&device, &queue, &mut draw, &mut hd_c);
+    assert_eq!(session(&hd_c).render_scale(), 2);
+    assert!(stats_2x_drawn.map.passes >= 1);
+    // Distinct 2x physical subpixels inside the 4x4 physical region at logical (40,40) -> phys (80,80).
+    let pw = (hd_c.size.0 as usize) * 2;
+    let map = session(&hd_c).map_rect();
+    let px = ((map.x + 40) * 2) as usize;
+    let py = ((map.y + 40) * 2) as usize;
+    let p00 = &pic2x[(py * pw + px) * 4..(py * pw + px) * 4 + 3];
+    let p10 = &pic2x[(py * pw + px + 1) * 4..(py * pw + px + 1) * 4 + 3];
+    assert_ne!(
+        p00, p10,
+        "2x physical render must resolve distinct subpixels"
+    );
+
+    // Kept frame (`passes == 0`) at S = 2 must preserve distinct physical subpixels.
+    let (pic2x_kept, stats_kept) = draw_phys(&device, &queue, &mut draw, &mut hd_c);
+    assert_eq!(stats_kept.map.passes, 0, "unchanged S=2 frame must be kept");
+    assert_eq!(pic2x_kept, pic2x);
+    let k00 = &pic2x_kept[(py * pw + px) * 4..(py * pw + px) * 4 + 3];
+    let k10 = &pic2x_kept[(py * pw + px + 1) * 4..(py * pw + px + 1) * 4 + 3];
+    assert_ne!(
+        k00, k10,
+        "kept S=2 frame must still resolve distinct physical subpixels"
+    );
+
+    // Density-only transition: same logical size (800x600) at 1x vs 2x invalidates MapDrawn.
+    hd_c.resize((800, 600));
+    let (_, stats_1x) = draw_phys(&device, &queue, &mut draw, &mut hd_c);
+    assert_eq!(session(&hd_c).render_scale(), 1);
+    assert!(stats_1x.map.passes >= 1);
+    hd_c.set_window((1600, 1200), 2.0);
+    let (_, stats_back_to_2x) = draw_phys(&device, &queue, &mut draw, &mut hd_c);
+    assert_eq!(session(&hd_c).render_scale(), 2);
+    assert!(
+        stats_back_to_2x.map.passes >= 1,
+        "1x -> 2x density transition must redraw the battlefield"
+    );
+
+    // GPU -> CPU -> GPU roundtrip restores MAP_IMAGE ownership cleanly.
+    let (pic_gpu_before, _) = draw_phys(&device, &queue, &mut draw, &mut hd_c);
+    hd_c.cpu_map = true;
+    let _ = draw_phys(&device, &queue, &mut draw, &mut hd_c);
+    assert_eq!(
+        session(&hd_c).render_scale(),
+        1,
+        "CPU fallback must keep render_scale at 1"
+    );
+    hd_c.cpu_map = false;
+    let (pic_gpu_after, stats_after) = draw_phys(&device, &queue, &mut draw, &mut hd_c);
+    assert_eq!(session(&hd_c).render_scale(), 2);
+    assert!(stats_after.map.passes >= 1);
+    assert_eq!(pic_gpu_before, pic_gpu_after);
+
+    // 4. Bounded 1x CPU fallback clamps oversized buffers to <= max_tex and handles zero dims.
+    let (bw, bh, buf) = fit_cpu_rgba_to_limit(4096, 1024, vec![42; 4096 * 1024 * 4], 2048);
+    assert_eq!((bw, bh), (2048, 512));
+    assert_eq!(buf.len(), (bw * bh * 4) as usize);
+    assert_eq!(
+        fit_cpu_rgba_to_limit(0, 100, Vec::new(), 2048),
+        (0, 0, Vec::new())
+    );
+    assert_eq!(
+        fit_cpu_rgba_to_limit(100, 0, Vec::new(), 2048),
+        (0, 0, Vec::new())
+    );
+}
+
+/// Dropped-encoder recovery with density switch and queued HD 2x RGBA uploads /
+/// atlas repack: dropping an unsubmitted encoder never corrupts subsequent
+/// rendering, matches a fresh `GpuDraw`, resolves distinct 2x physical
+/// subpixels, and keeps the next frame (`passes == 0`) with those subpixels
+/// intact.
+#[test]
+fn a_dropped_hd_frame_with_density_switch_and_rgba_uploads_recovers_cleanly() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut c = client((800, 600), 100);
+    start_by_keyboard(&mut c);
+    c.cpu_map = false;
+    c.resize((800, 600));
+    {
+        let s = session_mut(&mut c);
+        s.play.local = None;
+        s.loaded
+            .live
+            .as_mut()
+            .unwrap()
+            .set_vehicle_effect(synthetic_hd_effect_sheet());
+    }
+    let mut kept = GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    // Settle at S = 1 first.
+    for _ in 0..2 {
+        let _ = draw_phys(&device, &queue, &mut kept, &mut c);
+    }
+    assert_eq!(session(&c).render_scale(), 1);
+
+    // 1. Switch 1x -> 2x and drop the encoder unsubmitted.
+    c.set_window((1600, 1200), 2.0);
+    dropped_phys(&device, &queue, &mut kept, &mut c);
+    assert_eq!(session(&c).render_scale(), 2);
+
+    // Next frame must draw anew, match a fresh drawer, and then be kept.
+    let (got_switch, stats_switch) = draw_phys(&device, &queue, &mut kept, &mut c);
+    assert!(
+        stats_switch.map.passes >= 1,
+        "dropped 1x->2x switch must redraw on next frame"
+    );
+    let want_switch = fresh_phys(&device, &queue, &mut c);
+    assert_eq!(
+        got_switch, want_switch,
+        "dropped 1x->2x matches fresh drawer"
+    );
+    let (kept_switch, stats_kept_switch) = draw_phys(&device, &queue, &mut kept, &mut c);
+    assert_eq!(stats_kept_switch.map.passes, 0);
+    assert_eq!(kept_switch, got_switch);
+
+    // 2. Add newly queued HD 2x RGBA sprites (including a larger sprite to force
+    //    fresh RGBA uploads / repack) and drop the encoder unsubmitted.
+    add_hd_2x_rgba_item(session_mut(&mut c), (40, 40), (4, 4), 1);
+    add_hd_2x_rgba_item(session_mut(&mut c), (80, 50), (32, 32), 2);
+    dropped_phys(&device, &queue, &mut kept, &mut c);
+
+    // Next frame must render the queued HD sprites identically to a fresh GpuDraw.
+    let (got_hd, stats_hd) = draw_phys(&device, &queue, &mut kept, &mut c);
+    assert!(
+        stats_hd.map.passes >= 1,
+        "dropped HD RGBA upload frame must redraw on next frame"
+    );
+    let want_hd = fresh_phys(&device, &queue, &mut c);
+    assert_eq!(
+        got_hd, want_hd,
+        "dropped HD RGBA upload matches fresh drawer"
+    );
+
+    let pw = (c.size.0 as usize) * 2;
+    let map = session(&c).map_rect();
+    let px = ((map.x + 40) * 2) as usize;
+    let py = ((map.y + 40) * 2) as usize;
+    let p00 = &got_hd[(py * pw + px) * 4..(py * pw + px) * 4 + 3];
+    let p10 = &got_hd[(py * pw + px + 1) * 4..(py * pw + px + 1) * 4 + 3];
+    assert_ne!(
+        p00, p10,
+        "rendered HD frame after dropped encoder must resolve distinct 2x subpixels"
+    );
+
+    // Subsequent unchanged frame must be kept (`passes == 0`) while still resolving distinct subpixels.
+    let (again_hd, stats_again) = draw_phys(&device, &queue, &mut kept, &mut c);
+    assert_eq!(
+        stats_again.map.passes, 0,
+        "subsequent HD frame must be kept"
+    );
+    assert_eq!(again_hd, got_hd);
+    let a00 = &again_hd[(py * pw + px) * 4..(py * pw + px) * 4 + 3];
+    let a10 = &again_hd[(py * pw + px + 1) * 4..(py * pw + px + 1) * 4 + 3];
+    assert_ne!(
+        a00, a10,
+        "kept HD frame after dropped encoder must still resolve distinct 2x subpixels"
+    );
+}
+
+/// `frame_rgba()` snapshots must preserve watch `zoom.side` and GPU
+/// `render_scale` / `density_stale`, and `cpu_map = true` must never activate
+/// `render_scale > 1`.
+#[test]
+fn snapshot_preserves_zoom_side_and_density_and_cpu_map_stays_1x() {
+    let mut c = client((800, 600), 100);
+    super::watch_tests::start_watch(&mut c);
+    c.cpu_map = false;
+    c.set_window((1600, 1200), 2.0);
+    session_mut(&mut c)
+        .loaded
+        .live
+        .as_mut()
+        .unwrap()
+        .set_vehicle_effect(synthetic_hd_effect_sheet());
+
+    // Device frame establishes zoom.side = 2048 and GPU render_scale = 2.
+    let _ = c.prepare_frame_with_limit(Some(2048));
+    assert_eq!(session(&c).watch_zoom_side(), 2048);
+    assert_eq!(session(&c).render_scale(), 2);
+
+    // Snapshot (`frame_rgba`) must NOT clobber zoom.side to i32::MAX or mutate render_scale.
+    let _ = c.frame_rgba();
+    assert_eq!(
+        session(&c).watch_zoom_side(),
+        2048,
+        "frame_rgba() must preserve zoom.side"
+    );
+    assert_eq!(
+        session(&c).render_scale(),
+        2,
+        "frame_rgba() must not mutate GPU render_scale"
+    );
+
+    // `prepare_frame()` (no explicit device limit) also preserves zoom.side.
+    let _ = c.prepare_frame();
+    assert_eq!(
+        session(&c).watch_zoom_side(),
+        2048,
+        "prepare_frame() must preserve zoom.side"
+    );
+
+    // CPU fallback (`cpu_map = true`) must keep render_scale == 1 even at factor 2 with HD art.
+    c.cpu_map = true;
+    let _ = c.prepare_frame_with_limit(Some(4096));
+    assert_eq!(
+        session(&c).render_scale(),
+        1,
+        "cpu_map = true must select render_scale == 1"
+    );
+    assert_eq!(session(&c).watch_zoom_side(), 4096);
+    // Snapshot while cpu_map = true leaves both unchanged too.
+    let _ = c.frame_rgba();
+    assert_eq!(session(&c).watch_zoom_side(), 4096);
+    assert_eq!(session(&c).render_scale(), 1);
+}
+
+/// `Batch2d.icon_pages` are freed on menu exit, game switch, or empty painter
+/// pages, and cleanly re-uploaded when returning to a game or starting a new
+/// game with HD icons.
+#[test]
+fn gpu_draw_clears_and_reuploads_icon_pages_across_menus_and_games() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut c = client((800, 600), 100);
+    start_by_keyboard(&mut c);
+    c.cpu_map = false;
+    let hd_icon = image::RgbaImage::from_pixel(16, 16, image::Rgba([220, 40, 80, 255]));
+    assert!(c.painter.add_hd_rgba_icon(9999, (8, 8), &hd_icon));
+    assert_eq!(c.painter.icon_pages.len(), 1);
+
+    let mut draw = GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    // 1. Initial in-game frame uploads the HD icon page.
+    let (_, stats_1) = frame(&device, &queue, &mut draw, &mut c);
+    assert!(draw.has_uploaded_icon_pages());
+    assert!(stats_1.batch.uploads >= 1);
+
+    // 2. Subsequent steady in-game frame does not re-upload the clean icon page.
+    let (_, stats_2) = frame(&device, &queue, &mut draw, &mut c);
+    assert!(draw.has_uploaded_icon_pages());
+    assert_eq!(stats_2.batch.upload_bytes, 0);
+
+    // 3. Leaving to menu clears Batch2d.icon_pages and does not re-upload them.
+    c.shell.screen = Screen::Menu;
+    let (_, stats_menu) = frame(&device, &queue, &mut draw, &mut c);
+    assert!(
+        !draw.has_uploaded_icon_pages(),
+        "leaving a game must clear uploaded icon pages"
+    );
+    let menu_bytes = stats_menu.batch.upload_bytes;
+
+    // 4. Returning to the same game re-uploads the cleared icon page cleanly.
+    c.shell.screen = Screen::Game;
+    let (_, stats_return) = frame(&device, &queue, &mut draw, &mut c);
+    assert!(draw.has_uploaded_icon_pages());
+    assert!(
+        stats_return.batch.upload_bytes > menu_bytes,
+        "returning to game must re-upload cleared icon pages"
+    );
+
+    // 5. Switching directly to a new game serial clears old pages and touches/re-uploads new ones.
+    c.game_serial += 1;
+    assert!(
+        !c.painter.icon_pages[0].dirty(),
+        "page starts clean before game switch"
+    );
+    let (_, stats_new_game) = frame(&device, &queue, &mut draw, &mut c);
+    assert!(draw.has_uploaded_icon_pages());
+    assert!(
+        stats_new_game.batch.uploads >= 1 && stats_new_game.batch.upload_bytes > 0,
+        "direct game switch must clear old icon pages and re-upload new game's HD icons"
+    );
+
+    // 6. Emptying painter.icon_pages while in game frees Batch2d.icon_pages.
+    c.painter.icon_pages.clear();
+    let _ = frame(&device, &queue, &mut draw, &mut c);
+    assert!(
+        !draw.has_uploaded_icon_pages(),
+        "empty painter.icon_pages must clear uploaded Batch2d icon pages"
+    );
+}
+
+#[test]
+fn fixed_display_survives_enter_game_and_keeps_one_to_one_ui_scale() {
+    let mut c = client((1280, 720), AUTO_SCALE);
+    c.set_display(Display {
+        physical: (5120, 2880),
+        host_scale: 4.0,
+        factor: 4,
+    });
+    assert_eq!(c.display().factor, 4);
+    assert_eq!(c.size, (1280, 720));
+    assert_eq!(c.ui_scale(), Scale::one((1280, 720)));
+
+    // Starting a game calls `enter_game() -> apply_settings() -> refit_display()`.
+    start_by_keyboard(&mut c);
+    assert_eq!(c.display().factor, 4);
+    assert_eq!(c.size, (1280, 720));
+    assert_eq!(c.ui_scale(), Scale::one((1280, 720)));
+    assert_eq!(session(&c).ui_scale(), Scale::one((1280, 720)));
+
+    // Direct `apply_settings()` calls must also leave the pinned display intact.
+    c.apply_settings();
+    assert_eq!(c.display().factor, 4);
+    assert_eq!(c.size, (1280, 720));
+    assert_eq!(c.ui_scale(), Scale::one((1280, 720)));
+
+    // Switching back to a real host window clears `fixed_display` so desktop
+    // Auto display-scale and UI-scale fitting resume normally.
+    c.set_window((5120, 2880), 4.0);
+    assert_eq!(c.display().factor, crate::game::display::MAX_FACTOR);
+    assert_ne!(c.ui_scale(), Scale::one(c.size));
+}

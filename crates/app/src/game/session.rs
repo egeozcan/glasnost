@@ -417,6 +417,9 @@ pub struct Session {
     tip_wait_until: Option<i64>,
     /// Monotonic revision bumped whenever `register_art` re-registers icons.
     art_rev: u64,
+    /// Active battlefield render density (`1..=4`), chosen after layout and
+    /// watch zoom are finalized for the frame.
+    render_scale: u32,
     /// Pre-resolved per-type raw names, UTF-16/UTF-8 display names, and import
     /// flags for O(1) lookup across HUD, watch, countdowns, and tips.
     name_cache: RefCell<NameCache>,
@@ -1214,6 +1217,7 @@ impl Session {
             last_dash_step: None,
             tip_wait_until: None,
             art_rev: 0,
+            render_scale: 1,
             name_cache: RefCell::new(NameCache::default()),
             hud_cache: RefCell::new(None),
             intent_cache: RefCell::new(None),
@@ -1959,6 +1963,92 @@ impl Session {
         self.ui
             .rect(self.layout().map)
             .intersect(&Rect::new(0, 0, self.screen.0, self.screen.1))
+    }
+
+    /// Active battlefield render density (`1..=4`) selected for the current frame.
+    pub fn render_scale(&self) -> u32 {
+        self.render_scale
+    }
+
+    /// Attaches a decoded HD vehicle-destroyed effect PNG at `scale` (`1..=4`)
+    /// so external HiDPI integration tests can exercise the HD GPU path.
+    #[doc(hidden)]
+    pub fn attach_hd_vehicle_effect_png(&mut self, png: &[u8], scale: u8) -> Result<(), String> {
+        let grid: crate::art::EffectGrid = serde_json::from_str(&format!(
+            r#"{{"file":"fx.png","columns":1,"rows":1,"scale":{scale}}}"#
+        ))
+        .map_err(|e| e.to_string())?;
+        let sheet = grid.decode(png).map_err(|e| e.to_string())?;
+        let live = self
+            .resources
+            .loaded
+            .live
+            .as_mut()
+            .ok_or_else(|| "session has no live battlefield".to_owned())?;
+        live.set_vehicle_effect(sheet);
+        Ok(())
+    }
+
+    /// Whether any loaded pack or mod asset provides higher-resolution (> 1x)
+    /// battlefield art.
+    pub(crate) fn has_hd_map_art(&self) -> bool {
+        self.resources.loaded.assets.modern.has_hd_map_art()
+            || self
+                .resources
+                .loaded
+                .live
+                .as_ref()
+                .is_some_and(Live::has_hd_vehicle_effect)
+    }
+
+    /// Finalizes watch zoom against `max_tex` (if known) and selects the
+    /// integer battlefield render density (`1..=4`) for the finalized frame
+    /// layout.
+    ///
+    /// Must run after touch/safe-area/HUD layout is finalized and before
+    /// `begin_frame()` / `update_marks()`.
+    pub(crate) fn select_render_scale(&mut self, max_tex: Option<u32>, display_factor: i32) -> u32 {
+        #[cfg(target_arch = "wasm32")]
+        const TARGET_BYTE_BUDGET: u64 = 96 * 1024 * 1024;
+        #[cfg(not(target_arch = "wasm32"))]
+        const TARGET_BYTE_BUDGET: u64 = 256 * 1024 * 1024;
+
+        self.sync_watch_texture_limit(max_tex);
+        let limit = max_tex.unwrap_or_else(|| self.zoom.side().max(1) as u32);
+        let s = if !self.has_hd_map_art() || display_factor <= 1 {
+            1
+        } else {
+            let v = self.view();
+            let px = u64::from(v.size.0).saturating_mul(u64::from(v.size.1));
+            let top = display_factor.clamp(1, super::display::MAX_COMPACT_FACTOR) as u32;
+            let mut chosen = 1u32;
+            for cand in (1..=top).rev() {
+                let fits_tex = v.size.0.checked_mul(cand).is_some_and(|w| w <= limit)
+                    && v.size.1.checked_mul(cand).is_some_and(|h| h <= limit);
+                if !fits_tex {
+                    continue;
+                }
+                if cand == 1 {
+                    chosen = 1;
+                    break;
+                }
+                let bytes = px
+                    .saturating_mul(u64::from(cand))
+                    .saturating_mul(u64::from(cand))
+                    .saturating_mul(12)
+                    .saturating_add(px);
+                if bytes <= TARGET_BYTE_BUDGET {
+                    chosen = cand;
+                    break;
+                }
+            }
+            chosen
+        };
+        self.render_scale = s;
+        if let Some(live) = self.resources.loaded.live.as_mut() {
+            live.set_requested_density(s);
+        }
+        s
     }
 
     /// Sets the window size and the interface scale. The client's first
@@ -3007,12 +3097,30 @@ impl Session {
         for (id, (ty, img)) in (PACK_ICONS..).zip(&self.resources.loaded.assets.modern.icons) {
             let fitted = (img.width() as i32 > card.0 || img.height() as i32 > card.1)
                 .then(|| crate::art::fit_icon(img, card));
-            let img = fitted.as_ref().unwrap_or(img);
-            if painter.add_rgba_icon(id, img) {
-                self.icon_ids.insert(
-                    hud::Entry::Type(*ty),
-                    (id, img.width() as i32, img.height() as i32),
+            let base = fitted.as_ref().unwrap_or(img);
+            let log_w = base.width() as i32;
+            let log_h = base.height() as i32;
+            let registered = if let Some((hd_src, scale)) =
+                self.resources.loaded.assets.modern.hd_icons.get(ty)
+            {
+                let s = i32::from(*scale).clamp(2, super::display::MAX_COMPACT_FACTOR);
+                let max_cap = super::display::MAX_COMPACT_FACTOR;
+                let hd_bounds = (
+                    (log_w * s).min(glasnost_ui::hud::CAMEO.0 * max_cap),
+                    (log_h * s).min(glasnost_ui::hud::CAMEO.1 * max_cap),
                 );
+                let hd_fitted = (hd_src.width() as i32 > hd_bounds.0
+                    || hd_src.height() as i32 > hd_bounds.1)
+                    .then(|| crate::art::fit_icon(hd_src, hd_bounds));
+                let hd_img = hd_fitted.as_ref().unwrap_or(hd_src);
+                painter.add_hd_rgba_icon(id, (log_w, log_h), hd_img)
+                    || painter.add_rgba_icon(id, base)
+            } else {
+                painter.add_rgba_icon(id, base)
+            };
+            if registered {
+                self.icon_ids
+                    .insert(hud::Entry::Type(*ty), (id, log_w, log_h));
             } else {
                 let warning =
                     format!("glasnost-art icon for {ty:?} did not fit, keeping existing art");
@@ -5139,7 +5247,7 @@ impl Session {
             && self.resources.loaded.live.as_mut().is_some_and(|live| {
                 // Checking the bounds needs no world swap or scene mutation.
                 live.battlefield = Some((view.origin, view.size));
-                live.objects_view_stale()
+                live.objects_view_stale() || live.density_stale()
             })
         {
             self.with_live_redraw(|live, inputs, scene| live.redraw(inputs, scene));

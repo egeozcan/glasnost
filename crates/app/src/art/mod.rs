@@ -39,7 +39,18 @@ const MAX_WARNINGS: usize = 24;
 pub(crate) struct Pack {
     pub(crate) sprites: BTreeMap<Vec<u8>, Sheet>,
     pub(crate) icons: BTreeMap<TypeRef, Arc<RgbaImage>>,
+    /// Opt-in `version: 2` HD icons (`scale > 1`), kept alongside the 1× base
+    /// cameo in `icons` so logical layout and v1 packs stay untouched.
+    pub(crate) hd_icons: BTreeMap<TypeRef, (Arc<RgbaImage>, u8)>,
     pub(crate) models: BTreeMap<(ArtKind, usize), Model>,
+}
+
+impl Pack {
+    /// Whether this pack contains any HD map artwork (`scale > 1` sprites or
+    /// models). Icon-only packs return `false` so map rendering stays at 1×.
+    pub(crate) fn has_hd_map_art(&self) -> bool {
+        self.sprites.values().any(Sheet::is_hd) || self.models.values().any(|m| m.max_scale > 1)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +61,8 @@ pub(crate) struct Model {
     yaw: f32,
     pub(crate) shadow: bool,
     pub(crate) ground_anchor: bool,
+    /// Maximum HD rasterization density (`1` for v1 / default, `2..=4` for v2 opt-in).
+    pub(crate) max_scale: u8,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +72,13 @@ struct Manifest {
     // Deserialize the entries independently. A schema error should cost
     // us just that one replacement.
     entries: Vec<Box<serde_json::value::RawValue>>,
+}
+
+// Optional fields can be omitted. An explicit null is never valid.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -71,19 +91,32 @@ enum Entry {
         size: Option<u32>,
         #[serde(default)]
         yaw: f32,
+        #[serde(default, deserialize_with = "present")]
+        scale: Option<u8>,
     },
     Sprite(sheet::Grid),
     Icon {
         icon: String,
         kind: Option<String>,
         file: String,
+        #[serde(default, deserialize_with = "present")]
+        scale: Option<u8>,
     },
+}
+
+fn entry_scale(version: u32, scale: Option<u8>) -> Result<u8> {
+    match (version, scale) {
+        (1, Some(_)) => Err("scale requires pack version 2"),
+        (_, None) => Ok(1),
+        (_, Some(s)) if (1..=4).contains(&s) => Ok(s),
+        _ => Err("scale must be between 1 and 4"),
+    }
 }
 
 impl Entry {
     /// Validate a package declaration without making assumptions about
     /// which type IDs or sprites the player's chosen map will resolve.
-    fn primary_file(&self) -> Result<&str> {
+    fn primary_file(&self, version: u32) -> Result<&str> {
         let (target, file) = match self {
             Self::Model {
                 model,
@@ -91,16 +124,24 @@ impl Entry {
                 size,
                 yaw,
                 kind,
+                scale,
             } => {
                 mesh::model_extension(file)?;
                 model_size(*size, *yaw)?;
+                entry_scale(version, *scale)?;
                 if let Some(k) = kind {
                     named_kind(MODEL_KINDS, k)?;
                 }
                 (model, file)
             }
-            Self::Icon { icon, file, kind } => {
+            Self::Icon {
+                icon,
+                file,
+                kind,
+                scale,
+            } => {
                 resources::image_format(file)?;
+                entry_scale(version, *scale)?;
                 if let Some(k) = kind {
                     named_kind(ICON_KINDS, k)?;
                 }
@@ -108,7 +149,7 @@ impl Entry {
             }
             Self::Sprite(grid) => {
                 resources::image_format(&grid.file)?;
-                grid.dimensions()?;
+                grid.dimensions(version)?;
                 (&grid.sprite, &grid.file)
             }
         };
@@ -234,10 +275,13 @@ pub(crate) fn fit_icon(image: &Arc<RgbaImage>, bounds: (i32, i32)) -> Arc<RgbaIm
 
 struct Loader<'a> {
     files: Resources<'a>,
+    version: u32,
     import: &'a Import,
     assets: &'a Assets,
     rules: Option<&'a SimRules>,
-    fitted: BTreeMap<String, Arc<RgbaImage>>,
+    /// Derivative cache keyed by `(folded_filename, target_scale)` so 1× and HD
+    /// variants of the same image never alias.
+    fitted: BTreeMap<(String, u8), Arc<RgbaImage>>,
     meshes: BTreeMap<String, Result<Arc<mesh::Mesh>>>,
     model_pixels: u64,
     sheet_pixels: u64,
@@ -278,7 +322,9 @@ impl Loader<'_> {
                 file,
                 size,
                 yaw,
+                scale,
             } => {
+                let max_scale = entry_scale(self.version, scale)?;
                 let (kind, idx) = resolve_type(
                     MODEL_KINDS,
                     kind.as_deref(),
@@ -289,8 +335,9 @@ impl Loader<'_> {
                     return Err("duplicate model");
                 }
                 let size = model_size(size, yaw)?;
-                // Reserve the worst-case cropped rectangles of all headings
-                // at load time. Turning a unit can never evict another model.
+                // Reserve the worst-case 1× cropped rectangles of all 32 headings
+                // at load time. Turning a unit can never evict another model; HD
+                // poses use a separate bounded transient cache.
                 let cost = 32 * u64::from(size + 2).pow(2);
                 if cost > self.model_pixels {
                     return Err("model pixel limit exceeded");
@@ -317,10 +364,12 @@ impl Loader<'_> {
                         yaw,
                         shadow,
                         ground_anchor,
+                        max_scale,
                     },
                 );
             }
             Entry::Sprite(grid) => {
+                grid.dimensions(self.version)?;
                 let key = grid.sprite.as_bytes().to_ascii_uppercase();
                 if self.pack.sprites.contains_key(&key) {
                     return Err("duplicate sprite");
@@ -329,10 +378,16 @@ impl Loader<'_> {
                     return Ok(());
                 };
                 let img = self.files.image(&grid.file).await?;
-                let sheet = Sheet::new(id, img, count, grid, &mut self.sheet_pixels)?;
+                let sheet = Sheet::new(id, img, count, grid, self.version, &mut self.sheet_pixels)?;
                 self.pack.sprites.insert(key, sheet);
             }
-            Entry::Icon { icon, kind, file } => {
+            Entry::Icon {
+                icon,
+                kind,
+                file,
+                scale,
+            } => {
+                let scale = entry_scale(self.version, scale)?;
                 let rules = self.rules.ok_or("unknown icon type")?;
                 let ty = icon_type(rules, &icon, kind.as_deref())?;
                 if self.pack.icons.contains_key(&ty) {
@@ -342,11 +397,23 @@ impl Loader<'_> {
                     return Err("icon limit exceeded");
                 }
                 let image = self.files.image(&file).await?;
-                let fitted = self
+                let folded = file.to_ascii_lowercase();
+                let base = self
                     .fitted
-                    .entry(file.to_ascii_lowercase())
-                    .or_insert_with(|| fit_icon(&image, CAMEO));
-                self.pack.icons.insert(ty, fitted.clone());
+                    .entry((folded.clone(), 1))
+                    .or_insert_with(|| fit_icon(&image, CAMEO))
+                    .clone();
+                if scale > 1 {
+                    let s = i32::from(scale).min(crate::game::display::MAX_COMPACT_FACTOR);
+                    let bounds = (CAMEO.0 * s, CAMEO.1 * s);
+                    let hd = self
+                        .fitted
+                        .entry((folded, scale))
+                        .or_insert_with(|| fit_icon(&image, bounds))
+                        .clone();
+                    self.pack.hd_icons.insert(ty, (hd, scale));
+                }
+                self.pack.icons.insert(ty, base);
             }
         }
         Ok(())
@@ -355,7 +422,7 @@ impl Loader<'_> {
 
 fn manifest(bytes: &[u8]) -> Result<Manifest> {
     let m: Manifest = serde_json::from_slice(bytes).map_err(|_| "invalid manifest")?;
-    if m.version != 1 {
+    if !matches!(m.version, 1 | 2) {
         return Err("unsupported pack version");
     }
     if m.entries.len() > MAX_ENTRIES {
@@ -365,7 +432,7 @@ fn manifest(bytes: &[u8]) -> Result<Manifest> {
 }
 
 /// Parse the same declarations for archive imports and directory staging.
-fn package_entries(bytes: &[u8]) -> std::result::Result<Vec<Entry>, String> {
+fn package_entries(bytes: &[u8]) -> std::result::Result<(u32, Vec<Entry>), String> {
     if !bytes.trim_ascii_start().starts_with(b"{") {
         return Err("pack.json: expected a JSON object".into());
     }
@@ -373,7 +440,7 @@ fn package_entries(bytes: &[u8]) -> std::result::Result<Vec<Entry>, String> {
     if manifest.entries.is_empty() {
         return Err("pack.json needs at least one entry".into());
     }
-    manifest
+    let entries = manifest
         .entries
         .iter()
         .enumerate()
@@ -384,12 +451,13 @@ fn package_entries(bytes: &[u8]) -> std::result::Result<Vec<Entry>, String> {
             serde_json::from_str(raw.get())
                 .map_err(|_| format!("pack.json: invalid art entry {}", i + 1))
         })
-        .collect()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok((manifest.version, entries))
 }
 
-fn primary_file(entry: &Entry, index: usize) -> std::result::Result<&str, String> {
+fn primary_file(entry: &Entry, version: u32, index: usize) -> std::result::Result<&str, String> {
     entry
-        .primary_file()
+        .primary_file(version)
         .map_err(|why| format!("pack.json entry {}: {why}", index + 1))
 }
 
@@ -398,8 +466,9 @@ impl Bundle {
     /// still happen per entry, against the final rules of the selected map.
     pub(crate) fn check(&self) -> std::result::Result<(), String> {
         let bytes = self.get(MANIFEST).ok_or("Missing glasnost-art/pack.json")?;
-        for (i, entry) in package_entries(bytes)?.iter().enumerate() {
-            let file = primary_file(entry, i)?;
+        let (version, entries) = package_entries(bytes)?;
+        for (i, entry) in entries.iter().enumerate() {
+            let file = primary_file(entry, version, i)?;
             if self.get(file).is_none() {
                 return Err(format!("Missing art file: {file}"));
             }
@@ -416,9 +485,13 @@ pub(crate) async fn stage_files(
 ) -> std::result::Result<(), String> {
     let mut files = Resources::staging(read);
     let bytes = files.read(MANIFEST).await?;
+    let (version, entries) = package_entries(&bytes)?;
+    if version >= 2 {
+        files.enable_v2_budgets();
+    }
     let mut models = std::collections::BTreeSet::new();
-    for (i, entry) in package_entries(&bytes)?.iter().enumerate() {
-        let name = primary_file(entry, i)?;
+    for (i, entry) in entries.iter().enumerate() {
+        let name = primary_file(entry, version, i)?;
         let error = |why: &'static str| format!("{DIRECTORY}/{name} (entry {}): {why}", i + 1);
         match entry {
             Entry::Model { .. } => {
@@ -430,7 +503,7 @@ pub(crate) async fn stage_files(
                 // Images are cached, but each grid must fit the shared pixels.
                 let image = files.image(name).await.map_err(error)?;
                 if let Entry::Sprite(grid) = entry {
-                    grid.cell_size(&image).map_err(error)?;
+                    grid.cell_size(&image, version).map_err(error)?;
                 }
             }
         }
@@ -468,15 +541,24 @@ pub(crate) async fn load(
             return Pack::default();
         }
     };
+    let version = manifest.version;
+    if version >= 2 {
+        files.enable_v2_budgets();
+    }
     let mut loader = Loader {
         files,
+        version,
         import,
         assets,
         rules,
         fitted: BTreeMap::new(),
         meshes: BTreeMap::new(),
         model_pixels: 8 * 1024 * 1024,
-        sheet_pixels: 4 * 1024 * 1024,
+        sheet_pixels: if version >= 2 {
+            32 * 1024 * 1024
+        } else {
+            4 * 1024 * 1024
+        },
         pack: Pack::default(),
     };
     let mut bad = 0;

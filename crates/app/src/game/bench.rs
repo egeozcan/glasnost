@@ -137,8 +137,11 @@ pub struct BenchOptions {
     pub warmup: u32,
     /// The views, in order.
     pub views: Vec<ViewKind>,
-    /// The drawing size in physical pixels.
+    /// The drawing size in logical view pixels (`size * factor` physical).
     pub size: (u32, u32),
+    /// Physical display factor (`1..=4`, default `1`) used to exercise HiDPI
+    /// / HD rendering in offscreen benchmarks.
+    pub factor: u32,
     /// The outputs' base name; empty: the host's name.
     pub label: String,
     /// The folder of the native outputs.
@@ -186,6 +189,7 @@ impl Default for BenchOptions {
                 ViewKind::Pan,
             ],
             size: (1920, 1080),
+            factor: 1,
             label: String::new(),
             out: "local-lane/m8/c4".into(),
             every_frame: false,
@@ -238,6 +242,9 @@ impl BenchOptions {
                 "size" => {
                     let (w, h) = v.split_once('x').ok_or("bench option size: expected WxH")?;
                     o.size = (num(w)?.max(64) as u32, num(h)?.max(64) as u32);
+                }
+                "factor" => {
+                    o.factor = num(v)?.clamp(1, super::display::MAX_COMPACT_FACTOR as u64) as u32;
                 }
                 "label" => o.label = v.to_owned(),
                 "out" => o.out = v.to_owned(),
@@ -369,6 +376,8 @@ pub struct Bench {
     speed: u8,
     end_hash: Option<String>,
     size: (u32, u32),
+    factor: u32,
+    render_scale: u32,
     last_log: f64,
     /// The digest of the pictures read back (`digest=N`), and their count.
     frame_digest: sha2::Sha256,
@@ -380,6 +389,9 @@ impl Bench {
     /// or `web`).
     pub fn new(opts: BenchOptions, host: &str) -> Self {
         let size = opts.size;
+        let factor = opts
+            .factor
+            .clamp(1, super::display::MAX_COMPACT_FACTOR as u32);
         Self {
             opts,
             host: host.to_owned(),
@@ -410,6 +422,8 @@ impl Bench {
             speed: 0,
             end_hash: None,
             size,
+            factor,
+            render_scale: 1,
             last_log: 0.0,
             frame_digest: sha2::Digest::new(),
             digested: 0,
@@ -434,6 +448,11 @@ impl Bench {
     /// one asked for).
     pub fn set_size(&mut self, size: (u32, u32)) {
         self.size = size;
+    }
+
+    /// Sets the active physical display factor used by the host.
+    pub fn set_factor(&mut self, factor: u32) {
+        self.factor = factor.max(1);
     }
 
     /// Whether the run is over (done or failed).
@@ -843,6 +862,13 @@ impl Bench {
         row.work = now() - row.start;
         row.draw = end.laps;
         row.stats = end.stats;
+        if c.size.0 > 0 && c.size.1 > 0 {
+            self.size = (c.size.0 as u32, c.size.1 as u32);
+        }
+        self.factor = c.display().factor.max(1) as u32;
+        if let Some(s) = c.session.as_ref() {
+            self.render_scale = s.render_scale();
+        }
         (row.scene_images, row.scene_px) = c.session.as_ref().map_or((0, 0), |s| s.scene().held());
         row.acquire = end.acquire;
         row.encode = end.encode;
@@ -997,7 +1023,7 @@ impl Bench {
     /// The per-frame rows as CSV.
     pub fn csv(&self) -> String {
         let mut out = String::from(
-            "frame,view,timed,tick,ticked,objects,total_ms,work_ms,update_ms,tick_ms,play_ms,scene_ms,radar_ms,hud_ms,sync_ms,light_ms,map_ms,batch_ms,acquire_ms,encode_ms,submit_ms,wait_ms,gpu_ms,map_items,map_instances,map_vertices,map_draws,map_passes,map_copies,map_copied_px,map_uploads,map_upload_bytes,batch_quads,batch_vertices,batch_draws,batch_uploads,batch_upload_bytes,rebuilds,atlas_layers,atlas_committed_px,map_rows,scene_images,scene_px\n",
+            "frame,view,timed,tick,ticked,objects,total_ms,work_ms,update_ms,tick_ms,play_ms,scene_ms,radar_ms,hud_ms,sync_ms,light_ms,map_ms,batch_ms,acquire_ms,encode_ms,submit_ms,wait_ms,gpu_ms,map_items,map_instances,map_vertices,map_draws,map_passes,map_copies,map_copied_px,map_uploads,map_upload_bytes,batch_quads,batch_vertices,batch_draws,batch_uploads,batch_upload_bytes,rebuilds,atlas_layers,atlas_committed_px,map_rows,scene_images,scene_px,rgba_atlas_layers,rgba_committed_px,atlas_allocated_bytes,atlas_peak_bytes\n",
         );
         let opt = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.3}"));
         for r in &self.rows {
@@ -1005,7 +1031,7 @@ impl Bench {
             let b = &r.stats.batch;
             let _ = writeln!(
                 out,
-                "{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 r.frame,
                 self.opts.views[r.view].name(),
                 u8::from(r.timed),
@@ -1049,6 +1075,10 @@ impl Bench {
                 r.stats.atlas.rows,
                 r.scene_images,
                 r.scene_px,
+                r.stats.atlas.rgba_layers,
+                r.stats.atlas.rgba_committed_px,
+                r.stats.atlas.allocated_bytes,
+                r.stats.atlas.peak_bytes,
             );
         }
         out
@@ -1063,9 +1093,11 @@ impl Bench {
         let _ = writeln!(out, "host: {}; device: {}", self.host, self.device);
         let _ = writeln!(
             out,
-            "size: {}x{}; map: index {} (content hash {}); seed {}; {} AI houses asked; {} ticks {}",
+            "size: {}x{} (factor {}x, render_scale {}x); map: index {} (content hash {}); seed {}; {} AI houses asked; {} ticks {}",
             self.size.0,
             self.size.1,
+            self.factor,
+            self.render_scale,
             o.map,
             self.map_hash,
             o.seed,
@@ -1306,9 +1338,15 @@ impl Bench {
         // frame, and their largest values (#105).
         let _ = writeln!(out);
         let _ = writeln!(out, "atlas and scene images (first, last, max):");
-        let gauges: [(&str, Count); 5] = [
+        let gauges: [(&str, Count); 9] = [
             ("atlas layers", |r| u64::from(r.stats.atlas.layers)),
             ("atlas committed pixels", |r| r.stats.atlas.committed_px),
+            ("rgba atlas layers", |r| {
+                u64::from(r.stats.atlas.rgba_layers)
+            }),
+            ("rgba committed pixels", |r| r.stats.atlas.rgba_committed_px),
+            ("atlas allocated bytes", |r| r.stats.atlas.allocated_bytes),
+            ("atlas peak bytes", |r| r.stats.atlas.peak_bytes),
             ("palette rows", |r| r.stats.atlas.rows as u64),
             ("scene images held", |r| r.scene_images as u64),
             ("scene image pixels", |r| r.scene_px),
@@ -1456,6 +1494,65 @@ fn load_average() -> Option<String> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OffscreenDimensions {
+    view: (u32, u32),
+    physical: (u32, u32),
+    factor: u32,
+}
+
+/// Validates logical view size and physical display factor against a device's
+/// `max_texture_dimension_2d`.
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_offscreen_dimensions(
+    size: (u32, u32),
+    factor: u32,
+    max_tex: u32,
+) -> Result<OffscreenDimensions, String> {
+    if size.0 == 0 || size.1 == 0 {
+        return Err(format!(
+            "benchmark size {}x{} must have non-zero width and height",
+            size.0, size.1
+        ));
+    }
+    let factor = factor.clamp(1, super::display::MAX_COMPACT_FACTOR as u32);
+    let view = (size.0.max(64), size.1.max(64));
+    if view.0 > max_tex || view.1 > max_tex {
+        return Err(format!(
+            "benchmark logical size {}x{} exceeds device max_texture_dimension_2d ({max_tex})",
+            view.0, view.1
+        ));
+    }
+    let Some(phys_w) = view.0.checked_mul(factor) else {
+        return Err(format!(
+            "benchmark physical width {} * {} overflows u32",
+            view.0, factor
+        ));
+    };
+    let Some(phys_h) = view.1.checked_mul(factor) else {
+        return Err(format!(
+            "benchmark physical height {} * {} overflows u32",
+            view.1, factor
+        ));
+    };
+    if phys_w > max_tex
+        || phys_h > max_tex
+        || i32::try_from(phys_w).is_err()
+        || i32::try_from(phys_h).is_err()
+    {
+        return Err(format!(
+            "benchmark physical size {}x{} (logical {}x{} * factor {}x) exceeds device max_texture_dimension_2d ({max_tex})",
+            phys_w, phys_h, view.0, view.1, factor
+        ));
+    }
+    Ok(OffscreenDimensions {
+        view,
+        physical: (phys_w, phys_h),
+        factor,
+    })
+}
+
 /// Runs the benchmark natively without a window: the install in
 /// `game_dir`, drawn offscreen at the options' size on a device of
 /// `backend` with timestamp queries where it has them, two frames in
@@ -1491,20 +1588,39 @@ pub fn run_offscreen(
         info.driver
     );
     bench.gpu_timer = timer.is_some();
-    let (w, h) = bench.options().size;
+    let max_tex = device.limits().max_texture_dimension_2d;
+    let OffscreenDimensions {
+        view: view_size,
+        physical: (phys_w, phys_h),
+        factor: active_factor,
+    } = validate_offscreen_dimensions(bench.options().size, bench.options().factor, max_tex)?;
     let mut client = Client::new();
     client.cpu_map = false;
-    client.resize((w as i32, h as i32));
+    if active_factor > 1 {
+        // Explicit offscreen display factor (1..=4) without desktop Auto's 3x cap.
+        client.set_display(super::display::Display {
+            physical: (phys_w as i32, phys_h as i32),
+            host_scale: f64::from(active_factor),
+            factor: active_factor as i32,
+        });
+    } else {
+        client.resize((view_size.0 as i32, view_size.1 as i32));
+    }
+    debug_assert_eq!(client.size, (view_size.0 as i32, view_size.1 as i32));
+    debug_assert_eq!(client.display().factor as u32, active_factor);
+    bench.set_size(view_size);
+    bench.set_factor(active_factor);
     client.mount(crate::viewer::tasks::native_files(std::path::Path::new(
         game_dir,
     ))?);
     let mut draw = super::GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    draw.set_screen(active_factor, (phys_w, phys_h));
     draw.lap_clock = Some(now);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("benchmark target"),
         size: wgpu::Extent3d {
-            width: w,
-            height: h,
+            width: phys_w,
+            height: phys_h,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -1535,7 +1651,7 @@ pub fn run_offscreen(
         if let Some(t) = timer.as_mut().filter(|_| frame.is_some()) {
             t.begin(&mut encoder);
         }
-        draw.prepare(&device, &queue, &mut client, (w, h), &mut encoder);
+        draw.prepare(&device, &queue, &mut client, view_size, &mut encoder);
         let t0 = now();
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1591,9 +1707,9 @@ pub fn run_offscreen(
         );
         if let Some(name) = shot {
             let t = now();
-            let rgba = read_texture(&device, &queue, &target, w, h);
+            let rgba = read_texture(&device, &queue, &target, phys_w, phys_h);
             let _ = std::fs::create_dir_all(&out);
-            let png = crate::mapview::png::png(w, h, &rgba);
+            let png = crate::mapview::png::png(phys_w, phys_h, &rgba);
             if let Err(e) = std::fs::write(out.join(&name), png) {
                 log::warn!("benchmark: cannot write {name}: {e}");
             }
@@ -1601,7 +1717,7 @@ pub fn run_offscreen(
         }
         if digest {
             let t = now();
-            let rgba = read_texture(&device, &queue, &target, w, h);
+            let rgba = read_texture(&device, &queue, &target, phys_w, phys_h);
             bench.digest(&rgba);
             bench.exclude(now() - t);
         }
@@ -1874,5 +1990,89 @@ mod tests {
         assert_eq!(s.worst, 100.0);
         assert!((s.mean - 50.5).abs() < 1e-9);
         assert_eq!(Stats::of(&[]).n, 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn offscreen_dimension_validation_enforces_max_tex_and_allows_factor_4() {
+        assert_eq!(
+            validate_offscreen_dimensions((1920, 1080), 4, 8192),
+            Ok(OffscreenDimensions {
+                view: (1920, 1080),
+                physical: (7680, 4320),
+                factor: 4,
+            })
+        );
+        // Oversized physical target fails cleanly instead of panicking on create_texture.
+        let err = validate_offscreen_dimensions((1920, 1080), 4, 4096).unwrap_err();
+        assert!(err.contains("7680x4320") && err.contains("4096"), "{err}");
+        // Oversized logical target fails cleanly too.
+        let err = validate_offscreen_dimensions((5000, 1000), 1, 4096).unwrap_err();
+        assert!(err.contains("5000x1000") && err.contains("4096"), "{err}");
+        // Zero size fails cleanly.
+        assert!(validate_offscreen_dimensions((0, 1080), 2, 8192).is_err());
+        // Overflowing multiply fails cleanly.
+        assert!(validate_offscreen_dimensions((u32::MAX, 100), 2, u32::MAX).is_err());
+        // Explicit client display preserves factor=4 on desktop viewports without Auto's 3x cap.
+        let mut c = Client::new();
+        let OffscreenDimensions {
+            view,
+            physical: phys,
+            factor,
+        } = validate_offscreen_dimensions((1280, 720), 4, 8192).unwrap();
+        c.set_display(super::super::display::Display {
+            physical: (phys.0 as i32, phys.1 as i32),
+            host_scale: f64::from(factor),
+            factor: factor as i32,
+        });
+        assert_eq!(c.size, (view.0 as i32, view.1 as i32));
+        assert_eq!(c.display().factor, 4);
+        assert_eq!(
+            c.ui_scale(),
+            glasnost_ui::geom::Scale::one((view.0 as i32, view.1 as i32))
+        );
+    }
+
+    #[test]
+    fn csv_and_summary_include_hidpi_factor_render_scale_and_vram_telemetry() {
+        let mut b = running(0, 1);
+        b.set_factor(4);
+        b.render_scale = 3;
+        start_row(&mut b);
+        let mut end = FrameEnd::default();
+        end.stats.atlas.rgba_layers = 2;
+        end.stats.atlas.rgba_committed_px = 123_456;
+        end.stats.atlas.allocated_bytes = 33_554_432;
+        end.stats.atlas.peak_bytes = 67_108_864;
+        let mut c = Client::new();
+        c.set_display(super::super::display::Display {
+            physical: (5120, 2880),
+            host_scale: 4.0,
+            factor: 4,
+        });
+        b.after_frame(&c, end, true);
+        let csv = b.csv();
+        let mut lines = csv.lines();
+        let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+        let row: Vec<&str> = lines.next().unwrap().split(',').collect();
+        assert_eq!(header.len(), row.len());
+        assert_eq!(
+            &header[header.len() - 4..],
+            &[
+                "rgba_atlas_layers",
+                "rgba_committed_px",
+                "atlas_allocated_bytes",
+                "atlas_peak_bytes",
+            ]
+        );
+        assert_eq!(
+            &row[row.len() - 4..],
+            &["2", "123456", "33554432", "67108864"]
+        );
+        let summary = b.summary();
+        assert!(
+            summary.contains("size: 1280x720 (factor 4x, render_scale 3x)"),
+            "summary missing logical size/factor/render_scale:\n{summary}"
+        );
     }
 }

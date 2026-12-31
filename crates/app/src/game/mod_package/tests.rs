@@ -84,7 +84,7 @@ fn last_vehicle_effect_wins_independently_of_the_art_pack() {
             [format!("{name} replaces the vehicle destruction effect.")]
         );
         let sheet = set.vehicle_destroyed.as_ref().unwrap();
-        assert_eq!((sheet.offset, sheet.size), ((0, y), (2, 1)));
+        assert_eq!((sheet.offset, sheet.logical_size), ((0, y), (2, 1)));
         assert_eq!((sheet.cell(3), sheet.cell(4)), (Some(3), None));
         list.entries.reverse();
     }
@@ -897,4 +897,101 @@ fn an_unannounced_script_is_rejected_before_it_can_compile() {
             .contains("does not match its description")
     );
     assert_eq!(list.resolve().unwrap().unwrap().scripts.len(), 4);
+}
+
+#[test]
+fn hd_vehicle_destroyed_scale_divisibility_and_aggregate_budget() {
+    let make_fx_png = |w: u32, h: u32| -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 80, 20, 255]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        buf.into_inner()
+    };
+
+    // Valid scale 2 effect sheet.
+    let ok_png = make_fx_png(16, 8);
+    let ok_zip = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"HdFx","vehicle_destroyed":{"file":"fx.png","columns":2,"rows":1,"scale":2}}"#,
+        ),
+        ("fx.png", &ok_png),
+    ]);
+    let pkg = ModPackage::parse(&ok_zip).unwrap();
+    let sheet = pkg.vehicle_destroyed.as_ref().unwrap();
+    assert_eq!(sheet.scale, 2);
+    assert_eq!(sheet.physical_size, (8, 8));
+    assert_eq!(sheet.logical_size, (4, 4));
+
+    // Per-cell divisibility check rejects 6x2 with 2 columns at scale 2.
+    let bad_png = make_fx_png(6, 2);
+    let bad_zip = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"BadFx","vehicle_destroyed":{"file":"fx.png","columns":2,"rows":1,"scale":2}}"#,
+        ),
+        ("fx.png", &bad_png),
+    ]);
+    assert!(ModPackage::parse(&bad_zip).is_err());
+
+    // Aggregate retained HD effect pixel budget (16M px) across multiple mods.
+    // Two 4096x2048 = 8,388,608 px each at scale 4 fit (16M total); a third exceeds the cap.
+    let big_png = make_fx_png(4096, 2048);
+    let make_big = |name: &str| {
+        let manifest = format!(
+            r#"{{"schema":1,"name":"{name}","vehicle_destroyed":{{"file":"fx.png","columns":4,"rows":2,"scale":4}}}}"#
+        );
+        zip(&[("mod.json", manifest.as_bytes()), ("fx.png", &big_png)])
+    };
+    let mut lib = ModLibrary::default();
+    pollster::block_on(Box::pin(lib.import(
+        make_big("BigA").into(),
+        None,
+        &mut Work::default(),
+    )))
+    .unwrap();
+    pollster::block_on(Box::pin(lib.import(
+        make_big("BigB").into(),
+        None,
+        &mut Work::default(),
+    )))
+    .unwrap();
+    let third = pollster::block_on(Box::pin(lib.import(
+        make_big("BigC").into(),
+        None,
+        &mut Work::default(),
+    )));
+    assert!(
+        third.unwrap_err().contains("16M pixel budget"),
+        "third 8M-pixel HD effect sheet must hit the 16M aggregate cap"
+    );
+
+    // ModLibrary::add must also enforce the 16M aggregate HD effect pixel cap
+    // for pre-parsed Arc<ModPackage> instances.
+    let mut add_lib = ModLibrary::default();
+    let pkg_a = Arc::new(ModPackage::parse(&make_big("PreA")).unwrap());
+    let pkg_b = Arc::new(ModPackage::parse(&make_big("PreB")).unwrap());
+    let pkg_c = Arc::new(ModPackage::parse(&make_big("PreC")).unwrap());
+    add_lib.add(pkg_a).unwrap();
+    add_lib.add(pkg_b).unwrap();
+    let rejected = add_lib.add(pkg_c);
+    assert!(
+        rejected.unwrap_err().contains("16M pixel budget"),
+        "ModLibrary::add must reject pre-parsed HD effect sheets exceeding 16M pixels"
+    );
+    assert_eq!(add_lib.entries.len(), 2);
+
+    // Legacy 1x effect sheets are not charged against the HD cap and can still be added.
+    let legacy_png = make_fx_png(16, 16);
+    let legacy_zip = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"LegacyFx","vehicle_destroyed":{"file":"fx.png","columns":1,"rows":1}}"#,
+        ),
+        ("fx.png", &legacy_png),
+    ]);
+    add_lib
+        .add(Arc::new(ModPackage::parse(&legacy_zip).unwrap()))
+        .unwrap();
+    assert_eq!(add_lib.entries.len(), 3);
 }

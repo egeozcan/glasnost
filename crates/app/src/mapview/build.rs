@@ -1427,6 +1427,8 @@ pub struct Painter {
     frames: crate::art::Frames,
     mixed: crate::art::Composites,
     poses: crate::art::Poses,
+    /// Target map render density (`1..=4`) passed to HD model rasterization.
+    pub(crate) render_scale: u32,
     lights: Lights,
     rows: Rows,
     /// The shared 1 × 1 images of the target lines and of the pixel
@@ -2167,7 +2169,7 @@ impl<'a> Builder<'a> {
             && let Some(sheet) = with_upper(file, |key| assets.modern.sprites.get(key))
             && let Some(cell) = sheet.cell(frame)
         {
-            let (w, h) = sheet.size;
+            let (w, h) = sheet.logical_size;
             if let (Some(view), Some(point)) = (view, point)
                 && !frame_visible(
                     view,
@@ -2179,7 +2181,7 @@ impl<'a> Builder<'a> {
                 return None;
             }
             let id = self.p.frames.get(scene, sheet, cell);
-            return Some((id, sheet.offset, sheet.size));
+            return Some((id, sheet.offset, sheet.logical_size));
         }
         let heads = self.p.shp_heads(assets, file)?;
         let &[x, y, w, h] = heads.frames.get(frame)?;
@@ -5321,19 +5323,25 @@ impl<'a> Builder<'a> {
                 // the view. A valid model still takes priority offscreen.
                 let fallback = self.vehicle_fallback(m, point, u, row, group);
                 if !fallback.iter().any(|item| {
-                    let img = &self.built.scene.images[item.image as usize];
-                    frame_visible(view, (item.x, item.y), [0, 0], (img.width(), img.height()))
+                    let size = self.built.scene.logical_size(item.image);
+                    frame_visible(view, (item.x, item.y), [0, 0], size)
                 }) || self
                     .p
                     .poses
-                    .get(&mut self.built.scene, model, heading)
+                    .get_scaled(&mut self.built.scene, model, heading, 1, self.p.pool.now)
                     .is_some()
                 {
                     return Vec::new();
                 }
                 return fallback;
             }
-            if let Some(pose) = self.p.poses.get(&mut self.built.scene, model, heading) {
+            if let Some(pose) = self.p.poses.get_scaled(
+                &mut self.built.scene,
+                model,
+                heading,
+                self.p.render_scale,
+                self.p.pool.now,
+            ) {
                 let mut items = Vec::with_capacity(2);
                 if shadow && let Some(part) = pose.shadow {
                     items.push(Self::part_item(
@@ -5513,8 +5521,7 @@ impl<'a> Builder<'a> {
                 let visible = |scene: &Scene, parts: &[PlacedPart]| {
                     view.is_none_or(|view| {
                         parts.iter().any(|&(id, offset)| {
-                            let img = &scene.images[id as usize];
-                            frame_visible(view, point, offset, (img.width(), img.height()))
+                            frame_visible(view, point, offset, scene.logical_size(id))
                         })
                     })
                 };
@@ -5527,7 +5534,13 @@ impl<'a> Builder<'a> {
                     && self
                         .p
                         .poses
-                        .get(&mut self.built.scene, model, m.model_heading())
+                        .get_scaled(
+                            &mut self.built.scene,
+                            model,
+                            m.model_heading(),
+                            1,
+                            self.p.pool.now,
+                        )
                         .is_some()
                 {
                     return Vec::new();
@@ -7114,6 +7127,7 @@ impl Painter {
             frames: crate::art::Frames::default(),
             mixed: crate::art::Composites::default(),
             poses: crate::art::Poses::default(),
+            render_scale: 1,
             lights: Lights {
                 side: 0,
                 cells: Vec::new(),
@@ -7982,6 +7996,7 @@ impl Painter {
         pool.now += 1;
         let stale = |used: u64| used + TRANSIENT_REDRAWS <= now;
         self.mixed.retire(scene, stale);
+        self.poses.retire(scene, stale);
         let mut released = BTreeSet::new();
         let mut gone = BTreeSet::new();
         rocked.retain(|&(kind, idx, pose), (cache, used)| {

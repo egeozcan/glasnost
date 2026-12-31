@@ -82,6 +82,10 @@
         "offset": {
           "type": "array", "minItems": 2, "maxItems": 2, "default": [0, 0],
           "items": { "type": "integer", "minimum": -512, "maximum": 512 }
+        },
+        "scale": {
+          "description": "Integer texel density relative to 1x logical map pixels.",
+          "type": "integer", "minimum": 1, "maximum": 4, "default": 1
         }
       }
     }

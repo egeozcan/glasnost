@@ -10,6 +10,7 @@ const MAX_PIXELS: i64 = 12_000_000;
 pub(super) struct Zoom {
     percent: i32,
     side: i32,
+    last_map: Option<Rect>,
     /// Fractions of world pixels left after a scroll, in display-width
     /// and display-height units respectively.
     pub carry: (i32, i32),
@@ -20,6 +21,7 @@ impl Default for Zoom {
         Self {
             percent: 100,
             side: 8192,
+            last_map: None,
             carry: (0, 0),
         }
     }
@@ -31,6 +33,10 @@ fn extent(n: i32, percent: i32) -> i32 {
 }
 
 impl Zoom {
+    pub(super) fn side(self) -> i32 {
+        self.side
+    }
+
     pub(super) fn size(self, r: Rect) -> (i32, i32) {
         (extent(r.w, self.percent), extent(r.h, self.percent))
     }
@@ -151,14 +157,31 @@ impl Session {
         }
     }
 
-    /// A new device can have a smaller limit than the last one.
+    /// A new device can have a smaller limit than the last one, or a layout
+    /// switch (desktop <-> compact) can widen the effective map rectangle.
+    #[cfg(test)]
     pub(crate) fn watch_texture_limit(&mut self, side: u32) {
-        let side = i32::try_from(side).unwrap_or(i32::MAX);
-        if self.play.watching() && self.zoom.side != side {
-            self.zoom.side = side;
+        self.sync_watch_texture_limit(Some(side));
+    }
+
+    /// Updates watch zoom against `side` when a GPU device limit is known, or
+    /// preserves the retained `self.zoom.side` when `side` is `None` while
+    /// still refitting watch zoom if the map rectangle changed.
+    pub(crate) fn sync_watch_texture_limit(&mut self, side: Option<u32>) {
+        let next_side = side.map_or(self.zoom.side, |s| i32::try_from(s).unwrap_or(i32::MAX));
+        let rect = self.map_rect();
+        if self.play.watching() && (self.zoom.side != next_side || self.zoom.last_map != Some(rect))
+        {
+            self.zoom.side = next_side;
+            self.zoom.last_map = Some(rect);
             self.fit_watch_zoom();
             self.set_centre(self.centre);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_zoom_side(&self) -> i32 {
+        self.zoom.side
     }
 
     pub(super) fn fit_watch_zoom(&mut self) {

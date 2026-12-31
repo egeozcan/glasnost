@@ -39,9 +39,18 @@ Use exactly one target per entry and only the fields listed here. Target and fil
 
 | Target | How to identify it | Optional fields |
 | --- | --- | --- |
-| `model` | Vehicle or aircraft type ID in the rules | `kind`, `size`, `yaw` |
-| `sprite` | Resolved SHP filename including its extension, as used by the map renderer | `columns`, `rows`, `first`, `offset`, `team_color` |
-| `icon` | Building, vehicle, infantry or aircraft type ID in the rules | `kind` |
+| `model` | Vehicle or aircraft type ID in the rules | `kind`, `size`, `yaw`, `scale` (`version: 2`) |
+| `sprite` | Resolved SHP filename including its extension, as used by the map renderer | `columns`, `rows`, `first`, `offset`, `team_color`, `scale` (`version: 2`) |
+| `icon` | Building, vehicle, infantry or aircraft type ID in the rules | `kind`, `scale` (`version: 2`) |
+
+### Higher-resolution assets (`version: 2`)
+
+Set `"version": 2` in `pack.json` to opt into higher-resolution assets while keeping full compatibility with `version: 1` packs and the original simulation/save/multiplayer behaviour. Each `sprite`, `model`, or `icon` entry accepts an optional `"scale"` integer in `1..=4` (default `1`):
+
+- **`sprite`:** The cell dimensions (`width / columns`, `height / rows`) must be divisible by `scale` and stay within 512 × 512 logical pixels (up to 2048 × 2048 physical pixels). `offset` remains in 1× map pixels.
+- **`model`:** Rasterises crisp poses up to `scale` (capped by the active display density) while keeping the exact 1× logical bounds, picking footprint, and upright depth anchor.
+- **`icon`:** Fits up to `scale ×` the sidebar card size into dedicated RGBA icon pages (falling back to 1× if page space is exhausted).
+- **`version: 2` budgets:** Raises per-image decoding to 16,777,216 pixels, decoded pack images to 67,108,864 pixels, and sprite sheet pixels to 33,554,432 pixels while leaving `version: 1` limits unchanged. Mod `vehicle_destroyed` grids in `mod.json` also accept optional `"scale": 1..=4` with a shared 16,777,216-pixel aggregate cap across loaded HD effects.
 
 If different type lists share an ID, specify the `kind` or the ambiguous entry will be skipped. For example, `{"model":"DUAL","kind":"aircraft","file":"wing.glb"}` leaves the vehicle named DUAL alone. Both models and icons accept `vehicle` or `aircraft`. Icons also accept `building` or `infantry`.
 
@@ -77,13 +86,14 @@ For a [mod ZIP](game/mod-packages.md), check the menu when you load it and again
 | --- | --- |
 | Manifest | 128 KiB and 256 entries |
 | Files read | 8 MiB each, 32 MiB total including the manifest |
-| Images | 4096 per side, 4,194,304 pixels each, 16,777,216 decoded pixels overall |
-| Sprites | 1024 cells per sheet, 512 × 512 pixels per cell, ±512 pixels per offset, 4,194,304 sheet pixels across mappings |
-| Mixed vehicle sprites | 512 × 512 pixels for the combined body, turret and barrel. Up to 4096 combinations or 4,194,304 pixels cached across recent redraws |
+| Images | 4096 per side; `version: 1`: 4,194,304 pixels each, 16,777,216 decoded pixels overall; `version: 2`: 16,777,216 pixels each, 67,108,864 decoded pixels overall |
+| Sprites | 1024 cells per sheet, ±512 pixels per offset; cell size ≤ 512 × 512 logical pixels (up to 2048 × 2048 physical pixels at `scale: 4`); sheet pixels across mappings: 4,194,304 (`version: 1`) / 33,554,432 (`version: 2`) |
+| Mixed vehicle sprites | ≤ 512 × 512 logical pixels (up to 2048 × 2048 physical pixels) for the combined body, turret and barrel. Up to 4096 combinations cached across recent redraws: 4,194,304 pixels (`version: 1` / 1×) or 16,777,216 pixels (`version: 2` / HD, stepping down density if remaining budget is smaller) |
+| Mod `vehicle_destroyed` | 1–64 frames, ±512 pixels per offset, cell size ≤ 512 × 512 logical pixels (up to 2048 × 2048 physical); `scale: 1`: 4 MiB PNG, 1,048,576 pixels; HD (`scale: 2..=4`): 16 MiB PNG, `min(1,048,576 × scale², 16,777,216)` pixels per sheet, 16,777,216 pixels aggregate across loaded HD effects |
 | Sidebar | 128 main icon replacements |
 | Geometry | 65,536 triangles per model, 131,072 across decoded models, 255 named materials per model |
 | glTF | 4096 nodes, 64 levels, 256 buffers and 256 images, bounded JSON complexity |
-| Model images | Reserve `32 × (size + 2)²` pixels per mapping from 8,388,608 pixels. Each heading has an 8-million-sample work limit across triangle bounding boxes. |
+| Model images | Pinned 1× poses reserve `32 × (size + 2)²` pixels per mapping from 8,388,608 pixels. Transient HD (`scale > 1`) model poses share a separate 16,777,216-pixel cache. Each heading has a work limit of 8M samples (1×) / 12M samples (HD) across triangle bounding boxes. |
 
 Use smaller models, fewer overlapping triangles or smaller sheets if a limit is reached. Decoding attempts count toward the input and expansion limits, including failures. Entries that use the same image file or the same texture range and media type in a shared glTF `.bin` reuse the decoded image. Views of the same embedded texture range and media type share a decode within one document. Earlier accepted entries keep their space.
 

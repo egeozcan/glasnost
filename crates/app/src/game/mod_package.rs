@@ -527,10 +527,19 @@ impl ModPackage {
             let grid = effect_grid(&raw)?;
             let data = files.take(&grid.file, ".png")?;
             work.checkpoint(data.len()).await?;
-            Some(
-                grid.decode(&data)
-                    .map_err(|why| format!("vehicle_destroyed: {why}"))?,
-            )
+            let sheet = grid
+                .decode(&data)
+                .map_err(|why| format!("vehicle_destroyed: {why}"))?;
+            if sheet.scale > 1 {
+                let pixels = sheet.image_pixels();
+                if prior.hd_effect_pixels.saturating_add(pixels) > library::MAX_HD_EFFECT_PIXELS {
+                    return Err(
+                        "vehicle_destroyed: combined HD effect sheets exceed 16M pixel budget"
+                            .into(),
+                    );
+                }
+            }
+            Some(sheet)
         } else {
             None
         };

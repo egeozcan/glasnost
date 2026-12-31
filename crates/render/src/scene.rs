@@ -303,6 +303,13 @@ pub struct Scene {
     /// followed in the atlas by RGB and a palette index. The flag
     /// says whether any pixel needs to sample the backdrop.
     pub(crate) colours: std::collections::BTreeMap<u32, bool>,
+    /// Integer texel density (`2..=4`) for images whose physical texels are a
+    /// multiple of their logical 1× world dimensions (omitted means `1`).
+    /// Keyed by image ID (for RGBA pairs, keyed only by the primary ID).
+    pub(crate) scales: std::collections::BTreeMap<u32, u8>,
+    /// Monotonic per-image rewrite generation (omitted means `0`), bumped
+    /// whenever an existing image slot is rewritten or reused.
+    generations: std::collections::BTreeMap<u32, u64>,
     /// Signed companion depth images.
     pub signed: Vec<SignedImage>,
     /// Palette rows.
@@ -386,22 +393,56 @@ impl Scene {
         rgba: Vec<u8>,
         indices: Option<&[u8]>,
     ) -> Option<u32> {
-        self.put_rgba(None, width, height, rgba, indices)
+        self.put_rgba_scaled(None, width, height, 1, rgba, indices)
     }
 
-    /// Stores both planes atomically. A transient object-pass composite can
-    /// reuse a previous pair. A 0 × 0 replacement frees its pixels but reserves
-    /// both ids, keeping them out of the ordinary indexed image pool.
+    /// Adds a straight-alpha RGBA frame whose physical dimensions are `scale`
+    /// times (`1..=4`) its logical 1× world dimensions.
+    pub fn add_rgba_scaled(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: u8,
+        rgba: Vec<u8>,
+        indices: Option<&[u8]>,
+    ) -> Option<u32> {
+        self.put_rgba_scaled(None, width, height, scale, rgba, indices)
+    }
+
+    /// Stores both planes atomically at 1× logical density. A transient
+    /// object-pass composite can reuse a previous pair. A 0 × 0 replacement
+    /// frees its pixels but reserves both ids, keeping them out of the
+    /// ordinary indexed image pool.
     pub fn put_rgba(
         &mut self,
         reuse: Option<u32>,
         width: u32,
         height: u32,
+        rgba: Vec<u8>,
+        indices: Option<&[u8]>,
+    ) -> Option<u32> {
+        self.put_rgba_scaled(reuse, width, height, 1, rgba, indices)
+    }
+
+    /// Stores both planes atomically at integer texel density `scale` (`1..=4`).
+    /// Validates dimensions, divisibility, byte lengths and reuse eligibility
+    /// before any mutation.
+    pub fn put_rgba_scaled(
+        &mut self,
+        reuse: Option<u32>,
+        width: u32,
+        height: u32,
+        scale: u8,
         mut rgba: Vec<u8>,
         indices: Option<&[u8]>,
     ) -> Option<u32> {
+        if !(1..=4).contains(&scale) {
+            return None;
+        }
+        let s = u32::from(scale);
         let n = (width as usize).checked_mul(height as usize)?;
         if (n == 0 && (reuse.is_none() || width != 0 || height != 0))
+            || (n > 0 && (!width.is_multiple_of(s) || !height.is_multiple_of(s)))
             || reuse.is_some_and(|i| !self.is_rgba(i))
             || rgba.len() != n.checked_mul(4)?
             || indices.is_some_and(|i| i.len() != n)
@@ -433,7 +474,36 @@ impl Scene {
             id
         };
         self.colours.insert(id, partial);
+        if n == 0 || scale == 1 {
+            self.scales.remove(&id);
+        } else {
+            self.scales.insert(id, scale);
+        }
         Some(id)
+    }
+
+    /// Integer texel density (`1..=4`) of image `id`.
+    pub fn image_scale(&self, id: u32) -> u8 {
+        self.scales.get(&id).copied().unwrap_or(1)
+    }
+
+    /// Logical 1× world dimensions `(width, height)` of image `id`.
+    pub fn logical_size(&self, id: u32) -> (u32, u32) {
+        let Some(img) = self.images.get(id as usize) else {
+            return (0, 0);
+        };
+        let s = u32::from(self.image_scale(id));
+        (img.width() / s, img.height() / s)
+    }
+
+    /// Rewrite generation of image `id` (`0` before any in-place rewrite).
+    pub fn image_generation(&self, id: u32) -> u64 {
+        self.generations.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Whether the scene holds any image whose texel density exceeds 1×.
+    pub fn has_scaled_images(&self) -> bool {
+        !self.scales.is_empty()
     }
 
     /// Straight RGB and optional palette index (0 for literal RGB) in
@@ -466,6 +536,7 @@ impl Scene {
             return false;
         }
         *old = image;
+        self.scales.remove(&id);
         self.note_rewrite(id);
         true
     }
@@ -474,6 +545,7 @@ impl Scene {
     /// orders).
     fn note_rewrite(&mut self, id: u32) {
         self.rewrites += 1;
+        *self.generations.entry(id).or_insert(0) += 1;
         if let Some(was) = self.rewritten.insert(id, self.rewrites) {
             self.rewrite_order.remove(&was);
         }
@@ -492,6 +564,7 @@ impl Scene {
             return false;
         };
         *old = image;
+        self.scales.remove(&id);
         self.note_rewrite(id);
         true
     }
@@ -556,15 +629,10 @@ impl Scene {
     }
 
     /// The world rectangle (left, top, right, bottom; right and bottom
-    /// exclusive) of `item`.
+    /// exclusive) of `item`, in 1× logical world pixels.
     pub fn bounds(&self, item: &Item) -> (i32, i32, i32, i32) {
-        let img = &self.images[item.image as usize];
-        (
-            item.x,
-            item.y,
-            item.x + img.width() as i32,
-            item.y + img.height() as i32,
-        )
+        let (w, h) = self.logical_size(item.image);
+        (item.x, item.y, item.x + w as i32, item.y + h as i32)
     }
 
     /// The copies `j` of `item` (S-0109 claim 27) whose bounds may meet a
@@ -589,7 +657,7 @@ impl Scene {
         if i64::from(r) <= ox || i64::from(l) >= ox + w {
             return 0..0;
         }
-        let tall = i64::from(self.images[item.image as usize].height());
+        let tall = i64::from(self.logical_size(item.image).1);
         let (y, spacing) = (i64::from(item.y), i64::from(s.spacing));
         // Copy j spans rows y − j·h .. y − j·h + tall: it meets the view's rows
         // when y − j·h < oy + rows, j > (y − oy − rows) / h, and when
@@ -613,10 +681,15 @@ impl Scene {
     /// Whether `item`'s image pixel at world pixel `(x, y)` is there and not
     /// transparent.
     fn opaque_at(&self, item: &Item, x: i32, y: i32) -> bool {
-        self.covers(item, x, y)
-            && self.images[item.image as usize]
-                .get((x - item.x) as u32, (y - item.y) as u32)
-                .is_some_and(|v| v != 0)
+        if !self.covers(item, x, y) {
+            return false;
+        }
+        let img = &self.images[item.image as usize];
+        let (lw, lh) = self.logical_size(item.image);
+        let (ix, iy) = ((x - item.x) as u32, (y - item.y) as u32);
+        let tx = compose::center_texel(ix, lw, img.width());
+        let ty = compose::center_texel(iy, lh, img.height());
+        img.get(tx, ty).is_some_and(|v| v != 0)
     }
 
     /// Composites the scene for `view` on the CPU.
@@ -709,7 +782,8 @@ impl Scene {
         } else {
             None
         };
-        frame.draw_with_rgba(&d, &self.rows, quirks, colours)
+        let logical = self.logical_size(item.image);
+        frame.draw_with_rgba_scaled(&d, &self.rows, quirks, colours, logical)
     }
 
     /// Every item (index into [`Scene::items`], draw order) whose image has a
@@ -728,8 +802,11 @@ impl Scene {
                 // spec: S-0104 claim 6 (entry 0 is transparent in every row); S-0010 claim 22 (a
                 // diamond has no transparent index), as `Frame::draw` paints them
                 let diamond = matches!(c.paint, Paint::Diamond(_) | Paint::LitDiamond(_));
-                self.images[c.image as usize]
-                    .get(ix as u32, iy as u32)
+                let img = &self.images[c.image as usize];
+                let (lw, lh) = self.logical_size(c.image);
+                let tx = compose::center_texel(ix as u32, lw, img.width());
+                let ty = compose::center_texel(iy as u32, lh, img.height());
+                img.get(tx, ty)
                     .is_some_and(|v| v != 0 || (diamond && compose::in_diamond(ix, iy)))
             })
         };
@@ -1358,5 +1435,136 @@ mod tests {
         assert_eq!(painted(16), [20]);
         assert_eq!(pick(&s, 0, 10, 0), Some(1));
         assert_eq!(pick(&s, 0, 10, 16), None);
+    }
+
+    #[test]
+    fn scaled_rgba_validation_logical_bounds_picking_and_release() {
+        let mut s = Scene::default();
+        let row = s.add_row([0xFFFF; 256]);
+        // Validation rejects bad scale, non-divisible dims, or bad byte lengths without mutating.
+        assert_eq!(s.add_rgba_scaled(4, 4, 0, vec![255; 64], None), None);
+        assert_eq!(s.add_rgba_scaled(4, 4, 5, vec![255; 64], None), None);
+        assert_eq!(s.add_rgba_scaled(3, 4, 2, vec![255; 48], None), None);
+        assert_eq!(s.add_rgba_scaled(4, 3, 2, vec![255; 48], None), None);
+        assert_eq!(s.add_rgba_scaled(4, 4, 2, vec![255; 60], None), None);
+        assert!(s.images.is_empty());
+        assert!(s.colours.is_empty());
+        assert!(s.scales.is_empty());
+
+        // 6 × 4 physical pixels at scale 2 => 3 × 2 logical pixels.
+        // Centre texels for logical (ix, iy) are (2*ix + 1, 2*iy + 1).
+        let mut rgba = vec![0u8; 6 * 4 * 4];
+        // Fill logical (1, 1) centre texel (3, 3) with opaque red, others transparent.
+        let at = (3 * 6 + 3) * 4;
+        rgba[at..at + 4].copy_from_slice(&[248, 0, 0, 255]);
+        let id = s.add_rgba_scaled(6, 4, 2, rgba, None).unwrap();
+        assert_eq!(s.image_scale(id), 2);
+        assert_eq!(s.logical_size(id), (3, 2));
+        // Only primary ID is keyed in `colours`; companion ID is rejected for indexed writes.
+        assert!(s.is_rgba(id));
+        assert!(!s.is_rgba(id + 1));
+        assert!(!s.replace_image(id, IndexedImage::new(6, 4, vec![1; 24]).unwrap()));
+        assert!(!s.resize_image(id + 1, IndexedImage::new(1, 1, vec![1]).unwrap()));
+
+        let it = Item {
+            image: id,
+            x: 10,
+            y: 20,
+            test: DepthTest::Writer,
+            depth: ItemDepth::Profile {
+                profile: Profile::Upright,
+                bias: 0,
+                companion: None,
+            },
+            paint: Paint::Row(row),
+            group: Group::Vehicles,
+            provisional: false,
+            object: Some(7),
+            stack: None,
+        };
+        assert_eq!(s.bounds(&it), (10, 20, 13, 22));
+        s.items.push(it);
+        let view = View {
+            origin: (10, 20),
+            size: (4, 4),
+            reference: compose::DEPTH_REFERENCE,
+        };
+        let frame = s.compose(&view, &Filter::default(), &ComposeQuirks::default());
+        assert_eq!(frame.color[5], 0xF800);
+        assert_eq!(frame.color[0], 0);
+        // Upright depth anchored on logical r1 = 21 (view row 1), not physical r1 = 23.
+        let expected_depth = compose::quantise_depth(frame.row_depth(1)) as u16;
+        assert_eq!(frame.depth[5], expected_depth);
+        assert_eq!(
+            s.object_at(11, 21, &view, &Filter::default(), &ComposeQuirks::default()),
+            Some(7)
+        );
+        assert_eq!(
+            s.object_at(10, 20, &view, &Filter::default(), &ComposeQuirks::default()),
+            None
+        );
+
+        // Shadow paint on a scaled RGBA coverage image still works without rgb_indices.
+        let mut shadow_scene = Scene::default();
+        let bg = shadow_scene.add_image(IndexedImage::new(4, 4, vec![1; 16]).unwrap());
+        let bg_row = shadow_scene.add_row([0xFFFF; 256]);
+        let mut s_rgba = vec![0u8; 6 * 4 * 4];
+        s_rgba[at..at + 4].copy_from_slice(&[0, 0, 0, 255]);
+        let sid = shadow_scene.add_rgba_scaled(6, 4, 2, s_rgba, None).unwrap();
+        shadow_scene.items.push(Item {
+            image: bg,
+            x: 0,
+            y: 0,
+            test: DepthTest::Ignore,
+            depth: ItemDepth::Profile {
+                profile: Profile::Flat,
+                bias: 0,
+                companion: None,
+            },
+            paint: Paint::Row(bg_row),
+            group: Group::Tiles,
+            provisional: false,
+            object: None,
+            stack: None,
+        });
+        shadow_scene.items.push(Item {
+            image: sid,
+            x: 0,
+            y: 0,
+            test: DepthTest::Ignore,
+            depth: ItemDepth::Profile {
+                profile: Profile::Flat,
+                bias: 0,
+                companion: None,
+            },
+            paint: Paint::Shadow,
+            group: Group::Shadows,
+            provisional: false,
+            object: None,
+            stack: None,
+        });
+        let sf = shadow_scene.compose(
+            &View {
+                origin: (0, 0),
+                size: (4, 4),
+                reference: compose::DEPTH_REFERENCE,
+            },
+            &Filter::default(),
+            &ComposeQuirks::default(),
+        );
+        assert_eq!(sf.color[5], compose::darken565(0xFFFF));
+        assert_eq!(sf.color[0], 0xFFFF);
+
+        // 0×0 release reserves pair, resets scale & partial flag, and bumps generation.
+        let gen_before = s.image_generation(id);
+        assert_eq!(
+            s.put_rgba_scaled(Some(id), 0, 0, 2, Vec::new(), None),
+            Some(id)
+        );
+        assert!(s.is_rgba(id));
+        assert_eq!(s.colours.get(&id), Some(&false));
+        assert_eq!(s.image_scale(id), 1);
+        assert_eq!(s.logical_size(id), (0, 0));
+        assert!(s.image_generation(id) > gen_before);
     }
 }

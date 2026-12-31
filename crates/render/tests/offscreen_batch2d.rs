@@ -296,6 +296,89 @@ fn a_zoomed_battlefield_samples_the_same_texels_as_the_cpu() {
 }
 
 #[test]
+fn hd_map_blit_and_clipped_hd_icon_pages_match_cpu_reference() {
+    use glasnost_render::batch2d::{RgbaAtlas, clip_hd, reference_scaled};
+
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let (logical_w, logical_h) = (24u32, 16u32);
+    let mut batch = Batch2d::new(&device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::default();
+    batch.upload_atlas(&queue, &mut atlas);
+    let rows = [palette(0)];
+    batch.set_palettes(&device, &queue, &rows);
+
+    // 2x HD map image at 50% zoom (logical raster 32×20 => physical 64×40 drawn into 16×10).
+    let (src_w, src_h) = (64u32, 40u32);
+    let map_rgba: Vec<u8> = (0..src_h)
+        .flat_map(|y| {
+            (0..src_w).flat_map(move |x| {
+                [
+                    ((x * 7) % 256) as u8,
+                    ((y * 11) % 256) as u8,
+                    ((x + y) * 3 % 256) as u8,
+                    255,
+                ]
+            })
+        })
+        .collect();
+    batch.set_image(&device, &queue, 1, src_w, src_h, &map_rgba);
+    let mut images = BTreeMap::new();
+    images.insert(
+        1,
+        CpuImage {
+            w: src_w as i32,
+            h: src_h as i32,
+            rgba: map_rgba,
+        },
+    );
+
+    // HD icon on page 0 (4×2 physical drawn into 3×2 logical, clipped 1 logical px on left).
+    let mut page = RgbaAtlas::new(64);
+    let icon_rgba: Vec<u8> = (0..8u8)
+        .flat_map(|i| [20 + i * 30, 240 - i * 25, 40 + i * 20, 255])
+        .collect();
+    let region = page.add(4, 2, &icon_rgba).unwrap();
+    batch.upload_icon_page(&device, &queue, 0, &mut page);
+    let mut pages = BTreeMap::new();
+    pages.insert(0, page.as_cpu_image());
+
+    let map_quad = Quad::hd_image(1, (src_w as i32, src_h as i32), [2, 3, 16, 10]);
+    let icon_quad = clip_hd(
+        Quad::hd_rgba_sprite(10, 4, (3, 2), region, 0),
+        [11, 4, 2, 2],
+    )
+    .unwrap();
+    let quads = [map_quad, icon_quad];
+
+    for (factor, map_scale) in [(2u32, 2u32), (3, 2), (4, 2)] {
+        let (pw, ph) = (logical_w * factor, logical_h * factor);
+        batch.prepare_scaled(
+            &device,
+            &queue,
+            (logical_w, logical_h),
+            factor,
+            map_scale,
+            &quads,
+        );
+        let got = render_rgba(&device, &queue, pw, ph, |pass| batch.draw(pass));
+        let want = reference_scaled(
+            &quads,
+            &atlas,
+            &rows,
+            &images,
+            &pages,
+            logical_w as i32,
+            logical_h as i32,
+            factor,
+            map_scale,
+        );
+        assert_eq!(got, want, "factor={factor} map_scale={map_scale}");
+    }
+}
+
+#[test]
 fn batch2d_prepare_uploads_only_changed_suffix_and_resets_on_realloc() {
     let Some((device, queue)) = device() else {
         return;
@@ -441,6 +524,133 @@ fn a_changed_suffix_splits_joins_and_shortens_image_runs() {
         let want = batch2d::reference(&quads, &atlas, &[], &images, 4, 1);
         assert_eq!(got, want, "textures {ids:?}");
     }
+}
+
+/// Adjacent `RunBinding::Image(0)` and `RunBinding::IconPage(0)` share numeric
+/// ID `0` but bind distinct group-1 textures and must never coalesce into one
+/// draw run.
+#[test]
+fn adjacent_image_zero_and_icon_page_zero_do_not_coalesce() {
+    use glasnost_render::batch2d::{RgbaAtlas, reference_scaled};
+
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut batch = Batch2d::new(&device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::default();
+    batch.upload_atlas(&queue, &mut atlas);
+    let rows = [palette(0)];
+    batch.set_palettes(&device, &queue, &rows);
+
+    let img_rgba = [240, 20, 20, 255].repeat(4);
+    batch.set_image(&device, &queue, 0, 2, 2, &img_rgba);
+    let mut images = BTreeMap::new();
+    images.insert(
+        0,
+        CpuImage {
+            w: 2,
+            h: 2,
+            rgba: img_rgba,
+        },
+    );
+
+    let mut page = RgbaAtlas::new(16);
+    let icon_rgba = [20, 240, 40, 255].repeat(4);
+    let region = page.add(2, 2, &icon_rgba).unwrap();
+    batch.upload_icon_page(&device, &queue, 0, &mut page);
+    let mut pages = BTreeMap::new();
+    pages.insert(0, page.as_cpu_image());
+
+    let quads = [
+        Quad::image(0, (2, 2), [0, 0, 4, 4]),
+        Quad::hd_rgba_sprite(4, 0, (4, 4), region, 0),
+        Quad::hd_image(0, (2, 2), [8, 0, 4, 4]),
+        Quad::hd_rgba_sprite(12, 0, (4, 4), region, 0),
+    ];
+    batch.prepare_scaled(&device, &queue, (16, 4), 2, 1, &quads);
+    assert_eq!(
+        batch.take_stats().draws,
+        4,
+        "Image(0) and IconPage(0) must never coalesce"
+    );
+    let got = render_rgba(&device, &queue, 32, 8, |pass| batch.draw(pass));
+    let want = reference_scaled(&quads, &atlas, &rows, &images, &pages, 16, 4, 2, 1);
+    assert_eq!(got, want);
+
+    // Replacing quad 2 with IconPage(0) merges quads 1..4 into one run while
+    // keeping Image(0) separate (2 runs total).
+    let mut merged = quads;
+    merged[2] = Quad::hd_rgba_sprite(8, 0, (4, 4), region, 0);
+    batch.prepare_scaled(&device, &queue, (16, 4), 2, 1, &merged);
+    assert_eq!(batch.take_stats().draws, 2);
+    let got = render_rgba(&device, &queue, 32, 8, |pass| batch.draw(pass));
+    let want = reference_scaled(&merged, &atlas, &rows, &images, &pages, 16, 4, 2, 1);
+    assert_eq!(got, want);
+}
+
+/// Changing only `map_scale` while `(size, display_factor)` and the quad list
+/// stay constant must still update `ScreenUniform` on the GPU and change the
+/// sampled pixels to match `reference_scaled`.
+#[test]
+fn map_scale_change_updates_uniform_with_constant_size_and_display_factor() {
+    use glasnost_render::batch2d::reference_scaled;
+
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut batch = Batch2d::new(&device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::default();
+    batch.upload_atlas(&queue, &mut atlas);
+    let rows = [palette(0)];
+    batch.set_palettes(&device, &queue, &rows);
+
+    let (src_w, src_h) = (8u32, 4u32);
+    let map_rgba: Vec<u8> = (0..src_h)
+        .flat_map(|y| {
+            (0..src_w).flat_map(move |x| {
+                [
+                    (x * 31 + 10) as u8,
+                    (y * 60 + 20) as u8,
+                    ((x ^ y) * 29 + 30) as u8,
+                    255,
+                ]
+            })
+        })
+        .collect();
+    batch.set_image(&device, &queue, 1, src_w, src_h, &map_rgba);
+    let mut images = BTreeMap::new();
+    images.insert(
+        1,
+        CpuImage {
+            w: src_w as i32,
+            h: src_h as i32,
+            rgba: map_rgba,
+        },
+    );
+    let pages = BTreeMap::new();
+    let quads = [Quad::hd_image(
+        1,
+        (src_w as i32, src_h as i32),
+        [0, 0, 4, 2],
+    )];
+
+    // Constant logical size (4, 2) and display_factor = 2 (physical 8 × 4).
+    batch.prepare_scaled(&device, &queue, (4, 2), 2, 2, &quads);
+    let got_s2 = render_rgba(&device, &queue, 8, 4, |pass| batch.draw(pass));
+    let want_s2 = reference_scaled(&quads, &atlas, &rows, &images, &pages, 4, 2, 2, 2);
+    assert_eq!(got_s2, want_s2);
+
+    // Change ONLY `map_scale`: 2 -> 1.
+    batch.prepare_scaled(&device, &queue, (4, 2), 2, 1, &quads);
+    let got_s1 = render_rgba(&device, &queue, 8, 4, |pass| batch.draw(pass));
+    let want_s1 = reference_scaled(&quads, &atlas, &rows, &images, &pages, 4, 2, 2, 1);
+    assert_ne!(want_s1, want_s2, "test must distinguish map_scale 1 vs 2");
+    assert_eq!(got_s1, want_s1, "map_scale 2 -> 1 must update GPU uniform");
+
+    // Change ONLY `map_scale` back: 1 -> 2.
+    batch.prepare_scaled(&device, &queue, (4, 2), 2, 2, &quads);
+    let got_s2_again = render_rgba(&device, &queue, 8, 4, |pass| batch.draw(pass));
+    assert_eq!(got_s2_again, want_s2);
 }
 
 /// design: render (#124). Compare suffix-only and unchanged frames. Record

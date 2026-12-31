@@ -523,3 +523,539 @@ fn a_tile_with_an_empty_depth_image_is_drawn_with_e_0() {
     let gpu = gpu_picture(&device, &queue, &s, COLOR_FORMAT, &q);
     assert_agree(&cpu, &gpu, "an empty depth image");
 }
+
+#[test]
+fn scaled_render_preserves_legacy_invariance_and_resolves_hd_subpixels() {
+    let Some(gpu::SharedDevice { device, queue, .. }) = device() else {
+        return;
+    };
+    let mut s = with_rows();
+    let tile = s.add_image(image(30, 18, 3));
+    let tdepth = s.add_image(depth_image(30, 18));
+    s.items.push(item(
+        tile,
+        (0, 0),
+        DepthTest::Tile,
+        ItemDepth::Tile {
+            depth: Some(tdepth),
+            reference_row: 0,
+        },
+        Paint::Row(0),
+    ));
+    s.items.push(item(
+        tile,
+        (10, 4),
+        DepthTest::Reader,
+        flat(-10),
+        translucent(2),
+    ));
+
+    let view = View {
+        origin: (0, 0),
+        size: SIZE,
+        reference: DEPTH_REFERENCE,
+    };
+    let q = ComposeQuirks::default();
+    let mut r = MapRenderer::new(&device, &queue, &s, COLOR_FORMAT).unwrap();
+    // Legacy-only scene keeps dummy RGBA atlas (`rgba_side == 0`).
+    assert_eq!(r.atlas_use().rgba_side, 0);
+
+    let render_at = |r: &mut MapRenderer, s: &Scene, scale: u32| -> Vec<u8> {
+        let phys = (SIZE.0 * scale, SIZE.1 * scale);
+        let (color, depth) = targets(&device, phys, COLOR_FORMAT);
+        let cv = color.create_view(&Default::default());
+        let dv = depth.create_view(&Default::default());
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.render_lit_scaled_into(
+            &device,
+            &queue,
+            &mut enc,
+            (&color, &cv),
+            &dv,
+            s,
+            &view,
+            &Filter::default(),
+            &q,
+            None,
+            scale,
+        );
+        queue.submit([enc.finish()]);
+        read_texture(&device, &queue, &color, phys.0, phys.1)
+    };
+
+    let base_1x = render_at(&mut r, &s, 1);
+    for scale in [2u32, 3] {
+        let scaled = render_at(&mut r, &s, scale);
+        let pw = (SIZE.0 * scale) as usize;
+        for y in 0..SIZE.1 as usize {
+            for x in 0..SIZE.0 as usize {
+                let b = (y * SIZE.0 as usize + x) * 4;
+                for dy in 0..scale as usize {
+                    for dx in 0..scale as usize {
+                        let p = ((y * scale as usize + dy) * pw + (x * scale as usize + dx)) * 4;
+                        assert_eq!(
+                            &scaled[p..p + 4],
+                            &base_1x[b..b + 4],
+                            "legacy invariance at scale {scale} ({x},{y}) sub ({dx},{dy})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Add a 2× HD sprite (4 × 4 physical => 2 × 2 logical) with distinct quadrant colours
+    // to verify dummy promotion + distinct subpixels at S = 2 + exact CPU parity at S = 1.
+    let mut hd_rgba = vec![0u8; 4 * 4 * 4];
+    let colours = [
+        [248, 0, 0, 255],
+        [0, 252, 0, 255],
+        [0, 0, 248, 255],
+        [248, 252, 0, 255],
+    ];
+    for py in 0..4 {
+        for px in 0..4 {
+            let c = colours[(py % 2) * 2 + (px % 2)];
+            let at = (py * 4 + px) * 4;
+            hd_rgba[at..at + 4].copy_from_slice(&c);
+        }
+    }
+    let hd_id = s.add_rgba_scaled(4, 4, 2, hd_rgba, None).unwrap();
+    s.items.push(item(
+        hd_id,
+        (40, 20),
+        DepthTest::Ignore,
+        flat(0),
+        Paint::Row(0),
+    ));
+    r.sync_for_scale(&device, &queue, &s, 2).unwrap();
+    assert!(r.atlas_use().rgba_side > 0, "dummy RGBA atlas promoted");
+
+    let at_2x = render_at(&mut r, &s, 2);
+    let pw = (SIZE.0 * 2) as usize;
+    let px_at = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * pw + x) * 4;
+        [at_2x[i], at_2x[i + 1], at_2x[i + 2], at_2x[i + 3]]
+    };
+    // Logical (40, 20) covers physical (80..82, 40..42) with four distinct colours.
+    assert_eq!(px_at(80, 40)[0], 255);
+    assert_eq!(px_at(81, 40)[1], 255);
+    assert_eq!(px_at(80, 41)[2], 255);
+    assert_eq!(px_at(81, 41)[0], 255);
+    assert_eq!(px_at(81, 41)[1], 255);
+
+    // At S = 1, GPU matches CPU center-texel sampling pixel for pixel.
+    let cpu = cpu_picture(&s, &q);
+    let gpu_1x = render_at(&mut r, &s, 1);
+    assert_agree(&cpu, &gpu_1x, "2x HD sprite at S = 1");
+}
+
+#[test]
+fn wide_rgba_sprite_over_1024_px_and_inplace_repack_under_tight_budget() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    let Some(gpu::SharedDevice { device, queue, .. }) = device() else {
+        return;
+    };
+    let mut s = with_rows();
+    // 1200 × 2 RGBA sprite (> 1024 px, impossible in the old 4x-width R8Uint atlas!).
+    let wide_w = 1200u32;
+    let wide_h = 2u32;
+    let mut wide = vec![0u8; (wide_w * wide_h * 4) as usize];
+    for p in wide.as_chunks_mut::<4>().0 {
+        p.copy_from_slice(&[0, 252, 0, 255]);
+    }
+    let wid = s.add_rgba_scaled(wide_w, wide_h, 2, wide, None).unwrap();
+    s.items
+        .push(item(wid, (0, 0), DepthTest::Ignore, flat(0), Paint::Row(0)));
+    let mut r = MapRenderer::new(&device, &queue, &s, COLOR_FORMAT).unwrap();
+    assert!(r.atlas_use().rgba_side >= 2048);
+    let view = View {
+        origin: (0, 0),
+        size: SIZE,
+        reference: DEPTH_REFERENCE,
+    };
+    let (color, depth) = targets(&device, SIZE, COLOR_FORMAT);
+    let cv = color.create_view(&Default::default());
+    let dv = depth.create_view(&Default::default());
+    let mut enc = device.create_command_encoder(&Default::default());
+    r.render_lit_into(
+        &device,
+        &queue,
+        &mut enc,
+        (&color, &cv),
+        &dv,
+        &s,
+        &view,
+        &Filter::default(),
+        &ComposeQuirks::default(),
+        None,
+    );
+    queue.submit([enc.finish()]);
+    let px = read_texture(&device, &queue, &color, SIZE.0, SIZE.1);
+    assert_eq!(&px[..3], &[0, 255, 0], "wide >1024px RGBA sprite draws");
+
+    // Test tight RGBA budget: 64×64×2 = 32 KiB atlas, budget = 40 KiB (cannot grow to 4 layers = 64 KiB!).
+    // Adding several 2× (32×32) HD sprites forces in-place repack by stepping them down to 1× (16×16).
+    let mut s2 = with_rows();
+    let retired = Arc::new(AtomicU64::new(0));
+    let mut r2 = MapRenderer::with_side_and_budget(
+        &device,
+        &queue,
+        &s2,
+        COLOR_FORMAT,
+        64,
+        40 * 1024,
+        Arc::clone(&retired),
+        2,
+    )
+    .unwrap();
+    for k in 0..10u32 {
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        for p in rgba.as_chunks_mut::<4>().0 {
+            p.copy_from_slice(&[(k * 20) as u8, 252, 0, 255]);
+        }
+        s2.add_rgba_scaled(32, 32, 2, rgba, None).unwrap();
+    }
+    // Syncing 10 × 32×32 sprites into 64×64×2 (max 8 × 32×32 slots) with 40 KiB budget
+    // cannot grow to 4 layers, so it must repack in place at 1× (16×16) on the same 2 layers!
+    r2.sync_for_scale(&device, &queue, &s2, 2).unwrap();
+    assert_eq!(
+        r2.atlas_use().rgba_layers,
+        2,
+        "repacked in place without growing"
+    );
+    // Now add way too many 1× sprites (64×64 each) to prove exhaustion returns UploadError cleanly.
+    for _ in 0..4 {
+        s2.add_rgba(64, 64, vec![255; 64 * 64 * 4], None).unwrap();
+    }
+    assert!(
+        r2.sync_for_scale(&device, &queue, &s2, 2).is_err(),
+        "unplaceable 1x set must return UploadError instead of silent drop"
+    );
+}
+
+/// A 3× RGBA sprite forced into `reduced == true` at `S = 2` (`3x -> 2x`)
+/// samples its corners `(0,0),(2,0),(0,2),(2,2)` at `S = 2`, then when `S`
+/// drops to `1` it must step down directly from canonical `3x -> 1x` (picking
+/// center texel `(1,1)`), NOT chained `3 -> 2 -> 1`, matching CPU exactly.
+#[test]
+fn reduced_3x_sprite_retargets_directly_from_canonical_on_scale_drop() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    let Some(gpu::SharedDevice { device, queue, .. }) = device() else {
+        return;
+    };
+
+    // Build a 3× sprite of logical size 16×16 (48×48 physical) where every
+    // 3×3 block has center (1, 1) = GREEN and all 8 surrounding texels = RED.
+    // `3 -> 2` center_texel picks {0, 2} (RED only!); direct `3 -> 1` picks
+    // {1} (GREEN only!). Chained `3 -> 2 -> 1` would wrongly yield RED.
+    let make_3x_center_green = || -> Vec<u8> {
+        let mut rgba = vec![0u8; 48 * 48 * 4];
+        for py in 0..48usize {
+            for px in 0..48usize {
+                let c = if px % 3 == 1 && py % 3 == 1 {
+                    [0, 252, 0, 255]
+                } else {
+                    [248, 0, 0, 255]
+                };
+                let at = (py * 48 + px) * 4;
+                rgba[at..at + 4].copy_from_slice(&c);
+            }
+        }
+        rgba
+    };
+
+    let render_at = |r: &mut MapRenderer, s: &Scene, scale: u32| -> Vec<u8> {
+        let view = View {
+            origin: (0, 0),
+            size: SIZE,
+            reference: DEPTH_REFERENCE,
+        };
+        let phys = (SIZE.0 * scale, SIZE.1 * scale);
+        let (color, depth) = targets(&device, phys, COLOR_FORMAT);
+        let cv = color.create_view(&Default::default());
+        let dv = depth.create_view(&Default::default());
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.render_lit_scaled_into(
+            &device,
+            &queue,
+            &mut enc,
+            (&color, &cv),
+            &dv,
+            s,
+            &view,
+            &Filter::default(),
+            &ComposeQuirks::default(),
+            None,
+            scale,
+        );
+        queue.submit([enc.finish()]);
+        read_texture(&device, &queue, &color, phys.0, phys.1)
+    };
+
+    // Case 1: tight budget (`side = 64`, `budget = 40 KiB`) with three 48×48
+    // 3× sprites: 3× canonical needs 3 layers (48 KiB > 40 KiB), so all three
+    // are forced into `reduced == true` at `2×` (32×32, 2 layers = 32 KiB).
+    let mut s = with_rows();
+    for k in 0..3 {
+        let id = s
+            .add_rgba_scaled(48, 48, 3, make_3x_center_green(), None)
+            .unwrap();
+        s.items.push(item(
+            id,
+            (4 + k * 20, 8),
+            DepthTest::Ignore,
+            flat(0),
+            Paint::Row(0),
+        ));
+    }
+    let mut r = MapRenderer::with_side_and_budget(
+        &device,
+        &queue,
+        &s,
+        COLOR_FORMAT,
+        64,
+        40 * 1024,
+        Arc::new(AtomicU64::new(0)),
+        2,
+    )
+    .expect("3x sprites fit reduced at 2x");
+    assert_eq!(r.atlas_use().rgba_layers, 2);
+
+    // At S = 2, the 3× -> 2× residents have only RED corner texels.
+    let at_2x = render_at(&mut r, &s, 2);
+    let pw = (SIZE.0 * 2) as usize;
+    let p_2x = ((8 * 2) * pw + (4 * 2)) * 4;
+    assert_eq!(
+        (
+            &at_2x[p_2x] >> 3,
+            &at_2x[p_2x + 1] >> 2,
+            &at_2x[p_2x + 2] >> 3
+        ),
+        (31, 0, 0),
+        "at S = 2 reduced 3x->2x must sample RED corners"
+    );
+
+    // Switch to S = 1: reduced residents must step down directly from canonical
+    // 3× -> 1× (GREEN center), matching CPU pixel-for-pixel.
+    r.sync_for_scale(&device, &queue, &s, 1).unwrap();
+    assert_eq!(r.atlas_use().rgba_layers, 2);
+    let at_1x = render_at(&mut r, &s, 1);
+    let p_1x = (8 * SIZE.0 as usize + 4) * 4;
+    assert_eq!(
+        (
+            &at_1x[p_1x] >> 3,
+            &at_1x[p_1x + 1] >> 2,
+            &at_1x[p_1x + 2] >> 3
+        ),
+        (0, 63, 0),
+        "at S = 1 direct 3x->1x must sample GREEN center, not chained 3->2->1 RED"
+    );
+    let cpu = cpu_picture(&s, &ComposeQuirks::default());
+    assert_agree(&cpu, &at_1x, "budget-reduced 3x sprite after S = 2 -> 1");
+
+    // Case 2: small `side = 32` forces a single 48×48 (3×) sprite into `2×`
+    // (`32×32`) at `S = 2`, then `1×` (`16×16`) at `S = 1`.
+    let mut s_small = with_rows();
+    let id_small = s_small
+        .add_rgba_scaled(48, 48, 3, make_3x_center_green(), None)
+        .unwrap();
+    s_small.items.push(item(
+        id_small,
+        (10, 10),
+        DepthTest::Ignore,
+        flat(0),
+        Paint::Row(0),
+    ));
+    let mut r_small = MapRenderer::with_side_and_budget(
+        &device,
+        &queue,
+        &s_small,
+        COLOR_FORMAT,
+        32,
+        1024 * 1024,
+        Arc::new(AtomicU64::new(0)),
+        2,
+    )
+    .expect("small side forces 3x->2x");
+    let small_2x = render_at(&mut r_small, &s_small, 2);
+    let ps2 = ((10 * 2) * pw + (10 * 2)) * 4;
+    assert_eq!(
+        (
+            &small_2x[ps2] >> 3,
+            &small_2x[ps2 + 1] >> 2,
+            &small_2x[ps2 + 2] >> 3
+        ),
+        (31, 0, 0),
+        "small-side S = 2 must be RED"
+    );
+    r_small
+        .sync_for_scale(&device, &queue, &s_small, 1)
+        .unwrap();
+    let small_1x = render_at(&mut r_small, &s_small, 1);
+    let cpu_small = cpu_picture(&s_small, &ComposeQuirks::default());
+    assert_agree(
+        &cpu_small,
+        &small_1x,
+        "small-side 3x sprite after S = 2 -> 1",
+    );
+}
+
+/// Dropping an unsubmitted `CommandEncoder`, performing an in-place RGBA
+/// repack, rendering with exact CPU parity, and calling `retire_to_queue`
+/// drains `retired_bytes` back to `0` once the queue finishes submitted work.
+#[test]
+fn dropped_encoder_inplace_repack_parity_and_retire_drains_bytes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let Some(gpu::SharedDevice { device, queue, .. }) = device() else {
+        return;
+    };
+    let retired = Arc::new(AtomicU64::new(0));
+    let mut s = with_rows();
+    for k in 0..4u32 {
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        for p in rgba.as_chunks_mut::<4>().0 {
+            p.copy_from_slice(&[(30 + k * 40) as u8, 200, 90, 255]);
+        }
+        let id = s.add_rgba_scaled(32, 32, 2, rgba, None).unwrap();
+        s.items.push(item(
+            id,
+            ((k * 18) as i32, 4),
+            DepthTest::Ignore,
+            flat(0),
+            Paint::Row(0),
+        ));
+    }
+
+    let mut r = MapRenderer::with_side_and_budget(
+        &device,
+        &queue,
+        &s,
+        COLOR_FORMAT,
+        64,
+        40 * 1024,
+        Arc::clone(&retired),
+        2,
+    )
+    .expect("initial 2x RGBA sprites fit in 64x64x2");
+    assert_eq!(r.atlas_use().rgba_layers, 2);
+
+    // Record into a CommandEncoder and drop it WITHOUT submitting.
+    let view = View {
+        origin: (0, 0),
+        size: SIZE,
+        reference: DEPTH_REFERENCE,
+    };
+    let q = ComposeQuirks::default();
+    {
+        let phys = (SIZE.0 * 2, SIZE.1 * 2);
+        let (color, depth) = targets(&device, phys, COLOR_FORMAT);
+        let cv = color.create_view(&Default::default());
+        let dv = depth.create_view(&Default::default());
+        let mut dropped_enc = device.create_command_encoder(&Default::default());
+        r.render_lit_scaled_into(
+            &device,
+            &queue,
+            &mut dropped_enc,
+            (&color, &cv),
+            &dv,
+            &s,
+            &view,
+            &Filter::default(),
+            &q,
+            None,
+            2,
+        );
+        drop(dropped_enc);
+    }
+
+    // Add 6 more 2× (32×32) sprites -> total 10 overflows 64×64×2 (8 slots)
+    // under 40 KiB budget, forcing in-place repack at 1× (16×16).
+    for k in 4..10u32 {
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        for p in rgba.as_chunks_mut::<4>().0 {
+            p.copy_from_slice(&[20, (40 + k * 20) as u8, 220, 255]);
+        }
+        let id = s.add_rgba_scaled(32, 32, 2, rgba, None).unwrap();
+        s.items.push(item(
+            id,
+            (((k - 4) * 16) as i32, 24),
+            DepthTest::Ignore,
+            flat(0),
+            Paint::Row(0),
+        ));
+    }
+    r.sync_for_scale(&device, &queue, &s, 2)
+        .expect("in-place repack fits");
+    assert_eq!(r.atlas_use().rgba_layers, 2);
+
+    // Render at S = 1 and verify exact CPU pixel parity.
+    r.sync_for_scale(&device, &queue, &s, 1).unwrap();
+    let (color, depth) = targets(&device, SIZE, COLOR_FORMAT);
+    let cv = color.create_view(&Default::default());
+    let dv = depth.create_view(&Default::default());
+    let mut enc = device.create_command_encoder(&Default::default());
+    r.render_lit_scaled_into(
+        &device,
+        &queue,
+        &mut enc,
+        (&color, &cv),
+        &dv,
+        &s,
+        &view,
+        &Filter::default(),
+        &q,
+        None,
+        1,
+    );
+    queue.submit([enc.finish()]);
+    let gpu = read_texture(&device, &queue, &color, SIZE.0, SIZE.1);
+    let cpu = cpu_picture(&s, &q);
+    assert_agree(&cpu, &gpu, "dropped encoder + in-place repack");
+
+    // Retire active RGBA atlas bytes to queue and verify drain to 0 after
+    // queue submission + device poll.
+    let expected_retired = 64u64 * 64 * 2 * 4;
+    assert_eq!(r.atlas_use().rgba_side, 64);
+    assert_eq!(r.atlas_use().rgba_layers, 2);
+    r.retire_to_queue(&queue);
+    assert_eq!(r.atlas_use().rgba_side, 0, "retire marks rgba_dummy");
+    assert_eq!(r.atlas_use().rgba_layers, 0, "retire clears rgba_layers");
+    let before_poll = retired.load(Ordering::Relaxed);
+    assert!(
+        before_poll == expected_retired || before_poll == 0,
+        "retired bytes must equal {expected_retired} (or 0 if already polled), got {before_poll}"
+    );
+    queue.submit([]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(
+        retired.load(Ordering::Relaxed),
+        0,
+        "retired_bytes must drain back to 0 after queue completion"
+    );
+
+    // A fresh renderer constructed with non-zero in-flight retired bytes must
+    // include them in `initial_bytes` / `peak_bytes`.
+    let inflight = Arc::new(AtomicU64::new(expected_retired));
+    let fresh = MapRenderer::with_side_and_budget(
+        &device,
+        &queue,
+        &with_rows(),
+        COLOR_FORMAT,
+        64,
+        1024 * 1024,
+        inflight,
+        1,
+    )
+    .unwrap();
+    assert!(
+        fresh.atlas_use().peak_bytes >= fresh.atlas_use().allocated_bytes + expected_retired,
+        "initial peak_bytes must include in-flight retired bytes"
+    );
+}

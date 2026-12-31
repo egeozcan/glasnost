@@ -33,6 +33,10 @@ impl VehicleEffects {
         }
     }
 
+    pub(super) fn is_hd(&self) -> bool {
+        self.sheet.is_hd()
+    }
+
     pub(super) fn clear(&mut self) {
         self.playing.clear();
     }
@@ -111,8 +115,8 @@ impl VehicleEffects {
             }
             scene.items.push(Item {
                 image,
-                x: x + self.sheet.offset.0 - self.sheet.size.0 / 2,
-                y: y + self.sheet.offset.1 - self.sheet.size.1 / 2,
+                x: x + self.sheet.offset.0 - self.sheet.logical_size.0 / 2,
+                y: y + self.sheet.offset.1 - self.sheet.logical_size.1 / 2,
                 test: DepthTest::Ignore,
                 depth: flat(),
                 paint: Paint::Row(0),

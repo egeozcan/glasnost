@@ -107,7 +107,10 @@ impl Builder {
         }
         if let Some(raw) = m.vehicle_destroyed {
             let grid = super::effect_grid(&raw)?;
-            self.input(&grid.file, ".png", art::EffectGrid::MAX_BYTES)?;
+            let max_bytes = grid
+                .max_bytes()
+                .map_err(|why| format!("vehicle_destroyed: {why}"))?;
+            self.input(&grid.file, ".png", max_bytes)?;
         }
         if let Some(path) = m.art {
             self.art(&path)?;

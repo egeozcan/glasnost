@@ -15,6 +15,11 @@ struct View {
     rows: i32,
     // The magnetic wave's view-edge margin (S-0607 claim 25).
     wave_margin: i32,
+    // Physical pixels per logical view pixel (1..=4).
+    render_scale: i32,
+    _pad: i32,
+    // Physical target dimensions (size * render_scale).
+    target_size: vec2<i32>,
 };
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -25,6 +30,8 @@ struct View {
 // The target's pixels drawn before a translucent item, under that item
 // (S-0102 claim 32).
 @group(0) @binding(4) var backdrop: texture_2d<f32>;
+// Direct-colour plane: [R, G, B, palette_index] per texel (Rgba8Uint).
+@group(0) @binding(5) var rgba_atlas: texture_2d_array<u32>;
 
 struct Instance {
     // Atlas x, y, layer, and width | height << 16.
@@ -65,8 +72,10 @@ fn vs_main(@builtin(vertex_index) v: u32, inst: Instance) -> Varyings {
         vec2<i32>(0, 0), vec2<i32>(1, 0), vec2<i32>(0, 1),
         vec2<i32>(0, 1), vec2<i32>(1, 0), vec2<i32>(1, 1),
     );
-    let size = vec2<i32>(i32(inst.image.w & 0xFFFFu), i32(inst.image.w >> 16u));
-    let p = inst.place.xy - view.origin + corners[v] * size;
+    let tex_size = vec2<i32>(i32(inst.image.w & 0xFFFFu), i32(inst.image.w >> 16u));
+    let asset_scale = i32(((inst.depth.w >> 3u) & 3u) + 1u);
+    let logical_size = tex_size / asset_scale;
+    let p = inst.place.xy - view.origin + corners[v] * logical_size;
     let ndc = vec2<f32>(
         f32(p.x) / f32(view.size.x) * 2.0 - 1.0,
         1.0 - f32(p.y) / f32(view.size.y) * 2.0,
@@ -166,22 +175,33 @@ struct Fragment {
 
 @fragment
 fn fs_main(in: Varyings) -> Fragment {
+    let S = view.render_scale;
     let px = vec2<i32>(floor(in.position.xy));
+    let world_px = px / S;
     let top_left = in.place.xy - view.origin;
-    let local = px - top_left;
-    let index = textureLoad(atlas, vec2<i32>(in.image.xy) + local, i32(in.image.z), 0).r;
+    let local = world_px - top_left;
+    let tex_size = vec2<i32>(i32(in.image.w & 0xFFFFu), i32(in.image.w >> 16u));
+    let asset_scale = i32(((in.depth.w >> 3u) & 3u) + 1u);
+    let logical_size = tex_size / asset_scale;
+    let local_phys = px - top_left * S;
+    let tex = clamp(
+        ((2 * local_phys + vec2<i32>(1)) * tex_size) / (2 * logical_size * S),
+        vec2<i32>(0),
+        tex_size - vec2<i32>(1),
+    );
+    let index = textureLoad(atlas, vec2<i32>(in.image.xy) + tex, i32(in.image.z), 0).r;
     if index == 0u && !((in.paint.y & 1u) == 1u && in_diamond(local.x, local.y)) {
         discard;
     }
 
     let flags = in.depth.w;
     let kind = flags & 3u;
-    let height = i32(in.image.w >> 16u);
+    let height = logical_size.y;
     var depth: i32;
     if (flags & 4u) != 0u {
         // S-0102 claim 31, F5: a pixel outside the companion's stored
         // rectangle is not drawn and writes no depth.
-        let c = px - (in.companion.xy - view.origin);
+        let c = world_px - (in.companion.xy - view.origin);
         if c.x < 0 || c.y < 0 || c.x >= in.companion.z || c.y >= in.companion.w {
             discard;
         }
@@ -212,17 +232,17 @@ fn fs_main(in: Varyings) -> Fragment {
         depth = wrap_depth(e + row_depth(t + 30));
     } else if kind == 1u {
         // Flat: d(r) + β.
-        depth = row_depth(px.y) + in.place.z;
+        depth = row_depth(world_px.y) + in.place.z;
     } else if kind == 2u {
         // Slope: Q(d(r₀) + β) − ⌊2j / 3⌋, r₀ the first row of the
         // rectangle before clipping (S-0102 F2: clipping removes pixels only).
         let r0 = top_left.y;
-        depth = quantise(row_depth(r0) + in.place.z) - (2 * (px.y - r0)) / 3;
+        depth = quantise(row_depth(r0) + in.place.z) - (2 * (world_px.y - r0)) / 3;
     } else {
         // Upright: Q(d(r₁) + β) − ⌊(r₁ − r) / 3⌋, r₁ the last row of the
         // rectangle before clipping (S-0102 F2).
         let r1 = top_left.y + height - 1;
-        depth = quantise(row_depth(r1) + in.place.z) - (r1 - px.y) / 3;
+        depth = quantise(row_depth(r1) + in.place.z) - (r1 - world_px.y) / 3;
     }
     // A profile depth is a plain integer (S-0102 F2) and in play stays in
     // 0 … 65535, where the clamp changes nothing. Outside it the two paths
@@ -242,7 +262,7 @@ fn fs_main(in: Varyings) -> Fragment {
         // S-0616 claim 28: a pixel particle's own colour (x = R << 16 |
         // G << 8 | B), not drawn at light-alpha 0, each channel times a / 128
         // (truncated) below 127, packed to 5-6-5, opaque.
-        let a = textureLoad(light_alpha, px, 0).r;
+        let a = textureLoad(light_alpha, world_px, 0).r;
         if a == 0u {
             discard;
         }
@@ -268,7 +288,7 @@ fn fs_main(in: Varyings) -> Fragment {
     if count > 0u {
         // S-0104 claim 15: row = min(N - 1, floor(a * rho * (N - 1) / 32258)),
         // a the pixel's light-alpha value after the covers (S-0110 claim 5).
-        gain = textureLoad(light_alpha, px, 0).r * rho;
+        gain = textureLoad(light_alpha, world_px, 0).r * rho;
         let span = i32(count) - 1;
         row = row + min(span, (i32(gain) * span) / 32258);
     }
@@ -282,19 +302,15 @@ fn fs_main(in: Varyings) -> Fragment {
     var coverage = 255u;
     var palette = index;
     if direct {
-        // The coverage image is alpha. The companion holds RGB and
-        // the palette index (0 for literal RGB), as in Scene::put_rgba.
+        // The coverage image is alpha. The colour plane in `rgba_atlas` holds
+        // RGB and the palette index (0 for literal RGB), as in Scene::put_rgba.
         coverage = index;
         let origin = vec2<i32>(i32(in.paint.z & 65535u), i32(in.paint.z >> 16u));
-        let pos = origin + vec2<i32>(local.x * 4, local.y);
         let layer = i32(in.paint.w >> 16u);
-        palette = textureLoad(atlas, pos + vec2<i32>(3, 0), layer, 0).r;
+        let texel = textureLoad(rgba_atlas, origin + tex, layer, 0);
+        palette = texel.a;
         if palette == 0u {
-            let rgb = vec3<u32>(
-                textureLoad(atlas, pos, layer, 0).r,
-                textureLoad(atlas, pos + vec2<i32>(1, 0), layer, 0).r,
-                textureLoad(atlas, pos + vec2<i32>(2, 0), layer, 0).r
-            );
+            let rgb = texel.rgb;
             let c = min(rgb * gain / (127u * 127u), vec3<u32>(255u));
             out.color = vec4<f32>(expand(c.r >> 3u, 5u), expand(c.g >> 2u, 6u), expand(c.b >> 3u, 5u), 0.0);
         }
@@ -394,20 +410,22 @@ fn unpack_rgb(w: u32) -> vec3<u32> {
 // place.z the depth bias.
 @fragment
 fn fs_spot(in: Varyings) -> Fragment {
+    let S = view.render_scale;
     let px = vec2<i32>(floor(in.position.xy));
+    let world_px = px / S;
     let kind = in.paint.x;
     // S-0607 claim 25: no wave pixel within the margin of the view's edges.
     let m = view.wave_margin;
-    if kind == 4u && (px.x < m || px.y < m || px.x >= view.size.x - m || px.y >= view.size.y - m) {
+    if kind == 4u && (world_px.x < m || world_px.y < m || world_px.x >= view.size.x - m || world_px.y >= view.size.y - m) {
         discard;
     }
-    var depth = row_depth(px.y) + in.place.z;
+    var depth = row_depth(world_px.y) + in.place.z;
     if kind == 3u {
         // S-0514 F8: (d(r) + b) mod 65536.
         depth = ((depth % 65536) + 65536) % 65536;
     }
     depth = clamp(depth, 0, 65535);
-    let a = textureLoad(light_alpha, px, 0).r;
+    let a = textureLoad(light_alpha, world_px, 0).r;
     let d = widened(px);
     var c: vec3<u32>;
     if kind == 0u {
@@ -441,8 +459,8 @@ fn fs_spot(in: Varyings) -> Fragment {
         }
         c = min(t, vec3<u32>(255u));
     } else if kind == 2u {
-        // S-0518 F8, with the pair's first pixel's light-alpha.
-        let ap = clamp(px + in.companion.xy, vec2<i32>(0), view.size - vec2<i32>(1));
+        // S-0518 F8, with the pair's first pixel's light-alpha (logical).
+        let ap = clamp(world_px + in.companion.xy, vec2<i32>(0), view.size - vec2<i32>(1));
         let a2 = textureLoad(light_alpha, ap, 0).r;
         if a2 == 0u {
             discard;
@@ -490,8 +508,10 @@ fn fs_spot(in: Varyings) -> Fragment {
     } else {
         // S-0607 F5: the source pixel as before the wave drew, boosted; a
         // source beyond the view is the nearest view pixel (design: render
-        // (#151), spots.rs wave_source).
-        let s = widened(clamp(px + in.companion.xy, vec2<i32>(0), view.size - vec2<i32>(1)));
+        // (#151), spots.rs wave_source), preserving the subpixel within it.
+        let src_world = clamp(world_px + in.companion.xy, vec2<i32>(0), view.size - vec2<i32>(1));
+        let src_px = src_world * S + (px - world_px * S);
+        let s = widened(src_px);
         let k = in.paint.z;
         c = vec3<u32>(min(s.r + ((k / 2u) * s.r) / 256u, 255u), s.g, min(s.b + (4u * k * s.b) / 256u, 255u));
     }

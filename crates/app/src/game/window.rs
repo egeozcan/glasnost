@@ -699,6 +699,13 @@ impl GameApp {
         self.sync_web_viewport();
         #[cfg(not(target_arch = "wasm32"))]
         self.viewport.refit(&mut self.client, &self.options);
+        if let Some(b) = self.bench.as_mut() {
+            b.set_size((
+                self.client.size.0.max(1) as u32,
+                self.client.size.1.max(1) as u32,
+            ));
+            b.set_factor(self.client.display().factor.max(1) as u32);
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -726,9 +733,6 @@ impl GameApp {
         };
         if !std::mem::take(&mut g.refit) {
             return false;
-        }
-        if let Some(b) = self.bench.as_mut() {
-            b.set_size((g.config.width, g.config.height));
         }
         self.fit_window(None, None);
         true
@@ -876,7 +880,6 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     if let Some(b) = self.bench.as_mut() {
                         b.device = gfx.device_label.clone();
                         b.gpu_timer = gfx.timer.is_some();
-                        b.set_size((gfx.config.width, gfx.config.height));
                     }
                     gfx.window.request_redraw();
                     self.redraw_requested = true;
@@ -998,9 +1001,6 @@ impl ApplicationHandler<GameEvent> for GameApp {
             WindowEvent::Resized(size) => {
                 if let Some(g) = &mut self.gfx {
                     g.resize(size.width, size.height);
-                    if let Some(b) = self.bench.as_mut() {
-                        b.set_size((g.config.width, g.config.height));
-                    }
                 }
                 self.fit_window(Some(size), None);
                 self.wake();
@@ -1574,7 +1574,7 @@ fn about_to_wait_step(
 struct MapGpu {
     serial: u64,
     renderer: MapRenderer,
-    size: (u32, u32),
+    physical_size: (u32, u32),
     targets: Option<MapTargets>,
     /// The last frame's light alpha with the covers and view it came from:
     /// the values depend on nothing else in a game, so a frame with the
@@ -1613,6 +1613,44 @@ struct MapDrawn {
     stamp: u64,
     view: glasnost_render::scene::View,
     filter: glasnost_render::scene::Filter,
+    render_scale: u32,
+}
+
+/// Ensures a CPU-composed RGBA map buffer fits within the device's
+/// `max_texture_dimension_2d` before uploading to `Batch2d`.
+pub(super) fn fit_cpu_rgba_to_limit(
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    max_tex: u32,
+) -> (u32, u32, Vec<u8>) {
+    if w == 0 || h == 0 {
+        return (0, 0, Vec::new());
+    }
+    if w <= max_tex && h <= max_tex {
+        return (w, h, rgba);
+    }
+    let limit = max_tex.max(1);
+    let scale = (f64::from(limit) / f64::from(w.max(1)))
+        .min(f64::from(limit) / f64::from(h.max(1)))
+        .min(1.0);
+    let nw = ((f64::from(w) * scale).floor() as u32).clamp(1, limit);
+    let nh = ((f64::from(h) * scale).floor() as u32).clamp(1, limit);
+    let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    for dy in 0..nh {
+        let sy = (((u64::from(dy) * 2 + 1) * u64::from(h)) / (u64::from(nh) * 2))
+            .min(u64::from(h - 1)) as usize;
+        for dx in 0..nw {
+            let sx = (((u64::from(dx) * 2 + 1) * u64::from(w)) / (u64::from(nw) * 2))
+                .min(u64::from(w - 1)) as usize;
+            let src = (sy * w as usize + sx) * 4;
+            let dst = (dy as usize * nw as usize + dx as usize) * 4;
+            if src + 4 <= rgba.len() {
+                out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+            }
+        }
+    }
+    (nw, nh, out)
 }
 
 /// The game, if any, whose battlefield is composed on the CPU because its
@@ -1818,6 +1856,15 @@ pub struct GpuDraw {
     screen: (u32, (u32, u32)),
     /// Reusable quad buffer filled in place by [`super::paint::Painter::quads_into`].
     quads: Vec<glasnost_render::batch2d::Quad>,
+    /// Shared in-flight retired RGBA atlas bytes tracked across rebuilds until
+    /// queued GPU work finishes.
+    retired_rgba_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Whether `Batch2d`'s `MAP_IMAGE` binding currently points to our GPU
+    /// `MapTargets::color_view` (false after CPU fallback or image removal).
+    map_bound_gpu: bool,
+    /// The game serial whose HD UI icon pages are currently uploaded in
+    /// `batch`, if any.
+    icon_pages_serial: Option<u64>,
 }
 
 /// Host-clock times of one [`GpuDraw::prepare`]'s parts, in milliseconds,
@@ -1868,7 +1915,22 @@ impl GpuDraw {
             size: (1, 1),
             screen: (1, (1, 1)),
             quads: Vec::new(),
+            retired_rgba_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            map_bound_gpu: false,
+            icon_pages_serial: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_uploaded_icon_pages(&self) -> bool {
+        self.icon_pages_serial.is_some()
+    }
+
+    fn retire_map(&mut self, queue: &wgpu::Queue) {
+        if let Some(mut m) = self.map.take() {
+            m.renderer.retire_to_queue(queue);
+        }
+        self.map_bound_gpu = false;
     }
 
     /// Draws each view pixel as `factor` × `factor` screen pixels on a
@@ -1922,39 +1984,72 @@ impl GpuDraw {
         client.fit_atlas(self.batch.atlas_side());
         let serial = client.game_serial;
         let in_game = client.shell.screen == Screen::Game && client.session.is_some();
-        if renderer_goes(self.map.as_ref().map(|m| m.serial), in_game, serial) {
+        let goes = renderer_goes(self.map.as_ref().map(|m| m.serial), in_game, serial);
+        if goes {
             // design: render (#102): the atlas and targets of a finished game go now, not when the next game's are built
-            self.map = None;
+            self.retire_map(queue);
+            self.batch.clear_icon_pages();
+            self.icon_pages_serial = None;
+            if in_game {
+                client.painter.touch_icon_pages();
+            }
+        } else if self.icon_pages_serial.is_some_and(|s| s != serial) {
+            self.batch.clear_icon_pages();
+            self.icon_pages_serial = None;
+            if in_game {
+                client.painter.touch_icon_pages();
+            }
         }
         if !in_game {
             // design: render (#102): with its image, which holds the target (or the CPU picture)
             self.batch.remove_image(MAP_IMAGE);
+            self.map_bound_gpu = false;
+            self.batch.clear_icon_pages();
+            self.icon_pages_serial = None;
         }
         // design: render (#101): a new game tries the GPU again
         self.fallback.frame(&mut client.cpu_map, serial);
-        if let Some(s) = &mut client.session {
-            s.watch_texture_limit(device.limits().max_texture_dimension_2d);
-        }
-        let (list, images, radar_changed) = client.prepare_frame();
+        let max_tex = device.limits().max_texture_dimension_2d;
+        let (list, images, radar_changed) = client.prepare_frame_with_limit(Some(max_tex));
         self.laps = DrawLaps {
             hud: self.lap() - start,
             ..DrawLaps::default()
         };
         let on_gpu = !client.cpu_map && client.shell.screen == Screen::Game;
-        if !on_gpu && let Some(m) = self.map.as_mut() {
-            // design: render (#112): the target is not drawn this frame (and the CPU picture may stand in for it), so the next frame on the GPU draws it
-            m.drawn = None;
+        if !on_gpu {
+            self.map_bound_gpu = false;
+            if let Some(m) = self.map.as_mut() {
+                // design: render (#112): the target is not drawn this frame (and the CPU picture may stand in for it), so the next frame on the GPU draws it
+                m.drawn = None;
+            }
         }
-        if on_gpu
-            && let Some(s) = client.session.as_ref()
-            && let Err(e) = self.render_map(device, queue, s, serial, encoder)
-        {
-            log::warn!("this game's battlefield is drawn on the CPU: {e}");
-            self.fallback.failed(&mut client.cpu_map, serial);
-            // design: render (#101): this frame's battlefield is composed on the CPU too, so no frame shows a stale one
-            let v = s.view();
-            self.batch
-                .set_image(device, queue, MAP_IMAGE, v.size.0, v.size.1, &s.map_rgba());
+        let mut actual_map_scale = 1u32;
+        if on_gpu && let Some(s) = client.session.as_ref() {
+            match self.render_map(device, queue, s, serial, encoder) {
+                Ok((phys, scale)) => {
+                    client.painter.set_image_hd(
+                        MAP_IMAGE,
+                        (phys.0 as i32, phys.1 as i32),
+                        scale > 1,
+                    );
+                    actual_map_scale = scale;
+                }
+                Err(e) => {
+                    log::warn!("this game's battlefield is drawn on the CPU: {e}");
+                    self.fallback.failed(&mut client.cpu_map, serial);
+                    self.retire_map(queue);
+                    // design: render (#101): this frame's battlefield is composed on the CPU too, so no frame shows a stale one
+                    let v = s.view();
+                    let (cw, ch, rgba) =
+                        fit_cpu_rgba_to_limit(v.size.0, v.size.1, s.map_rgba(), max_tex);
+                    self.batch
+                        .set_image(device, queue, MAP_IMAGE, cw, ch, &rgba);
+                    client
+                        .painter
+                        .set_image_hd(MAP_IMAGE, (cw as i32, ch as i32), false);
+                    actual_map_scale = 1;
+                }
+            }
         }
         let batched = self.lap();
         let painter = &mut client.painter;
@@ -1963,6 +2058,17 @@ impl GpuDraw {
             painter.dirty = false;
         }
         self.batch.upload_atlas(queue, &mut painter.atlas);
+        if !in_game || painter.icon_pages.is_empty() {
+            if self.icon_pages_serial.is_some() {
+                self.batch.clear_icon_pages();
+                self.icon_pages_serial = None;
+            }
+        } else {
+            for (idx, page) in painter.icon_pages.iter_mut().enumerate() {
+                self.batch.upload_icon_page(device, queue, idx as u32, page);
+            }
+            self.icon_pages_serial = Some(serial);
+        }
         for (id, w, h, rgba) in &images.changed {
             self.batch.set_image(device, queue, *id, *w, *h, rgba);
         }
@@ -1979,7 +2085,14 @@ impl GpuDraw {
         }
         painter.quads_into(&list, &mut self.quads);
         self.size = size;
-        self.batch.prepare(device, queue, size, &self.quads);
+        self.batch.prepare_scaled(
+            device,
+            queue,
+            size,
+            self.screen.0,
+            actual_map_scale,
+            &self.quads,
+        );
         self.laps.batch = self.lap() - batched;
     }
 
@@ -2017,26 +2130,49 @@ impl GpuDraw {
         s: &Session,
         serial: u64,
         encoder: &mut wgpu::CommandEncoder,
-    ) -> Result<(), String> {
+    ) -> Result<((u32, u32), u32), String> {
+        let start = self.lap();
+        let v = s.view();
+        let scale = s.render_scale().clamp(1, 4);
+        let max_tex = device.limits().max_texture_dimension_2d;
+        let phys = (
+            v.size.0.saturating_mul(scale),
+            v.size.1.saturating_mul(scale),
+        );
+        if phys.0 > max_tex || phys.1 > max_tex {
+            return Err(format!(
+                "map target {}x{} exceeds device texture limit {max_tex}",
+                phys.0, phys.1
+            ));
+        }
         // Upload what the game's scene gained or rewrote (the atlas grows
         // when full), or all of it for a new game or when the atlas is at the
         // device's limit (design: render (#105)).
-        let start = self.lap();
         let synced = match self.map.as_mut() {
-            Some(m) if m.serial == serial => m.renderer.sync(device, queue, s.scene()).is_ok(),
+            Some(m) if m.serial == serial => m
+                .renderer
+                .sync_for_scale(device, queue, s.scene(), scale)
+                .is_ok(),
             _ => false,
         };
         if !synced {
             self.rebuilds += 1;
             // design: render (#102): the old renderer and its target go before the new one is built, so the two atlases never exist at once
-            self.map = None;
+            self.retire_map(queue);
             self.batch.remove_image(MAP_IMAGE);
-            let renderer = MapRenderer::new(device, queue, s.scene(), COLOR_FORMAT)
-                .map_err(|e| e.to_string())?;
+            let renderer = MapRenderer::new_scaled(
+                device,
+                queue,
+                s.scene(),
+                COLOR_FORMAT,
+                self.retired_rgba_bytes.clone(),
+                scale,
+            )
+            .map_err(|e| e.to_string())?;
             self.map = Some(MapGpu {
                 serial,
                 renderer,
-                size: (0, 0),
+                physical_size: (0, 0),
                 targets: None,
                 light: None,
                 light_tags: 0,
@@ -2045,23 +2181,27 @@ impl GpuDraw {
             });
         }
         let m = self.map.as_mut().ok_or("no map renderer")?;
-        let v = s.view();
-        if remake_targets(m.targets.as_ref().map(|_| m.size), v.size) {
-            // design: render (#130): the targets' views are made with them, not every frame
-            // design: render (#112): a new target holds no battlefield
-            m.drawn = None;
-            let (color, depth) = targets(device, v.size, COLOR_FORMAT);
-            let color_view = color.create_view(&Default::default());
-            let depth_view = depth.create_view(&Default::default());
+        let need_targets = remake_targets(m.targets.as_ref().map(|_| m.physical_size), phys);
+        if need_targets || !self.map_bound_gpu {
+            if need_targets {
+                // design: render (#130): the targets' views are made with them, not every frame
+                // design: render (#112): a new target holds no battlefield
+                m.drawn = None;
+                let (color, depth) = targets(device, phys, COLOR_FORMAT);
+                let color_view = color.create_view(&Default::default());
+                let depth_view = depth.create_view(&Default::default());
+                m.targets = Some(MapTargets {
+                    color,
+                    color_view,
+                    _depth: depth,
+                    depth_view,
+                });
+                m.physical_size = phys;
+            }
+            let t = m.targets.as_ref().ok_or("no map targets")?;
             self.batch
-                .set_image_view(device, MAP_IMAGE, &color_view, v.size);
-            m.targets = Some(MapTargets {
-                color,
-                color_view,
-                _depth: depth,
-                depth_view,
-            });
-            m.size = v.size;
+                .set_image_view(device, MAP_IMAGE, &t.color_view, phys);
+            self.map_bound_gpu = true;
         }
         let t = m.targets.as_ref().ok_or("no map targets")?;
         let clock = self.lap_clock;
@@ -2078,15 +2218,18 @@ impl GpuDraw {
         // design: render (#521): once a drawn frame took the encoder it was recorded into
         if kept
             && m.shown.get()
-            && m.drawn
-                .as_ref()
-                .is_some_and(|d| d.stamp == stamp && d.view == v && d.filter == *s.filter())
+            && m.drawn.as_ref().is_some_and(|d| {
+                d.stamp == stamp
+                    && d.view == v
+                    && d.filter == *s.filter()
+                    && d.render_scale == scale
+            })
         {
             self.kept += 1;
             self.laps.map = lap() - drawn;
-            return Ok(());
+            return Ok((phys, scale));
         }
-        m.renderer.render_lit_into(
+        m.renderer.render_lit_scaled_into(
             device,
             queue,
             encoder,
@@ -2097,16 +2240,18 @@ impl GpuDraw {
             s.filter(),
             &glasnost_render::compose::ComposeQuirks::default(),
             alpha,
+            scale,
         );
         m.drawn = Some(MapDrawn {
             stamp,
             view: v,
             filter: s.filter().clone(),
+            render_scale: scale,
         });
         // design: render (#521): recorded, not yet shown: a frame dropped before it is drawn leaves the next frame to record it again
         m.shown.set(false);
         self.laps.map = lap() - drawn;
-        Ok(())
+        Ok((phys, scale))
     }
 }
 

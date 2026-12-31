@@ -11,7 +11,10 @@ use glasnost_render::{
 use image::{Rgba, RgbaImage};
 
 type Part = (u32, [i32; 2]);
-type Key = (usize, u64, Vec<Part>);
+type Key = (usize, u64, Vec<(u32, u64, [i32; 2])>, u8);
+
+const MAX_COMPOSITE_PIXELS: usize = 16 * 1024 * 1024;
+const LEGACY_COMPOSITE_PIXELS: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Composite {
@@ -23,7 +26,8 @@ pub(crate) enum Composite {
 #[derive(Default)]
 pub(crate) struct Composites {
     // A partially covered palette pixel may contribute to literal RGB.
-    // Include the owner's neutral palette row in the key.
+    // Include the owner's neutral palette row, revision, part image
+    // generations, and output density in the key.
     cache: BTreeMap<Key, (Part, u64)>,
     free: Vec<u32>,
     pixels: usize,
@@ -58,23 +62,9 @@ impl Composites {
         if let [part] = parts {
             return if visible { Draw(*part) } else { Culled };
         }
-        let neutral = Shade::new(row.base as usize, usize::from(row.rows), 1000).row(127);
-        let revision = scene
-            .rows_rewritten
-            .get(&(neutral as u32))
-            .copied()
-            .unwrap_or_default();
-        let key = (neutral, revision, parts.to_vec());
-        if let Some((part, used)) = self.cache.get_mut(&key) {
-            if !visible {
-                return Culled;
-            }
-            *used = now;
-            return Draw(*part);
-        }
         let rect = |&(id, [x, y]): &Part| {
-            let img = &scene.images[id as usize];
-            (x, y, x + img.width() as i32, y + img.height() as i32)
+            let (lw, lh) = scene.logical_size(id);
+            (x, y, x + lw as i32, y + lh as i32)
         };
         let Some((l, t, r, b)) = parts
             .iter()
@@ -83,12 +73,62 @@ impl Composites {
         else {
             return Fallback;
         };
-        let (w, h) = ((r - l) as u32, (b - t) as u32);
-        let limit = if w > 512 || h > 512 {
+        let (lw, lh) = ((r - l) as u32, (b - t) as u32);
+        let max_scale = parts
+            .iter()
+            .map(|&(id, _)| scene.image_scale(id))
+            .max()
+            .unwrap_or(1)
+            .clamp(1, 4);
+        let pixel_budget = if max_scale > 1 || scene.has_scaled_images() {
+            MAX_COMPOSITE_PIXELS
+        } else {
+            LEGACY_COMPOSITE_PIXELS
+        };
+        // Highest output density affordable for a new composite allocation.
+        let affordable = (self.cache.len() < 4096 && lw <= 512 && lh <= 512)
+            .then(|| {
+                (1..=max_scale).rev().find(|&s| {
+                    let (pw, ph) = (lw * u32::from(s), lh * u32::from(s));
+                    pw <= 2048
+                        && ph <= 2048
+                        && self.pixels + (pw as usize) * (ph as usize) <= pixel_budget
+                })
+            })
+            .flatten();
+        let neutral = Shade::new(row.base as usize, usize::from(row.rows), 1000).row(127);
+        let revision = scene
+            .rows_rewritten
+            .get(&(neutral as u32))
+            .copied()
+            .unwrap_or_default();
+        let key_parts: Vec<(u32, u64, [i32; 2])> = parts
+            .iter()
+            .map(|&(id, off)| (id, scene.image_generation(id), off))
+            .collect();
+        // Reuse the highest already-cached scale that is at least as sharp as
+        // anything we could newly afford (or any cached scale when full).
+        let mut lookup = (neutral, revision, key_parts, 0);
+        for s in (1..=max_scale).rev() {
+            if affordable.is_some_and(|a| s < a) {
+                break;
+            }
+            lookup.3 = s;
+            if let Some((part, used)) = self.cache.get_mut(&lookup) {
+                if !visible {
+                    return Culled;
+                }
+                *used = now;
+                return Draw(*part);
+            }
+        }
+        let out_scale = affordable.unwrap_or(1);
+        let (w, h) = (lw * u32::from(out_scale), lh * u32::from(out_scale));
+        let limit = if lw > 512 || lh > 512 {
             Some("combined dimensions exceed 512 pixels")
         } else if self.cache.len() >= 4096 {
             Some("4096 cached combinations")
-        } else if self.pixels + (w * h) as usize > 4 * 1024 * 1024 {
+        } else if affordable.is_none() || self.pixels + (w as usize) * (h as usize) > pixel_budget {
             Some("combined pixel budget exhausted")
         } else {
             None
@@ -106,57 +146,86 @@ impl Composites {
         };
         let mut pixels = RgbaImage::new(w, h);
         let mut indices = vec![0; (w * h) as usize];
+        let out_s = u32::from(out_scale);
         for &(id, [x, y]) in parts {
             let frame = &scene.images[id as usize];
             let colours = scene.rgb_indices(id);
-            for (i, &coverage) in frame.pixels().iter().enumerate() {
-                if coverage == 0 {
-                    continue;
-                }
-                let sx = i as u32 % frame.width() + (x - l) as u32;
-                let sy = i as u32 / frame.width() + (y - t) as u32;
-                let dst = pixels.get_pixel_mut(sx, sy);
-                let out = &mut indices[(sy * w + sx) as usize];
-                let (index, mut src) = match colours {
-                    Some(pixels) => {
-                        let [r, g, b, index] = pixels[i];
-                        (index, Rgba([r, g, b, coverage]))
-                    }
-                    None => (coverage, Rgba([0, 0, 0, 255])),
-                };
-                if index != 0 {
-                    let (r, g, b) = expand565(palette[usize::from(index)]);
-                    src = Rgba([r, g, b, src[3]]);
-                }
-                // Preserve palette lookups wherever a pixel still has a
-                // single index. A mix of different colours uses literal RGB.
-                if src[3] == 255 || dst[3] == 0 {
-                    *out = index;
-                    *dst = src;
+            let src_s = u32::from(scene.image_scale(id));
+            let (fw, fh) = (frame.width(), frame.height());
+            let (plw, plh) = (fw / src_s, fh / src_s);
+            let (dst_w, dst_h) = (plw * out_s, plh * out_s);
+            let ox = (x - l) as u32 * out_s;
+            let oy = (y - t) as u32 * out_s;
+            let cov_pixels = frame.pixels();
+            for dy in 0..dst_h {
+                let sy = if src_s == out_s {
+                    dy
                 } else {
-                    // Straight-alpha source over. Round only once, keeping
-                    // an opaque body opaque for every turret alpha.
-                    let a = u32::from(src[3]);
-                    let front = a * 255;
-                    let back = u32::from(dst[3]) * (255 - a);
-                    let total = front + back;
-                    for c in 0..3 {
-                        let weighted = u32::from(src[c]) * front + u32::from(dst[c]) * back;
-                        dst[c] = ((weighted + total / 2) / total) as u8;
+                    (((2 * u64::from(dy) + 1) * u64::from(fh)) / (2 * u64::from(dst_h))) as u32
+                };
+                let src_row = (sy * fw) as usize;
+                let py = oy + dy;
+                for dx in 0..dst_w {
+                    let sx = if src_s == out_s {
+                        dx
+                    } else {
+                        (((2 * u64::from(dx) + 1) * u64::from(fw)) / (2 * u64::from(dst_w))) as u32
+                    };
+                    let i = src_row + sx as usize;
+                    let coverage = cov_pixels[i];
+                    if coverage == 0 {
+                        continue;
                     }
-                    dst[3] = ((total + 127) / 255) as u8;
-                    if *out != index {
-                        *out = 0;
+                    let px = ox + dx;
+                    let dst = pixels.get_pixel_mut(px, py);
+                    let out = &mut indices[(py * w + px) as usize];
+                    let (index, mut src) = match colours {
+                        Some(pixels) => {
+                            let [r, g, b, index] = pixels[i];
+                            (index, Rgba([r, g, b, coverage]))
+                        }
+                        None => (coverage, Rgba([0, 0, 0, 255])),
+                    };
+                    if index != 0 {
+                        let (r, g, b) = expand565(palette[usize::from(index)]);
+                        src = Rgba([r, g, b, src[3]]);
+                    }
+                    // Preserve palette lookups wherever a pixel still has a
+                    // single index. A mix of different colours uses literal RGB.
+                    if src[3] == 255 || dst[3] == 0 {
+                        *out = index;
+                        *dst = src;
+                    } else {
+                        // Straight-alpha source over. Round only once, keeping
+                        // an opaque body opaque for every turret alpha.
+                        let a = u32::from(src[3]);
+                        let front = a * 255;
+                        let back = u32::from(dst[3]) * (255 - a);
+                        let total = front + back;
+                        for c in 0..3 {
+                            let weighted = u32::from(src[c]) * front + u32::from(dst[c]) * back;
+                            dst[c] = ((weighted + total / 2) / total) as u8;
+                        }
+                        dst[3] = ((total + 127) / 255) as u8;
+                        if *out != index {
+                            *out = 0;
+                        }
                     }
                 }
             }
         }
-        let Some(id) = scene.put_rgba(self.free.pop(), w, h, pixels.into_raw(), Some(&indices))
+        let reuse = self.free.last().copied();
+        let Some(id) =
+            scene.put_rgba_scaled(reuse, w, h, out_scale, pixels.into_raw(), Some(&indices))
         else {
             return self.fallback(entry, "could not store the image");
         };
+        if reuse.is_some() {
+            self.free.pop();
+        }
         let part = (id, [l, t]);
-        self.cache.insert(key, (part, now));
+        lookup.3 = out_scale;
+        self.cache.insert(lookup, (part, now));
         self.pixels += (w * h) as usize;
         Draw(part)
     }
@@ -170,7 +239,7 @@ impl Composites {
             }
             self.pixels -= scene.images[id as usize].pixels().len();
             scene
-                .put_rgba(Some(id), 0, 0, Vec::new(), None)
+                .put_rgba_scaled(Some(id), 0, 0, 1, Vec::new(), None)
                 .expect("a composite pair");
             self.free.push(id);
             false
@@ -305,5 +374,127 @@ mod tests {
         assert!(scene.rgb_indices(part.0).unwrap().is_empty());
         assert_eq!(scene.rgb_indices(updated.0).unwrap().len(), 4);
         assert_eq!(cache.pixels, 4);
+    }
+
+    #[test]
+    fn scaled_mixed_vehicle_composite_resamples_and_invalidates_by_generation() {
+        let mut scene = Scene::default();
+        let base = scene.add_row([0x07e0; 256]);
+        // 2x RGBA body (4x4 physical -> 2x2 logical) + 1x indexed turret (2x2 logical).
+        let body = scene
+            .add_rgba_scaled(4, 4, 2, [200, 50, 10, 255].repeat(16), None)
+            .unwrap();
+        let turret = scene.add_image(IndexedImage::new(2, 2, vec![5; 4]).unwrap());
+        let row = Shade::new(base, 1, 1000);
+        let mut cache = Composites::default();
+        let parts = [(body, [0, 0]), (turret, [1, 0])];
+        let Composite::Draw((mixed, offset)) = cache.get(&mut scene, &parts, row, 0, 0, true)
+        else {
+            panic!("expected a 2x composite");
+        };
+        assert_eq!(offset, [0, 0]);
+        assert_eq!(scene.image_scale(mixed), 2);
+        assert_eq!(scene.logical_size(mixed), (3, 2));
+        assert_eq!(scene.images[mixed as usize].width(), 6);
+        assert_eq!(scene.images[mixed as usize].height(), 4);
+
+        // Non-integral 2x + 3x mix resamples cleanly to 3x output scale.
+        let turret3 = scene
+            .add_rgba_scaled(3, 3, 3, [10, 20, 240, 255].repeat(9), None)
+            .unwrap();
+        let parts23 = [(body, [0, 0]), (turret3, [0, 0])];
+        let Composite::Draw((mixed3, _)) = cache.get(&mut scene, &parts23, row, 1, 0, true) else {
+            panic!("expected a 3x non-integral composite");
+        };
+        assert_eq!(scene.image_scale(mixed3), 3);
+        assert_eq!(scene.logical_size(mixed3), (2, 2));
+        assert_eq!(scene.images[mixed3 as usize].width(), 6);
+        assert_eq!(scene.images[mixed3 as usize].height(), 6);
+
+        // Mutating the source body bumps its generation and invalidates the composite cache.
+        scene
+            .put_rgba_scaled(Some(body), 4, 4, 2, [10, 220, 30, 255].repeat(16), None)
+            .unwrap();
+        let Composite::Draw((mixed_after, _)) = cache.get(&mut scene, &parts, row, 2, 0, true)
+        else {
+            panic!("expected recomposed 2x image after generation bump");
+        };
+        assert_ne!(mixed_after, mixed);
+        assert_eq!(scene.rgb_indices(mixed_after).unwrap()[0], [10, 220, 30, 0]);
+    }
+
+    #[test]
+    fn cached_hd_composite_hits_when_budget_is_full_or_stepped_down() {
+        let mut scene = Scene::default();
+        let base = scene.add_row([0x07e0; 256]);
+        let body = scene
+            .add_rgba_scaled(4, 4, 2, [200, 50, 10, 255].repeat(16), None)
+            .unwrap();
+        let turret = scene.add_image(IndexedImage::new(2, 2, vec![5; 4]).unwrap());
+        let row = Shade::new(base, 1, 1000);
+        let parts = [(body, [0, 0]), (turret, [0, 0])];
+        let mut cache = Composites::default();
+
+        let Composite::Draw(first) = cache.get(&mut scene, &parts, row, 0, 0, true) else {
+            panic!("expected initial 2x composite");
+        };
+        assert_eq!(scene.image_scale(first.0), 2);
+        assert_eq!(cache.cache.len(), 1);
+
+        // At full budget, probing must reuse the cached 2x entry without falling back or duplicating.
+        cache.pixels = MAX_COMPOSITE_PIXELS;
+        assert_eq!(
+            cache.get(&mut scene, &parts, row, 5, 0, true),
+            Composite::Draw(first)
+        );
+        assert_eq!(cache.cache.len(), 1);
+        assert_eq!(cache.cache.values().next().unwrap().1, 5);
+        assert!(cache.warning.is_none());
+
+        // With room only for 1x (4 px) and not 2x (16 px), probing must still hit the cached 2x entry.
+        cache.pixels = MAX_COMPOSITE_PIXELS - 4;
+        assert_eq!(
+            cache.get(&mut scene, &parts, row, 9, 0, true),
+            Composite::Draw(first)
+        );
+        assert_eq!(cache.cache.len(), 1);
+        assert_eq!(cache.cache.values().next().unwrap().1, 9);
+    }
+
+    #[test]
+    fn one_x_composite_succeeds_in_mixed_hd_scene_past_legacy_cap() {
+        let mut scene = Scene::default();
+        let base = scene.add_row([0x07e0; 256]);
+        let row = Shade::new(base, 1, 1000);
+        let body1 = scene
+            .add_rgba(2, 2, [100, 120, 140, 255].repeat(4), None)
+            .unwrap();
+        let turret1 = scene.add_image(IndexedImage::new(2, 2, vec![5; 4]).unwrap());
+        let parts1 = [(body1, [0, 0]), (turret1, [0, 0])];
+
+        // Pure 1x scene still enforces the exact 4M legacy cap.
+        let mut legacy_cache = Composites {
+            pixels: LEGACY_COMPOSITE_PIXELS,
+            ..Default::default()
+        };
+        assert_eq!(
+            legacy_cache.get(&mut scene, &parts1, row, 0, 0, true),
+            Composite::Fallback
+        );
+
+        // Adding any scaled image switches the scene to the 16M mixed HD composite budget,
+        // so 1x vehicles do not starve once 2x composites push usage past 4M.
+        let _hd = scene
+            .add_rgba_scaled(4, 4, 2, [200, 50, 10, 255].repeat(16), None)
+            .unwrap();
+        let mut mixed_cache = Composites {
+            pixels: LEGACY_COMPOSITE_PIXELS + 1024,
+            ..Default::default()
+        };
+        let Composite::Draw((mixed, _)) = mixed_cache.get(&mut scene, &parts1, row, 1, 0, true)
+        else {
+            panic!("expected 1x composite to succeed under 16M mixed HD budget");
+        };
+        assert_eq!(scene.image_scale(mixed), 1);
     }
 }

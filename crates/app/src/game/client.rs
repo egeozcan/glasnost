@@ -436,6 +436,10 @@ pub struct Client {
     /// a client sized only through [`Client::resize`] (tests, the
     /// benchmark), which draws one view pixel per screen pixel.
     window: Option<Display>,
+    /// Whether `window` was pinned explicitly via [`Client::set_display`]
+    /// (offscreen benchmarks) so [`Client::refit_display`] leaves it intact
+    /// and [`Client::ui_scale`] keeps 1:1 pixels under `AUTO_SCALE`.
+    fixed_display: bool,
     /// The seed of the next game (the window layer sets it from the host
     /// clock; S-0202 claim 8).
     pub next_seed: u32,
@@ -649,6 +653,7 @@ impl Client {
             can_quit: true,
             size: (1024, 768),
             window: None,
+            fixed_display: false,
             next_seed: 1,
             job: None,
             quit: false,
@@ -748,7 +753,7 @@ impl Client {
     /// Auto follows the available view on both native and web windows.
     /// Windowless snapshots and benchmarks use exact pixels by default.
     pub fn ui_scale(&self) -> Scale {
-        if self.window.is_none() && self.settings.ui_scale == AUTO_SCALE {
+        if (self.window.is_none() || self.fixed_display) && self.settings.ui_scale == AUTO_SCALE {
             return Scale::one(self.size);
         }
         Scale::fit(i32::from(self.settings.ui_scale), self.size)
@@ -1681,7 +1686,18 @@ impl Client {
     pub fn set_window(&mut self, physical: (i32, i32), host_scale: f64) {
         let d = Display::new(physical, host_scale, self.settings.display_scale);
         self.window = Some(d);
+        self.fixed_display = false;
         self.resize_view(d.view());
+    }
+
+    /// Sets an exact display geometry and scale factor (used by the offscreen
+    /// benchmark so explicit factors such as 4x are not capped by desktop Auto
+    /// rules).
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(super) fn set_display(&mut self, display: Display) {
+        self.window = Some(display);
+        self.fixed_display = true;
+        self.resize_view(display.view());
     }
 
     /// Sets an exact pixel size for tests, local snapshots and the benchmark.
@@ -1689,11 +1705,15 @@ impl Client {
     /// the window's display and interface fitting.
     pub fn resize(&mut self, size: (i32, i32)) {
         self.window = None;
+        self.fixed_display = false;
         self.resize_view(size);
     }
 
     /// Picks the display factor again after the setting changed.
     fn refit_display(&mut self) {
+        if self.fixed_display {
+            return;
+        }
         if let Some(d) = self.window {
             let n = Display::new(d.physical, d.host_scale, self.settings.display_scale);
             if n != d {
@@ -3780,6 +3800,16 @@ impl Client {
     /// Like [`Self::frame`], but the GPU can upload a changed radar
     /// directly from `radar_sent`. The last return value tells it when.
     pub(super) fn prepare_frame(&mut self) -> (DrawList, FrameImages, bool) {
+        self.prepare_frame_with_limit(None)
+    }
+
+    /// Like [`Self::prepare_frame`], enforcing a device `max_tex` texture
+    /// dimension limit (when `Some`) after finalizing layout and before
+    /// selecting map render density and composing any CPU fallback map picture.
+    pub(super) fn prepare_frame_with_limit(
+        &mut self,
+        max_tex: Option<u32>,
+    ) -> (DrawList, FrameImages, bool) {
         // Only a device frame acknowledges the network view and overlays.
         self.network_changed();
         if let Some(seen) = self.network_view.as_mut() {
@@ -3795,7 +3825,7 @@ impl Client {
                 })
                 .flatten();
         }
-        let frame = self.prepare_frame_for(RadarTarget::Device);
+        let frame = self.prepare_frame_for(RadarTarget::Device, max_tex);
         self.snapshot_redraw_pending = false;
         if self.shell.screen == Screen::Game && self.session.is_some() {
             remember(&mut self.drawn_captions, &self.captions);
@@ -3805,7 +3835,11 @@ impl Client {
         frame
     }
 
-    fn prepare_frame_for(&mut self, radar: RadarTarget) -> (DrawList, FrameImages, bool) {
+    fn prepare_frame_for(
+        &mut self,
+        radar: RadarTarget,
+        max_tex: Option<u32>,
+    ) -> (DrawList, FrameImages, bool) {
         let scale = self.ui_scale();
         let size = scale.ui;
         let hover = self.pointer.map(|p| scale.to_ui(p));
@@ -3884,9 +3918,23 @@ impl Client {
                 let touch_ui = self.touch_seen
                     || size.0 < glasnost_ui::geom::MIN_UI.0
                     || (size.1 < glasnost_ui::geom::MIN_UI.1 && self.display().host_scale > 1.0);
+                let display_factor = self.display().factor;
                 if let Some(s) = self.session.as_mut() {
                     s.set_touch_ui(touch_ui);
                     s.set_safe_area(safe);
+                    match radar {
+                        RadarTarget::Snapshot => {
+                            // Keep watch zoom synced with layout changes without
+                            // clobbering zoom.side or mutating GPU render density.
+                            s.sync_watch_texture_limit(max_tex);
+                        }
+                        RadarTarget::Device => {
+                            // CPU fallback downsamples map_rgba() to 1x; avoid
+                            // rasterizing HD models at 2x..4x only to discard them.
+                            let target_factor = if self.cpu_map { 1 } else { display_factor };
+                            s.select_render_scale(max_tex, target_factor);
+                        }
+                    }
                 }
                 // The notices over the battlefield, in logical pixels.
                 let mut overlay = DrawList::new();
@@ -3927,10 +3975,24 @@ impl Client {
                         s.update_marks();
                         s.update_cursor(&mut self.painter);
                         s.update_status_glyphs(&mut self.painter);
-                        if self.cpu_map {
+                        let map_img_size = if self.cpu_map {
                             let v = s.view();
-                            changed.push((MAP_IMAGE, v.size.0, v.size.1, s.map_rgba()));
-                        }
+                            let (cw, ch, rgba) = if let Some(limit) = max_tex {
+                                super::window::fit_cpu_rgba_to_limit(
+                                    v.size.0,
+                                    v.size.1,
+                                    s.map_rgba(),
+                                    limit,
+                                )
+                            } else {
+                                (v.size.0, v.size.1, s.map_rgba())
+                            };
+                            changed.push((MAP_IMAGE, cw, ch, rgba));
+                            (cw as i32, ch as i32)
+                        } else {
+                            let v = s.view();
+                            (v.size.0 as i32, v.size.1 as i32)
+                        };
                         // spec: S-0410 claim 16. A group press can change
                         // the picture before the next tick, as can a direct
                         // edit to the radar, world or watched player's sight.
@@ -3981,9 +4043,7 @@ impl Client {
                             }
                             self.radar_key = Some(key);
                         }
-                        let v = s.view();
-                        self.painter
-                            .set_image_size(MAP_IMAGE, (v.size.0 as i32, v.size.1 as i32));
+                        self.painter.set_image_hd(MAP_IMAGE, map_img_size, false);
                         self.painter
                             .set_image_size(RADAR_IMAGE, glasnost_ui::hud::RADAR);
                         // The session scales its own interface layer.
@@ -4070,6 +4130,7 @@ impl Client {
     pub fn new_device(&mut self) {
         self.painter.dirty = true;
         self.painter.atlas.touch();
+        self.painter.touch_icon_pages();
         self.radar_key = None;
         self.previews.forget_upload();
     }
@@ -4115,7 +4176,7 @@ impl Client {
         if self.shell.screen == Screen::Setup {
             self.previews.forget_upload();
         }
-        let (list, images, _) = self.prepare_frame_for(RadarTarget::Snapshot);
+        let (list, images, _) = self.prepare_frame_for(RadarTarget::Snapshot, None);
         if self.shell.screen == Screen::Setup {
             self.previews.forget_upload();
         }

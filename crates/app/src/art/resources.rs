@@ -13,6 +13,9 @@ const FILE_BYTES: u64 = 8 * 1024 * 1024;
 const INPUT_BYTES: u64 = 32 * 1024 * 1024;
 const IMAGE_PIXELS: u64 = 4 * 1024 * 1024;
 const PACK_PIXELS: u64 = 16 * 1024 * 1024;
+const HD_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
+const HD_PACK_PIXELS: u64 = 64 * 1024 * 1024;
+const HD_EFFECT_MAX_PIXELS: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -111,16 +114,33 @@ pub(super) struct Resources<'a> {
     pub(super) libraries: BTreeMap<String, Result<Arc<super::mesh::Library>>>,
     remaining: u64,
     pixels: u64,
+    max_image_pixels: u64,
     pub(super) triangles: usize,
 }
 
 impl<'a> Resources<'a> {
     /// A ZIP may supply one independent effect beside its art pack. It
     /// stays decoded in the library, including while its row is disabled.
-    pub(super) fn effect_png(bytes: &[u8]) -> Result<Arc<RgbaImage>> {
+    /// Legacy (`scale == 1`) keeps the exact 1 Mi-pixel cap; HD effects
+    /// (`scale > 1`) receive an explicit portable allowance up to `scale²` Mi-px.
+    pub(super) fn effect_png(bytes: &[u8], scale: u8) -> Result<Arc<RgbaImage>> {
         let mut reader = Self::empty();
-        reader.pixels = 1024 * 1024;
+        let cap = if scale <= 1 {
+            1024 * 1024
+        } else {
+            (1024 * 1024 * u64::from(scale) * u64::from(scale)).min(HD_EFFECT_MAX_PIXELS)
+        };
+        reader.pixels = cap;
+        reader.max_image_pixels = cap;
         reader.decode(bytes, ImageFormat::Png)
+    }
+
+    /// Unlocks portable `version: 2` HD pixel budgets without altering `version: 1`.
+    pub(super) fn enable_v2_budgets(&mut self) {
+        if self.max_image_pixels < HD_IMAGE_PIXELS {
+            self.max_image_pixels = HD_IMAGE_PIXELS;
+            self.pixels = self.pixels.saturating_add(HD_PACK_PIXELS - PACK_PIXELS);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -191,6 +211,7 @@ impl<'a> Resources<'a> {
             libraries: BTreeMap::new(),
             remaining: INPUT_BYTES,
             pixels: PACK_PIXELS,
+            max_image_pixels: IMAGE_PIXELS,
             triangles: 131_072,
         }
     }
@@ -269,14 +290,18 @@ impl<'a> Resources<'a> {
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(4096);
         limits.max_image_height = Some(4096);
-        limits.max_alloc = Some(64 * 1024 * 1024);
+        limits.max_alloc = Some(if self.max_image_pixels > IMAGE_PIXELS {
+            128 * 1024 * 1024
+        } else {
+            64 * 1024 * 1024
+        });
         reader.limits(limits);
         let decoder = reader
             .into_decoder()
             .map_err(|_| "invalid or oversized image header")?;
         let (w, h) = decoder.dimensions();
         let pixels = u64::from(w) * u64::from(h);
-        if !(1..=IMAGE_PIXELS).contains(&pixels) || w > 4096 || h > 4096 {
+        if !(1..=self.max_image_pixels).contains(&pixels) || w > 4096 || h > 4096 {
             return Err("image exceeds the pixel limit");
         }
         // Count attempted expansions as well, including corrupt streams.

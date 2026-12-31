@@ -2490,3 +2490,608 @@ fn set_alpha_rects_multi_rect_atomicity_and_untagged_fallback_match_cpu() {
     let st_retagged = render_tagged(&mut r, &alpha_other, Some(20), "re-tagged matching alpha");
     assert_eq!(st_retagged.light_uploads, 0);
 }
+
+#[test]
+fn scaled_rgba_dummy_promotion_same_texel_resize_and_direct_reduction_parity() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    let row = s.add_row([0x001f; 256]);
+    let base = s.add_image(image(8, 8, 5));
+    s.items.push(Item {
+        image: base,
+        x: 4,
+        y: 4,
+        test: DepthTest::Ignore,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 0,
+            companion: None,
+        },
+        paint: Paint::Row(row),
+        group: Group::Effects,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+
+    // Indexed-only scene keeps dummy RGBA atlas (0 active RGBA layers).
+    let mut r = MapRenderer::new(&device, &queue, &s, glasnost_render::map_gpu::COLOR_FORMAT)
+        .expect("indexed-only scene uploads");
+    assert_eq!(r.atlas_use().rgba_layers, 0);
+
+    // Promote dummy RGBA atlas by adding a 3x scaled RGBA sprite with coverage [0, 255, 0]
+    // across a 3x3 physical block (logical 1x1). Center texel (1,1) is opaque (255),
+    // corners are transparent (0). Direct 3x -> 1x reduction at S=1 MUST match CPU center sampling.
+    let mut px3 = vec![0u8; 3 * 3 * 4];
+    px3[16..20].copy_from_slice(&[255, 0, 0, 255]);
+    let id3 = s.add_rgba_scaled(3, 3, 3, px3, None).unwrap();
+    s.items.push(Item {
+        image: id3,
+        x: 20,
+        y: 12,
+        test: DepthTest::Ignore,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 0,
+            companion: None,
+        },
+        paint: Paint::Row(row),
+        group: Group::Effects,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+
+    // Sync at S=1: dummy promoted and 3x sprite rendered at S=1 matches CPU reference exactly.
+    r.sync_for_scale(&device, &queue, &s, 1)
+        .expect("dummy RGBA atlas promotes cleanly");
+    assert!(r.atlas_use().rgba_layers >= 2);
+    assert_eq!(differing_from_cpu(&device, &queue, &mut r, &s), 0);
+
+    // Same-physical-texel resize changing logical scale (8x8 @ 2x -> 8x8 @ 1x, logical 4x4 -> 8x8)
+    // at a 64-px CellCull bucket edge must invalidate CellCull and match CPU parity.
+    let id_resize = s
+        .add_rgba_scaled(8, 8, 2, [0, 255, 0, 255].repeat(64), None)
+        .unwrap();
+    s.items.push(Item {
+        image: id_resize,
+        x: 60,
+        y: 16,
+        test: DepthTest::Ignore,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 0,
+            companion: None,
+        },
+        paint: Paint::Row(row),
+        group: Group::Effects,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    // Include every item in the cell pass so `CellCull` is actually constructed.
+    s.cell_pass_len = s.items.len();
+    r.sync_for_scale(&device, &queue, &s, 1).unwrap();
+
+    let render_view = |r: &mut MapRenderer, s: &Scene, origin: (i32, i32), size: (u32, u32)| {
+        let view = View {
+            origin,
+            size,
+            reference: DEPTH_REFERENCE,
+        };
+        let filter = Filter::default();
+        let cpu = s
+            .compose(&view, &filter, &ComposeQuirks::default())
+            .to_rgba();
+        let (color, depth) = targets(&device, size, glasnost_render::map_gpu::COLOR_FORMAT);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        r.render(
+            &device,
+            &queue,
+            &mut encoder,
+            &color,
+            &depth.create_view(&Default::default()),
+            s,
+            &view,
+            &filter,
+            &ComposeQuirks::default(),
+        );
+        queue.submit([encoder.finish()]);
+        let gpu = read_texture(&device, &queue, &color, size.0, size.1);
+        let differing = cpu
+            .chunks(4)
+            .zip(gpu.chunks(4))
+            .filter(|(a, b)| a[..3] != b[..3])
+            .count();
+        (gpu, differing)
+    };
+
+    // Establish `CellCull` on bucket 1 (`origin = (64, 0)`): `id_resize` is
+    // currently logical 4x4 at [60..64), strictly inside bucket 0, so bucket 1
+    // has no pixels of it.
+    let (gpu_before, diff_before) = render_view(&mut r, &s, (64, 0), (64, 64));
+    assert_eq!(diff_before, 0);
+    assert!(
+        gpu_before.chunks(4).all(|px| px[..3] == [0, 0, 0]),
+        "logical 4x4 sprite at x=60 must stay inside bucket 0"
+    );
+    assert_eq!(differing_from_cpu(&device, &queue, &mut r, &s), 0);
+
+    // Change scale 2 -> 1 with identical physical 8x8 dimensions (logical 4x4 -> 8x8,
+    // [60..68) crossing into bucket 1) without bumping `cell_pass_rev`.
+    s.put_rgba_scaled(Some(id_resize), 8, 8, 1, [0, 0, 255, 255].repeat(64), None)
+        .unwrap();
+    r.sync_for_scale(&device, &queue, &s, 1).unwrap();
+    let (gpu_after, diff_after) = render_view(&mut r, &s, (64, 0), (64, 64));
+    assert_eq!(
+        diff_after, 0,
+        "same-texel logical scale change must invalidate CellCull and match CPU"
+    );
+    let blue_in_bucket1 = gpu_after
+        .chunks(4)
+        .filter(|px| px[..3] == [0, 0, 255])
+        .count();
+    assert_eq!(
+        blue_in_bucket1,
+        4 * 8,
+        "logical 8x8 sprite at x=60 must spill 4x8 pixels into bucket 1"
+    );
+    assert_eq!(
+        differing_from_cpu(&device, &queue, &mut r, &s),
+        0,
+        "same-texel logical scale change must invalidate cull and match CPU"
+    );
+
+    // Tight-budget in-place repack and terminal UploadError when even 1x cannot fit.
+    let mut tiny_scene = Scene::default();
+    tiny_scene.add_row([0; 256]);
+    for _ in 0..8 {
+        tiny_scene
+            .add_rgba_scaled(32, 32, 1, [200, 100, 50, 255].repeat(32 * 32), None)
+            .unwrap();
+    }
+    let retired = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let too_tight = MapRenderer::with_side_and_budget(
+        &device,
+        &queue,
+        &tiny_scene,
+        glasnost_render::map_gpu::COLOR_FORMAT,
+        64,
+        16 * 1024, // 16 KiB: smaller than even 2 layers of 64x64 RGBA (32 KiB)
+        retired,
+        1,
+    );
+    assert!(
+        too_tight.is_err(),
+        "impossible RGBA atlas budget must return terminal UploadError"
+    );
+}
+
+/// Simultaneous RGBA resize + 0×0 release in one `sync_for_scale` batch must
+/// not panic or corrupt strides when triggering `grow_rgba_side` or
+/// `repack_rgba_in_place`, and must match CPU parity.
+#[test]
+fn simultaneous_rgba_resize_and_release_across_side_grow_and_inplace_repack() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    let Some((device, queue)) = device() else {
+        return;
+    };
+
+    // Part 1: simultaneous resize + 0×0 release triggering `grow_rgba_side`
+    // (1024 -> 2048). Populate enough sprites so `old_layers >= 4` on the 1024
+    // atlas, then verify `grow_rgba_side` shrinks layers to the minimal count
+    // needed on 2048 (`rgba_layers < old_layers`).
+    let mut s = rows_only();
+    let a = s
+        .add_rgba(32, 32, [240, 20, 20, 255].repeat(32 * 32), None)
+        .unwrap();
+    let b = s
+        .add_rgba(32, 32, [20, 240, 20, 255].repeat(32 * 32), None)
+        .unwrap();
+    let c = s
+        .add_rgba(32, 32, [20, 20, 240, 255].repeat(32 * 32), None)
+        .unwrap();
+    let d = s
+        .add_rgba(32, 32, [240, 240, 20, 255].repeat(32 * 32), None)
+        .unwrap();
+    // Three 520×520 sprites occupy 1 per 1024×1024 layer (`used = 3`,
+    // `old_layers >= 4`), yet all three fit together on a single 2048×2048 layer.
+    let mut big_ids = Vec::new();
+    for k in 0..3u8 {
+        let big = s
+            .add_rgba(
+                520,
+                520,
+                [60 + k * 50, 120, 220 - k * 40, 255].repeat(520 * 520),
+                None,
+            )
+            .unwrap();
+        big_ids.push(big);
+    }
+    s.items.push(flat_item(big_ids[0], 96, 48));
+    for (k, id) in [a, b, c, d].into_iter().enumerate() {
+        s.items.push(flat_item(id, (k as i32) * 28, 4));
+    }
+    let mut r = MapRenderer::with_side_and_budget(
+        &device,
+        &queue,
+        &s,
+        glasnost_render::map_gpu::COLOR_FORMAT,
+        2048,
+        256 * 1024 * 1024,
+        Arc::new(AtomicU64::new(0)),
+        1,
+    )
+    .expect("initial 1024 RGBA atlas");
+    assert_eq!(r.atlas_use().rgba_side, 1024);
+    let old_layers = r.atlas_use().rgba_layers;
+    assert!(
+        old_layers >= 4,
+        "initial 1024 atlas must have at least 4 layers (got {old_layers})"
+    );
+
+    // Mutate all four in ONE batch before syncing:
+    // - `a` grows past 1024 px wide -> triggers `grow_rgba_side` to 2048
+    // - `b` is released to 0×0
+    // - `c` shrinks to 12×10
+    // - `d` grows to 40×36
+    s.put_rgba(Some(a), 1100, 8, [200, 60, 180, 255].repeat(1100 * 8), None)
+        .unwrap();
+    s.put_rgba(Some(b), 0, 0, vec![], None).unwrap();
+    s.put_rgba(Some(c), 12, 10, [40, 200, 220, 255].repeat(12 * 10), None)
+        .unwrap();
+    s.put_rgba(Some(d), 40, 36, [250, 160, 30, 255].repeat(40 * 36), None)
+        .unwrap();
+    r.sync_for_scale(&device, &queue, &s, 1)
+        .expect("simultaneous resize + release during grow_rgba_side");
+    assert_eq!(r.atlas_use().rgba_side, 2048);
+    assert_eq!(r.atlas_use().rgba_layers, 2);
+    assert!(
+        r.atlas_use().rgba_layers < old_layers,
+        "grow_rgba_side must shrink layers from {old_layers} to minimal count"
+    );
+    assert_eq!(differing_from_cpu(&device, &queue, &mut r, &s), 0);
+
+    // Part 2: simultaneous resize + 0×0 release triggering `repack_rgba_in_place`
+    // under a tight 40 KiB budget on a 64×64×2 RGBA atlas (8192 px total capacity).
+    // Start with 8 × 32×32 @ 2× (filling 100% of 64×64×2), then grow `ids[0]`
+    // to 64×64 @ 2× and `ids[1]` to 64×32 @ 2× while releasing `ids[6]` and
+    // shrinking `ids[7]`: even after pre-pass eviction, total 2× area is
+    // 64*64 + 64*32 + 4*(32*32) = 10240 px > 8192 px, forcing `repack_rgba_in_place`
+    // to step all 2× residents down to 1× in place.
+    let mut s2 = rows_only();
+    let mut ids = Vec::new();
+    for k in 0..8u32 {
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        for py in 0..32usize {
+            for px in 0..32usize {
+                let c = if px % 2 == 1 && py % 2 == 1 {
+                    [(30 + k * 25) as u8, 180, (240 - k * 25) as u8, 255]
+                } else {
+                    [20, 40, 60, 255]
+                };
+                let at = (py * 32 + px) * 4;
+                rgba[at..at + 4].copy_from_slice(&c);
+            }
+        }
+        let id = s2.add_rgba_scaled(32, 32, 2, rgba, None).unwrap();
+        ids.push(id);
+        s2.items.push(flat_item(id, (k as i32) * 14, 10));
+    }
+    let mut r2 = MapRenderer::with_side_and_budget(
+        &device,
+        &queue,
+        &s2,
+        glasnost_render::map_gpu::COLOR_FORMAT,
+        64,
+        40 * 1024,
+        Arc::new(AtomicU64::new(0)),
+        2,
+    )
+    .expect("8 x 32x32 fit in 64x64x2");
+    assert_eq!(r2.atlas_use().rgba_layers, 2);
+    let before_committed_px = r2.atlas_use().rgba_committed_px;
+    assert_eq!(before_committed_px, 64 * 64 * 2);
+
+    // One batch: grow `ids[0]` to 64×64 (2×) and `ids[1]` to 64×32 (2×) —
+    // impossible to fit at 2× in 64×64×2 even after pre-pass eviction — while
+    // simultaneously releasing `ids[6]` to 0×0 and shrinking `ids[7]` to 12×12 (1×).
+    let mut rgba_64x64 = vec![0u8; 64 * 64 * 4];
+    for py in 0..64usize {
+        for px in 0..64usize {
+            let c = if px % 2 == 1 && py % 2 == 1 {
+                [248, 80, 120, 255]
+            } else {
+                [10, 10, 10, 255]
+            };
+            let at = (py * 64 + px) * 4;
+            rgba_64x64[at..at + 4].copy_from_slice(&c);
+        }
+    }
+    let mut rgba_64x32 = vec![0u8; 64 * 32 * 4];
+    for py in 0..32usize {
+        for px in 0..64usize {
+            let c = if px % 2 == 1 && py % 2 == 1 {
+                [80, 220, 248, 255]
+            } else {
+                [25, 25, 25, 255]
+            };
+            let at = (py * 64 + px) * 4;
+            rgba_64x32[at..at + 4].copy_from_slice(&c);
+        }
+    }
+    s2.put_rgba_scaled(Some(ids[0]), 64, 64, 2, rgba_64x64, None)
+        .unwrap();
+    s2.put_rgba_scaled(Some(ids[1]), 64, 32, 2, rgba_64x32, None)
+        .unwrap();
+    s2.put_rgba(Some(ids[6]), 0, 0, vec![], None).unwrap();
+    s2.put_rgba(
+        Some(ids[7]),
+        12,
+        12,
+        [60, 240, 60, 255].repeat(12 * 12),
+        None,
+    )
+    .unwrap();
+    r2.sync_for_scale(&device, &queue, &s2, 2)
+        .expect("simultaneous resize + release during repack_rgba_in_place");
+    assert_eq!(r2.atlas_use().rgba_layers, 2);
+    assert_eq!(r2.atlas_use().rgba_side, 64);
+    // At 1×, `ids[0]` (32×32), `ids[1]` (32×16), `ids[2..=5]` (4 × 16×16), and
+    // `ids[7]` (12×12) pack into shelves of heights 32 + 16 + 16 + 12 = 76
+    // (`76 * 64 = 4864` px), strictly below the initial 8192 px capacity.
+    assert_eq!(
+        r2.atlas_use().rgba_committed_px,
+        (32 + 16 + 16 + 12) * 64,
+        "repack_rgba_in_place must reduce 2x residents to 1x in place (committed_px = {}, before = {before_committed_px})",
+        r2.atlas_use().rgba_committed_px
+    );
+    assert!(r2.atlas_use().rgba_committed_px < before_committed_px);
+    // Already reduced to 1x residents, so exact CPU parity holds immediately
+    // and after switching render_scale to 1.
+    assert_eq!(differing_from_cpu(&device, &queue, &mut r2, &s2), 0);
+    r2.sync_for_scale(&device, &queue, &s2, 1).unwrap();
+    assert_eq!(differing_from_cpu(&device, &queue, &mut r2, &s2), 0);
+}
+
+/// Rewriting a canonical 1× RGBA sprite to a reduced 4× -> 1× sprite
+/// (`reduced: false -> true` at identical `(rw, rh, scale)`) and back to
+/// canonical 1× (`reduced: true -> false`) must use the right stride /
+/// downsampling path and match CPU parity.
+#[test]
+fn rgba_canonical_1x_to_reduced_4x_and_back_preserves_parity() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = rows_only();
+    let id = s
+        .add_rgba(16, 16, [0, 0, 248, 255].repeat(16 * 16), None)
+        .unwrap();
+    s.items.push(flat_item(id, 8, 8));
+
+    // `side = 32` means a 4× (64×64) rewrite of this 16×16 logical sprite
+    // cannot fit canonically and reduces to `(16, 16, scale = 1, reduced = true)`.
+    let mut r = MapRenderer::with_side_and_budget(
+        &device,
+        &queue,
+        &s,
+        glasnost_render::map_gpu::COLOR_FORMAT,
+        32,
+        1024 * 1024,
+        Arc::new(AtomicU64::new(0)),
+        1,
+    )
+    .expect("initial 1x sprite uploads");
+    assert_eq!(differing_from_cpu(&device, &queue, &mut r, &s), 0);
+
+    // Rewrite canonical 1× (16×16) -> 4× (64×64) reduced to 1× (16×16).
+    // `center_texel(0, 1, 4) == 2`, so paint (2, 2) of each 4×4 block GREEN
+    // and every other texel RED; wrong-stride raw upload would show RED.
+    let mut rgba_4x = vec![0u8; 64 * 64 * 4];
+    for py in 0..64usize {
+        for px in 0..64usize {
+            let c = if px % 4 == 2 && py % 4 == 2 {
+                [0, 252, 0, 255]
+            } else {
+                [248, 0, 0, 255]
+            };
+            let at = (py * 64 + px) * 4;
+            rgba_4x[at..at + 4].copy_from_slice(&c);
+        }
+    }
+    s.put_rgba_scaled(Some(id), 64, 64, 4, rgba_4x, None)
+        .unwrap();
+    r.sync_for_scale(&device, &queue, &s, 1)
+        .expect("1x -> reduced 4x->1x sync");
+    assert_eq!(
+        differing_from_cpu(&device, &queue, &mut r, &s),
+        0,
+        "reduced: false -> true must downsample cleanly"
+    );
+
+    // Rewrite back to canonical 1× (16×16): `reduced: true -> false` at same
+    // `(rw, rh, scale) = (16, 16, 1)` hitting the fast path.
+    s.put_rgba(Some(id), 16, 16, [248, 252, 0, 255].repeat(16 * 16), None)
+        .unwrap();
+    r.sync_for_scale(&device, &queue, &s, 1)
+        .expect("reduced 4x->1x -> canonical 1x sync");
+    assert_eq!(
+        differing_from_cpu(&device, &queue, &mut r, &s),
+        0,
+        "reduced: true -> false must update reduced flag cleanly"
+    );
+}
+
+/// Promoting the dummy RGBA atlas with a canonical 4× sprite under a tight
+/// budget must step down `4× -> 1×` at `render_scale == 1` and `4× -> 2×`
+/// (and `4× -> 2× -> 1×` under an even tighter budget) at `render_scale == 2`,
+/// succeeding with exact CPU parity.
+#[test]
+fn promote_rgba_dummy_steps_down_4x_at_render_scale_1_and_2() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    let Some((device, queue)) = device() else {
+        return;
+    };
+
+    // Logical 16×16 sprite stored at canonical 4× (64×64 physical):
+    // - 1× center texel `(2, 2)` of each 4×4 block is MAGENTA
+    // - 2× center texels `(1, 1), (3, 1), (1, 3), (3, 3)` are R, G, B, Y
+    // - all other texels are dark gray.
+    let q0 = [255u8, 0, 0, 255];
+    let q1 = [0u8, 255, 0, 255];
+    let q2 = [0u8, 0, 255, 255];
+    let q3 = [255u8, 255, 0, 255];
+    let c1x = [206u8, 81, 247, 255];
+    let mut rgba_4x = vec![0u8; 64 * 64 * 4];
+    for py in 0..64usize {
+        for px in 0..64usize {
+            let c = match (px % 4, py % 4) {
+                (2, 2) => c1x,
+                (1, 1) => q0,
+                (3, 1) => q1,
+                (1, 3) => q2,
+                (3, 3) => q3,
+                _ => [40, 40, 40, 255],
+            };
+            let at = (py * 64 + px) * 4;
+            rgba_4x[at..at + 4].copy_from_slice(&c);
+        }
+    }
+
+    // Case 1: `render_scale == 1` with 4 KiB budget (`64×64×2` = 32 KiB fails,
+    // `16×16×2` = 2 KiB fits) -> must step `4× -> 1×` instead of failing.
+    let mut s1 = rows_only();
+    let mut r1 = MapRenderer::with_side_and_budget(
+        &device,
+        &queue,
+        &s1,
+        glasnost_render::map_gpu::COLOR_FORMAT,
+        64,
+        4 * 1024,
+        Arc::new(AtomicU64::new(0)),
+        1,
+    )
+    .expect("dummy RGBA atlas at render_scale=1");
+    assert_eq!(r1.atlas_use().rgba_layers, 0);
+    let id1 = s1
+        .add_rgba_scaled(64, 64, 4, rgba_4x.clone(), None)
+        .unwrap();
+    s1.items.push(flat_item(id1, 8, 8));
+    r1.sync_for_scale(&device, &queue, &s1, 1)
+        .expect("promote_rgba_dummy steps 4x down to 1x at render_scale=1");
+    assert_eq!(r1.atlas_use().rgba_side, 16);
+    assert_eq!(r1.atlas_use().rgba_layers, 2);
+    assert_eq!(r1.atlas_use().rgba_committed_px, 16 * 16);
+    assert_eq!(
+        differing_from_cpu(&device, &queue, &mut r1, &s1),
+        0,
+        "4x -> 1x promoted dummy must match CPU parity"
+    );
+
+    // Case 2: `render_scale == 2` with 12 KiB budget (`64×64×2` = 32 KiB fails,
+    // `32×32×2` = 8 KiB fits) -> must step `4× -> 2×` (NOT jump to 1×).
+    let mut s2 = rows_only();
+    let mut r2 = MapRenderer::with_side_and_budget(
+        &device,
+        &queue,
+        &s2,
+        glasnost_render::map_gpu::COLOR_FORMAT,
+        64,
+        12 * 1024,
+        Arc::new(AtomicU64::new(0)),
+        2,
+    )
+    .expect("dummy RGBA atlas at render_scale=2");
+    assert_eq!(r2.atlas_use().rgba_layers, 0);
+    let id2 = s2
+        .add_rgba_scaled(64, 64, 4, rgba_4x.clone(), None)
+        .unwrap();
+    s2.items.push(flat_item(id2, 8, 8));
+    r2.sync_for_scale(&device, &queue, &s2, 2)
+        .expect("promote_rgba_dummy steps 4x down to 2x at render_scale=2");
+    assert_eq!(r2.atlas_use().rgba_side, 32);
+    assert_eq!(r2.atlas_use().rgba_layers, 2);
+    assert_eq!(r2.atlas_use().rgba_committed_px, 32 * 32);
+
+    // Verify 2× render shows all four distinct 2× subpixels sampled from 4×.
+    let view2 = View {
+        origin: (0, 0),
+        size: (32, 32),
+        reference: DEPTH_REFERENCE,
+    };
+    let phys2 = (64u32, 64u32);
+    let (color2, depth2) = targets(&device, phys2, glasnost_render::map_gpu::COLOR_FORMAT);
+    let cv2 = color2.create_view(&Default::default());
+    let dv2 = depth2.create_view(&Default::default());
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    r2.render_lit_scaled_into(
+        &device,
+        &queue,
+        &mut enc2,
+        (&color2, &cv2),
+        &dv2,
+        &s2,
+        &view2,
+        &Filter::default(),
+        &ComposeQuirks::default(),
+        None,
+        2,
+    );
+    queue.submit([enc2.finish()]);
+    let gpu2 = read_texture(&device, &queue, &color2, phys2.0, phys2.1);
+    let px_at = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * phys2.0 as usize + x) * 4;
+        [gpu2[i], gpu2[i + 1], gpu2[i + 2], gpu2[i + 3]]
+    };
+    assert_eq!(px_at(16, 16), q0);
+    assert_eq!(px_at(17, 16), q1);
+    assert_eq!(px_at(16, 17), q2);
+    assert_eq!(px_at(17, 17), q3);
+
+    // Dropping render_scale to 1 re-samples directly from canonical 4× -> 1×
+    // and matches CPU parity exactly.
+    r2.sync_for_scale(&device, &queue, &s2, 1).unwrap();
+    assert_eq!(
+        differing_from_cpu(&device, &queue, &mut r2, &s2),
+        0,
+        "4x -> 2x promoted dummy stepped down to 1x must match CPU parity"
+    );
+
+    // Case 3: `render_scale == 2` with 4 KiB budget (`64×64×2` = 32 KiB and
+    // `32×32×2` = 8 KiB both fail, `16×16×2` = 2 KiB fits) -> must step
+    // `4× -> 2× -> 1×` cleanly with exact CPU parity.
+    let mut s3 = rows_only();
+    let mut r3 = MapRenderer::with_side_and_budget(
+        &device,
+        &queue,
+        &s3,
+        glasnost_render::map_gpu::COLOR_FORMAT,
+        64,
+        4 * 1024,
+        Arc::new(AtomicU64::new(0)),
+        2,
+    )
+    .expect("dummy RGBA atlas at render_scale=2 tight budget");
+    assert_eq!(r3.atlas_use().rgba_layers, 0);
+    let id3 = s3.add_rgba_scaled(64, 64, 4, rgba_4x, None).unwrap();
+    s3.items.push(flat_item(id3, 8, 8));
+    r3.sync_for_scale(&device, &queue, &s3, 2)
+        .expect("promote_rgba_dummy steps 4x -> 2x -> 1x at render_scale=2");
+    assert_eq!(r3.atlas_use().rgba_side, 16);
+    assert_eq!(r3.atlas_use().rgba_layers, 2);
+    assert_eq!(r3.atlas_use().rgba_committed_px, 16 * 16);
+    assert_eq!(
+        differing_from_cpu(&device, &queue, &mut r3, &s3),
+        0,
+        "4x -> 2x -> 1x promoted dummy must match CPU parity"
+    );
+}

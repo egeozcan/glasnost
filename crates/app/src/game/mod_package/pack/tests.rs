@@ -45,10 +45,14 @@ impl Folder {
     }
 
     fn art(&self, entries: Value) {
+        self.art_v(1, entries);
+    }
+
+    fn art_v(&self, version: u32, entries: Value) {
         self.manifest(json!({"art":"glasnost-art/pack.json"}));
         self.put(
             "glasnost-art/pack.json",
-            json!({"version":1,"entries":entries}).to_string(),
+            json!({"version":version,"entries":entries}).to_string(),
         );
     }
 
@@ -333,5 +337,183 @@ fn case_collisions_on_case_sensitive_sources_never_pick_a_winner() {
     dir.put("bot.lua", "return");
     if File::create_new(dir.source().join("BOT.LUA")).is_ok() {
         dir.rejects("Ambiguous");
+    }
+}
+
+fn crc32_ieee(type_and_data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in type_and_data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Insert a valid ancillary PNG chunk (`glAs`) before `IEND` so the file
+/// exceeds `min_len` bytes while staying fast to construct and decode.
+fn padded_png(w: u32, h: u32, rgba: [u8; 4], min_len: usize) -> Vec<u8> {
+    let mut bytes = png(w, h, rgba);
+    const IEND: &[u8] = b"\x00\x00\x00\x00IEND\xae\x42\x60\x82";
+    assert!(bytes.ends_with(IEND));
+    let body_len = min_len.saturating_sub(bytes.len() + 12);
+    bytes.truncate(bytes.len() - IEND.len());
+    let mut chunk = Vec::with_capacity(4 + body_len);
+    chunk.extend_from_slice(b"glAs");
+    chunk.resize(4 + body_len, b'a');
+    let crc = crc32_ieee(&chunk);
+    bytes.extend_from_slice(&(body_len as u32).to_be_bytes());
+    bytes.extend_from_slice(&chunk);
+    bytes.extend_from_slice(&crc.to_be_bytes());
+    bytes.extend_from_slice(IEND);
+    assert!(bytes.len() >= min_len);
+    bytes
+}
+
+#[test]
+fn version_2_art_pack_supports_hd_entries_and_over_4m_pixel_sheets() {
+    let dir = Folder::new();
+    let (doc, data) = triangle(4);
+    let model = glb(doc, data);
+    // 2560x2048 = 5,242,880 px (> v1 4 Mi-px cap); cell 1280x1024 at scale 4 -> logical 320x256.
+    let big_sheet = png(2560, 2048, [100, 150, 200, 255]);
+    dir.put("glasnost-art/hd2.png", png(4, 2, [255; 4]));
+    dir.put("glasnost-art/hd4.png", &big_sheet);
+    dir.put("glasnost-art/icon2.png", png(4, 4, [255; 4]));
+    dir.put("glasnost-art/icon4.png", png(8, 8, [255; 4]));
+    dir.put("glasnost-art/hull2.glb", &model);
+    dir.put("glasnost-art/hull4.glb", &model);
+
+    dir.art_v(
+        2,
+        json!([
+            {"sprite":"tank.shp","file":"hd2.png","columns":2,"rows":1,"scale":2},
+            {"sprite":"plane.shp","file":"hd4.png","columns":2,"rows":2,"scale":4},
+            {"icon":"Tank","file":"icon2.png","scale":2},
+            {"icon":"Plane","file":"icon4.png","scale":4},
+            {"model":"Tank","file":"hull2.glb","scale":2},
+            {"model":"Plane","file":"hull4.glb","scale":4}
+        ]),
+    );
+    assert_eq!(dir.build("hd-v2.zip").as_array().unwrap().len(), 8);
+
+    // Version 1 rejects `scale` on sprite, model, and icon entries.
+    for entry in [
+        json!({"sprite":"tank.shp","file":"hd2.png","columns":2,"rows":1,"scale":2}),
+        json!({"model":"Tank","file":"hull2.glb","scale":2}),
+        json!({"icon":"Tank","file":"icon2.png","scale":2}),
+    ] {
+        dir.art_v(1, json!([entry]));
+        dir.rejects("scale requires pack version 2");
+    }
+
+    // Version 1 rejects sheets above the 4 Mi-pixel limit (5x4 cells of 512x512).
+    dir.art_v(
+        1,
+        json!([{"sprite":"plane.shp","file":"hd4.png","columns":5,"rows":4}]),
+    );
+    dir.rejects("pixel limit");
+}
+
+#[test]
+fn version_2_art_pack_rejects_bad_cells_and_null_scale() {
+    let dir = Folder::new();
+    let (doc, data) = triangle(4);
+    dir.put("glasnost-art/hull.glb", glb(doc, data));
+    dir.put("glasnost-art/icon.png", png(2, 2, [255; 4]));
+
+    // 6x4 with columns: 2 -> 3x4 cell, not divisible by scale 2.
+    dir.put("glasnost-art/sheet.png", png(6, 4, [255; 4]));
+    dir.art_v(
+        2,
+        json!([{"sprite":"tank.shp","file":"sheet.png","columns":2,"rows":1,"scale":2}]),
+    );
+    dir.rejects("divisible by scale");
+
+    // 1026x2 with columns: 1, scale: 2 -> 513x1 logical cell (> 512 px cap).
+    dir.put("glasnost-art/wide.png", png(1026, 2, [255; 4]));
+    dir.art_v(
+        2,
+        json!([{"sprite":"tank.shp","file":"wide.png","columns":1,"rows":1,"scale":2}]),
+    );
+    dir.rejects("512 pixels");
+
+    // Explicit `"scale": null` is rejected in both version 1 and version 2.
+    for version in [1, 2] {
+        for entry in [
+            json!({"sprite":"tank.shp","file":"sheet.png","columns":2,"rows":1,"scale":null}),
+            json!({"model":"Tank","file":"hull.glb","scale":null}),
+            json!({"icon":"Tank","file":"icon.png","scale":null}),
+        ] {
+            dir.art_v(version, json!([entry]));
+            dir.rejects("invalid art entry");
+        }
+    }
+}
+
+#[test]
+fn hd_vehicle_destroyed_packing_and_byte_limits() {
+    let dir = Folder::new();
+
+    // Scale 2 packs cleanly.
+    dir.put("fx2.png", png(4, 2, [255, 128, 0, 255]));
+    dir.manifest(json!({
+        "vehicle_destroyed": {"file":"fx2.png","columns":2,"rows":1,"scale":2}
+    }));
+    assert_eq!(dir.build("fx2.zip"), json!(["mod.json", "fx2.png"]));
+
+    // Scale 4 packs cleanly.
+    dir.put("fx4.png", png(8, 4, [255, 128, 0, 255]));
+    dir.manifest(json!({
+        "vehicle_destroyed": {"file":"fx4.png","columns":2,"rows":1,"scale":4}
+    }));
+    assert_eq!(dir.build("fx4.zip"), json!(["mod.json", "fx4.png"]));
+
+    // A valid PNG just over 4 MiB is rejected at scale 1, accepted at scale 2.
+    let over_4m = padded_png(
+        4,
+        2,
+        [255, 64, 32, 255],
+        crate::art::EffectGrid::MAX_BYTES + 1024,
+    );
+    assert!(over_4m.len() > crate::art::EffectGrid::MAX_BYTES);
+    assert!(over_4m.len() < crate::art::EffectGrid::HD_MAX_BYTES);
+    dir.put("big_fx.png", &over_4m);
+
+    dir.manifest(json!({
+        "vehicle_destroyed": {"file":"big_fx.png","columns":2,"rows":1,"scale":1}
+    }));
+    dir.rejects(&format!("{} bytes", crate::art::EffectGrid::MAX_BYTES));
+
+    dir.manifest(json!({
+        "vehicle_destroyed": {"file":"big_fx.png","columns":2,"rows":1,"scale":2}
+    }));
+    assert_eq!(dir.build("big_fx2.zip"), json!(["mod.json", "big_fx.png"]));
+    let data = fs::read(dir.0.path().join("big_fx2.zip")).unwrap();
+    let pkg = ModPackage::parse(&data).unwrap();
+    let sheet = pkg.vehicle_destroyed.as_ref().unwrap();
+    assert_eq!(sheet.scale, 2);
+    assert_eq!(sheet.physical_size, (2, 2));
+    assert_eq!(sheet.logical_size, (1, 1));
+}
+
+#[test]
+fn hd_vehicle_destroyed_rejects_bad_cells_and_scales() {
+    let dir = Folder::new();
+    dir.put("fx.png", png(6, 2, [255; 4]));
+
+    // 6x2 with columns: 2 -> 3x2 cell, not divisible by scale 2.
+    dir.manifest(json!({
+        "vehicle_destroyed": {"file":"fx.png","columns":2,"rows":1,"scale":2}
+    }));
+    dir.rejects("divisible by scale");
+
+    for bad_scale in [0, 5] {
+        dir.manifest(json!({
+            "vehicle_destroyed": {"file":"fx.png","columns":2,"rows":1,"scale":bad_scale}
+        }));
+        dir.rejects("scale must be between 1 and 4");
     }
 }

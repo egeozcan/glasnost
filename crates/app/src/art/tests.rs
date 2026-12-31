@@ -134,9 +134,9 @@ fn sheet_and_triangle_limits_preserve_previous_entries() {
     let mut remaining = 5;
     let small = Arc::new(RgbaImage::new(1, 1));
     let large = Arc::new(RgbaImage::new(2, 2));
-    let first = Sheet::new(0, large.clone(), 1, grid(), &mut remaining).unwrap();
-    assert!(Sheet::new(1, large, 1, grid(), &mut remaining).is_err());
-    assert!(Sheet::new(2, small, 1, grid(), &mut remaining).is_ok());
+    let first = Sheet::new(0, large.clone(), 1, grid(), 1, &mut remaining).unwrap();
+    assert!(Sheet::new(1, large, 1, grid(), 1, &mut remaining).is_err());
+    assert!(Sheet::new(2, small, 1, grid(), 1, &mut remaining).is_ok());
     assert_eq!(first.cell(0), Some(0));
     assert_eq!(remaining, 0);
 
@@ -192,6 +192,7 @@ fn model(mesh: Arc<mesh::Mesh>) -> Model {
         yaw: 0.0,
         shadow: true,
         ground_anchor: false,
+        max_scale: 1,
     }
 }
 
@@ -535,4 +536,110 @@ fn same_geometry_has_the_right_size_and_orientation_for_every_entry() {
     }
     // 32 body + colour + shadow sets, plus one of each for two other entries.
     assert_eq!(scene.images.len(), 34 * 3);
+}
+
+#[test]
+fn v2_manifest_scale_admission_per_cell_divisibility_and_v1_rejection() {
+    // v1 rejects scale on sprite/model/icon; v2 accepts scale 1..=4.
+    let v1_manifest = manifest(br#"{"version":1,"entries":[]}"#).unwrap();
+    assert_eq!(v1_manifest.version, 1);
+    let v2_manifest = manifest(br#"{"version":2,"entries":[]}"#).unwrap();
+    assert_eq!(v2_manifest.version, 2);
+    assert!(manifest(br#"{"version":3,"entries":[]}"#).is_err());
+
+    let grid_s2 = || -> sheet::Grid {
+        serde_json::from_value(json!({"sprite":"a.shp","file":"a.png","scale":2})).unwrap()
+    };
+    let img4 = Arc::new(RgbaImage::new(4, 4));
+    let mut rem = 100_000;
+    // v1 must reject scale > 1.
+    assert!(Sheet::new(0, img4.clone(), 1, grid_s2(), 1, &mut rem).is_err());
+    // v2 accepts scale 2 with divisible cell size.
+    let hd = Sheet::new(0, img4.clone(), 1, grid_s2(), 2, &mut rem).unwrap();
+    assert_eq!(hd.scale, 2);
+    assert_eq!(hd.physical_size, (4, 4));
+    assert_eq!(hd.logical_size, (2, 2));
+
+    // Per-cell divisibility invariant: 6x2 image with 2 columns has 3x2 physical cells,
+    // which is NOT divisible by scale 2, so it must be rejected before Frames::get.
+    let bad_cell_grid: sheet::Grid = serde_json::from_value(
+        json!({"sprite":"b.shp","file":"b.png","columns":2,"rows":1,"scale":2}),
+    )
+    .unwrap();
+    let img6x2 = Arc::new(RgbaImage::new(6, 2));
+    assert!(Sheet::new(1, img6x2, 2, bad_cell_grid, 2, &mut rem).is_err());
+
+    // Logical 512px cap: 1024x1024 single-cell sheet at scale 2 (logical 512x512) succeeds on v2,
+    // while 1026x1026 at scale 2 (logical 513x513) is rejected.
+    let mut big_rem = 32 * 1024 * 1024;
+    let ok_grid = || -> sheet::Grid {
+        serde_json::from_value(json!({"sprite":"c.shp","file":"c.png","scale":2})).unwrap()
+    };
+    let ok_sheet = Sheet::new(
+        2,
+        Arc::new(RgbaImage::new(1024, 1024)),
+        1,
+        ok_grid(),
+        2,
+        &mut big_rem,
+    )
+    .unwrap();
+    assert_eq!(ok_sheet.logical_size, (512, 512));
+    assert_eq!(ok_sheet.physical_size, (1024, 1024));
+    assert!(
+        Sheet::new(
+            3,
+            Arc::new(RgbaImage::new(1026, 1026)),
+            1,
+            ok_grid(),
+            2,
+            &mut big_rem,
+        )
+        .is_err()
+    );
+
+    // Standalone EffectGrid shares the exact per-cell divisibility rule and scale byte caps.
+    let bad_effect: EffectGrid =
+        serde_json::from_value(json!({"file":"fx.png","columns":2,"rows":1,"scale":2})).unwrap();
+    assert_eq!(bad_effect.max_bytes(), Ok(EffectGrid::HD_MAX_BYTES));
+    assert!(bad_effect.decode(&png(6, 2, [255, 0, 0, 255])).is_err());
+    let ok_effect: EffectGrid =
+        serde_json::from_value(json!({"file":"fx.png","columns":2,"rows":1,"scale":2})).unwrap();
+    let fx = ok_effect.decode(&png(8, 4, [255, 0, 0, 255])).unwrap();
+    assert_eq!(fx.scale, 2);
+    assert_eq!(fx.physical_size, (4, 4));
+    assert_eq!(fx.logical_size, (2, 2));
+    let effect_1x: EffectGrid =
+        serde_json::from_value(json!({"file":"fx.png","columns":1,"rows":1})).unwrap();
+    assert_eq!(effect_1x.max_bytes(), Ok(EffectGrid::MAX_BYTES));
+    let effect_bad_scale: EffectGrid =
+        serde_json::from_value(json!({"file":"fx.png","columns":1,"rows":1,"scale":5})).unwrap();
+    assert!(effect_bad_scale.max_bytes().is_err());
+}
+
+#[test]
+fn explicit_null_scale_is_rejected_in_v1_and_v2() {
+    for version in [1u32, 2] {
+        for entry in [
+            json!({"model":"TANK","file":"tank.glb","scale":null}),
+            json!({"icon":"TANK","file":"tank.png","scale":null}),
+            json!({"sprite":"TANK.SHP","file":"tank.png","scale":null}),
+        ] {
+            let bytes = json!({"version":version,"entries":[entry]}).to_string();
+            assert!(
+                package_entries(bytes.as_bytes()).is_err(),
+                "version {version} must reject null scale: {entry}"
+            );
+            assert!(
+                serde_json::from_value::<Entry>(entry.clone()).is_err(),
+                "Entry must reject null scale: {entry}"
+            );
+        }
+    }
+    assert!(
+        serde_json::from_value::<sheet::Grid>(
+            json!({"sprite":"TANK.SHP","file":"tank.png","scale":null})
+        )
+        .is_err()
+    );
 }

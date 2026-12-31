@@ -10,6 +10,11 @@ use glasnost_net::lobby::content::{MAX_MODS, ModInfo};
 
 use super::{Contents, Design, LocalMap, ModPackage, PackageArt, RuleFiles, Work, archive, layout};
 
+/// Aggregate retained pixel cap across all HD (`scale > 1`) mod effect sheets
+/// in a [`ModLibrary`] (64 MiB decoded RGBA across up to `MAX_MODS` packages).
+/// Legacy 1x (`scale == 1`) effect sheets are not charged against this cap.
+pub(super) const MAX_HD_EFFECT_PIXELS: u64 = 16 * 1024 * 1024;
+
 #[derive(Default)]
 pub(super) struct Budget {
     pub(super) zip: archive::Usage,
@@ -19,11 +24,21 @@ pub(super) struct Budget {
     pub(super) layouts: layout::Budget,
     pub(super) maps: usize,
     pub(super) designs: usize,
+    pub(super) hd_effect_pixels: u64,
 }
 
 impl Budget {
     fn include(&mut self, package: &ModPackage) -> Result<(), String> {
         self.zip.add(package.usage)?;
+        if let Some(sheet) = package.vehicle_destroyed.as_ref().filter(|s| s.scale > 1) {
+            let total = self.hd_effect_pixels.saturating_add(sheet.image_pixels());
+            if total > MAX_HD_EFFECT_PIXELS {
+                return Err(
+                    "vehicle_destroyed: combined HD effect sheets exceed 16M pixel budget".into(),
+                );
+            }
+            self.hd_effect_pixels = total;
+        }
         self.rules.append(&package.rules)
     }
 

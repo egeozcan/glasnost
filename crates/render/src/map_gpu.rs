@@ -17,12 +17,14 @@
 //! claim 26, F7: an engine that keeps 8-bit channels packs to the same
 //! hi-colour pixel; the display path here keeps the expanded channels).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use crate::compose::{ComposeQuirks, DepthTest, Paint, Profile, expand565};
+use crate::compose::{ComposeQuirks, DepthTest, Paint, Profile, center_texel, expand565};
 use crate::scene::{Filter, ItemDepth, Scene, View};
 use crate::spots::{Spot, SpotGroup, SpotKind};
 
@@ -50,6 +52,11 @@ struct ViewUniform {
     /// the shader leaves a wave pixel within it undrawn (design: render
     /// (#117)).
     wave_margin: i32,
+    /// Physical pixels per logical view pixel (`1..=4`).
+    render_scale: i32,
+    _pad: i32,
+    /// Physical target dimensions (`size * render_scale`).
+    target_size: [i32; 2],
 }
 
 /// A spot's instance in the spot buffer (design: render (#117)): 24 bytes
@@ -312,6 +319,197 @@ fn grown_layers(layers: u32, max: u32) -> u32 {
     layers.saturating_add((layers / 2).max(2)).min(max)
 }
 
+/// Normalizes a device's array-layer cap on GL/WebGL2: `wgpu-hal` infers a
+/// cube texture for square textures whose layer count is a multiple of 6, so
+/// avoid any multiple of 6 as the ceiling.
+fn safe_max_layers(max_layers: u32, gl: bool) -> u32 {
+    let m = max_layers.max(1);
+    if gl && m >= 6 && m.is_multiple_of(6) {
+        m - 1
+    } else {
+        m
+    }
+}
+
+/// Clamps a requested layer count to `[2, max_layers]` and avoids multiples of
+/// 6 on GL/WebGL2 (square textures with `layers % 6 == 0` trigger cube-texture
+/// inference in `wgpu-hal`'s GLES backend).
+fn safe_layers(wanted: u32, max_layers: u32, gl: bool) -> u32 {
+    let mut l = wanted.min(max_layers).max(2);
+    if gl && l.is_multiple_of(6) {
+        if l < max_layers {
+            l += 1;
+        } else {
+            l = l.saturating_sub(1).max(2);
+        }
+    }
+    l
+}
+
+/// [`grown_layers`] adjusted to never return a multiple of 6 on GL/WebGL2.
+fn grown_layers_for(layers: u32, max_layers: u32, gl: bool) -> u32 {
+    let g = grown_layers(layers, max_layers);
+    if !gl || !g.is_multiple_of(6) {
+        return g;
+    }
+    if g < max_layers {
+        g + 1
+    } else if g - 1 > layers {
+        g - 1
+    } else {
+        layers
+    }
+}
+
+/// Default GPU byte budget for the `Rgba8Uint` direct-colour map atlas.
+#[cfg(not(target_arch = "wasm32"))]
+pub const DEFAULT_RGBA_ATLAS_BUDGET: u64 = 256 * 1024 * 1024;
+
+/// Default GPU byte budget for the `Rgba8Uint` direct-colour map atlas on web.
+#[cfg(target_arch = "wasm32")]
+pub const DEFAULT_RGBA_ATLAS_BUDGET: u64 = 96 * 1024 * 1024;
+
+const WEBGL_RGBA_ATLAS_BUDGET: u64 = 96 * 1024 * 1024;
+
+/// Bytes consumed by a square `Rgba8Uint` 2D array texture.
+fn rgba_atlas_bytes(side: u32, layers: u32) -> u64 {
+    u64::from(side) * u64::from(side) * u64::from(layers) * 4
+}
+
+/// Whether `index` in `scene.images` is the colour companion plane (`id + 1`)
+/// of a direct-colour RGBA primary `id`.
+fn is_colour_companion(scene: &Scene, index: usize) -> bool {
+    index > 0 && scene.is_rgba((index - 1) as u32)
+}
+
+/// Direct single-step center-sampled downsampling of a canonical RGBA pair
+/// `(coverage, colour)` from `canonical_scale` to `target_scale` (`1..=canonical_scale`).
+/// Produces identical sampling coordinates for both planes.
+fn downsample_rgba_pair(scene: &Scene, id: u32, target_scale: u8) -> (u32, u32, Vec<u8>, Vec<u8>) {
+    let cov = &scene.images[id as usize];
+    let col = &scene.images[id as usize + 1];
+    let cw = cov.width();
+    let ch = cov.height();
+    let (lw, lh) = scene.logical_size(id);
+    let ts = u32::from(target_scale.max(1));
+    let (rw, rh) = (lw * ts, lh * ts);
+    if (rw, rh) == (cw, ch) {
+        return (cw, ch, cov.pixels().to_vec(), col.pixels().to_vec());
+    }
+    let src_cov = cov.pixels();
+    let src_col = col.pixels();
+    let mut out_cov = Vec::with_capacity((rw * rh) as usize);
+    let mut out_col = Vec::with_capacity((rw * rh * 4) as usize);
+    for ry in 0..rh {
+        let sy = center_texel(ry, rh, ch);
+        let row_off = (sy * cw) as usize;
+        for rx in 0..rw {
+            let sx = center_texel(rx, rw, cw);
+            let idx = row_off + sx as usize;
+            out_cov.push(src_cov[idx]);
+            let c4 = idx * 4;
+            out_col.extend_from_slice(&src_col[c4..c4 + 4]);
+        }
+    }
+    (rw, rh, out_cov, out_col)
+}
+
+/// Desired resident `(width, height, scale, reduced)` for RGBA primary `id`
+/// given maximum atlas side `max_side` and an upper scale cap `cap_scale`
+/// (which is `4` for canonical attempts, or `<= render_scale` when reducing).
+fn desired_rgba_resident(
+    scene: &Scene,
+    id: u32,
+    max_side: u32,
+    cap_scale: u8,
+) -> Option<(u32, u32, u8, bool)> {
+    let cov = scene.images.get(id as usize)?;
+    let (cw, ch) = (cov.width(), cov.height());
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    let cs = scene.image_scale(id);
+    if cw <= max_side && ch <= max_side && cs <= cap_scale {
+        return Some((cw, ch, cs, false));
+    }
+    let (lw, lh) = scene.logical_size(id);
+    if lw == 0 || lh == 0 {
+        return None;
+    }
+    let max_rs = cs.min(cap_scale.max(1));
+    for rs in (1..=max_rs).rev() {
+        let (rw, rh) = (lw * u32::from(rs), lh * u32::from(rs));
+        if rw <= max_side && rh <= max_side {
+            return Some((rw, rh, rs, rs < cs));
+        }
+    }
+    None
+}
+
+/// Resident placement and density of an RGBA primary image's colour plane in
+/// `rgba_atlas`. Its coverage plane lives in `self.slots[id]` at `tex_size`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RgbaResident {
+    slot: Slot,
+    tex_size: (u32, u32),
+    scale: u8,
+    reduced: bool,
+}
+
+/// Candidate square sides for an RGBA atlas, starting at `preferred`
+/// (`max(min_pow2, min(1024, max_side))`), falling back to `min_pow2` if smaller
+/// (for tight budgets), then stepping through every intermediate power of two up
+/// to `max_side` (e.g. `2048` between `1024` and `4096`).
+fn candidate_rgba_sides(max_dim: u32, max_side: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let min_pow2 = max_dim.max(1).next_power_of_two().min(max_side);
+    let preferred = min_pow2.max(1024u32.min(max_side));
+    out.push(preferred);
+    if min_pow2 < preferred {
+        out.push(min_pow2);
+    }
+    let mut s = preferred;
+    while s < max_side {
+        s = s.saturating_mul(2).min(max_side);
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Validates that a resident RGBA entry's dimensions and scale are consistent
+/// with `scene.images[id]` and `scene.images[id + 1]`, so atlas growth and
+/// re-upload paths never panic or read with a mismatched stride.
+fn rgba_resident_valid(scene: &Scene, id: u32, res: RgbaResident) -> bool {
+    let (Some(cov), Some(col)) = (
+        scene.images.get(id as usize),
+        scene.images.get(id as usize + 1),
+    ) else {
+        return false;
+    };
+    let (cw, ch) = (cov.width(), cov.height());
+    let (rw, rh) = res.tex_size;
+    if cw == 0
+        || ch == 0
+        || rw == 0
+        || rh == 0
+        || col.pixels().len() != (cw as usize) * (ch as usize) * 4
+    {
+        return false;
+    }
+    if res.reduced {
+        let (lw, lh) = scene.logical_size(id);
+        let s = u32::from(res.scale);
+        res.scale >= 1
+            && res.scale <= scene.image_scale(id)
+            && lw.checked_mul(s) == Some(rw)
+            && lh.checked_mul(s) == Some(rh)
+    } else {
+        (cw, ch) == (rw, rh)
+    }
+}
+
 /// Warns about the images of `placed` (size and slot) that got no slot in
 /// an atlas of `side`: their items are not drawn on the GPU.
 fn warn_absent(placed: impl IntoIterator<Item = ((u32, u32), Slot)>, side: u32) {
@@ -474,15 +672,25 @@ pub struct MapStats {
 /// gauges (#105, #107), read with [`MapRenderer::atlas_use`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AtlasUse {
-    /// The side of an atlas layer.
+    /// The side of an indexed atlas layer.
     pub side: u32,
-    /// Atlas layers.
+    /// Indexed atlas layers.
     pub layers: u32,
-    /// Atlas pixels given to images so far: whole shelves, from the top of
-    /// each layer down to the lowest shelf opened.
+    /// Indexed atlas pixels given to images so far: whole shelves, from the top
+    /// of each layer down to the lowest shelf opened.
     pub committed_px: u64,
     /// Palette rows uploaded.
     pub rows: usize,
+    /// The side of an RGBA atlas layer (`0` while dummy).
+    pub rgba_side: u32,
+    /// RGBA atlas layers (`0` while dummy).
+    pub rgba_layers: u32,
+    /// RGBA atlas pixels committed to shelves.
+    pub rgba_committed_px: u64,
+    /// Total allocated GPU bytes across indexed + RGBA atlases.
+    pub allocated_bytes: u64,
+    /// Peak GPU bytes observed across atlas allocations (including growth overlap).
+    pub peak_bytes: u64,
 }
 
 /// GPU resources for one scene.
@@ -497,19 +705,45 @@ pub struct MapRenderer {
     spot_buffer: wgpu::Buffer,
     spot_capacity: usize,
     slots: Vec<Slot>,
-    /// The size of each image of [`Scene::images`] as it was placed: a
-    /// rewrite at another size moves it (design: render (#105)).
+    /// The resident texel size of each image of [`Scene::images`] as it was
+    /// placed: a rewrite at another size moves it (design: render (#105)).
+    /// Colour companion indices (`id + 1`) stay `(0, 0)` with `Slot::ABSENT`.
     sizes: Vec<(u32, u32)>,
+    /// The logical 1× size of each image of [`Scene::images`] when placed, so
+    /// a same-texel-size logical resize still invalidates [`CellCull`].
+    logical_sizes: Vec<(u32, u32)>,
     /// Atlas slots of [`Scene::signed`].
     signed_slots: Vec<Slot>,
+    /// Resident colour-plane slots and scales of RGBA primaries (`Scene::colours`),
+    /// keyed strictly by primary image ID.
+    rgba_slots: BTreeMap<u32, RgbaResident>,
     rows_per_column: u32,
     atlas: wgpu::Texture,
     atlas_layers: u32,
+    /// Dedicated `Rgba8Uint` 2D array texture for direct-colour planes
+    /// (`1×1×2` dummy while `rgba_dummy == true`).
+    rgba_atlas: wgpu::Texture,
+    rgba_dummy: bool,
+    rgba_side: u32,
+    rgba_max_side: u32,
+    rgba_layers: u32,
+    rgba_shelves: Shelves,
+    rgba_budget: u64,
+    /// Shared in-flight retired RGBA atlas byte counter decremented on
+    /// `queue.on_submitted_work_done`.
+    retired_bytes: Arc<AtomicU64>,
+    peak_atlas_bytes: u64,
+    /// Current target render density (`1..=4`) used when reducing oversized or
+    /// over-budget HD residents.
+    render_scale: u32,
+    /// Whether the adapter uses the GL/WebGL2 backend (needs >= 2 layers and
+    /// `layers % 6 != 0` on square array textures).
+    gl_backend: bool,
     /// Whether atlas growth can copy layers on the GPU (`Vulkan`, `Metal`,
     /// `Dx12`, `BrowserWebGpu`); GL/WebGL2 backends re-upload from the scene
     /// instead.
     gpu_atlas_copy: bool,
-    /// The device's limit on the atlas's layers.
+    /// The device's normalized limit on array atlas layers.
     max_layers: u32,
     shelves: Shelves,
     row_count: usize,
@@ -519,7 +753,7 @@ pub struct MapRenderer {
     /// (design: render (#107)).
     row_rewrites_seen: u64,
     rows: wgpu::Texture,
-    /// The light-alpha texture and its size.
+    /// The light-alpha texture and its logical 1× view size.
     alpha: (wgpu::Texture, (u32, u32)),
     /// Whether the light-alpha texture holds 127 everywhere.
     alpha_default: bool,
@@ -533,8 +767,8 @@ pub struct MapRenderer {
     /// uploads ([`Self::set_alpha_rects`]).
     alpha_scratch: Vec<u8>,
     /// The copy of the target's pixels that a translucent drawing blends
-    /// with (S-0102 claim 32), of the light-alpha texture's size.
-    backdrop: wgpu::Texture,
+    /// with (S-0102 claim 32), sized independently to the physical target size.
+    backdrop: (wgpu::Texture, (u32, u32)),
     /// The counters since the last [`MapRenderer::take_stats`].
     stats: MapStats,
     /// The last frame's instance list, as the instance buffer holds it, and
@@ -579,6 +813,7 @@ struct CellPrefixKey {
     atlas_slot_rev: u64,
     origin: (i32, i32),
     size: (u32, u32),
+    render_scale: u32,
     filter_mask: u16,
     filter_provisional: bool,
     cell_pass_shadows_write_depth: bool,
@@ -943,6 +1178,34 @@ impl MapRenderer {
         Self::with_side(device, queue, scene, target_format, ATLAS_SIDE)
     }
 
+    /// Like [`Self::new`], sharing an in-flight retired-byte counter across
+    /// rebuilds and targeting `render_scale` (`1..=4`).
+    pub fn new_scaled(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        target_format: wgpu::TextureFormat,
+        retired_bytes: Arc<AtomicU64>,
+        render_scale: u32,
+    ) -> Result<Self, UploadError> {
+        let gl = matches!(device.adapter_info().backend, wgpu::Backend::Gl);
+        let budget = if gl {
+            WEBGL_RGBA_ATLAS_BUDGET
+        } else {
+            DEFAULT_RGBA_ATLAS_BUDGET
+        };
+        Self::with_side_and_budget(
+            device,
+            queue,
+            scene,
+            target_format,
+            ATLAS_SIDE,
+            budget,
+            retired_bytes,
+            render_scale,
+        )
+    }
+
     /// [`Self::new`] with atlas layers of at most `side` × `side` (the
     /// device's limit lowers it further): tests fill a small atlas.
     pub fn with_side(
@@ -952,6 +1215,38 @@ impl MapRenderer {
         target_format: wgpu::TextureFormat,
         side: u32,
     ) -> Result<Self, UploadError> {
+        let gl = matches!(device.adapter_info().backend, wgpu::Backend::Gl);
+        let budget = if gl {
+            WEBGL_RGBA_ATLAS_BUDGET
+        } else {
+            DEFAULT_RGBA_ATLAS_BUDGET
+        };
+        Self::with_side_and_budget(
+            device,
+            queue,
+            scene,
+            target_format,
+            side,
+            budget,
+            Arc::new(AtomicU64::new(0)),
+            1,
+        )
+    }
+
+    /// Full constructor allowing the caller to share an in-flight retired-byte
+    /// counter across rebuilds, configure the RGBA atlas byte budget, and set
+    /// the initial target render density (`1..=4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_side_and_budget(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        target_format: wgpu::TextureFormat,
+        side: u32,
+        rgba_budget: u64,
+        retired_bytes: Arc<AtomicU64>,
+        render_scale: u32,
+    ) -> Result<Self, UploadError> {
         // design: render (#531): the pass draws in COLOR_FORMAT, into a target of it or its sRGB form
         if target_format.remove_srgb_suffix() != COLOR_FORMAT {
             return Err(UploadError(format!(
@@ -960,16 +1255,141 @@ impl MapRenderer {
         }
         let limits = device.limits();
         let side = limits.max_texture_dimension_2d.min(side).max(1);
-        // Indexed images, then the signed companion depth images (their bytes
-        // are the two's complement values). An empty image (a released one,
-        // design: render (#104)) takes no place.
-        let sizes: Vec<(u32, u32)> = scene
-            .images
-            .iter()
-            .map(|i| (i.width(), i.height()))
-            .chain(scene.signed.iter().map(|i| (i.width, i.height)))
+        let gl_backend = matches!(device.adapter_info().backend, wgpu::Backend::Gl);
+        let max_layers = safe_max_layers(limits.max_texture_array_layers, gl_backend);
+        let gpu_atlas_copy = matches!(
+            device.adapter_info().backend,
+            wgpu::Backend::Vulkan
+                | wgpu::Backend::Metal
+                | wgpu::Backend::Dx12
+                | wgpu::Backend::BrowserWebGpu
+        );
+        let render_scale = render_scale.clamp(1, 4);
+
+        // Preflight RGBA primaries into the dedicated `Rgba8Uint` atlas:
+        // attempt canonical sizes first, stepping down reduced residents
+        // (capped at `<= render_scale`) if budget or layer limits require it.
+        let rgba_ids: Vec<u32> = scene
+            .colours
+            .keys()
+            .copied()
+            .filter(|&id| {
+                scene
+                    .images
+                    .get(id as usize)
+                    .is_some_and(|i| i.width() > 0 && i.height() > 0)
+            })
             .collect();
-        let max_layers = limits.max_texture_array_layers.max(1);
+
+        let in_flight = retired_bytes.load(Ordering::Relaxed);
+        let (rgba_atlas, rgba_dummy, rgba_side, rgba_layers, rgba_shelves, rgba_slots) = if rgba_ids
+            .is_empty()
+        {
+            (
+                rgba_atlas_texture(device, 1, 2, gpu_atlas_copy),
+                true,
+                1,
+                2,
+                Shelves::new(1, 2),
+                BTreeMap::new(),
+            )
+        } else {
+            let mut chosen = None;
+            let mut caps = vec![4u8];
+            for c in (1..=render_scale as u8).rev() {
+                if !caps.contains(&c) {
+                    caps.push(c);
+                }
+            }
+            'search: for &cap in &caps {
+                let mut planned = Vec::with_capacity(rgba_ids.len());
+                let mut max_dim = 1u32;
+                let mut ok = true;
+                for &id in &rgba_ids {
+                    let Some(res) = desired_rgba_resident(scene, id, side, cap) else {
+                        ok = false;
+                        break;
+                    };
+                    // If reduced, cap at `render_scale` so CPU/GPU parity holds at S=1.
+                    let res = if res.3 && res.2 > render_scale as u8 {
+                        match desired_rgba_resident(scene, id, side, render_scale as u8) {
+                            Some(r) => r,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        res
+                    };
+                    max_dim = max_dim.max(res.0).max(res.1);
+                    planned.push((id, res));
+                }
+                if !ok {
+                    continue;
+                }
+                let candidate_sides = candidate_rgba_sides(max_dim, side);
+                for &cside in &candidate_sides {
+                    let rect_sizes: Vec<(u32, u32)> =
+                        planned.iter().map(|&(_, (w, h, _, _))| (w, h)).collect();
+                    let (rslots, mut rshelves) = pack(&rect_sizes, cside, max_layers);
+                    if rslots.iter().any(|s| !s.present()) {
+                        continue;
+                    }
+                    let used = rshelves.used_layers();
+                    let wanted = used.saturating_add((used / 2).max(SPARE_LAYERS));
+                    let mut layers = safe_layers(wanted, max_layers, gl_backend);
+                    if in_flight.saturating_add(rgba_atlas_bytes(cside, layers)) > rgba_budget {
+                        layers = safe_layers(used.max(2), max_layers, gl_backend);
+                    }
+                    if in_flight.saturating_add(rgba_atlas_bytes(cside, layers)) <= rgba_budget {
+                        rshelves.set_layers(layers);
+                        let mut map = BTreeMap::new();
+                        for ((id, (w, h, rs, reduced)), slot) in planned.into_iter().zip(rslots) {
+                            map.insert(
+                                id,
+                                RgbaResident {
+                                    slot,
+                                    tex_size: (w, h),
+                                    scale: rs,
+                                    reduced,
+                                },
+                            );
+                        }
+                        chosen = Some((cside, layers, rshelves, map));
+                        break 'search;
+                    }
+                }
+            }
+            let Some((rside, rlayers, rshelves, rmap)) = chosen else {
+                return Err(UploadError(
+                    "RGBA images exceed the GPU atlas layer or byte budget".into(),
+                ));
+            };
+            let tex = rgba_atlas_texture(device, rside, rlayers, gpu_atlas_copy);
+            (tex, false, rside, rlayers, rshelves, rmap)
+        };
+
+        // Indexed images, RGBA coverage planes (at their resident size), and
+        // signed companion depth images. Colour companion indices (`id + 1`)
+        // stay `(0, 0)` so `signed_slots` splits cleanly at `scene.images.len()`.
+        let mut sizes: Vec<(u32, u32)> =
+            Vec::with_capacity(scene.images.len() + scene.signed.len());
+        let mut logical_sizes: Vec<(u32, u32)> = Vec::with_capacity(scene.images.len());
+        for (i, img) in scene.images.iter().enumerate() {
+            if is_colour_companion(scene, i) {
+                sizes.push((0, 0));
+                logical_sizes.push((0, 0));
+            } else if let Some(res) = rgba_slots.get(&(i as u32)) {
+                sizes.push(res.tex_size);
+                logical_sizes.push(scene.logical_size(i as u32));
+            } else {
+                sizes.push((img.width(), img.height()));
+                logical_sizes.push(scene.logical_size(i as u32));
+            }
+        }
+        sizes.extend(scene.signed.iter().map(|i| (i.width, i.height)));
+
         let (mut slots, mut shelves) = pack(&sizes, side, max_layers);
         warn_absent(sizes.iter().copied().zip(slots.iter().copied()), side);
         let unplaced = sizes
@@ -982,39 +1402,77 @@ impl MapRenderer {
                 "{unplaced} images find no place in {max_layers} atlas layers"
             )));
         }
+        // Never allow a valid RGBA primary's coverage plane to go unplaced.
+        if rgba_slots.keys().any(|&id| !slots[id as usize].present()) {
+            return Err(UploadError(
+                "RGBA coverage plane could not be placed in the indexed atlas".into(),
+            ));
+        }
         let signed_slots = slots.split_off(scene.images.len());
-        let sizes: Vec<(u32, u32)> = sizes[..scene.images.len()].to_vec();
+        sizes.truncate(scene.images.len());
+
         // On the GL backends a one-layer texture is a plain 2D texture and
-        // cannot be viewed as an array, so the atlas always has two layers.
-        // Spare layers take images added later: half again, at least
-        // SPARE_LAYERS (design: render (#105)).
+        // cannot be viewed as an array, and square multiples of 6 layers infer
+        // a cube texture, so normalize with `safe_layers`.
         let used = shelves.used_layers();
-        let layers = used
-            .saturating_add((used / 2).max(SPARE_LAYERS))
-            .min(max_layers)
-            .max(2);
-        shelves.set_layers(layers);
-        let gpu_atlas_copy = matches!(
-            device.adapter_info().backend,
-            wgpu::Backend::Vulkan
-                | wgpu::Backend::Metal
-                | wgpu::Backend::Dx12
-                | wgpu::Backend::BrowserWebGpu
+        let layers = safe_layers(
+            used.saturating_add((used / 2).max(SPARE_LAYERS)),
+            max_layers,
+            gl_backend,
         );
+        shelves.set_layers(layers);
         let atlas_texture = atlas_texture(device, side, layers, gpu_atlas_copy);
-        // design: render (#105): each image written on its own, with no staging copy of the whole atlas
-        let images = scene
-            .images
-            .iter()
-            .map(|i| (i.width(), i.height(), i.pixels()))
-            .chain(
-                scene
-                    .signed
-                    .iter()
-                    .map(|i| (i.width, i.height, bytemuck::cast_slice::<i8, u8>(&i.values))),
+        // Upload indexed images, RGBA coverage + colour planes, and signed depth images.
+        for (i, &slot) in slots.iter().enumerate() {
+            if is_colour_companion(scene, i) {
+                continue;
+            }
+            if let Some(res) = rgba_slots.get(&(i as u32)) {
+                if res.reduced {
+                    let (rw, rh, cov, col) = downsample_rgba_pair(scene, i as u32, res.scale);
+                    write_image(queue, &atlas_texture, slot, rw, rh, &cov);
+                    write_rgba_image(queue, &rgba_atlas, res.slot, rw, rh, &col);
+                } else {
+                    let cov = &scene.images[i];
+                    let col = &scene.images[i + 1];
+                    write_image(
+                        queue,
+                        &atlas_texture,
+                        slot,
+                        cov.width(),
+                        cov.height(),
+                        cov.pixels(),
+                    );
+                    write_rgba_image(
+                        queue,
+                        &rgba_atlas,
+                        res.slot,
+                        cov.width(),
+                        cov.height(),
+                        col.pixels(),
+                    );
+                }
+            } else {
+                let img = &scene.images[i];
+                write_image(
+                    queue,
+                    &atlas_texture,
+                    slot,
+                    img.width(),
+                    img.height(),
+                    img.pixels(),
+                );
+            }
+        }
+        for (img, &slot) in scene.signed.iter().zip(&signed_slots) {
+            write_image(
+                queue,
+                &atlas_texture,
+                slot,
+                img.width,
+                img.height,
+                bytemuck::cast_slice::<i8, u8>(&img.values),
             );
-        for ((w, h, pixels), &slot) in images.zip(slots.iter().chain(&signed_slots)) {
-            write_image(queue, &atlas_texture, slot, w, h, pixels);
         }
         let (rows_texture, rows_per_column) = rows_texture(device, queue, scene, row_side(device))?;
         let view_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1076,6 +1534,16 @@ impl MapRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let alpha = alpha_texture(device, queue, (1, 1), true);
@@ -1088,6 +1556,7 @@ impl MapRenderer {
             &rows_texture,
             &alpha,
             &backdrop,
+            &rgba_atlas,
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("map"),
@@ -1197,6 +1666,13 @@ impl MapRenderer {
         });
         let spot_capacity = 1024;
         let spot_buffer = Self::spot_buffer(device, spot_capacity);
+        let initial_bytes = (u64::from(side) * u64::from(side) * u64::from(layers))
+            .saturating_add(if rgba_dummy {
+                0
+            } else {
+                rgba_atlas_bytes(rgba_side, rgba_layers)
+            })
+            .saturating_add(in_flight.max(retired_bytes.load(Ordering::Relaxed)));
         Ok(Self {
             pipelines,
             bind_group,
@@ -1208,10 +1684,23 @@ impl MapRenderer {
             spot_capacity,
             slots,
             sizes,
+            logical_sizes,
             signed_slots,
+            rgba_slots,
             rows_per_column,
             atlas: atlas_texture,
             atlas_layers: layers,
+            rgba_atlas,
+            rgba_dummy,
+            rgba_side,
+            rgba_max_side: side,
+            rgba_layers,
+            rgba_shelves,
+            rgba_budget,
+            retired_bytes,
+            peak_atlas_bytes: initial_bytes,
+            render_scale,
+            gl_backend,
             gpu_atlas_copy,
             max_layers,
             shelves,
@@ -1224,7 +1713,7 @@ impl MapRenderer {
             alpha_held: Vec::new(),
             alpha_tag: None,
             alpha_scratch: Vec::new(),
-            backdrop,
+            backdrop: (backdrop, (1, 1)),
             stats: MapStats::default(),
             list: Vec::new(),
             rects: Vec::new(),
@@ -1264,49 +1753,187 @@ impl MapRenderer {
 
     /// How full the atlas and the row texture are now.
     pub fn atlas_use(&self) -> AtlasUse {
+        let indexed_bytes = u64::from(self.shelves.side)
+            * u64::from(self.shelves.side)
+            * u64::from(self.atlas_layers);
+        let rgba_bytes = self.active_rgba_bytes();
+        let allocated_bytes = indexed_bytes + rgba_bytes;
+        let peak_now = allocated_bytes.saturating_add(self.retired_bytes.load(Ordering::Relaxed));
         AtlasUse {
             side: self.shelves.side,
             layers: self.atlas_layers,
             committed_px: self.shelves.committed(),
             rows: self.row_count,
+            rgba_side: if self.rgba_dummy { 0 } else { self.rgba_side },
+            rgba_layers: if self.rgba_dummy { 0 } else { self.rgba_layers },
+            rgba_committed_px: if self.rgba_dummy {
+                0
+            } else {
+                self.rgba_shelves.committed()
+            },
+            allocated_bytes,
+            peak_bytes: self.peak_atlas_bytes.max(peak_now),
         }
     }
 
-    /// Uploads what `scene` gained since the upload or the last sync: images
-    /// appended to [`Scene::images`] go into the atlas's free space, images
-    /// rewritten in place ([`Scene::replace_image`], [`Scene::resize_image`])
-    /// are written again, into their own slots or, at another size, into
-    /// new ones (their old places are freed), and palette rows appended to
-    /// [`Scene::rows`] are written into the row texture's room, or replace
-    /// it with a roomier one when it is full, and rows rewritten in place
-    /// ([`Scene::replace_rows`]) are written again (design: render (#107)).
-    /// Images and rows already uploaded must otherwise be unchanged. When
-    /// nothing fits, the atlas
-    /// grows (design: render (#105)). Fails when it cannot grow any more
-    /// (the device's layer limit) or the scene lost images; upload the
-    /// scene anew then, which packs only the images it holds.
+    /// Accounts for this renderer's active `Rgba8Uint` atlas bytes as
+    /// retired-in-flight until `queue` finishes submitted work (used before
+    /// dropping an old renderer during an immediate rebuild).
+    pub fn retire_to_queue(&mut self, queue: &wgpu::Queue) {
+        let bytes = self.active_rgba_bytes();
+        if bytes > 0 {
+            self.retire_rgba_bytes(queue, bytes);
+            self.rgba_dummy = true;
+            self.rgba_side = 1;
+            self.rgba_layers = 2;
+            self.rgba_slots.clear();
+            self.rgba_shelves = Shelves::new(1, 2);
+        }
+    }
+
+    fn active_rgba_bytes(&self) -> u64 {
+        if self.rgba_dummy {
+            0
+        } else {
+            rgba_atlas_bytes(self.rgba_side, self.rgba_layers)
+        }
+    }
+
+    fn indexed_atlas_bytes(&self) -> u64 {
+        u64::from(self.shelves.side) * u64::from(self.shelves.side) * u64::from(self.atlas_layers)
+    }
+
+    fn note_peak(&mut self, extra_bytes: u64) {
+        let total = self
+            .indexed_atlas_bytes()
+            .saturating_add(self.active_rgba_bytes())
+            .saturating_add(self.retired_bytes.load(Ordering::Relaxed))
+            .saturating_add(extra_bytes);
+        self.peak_atlas_bytes = self.peak_atlas_bytes.max(total);
+    }
+
+    fn can_allocate_rgba(&self, new_bytes: u64) -> bool {
+        let in_flight = self.retired_bytes.load(Ordering::Relaxed);
+        self.active_rgba_bytes()
+            .saturating_add(in_flight)
+            .saturating_add(new_bytes)
+            <= self.rgba_budget
+    }
+
+    fn retire_rgba_bytes(&self, queue: &wgpu::Queue, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.retired_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let counter = Arc::clone(&self.retired_bytes);
+        queue.on_submitted_work_done(move || {
+            counter.fetch_sub(bytes, Ordering::Relaxed);
+        });
+    }
+
+    fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
+        self.bind_group = bind_group(
+            device,
+            &self.layout,
+            &self.view_buffer,
+            &self.atlas,
+            &self.rows,
+            &self.alpha.0,
+            &self.backdrop.0,
+            &self.rgba_atlas,
+        );
+    }
+
+    /// Uploads what `scene` gained since the upload or the last sync.
     pub fn sync(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
     ) -> Result<(), UploadError> {
+        self.sync_for_scale(device, queue, scene, self.render_scale)
+    }
+
+    /// [`Self::sync`] at target render density `render_scale` (`1..=4`),
+    /// re-evaluating any reduced RGBA residents if `render_scale` changed.
+    pub fn sync_for_scale(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        render_scale: u32,
+    ) -> Result<(), UploadError> {
         if scene.images.len() < self.slots.len() || scene.signed.len() < self.signed_slots.len() {
             return Err(UploadError("the scene lost images".into()));
         }
+        let prev_scale = self.render_scale;
+        let scale = render_scale.clamp(1, 4);
+        let scale_changed = scale != prev_scale;
+        self.render_scale = scale;
+        let mut repacked_this_sync = false;
+
         if scene.rewrites != self.rewrites_seen {
-            // design: perf (#549): only those rewritten since, in index order as before
-            for id in scene.rewritten_since(self.rewrites_seen) {
+            let rewritten = scene.rewritten_since(self.rewrites_seen);
+            // Pre-pass: evict any rewritten RGBA primary whose current scene
+            // image was released (0 × 0) or whose canonical dimensions/scale no
+            // longer match its resident entry, before placing any rewritten
+            // image that could trigger atlas growth or repacking.
+            for &id in &rewritten {
                 let i = id as usize;
+                if i >= self.slots.len() || is_colour_companion(scene, i) || !scene.is_rgba(id) {
+                    continue;
+                }
+                let Some(&res) = self.rgba_slots.get(&id) else {
+                    continue;
+                };
+                let cov = &scene.images[i];
+                let released = cov.width() == 0 || cov.height() == 0;
+                let changed = !rgba_resident_valid(scene, id, res)
+                    || res.tex_size != self.sizes[i]
+                    || (!res.reduced && res.scale != scene.image_scale(id));
+                if released || changed {
+                    self.rgba_slots.remove(&id);
+                    if res.slot.present() && !self.rgba_dummy {
+                        self.rgba_shelves.free(res.slot, res.tex_size.0);
+                    }
+                    let old_cov = self.slots[i];
+                    if old_cov.present() {
+                        self.shelves.free(old_cov, self.sizes[i].0);
+                    }
+                    self.slots[i] = Slot::ABSENT;
+                    self.sizes[i] = (0, 0);
+                    self.resized.push(id);
+                    self.note_primary_slot_change(scene, id);
+                }
+            }
+            // design: perf (#549): only those rewritten since, in index order as before
+            for id in rewritten {
+                let i = id as usize;
+                if i >= self.slots.len() || is_colour_companion(scene, i) {
+                    continue;
+                }
+                if scene.is_rgba(id) {
+                    if self.sync_rgba_primary(device, queue, scene, id)? {
+                        repacked_this_sync = true;
+                    }
+                    continue;
+                }
                 let (Some(&slot), Some(img)) = (self.slots.get(i), scene.images.get(i)) else {
                     continue;
                 };
                 let size = (img.width(), img.height());
+                let logical = scene.logical_size(id);
+                let logical_changed = logical != self.logical_sizes[i];
+                self.logical_sizes[i] = logical;
                 if size == self.sizes[i] {
-                    // A change in alpha can add or remove a backdrop copy
-                    // in the cached batches without changing any geometry.
-                    if scene.is_rgba(id) && self.cull.as_ref().is_some_and(|c| c.uses_image(id)) {
-                        self.cell_prefix = None;
+                    if logical_changed {
+                        self.resized.push(id);
+                        if let Some(c) = &mut self.cull {
+                            c.refresh_refs(scene);
+                        }
+                        if self.cull.as_ref().is_none_or(|c| c.uses_image(id)) {
+                            self.atlas_slot_rev = self.atlas_slot_rev.wrapping_add(1);
+                        }
                     }
                     self.write(queue, slot, size.0, size.1, img.pixels());
                     continue;
@@ -1336,18 +1963,69 @@ impl MapRenderer {
         {
             c.refresh_refs(scene);
         }
-        for i in self.slots.len()..scene.images.len() {
-            let img = &scene.images[i];
-            let size = (img.width(), img.height());
-            // Unplaced while it finds a place, so a growth leaves it out.
-            self.slots.push(Slot::ABSENT);
-            self.sizes.push(size);
-            if self.cull.as_ref().is_some_and(|c| c.uses_image(i as u32)) {
-                self.atlas_slot_rev = self.atlas_slot_rev.wrapping_add(1);
+        let old_len = self.slots.len();
+        if old_len < scene.images.len() {
+            for i in old_len..scene.images.len() {
+                self.slots.push(Slot::ABSENT);
+                self.sizes.push((0, 0));
+                self.logical_sizes.push(if is_colour_companion(scene, i) {
+                    (0, 0)
+                } else {
+                    scene.logical_size(i as u32)
+                });
             }
-            let slot = self.place(device, queue, scene, size)?;
-            self.slots[i] = slot;
-            self.write(queue, slot, size.0, size.1, img.pixels());
+            for i in old_len..scene.images.len() {
+                if is_colour_companion(scene, i) {
+                    continue;
+                }
+                if scene.is_rgba(i as u32) {
+                    if self.sync_rgba_primary(device, queue, scene, i as u32)? {
+                        repacked_this_sync = true;
+                    }
+                    continue;
+                }
+                let img = &scene.images[i];
+                let size = (img.width(), img.height());
+                self.sizes[i] = size;
+                if self.cull.as_ref().is_some_and(|c| c.uses_image(i as u32)) {
+                    self.atlas_slot_rev = self.atlas_slot_rev.wrapping_add(1);
+                }
+                let slot = self.place(device, queue, scene, size)?;
+                self.slots[i] = slot;
+                self.write(queue, slot, size.0, size.1, img.pixels());
+            }
+        }
+        if scale_changed && !repacked_this_sync {
+            if scale < prev_scale {
+                // Scale decreased: only step down reduced residents whose
+                // resident density now exceeds `scale` (directly from canonical
+                // to `<= scale`), never speculatively upgrading budget-reduced
+                // residents to canonical 4×.
+                let over_ids: Vec<u32> = self
+                    .rgba_slots
+                    .iter()
+                    .filter_map(|(&id, r)| (r.reduced && r.scale > scale as u8).then_some(id))
+                    .collect();
+                for id in over_ids {
+                    if self.sync_rgba_primary_with_cap(device, queue, scene, id, scale as u8)? {
+                        break;
+                    }
+                }
+            } else {
+                // Scale increased: attempt to upgrade reduced RGBA residents;
+                // stop immediately if any triggers a full repack (which already
+                // re-evaluates every resident at `<= scale`).
+                let reduced_ids: Vec<u32> = self
+                    .rgba_slots
+                    .iter()
+                    .filter_map(|(&id, r)| r.reduced.then_some(id))
+                    .collect();
+                for id in reduced_ids {
+                    if self.sync_rgba_primary(device, queue, scene, id)? {
+                        break;
+                    }
+                }
+            }
         }
         if self.signed_slots.len() < scene.signed.len()
             && let Some(c) = &mut self.cull
@@ -1400,19 +2078,674 @@ impl MapRenderer {
             let (rows, per_column) = rows_texture(device, queue, scene, row_side(device))?;
             self.stats.uploads += 1;
             self.stats.upload_bytes += u64::from(rows.width()) * u64::from(rows.height()) * 4;
-            self.bind_group = bind_group(
-                device,
-                &self.layout,
-                &self.view_buffer,
-                &self.atlas,
-                &rows,
-                &self.alpha.0,
-                &self.backdrop,
-            );
             self.rows = rows;
             self.rows_per_column = per_column;
             self.row_count = scene.rows.len();
+            self.rebuild_bind_group(device);
         }
+        Ok(())
+    }
+
+    /// Synchronizes an RGBA primary `id` (both coverage in `atlas` and colour
+    /// in `rgba_atlas`). Returns `Ok(true)` if a full repack ran.
+    fn sync_rgba_primary(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        id: u32,
+    ) -> Result<bool, UploadError> {
+        self.sync_rgba_primary_with_cap(device, queue, scene, id, 4)
+    }
+
+    /// Synchronizes an RGBA primary `id` with upper scale cap `cap_scale`
+    /// (`4` for canonical attempts, or `<= render_scale` when stepping down).
+    /// Returns `Ok(true)` if a full repack ran.
+    fn sync_rgba_primary_with_cap(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        id: u32,
+        cap_scale: u8,
+    ) -> Result<bool, UploadError> {
+        let i = id as usize;
+        let logical = scene.logical_size(id);
+        let logical_changed = logical != self.logical_sizes[i];
+        self.logical_sizes[i] = logical;
+
+        // Release (0 × 0): free both planes and keep the pair reserved.
+        let cov = &scene.images[i];
+        if cov.width() == 0 || cov.height() == 0 {
+            let old_cov = self.slots[i];
+            if old_cov.present() {
+                self.shelves.free(old_cov, self.sizes[i].0);
+            }
+            self.slots[i] = Slot::ABSENT;
+            self.sizes[i] = (0, 0);
+            if let Some(old_rgba) = self.rgba_slots.remove(&id)
+                && old_rgba.slot.present()
+                && !self.rgba_dummy
+            {
+                self.rgba_shelves.free(old_rgba.slot, old_rgba.tex_size.0);
+            }
+            self.resized.push(id);
+            self.note_primary_slot_change(scene, id);
+            return Ok(false);
+        }
+
+        let Some((rw, rh, rs, reduced)) =
+            desired_rgba_resident(scene, id, self.rgba_max_side, cap_scale).map(|r| {
+                if r.3 && r.2 > self.render_scale as u8 {
+                    desired_rgba_resident(scene, id, self.rgba_max_side, self.render_scale as u8)
+                        .unwrap_or(r)
+                } else {
+                    r
+                }
+            })
+        else {
+            return Err(UploadError(format!(
+                "RGBA image {id} exceeds the device's texture dimension limit"
+            )));
+        };
+
+        // Fast path: same resident size & scale as already placed.
+        // Update `reduced` so canonical<->reduced transitions always use the
+        // right stride/downsampling path.
+        if let Some(existing) = self.rgba_slots.get_mut(&id)
+            && existing.tex_size == (rw, rh)
+            && existing.scale == rs
+            && self.slots[i].present()
+            && existing.slot.present()
+        {
+            existing.reduced = reduced;
+            let updated = *existing;
+            if logical_changed {
+                self.resized.push(id);
+                self.note_primary_slot_change(scene, id);
+            } else if self.cull.as_ref().is_some_and(|c| c.uses_image(id)) {
+                // Partial-alpha change can add or remove a backdrop copy.
+                self.cell_prefix = None;
+            }
+            self.write_rgba_primary(queue, scene, id, self.slots[i], updated);
+            return Ok(false);
+        }
+
+        // Free any previous slots for `id` before placing the new size.
+        let old_cov = self.slots[i];
+        if old_cov.present() {
+            self.shelves.free(old_cov, self.sizes[i].0);
+        }
+        self.slots[i] = Slot::ABSENT;
+        self.sizes[i] = (0, 0);
+        if let Some(old_rgba) = self.rgba_slots.remove(&id)
+            && old_rgba.slot.present()
+            && !self.rgba_dummy
+        {
+            self.rgba_shelves.free(old_rgba.slot, old_rgba.tex_size.0);
+        }
+        self.resized.push(id);
+        self.note_primary_slot_change(scene, id);
+
+        // Promote dummy atlas on first real RGBA primary.
+        if self.rgba_dummy {
+            self.promote_rgba_dummy(device, queue, scene, id, (rw, rh, rs, reduced))?;
+            return Ok(false);
+        }
+
+        // Try placing in the current `rgba_atlas`, or grow if budget permits.
+        if let Some(rgba_slot) = self.try_place_or_grow_rgba(device, queue, scene, (rw, rh))? {
+            let cov_slot = match self.place(device, queue, scene, (rw, rh)) {
+                Ok(slot) => slot,
+                Err(e) => {
+                    self.rgba_shelves.free(rgba_slot, rw);
+                    return Err(e);
+                }
+            };
+            if !cov_slot.present() {
+                self.rgba_shelves.free(rgba_slot, rw);
+                return Err(UploadError(
+                    "RGBA coverage plane could not be placed in the indexed atlas".into(),
+                ));
+            }
+            let resident = RgbaResident {
+                slot: rgba_slot,
+                tex_size: (rw, rh),
+                scale: rs,
+                reduced,
+            };
+            self.slots[i] = cov_slot;
+            self.sizes[i] = (rw, rh);
+            self.rgba_slots.insert(id, resident);
+            self.write_rgba_primary(queue, scene, id, cov_slot, resident);
+            return Ok(false);
+        }
+
+        // Budget or layer limit prevented normal growth: first try in-place
+        // repacking on the existing `rgba_atlas` by stepping down earlier HD
+        // residents (zero new texture allocation!).
+        if self.repack_rgba_in_place(device, queue, scene, id)? {
+            return Ok(true);
+        }
+
+        // Final fallback: allocate a fresh 1×-repacked `rgba_atlas` if in-flight
+        // accounting permits, otherwise return `UploadError` (CPU fallback).
+        self.repack_rgba_fresh(device, queue, scene, id)?;
+        Ok(true)
+    }
+
+    fn note_primary_slot_change(&mut self, scene: &Scene, id: u32) {
+        if let Some(c) = &mut self.cull {
+            c.refresh_refs(scene);
+        }
+        if self.cull.as_ref().is_none_or(|c| c.uses_image(id)) {
+            self.atlas_slot_rev = self.atlas_slot_rev.wrapping_add(1);
+            self.cell_prefix = None;
+        }
+    }
+
+    fn write_rgba_primary(
+        &mut self,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        id: u32,
+        cov_slot: Slot,
+        res: RgbaResident,
+    ) {
+        let (rw, rh) = res.tex_size;
+        if rw == 0 || rh == 0 {
+            return;
+        }
+        if res.reduced {
+            let (dw, dh, cov, col) = downsample_rgba_pair(scene, id, res.scale);
+            self.write(queue, cov_slot, dw, dh, &cov);
+            self.write_rgba(queue, res.slot, dw, dh, &col);
+        } else {
+            let cov = &scene.images[id as usize];
+            let col = &scene.images[id as usize + 1];
+            self.write(queue, cov_slot, rw, rh, cov.pixels());
+            self.write_rgba(queue, res.slot, rw, rh, col.pixels());
+        }
+    }
+
+    fn write_rgba(&mut self, queue: &wgpu::Queue, slot: Slot, w: u32, h: u32, pixels: &[u8]) {
+        if w > 0 && h > 0 && slot.present() {
+            self.stats.uploads += 1;
+            self.stats.upload_bytes += u64::from(w) * u64::from(h) * 4;
+            write_rgba_image(queue, &self.rgba_atlas, slot, w, h, pixels);
+        }
+    }
+
+    fn promote_rgba_dummy(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        id: u32,
+        initial: (u32, u32, u8, bool),
+    ) -> Result<(), UploadError> {
+        let (mut rw, mut rh, mut rs, mut reduced) = initial;
+        let layers = safe_layers(2, self.max_layers, self.gl_backend);
+        let mut chosen_side = None;
+        loop {
+            let max_dim = rw.max(rh);
+            let min_pow2 = max_dim.next_power_of_two().min(self.rgba_max_side);
+            let preferred = min_pow2.max(1024u32.min(self.rgba_max_side));
+            for cside in [preferred, min_pow2] {
+                if cside >= max_dim && self.can_allocate_rgba(rgba_atlas_bytes(cside, layers)) {
+                    chosen_side = Some(cside);
+                    break;
+                }
+            }
+            if chosen_side.is_some() {
+                break;
+            }
+            let next_cap = if rs > self.render_scale as u8 {
+                self.render_scale as u8
+            } else {
+                rs.saturating_sub(1)
+            };
+            if next_cap == 0 {
+                break;
+            }
+            let Some((nw, nh, nrs, nred)) =
+                desired_rgba_resident(scene, id, self.rgba_max_side, next_cap)
+            else {
+                break;
+            };
+            (rw, rh, rs, reduced) = (nw, nh, nrs, nred);
+        }
+        let Some(side) = chosen_side else {
+            return Err(UploadError(
+                "RGBA atlas cannot be promoted within byte budget".into(),
+            ));
+        };
+        let new_bytes = rgba_atlas_bytes(side, layers);
+        self.note_peak(new_bytes);
+        let tex = rgba_atlas_texture(device, side, layers, self.gpu_atlas_copy);
+        let mut shelves = Shelves::new(side, layers);
+        let Some(rgba_slot) = shelves.place(rw, rh) else {
+            return Err(UploadError("RGBA image did not fit promoted atlas".into()));
+        };
+        let cov_slot = self.place(device, queue, scene, (rw, rh))?;
+        if !cov_slot.present() {
+            return Err(UploadError(
+                "RGBA coverage plane could not be placed in the indexed atlas".into(),
+            ));
+        }
+        self.rgba_atlas = tex;
+        self.rgba_dummy = false;
+        self.rgba_side = side;
+        self.rgba_layers = layers;
+        self.rgba_shelves = shelves;
+        self.rebuild_bind_group(device);
+        let resident = RgbaResident {
+            slot: rgba_slot,
+            tex_size: (rw, rh),
+            scale: rs,
+            reduced,
+        };
+        self.slots[id as usize] = cov_slot;
+        self.sizes[id as usize] = (rw, rh);
+        self.rgba_slots.insert(id, resident);
+        self.write_rgba_primary(queue, scene, id, cov_slot, resident);
+        Ok(())
+    }
+
+    /// Attempts to place `(w, h)` in `rgba_shelves`, growing layers or side
+    /// within `rgba_budget` and `max_layers`. Returns `Ok(None)` when normal
+    /// growth cannot satisfy the budget or layer limit (signaling repack).
+    fn try_place_or_grow_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        (w, h): (u32, u32),
+    ) -> Result<Option<Slot>, UploadError> {
+        if w <= self.rgba_side && h <= self.rgba_side {
+            if let Some(slot) = self.rgba_shelves.place(w, h) {
+                return Ok(Some(slot));
+            }
+            let next_layers = grown_layers_for(self.rgba_layers, self.max_layers, self.gl_backend);
+            if next_layers > self.rgba_layers
+                && self.can_allocate_rgba(rgba_atlas_bytes(self.rgba_side, next_layers))
+            {
+                self.grow_rgba_layers(device, queue, scene, next_layers);
+                return Ok(self.rgba_shelves.place(w, h));
+            }
+            return Ok(None);
+        }
+        // Incoming image is wider or taller than current `rgba_side`: grow side
+        // up to `rgba_max_side` if budget allows, packing first to pick the
+        // minimal layer count needed.
+        let need_side = w.max(h).next_power_of_two().min(self.rgba_max_side);
+        if need_side < w.max(h) {
+            return Ok(None);
+        }
+        self.grow_rgba_side(device, queue, scene, need_side, (w, h))
+    }
+
+    fn grow_rgba_layers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        layers: u32,
+    ) {
+        let side = self.rgba_side;
+        let old_bytes = self.active_rgba_bytes();
+        let new_bytes = rgba_atlas_bytes(side, layers);
+        self.note_peak(new_bytes);
+        let next = rgba_atlas_texture(device, side, layers, self.gpu_atlas_copy);
+        if self.gpu_atlas_copy {
+            let copy_layers = self.rgba_shelves.used_layers().min(self.rgba_layers);
+            if copy_layers > 0 {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("map rgba atlas grow"),
+                });
+                for layer in 0..copy_layers {
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.rgba_atlas,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: layer,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &next,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: layer,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: side,
+                            height: side,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                queue.submit([encoder.finish()]);
+            }
+        } else {
+            for (&id, &res) in &self.rgba_slots {
+                if !res.slot.present() || !rgba_resident_valid(scene, id, res) {
+                    continue;
+                }
+                let (rw, rh) = res.tex_size;
+                if res.reduced {
+                    let (dw, dh, _, col) = downsample_rgba_pair(scene, id, res.scale);
+                    self.stats.uploads += 1;
+                    self.stats.upload_bytes += u64::from(dw) * u64::from(dh) * 4;
+                    write_rgba_image(queue, &next, res.slot, dw, dh, &col);
+                } else {
+                    let col = &scene.images[id as usize + 1];
+                    self.stats.uploads += 1;
+                    self.stats.upload_bytes += u64::from(rw) * u64::from(rh) * 4;
+                    write_rgba_image(queue, &next, res.slot, rw, rh, col.pixels());
+                }
+            }
+        }
+        self.retire_rgba_bytes(queue, old_bytes);
+        self.rgba_shelves.set_layers(layers);
+        self.rgba_atlas = next;
+        self.rgba_layers = layers;
+        self.rebuild_bind_group(device);
+        log::info!("the RGBA atlas grew to {layers} layers of {side} × {side}");
+    }
+
+    fn grow_rgba_side(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        side: u32,
+        incoming: (u32, u32),
+    ) -> Result<Option<Slot>, UploadError> {
+        let entries: Vec<(u32, RgbaResident)> = self
+            .rgba_slots
+            .iter()
+            .filter(|&(&id, &r)| r.slot.present() && rgba_resident_valid(scene, id, r))
+            .map(|(&id, &r)| (id, r))
+            .collect();
+        let rect_sizes: Vec<(u32, u32)> = entries.iter().map(|(_, r)| r.tex_size).collect();
+        let (rslots, mut shelves) = pack(&rect_sizes, side, self.max_layers);
+        if rslots.iter().any(|s| !s.present()) {
+            return Ok(None);
+        }
+        let Some(incoming_slot) = shelves.place(incoming.0, incoming.1) else {
+            return Ok(None);
+        };
+        let used = shelves.used_layers();
+        let next_layers = safe_layers(used.max(2), self.max_layers, self.gl_backend);
+        if next_layers < used || !self.can_allocate_rgba(rgba_atlas_bytes(side, next_layers)) {
+            return Ok(None);
+        }
+        shelves.set_layers(next_layers);
+        let old_bytes = self.active_rgba_bytes();
+        let new_bytes = rgba_atlas_bytes(side, next_layers);
+        self.note_peak(new_bytes);
+        let next = rgba_atlas_texture(device, side, next_layers, self.gpu_atlas_copy);
+        let mut updated = BTreeMap::new();
+        for ((id, mut res), slot) in entries.into_iter().zip(rslots) {
+            res.slot = slot;
+            let (rw, rh) = res.tex_size;
+            if res.reduced {
+                let (dw, dh, _, col) = downsample_rgba_pair(scene, id, res.scale);
+                self.stats.uploads += 1;
+                self.stats.upload_bytes += u64::from(dw) * u64::from(dh) * 4;
+                write_rgba_image(queue, &next, slot, dw, dh, &col);
+            } else {
+                let col = &scene.images[id as usize + 1];
+                self.stats.uploads += 1;
+                self.stats.upload_bytes += u64::from(rw) * u64::from(rh) * 4;
+                write_rgba_image(queue, &next, slot, rw, rh, col.pixels());
+            }
+            updated.insert(id, res);
+        }
+        for &id in self.rgba_slots.keys() {
+            if !updated.contains_key(&id) {
+                let i = id as usize;
+                if let Some(&old_cov) = self.slots.get(i)
+                    && old_cov.present()
+                {
+                    self.shelves.free(old_cov, self.sizes[i].0);
+                    self.slots[i] = Slot::ABSENT;
+                    self.sizes[i] = (0, 0);
+                }
+            }
+        }
+        self.retire_rgba_bytes(queue, old_bytes);
+        self.rgba_slots = updated;
+        self.rgba_shelves = shelves;
+        self.rgba_atlas = next;
+        self.rgba_side = side;
+        self.rgba_layers = next_layers;
+        self.atlas_slot_rev = self.atlas_slot_rev.wrapping_add(1);
+        self.cell_prefix = None;
+        self.rebuild_bind_group(device);
+        Ok(Some(incoming_slot))
+    }
+
+    /// Removes any resident RGBA entry whose current scene image is empty (0 × 0).
+    fn prune_empty_rgba_residents(&mut self, scene: &Scene) {
+        let empty_ids: Vec<u32> = self
+            .rgba_slots
+            .keys()
+            .copied()
+            .filter(|&id| {
+                scene
+                    .images
+                    .get(id as usize)
+                    .is_none_or(|img| img.width() == 0 || img.height() == 0)
+            })
+            .collect();
+        for id in empty_ids {
+            if let Some(old_rgba) = self.rgba_slots.remove(&id)
+                && old_rgba.slot.present()
+                && !self.rgba_dummy
+            {
+                self.rgba_shelves.free(old_rgba.slot, old_rgba.tex_size.0);
+            }
+            let i = id as usize;
+            if let Some(&old_cov) = self.slots.get(i)
+                && old_cov.present()
+            {
+                self.shelves.free(old_cov, self.sizes[i].0);
+                self.slots[i] = Slot::ABSENT;
+                self.sizes[i] = (0, 0);
+            }
+        }
+    }
+
+    /// Repacks all resident RGBA primaries (plus `incoming`) **in place** onto
+    /// the already-allocated `rgba_atlas` texture by stepping down HD densities
+    /// (`<= render_scale`, down to `1×`), avoiding any extra GPU allocation.
+    fn repack_rgba_in_place(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        incoming: u32,
+    ) -> Result<bool, UploadError> {
+        self.prune_empty_rgba_residents(scene);
+        let mut all_ids: Vec<u32> = self.rgba_slots.keys().copied().collect();
+        if !all_ids.contains(&incoming)
+            && scene
+                .images
+                .get(incoming as usize)
+                .is_some_and(|img| img.width() > 0 && img.height() > 0)
+        {
+            all_ids.push(incoming);
+        }
+        if all_ids.is_empty() {
+            return Ok(true);
+        }
+        let max_cap = (self.render_scale as u8).clamp(1, 4);
+        for cap in (1..=max_cap).rev() {
+            let mut planned = Vec::with_capacity(all_ids.len());
+            let mut ok = true;
+            for &id in &all_ids {
+                let Some(res) = desired_rgba_resident(scene, id, self.rgba_side, cap) else {
+                    ok = false;
+                    break;
+                };
+                planned.push((id, res));
+            }
+            if !ok {
+                continue;
+            }
+            let rect_sizes: Vec<(u32, u32)> =
+                planned.iter().map(|&(_, (w, h, _, _))| (w, h)).collect();
+            let (rslots, mut shelves) = pack(&rect_sizes, self.rgba_side, self.rgba_layers);
+            if rslots.iter().any(|s| !s.present()) {
+                continue;
+            }
+            shelves.set_layers(self.rgba_layers);
+            // Free old coverage slots for every repacked primary before re-placing.
+            for &id in &all_ids {
+                let old_cov = self.slots[id as usize];
+                if old_cov.present() {
+                    self.shelves.free(old_cov, self.sizes[id as usize].0);
+                }
+                self.slots[id as usize] = Slot::ABSENT;
+                self.sizes[id as usize] = (0, 0);
+            }
+            self.rgba_shelves = shelves;
+            self.rgba_slots.clear();
+            for ((id, (rw, rh, rs, reduced)), rgba_slot) in planned.into_iter().zip(rslots) {
+                let cov_slot = self.place(device, queue, scene, (rw, rh))?;
+                if !cov_slot.present() {
+                    return Err(UploadError(
+                        "RGBA coverage plane could not be placed during in-place repack".into(),
+                    ));
+                }
+                let res = RgbaResident {
+                    slot: rgba_slot,
+                    tex_size: (rw, rh),
+                    scale: rs,
+                    reduced,
+                };
+                self.slots[id as usize] = cov_slot;
+                self.sizes[id as usize] = (rw, rh);
+                self.rgba_slots.insert(id, res);
+                self.write_rgba_primary(queue, scene, id, cov_slot, res);
+            }
+            self.atlas_slot_rev = self.atlas_slot_rev.wrapping_add(1);
+            self.cell_prefix = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Last-resort repack at `1×` into a fresh `rgba_atlas` when in-place repack
+    /// could not fit; returns `UploadError` if in-flight byte budget or layer
+    /// limits would be exceeded.
+    fn repack_rgba_fresh(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        incoming: u32,
+    ) -> Result<(), UploadError> {
+        self.prune_empty_rgba_residents(scene);
+        let mut all_ids: Vec<u32> = self.rgba_slots.keys().copied().collect();
+        if !all_ids.contains(&incoming)
+            && scene
+                .images
+                .get(incoming as usize)
+                .is_some_and(|img| img.width() > 0 && img.height() > 0)
+        {
+            all_ids.push(incoming);
+        }
+        if all_ids.is_empty() {
+            return Ok(());
+        }
+        let mut planned = Vec::with_capacity(all_ids.len());
+        let mut max_dim = 1u32;
+        for &id in &all_ids {
+            let Some(res) = desired_rgba_resident(scene, id, self.rgba_max_side, 1) else {
+                return Err(UploadError(
+                    "1x RGBA image exceeds the device texture dimension limit".into(),
+                ));
+            };
+            max_dim = max_dim.max(res.0).max(res.1);
+            planned.push((id, res));
+        }
+        let candidate_sides = candidate_rgba_sides(max_dim, self.rgba_max_side);
+        let mut chosen = None;
+        for &cside in &candidate_sides {
+            if cside < max_dim {
+                continue;
+            }
+            let rect_sizes: Vec<(u32, u32)> =
+                planned.iter().map(|&(_, (w, h, _, _))| (w, h)).collect();
+            let (rslots, mut shelves) = pack(&rect_sizes, cside, self.max_layers);
+            if rslots.iter().any(|s| !s.present()) {
+                continue;
+            }
+            let layers = safe_layers(
+                shelves.used_layers().max(2),
+                self.max_layers,
+                self.gl_backend,
+            );
+            if self.can_allocate_rgba(rgba_atlas_bytes(cside, layers)) {
+                shelves.set_layers(layers);
+                chosen = Some((cside, layers, shelves, rslots));
+                break;
+            }
+        }
+        let Some((side, layers, shelves, rslots)) = chosen else {
+            return Err(UploadError(
+                "RGBA atlas exhausted: even 1x repack exceeds GPU budget or layer limits".into(),
+            ));
+        };
+        let old_bytes = self.active_rgba_bytes();
+        let new_bytes = rgba_atlas_bytes(side, layers);
+        self.note_peak(new_bytes);
+        let next = rgba_atlas_texture(device, side, layers, self.gpu_atlas_copy);
+        for &id in &all_ids {
+            let old_cov = self.slots[id as usize];
+            if old_cov.present() {
+                self.shelves.free(old_cov, self.sizes[id as usize].0);
+            }
+            self.slots[id as usize] = Slot::ABSENT;
+            self.sizes[id as usize] = (0, 0);
+        }
+        self.retire_rgba_bytes(queue, old_bytes);
+        self.rgba_atlas = next;
+        self.rgba_side = side;
+        self.rgba_layers = layers;
+        self.rgba_shelves = shelves;
+        self.rgba_slots.clear();
+        self.rebuild_bind_group(device);
+        for ((id, (rw, rh, rs, reduced)), rgba_slot) in planned.into_iter().zip(rslots) {
+            let cov_slot = self.place(device, queue, scene, (rw, rh))?;
+            if !cov_slot.present() {
+                return Err(UploadError(
+                    "RGBA coverage plane could not be placed in the indexed atlas".into(),
+                ));
+            }
+            let res = RgbaResident {
+                slot: rgba_slot,
+                tex_size: (rw, rh),
+                scale: rs,
+                reduced,
+            };
+            self.slots[id as usize] = cov_slot;
+            self.sizes[id as usize] = (rw, rh);
+            self.rgba_slots.insert(id, res);
+            self.write_rgba_primary(queue, scene, id, cov_slot, res);
+        }
+        self.atlas_slot_rev = self.atlas_slot_rev.wrapping_add(1);
+        self.cell_prefix = None;
         Ok(())
     }
 
@@ -1498,7 +2831,7 @@ impl MapRenderer {
         queue: &wgpu::Queue,
         scene: &Scene,
     ) -> Result<(), UploadError> {
-        let layers = grown_layers(self.atlas_layers, self.max_layers);
+        let layers = grown_layers_for(self.atlas_layers, self.max_layers, self.gl_backend);
         if layers <= self.atlas_layers {
             return Err(UploadError(format!(
                 "the atlas is full at the device's limit of {} layers",
@@ -1506,6 +2839,7 @@ impl MapRenderer {
             )));
         }
         let side = self.shelves.side;
+        self.note_peak(u64::from(side) * u64::from(side) * u64::from(layers));
         let atlas = atlas_texture(device, side, layers, self.gpu_atlas_copy);
         if self.gpu_atlas_copy {
             let copy_layers = self.shelves.used_layers().min(self.atlas_layers);
@@ -1546,13 +2880,32 @@ impl MapRenderer {
             }
         } else {
             for (i, &slot) in self.slots.iter().enumerate() {
+                if !slot.present() || is_colour_companion(scene, i) {
+                    continue;
+                }
+                if let Some(&res) = self.rgba_slots.get(&(i as u32)) {
+                    let (rw, rh) = res.tex_size;
+                    if (rw, rh) == self.sizes[i] && rgba_resident_valid(scene, i as u32, res) {
+                        if res.reduced {
+                            let (dw, dh, cov, _) = downsample_rgba_pair(scene, i as u32, res.scale);
+                            self.stats.uploads += 1;
+                            self.stats.upload_bytes += u64::from(dw) * u64::from(dh);
+                            write_image(queue, &atlas, slot, dw, dh, &cov);
+                        } else {
+                            let img = &scene.images[i];
+                            self.stats.uploads += 1;
+                            self.stats.upload_bytes += u64::from(rw) * u64::from(rh);
+                            write_image(queue, &atlas, slot, rw, rh, img.pixels());
+                        }
+                    }
+                    continue;
+                }
                 let img = &scene.images[i];
                 // An image rewritten at another size and not yet moved is written
                 // when it is.
                 if (img.width(), img.height()) == self.sizes[i]
                     && img.width() > 0
                     && img.height() > 0
-                    && slot.present()
                 {
                     self.stats.uploads += 1;
                     self.stats.upload_bytes += u64::from(img.width()) * u64::from(img.height());
@@ -1571,15 +2924,7 @@ impl MapRenderer {
         self.shelves.set_layers(layers);
         self.atlas = atlas;
         self.atlas_layers = layers;
-        self.bind_group = bind_group(
-            device,
-            &self.layout,
-            &self.view_buffer,
-            &self.atlas,
-            &self.rows,
-            &self.alpha.0,
-            &self.backdrop,
-        );
+        self.rebuild_bind_group(device);
         log::info!("the battlefield atlas grew to {layers} layers of {side} × {side}");
         Ok(())
     }
@@ -1711,7 +3056,38 @@ impl MapRenderer {
         q: &ComposeQuirks,
         alpha: Option<(&[u8], Option<u64>)>,
     ) -> usize {
+        self.render_lit_scaled_into(
+            device, queue, encoder, target, depth, scene, view, filter, q, alpha, 1,
+        )
+    }
+
+    /// [`Self::render_lit_into`] at physical render density `render_scale`
+    /// (`1..=4`). `target` and `depth` must have physical extent
+    /// `(view.size.0 * render_scale, view.size.1 * render_scale)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_lit_scaled_into(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: (&wgpu::Texture, &wgpu::TextureView),
+        depth: &wgpu::TextureView,
+        scene: &Scene,
+        view: &View,
+        filter: &Filter,
+        q: &ComposeQuirks,
+        alpha: Option<(&[u8], Option<u64>)>,
+        render_scale: u32,
+    ) -> usize {
         let (target, target_view) = target;
+        let scale = render_scale.clamp(1, 4);
+        let physical = (
+            view.size.0.saturating_mul(scale).max(1),
+            view.size.1.saturating_mul(scale).max(1),
+        );
+        // Ensure both logical light-alpha and physical backdrop are sized
+        // before any alpha-tag early return.
+        self.set_backdrop(device, physical);
         self.set_alpha(device, queue, view.size, alpha);
         let uniform = ViewUniform {
             origin: [view.origin.0, view.origin.1],
@@ -1722,6 +3098,9 @@ impl MapRenderer {
             rows: i32::try_from(scene.rows.len()).unwrap_or(i32::MAX),
             // spec: S-0607 claim 25 (no wave pixel within the margin of the view's edges)
             wave_margin: crate::spots::WAVE_MARGIN,
+            render_scale: scale as i32,
+            _pad: 0,
+            target_size: [physical.0 as i32, physical.1 as i32],
         };
         queue.write_buffer(&self.view_buffer, 0, bytemuck::bytes_of(&uniform));
         let (ox, oy) = view.origin;
@@ -1769,6 +3148,7 @@ impl MapRenderer {
             atlas_slot_rev: self.atlas_slot_rev,
             origin: view.origin,
             size: view.size,
+            render_scale: scale,
             filter_mask,
             filter_provisional: filter.provisional,
             cell_pass_shadows_write_depth: q.cell_pass_shadows_write_depth,
@@ -1791,6 +3171,7 @@ impl MapRenderer {
 
         let slots = &self.slots;
         let signed_slots = &self.signed_slots;
+        let rgba_slots = &self.rgba_slots;
         let mut items_seen = 0usize;
         let emit_item = |base: &crate::scene::Item,
                          j: i32,
@@ -1937,13 +3318,24 @@ impl MapRenderer {
                 layer: NO_IMAGE,
             });
             let mut paint = [row, diamond, shade_rows, rho];
+            let (tex_w, tex_h, resident_scale, rgba_slot) =
+                if let Some(&res) = rgba_slots.get(&item.image) {
+                    (res.tex_size.0, res.tex_size.1, res.scale, Some(res.slot))
+                } else {
+                    (
+                        img.width(),
+                        img.height(),
+                        scene.image_scale(item.image),
+                        None,
+                    )
+                };
+            let flags = flags | ((u32::from(resident_scale.saturating_sub(1)) & 3) << 3);
             if item.paint.uses_image_colour()
                 && let Some(&partial) = scene.colours.get(&item.image)
             {
-                let colour = slots[item.image as usize + 1];
-                if !colour.present() {
+                let Some(colour) = rgba_slot.filter(|s| s.present()) else {
                     return;
-                }
+                };
                 // A 4096² row texture has at most 65536 rows. Pack their
                 // base and count together to leave room for the RGBA slot
                 // without growing every instance or adding a sampler.
@@ -1964,12 +3356,7 @@ impl MapRenderer {
                 }
             }
             out_list.push(Instance {
-                image: [
-                    slot.x,
-                    slot.y,
-                    slot.layer,
-                    img.width() | (img.height() << 16),
-                ],
+                image: [slot.x, slot.y, slot.layer, tex_w | (tex_h << 16)],
                 place: [item.x, item.y, bias, reference_row],
                 depth: [ds.x, ds.y, ds.layer, flags],
                 paint,
@@ -2182,29 +3569,30 @@ impl MapRenderer {
         for (mut copies, run) in passes_by(batches, drawn_meets) {
             coalesce_copies(&mut copies);
             for [x, y, cw, ch] in copies {
+                let (px, py, pw, ph) = (x * scale, y * scale, cw * scale, ch * scale);
                 // spec: S-0102 claim 32 (a translucent pixel blends with the already-painted
                 // destination: the pixels drawn so far are copied before the item is drawn)
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: target,
                         mip_level: 0,
-                        origin: wgpu::Origin3d { x, y, z: 0 },
+                        origin: wgpu::Origin3d { x: px, y: py, z: 0 },
                         aspect: wgpu::TextureAspect::All,
                     },
                     wgpu::TexelCopyTextureInfo {
-                        texture: &self.backdrop,
+                        texture: &self.backdrop.0,
                         mip_level: 0,
-                        origin: wgpu::Origin3d { x, y, z: 0 },
+                        origin: wgpu::Origin3d { x: px, y: py, z: 0 },
                         aspect: wgpu::TextureAspect::All,
                     },
                     wgpu::Extent3d {
-                        width: cw,
-                        height: ch,
+                        width: pw,
+                        height: ph,
                         depth_or_array_layers: 1,
                     },
                 );
                 self.stats.copies += 1;
-                self.stats.copied_px += u64::from(cw) * u64::from(ch);
+                self.stats.copied_px += u64::from(pw) * u64::from(ph);
             }
             let mut pass = begin(encoder, first);
             first = false;
@@ -3028,6 +4416,17 @@ fn rgb_word(c: [u8; 3]) -> u32 {
 }
 
 impl MapRenderer {
+    /// Ensures the physical backdrop texture matches `size` independently of
+    /// `self.alpha` (which stays at 1× logical view dimensions).
+    fn set_backdrop(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        let size = (size.0.max(1), size.1.max(1));
+        if self.backdrop.1 == size {
+            return;
+        }
+        self.backdrop = (backdrop_texture(device, size), size);
+        self.rebuild_bind_group(device);
+    }
+
     /// Makes the light-alpha texture hold `alpha` (or 127 everywhere) for
     /// a view of `size`; values under the held tag are the held ones.
     fn set_alpha(
@@ -3059,18 +4458,8 @@ impl MapRenderer {
                 self.stats.light_uploads += 1;
                 self.stats.upload_bytes += n as u64;
             }
-            let backdrop = backdrop_texture(device, size);
-            self.bind_group = bind_group(
-                device,
-                &self.layout,
-                &self.view_buffer,
-                &self.atlas,
-                &self.rows,
-                &t,
-                &backdrop,
-            );
             self.alpha = (t, size);
-            self.backdrop = backdrop;
+            self.rebuild_bind_group(device);
             // Unfilled, the texture holds neither 127 nor any held values:
             // the write below gives it `alpha`.
             self.alpha_default = filled;
@@ -3404,7 +4793,74 @@ fn rows_texture(
     Ok((texture, rows_per_column))
 }
 
+/// An empty direct-colour `Rgba8Uint` atlas texture of `layers` layers of
+/// `side` × `side`.
+fn rgba_atlas_texture(
+    device: &wgpu::Device,
+    side: u32,
+    layers: u32,
+    copy_src: bool,
+) -> wgpu::Texture {
+    let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+    if copy_src {
+        usage |= wgpu::TextureUsages::COPY_SRC;
+    }
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("map rgba atlas"),
+        size: wgpu::Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Uint,
+        usage,
+        view_formats: &[],
+    })
+}
+
+/// Writes a `w` × `h` RGBA8 texel rectangle (`4 * w` bytes per row) into
+/// `atlas` at `slot`.
+fn write_rgba_image(
+    queue: &wgpu::Queue,
+    atlas: &wgpu::Texture,
+    slot: Slot,
+    w: u32,
+    h: u32,
+    pixels: &[u8],
+) {
+    if w == 0 || h == 0 || !slot.present() {
+        return;
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: atlas,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: slot.x,
+                y: slot.y,
+                z: slot.layer,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
 /// The map pass's bind group.
+#[allow(clippy::too_many_arguments)]
 fn bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -3413,6 +4869,7 @@ fn bind_group(
     rows: &wgpu::Texture,
     alpha: &wgpu::Texture,
     backdrop: &wgpu::Texture,
+    rgba_atlas: &wgpu::Texture,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("map"),
@@ -3448,6 +4905,15 @@ fn bind_group(
                 resource: wgpu::BindingResource::TextureView(
                     &backdrop.create_view(&wgpu::TextureViewDescriptor::default()),
                 ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&rgba_atlas.create_view(
+                    &wgpu::TextureViewDescriptor {
+                        dimension: Some(wgpu::TextureViewDimension::D2Array),
+                        ..Default::default()
+                    },
+                )),
             },
         ],
     })
@@ -3849,6 +5315,233 @@ mod tests {
     #[test]
     fn instance_is_80_bytes() {
         assert_eq!(std::mem::size_of::<Instance>(), 80);
+    }
+
+    #[test]
+    fn view_uniform_is_48_bytes_with_wgsl_offsets() {
+        assert_eq!(std::mem::size_of::<ViewUniform>(), 48);
+        assert_eq!(std::mem::offset_of!(ViewUniform, render_scale), 32);
+        assert_eq!(std::mem::offset_of!(ViewUniform, _pad), 36);
+        assert_eq!(std::mem::offset_of!(ViewUniform, target_size), 40);
+    }
+
+    #[test]
+    fn gl_layer_helpers_avoid_multiples_of_six() {
+        assert_eq!(safe_max_layers(256, true), 256);
+        assert_eq!(safe_max_layers(24, true), 23);
+        assert_eq!(safe_max_layers(6, true), 5);
+        assert_eq!(safe_layers(6, 256, true), 7);
+        assert_eq!(safe_layers(6, 6, true), 5);
+        assert_eq!(safe_layers(1, 256, true), 2);
+        assert_eq!(grown_layers_for(4, 256, true), 7);
+        assert_eq!(grown_layers_for(8, 256, true), 13);
+        assert_eq!(grown_layers_for(4, 6, true), 5);
+        assert_eq!(grown_layers_for(4, 256, false), 6);
+    }
+
+    #[test]
+    fn candidate_rgba_sides_includes_intermediate_powers_of_two() {
+        assert_eq!(candidate_rgba_sides(64, 4096), vec![1024, 64, 2048, 4096]);
+        assert_eq!(candidate_rgba_sides(1200, 4096), vec![2048, 4096]);
+        assert_eq!(candidate_rgba_sides(3000, 4096), vec![4096]);
+        assert_eq!(candidate_rgba_sides(32, 64), vec![64, 32]);
+        assert_eq!(candidate_rgba_sides(300, 3000), vec![1024, 512, 2048, 3000]);
+    }
+
+    /// Exercises GL/WebGL2-mode atlas growth (`gl_backend = true`,
+    /// `gpu_atlas_copy = false`) across the 4 -> 6 -> 7 layer boundary for
+    /// BOTH the `R8Uint` indexed atlas and the `Rgba8Uint` direct-colour
+    /// atlas, verifying `layers % 6 != 0` at every step and exact CPU parity.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gl_mode_grows_indexed_and_rgba_atlases_across_six_layer_boundary() {
+        use crate::compose::DEPTH_REFERENCE;
+        use crate::gpu::{self, SharedGpuError};
+        use crate::offscreen::read_texture;
+        use crate::scene::{Group, Item};
+        use glasnost_fmt::image::IndexedImage;
+
+        let required = std::env::var("GLASNOST_REQUIRE_GPU").is_ok_and(|v| v == "1");
+        let (device, queue) = match gpu::shared_device() {
+            Ok(g) => (g.device, g.queue),
+            Err(SharedGpuError::NoAdapter(e)) if !required => {
+                eprintln!("skipping: {e} (set GLASNOST_REQUIRE_GPU=1 to make this fatal)");
+                return;
+            }
+            Err(SharedGpuError::NoAdapter(e)) => panic!("GLASNOST_REQUIRE_GPU=1 but {e}"),
+            Err(e) => panic!("device opens: {e}"),
+        };
+
+        let mut s = Scene::default();
+        s.add_row(std::array::from_fn(|i| {
+            (i as u16).wrapping_mul(2971).wrapping_add(17)
+        }));
+        let init_idx = s.add_image(IndexedImage::new(32, 32, vec![5; 32 * 32]).unwrap());
+        let init_rgba = s
+            .add_rgba(32, 32, [200, 40, 80, 255].repeat(32 * 32), None)
+            .unwrap();
+
+        let mut r = MapRenderer::with_side_and_budget(
+            &device,
+            &queue,
+            &s,
+            COLOR_FORMAT,
+            64,
+            16 * 1024 * 1024,
+            Arc::new(AtomicU64::new(0)),
+            1,
+        )
+        .expect("scene uploads");
+        // Force GL-mode re-upload and non-multiple-of-6 layer growth.
+        r.gl_backend = true;
+        r.gpu_atlas_copy = false;
+        r.max_layers = safe_max_layers(device.limits().max_texture_array_layers, true);
+
+        let mut idx_ids = vec![init_idx];
+        let mut rgba_ids = vec![init_rgba];
+        let mut idx_history = vec![r.atlas_use().layers];
+        let mut rgba_history = vec![r.atlas_use().rgba_layers];
+        assert_ne!(r.atlas_use().layers % 6, 0);
+        assert_ne!(r.atlas_use().rgba_layers % 6, 0);
+
+        // Each 64x64 layer holds four 32x32 sprites; adding 24 RGBA sprites
+        // drives `rgba_layers` from 2 -> 4 -> 7, and adding 24 indexed sprites
+        // (plus RGBA coverage planes) drives `layers` well past 4 -> 7 too.
+        for k in 1..26u32 {
+            let px: Vec<u8> = (0..32 * 32)
+                .map(|j| (((j as u32 + k * 13) % 250) + 1) as u8)
+                .collect();
+            idx_ids.push(s.add_image(IndexedImage::new(32, 32, px).unwrap()));
+            let rgba: Vec<u8> = (0..32 * 32)
+                .flat_map(|j| {
+                    [
+                        ((k * 19 + j as u32) % 256) as u8,
+                        ((k * 37 + j as u32 * 3) % 256) as u8,
+                        ((255 - k * 7) % 256) as u8,
+                        255,
+                    ]
+                })
+                .collect();
+            rgba_ids.push(s.add_rgba(32, 32, rgba, None).unwrap());
+            // Mid-growth, also resize one existing RGBA sprite to exercise
+            // GL re-upload with pre-pass eviction.
+            if k == 12 {
+                s.put_rgba(
+                    Some(rgba_ids[2]),
+                    16,
+                    16,
+                    [40, 240, 120, 255].repeat(16 * 16),
+                    None,
+                )
+                .unwrap();
+            }
+            r.sync(&device, &queue, &s).expect("GL growth sync");
+            let u = r.atlas_use();
+            assert_ne!(
+                u.layers % 6,
+                0,
+                "indexed layers {} is multiple of 6",
+                u.layers
+            );
+            assert_ne!(
+                u.rgba_layers % 6,
+                0,
+                "RGBA layers {} is multiple of 6",
+                u.rgba_layers
+            );
+            if *idx_history.last().unwrap() != u.layers {
+                idx_history.push(u.layers);
+            }
+            if *rgba_history.last().unwrap() != u.rgba_layers {
+                rgba_history.push(u.rgba_layers);
+            }
+        }
+
+        assert!(
+            r.atlas_use().layers >= 7,
+            "indexed layers should cross 4 -> 7: {idx_history:?}"
+        );
+        assert!(
+            r.atlas_use().rgba_layers >= 7,
+            "RGBA layers should cross 4 -> 7: {rgba_history:?}"
+        );
+        assert!(
+            rgba_history.windows(2).any(|w| w == [4, 7]),
+            "RGBA layers must jump 4 -> 7 skipping 6: {rgba_history:?}"
+        );
+        assert!(
+            idx_history.iter().all(|&l| l % 6 != 0) && rgba_history.iter().all(|&l| l % 6 != 0),
+            "no layer count may be a multiple of 6: idx={idx_history:?} rgba={rgba_history:?}"
+        );
+
+        // Place items from early, resized, and late layers (both indexed & RGBA).
+        let flat = |image: u32, x: i32, y: i32| Item {
+            image,
+            x,
+            y,
+            test: DepthTest::Ignore,
+            depth: ItemDepth::Profile {
+                profile: Profile::Flat,
+                bias: 0,
+                companion: None,
+            },
+            paint: Paint::Row(0),
+            group: Group::Buildings,
+            provisional: false,
+            object: None,
+            stack: None,
+        };
+        for (slot_i, &id) in [idx_ids[0], idx_ids[10], *idx_ids.last().unwrap()]
+            .iter()
+            .enumerate()
+        {
+            s.items.push(flat(id, (slot_i as i32) * 32, 0));
+        }
+        for (slot_i, &id) in [
+            rgba_ids[0],
+            rgba_ids[2],
+            rgba_ids[12],
+            *rgba_ids.last().unwrap(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            s.items.push(flat(id, (slot_i as i32) * 32, 32));
+        }
+
+        let size = (128u32, 64u32);
+        let view = View {
+            origin: (0, 0),
+            size,
+            reference: DEPTH_REFERENCE,
+        };
+        let filter = Filter::default();
+        let q = ComposeQuirks::default();
+        let cpu = s.compose(&view, &filter, &q).to_rgba();
+        let (color, depth) = targets(&device, size, COLOR_FORMAT);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        r.render(
+            &device,
+            &queue,
+            &mut encoder,
+            &color,
+            &depth.create_view(&Default::default()),
+            &s,
+            &view,
+            &filter,
+            &q,
+        );
+        queue.submit([encoder.finish()]);
+        let gpu = read_texture(&device, &queue, &color, size.0, size.1);
+        let differing = cpu
+            .chunks(4)
+            .zip(gpu.chunks(4))
+            .filter(|(a, b)| a[..3] != b[..3])
+            .count();
+        assert_eq!(
+            differing, 0,
+            "GL-mode atlas growth must match CPU pixel-for-pixel"
+        );
     }
 
     /// design: render (#117): a spot's instance is 24 bytes and keeps its

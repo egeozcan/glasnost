@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glasnost_fmt::image::IndexedImage;
-use glasnost_render::batch2d::{self, Atlas, CpuImage, MODE_SOLID, Quad};
+use glasnost_render::batch2d::{self, Atlas, CpuImage, MODE_SOLID, Quad, RgbaAtlas};
 use glasnost_ui::draw::{DrawList, Prim, Rgba, TEXT_MED_PCT};
 use glasnost_ui::font;
 use glasnost_ui::geom::{Rect, Scale};
@@ -16,8 +16,19 @@ use glasnost_ui::geom::{Rect, Scale};
 /// A registered sprite frame and its location in the UI textures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpriteFrame {
-    Indexed { region: [i32; 4], row: u32 },
-    Rgba { size: (i32, i32), base: u32 },
+    Indexed {
+        region: [i32; 4],
+        row: u32,
+    },
+    Rgba {
+        size: (i32, i32),
+        base: u32,
+    },
+    HdRgba {
+        page: u32,
+        src: [i32; 4],
+        logical: (i32, i32),
+    },
 }
 
 /// How a hatch can be tiled without changing the coverage of the
@@ -118,6 +129,10 @@ pub struct Painter {
     /// Sprite frames the full atlas did not take (design: render (#103)).
     failed: BTreeSet<(u32, u32)>,
     images: BTreeMap<u32, (i32, i32)>,
+    /// Images that opt into HD Grid-first physical sampling (`MODE_IMAGE | HD_FLAG`).
+    hd_images: BTreeSet<u32>,
+    /// Dedicated paged `Rgba8Unorm` icon atlases for HD UI sprites (up to `MAX_ICON_PAGES`).
+    pub icon_pages: Vec<RgbaAtlas>,
 }
 
 impl Default for Painter {
@@ -151,6 +166,9 @@ fn clip_any(q: Quad, clip: [i32; 4]) -> Option<Quad> {
     if !q.drawable() {
         return None;
     }
+    if q.is_hd() {
+        return batch2d::clip_hd(q, clip);
+    }
     let [x, y, w, h] = q.dst;
     let x0 = x.max(clip[0]);
     let y0 = y.max(clip[1]);
@@ -159,9 +177,10 @@ fn clip_any(q: Quad, clip: [i32; 4]) -> Option<Quad> {
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    if (q.mode_row & 255) == MODE_SOLID {
+    if q.mode() == MODE_SOLID {
         let mut out = q;
         out.dst = [x0, y0, x1 - x0, y1 - y0];
+        out.full_dst = out.dst;
         return Some(out);
     }
     if q.src[2] == w && q.src[3] == h {
@@ -253,6 +272,8 @@ impl Painter {
             sprites: BTreeMap::new(),
             failed: BTreeSet::new(),
             images: BTreeMap::new(),
+            hd_images: BTreeSet::new(),
+            icon_pages: Vec::new(),
         }
     }
 
@@ -314,6 +335,62 @@ impl Painter {
         true
     }
 
+    /// Registers an HD RGBA cameo into the dedicated paged `Rgba8Unorm` icon
+    /// atlases, storing its physical region separately from its logical 1×
+    /// sidebar dimensions `logical`.
+    pub(crate) fn add_hd_rgba_icon(
+        &mut self,
+        id: u32,
+        logical: (i32, i32),
+        image: &image::RgbaImage,
+    ) -> bool {
+        let (w, h) = image.dimensions();
+        let page_side = self.atlas.size().min(batch2d::ATLAS_SIZE);
+        if w == 0 || h == 0 || w > page_side || h > page_side || logical.0 <= 0 || logical.1 <= 0 {
+            return false;
+        }
+        let pixels = image.as_raw();
+        for (idx, page) in self.icon_pages.iter_mut().enumerate() {
+            if let Some(src) = page.add(w, h, pixels) {
+                self.sprites.insert(
+                    (id, 0),
+                    SpriteFrame::HdRgba {
+                        page: idx as u32,
+                        src,
+                        logical,
+                    },
+                );
+                return true;
+            }
+        }
+        if self.icon_pages.len() >= batch2d::MAX_ICON_PAGES {
+            return false;
+        }
+        let mut page = RgbaAtlas::new(page_side);
+        let Some(src) = page.add(w, h, pixels) else {
+            return false;
+        };
+        let page_id = self.icon_pages.len() as u32;
+        self.icon_pages.push(page);
+        self.sprites.insert(
+            (id, 0),
+            SpriteFrame::HdRgba {
+                page: page_id,
+                src,
+                logical,
+            },
+        );
+        true
+    }
+
+    /// Marks every retained HD icon page dirty so a recreated GPU device
+    /// uploads them all again.
+    pub fn touch_icon_pages(&mut self) {
+        for page in &mut self.icon_pages {
+            page.touch();
+        }
+    }
+
     /// Whether frame `frame` of sprite `id` is registered.
     pub fn has_sprite(&self, id: u32, frame: u32) -> bool {
         self.sprites.contains_key(&(id, frame))
@@ -326,9 +403,21 @@ impl Painter {
         self.has_sprite(id, frame) || self.failed.contains(&(id, frame))
     }
 
-    /// Records the size of image `id` (its pixels are the client's).
+    /// Records the size of image `id` (its pixels are the client's), using
+    /// legacy logical sampling.
     pub fn set_image_size(&mut self, id: u32, size: (i32, i32)) {
         self.images.insert(id, size);
+        self.hd_images.remove(&id);
+    }
+
+    /// Records the size of image `id` and whether it uses HD physical sampling.
+    pub fn set_image_hd(&mut self, id: u32, size: (i32, i32), hd: bool) {
+        self.images.insert(id, size);
+        if hd {
+            self.hd_images.insert(id);
+        } else {
+            self.hd_images.remove(&id);
+        }
     }
 
     /// The quads of `list`, in order.
@@ -417,20 +506,36 @@ impl Painter {
                     clip,
                 } => {
                     if let Some(&s) = self.sprites.get(&(*id, *frame)) {
-                        let q = match s {
+                        match s {
                             SpriteFrame::Indexed { region, row } => {
-                                Quad::sprite(*x, *y, region, row)
+                                out.extend(batch2d::clip(
+                                    Quad::sprite(*x, *y, region, row),
+                                    r4(*clip),
+                                ));
                             }
                             SpriteFrame::Rgba { size, base } => {
-                                Quad::rgba_sprite(*x, *y, size, base)
+                                out.extend(batch2d::clip(
+                                    Quad::rgba_sprite(*x, *y, size, base),
+                                    r4(*clip),
+                                ));
                             }
-                        };
-                        out.extend(batch2d::clip(q, r4(*clip)));
+                            SpriteFrame::HdRgba { page, src, logical } => {
+                                out.extend(batch2d::clip_hd(
+                                    Quad::hd_rgba_sprite(*x, *y, logical, src, page),
+                                    r4(*clip),
+                                ));
+                            }
+                        }
                     }
                 }
                 Prim::Image { id, rect } => {
                     if let Some(&size) = self.images.get(id) {
-                        out.push(Quad::image(*id, size, r4(*rect)));
+                        let q = if self.hd_images.contains(id) {
+                            Quad::hd_image(*id, size, r4(*rect))
+                        } else {
+                            Quad::image(*id, size, r4(*rect))
+                        };
+                        out.push(q);
                     }
                 }
                 Prim::Line { from, to, rgba } => batch2d::line_into(out, *from, *to, *rgba),
@@ -475,6 +580,17 @@ impl Painter {
                         };
                         if !r.is_empty() {
                             q.dst = r4(r);
+                            if q.is_hd() {
+                                let full = scale.rect(Rect::new(
+                                    q.full_dst[0],
+                                    q.full_dst[1],
+                                    q.full_dst[2],
+                                    q.full_dst[3],
+                                ));
+                                q.full_dst = r4(full);
+                            } else {
+                                q.full_dst = q.dst;
+                            }
                             out[write] = q;
                             write += 1;
                         }
@@ -610,7 +726,35 @@ impl Painter {
         images: &BTreeMap<u32, CpuImage>,
         size: (i32, i32),
     ) -> Vec<u8> {
-        batch2d::reference(quads, &self.atlas, &self.palettes, images, size.0, size.1)
+        self.reference_scaled(quads, images, size, 1, 1)
+    }
+
+    /// Physical-resolution CPU drawing matching `Batch2d::prepare_scaled`.
+    pub fn reference_scaled(
+        &self,
+        quads: &[Quad],
+        images: &BTreeMap<u32, CpuImage>,
+        size: (i32, i32),
+        display_factor: u32,
+        map_scale: u32,
+    ) -> Vec<u8> {
+        let pages: BTreeMap<u32, CpuImage> = self
+            .icon_pages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i as u32, p.as_cpu_image()))
+            .collect();
+        batch2d::reference_scaled(
+            quads,
+            &self.atlas,
+            &self.palettes,
+            images,
+            &pages,
+            size.0,
+            size.1,
+            display_factor,
+            map_scale,
+        )
     }
 }
 
@@ -1381,5 +1525,71 @@ mod tests {
         };
         let (hud_list, _) = hud::view(&m, (1024, 768), Some(2), None);
         probe("hud_12_placeholder_cameos", &hud_list);
+    }
+
+    #[test]
+    fn hd_icon_pages_preserve_clip_phase_fall_back_and_survive_device_loss() {
+        let mut p = Painter::new();
+        // 4x4 physical icon for a 2x2 logical slot: distinct colours in each physical pixel.
+        let mut img = image::RgbaImage::new(4, 4);
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                img.put_pixel(
+                    x,
+                    y,
+                    image::Rgba([(x * 60 + 20) as u8, (y * 60 + 20) as u8, 128, 255]),
+                );
+            }
+        }
+        assert!(p.add_hd_rgba_icon(999, (2, 2), &img));
+        assert_eq!(p.icon_pages.len(), 1);
+        assert!(p.icon_pages[0].dirty());
+        p.icon_pages[0].uploaded();
+        assert!(!p.icon_pages[0].dirty());
+        // Device loss marks existing pages dirty for re-upload.
+        p.touch_icon_pages();
+        assert!(p.icon_pages[0].dirty());
+
+        // Draw inline-clipped to the right half (x=1..2) inside a 4x4 logical canvas,
+        // rendered at display factor 2 -> physical 8x8.
+        let mut list = DrawList::new();
+        list.sprite(999, 0, 0, 0, Rect::new(1, 0, 1, 2));
+        let quads = p.quads(&list);
+        assert_eq!(quads.len(), 1);
+        assert!(quads[0].is_hd());
+        assert_eq!(quads[0].dst, [1, 0, 1, 2]);
+        assert_eq!(quads[0].full_dst, [0, 0, 2, 2]);
+
+        let phys = p.reference_scaled(&quads, &BTreeMap::new(), (4, 4), 2, 1);
+        let at = |px: usize, py: usize| -> [u8; 4] {
+            let i = (py * 8 + px) * 4;
+            [phys[i], phys[i + 1], phys[i + 2], phys[i + 3]]
+        };
+        // Clipped left half stays black; right half resolves physical columns 2 and 3 distinctly!
+        assert_eq!(at(1, 0), [0, 0, 0, 255]);
+        assert_eq!(at(2, 0), [140, 20, 128, 255]);
+        assert_eq!(at(3, 0), [200, 20, 128, 255]);
+        assert_eq!(at(2, 1), [140, 80, 128, 255]);
+        assert_eq!(at(3, 1), [200, 80, 128, 255]);
+
+        // Nested Clip + Layer preserves phase identically.
+        let mut nested_inner = DrawList::new();
+        nested_inner.sprite(999, 0, 0, 0, Rect::new(0, 0, 4, 4));
+        let mut clipped = DrawList::new();
+        clipped.clipped(Rect::new(1, 0, 1, 2), nested_inner);
+        let nested_quads = p.quads(&clipped);
+        assert_eq!(nested_quads[0].dst, [1, 0, 1, 2]);
+        assert_eq!(nested_quads[0].full_dst, [0, 0, 2, 2]);
+        let phys_nested = p.reference_scaled(&nested_quads, &BTreeMap::new(), (4, 4), 2, 1);
+        assert_eq!(phys, phys_nested);
+
+        // Filling all 3 pages (each 2048x2048) returns false on the next icon cleanly.
+        let huge = image::RgbaImage::new(2048, 2048);
+        let mut p_full = Painter::new();
+        assert!(p_full.add_hd_rgba_icon(1, (512, 512), &huge));
+        assert!(p_full.add_hd_rgba_icon(2, (512, 512), &huge));
+        assert!(p_full.add_hd_rgba_icon(3, (512, 512), &huge));
+        assert_eq!(p_full.icon_pages.len(), 3);
+        assert!(!p_full.add_hd_rgba_icon(4, (512, 512), &huge));
     }
 }

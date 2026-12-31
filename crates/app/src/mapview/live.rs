@@ -694,6 +694,11 @@ pub struct Live {
     /// A frame put off set new light sources, so the redraw it falls back
     /// on relights (design: render (#138)).
     relight_owed: bool,
+    /// Target HD render density (`1..=4`) requested by the client vs. the
+    /// density last installed by [`Live::redraw`]. Kept separate from `owed`
+    /// so paused/unfocused network suppression is never bypassed.
+    requested_density: u32,
+    installed_density: u32,
     /// The cells whose overlay left its start value in a tick whose frame
     /// was put off: they join the changed overlays at the next redraw, as
     /// that tick's redraw would have joined them (design: render (#138)).
@@ -1707,6 +1712,8 @@ impl Live {
             drawn_lines: None,
             owed: false,
             relight_owed: false,
+            requested_density: 1,
+            installed_density: 1,
             joined_overlays: BTreeSet::new(),
             battlefield: None,
             keep_all_objects: false,
@@ -4358,6 +4365,24 @@ impl Live {
         (moved, joins)
     }
 
+    /// Whether the standalone vehicle-destruction mod effect uses `scale > 1`.
+    pub(crate) fn has_hd_vehicle_effect(&self) -> bool {
+        self.vehicle_effects
+            .as_ref()
+            .is_some_and(VehicleEffects::is_hd)
+    }
+
+    /// Sets the target HD map render density (`1..=4`) without touching tick
+    /// debt (`owed`). Consumed through the gated body-redraw path.
+    pub(crate) fn set_requested_density(&mut self, density: u32) {
+        self.requested_density = density.clamp(1, 4);
+    }
+
+    /// Whether a density change awaits a gated body redraw.
+    pub(crate) fn density_stale(&self) -> bool {
+        self.requested_density != self.installed_density
+    }
+
     /// Whether a frame put off ([`Live::put_off_frame`]) waits for a
     /// redraw (design: render (#138)).
     pub fn owes_frame(&self) -> bool {
@@ -4386,14 +4411,12 @@ impl Live {
             if item.stack.is_some() {
                 return true;
             }
-            let Some(image) = scene.images.get(item.image as usize) else {
+            if (item.image as usize) >= scene.images.len() {
                 return true;
-            };
+            }
+            let (lw, lh) = scene.logical_size(item.image);
             let (x, y) = (i64::from(item.x), i64::from(item.y));
-            x < right
-                && y < bottom
-                && x + i64::from(image.width()) > left
-                && y + i64::from(image.height()) > top
+            x < right && y < bottom && x + i64::from(lw) > left && y + i64::from(lh) > top
         })
     }
 
@@ -4403,6 +4426,7 @@ impl Live {
     pub fn redraw(&mut self, inputs: &Inputs, scene: &mut Scene) {
         // design: render (#138) (this redraw draws every frame put off before it)
         self.owed = false;
+        self.painter.render_scale = self.requested_density;
         // design: render (#145) (the benchmark's parts of the scene update)
         let mut lap = self.lap_start();
         // design: render (#139) (the redraw finds the status order afresh)
@@ -4968,6 +4992,7 @@ impl Live {
         self.draw_status(inputs, scene);
         // design: render (#104): the transient voxel images no redraw has used for a while are released
         self.painter.end_redraw(scene);
+        self.installed_density = self.requested_density;
         self.laps.status += self.lap_end(&mut lap);
     }
 

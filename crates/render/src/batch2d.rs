@@ -24,29 +24,58 @@ pub const MODE_GLYPH: u32 = 2;
 /// Mode: an RGBA image.
 pub const MODE_IMAGE: u32 = 3;
 /// A small direct-colour sprite packed row-major into the RGBA palette
-/// texture. It never uses space reserved for legacy glyphs and sprites.
+/// texture (legacy) or a bound group-1 HD icon page (`HD_FLAG` set).
 pub const MODE_RGBA_SPRITE: u32 = 4;
+
+/// Bit mask extracting the mode (`0..=4`) from [`Quad::mode_row`].
+pub const MODE_MASK: u32 = 0x7F;
+
+/// Flag in [`Quad::mode_row`] enabling physical-pixel sampling for HD map
+/// images (`MODE_IMAGE | HD_FLAG`) and HD UI icon pages (`MODE_RGBA_SPRITE | HD_FLAG`).
+pub const HD_FLAG: u32 = 0x80;
+
+/// Maximum number of `2048 × 2048` `Rgba8Unorm` pages allocated for HD UI icons.
+/// Each page holds 63 max-size (`272 × 208`) icons → 189 slots for 128 icons.
+pub const MAX_ICON_PAGES: usize = 3;
 
 /// The atlas's side in texels (the WebGL2 floor of the texture size).
 pub const ATLAS_SIZE: u32 = 2048;
 
-/// One quad: GPU instance data.
+/// Uniform block for `batch2d.wgsl` (16 bytes, `VERTEX_FRAGMENT` visible).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+struct ScreenUniform {
+    size: [f32; 2],
+    display_factor: u32,
+    map_scale: u32,
+}
+
+/// One quad: GPU instance data (64 bytes, first 56 bytes are vertex attributes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct Quad {
-    /// Destination x, y, width, height in screen pixels.
+    /// Destination x, y, width, height in logical view pixels (clipped).
     pub dst: [i32; 4],
-    /// Source x, y, width, height in the atlas or image.
+    /// Source x, y, width, height in the atlas, page, or image.
     pub src: [i32; 4],
-    /// Colour, `r | g << 8 | b << 16 | a << 24`.
+    /// Colour, `r | g << 8 | b << 16 | a << 24` (or legacy RGBA sprite stride).
     pub rgba: u32,
-    /// Mode in the low byte, palette row above.
+    /// Mode in bits 0..6, `HD_FLAG` in bit 7, palette row in bits 8..31.
     pub mode_row: u32,
-    /// The image (mode 3); not read by the shader.
+    /// Unclipped transformed logical destination rect `[x, y, w, h]` used by
+    /// HD quads so clipping never alters sampling phase.
+    pub full_dst: [i32; 4],
+    /// The image ID (mode 3) or icon page ID (mode 4 + `HD_FLAG`); CPU-only.
     pub image: u32,
-    /// Padding.
+    /// Padding; CPU-only.
     pub pad: u32,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<ScreenUniform>() == 16);
+    assert!(std::mem::size_of::<Quad>() == 64);
+    assert!(std::mem::offset_of!(Quad, full_dst) == 40);
+};
 
 /// Packs an RGBA colour.
 pub const fn pack(c: [u8; 4]) -> u32 {
@@ -61,16 +90,19 @@ impl Quad {
             src: [0, 0, 1, 1],
             rgba: pack(rgba),
             mode_row: MODE_SOLID,
+            full_dst: dst,
             ..Self::default()
         }
     }
 
     /// A sprite region of the atlas, 1:1, drawn with palette `row`.
     pub fn sprite(x: i32, y: i32, region: [i32; 4], row: u32) -> Self {
+        let dst = [x, y, region[2], region[3]];
         Self {
-            dst: [x, y, region[2], region[3]],
+            dst,
             src: region,
             mode_row: MODE_SPRITE | row << 8,
+            full_dst: dst,
             ..Self::default()
         }
     }
@@ -78,22 +110,40 @@ impl Quad {
     /// A sprite stored as consecutive RGBA texels starting at palette
     /// row `base`. Keep the original stride across clipping and scaling.
     pub fn rgba_sprite(x: i32, y: i32, size: (i32, i32), base: u32) -> Self {
+        let dst = [x, y, size.0, size.1];
         Self {
-            dst: [x, y, size.0, size.1],
+            dst,
             src: [0, 0, size.0, size.1],
             rgba: size.0 as u32,
             mode_row: MODE_RGBA_SPRITE | base << 8,
+            full_dst: dst,
+            ..Self::default()
+        }
+    }
+
+    /// An HD RGBA sprite stored on icon page `page` at physical rectangle `src`,
+    /// placed into logical destination `(x, y, logical.0, logical.1)`.
+    pub fn hd_rgba_sprite(x: i32, y: i32, logical: (i32, i32), src: [i32; 4], page: u32) -> Self {
+        let dst = [x, y, logical.0, logical.1];
+        Self {
+            dst,
+            src,
+            mode_row: MODE_RGBA_SPRITE | HD_FLAG,
+            full_dst: dst,
+            image: page,
             ..Self::default()
         }
     }
 
     /// A glyph region of the atlas, 1:1, in `rgba`.
     pub fn glyph(x: i32, y: i32, region: [i32; 4], rgba: [u8; 4]) -> Self {
+        let dst = [x, y, region[2], region[3]];
         Self {
-            dst: [x, y, region[2], region[3]],
+            dst,
             src: region,
             rgba: pack(rgba),
             mode_row: MODE_GLYPH,
+            full_dst: dst,
             ..Self::default()
         }
     }
@@ -104,20 +154,44 @@ impl Quad {
             dst,
             src: [0, 0, size.0, size.1],
             mode_row: MODE_IMAGE,
+            full_dst: dst,
             image,
             ..Self::default()
         }
     }
 
-    fn mode(&self) -> u32 {
-        self.mode_row & 255
+    /// An HD battlefield image of physical `size` drawn into logical `dst` using
+    /// exact Grid-first physical sampling.
+    pub fn hd_image(image: u32, size: (i32, i32), dst: [i32; 4]) -> Self {
+        Self {
+            dst,
+            src: [0, 0, size.0, size.1],
+            mode_row: MODE_IMAGE | HD_FLAG,
+            full_dst: dst,
+            image,
+            ..Self::default()
+        }
+    }
+
+    /// Mode value (`0..=4`), excluding `HD_FLAG` and palette row bits.
+    pub fn mode(&self) -> u32 {
+        self.mode_row & MODE_MASK
+    }
+
+    /// Whether this quad uses HD physical-pixel sampling.
+    pub fn is_hd(&self) -> bool {
+        (self.mode_row & HD_FLAG) != 0
     }
 
     /// Whether the quad draws anything: a positive destination and source
     /// size (design: render (#151): a quad with an empty or negative size
     /// draws nothing, never mirrored).
     pub fn drawable(&self) -> bool {
-        self.dst[2] > 0 && self.dst[3] > 0 && self.src[2] > 0 && self.src[3] > 0
+        self.dst[2] > 0
+            && self.dst[3] > 0
+            && self.src[2] > 0
+            && self.src[3] > 0
+            && (!self.is_hd() || (self.full_dst[2] > 0 && self.full_dst[3] > 0))
     }
 }
 
@@ -131,10 +205,31 @@ pub fn drawable(quads: &[Quad]) -> std::borrow::Cow<'_, [Quad]> {
     }
 }
 
+/// Destination-only clipping for HD quads: intersects `q.dst` with `clip`
+/// while preserving `q.full_dst` and `q.src` so physical sampling phase never
+/// shifts.
+pub fn clip_hd(q: Quad, clip: [i32; 4]) -> Option<Quad> {
+    let [x, y, w, h] = q.dst;
+    let x0 = x.max(clip[0]);
+    let y0 = y.max(clip[1]);
+    let x1 = (x + w).min(clip[0] + clip[2]);
+    let y1 = (y + h).min(clip[1] + clip[3]);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let mut out = q;
+    out.dst = [x0, y0, x1 - x0, y1 - y0];
+    Some(out)
+}
+
 /// Clips a 1:1 quad (solid, sprite or glyph) to `clip` by moving its
 /// source and destination together; `None` when nothing is left. Image
-/// quads are returned unchanged when they meet the clip.
+/// quads are returned unchanged when they meet the clip. HD quads use
+/// destination-only clipping ([`clip_hd`]).
 pub fn clip(q: Quad, clip: [i32; 4]) -> Option<Quad> {
+    if q.is_hd() {
+        return clip_hd(q, clip);
+    }
     let [x, y, w, h] = q.dst;
     let x0 = x.max(clip[0]);
     let y0 = y.max(clip[1]);
@@ -180,17 +275,25 @@ pub fn line_into(out: &mut Vec<Quad>, from: (i32, i32), to: (i32, i32), rgba: [u
     let mut err = dx + dy;
     let start = out.len();
     loop {
-        let run = out[start..].last_mut().map(|q| &mut q.dst);
+        let run = out[start..].last_mut();
         match run {
-            Some([rx, ry, rw, 1]) if *ry == y && x == *rx + *rw => *rw += 1,
-            Some([rx, ry, rw, 1]) if *ry == y && x == *rx - 1 => {
-                *rx -= 1;
-                *rw += 1;
+            Some(q) if q.dst[3] == 1 && q.dst[1] == y && x == q.dst[0] + q.dst[2] => {
+                q.dst[2] += 1;
+                q.full_dst = q.dst;
             }
-            Some([rx, ry, 1, rh]) if *rx == x && y == *ry + *rh => *rh += 1,
-            Some([rx, ry, 1, rh]) if *rx == x && y == *ry - 1 => {
-                *ry -= 1;
-                *rh += 1;
+            Some(q) if q.dst[3] == 1 && q.dst[1] == y && x == q.dst[0] - 1 => {
+                q.dst[0] -= 1;
+                q.dst[2] += 1;
+                q.full_dst = q.dst;
+            }
+            Some(q) if q.dst[2] == 1 && q.dst[0] == x && y == q.dst[1] + q.dst[3] => {
+                q.dst[3] += 1;
+                q.full_dst = q.dst;
+            }
+            Some(q) if q.dst[2] == 1 && q.dst[0] == x && y == q.dst[1] - 1 => {
+                q.dst[1] -= 1;
+                q.dst[3] += 1;
+                q.full_dst = q.dst;
             }
             _ => out.push(Quad::solid([x, y, 1, 1], rgba)),
         }
@@ -310,6 +413,99 @@ impl Atlas {
     }
 }
 
+/// CPU side of one `Rgba8Unorm` icon page (4 bytes per texel, shelf-packed
+/// with 4-byte dirty-row tracking).
+#[derive(Clone, Debug)]
+pub struct RgbaAtlas {
+    size: u32,
+    pixels: Vec<u8>,
+    x: u32,
+    y: u32,
+    shelf: u32,
+    dirty: Option<(u32, u32)>,
+}
+
+impl RgbaAtlas {
+    /// An empty RGBA page of `size` × `size`.
+    pub fn new(size: u32) -> Self {
+        Self {
+            size,
+            pixels: vec![0; (size as usize) * (size as usize) * 4],
+            x: 0,
+            y: 0,
+            shelf: 0,
+            dirty: Some((0, size)),
+        }
+    }
+
+    /// Page side in texels.
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// Whether rows have changed since the last GPU upload.
+    pub fn dirty(&self) -> bool {
+        self.dirty.is_some()
+    }
+
+    /// Marks the page uploaded.
+    pub fn uploaded(&mut self) {
+        self.dirty = None;
+    }
+
+    /// Marks all rows dirty for a fresh GPU device.
+    pub fn touch(&mut self) {
+        self.dirty = Some((0, self.size));
+    }
+
+    fn changed(&mut self, from: u32, to: u32) {
+        self.dirty = Some(match self.dirty {
+            Some((a, b)) => (a.min(from), b.max(to)),
+            None => (from, to),
+        });
+    }
+
+    /// Adds a tightly packed `w` × `h` RGBA8 image; returns its region `[x, y, w, h]`.
+    pub fn add(&mut self, w: u32, h: u32, rgba: &[u8]) -> Option<[i32; 4]> {
+        if w == 0 || h == 0 || w > self.size || rgba.len() < (w as usize) * (h as usize) * 4 {
+            return None;
+        }
+        if self.x + w > self.size {
+            let y = self.y + self.shelf + 1;
+            if y + h > self.size {
+                return None;
+            }
+            self.x = 0;
+            self.y = y;
+            self.shelf = 0;
+        }
+        if self.y + h > self.size {
+            return None;
+        }
+        let stride = self.size as usize * 4;
+        let row_bytes = w as usize * 4;
+        for row in 0..h {
+            let at = (self.y + row) as usize * stride + self.x as usize * 4;
+            let from = row as usize * row_bytes;
+            self.pixels[at..at + row_bytes].copy_from_slice(&rgba[from..from + row_bytes]);
+        }
+        let r = [self.x as i32, self.y as i32, w as i32, h as i32];
+        self.x += w + 1;
+        self.shelf = self.shelf.max(h);
+        self.changed(self.y, self.y + h);
+        Some(r)
+    }
+
+    /// Borrowed view as a [`CpuImage`] for [`reference_scaled`].
+    pub fn as_cpu_image(&self) -> CpuImage {
+        CpuImage {
+            w: self.size as i32,
+            h: self.size as i32,
+            rgba: self.pixels.clone(),
+        }
+    }
+}
+
 /// An RGBA image for [`reference`].
 #[derive(Clone, Debug)]
 pub struct CpuImage {
@@ -351,23 +547,66 @@ pub fn reference(
     width: i32,
     height: i32,
 ) -> Vec<u8> {
-    let mut out: Vec<u8> = std::iter::repeat_n([0u8, 0, 0, 255], (width * height) as usize)
+    reference_scaled(
+        quads,
+        atlas,
+        palettes,
+        images,
+        &BTreeMap::new(),
+        width,
+        height,
+        1,
+        1,
+    )
+}
+
+/// Physical-resolution CPU model of `batch2d.wgsl` matching GPU output for
+/// both legacy quads (nearest-neighbour enlarged by `display_factor`) and HD
+/// quads (`MODE_IMAGE | HD_FLAG` with `map_scale`, `MODE_RGBA_SPRITE | HD_FLAG`
+/// sampling `icon_pages`).
+#[allow(clippy::too_many_arguments)]
+pub fn reference_scaled(
+    quads: &[Quad],
+    atlas: &Atlas,
+    palettes: &[[u8; 1024]],
+    images: &BTreeMap<u32, CpuImage>,
+    icon_pages: &BTreeMap<u32, CpuImage>,
+    width: i32,
+    height: i32,
+    display_factor: u32,
+    map_scale: u32,
+) -> Vec<u8> {
+    let f = display_factor.max(1) as i32;
+    let s = map_scale.max(1) as i32;
+    let pw = width * f;
+    let ph = height * f;
+    let mut out: Vec<u8> = std::iter::repeat_n([0u8, 0, 0, 255], (pw * ph) as usize)
         .flatten()
         .collect();
     for q in quads.iter().filter(|q| q.drawable()) {
         let [x, y, w, h] = q.dst;
-        for py in y.max(0)..(y + h).min(height) {
-            for px in x.max(0)..(x + w).min(width) {
-                let (tx, ty) = texel(q, px - x, py - y);
-                let c = match q.mode() {
-                    MODE_SOLID => Some(q.rgba.to_le_bytes()),
-                    MODE_RGBA_SPRITE => {
-                        let at = (ty as u32 * q.rgba + tx as u32) as usize;
-                        palettes
-                            .get((q.mode_row >> 8) as usize + at / 256)
-                            .map(|row| row.as_chunks::<4>().0[at % 256])
-                    }
-                    MODE_IMAGE => images.get(&q.image).map(|im| {
+        let px0 = (x * f).max(0);
+        let px1 = ((x + w) * f).min(pw);
+        let py0 = (y * f).max(0);
+        let py1 = ((y + h) * f).min(ph);
+        let mode = q.mode();
+        let hd = q.is_hd();
+        for py in py0..py1 {
+            for px in px0..px1 {
+                let c = if hd && mode == MODE_IMAGE {
+                    let rx = (px - f * q.full_dst[0]).max(0);
+                    let ry = (py - f * q.full_dst[1]).max(0);
+                    let (dx, dy) = (rx / f, ry / f);
+                    let (subx, suby) = (rx - dx * f, ry - dy * f);
+                    let vx = (q.src[2] / s).max(1);
+                    let vy = (q.src[3] / s).max(1);
+                    let wx = ((2 * dx + 1) * vx) / (2 * q.full_dst[2].max(1));
+                    let wy = ((2 * dy + 1) * vy) / (2 * q.full_dst[3].max(1));
+                    let sx = ((2 * subx + 1) * s) / (2 * f);
+                    let sy = ((2 * suby + 1) * s) / (2 * f);
+                    let tx = q.src[0] + (wx * s + sx).clamp(0, q.src[2] - 1);
+                    let ty = q.src[1] + (wy * s + sy).clamp(0, q.src[3] - 1);
+                    images.get(&q.image).map(|im| {
                         let at = ((ty * im.w + tx) * 4) as usize;
                         [
                             im.rgba[at],
@@ -375,30 +614,77 @@ pub fn reference(
                             im.rgba[at + 2],
                             im.rgba[at + 3],
                         ]
-                    }),
-                    m => {
-                        let i = atlas.get(tx, ty);
-                        if i == 0 {
-                            None
-                        } else if m == MODE_GLYPH {
-                            Some(q.rgba.to_le_bytes())
-                        } else {
-                            let row = (q.mode_row >> 8) as usize;
-                            palettes.get(row).map(|p| {
-                                let at = usize::from(i) * 4;
-                                [p[at], p[at + 1], p[at + 2], p[at + 3]]
-                            })
+                    })
+                } else if hd && mode == MODE_RGBA_SPRITE {
+                    let rx = (px - f * q.full_dst[0]).max(0);
+                    let ry = (py - f * q.full_dst[1]).max(0);
+                    let tx = q.src[0]
+                        + (((2 * rx + 1) * q.src[2]) / (2 * q.full_dst[2].max(1) * f))
+                            .clamp(0, q.src[2] - 1);
+                    let ty = q.src[1]
+                        + (((2 * ry + 1) * q.src[3]) / (2 * q.full_dst[3].max(1) * f))
+                            .clamp(0, q.src[3] - 1);
+                    icon_pages.get(&q.image).map(|im| {
+                        let at = ((ty * im.w + tx) * 4) as usize;
+                        [
+                            im.rgba[at],
+                            im.rgba[at + 1],
+                            im.rgba[at + 2],
+                            im.rgba[at + 3],
+                        ]
+                    })
+                } else {
+                    let lx = px / f - x;
+                    let ly = py / f - y;
+                    let (tx, ty) = texel(q, lx, ly);
+                    match mode {
+                        MODE_SOLID => Some(q.rgba.to_le_bytes()),
+                        MODE_RGBA_SPRITE => {
+                            let at = (ty as u32 * q.rgba + tx as u32) as usize;
+                            palettes
+                                .get((q.mode_row >> 8) as usize + at / 256)
+                                .map(|row| row.as_chunks::<4>().0[at % 256])
+                        }
+                        MODE_IMAGE => images.get(&q.image).map(|im| {
+                            let at = ((ty * im.w + tx) * 4) as usize;
+                            [
+                                im.rgba[at],
+                                im.rgba[at + 1],
+                                im.rgba[at + 2],
+                                im.rgba[at + 3],
+                            ]
+                        }),
+                        m => {
+                            let i = atlas.get(tx, ty);
+                            if i == 0 {
+                                None
+                            } else if m == MODE_GLYPH {
+                                Some(q.rgba.to_le_bytes())
+                            } else {
+                                let row = (q.mode_row >> 8) as usize;
+                                palettes.get(row).map(|p| {
+                                    let at = usize::from(i) * 4;
+                                    [p[at], p[at + 1], p[at + 2], p[at + 3]]
+                                })
+                            }
                         }
                     }
                 };
                 if let Some(c) = c {
-                    let at = ((py * width + px) * 4) as usize;
+                    let at = ((py * pw + px) * 4) as usize;
                     blend(&mut out[at..at + 4], c);
                 }
             }
         }
     }
     out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunBinding {
+    None,
+    Image(u32),
+    IconPage(u32),
 }
 
 struct GpuImage {
@@ -419,15 +705,16 @@ pub struct Batch2d {
     group0: wgpu::BindGroup,
     dummy: wgpu::BindGroup,
     images: BTreeMap<u32, GpuImage>,
+    icon_pages: BTreeMap<u32, GpuImage>,
     instances: wgpu::Buffer,
     capacity: u64,
-    runs: Vec<(Option<u32>, u32, u32)>,
+    runs: Vec<(RunBinding, u32, u32)>,
     /// The quads in `instances` and the target size in `screen`, as last
     /// written: a prepare of the same skips the writes (#124).
     held: Vec<Quad>,
     /// Reusable buffer for filtering drawable quads without per-frame allocation.
     scratch: Vec<Quad>,
-    held_size: Option<(u32, u32)>,
+    held_screen: Option<(u32, u32, u32, u32)>,
     stats: BatchStats,
 }
 
@@ -504,11 +791,17 @@ fn view(t: &wgpu::Texture) -> wgpu::TextureView {
     t.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+/// Writes `h` rows of a four-byte RGBA8 texture of width `w` from row `y`.
+fn write_rows_rgba(queue: &wgpu::Queue, t: &wgpu::Texture, w: u32, y: u32, h: u32, data: &[u8]) {
+    write_at(queue, t, y, w, h, 4, data);
+}
+
+const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     0 => Sint32x4,
     1 => Sint32x4,
     2 => Uint32,
     3 => Uint32,
+    4 => Sint32x4,
 ];
 
 impl Batch2d {
@@ -532,7 +825,7 @@ impl Batch2d {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -635,12 +928,13 @@ impl Batch2d {
             group0,
             dummy,
             images: BTreeMap::new(),
+            icon_pages: BTreeMap::new(),
             instances,
             capacity,
             runs: Vec::new(),
             held: Vec::new(),
             scratch: Vec::new(),
-            held_size: None,
+            held_screen: None,
             stats: BatchStats::default(),
         }
     }
@@ -828,13 +1122,69 @@ impl Batch2d {
         self.images.remove(&id);
     }
 
+    /// Uploads dirty rows of HD UI RGBA icon page `page`, creating or resizing
+    /// the GPU texture if needed.
+    pub fn upload_icon_page(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        page: u32,
+        atlas: &mut RgbaAtlas,
+    ) {
+        let size = atlas.size();
+        if size == 0 || size > device.limits().max_texture_dimension_2d {
+            atlas.uploaded();
+            return;
+        }
+        let fresh = self
+            .icon_pages
+            .get(&page)
+            .is_none_or(|p| p.size != (size, size));
+        if fresh {
+            let t = texture(
+                device,
+                "batch2d icon page",
+                size,
+                size,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("batch2d icon page"),
+                layout: &self.layout1,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view(&t)),
+                }],
+            });
+            self.icon_pages.insert(
+                page,
+                GpuImage {
+                    texture: Some(t),
+                    size: (size, size),
+                    group,
+                },
+            );
+            atlas.touch();
+        }
+        if let Some((from, to)) = atlas.dirty
+            && let Some(t) = self.icon_pages.get(&page).and_then(|p| p.texture.as_ref())
+        {
+            let stride = size as usize * 4;
+            let rows = &atlas.pixels[from as usize * stride..to as usize * stride];
+            self.stats.uploads += 1;
+            self.stats.upload_bytes += rows.len() as u64;
+            write_rows_rgba(queue, t, size, from, to - from, rows);
+            atlas.uploaded();
+        }
+    }
+
+    /// Removes all uploaded HD icon pages.
+    pub fn clear_icon_pages(&mut self) {
+        self.icon_pages.clear();
+    }
+
     /// Writes the quads of the next [`draw`](Self::draw) for a target of
-    /// `size` pixels, and splits them into runs by image.
-    ///
-    /// design: render (#124): the batch keeps the quads and the size it
-    /// last wrote; the same size writes no screen uniform again, and the
-    /// same quads write no instances and keep their runs (the runs follow
-    /// from the quads alone).
+    /// `size` logical pixels at 1× display factor and 1× map scale.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -842,10 +1192,32 @@ impl Batch2d {
         size: (u32, u32),
         quads: &[Quad],
     ) {
-        if self.held_size != Some(size) {
-            let s: [f32; 4] = [size.0 as f32, size.1 as f32, 0.0, 0.0];
-            queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&s));
-            self.held_size = Some(size);
+        self.prepare_scaled(device, queue, size, 1, 1, quads);
+    }
+
+    /// Writes the quads of the next [`draw`](Self::draw) for a logical view of
+    /// `size` pixels rendered onto a viewport scaled by `display_factor` with
+    /// HD map density `map_scale`.
+    pub fn prepare_scaled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+        display_factor: u32,
+        map_scale: u32,
+        quads: &[Quad],
+    ) {
+        let factor = display_factor.max(1);
+        let mscale = map_scale.max(1);
+        let key = (size.0, size.1, factor, mscale);
+        if self.held_screen != Some(key) {
+            let uniform = ScreenUniform {
+                size: [size.0 as f32, size.1 as f32],
+                display_factor: factor,
+                map_scale: mscale,
+            };
+            queue.write_buffer(&self.screen, 0, bytemuck::bytes_of(&uniform));
+            self.held_screen = Some(key);
         }
         // As `reference`: a quad without size draws nothing (the shader
         // would mirror a negative size and clamp a zero source wrongly).
@@ -896,10 +1268,16 @@ impl Batch2d {
                 *len = same as u32 - *first;
             }
             for (i, q) in self.held.iter().enumerate().skip(same) {
-                let img = (q.mode() == MODE_IMAGE).then_some(q.image);
+                let binding = if q.mode() == MODE_IMAGE {
+                    RunBinding::Image(q.image)
+                } else if q.mode() == MODE_RGBA_SPRITE && q.is_hd() {
+                    RunBinding::IconPage(q.image)
+                } else {
+                    RunBinding::None
+                };
                 match self.runs.last_mut() {
-                    Some((last, _, len)) if *last == img => *len += 1,
-                    _ => self.runs.push((img, i as u32, 1)),
+                    Some((last, _, len)) if *last == binding => *len += 1,
+                    _ => self.runs.push((binding, i as u32, 1)),
                 }
             }
         }
@@ -915,13 +1293,18 @@ impl Batch2d {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group0, &[]);
         let stride = std::mem::size_of::<Quad>() as u64;
-        for &(img, first, len) in &self.runs {
-            let group = img
-                .and_then(|i| self.images.get(&i))
-                .map_or(&self.dummy, |i| &i.group);
-            if img.is_some() && !img.is_some_and(|i| self.images.contains_key(&i)) {
-                continue;
-            }
+        for &(binding, first, len) in &self.runs {
+            let group = match binding {
+                RunBinding::None => &self.dummy,
+                RunBinding::Image(i) => match self.images.get(&i) {
+                    Some(img) => &img.group,
+                    None => continue,
+                },
+                RunBinding::IconPage(p) => match self.icon_pages.get(&p) {
+                    Some(page) => &page.group,
+                    None => continue,
+                },
+            };
             pass.set_bind_group(1, group, &[]);
             let from = u64::from(first) * stride;
             let to = from + u64::from(len) * stride;
@@ -936,8 +1319,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quad_is_48_bytes_and_packs_colours() {
-        assert_eq!(std::mem::size_of::<Quad>(), 48);
+    fn quad_is_64_bytes_and_packs_colours() {
+        assert_eq!(std::mem::size_of::<Quad>(), 64);
+        assert_eq!(std::mem::offset_of!(Quad, full_dst), 40);
+        assert_eq!(std::mem::offset_of!(Quad, image), 56);
+        assert_eq!(std::mem::size_of::<ScreenUniform>(), 16);
+        assert_eq!(std::mem::offset_of!(ScreenUniform, display_factor), 8);
+        assert_eq!(std::mem::offset_of!(ScreenUniform, map_scale), 12);
         assert_eq!(pack([1, 2, 3, 4]).to_le_bytes(), [1, 2, 3, 4]);
     }
 

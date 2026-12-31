@@ -393,6 +393,19 @@ pub struct Frame {
     pub alpha: Vec<u8>,
 }
 
+/// Exact integer pixel-centre mapping from a coordinate in `[0, logical)` to
+/// `[0, physical)`. For `physical == logical` this is the identity; for
+/// `physical == logical * scale` it picks the centre texel of the `scale × scale`
+/// block (`coord * scale + scale / 2`), matching the GPU's `S = 1` formula.
+#[inline]
+pub(crate) fn center_texel(coord: u32, logical: u32, physical: u32) -> u32 {
+    if physical == logical || logical == 0 || physical == 0 {
+        return coord;
+    }
+    (((2 * u64::from(coord) + 1) * u64::from(physical)) / (2 * u64::from(logical)))
+        .min(u64::from(physical - 1)) as u32
+}
+
 /// Q(v) = trunc₀(v / 3) × 3 (S-0102 F2).
 pub fn quantise_depth(v: i32) -> i32 {
     // spec: S-0102 F2 (Q(v) = trunc₀(v / 3) × 3)
@@ -441,19 +454,26 @@ impl Frame {
     /// pixels were painted (passed every test of the drawing), which the
     /// pointer pick reads ([`crate::scene::Scene::object_at`]).
     pub fn draw(&mut self, d: &Drawing<'_>, rows: &[Row565], q: &ComposeQuirks) -> usize {
-        self.draw_with_rgba(d, rows, q, None)
+        self.draw_with_rgba_scaled(d, rows, q, None, (d.image.width(), d.image.height()))
     }
 
     /// The same coverage and depth tests for both palette and direct-colour
-    /// drawings. Only the latter supply a second RGB and palette index plane.
-    pub(crate) fn draw_with_rgba(
+    /// drawings, decoupling logical 1× world dimensions (`logical_size`) from
+    /// physical image texels (`d.image.width() × d.image.height()`).
+    pub(crate) fn draw_with_rgba_scaled(
         &mut self,
         d: &Drawing<'_>,
         rows: &[Row565],
         q: &ComposeQuirks,
         rgb_indices: Option<&[[u8; 4]]>,
+        logical_size: (u32, u32),
     ) -> usize {
-        let (w, h) = (d.image.width() as i32, d.image.height() as i32);
+        let (tw, th) = (d.image.width(), d.image.height());
+        let (lw, lh) = logical_size;
+        if lw == 0 || lh == 0 || tw == 0 || th == 0 {
+            return 0;
+        }
+        let (w, h) = (lw as i32, lh as i32);
         let (fw, fh) = (self.width as i32, self.height as i32);
         let x0 = d.x.max(0);
         let x1 = (d.x + w).min(fw);
@@ -488,9 +508,12 @@ impl Frame {
                     companion,
                 } => self.profile_row_depth(*profile, *bias, companion.is_some(), r0, r1, y),
             };
+            let iy = (y - d.y) as u32;
+            let ty = center_texel(iy, lh, th);
             for x in x0..x1 {
-                let (ix, iy) = ((x - d.x) as u32, (y - d.y) as u32);
-                let Some(index) = d.image.get(ix, iy) else {
+                let ix = (x - d.x) as u32;
+                let tx = center_texel(ix, lw, tw);
+                let Some(index) = d.image.get(tx, ty) else {
                     continue;
                 };
                 // spec: S-0104 claim 6 (entry 0 is transparent in every row);
@@ -500,7 +523,8 @@ impl Frame {
                 }
                 let (index, colour) = match rgb_indices {
                     Some(pixels) => {
-                        let [r, g, b, palette] = pixels[iy as usize * w as usize + ix as usize];
+                        // Index the colour plane with its physical row stride `tw`.
+                        let [r, g, b, palette] = pixels[ty as usize * tw as usize + tx as usize];
                         (palette, Some([r, g, b, index]))
                     }
                     None => (index, None),

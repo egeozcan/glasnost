@@ -147,27 +147,42 @@ fn gpu_shot(shots: &Shots, c: &mut Client) {
     queue.submit([encoder.finish()]);
     let rgba = render_rgba(&device, &queue, w, h, |pass| draw.draw(pass));
     assert!(!c.cpu_map, "the GPU battlefield did not fail");
+    let render_scale = c.session.as_ref().unwrap().render_scale();
     c.cpu_map = true;
     let file = format!("game-gpu-{f}x.png");
     std::fs::write(shots.dir.join(&file), png::png(w, h, &rgba)).unwrap();
     // Outside the battlefield (the interface) the two paths agree exactly;
-    // count the pixels that differ.
+    // inside `map_rect()`, an HD battlefield (`render_scale > 1`) resolves
+    // physical-resolution detail absent from the 1x-upscaled CPU frame.
     let m = c.session.as_ref().unwrap().map_rect();
     let (mut differ, mut n) = (0u64, 0u64);
+    let (mut map_differ, mut map_n) = (0u64, 0u64);
     for y in 0..h as i32 {
         for x in 0..w as i32 {
             let v = glasnost_ui::geom::Point::new(x / f as i32, y / f as i32);
+            let at = ((y * w as i32 + x) * 4) as usize;
             if m.contains(v) {
+                map_n += 1;
+                if rgba[at..at + 3] != cpu[at..at + 3] {
+                    map_differ += 1;
+                }
                 continue;
             }
-            let at = ((y * w as i32 + x) * 4) as usize;
             n += 1;
             if rgba[at..at + 3] != cpu[at..at + 3] {
                 differ += 1;
             }
         }
     }
-    println!("wrote {file}: {differ} of {n} interface pixels differ from the CPU frame upscaled");
+    println!(
+        "wrote {file} (render_scale={render_scale}x): {differ} of {n} interface pixels and {map_differ} of {map_n} battlefield pixels differ from the CPU frame upscaled"
+    );
+    if render_scale > 1 {
+        assert!(
+            map_differ > 0,
+            "HD GPU battlefield at render_scale={render_scale}x must differ from 1x-upscaled CPU pixels inside map_rect()"
+        );
+    }
 }
 
 fn screens(dir: &std::path::Path, out: &std::path::Path, factor: i32) {
@@ -270,4 +285,169 @@ fn screens_at_one_and_two_times() {
     for factor in [1, 2] {
         screens(std::path::Path::new(&dir), &out, factor);
     }
+}
+
+/// Non-ignored synthetic HD HiDPI check: mounts a 2× HD effect and injects a
+/// 2× RGBA sprite on a synthetic battlefield at display factor 2, runs
+/// `GpuDraw`, and verifies `render_scale == 2`, physical-resolution differences
+/// against the 1×-upscaled CPU snapshot inside `map_rect()`, and distinct
+/// adjacent physical subpixels within a single logical battlefield pixel.
+#[test]
+fn synthetic_hd_battlefield_resolves_physical_subpixels_at_2x() {
+    use glasnost_app::game::GpuDraw;
+    use glasnost_app::game::session::Session;
+    use glasnost_app::mapview::load::Loaded;
+    use glasnost_render::compose::{DepthTest, Paint, Profile};
+    use glasnost_render::gpu;
+    use glasnost_render::offscreen::{OFFSCREEN_FORMAT, render_rgba};
+    use glasnost_render::scene::{Group, Item, ItemDepth};
+    use glasnost_render::wgpu;
+
+    let required = std::env::var("GLASNOST_REQUIRE_GPU").is_ok_and(|v| v == "1");
+    let (device, queue) = match gpu::shared_device() {
+        Ok(g) => (g.device, g.queue),
+        Err(gpu::SharedGpuError::NoAdapter(e)) if !required => {
+            eprintln!("skipping: {e} (set GLASNOST_REQUIRE_GPU=1 to make this fatal)");
+            return;
+        }
+        Err(gpu::SharedGpuError::NoAdapter(e)) => panic!("GLASNOST_REQUIRE_GPU=1 but {e}"),
+        Err(e) => panic!("device opens: {e}"),
+    };
+
+    let mut setup = glasnost_ai::fixture::setup(7);
+    setup.houses[0].ai = false;
+    let loaded = Loaded::bare(
+        glasnost_ai::fixture::map(),
+        glasnost_ai::fixture::rules(),
+        glasnost_ai::fixture::catalogue(),
+        &setup,
+    )
+    .unwrap();
+    let mut s = Session::bare(loaded, "synthetic-hd".into(), None).unwrap();
+    s.play.local = None;
+
+    // Encode a synthetic 8x8 PNG representing a 4x4 logical @ 2x HD effect.
+    let mut fx_img = image::RgbaImage::new(8, 8);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            fx_img.put_pixel(
+                x,
+                y,
+                image::Rgba([(x * 30 + 10) as u8, (y * 30 + 10) as u8, 220, 255]),
+            );
+        }
+    }
+    let mut fx_png = std::io::Cursor::new(Vec::new());
+    fx_img
+        .write_to(&mut fx_png, image::ImageFormat::Png)
+        .unwrap();
+    s.attach_hd_vehicle_effect_png(fx_png.get_ref(), 2).unwrap();
+
+    let mut c = Client::new();
+    c.cpu_map = false;
+    c.set_window((1600, 1200), 2.0);
+    s.resize(c.size, c.ui_scale());
+    c.session = Some(s);
+    c.shell.screen = Screen::Game;
+
+    let f = c.display().factor as u32;
+    assert_eq!(f, 2);
+    let view = (c.size.0 as u32, c.size.1 as u32);
+    let (w, h) = (view.0 * f, view.1 * f);
+
+    let mut draw = GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    draw.set_screen(f, (w, h));
+
+    // Settle initial density=2 live redraw first.
+    {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("synthetic hd settle"),
+        });
+        draw.prepare(&device, &queue, &mut c, view, &mut encoder);
+        queue.submit([encoder.finish()]);
+        let _ = render_rgba(&device, &queue, w, h, |pass| draw.draw(pass));
+    }
+    assert_eq!(
+        c.session.as_ref().unwrap().render_scale(),
+        2,
+        "HD effect at 2x display factor must activate render_scale == 2"
+    );
+
+    // Inject a 4x4 physical (2x2 logical) 2x RGBA sprite with distinct adjacent subpixels.
+    {
+        let s = c.session.as_mut().unwrap();
+        let o = s.view().origin;
+        let row = s.scene_mut().add_row([0; 256]);
+        let mut sprite_rgba = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                sprite_rgba.extend_from_slice(&[x * 75 + 15, y * 75 + 15, 240, 255]);
+            }
+        }
+        let id = s
+            .scene_mut()
+            .add_rgba_scaled(4, 4, 2, sprite_rgba, None)
+            .unwrap();
+        s.scene_mut().items.push(Item {
+            image: id,
+            x: o.0 + 40,
+            y: o.1 + 40,
+            test: DepthTest::Ignore,
+            depth: ItemDepth::Profile {
+                profile: Profile::Flat,
+                bias: 0,
+                companion: None,
+            },
+            paint: Paint::Row(row),
+            group: Group::Effects,
+            provisional: false,
+            object: None,
+            stack: None,
+        });
+    }
+
+    // 1x-upscaled CPU snapshot for comparison (must preserve GPU render_scale == 2).
+    c.cpu_map = true;
+    let cpu = upscale(&c.frame_rgba(), view, f);
+    assert_eq!(c.session.as_ref().unwrap().render_scale(), 2);
+    c.cpu_map = false;
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("synthetic hd frame"),
+    });
+    draw.prepare(&device, &queue, &mut c, view, &mut encoder);
+    queue.submit([encoder.finish()]);
+    let rgba = render_rgba(&device, &queue, w, h, |pass| draw.draw(pass));
+    assert!(!c.cpu_map, "the GPU battlefield did not fail");
+    assert_eq!(c.session.as_ref().unwrap().render_scale(), 2);
+
+    let m = c.session.as_ref().unwrap().map_rect();
+    let px = ((m.x + 40) * f as i32) as usize;
+    let py = ((m.y + 40) * f as i32) as usize;
+    let pw = w as usize;
+    let p00 = &rgba[(py * pw + px) * 4..(py * pw + px) * 4 + 3];
+    let p10 = &rgba[(py * pw + px + 1) * 4..(py * pw + px + 1) * 4 + 3];
+    let p01 = &rgba[((py + 1) * pw + px) * 4..((py + 1) * pw + px) * 4 + 3];
+    assert_ne!(
+        p00, p10,
+        "adjacent horizontal physical subpixels inside map_rect() must be distinct at 2x"
+    );
+    assert_ne!(
+        p00, p01,
+        "adjacent vertical physical subpixels inside map_rect() must be distinct at 2x"
+    );
+
+    let mut map_differ = 0u64;
+    for y in (m.y * f as i32)..((m.y + m.h) * f as i32) {
+        for x in (m.x * f as i32)..((m.x + m.w) * f as i32) {
+            let at = ((y * w as i32 + x) * 4) as usize;
+            if rgba[at..at + 3] != cpu[at..at + 3] {
+                map_differ += 1;
+            }
+        }
+    }
+    assert!(
+        map_differ > 0,
+        "2x HD GPU battlefield must differ from 1x-upscaled CPU pixels inside map_rect()"
+    );
 }
