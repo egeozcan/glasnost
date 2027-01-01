@@ -1027,13 +1027,32 @@ fn v_of(w: &World, x: ObjectId, y: ObjectId) -> F64 {
 // spec: S-0309 F4 (cells of 256 leptons)
 fn threat_sum(w: &World, a: ObjectId, t: ObjectId, ground_pass: bool) -> Option<F64> {
     let r = w.rules();
-    let mode = r.mode;
     let ao = w.obj(a)?;
     let to = w.obj(t)?;
-    let tc = type_combat(w, a)?;
-    let ttc = type_combat(w, t);
+    let tc = crate::combat::veterancy::type_combat_in(r, ao.kind, ao.type_index)?;
+    let s = crate::combat::damage::strength(w, t);
+    Some(threat_sum_with(w, r, a, ao, tc, t, to, s, ground_pass))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn threat_sum_with(
+    w: &World,
+    r: &crate::rules::SimRules,
+    a: ObjectId,
+    ao: &crate::world::Object,
+    tc: &crate::combat::data::TypeCombat,
+    t: ObjectId,
+    to: &crate::world::Object,
+    s: i32,
+    ground_pass: bool,
+) -> F64 {
+    let mode = r.mode;
+    let ttc = crate::combat::veterancy::type_combat_in(r, to.kind, to.type_index);
     let [cme, cte, cst, csg, cd] = tc.coefficients;
-    let vat = v_of(w, a, t);
+    let (_, wp) = would_use(w, a, Some(Target::Object(t)));
+    let vat = wp
+        .and_then(|wp| versus(w, wp, Target::Object(t)))
+        .unwrap_or(F64::ZERO);
     let vta = v_of(w, t, a);
     // spec: S-0309 F4 (t = −(c_te × v(T → A)) when T's target is A, else c_te × v(T → A))
     let tt = if to.target == Some(Target::Object(a)) {
@@ -1051,9 +1070,7 @@ fn threat_sum(w: &World, a: ObjectId, t: ObjectId, ground_pass: bool) -> Option<
     if enemy.is_some() && enemy == to.owner {
         p = p.add(r.combat.general.enemy_house_bonus, mode);
     }
-    let s = crate::combat::damage::strength(w, t);
     let ht = F64::from_i64(i64::from(to.health), mode).div(F64::from_i64(i64::from(s), mode), mode);
-    let (_, wp) = would_use(w, a, Some(Target::Object(t)));
     let g = r.guard_range(ao.kind, ao.type_index); // spec: S-0309 Import mapping (g of F4, a building's included)
     // spec: S-0309 F4 (k = trunc(range / 256), or trunc(g / 256) without a weapon)
     let k = wp.map_or(g / 256, |x| r.combat.weapon(x).range / 256);
@@ -1066,14 +1083,12 @@ fn threat_sum(w: &World, a: ObjectId, t: ObjectId, ground_pass: bool) -> Option<
     };
     let e = (dd - i64::from(k)).max(0);
     // spec: S-0309 F4 (score = conv((c_d × e + ((P + c_me × v(A → T)) + c_sg × h_T)) + 100000))
-    let sum = cd
-        .mul(F64::from_i64(e, mode), mode)
+    cd.mul(F64::from_i64(e, mode), mode)
         .add(
             p.add(cme.mul(vat, mode), mode).add(csg.mul(ht, mode), mode),
             mode,
         )
-        .add(F64::from_i64(100000, mode), mode);
-    Some(sum)
+        .add(F64::from_i64(100000, mode), mode)
 }
 
 /// The threat score of a candidate (S-0309 claims 13 and 14, F4 to F6,
@@ -1084,9 +1099,9 @@ fn score(w: &World, a: ObjectId, t: ObjectId, ground_pass: bool) -> Option<i32> 
     let mode = r.mode;
     let ao = w.obj(a)?;
     let to = w.obj(t)?;
-    let tc = type_combat(w, a)?;
+    let tc = crate::combat::veterancy::type_combat_in(r, ao.kind, ao.type_index)?;
     let s = crate::combat::damage::strength(w, t);
-    let mut sc = threat_sum(w, a, t, ground_pass)?.to_i32_common();
+    let mut sc = threat_sum_with(w, r, a, ao, tc, t, to, s, ground_pass).to_i32_common();
     // spec: S-0309 F5 (normal mode: halved at expected health ≤ 0, doubled at ≤ trunc(S / 2))
     if tc.scan_mode == crate::combat::data::ScanMode::Normal {
         let x = to.combat.expected_health;

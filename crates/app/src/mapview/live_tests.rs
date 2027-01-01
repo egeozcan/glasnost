@@ -12190,3 +12190,75 @@ fn walls_of_a_game_put_in_place_are_drawn() {
     assert!(picture.len() >= 3, "the walls are drawn");
     assert_eq!(overlay_picture(&scene), picture);
 }
+
+/// spec: S-0107 claim 19, S-0105 claim 44, S-0501 claim 43 (`Mobile::above`
+/// matches `World::height_above_surface` for elevated `Layer::Deck` units and
+/// deck-marked aircraft)
+#[test]
+fn mobile_above_matches_world_height_above_surface_on_deck_and_deck_marked_aircraft() {
+    let assets = super::build::Assets::default();
+    let (mut live, _scene, map, import, catalogue, cart, walker) = pip_scale_live(&assets);
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+
+    for id in [cart, walker] {
+        let ground = {
+            let o = live.world.obj(id).unwrap();
+            live.world.surface_at(o.pos.x, o.pos.y)
+        };
+
+        // Case 1: elevated unit on Layer::Deck (e.g. jumpjet/lifted over a deck)
+        {
+            let o = live.world.obj_mut(id).unwrap();
+            o.layer = glasnost_sim::world::Layer::Deck;
+            o.air = None;
+            o.pos.z = ground + 416 + 200;
+        }
+        let m = live.mobile(&inputs, id).unwrap();
+        assert_eq!(
+            m.above,
+            live.world.height_above_surface(id),
+            "elevated Layer::Deck unit must keep positive height above deck"
+        );
+        assert_eq!(m.above, 200);
+
+        // Case 2: deck-marked unit on Layer::Ground at deck elevation
+        {
+            let o = live.world.obj_mut(id).unwrap();
+            o.layer = glasnost_sim::world::Layer::Ground;
+            o.air = Some(glasnost_sim::air::AirState {
+                deck: true,
+                ..Default::default()
+            });
+            o.pos.z = ground + 416;
+        }
+        let m = live.mobile(&inputs, id).unwrap();
+        assert_eq!(
+            m.above,
+            live.world.height_above_surface(id),
+            "deck-marked aircraft must measure height above deck (ground + 416)"
+        );
+        assert_eq!(m.above, 0);
+
+        // Case 3: ordinary elevated mobile on Layer::Ground
+        {
+            let o = live.world.obj_mut(id).unwrap();
+            o.layer = glasnost_sim::world::Layer::Ground;
+            o.air = None;
+            o.pos.z = ground + 120;
+        }
+        let m = live.mobile(&inputs, id).unwrap();
+        assert_eq!(m.above, live.world.height_above_surface(id));
+        assert_eq!(m.above, 120);
+    }
+}

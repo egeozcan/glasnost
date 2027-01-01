@@ -170,14 +170,25 @@ pub fn cell_at_pixel(g: &Grid, img: &Image, p: i32, q: i32, shift: bool) -> Cell
 pub fn object_pixel(g: &Grid, img: &Image, x: i32, y: i32, clamp: bool) -> (i32, i32) {
     let s = img.s.to_f64();
     // spec: S-0410 F4 (p = trunc((256·a + X − Y) × s / 256), q = trunc((X + Y − 256·b) × s / 256))
-    let pv = d(256 * i64::from(g.a) + i64::from(x) - i64::from(y))
-        .mul(s, RZ)
-        .div(d(256), RZ)
-        .to_i32_common();
-    let qv = d(i64::from(x) + i64::from(y) - 256 * i64::from(g.b)) // spec: S-0410 F4 (256 leptons per cell)
-        .mul(s, RZ)
-        .div(d(256), RZ) // spec: S-0410 F4 (divided by 256)
-        .to_i32_common();
+    let px_in = 256 * i64::from(g.a) + i64::from(x) - i64::from(y);
+    let qy_in = i64::from(x) + i64::from(y) - 256 * i64::from(g.b); // spec: S-0410 F4 (256 leptons per cell)
+    // Dividing a normal binary64 by exact power-of-two 256 only subtracts 8
+    // from its exponent, preserving exact rounding for `(n * s) / 256` whenever
+    // `s` is normal and far from subnormal/overflow bounds.
+    let exp = (s.0 >> 52) & 0x7ff; // nocite: IEEE-754 binary64 exponent field (bits 52..62)
+    // nocite: IEEE-754 binary64 normal-range guard (away from subnormal/overflow)
+    let (pv, qv) = if exp > 16 && exp < 0x7ff - 40 {
+        let s_div_256 = F64(s.0 - (8u64 << 52)); // spec: S-0410 F4 (exact division by 256 = 2^8 via binary64 exponent shift)
+        (
+            d(px_in).mul(s_div_256, RZ).to_i32_common(),
+            d(qy_in).mul(s_div_256, RZ).to_i32_common(),
+        )
+    } else {
+        (
+            d(px_in).mul(s, RZ).div(d(256), RZ).to_i32_common(), // spec: S-0410 F4 (divided by 256)
+            d(qy_in).mul(s, RZ).div(d(256), RZ).to_i32_common(), // spec: S-0410 F4 (divided by 256)
+        )
+    };
     if clamp {
         // spec: S-0410 F4 (the own object's pixel clamped to the image)
         (pv.clamp(0, img.width - 1), qv.clamp(0, img.height - 1))
@@ -502,6 +513,78 @@ pub fn listed(w: &World, h: HouseId, id: ObjectId, g: &Grid, img: &Image) -> Vec
     listed_on(w, h, id, g, img, true)
 }
 
+/// Appends the radar pixels at which `o` is listed for house `h` (claims 7
+/// and 8) into `out`, avoiding per-object `Vec` allocation and redundant
+/// `World::obj` lookups.
+fn listed_on_into(
+    w: &World,
+    h: HouseId,
+    o: &crate::world::Object,
+    g: &Grid,
+    img: &Image,
+    on_flat_grid: bool,
+    out: &mut Vec<(i32, i32)>,
+) {
+    // spec: S-0410 Terms (only radar objects: infantry, vehicles, aircraft, buildings)
+    if o.kind == Kind::Terrain || !o.on_map {
+        return;
+    }
+    let r = w.rules();
+    // spec: S-0410 claim 7 (on the map, not inside a transport or building, type not invisible)
+    let invisible = match o.kind {
+        Kind::Building => r
+            .buildings
+            .get(o.type_index as usize)
+            .and_then(|b| b.raw.econ.invisible),
+        Kind::Terrain => None,
+        _ => r
+            .unit(o.kind, o.type_index)
+            .and_then(|u| u.raw.econ.invisible),
+    }
+    .unwrap_or(false);
+    if invisible {
+        return;
+    }
+    let own = o.owner == Some(h);
+    if own {
+        // spec: S-0410 claim 7 (owned by H: the discovered-by-H mark, S-0409 claim 20; ownership alone does not pass)
+        if !crate::econ::shroud::discovered(w, h, o.id) {
+            return;
+        }
+    } else {
+        // spec: S-0410 claim 7 (not owned: inside the usable area at its position, its point not shrouded, S-0110's point test) and S-0110 Edge cases (quirks.shroud_on_flat_grid off: the cell under the point)
+        if !w.cells.usable(o.pos.cell())
+            || crate::econ::shroud::point_shrouded_on(w, h, o.pos, on_flat_grid)
+        {
+            return;
+        }
+        // spec: S-0410 claim 7 and S-0516 claim 27 (another house's fully cloaked object, an ally's included, only where H's own sensor coverage covers its cell)
+        if !crate::cloak::view::on_radar(w, o.id, Some(h)) {
+            return;
+        }
+        // Being underground (claim 7) needs its topic (seam).
+        if crate::combat::veterancy::has_ability(
+            w,
+            o.id,
+            crate::combat::data::Ability::RadarInvisible,
+        ) {
+            return;
+        }
+    }
+    if o.kind == Kind::Building {
+        // spec: S-0410 F8 (around the unclamped F4 pixel of its stored position)
+        let top = object_pixel(g, img, o.pos.x, o.pos.y, false);
+        out.extend(
+            building_pixels(img, top, o.foundation)
+                .into_iter()
+                // spec: S-0410 F8 (pixels outside the radar image are omitted, never clamped)
+                .filter(|&(p, q)| (0..img.width).contains(&p) && (0..img.height).contains(&q)),
+        );
+    } else {
+        out.push(object_pixel(g, img, o.pos.x, o.pos.y, own));
+    }
+}
+
 /// [`listed`] under the renderer's `quirks.shroud_on_flat_grid` (S-0110
 /// Edge cases: with it off the point test reads the cell under the point).
 pub fn listed_on(
@@ -515,51 +598,9 @@ pub fn listed_on(
     let Some(o) = w.obj(id) else {
         return Vec::new();
     };
-    // spec: S-0410 Terms (only radar objects: infantry, vehicles, aircraft, buildings)
-    if o.kind == Kind::Terrain {
-        return Vec::new();
-    }
-    // spec: S-0410 claim 7 (on the map, not inside a transport or building, type not invisible)
-    if !o.on_map || type_flag(w, id, |e| e.invisible) {
-        return Vec::new();
-    }
-    let own = o.owner == Some(h);
-    if own {
-        // spec: S-0410 claim 7 (owned by H: the discovered-by-H mark, S-0409 claim 20; ownership alone does not pass)
-        if !crate::econ::shroud::discovered(w, h, id) {
-            return Vec::new();
-        }
-    } else {
-        // spec: S-0410 claim 7 (not owned: inside the usable area at its position, its point not shrouded, S-0110's point test) and S-0110 Edge cases (quirks.shroud_on_flat_grid off: the cell under the point)
-        if !w.cells.usable(o.pos.cell())
-            || crate::econ::shroud::point_shrouded_on(w, h, o.pos, on_flat_grid)
-        {
-            return Vec::new();
-        }
-        // spec: S-0410 claim 7 and S-0516 claim 27 (another house's fully cloaked object, an ally's included, only where H's own sensor coverage covers its cell)
-        if !crate::cloak::view::on_radar(w, id, Some(h)) {
-            return Vec::new();
-        }
-        // Being underground (claim 7) needs its topic (seam).
-        if crate::combat::veterancy::has_ability(
-            w,
-            id,
-            crate::combat::data::Ability::RadarInvisible,
-        ) {
-            return Vec::new();
-        }
-    }
-    if o.kind == Kind::Building {
-        // spec: S-0410 F8 (around the unclamped F4 pixel of its stored position)
-        let top = object_pixel(g, img, o.pos.x, o.pos.y, false);
-        building_pixels(img, top, o.foundation)
-            .into_iter()
-            // spec: S-0410 F8 (pixels outside the radar image are omitted, never clamped)
-            .filter(|&(p, q)| (0..img.width).contains(&p) && (0..img.height).contains(&q))
-            .collect()
-    } else {
-        vec![object_pixel(g, img, o.pos.x, o.pos.y, own)]
-    }
+    let mut out = Vec::new();
+    listed_on_into(w, h, o, g, img, on_flat_grid, &mut out);
+    out
 }
 
 /// The building pixel set of F8 (claim 8) for a foundation of *A* × *B*
@@ -677,21 +718,68 @@ impl Arrivals {
     /// [`Arrivals::observe`] under the renderer's
     /// `quirks.shroud_on_flat_grid` (the listing's point test, [`listed_on`]).
     pub fn observe_on(&mut self, w: &World, h: HouseId, g: &Grid, img: &Image, on_flat_grid: bool) {
-        // spec: S-0410 Terms (arrivals ordered by tick, then by the order in which the objects' turns run, S-0203: each object's first place in the update order, as a scan of it finds)
-        let mut places: BTreeMap<ObjectId, usize> = BTreeMap::new();
-        for (i, &id) in w.update.order.iter().enumerate() {
-            places.entry(id).or_insert(i);
-        }
-        let mut now = BTreeMap::new();
-        for &id in w.objects.keys() {
-            let place = places.get(&id).copied().unwrap_or(usize::MAX);
-            for px in listed_on(w, h, id, g, img, on_flat_grid) {
-                // spec: S-0410 Terms (an object that stays listed at one pixel keeps its arrival; arrivals ordered by tick, then by turn order)
-                let arr = self.at.get(&(id, px)).copied().unwrap_or((w.tick, place));
-                now.insert((id, px), arr);
+        // spec: S-0410 Terms (an object that stays listed at one pixel keeps its arrival; arrivals ordered by tick, then by turn order)
+        let mut present: Vec<(ObjectId, (i32, i32))> = Vec::with_capacity(self.at.len());
+        let mut px_buf: Vec<(i32, i32)> = Vec::new();
+        // `non_terrain_values()` yields objects in strictly ascending `ObjectId` order,
+        // so sorting multi-pixel building footprints yields `present` in exact key order.
+        for o in w.objects.non_terrain_values() {
+            px_buf.clear();
+            listed_on_into(w, h, o, g, img, on_flat_grid, &mut px_buf);
+            if px_buf.len() > 1 {
+                px_buf.sort_unstable();
+            }
+            for &px in &px_buf {
+                present.push((o.id, px));
             }
         }
-        self.at = now;
+        // Single O(N) linear merge to drop departures while keeping all unchanged
+        // `(id, px)` entries in place (most units stay on the same radar pixel
+        // across dozens of ticks).
+        let mut cur: usize = 0;
+        self.at.retain(|k, _| {
+            while cur < present.len() && present[cur] < *k {
+                cur += 1;
+            }
+            cur < present.len() && present[cur] == *k
+        });
+        // Lazily index `w.update.order` only if at least one new `(id, px)` arrived.
+        enum Places {
+            Dense(Vec<usize>),
+            Sparse(BTreeMap<ObjectId, usize>),
+        }
+        let mut places: Option<Places> = None;
+        for &(id, px) in &present {
+            if self.at.contains_key(&(id, px)) {
+                continue;
+            }
+            let p = places.get_or_insert_with(|| {
+                // spec: S-0410 Terms (arrivals ordered by tick, then by the order in which the objects' turns run, S-0203: each object's first place in the update order, as a scan of it finds)
+                let max_id = w.update.order.iter().map(|x| x.0).max().unwrap_or(0) as usize;
+                // nocite: dense index table size cap
+                if max_id < 65_536 {
+                    let mut dense = vec![usize::MAX; max_id + 1];
+                    for (i, &oid) in w.update.order.iter().enumerate() {
+                        let slot = &mut dense[oid.0 as usize];
+                        if *slot == usize::MAX {
+                            *slot = i;
+                        }
+                    }
+                    Places::Dense(dense)
+                } else {
+                    let mut map: BTreeMap<ObjectId, usize> = BTreeMap::new();
+                    for (i, &oid) in w.update.order.iter().enumerate() {
+                        map.entry(oid).or_insert(i);
+                    }
+                    Places::Sparse(map)
+                }
+            });
+            let place = match p {
+                Places::Dense(v) => v.get(id.0 as usize).copied().unwrap_or(usize::MAX),
+                Places::Sparse(m) => m.get(&id).copied().unwrap_or(usize::MAX),
+            };
+            self.at.insert((id, px), (w.tick, place));
+        }
     }
 
     /// The arrivals listed at each pixel (object and arrival), each pixel's
@@ -1424,6 +1512,59 @@ mod tests {
                 }
             }
             assert!(inside > 0, "house {}: some cell is in a field", h.0);
+        }
+    }
+
+    // spec: S-0410 F4 (exponent-shifted / 256 matches soft-float division across normal, tiny, negative, and clamped inputs)
+    #[test]
+    fn object_pixel_exponent_shift_matches_soft_div_256() {
+        let g = Grid {
+            a: 48,
+            b: 12,
+            w: 160,
+            n: 120,
+            lw: 80,
+        };
+        let scales = [
+            image(&g).s,
+            F32(0x3F80_0000), // 1.0
+            F32(0x3DCCCCCD),  // ~0.1
+            F32(0x430C_0000), // 140.0
+            F32(0x0080_0000), // smallest normal f32
+            F32(0x0000_0001), // smallest subnormal f32
+            F32(0x0000_0000), // 0.0
+        ];
+        let coords = [
+            (0, 0),
+            (256, 512),
+            (-1024, 3072),
+            (32767, 15000),
+            (100_000, -50_000),
+        ];
+        for s in scales {
+            let img = Image {
+                s,
+                width: 140,
+                height: 108,
+                left: 0,
+                top: 0,
+            };
+            let sf = s.to_f64();
+            for &(x, y) in &coords {
+                let ref_p = d(256 * i64::from(g.a) + i64::from(x) - i64::from(y))
+                    .mul(sf, RZ)
+                    .div(d(256), RZ)
+                    .to_i32_common();
+                let ref_q = d(i64::from(x) + i64::from(y) - 256 * i64::from(g.b))
+                    .mul(sf, RZ)
+                    .div(d(256), RZ)
+                    .to_i32_common();
+                assert_eq!(object_pixel(&g, &img, x, y, false), (ref_p, ref_q));
+                assert_eq!(
+                    object_pixel(&g, &img, x, y, true),
+                    (ref_p.clamp(0, 139), ref_q.clamp(0, 107))
+                );
+            }
         }
     }
 }

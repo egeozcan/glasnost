@@ -83,8 +83,8 @@ pub type OverlaySprites = BTreeMap<u8, Vec<glasnost_fmt::shp::ShpFrame>>;
 
 /// Session stamps for the canonical world and the observer's current sight.
 type WatchRevisions = (u64, u64);
-type FoundationOffsets = BTreeMap<(i32, i32), Vec<(i32, i32)>>;
-type WatchObjPixels = BTreeMap<ObjectId, (i32, i32, (i32, i32))>;
+type FoundationOffsets = super::FastHashMap<(i32, i32), Vec<(i32, i32)>>;
+type WatchObjPixels = super::FastHashMap<ObjectId, (i32, i32, (i32, i32))>;
 
 /// Client-only upload identity. Replacing a radar must also invalidate the
 /// previous picture, even when both radars have seen the same ticks.
@@ -220,8 +220,8 @@ impl Radar {
             shift,
             plain,
             halved,
-            foundation_offsets: RefCell::new(BTreeMap::new()),
-            watch_obj_pixels: RefCell::new(BTreeMap::new()),
+            foundation_offsets: RefCell::new(FoundationOffsets::default()),
+            watch_obj_pixels: RefCell::new(WatchObjPixels::default()),
             scratch_pixels: RefCell::new(Vec::new()),
             kept: RefCell::new(None),
             watch_kept: RefCell::new(None),
@@ -648,14 +648,20 @@ impl Radar {
                 }
                 out[i] = rc;
             };
-            let raw_px = match obj_px.get(&o.id) {
-                Some(&(px_x, px_y, cached)) if px_x == o.pos.x && px_y == o.pos.y => cached,
-                _ => {
+            let raw_px = if let Some(slot) = obj_px.get_mut(&o.id) {
+                if slot.0 == o.pos.x && slot.1 == o.pos.y {
+                    slot.2
+                } else {
                     let computed =
                         minimap::object_pixel(&self.grid, &self.img, o.pos.x, o.pos.y, false);
-                    obj_px.insert(o.id, (o.pos.x, o.pos.y, computed));
+                    *slot = (o.pos.x, o.pos.y, computed);
                     computed
                 }
+            } else {
+                let computed =
+                    minimap::object_pixel(&self.grid, &self.img, o.pos.x, o.pos.y, false);
+                obj_px.insert(o.id, (o.pos.x, o.pos.y, computed));
+                computed
             };
             if o.kind == Kind::Building {
                 // spec: S-0410 F8 (around the unclamped F4 pixel of its stored position)

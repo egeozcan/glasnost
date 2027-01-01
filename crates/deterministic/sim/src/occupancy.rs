@@ -221,15 +221,22 @@ pub fn crushable_by(w: &World, crusher: ObjectId, obj: ObjectId) -> bool {
     if w.allied(c.owner, o.owner) {
         return false;
     }
+    let r = w.rules();
+    let omni = r.unit(c.kind, c.type_index).is_some_and(|u| u.omni_crusher);
+    crushable_by_non_allied(w, r, omni, o)
+}
+
+/// Fast path of [`crushable_by`] when `o` is already fetched, `o.kind != Terrain`,
+/// and `!w.allied(crusher.owner, o.owner)` is already known.
+#[inline]
+fn crushable_by_non_allied(w: &World, r: &crate::rules::SimRules, omni: bool, o: &Object) -> bool {
     // spec: S-0210 claim 2 (not invulnerable; S-0513 claim 27)
-    if crate::superweapons::protected(w, obj) {
+    if o.sw.protection.is_some() && crate::superweapons::protected(w, o.id) {
         return false;
     }
-    let cu = w.rules().unit(c.kind, c.type_index);
-    let omni = cu.is_some_and(|u| u.omni_crusher);
     let (crushable, resistant, deployed_uncrushable) = match o.kind {
         Kind::Building => (
-            w.rules().buildings[o.type_index as usize]
+            r.buildings[o.type_index as usize]
                 .raw
                 .crushable
                 .unwrap_or(false),
@@ -237,7 +244,7 @@ pub fn crushable_by(w: &World, crusher: ObjectId, obj: ObjectId) -> bool {
             false,
         ),
         _ => {
-            let u = w.rules().unit(o.kind, o.type_index);
+            let u = r.unit(o.kind, o.type_index);
             let deployed = o
                 .infantry
                 .as_ref()
@@ -637,15 +644,20 @@ pub(crate) fn infantry_outcome_at(
     let obj_li = usize::from(obj_layer == Layer::Deck);
     let list = &w.cells.lists[c_idx][obj_li];
     // spec: S-0209 claim 4 (row WP4: a building in the cell that is the walker's mission target, or has its reference point, S-0204 claim 4, in the mission-target cell)
-    let wp4 = mission.and_then(|mis| {
-        list.iter().copied().find(|&b| {
-            w.obj(b).is_some_and(|o| o.kind == Kind::Building)
-                && match mis {
-                    Target::Object(t) => t == b,
-                    Target::Cell(t) => w.reference_point(b).cell() == t,
-                }
+    // Only checked against another occupant `oid != b`, so impossible when fewer than 2 occupants are listed.
+    let wp4 = if list.len() >= 2 {
+        mission.and_then(|mis| {
+            list.iter().copied().find(|&b| {
+                w.obj(b).is_some_and(|o| o.kind == Kind::Building)
+                    && match mis {
+                        Target::Object(t) => t == b,
+                        Target::Cell(t) => w.reference_point(b).cell() == t,
+                    }
+            })
         })
-    });
+    } else {
+        None
+    };
     let mut override_value: Option<Outcome> = None;
     let mut earlier_blocked = false;
     let mut later_blocked = false;
@@ -696,7 +708,7 @@ pub(crate) fn infantry_outcome_at(
             } else if allied {
                 // spec: S-0209 claim 4 (row WP19: allied building blocked)
                 (false, Some(Outcome::Blocked))
-            } else if crate::cloak::fully_cloaked(w, oid) {
+            } else if o.cloak.state == crate::cloak::CloakState::Cloaked {
                 // spec: S-0209 claim 4 (row WP21: cloaked enemy object, armed walker or not; the cloak state alone, Terms *cloaked*)
                 (false, Some(Outcome::CloakedBlocker))
             } else if !armed {
@@ -735,13 +747,16 @@ pub(crate) fn infantry_outcome_at(
                 Kind::Aircraft => (false, Some(Outcome::Blocked)),
                 _ => (false, None),
             }
-        } else if crate::cloak::fully_cloaked(w, oid) {
+        } else if o.cloak.state == crate::cloak::CloakState::Cloaked {
             // spec: S-0209 claim 4 (row WP21: cloaked enemy object, armed walker or not; the cloak state alone, Terms *cloaked*)
             (false, Some(Outcome::CloakedBlocker))
         } else if !armed {
             // spec: S-0209 claim 4 (row WP22)
             (false, Some(Outcome::Blocked))
-        } else if o.kind == Kind::Infantry && crate::cloak::appears_disguised(w, oid, m.owner) {
+        } else if o.kind == Kind::Infantry
+            && o.cloak.disguise.is_some()
+            && crate::cloak::appears_disguised(w, oid, m.owner)
+        {
             // spec: S-0209 claim 4 (row WP25: enemy infantry that appears friendly to the walker's house through a disguise, armed walker) and S-0516 claim 35; a disguise with no disguise house is included)
             (false, Some(Outcome::StationaryFriendly))
         } else if o.kind == Kind::Infantry {
@@ -1014,10 +1029,10 @@ pub(crate) fn vehicle_outcome_at(
                 } else if allied {
                     // spec: S-0209 claim 5 (row VP19)
                     v = Some(Outcome::Blocked);
-                } else if crate::cloak::fully_cloaked(w, oid) {
+                } else if o.cloak.state == crate::cloak::CloakState::Cloaked {
                     // spec: S-0209 claim 5 (row VP24: cloaked enemy object; the cloak state alone, Terms *cloaked*)
                     v = Some(Outcome::CloakedBlocker);
-                } else if crusher && crushable_by(w, mover, oid) {
+                } else if crusher && crushable_by_non_allied(w, r, u.omni_crusher, o) {
                     crushable_occupant = true;
                     v = None;
                 } else if !armed {
@@ -1069,10 +1084,10 @@ pub(crate) fn vehicle_outcome_at(
                         // spec: S-0209 claim 5 (row VP23) and S-0212 claim 27 (any other moving allied unit, moving infantry among them, gives no outcome of its own)
                         v = None;
                     }
-                } else if crate::cloak::fully_cloaked(w, oid) {
+                } else if o.cloak.state == crate::cloak::CloakState::Cloaked {
                     // spec: S-0209 claim 5 (row VP24: cloaked enemy object; the cloak state alone, Terms *cloaked*)
                     v = Some(Outcome::CloakedBlocker);
-                } else if crusher && crushable_by(w, mover, oid) {
+                } else if crusher && crushable_by_non_allied(w, r, u.omni_crusher, o) {
                     // spec: S-0209 claim 5 (row VP25: a crushable occupant)
                     crushable_occupant = true;
                     v = None;

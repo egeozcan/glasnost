@@ -1975,10 +1975,8 @@ impl Audio {
             self.ranks.retain(|id, _| w.obj(*id).is_some());
         }
         let names = self.shared_names();
-        for (&id, o) in &w.objects {
-            if !o.kind.is_mobile() && o.kind != Kind::Building {
-                continue;
-            }
+        for o in w.objects.non_terrain_values() {
+            let id = o.id;
             let ts = type_sounds(
                 &names,
                 TypeRef {
@@ -2018,7 +2016,8 @@ impl Audio {
             // design: perf (#559) a turret neither turning nor sounding has
             // nothing to do (the (false, None) arm), so its name is not
             // resolved
-            let turret_work = o.rotation_sample || self.turrets.contains_key(&id);
+            let turret_work =
+                o.rotation_sample || (!self.turrets.is_empty() && self.turrets.contains_key(&id));
             if turret_work && let Some(turret) = self.single(ts.turret_rotate.as_ref()) {
                 let t_anchor = TURRET_ANCHOR | anchor;
                 // spec: S-0206 claim 17 (the sound update uses the latest rotation sample, not the facing again)
@@ -2053,7 +2052,7 @@ impl Audio {
                 }
             }
             if o.owner.is_some() && o.owner == self.local {
-                let rank = veterancy::rank(w, id);
+                let rank = veterancy::rank_of(o.combat.experience);
                 let before = self.ranks.insert(id, rank);
                 if let Some(b) = before
                     && rank_value(rank) > rank_value(b)
@@ -2078,7 +2077,7 @@ impl Audio {
         let tick = w.tick;
         let owns = |f: &dyn Fn(u32) -> bool| {
             w.objects
-                .values()
+                .non_terrain_values()
                 .any(|o| o.owner == Some(local) && o.kind == Kind::Building && f(o.type_index))
         };
         // spec: S-0701 claim 28 (low funds: available credits below 100, the countdown expired, and an infantry, vehicle, building or naval factory owned)

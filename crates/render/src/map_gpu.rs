@@ -3935,6 +3935,9 @@ impl MapRenderer {
         let mut first = true;
         for (mut copies, run) in scheduled {
             coalesce_copies(&mut copies);
+            if copies.len() > 4 {
+                bucket_copies(&mut copies);
+            }
             for [x, y, cw, ch] in copies {
                 let (px, py, pw, ph) = (x * scale, y * scale, cw * scale, ch * scale);
                 // spec: S-0102 claim 32 (a translucent pixel blends with the already-painted
@@ -4153,6 +4156,35 @@ fn coalesce_copies(copies: &mut Vec<[u32; 4]>) {
     }
     copies.clear();
     copies.extend(merged.into_iter().map(|(r, _)| r));
+}
+
+/// Coalesces a large set of backdrop copy rectangles by grouping them into
+/// 256×256-pixel spatial buckets (keyed by rectangle centre) and taking the
+/// tight union bounding box per bucket. Keeps copy command counts low when
+/// hundreds of shadows or translucent sprites share a pass while guaranteeing
+/// every original rectangle is fully covered.
+fn bucket_copies(copies: &mut Vec<[u32; 4]>) {
+    let mut buckets: std::collections::HashMap<u64, [u32; 4], FastCoordBuildHasher> =
+        std::collections::HashMap::with_capacity_and_hasher(
+            copies.len().min(64),
+            Default::default(),
+        );
+    for &[x, y, w, h] in copies.iter() {
+        let key = ((u64::from((y + h / 2) >> 8)) << 32) | u64::from((x + w / 2) >> 8);
+        buckets
+            .entry(key)
+            .and_modify(|b| {
+                let x0 = b[0].min(x);
+                let y0 = b[1].min(y);
+                let x1 = (b[0] + b[2]).max(x + w);
+                let y1 = (b[1] + b[3]).max(y + h);
+                *b = [x0, y0, x1 - x0, y1 - y0];
+            })
+            .or_insert([x, y, w, h]);
+    }
+    copies.clear();
+    copies.extend(buckets.into_values());
+    copies.sort_unstable_by_key(|r| (r[1], r[0]));
 }
 
 /// Whether two view rectangles (x, y, width, height) meet.
@@ -4491,17 +4523,48 @@ impl std::hash::Hasher for FastCoordHasher {
 
 type FastCoordBuildHasher = std::hash::BuildHasherDefault<FastCoordHasher>;
 
+/// Compact 8-byte slot in [`PixelMarks`]'s generation-stamped linear-probing
+/// hash table.
+#[derive(Clone, Copy, Default)]
+struct ProbeSlot {
+    /// Packed `((y - y0) << 16) | (x - x0)`.
+    xy: u32,
+    /// Generation stamp (`0` means empty).
+    stamp: u16,
+    /// Stored layer or spot index.
+    val: u16,
+}
+
+#[derive(Clone, Copy, Default)]
+enum MarkMode {
+    Grid {
+        x0: i32,
+        y0: i32,
+        w: usize,
+    },
+    Probe {
+        x0: i32,
+        y0: i32,
+        mask: usize,
+    },
+    #[default]
+    Map,
+}
+
 /// The last spot at each world pixel of a group being laid out (design:
-/// render (#117)): a grid over the group's rectangle, marked by generation
-/// so that a new group needs no clearing, or an ordered map for a group
-/// spread too thinly for one.
+/// render (#117)): a compact direct grid for small groups, a cache-friendly
+/// generation-stamped linear-probing table for viewport-wide groups, or a
+/// fallback map for ultra-wide/huge groups.
 #[derive(Default)]
 struct PixelMarks {
-    cells: Vec<(u32, u32)>,
-    /// The generation of the group being laid out (0 marks nothing).
-    generation: u32,
-    /// The grid's world corner and width, if the group uses the grid.
-    grid: Option<(i32, i32, usize)>,
+    /// Direct grid for compact groups (`area <= 65_536`, <= 256 KB).
+    cells: Vec<(u16, u16)>,
+    grid_gen: u16,
+    /// Generation-stamped power-of-two linear-probing table (8 B/slot) for
+    /// viewport-wide groups (`w, h <= 65_535`, `n < 65_535`).
+    table: Vec<ProbeSlot>,
+    probe_gen: u16,
+    mode: MarkMode,
     /// Sparse fallback keyed by packed `((y as u32 as u64) << 32) | (x as u32 as u64)`.
     map: std::collections::HashMap<u64, u32, FastCoordBuildHasher>,
 }
@@ -4512,10 +4575,15 @@ impl PixelMarks {
         (u64::from(y as u32) << 32) | u64::from(x as u32)
     }
 
-    /// The most grid cells a group of `n` spots uses (design: render
-    /// (#117)): a thick beam's rectangle; a group spread wider uses the map.
-    fn grid_limit(n: usize) -> usize {
-        (8 * n).max(1 << 18) // design: render (#117)
+    #[inline]
+    fn pack_local(x: i32, y: i32, x0: i32, y0: i32) -> u32 {
+        (((y - y0) as u32) << 16) | ((x - x0) as u32)
+    }
+
+    #[inline]
+    fn probe_hash(xy: u32, mask: usize) -> usize {
+        let h = xy.wrapping_mul(0x9E37_79B1);
+        ((h ^ (h >> 16)) as usize) & mask
     }
 
     /// Starts a group of `n` spots inside world rectangle `r`.
@@ -4525,44 +4593,148 @@ impl PixelMarks {
             i64::from(r[3]) - i64::from(r[1]),
         );
         let area = w * h;
-        if area > Self::grid_limit(n) as i64 {
-            self.grid = None;
-            self.map.clear();
+        if n < u16::MAX as usize && (0..=65_535).contains(&w) && (0..=65_535).contains(&h) {
+            if area <= 65_536 {
+                let area = area as usize;
+                if self.cells.len() < area {
+                    self.cells.resize(area, (0, 0));
+                }
+                self.grid_gen = self.grid_gen.wrapping_add(1);
+                if self.grid_gen == 0 {
+                    self.cells.fill((0, 0));
+                    self.grid_gen = 1;
+                }
+                self.mode = MarkMode::Grid {
+                    x0: r[0],
+                    y0: r[1],
+                    w: w as usize,
+                };
+            } else {
+                let need = n.saturating_mul(2).next_power_of_two().max(64);
+                if self.table.len() < need {
+                    self.table.resize(need, ProbeSlot::default());
+                }
+                self.probe_gen = self.probe_gen.wrapping_add(1);
+                if self.probe_gen == 0 {
+                    self.table.fill(ProbeSlot::default());
+                    self.probe_gen = 1;
+                }
+                self.mode = MarkMode::Probe {
+                    x0: r[0],
+                    y0: r[1],
+                    mask: need - 1,
+                };
+            }
             return;
         }
-        let area = area as usize;
-        if self.cells.len() < area {
-            self.cells.resize(area, (0, 0));
+        self.mode = MarkMode::Map;
+        self.map.clear();
+        if self.map.capacity() < n {
+            self.map.reserve(n);
         }
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            self.cells.fill((0, 0));
-            self.generation = 1;
-        }
-        self.grid = Some((r[0], r[1], w as usize));
     }
 
     /// What was last marked at pixel (x, y) in this group, if anything.
     #[inline]
     fn get(&self, x: i32, y: i32) -> Option<u32> {
-        match self.grid {
-            Some((x0, y0, w)) => {
+        match self.mode {
+            MarkMode::Grid { x0, y0, w } => {
                 let c = self.cells[(y - y0) as usize * w + (x - x0) as usize];
-                (c.0 == self.generation).then_some(c.1)
+                (c.0 == self.grid_gen).then_some(u32::from(c.1))
             }
-            None => self.map.get(&Self::pack(x, y)).copied(),
+            MarkMode::Probe { x0, y0, mask } => {
+                let xy = Self::pack_local(x, y, x0, y0);
+                let stamp = self.probe_gen;
+                let mut i = Self::probe_hash(xy, mask);
+                loop {
+                    let s = self.table[i];
+                    if s.stamp != stamp {
+                        return None;
+                    }
+                    if s.xy == xy {
+                        return Some(u32::from(s.val));
+                    }
+                    i = (i + 1) & mask;
+                }
+            }
+            MarkMode::Map => self.map.get(&Self::pack(x, y)).copied(),
         }
     }
 
     #[inline]
     fn set(&mut self, x: i32, y: i32, v: u32) {
-        match self.grid {
-            Some((x0, y0, w)) => {
-                self.cells[(y - y0) as usize * w + (x - x0) as usize] = (self.generation, v);
+        match self.mode {
+            MarkMode::Grid { x0, y0, w } => {
+                self.cells[(y - y0) as usize * w + (x - x0) as usize] = (self.grid_gen, v as u16);
             }
-            None => {
+            MarkMode::Probe { x0, y0, mask } => {
+                let xy = Self::pack_local(x, y, x0, y0);
+                let stamp = self.probe_gen;
+                let mut i = Self::probe_hash(xy, mask);
+                loop {
+                    let s = &mut self.table[i];
+                    if s.stamp != stamp || s.xy == xy {
+                        *s = ProbeSlot {
+                            xy,
+                            stamp,
+                            val: v as u16,
+                        };
+                        return;
+                    }
+                    i = (i + 1) & mask;
+                }
+            }
+            MarkMode::Map => {
                 self.map.insert(Self::pack(x, y), v);
             }
+        }
+    }
+
+    /// Single-lookup layer assignment for [`SpotLayout::layered`]: returns 0 on
+    /// first visit to `(x, y)`, otherwise `prev + u32::from(reads)`, updating
+    /// the stored layer in place.
+    #[inline]
+    fn bump_layer(&mut self, x: i32, y: i32, reads: bool) -> u32 {
+        match self.mode {
+            MarkMode::Grid { x0, y0, w } => {
+                let cell = &mut self.cells[(y - y0) as usize * w + (x - x0) as usize];
+                let layer = if cell.0 == self.grid_gen {
+                    cell.1 + u16::from(reads)
+                } else {
+                    0
+                };
+                *cell = (self.grid_gen, layer);
+                u32::from(layer)
+            }
+            MarkMode::Probe { x0, y0, mask } => {
+                let xy = Self::pack_local(x, y, x0, y0);
+                let stamp = self.probe_gen;
+                let mut i = Self::probe_hash(xy, mask);
+                loop {
+                    let s = &mut self.table[i];
+                    if s.stamp != stamp {
+                        *s = ProbeSlot { xy, stamp, val: 0 };
+                        return 0;
+                    }
+                    if s.xy == xy {
+                        let layer = s.val + u16::from(reads);
+                        s.val = layer;
+                        return u32::from(layer);
+                    }
+                    i = (i + 1) & mask;
+                }
+            }
+            MarkMode::Map => match self.map.entry(Self::pack(x, y)) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    let layer = *e.get() + u32::from(reads);
+                    e.insert(layer);
+                    layer
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(0);
+                    0
+                }
+            },
         }
     }
 }
@@ -4574,6 +4746,10 @@ struct GroupEntry {
     held: Option<Arc<Vec<Spot>>>,
     /// The world rectangle of its pixels.
     cover: Option<WorldRect>,
+    /// Whether the group holds any magnetic wave spot.
+    has_wave: bool,
+    /// Whether the group holds any end-marker spot.
+    has_marker: bool,
     /// Its runs in [`SpotLayout::batches`], once laid out.
     laid: Option<std::ops::Range<usize>>,
 }
@@ -4648,10 +4824,24 @@ impl SpotLayout {
                 continue;
             }
             dropped += instances_of(&e.laid);
-            e.cover = g.spots.iter().fold(None, |mut r, s| {
-                widen(&mut r, s.x, s.y);
-                r
-            });
+            let mut cover = None;
+            let mut has_wave = false;
+            let mut markers = 0usize;
+            for s in g.spots.iter() {
+                widen(&mut cover, s.x, s.y);
+                match s.kind {
+                    SpotKind::Wave { .. } => has_wave = true,
+                    SpotKind::Marker { .. } => markers += 1,
+                    _ => {}
+                }
+            }
+            debug_assert!(
+                markers == 0 || markers == g.spots.len(),
+                "end markers in a group of their own"
+            );
+            e.cover = cover;
+            e.has_wave = has_wave;
+            e.has_marker = markers > 0;
             e.laid = None;
         }
         self.dropped += dropped;
@@ -4694,11 +4884,24 @@ impl SpotLayout {
         };
         for inst in &mut self.instances[start..] {
             let [x, y, ..] = inst.place;
-            for (bit, (dx, dy)) in [(-1, -1), (1, -1), (-1, 1), (1, 1)].into_iter().enumerate() {
-                if !taken(x + dx, y) && !taken(x, y + dy) && !taken(x + dx, y + dy) {
-                    inst.place[3] |= 1 << (24 + bit);
-                }
+            let l = taken(x - 1, y);
+            let r = taken(x + 1, y);
+            let t = taken(x, y - 1);
+            let b = taken(x, y + 1);
+            let mut bits = 0i32;
+            if !l && !t && !taken(x - 1, y - 1) {
+                bits |= 1 << 24;
             }
+            if !r && !t && !taken(x + 1, y - 1) {
+                bits |= 1 << 25;
+            }
+            if !l && !b && !taken(x - 1, y + 1) {
+                bits |= 1 << 26;
+            }
+            if !r && !b && !taken(x + 1, y + 1) {
+                bits |= 1 << 27;
+            }
+            inst.place[3] |= bits;
         }
     }
 
@@ -4719,10 +4922,9 @@ impl SpotLayout {
             }
             let first = self.batches.len();
             let start = self.instances.len();
-            if g.spots
-                .iter()
-                .any(|s| matches!(s.kind, SpotKind::Wave { .. }))
-            {
+            let has_wave = e.has_wave;
+            let has_marker = e.has_marker;
+            if has_wave {
                 self.split(cover, &g.spots);
             } else {
                 self.marks.begin(cover, g.spots.len());
@@ -4733,16 +4935,7 @@ impl SpotLayout {
             }
             // design: render (#448): end markers come in groups of their own, drawn with no depth
             // test (S-0519 claim 27)
-            let markers = g
-                .spots
-                .iter()
-                .filter(|s| matches!(s.kind, SpotKind::Marker { .. }))
-                .count();
-            debug_assert!(
-                markers == 0 || markers == g.spots.len(),
-                "end markers in a group of their own"
-            );
-            if markers > 0 {
+            if has_marker {
                 for b in &mut self.batches[first..] {
                     b.ignore = true;
                 }
@@ -4843,51 +5036,51 @@ impl SpotLayout {
     /// [`crate::spots::apply`] gives, with a copy and a pass for each depth
     /// of repetition instead of each repeat.
     fn layered(&mut self, spots: &[Spot]) {
+        let n = spots.len();
         let start = self.instances.len();
+        self.sorted.clear();
+        self.sorted.reserve(n);
         self.layers.clear();
+        self.layers.reserve(n);
         self.covers.clear();
+        self.counts.clear();
         for s in spots {
             let inst = spot_instance(s);
-            let layer = self
-                .marks
-                .get(s.x, s.y)
-                .map_or(0, |l| l + u32::from(inst.reads()));
-            self.marks.set(s.x, s.y, layer);
+            let reads = inst.reads();
+            let layer = self.marks.bump_layer(s.x, s.y, reads);
             self.layers.push(layer);
             let l = layer as usize;
             if self.covers.len() <= l {
                 self.covers.resize(l + 1, (None, None));
+                self.counts.resize(l + 1, 0);
             }
-            let (cover, reads) = &mut self.covers[l];
+            self.counts[l] += 1;
+            let (cover, reads_rect) = &mut self.covers[l];
             widen(cover, s.x, s.y);
-            if inst.reads() {
-                widen(reads, s.x, s.y);
+            if reads {
+                widen(reads_rect, s.x, s.y);
             }
-            self.instances.push(inst);
+            self.sorted.push(inst);
         }
         let layers = self.covers.len();
-        if layers > 1 {
-            // A stable counting sort by layer.
-            self.counts.clear();
-            self.counts.resize(layers, 0);
-            for &l in &self.layers {
-                self.counts[l as usize] += 1;
-            }
-            let mut at = 0;
+        if layers <= 1 {
+            self.instances.extend_from_slice(&self.sorted);
+        } else {
+            // A stable counting sort directly into `self.instances[start..]`,
+            // eliminating the extra layer-count pass and final `copy_from_slice`.
+            let mut at = 0u32;
             for c in &mut self.counts {
-                let n = *c;
+                let cnt = *c;
                 *c = at;
-                at += n;
+                at += cnt;
             }
-            self.sorted.clear();
-            self.sorted
-                .resize(self.instances.len() - start, SpotInstance::zeroed());
-            for (k, inst) in self.instances[start..].iter().enumerate() {
-                let slot = &mut self.counts[self.layers[k] as usize];
-                self.sorted[*slot as usize] = *inst;
+            self.instances.resize(start + n, SpotInstance::zeroed());
+            let dst = &mut self.instances[start..];
+            for (inst, &l) in self.sorted.iter().zip(&self.layers) {
+                let slot = &mut self.counts[l as usize];
+                dst[*slot as usize] = *inst;
                 *slot += 1;
             }
-            self.instances[start..].copy_from_slice(&self.sorted);
         }
         // `counts` now holds each layer's end.
         let mut from = start as u32;
@@ -6345,5 +6538,63 @@ mod tests {
         assert_eq!(sched[0].0.len(), 0);
         assert_eq!(sched[1].0.len(), 2);
         assert_eq!(sched[2].0.len(), 1);
+    }
+
+    #[test]
+    fn pixel_marks_probe_and_grid_agree_with_map_and_bucket_copies_cover_all() {
+        let mut marks = PixelMarks::default();
+        // Exercise Grid (small rect), Probe (wide rect), and Map (huge rect) modes
+        // with identical overlapping spot sequences.
+        let coords = [
+            (10, 10, true),
+            (10, 10, true),
+            (10, 10, false),
+            (11, 10, true),
+            (10, 10, true),
+            (25, 40, false),
+            (25, 40, true),
+        ];
+        let rects = [
+            [0, 0, 100, 100],         // Grid
+            [0, 0, 2000, 1000],       // Probe
+            [0, 0, 100_000, 100_000], // Map fallback
+        ];
+        let mut results = Vec::new();
+        for r in rects {
+            marks.begin(r, coords.len());
+            let layers: Vec<u32> = coords
+                .iter()
+                .map(|&(x, y, reads)| marks.bump_layer(x, y, reads))
+                .collect();
+            assert_eq!(marks.get(10, 10), Some(2));
+            assert_eq!(marks.get(25, 40), Some(1));
+            assert_eq!(marks.get(99, 99), None);
+            results.push(layers);
+        }
+        assert_eq!(results[0], vec![0, 1, 1, 0, 2, 0, 1]);
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[0], results[2]);
+
+        // Exercise u16 probe generation wraparound without stale leaks.
+        marks.probe_gen = u16::MAX;
+        marks.begin([0, 0, 2000, 1000], 8);
+        assert_eq!(marks.get(10, 10), None);
+        assert_eq!(marks.bump_layer(10, 10, true), 0);
+
+        // `bucket_copies` must cover every original rectangle and shrink scattered copies.
+        let orig: Vec<[u32; 4]> = (0..40u32)
+            .map(|i| [(i % 8) * 30 + 10, (i / 8) * 30 + 10, 20, 20])
+            .collect();
+        let mut bucketed = orig.clone();
+        bucket_copies(&mut bucketed);
+        assert!(bucketed.len() < orig.len());
+        for &[x, y, w, h] in &orig {
+            assert!(
+                bucketed.iter().any(|&[bx, by, bw, bh]| {
+                    bx <= x && by <= y && bx + bw >= x + w && by + bh >= y + h
+                }),
+                "rect [{x}, {y}, {w}, {h}] not covered"
+            );
+        }
     }
 }

@@ -11,10 +11,8 @@
 //! engine, it is outside the game state: not saved, not hashed, and a save,
 //! a load or a joined network game starts every counter again at 0.
 
-use std::collections::BTreeMap;
-
 use glasnost_sim::rules::Kind as SimKind;
-use glasnost_sim::world::{ObjectId, World};
+use glasnost_sim::world::{Object, ObjectId, World};
 
 /// A vehicle type's walk-counter data: S-0102 Import mapping `WalkRate`,
 /// `IdleRate`, `HoverAttack`, `DeployToLand`.
@@ -96,43 +94,58 @@ pub fn step(counter: u32, tick: i32, s: Situation, rates: Rates) -> u32 {
 /// 22a *No advance*), for the states the simulation answers.
 pub fn held(w: &World, id: ObjectId) -> bool {
     let Some(o) = w.obj(id) else { return true };
+    held_obj(w, o)
+}
+
+#[inline]
+fn held_obj(w: &World, o: &Object) -> bool {
     // spec: S-0102 claim 22a (No advance: off the map, which covers a passenger of a transport and a vehicle carried by a carrier aircraft)
-    !o.on_map
+    if !o.on_map
         // spec: S-0102 claim 22a (No advance: a dropped object still falling)
-        || glasnost_sim::fall::falling(w, id)
+        || o.fall.falling
         // spec: S-0102 claim 22a (No advance: a sinking vessel)
-        || glasnost_sim::naval::sinking(w, id)
-        // spec: S-0102 claim 22a (No advance: being erased or phasing in)
-        || glasnost_sim::superweapons::being_erased(w, id)
-        || glasnost_sim::teleport::phasing_in(w, id)
+        || o.naval.as_ref().is_some_and(|n| n.sinking)
         // spec: S-0102 claim 22a (No advance: seized, until a restoration clears it)
-        || glasnost_sim::lift::seized(w, id)
-        // spec: S-0102 claim 22a (No advance: a chronosphere warp member from its first pending update; our engine's design rule)
-        || glasnost_sim::superweapons::warp_pending_or_leaving(w, id)
+        || o.lift.seized
+        // spec: S-0102 claim 22a (No advance: phasing in via teleport)
+        || o.teleport.as_ref().is_some_and(|t| t.phasing.is_some())
+    {
+        return true;
+    }
+    // spec: S-0102 claim 22a (No advance: being erased or chronosphere warp)
+    if !w.temporal.locks.is_empty() && glasnost_sim::superweapons::being_erased(w, o.id) {
+        return true;
+    }
+    if o.sw.warp.is_some()
+        && (glasnost_sim::superweapons::being_erased(w, o.id)
+            || glasnost_sim::teleport::phasing_in(w, o.id)
+            || glasnost_sim::superweapons::warp_pending_or_leaving(w, o.id))
+    {
+        return true;
+    }
+    false
     // seam: melee-linked without the keep-acting flag, and travel through a tunnel (S-0102 claim 22a): the simulation keeps no answer the view can read
 }
 
-/// What the test reads of vehicle `id` in the world the tick left.
-fn situation(w: &World, id: ObjectId, rates: Rates) -> Situation {
-    let Some(o) = w.obj(id) else {
-        return Situation::default();
-    };
+/// What the test reads of vehicle `o` in the world the tick left.
+#[inline]
+fn situation(w: &World, o: &Object, rates: Rates) -> Situation {
     Situation {
         // spec: S-0102 claim 22a (Moving now: the locomotor's own answer)
-        moving_now: glasnost_sim::occupancy::locomotor_moving_now(w, id),
+        moving_now: glasnost_sim::occupancy::locomotor_moving_now(w, o.id),
         // spec: S-0102 claim 22a (a: holds a target, not deployed (S-0517), hover-attack type)
         hover_attack_active: rates.hover_attack
             && o.target.is_some()
-            && !glasnost_sim::econ::inplace::deployed(w, id),
+            && !glasnost_sim::econ::inplace::deployed(w, o.id),
         // spec: S-0102 claim 22a (c: deploy-to-land flag and height above the surface above 0)
-        airborne_lander: rates.deploy_to_land && glasnost_sim::jump::height_above(w, id) > 0,
+        airborne_lander: rates.deploy_to_land && glasnost_sim::jump::height_above(w, o.id) > 0,
     }
 }
 
 /// The walk counters of every vehicle in play.
 #[derive(Clone, Debug, Default)]
 pub struct Counters {
-    walks: BTreeMap<ObjectId, Walk>,
+    walks: super::FastHashMap<ObjectId, Walk>,
 }
 
 impl Counters {
@@ -145,22 +158,23 @@ impl Counters {
     pub fn advance(&mut self, w: &World, rates: &[Rates]) {
         // spec: S-0102 claim 22a and glossary (the tick number: 0 while the first tick runs)
         let tick = w.tick - 1;
-        let mut next = BTreeMap::new();
-        for o in w.objects.values() {
+        let mut vehicles = 0usize;
+        for o in w.objects.non_terrain_values() {
             if o.kind != SimKind::Vehicle {
                 continue;
             }
+            vehicles += 1;
             let r = rates
                 .get(o.type_index as usize)
                 .copied()
                 .unwrap_or_default();
             let was = self.walks.get(&o.id).copied().unwrap_or_default();
-            let counter = if held(w, o.id) {
+            let counter = if held_obj(w, o) {
                 was.counter
             } else {
-                step(was.counter, tick, situation(w, o.id, r), r)
+                step(was.counter, tick, situation(w, o, r), r)
             };
-            next.insert(
+            self.walks.insert(
                 o.id,
                 Walk {
                     counter,
@@ -169,7 +183,10 @@ impl Counters {
                 },
             );
         }
-        self.walks = next;
+        if self.walks.len() > vehicles {
+            self.walks
+                .retain(|id, _| w.obj(*id).is_some_and(|o| o.kind == SimKind::Vehicle));
+        }
     }
 
     /// The walk of vehicle `id` (0 and standing for one never counted).

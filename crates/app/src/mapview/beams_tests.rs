@@ -1015,3 +1015,44 @@ fn stepped_table_root_matches_root_floor() {
         }
     }
 }
+
+/// spec: S-0518 F9 (division-free incremental `samples_into` matches the
+/// direct division formula across all octants, zero-length, and negative coordinates)
+#[test]
+fn incremental_samples_match_direct_formula_across_octants() {
+    let direct = |a: (i32, i32, i32), b: (i32, i32, i32)| -> Vec<(i32, i32, i32)> {
+        let (p, q) = if b.0 < a.0 { (b, a) } else { (a, b) };
+        let dx = i64::from(q.0) - i64::from(p.0);
+        let dy = i64::from(q.1) - i64::from(p.1);
+        let db = i64::from(q.2) - i64::from(p.2);
+        let h = dx.abs().max(dy.abs()).max(db.abs());
+        if h == 0 {
+            return Vec::new();
+        }
+        (0..h)
+            .map(|k| {
+                (
+                    (i64::from(p.0) + step(dx, k, h)) as i32,
+                    (i64::from(p.1) + step(dy, k, h)) as i32,
+                    (i64::from(p.2) + step(db, k, h)) as i32,
+                )
+            })
+            .collect()
+    };
+    let cases = [
+        ((0, 0, -2), (0, 0, -2)),
+        ((0, 0, -10), (17, 5, 23)),
+        ((0, 0, 23), (5, 17, -10)),
+        ((10, 10, -4), (-13, 3, -19)),
+        ((10, 10, 15), (3, -13, 15)),
+        ((-50, -30, -100), (-97, -121, 77)),
+        ((-5, 40, 50), (120, -17, -83)),
+        ((0, 0, -50), (100, 100, 50)),
+        ((0, 0, 50), (-100, -100, -50)),
+    ];
+    let mut buf = Vec::new();
+    for (a, b) in cases {
+        samples_into(a, b, &mut buf);
+        assert_eq!(buf, direct(a, b), "{a:?}->{b:?}");
+    }
+}

@@ -1459,13 +1459,13 @@ fn target_gone(w: &mut World, id: ObjectId) {
     // when looked for after it.
     let mut holders: Vec<ObjectId> = Vec::new();
     let mut losers: Vec<ObjectId> = Vec::new();
-    for (&k, o) in &w.objects {
+    for o in w.objects.non_terrain_values() {
         if let Some(c) = o.spawn.as_ref() {
             if c.pending == gone {
-                holders.push(k);
+                holders.push(o.id);
             }
             if c.target == gone {
-                losers.push(k);
+                losers.push(o.id);
             }
         }
     }
