@@ -1437,6 +1437,31 @@ impl Session {
         self.gpu_degrade_tier
     }
 
+    /// Rebuild the object pass if a deploy decision used a different sampling
+    /// grid. The caller synchronizes the resulting scene again before drawing.
+    pub(crate) fn redraw_for_atlas_coverage(
+        &mut self,
+        resident: impl Fn(u32) -> Option<u8>,
+        conservative: bool,
+    ) -> bool {
+        if self.redraw_suppressed()
+            || !self
+                .scene
+                .coverage_scales
+                .iter()
+                .any(|(&id, &used)| (!conservative || used.is_some()) && used != resident(id))
+        {
+            return false;
+        }
+        self.with_live_redraw(|live, inputs, scene| {
+            for (&id, scale) in &mut scene.coverage_scales {
+                *scale = if conservative { None } else { resident(id) };
+            }
+            live.redraw(inputs, scene);
+        })
+        .is_some()
+    }
+
     /// Monotonically apply a lower GPU degradation tier across `Live`,
     /// `Painter`, VFX/status caches, and retained map art (caller must ensure
     /// `!self.redraw_suppressed()`).
@@ -8668,6 +8693,30 @@ pub(super) mod cache_and_deadline_tests {
         }
         .write();
         loaded.assets.insert(b"test.shp", sprite);
+    }
+
+    #[test]
+    fn atlas_coverage_rechecks_only_changed_dependencies_on_permitted_redraws() {
+        let mut s = bare_session(fixture::rules(), false);
+        let id = s
+            .scene
+            .add_rgba_scaled(2, 2, 2, vec![255; 16], None)
+            .unwrap();
+        s.scene.coverage_scales.insert(id, Some(2));
+        let stamp = s.scene_stamp();
+        assert!(!s.redraw_for_atlas_coverage(|_| Some(2), false));
+        s.paused = true;
+        s.network = true;
+        assert!(!s.redraw_for_atlas_coverage(|_| Some(1), false));
+        assert_eq!(s.scene_stamp(), stamp);
+        s.network = false;
+        assert!(s.redraw_for_atlas_coverage(|_| Some(1), false));
+        assert_ne!(s.scene_stamp(), stamp);
+        // The new object pass has no competitor. It must drop the old
+        // dependency even though this image is still in the scene.
+        assert!(s.scene.coverage_scales.is_empty());
+        assert!(!s.redraw_for_atlas_coverage(|_| Some(2), false));
+        assert_eq!(s.gpu_degrade_tier(), crate::art::GpuDegradeTier::Normal);
     }
 
     #[test]

@@ -2518,11 +2518,11 @@ impl GpuDraw {
             let outcome = client
                 .session
                 .as_mut()
-                .map(|s| self.preflight_and_degrade(device, queue, s, serial));
+                .map(|s| self.prepare_map(device, queue, s, serial));
             if let (Some(outcome), Some(s)) = (outcome, client.session.as_ref()) {
                 match outcome {
                     PreflightOutcome::ProceedGpu => {
-                        match self.render_map(device, queue, s, serial, encoder) {
+                        match self.render_map(device, queue, s, encoder) {
                             Ok((phys, scale)) => {
                                 self.inflight_retry_count = 0;
                                 client.painter.set_image_hd(
@@ -2657,28 +2657,60 @@ impl GpuDraw {
         self.batch.draw(pass);
     }
 
-    /// Draws the session's battlefield into the map target.
-    fn render_map(
+    /// Recheck the actual sampling grid after upload, including a repack
+    /// that changed residency without rewriting any scene image. An extra
+    /// pose may itself change the layout. In that case do one conservative
+    /// redraw that is safe for every grid and stop retrying this frame.
+    fn prepare_map(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        s: &mut Session,
+        serial: u64,
+    ) -> PreflightOutcome {
+        for attempt in 0..=2 {
+            let outcome = self.preflight_and_degrade(device, queue, s, serial);
+            if !matches!(outcome, PreflightOutcome::ProceedGpu) {
+                // CPU composition samples at 1x even on a transient retry.
+                s.redraw_for_atlas_coverage(|_| Some(1), false);
+                return outcome;
+            }
+            let start = self.lap();
+            if let Err(e) = self.sync_map(device, queue, s, serial) {
+                s.redraw_for_atlas_coverage(|_| Some(1), false);
+                return PreflightOutcome::PermanentFallback(e);
+            }
+            self.laps.sync += self.lap() - start;
+            let Some(map) = self.map.as_ref() else {
+                return PreflightOutcome::PermanentFallback("no map renderer".into());
+            };
+            if attempt == 2
+                || !s.redraw_for_atlas_coverage(
+                    |id| map.renderer.rgba_coverage_scale(id),
+                    attempt == 1,
+                )
+            {
+                break;
+            }
+        }
+        PreflightOutcome::ProceedGpu
+    }
+
+    fn sync_map(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         s: &Session,
         serial: u64,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> Result<((u32, u32), u32), String> {
-        let start = self.lap();
-        let v = s.view();
+    ) -> Result<(), String> {
         let scale = s.render_scale().clamp(1, 4);
         let render_opts = s.render_options();
         let max_tex = device.limits().max_texture_dimension_2d;
-        let phys = (
-            v.size.0.saturating_mul(scale),
-            v.size.1.saturating_mul(scale),
-        );
-        if phys.0 > max_tex || phys.1 > max_tex {
+        let (w, h) = s.view().size;
+        let (w, h) = (w.saturating_mul(scale), h.saturating_mul(scale));
+        if w > max_tex || h > max_tex {
             return Err(format!(
-                "map target {}x{} exceeds device texture limit {max_tex}",
-                phys.0, phys.1
+                "map target {w}x{h} exceeds device texture limit {max_tex}"
             ));
         }
         // Upload what the game's scene gained or rewrote (the atlas grows
@@ -2753,6 +2785,25 @@ impl GpuDraw {
                 shown: std::cell::Cell::new(false),
             });
         }
+        Ok(())
+    }
+
+    /// Draws the session's battlefield into the map target.
+    fn render_map(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        s: &Session,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<((u32, u32), u32), String> {
+        let start = self.lap();
+        let v = s.view();
+        let scale = s.render_scale().clamp(1, 4);
+        let render_opts = s.render_options();
+        let phys = (
+            v.size.0.saturating_mul(scale),
+            v.size.1.saturating_mul(scale),
+        );
         let m = self.map.as_mut().ok_or("no map renderer")?;
         let need_targets = remake_targets(m.targets.as_ref().map(|_| m.physical_size), phys);
         if need_targets || !self.map_bound_gpu {
@@ -2780,7 +2831,7 @@ impl GpuDraw {
         let clock = self.lap_clock;
         let lap = || clock.map_or(0.0, |c| c());
         let lit = lap();
-        self.laps.sync = lit - start;
+        self.laps.sync += lit - start;
         let light = m.light.get_or_insert_with(LightKept::default);
         let kept = light.update(s, &v, &mut m.light_tags, &mut m.renderer, queue);
         let alpha = light.alpha.as_deref().map(|a| (a, Some(m.light_tags)));

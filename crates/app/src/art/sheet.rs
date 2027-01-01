@@ -544,6 +544,21 @@ impl Frames {
         id
     }
 
+    /// Required sprite replacements can step down to any cheaper density before
+    /// the painter falls back to the SHP. Optional effects request one density
+    /// directly and skip the frame on failure.
+    pub(crate) fn try_get_sprite(
+        &mut self,
+        scene: &mut Scene,
+        sheet: &Sheet,
+        cell: u32,
+        max_density: u8,
+    ) -> Option<u32> {
+        (1..=sheet.scale.min(max_density.clamp(1, 4)))
+            .rev()
+            .find_map(|d| self.try_get_scaled(scene, sheet, cell, d))
+    }
+
     /// Fallible density-keyed lookup/upload respecting the CPU pixel budget BEFORE
     /// cropping or allocating pixel buffers. Uses `Scene::put_rgba_scaled_owned`
     /// for exact `5N` pixel bytes on both plain and team-keyed sheets.
@@ -738,6 +753,24 @@ mod tests {
             offset: (0, 0),
             team,
         }
+    }
+
+    #[test]
+    fn only_required_sprites_retry_cheaper_densities_and_reuse_the_cached_cell() {
+        let sheet = make_sheet(1, 8, 8, 1, 1, 4, None, |_, _| [5, 15, 25, 255]);
+        let mut scene = Scene::default();
+        let cap = 6 * 6 * 5;
+        let mut frames = Frames::with_cap(cap);
+        assert_eq!(frames.try_get_scaled(&mut scene, &sheet, 0, 4), None);
+        assert!(scene.images.is_empty());
+        let id = frames.try_get_sprite(&mut scene, &sheet, 0, 4).unwrap();
+        assert_eq!(scene.image_scale(id), 3);
+        assert_eq!(frames.try_get_sprite(&mut scene, &sheet, 0, 4), Some(id));
+        assert_eq!(frames.try_get_scaled(&mut scene, &sheet, 0, 4), None);
+        assert_eq!(frames.try_get_sprite(&mut scene, &sheet, 0, 1), None);
+        assert_eq!(frames.cpu_bytes(), cap);
+        assert_eq!(frames.len(), 1);
+        assert!(frames.fallback_1x1_id().is_none());
     }
 
     #[test]

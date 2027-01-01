@@ -2081,6 +2081,8 @@ enum Coverage {
 #[derive(Default)]
 struct AnimCoverageCache {
     entries: super::FastHashMap<AnimCoverageKey, Coverage>,
+    /// Dependencies for this pass only. Published once the item list is ready.
+    scales: BTreeMap<u32, Option<u8>>,
     pending: bool,
 }
 
@@ -2562,11 +2564,15 @@ impl<'a> Builder<'a> {
             {
                 return None;
             }
-            let id =
+            if let Some(id) =
                 self.p
                     .frames
-                    .try_get_scaled(scene, sheet, cell, self.p.gpu_tier.max_scale())?;
-            return Some((id, sheet.offset, sheet.logical_size));
+                    .try_get_sprite(scene, sheet, cell, self.p.gpu_tier.max_scale())
+            {
+                return Some((id, sheet.offset, sheet.logical_size));
+            }
+            // Only failed admission falls through. The original sprite has
+            // its own canvas, frame offset and visibility test (S-0102 F6).
         }
         let heads = self.p.shp_heads(assets, file)?;
         let hd_scale = heads.hd_scale;
@@ -10033,6 +10039,10 @@ impl Painter {
     /// Finishes one redraw: retires unused transient voxel poses, cutouts and
     /// large images back into `self.pool.free`.
     pub fn end_redraw(&mut self, scene: &mut Scene) {
+        std::mem::swap(
+            &mut scene.coverage_scales,
+            &mut self.anim_coverage_cache.scales,
+        );
         self.object_view = None;
         let Painter {
             rocked,
@@ -10445,12 +10455,18 @@ impl Painter {
         &mut self.poses
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn frames_for_test(&mut self) -> &mut crate::art::Frames {
+        &mut self.frames
+    }
+
     /// Whether the animated pose scheduler has pending Phase A/B work requiring another redraw.
     pub(super) fn has_pending_animated_redraw(&self) -> bool {
         self.anim_coverage_cache.pending || self.poses.has_pending_redraw()
     }
 
     pub(super) fn begin_coverage_pass(&mut self) {
+        self.anim_coverage_cache.scales.clear();
         self.anim_coverage_cache.pending = false;
     }
 
@@ -10727,7 +10743,7 @@ impl Painter {
 
     /// Round 16 F01, F02, F08: painter-exact check of whether animation type `idx`
     /// at `frame` and world `pos` emits at least one visibly covered pixel inside
-    /// `view` at the current render density (`render_scale.min(gpu_tier.max_scale())`).
+    /// `view` on the compositor's sampling grid, including atlas reductions.
     ///
     /// Keeps `AnimEntry` private to `live.rs` and `Painter::anim_type` unchanged.
     /// Callers MUST run cheap viewer/route/name/distance filters FIRST (F02).
@@ -10742,9 +10758,9 @@ impl Painter {
         view: Option<[i64; 4]>,
         coverage_budget: &mut usize,
     ) -> bool {
-        let target_density = (self.render_scale as u8)
-            .min(self.gpu_tier.max_scale())
-            .clamp(1, 4);
+        // The tier caps sheet admission. Indexed HD images still sample at
+        // the render scale, while RGBA images can be reduced again on upload.
+        let target_density = self.render_scale.clamp(1, 4) as u8;
         let mut b = Builder {
             map: inputs.map,
             rules: inputs.rules,
@@ -10838,9 +10854,9 @@ impl Builder<'_> {
                 let count = st.copies(view_top).max(1);
                 let step = st.spacing.max(1);
                 let (_lw, lh) = self.built.scene.logical_size(img_id);
-                let copies = view.map_or(0..count, |vw| {
-                    visible_stack_copies(base_y, lh, step, count, vw)
-                });
+                // Unclipped copies all cover the same local rectangle.
+                let copies =
+                    view.map_or(0..1, |vw| visible_stack_copies(base_y, lh, step, count, vw));
                 for j in copies {
                     let copy_y = base_y - j * step;
                     if self.p.anim_coverage_cache.image_has_coverage_in_view(
@@ -10853,6 +10869,9 @@ impl Builder<'_> {
                         coverage_budget,
                     ) {
                         return true;
+                    }
+                    if *coverage_budget == 0 && self.p.anim_coverage_cache.pending {
+                        break;
                     }
                 }
             } else if self.p.anim_coverage_cache.image_has_coverage_in_view(
@@ -10935,8 +10954,35 @@ impl AnimCoverageCache {
         } else {
             (0, 0, lw, lh)
         };
-        let img_scale = scene.image_scale(img_id).max(1);
-        let eff_d = target_density.clamp(1, img_scale);
+        let rect = [x0, y0, x1, y1];
+        let max_d = target_density.clamp(1, scene.image_scale(img_id));
+        if max_d > 1 && scene.is_rgba(img_id) {
+            if let Some(&Some(d)) = scene.coverage_scales.get(&img_id) {
+                let d = d.clamp(1, max_d);
+                self.scales.insert(img_id, Some(d));
+                return self.covered_at_density(scene, img_id, rect, d, coverage_budget);
+            }
+            // Before the first upload, or if adding the pose changed the
+            // atlas again, only suppress when every possible grid has ink.
+            for d in 1..=max_d {
+                if !self.covered_at_density(scene, img_id, rect, d, coverage_budget) {
+                    self.scales.insert(img_id, None);
+                    return false;
+                }
+            }
+            return true;
+        }
+        self.covered_at_density(scene, img_id, rect, max_d, coverage_budget)
+    }
+
+    fn covered_at_density(
+        &mut self,
+        scene: &Scene,
+        img_id: u32,
+        [x0, y0, x1, y1]: [u32; 4],
+        eff_d: u8,
+        coverage_budget: &mut usize,
+    ) -> bool {
         let key = AnimCoverageKey {
             image_id: img_id,
             image_gen: scene.image_gen(img_id),
@@ -10958,9 +11004,10 @@ impl AnimCoverageCache {
         if pw == 0 || ph == 0 || pixels.len() < (pw as usize).saturating_mul(ph as usize) {
             return false;
         }
+        let (lw, lh) = scene.logical_size(img_id);
         let tw = lw * d;
         let th = lh * d;
-        let native = d == u32::from(img_scale) && pw == tw && ph == th;
+        let native = pw == tw && ph == th;
         let mut covered = false;
         'scan: for dy in start_y..(y1 * d) {
             let sy = if native {
@@ -10977,7 +11024,9 @@ impl AnimCoverageCache {
                     if (dx, dy) != (start_x, start_y) {
                         self.remember(key, Coverage::Scanning { x: dx, y: dy });
                     }
-                    return true;
+                    // Pending RGBA samples cannot prove the replacement will
+                    // survive a reduction. Keep the pose until the scan finishes.
+                    return !scene.is_rgba(img_id);
                 }
                 *coverage_budget -= 1;
                 let sx = if native {
@@ -11544,6 +11593,170 @@ mod voxel_pool_tests {
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
+
+    fn sparse_deploy_scene() -> (Scene, u32) {
+        let mut scene = Scene::default();
+        let mut rgba = vec![0; 64 * 64 * 4];
+        rgba[..4].copy_from_slice(&[80, 90, 100, 255]);
+        let id = scene.add_rgba_scaled(64, 64, 2, rgba, None).unwrap();
+        (scene, id)
+    }
+
+    #[test]
+    fn deploy_coverage_tracks_residency_and_resumes_reduced_grid_within_budget() {
+        let (mut scene, id) = sparse_deploy_scene();
+        let mut cache = AnimCoverageCache::default();
+        let query = |cache: &mut AnimCoverageCache, scene: &Scene, left: &mut usize| {
+            cache.image_has_coverage_in_view(scene, id, 0, 0, None, 2, left)
+        };
+        let mut left = 32 * 32 - 1;
+        // Unknown residency, one sample short of ruling out all 1x ink.
+        assert!(!query(&mut cache, &scene, &mut left));
+        assert!(cache.pending);
+        assert_eq!(left, 0);
+        assert_eq!(cache.scales[&id], None);
+        cache.pending = false;
+        let mut left = 2;
+        assert!(!query(&mut cache, &scene, &mut left));
+        assert!(!cache.pending);
+        assert_eq!(left, 1);
+        for density in [2u8, 1, 2] {
+            scene.coverage_scales.insert(id, Some(density));
+            assert_eq!(query(&mut cache, &scene, &mut left), density == 2);
+            assert_eq!(left, 0);
+            assert!(!cache.pending);
+        }
+        // At full residency the one opaque texel is outside this clip.
+        let mut left = 4096;
+        assert!(!cache.image_has_coverage_in_view(
+            &scene,
+            id,
+            0,
+            0,
+            Some([1, 0, 32, 32]),
+            2,
+            &mut left,
+        ));
+        // A reused slot must forget both the resident hint and old ink.
+        scene
+            .put_rgba_scaled(Some(id), 64, 64, 2, vec![0; 64 * 64 * 4], None)
+            .unwrap();
+        assert_eq!(scene.coverage_scales[&id], None);
+        scene.coverage_scales.insert(id, Some(2));
+        left = 64 * 64;
+        assert!(!query(&mut cache, &scene, &mut left));
+        assert_eq!(left, 0);
+    }
+
+    /// spec: S-0109, S-0102. A competing animation's SHP shadow can
+    /// independently establish visibility when the colour image loses ink.
+    #[test]
+    fn reduced_deploy_colour_keeps_independent_stock_shadow() {
+        use super::super::tests::{art_of, context};
+        let (mut import, catalogue, mut assets) = context();
+        import
+            .arts
+            .insert((Kind::Animations, 0), art_of("FLASH", "manx.shp"));
+        let mut pixels = image::RgbaImage::new(64, 64);
+        pixels.put_pixel(0, 0, image::Rgba([1, 2, 3, 255]));
+        let sheet = crate::art::EffectGrid::new("grid.png".into(), 1, 1, [0; 2], 2)
+            .with_decoded(Arc::new(pixels), 1)
+            .unwrap();
+        assets.modern.sprites.insert(b"MANX.SHP".to_vec(), sheet);
+        let inputs = Inputs {
+            map: &glasnost_sim::testkit::empty_map(12),
+            import: &import,
+            catalogue: &catalogue,
+            palettes: &PaletteState::at_program_start(None, None, Default::default()),
+            assets: &assets,
+            options: &Options::default(),
+            rules: None,
+            cells: None,
+        };
+        let mut painter = Painter::new(
+            Document::empty(Default::default()),
+            voxel::VoxelCanvas::new(),
+        );
+        painter.render_scale = 2;
+        let mut scene = Scene::default();
+        let visible = |p: &mut Painter, scene: &mut Scene| {
+            p.begin_coverage_pass();
+            let mut left = 65_536;
+            let result =
+                p.anim_emits_visible_item(&inputs, scene, 0, 0, (0, 0, 0), None, &mut left);
+            p.end_redraw(scene);
+            result
+        };
+        assert!(!visible(&mut painter, &mut scene));
+        assert_eq!(scene.coverage_scales.get(&0), Some(&None));
+        scene.coverage_scales.insert(0, Some(2));
+        assert!(visible(&mut painter, &mut scene));
+        scene.coverage_scales.insert(0, Some(1));
+        assert!(!visible(&mut painter, &mut scene));
+        Arc::make_mut(painter.anim_types.get_mut(&0).unwrap()).shadow = true;
+        assert!(visible(&mut painter, &mut scene));
+        assert_eq!(scene.images[2].pixels()[0], 21);
+        painter.begin_coverage_pass();
+        painter.end_redraw(&mut scene);
+        assert!(scene.coverage_scales.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn successful_gpu_preflight_can_change_deploy_coverage_without_image_rewrite() {
+        use glasnost_render::gpu;
+        use glasnost_render::map_gpu::{MapRenderer, RetiredAtlasBytes};
+        use glasnost_render::offscreen::OFFSCREEN_FORMAT;
+        let g = match gpu::shared_device() {
+            Ok(g) => g,
+            Err(gpu::SharedGpuError::NoAdapter(_))
+                if !std::env::var("GLASNOST_REQUIRE_GPU").is_ok_and(|v| v == "1") =>
+            {
+                return;
+            }
+            Err(e) => panic!("device opens: {e}"),
+        };
+        let (mut scene, id) = sparse_deploy_scene();
+        let generation = scene.image_gen(id);
+        let mut cache = AnimCoverageCache::default();
+        let mut left = 32 * 32 + 1;
+        for density in [2u8, 1, 2] {
+            let retired = Arc::new(RetiredAtlasBytes::new());
+            let budget = 2 * 4 * (32 * u64::from(density)).pow(2);
+            MapRenderer::preflight_new_with_budgets(
+                &g.device,
+                &scene,
+                &retired,
+                2,
+                64,
+                budget,
+                64 * 64 * 2,
+            )
+            .unwrap();
+            let renderer = MapRenderer::with_side_and_budgets(
+                &g.device,
+                &g.queue,
+                &scene,
+                OFFSCREEN_FORMAT,
+                64,
+                budget,
+                64 * 64 * 2,
+                retired,
+                2,
+            )
+            .unwrap();
+            let resident = renderer.rgba_coverage_scale(id);
+            assert_eq!(resident, Some(density));
+            assert_eq!(scene.image_gen(id), generation);
+            scene.coverage_scales.insert(id, resident);
+            assert_eq!(
+                cache.image_has_coverage_in_view(&scene, id, 0, 0, None, 2, &mut left),
+                density == 2
+            );
+        }
+        assert_eq!(left, 0);
+        assert!(!cache.pending);
+    }
 
     /// spec: S-0109 claim 27. Test strict half-open edges, including stacks
     /// with overlapping copies and a single visible source row.

@@ -311,6 +311,10 @@ pub struct Scene {
     /// multiple of their logical 1× world dimensions (omitted means `1`).
     /// Keyed by image ID (for RGBA pairs, keyed only by the primary ID).
     pub(crate) scales: std::collections::BTreeMap<u32, u8>,
+    /// RGBA images whose sampling density affects which items the painter
+    /// emits. A missing density means it checked all possible reductions.
+    /// The client rechecks these dependencies after synchronizing the atlas.
+    pub coverage_scales: std::collections::BTreeMap<u32, Option<u8>>,
     /// Monotonic per-image rewrite generation (omitted means `0`), bumped
     /// whenever an existing image slot is rewritten or reused.
     generations: std::collections::BTreeMap<u32, u64>,
@@ -704,6 +708,9 @@ impl Scene {
     fn note_rewrite(&mut self, id: u32) {
         self.rewrites += 1;
         *self.generations.entry(id).or_insert(0) += 1;
+        if let Some(scale) = self.coverage_scales.get_mut(&id) {
+            *scale = None;
+        }
         if let Some(was) = self.rewritten.insert(id, self.rewrites) {
             self.rewrite_order.remove(&was);
         }

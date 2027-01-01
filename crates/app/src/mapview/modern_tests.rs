@@ -224,6 +224,87 @@ fn sheets_follow_the_animation_and_use_only_their_own_range() {
     }
 }
 
+/// spec: S-0107 claim 19, S-0102 F6. Cache pressure must leave a body
+/// at the admitted frame's own position, with the original shadow.
+#[test]
+fn required_sprite_steps_down_then_uses_stock_placement_and_culling() {
+    let (import, catalogue, mut assets) = context();
+    let mut png = Cursor::new(Vec::new());
+    RgbaImage::from_pixel(16, 16, image::Rgba([70, 50, 20, 255]))
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let warnings = install(
+        &import,
+        &mut assets,
+        json!({"version":2,"entries":[{"sprite":"MANX.shp","file":"grid.png",
+            "columns":2,"rows":2,"scale":4,"offset":[8,0]}]}),
+        &[("grid.png", png.get_ref())],
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let inputs = Inputs {
+        map: &glasnost_sim::testkit::empty_map(12),
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &PaletteState::at_program_start(None, None, PaletteQuirks::default()),
+        assets: &assets,
+        options: &Options::default(),
+        rules: None,
+        cells: None,
+    };
+    let (mut built, mut painter) = build_parts(&inputs, true);
+    // Exactly enough for three 2-by-2 cells at 4x, 2x and 1x.
+    let cap = 5 * 4 * (16 + 4 + 1);
+    painter.frames_for_test().set_cpu_cap(cap);
+    let mut m = unit(Kind::Infantry);
+    let (x, y) = project_lifted(m.pos.0, m.pos.1, 0);
+    let mut draw = |frame, view, scene: &mut Scene| {
+        m.infantry = Some(InfantryFrame {
+            start: frame,
+            count: 1,
+            multiplier: 0,
+            stage: 0,
+        });
+        painter
+            .mobiles_in_view(&inputs, scene, std::iter::once((&m, view)))
+            .0
+            .remove(0)
+            .items
+    };
+    let scene = &mut built.scene;
+    for _ in 0..2 {
+        for (frame, density) in [4, 2, 1, 0].into_iter().enumerate() {
+            let items = draw(frame as i32, None, scene);
+            let body = items.iter().find(|i| i.group == Group::Infantry).unwrap();
+            let shadow = items.iter().find(|i| i.paint == Paint::Shadow).unwrap();
+            assert!(!scene.is_rgba(shadow.image));
+            assert_eq!(
+                scene.images[shadow.image as usize].pixels()[0],
+                frame as u8 + 21
+            );
+            let alpha = scene.images[body.image as usize].pixels()[0];
+            if density == 0 {
+                assert!(!scene.is_rgba(body.image));
+                assert_eq!((body.x, body.y, alpha), (x - 1, y - 1, 4));
+            } else {
+                assert!(scene.is_rgba(body.image));
+                assert_eq!(scene.image_scale(body.image), density);
+                assert_eq!((body.x, body.y, alpha), (x + 7, y - 1, 255));
+            }
+        }
+    }
+    let view = |at: i32| Some([at.into(), y.into(), (at + 1).into(), (y + 1).into()]);
+    // Culling an admitted replacement must not expose the original body.
+    assert!(
+        draw(0, view(x), scene)
+            .iter()
+            .all(|i| i.group != Group::Infantry)
+    );
+    // Here the sheet would be visible, but the stock rectangle is outside.
+    assert!(draw(3, view(x + 8), scene).is_empty());
+    assert_eq!(painter.frames_for_test().cpu_bytes(), cap);
+    assert_eq!(painter.frames_for_test().len(), 3);
+}
+
 /// spec: S-0007 claim 13, S-0102 claim 23, S-0402 claim 5a. Theater sprite
 /// names and terrain tiles share extensions. The harvesting image has a
 /// fixed name. Only map colour frames are eligible in either case.

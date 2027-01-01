@@ -2806,6 +2806,15 @@ impl MapRenderer {
         self.rgba_budget
     }
 
+    /// Sampling grid for coverage of a synchronized RGBA image. A reduced
+    /// resident is center-sampled from the source, then magnified for drawing.
+    /// A native resident can instead be sampled directly at the render scale.
+    pub fn rgba_coverage_scale(&self, id: u32) -> Option<u8> {
+        self.rgba_slots
+            .get(&id)
+            .map(|r| r.scale.min(self.render_scale as u8))
+    }
+
     /// The most bytes the indexed atlas may take on this device.
     pub fn indexed_budget(&self) -> u64 {
         self.indexed_budget
