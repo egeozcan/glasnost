@@ -7161,7 +7161,7 @@ impl VoxelPool {
             Self::new(
                 std::thread::available_parallelism()
                     .map_or(1, usize::from)
-                    .clamp(1, 6),
+                    .clamp(1, 8),
             )
         })
     }
@@ -7203,22 +7203,27 @@ impl VoxelPool {
         }
     }
 
-    /// Draws `jobs` on the workers and puts their images into `out_map`. A
-    /// job no worker drew is left out: the sequential pass draws it.
+    /// Draws `jobs` across the workers and the calling thread and puts their
+    /// images into `out_map`. A job no worker drew is left out: the sequential
+    /// pass draws it.
     fn run(
         &self,
         jobs: Vec<VoxelJob>,
         pens: &VoxelPens,
+        local_canvas: &mut voxel::VoxelCanvas,
         out_map: &mut super::FastHashMap<PrerenderKey, PrerenderImage>,
     ) {
-        let active = self.workers.len().min(jobs.len());
+        // Use up to `workers.len()` worker threads plus the calling thread so
+        // the caller stays productive instead of idling while workers run.
+        let active = (self.workers.len() + 1).min(jobs.len());
         if active <= 1 {
             return;
         }
         let share = jobs.len().div_ceil(active);
         let (done, images) = std::sync::mpsc::channel();
         let mut jobs = jobs.into_iter();
-        for queue in &self.workers[..active] {
+        let worker_slots = active - 1;
+        for queue in &self.workers[..worker_slots] {
             let batch: Vec<_> = jobs.by_ref().take(share).collect();
             if batch.is_empty() {
                 break;
@@ -7231,6 +7236,16 @@ impl VoxelPool {
         }
         // The images end when the last batch's sender is gone.
         drop(done);
+        for job in jobs {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                job.draw(local_canvas, pens)
+            })) {
+                Ok(image) => {
+                    out_map.insert(job.key(), image);
+                }
+                Err(_) => *local_canvas = voxel::VoxelCanvas::new(),
+            }
+        }
         for batch in images {
             out_map.extend(batch);
         }
@@ -7510,7 +7525,7 @@ impl Builder<'_> {
             enhanced: self.p.enhanced_voxels_cached,
         };
         self.p.prerendered.reserve(jobs.len());
-        VoxelPool::global().run(jobs, &pens, &mut self.p.prerendered);
+        VoxelPool::global().run(jobs, &pens, &mut self.p.canvas, &mut self.p.prerendered);
     }
 }
 
@@ -8169,7 +8184,15 @@ impl Painter {
     /// A sprite file's headers, read from `assets` the first time it is
     /// asked for.
     fn shp_heads(&mut self, assets: &Assets, file: &[u8]) -> Option<&mut ShpHeads> {
-        let missing = !with_upper(file, |k| self.shps.contains_key(k));
+        let already_upper = !file.iter().any(u8::is_ascii_lowercase);
+        if already_upper && self.shps.contains_key(file) {
+            return self.shps.get_mut(file)?.as_mut();
+        }
+        let missing = if already_upper {
+            true
+        } else {
+            !with_upper(file, |k| self.shps.contains_key(k))
+        };
         if missing {
             let heads = assets
                 .get(file)
@@ -8215,9 +8238,18 @@ impl Painter {
                         images: vec![None; shp.frames.len()],
                     }
                 });
-            self.shps.insert(upper(file), heads);
+            let key = if already_upper {
+                file.to_vec()
+            } else {
+                upper(file)
+            };
+            self.shps.insert(key, heads);
         }
-        with_upper(file, |k| self.shps.get_mut(k))?.as_mut()
+        if already_upper {
+            self.shps.get_mut(file)?.as_mut()
+        } else {
+            with_upper(file, |k| self.shps.get_mut(k))?.as_mut()
+        }
     }
 
     fn new(art: impl Into<Arc<Document>>, canvas: voxel::VoxelCanvas) -> Self {
@@ -9934,9 +9966,10 @@ mod voxel_pool_tests {
                 s.spawn(move || {
                     let want = one_by_one(&parts(idx));
                     assert_eq!(want.len(), 32);
+                    let mut canvas = voxel::VoxelCanvas::new();
                     for _ in 0..20 {
                         let mut got = super::super::FastHashMap::default();
-                        pool.run(parts(idx), &pens(), &mut got);
+                        pool.run(parts(idx), &pens(), &mut canvas, &mut got);
                         assert!(got == want, "the images of type {idx}");
                     }
                 });
@@ -9986,7 +10019,8 @@ mod voxel_pool_tests {
             want.insert(job.key(), image);
         }
         let mut got = super::super::FastHashMap::default();
-        VoxelPool::new(2).run(jobs, &pens, &mut got);
+        let mut run_canvas = voxel::VoxelCanvas::new();
+        VoxelPool::new(2).run(jobs, &pens, &mut run_canvas, &mut got);
         assert!(got == want);
     }
 
@@ -9996,12 +10030,13 @@ mod voxel_pool_tests {
     fn a_panicking_drawing_is_left_out() {
         let pool = VoxelPool::new(2);
         let want = one_by_one(&parts(0));
+        let mut canvas = voxel::VoxelCanvas::new();
         for _ in 0..3 {
             let mut jobs = parts(0);
             jobs.insert(3, VoxelJob::Panics { key: key(0, 7) });
             jobs.push(VoxelJob::Panics { key: key(0, 8) });
             let mut got = super::super::FastHashMap::default();
-            pool.run(jobs, &pens(), &mut got);
+            pool.run(jobs, &pens(), &mut canvas, &mut got);
             assert!(got == want, "the other images");
         }
     }

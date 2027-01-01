@@ -132,7 +132,9 @@ fn turn_pass<P: Probe>(w: &mut World, p: &mut P) {
             p.mark(Phase::StrikeSweep);
         }
         // spec: S-0519 claim 19 (revision 3: a designator's change of target cancels its strike in the tick it applies, also a change after the designator's own turn, not at its next look or turn)
-        crate::strike::sweep(w);
+        if !w.strike.strikes.is_empty() {
+            crate::strike::sweep(w);
+        }
         if on {
             p.mark(Phase::TurnPass);
         }
@@ -164,52 +166,52 @@ fn dead_air_death_follow_up(w: &mut World, id: ObjectId) {
 fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
     let on = p.on();
     let t = w.tick;
-    if w.projectiles.contains_key(&id) {
+    if !w.projectiles.is_empty() && w.projectiles.contains_key(&id) {
         // spec: S-0203 claim 5 (a shot is resolved in its projectile's own turn)
         crate::combat::projectile::turn(w, id);
         return;
     }
-    if crate::anims::takes_turn(w, id) {
+    if (!w.anims.anims.is_empty() || !w.anims.ended.is_empty()) && crate::anims::takes_turn(w, id) {
         // spec: S-0109 claim 5 and S-0203 claim 2 (an animation updates in its own turn); claim 22 (one ended with its owner is deleted in it)
         crate::anims::turn(w, id);
         return;
     }
-    if w.gas.systems.contains_key(&id) {
+    if !w.gas.systems.is_empty() && w.gas.systems.contains_key(&id) {
         // spec: S-0613 claim 6 and S-0203 claim 2 (a particle system takes one turn per tick)
         crate::gas::system_turn(w, id);
         return;
     }
-    if w.gas.anims.contains_key(&id) {
+    if !w.gas.anims.is_empty() && w.gas.anims.contains_key(&id) {
         // spec: S-0109 claim 5 (an animation updates in its own turn)
         crate::gas::anim_turn(w, id);
         return;
     }
-    if w.walkers.contains_key(&id) {
+    if !w.walkers.is_empty() && w.walkers.contains_key(&id) {
         // spec: S-0615 claim 4 and S-0109 claim 5 (a burning walker updates in its own turn)
         crate::walker::turn(w, id);
         return;
     }
-    if w.mutation.makers.contains_key(&id) {
+    if !w.mutation.makers.is_empty() && w.mutation.makers.contains_key(&id) {
         // spec: S-0611 claim 8 and S-0109 claim 5 (an infantry-making animation updates in its own turn)
         crate::mutation::turn(w, id);
         return;
     }
-    if w.domination.anims.contains_key(&id) {
+    if !w.domination.anims.is_empty() && w.domination.anims.contains_key(&id) {
         // spec: S-0612 claims 1 and 8 and S-0109 claim 5 (a domination animation updates in its own turn)
         crate::domination::anim_turn(w, id);
         return;
     }
-    if w.depot_anims.anims.contains_key(&id) {
+    if !w.depot_anims.anims.is_empty() && w.depot_anims.anims.contains_key(&id) {
         // spec: S-0108 claim 20 and S-0109 claim 5 (a repair depot's slot animation updates in its own turn)
         crate::depot_anim::anim_turn(w, id);
         return;
     }
-    if w.pieces.contains_key(&id) {
+    if !w.pieces.is_empty() && w.pieces.contains_key(&id) {
         // spec: S-0317 claim 6 and S-0203 claim 2 (a debris piece takes its turn in the update order)
         crate::pieces::turn(w, id);
         return;
     }
-    if w.waves.contains_key(&id) {
+    if !w.waves.is_empty() && w.waves.contains_key(&id) {
         // spec: S-0607 claim 21 (a magnetic wave updates in its own turn of the update order)
         crate::lift::wave_turn(w, id);
         return;
@@ -218,19 +220,22 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
     // A building in a delayed-kill countdown is killed but alive (S-0302 claim 16): it takes its whole turn.
     // spec: S-0107 claim 17a (a killed infantry unit that the test gives a health of 1 in this update is a living unit: it takes the living path, where the test is applied)
     let dead = crate::combat::damage::dead(o) && !crate::combat::death::regains_health(w, id);
-    let Some(o) = w.obj(id) else { return };
-    let kind = o.kind;
-    if let Some(ob) = w.obj_mut(id) {
-        ob.last_turn = t;
-    }
+    let Some(ob) = w.obj_mut(id) else { return };
+    let kind = ob.kind;
+    let has_target_or_revert = ob.target.is_some() || ob.combat.revert_gave_departed.is_some();
+    let member = ob.sw.warp.is_some();
+    let has_protection = ob.sw.protection.is_some();
+    ob.last_turn = t;
     if dead {
         // spec: S-0309 claim 15 (the expected remaining health changes in the object's own turn)
         crate::combat::acquire::expected_health_turn(w, id);
         // spec: S-0513 claim 29 (the protection tint's phases advance in the object's turns; its draw is game state)
-        crate::superweapons::protect::tint_turn(w, id);
+        if has_protection {
+            crate::superweapons::protect::tint_turn(w, id);
+        }
         // spec: S-0519 State and ordering (the flash count and the mark sequence step right after the protection sequence)
-        crate::mark::turn(w, id);
         if kind == Kind::Building {
+            crate::mark::turn(w, id);
             // spec: S-0312 claim 21 (a building awaiting removal: the general part of its turn, then its removal)
             process::turn(w, id);
             crate::combat::death::removal_turn(w, id);
@@ -269,7 +274,9 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
         return;
     }
     // spec: S-0616 claim 1 (a deactivated vehicle's spark step comes first in its turn, before every other draw of that turn, also in turns that end early for another reason)
-    crate::emitters::deactivated_sparks(w, id);
+    if kind == Kind::Vehicle {
+        crate::emitters::deactivated_sparks(w, id);
+    }
     let on_foot = kind == Kind::Infantry;
     // spec: S-0107 r40 claim 11 (a tick that begins with a current sequence whose stage delay is 0: read at the start of the unit's turn)
     let frozen = on_foot && infantry::begins_frozen(w, id);
@@ -278,8 +285,9 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
         infantry::watch_test(w, id);
     }
     // spec: S-0309 claim 27 (DECIDED: a held object a revert gave back that is off the map, or destroyed and still in play, is dropped at the start of the holder's next turn; no draw); S-0513 r89 claim 39a (The firer: an infantry or vehicle firer whose beam is attached to a departed member keeps it) and r91 claim 39a (Q-2376 answered: so do a building firer and an infantry or vehicle firer beyond range of the old position); an aircraft firer: the aircraft specs', kept meanwhile as our own rule
-    crate::combat::held::turn_start_drop(w, id);
-    let member = crate::superweapons::warp::is_member(w, id);
+    if has_target_or_revert {
+        crate::combat::held::turn_start_drop(w, id);
+    }
     // spec: S-0513 claim 39a (Q-2316: a member's sparkle, with or without a beam, decided by its state before the turn's warp step) and claim 51 (an intrinsic exception made before the warp work, its draws before the warp step's) and S-0203 r43 claim 4 (S-0514 claim 18's sparkle is not suppressed ordinary work, made before the warp work in each turn in which the member is being erased or phasing in); S-0514 r16 claim 18 and S-0513 r91 claims 39a and 51 (Q-2377: its order against the erasure update is S-0514 claim 18's, an infantry member's before the update and a vehicle or aircraft member's after it, both before the warp step)
     let sparkle = if member {
         crate::temporal::sparkle_before_update(w, id)
@@ -287,7 +295,8 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
         None
     };
     // spec: S-0513 claim 39a and S-0203 claim 4 (a warp member's erasure update comes before its warp step in each of its turns; a member that update removes takes no warp step, the no-step rule)
-    let erasure_made = crate::temporal::member_update(w, id);
+    let erasure_made =
+        member && !w.temporal.locks.is_empty() && crate::temporal::member_update(w, id);
     if member {
         // spec: S-0514 r16 claim 18 and S-0513 r91 claim 39a (Q-2377: a vehicle or aircraft member's sparkle after the turn's erasure update, by its state then; a member that update removes sparkles from its state at the turn's start and its last position, before the no-step rule ends its turn)
         crate::temporal::sparkle_after_update(w, id, sparkle);
@@ -296,7 +305,7 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
         return;
     }
     // spec: S-0513 State and ordering and T2 (a warp member's warp runs in its own updates); S-0513 claims 48 and 51 and S-0203 claim 4 (a member still leaving takes no other part of its turn, confirmed; engine design for the other stages before the arrival hold: no ordinary healing, behaviour, movement, firing or turret turning, and S-0203 claim 4 revision 32: the warp update is the whole member turn, with the intrinsic exceptions)
-    if crate::superweapons::warp::turn(w, id) {
+    if member && crate::superweapons::warp::turn(w, id) {
         // spec: S-0513 claim 39a (Q-2316: the drop after the warp step of a member still being erased or cut short) and claim 51; S-0203 r43 claim 4 (S-0514 claim 17's clearing is not suppressed ordinary work, made after the warp work)
         crate::temporal::member_drop(w, id);
         // spec: S-0203 claim 4 and S-0301 claim 11 (the reload countdown's elapsed time still passes in an excluded warp turn; no grant, no restart)
@@ -310,22 +319,29 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
     // The member's arrival hold ended in this turn's hold-end test (S-0513 claim 40).
     let hold_ended = member && !crate::superweapons::warp::is_member(w, id);
     // spec: S-0608 claims 12 and 15 (Q-1440: a vehicle drainer's position check samples its position before that turn's behaviour start, behaviour processing, movement and firing, and before its erasure exit; the warp-only stages, which returned above, exclude it, S-0513 claim 51; a pulse-disabled drainer still checks)
-    crate::drain::position_check(w, id);
-    if !crate::temporal::cut_short(w, id) {
-        // spec: S-0608 claims 11 and 15 (the alliance test precedes behaviour processing, its shots, movement, separate firing and the controller's overload update; the erasure exit skips it, S-0513 claim 39a's cut-short phasing-in turns included)
-        crate::drain::alliance_test(w, id);
+    if !w.drain.partner.is_empty() {
+        crate::drain::position_check(w, id);
+        if w.temporal.locks.is_empty() || !crate::temporal::cut_short(w, id) {
+            // spec: S-0608 claims 11 and 15 (the alliance test precedes behaviour processing, its shots, movement, separate firing and the controller's overload update; the erasure exit skips it, S-0513 claim 39a's cut-short phasing-in turns included)
+            crate::drain::alliance_test(w, id);
+        }
     }
     // spec: S-0203 claim 4 (expected-health bookkeeping and protection-brightness phase processing are ordinary work: suppressed through arrival effects, eligible in the hold after its hold-end test, with no catch-up)
     // spec: S-0309 claim 15 (the expected remaining health changes in the object's own turn)
     crate::combat::acquire::expected_health_turn(w, id);
     // spec: S-0513 claim 29 (the protection tint's phases advance in the object's turns; its draw is game state)
-    crate::superweapons::protect::tint_turn(w, id);
+    if has_protection {
+        crate::superweapons::protect::tint_turn(w, id);
+    }
     // spec: S-0519 State and ordering (the flash count and the mark sequence step right after the protection sequence)
-    crate::mark::turn(w, id);
+    if kind == Kind::Building {
+        crate::mark::turn(w, id);
+    }
     // The berserk countdown (S-0610 claim 5) runs in the behaviour part, after the first per-tick start (`process::head`).
     // spec: S-0601 claim 16 (revision 9: the overload update runs in exactly the updates in which the berserk countdown runs: not in an excluded update, S-0215 claim 2's being erased (a tunnel is not built), nor in a warp-only update, which returned above, S-0513 claim 51 and S-0203 claim 4)
     // spec: S-0610 r12 claim 5 (the excluded updates include a superweapon-warp member's phasing-in updates that S-0215 claim 2 excludes, S-0513 claim 39a)
-    let early = crate::mind::unlimited(w, id) && !crate::temporal::cut_short(w, id);
+    let early = crate::mind::unlimited(w, id)
+        && (w.temporal.locks.is_empty() || !crate::temporal::cut_short(w, id));
     if on_foot {
         // spec: S-0215 r118 claim 11 (Other endings: a change of target before the first per-tick start, such as the turn-start drop, the target having left play, ends the state before any start sees it)
         infantry::watch_test(w, id);
@@ -340,7 +356,7 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
         }
     }
     // spec: S-0504 claim 4 (a sinking vessel's own update first descends, and may leave play at once)
-    if crate::naval::sinking_turn(w, id) {
+    if crate::naval::sinking(w, id) && crate::naval::sinking_turn(w, id) {
         return;
     }
     // spec: S-0314 claims 9 and 10 (self-healing, in the object's own turn) and claim 19 (a sinking vehicle still self-heals; health does not end sinking)
@@ -348,31 +364,40 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
     let sinking = crate::naval::sinking(w, id);
     // spec: S-0511 claim 10 (a dropped object falls on each of its own updates; the fall and any landing hit precede that turn's due behaviour processing, ordinary locomotion advance and firing check)
     let fell = crate::fall::falling(w, id) && crate::fall::turn(w, id);
-    if w.obj(id).is_none_or(crate::combat::damage::dead) {
+    let Some(o) = w.obj(id) else { return };
+    if crate::combat::damage::dead(o) {
         return;
     }
+    let phasing_in = o.teleport.as_ref().is_some_and(|tp| tp.phasing.is_some());
     // spec: S-0514 claims 14, 17 and 18 (an attached attacker lets go on arriving in a new cell; a target being erased takes its erasure update and sparkle in its own turn and skips ordinary movement, turning, firing and behaviour; a building skips behaviour processing and firing; a phasing-in unit sparkles)
-    crate::temporal::holder_turn(w, id);
+    if !w.temporal.beams.is_empty() {
+        crate::temporal::holder_turn(w, id);
+    }
     // spec: S-0514 claim 18 (one sparkle per turn of an object being erased, phasing in or both) and r16 claim 18 (Order against the erasure update, Q-2377: an infantry unit's before the turn's erasure update, a vehicle's, aircraft's or building's after it, by its state then, a removing turn's from its state before the update); a warp member's came before its warp step (S-0513 claim 39a)
-    let sparkle = if member {
+    let has_locks = !w.temporal.locks.is_empty();
+    let sparkle = if member || (!has_locks && !phasing_in) {
         None
     } else {
         crate::temporal::sparkle_before_update(w, id)
     };
-    let short = crate::temporal::turn(w, id, !erasure_made);
-    crate::temporal::sparkle_after_update(w, id, sparkle);
+    let short = has_locks && crate::temporal::turn(w, id, !erasure_made);
+    if sparkle.is_some() {
+        crate::temporal::sparkle_after_update(w, id, sparkle);
+    }
     if short {
         // spec: S-0525 claims 9 and 11 (the radiation hit in the object's own turn, after its self-healing; S-0514 claim 17's erasure skips behaviour, movement, turning and firing, not the hit)
-        crate::radiation::hit_turn(w, id);
+        if !w.radiation.cells.is_empty() {
+            crate::radiation::hit_turn(w, id);
+        }
         return;
     }
-    if w.obj(id).is_none() {
+    if (has_locks || sparkle.is_some()) && w.obj(id).is_none() {
         return;
     }
     if on {
         p.mark(Phase::Behaviour);
     }
-    let behaves = early || !crate::temporal::building_erased(w, id);
+    let behaves = early || w.temporal.locks.is_empty() || !crate::temporal::building_erased(w, id);
     if behaves && !early {
         // The behaviour start (the first per-tick start and the countdown); an unlimited controller ran it before its overload update.
         process::head(w, id);
@@ -385,7 +410,9 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
         // spec: S-0515 claim 5 (the income cycle, in the building's own turn) and S-0608 claim 15 (Q-1440: the payout follows the due periodic income, so income available in that turn can be taken by it)
         crate::structures::tech::turn(w, id);
         // spec: S-0608 claims 7 and 15 (Q-1440: a drained resource-destination building's payout, in its own turn after its behaviour start and periodic income and before its behaviour processing, behaviour-issued firing, sale progression and the later health-change power recheck; claim 10: not while being erased or materialising)
-        crate::drain::building_turn(w, id);
+        if !w.drain.links.is_empty() {
+            crate::drain::building_turn(w, id);
+        }
     }
     if behaves {
         let before = w.obj(id).and_then(|o| o.dest);
@@ -399,18 +426,28 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
     if on {
         p.mark(Phase::BeforeMove);
     }
-    if w.obj(id).is_none() {
+    let Some(o) = w.obj(id) else {
         return;
-    }
+    };
+    let check_sparks = on_foot && o.combat.spark_emitter.is_none();
+    let has_gripped = o.lift.gripped.is_some();
+    let has_bomb = o.combat.bomb.is_some();
+    let has_spawn = o.spawn.is_some();
     // spec: S-0616 claim 1 (Q-1404 answered: the damage-sparks draws come after the due behaviour processing with its shots, the mind-control overload and the self-healing, and before the radiation hit, ordinary movement, the parasite step and the separate infantry firing)
-    crate::emitters::damage_sparks(w, id);
+    if check_sparks {
+        crate::emitters::damage_sparks(w, id);
+    }
     // spec: S-0525 claims 9 and 11 (the radiation hit, in the object's own turn after its self-healing) and S-0616 claim 1 (after the damage sparks, so after the behaviour processing); a kill ends the turn as S-0312 says
-    crate::radiation::hit_turn(w, id);
+    if !w.radiation.cells.is_empty() {
+        crate::radiation::hit_turn(w, id);
+    }
     if w.obj(id).is_none_or(crate::combat::damage::dead) {
         return;
     }
     // spec: S-0607 claim 12 (row 2: a mobile lifter that accepted another non-empty destination by any rule this turn lets go)
-    crate::lift::lifter_destination(w, id);
+    if has_gripped {
+        crate::lift::lifter_destination(w, id);
+    }
     if kind == Kind::Building {
         // spec: S-0609 claims 9 and 14 (a gattling building's animation advance and its passive spin-down follow the tick's behaviour processing)
         crate::gattling::building_turn(w, id);
@@ -418,24 +455,32 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
         crate::depot_anim::building_turn(w, id);
     }
     // spec: S-0519 claim 4 (a planted bomb is checked in its carrier's own turn, after the behaviour processing; not in a pass of its own)
-    crate::bomb::turn(w, id);
+    if has_bomb {
+        crate::bomb::turn(w, id);
+    }
     // spec: S-0519 r21 claim 4 (a) (a vessel its own bomb sets sinking takes its first descent in that turn; it was not sinking when the turn's own descent came)
-    let bomb_sunk = !sinking && crate::naval::sinking(w, id);
+    let bomb_sunk = has_bomb && !sinking && crate::naval::sinking(w, id);
     // spec: S-0519 claim 19 (a designator's change of target cancels its strike: looked at in its own turn)
-    crate::strike::turn(w, id);
+    if !w.strike.strikes.is_empty() {
+        crate::strike::turn(w, id);
+    }
     // spec: S-0519 claim 4 and S-0203 claim 6 (c) (a carrier its bomb kills that stays in play only plays out its death: an infantry unit in its death sequence takes no more of its living turn, so no step, no boarding); S-0519 r21 claim 4 (a carrier that then sinks or crashes does not end its turn at the detonation; parts a to c below, and part d's cloak update; the rest of its turn is not settled, S-0519 Open questions, and goes on as before)
-    if w.obj(id).is_none_or(|o| {
-        crate::combat::damage::dead(o)
-            && !(crate::jump::crashing(w, id)
-                || crate::air::crashing(w, id)
-                || crate::naval::sinking(w, id))
-    }) {
+    if (has_bomb || !w.strike.strikes.is_empty())
+        && w.obj(id).is_none_or(|o| {
+            crate::combat::damage::dead(o)
+                && !(crate::jump::crashing(w, id)
+                    || crate::air::crashing(w, id)
+                    || crate::naval::sinking(w, id))
+        })
+    {
         return;
     }
     // spec: S-0506 claim 2 (a spawner's launch pass, when one is due, in its own turn; claim 24: a vehicle or ship spawner's own firing step comes later in the turn, so its shot waits for the next pass)
-    crate::spawn::turn(w, id);
-    if w.obj(id).is_none() {
-        return;
+    if has_spawn {
+        crate::spawn::turn(w, id);
+        if w.obj(id).is_none() {
+            return;
+        }
     }
     if kind.is_mobile() {
         // spec: S-0516 claim 42 and S-0203 (the ordinary cloak update follows due behaviour processing, its shots included, and precedes ordinary locomotion and the separate infantry and vehicle firing)
@@ -444,7 +489,7 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
     if kind == Kind::Building {
         // spec: S-0513 claims 8 and 13 (a silo's accepted launch leaves on its next update)
         crate::superweapons::nuke::silo_turn(w, id);
-        if !crate::temporal::building_erased(w, id) {
+        if w.temporal.locks.is_empty() || !crate::temporal::building_erased(w, id) {
             // spec: S-0508 claim 7 (r13: the animation-delayed shot of S-0301 claim 14 comes after the per-tick search in the building's turn, which `process::tail` runs, and before the occupation's owner change in `econ::events::turn`)
             crate::combat::behave::delayed_shot_turn(w, id);
             // spec: S-0518 claim 6 (a recruited supporter's beam comes in its own turn)
@@ -470,26 +515,33 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
     if kind == Kind::Vehicle {
         // spec: S-0203 claim 12 (a vehicle master's due group update comes after that turn's behaviour start and processing, whose destination and group-state changes it sees, and before its movement; a destination it assigns is available to that movement)
         crate::econ::slaves::group_turn(w, id);
-        if w.obj(id).is_none() {
-            return;
-        }
     }
-    let loco = w
-        .obj(id)
-        .and_then(|o| w.rules().unit(o.kind, o.type_index))
-        .map(|u| u.locomotor);
-    let rocket = w.obj(id).is_some_and(|o| o.rocket.is_some());
+    let Some(o) = w.obj(id) else {
+        return;
+    };
+    let loco = w.rules().unit(o.kind, o.type_index).map(|u| u.locomotor);
+    let rocket = o.rocket.is_some();
     // spec: S-0614 claim 8 (a held unit does not move under the driving, ship, flying, teleporting and tunnelling locomotors; walking and rocket ignore the hold)
-    let held = crate::parasite::held(w, id);
+    let held = o
+        .parasite
+        .as_ref()
+        .and_then(|ps| ps.hold_until)
+        .is_some_and(|u| t < u);
     // spec: S-0511 claim 10 (while still falling after the fall step, no ordinary locomotion advance and no firing; a surviving landing lifts both refusals in the same turn)
-    let falling = crate::fall::falling(w, id);
-    let stand_in = crate::lift::moving_stand_in(w, id);
+    let falling = o.fall.falling;
+    let seized = o.lift.seized;
+    let stand_in_raw = o.lift.stand_in;
+    let stand_in = seized
+        .then_some(stand_in_raw)
+        .flatten()
+        .filter(|&k| k != crate::lift::StandIn::DropPod);
+    let riding = o.transport.riding.is_some();
     let moved = match loco {
         // spec: S-0506 Terms (a rocket missile moves in the rocket-flight movement mode, claims 14 to 19)
         _ if rocket => crate::rocket::tick(w, id),
         _ if falling => fell,
         // spec: S-0507 claim 15 and S-0203 claim 3 (a passenger in play inside an open-topped transport has no movement of its own; its position is the transport's)
-        _ if crate::transport::riding(w, id).is_some() => false,
+        _ if riding => false,
         // spec: S-0519 r21 claim 4 (a) (a vessel its own bomb set sinking in this turn takes its first descent of S-0504 claim 4 here, in place of its locomotor progress, S-0504 claim 5; it may leave play at once)
         _ if bomb_sunk => {
             if crate::naval::sinking_turn(w, id) {
@@ -500,9 +552,7 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
         // spec: S-0504 claim 5 (a sinking vessel makes no progress by its locomotor, turning and speed-fraction updates included)
         _ if sinking => false,
         // spec: S-0607 claims 5 and 7 (a seized unit moves with its temporary jumpjet locomotor, whatever its own)
-        _ if crate::lift::seized(w, id) && crate::lift::stand_in(w, id).is_none() => {
-            crate::jump::tick(w, id)
-        }
+        _ if seized && stand_in_raw.is_none() => crate::jump::tick(w, id),
         // spec: S-0607 claim 23 (a unit seized with another stand-in moves under that stand-in's ordinary rules; a drop-pod stand-in has ended and the unit's own locomotor moves it)
         _ if stand_in.is_some() => {
             crate::lift::stand_in_tick(w, id, stand_in.unwrap_or(crate::lift::StandIn::Walk), held)
@@ -550,7 +600,12 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
         crate::depot::vehicle_turn(w, id);
     }
     // spec: S-0614 claim 18 (an attached parasite acts late in its host's turn: after self-healing, behaviour processing and movement, before the separate firing update; a host killed by it does nothing more)
-    crate::parasite::host_turn(w, id);
+    if w.obj(id)
+        .and_then(|o| o.parasite.as_ref())
+        .is_some_and(|ps| ps.attached.is_some())
+    {
+        crate::parasite::host_turn(w, id);
+    }
     if w.obj(id).is_none_or(crate::combat::damage::dead) {
         return;
     }

@@ -779,6 +779,9 @@ pub struct Live {
     /// Each building type's charged-animation time (S-0108 claim 18), by
     /// the simulation's type index, read from the import at the start.
     charged_anim_times: Vec<Option<glasnost_num::F64>>,
+    /// Cached `TurretAnimIsVoxel` flag per simulation building type index
+    /// (S-0102 claim 5 and F4), avoiding per-frame INI lookups in `status_order`.
+    building_voxel_turret: Vec<bool>,
     /// The walls' slot starts and stops the last tick reported (S-0606
     /// claims 6, 12 and 16): building, slots, start, damaged variant.
     special_events: Vec<(ObjectId, [u8; 2], bool, bool)>,
@@ -1421,6 +1424,21 @@ impl Live {
             .iter()
             .map(|b| charged_anim_time(inputs.import, &b.name, rules.mode))
             .collect();
+        let building_voxel_turret = rules
+            .buildings
+            .iter()
+            .map(|b| {
+                find_type(inputs.import, Kind::Buildings, &name_bytes(&b.name)).is_some_and(|i| {
+                    super::build::rule_bool(
+                        inputs.import,
+                        Kind::Buildings,
+                        i,
+                        b"TurretAnimIsVoxel",
+                        false,
+                    )
+                })
+            })
+            .collect();
         // spec: S-0103 claim 15 (a house's display RGB, sampled once at colour setup; 8-bit channels)
         let house_rgb: Vec<[u8; 3]> = world
             .houses
@@ -1768,6 +1786,7 @@ impl Live {
             anim_keys: Vec::new(),
             slot_defs: BTreeMap::new(),
             charged_anim_times,
+            building_voxel_turret,
             special_events: Vec::new(),
             depot_events: Vec::new(),
             turn_captures: BTreeSet::new(),
@@ -2412,7 +2431,7 @@ impl Live {
         let set_up = self.building_ids.members();
         let present: Vec<(ObjectId, usize, slot_play::TypeKind, slot_play::State, bool)> = w
             .objects
-            .values()
+            .non_terrain_values()
             .filter(|o| o.kind == SimKind::Building && o.on_map)
             .filter_map(|o| {
                 let idx = (*self.types.get(&(o.kind, o.type_index))?)?;
@@ -2498,7 +2517,7 @@ impl Live {
             })
             .collect();
         // design: render (#136): the present buildings as a set for the retain
-        let present_ids: BTreeSet<ObjectId> = present.iter().map(|(p, ..)| *p).collect();
+        let present_ids: super::FastHashSet<ObjectId> = present.iter().map(|(p, ..)| *p).collect();
         self.slot_anims.retain(|id, _| present_ids.contains(id));
         // design: render (#136): the tick's events by building, each building's in their order
         let mut walls_of: BTreeMap<ObjectId, Vec<_>> = BTreeMap::new();
@@ -3896,7 +3915,7 @@ impl Live {
         members.extend(
             self.world
                 .objects
-                .values()
+                .non_terrain_values()
                 .filter(|o| {
                     // spec: S-0102 claims 3, 4 and 6 (a warp member keeps its place in the ground list while it is away, with the key of its position at departure, S-0513 claim 39; it is not drawn then)
                     super::layers::listed(&self.world, o.id)
@@ -4149,7 +4168,7 @@ impl Live {
     /// the underground and surface lists, the ground layer, then the air
     /// and top lists. The ground layer's mobiles keep its order; each
     /// building on the map joins them by its sort key (S-0102 claim 5, F4).
-    fn status_order(&self, inputs: &Inputs) -> Vec<ObjectId> {
+    fn status_order(&self, _inputs: &Inputs) -> Vec<ObjectId> {
         use super::slots::Layer;
         let upper = |which: &dyn Fn(Layer) -> bool| -> Vec<ObjectId> {
             self.layers
@@ -4165,24 +4184,15 @@ impl Live {
         let mut buildings: Vec<(i64, ObjectId)> = self
             .world
             .objects
-            .values()
+            .non_terrain_values()
             .filter(|o| o.kind == SimKind::Building && o.on_map)
             .map(|o| {
                 let c = o.pos.cell();
                 let voxel = self
-                    .types
-                    .get(&(o.kind, o.type_index))
+                    .building_voxel_turret
+                    .get(o.type_index as usize)
                     .copied()
-                    .flatten()
-                    .is_some_and(|i| {
-                        super::build::rule_bool(
-                            inputs.import,
-                            Kind::Buildings,
-                            i,
-                            b"TurretAnimIsVoxel",
-                            false,
-                        )
-                    });
+                    .unwrap_or(false);
                 let gate = self
                     .rules
                     .buildings
@@ -4194,8 +4204,9 @@ impl Live {
                 (key, o.id)
             })
             .collect();
-        buildings.sort();
+        buildings.sort_unstable();
         let mut v = upper(&|l| l < Layer::Ground);
+        v.reserve(self.world.objects.len());
         let mut b = buildings.into_iter().peekable();
         // spec: S-0102 claim 6 (the ground layer in increasing sort key); design: at equal keys a building goes before the layer's mobiles, buildings among themselves in object ID order (our engine keeps no entering order for buildings)
         for (e, key) in &self.ground.list {
@@ -4210,7 +4221,9 @@ impl Live {
         v.extend(b.map(|(_, id)| id));
         v.extend(upper(&|l| l > Layer::Ground));
         // Objects of no list yet (none in a synced game): last, in object ID order.
-        let listed: BTreeSet<ObjectId> = v.iter().copied().collect();
+        let mut listed: super::FastHashSet<ObjectId> =
+            super::FastHashSet::with_capacity_and_hasher(v.len(), Default::default());
+        listed.extend(v.iter().copied());
         let rest: Vec<ObjectId> = self
             .world
             .objects
@@ -4311,6 +4324,21 @@ impl Live {
             ),
             None => false,
         };
+        let walk = if kind == Kind::Vehicles {
+            self.walks.of(id)
+        } else {
+            super::walk::Walk::default()
+        };
+        let shadow =
+            (kind == Kind::Aircraft || kind == Kind::Vehicles).then(|| shadow_anchor(w, o));
+        let ground = shadow.map_or_else(|| w.surface_at(o.pos.x, o.pos.y), |s| s.ground);
+        let deck_marked = o.air.as_ref().is_some_and(|a| a.deck);
+        let surface = if o.layer == Layer::Deck || deck_marked {
+            ground + glasnost_sim::hover::DECK
+        } else {
+            ground
+        };
+        let above = o.pos.z - surface;
         Some(Mobile {
             kind,
             idx,
@@ -4327,37 +4355,43 @@ impl Live {
             object: sim_code(id),
             // spec: S-0402 claim 5a, F8 (ν: the walk-animation counter of S-0105 claim 16, the
             // view's walk counter of S-0102 claim 22, design Q-2176)
-            harvesting: super::harvesting::of(w, id, self.walks.of(id).counter as i32),
+            harvesting: if o.econ.harvest.is_some() {
+                super::harvesting::of(w, id, walk.counter as i32)
+            } else {
+                None
+            },
             // spec: S-0102 claim 22, S-0105 claim 16 (the walk counter and the moving state of the shown tick)
-            walk: self.walks.of(id),
+            walk,
             // spec: S-0105 claims 40 and 44 (an aircraft's anchor; a hunter-seeker vehicle type's is claim 40's P too)
-            shadow: (kind == Kind::Aircraft || kind == Kind::Vehicles).then(|| shadow_anchor(w, o)),
+            shadow,
             // spec: S-0105 claim 12 (alternative body: a spawner none of whose spawned aircraft is docked)
-            alternative: glasnost_sim::spawn::any_docked(w, id) == Some(false),
+            alternative: o.spawn.is_some() && glasnost_sim::spawn::any_docked(w, id) == Some(false),
             attitude: jumpjet_tilt(attitude_with(w, o, &self.rocking), w, o, tilt_crash),
             // spec: S-0104 claim 13 (Deactivated voxel vehicles) and S-0405 claims 13 and 20
             disabled: kind == Kind::Vehicles && glasnost_sim::econ::power::unit_disabled(w, id),
             // spec: S-0107 claim 19 and Terms (height above the surface; 0 on a bridge deck)
-            above: w.height_above_surface(id),
+            above,
             // spec: S-0513 claims 29 and 29b (the envelope's phase as the last tick's turns left it, F7 in that tick; the centre-cell shroud test)
             protection: self.protection_look(o),
             generic_shadow: (kind == Kind::Infantry)
                 .then(|| generic_shadow(w, o))
                 .flatten(),
             // spec: S-0610 claim 7 (berserk vehicles and infantry; the infantry's cell centre shrouded for the viewer)
-            berserk: glasnost_sim::psychic::berserk(w, id).then(|| {
+            berserk: o.combat.berserk.is_some().then(|| {
                 self.viewer
                     .is_some_and(|v| !glasnost_sim::econ::shroud::explored(w, v, o.pos.cell()))
             }),
             // spec: S-0105 claim 43 and S3 (the selected turret index as the last tick's turns left it, from the type's imported turret table)
-            turret_index: super::build::selected_turret_index(
-                w,
-                id,
-                self.shown_tick(),
-                (kind == Kind::Vehicles)
-                    .then(|| inputs.import.turret_tables.get(&idx))
-                    .flatten(),
-            ),
+            turret_index: if kind == Kind::Vehicles {
+                super::build::selected_turret_index(
+                    w,
+                    id,
+                    self.shown_tick(),
+                    inputs.import.turret_tables.get(&idx),
+                )
+            } else {
+                None
+            },
             // spec: S-0104 claim 13 (the bridge-deck rows of vehicles and infantry)
             deck: o.layer == Layer::Deck,
         })

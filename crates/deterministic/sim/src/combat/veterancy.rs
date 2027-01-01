@@ -20,13 +20,22 @@ pub enum Rank {
 
 /// The rank of an experience value (S-0311 Terms, claim 1): exact
 /// comparisons of the single with 1 and 2.
+#[inline]
 pub fn rank_of(e: F32) -> Rank {
-    let e = e.to_f64();
-    let rz = glasnost_num::Rounding::TowardZero;
     // spec: S-0311 claim 1 (elite from 2, veteran from 1 up to but not including 2)
-    if e.ge(F64::from_i64(2, rz)) {
+    // Exact IEEE-754 binary32 ordering on non-negative non-NaN bit patterns:
+    // 1.0 = 0x3F80_0000, 2.0 = 0x4000_0000, +Inf = 0x7F80_0000.
+    // All negative numbers (>= 0x8000_0000) and NaNs (> 0x7F80_0000) satisfy
+    // `b > INF_BITS` and map to Rookie, matching `F64::ge` bit-for-bit.
+    const ONE_BITS: u32 = 0x3F80_0000; // spec: S-0311 claim 1 (veteran threshold 1.0 in IEEE-754 binary32)
+    const TWO_BITS: u32 = 0x4000_0000; // spec: S-0311 claim 1 (elite threshold 2.0 in IEEE-754 binary32)
+    const INF_BITS: u32 = 0x7F80_0000; // nocite: IEEE-754 binary32 +Inf bit pattern
+    let b = e.0;
+    if b > INF_BITS {
+        Rank::Rookie
+    } else if b >= TWO_BITS {
         Rank::Elite
-    } else if e.ge(F64::from_i64(1, rz)) {
+    } else if b >= ONE_BITS {
         Rank::Veteran
     } else {
         Rank::Rookie
@@ -34,12 +43,14 @@ pub fn rank_of(e: F32) -> Rank {
 }
 
 /// An object's rank now.
+#[inline]
 pub fn rank(w: &World, id: ObjectId) -> Rank {
     w.obj(id)
         .map_or(Rank::Rookie, |o| rank_of(o.combat.experience))
 }
 
 /// The combat fields of an object's type.
+#[inline]
 pub fn type_combat(w: &World, id: ObjectId) -> Option<&TypeCombat> {
     let o = w.obj(id)?;
     let r = w.rules.as_deref()?;
@@ -49,6 +60,7 @@ pub fn type_combat(w: &World, id: ObjectId) -> Option<&TypeCombat> {
 /// The combat fields of a type, read from rules `r` (as [`type_combat`]).
 /// A caller that holds `w.rules_arc()` borrows from it, so the record
 /// outlives later changes to the world without a copy.
+#[inline]
 pub fn type_combat_in(r: &SimRules, kind: Kind, type_index: u32) -> Option<&TypeCombat> {
     match kind {
         Kind::Building => r.buildings.get(type_index as usize).map(|b| &b.combat),
@@ -59,12 +71,23 @@ pub fn type_combat_in(r: &SimRules, kind: Kind, type_index: u32) -> Option<&Type
 
 /// Whether an object has an ability (S-0311 claim 3): a veteran has its
 /// type's veteran list, an elite the veteran and the elite lists.
+#[inline]
 pub fn has_ability(w: &World, id: ObjectId, a: Ability) -> bool {
-    let Some(tc) = type_combat(w, id) else {
+    let Some(o) = w.obj(id) else {
         return false;
     };
     // spec: S-0311 claim 3 (veteran: the veteran list; elite: both lists; rookie: none)
-    match rank(w, id) {
+    let r = rank_of(o.combat.experience);
+    if r == Rank::Rookie {
+        return false;
+    }
+    let Some(rules) = w.rules.as_deref() else {
+        return false;
+    };
+    let Some(tc) = type_combat_in(rules, o.kind, o.type_index) else {
+        return false;
+    };
+    match r {
         Rank::Rookie => false,
         Rank::Veteran => tc.veteran.has(a),
         Rank::Elite => tc.veteran.has(a) || tc.elite.has(a),
@@ -208,5 +231,45 @@ mod tests {
         assert_eq!(rank_of(single(3, 2)), Rank::Veteran);
         assert_eq!(rank_of(single(2, 1)), Rank::Elite);
         assert_eq!(rank_of(single(5, 1)), Rank::Elite);
+    }
+
+    // spec: S-0311 claim 1 (bit-exact IEEE-754 comparison matches soft-float F64::ge across all boundary & special bit patterns)
+    #[test]
+    fn rank_of_bit_comparison_matches_soft_float_reference() {
+        let rz = Rounding::TowardZero;
+        let reference = |e: F32| {
+            let d = e.to_f64();
+            if d.ge(F64::from_i64(2, rz)) {
+                Rank::Elite
+            } else if d.ge(F64::from_i64(1, rz)) {
+                Rank::Veteran
+            } else {
+                Rank::Rookie
+            }
+        };
+        let cases: &[u32] = &[
+            0x0000_0000, // +0.0
+            0x8000_0000, // -0.0
+            0x0000_0001, // smallest positive subnormal
+            0x3F7F_FFFF, // 1.0 - 1 ulp
+            0x3F80_0000, // 1.0
+            0x3F80_0001, // 1.0 + 1 ulp
+            0x3FFF_FFFF, // 2.0 - 1 ulp
+            0x4000_0000, // 2.0
+            0x4000_0001, // 2.0 + 1 ulp
+            0x7F7F_FFFF, // max finite
+            0x7F80_0000, // +Inf
+            0x7F80_0001, // +sNaN
+            0x7FC0_0000, // +qNaN
+            0x7FFF_FFFF, // +NaN max
+            0xBF80_0000, // -1.0
+            0xC000_0000, // -2.0
+            0xFF80_0000, // -Inf
+            0xFFC0_0000, // -qNaN
+        ];
+        for &bits in cases {
+            let e = F32(bits);
+            assert_eq!(rank_of(e), reference(e), "bits={bits:#010x}");
+        }
     }
 }

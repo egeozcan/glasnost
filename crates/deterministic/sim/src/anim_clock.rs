@@ -472,6 +472,101 @@ impl Player {
         self.r = Remaining::Count(0);
     }
 
+    /// Fast in-place step for an ordinary animation tick that needs no
+    /// [`Env`] callbacks (no damage detonation, no middle event, no loop-delay
+    /// start event, no RNG draw, no follow-up switch, and does not end).
+    ///
+    /// Returns `true` if the tick was fully handled in-place (identical to
+    /// [`Self::update`] returning `true` with zero `Env` calls), or `false`
+    /// leaving `self` completely unchanged so the caller can run the full
+    /// [`Self::update`] path.
+    pub(crate) fn try_tick_pure(
+        &mut self,
+        tick: i32,
+        q: &AnimQuirks,
+        has_damage: bool,
+        mu: Option<i32>,
+    ) -> bool {
+        if self.ended {
+            return false;
+        }
+        if self.first_pending {
+            self.first_pending = false;
+            return true;
+        }
+        if self.loop_delay > 0 {
+            if self.loop_delay > 1 {
+                self.loop_delay -= 1;
+                return true;
+            }
+            return false;
+        }
+        if self.delay <= 0 || tick.wrapping_sub(self.last) < self.delay {
+            return true;
+        }
+        if has_damage {
+            return false;
+        }
+        let next_k = self.k.wrapping_add(self.step);
+        let p = &self.play;
+        if mu.is_some_and(|m| m != 0 && p.start.wrapping_add(next_k) == m) {
+            return false;
+        }
+        let a = p.start;
+        let more = self.r.more();
+        let upper = p.loop_end.wrapping_sub(a);
+        if p.ping_pong {
+            let turn = if more {
+                next_k >= upper
+                    || if q.anim_pingpong_lower_turn {
+                        next_k == a
+                    } else {
+                        next_k <= p.loop_start.wrapping_sub(a)
+                    }
+            } else {
+                next_k >= p.end || next_k == 0
+            };
+            if turn {
+                self.k = next_k;
+                self.last = tick;
+                self.step = -self.step;
+                return true;
+            }
+        }
+        let limit = if more { upper } else { p.end };
+        let low = if q.anim_reverse_raw_loop_end {
+            next_k <= 0
+        } else {
+            next_k < 0
+        };
+        let ends =
+            next_k >= limit || (p.reverse && low) || (p.shadow && !p.reverse && next_k >= upper);
+        if !ends {
+            self.k = next_k;
+            self.last = tick;
+            return true;
+        }
+        if more && p.random_loop_delay == (0, 0) {
+            self.last = tick;
+            self.r = match self.r {
+                Remaining::Count(r) if q.anim_loop_count_wrap && r == ENDLESS => {
+                    Remaining::Count(r)
+                }
+                Remaining::Count(r) => Remaining::Count(r - 1),
+                Remaining::Endless => Remaining::Endless,
+            };
+            self.k = if !p.reverse {
+                p.loop_start.wrapping_sub(p.start)
+            } else if q.anim_reverse_raw_loop_end {
+                p.loop_end
+            } else {
+                p.loop_end.wrapping_sub(p.start).wrapping_sub(1)
+            };
+            return true;
+        }
+        false
+    }
+
     /// The animation's update in tick `tick` (S-0109 claims 5, 6, 9, 11, 15
     /// and 16). Returns whether it is still playing.
     pub fn update(&mut self, tick: i32, env: &mut dyn Env, q: &AnimQuirks) -> bool {
@@ -676,5 +771,112 @@ fn remaining_at_creation(l: i32, m: i32, q: &AnimQuirks) -> Remaining {
     } else {
         // spec: S-0109 Edge cases (quirks.anim_loop_count_wrap off: max(1, L × max(m, 1)))
         Remaining::Count((l * m).max(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyEnv {
+        calls: usize,
+    }
+
+    impl Env for DummyEnv {
+        fn follow_up(&mut self, _name: &[u8]) -> Playback {
+            self.calls += 1;
+            Playback::missing()
+        }
+        fn draw(&mut self, lo: i32, _hi: i32) -> i32 {
+            self.calls += 1;
+            lo
+        }
+        fn speed(&self) -> u8 {
+            0
+        }
+        fn normalise(&self) -> bool {
+            false
+        }
+        fn advanced(&mut self, _p: &Playback, _k: i32) {}
+        fn switched(&mut self, _name: &[u8]) {
+            self.calls += 1;
+        }
+        fn delay_ended(&mut self, _p: &Playback) {
+            self.calls += 1;
+        }
+    }
+
+    // spec: S-0109 claims 5 to 16 (`try_tick_pure` produces identical state to `update` whenever it handles a tick, and leaves state untouched when falling back)
+    #[test]
+    fn try_tick_pure_matches_full_update_across_modes() {
+        let q = AnimQuirks::default();
+        let configs = [
+            Playback {
+                start: 0,
+                end: 5,
+                loop_start: 1,
+                loop_end: 5,
+                loop_count: 3,
+                delay: 2,
+                ..Playback::default()
+            },
+            Playback {
+                start: 2,
+                end: 6,
+                loop_start: 2,
+                loop_end: 6,
+                loop_count: 2,
+                reverse: true,
+                delay: 1,
+                ..Playback::default()
+            },
+            Playback {
+                start: 0,
+                end: 4,
+                loop_start: 0,
+                loop_end: 4,
+                loop_count: 2,
+                ping_pong: true,
+                delay: 1,
+                ..Playback::default()
+            },
+            Playback {
+                start: 0,
+                end: 3,
+                loop_start: 0,
+                loop_end: 3,
+                loop_count: 2,
+                delay: 1,
+                random_loop_delay: (1, 3),
+                ..Playback::default()
+            },
+        ];
+        for (ci, play) in configs.into_iter().enumerate() {
+            let mut env = DummyEnv { calls: 0 };
+            let creation = Creation {
+                loop_delay: if ci == 0 { 2 } else { 0 },
+                repeat: 1,
+                reverse: false,
+            };
+            let mut fast = Player::create(b"A", play.clone(), 0, None, creation, &mut env, &q);
+            let mut ref_p = fast.clone();
+            let mu = if ci == 0 { Some(3) } else { None };
+            for t in 0..40 {
+                let before = fast.clone();
+                let handled = fast.try_tick_pure(t, &q, false, mu);
+                let mut ref_env = DummyEnv { calls: 0 };
+                let ref_alive = ref_p.update(t, &mut ref_env, &q);
+                if handled {
+                    assert!(ref_alive, "cfg {ci} tick {t}");
+                    assert_eq!(ref_env.calls, 0, "cfg {ci} tick {t}");
+                    assert_eq!(fast, ref_p, "cfg {ci} tick {t}");
+                } else {
+                    assert_eq!(fast, before, "fallback must not mutate cfg {ci} tick {t}");
+                    let mut fast_env = DummyEnv { calls: 0 };
+                    assert_eq!(fast.update(t, &mut fast_env, &q), ref_alive);
+                    assert_eq!(fast, ref_p, "cfg {ci} tick {t}");
+                }
+            }
+        }
     }
 }

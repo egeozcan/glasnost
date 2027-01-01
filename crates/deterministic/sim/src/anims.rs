@@ -598,10 +598,45 @@ impl Env for AnimEnv<'_> {
 /// state table).
 pub fn turn(w: &mut World, id: ObjectId) {
     let skip = w.rules().quirks.update_order_removal_skip;
-    if w.anims.ended.remove(&id).is_some() {
+    if !w.anims.ended.is_empty() && w.anims.ended.remove(&id).is_some() {
         // spec: S-0109 claim 22 (ended with its owner: deleted at its next update, which does nothing else: no advance, damage, event, loop-delay count, follow-up switch or infantry); S-0203 claim 10 (a removal from the update order)
         w.update.leave(id, skip);
         return;
+    }
+    // Fast path: advance ordinary non-bouncing, non-infantry-making animations
+    // in-place without removing and re-inserting into `w.anims.anims` when no
+    // `World`-mutating event (damage, middle event, trailer, follow-up, end, or
+    // RNG draw) is due on this tick.
+    if let Some(a) = w.anims.anims.get_mut(&id)
+        && a.flight.is_none()
+        && a.making.is_none()
+    {
+        let owner_pos = match a.owner {
+            None => Some(None),
+            Some((owner, d)) => w
+                .objects
+                .get(&owner)
+                .map(|o| Some(Pos::new(o.pos.x + d.x, o.pos.y + d.y, o.pos.z + d.z))),
+        };
+        if let Some(new_pos) = owner_pos
+            && let Some(r) = w.rules.as_deref()
+        {
+            let t = w.tick;
+            let current = a.anim.and_then(|i| r.animations.get(i as usize));
+            let has_trailer = (new_pos.or(a.pos)).is_some()
+                && current.is_some_and(|c| crate::bounce::trailer_due(c, t).is_some());
+            if !has_trailer {
+                let aq = AnimQuirks::from(&r.quirks);
+                let has_damage = current.is_some_and(|c| !c.bouncing && c.damage.gt(F64::ZERO));
+                let mu = current.and_then(|c| (!c.bouncing).then_some(c.mu).flatten());
+                if let Some(p) = new_pos {
+                    a.pos = Some(p);
+                }
+                if a.player.try_tick_pure(t, &aq, has_damage, mu) {
+                    return;
+                }
+            }
+        }
     }
     let Some(mut a) = w.anims.anims.remove(&id) else {
         return;

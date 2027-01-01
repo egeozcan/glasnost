@@ -72,9 +72,6 @@ pub(super) fn shadowed_cells(
     catalogue: &Catalogue,
     occupied: impl Iterator<Item = CellXY>,
 ) -> BTreeSet<CellXY> {
-    let mut cells: Vec<_> = occupied.collect();
-    cells.sort_unstable();
-    cells.dedup();
     let terrain = |c| grid.get(c).map(|cell| (cell.tile, cell.overlay));
     // design: perf (#554). Bound the scratch space independently of the
     // theater's tile count. Collisions just repeat a catalogue lookup.
@@ -91,9 +88,9 @@ pub(super) fn shadowed_cells(
         *entry = Some((tile, p));
         p
     };
-    cells
-        .into_iter()
-        .filter(|&c| cell_shadowed(c, terrain, &mut position))
+    let mut seen: super::FastHashSet<CellXY> = super::FastHashSet::default();
+    occupied
+        .filter(|&c| seen.insert(c) && cell_shadowed(c, terrain, &mut position))
         .collect()
 }
 

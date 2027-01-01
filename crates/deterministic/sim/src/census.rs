@@ -71,7 +71,7 @@ pub(crate) enum Held {
     Dropped,
     /// Put-aside target or destination slots (`Behaviours::aside`).
     Aside,
-    /// An attack-move memory (`Object::attack_move`).
+    /// An attack-move memory targeting an object (`AttackMoveMemory::Target(Target::Object(_))`).
     AttackMove,
     /// Current, queued, or suspended `Behaviour::Eaten` (bound for a
     /// recycler, or revertible to it).
@@ -88,7 +88,12 @@ fn holds(o: &Object, h: Held) -> bool {
         Held::Chargers => !o.combat.chargers.is_empty(),
         Held::Dropped => o.lift.dropper.is_some(),
         Held::Aside => o.beh.aside.is_some(),
-        Held::AttackMove => o.attack_move.is_some(),
+        Held::AttackMove => matches!(
+            o.attack_move,
+            Some(crate::world::AttackMoveMemory::Target(
+                crate::world::Target::Object(_)
+            ))
+        ),
         Held::Eaten => {
             o.beh.current == Some(Behaviour::Eaten)
                 || o.beh.queued == Some(Behaviour::Eaten)
@@ -128,7 +133,12 @@ impl Census {
         if o.beh.aside.is_some() {
             b |= BIT_ASIDE;
         }
-        if o.attack_move.is_some() {
+        if matches!(
+            o.attack_move,
+            Some(crate::world::AttackMoveMemory::Target(
+                crate::world::Target::Object(_)
+            ))
+        ) {
             b |= BIT_ATTACK_MOVE;
         }
         if o.beh.current == Some(Behaviour::Eaten)
@@ -365,6 +375,50 @@ mod tests {
                 .as_ref()
                 .and_then(|a| a.heading_pad),
             None
+        );
+    }
+
+    // spec: S-0309 claim 23 (d) and claim 27a (Dest memories never match a killed/removed object, while Target(Object) memories still trigger the update)
+    #[test]
+    fn attack_move_dest_does_not_set_target_census_bit() {
+        use crate::world::AttackMoveMemory;
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), testkit::SIZE, 1);
+        let a = testkit::spawn(
+            &mut w,
+            Kind::Vehicle,
+            "CART",
+            0,
+            testkit::mid(testkit::SIZE, 0, 0),
+            0,
+        );
+        let b = testkit::spawn(
+            &mut w,
+            Kind::Vehicle,
+            "CART",
+            1,
+            testkit::mid(testkit::SIZE, 2, 2),
+            0,
+        );
+        w.obj_mut(a).unwrap().attack_move =
+            Some(AttackMoveMemory::Dest(Target::Cell(testkit::cell(3, 3))));
+        let mut c = Census::default();
+        for o in w.objects.non_terrain_values() {
+            c.add(o);
+        }
+        assert!(!c.has(Held::AttackMove));
+
+        w.obj_mut(a).unwrap().attack_move = Some(AttackMoveMemory::Target(Target::Object(b)));
+        let mut c2 = Census::default();
+        for o in w.objects.non_terrain_values() {
+            c2.add(o);
+        }
+        assert!(c2.has(Held::AttackMove));
+
+        let b_cell = w.obj(b).unwrap().pos.cell();
+        crate::objects::remove(&mut w, b);
+        assert_eq!(
+            w.obj(a).unwrap().attack_move,
+            Some(AttackMoveMemory::Dest(Target::Cell(b_cell)))
         );
     }
 }

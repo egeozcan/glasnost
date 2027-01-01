@@ -309,7 +309,14 @@ pub fn intensity(b: &Beam, p: i32, mode: Rounding) -> F32 {
 
 /// trunc(`v` × `i`) with the single `i` widened to double (S-0518 claim 22,
 /// claim 23, F8).
+#[inline]
 fn scaled(v: i64, i: F32, mode: Rounding) -> i64 {
+    if i == ONE {
+        return v;
+    }
+    if i == NONE || v == 0 {
+        return 0;
+    }
     F64::from_i64(v, mode)
         .mul(i.to_f64(), mode)
         .trunc_i128()
@@ -375,24 +382,51 @@ fn step(delta: i64, k: i64, h: i64) -> i64 {
 /// The samples (screen x, screen y, bias) of an unclipped opaque or
 /// additive line from `a` (the source) to `b` (S-0518 F9).
 pub fn samples(a: (i32, i32, i32), b: (i32, i32, i32)) -> Vec<(i32, i32, i32)> {
+    let mut out = Vec::new();
+    samples_into(a, b, &mut out);
+    out
+}
+
+/// Fills `out` with [`samples`] without allocating when `out` has capacity.
+/// Uses exact incremental Bresenham stepping (identical to `step(d, k, h)` for
+/// every `k` in `0..h` since `0 <= 2*|d| <= 2*h`).
+fn samples_into(a: (i32, i32, i32), b: (i32, i32, i32), out: &mut Vec<(i32, i32, i32)>) {
+    out.clear();
     // spec: S-0518 F9 (reorder by increasing screen x, source first on equal x)
     let (p, q) = if b.0 < a.0 { (b, a) } else { (a, b) };
-    let d = (
-        i64::from(q.0 - p.0),
-        i64::from(q.1 - p.1),
-        i64::from(q.2 - p.2),
-    );
+    let dx = i64::from(q.0 - p.0);
+    let dy = i64::from(q.1 - p.1);
+    let db = i64::from(q.2 - p.2);
+    let (adx, ady, adb) = (dx.abs(), dy.abs(), db.abs());
     // spec: S-0518 F9 (H = max(|Δx|, |Δy|, |Δb|); H = 0 contributes no sample)
-    let h = d.0.abs().max(d.1.abs()).max(d.2.abs());
-    (0..h)
-        .map(|k| {
-            (
-                p.0 + step(d.0, k, h) as i32,
-                p.1 + step(d.1, k, h) as i32,
-                p.2 + step(d.2, k, h) as i32,
-            )
-        })
-        .collect()
+    let h = adx.max(ady).max(adb);
+    if h <= 0 {
+        return;
+    }
+    out.reserve(h as usize);
+    let two_h = 2 * h;
+    let (step_x, step_y, step_b) = (2 * adx, 2 * ady, 2 * adb);
+    let (sx, sy, sb) = (dx.signum() as i32, dy.signum() as i32, db.signum() as i32);
+    let (mut cx, mut cy, mut cb) = (p.0, p.1, p.2);
+    let (mut rx, mut ry, mut rb) = (h - 1, h - 1, h - 1);
+    for _ in 0..h {
+        out.push((cx, cy, cb));
+        rx += step_x;
+        if rx >= two_h {
+            rx -= two_h;
+            cx += sx;
+        }
+        ry += step_y;
+        if ry >= two_h {
+            ry -= two_h;
+            cy += sy;
+        }
+        rb += step_b;
+        if rb >= two_h {
+            rb -= two_h;
+            cb += sb;
+        }
+    }
 }
 
 /// One step of a blended line (S-0518 F8): two bracketing pixels with
@@ -414,6 +448,14 @@ pub struct Cover {
 /// The coverage steps of a blended line from `a` (the source) to `b`, each
 /// (screen x, screen y, bias) (S-0518 F8).
 pub fn coverage(a: (i32, i32, i32), b: (i32, i32, i32)) -> Vec<Cover> {
+    let mut out = Vec::new();
+    coverage_into(a, b, &mut out);
+    out
+}
+
+/// Fills `out` with [`coverage`], reusing its capacity.
+fn coverage_into(a: (i32, i32, i32), b: (i32, i32, i32), out: &mut Vec<Cover>) {
+    out.clear();
     // spec: S-0518 F8 (the first end has the smaller screen x; source first on equal x)
     let (p, q) = if b.0 < a.0 { (b, a) } else { (a, b) };
     let (dx, dy, db) = (
@@ -425,42 +467,41 @@ pub fn coverage(a: (i32, i32, i32), b: (i32, i32, i32)) -> Vec<Cover> {
     let long_x = dx.abs() >= dy.abs();
     let h_len = dx.abs().max(dy.abs());
     if h_len == 0 {
-        return Vec::new();
+        return;
     }
+    out.reserve(h_len as usize);
     let h = 256 * dx.abs().min(dy.abs()) / h_len;
     // On an axis-aligned line the short axis has no sign toward the other end; the
     // zero-coverage second pixel then lies toward increasing x or y (our interim).
     let toward = |d: i64| if d == 0 { 1 } else { d.signum() as i32 };
     let (sx, sy) = (toward(dx), toward(dy));
-    (0..h_len)
-        .map(|k| {
-            // spec: S-0518 F8 (v = k × h; q₂ = 0 for v = 0, else 1 + ((v − 1) mod 256); q₁ = 256 − q₂; j = (v − q₂) / 256)
-            let v = k * h;
-            let q2 = if v == 0 { 0 } else { 1 + (v - 1) % 256 };
-            let q1 = 256 - q2;
-            let j = ((v - q2) / 256) as i32;
-            let k = k as i32;
-            // spec: S-0518 F8 (k pixels along the long axis and j along the short one, toward the other end; the second one further along the short axis)
-            let (first, second) = if long_x {
-                (
-                    (p.0 + sx * k, p.1 + sy * j),
-                    (p.0 + sx * k, p.1 + sy * (j + 1)),
-                )
-            } else {
-                (
-                    (p.0 + sx * j, p.1 + sy * k),
-                    (p.0 + sx * (j + 1), p.1 + sy * k),
-                )
-            };
-            Cover {
-                first,
-                second,
-                q1: q1 as u32,
-                q2: q2 as u32,
-                bias: p.2 + step(db, i64::from(k), h_len) as i32,
-            }
-        })
-        .collect()
+    for k in 0..h_len {
+        // spec: S-0518 F8 (v = k × h; q₂ = 0 for v = 0, else 1 + ((v − 1) mod 256); q₁ = 256 − q₂; j = (v − q₂) / 256)
+        let v = k * h;
+        let q2 = if v == 0 { 0 } else { 1 + (v - 1) % 256 };
+        let q1 = 256 - q2;
+        let j = ((v - q2) / 256) as i32;
+        let ki = k as i32;
+        // spec: S-0518 F8 (k pixels along the long axis and j along the short one, toward the other end; the second one further along the short axis)
+        let (first, second) = if long_x {
+            (
+                (p.0 + sx * ki, p.1 + sy * j),
+                (p.0 + sx * ki, p.1 + sy * (j + 1)),
+            )
+        } else {
+            (
+                (p.0 + sx * j, p.1 + sy * ki),
+                (p.0 + sx * (j + 1), p.1 + sy * ki),
+            )
+        };
+        out.push(Cover {
+            first,
+            second,
+            q1: q1 as u32,
+            q2: q2 as u32,
+            bias: p.2 + step(db, k, h_len) as i32,
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -597,8 +638,40 @@ enum Line {
 /// The spots of beam `b` at age `p` in the frame `f` (S-0518 claims 21 to
 /// 23), in drawing order.
 pub fn beam_spots(b: &Beam, p: i32, f: &mut Frame<'_>) -> Vec<Spot> {
+    let mut centre = Vec::new();
+    let mut cover = Vec::new();
+    let mut out = Vec::new();
+    beam_spots_into(b, p, f, &mut centre, &mut cover, &mut out);
+    out
+}
+
+/// Appends [`beam_spots`] into `out`, reusing `centre` and `cover` scratch
+/// buffers across beams to avoid per-beam heap allocations.
+fn beam_spots_into(
+    b: &Beam,
+    p: i32,
+    f: &mut Frame<'_>,
+    centre: &mut Vec<(i32, i32, i32)>,
+    cover: &mut Vec<Cover>,
+    out: &mut Vec<Spot>,
+) {
     let i = intensity(b, p, f.mode);
-    let lines: Vec<(Line, (i32, i32))> = match b.look {
+    // Inline storage for typical beams (ordinary: up to 3 lines; house width <= 5: up to 11 lines).
+    let mut inline_lines = [(Line::Opaque([0; 3]), (0i32, 0i32)); 16];
+    let mut n_inline = 0usize;
+    let mut overflow_lines: Vec<(Line, (i32, i32))> = Vec::new();
+    let mut push_line = |entry: (Line, (i32, i32))| {
+        if overflow_lines.is_empty() && n_inline < inline_lines.len() {
+            inline_lines[n_inline] = entry;
+            n_inline += 1;
+        } else {
+            if overflow_lines.is_empty() {
+                overflow_lines.extend_from_slice(&inline_lines[..n_inline]);
+            }
+            overflow_lines.push(entry);
+        }
+    };
+    match b.look {
         Look::Ordinary {
             inner,
             outer,
@@ -607,7 +680,7 @@ pub fn beam_spots(b: &Beam, p: i32, f: &mut Frame<'_>) -> Vec<Spot> {
         } => {
             // spec: S-0518 claim 19 (with the blink flag, an ordinary beam is drawn only at odd P)
             if blink && p % 2 == 0 {
-                return Vec::new();
+                return;
             }
             // spec: S-0518 claim 21 (two outer lines when the outer colour is not black)
             let outer_lines = outer != [0, 0, 0];
@@ -624,28 +697,26 @@ pub fn beam_spots(b: &Beam, p: i32, f: &mut Frame<'_>) -> Vec<Spot> {
             } else {
                 outer
             };
-            let mut v = Vec::new();
             if f.detail == 0 {
                 // spec: S-0518 claim 21 (detail 0: opaque, full colours; the second outer line wins over the first, either over the centre)
-                v.push((Line::Opaque(inner), (0, 0)));
+                push_line((Line::Opaque(inner), (0, 0)));
                 if outer_lines {
-                    v.push((Line::Opaque(oc), s1));
-                    v.push((Line::Opaque(oc), s2));
+                    push_line((Line::Opaque(oc), s1));
+                    push_line((Line::Opaque(oc), s2));
                 }
             } else if !blink && outer_lines {
                 // spec: S-0518 claim 21 (additive at I; C(O₂(O₁(d))))
-                v.push((Line::Additive(oc), s1));
-                v.push((Line::Additive(oc), s2));
-                v.push((Line::Additive(inner), (0, 0)));
+                push_line((Line::Additive(oc), s1));
+                push_line((Line::Additive(oc), s2));
+                push_line((Line::Additive(inner), (0, 0)));
             } else {
                 // spec: S-0518 claim 21 (the centre blended at I; with blink, outer lines blended at 1: O₂(O₁(C(d))))
-                v.push((Line::Blended(inner, i), (0, 0)));
+                push_line((Line::Blended(inner, i), (0, 0)));
                 if outer_lines {
-                    v.push((Line::Blended(oc, ONE), s1));
-                    v.push((Line::Blended(oc, ONE), s2));
+                    push_line((Line::Blended(oc, ONE), s1));
+                    push_line((Line::Blended(oc, ONE), s2));
                 }
             }
-            v
         }
         Look::House {
             colour,
@@ -662,20 +733,19 @@ pub fn beam_spots(b: &Beam, p: i32, f: &mut Frame<'_>) -> Vec<Spot> {
             } else {
                 colour
             };
+            let coarse_r = if fine { 0 } else { scaled(255, i, f.mode) };
             let line = |c: [u8; 3]| {
                 if fine {
                     // spec: S-0518 claim 22 (fine: every line additive at I)
                     Line::Additive(c)
                 } else {
                     // spec: S-0518 claim 22 (coarse: opaque, c′ = c + trunc((255 − c) × r / 256), r = trunc(I × 255))
-                    let r = scaled(255, i, f.mode);
                     Line::Opaque(c.map(|c| {
                         let c = i64::from(c);
-                        (c + (255 - c) * r / 256).clamp(0, 255) as u8
+                        (c + (255 - c) * coarse_r / 256).clamp(0, 255) as u8
                     }))
                 }
             };
-            let mut v = Vec::new();
             // spec: S-0518 claim 22 (the first pair is L halved, or K when supported)
             let mut pair = if supported { k } else { halved(colour) };
             for n in 1..=width {
@@ -684,8 +754,8 @@ pub fn beam_spots(b: &Beam, p: i32, f: &mut Frame<'_>) -> Vec<Spot> {
                     break;
                 }
                 let [sa, sb] = pair_shifts(b.sector, n);
-                v.push((line(pair), sa));
-                v.push((line(pair), sb));
+                push_line((line(pair), sa));
+                push_line((line(pair), sb));
                 // spec: S-0518 claim 22 (the next pair is L when supported and i = 1, otherwise halved)
                 pair = if supported && n == 1 {
                     colour
@@ -694,30 +764,38 @@ pub fn beam_spots(b: &Beam, p: i32, f: &mut Frame<'_>) -> Vec<Spot> {
                 };
             }
             // spec: S-0518 claim 22 (C ∘ Bⱼ ∘ Aⱼ ∘ … ∘ B₁ ∘ A₁: the centre last; coarse: the centre wins, then the highest pair)
-            v.push((line(k), (0, 0)));
-            v
+            push_line((line(k), (0, 0)));
         }
+    }
+    let lines: &[(Line, (i32, i32))] = if overflow_lines.is_empty() {
+        &inline_lines[..n_inline]
+    } else {
+        &overflow_lines
     };
     let a = (b.from.0, b.from.1, b.bias.0);
     let z = (b.to.0, b.to.1, b.bias.1);
-    let centre = samples(a, z);
-    let cover = if lines.iter().any(|(l, _)| matches!(l, Line::Blended(..))) {
-        coverage(a, z)
-    } else {
-        Vec::new()
-    };
-    let mut out = Vec::new();
-    for (line, (sx, sy)) in lines {
+    let has_blended = lines.iter().any(|(l, _)| matches!(l, Line::Blended(..)));
+    let has_samples = lines.iter().any(|(l, _)| !matches!(l, Line::Blended(..)));
+    if has_samples {
+        samples_into(a, z, centre);
+    }
+    if has_blended {
+        coverage_into(a, z, cover);
+    }
+    for &(line, (sx, sy)) in lines {
         match line {
             Line::Opaque(c) => {
                 // spec: S-0518 claim 23 (opaque: the line's colour reduced to 16-bit colour)
                 let colour = pack(c.map(u32::from));
-                out.extend(centre.iter().map(|&(x, y, bias)| Spot {
-                    x: x + sx,
-                    y: y + sy,
-                    bias,
-                    kind: SpotKind::Opaque { colour },
-                }));
+                out.reserve(centre.len());
+                for &(x, y, bias) in centre.iter() {
+                    out.push(Spot {
+                        x: x + sx,
+                        y: y + sy,
+                        bias,
+                        kind: SpotKind::Opaque { colour },
+                    });
+                }
             }
             Line::Additive(c) => {
                 // spec: S-0518 claim 23 (scaled colour trunc(c × I); not drawn when all three channels are below 8)
@@ -725,15 +803,19 @@ pub fn beam_spots(b: &Beam, p: i32, f: &mut Frame<'_>) -> Vec<Spot> {
                 if rgb.iter().all(|&c| c < SKIP_BELOW) {
                     continue;
                 }
-                out.extend(centre.iter().map(|&(x, y, bias)| Spot {
-                    x: x + sx,
-                    y: y + sy,
-                    bias,
-                    kind: SpotKind::Additive { rgb },
-                }));
+                out.reserve(centre.len());
+                for &(x, y, bias) in centre.iter() {
+                    out.push(Spot {
+                        x: x + sx,
+                        y: y + sy,
+                        bias,
+                        kind: SpotKind::Additive { rgb },
+                    });
+                }
             }
             Line::Blended(rgb, li) => {
-                for c in &cover {
+                out.reserve(cover.len() * 2);
+                for c in cover.iter() {
                     for (q, (px, py), from) in [
                         (c.q1, c.first, (0, 0)),
                         (
@@ -761,7 +843,6 @@ pub fn beam_spots(b: &Beam, p: i32, f: &mut Frame<'_>) -> Vec<Spot> {
             }
         }
     }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1337,6 +1418,8 @@ pub struct Lines {
     pub waves: std::collections::BTreeMap<glasnost_sim::world::ObjectId, Wave>,
     /// The activity test's state (S-0518 claim 22).
     pub activity: Activity,
+    /// Previous frame's beam spot count for pre-sizing the output buffer.
+    last_beam_spots: usize,
     /// Our synthetic host clock, in milliseconds: each tick adds its paced
     /// period (S-0201 claim 4).
     clock_ms: i64,
@@ -1693,12 +1776,19 @@ impl Lines {
             fine: &mut fine,
             draw,
         };
-        let beams = self
-            .beams
-            .iter()
-            .filter_map(|b| Some(beam_spots(b, b.age(now)?, &mut f)))
-            .flatten()
-            .collect();
+        let mut beams = Vec::with_capacity(if self.beams.is_empty() {
+            0
+        } else {
+            self.last_beam_spots.max(self.beams.len() * 64)
+        });
+        let mut centre = Vec::new();
+        let mut cover = Vec::new();
+        for b in &self.beams {
+            if let Some(age) = b.age(now) {
+                beam_spots_into(b, age, &mut f, &mut centre, &mut cover, &mut beams);
+            }
+        }
+        self.last_beam_spots = beams.len();
         let flashes = self
             .flashes
             .iter()

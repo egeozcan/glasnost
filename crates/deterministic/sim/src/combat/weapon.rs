@@ -129,20 +129,27 @@ pub fn is_target_object(w: &World, t: Target) -> bool {
 /// ordinary slot's. A building takes it first from its installed upgrades
 /// (claim 12), then, while its occupants fire, from its current occupant
 /// (claim 13, [`occupant_weapon`]).
+#[inline]
 pub fn slot_weapon(w: &World, id: ObjectId, i: usize) -> Option<WeaponId> {
-    let tc = veterancy::type_combat(w, id)?;
     if i >= SLOTS {
         return None;
     }
-    if let Some(u) = upgrade_slot_weapon(w, id, i) {
-        return Some(u);
-    }
-    // spec: S-0308 claim 13 (a garrisoned building whose occupants fire: the weapon of every slot a rule asks about comes from its current occupant, unless an upgrade supplies one)
-    if crate::structures::garrison::fires(w, id) {
-        return occupant_weapon(w, id);
+    let o = w.obj(id)?;
+    let rules = w.rules.as_deref()?;
+    let tc = veterancy::type_combat_in(rules, o.kind, o.type_index)?;
+    if o.kind == Kind::Building {
+        if o.econ.building.upgrade_count > 0
+            && let Some(u) = upgrade_slot_weapon(w, id, i)
+        {
+            return Some(u);
+        }
+        // spec: S-0308 claim 13 (a garrisoned building whose occupants fire: the weapon of every slot a rule asks about comes from its current occupant, unless an upgrade supplies one)
+        if !o.structure.occupants.is_empty() && crate::structures::garrison::fires(w, id) {
+            return occupant_weapon(w, id);
+        }
     }
     // spec: S-0308 claim 2 (elite: the elite slot when it holds a weapon, else the slot; per slot)
-    if veterancy::rank(w, id) == Rank::Elite
+    if veterancy::rank_of(o.combat.experience) == Rank::Elite
         && let Some(e) = tc.elite_slots[i]
     {
         return Some(e);
@@ -361,17 +368,23 @@ fn deployed_infantry_slot(w: &World, firer: ObjectId) -> Option<usize> {
 /// vehicles of a deploy-fire type).
 // spec: S-0308 F2 and table P rows 13, 18 (slot 2s + a; land-targeting mode 2)
 pub fn choose_slot(w: &World, firer: ObjectId, target: Option<Target>) -> usize {
-    if let Some(i) = deployed_infantry_slot(w, firer) {
-        return i;
-    }
-    let Some(tc) = veterancy::type_combat(w, firer) else {
+    let Some(fo) = w.obj(firer) else {
         return 0;
     };
-    // spec: S-0308 claim 9 (a deployed vehicle whose type has the deploy-fire flag: its deploy weapon index against every target, table P not applied; #177)
-    if w.obj(firer).is_some_and(|o| o.kind == Kind::Vehicle)
+    let Some(r) = w.rules.as_deref() else {
+        return 0;
+    };
+    let Some(tc) = veterancy::type_combat_in(r, fo.kind, fo.type_index) else {
+        return 0;
+    };
+    if fo.kind == Kind::Infantry
         && tc.deploy_fire
-        && crate::econ::inplace::deployed(w, firer)
+        && let Some(i) = deployed_infantry_slot(w, firer)
     {
+        return i;
+    }
+    // spec: S-0308 claim 9 (a deployed vehicle whose type has the deploy-fire flag: its deploy weapon index against every target, table P not applied; #177)
+    if fo.kind == Kind::Vehicle && tc.deploy_fire && crate::econ::inplace::deployed(w, firer) {
         let i = tc.deploy_fire_weapon;
         // spec: S-0308 Edge cases (deploy weapon index not checked: an index outside 0 … 17, −1 included, is treated as 0, a departure)
         return if (0..SLOTS as i32).contains(&i) {
@@ -380,14 +393,16 @@ pub fn choose_slot(w: &World, firer: ObjectId, target: Option<Target>) -> usize 
             0
         };
     }
-    let r = w.rules();
     let q = r.quirks;
     // spec: S-0308 table P row 1 (a switching type: its weapon number)
     if tc.multi_weapon && !tc.gattling {
         return weapon_number(w, firer);
     }
     // spec: S-0308 table P row 2 (a garrisoned building whose occupants fire: slot 0; a switching type follows row 1 above)
-    if crate::structures::garrison::fires(w, firer) {
+    if fo.kind == Kind::Building
+        && !fo.structure.occupants.is_empty()
+        && crate::structures::garrison::fires(w, firer)
+    {
         return 0;
     }
     let passenger = crate::transport::passenger_weapon_index(w, firer);
