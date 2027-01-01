@@ -1470,6 +1470,16 @@ impl Lights {
         self.index(c).and_then(|i| self.cells[i].as_ref())
     }
 
+    /// spec: S-0104 claim 13, S-0112 claim 3. Ore spawners use the
+    /// untinted mine table and U. Plain props share the tile's light.
+    fn terrain_light(&self, cell: CellXY, spawns: bool) -> (TileTable, i32) {
+        match self.get(cell) {
+            Some(l) if spawns => (TileTable::Neutral, l.unscaled_ground),
+            Some(l) => (l.table, l.scaled_ground),
+            None => (TileTable::Neutral, NEUTRAL_BRIGHTNESS),
+        }
+    }
+
     /// Cell `c`'s place in [`Lights::cells`], `None` outside.
     fn index(&self, c: CellXY) -> Option<usize> {
         if c.x < 0 || c.y < 0 || c.x >= self.side || c.y >= self.side {
@@ -1765,9 +1775,8 @@ pub struct Painter {
     /// What [`Painter::lights`] was last computed with, for a relight that
     /// recomputes only what changed (design: render (#132)).
     lit_with: Option<LitWith>,
-    /// The cell-pass items of terrain tiles (diamonds and extra images)
-    /// with their cells, for a relight.
-    tile_items: Vec<TileItem>,
+    /// Retained tiles and custom prop bodies with their cells, for a relight.
+    terrain_items: Vec<TerrainItem>,
     /// Optional resolved Pillar 4 biome active for this map.
     biome: Option<Arc<crate::game::mod_tileset::Biome>>,
     /// Palette and immutable biome used for the currently installed shade rows.
@@ -2028,13 +2037,24 @@ struct Builder<'a> {
 type TileExtra = (u32, Option<u32>, i32, i32, u32, u32, Arc<Vec<u8>>);
 type TileImages = (u32, Option<u32>, i32, i32, Option<TileExtra>);
 
-/// One terrain tile item tracked for relighting under both stock and custom biomes.
+/// Only animated props index the retained ground entries. All other
+/// indices address the unfiltered cell pass, before decal insertion.
 #[derive(Clone, Copy, Debug)]
-struct TileItem {
+struct TerrainItem {
     index: usize,
     cell: CellXY,
-    emissive: f32,
-    is_custom_rgba: bool,
+    kind: TerrainKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TerrainKind {
+    IndexedTile,
+    RgbaTile(f32),
+    Prop {
+        object: u32,
+        animated: bool,
+        spawns: bool,
+    },
 }
 
 struct TilePalette {
@@ -2342,7 +2362,7 @@ pub(crate) fn build_parts_with_biome(
     // spec: S-0102 claims 10, 16 and 23 (animated terrain objects leave the cell pass for the
     // ground layer of the object pass)
     let start = b.built.scene.items.len();
-    let terrain = b.terrain_objects(None);
+    let terrain = b.terrain_objects(None, 0);
     b.built.terrain_layout.static_items = start..b.built.scene.items.len();
     let mut ground = Vec::new();
     b.structures(&mut ground, live);
@@ -2948,11 +2968,7 @@ impl<'a> Builder<'a> {
             let top = v0 - TERRAIN_LIFT * level;
             // spec: S-0102 F3 (t = the tile's top row as drawn plus 15 × its height level)
             let reference_row = top + TERRAIN_LIFT * level;
-            let (table, b) = match self.p.lights.get(c) {
-                // spec: S-0104 claim 13 (a terrain tile, ground and extra image: the cell's scaled ground level)
-                Some(l) => (l.table, l.scaled_ground),
-                None => (TileTable::Neutral, NEUTRAL_BRIGHTNESS),
-            };
+            let (table, b) = self.p.lights.terrain_light(c, false);
             let row = self.tile_row(table, b);
 
             let Some(ref bio) = biome else {
@@ -2985,11 +3001,10 @@ impl<'a> Builder<'a> {
                     push(ei, ed, left + dx, top + dy, Paint::Lit(row));
                 }
                 let pushed = first..self.built.scene.items.len();
-                self.p.tile_items.extend(pushed.map(|index| TileItem {
+                self.p.terrain_items.extend(pushed.map(|index| TerrainItem {
                     index,
                     cell: c,
-                    emissive: 0.0,
-                    is_custom_rgba: false,
+                    kind: TerrainKind::IndexedTile,
                 }));
                 continue;
             };
@@ -3065,11 +3080,18 @@ impl<'a> Builder<'a> {
                 custom_emissive,
             );
 
-            let (dia_id, dia_paint, dia_emissive, dia_is_custom) = if let Some(cid) = custom_diamond
-            {
-                (cid, Paint::Lit(custom_shade), custom_emissive, true)
+            let (dia_id, dia_paint, dia_kind) = if let Some(cid) = custom_diamond {
+                (
+                    cid,
+                    Paint::Lit(custom_shade),
+                    TerrainKind::RgbaTile(custom_emissive),
+                )
             } else if let Some((simg, _, _, _, _)) = &stock_cell_images {
-                (*simg, Paint::LitDiamond(indexed_shade), 0.0, false)
+                (
+                    *simg,
+                    Paint::LitDiamond(indexed_shade),
+                    TerrainKind::IndexedTile,
+                )
             } else if let Some(em_id) = self.p.tileset_cache.emergency_diamond_id() {
                 let em_shade = tileset_apply::custom_tile_shade(
                     row.base as usize,
@@ -3079,7 +3101,7 @@ impl<'a> Builder<'a> {
                     &bio.ambiance,
                     0.0,
                 );
-                (em_id, Paint::Lit(em_shade), 0.0, true)
+                (em_id, Paint::Lit(em_shade), TerrainKind::RgbaTile(0.0))
             } else {
                 continue;
             };
@@ -3100,11 +3122,10 @@ impl<'a> Builder<'a> {
                 object: None,
                 stack: None,
             });
-            self.p.tile_items.push(TileItem {
+            self.p.terrain_items.push(TerrainItem {
                 index: dia_item_idx,
                 cell: c,
-                emissive: dia_emissive,
-                is_custom_rgba: dia_is_custom,
+                kind: dia_kind,
             });
 
             // Cliff extra handling: Case A (stock extra mask + depth) vs Case B (synthetic drop).
@@ -3135,7 +3156,7 @@ impl<'a> Builder<'a> {
                 } else {
                     None
                 };
-                let (ei, epaint, e_emissive, e_custom) = if let Some((cid, em)) = custom_extra {
+                let (ei, epaint, kind) = if let Some((cid, em)) = custom_extra {
                     let cs = tileset_apply::custom_tile_shade(
                         row.base as usize,
                         usize::from(row.rows),
@@ -3144,9 +3165,13 @@ impl<'a> Builder<'a> {
                         &bio.ambiance,
                         em,
                     );
-                    (cid, Paint::Lit(cs), em, true)
+                    (cid, Paint::Lit(cs), TerrainKind::RgbaTile(em))
                 } else {
-                    (stock_ei, Paint::Lit(indexed_shade), 0.0, false)
+                    (
+                        stock_ei,
+                        Paint::Lit(indexed_shade),
+                        TerrainKind::IndexedTile,
+                    )
                 };
                 let idx = self.built.scene.items.len();
                 self.built.scene.items.push(Item {
@@ -3164,11 +3189,10 @@ impl<'a> Builder<'a> {
                     object: None,
                     stack: None,
                 });
-                self.p.tile_items.push(TileItem {
+                self.p.terrain_items.push(TerrainItem {
                     index: idx,
                     cell: c,
-                    emissive: e_emissive,
-                    is_custom_rgba: e_custom,
+                    kind,
                 });
             } else if allow_custom_terrain
                 && let Some(cr) = cliff_role
@@ -3214,11 +3238,10 @@ impl<'a> Builder<'a> {
                         object: None,
                         stack: None,
                     });
-                    self.p.tile_items.push(TileItem {
+                    self.p.terrain_items.push(TerrainItem {
                         index: idx,
                         cell: c,
-                        emissive: cl.emissive,
-                        is_custom_rgba: true,
+                        kind: TerrainKind::RgbaTile(cl.emissive),
                     });
                 }
             }
@@ -3587,7 +3610,12 @@ impl<'a> Builder<'a> {
     /// Terrain objects (S-0102 claims 10, 13, 16 and 23, S-0112 claim 3,
     /// S-0104 claim 13): those that are not animated in the cell pass, the
     /// animated ones returned as ground-layer entries of the object pass.
-    fn terrain_objects(&mut self, original: Option<&TerrainLayout>) -> Vec<GroundEntry> {
+    /// During a tier rebuild the temporary cell pass starts at `cell_offset`.
+    fn terrain_objects(
+        &mut self,
+        original: Option<&TerrainLayout>,
+        cell_offset: usize,
+    ) -> Vec<GroundEntry> {
         let mut animated_entries = Vec::new();
         let list = self.map.objects.terrain.clone();
         let biome = self.p.biome.clone();
@@ -3657,19 +3685,12 @@ impl<'a> Builder<'a> {
             // spec: S-0102 claim 23 (the centre of its cell at the terrain height: the surface height there, S-0106 claim 2, so a slope raises it)
             let (x, y) = cell_centre(t.cell.x, t.cell.y);
             let z = self.terrain_height(x, y);
-            let light = self.p.lights.get(t.cell).copied();
-            // spec: S-0112 claim 3 (plain: its cell's tile shade table and scaled ground; ore-spawning:
-            // the start-up mine table and U)
+            let (table, b) = self.p.lights.terrain_light(t.cell, spawns);
+            // spec: S-0112 claim 3
             let row = if spawns {
-                self.startup_row(
-                    true,
-                    light.map_or(NEUTRAL_BRIGHTNESS, |l| l.unscaled_ground),
-                )
+                self.startup_row(true, b)
             } else {
-                self.tile_row(
-                    light.map_or(TileTable::Neutral, |l| l.table),
-                    light.map_or(NEUTRAL_BRIGHTNESS, |l| l.scaled_ground),
-                )
+                self.tile_row(table, b)
             };
             // spec: S-0102 claim 23 (the centre of its cell at the terrain height; an ore spawner 16 rows higher)
             let point = project_lifted(x, y, z);
@@ -3740,8 +3761,20 @@ impl<'a> Builder<'a> {
                     max_density,
                     &bio.ambiance,
                 ) {
-                    let (table, b) = light.map_or((TileTable::Neutral, NEUTRAL_BRIGHTNESS), |l| {
-                        (l.table, l.scaled_ground)
+                    // spec: S-0102 claims 23 and 30. Only the body is lit.
+                    // Ground entries retain their slots even when a tier has no art.
+                    self.p.terrain_items.push(TerrainItem {
+                        index: if animated {
+                            animated_entries.len()
+                        } else {
+                            cell_offset + self.built.scene.items.len()
+                        },
+                        cell: t.cell,
+                        kind: TerrainKind::Prop {
+                            object,
+                            animated,
+                            spawns,
+                        },
                     });
                     let prop_shade = super::tileset_apply::custom_tile_shade(
                         row.base as usize,
@@ -8994,7 +9027,7 @@ impl Painter {
             sources: Vec::new(),
             field_sources: Vec::new(),
             lit_with: None,
-            tile_items: Vec::new(),
+            terrain_items: Vec::new(),
             biome: None,
             tile_palette: None,
             tileset_cache: super::tileset_apply::TilesetCache::default(),
@@ -9406,9 +9439,9 @@ impl Painter {
     /// Relights the game's view to the simulation's global lighting
     /// (S-0104 claims 4, 5 and 9; `glasnost_sim::lighting`): every cell
     /// at current ambient `ambient` with the chosen set `set`'s level
-    /// factor, ground bias and tint, and the terrain tiles of the cell pass
-    /// `items` shaded again. Objects pick the new cell light up when they
-    /// are next drawn.
+    /// factor, ground bias and tint, and the terrain in the cell pass
+    /// `items` shaded again. Live scenes with retained ground entries call
+    /// `relight_with_ground` to include their animated props as well.
     ///
     /// Our presentation: every cell ends as a full recompute with the chosen
     /// set's terms and its tint as the map tint leaves it, though only the
@@ -9418,8 +9451,8 @@ impl Painter {
     /// (the house-colour tables take the effect tint by
     /// [`Painter::set_effect_tint`], and the drawings kept from frame to
     /// frame are shaded again by [`Painter::retint_houses`]); claim 10's
-    /// and claim 16's height terms and the cell light of the static objects
-    /// of the cell pass are not followed. The building light sources are
+    /// and claim 16's height terms and the cell light of static objects
+    /// other than custom terrain props are not followed. Building lights follow
     /// the game's lit buildings ([`Painter::set_building_lights`], S-0405
     /// claim 9), except that a pulse never puts one out or on (no pulse
     /// exists in the game yet). A hit the building survives changes neither
@@ -9438,6 +9471,18 @@ impl Painter {
         ambient: i32,
         set: LightingSet,
     ) {
+        self.relight_with_ground(inputs, scene, items, &mut [], ambient, set);
+    }
+
+    pub(super) fn relight_with_ground(
+        &mut self,
+        inputs: &Inputs,
+        scene: &mut Scene,
+        items: &mut [Item],
+        ground: &mut [GroundEntry],
+        ambient: i32,
+        set: LightingSet,
+    ) {
         let palette_changed = self.sync_tile_palette(scene, &inputs.palettes.tile);
         // design: render (#132): only what the change reaches is recomputed, to the same light
         // spec: S-0104 claim 9 (the height term of each cell's height level: the cells given, the
@@ -9451,9 +9496,9 @@ impl Painter {
         );
         // design: render (#145): the live buildings take the new cell light when next drawn
         self.relights += 1;
-        let tiles = std::mem::take(&mut self.tile_items);
+        let terrain = std::mem::take(&mut self.terrain_items);
         let biome = self.biome.clone();
-        for &ti in &tiles {
+        for &ti in &terrain {
             let c = ti.cell;
             // design: render (#132): a tile whose cell kept its light keeps the row it has, the
             // row its table and brightness give (a table a cell chooses keeps its rows)
@@ -9463,24 +9508,43 @@ impl Painter {
             {
                 continue;
             }
-            let Some(item) = items.get_mut(ti.index) else {
-                continue;
+            let (item, spawns, emissive) = match ti.kind {
+                TerrainKind::IndexedTile => (items.get_mut(ti.index), false, None),
+                TerrainKind::RgbaTile(em) => (items.get_mut(ti.index), false, Some(em)),
+                TerrainKind::Prop {
+                    object,
+                    animated,
+                    spawns,
+                } => {
+                    let body = if animated {
+                        ground.get_mut(ti.index).and_then(|g| g.items.first_mut())
+                    } else {
+                        items.get_mut(ti.index)
+                    };
+                    (body.filter(|i| i.object == Some(object)), spawns, Some(0.0))
+                }
             };
-            let (table, b) = match self.lights.get(c) {
-                // spec: S-0104 claim 13 (a terrain tile, ground and extra image: the cell's scaled ground level)
-                Some(l) => (l.table, l.scaled_ground),
-                None => (TileTable::Neutral, NEUTRAL_BRIGHTNESS),
+            let Some(item) = item else { continue };
+            let (table, b) = self.lights.terrain_light(c, spawns);
+            let row = if spawns {
+                // spec: S-0112 claims 2 and 3. Keep the immutable start-up
+                // mine table's base and row count when refreshing brightness.
+                let Paint::Lit(row) = item.paint else {
+                    continue;
+                };
+                row
+            } else {
+                self.tile_row_in(scene, &inputs.palettes.tile, table, b)
             };
-            let row = self.tile_row_in(scene, &inputs.palettes.tile, table, b);
             let final_row = if let Some(ref bio) = biome {
-                if ti.is_custom_rgba {
+                if let Some(emissive) = emissive {
                     super::tileset_apply::custom_tile_shade(
                         row.base as usize,
                         usize::from(row.rows),
                         b,
                         table.tint(),
                         &bio.ambiance,
-                        ti.emissive,
+                        emissive,
                     )
                 } else {
                     super::tileset_apply::indexed_tile_shade(
@@ -9499,7 +9563,7 @@ impl Painter {
                 other => other,
             };
         }
-        self.tile_items = tiles;
+        self.terrain_items = terrain;
     }
 
     /// Gives back the rows of the tile and house-colour tables that no
@@ -10469,7 +10533,7 @@ impl Painter {
     }
 
     /// Round 15 R06: rebuilds terrain tiles and biome props into `cell_pass` and
-    /// `static_ground` for `tier`, recomputing `Painter::tile_items`,
+    /// `static_ground` for `tier`, recomputing `Painter::terrain_items`,
     /// `terrain_items_end`, and `ground_pass_len` directly from newly emitted items.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn rebuild_terrain_and_props_for_tier(
@@ -10485,7 +10549,7 @@ impl Painter {
     ) -> (usize, usize) {
         self.gpu_tier = tier;
         self.buildings.clear();
-        self.tile_items.clear();
+        self.terrain_items.clear();
 
         let mut b = Builder {
             map: inputs.map,
@@ -10515,8 +10579,9 @@ impl Painter {
         let new_terrain_end = b.built.scene.items.len();
         let new_tiles = std::mem::take(&mut b.built.scene.items);
 
+        let start = new_terrain_end + (layout.static_items.start - old_terrain_end);
         let mut animated: BTreeMap<_, _> = b
-            .terrain_objects(Some(layout))
+            .terrain_objects(Some(layout), start)
             .into_iter()
             .filter_map(|g| Some((g.object?, g.items)))
             .collect();
@@ -10527,7 +10592,6 @@ impl Painter {
         // Replace the exact spans. Neither overlays (including coded ones) nor
         // frozen buildings have to be identified again from their draw groups.
         let new_ground_pass_len = new_terrain_end + (old_ground_pass_len - old_terrain_end);
-        let start = new_terrain_end + (layout.static_items.start - old_terrain_end);
         let end = start + static_props.len();
         cell_pass.splice(layout.static_items.clone(), static_props);
         cell_pass.splice(..old_terrain_end, new_tiles);

@@ -5960,8 +5960,14 @@ impl Live {
                 cells: Some(&self.world.cells.grid),
                 ..*inputs
             };
-            self.painter
-                .relight(&lighting, scene, &mut self.cell_pass, key.0, set);
+            self.painter.relight_with_ground(
+                &lighting,
+                scene,
+                &mut self.cell_pass,
+                &mut self.static_ground,
+                key.0,
+                set,
+            );
             self.lit = key;
             self.lit_detail = inputs.options.detail;
         }

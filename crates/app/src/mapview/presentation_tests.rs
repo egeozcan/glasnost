@@ -1187,6 +1187,158 @@ fn retained_tile_cliff_and_prop_keep_source_density_until_tier_one() {
     }
 }
 
+/// spec: S-0104 claims 9, 13 and 15, S-0112 claim 3, S-0102 claims 23 and 30.
+/// Swap the retained passes as well as the prop lookup path in the graded case.
+fn check_retained_prop_lighting(graded: bool) {
+    use glasnost_render::light::brightness_rho;
+    use glasnost_render::projection::cell_top;
+    use glasnost_sim::lighting::{Choice, start};
+
+    let mut map = testkit::empty_map(SIDE);
+    map.lighting.normal = glasnost_map::LightingSet {
+        ambient: 100,
+        tint: [75, 45, 65],
+        ground: 0,
+        level: 0,
+    };
+    map.lighting.ion = glasnost_map::LightingSet {
+        tint: [35, 65, 125],
+        ..map.lighting.normal
+    };
+    let tree = cell(-2, 0);
+    let mine = cell(2, 0);
+    for (cell, name) in [(tree, "TREEX"), (mine, "MINEX")] {
+        map.objects
+            .terrain
+            .push(glasnost_map::objects::TerrainObject {
+                cell,
+                type_name: name.as_bytes().to_vec(),
+            });
+    }
+    let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+    world.lighting = start(&map.lighting);
+    // spec: S-0104 claim 12. Only the mine is within the tower's radius.
+    let tower =
+        graded.then(|| testkit::spawn(&mut world, SimKind::Building, "TOWER", 0, cell(3, 0), 0));
+    let mut bio = biome(2);
+    let color = Rgba([101, 101, 101, 255]);
+    bio.terrain
+        .layers
+        .get_mut(&TerrainRole::Clear)
+        .unwrap()
+        .image = Arc::new(RgbaImage::from_pixel(120, 60, color));
+    let prop = bio.props.default_prop.as_mut().unwrap();
+    prop.image = Arc::new(RgbaImage::from_pixel(8, 8, color));
+    prop.shadow = true;
+    if graded {
+        bio.props.by_id.insert("MINEX".into(), prop.clone());
+        bio.ambiance.ambient_tint = [0.5, 1.0, 1.5];
+        bio.ambiance.ambient_level = 0.75;
+    }
+    with_scene(
+        &map,
+        world,
+        Some(bio),
+        |import, _| {
+            if graded {
+                let rules = tests::RULES
+                    .replace("HUTX", "TOWER")
+                    .replace("[MINEX]", "[MINEX]\nIsAnimated=yes")
+                    + "\n[TOWER]\nLightVisibility=700\nLightIntensity=0.5\nLightRedTint=0.2\nLightGreenTint=0.1\nLightBlueTint=0.0\n";
+                *import = tests::context_with(&rules).0;
+            }
+        },
+        |live, inputs, scene| {
+            let check = |live: &Live, scene: &Scene, scale| {
+                let body = |code, animated| {
+                    let pass = if animated {
+                        &live.static_ground[0].items
+                    } else {
+                        &live.cell_pass
+                    };
+                    let item = pass
+                        .iter()
+                        .find(|i| i.object == Some(code) && i.group == Group::TerrainObjects)
+                        .unwrap();
+                    assert!(scene.is_rgba(item.image));
+                    assert_eq!(scene.image_scale(item.image), scale);
+                    assert!(scene.items.contains(item));
+                    assert!(
+                        pass.iter()
+                            .any(|i| i.object == Some(code) && i.paint == Paint::Shadow)
+                    );
+                    let Paint::Lit(shade) = item.paint else {
+                        panic!("unlit prop")
+                    };
+                    shade
+                };
+                let plain = body(0, !graded);
+                let ore = body(1, graded);
+                let (x, y) = cell_top(tree.x, tree.y);
+                let tile = live
+                    .cell_pass
+                    .iter()
+                    .find(|i| i.group == Group::Tiles && i.x == x - 30 && i.y == y)
+                    .unwrap();
+                assert_eq!(tile.paint, Paint::Lit(plain));
+                let light = live.cell_light(mine).unwrap();
+                assert_ne!(light.scaled_ground, light.unscaled_ground);
+                let level = if graded { 0.75 } else { 1.0 };
+                let unscaled = (light.unscaled_ground as f32 * level).round() as i32;
+                assert_eq!(ore.rho, brightness_rho(unscaled) as u16);
+                assert_eq!(ore.tint.rgb, if graded { [64, 128, 192] } else { [128; 3] });
+                assert_eq!(ore.tint.mode, plain.tint.mode);
+                assert_ne!(ore.base, plain.base);
+                (plain, ore)
+            };
+            live.redraw(inputs, scene);
+            let initial = check(live, scene, 2);
+            // Change only the map tint and hence the scaled-ground factor.
+            live.world.lighting.choice = Choice::Ion;
+            live.redraw(inputs, scene);
+            let relit = check(live, scene, 2);
+            assert_ne!(initial.0.tint, relit.0.tint);
+            assert_ne!(initial.0.rho, relit.0.rho);
+            assert_eq!(initial.1, relit.1);
+            live.apply_gpu_degrade_tier(inputs, scene, GpuDegradeTier::Tier1);
+            live.redraw(inputs, scene);
+            assert_eq!(check(live, scene, 1), relit);
+            // Both registrations must still follow a brightness-only change.
+            live.world.lighting.current = 60;
+            live.redraw(inputs, scene);
+            let dimmed = check(live, scene, 1);
+            assert_ne!(dimmed.0.rho, relit.0.rho);
+            assert_ne!(dimmed.1.rho, relit.1.rho);
+            if let Some(tower) = tower {
+                // spec: S-0405 claim 9. Switching off the tower dims only the mine.
+                live.world
+                    .obj_mut(tower)
+                    .unwrap()
+                    .econ
+                    .building
+                    .switched_off = true;
+                live.redraw(inputs, scene);
+                let dark = check(live, scene, 1);
+                assert_eq!(dark.0, dimmed.0);
+                assert!(dark.1.rho < dimmed.1.rho);
+                assert_eq!(dark.1.tint, dimmed.1.tint);
+            }
+        },
+    );
+}
+
+/// spec: S-0104 claim 13, S-0112 claim 3.
+#[test]
+fn custom_tree_and_static_ore_spawner_follow_live_light_across_tier_one() {
+    check_retained_prop_lighting(false);
+}
+
+/// spec: S-0104 claims 12 and 13, S-0112 claim 3, S-0405 claim 9.
+#[test]
+fn graded_static_tree_and_animated_ore_spawner_keep_biome_light_across_tier_one() {
+    check_retained_prop_lighting(true);
+}
+
 /// spec: S-0104 claims 6, 8, 13 and 15. The synthetic channels deliberately
 /// avoid 565 boundaries where fixed-point and true-color rounding can differ.
 #[test]
