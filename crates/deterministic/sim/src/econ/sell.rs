@@ -219,6 +219,9 @@ fn sell_building(w: &mut World, id: ObjectId) {
             .firestorm_wall
             .unwrap_or(false)
         {
+            if w.gameplay_events.is_some() {
+                crate::gameplay::building_sold(w, id, false);
+            }
             // spec: S-0408 claim 4 (no build-up sprite, firestorm-wall flag: removed at once, no refund, no survivors)
             crate::objects::remove(w, id);
         }
@@ -241,6 +244,9 @@ fn sell_building(w: &mut World, id: ObjectId) {
             stage: Stage::Ordered,
             packs,
         });
+    }
+    if w.gameplay_events.is_some() {
+        crate::gameplay::building_sold(w, id, packs);
     }
     // spec: S-0314 claim 22 (a depot that starts selling gives every vehicle in contact a run-away notice)
     crate::depot::sale_started(w, id);

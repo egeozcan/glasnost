@@ -1020,6 +1020,30 @@ pub fn put_on_map_facing(
     put_with(w, id, cell, by_order, !by_order, facing);
 }
 
+/// Puts a non-wall gameplay-spawned or transformed building on the map
+/// immediately operational (no construction buildup), removing any owned
+/// walls/fences underneath that `cell_test` accepted.
+pub fn put_instant(w: &mut World, id: ObjectId, cell: CellXY) {
+    let Some(o) = w.obj(id) else { return };
+    let (t, house) = (o.type_index, o.owner);
+    let p = place_type(w, t);
+    if p.wall || p.upgrade_of.is_some() || p.to_tile {
+        return;
+    }
+    if let Some(h) = house {
+        remove_underneath(w, t, &p, h, cell);
+    }
+    // spec: S-0406 claim 1 and F4 (the centre of the cell at surface height)
+    let z = w.surface_at(256 * cell.x + 128, 256 * cell.y + 128);
+    crate::objects::place_with(w, id, Pos::centre(cell, z), 0, false);
+    let tick = w.tick;
+    let stale = w.rules().quirks.stale_suspended_revert;
+    if let Some(ob) = w.obj_mut(id) {
+        ob.beh.force(Behaviour::Guard, tick, stale);
+    }
+    crate::econ::body::enter_idle(w, id, true);
+}
+
 /// [`put_on_map_facing`], saying apart whether the building enters as
 /// one a place order names (`by_order`: the wall fill follows) and whether
 /// its ready mark is set at entry (`deployed`, S-0406 claim 17).

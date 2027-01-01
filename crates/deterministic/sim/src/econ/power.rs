@@ -547,6 +547,16 @@ pub fn house_update(w: &mut World, h: HouseId) -> bool {
     if timed || drained {
         o = 0;
     }
+    if let Some(&(off_o, off_d)) = w
+        .gameplay_ext
+        .as_ref()
+        .and_then(|g| g.power_offsets.get(&h))
+    {
+        if !(timed || drained) {
+            o = o.saturating_add(off_o).max(0);
+        }
+        d = d.saturating_add(off_d).max(0);
+    }
     let p = &mut w.houses[hi].econ.power;
     p.output = o;
     p.drain = d;
@@ -556,6 +566,59 @@ pub fn house_update(w: &mut World, h: HouseId) -> bool {
     crate::econ::production::power_changed(w, h);
     // S-0405 claim 15 (the charge hold of superweapons that depend on power) is S-0512's: `superweapons::charge::availability` suspends and resumes on the low-power state, and `charge::house_update` runs it when that state changed (S-0512 claims 2, 4 and 6).
     changed
+}
+
+/// Recomputes a house's power totals immediately after a gameplay-scripted
+/// power-offset change without advancing `p.updated`, ending timed blackouts,
+/// or ticking superweapon readiness.
+pub fn recalc(w: &mut World, h: HouseId) {
+    let hi = usize::from(h.0);
+    if hi >= w.houses.len() {
+        return;
+    }
+    let t = w.tick;
+    let was_low = low_power(w, h);
+    let timed = w.houses[hi]
+        .econ
+        .power
+        .blackout_end
+        .is_some_and(|end| t < end);
+    let ids = counted(w, h);
+    let mut o = 0i32;
+    let mut d = 0i32;
+    let mut drained = false;
+    for &id in &ids {
+        let out = building_output(w, id);
+        o = o.wrapping_add(out);
+        d = d.wrapping_add(building_drain(w, id));
+        if out > 0 && being_drained(w, id) {
+            drained = true;
+        }
+    }
+    if timed || drained {
+        o = 0;
+    }
+    if let Some(&(off_o, off_d)) = w
+        .gameplay_ext
+        .as_ref()
+        .and_then(|g| g.power_offsets.get(&h))
+    {
+        if !(timed || drained) {
+            o = o.saturating_add(off_o).max(0);
+        }
+        d = d.saturating_add(off_d).max(0);
+    }
+    let p = &mut w.houses[hi].econ.power;
+    p.output = o;
+    p.drain = d;
+    p.drain_blackout = drained;
+    p.due = false;
+    crate::econ::production::power_changed(w, h);
+    crate::econ::radar::mark_due(w, h);
+    let now_low = low_power(w, h);
+    if now_low != was_low && !w.rules().superweapons.types.is_empty() {
+        crate::superweapons::charge::availability(w, h, None);
+    }
 }
 
 /// The in-operation test (claim 8), read live.

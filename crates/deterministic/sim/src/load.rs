@@ -576,6 +576,7 @@ pub fn new_game(
         trace: Default::default(),
         gameplay_events: None,
         upgrades: None,
+        gameplay_ext: None,
         pathfinder: Default::default(),
     };
     let q = rules.quirks;

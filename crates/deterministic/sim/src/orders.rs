@@ -450,6 +450,35 @@ fn refused_while_disabled(w: &World, order: &Order) -> bool {
         && crate::econ::power::unit_disabled(w, actor)
 }
 
+/// Applies a gameplay-scripted unit order directly between ticks without
+/// touching `House::pending` or `orders::blocked`.
+pub fn apply_scripted(w: &mut World, house: HouseId, order: Order) -> bool {
+    if matches!(order, Order::Routed(_)) || !in_window(&order) || refused_while_disabled(w, &order)
+    {
+        return false;
+    }
+    let Some(actor) = order.actor() else {
+        return false;
+    };
+    if w.obj(actor).and_then(|o| o.owner) != Some(house) {
+        return false;
+    }
+    crate::routes::order_ends(w, &order);
+    crate::infantry::watch_test(w, actor);
+    if is_behaviour(&order) {
+        let dest = match &order {
+            Order::Behaviour { dest, .. } => *dest,
+            _ => None,
+        };
+        apply_behaviour(w, &order, dest);
+    } else {
+        apply_other(w, house, &order);
+    }
+    crate::infantry::watch_test(w, actor);
+    crate::strike::sweep(w);
+    true
+}
+
 /// Applies every house's pending orders (S-0213 claims 1 and 3): houses
 /// in house order; per house the orders that are not behaviour orders in
 /// issue order, then the behaviour orders in issue order.

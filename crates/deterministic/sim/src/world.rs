@@ -665,6 +665,11 @@ pub struct World {
     /// extension in `save` so standard matches keep their exact bytes.
     #[serde(skip)]
     pub upgrades: Option<Box<crate::upgrades::Progress>>,
+    /// Optional gameplay-mod simulation state (power offsets, victory override,
+    /// per-entity lifetime tags). Saved and hashed via the versioned extension
+    /// in `save` so standard matches keep their exact bytes.
+    #[serde(skip)]
+    pub gameplay_ext: Option<Box<crate::gameplay::GameplayExt>>,
 }
 
 impl World {
@@ -740,6 +745,38 @@ impl World {
         let id = ObjectId(self.next_id);
         self.next_id += 1;
         id
+    }
+
+    /// Whether a gameplay script overrides default elimination checks.
+    pub fn override_victory(&self) -> bool {
+        self.gameplay_ext
+            .as_ref()
+            .is_some_and(|g| g.override_victory)
+    }
+
+    /// Mutable access to the optional gameplay extension, allocating it if absent.
+    pub fn gameplay_ext_mut(&mut self) -> &mut crate::gameplay::GameplayExt {
+        self.gameplay_ext.get_or_insert_with(Default::default)
+    }
+
+    /// Drop `gameplay_ext` when all of its fields are back to default/empty.
+    pub fn prune_gameplay_ext(&mut self) {
+        if self
+            .gameplay_ext
+            .as_ref()
+            .is_some_and(|g| g.is_empty())
+        {
+            self.gameplay_ext = None;
+        }
+    }
+
+    /// Remove any gameplay tags attached to `id` and drop empty extension state.
+    pub fn prune_gameplay_tags(&mut self, id: ObjectId) {
+        if let Some(ext) = self.gameplay_ext.as_deref_mut()
+            && ext.tags.remove(&id).is_some()
+        {
+            self.prune_gameplay_ext();
+        }
     }
 
     /// Records a note (a provisional rule met or a request that applies).

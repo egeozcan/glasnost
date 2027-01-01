@@ -415,6 +415,12 @@ struct Script {
     every: Option<u32>,
     #[serde(default)]
     units: bool,
+    #[serde(default)]
+    buildings: bool,
+    #[serde(default)]
+    houses: bool,
+    #[serde(default)]
+    override_victory: bool,
 }
 
 #[derive(Deserialize)]
@@ -994,9 +1000,20 @@ impl ModPackage {
             let source = text(&mut files, &script.file, ".lua")
                 .map_err(|why| format!("Script {n}: {why}"))?;
             let events: Vec<_> = script.events.iter().map(String::as_str).collect();
+            let options = gameplay::ProgramOptions {
+                buildings: script.buildings,
+                houses: script.houses,
+                override_victory: script.override_victory,
+            };
             scripts.push(
-                gameplay::Program::compile(&source, &events, script.every, script.units)
-                    .map_err(|why| format!("Script {n} {}: {why}", script.file))?,
+                gameplay::Program::compile_with(
+                    &source,
+                    &events,
+                    script.every,
+                    script.units,
+                    options,
+                )
+                .map_err(|why| format!("Script {n} {}: {why}", script.file))?,
             );
         }
         let mut generators = Vec::new();

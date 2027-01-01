@@ -13,7 +13,7 @@ use crate::world::{HouseId, ObjectId, World};
 /// (S-0407 claim 10).
 pub fn entered_map(w: &mut World, id: ObjectId, by_order: bool) {
     if w.gameplay_events.is_some() {
-        crate::gameplay::placed_or_captured(w, id, crate::gameplay::EventKind::Entered, None);
+        crate::gameplay::entered(w, id, by_order);
     }
     let Some(o) = w.obj(id) else { return };
     let (kind, owner) = (o.kind, o.owner);
@@ -127,7 +127,7 @@ pub fn owner_changed(w: &mut World, id: ObjectId, old: Option<HouseId>) {
     let Some(o) = w.obj(id) else { return };
     let (kind, new) = (o.kind, o.owner);
     if old != new && w.gameplay_events.is_some() {
-        crate::gameplay::placed_or_captured(w, id, crate::gameplay::EventKind::Captured, old);
+        crate::gameplay::captured(w, id, old);
     }
     if old != new
         && let Some(ob) = w.obj_mut(id)

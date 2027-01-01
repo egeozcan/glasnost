@@ -837,6 +837,40 @@ pub fn placed(w: &mut World, id: ObjectId) {
     }
 }
 
+/// Transitions a newly placed flying aircraft into airborne flight for
+/// gameplay-mod spawns and transforms. Clears any ground occupancy mark
+/// before lifting `pos.z` so removal never double-decrements `rec.others`,
+/// syncs cell listings, and starts flying tracking when eligible.
+pub fn make_airborne(w: &mut World, id: ObjectId, target_z: Option<i32>) {
+    if !is_aircraft(w, id) {
+        return;
+    }
+    let Some(t) = ty(w, id) else { return };
+    let Some((x, y)) = w.obj(id).map(|o| (o.pos.x, o.pos.y)) else {
+        return;
+    };
+    let surface = w.surface_at(x, y);
+    let cruise = t.cruise.max(1);
+    let z = target_z.unwrap_or(surface + cruise).max(surface + 1);
+    let mode = w.rules().mode;
+    clear_mark(w, id);
+    if let Some(ob) = w.obj_mut(id) {
+        ob.pos.z = z;
+        ob.layer = Layer::Ground;
+        let a = ob.air.get_or_insert_with(AirState::default);
+        a.ground = false;
+        a.deck = false;
+        a.kept_filed = false;
+        a.held = (z - surface).max(cruise);
+        a.cur = F64::from_i64(1, mode);
+        a.tgt = a.cur;
+    }
+    sync_listing(w, id);
+    if in_the_air(w, id) && counts_as_aircraft(w, id) {
+        start_tracking(w, id);
+    }
+}
+
 /// The type test of a placement (S-0501 Terms and claim 1), called by
 /// [`crate::objects::place`] after the placement fall-back: it sets the
 /// visiting mark when the type is not both selectable and landable, or its

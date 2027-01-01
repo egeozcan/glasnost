@@ -393,6 +393,7 @@ pub(crate) struct ApplyRest {
     /// Eligibility before death handling can remove the object or leave a
     /// wreck in its place. Retained across suspended death weapon chains.
     gameplay_unit: bool,
+    gameplay_building: bool,
     share: AngerShare,
 }
 
@@ -404,7 +405,7 @@ pub(crate) fn apply_rest(w: &mut World, rest: ApplyRest) {
 /// The end of a hit: the hit event, then the reactions.
 fn hit_done(w: &mut World, r: &ApplyRest, result: HitResult) {
     let after = w.obj(r.target).map_or(0, |o| o.health);
-    if r.gameplay_unit
+    if (r.gameplay_unit || r.gameplay_building)
         && let Some(events) = &mut w.gameplay_events
     {
         use crate::gameplay::{Event, EventKind};
@@ -413,21 +414,22 @@ fn hit_done(w: &mut World, r: &ApplyRest, result: HitResult) {
         // damaged only if it actually lost health.
         let lethal = result == HitResult::NowDead;
         if lethal || (r.share.dealt > 0 && after > 0 && after < r.health) {
-            events.record(Event {
-                kind: if lethal {
-                    EventKind::Destroyed
-                } else {
-                    EventKind::Damaged
-                },
-                id: r.target,
-                of: r.of,
-                owner: r.owner,
-                pos: r.pos,
-                health: if lethal { 0 } else { after },
-                before: Some(r.health),
-                attacker: r.hit.attacker,
-                previous_owner: None,
-            });
+            let kind = match (r.gameplay_building, lethal) {
+                (false, true) => EventKind::Destroyed,
+                (false, false) => EventKind::Damaged,
+                (true, true) => EventKind::BuildingDestroyed,
+                (true, false) => EventKind::BuildingDamaged,
+            };
+            events.record(Event::hit(
+                kind,
+                r.target,
+                r.of,
+                r.owner,
+                r.pos,
+                if lethal { 0 } else { after },
+                r.health,
+                r.hit.attacker,
+            ));
         }
     }
     // A presentation event for the sound reactions (S-0701 claim 20); no state, no draw.
@@ -457,6 +459,11 @@ fn apply_hit(w: &mut World, target: ObjectId, hit: Hit, chain: bool) -> Flow<Hit
         .as_ref()
         .is_some_and(|events| events.wants_hits())
         && crate::gameplay::live_unit(w, target).is_some();
+    let gameplay_building = w
+        .gameplay_events
+        .as_ref()
+        .is_some_and(|events| events.wants_building_hits())
+        && crate::gameplay::live_building(w, target).is_some();
     let o_prone = o.infantry.as_ref().is_some_and(|s| s.prone);
     if o_kind == Kind::Terrain {
         return Flow::Done(terrain_hit(w, target, hit));
@@ -636,6 +643,7 @@ fn apply_hit(w: &mut World, target: ObjectId, hit: Hit, chain: bool) -> Flow<Hit
         pos: o_pos,
         health: h,
         gameplay_unit,
+        gameplay_building,
         share,
     };
     let result = if result == HitResult::NowDead {

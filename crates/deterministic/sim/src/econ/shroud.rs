@@ -1227,6 +1227,59 @@ pub fn area_reveal(w: &mut World, made_for: HouseId, p: Pos, r: i32) {
     reveal_for(w, made_for, &cells);
 }
 
+/// Re-shrouds cells in `shape(r)` around `cell` for a single player house `h`
+/// (gameplay-mod action), preserving S-0409 S1 invariants (`k`, `g`, marks,
+/// and clearing `SURROUNDED` on the 8 adjacent legal neighbours). Does nothing
+/// while the house has an active spy satellite.
+pub fn area_shroud(w: &mut World, h: HouseId, cell: CellXY, r: i32) {
+    if r <= 0 || hs(w, h).is_none_or(|st| st.spy_sat) {
+        return;
+    }
+    // nocite: design: 8 adjacent cell neighbours per shrouded cell
+    let mut targets: Vec<(usize, [Option<usize>; 8])> = Vec::new();
+    for (dx, dy) in shape_iter(r.min(MAX_RADIUS)) {
+        let c = CellXY::new(cell.x + dx, cell.y + dy);
+        if let Some(i) = idx(w, c) {
+            // nocite: design: 8 adjacent cell neighbours around c
+            let mut nbs = [None; 8];
+            let mut k = 0;
+            for ndy in -1..=1 {
+                for ndx in -1..=1 {
+                    if ndx == 0 && ndy == 0 {
+                        continue;
+                    }
+                    nbs[k] = w.cells.idx(CellXY::new(c.x + ndx, c.y + ndy));
+                    k += 1;
+                }
+            }
+            targets.push((i as usize, nbs));
+        }
+    }
+    let Some(st) = hs_mut(w, h) else {
+        return;
+    };
+    if st.spy_sat {
+        return;
+    }
+    let mut cleared_any = false;
+    for &(i, nbs) in &targets {
+        if st.k[i] == 0 && st.g[i] == 0 {
+            st.k[i] = 1;
+            st.set(i, EXPLORED, false);
+            st.set(i, SEEN, false);
+            st.set(i, PENDING, false);
+            st.set(i, SURROUNDED, false);
+            cleared_any = true;
+            for ni in nbs.into_iter().flatten() {
+                st.set(ni, SURROUNDED, false);
+            }
+        }
+    }
+    if cleared_any {
+        st.revealed = false;
+    }
+}
+
 /// The psychic reveal's area reveal (claim 17 and S-0610 claim 14): as
 /// [`area_reveal`], but claim 7's high-ground test is not made, so every
 /// legal cell of the shape is explored and seen whatever the

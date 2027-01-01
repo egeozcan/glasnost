@@ -172,6 +172,9 @@ fn second_stage(w: &mut World, h: HouseId, i: u32, cell: CellXY) {
     let source = frec.source.unwrap_or(CellXY::new(0, 0));
     // spec: S-0512 claim 10 (it starts the second effect stage with the first stage's last picked source)
     super::warp::launch(w, h, source, cell);
+    if w.gameplay_events.is_some() {
+        crate::gameplay::superweapon_launched(w, h, i, cell);
+    }
     let ignores = w.rules().quirks.superweapon_restart_ignores_suspension;
     let ft = w.rules().superweapons.types[first as usize].charge;
     if let Some(r) = record_mut(w, h, first)
@@ -266,6 +269,36 @@ fn drain(w: &mut World, h: HouseId, i: u32, cell: CellXY) {
     }
 }
 
+/// Starts a gameplay-scripted superweapon effect directly (as a one-time
+/// launch, respecting single-active storm and dominator guards).
+pub fn trigger_scripted(
+    w: &mut World,
+    h: HouseId,
+    sw: u32,
+    cell: CellXY,
+    source: Option<CellXY>,
+) {
+    let Some(ty) = w.rules().superweapons.types.get(sw as usize).cloned() else {
+        return;
+    };
+    match ty.kind {
+        Some(SwKind::Storm) if w.sw.storm.state != super::StormState::Idle => return,
+        Some(SwKind::Dominator) if crate::domination::in_force(w) => return,
+        Some(SwKind::Chrono | SwKind::ChronoWarp) => {
+            if let Some(src) = source {
+                super::warp::launch(w, h, src, cell);
+                if w.gameplay_events.is_some() {
+                    crate::gameplay::superweapon_launched(w, h, sw, cell);
+                }
+            }
+            return;
+        }
+        None => return,
+        _ => {}
+    }
+    effect(w, h, sw, cell, true, None);
+}
+
 /// Starts the kind's effect of a launch (S-0513 claim 3).
 fn effect(
     w: &mut World,
@@ -276,6 +309,7 @@ fn effect(
     silo: Option<Option<crate::world::ObjectId>>,
 ) {
     let kind = w.rules().superweapons.types[i as usize].kind;
+    let mut record_event = !matches!(kind, None | Some(SwKind::Chrono));
     match kind {
         Some(SwKind::Missile) => {
             if one_time {
@@ -320,6 +354,8 @@ fn effect(
             });
             if let Some(s) = source {
                 super::warp::launch(w, h, s, cell);
+            } else {
+                record_event = false;
             }
         }
         Some(SwKind::Paradrop) => {
@@ -340,5 +376,8 @@ fn effect(
         Some(SwKind::Dominator) => crate::domination::launch(w, h, i, cell),
         // A type with no kind launches nothing.
         None => {}
+    }
+    if record_event && w.gameplay_events.is_some() {
+        crate::gameplay::superweapon_launched(w, h, i, cell);
     }
 }

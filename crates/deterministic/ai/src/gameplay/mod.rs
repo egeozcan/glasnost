@@ -1,13 +1,16 @@
-//! Local and shared skirmish mods, independent of AI players. The game calls these
-//! programs only at tick boundaries. See docs/dev/lua-gameplay.md.
+//! Local and shared skirmish mods, independent of AI players. The game calls
+//! these programs only at tick boundaries. See docs/dev/lua-gameplay.md.
 
+pub mod memory;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v2;
 mod vm;
 
 use std::sync::{Arc, LazyLock};
 
-use glasnost_sim::gameplay::{EventKind, Events, Interests};
+use glasnost_sim::gameplay::{ApplyCtx, EventKind, Events, Interests};
 use glasnost_sim::save::{Replay, SaveError};
 use glasnost_sim::tick::ticks_run;
 use glasnost_sim::world::World;
@@ -16,15 +19,21 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use crate::lua_host::VmFault;
-use crate::lua_host::{Memory, valid_memory};
+pub use memory::{GameplayMemory, MemKey, MemValue};
 pub use vm::Fault;
 
 /// Upper bound on the number of programs in a selected ZIP.
 pub const MAX_SCRIPTS: usize = 4; // nocite: design: gameplay budget per match
-/// Gameplay API version.
+/// Gameplay v1 compatibility version (`game.version`).
 pub const VERSION: i32 = 1; // nocite: design: gameplay interface
+/// Expanded gameplay API version (`game.api_version`).
+pub const API_VERSION: i32 = 2; // nocite: design: gameplay v2 API level
 // nocite: design: gameplay program identity in local replays
 pub(crate) const REPLAY_TAG: &str = ":gameplay:";
+
+// nocite: design: per-script save byte limit covering 16 KiB weighted GameplayMemory + digest + fault + PRNG
+const RESTORE_BYTES_PER_SCRIPT: usize = 28 * 1024;
+const RESTORE_OVERHEAD_BYTES: usize = 64; // nocite: design: ScriptsExt framing overhead
 
 /// Whether replay tools must have the original local gameplay programs.
 /// The game verifies the full identity before executing any program.
@@ -32,10 +41,31 @@ pub fn required_by(replay: &Replay) -> bool {
     replay.rules_hash.contains(REPLAY_TAG)
 }
 
-const API: &str = include_str!("api.lua"); // nocite: design: gameplay helpers
+const API: &str = include_str!("api.lua"); // nocite: design: gameplay v1 helpers
+const EXT_API: &str = include_str!("api_ext.lua"); // nocite: design: gameplay v2 helpers
 // nocite: design: immutable helper bytecode
 static PRELUDE: LazyLock<CompiledChunk> =
     LazyLock::new(|| glasnost_lua::compile(API, b"=api").expect("checked gameplay API"));
+// nocite: design: immutable v2 helper bytecode
+static EXT_PRELUDE: LazyLock<CompiledChunk> =
+    LazyLock::new(|| glasnost_lua::compile(EXT_API, b"=api_ext").expect("checked gameplay v2 API"));
+
+/// Optional v2 manifest options for a gameplay script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProgramOptions {
+    /// Populate `game.buildings` (bounded up to 256 buildings) on every batch.
+    pub buildings: bool,
+    /// Populate `game.houses` on every batch.
+    pub houses: bool,
+    /// Suppress default elimination checks so scripts control match outcome.
+    pub override_victory: bool,
+}
+
+impl ProgramOptions {
+    fn has_any(self) -> bool {
+        self.buildings || self.houses || self.override_victory
+    }
+}
 
 /// An immutable program compiled from explicitly supplied, local source.
 #[derive(Clone, Debug)]
@@ -45,18 +75,30 @@ pub struct Program {
     interests: Interests,
     every: Option<u32>,
     units: bool,
+    buildings: bool,
+    houses: bool,
+    override_victory: bool,
     digest: [u8; 32], // nocite: SHA-256
 }
 
 impl Program {
-    /// Validate subscriptions and compile without executing any code. The
-    /// optional interval is in completed simulation ticks. Set `units` to
-    /// request the bounded roster in addition to the event subjects.
+    /// Validate subscriptions and compile without executing any code (v1 signature).
     pub fn compile(
         source: &str,
         events: &[&str],
         every: Option<u32>,
         units: bool,
+    ) -> Result<Self, String> {
+        Self::compile_with(source, events, every, units, ProgramOptions::default())
+    }
+
+    /// Validate subscriptions and manifest options and compile without executing any code.
+    pub fn compile_with(
+        source: &str,
+        events: &[&str],
+        every: Option<u32>,
+        units: bool,
+        options: ProgramOptions,
     ) -> Result<Self, String> {
         if events.is_empty() && every.is_none() {
             return Err("Declare events or a timer with every".into());
@@ -74,7 +116,9 @@ impl Program {
                 let kind = EventKind::ALL
                     .into_iter()
                     .find(|k| k.name() == name)
-                    .ok_or("Expected start, entered, captured, damaged or destroyed")?;
+                    .ok_or(
+                        "Unknown gameplay event (expected start, entered, captured, damaged, destroyed, building_constructed, building_sold, building_captured, building_damaged, building_destroyed, production_queued, production_completed, production_cancelled, weapon_fired, superweapon_launched, house_defeated or victory)",
+                    )?;
                 interests.add(kind)
             };
             if !fresh {
@@ -86,25 +130,46 @@ impl Program {
         hash.update(b"glasnost-gameplay\0");
         hash.update(VERSION.to_le_bytes());
         hash.update([u8::from(start), u8::from(units)]);
-        hash.update(EventKind::ALL.map(|k| u8::from(interests.contains(k))));
+        // Hash only the original 4 v1 events here so v1 scripts preserve their
+        // exact Program::digest() and golden hashes.
+        hash.update(EventKind::V1.map(|k| u8::from(interests.contains(k))));
         hash.update(every.unwrap_or(0).to_le_bytes());
         hash.update((API.len() as u32).to_le_bytes());
         hash.update(API);
         hash.update(source);
+        if options.has_any() || interests.has_v2() {
+            hash.update(b"\0v2\0");
+            hash.update([
+                u8::from(options.buildings),
+                u8::from(options.houses),
+                u8::from(options.override_victory),
+            ]);
+            hash.update(EventKind::V2.map(|k| u8::from(interests.contains(k))));
+            hash.update((EXT_API.len() as u32).to_le_bytes());
+            hash.update(EXT_API);
+        }
         Ok(Self {
             chunk,
             start,
             interests,
             every,
             units,
+            buildings: options.buildings,
+            houses: options.houses,
+            override_victory: options.override_victory,
             digest: hash.finalize().into(),
         })
     }
 
-    /// Identity of the API, exact source, subscriptions, timer and roster option.
+    /// Identity of the API, exact source, subscriptions, timer and manifest options.
     // nocite: SHA-256
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
+    }
+
+    /// Whether this program overrides default victory/elimination checks.
+    pub fn override_victory(&self) -> bool {
+        self.override_victory
     }
 
     fn timer_due(&self, tick: i32) -> bool {
@@ -112,31 +177,40 @@ impl Program {
     }
 }
 
-/// Only these values enter saves or hashes. The timer phase and whether
+/// Only these values enter v1 saves or hashes. The timer phase and whether
 /// start has run follow from the world's completed tick count.
 #[derive(Serialize, Deserialize)]
 struct State {
     digest: [u8; 32], // nocite: SHA-256
-    memory: Memory,
+    memory: GameplayMemory,
     /// The batch's game.tick and the reason it stopped. A start fault
     /// belongs to tick zero even though the client sees it after step 1.
     fault: Option<(i32, Fault)>,
 }
 
+/// Optional trailing gameplay script state serialized only when at least one
+/// script has touched extended state (e.g. PRNG), keeping v1 hashes unchanged.
+// nocite: design: two 32-bit PRNG state lanes per script
+#[derive(Serialize, Deserialize)]
+struct ScriptsExt {
+    prng: Vec<Option<[u32; 2]>>,
+}
+
 impl State {
-    /// Only a successful invocation can commit memory. We cannot infer
-    /// which unit events occurred, but we know when a batch was possible.
-    fn valid_at(&self, p: &Program, ticks: i32) -> bool {
-        if self.digest != p.digest || !valid_memory(&self.memory) || ticks < 0 {
+    /// Only a successful invocation can commit memory or PRNG state. We cannot
+    /// infer which sim events occurred, but we know when a batch was possible.
+    // nocite: design: two 32-bit PRNG state lanes
+    fn valid_at(&self, p: &Program, ticks: i32, prng: Option<[u32; 2]>) -> bool {
+        if self.digest != p.digest || !memory::valid_memory(&self.memory) || ticks < 0 {
             return false;
         }
         if ticks == 0 {
             // Start runs inside the first step, never before it.
-            return self.memory.is_empty() && self.fault.is_none();
+            return self.memory.is_empty() && self.fault.is_none() && prng.is_none();
         }
         let listens = !p.interests.is_empty();
         let committed_through = match self.fault {
-            Some((0, _)) => return p.start && self.memory.is_empty(),
+            Some((0, _)) => return p.start && self.memory.is_empty() && prng.is_none(),
             Some((tick, _)) => {
                 if !(1..=ticks).contains(&tick) || (!listens && !p.timer_due(tick)) {
                     return false;
@@ -145,17 +219,34 @@ impl State {
             }
             None => ticks,
         };
-        self.memory.is_empty()
-            || p.start
+        let could_commit = p.start
             || (listens && committed_through > 0)
-            || p.every.is_some_and(|n| n <= committed_through as u32)
+            || p.every.is_some_and(|n| n <= committed_through as u32);
+        (self.memory.is_empty() && prng.is_none()) || could_commit
     }
+}
+
+// nocite: design: SHA-256 digest (32 bytes) to two 32-bit PRNG lanes
+fn derive_prng_seed(match_seed: u32, script_index: usize, digest: &[u8; 32]) -> [u32; 2] {
+    let mut h = Sha256::new();
+    h.update(b"glasnost-gameplay-prng\0");
+    h.update(match_seed.to_le_bytes());
+    h.update((script_index as u32).to_le_bytes());
+    h.update(digest);
+    let out = h.finalize();
+    // nocite: design: first 8 bytes of SHA-256 split into two u32 PRNG lanes
+    let s0 = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+    // nocite: design: bytes 4..8 of SHA-256 for second u32 PRNG lane
+    let s1 = u32::from_le_bytes([out[4], out[5], out[6], out[7]]);
+    [s0, s1]
 }
 
 /// The executable and transient parts are always reconstructed locally.
 pub(crate) struct Scripts {
     programs: Vec<Program>,
     states: Vec<State>,
+    // nocite: design: two 32-bit PRNG state lanes per script
+    prng: Vec<Option<[u32; 2]>>,
     buffer: Option<Box<Events>>,
     // Local diagnostics only. A reload starts counting successful batches afresh.
     activations: [u64; MAX_SCRIPTS],
@@ -177,10 +268,11 @@ impl Scripts {
                 .iter()
                 .map(|p| State {
                     digest: p.digest,
-                    memory: Memory::new(),
+                    memory: GameplayMemory::new(),
                     fault: None,
                 })
                 .collect(),
+            prng: vec![None; programs.len()],
             buffer: None,
             activations: [0; MAX_SCRIPTS],
             notices: Vec::new(),
@@ -191,6 +283,16 @@ impl Scripts {
     /// The locally approved programs, never read from a save.
     pub(crate) fn programs(&self) -> &[Program] {
         &self.programs
+    }
+
+    /// Whether any installed program overrides default victory/elimination checks.
+    pub fn override_victory(&self) -> bool {
+        self.programs.iter().any(Program::override_victory)
+    }
+
+    /// Whether any script has touched extended state requiring `SCRIPTED_EXT_FORMAT`.
+    pub fn has_ext_state(&self) -> bool {
+        self.prng.iter().any(Option::is_some)
     }
 
     /// The fixed-size digests in manifest order bind all program inputs.
@@ -204,23 +306,53 @@ impl Scripts {
     }
 
     pub fn encode(&self, out: Vec<u8>) -> Vec<u8> {
-        postcard::to_extend(&self.states, out).expect("gameplay state serializes")
+        let out = postcard::to_extend(&self.states, out).expect("gameplay state serializes");
+        if self.has_ext_state() {
+            let ext = ScriptsExt {
+                prng: self.prng.clone(),
+            };
+            postcard::to_extend(&ext, out).expect("gameplay ext state serializes")
+        } else {
+            out
+        }
     }
 
-    pub fn restore(programs: &[Program], bytes: &[u8], ticks: i32) -> Result<Self, SaveError> {
+    pub fn restore(
+        programs: &[Program],
+        bytes: &[u8],
+        ticks: i32,
+        has_ext: bool,
+    ) -> Result<Self, SaveError> {
         let mut scripts = Self::new(programs)?;
         let invalid = || SaveError::Format("missing, changed or invalid gameplay scripts".into());
-        // nocite: design: 64 pairs of 128-byte strings plus tags, lengths and digest
-        if bytes.len() > programs.len() * 18 * 1024 {
+        let max_bytes = programs
+            .len()
+            .saturating_mul(RESTORE_BYTES_PER_SCRIPT)
+            .saturating_add(RESTORE_OVERHEAD_BYTES);
+        if bytes.len() > max_bytes {
             return Err(invalid());
         }
-        scripts.states = postcard::from_bytes(bytes).map_err(|_| invalid())?;
+        let (states, tail): (Vec<State>, _) =
+            postcard::take_from_bytes(bytes).map_err(|_| invalid())?;
+        scripts.states = states;
+        if has_ext {
+            let (ext, rest): (ScriptsExt, _) =
+                postcard::take_from_bytes(tail).map_err(|_| invalid())?;
+            if !rest.is_empty() || ext.prng.len() != programs.len() {
+                return Err(invalid());
+            }
+            scripts.prng = ext.prng;
+        } else if !tail.is_empty() {
+            return Err(invalid());
+        }
         if scripts.states.len() != programs.len()
+            || scripts.has_ext_state() != has_ext
             || scripts
                 .states
                 .iter()
                 .zip(programs)
-                .any(|(s, p)| !s.valid_at(p, ticks))
+                .zip(&scripts.prng)
+                .any(|((s, p), &prng)| !s.valid_at(p, ticks, prng))
             || scripts.encode(Vec::new()) != bytes
         {
             return Err(invalid());
@@ -243,10 +375,10 @@ impl Scripts {
         &self.activations[..self.len()]
     }
 
-    pub fn before_tick(&mut self, w: &mut World) {
+    pub fn before_tick(&mut self, w: &mut World, seed: u32) {
         self.notices.clear();
         if ticks_run(w) == 0 {
-            self.dispatch(w, None, true);
+            self.dispatch(w, None, true, seed);
         }
         let mut interests = Interests::default();
         for (program, state) in self.programs.iter().zip(&self.states) {
@@ -261,18 +393,20 @@ impl Scripts {
         }
     }
 
-    pub fn after_tick(&mut self, w: &mut World) {
+    pub fn after_tick(&mut self, w: &mut World, seed: u32) {
         let events = w.gameplay_events.take();
-        self.dispatch(w, events.as_deref(), false);
+        self.dispatch(w, events.as_deref(), false, seed);
         self.buffer = events;
     }
 
-    fn dispatch(&mut self, w: &mut World, facts: Option<&Events>, start: bool) {
+    fn dispatch(&mut self, w: &mut World, facts: Option<&Events>, start: bool, seed: u32) {
         let tick = ticks_run(w);
-        for (index, (program, state)) in self.programs.iter().zip(&mut self.states).enumerate() {
-            if state.fault.is_some() {
+        let mut mutated = false;
+        for index in 0..self.programs.len() {
+            if self.states[index].fault.is_some() {
                 continue;
             }
+            let program = &self.programs[index];
             let timed = program.timer_due(tick);
             let count = facts.map_or(0, |f| f.count(program.interests));
             if !(start && program.start || timed || count > 0) {
@@ -285,14 +419,26 @@ impl Scripts {
                 facts,
                 count,
             };
-            match vm::run(w, program, batch, &state.memory) {
+            let prng_seed = derive_prng_seed(seed, index, &program.digest);
+            let prior_prng = self.prng[index];
+            match vm::run(
+                w,
+                program,
+                batch,
+                &self.states[index].memory,
+                prng_seed,
+                prior_prng,
+            ) {
                 Ok(out) => {
-                    // The whole batch was validated against this snapshot.
-                    // None of these operations can remove a unit.
-                    for (id, change) in out.changes {
-                        change.apply(w, id);
+                    if !out.actions.is_empty() {
+                        mutated = true;
+                        let mut ctx = ApplyCtx::default();
+                        for action in out.actions {
+                            action.apply(w, &mut ctx);
+                        }
                     }
-                    state.memory = out.memory;
+                    self.states[index].memory = out.memory;
+                    self.prng[index] = out.prng;
                     self.activations[index] += 1;
                     if let Some(text) = out.notice {
                         self.notices.push(text);
@@ -302,8 +448,14 @@ impl Scripts {
                         self.logs.push((index + 1, line));
                     }
                 }
-                Err(fault) => state.fault = Some((tick, fault)),
+                Err(fault) => self.states[index].fault = Some((tick, fault)),
             }
+        }
+        if mutated {
+            // Keep derived reach/region tables up to date after scripted
+            // spawns, removals, or terrain/overlay edits so AI and targeting
+            // never read stale regions or desync against save/load.
+            glasnost_sim::regions::ensure(w);
         }
     }
 }

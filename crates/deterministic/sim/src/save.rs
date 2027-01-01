@@ -25,15 +25,23 @@ pub const FORMAT_VERSION: u32 = 228;
 
 // nocite: design: the high bit announces a required upgrade section.
 // An older reader must refuse the save, never ignore the trailing data.
-const UPGRADE_VERSION: u32 = FORMAT_VERSION | (1 << 31);
+const UPGRADE_BIT: u32 = 1 << 31;
+// nocite: design: bit 30 announces a required gameplay extension section.
+// Composes with UPGRADE_BIT while keeping ordinary worlds byte-identical.
+const GAMEPLAY_EXT_BIT: u32 = 1 << 30;
+// nocite: design: combined mask of recognized world save extension bits
+const EXT_MASK: u32 = UPGRADE_BIT | GAMEPLAY_EXT_BIT;
 
 /// The version on a snapshot of this world.
 pub fn format_version(w: &World) -> u32 {
+    let mut v = FORMAT_VERSION;
     if w.upgrades.is_some() {
-        UPGRADE_VERSION
-    } else {
-        FORMAT_VERSION
+        v |= UPGRADE_BIT;
     }
+    if w.gameplay_ext.as_ref().is_some_and(|g| !g.is_empty()) {
+        v |= GAMEPLAY_EXT_BIT;
+    }
+    v
 }
 
 /// Postcard state shared by normal saves, the fast network snapshot and
@@ -43,6 +51,8 @@ pub struct State<'a> {
     world: &'a World,
     #[serde(skip_serializing_if = "Option::is_none")]
     upgrades: Option<&'a crate::upgrades::Progress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gameplay_ext: Option<&'a crate::gameplay::GameplayExt>,
 }
 
 /// Borrow the entire simulation state without cloning the world.
@@ -50,6 +60,7 @@ pub fn state(w: &World) -> State<'_> {
     State {
         world: w,
         upgrades: w.upgrades.as_deref(),
+        gameplay_ext: w.gameplay_ext.as_deref().filter(|g| !g.is_empty()),
     }
 }
 
@@ -199,7 +210,7 @@ pub fn load(
 ) -> Result<World, SaveError> {
     let (s, tail): (Save, _) =
         postcard::take_from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
-    if !matches!(s.version, FORMAT_VERSION | UPGRADE_VERSION) {
+    if (s.version & !EXT_MASK) != FORMAT_VERSION {
         return Err(SaveError::Format(format!("format version {}", s.version)));
     }
     if s.rules_hash != rules.hash {
@@ -209,10 +220,21 @@ pub fn load(
         });
     }
     let mut w = s.world;
-    let tail = if s.version == UPGRADE_VERSION {
+    let tail = if s.version & UPGRADE_BIT != 0 {
         let (progress, rest) =
             postcard::take_from_bytes(tail).map_err(|e| SaveError::Format(e.to_string()))?;
         w.upgrades = progress;
+        rest
+    } else {
+        tail
+    };
+    let tail = if s.version & GAMEPLAY_EXT_BIT != 0 {
+        let (ext, rest): (Option<Box<crate::gameplay::GameplayExt>>, _) =
+            postcard::take_from_bytes(tail).map_err(|e| SaveError::Format(e.to_string()))?;
+        let Some(ext) = ext.filter(|g| !g.is_empty()) else {
+            return Err(SaveError::Format("empty gameplay extension".into()));
+        };
+        w.gameplay_ext = Some(ext);
         rest
     } else {
         tail
@@ -224,6 +246,7 @@ pub fn load(
     holds_together(&w, &rules).map_err(SaveError::Format)?;
     w.rules = Some(rules);
     crate::upgrades::validate(&w).map_err(SaveError::Format)?;
+    crate::gameplay::validate_ext(&w).map_err(SaveError::Format)?;
     w.catalogue = Some(catalogue);
     crate::regions::rebuild(&mut w);
     Ok(w)

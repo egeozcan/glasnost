@@ -3107,3 +3107,53 @@ fn richer_map_layouts_validate_objects_tags_caps_and_elevated_starts() {
         assert!(check(&bad).is_err(), "level {bad_level} should fail");
     }
 }
+
+#[test]
+fn gameplay_v2_manifest_options_and_events_parse_and_validate() {
+    let manifest = json!({
+        "schema": 1,
+        "name": "KingOfTheHill",
+        "scripts": [{
+            "file": "koth.lua",
+            "events": [
+                "start",
+                "building_constructed",
+                "building_sold",
+                "building_captured",
+                "building_damaged",
+                "building_destroyed",
+                "production_queued",
+                "production_completed",
+                "production_cancelled",
+                "weapon_fired",
+                "superweapon_launched",
+                "house_defeated",
+                "victory"
+            ],
+            "every": 15,
+            "units": true,
+            "buildings": true,
+            "houses": true,
+            "override_victory": true
+        }]
+    });
+    let pkg = ModPackage::parse(&zip(&[
+        ("mod.json", manifest.to_string().as_bytes()),
+        ("koth.lua", b"memory.ready = true"),
+    ]))
+    .unwrap();
+    assert_eq!(pkg.scripts.len(), 1);
+    assert!(pkg.scripts[0].override_victory());
+
+    // Invalid types or unknown event names are rejected clearly.
+    for bad_scripts in [
+        json!([{"file":"k.lua","every":1,"buildings":1}]),
+        json!([{"file":"k.lua","every":1,"houses":"yes"}]),
+        json!([{"file":"k.lua","every":1,"override_victory":0}]),
+        json!([{"file":"k.lua","events":["not_an_event"]}]),
+        json!([{"file":"k.lua","events":["victory","victory"]}]),
+    ] {
+        let m = json!({"schema":1,"name":"Bad","scripts":bad_scripts});
+        error(&[("mod.json", m.to_string().as_bytes()), ("k.lua", SIMPLE)]);
+    }
+}

@@ -777,6 +777,7 @@ fn remove_with(w: &mut World, id: ObjectId, recalc: bool) {
     let Some(o) = w.obj(id).map(Removed::of) else {
         return;
     };
+    w.prune_gameplay_tags(id);
     if !o.on_map && o.kind == Kind::Infantry && crate::superweapons::warp::departed(w, id) {
         // spec: S-0208 Open questions (a warp member of claim 19 removed before it appears: our engine releases the standing position it reserved while its warp was pending, a provisional rule) and claim 19 (Appearance of a teleporting infantry warp member: the entries it holds off the map are the ones its appearance would free, #363)
         crate::teleport::warp_appear_free(w, id);

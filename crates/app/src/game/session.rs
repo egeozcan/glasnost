@@ -7150,6 +7150,7 @@ fn placeholder(w: &glasnost_sim::world::World) -> glasnost_sim::world::World {
         trace: Default::default(),
         gameplay_events: None,
         upgrades: None,
+        gameplay_ext: None,
         houses: Default::default(),
         objects: Default::default(),
         update: Default::default(),

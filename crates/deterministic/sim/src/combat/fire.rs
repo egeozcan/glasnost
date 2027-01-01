@@ -354,6 +354,20 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
     {
         crate::parasite::fired(w, firer, carrier, target);
     }
+    if w.gameplay_events.is_some() {
+        crate::gameplay::weapon_fired(
+            w,
+            firer,
+            crate::econ::TypeRef {
+                kind,
+                index: type_index,
+            },
+            owner,
+            pos,
+            weapon,
+            shot_target,
+        );
+    }
     true
 }
 
