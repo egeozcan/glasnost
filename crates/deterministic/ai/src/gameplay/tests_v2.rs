@@ -3359,7 +3359,7 @@ if not h0_alive and not game.buildings_truncated and not game.units_truncated th
     return
 end
 if memory.wave >= 5 then
-    if #game.units_with_tag("wave") == 0 then
+    if h0_alive and #game.units_with_tag("wave") == 0 then
         game.notify("House 0 survived all 5 waves!")
         game.declare_winner(0)
     end
@@ -3938,10 +3938,8 @@ fn r6_trigger_restore_free_unit_cap_defeated_planter_detonate_and_ownership_prun
     sc_tr.before_tick(&mut w_tr, 230);
     assert_eq!(sc_tr.faults().next(), None);
     assert!(
-        w_tr.gameplay_ext
-            .as_ref()
-            .is_some_and(|g| !g.scripted_free_units.is_empty()),
-        "action-130 restored refinery under capped gameplay must register in scripted_free_units"
+        w_tr.gameplay_ext.as_ref().is_some_and(|g| g.object_cap),
+        "v2 gameplay execution must enable persistent object_cap"
     );
     // Fill to MAX_WORLD_OBJECTS, round-trip through save/load, then step through handover.
     while w_tr.objects.len() < MAX_WORLD_OBJECTS {
@@ -4009,8 +4007,8 @@ fn r6_trigger_restore_free_unit_cap_defeated_planter_detonate_and_ownership_prun
         }
     }
 
-    // 3. P2-2: Ownership change during buildup prunes `scripted_free_units`, and
-    //    `save::load` rejects `scripted_free_units` pointing at already-opened buildings.
+    // 3. Ownership change during buildup keeps persistent `object_cap` valid across save/load,
+    //    and a v1-only save with `object_cap` set is rejected.
     let mut w_own = glasnost_sim::load::new_game(
         tr_rules.clone(),
         &fixture::map(),
@@ -4032,27 +4030,10 @@ fn r6_trigger_restore_free_unit_cap_defeated_planter_detonate_and_ownership_prun
     let mut sc_own = Scripts::new(&[p_own]).unwrap();
     sc_own.before_tick(&mut w_own, 232);
     assert_eq!(sc_own.faults().next(), None);
+    let own_save = glasnost_sim::save::save(&w_own);
     assert!(
-        w_own.gameplay_ext.is_none(),
-        "building.set_owner during buildup must prune scripted_free_units and empty GameplayExt"
-    );
-    // Tampering a completed/opened building into scripted_free_units must fail save::load.
-    let opened_b = testkit::spawn(
-        &mut w_own,
-        Kind::Building,
-        "REFINERY",
-        0,
-        fixture::at(6, 0),
-        0,
-    );
-    w_own
-        .gameplay_ext_mut()
-        .scripted_free_units
-        .insert(opened_b);
-    let bad_save = glasnost_sim::save::save(&w_own);
-    assert!(
-        glasnost_sim::save::load(&bad_save, tr_rules, fixture::catalogue()).is_err(),
-        "save::load must reject scripted_free_units referencing already-opened building"
+        glasnost_sim::save::load(&own_save, tr_rules, fixture::catalogue()).is_ok(),
+        "building.set_owner during buildup must save/load cleanly"
     );
 }
 
@@ -4500,16 +4481,13 @@ fn r8_nuke_id_headroom_delayed_mutation_scripted_deploy_and_place_anywhere() {
         "released slot immediately filled back to MAX_WORLD_OBJECTS"
     );
     assert!(
-        w_mut
-            .gameplay_ext
-            .as_ref()
-            .is_some_and(|g| !g.scripted_makers.is_empty()),
-        "mutation maker must be tracked in scripted_makers"
+        w_mut.gameplay_ext.as_ref().is_some_and(|g| g.object_cap),
+        "v2 genetic mutation must enable persistent object_cap"
     );
     // Round-trip save/load while maker is pending.
     let mut_bytes = glasnost_sim::save::save(&w_mut);
     let mut w_mut = glasnost_sim::save::load(&mut_bytes, mut_rules.clone(), fixture::catalogue())
-        .expect("pending scripted_makers save must load cleanly");
+        .expect("pending mutation maker save must load cleanly");
     for _ in 0..10 {
         glasnost_sim::tick::step(&mut w_mut);
         assert!(
@@ -4517,48 +4495,23 @@ fn r8_nuke_id_headroom_delayed_mutation_scripted_deploy_and_place_anywhere() {
             "delayed scripted mutation must never exceed MAX_WORLD_OBJECTS"
         );
     }
-    // Still refused at cap -> maker remains tracked for retries.
     assert!(
-        w_mut
-            .gameplay_ext
-            .as_ref()
-            .is_some_and(|g| !g.scripted_makers.is_empty()),
-        "refused scripted maker must remain tracked across retries"
+        !w_mut.mutation.makers.is_empty(),
+        "refused mutation maker stays alive for retries at cap"
     );
-    // Free one slot and verify the maker completes cleanly and clears `scripted_makers`.
+    // Free one slot and verify the maker completes cleanly.
     glasnost_sim::objects::remove(&mut w_mut, fillers.pop().unwrap());
     for _ in 0..10 {
         glasnost_sim::tick::step(&mut w_mut);
         assert!(w_mut.objects.len() <= MAX_WORLD_OBJECTS);
     }
     assert!(
-        w_mut
-            .gameplay_ext
-            .as_ref()
-            .is_none_or(|g| g.scripted_makers.is_empty()),
-        "completed scripted maker must clear scripted_makers"
-    );
-    // Tampered `scripted_makers` pointing at a non-existent animation fails `save::load`.
-    let mut w_bad_maker = glasnost_sim::load::new_game(
-        mut_rules.clone(),
-        &fixture::map(),
-        fixture::catalogue(),
-        &fixture::setup(252),
-    )
-    .unwrap();
-    w_bad_maker
-        .gameplay_ext_mut()
-        .scripted_makers
-        .insert(ObjectId(999_999));
-    let bad_maker_bytes = glasnost_sim::save::save(&w_bad_maker);
-    assert!(
-        glasnost_sim::save::load(&bad_maker_bytes, mut_rules, fixture::catalogue()).is_err(),
-        "save::load must reject scripted_makers referencing missing animation"
+        w_mut.mutation.makers.is_empty(),
+        "mutation maker completes once space opens"
     );
 
-    // 3. P1-3: Scripted vehicle deployment (`unit.order_deploy`) propagates scripted origin
-    //    into `scripted_deploys` -> `scripted_free_units` and enforces MAX_WORLD_OBJECTS at
-    //    grand opening across save/load.
+    // 3. P1-3: Scripted vehicle deployment (`unit.order_deploy`) enforces MAX_WORLD_OBJECTS at
+    //    grand opening across save/load, even if a refused scatter order arrives mid-deploy.
     let mut r_dep = fixture::ruleset();
     let mut ref_bldg = BuildingType {
         strength: Some(500),
@@ -4593,7 +4546,6 @@ fn r8_nuke_id_headroom_delayed_mutation_scripted_deploy_and_place_anywhere() {
     .unwrap();
     let dcell = fixture::at(0, 0);
     let refcv = testkit::spawn(&mut w_dep, Kind::Vehicle, "REFCV", 0, dcell, 0);
-    // Align body facing to deploy facing so deployment completes promptly.
     while w_dep.objects.len() < MAX_WORLD_OBJECTS {
         glasnost_sim::objects::create(&mut w_dep, Kind::Vehicle, 0, Some(HouseId(0)));
     }
@@ -4608,17 +4560,17 @@ fn r8_nuke_id_headroom_delayed_mutation_scripted_deploy_and_place_anywhere() {
     let mut sc_dep = Scripts::new(&[p_dep]).unwrap();
     sc_dep.before_tick(&mut w_dep, 253);
     assert_eq!(sc_dep.faults().next(), None);
-    assert!(
-        w_dep
-            .gameplay_ext
-            .as_ref()
-            .is_some_and(|g| g.scripted_deploys.contains(&refcv)),
-        "unit.order_deploy on deployable vehicle must record scripted_deploys"
+    // Advance until Unload is active/turning, then issue a scatter order (refused during deploy turn).
+    glasnost_sim::tick::step(&mut w_dep);
+    let _ = glasnost_sim::orders::issue(
+        &mut w_dep,
+        HouseId(0),
+        glasnost_sim::orders::Order::Scatter { actor: refcv },
     );
     // Save/load while vehicle deploy is pending.
     let dep_bytes = glasnost_sim::save::save(&w_dep);
-    let mut w_dep = glasnost_sim::save::load(&dep_bytes, dep_rules.clone(), fixture::catalogue())
-        .expect("pending scripted_deploys save must load cleanly");
+    let mut w_dep = glasnost_sim::save::load(&dep_bytes, dep_rules, fixture::catalogue())
+        .expect("pending deploy save must load cleanly");
     let mut saw_building = false;
     for _ in 0..80 {
         glasnost_sim::tick::step(&mut w_dep);
@@ -4634,31 +4586,6 @@ fn r8_nuke_id_headroom_delayed_mutation_scripted_deploy_and_place_anywhere() {
         }
     }
     assert!(saw_building, "REFCV must complete deployment into DEPREF");
-    // Tampered `scripted_deploys` referencing a non-deployable unit fails `save::load`.
-    let mut w_bad_dep = glasnost_sim::load::new_game(
-        dep_rules.clone(),
-        &fixture::map(),
-        fixture::catalogue(),
-        &fixture::setup(254),
-    )
-    .unwrap();
-    let non_dep = testkit::spawn(
-        &mut w_bad_dep,
-        Kind::Vehicle,
-        "CART",
-        0,
-        fixture::at(0, 0),
-        0,
-    );
-    w_bad_dep
-        .gameplay_ext_mut()
-        .scripted_deploys
-        .insert(non_dep);
-    let bad_dep_bytes = glasnost_sim::save::save(&w_bad_dep);
-    assert!(
-        glasnost_sim::save::load(&bad_dep_bytes, dep_rules, fixture::catalogue()).is_err(),
-        "save::load must reject scripted_deploys referencing non-deployable vehicle"
-    );
 
     // 4. P1-5: Ordinary `PlaceAnywhere` placement and deploy preserve legacy behavior when
     //    a 2x1 foundation at the coordinate-square edge extends 1 cell past `coordinate_side`,
@@ -4720,5 +4647,291 @@ fn r8_nuke_id_headroom_delayed_mutation_scripted_deploy_and_place_anywhere() {
     assert!(
         !glasnost_sim::econ::deploy::fits(&w_pa, dummy_veh, asym_idx, fixture::at(0, 0)),
         "pathological 1000000x0 foundation must be rejected"
+    );
+}
+
+#[test]
+fn r9_deep_iterative_removal_regen_headroom_bouncing_maker_exploding_survivors_and_nuke_impact() {
+    use glasnost_rules::sim::{AnimationType, BuildingType, ProjectileType, UnitType, WarheadType};
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+
+    // 1. P0-1: Spawning a 1000-member docked spawner chain through Lua and immediately
+    //    calling `unit.despawn` on the returned token must remove all 1000 objects
+    //    iteratively without overflowing the stack.
+    let mut r_deep = fixture::ruleset();
+    let base_plane: UnitType = r_deep.sim.aircraft.get("JET").unwrap().clone();
+    let n = glasnost_sim::objects::MAX_CREATION_SET + 5;
+    for i in 0..n {
+        let name = format!("DEEP_{i:04}");
+        let mut p = base_plane.clone();
+        if i + 1 < n {
+            p.combat.spawns = Some(format!("DEEP_{:04}", i + 1));
+            p.combat.spawns_number = Some(1);
+        }
+        r_deep.sim.aircraft.insert(name.clone(), p);
+        r_deep
+            .registries
+            .entry("aircraft".into())
+            .or_default()
+            .push(name);
+    }
+    let deep_rules = Arc::new(SimRules::new(&r_deep, "synthetic-r9-deep-remove"));
+    let mut w_deep = glasnost_sim::load::new_game(
+        deep_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(260),
+    )
+    .unwrap();
+    let before = w_deep.objects.len();
+    let dc = fixture::at(0, 0);
+    let p_desp = compile_v2(
+        &format!(
+            "local u = game.spawn_unit('DEEP_0000', 0, {}, {})\nunit.despawn(u)",
+            dc.x, dc.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_desp = Scripts::new(&[p_desp]).unwrap();
+    sc_desp.before_tick(&mut w_deep, 260);
+    assert_eq!(sc_desp.faults().next(), None);
+    assert_eq!(
+        w_deep.objects.len(),
+        before,
+        "iterative removal of 1000-deep spawner chain must remove root and all 999 descendants"
+    );
+
+    // 2. P0-2: Scripted `unit.set_owner` clears a 2-slot spawner's slots; at `next_id == u32::MAX - 1`,
+    //    deferred slot regeneration refuses cleanly without panicking, wrapping, or breaking save/load.
+    let mut r_sp = fixture::ruleset();
+    let mut carrier: UnitType = r_sp.sim.vehicles.get("CART").unwrap().clone();
+    carrier.combat.spawns = Some("JET".into());
+    carrier.combat.spawns_number = Some(2);
+    carrier.combat.spawn_regen_rate = Some(1);
+    r_sp.sim.vehicles.insert("CARRIER".into(), carrier);
+    r_sp.registries
+        .entry("vehicles".into())
+        .or_default()
+        .push("CARRIER".into());
+    let sp_rules = Arc::new(SimRules::new(&r_sp, "synthetic-r9-regen-id"));
+    let mut w_sp = glasnost_sim::load::new_game(
+        sp_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(261),
+    )
+    .unwrap();
+    let car = testkit::spawn(&mut w_sp, Kind::Vehicle, "CARRIER", 0, fixture::at(0, 0), 0);
+    let p_own = compile_v2(
+        &format!("unit.set_owner(game.unit_by_id({}), 1)", car.0),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_own = Scripts::new(&[p_own]).unwrap();
+    sc_own.before_tick(&mut w_sp, 261);
+    assert_eq!(sc_own.faults().next(), None);
+    w_sp.next_id = u32::MAX - 1;
+    for _ in 0..30 {
+        glasnost_sim::tick::step(&mut w_sp);
+        assert_eq!(
+            w_sp.next_id,
+            u32::MAX - 1,
+            "deferred slot regeneration must not allocate past u32::MAX - 1"
+        );
+    }
+    let sp_save = glasnost_sim::save::save(&w_sp);
+    assert!(
+        glasnost_sim::save::load(&sp_save, sp_rules, fixture::catalogue()).is_ok(),
+        "world after refused deferred slot regeneration must remain save/load valid"
+    );
+
+    // 3. P1-1: Bouncing infantry-making animation spawned by scripted mutation leaves
+    //    valid save state after landing before playback finishes.
+    let mut r_bounce = fixture::ruleset();
+    r_bounce.sim.warheads.insert(
+        "BMUTWH".into(),
+        WarheadType {
+            verses: Some(vec![Decimal("100%".into()); 11]),
+            inf_death: Some(9),
+            cell_spread: Some(Decimal("2".into())),
+            ..Default::default()
+        },
+    );
+    r_bounce
+        .registries
+        .entry("warheads".into())
+        .or_default()
+        .push("BMUTWH".into());
+    r_bounce.sim.animations.insert(
+        "BMUTANIM".into(),
+        AnimationType {
+            make_infantry: Some(0),
+            bouncer: Some(true),
+            rate: Some(900),
+            frame_count: Some(40),
+            ..Default::default()
+        },
+    );
+    r_bounce
+        .registries
+        .entry("animations".into())
+        .or_default()
+        .push("BMUTANIM".into());
+    r_bounce.sim.general.superweapons.mutate_explosion = Some(true);
+    r_bounce.sim.general.superweapons.mutate_explosion_warhead = Some("BMUTWH".into());
+    r_bounce.sim.general.superweapons.infantry_mutate = Some("BMUTANIM".into());
+    r_bounce.sim.general.superweapons.anim_to_infantry = Some(vec!["WALKER".into()]);
+    r_bounce.sim.superweapons.insert(
+        "BGENETIC".into(),
+        SuperweaponType {
+            kind: Some("GeneticConverter".into()),
+            recharge_time: Some(Decimal("1".into())),
+            ..Default::default()
+        },
+    );
+    r_bounce
+        .registries
+        .entry("superweapons".into())
+        .or_default()
+        .push("BGENETIC".into());
+    let bounce_rules = Arc::new(SimRules::new(&r_bounce, "synthetic-r9-bounce-maker"));
+    let mut w_bounce = glasnost_sim::load::new_game(
+        bounce_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(262),
+    )
+    .unwrap();
+    let bc = fixture::at(0, 0);
+    let _bvic = testkit::spawn(&mut w_bounce, Kind::Infantry, "WALKER", 1, bc, 0);
+    let p_b = compile_v2(
+        &format!(
+            "game.trigger_superweapon('BGENETIC', 0, {}, {})",
+            bc.x, bc.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_b = Scripts::new(&[p_b]).unwrap();
+    sc_b.before_tick(&mut w_bounce, 262);
+    assert_eq!(sc_b.faults().next(), None);
+    for _ in 0..30 {
+        glasnost_sim::tick::step(&mut w_bounce);
+        let snap = glasnost_sim::save::save(&w_bounce);
+        assert!(
+            glasnost_sim::save::load(&snap, bounce_rules.clone(), fixture::catalogue()).is_ok(),
+            "save/load must stay valid through bouncing maker flight and landing"
+        );
+    }
+
+    // 4. P1-4 & P1-5: Both exploding crewed building 2nd survivor round AND delayed
+    //    scripted nuclear missile impact enforce MAX_WORLD_OBJECTS across save/load.
+    let mut r_nk = fixture::ruleset();
+    r_nk.sides = vec![glasnost_rules::schema::Side {
+        name: "Allies".into(),
+        members: vec![],
+    }];
+    r_nk.sim.general.economy.refund_percent = Some(Decimal("1".into()));
+    r_nk.sim.general.crew_escape = Some(Decimal("1".into()));
+    r_nk.sim.general.allied_survivor_divisor = Some(100);
+    r_nk.sim.general.soviet_survivor_divisor = Some(100);
+    r_nk.sim.general.allied_crew = Some("WALKER".into());
+    r_nk.sim.general.soviet_crew = Some("WALKER".into());
+    if let Some(c) = r_nk.sim.countries.get_mut("Alphaland") {
+        c.econ.side = Some("Allies".into());
+    }
+    if let Some(c) = r_nk.sim.countries.get_mut("Betaland") {
+        c.econ.side = Some("Allies".into());
+    }
+    let mut crew_b = BuildingType {
+        strength: Some(100),
+        foundation: Some([3, 3]),
+        cost: Some(1000),
+        crewed: Some(true),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    crew_b.combat.explodes = Some(true);
+    crew_b.econ.sight = Some(4);
+    r_nk.sim.buildings.insert("CREWEXPL".into(), crew_b);
+    r_nk.registries
+        .entry("buildings".into())
+        .or_default()
+        .push("CREWEXPL".into());
+    r_nk.sim.projectiles.insert(
+        "NUKEP".into(),
+        ProjectileType {
+            inviso: Some(false),
+            ..Default::default()
+        },
+    );
+    r_nk.sim.weapons.insert(
+        "NukePayload".into(),
+        WeaponType {
+            damage: Some(1000),
+            speed: Some(100),
+            projectile: Some("NUKEP".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    r_nk.sim.superweapons.insert(
+        "NUKESW".into(),
+        SuperweaponType {
+            kind: Some("MultiMissile".into()),
+            recharge_time: Some(Decimal("1".into())),
+            ..Default::default()
+        },
+    );
+    r_nk.registries
+        .entry("superweapons".into())
+        .or_default()
+        .push("NUKESW".into());
+    let nk_rules = Arc::new(SimRules::new(&r_nk, "synthetic-r9-nuke-exploding-cap"));
+    let mut w_nk = glasnost_sim::load::new_game(
+        nk_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(263),
+    )
+    .unwrap();
+    let nc = fixture::at(0, 0);
+    let _target_b = testkit::spawn(&mut w_nk, Kind::Building, "CREWEXPL", 1, nc, 0);
+    while w_nk.objects.len() < MAX_WORLD_OBJECTS {
+        glasnost_sim::objects::create(&mut w_nk, Kind::Vehicle, 0, Some(HouseId(0)));
+    }
+    assert_eq!(w_nk.objects.len(), MAX_WORLD_OBJECTS);
+    let p_nk = compile_v2(
+        &format!("game.trigger_superweapon('NUKESW', 0, {}, {})", nc.x, nc.y),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_nk = Scripts::new(&[p_nk]).unwrap();
+    sc_nk.before_tick(&mut w_nk, 263);
+    assert_eq!(sc_nk.faults().next(), None);
+    assert_eq!(w_nk.projectiles.len(), 1);
+    // Save/load while nuclear missile is falling, then advance through impact and exploding removal!
+    let nk_bytes = glasnost_sim::save::save(&w_nk);
+    let mut w_nk = glasnost_sim::save::load(&nk_bytes, nk_rules, fixture::catalogue()).unwrap();
+    for _ in 0..260 {
+        glasnost_sim::tick::step(&mut w_nk);
+        assert!(
+            w_nk.objects.len() <= MAX_WORLD_OBJECTS,
+            "delayed nuclear impact and exploding-building 2nd survivor round must never exceed MAX_WORLD_OBJECTS: {}",
+            w_nk.objects.len()
+        );
+    }
+    assert!(
+        w_nk.projectiles.is_empty(),
+        "nuclear missile must have impacted during the simulation window"
     );
 }

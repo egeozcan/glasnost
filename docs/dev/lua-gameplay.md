@@ -336,7 +336,7 @@ if not h0_alive and not game.buildings_truncated and not game.units_truncated th
     return
 end
 if memory.wave >= 5 then
-    if #game.units_with_tag("wave") == 0 then
+    if h0_alive and #game.units_with_tag("wave") == 0 then
         game.notify("House 0 survived all 5 waves!")
         game.declare_winner(0)
     end

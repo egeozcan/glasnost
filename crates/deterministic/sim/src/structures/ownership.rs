@@ -261,7 +261,6 @@ fn opening(w: &mut World, id: ObjectId) {
     c.opened = true;
     // spec: S-0309 claim 31 (its ready mark is set, S-0215 claim 11)
     ob.beh.ready_mark = true;
-    w.take_scripted_free_unit(id);
     // spec: S-0516 claim 23 (r20, Q-3060: an array whose owner changes during its build-up has its grand opening inside the change, for its new owner, after the change's guard request: it adds its disc if guard is the behaviour read and every other condition of in operation holds)
     crate::cloak::sensor::grand_opening(w, id);
     if window {

@@ -185,6 +185,15 @@ pub fn paradrop(w: &mut World, h: HouseId, cell: CellXY, american: bool) -> Vec<
         // spec: S-0522 claim 2 (lists of different lengths: no plane at all)
         return planes;
     };
+    let cost = paradrop_creation_cost(w, h, american);
+    let reserve = w.gameplay_object_cap.unwrap_or(0);
+    if !w.has_id_headroom(cost, reserve)
+        || (w.object_cap_active()
+            && w.objects.len().saturating_add(cost).saturating_add(reserve)
+                > crate::gameplay::MAX_WORLD_OBJECTS)
+    {
+        return planes;
+    }
     // spec: S-0522 claim 2 (one plane per entry, in list order)
     for (inf, n) in list {
         let id = send_plane(w, h, plane, target, Behaviour::ParadropApproach);
@@ -221,6 +230,15 @@ pub fn spy_plane(w: &mut World, h: HouseId, cell: CellXY) -> Vec<ObjectId> {
         // spec: S-0513 claim 43 (no spy plane type: no plane; the launch still counts)
         return planes;
     };
+    let cost = spy_plane_creation_cost(w);
+    let reserve = w.gameplay_object_cap.unwrap_or(0);
+    if !w.has_id_headroom(cost, reserve)
+        || (w.object_cap_active()
+            && w.objects.len().saturating_add(cost).saturating_add(reserve)
+                > crate::gameplay::MAX_WORLD_OBJECTS)
+    {
+        return planes;
+    }
     for _ in 0..spy_plane_count(w) {
         // spec: S-0513 claim 43 (each a visiting aircraft with the target cell as target, no destination, spy-plane approach, placed as in S-0522 claims 4 and 5 with the same draws, facing 0, no passengers)
         planes.push(send_plane(w, h, ti, cell, Behaviour::SpyPlaneApproach));

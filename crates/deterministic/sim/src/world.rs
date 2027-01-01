@@ -802,14 +802,20 @@ impl World {
             .is_some_and(|g| g.defeated_locked.contains(&h))
     }
 
-    /// Whether synchronous secondary object creation during a gameplay action
-    /// fits within `gameplay::MAX_WORLD_OBJECTS` and remaining `u32` object IDs
-    /// (including any reserved slots for an in-flight transform replacement).
-    /// Always `true` outside gameplay action application.
+    /// Whether object creation is currently subject to `MAX_WORLD_OBJECTS`
+    /// (during gameplay action application or for the remainder of a v2
+    /// gameplay-scripted match).
+    pub(crate) fn object_cap_active(&self) -> bool {
+        self.gameplay_object_cap.is_some()
+            || self.gameplay_ext.as_ref().is_some_and(|g| g.object_cap)
+    }
+
+    /// Whether creating an object of `(kind, type_index)` (plus its creation
+    /// set and any `FreeUnit`) fits within remaining non-wrapping `u32` object
+    /// IDs (always enforced) and `gameplay::MAX_WORLD_OBJECTS` (enforced
+    /// whenever `gameplay_object_cap` or `gameplay_ext.object_cap` is active).
     pub(crate) fn gameplay_can_create(&self, kind: Kind, type_index: u32) -> bool {
-        let Some(reserve) = self.gameplay_object_cap else {
-            return true;
-        };
+        let reserve = self.gameplay_object_cap.unwrap_or(0);
         let mut cost = crate::objects::creation_set_size(self, kind, type_index);
         if kind == Kind::Building
             && let Some(free) = crate::econ::production::free_unit(self, type_index)
@@ -818,26 +824,17 @@ impl World {
                 self, free.kind, free.index,
             ));
         }
-        self.has_id_headroom(cost, reserve)
-            && self
-                .objects
-                .len()
-                .saturating_add(cost)
-                .saturating_add(reserve)
-                <= crate::gameplay::MAX_WORLD_OBJECTS
-    }
-
-    /// Removes `id` from `gameplay_ext.scripted_free_units`, prunes empty
-    /// extension state, and returns whether `id` was tracked.
-    pub(crate) fn take_scripted_free_unit(&mut self, id: ObjectId) -> bool {
-        let removed = self
-            .gameplay_ext
-            .as_deref_mut()
-            .is_some_and(|ext| ext.scripted_free_units.remove(&id));
-        if removed {
-            self.prune_gameplay_ext();
+        if !self.has_id_headroom(cost, reserve) {
+            return false;
         }
-        removed
+        if !self.object_cap_active() {
+            return true;
+        }
+        self.objects
+            .len()
+            .saturating_add(cost)
+            .saturating_add(reserve)
+            <= crate::gameplay::MAX_WORLD_OBJECTS
     }
 
     /// Remove any gameplay tags attached to `id` and drop empty extension state.
@@ -849,66 +846,10 @@ impl World {
         }
     }
 
-    /// Marks an infantry-making animation `id` as originating from a capped
-    /// gameplay action so its delayed unit creation enforces `MAX_WORLD_OBJECTS`.
-    pub(crate) fn track_scripted_maker(&mut self, id: ObjectId) {
-        self.gameplay_ext_mut().scripted_makers.insert(id);
-    }
-
-    /// Whether infantry-making animation `id` is subject to the gameplay object cap.
-    pub(crate) fn is_scripted_maker(&self, id: ObjectId) -> bool {
-        self.gameplay_ext
-            .as_ref()
-            .is_some_and(|ext| ext.scripted_makers.contains(&id))
-    }
-
-    /// Removes `id` from `gameplay_ext.scripted_makers` and prunes empty state.
-    pub(crate) fn remove_scripted_maker(&mut self, id: ObjectId) {
-        if self
-            .gameplay_ext
-            .as_deref_mut()
-            .is_some_and(|ext| ext.scripted_makers.remove(&id))
-        {
-            self.prune_gameplay_ext();
-        }
-    }
-
-    /// Marks vehicle `id` as executing a scripted deploy order so its deferred
-    /// building conversion propagates `scripted_free_units` tracking.
-    pub(crate) fn track_scripted_deploy(&mut self, id: ObjectId) {
-        self.gameplay_ext_mut().scripted_deploys.insert(id);
-    }
-
-    /// Removes `id` from `gameplay_ext.scripted_deploys`, prunes empty state,
-    /// and returns whether `id` was tracked.
-    pub(crate) fn take_scripted_deploy(&mut self, id: ObjectId) -> bool {
-        let removed = self
-            .gameplay_ext
-            .as_deref_mut()
-            .is_some_and(|ext| ext.scripted_deploys.remove(&id));
-        if removed {
-            self.prune_gameplay_ext();
-        }
-        removed
-    }
-
-    /// Removes `id` from `gameplay_ext.scripted_deploys` and prunes empty state.
-    pub(crate) fn remove_scripted_deploy(&mut self, id: ObjectId) {
-        let _ = self.take_scripted_deploy(id);
-    }
-
-    /// Remove all gameplay per-object metadata (tags, deferred free-unit
-    /// tracking, and scripted deploy tracking) when `id` leaves the world and
-    /// drop empty extension state.
+    /// Remove per-object gameplay metadata (tags) when `id` leaves the world
+    /// and drop empty extension state.
     pub fn prune_gameplay_object(&mut self, id: ObjectId) {
-        if let Some(ext) = self.gameplay_ext.as_deref_mut() {
-            let removed_tag = ext.tags.remove(&id).is_some();
-            let removed_free = ext.scripted_free_units.remove(&id);
-            let removed_deploy = ext.scripted_deploys.remove(&id);
-            if removed_tag || removed_free || removed_deploy {
-                self.prune_gameplay_ext();
-            }
-        }
+        self.prune_gameplay_tags(id);
     }
 
     /// Records a note (a provisional rule met or a request that applies).

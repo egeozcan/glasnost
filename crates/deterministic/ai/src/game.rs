@@ -1172,12 +1172,10 @@ impl Game {
                 }
                 if s.replay.ticks == 0
                     && world.gameplay_ext.as_ref().is_some_and(|g| {
-                        !g.power_offsets.is_empty()
+                        g.object_cap
+                            || !g.power_offsets.is_empty()
                             || !g.tags.is_empty()
-                            || !g.scripted_free_units.is_empty()
                             || !g.defeated_locked.is_empty()
-                            || !g.scripted_makers.is_empty()
-                            || !g.scripted_deploys.is_empty()
                     })
                 {
                     return Err(SaveError::Format(

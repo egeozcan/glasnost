@@ -789,32 +789,22 @@ impl<'de> Deserialize<'de> for TagValue {
     }
 }
 
-/// Maximum tracked scripted infantry-making animations serialized in `GameplayExt`.
-const MAX_SCRIPTED_MAKERS: usize = 16_384; // nocite: design: bounded count of tracked scripted infantry-making animations
-
 /// Optional gameplay-mod state stored on `World` and persisted in the
 /// `GAMEPLAY_EXT_BIT` save extension.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct GameplayExt {
     /// Suppresses default elimination checks in `econ::victory`.
     pub override_victory: bool,
+    /// Enforces `MAX_WORLD_OBJECTS` across synchronous and deferred object
+    /// creation for the remainder of a v2 gameplay-scripted match.
+    pub object_cap: bool,
     /// Non-zero `(output_offset, drain_offset)` adjustments per house.
     pub power_offsets: BTreeMap<HouseId, (i32, i32)>,
     /// Bounded per-object lifetime metadata tags, pruned on object removal.
     pub tags: BTreeMap<ObjectId, BTreeMap<String, TagValue>>,
-    /// Non-instant gameplay-spawned buildings awaiting `grand_opening` whose
-    /// deferred `free_unit` creation must still obey `MAX_WORLD_OBJECTS`.
-    pub scripted_free_units: BTreeSet<ObjectId>,
     /// Houses defeated via gameplay script `defeat_house` whose external unit/building
     /// commands are blocked (preserving surviving armies under `defeat_house(h, false)`).
     pub defeated_locked: BTreeSet<HouseId>,
-    /// Infantry-making animations (`mutation::Maker` or bouncing/attached `anims::Anim`)
-    /// spawned under a capped gameplay action whose deferred unit creation must obey
-    /// `MAX_WORLD_OBJECTS` across retries and save/load.
-    pub scripted_makers: BTreeSet<ObjectId>,
-    /// Vehicles ordered to deploy via gameplay script whose deferred building
-    /// conversion must propagate `scripted_free_units` tracking.
-    pub scripted_deploys: BTreeSet<ObjectId>,
 }
 
 struct BoundedPowerOffsets(BTreeMap<HouseId, (i32, i32)>);
@@ -921,37 +911,6 @@ impl<'de> Deserialize<'de> for BoundedTagsMap {
     }
 }
 
-struct BoundedScriptedFreeUnits(BTreeSet<ObjectId>);
-
-impl<'de> Deserialize<'de> for BoundedScriptedFreeUnits {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = BoundedScriptedFreeUnits;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("bounded scripted free-unit building set")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                use serde::de::Error;
-                let mut out = BTreeSet::new();
-                while let Some(id) = seq.next_element::<ObjectId>()? {
-                    if out.len() >= MAX_WORLD_OBJECTS {
-                        return Err(A::Error::custom("too many scripted free-unit buildings"));
-                    }
-                    if !out.insert(id) {
-                        return Err(A::Error::custom("duplicate scripted free-unit building"));
-                    }
-                }
-                Ok(BoundedScriptedFreeUnits(out))
-            }
-        }
-        deserializer.deserialize_seq(V)
-    }
-}
-
 struct BoundedDefeatedLocked(BTreeSet<HouseId>);
 
 impl<'de> Deserialize<'de> for BoundedDefeatedLocked {
@@ -983,68 +942,6 @@ impl<'de> Deserialize<'de> for BoundedDefeatedLocked {
     }
 }
 
-struct BoundedScriptedMakers(BTreeSet<ObjectId>);
-
-impl<'de> Deserialize<'de> for BoundedScriptedMakers {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = BoundedScriptedMakers;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("bounded scripted maker animation set")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                use serde::de::Error;
-                let mut out = BTreeSet::new();
-                while let Some(id) = seq.next_element::<ObjectId>()? {
-                    if out.len() >= MAX_SCRIPTED_MAKERS {
-                        return Err(A::Error::custom("too many scripted maker animations"));
-                    }
-                    if !out.insert(id) {
-                        return Err(A::Error::custom("duplicate scripted maker animation"));
-                    }
-                }
-                Ok(BoundedScriptedMakers(out))
-            }
-        }
-        deserializer.deserialize_seq(V)
-    }
-}
-
-struct BoundedScriptedDeploys(BTreeSet<ObjectId>);
-
-impl<'de> Deserialize<'de> for BoundedScriptedDeploys {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = BoundedScriptedDeploys;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("bounded scripted deploy vehicle set")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                use serde::de::Error;
-                let mut out = BTreeSet::new();
-                while let Some(id) = seq.next_element::<ObjectId>()? {
-                    if out.len() >= MAX_WORLD_OBJECTS {
-                        return Err(A::Error::custom("too many scripted deploy vehicles"));
-                    }
-                    if !out.insert(id) {
-                        return Err(A::Error::custom("duplicate scripted deploy vehicle"));
-                    }
-                }
-                Ok(BoundedScriptedDeploys(out))
-            }
-        }
-        deserializer.deserialize_seq(V)
-    }
-}
-
 impl<'de> Deserialize<'de> for GameplayExt {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct V;
@@ -1061,41 +958,28 @@ impl<'de> Deserialize<'de> for GameplayExt {
                 let override_victory: bool = seq
                     .next_element()?
                     .ok_or_else(|| A::Error::invalid_length(0, &self))?;
-                let power_offsets: BoundedPowerOffsets = seq
+                let object_cap: bool = seq
                     .next_element()?
                     .ok_or_else(|| A::Error::invalid_length(1, &self))?;
-                let tags: BoundedTagsMap = seq.next_element()?.ok_or_else(|| {
+                let power_offsets: BoundedPowerOffsets = seq.next_element()?.ok_or_else(|| {
                     // nocite: design: 3rd field index (2) of GameplayExt struct
                     A::Error::invalid_length(2, &self)
                 })?;
-                let scripted_free_units: BoundedScriptedFreeUnits =
-                    seq.next_element()?.ok_or_else(|| {
-                        // nocite: design: 4th field index (3) of GameplayExt struct
-                        A::Error::invalid_length(3, &self)
-                    })?;
+                let tags: BoundedTagsMap = seq.next_element()?.ok_or_else(|| {
+                    // nocite: design: 4th field index (3) of GameplayExt struct
+                    A::Error::invalid_length(3, &self)
+                })?;
                 let defeated_locked: BoundedDefeatedLocked =
                     seq.next_element()?.ok_or_else(|| {
                         // nocite: design: 5th field index (4) of GameplayExt struct
                         A::Error::invalid_length(4, &self)
                     })?;
-                let scripted_makers: BoundedScriptedMakers =
-                    seq.next_element()?.ok_or_else(|| {
-                        // nocite: design: 6th field index (5) of GameplayExt struct
-                        A::Error::invalid_length(5, &self)
-                    })?;
-                let scripted_deploys: BoundedScriptedDeploys =
-                    seq.next_element()?.ok_or_else(|| {
-                        // nocite: design: 7th field index (6) of GameplayExt struct
-                        A::Error::invalid_length(6, &self)
-                    })?;
                 Ok(GameplayExt {
                     override_victory,
+                    object_cap,
                     power_offsets: power_offsets.0,
                     tags: tags.0,
-                    scripted_free_units: scripted_free_units.0,
                     defeated_locked: defeated_locked.0,
-                    scripted_makers: scripted_makers.0,
-                    scripted_deploys: scripted_deploys.0,
                 })
             }
         }
@@ -1103,12 +987,10 @@ impl<'de> Deserialize<'de> for GameplayExt {
             "GameplayExt",
             &[
                 "override_victory",
+                "object_cap",
                 "power_offsets",
                 "tags",
-                "scripted_free_units",
                 "defeated_locked",
-                "scripted_makers",
-                "scripted_deploys",
             ],
             V,
         )
@@ -1119,12 +1001,10 @@ impl GameplayExt {
     /// Whether no extension state is active.
     pub fn is_empty(&self) -> bool {
         !self.override_victory
+            && !self.object_cap
             && self.power_offsets.is_empty()
             && self.tags.is_empty()
-            && self.scripted_free_units.is_empty()
             && self.defeated_locked.is_empty()
-            && self.scripted_makers.is_empty()
-            && self.scripted_deploys.is_empty()
     }
 }
 
@@ -1174,55 +1054,12 @@ pub(crate) fn validate_ext(w: &World) -> Result<(), String> {
             }
         }
     }
-    if ext.scripted_free_units.len() > MAX_WORLD_OBJECTS {
-        return Err("too many scripted free-unit buildings".into());
-    }
-    for &id in &ext.scripted_free_units {
-        let Some(o) = w.obj(id) else {
-            return Err("scripted free-unit tracking references missing building".into());
-        };
-        if o.kind != Kind::Building
-            || !o.econ.construction.building_up
-            || o.econ.construction.opened
-            || crate::econ::production::free_unit(w, o.type_index).is_none()
-        {
-            return Err(
-                "scripted free-unit tracking references ineligible or already-opened building"
-                    .into(),
-            );
-        }
-    }
     for &h in &ext.defeated_locked {
         let Some(house) = w.houses.get(usize::from(h.0)) else {
             return Err("defeated-locked house index out of bounds".into());
         };
         if house.removed || !crate::econ::victory::defeated(w, h) {
             return Err("defeated-locked entry references non-defeated or removed house".into());
-        }
-    }
-    if ext.scripted_makers.len() > MAX_SCRIPTED_MAKERS {
-        return Err("too many scripted maker animations".into());
-    }
-    for &id in &ext.scripted_makers {
-        let is_maker = w.mutation.makers.contains_key(&id)
-            || w.anims.anims.get(&id).is_some_and(|a| a.making.is_some());
-        if !is_maker {
-            return Err(
-                "scripted maker tracking references missing or non-making animation".into(),
-            );
-        }
-    }
-    if ext.scripted_deploys.len() > MAX_WORLD_OBJECTS {
-        return Err("too many scripted deploy vehicles".into());
-    }
-    for &id in &ext.scripted_deploys {
-        let Some(o) = w.obj(id) else {
-            return Err("scripted deploy tracking references missing vehicle".into());
-        };
-        if o.kind != Kind::Vehicle
-            || crate::econ::deploy::deploys_into(w, o.kind, o.type_index).is_none()
-        {
-            return Err("scripted deploy tracking references non-deployable object".into());
         }
     }
     Ok(())
@@ -1989,20 +1826,7 @@ impl Action {
                     },
                     ScriptOrder::Scatter => Order::Scatter { actor },
                 };
-                let is_deploy = matches!(order, ScriptOrder::Deploy);
                 crate::orders::apply_scripted(w, owner, sim_order);
-                if is_deploy {
-                    let queued_deploy = w.obj(actor).is_some_and(|o| {
-                        o.kind == Kind::Vehicle
-                            && o.beh.queued == Some(Behaviour::Unload)
-                            && crate::econ::deploy::deploys_into(w, o.kind, o.type_index).is_some()
-                    });
-                    if queued_deploy {
-                        w.track_scripted_deploy(actor);
-                    }
-                } else {
-                    w.remove_scripted_deploy(actor);
-                }
             }
             Self::Credits { house, amount, set } => {
                 if !valid_house(w, house) {
@@ -2374,14 +2198,10 @@ fn spawn_building_in_world(
     if !crate::econ::placement::cell_test(w, type_index, cell, &test) {
         return None;
     }
-    let has_free = crate::econ::production::free_unit(w, type_index).is_some();
     let id = crate::objects::create(w, Kind::Building, type_index, Some(owner));
     if instant {
         crate::econ::placement::put_instant(w, id, cell);
     } else {
-        if has_free {
-            w.gameplay_ext_mut().scripted_free_units.insert(id);
-        }
         crate::econ::placement::put_on_map(w, id, cell, false);
     }
     Some(id)

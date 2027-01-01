@@ -295,7 +295,6 @@ pub(crate) fn attempt(w: &mut World, id: ObjectId, b: u32) -> Attempt {
     let st = o.econ.deploy.clone();
     let tick = w.tick;
     if st.abandoned {
-        w.remove_scripted_deploy(id);
         // spec: S-0415 claim 5 (after an abandoned turn: no attempt; the queued behaviour becomes current, else unload stays)
         if let Some(ob) = w.obj_mut(id) {
             ob.beh.start_next(tick, stale);
@@ -306,7 +305,6 @@ pub(crate) fn attempt(w: &mut World, id: ObjectId, b: u32) -> Attempt {
     if st.turning {
         // spec: S-0415 claim 5 (a destination abandons the turn, with no announcement)
         if has_dest {
-            w.remove_scripted_deploy(id);
             set(w, id, |s| {
                 s.turning = false;
                 s.abandoned = true;
@@ -325,18 +323,16 @@ pub(crate) fn attempt(w: &mut World, id: ObjectId, b: u32) -> Attempt {
             crate::occupancy::in_progress(w, id)
         };
         if moving {
-            if o.beh.queued.is_some_and(|q| q != Behaviour::Unload) {
-                w.remove_scripted_deploy(id);
-                if let Some(ob) = w.obj_mut(id) {
-                    ob.beh.start_next(tick, stale);
-                }
+            if o.beh.queued.is_some_and(|q| q != Behaviour::Unload)
+                && let Some(ob) = w.obj_mut(id)
+            {
+                ob.beh.start_next(tick, stale);
             }
             return Attempt::NoAttempt;
         }
         set(w, id, |s| s.attempted = true);
         // spec: S-0415 claim 2 (without deploy readiness or with a destination the first attempt fails: guard queued)
         if !deploy_ready(w, id) || has_dest {
-            w.remove_scripted_deploy(id);
             queue_guard(w, id);
             return Attempt::Failed;
         }
@@ -347,7 +343,6 @@ pub(crate) fn attempt(w: &mut World, id: ObjectId, b: u32) -> Attempt {
         return Attempt::NoAttempt;
     }
     if !fits(w, id, b, at) {
-        w.remove_scripted_deploy(id);
         refuse(w, id);
         return Attempt::Failed;
     }
@@ -370,7 +365,6 @@ pub(crate) fn attempt(w: &mut World, id: ObjectId, b: u32) -> Attempt {
     match complete(w, id, b, at) {
         Some(bid) => Attempt::Deployed(bid),
         None if !st.turning => {
-            w.remove_scripted_deploy(id);
             // spec: S-0415 claims 2 and 6 (a building that cannot be put on the map in a first attempt: guard queued, no announcement)
             queue_guard(w, id);
             Attempt::Failed
@@ -434,17 +428,10 @@ fn complete(w: &mut World, id: ObjectId, b: u32, at: CellXY) -> Option<ObjectId>
     };
     if !crate::econ::placement::foundation_allocation_safe(w, b, at)
         || !crate::econ::placement::cell_test(w, b, at, &test)
+        || !w.has_id_headroom(1, 0)
     {
         return None;
     }
-    let from_script = w
-        .gameplay_ext
-        .as_ref()
-        .is_some_and(|g| g.scripted_deploys.contains(&id));
-    if from_script && !w.has_id_headroom(1, 0) {
-        return None;
-    }
-    let _ = w.take_scripted_deploy(id);
     let strength = w.rules().buildings[b as usize].strength;
     let health = handed_health(w, id, strength);
     // spec: S-0402 claim 19 and S-0415 claim 6 (conversion keeps the working slave group: the building creates no group of its own, it takes the vehicle's slaves)
@@ -469,13 +456,6 @@ fn complete(w: &mut World, id: ObjectId, b: u32, at: CellXY) -> Option<ObjectId>
     crate::objects::remove(w, id);
     // spec: S-0415 claim 6 and Constants (the centre of the anchor at the surface height, inserted facing 0, not the vehicle's facing or D × 256; construction begins; not a place order, S-0415 claim 7)
     crate::econ::placement::put_on_map_facing(w, bid, at, false, INSERTION_FACING);
-    if from_script
-        && crate::econ::production::free_unit(w, b).is_some()
-        && w.obj(bid)
-            .is_some_and(|o| o.econ.construction.building_up && !o.econ.construction.opened)
-    {
-        w.gameplay_ext_mut().scripted_free_units.insert(bid);
-    }
     // spec: S-0415 claim 6 (the vehicle type's deploy sound at its position)
     w.effects.push(Effect::Sound {
         sound: Sound::Deploy,
@@ -544,6 +524,15 @@ pub fn pack_up(w: &mut World, id: ObjectId) {
     let Some(v) = undeploys_into(w, o.type_index) else {
         return;
     };
+    let pack_cost = crate::objects::creation_set_size(w, Kind::Vehicle, v);
+    if !w.has_id_headroom(pack_cost, 0)
+        || (w.object_cap_active()
+            && w.rules().quirks.failed_packup_keeps_vehicle
+            && w.objects.len().saturating_sub(1).saturating_add(pack_cost)
+                > crate::gameplay::MAX_WORLD_OBJECTS)
+    {
+        return;
+    }
     let c = return_cell(o.pos.cell(), o.foundation);
     let d = deploy_facing(w, o.type_index);
     let strength = w.rules().unit(Kind::Vehicle, v).map_or(1, |u| u.strength);
@@ -692,7 +681,6 @@ pub fn process_construction(w: &mut World, id: ObjectId) -> i32 {
         // spec: S-0406 claim 15 and S-0108 claim 6 (the idle body is requested at the handover: a deferred change the building's own behaviour requests, shown on this tick, delay N(d, s))
         crate::econ::body::enter_idle(w, id, false);
     }
-    let capped = w.take_scripted_free_unit(id);
     if opened {
         // spec: S-0309 claim 31 (without a second grand opening: a building has one at most, so no free unit follows, S-0402 claim 18)
         return CONSTRUCTION_DELAY;
@@ -700,13 +688,6 @@ pub fn process_construction(w: &mut World, id: ObjectId) -> i32 {
     // spec: S-0516 claim 23 (r20, Q-3060: an array that entered play under construction has its grand opening at its handover, with construction still current, so it is not in operation and never adds its disc)
     crate::cloak::sensor::grand_opening(w, id);
     // spec: S-0402 claim 18 (the grand opening, at the end of the build-up in the building's own turn: its free unit)
-    if capped {
-        let prev = w.gameplay_object_cap;
-        w.gameplay_object_cap = Some(0);
-        crate::econ::harvest::grand_opening(w, id);
-        w.gameplay_object_cap = prev;
-    } else {
-        crate::econ::harvest::grand_opening(w, id);
-    }
+    crate::econ::harvest::grand_opening(w, id);
     CONSTRUCTION_DELAY
 }

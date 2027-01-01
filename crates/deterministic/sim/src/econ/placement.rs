@@ -1002,10 +1002,21 @@ pub fn factory_could_make(w: &World, house: HouseId, t: u32) -> bool {
 /// one. A caller with no done item of the type (a direct engine call, as in
 /// the claim tests; no order reaches here without one, since S-0404 claim 7
 /// asks for the done item first) gets a new object with its creation draw.
-fn item_object(w: &mut World, house: HouseId, t: TypeRef) -> ObjectId {
-    crate::econ::production::item_object(w, house, t)
-        .filter(|&id| w.obj(id).is_some())
-        .unwrap_or_else(|| crate::objects::create(w, Kind::Building, t.index, Some(house)))
+fn item_object(w: &mut World, house: HouseId, t: TypeRef) -> Option<ObjectId> {
+    if let Some(id) =
+        crate::econ::production::item_object(w, house, t).filter(|&id| w.obj(id).is_some())
+    {
+        return Some(id);
+    }
+    if !w.gameplay_can_create(Kind::Building, t.index) {
+        return None;
+    }
+    Some(crate::objects::create(
+        w,
+        Kind::Building,
+        t.index,
+        Some(house),
+    ))
 }
 
 /// The cue of a placement refused as it is applied: the placement refusal
@@ -1051,7 +1062,10 @@ pub fn place_building(w: &mut World, house: HouseId, t: TypeRef, cell: CellXY) -
         refused_cue(w, house, t);
         return false;
     }
-    let id = item_object(w, house, t);
+    let Some(id) = item_object(w, house, t) else {
+        refused_cue(w, house, t);
+        return false;
+    };
     put_on_map(w, id, cell, true);
     true
 }
@@ -1447,6 +1461,9 @@ fn wall_fill(w: &mut World, t: u32, p: &PlaceType, house: HouseId, cell: CellXY,
             continue;
         }
         for c in gap {
+            if !w.gameplay_can_create(Kind::Building, t) {
+                break;
+            }
             // spec: S-0406 claim 11 (each filling wall is a building created under S-0202 claim 10: one creation draw)
             let id = crate::objects::create(w, Kind::Building, t, Some(house));
             // spec: S-0406 claim 11 (a filling building passes no further test; it does not fill further)

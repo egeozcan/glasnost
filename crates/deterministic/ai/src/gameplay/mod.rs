@@ -476,6 +476,9 @@ impl Scripts {
                 Ok(out) => {
                     if !out.actions.is_empty() {
                         mutated = true;
+                        if program.v2 {
+                            w.gameplay_ext_mut().object_cap = true;
+                        }
                         let mut ctx = ApplyCtx::default();
                         for action in out.actions {
                             action.apply(w, &mut ctx);

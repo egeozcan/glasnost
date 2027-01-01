@@ -913,6 +913,9 @@ fn unit(
         random_vehicle(w, house, half)
     };
     let Some(ti) = ti else { return false };
+    if !w.gameplay_can_create(Kind::Vehicle, ti) {
+        return false;
+    }
     // spec: S-0520 claim 13 (created for the collecting house with its creation draw, facing 0)
     let id = crate::objects::create(w, Kind::Vehicle, ti, Some(house));
     let Some(u) = r.unit(Kind::Vehicle, ti) else {

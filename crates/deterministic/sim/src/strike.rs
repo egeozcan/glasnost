@@ -213,6 +213,9 @@ fn start(w: &mut World, d: ObjectId, x: ObjectId) {
         let rp = w.reference_point(x);
         let aim = CellXY::new(rp.x / 256, rp.y / 256); // spec: S-0519 Constants (strike target cell divisor 256 leptons per cell)
         for _ in 0..n {
+            if !w.gameplay_can_create(Kind::Aircraft, ti) {
+                break;
+            }
             // spec: S-0519 claims 17 and 21 (each aircraft in creation order: its creation draws, then its placement; no credits, factory, prerequisite, limit or queue)
             let id = crate::objects::create(w, Kind::Aircraft, ti, Some(house));
             // spec: S-0519 claim 17 (placed at the nearby-cell search's result centred on the arrival cell: class winged, zone normal, no reach, no deck, no height condition, no further test, bridges allowed, no reference)

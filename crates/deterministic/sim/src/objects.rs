@@ -1017,155 +1017,337 @@ impl Removed {
     }
 }
 
+/// Stack frame for iterative, stack-safe object removal across nested
+/// spawner slots and inside slave groups.
+enum RemoveFrame {
+    Start {
+        id: ObjectId,
+        recalc: bool,
+    },
+    SlaveGroup {
+        members: Vec<crate::econ::slaves::Member>,
+        idx: usize,
+        how: crate::econ::slaves::EndKind,
+    },
+    AfterSlaves {
+        id: ObjectId,
+        o: Removed,
+        recalc: bool,
+    },
+    SpawnClearSlots {
+        spawner: ObjectId,
+        slots: Vec<(usize, crate::spawn::Slot)>,
+        idx: usize,
+        until: i32,
+        target: Option<crate::world::Target>,
+    },
+    Finish {
+        id: ObjectId,
+        o: Removed,
+        recalc: bool,
+    },
+}
+
+/// Clears a spawner's slots iteratively without call-stack recursion.
+pub(crate) fn clear_slots_iter(w: &mut World, spawner: ObjectId) {
+    if let Some(plan) = crate::spawn::prepare_clear_slots(w, spawner) {
+        remove_iter(
+            w,
+            vec![RemoveFrame::SpawnClearSlots {
+                spawner,
+                slots: plan.slots,
+                idx: 0,
+                until: plan.until,
+                target: plan.target,
+            }],
+        );
+    }
+}
+
+/// Ends a detached slave group iteratively without call-stack recursion.
+pub(crate) fn end_slave_group_iter(
+    w: &mut World,
+    g: crate::econ::slaves::SlaveGroup,
+    how: crate::econ::slaves::EndKind,
+) {
+    remove_iter(
+        w,
+        vec![RemoveFrame::SlaveGroup {
+            members: g.members,
+            idx: 0,
+            how,
+        }],
+    );
+}
+
 fn remove_with(w: &mut World, id: ObjectId, recalc: bool) {
-    // The fields read below, as they are before the hooks run.
-    let Some(o) = w.obj(id).map(Removed::of) else {
-        return;
-    };
-    w.prune_gameplay_object(id);
-    if !o.on_map && o.kind == Kind::Infantry && crate::superweapons::warp::departed(w, id) {
-        // spec: S-0208 Open questions (a warp member of claim 19 removed before it appears: our engine releases the standing position it reserved while its warp was pending, a provisional rule) and claim 19 (Appearance of a teleporting infantry warp member: the entries it holds off the map are the ones its appearance would free, #363)
-        crate::teleport::warp_appear_free(w, id);
-    }
-    // spec: S-0109 claim 22 (End with the owner: it is removed)
-    crate::anims::owner_ended(w, id);
-    // spec: S-0309 claim 27 and S-0501 claim 32 (every holder drops as its target an object that is removed, a crush included, at that moment); S-0415 r22 claim 13 (before the foundation cells are recalculated)
-    crate::combat::held::holders_drop(w, id, crate::combat::held::Leaving::Removed);
-    // spec: S-0306 claim 17 (a projectile whose target is removed from the map: the cell it stood in when not airborne, else nothing; a killed target was dealt with at the kill)
-    crate::combat::projectile::target_leaves(w, id);
-    // spec: S-0615 claim 14 (removed or taken off the map, a transport or building entered included: lost to its disc lasers at once)
-    crate::disc::object_lost(w, id);
-    // spec: S-0519 claims 7 and 8 (a removed carrier loses its bomb silently; a bomb whose planter leaves forgets it)
-    crate::bomb::removed(w, id);
-    // spec: S-0601 claims 10 and 12 (a removed controller releases its victims; a removed victim leaves its controller's list silently)
-    crate::mind::removing(w, id);
-    // spec: S-0608 claim 13 (a drainer or a drained building removed from the game in any other way ends its links at once)
-    crate::drain::removing(w, id);
-    // spec: S-0519 claims 19 and 20 (a strike aircraft leaving play is unlinked, a designator ends its strike, a marked building cancels)
-    crate::strike::leaving(w, id);
-    // spec: S-0518 claim 12 (a charger that leaves play leaves every charger list at once)
-    crate::linked::leaving(w, id);
-    // spec: S-0514 claims 12 and 14 (a removed target invalidates all attached beams and its attackers idle; a removed attacker's beam lets go)
-    crate::temporal::leaving(w, id);
-    // spec: S-0614 claim 15 (a host removed while a parasite is attached releases it at once)
-    crate::parasite::leaving(w, id);
-    // spec: S-0607 claims 12 and 14 (a lifter leaving play drops its gripped unit just before; a gripped unit leaving play ends the grip and clears its lifter's target; a dropper leaving play leaves its dropped units their dropper house)
-    crate::lift::removing(w, id);
-    // spec: S-0502 claims 4, 7, 13, 14 and 18 (a jumpjet leaving the map releases its marks, its landing reservation and its hover slot)
-    crate::jump::leaving(w, id);
-    // spec: S-0507 claim 16 (a transport removed with passengers inside: they die without attacker credit; a removed passenger leaves its transport's passenger order)
-    crate::transport::removing(w, id);
-    // spec: S-0508 claim 15 (a building that leaves play with occupants still inside removes them with it, without death and without putting them out)
-    crate::structures::garrison::removing(w, id);
-    // spec: S-0605 claim 15 (a passenger removed inside leaves the passenger order; a building removed with passengers deletes them; a waiting actor stops waiting)
-    crate::structures::absorb::removing(w, id);
-    // spec: S-0606 claims 15 and 19 (another removal: our engine ends the bunker link on both sides silently; a surviving bunker returns to clearing and queues guard)
-    crate::structures::bunker::removing(w, id);
-    // spec: S-0603 claim 15 (a recycling building that leaves the game: its entrants' destinations are cleared)
-    crate::structures::grinder::removing(w, id);
-    // spec: S-0402 claim 14 (a lost slave starts its master's regeneration delay) and S-0408 claim 10a (a removed master's slaves are dealt with)
-    crate::econ::slaves::removing(w, id);
-    // spec: S-0506 claims 9, 11 and 13 (a removed spawner clears its slots; a removed slot object or controller target is announced)
-    crate::spawn::removing(w, id);
-    if o.kind == Kind::Building {
-        // spec: S-0501 claim 21 (r176, Q-2866: the recorded building removed from the game leaves no pad recorded)
-        crate::air::heading_pad_gone(w, id);
-    }
-    // spec: S-0616 claim 4 (every particle system whose owner object is removed loses it and is marked)
-    crate::particles::owner_removed(w, id);
-    crate::econ::events::leaving_map(w, id, true);
-    // spec: S-0609 claims 11 and 13 (leaving the map ends the spin sound's loop and clears the playing mark)
-    crate::gattling::leaving_map(w, id);
-    // spec: S-0011 claim 2 and Edge cases (a removed object keeps its tag and its place in the tag's carrier count, not given back when it stops existing; quirks.removed_carrier_keeps_tag off: the removal detaches the tag, one fewer carrier)
-    if !w.rules().quirks.removed_carrier_keeps_tag {
-        crate::triggers::detach_object(w, id);
-    }
-    let skip = w.rules().quirks.update_order_removal_skip;
-    w.update.leave(id, skip);
-    let q = occ_quirks(w);
-    let cell = o.pos.cell();
-    // spec: S-0202 claim 14 (taking an object out of its occupied ground cells recalculates them; removing one that occupies no ground cell implies no ground-cell recalculation)
-    let on_ground = o.on_map
-        && o.layer == Layer::Ground
-        && !(o.kind == Kind::Aircraft && crate::combat::weapon::in_air(w, id));
-    let mut touched = if o.on_map { vec![cell] } else { Vec::new() };
-    match o.kind {
-        // An object off the map (an item in production, S-0414 claim 15) holds no cell.
-        _ if !o.on_map => {}
-        Kind::Building => {
-            // spec: S-0314 claim 10 (a building removed or destroyed subtracts its counts, flooring at 0)
-            crate::combat::heal::building_counts(w, id, o.owner, false);
-            // spec: S-0406 claim 2 (a building is in its foundation cells only)
-            touched = crate::econ::placement::foundation_cells(w, o.type_index, cell);
-            for &c in &touched {
-                w.cells.leave(c, Layer::Ground, id);
-                w.cells.claim_building(c, false);
-            }
-        }
-        Kind::Terrain => {
-            w.cells.leave(cell, Layer::Ground, id);
-            w.cells.clear_terrain(cell, id, q);
-        }
-        Kind::Infantry => {
-            w.cells.leave(cell, o.layer, id);
-            // spec: S-0611 claim 7 (a refused mutation victim's removal frees its standing position again)
-            crate::mutation::removing(w, id);
-            if let Some(wt) = o.walk_target {
-                w.cells.clear_infantry(wt.cell(), o.layer, id, q);
-            }
-            // spec: S-0208 claim 19 (a teleporting unit's reserved standing position)
-            if let Some((c, ml)) = o.teleport_mark {
-                w.cells.clear_infantry(c, ml, id, q);
-            }
-            w.cells.clear_infantry(cell, o.layer, id, q);
-        }
-        Kind::Vehicle => {
-            w.cells.leave(cell, o.layer, id);
-            crate::drive::release_claims(w, id);
-        }
-        // spec: S-0506 claim 23 (a rocket missile is in no cell list and marks no occupancy)
-        Kind::Aircraft if o.rocket => {}
-        Kind::Aircraft => {
-            // spec: S-0209 claim 13 (an aircraft is listed in the ground layer, the deck layer or neither, by its listing height)
-            w.cells.leave_both(cell, id);
-            // spec: S-0207 claim 20 (a) and (e) (a teleporting aircraft's object-present mark is on its landing point's cell until the jump; on the deck its removal clears the deck flag only)
-            for (mc, ml) in crate::teleport::removal_marks(w, id) {
-                if let Some(rec) = w.cells.occ_mut(mc, ml) {
-                    rec.others = rec.others.saturating_sub(1);
+    remove_iter(w, vec![RemoveFrame::Start { id, recalc }]);
+}
+
+fn remove_iter(w: &mut World, mut stack: Vec<RemoveFrame>) {
+    while let Some(frame) = stack.pop() {
+        match frame {
+            RemoveFrame::Start { id, recalc } => {
+                // The fields read below, as they are before the hooks run.
+                let Some(o) = w.obj(id).map(Removed::of) else {
+                    continue;
+                };
+                w.prune_gameplay_object(id);
+                if !o.on_map
+                    && o.kind == Kind::Infantry
+                    && crate::superweapons::warp::departed(w, id)
+                {
+                    // spec: S-0208 Open questions (a warp member of claim 19 removed before it appears: our engine releases the standing position it reserved while its warp was pending, a provisional rule) and claim 19 (Appearance of a teleporting infantry warp member: the entries it holds off the map are the ones its appearance would free, #363)
+                    crate::teleport::warp_appear_free(w, id);
+                }
+                // spec: S-0109 claim 22 (End with the owner: it is removed)
+                crate::anims::owner_ended(w, id);
+                // spec: S-0309 claim 27 and S-0501 claim 32 (every holder drops as its target an object that is removed, a crush included, at that moment); S-0415 r22 claim 13 (before the foundation cells are recalculated)
+                crate::combat::held::holders_drop(w, id, crate::combat::held::Leaving::Removed);
+                // spec: S-0306 claim 17 (a projectile whose target is removed from the map: the cell it stood in when not airborne, else nothing; a killed target was dealt with at the kill)
+                crate::combat::projectile::target_leaves(w, id);
+                // spec: S-0615 claim 14 (removed or taken off the map, a transport or building entered included: lost to its disc lasers at once)
+                crate::disc::object_lost(w, id);
+                // spec: S-0519 claims 7 and 8 (a removed carrier loses its bomb silently; a bomb whose planter leaves forgets it)
+                crate::bomb::removed(w, id);
+                // spec: S-0601 claims 10 and 12 (a removed controller releases its victims; a removed victim leaves its controller's list silently)
+                crate::mind::removing(w, id);
+                // spec: S-0608 claim 13 (a drainer or a drained building removed from the game in any other way ends its links at once)
+                crate::drain::removing(w, id);
+                // spec: S-0519 claims 19 and 20 (a strike aircraft leaving play is unlinked, a designator ends its strike, a marked building cancels)
+                crate::strike::leaving(w, id);
+                // spec: S-0518 claim 12 (a charger that leaves play leaves every charger list at once)
+                crate::linked::leaving(w, id);
+                // spec: S-0514 claims 12 and 14 (a removed target invalidates all attached beams and its attackers idle; a removed attacker's beam lets go)
+                crate::temporal::leaving(w, id);
+                // spec: S-0614 claim 15 (a host removed while a parasite is attached releases it at once)
+                crate::parasite::leaving(w, id);
+                // spec: S-0607 claims 12 and 14 (a lifter leaving play drops its gripped unit just before; a gripped unit leaving play ends the grip and clears its lifter's target; a dropper leaving play leaves its dropped units their dropper house)
+                crate::lift::removing(w, id);
+                // spec: S-0502 claims 4, 7, 13, 14 and 18 (a jumpjet leaving the map releases its marks, its landing reservation and its hover slot)
+                crate::jump::leaving(w, id);
+                // spec: S-0507 claim 16 (a transport removed with passengers inside: they die without attacker credit; a removed passenger leaves its transport's passenger order)
+                crate::transport::removing(w, id);
+                // spec: S-0508 claim 15 (a building that leaves play with occupants still inside removes them with it, without death and without putting them out)
+                crate::structures::garrison::removing(w, id);
+                // spec: S-0605 claim 15 (a passenger removed inside leaves the passenger order; a building removed with passengers deletes them; a waiting actor stops waiting)
+                crate::structures::absorb::removing(w, id);
+                // spec: S-0606 claims 15 and 19 (another removal: our engine ends the bunker link on both sides silently; a surviving bunker returns to clearing and queues guard)
+                crate::structures::bunker::removing(w, id);
+                // spec: S-0603 claim 15 (a recycling building that leaves the game: its entrants' destinations are cleared)
+                crate::structures::grinder::removing(w, id);
+                // spec: S-0402 claim 14 (a lost slave starts its master's regeneration delay) and S-0408 claim 10a (a removed master's slaves are dealt with)
+                stack.push(RemoveFrame::AfterSlaves { id, o, recalc });
+                if let Some(g) = crate::econ::slaves::detach(w, id) {
+                    stack.push(RemoveFrame::SlaveGroup {
+                        members: g.members,
+                        idx: 0,
+                        how: crate::econ::slaves::EndKind::Removed,
+                    });
                 }
             }
-        }
-    }
-    // S-0309 claim 23 (d)'s memory conversion was made at the start, in `held::holders_drop` (r140).
-    // The census `held::holders_drop` took for this removal ends here (#402).
-    crate::census::forget(w);
-    crate::upgrades::forget_carry(w, id);
-    let gone = w.objects.remove(&id);
-    if recalc && let Some(left) = gone {
-        // spec: S-0203 claim 13 (a) and (b) (a removed object is kept to the end of the tick, out of play and off the map, with its owner and health; our arena's Removal before the groups, S-0216 claim 8, runs before play and keeps none)
-        crate::leftover::keep(w, left);
-    }
-    if on_ground && recalc {
-        crate::load::recalc_cells(w, &touched);
-    }
-    for c in touched {
-        crate::regions::cell_changed(w, c);
-    }
-    if o.kind == Kind::Building
-        && o.health <= 0
-        && let Some(j) = crate::walls::joiner(w, o.type_index)
-    {
-        // spec: S-0112 claim 7 (a destroyed gate or tower that leaves the map recomputes its fixed cells, without it)
-        crate::walls::joiner_changed(w, j, cell, o.foundation);
-        if j == crate::walls::Joiner::Tower {
-            // spec: S-0112 claim 7 (a destroyed wall tower: each wall of any type in an edge neighbour of its top-left cell, at stage 0 when its hit is dealt, takes a wall hit of 200, map north, east, south, west)
-            for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
-                let n = CellXY::new(cell.x + dx, cell.y + dy);
-                let stage0 = w.cells.cell(n).is_some_and(|x| {
-                    crate::walls::is_wall(w, x.overlay) && x.overlay_data / 16 == 0 // spec: S-0210 claim 8 (s = ⌊v / 16⌋)
-                });
-                if stage0 {
-                    crate::combat::area::wall_hit(w, n, 200, false); // spec: S-0112 claim 7 (a wall hit of 200; what it does is S-0303 F4)
+            RemoveFrame::SlaveGroup {
+                members,
+                mut idx,
+                how,
+            } => {
+                while idx < members.len() {
+                    let s = members[idx].id;
+                    idx += 1;
+                    let Some(s) = s else { continue };
+                    if let Some(to_remove) = crate::econ::slaves::end_group_member(w, s, how) {
+                        if idx < members.len() {
+                            stack.push(RemoveFrame::SlaveGroup { members, idx, how });
+                        }
+                        stack.push(RemoveFrame::Start {
+                            id: to_remove,
+                            recalc: true,
+                        });
+                        break;
+                    }
+                }
+            }
+            RemoveFrame::AfterSlaves { id, o, recalc } => {
+                crate::econ::slaves::lost(w, id);
+                // spec: S-0506 claims 9, 11 and 13 (a removed spawner clears its slots; a removed slot object or controller target is announced)
+                crate::spawn::settle_waiting(w);
+                stack.push(RemoveFrame::Finish { id, o, recalc });
+                if let Some(plan) = crate::spawn::prepare_clear_slots(w, id) {
+                    stack.push(RemoveFrame::SpawnClearSlots {
+                        spawner: id,
+                        slots: plan.slots,
+                        idx: 0,
+                        until: plan.until,
+                        target: plan.target,
+                    });
+                }
+            }
+            RemoveFrame::SpawnClearSlots {
+                spawner,
+                slots,
+                mut idx,
+                until,
+                target,
+            } => {
+                let q = w.rules().quirks;
+                while idx < slots.len() {
+                    let (slot_i, slot) = slots[idx].clone();
+                    idx += 1;
+                    let Some(x) = slot.object else { continue };
+                    // The slot is emptied first, so the removals below find no slot.
+                    crate::spawn::empty_slot(w, spawner, slot_i, until);
+                    match slot.state {
+                        crate::spawn::SlotState::Empty => {}
+                        crate::spawn::SlotState::Docked | crate::spawn::SlotState::Reloading => {
+                            // spec: S-0506 claim 13 (docked, reloading: removed silently)
+                            crate::combat::flying::unregister(w, x);
+                            if idx < slots.len() {
+                                stack.push(RemoveFrame::SpawnClearSlots {
+                                    spawner,
+                                    slots,
+                                    idx,
+                                    until,
+                                    target,
+                                });
+                            }
+                            stack.push(RemoveFrame::Start {
+                                id: x,
+                                recalc: true,
+                            });
+                            break;
+                        }
+                        crate::spawn::SlotState::OnRail if q.rail_missile_vanishes_with_spawner => {
+                            // spec: S-0506 claim 13 (on the rail: removed silently, no detonation; quirks.rail_missile_vanishes_with_spawner)
+                            crate::combat::flying::unregister(w, x);
+                            if idx < slots.len() {
+                                stack.push(RemoveFrame::SpawnClearSlots {
+                                    spawner,
+                                    slots,
+                                    idx,
+                                    until,
+                                    target,
+                                });
+                            }
+                            stack.push(RemoveFrame::Start {
+                                id: x,
+                                recalc: true,
+                            });
+                            break;
+                        }
+                        crate::spawn::SlotState::OnRail
+                        | crate::spawn::SlotState::Preparing
+                        | crate::spawn::SlotState::Attacking
+                        | crate::spawn::SlotState::Returning => {
+                            // spec: S-0506 claim 13 (preparing, attacking, returning, and on the rail with the quirk off: released with the controller target)
+                            crate::spawn::release_object(w, x, target);
+                        }
+                    }
+                }
+            }
+            RemoveFrame::Finish { id, o, recalc } => {
+                crate::spawn::finish_removing(w, id);
+                if o.kind == Kind::Building {
+                    // spec: S-0501 claim 21 (r176, Q-2866: the recorded building removed from the game leaves no pad recorded)
+                    crate::air::heading_pad_gone(w, id);
+                }
+                // spec: S-0616 claim 4 (every particle system whose owner object is removed loses it and is marked)
+                crate::particles::owner_removed(w, id);
+                crate::econ::events::leaving_map(w, id, true);
+                // spec: S-0609 claims 11 and 13 (leaving the map ends the spin sound's loop and clears the playing mark)
+                crate::gattling::leaving_map(w, id);
+                // spec: S-0011 claim 2 and Edge cases (a removed object keeps its tag and its place in the tag's carrier count, not given back when it stops existing; quirks.removed_carrier_keeps_tag off: the removal detaches the tag, one fewer carrier)
+                if !w.rules().quirks.removed_carrier_keeps_tag {
+                    crate::triggers::detach_object(w, id);
+                }
+                let skip = w.rules().quirks.update_order_removal_skip;
+                w.update.leave(id, skip);
+                let q = occ_quirks(w);
+                let cell = o.pos.cell();
+                // spec: S-0202 claim 14 (taking an object out of its occupied ground cells recalculates them; removing one that occupies no ground cell implies no ground-cell recalculation)
+                let on_ground = o.on_map
+                    && o.layer == Layer::Ground
+                    && !(o.kind == Kind::Aircraft && crate::combat::weapon::in_air(w, id));
+                let mut touched = if o.on_map { vec![cell] } else { Vec::new() };
+                match o.kind {
+                    // An object off the map (an item in production, S-0414 claim 15) holds no cell.
+                    _ if !o.on_map => {}
+                    Kind::Building => {
+                        // spec: S-0314 claim 10 (a building removed or destroyed subtracts its counts, flooring at 0)
+                        crate::combat::heal::building_counts(w, id, o.owner, false);
+                        // spec: S-0406 claim 2 (a building is in its foundation cells only)
+                        touched = crate::econ::placement::foundation_cells(w, o.type_index, cell);
+                        for &c in &touched {
+                            w.cells.leave(c, Layer::Ground, id);
+                            w.cells.claim_building(c, false);
+                        }
+                    }
+                    Kind::Terrain => {
+                        w.cells.leave(cell, Layer::Ground, id);
+                        w.cells.clear_terrain(cell, id, q);
+                    }
+                    Kind::Infantry => {
+                        w.cells.leave(cell, o.layer, id);
+                        // spec: S-0611 claim 7 (a refused mutation victim's removal frees its standing position again)
+                        crate::mutation::removing(w, id);
+                        if let Some(wt) = o.walk_target {
+                            w.cells.clear_infantry(wt.cell(), o.layer, id, q);
+                        }
+                        // spec: S-0208 claim 19 (a teleporting unit's reserved standing position)
+                        if let Some((c, ml)) = o.teleport_mark {
+                            w.cells.clear_infantry(c, ml, id, q);
+                        }
+                        w.cells.clear_infantry(cell, o.layer, id, q);
+                    }
+                    Kind::Vehicle => {
+                        w.cells.leave(cell, o.layer, id);
+                        crate::drive::release_claims(w, id);
+                    }
+                    // spec: S-0506 claim 23 (a rocket missile is in no cell list and marks no occupancy)
+                    Kind::Aircraft if o.rocket => {}
+                    Kind::Aircraft => {
+                        // spec: S-0209 claim 13 (an aircraft is listed in the ground layer, the deck layer or neither, by its listing height)
+                        w.cells.leave_both(cell, id);
+                        // spec: S-0207 claim 20 (a) and (e) (a teleporting aircraft's object-present mark is on its landing point's cell until the jump; on the deck its removal clears the deck flag only)
+                        for (mc, ml) in crate::teleport::removal_marks(w, id) {
+                            if let Some(rec) = w.cells.occ_mut(mc, ml) {
+                                rec.others = rec.others.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+                // S-0309 claim 23 (d)'s memory conversion was made at the start, in `held::holders_drop` (r140).
+                // The census `held::holders_drop` took for this removal ends here (#402).
+                crate::census::forget(w);
+                crate::upgrades::forget_carry(w, id);
+                let gone = w.objects.remove(&id);
+                if recalc && let Some(left) = gone {
+                    // spec: S-0203 claim 13 (a) and (b) (a removed object is kept to the end of the tick, out of play and off the map, with its owner and health; our arena's Removal before the groups, S-0216 claim 8, runs before play and keeps none)
+                    crate::leftover::keep(w, left);
+                }
+                if on_ground && recalc {
+                    crate::load::recalc_cells(w, &touched);
+                }
+                for c in touched {
+                    crate::regions::cell_changed(w, c);
+                }
+                if o.kind == Kind::Building
+                    && o.health <= 0
+                    && let Some(j) = crate::walls::joiner(w, o.type_index)
+                {
+                    // spec: S-0112 claim 7 (a destroyed gate or tower that leaves the map recomputes its fixed cells, without it)
+                    crate::walls::joiner_changed(w, j, cell, o.foundation);
+                    if j == crate::walls::Joiner::Tower {
+                        // spec: S-0112 claim 7 (a destroyed wall tower: each wall of any type in an edge neighbour of its top-left cell, at stage 0 when its hit is dealt, takes a wall hit of 200, map north, east, south, west)
+                        for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+                            let n = CellXY::new(cell.x + dx, cell.y + dy);
+                            let stage0 = w.cells.cell(n).is_some_and(|x| {
+                                crate::walls::is_wall(w, x.overlay) && x.overlay_data / 16 == 0 // spec: S-0210 claim 8 (s = ⌊v / 16⌋)
+                            });
+                            if stage0 {
+                                crate::combat::area::wall_hit(w, n, 200, false); // spec: S-0112 claim 7 (a wall hit of 200; what it does is S-0303 F4)
+                            }
+                        }
+                    }
                 }
             }
         }
