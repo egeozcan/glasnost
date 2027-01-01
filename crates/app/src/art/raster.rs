@@ -2134,6 +2134,7 @@ impl Raster {
         let mut rgba = Vec::with_capacity(w * h * 4);
         let mut indices = Vec::with_capacity(w * h);
         let n = (self.aa * self.aa) as u32;
+        let mut covered = false;
         for y in oy0..oy1 {
             for x in ox0..ox1 {
                 let mut rgb = [0u32; 3];
@@ -2154,6 +2155,7 @@ impl Raster {
                     }
                 }
                 let alpha = ((direct + team).div_ceil(n)) as u8;
+                covered |= alpha != 0;
                 if self.shadow {
                     indices.push(u8::from(alpha > 0));
                     continue;
@@ -2167,6 +2169,11 @@ impl Raster {
                 rgba.extend(rgb.map(|c| (c / direct.max(1)) as u8));
                 rgba.push(alpha);
             }
+        }
+        // A finer sample grid can miss a thin surface that the 1× grid hit.
+        // Keep the last usable plane instead of installing an empty upgrade.
+        if !covered {
+            return None;
         }
         let offset = [rect.x0 as i32 - self.origin, rect.y0 as i32 - self.origin];
         Some((

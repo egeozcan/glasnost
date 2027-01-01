@@ -1136,7 +1136,10 @@ fn activate_rig_layer(bundle: &Bundle, budgets: &mut LoadBudgets, pack: &mut Pac
     use glasnost_convert::{ImportOptions, convert};
 
     let rules = b"[VehicleTypes]\n0=PINE\n1=CEDAR\n2=ASPEN\n3=ALDER\n\
-                  [PINE]\n[CEDAR]\n[ASPEN]\n[ALDER]\n";
+                  4=ASH\n5=BEECH\n6=BIRCH\n7=ELM\n8=OAK\n9=FIR\n10=MAPLE\n11=WILLOW\n\
+                  [InfantryTypes]\n0=SCOUT\n[BuildingTypes]\n0=SHED\n\
+                  [PINE]\n[CEDAR]\n[ASPEN]\n[ALDER]\n[SCOUT]\n[SHED]\n\
+                  [ASH]\n[BEECH]\n[BIRCH]\n[ELM]\n[OAK]\n[FIR]\n[MAPLE]\n[WILLOW]\n";
     let import = convert(
         &Inputs {
             base: Some(InputFile {
@@ -1161,6 +1164,71 @@ fn activate_rig_layer(bundle: &Bundle, budgets: &mut LoadBudgets, pack: &mut Pac
         &mut warnings,
     ));
     warnings
+}
+
+#[test]
+fn empty_animated_hd_upgrade_keeps_visible_base_and_settles() {
+    let (mut doc, mut bin) = synthetic_skinned_source();
+    // Scale both joints about the root. At size 24 and the unrotated facing
+    // (spec: S-0105 claims 1–3), one raw X unit spans ~12 pixels. The rest
+    // centre is -0.021, so the endpoint spans x ≈ 0.19..0.31. Only the 1×
+    // grid samples the strip at 0.25, between the 4× taps at 0.125 and 0.375.
+    write_view_floats(
+        &doc,
+        &mut bin,
+        0,
+        &[-0.521, 0., 0., 0.479, 0., 0., 0.479, 1., 0.],
+    );
+    doc["animations"][0]["channels"][0]["target"] = json!({"node":0, "path":"scale"});
+    write_view_floats(&doc, &mut bin, 5, &[1., 1., 1., 0.01, 1., 1.]);
+    let bundle = rig_bundle_with_body(
+        json!([{"model":"PINE","file":"one.glb","size":24,"scale":4,"animations":{"idle":"move"}}]),
+        1,
+        glb(doc, bin),
+    );
+    let mut pack = Pack::default();
+    let warnings = activate_rig_layer(&bundle, &mut LoadBudgets::default(), &mut pack);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let model = &pack.models[&(ArtKind::Vehicles, 0)];
+    let Some(ClipBinding::Resolved(clip)) = model.animations.idle else {
+        panic!("expected resolved idle clip");
+    };
+    let body = 16384;
+    let key = AnimatedKey::new(
+        model,
+        clip.clip_idx,
+        clip.steps - 1,
+        clip.steps,
+        body,
+        0,
+        glasnost_render::voxel::ELEVATION_LEVEL,
+    );
+    let request = AnimatedPoseRequest {
+        key,
+        model,
+        body,
+        turret: 0,
+        duration_sec: clip.duration_sec,
+    };
+    let mut scene = Scene::default();
+    let mut poses = Poses::default();
+    poses.service_animated_frame(&mut scene, &[request], 1, 4, 1);
+    assert_eq!(poses.animated_density(key), Some(1));
+    assert!(poses.animated_hd_settled(key));
+    assert!(!poses.has_pending_redraw());
+    assert!(poses.warning.is_none());
+    let pose = poses.lookup_animated(&mut scene, model, key).unwrap();
+    let image = &scene.images[pose.body.0 as usize];
+    assert_eq!(image.width(), 1);
+    assert!(image.pixels().iter().filter(|&&alpha| alpha != 0).count() > 1);
+
+    // Clear the positive cache only. An optional miss must not poison re-admission.
+    poses.clear_animated(&mut scene);
+    poses.service_animated_frame(&mut scene, &[request], 2, 1, 2);
+    assert_eq!(
+        poses.admitted_frame().slots,
+        [(key, raster::SlotState::Ready)]
+    );
 }
 
 #[test]
@@ -1471,4 +1539,198 @@ fn animated_rest_reserves_both_part_copies_before_the_byte_limit() {
     assert!(pack.models.is_empty());
     assert_eq!(budgets.rig_budget, limit);
     assert_eq!(budgets.triangles, resources::PACK_TRIANGLES);
+}
+
+fn obj_bundle(entries: Value, part_triangles: usize) -> Bundle {
+    let body = "v 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n";
+    // Keep one visible face and make additional triangles cheap to rasterize.
+    let part = format!("{body}{}", "f 1 1 1\n".repeat(part_triangles - 1));
+    Bundle::new(
+        [
+            (
+                MANIFEST.into(),
+                json!({"version":2,"entries":entries})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            ("body.obj".into(), body.as_bytes().to_vec()),
+            ("part.obj".into(), part.into_bytes()),
+        ]
+        .into_iter(),
+    )
+    .unwrap()
+}
+
+fn animated_obj(name: &str) -> Value {
+    json!({"model":name,"file":"body.obj","turret_file":"part.obj","size":4,
+        "animations":{"idle":"missing"}})
+}
+
+#[test]
+fn animated_obj_assembled_limit_includes_cached_parts_and_body() {
+    let bundle = obj_bundle(
+        json!([
+            {"model":"PINE","file":"part.obj"},
+            animated_obj("CEDAR"),
+            {"model":"ASPEN","file":"PART.OBJ","animations":{"idle":"missing"}}
+        ]),
+        mesh::rig::MAX_ANIMATED_TRIANGLES,
+    );
+    let mut budgets = LoadBudgets::default();
+    let error = stage_rig_layer(&bundle, &mut budgets.rig_budget).unwrap_err();
+    assert!(
+        error.contains("entry 2") && error.contains("animated model exceeds 16384"),
+        "{error}"
+    );
+    assert_eq!(budgets.rig_budget, RigDecodeBudget::default());
+    let mut pack = Pack::default();
+    let warnings = activate_rig_layer(&bundle, &mut budgets, &mut pack);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("entry 2 skipped (animated model exceeds 16384")),
+        "{warnings:?}"
+    );
+    assert!(!pack.models.contains_key(&(ArtKind::Vehicles, 1)));
+    let first = &pack.models[&(ArtKind::Vehicles, 0)];
+    let last = &pack.models[&(ArtKind::Vehicles, 2)];
+    assert!(Arc::ptr_eq(&first.mesh, &last.mesh));
+    assert_eq!(
+        budgets.rig_budget.triangles,
+        MAX_RIG_EXPANDED_TRIS - mesh::rig::MAX_ANIMATED_TRIANGLES
+    );
+    assert_eq!(
+        budgets.triangles,
+        resources::PACK_TRIANGLES - mesh::rig::MAX_ANIMATED_TRIANGLES
+    );
+}
+
+#[test]
+fn animated_obj_shared_sources_charge_each_articulated_rest_copy() {
+    let names = [
+        "PINE", "CEDAR", "ASPEN", "ALDER", "ASH", "BEECH", "BIRCH", "ELM", "OAK", "FIR", "MAPLE",
+        "WILLOW",
+    ];
+    let bundle = obj_bundle(json!(names.map(animated_obj)), 12_000);
+    // Lift just the byte ceiling to isolate the cumulative triangle cap.
+    let limit = RigDecodeBudget {
+        bytes: 32 * 1024 * 1024,
+        ..RigDecodeBudget::default()
+    };
+    let mut budgets = LoadBudgets {
+        rig_budget: limit,
+        ..LoadBudgets::default()
+    };
+    let error = stage_rig_layer(&bundle, &mut budgets.rig_budget).unwrap_err();
+    assert!(
+        error.contains("entry 11") && error.contains("rig triangle budget exceeded"),
+        "{error}"
+    );
+    assert_eq!(budgets.rig_budget, limit);
+    let mut pack = Pack::default();
+    let warnings = activate_rig_layer(&bundle, &mut budgets, &mut pack);
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|w| w.contains("rig triangle budget exceeded"))
+            .count(),
+        2,
+        "{warnings:?}"
+    );
+    assert_eq!(pack.models.len(), 10);
+    for idx in 0..10 {
+        let model = &pack.models[&(ArtKind::Vehicles, idx)];
+        assert!(model.is_animated());
+        assert_eq!(model.assembled_triangles(), 12_001);
+    }
+    assert_eq!(budgets.triangles, resources::PACK_TRIANGLES - 12_001);
+    assert_eq!(
+        budgets.rig_budget.triangles,
+        MAX_RIG_EXPANDED_TRIS - 10 * 12_001
+    );
+}
+
+#[test]
+fn animated_obj_byte_budget_counts_shared_bodies_once_and_copies_separately() {
+    let mut entries = vec![
+        json!({"model":"PINE","file":"body.obj"}),
+        json!({"model":"CEDAR","file":"BODY.OBJ","animations":{"idle":"missing"}}),
+        json!({"model":"ASPEN","file":"body.obj","animations":{"idle":"missing"}}),
+    ];
+    let shared = obj_bundle(json!(entries), 3);
+    let mut measured = RigDecodeBudget::default();
+    stage_rig_layer(&shared, &mut measured).unwrap();
+    assert_eq!(MAX_RIG_EXPANDED_TRIS - measured.triangles, 1);
+    let body_bytes = MAX_RIG_RETAINED_BYTES - measured.bytes;
+    let mut both = animated_obj("ALDER");
+    both["barrel_file"] = json!("PART.OBJ");
+    entries.push(both);
+    let bundle = obj_bundle(json!(entries), 3);
+    let mut complete = RigDecodeBudget::default();
+    stage_rig_layer(&bundle, &mut complete).unwrap();
+    assert_eq!(measured.triangles - complete.triangles, 7);
+    assert_eq!(
+        measured.bytes - complete.bytes,
+        3 * body_bytes + 4 * size_of::<mesh::Triangle>() as u64
+    );
+
+    let limit = RigDecodeBudget {
+        bytes: MAX_RIG_RETAINED_BYTES - complete.bytes - 1,
+        ..RigDecodeBudget::default()
+    };
+    let mut budgets = LoadBudgets {
+        rig_budget: limit,
+        ..LoadBudgets::default()
+    };
+    let error = stage_rig_layer(&bundle, &mut budgets.rig_budget).unwrap_err();
+    assert!(
+        error.contains("entry 4") && error.contains("rig retained byte budget exceeded"),
+        "{error}"
+    );
+    assert_eq!(budgets.rig_budget, limit);
+    let mut pack = Pack::default();
+    let warnings = activate_rig_layer(&bundle, &mut budgets, &mut pack);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("entry 4 skipped (rig retained byte budget exceeded)")),
+        "{warnings:?}"
+    );
+    assert_eq!(pack.models.len(), 3);
+    for idx in [1, 2] {
+        assert!(Arc::ptr_eq(
+            &pack.models[&(ArtKind::Vehicles, 0)].mesh,
+            &pack.models[&(ArtKind::Vehicles, idx)].mesh
+        ));
+    }
+    assert_eq!(budgets.rig_budget.bytes, limit.bytes - body_bytes);
+    assert_eq!(budgets.triangles, resources::PACK_TRIANGLES - 1);
+}
+
+#[test]
+fn explicit_articulated_infantry_and_buildings_charge_copies_but_legacy_vehicles_do_not() {
+    let bundle = obj_bundle(
+        json!([
+            {"model":"PINE","file":"body.obj","turret_file":"part.obj"},
+            {"kind":"Infantry","model":"SCOUT","file":"body.obj","barrel_file":"part.obj"},
+            {"kind":"Building","model":"SHED","file":"body.obj","turret_file":"part.obj"}
+        ]),
+        3,
+    );
+    let mut budgets = LoadBudgets::default();
+    budgets.rig_budget.triangles = 7;
+    let error = stage_rig_layer(&bundle, &mut budgets.rig_budget).unwrap_err();
+    assert!(
+        error.contains("entry 3") && error.contains("rig triangle budget exceeded"),
+        "{error}"
+    );
+    let mut pack = Pack::default();
+    let warnings = activate_rig_layer(&bundle, &mut budgets, &mut pack);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("entry 3 skipped (rig triangle budget exceeded)"));
+    assert!(pack.models.contains_key(&(ArtKind::Vehicles, 0)));
+    assert!(pack.models.contains_key(&(ArtKind::Infantry, 0)));
+    assert!(!pack.models.contains_key(&(ArtKind::Buildings, 0)));
+    assert_eq!(budgets.rig_budget.triangles, 3);
+    assert!(budgets.rig_budget.bytes < MAX_RIG_RETAINED_BYTES);
 }

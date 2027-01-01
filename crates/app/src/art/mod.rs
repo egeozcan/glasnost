@@ -469,6 +469,31 @@ struct ModelEntry {
     animations: Option<RawAnimations>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestPolicy {
+    Animated,
+    StaticArticulated,
+    Uncharged,
+}
+
+impl ModelEntry {
+    fn rest_policy(&self) -> RestPolicy {
+        if self.animations.is_some() {
+            RestPolicy::Animated
+        } else if (self.turret_file.is_some() || self.barrel_file.is_some())
+            && self.kind.as_deref().is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("infantry") || kind.eq_ignore_ascii_case("building")
+            })
+        {
+            // These explicit mappings also allocate independent normalized parts.
+            RestPolicy::StaticArticulated
+        } else {
+            // Preserve legacy static vehicle/aircraft budgets.
+            RestPolicy::Uncharged
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Entry {
@@ -711,6 +736,9 @@ struct LayerLoader<'a, 'b> {
     raw_meshes: BTreeMap<String, Result<Arc<mesh::RawMesh>>>,
     raw_rigs: BTreeMap<String, Result<Arc<mesh::rig::RawRig>>>,
     meshes: BTreeMap<String, Result<Arc<mesh::Mesh>>>,
+    /// Body-only OBJ fallbacks share a normalized mesh, possibly with an
+    /// earlier static entry that did not reserve animated storage.
+    charged_bodies: BTreeSet<String>,
     seen_models: BTreeSet<(ArtKind, usize)>,
     seen_sprites: BTreeSet<Vec<u8>>,
     seen_icons: BTreeSet<TypeRef>,
@@ -816,6 +844,7 @@ impl LayerLoader<'_, '_> {
     #[allow(clippy::type_complexity)]
     async fn load_static_or_articulated(
         &mut self,
+        policy: RestPolicy,
         file: &str,
         turret_file: Option<&str>,
         barrel_file: Option<&str>,
@@ -829,6 +858,12 @@ impl LayerLoader<'_, '_> {
         [f32; 3],
     )> {
         if turret_file.is_none() && barrel_file.is_none() {
+            if policy == RestPolicy::Animated
+                && !self.charged_bodies.contains(&file.to_ascii_lowercase())
+            {
+                let raw = self.load_raw_mesh(file).await?;
+                self.rig_budget.reserve_rest(policy, [raw.rest_size()])?;
+            }
             let mesh = self.load_static_mesh(file).await?;
             return Ok((mesh, None, None, [0.0; 3], [0.0; 3]));
         }
@@ -841,6 +876,13 @@ impl LayerLoader<'_, '_> {
             Some(bf) => Some(self.load_raw_mesh(bf).await?),
             None => None,
         };
+        self.rig_budget.reserve_rest(
+            policy,
+            std::iter::once(&body_raw)
+                .chain(&turret_raw)
+                .chain(&barrel_raw)
+                .map(|part| part.rest_size()),
+        )?;
         let centre = body_raw.min + (body_raw.max - body_raw.min) * Vec3::new(0.5, 0.0, 0.5);
         let t_off = Vec3::from(turret_offset);
         let b_off = Vec3::from(barrel_offset);
@@ -912,6 +954,7 @@ impl LayerLoader<'_, '_> {
     async fn install_entry(&mut self, id: usize, entry_num: usize, entry: Entry) -> Result<()> {
         match entry {
             Entry::Model(m) => {
+                let policy = m.rest_policy();
                 let ModelEntry {
                     model,
                     kind,
@@ -973,6 +1016,7 @@ impl LayerLoader<'_, '_> {
                             None => None,
                         };
                         self.rig_budget.reserve_rest(
+                            policy,
                             std::iter::once(rig.rest_size()).chain(
                                 turret_raw
                                     .iter()
@@ -1126,6 +1170,7 @@ impl LayerLoader<'_, '_> {
                         // OBJ model declaring `animations`: load static mesh and mark declared states `Missing`.
                         let (mesh, turret, barrel, norm_turret_offset, norm_barrel_offset) = self
                             .load_static_or_articulated(
+                                policy,
                                 &file,
                                 turret_file.as_deref(),
                                 barrel_file.as_deref(),
@@ -1167,6 +1212,7 @@ impl LayerLoader<'_, '_> {
                 } else {
                     let (mesh, turret, barrel, norm_turret_offset, norm_barrel_offset) = self
                         .load_static_or_articulated(
+                            policy,
                             &file,
                             turret_file.as_deref(),
                             barrel_file.as_deref(),
@@ -1206,6 +1252,10 @@ impl LayerLoader<'_, '_> {
                 // (preserving existing static vehicle/aircraft runtime fallback semantics).
                 if has_anim_decl || matches!(kind, ArtKind::Buildings | ArtKind::Infantry) {
                     raster::validate_rest_pose(&candidate)?;
+                }
+                if has_anim_decl && candidate.rig.is_none() && !candidate.is_articulated() {
+                    // Commit only after validation, alongside the budget and mesh.
+                    self.charged_bodies.insert(file.to_ascii_lowercase());
                 }
 
                 *self.model_pixels -= cost;
@@ -1373,17 +1423,19 @@ async fn stage_files_with_budget(
     }
     let mut static_models = BTreeMap::new();
     let mut animated_rigs = BTreeMap::new();
+    let mut charged_bodies = BTreeSet::new();
     for (i, entry) in entries.iter().enumerate() {
         let names = declared_files(entry, version, i)?;
         match entry {
             Entry::Model(m) => {
-                let animated = m.animations.is_some()
+                let policy = m.rest_policy();
+                let use_rig = policy == RestPolicy::Animated
                     && matches!(resources::extension(&m.file).as_str(), "gltf" | "glb");
                 let mut parts = Vec::with_capacity(names.len());
                 for (pos, name) in names.into_iter().enumerate() {
                     let error =
                         |why: &'static str| format!("{DIRECTORY}/{name} (entry {}): {why}", i + 1);
-                    let is_rig_body = animated && pos == 0;
+                    let is_rig_body = use_rig && pos == 0;
                     let cache = if is_rig_body {
                         &mut animated_rigs
                     } else {
@@ -1409,8 +1461,9 @@ async fn stage_files_with_budget(
                     };
                     parts.push(size);
                 }
-                if animated {
-                    budget.reserve_rest(parts).map_err(|why| {
+                let shared_body = policy == RestPolicy::Animated && !use_rig && parts.len() == 1;
+                if !shared_body || charged_bodies.insert(m.file.to_ascii_lowercase()) {
+                    budget.reserve_rest(policy, parts).map_err(|why| {
                         format!("{DIRECTORY}/{} (entry {}): {why}", m.file, i + 1)
                     })?;
                 }
@@ -1534,6 +1587,7 @@ async fn load_layer<'a>(
         raw_meshes: BTreeMap::new(),
         raw_rigs: BTreeMap::new(),
         meshes: BTreeMap::new(),
+        charged_bodies: BTreeSet::new(),
         seen_models: BTreeSet::new(),
         seen_sprites: BTreeSet::new(),
         seen_icons: BTreeSet::new(),

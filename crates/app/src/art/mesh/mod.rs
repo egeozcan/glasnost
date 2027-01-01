@@ -12,12 +12,14 @@ use glam::{Vec2, Vec3, Vec4};
 use image::RgbaImage;
 
 use super::resources::{Resources, Result, extension};
-use super::{MAX_EXPANDED_KEY_VALUES_PACK, MAX_RIG_EXPANDED_TRIS, MAX_RIG_RETAINED_BYTES};
+use super::{
+    MAX_EXPANDED_KEY_VALUES_PACK, MAX_RIG_EXPANDED_TRIS, MAX_RIG_RETAINED_BYTES, RestPolicy,
+};
 
 const TRIANGLES: usize = 65_536;
 const MATERIALS: usize = 256;
 
-/// Remaining pack allowance, shared by raw rigs and their derived rest meshes.
+/// Remaining pack allowance, shared by raw rigs and retained rest meshes.
 /// A decoder or entry works on a copy until it has passed all validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RigDecodeBudget {
@@ -66,13 +68,17 @@ impl RigDecodeBudget {
     /// The textures themselves remain shared under the image pixel budget.
     pub(super) fn reserve_rest(
         &mut self,
+        policy: RestPolicy,
         parts: impl IntoIterator<Item = RestMeshSize>,
     ) -> Result<()> {
+        if policy == RestPolicy::Uncharged {
+            return Ok(());
+        }
         let mut next = *self;
         let mut assembled = 0;
         for part in parts {
             assembled += part.triangles;
-            if assembled > rig::MAX_ANIMATED_TRIANGLES {
+            if policy == RestPolicy::Animated && assembled > rig::MAX_ANIMATED_TRIANGLES {
                 return Err("animated model exceeds 16384 triangle limit");
             }
             next.reserve_triangles(part.triangles)?;
