@@ -1573,26 +1573,53 @@ fn read_only_protection_archive_io_error_web_remount_write_notices_and_session_o
     finish(&mut c_wf);
     assert!(c_wf.mod_persist_notice.is_none());
 
-    // Generation-tagged web write failure/success semantics.
+    // Generation-tagged web write failure/success semantics via ModSaveTracker.
     let mut c_web = base_with_fetcher(fetcher_from_map(routes.clone()));
     c_web.set_web_mod_store_attached(true);
     c_web.web_mod_store_loaded(HydrateOutcome::Empty);
-    c_web.mod_persist_failed("quota exceeded".into());
+    assert_eq!(c_web.persist_notice_kind(), "none");
+
+    let mut tracker = ModSaveTracker::default();
+    let g1 = tracker.begin();
+    assert!(tracker.finish(g1, Err("quota exceeded".into()), &mut c_web));
     assert!(matches!(
         c_web.mod_persist_notice,
         Some(PersistNotice::WriteFailed(ref m)) if m.contains("quota exceeded")
     ));
-    c_web.mod_persist_succeeded();
+    assert_eq!(c_web.persist_notice_kind(), "write_failed");
+
+    // Newer Ok clears WriteFailed; older stale Err arriving afterwards is ignored
+    // and must NOT restore PersistNotice::WriteFailed.
+    let g2 = tracker.begin();
+    let g3 = tracker.begin();
+    assert!(tracker.finish(g3, Ok(()), &mut c_web));
     assert!(c_web.mod_persist_notice.is_none());
+    assert_eq!(c_web.persist_notice_kind(), "none");
+    assert!(!tracker.finish(g2, Err("stale conflict".into()), &mut c_web));
+    assert!(c_web.mod_persist_notice.is_none());
+    assert_eq!(c_web.persist_notice_kind(), "none");
+
+    // Older stale Ok arriving after a newer Err must NOT clear PersistNotice::WriteFailed.
+    let g4 = tracker.begin();
+    let g5 = tracker.begin();
+    assert!(tracker.finish(g5, Err("tab conflict".into()), &mut c_web));
+    assert_eq!(c_web.persist_notice_kind(), "write_failed");
+    assert!(!tracker.finish(g4, Ok(()), &mut c_web));
+    assert_eq!(c_web.persist_notice_kind(), "write_failed");
+
     // Read-only notice is neither overwritten by mod_persist_failed nor cleared by mod_persist_succeeded.
     c_web.mod_store_read_only = true;
     c_web.mod_persist_notice = Some(PersistNotice::ReadOnly("read-only".into()));
-    c_web.mod_persist_failed("stale write failure".into());
-    c_web.mod_persist_succeeded();
+    assert_eq!(c_web.persist_notice_kind(), "readonly");
+    let g6 = tracker.begin();
+    assert!(tracker.finish(g6, Err("stale write failure".into()), &mut c_web));
+    let g7 = tracker.begin();
+    assert!(tracker.finish(g7, Ok(()), &mut c_web));
     assert_eq!(
         c_web.mod_persist_notice,
         Some(PersistNotice::ReadOnly("read-only".into()))
     );
+    assert_eq!(c_web.persist_notice_kind(), "readonly");
 
     // 5. Session without attached store discloses session-only before acceptance and after commit.
     let mut c_nostore = base_with_fetcher(fetcher_from_map(routes));
@@ -1615,6 +1642,7 @@ fn read_only_protection_archive_io_error_web_remount_write_notices_and_session_o
             "Session-only: changes are not saved to local storage.".into()
         ))
     );
+    assert_eq!(c_nostore.persist_notice_kind(), "nostore");
     assert!(
         c_nostore
             .status
@@ -1800,6 +1828,67 @@ fn remote_review_modal_routing_scroll_invalidation_input_safety_and_mobile_keybo
     assert!(!c.pending_typing_scroll);
     c.dismiss_typing();
     assert!(c.active_text().is_none());
+
+    // Constrained landscape viewport (640x360) with soft keyboard inset (220px):
+    // hiding the footer & collapsing toolbar keeps viewport >= BUTTON so BOTH
+    // CatalogSearchField (tag 8) and CatalogFeedUrlField (tag 9) fit completely inside viewport.
+    c.set_insets(SafeArea::ZERO, 0);
+    c.resize((640, 360));
+    c.touch_seen = true;
+    let _ = c.frame();
+
+    // CatalogSearchField (tag 8) under landscape soft keyboard.
+    c.catalog.reveal = Some(Action::CatalogSearchField);
+    click(&mut c, Action::CatalogSearchField);
+    let _ = c.frame();
+    assert_eq!(
+        c.active_text().map(|(tag, _)| tag),
+        Some(MOD_CATALOG_SEARCH_FIELD)
+    );
+    c.set_insets(SafeArea::ZERO, 220);
+    assert!(c.pending_typing_scroll);
+    let _ = c.frame();
+    assert!(!c.pending_typing_scroll);
+    let search_vp = c.scroll_metrics.viewport;
+    assert!(
+        search_vp.h >= 44,
+        "landscape search viewport too short: {search_vp:?}"
+    );
+    let search_rect = c.active_typing_rect().expect("search typing rect");
+    assert_eq!(
+        search_rect.intersect(&search_vp),
+        search_rect,
+        "search rect {search_rect:?} must fit completely inside viewport {search_vp:?}"
+    );
+    c.dismiss_typing();
+
+    // CatalogFeedUrlField (tag 9) under landscape soft keyboard.
+    c.set_insets(SafeArea::ZERO, 0);
+    c.catalog.reveal = Some(Action::CatalogFeedUrlField);
+    let _ = c.frame();
+    click(&mut c, Action::CatalogFeedUrlField);
+    let _ = c.frame();
+    assert_eq!(
+        c.active_text().map(|(tag, _)| tag),
+        Some(MOD_CATALOG_FEED_FIELD)
+    );
+    c.set_insets(SafeArea::ZERO, 220);
+    assert!(c.pending_typing_scroll);
+    let _ = c.frame();
+    assert!(!c.pending_typing_scroll);
+    let feed_vp = c.scroll_metrics.viewport;
+    assert!(
+        feed_vp.h >= 44,
+        "landscape feed URL viewport too short: {feed_vp:?}"
+    );
+    let feed_rect = c.active_typing_rect().expect("feed URL typing rect");
+    assert_eq!(
+        feed_rect.intersect(&feed_vp),
+        feed_rect,
+        "feed URL rect {feed_rect:?} must fit completely inside viewport {feed_vp:?}"
+    );
+    c.dismiss_typing();
+    assert!(c.active_text().is_none());
 }
 
 #[test]
@@ -1974,4 +2063,378 @@ fn remote_mod_rejection_paths_cover_all_error_categories() {
     }
     assert!(c.library.entries.is_empty());
     assert!(c.active_mod().is_none());
+}
+
+#[test]
+fn incompatible_mod_replacement_disclosure_by_name_and_effective_id_clean_and_dirty() {
+    let (existing_by_name, _) = money_zip("NamedPack", 12500, None);
+    let (existing_by_id, _) =
+        money_zip("Legacy Label", 13000, Some(json!({"id": "shared-mod-id"})));
+    let (existing_enabled, _) = money_zip("EnabledPack", 13500, None);
+
+    let (incompat_by_name, incompat_name_sha) =
+        money_zip("NamedPack", 14000, Some(json!({"target_game": "free"})));
+    let (incompat_by_id, incompat_id_sha) = money_zip(
+        "Renamed Free Edition",
+        14500,
+        Some(json!({"id": "shared-mod-id", "target_game": "free"})),
+    );
+    let (incompat_enabled, incompat_enabled_sha) =
+        money_zip("EnabledPack", 15000, Some(json!({"target_game": "free"})));
+
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "https://catalog.example/mods/incompat-name.zip".into(),
+        Ok(incompat_by_name),
+    );
+    routes.insert(
+        "https://catalog.example/mods/incompat-id.zip".into(),
+        Ok(incompat_by_id),
+    );
+    routes.insert(
+        "https://catalog.example/mods/incompat-enabled.zip".into(),
+        Ok(incompat_enabled),
+    );
+
+    let store = seeded_store(&[
+        (&existing_by_name, false),
+        (&existing_by_id, false),
+        (&existing_enabled, true),
+    ]);
+
+    let mut c = Client::new();
+    c.resize((960, 900));
+    c.attach_mod_store(Box::new(store));
+    c.set_default_catalog_url(CURATED_URL.into());
+    c.set_remote_fetcher(fetcher_from_map(routes));
+    c.mount(files());
+    finish(&mut c);
+    assert_eq!(c.library.entries.len(), 3);
+    assert!(!c.has_pending_selection());
+
+    let open_review = |c: &mut Client, url: &str, sha: &str| {
+        c.start_remote_mod_download(RemoteModRequest {
+            url: ValidatedUrl::parse(url).unwrap(),
+            expected_sha256: sha.to_owned(),
+            expected_bytes: None,
+            label: None,
+            catalog_meta: None,
+        });
+        finish(c);
+        assert_eq!(c.mods_probe(), "review:ready");
+        flattened_text(&c.frame().0)
+    };
+
+    // 1. Clean state: incompatible replacement by matching name (disabled installed mod).
+    let text = open_review(
+        &mut c,
+        "https://catalog.example/mods/incompat-name.zip",
+        &incompat_name_sha,
+    );
+    assert!(
+        text.contains("NamedPack targets Free Pack, not Yuri's Revenge."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Replaces existing 'NamedPack' in your library."),
+        "{text}"
+    );
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::ReviewInstall))
+            .is_none()
+    );
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::ReviewAddDisabled))
+            .is_some()
+    );
+    click(&mut c, Action::ReviewClose);
+
+    // 2. Clean state: incompatible replacement by matching effective_id (disabled installed mod).
+    let text = open_review(
+        &mut c,
+        "https://catalog.example/mods/incompat-id.zip",
+        &incompat_id_sha,
+    );
+    assert!(
+        text.contains("Renamed Free Edition targets Free Pack, not Yuri's Revenge."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Replaces existing 'Legacy Label' in your library."),
+        "{text}"
+    );
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::ReviewInstall))
+            .is_none()
+    );
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::ReviewAddDisabled))
+            .is_some()
+    );
+    click(&mut c, Action::ReviewClose);
+
+    // 3. Clean state: incompatible replacement of currently enabled installed mod.
+    let text = open_review(
+        &mut c,
+        "https://catalog.example/mods/incompat-enabled.zip",
+        &incompat_enabled_sha,
+    );
+    assert!(
+        text.contains("EnabledPack targets Free Pack, not Yuri's Revenge."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Replaces existing 'EnabledPack' in your library."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Replaces currently enabled 'EnabledPack'. Disable it in Mods first."),
+        "{text}"
+    );
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::ReviewInstall))
+            .is_none()
+    );
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::ReviewAddDisabled))
+            .is_none()
+    );
+    click(&mut c, Action::ReviewClose);
+
+    // 4. Dirty draft: incompatible replacements by BOTH name and effective_id show
+    //    incompatibility, replacement, AND dirty-draft staging disclosures together.
+    open_manager(&mut c);
+    click(&mut c, Action::Toggle(2)); // Disable EnabledPack in draft -> dirty!
+    assert!(c.has_pending_selection());
+
+    let text = open_review(
+        &mut c,
+        "https://catalog.example/mods/incompat-name.zip",
+        &incompat_name_sha,
+    );
+    assert!(
+        text.contains("NamedPack targets Free Pack, not Yuri's Revenge."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Replaces existing 'NamedPack' in your library."),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "You have unapplied mod changes. Accepting stages this mod in Mods for explicit Apply."
+        ),
+        "{text}"
+    );
+    click(&mut c, Action::ReviewClose);
+
+    let text = open_review(
+        &mut c,
+        "https://catalog.example/mods/incompat-id.zip",
+        &incompat_id_sha,
+    );
+    assert!(
+        text.contains("Renamed Free Edition targets Free Pack, not Yuri's Revenge."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Replaces existing 'Legacy Label' in your library."),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "You have unapplied mod changes. Accepting stages this mod in Mods for explicit Apply."
+        ),
+        "{text}"
+    );
+    click(&mut c, Action::ReviewClose);
+}
+
+#[test]
+fn local_rules_mode_still_dispatches_pending_browser_invite() {
+    let rule = json!({"schema":1,"mode":"patch","sim":{"general":{"economy":{
+        "min_money":2000, "max_money":26000, "money":12500, "money_increment":500, "crates":false
+    }}}})
+    .to_string();
+
+    let mut c = Client::new();
+    c.resize((960, 720));
+    c.rule_files.push("setup.jsonc", rule).unwrap();
+    c.browser_connect = Some(dummy_browser_connect);
+    c.set_pending_browser_invite(true);
+    c.set_startup_mod_link(Some(Ok(ModLink {
+        url: ValidatedUrl::parse("https://catalog.example/mods/ignored.zip").unwrap(),
+        sha256: "a".repeat(64),
+    })));
+    c.mount(files());
+    finish(&mut c);
+
+    assert!(!c.offer_mod());
+    assert!(c.remote_review.is_none());
+    assert_eq!(c.shell.screen, Screen::Multiplayer);
+    assert!(
+        c.net_status.0.contains("Invite received"),
+        "status={}",
+        c.net_status.0
+    );
+
+    // Benchmark mode still suppresses browser invites.
+    let mut cb = Client::new();
+    cb.resize((960, 720));
+    cb.benchmark = true;
+    cb.browser_connect = Some(dummy_browser_connect);
+    cb.set_pending_browser_invite(true);
+    cb.mount(files());
+    finish(&mut cb);
+    assert_eq!(cb.shell.screen, Screen::Menu);
+}
+
+#[test]
+fn cancelling_inflight_catalog_fetch_via_installed_tab_preserves_dirty_draft() {
+    let (keep_zip, _) = money_zip("KeepMe", 12500, None);
+    let catalog_json = json!({
+        "schema": 1,
+        "name": "Stalled Feed",
+        "mods": []
+    });
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        CURATED_URL.into(),
+        Ok(Bytes::from(catalog_json.to_string())),
+    );
+
+    let store = seeded_store(&[(&keep_zip, false)]);
+    let mut c = Client::new();
+    c.resize((960, 720));
+    c.attach_mod_store(Box::new(store));
+    c.set_default_catalog_url(CURATED_URL.into());
+    c.set_remote_fetcher(fetcher_from_map(routes));
+    c.mount(files());
+    finish(&mut c);
+
+    // Dirty the draft by toggling KeepMe enabled without applying.
+    open_manager(&mut c);
+    click(&mut c, Action::Toggle(0));
+    assert!(c.has_pending_selection());
+    assert!(c.editor.as_ref().unwrap().draft.entries[0].enabled);
+
+    // Open Catalog tab -> starts Job::FetchCatalog (busy == true).
+    click(&mut c, Action::Tab(Tab::Catalog));
+    assert!(c.busy());
+    assert_eq!(c.mods_probe(), "catalog:loading");
+    let stale_job = c.job.take().expect("in-flight catalog fetch job");
+
+    // Installed tab stays enabled while busy; clicking it cancels fetch and keeps dirty draft!
+    let _ = c.frame();
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::Tab(Tab::Installed)))
+            .is_some()
+    );
+    click(&mut c, Action::Tab(Tab::Installed));
+    assert!(!c.busy());
+    assert!(c.catalog.active_fetch_id.is_none());
+    assert_eq!(c.editor.as_ref().unwrap().tab, Tab::Installed);
+    assert!(c.has_pending_selection());
+    assert!(c.editor.as_ref().unwrap().draft.entries[0].enabled);
+
+    // Late completion of the cancelled fetch is ignored without touching draft or tab.
+    complete(&mut c, stale_job);
+    assert_eq!(c.editor.as_ref().unwrap().tab, Tab::Installed);
+    assert!(c.editor.as_ref().unwrap().draft.entries[0].enabled);
+}
+
+#[test]
+fn desktop_catalog_refresh_focus_mark_is_drawn_unclipped() {
+    let catalog_json = json!({
+        "schema": 1,
+        "name": "Focus Feed",
+        "mods": []
+    });
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        CURATED_URL.into(),
+        Ok(Bytes::from(catalog_json.to_string())),
+    );
+    let mut c = base_with_fetcher(fetcher_from_map(routes));
+    assert!(!Action::CatalogRefresh.in_list());
+    assert!(Action::CatalogRetry.in_list());
+
+    open_manager(&mut c);
+    click(&mut c, Action::Tab(Tab::Catalog));
+    finish(&mut c);
+
+    // Tab 1 -> Installed, Tab 2 -> desktop sticky toolbar Refresh (Action::CatalogRefresh).
+    let _ = c.frame();
+    c.key(Key::Tab, true);
+    c.key(Key::Tab, false);
+    let _ = c.frame();
+    c.key(Key::Tab, true);
+    c.key(Key::Tab, false);
+    assert_eq!(
+        c.menu_focus.at,
+        Some(MenuHit::Manage(Action::CatalogRefresh))
+    );
+
+    let (draw, _) = c.frame();
+    let ref_rect = c
+        .menu_targets
+        .rect_of(&MenuHit::Manage(Action::CatalogRefresh))
+        .expect("desktop CatalogRefresh rect");
+    assert!(
+        ref_rect.bottom() <= c.scroll_metrics.viewport.y,
+        "desktop CatalogRefresh {ref_rect:?} should be above viewport {:?}",
+        c.scroll_metrics.viewport
+    );
+    assert!(
+        draw.prims.iter().any(|p| matches!(
+            p,
+            Prim::Frame { rect, rgba } if *rgba == colour::FOCUS && *rect == ref_rect.inset(-2)
+        )),
+        "desktop CatalogRefresh focus mark must be drawn unclipped outside Prim::Clip"
+    );
+}
+
+#[test]
+fn deferred_empty_hydration_restores_ready_status_after_leaving_settings() {
+    let mut c = Client::new();
+    c.resize((960, 720));
+    c.set_web_mod_store_attached(true);
+    c.mount(files());
+    finish(&mut c);
+
+    // Click Mods before hydration -> shows loading status and queues pending_open_mods.
+    c.menu_press(MenuHit::Mod);
+    assert!(c.editor.is_none());
+    assert_eq!(c.status, "Loading saved mod library...");
+
+    // Open Settings, then deliver HydrateOutcome::Empty while away from the idle menu.
+    c.menu_press(MenuHit::Settings);
+    assert_eq!(c.shell.screen, Screen::Settings);
+    c.web_mod_store_loaded(HydrateOutcome::Empty);
+    assert!(
+        !c.mod_store_restored,
+        "Empty outcome must defer until returning to idle menu"
+    );
+    assert!(c.editor.is_none());
+
+    // Closing Settings settles deferred Empty hydration (restoring ready status) and opens Mods.
+    c.settings_click(SettingsHit::Back);
+    assert!(c.mod_store_restored);
+    assert!(c.editor.is_some());
+
+    // Closing Mods leaves the menu with the restored ready status, never stale loading status.
+    click(&mut c, Action::Cancel);
+    assert_ne!(c.status, "Loading saved mod library...");
+    assert!(
+        c.status.starts_with("Install ready:"),
+        "status={}",
+        c.status
+    );
 }

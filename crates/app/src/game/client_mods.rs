@@ -379,19 +379,7 @@ impl Client {
             return;
         }
         if self.install.is_none() || !self.idle_menu() {
-            match outcome {
-                mod_store::HydrateOutcome::Empty => {
-                    self.mod_store_restored = true;
-                    self.mod_store_read_only = false;
-                    if matches!(self.mod_persist_notice, Some(PersistNotice::ReadOnly(_))) {
-                        self.mod_persist_notice = None;
-                    }
-                }
-                other @ (mod_store::HydrateOutcome::Loaded(_)
-                | mod_store::HydrateOutcome::Failed(_)) => {
-                    self.pending_web_hydrated = Some(other);
-                }
-            }
+            self.pending_web_hydrated = Some(outcome);
             return;
         }
         self.settle_web_hydration(outcome);

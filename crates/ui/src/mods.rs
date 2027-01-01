@@ -64,8 +64,10 @@ pub enum Action {
     CatalogClearSearch,
     /// Toggle filtering catalog entries to the active base-game pack.
     CatalogCompatibleOnly,
-    /// Reload the active catalog feed.
+    /// Reload the active catalog feed from the sticky toolbar.
     CatalogRefresh,
+    /// Reload or retry the active catalog feed from the scrollable body.
+    CatalogRetry,
     /// Switch to the next configured catalog feed.
     CatalogNextFeed,
     /// Show or hide the custom catalog feed URL form.
@@ -103,7 +105,7 @@ impl Action {
                     | Self::CatalogSearchField
                     | Self::CatalogClearSearch
                     | Self::CatalogCompatibleOnly
-                    | Self::CatalogRefresh
+                    | Self::CatalogRetry
                     | Self::CatalogNextFeed
                     | Self::CatalogToggleAddFeed
                     | Self::CatalogFeedUrlField

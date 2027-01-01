@@ -132,6 +132,14 @@ impl Client {
         if action == Action::Cancel {
             return self.cancel_mods();
         }
+        if self.busy {
+            if action == Action::Tab(Tab::Installed)
+                && self.editor.as_ref().is_some_and(|e| e.tab == Tab::Catalog)
+            {
+                self.switch_to_installed_tab();
+            }
+            return;
+        }
         if matches!(
             action,
             Action::Tab(_)
@@ -140,6 +148,7 @@ impl Client {
                 | Action::CatalogClearSearch
                 | Action::CatalogCompatibleOnly
                 | Action::CatalogRefresh
+                | Action::CatalogRetry
                 | Action::CatalogNextFeed
                 | Action::CatalogToggleAddFeed
                 | Action::CatalogFeedUrlField
@@ -148,9 +157,6 @@ impl Client {
                 | Action::CatalogDownload(_)
         ) {
             return self.catalog_action(action);
-        }
-        if self.busy {
-            return;
         }
         let Some(editor) = &mut self.editor else {
             return;

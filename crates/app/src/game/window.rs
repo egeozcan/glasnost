@@ -284,6 +284,8 @@ pub fn run_game(mut options: GameOptions) -> Result<(), winit::error::EventLoopE
         #[cfg(target_arch = "wasm32")]
         mods_probed: String::new(),
         #[cfg(target_arch = "wasm32")]
+        mod_persist_probed: String::new(),
+        #[cfg(target_arch = "wasm32")]
         files_probed: String::new(),
         hidden: Hidden::default(),
         redraw_requested: false,
@@ -293,7 +295,7 @@ pub fn run_game(mut options: GameOptions) -> Result<(), winit::error::EventLoopE
         #[cfg(target_arch = "wasm32")]
         web_mod_load_gen: 0,
         #[cfg(target_arch = "wasm32")]
-        web_mod_save_gen: 0,
+        web_mod_save: super::client::ModSaveTracker::default(),
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -357,6 +359,8 @@ struct GameApp {
     #[cfg(target_arch = "wasm32")]
     mods_probed: String,
     #[cfg(target_arch = "wasm32")]
+    mod_persist_probed: String,
+    #[cfg(target_arch = "wasm32")]
     files_probed: String,
     /// Whether the window is hidden, so that it asks for no redraw (#99).
     hidden: Hidden,
@@ -370,9 +374,9 @@ struct GameApp {
     /// Monotonic generation for async IndexedDB mod library loads (ignores stale replies).
     #[cfg(target_arch = "wasm32")]
     web_mod_load_gen: u64,
-    /// Monotonic generation for async IndexedDB mod library saves (ignores stale replies).
+    /// Monotonic generation tracker for async IndexedDB mod library saves (ignores stale replies).
     #[cfg(target_arch = "wasm32")]
-    web_mod_save_gen: u64,
+    web_mod_save: super::client::ModSaveTracker,
 }
 
 /// Layout is sampled only on browser viewport events. Keep the CSS distances
@@ -715,8 +719,7 @@ impl GameApp {
         if let Some(web_store) = self.options.web_mod_store
             && let Some(save) = self.client.take_pending_mod_save()
         {
-            self.web_mod_save_gen = self.web_mod_save_gen.wrapping_add(1);
-            let generation = self.web_mod_save_gen;
+            let generation = self.web_mod_save.begin();
             let proxy = self.proxy.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 let result = (web_store.save)(save.state_json, save.zips, save.keep).await;
@@ -1062,14 +1065,10 @@ impl ApplicationHandler<GameEvent> for GameApp {
             }
             #[cfg(target_arch = "wasm32")]
             GameEvent::ModSaveDone(generation, result) => {
-                if generation == self.web_mod_save_gen {
-                    match result {
-                        Ok(()) => self.client.mod_persist_succeeded(),
-                        Err(reason) => {
-                            log::warn!("web mod library not persisted: {reason}");
-                            self.client.mod_persist_failed(reason);
-                        }
-                    }
+                if self
+                    .web_mod_save
+                    .finish(generation, result, &mut self.client)
+                {
                     self.request_redraw_if_shown();
                 }
             }
@@ -1345,6 +1344,15 @@ impl ApplicationHandler<GameEvent> for GameApp {
                         {
                             let _ = body.dataset().set("glasnostMods", &mods);
                             self.mods_probed = mods;
+                        }
+                        let mod_persist = self.client.persist_notice_kind();
+                        if mod_persist != self.mod_persist_probed
+                            && let Some(body) = web_sys::window()
+                                .and_then(|w| w.document())
+                                .and_then(|d| d.body())
+                        {
+                            let _ = body.dataset().set("glasnostModPersist", mod_persist);
+                            self.mod_persist_probed = mod_persist.to_owned();
                         }
                         let room = self.client.room_probe();
                         if room != self.room_probed

@@ -244,7 +244,11 @@ impl ReviewMod<'_> {
         }
 
         if let Some(note) = self.library_note {
-            details.push((note.to_owned(), colour::ACCENT));
+            for part in note.split('\n') {
+                if !part.is_empty() {
+                    details.push((part.to_owned(), colour::ACCENT));
+                }
+            }
         }
         if let Some(note) = self.add_disabled_note {
             details.push((note.to_owned(), colour::ACCENT));

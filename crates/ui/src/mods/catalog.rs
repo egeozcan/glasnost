@@ -97,6 +97,9 @@ pub struct CatalogView<'a> {
     pub notice: Option<&'a str>,
     /// Whether an active background job disables mutating actions.
     pub busy: bool,
+    /// Whether to omit the bottom footer bar (e.g. while a mobile soft keyboard
+    /// is visible) so the scrolling viewport keeps room for the active text field.
+    pub hide_footer: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -157,7 +160,8 @@ impl CatalogControls {
         add_focus: bool,
     ) {
         let hit = MenuHit::Manage(action);
-        let enabled = enabled && (!self.busy || action == Action::Cancel);
+        let enabled = enabled
+            && (!self.busy || matches!(action, Action::Cancel | Action::Tab(Tab::Installed)));
         if enabled {
             if add_focus {
                 self.targets.push_focus(rect, hit);
@@ -387,7 +391,11 @@ impl CatalogView<'_> {
             CardLayout::Split
         };
         let footer = panel.bottom() - BUTTON - GAP;
-        let bottom = footer - GAP;
+        let bottom = if self.hide_footer {
+            panel.bottom() - 1
+        } else {
+            footer - GAP
+        };
         let toolbar = BUTTON + 2 * GAP;
         let compact = bottom - top - toolbar < 2 * BUTTON;
         let start = if compact { top } else { top + toolbar };
@@ -402,7 +410,6 @@ impl CatalogView<'_> {
 
         // Top toolbar when there is enough vertical room.
         let is_error = matches!(self.state, CatalogFeedState::Error(_));
-        let mut toolbar_refresh_rect = None;
         if !compact {
             let y_bar = top + GAP;
             let (inst_r, cat_r, ref_r) = if inner >= 480 {
@@ -438,10 +445,16 @@ impl CatalogView<'_> {
                 colour::ACCENT,
             );
             if is_error {
-                // Draw toolbar Refresh after body so body Retry owns the focus
-                // stop and primary `rect_of` hit while toolbar Refresh remains
-                // clickable.
-                toolbar_refresh_rect = Some(ref_r);
+                // On error, body Retry owns the keyboard focus stop while
+                // toolbar Refresh remains directly clickable.
+                c.sticky_hit_button(
+                    &mut d,
+                    ref_r,
+                    Action::CatalogRefresh,
+                    "Refresh",
+                    true,
+                    ButtonTone::Standard,
+                );
             } else {
                 let can_refresh = !matches!(self.state, CatalogFeedState::Loading);
                 c.sticky_button(
@@ -659,7 +672,7 @@ impl CatalogView<'_> {
                 Action::CatalogClearSearch | Action::CatalogCompatibleOnly => {
                     scroll = reveal_span(search_btns_y, BUTTON, viewport.h, scroll, metrics);
                 }
-                Action::CatalogRefresh => {
+                Action::CatalogRetry => {
                     if let Some(ry) = retry_y {
                         scroll = reveal_span(ry, BUTTON, viewport.h, scroll, metrics);
                     } else if show_compact_refresh {
@@ -788,7 +801,7 @@ impl CatalogView<'_> {
                     (inner - 10).max(1),
                     BUTTON,
                 ),
-                Action::CatalogRefresh,
+                Action::CatalogRetry,
                 "Refresh feed",
                 can_refresh,
                 ButtonTone::Standard,
@@ -930,7 +943,7 @@ impl CatalogView<'_> {
                 c.scroll_button(
                     &mut body,
                     Rect::new(x, y, inner.min(200), BUTTON),
-                    Action::CatalogRefresh,
+                    Action::CatalogRetry,
                     "Retry",
                     true,
                     ButtonTone::Primary,
@@ -1011,50 +1024,39 @@ impl CatalogView<'_> {
             );
         }
 
-        // Toolbar Refresh deferred until after body on Error so body Retry is
-        // first in hit list and owns the single focus stop.
-        if let Some(ref_r) = toolbar_refresh_rect {
-            c.sticky_hit_button(
-                &mut d,
-                ref_r,
-                Action::CatalogRefresh,
-                "Refresh",
-                true,
-                ButtonTone::Standard,
-            );
-        }
-
-        // Footer: [Installed] and [Close].
-        let foot_w = ((inner - GAP) / 2).clamp(1, 186);
-        let foot_inst = Rect::new(x, footer, foot_w, BUTTON);
-        let foot_close = Rect::new(x + inner - foot_w, footer, foot_w, BUTTON);
-        if compact {
+        // Footer: [Installed] and [Close] unless hidden for mobile soft keyboard.
+        if !self.hide_footer {
+            let foot_w = ((inner - GAP) / 2).clamp(1, 186);
+            let foot_inst = Rect::new(x, footer, foot_w, BUTTON);
+            let foot_close = Rect::new(x + inner - foot_w, footer, foot_w, BUTTON);
+            if compact {
+                c.sticky_button(
+                    &mut d,
+                    foot_inst,
+                    Action::Tab(Tab::Installed),
+                    "Installed",
+                    true,
+                    ButtonTone::Quiet,
+                );
+            } else {
+                c.sticky_hit_button(
+                    &mut d,
+                    foot_inst,
+                    Action::Tab(Tab::Installed),
+                    "Installed",
+                    true,
+                    ButtonTone::Quiet,
+                );
+            }
             c.sticky_button(
                 &mut d,
-                foot_inst,
-                Action::Tab(Tab::Installed),
-                "Installed",
-                true,
-                ButtonTone::Quiet,
-            );
-        } else {
-            c.sticky_hit_button(
-                &mut d,
-                foot_inst,
-                Action::Tab(Tab::Installed),
-                "Installed",
+                foot_close,
+                Action::Cancel,
+                "Close",
                 true,
                 ButtonTone::Quiet,
             );
         }
-        c.sticky_button(
-            &mut d,
-            foot_close,
-            Action::Cancel,
-            "Close",
-            true,
-            ButtonTone::Quiet,
-        );
 
         (d, c.targets, metrics, scroll)
     }
@@ -1131,6 +1133,7 @@ mod tests {
             capacity: 32,
             notice: None,
             busy: false,
+            hide_footer: false,
         }
     }
 
@@ -1190,7 +1193,7 @@ mod tests {
                 "Could not reach feed (check CORS headers or HTTPS).",
             ));
             let (draw_e, targets_e, metrics_e, _) =
-                err.view(size, inset(), None, 0, Some(Action::CatalogRefresh));
+                err.view(size, inset(), None, 0, Some(Action::CatalogRetry));
             let err_text = draw_e.texts().concat();
             assert!(
                 err_text.contains("Could not load catalog feed."),
@@ -1198,13 +1201,67 @@ mod tests {
             );
             assert!(err_text.contains("Retry"), "{err_text}");
             let retry = targets_e
-                .rect_of(&MenuHit::Manage(Action::CatalogRefresh))
+                .rect_of(&MenuHit::Manage(Action::CatalogRetry))
                 .unwrap();
             assert_eq!(retry.h, BUTTON);
             assert_eq!(retry.intersect(&metrics_e.viewport), retry);
             assert_eq!(
                 targets_e.hit(retry.centre()),
-                Some(MenuHit::Manage(Action::CatalogRefresh))
+                Some(MenuHit::Manage(Action::CatalogRetry))
+            );
+        }
+    }
+
+    #[test]
+    fn busy_catalog_keeps_installed_tab_and_cancel_enabled_and_hide_footer_reclaims_landscape_height()
+     {
+        // Busy loading state keeps Installed tab and Close enabled across desktop and compact layouts.
+        for size in [(960, 600), (264, 195)] {
+            let mut v = view_with(CatalogFeedState::Loading);
+            v.busy = true;
+            let (_, targets, _, _) = v.view(size, inset(), None, 0, None);
+            assert!(
+                targets
+                    .rect_of(&MenuHit::Manage(Action::Tab(Tab::Installed)))
+                    .is_some(),
+                "Installed tab must remain enabled while busy at {size:?}"
+            );
+            assert!(
+                targets.rect_of(&MenuHit::Manage(Action::Cancel)).is_some(),
+                "Cancel must remain enabled while busy at {size:?}"
+            );
+            assert!(
+                targets
+                    .rect_of(&MenuHit::Manage(Action::CatalogRefresh))
+                    .is_none(),
+                "CatalogRefresh must stay disabled while busy at {size:?}"
+            );
+        }
+
+        // Constrained landscape viewport with soft keyboard inset + hide_footer keeps >= BUTTON viewport height.
+        let mut v = view_with(CatalogFeedState::Ready(Vec::new()));
+        v.adding_feed = true;
+        v.hide_footer = true;
+        let kb_safe = SafeArea {
+            left: 0,
+            right: 0,
+            top: 0,
+            bottom: 264,
+        };
+        for field in [Action::CatalogSearchField, Action::CatalogFeedUrlField] {
+            let (_, targets, metrics, _) = v.view((640, 360), kb_safe, None, 0, Some(field));
+            assert!(
+                metrics.viewport.h >= BUTTON,
+                "viewport {:?} too short for {field:?}",
+                metrics.viewport
+            );
+            let rect = targets
+                .rect_of(&MenuHit::Manage(field))
+                .unwrap_or_else(|| panic!("missing {field:?} under landscape keyboard"));
+            assert_eq!(rect.intersect(&metrics.viewport), rect);
+            assert!(
+                targets.rect_of(&MenuHit::Manage(Action::Cancel)).is_none(),
+                "footer must be hidden while hide_footer is true"
             );
         }
     }

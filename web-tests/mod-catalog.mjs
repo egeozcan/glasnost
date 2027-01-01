@@ -579,9 +579,13 @@ try {
     await waitMods(pageA, "closed/1");
     await waitMod(pageA, "active");
     await waitIdbContains(pageA, modA.sha256);
+    assert.equal(
+      await pageA.evaluate(() => document.body.dataset.glasnostModPersist),
+      "none",
+    );
 
     // Tab B (holding stale empty tabBaseState) accepts Mod B -> session applies Mod B,
-    // but IndexedDB optimistic concurrency aborts write with conflict notice!
+    // but IndexedDB optimistic concurrency aborts write with visible conflict notice!
     await pageB.bringToFront();
     await pageB.locator("canvas").focus();
     await pageB.keyboard.press("Tab");
@@ -590,11 +594,14 @@ try {
     await waitMods(pageB, "closed/1");
     await waitMod(pageB, "active");
 
-    // Wait briefly for Tab B's async IndexedDB conflict warning to log.
-    for (let i = 0; i < 40; i++) {
-      if (warnB.some((w) => w.includes("Saved mod list changed in another tab"))) break;
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    // Wait for Tab B's visible persistence write-failure notice probe and console warning.
+    await pageB.waitForFunction(
+      () => document.body.dataset.glasnostModPersist === "write_failed",
+    );
+    assert.equal(
+      await pageB.evaluate(() => document.body.dataset.glasnostModPersist),
+      "write_failed",
+    );
     assert.ok(
       warnB.some((w) => w.includes("Saved mod list changed in another tab")),
       `expected Tab B conflict warning, got: ${JSON.stringify(warnB)}`,
@@ -605,6 +612,10 @@ try {
     await openAndMount(pageC, `${origin}${basePath}?mode=game&backend=webgl2&probe=1`);
     await waitMods(pageC, "closed/1");
     await waitMod(pageC, "active");
+    assert.equal(
+      await pageC.evaluate(() => document.body.dataset.glasnostModPersist),
+      "none",
+    );
 
     const idb = await readIdbMods(pageC);
     assert.equal(idb.state.entries.length, 1);

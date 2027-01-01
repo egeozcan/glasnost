@@ -52,6 +52,45 @@ impl PersistNotice {
     }
 }
 
+/// Tracks monotonic generation numbers for asynchronous mod-library
+/// persistence writes so stale completions never clobber newer outcomes.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default, Debug)]
+pub(crate) struct ModSaveTracker {
+    generation: u64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl ModSaveTracker {
+    /// Allocates the next generation token for an outgoing persistence write.
+    pub(crate) fn begin(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    /// Applies a completed persistence write to `client` if and only if
+    /// `generation` matches the latest started write. Returns `true` when the
+    /// completion was current and applied, or `false` when stale.
+    pub(crate) fn finish(
+        &mut self,
+        generation: u64,
+        result: Result<(), String>,
+        client: &mut Client,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        match result {
+            Ok(()) => client.mod_persist_succeeded(),
+            Err(reason) => {
+                log::warn!("web mod library not persisted: {reason}");
+                client.mod_persist_failed(reason);
+            }
+        }
+        true
+    }
+}
+
 /// Advisory metadata captured from a catalog listing before downloading its ZIP.
 ///
 /// Verified `mod.json` fields always take precedence once the archive is
@@ -462,6 +501,18 @@ impl Client {
         self.mod_persist_notice.as_ref().map(PersistNotice::message)
     }
 
+    /// Returns a non-sensitive probe tag describing the active persistence
+    /// notice (`"none"`, `"readonly"`, `"nostore"`, or `"write_failed"`).
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(in crate::game) fn persist_notice_kind(&self) -> &'static str {
+        match &self.mod_persist_notice {
+            None => "none",
+            Some(PersistNotice::ReadOnly(_)) => "readonly",
+            Some(PersistNotice::NoStore(_)) => "nostore",
+            Some(PersistNotice::WriteFailed(_)) => "write_failed",
+        }
+    }
+
     /// Records a persistence write failure unless storage is already in
     /// read-only protection mode.
     pub fn mod_persist_failed(&mut self, reason: String) {
@@ -796,7 +847,7 @@ impl Client {
         }
     }
 
-    fn switch_to_installed_tab(&mut self) {
+    pub(super) fn switch_to_installed_tab(&mut self) {
         self.cancel_catalog_fetch();
         self.catalog.focus = None;
         self.catalog.adding_feed = false;
@@ -894,7 +945,7 @@ impl Client {
                 self.catalog.focus = None;
                 self.catalog.compatible_only = !self.catalog.compatible_only;
             }
-            Action::CatalogRefresh => {
+            Action::CatalogRefresh | Action::CatalogRetry => {
                 self.catalog.focus = None;
                 self.start_catalog_fetch();
             }
@@ -1136,6 +1187,7 @@ impl Client {
             _ => Vec::new(),
         };
 
+        let hide_footer = (self.touch_seen || self.keyboard_inset > 0) && self.mod_catalog_typing();
         let render = |this: &Self, scroll: i32, reveal: Option<Action>| {
             let (feed_name, total_count, state) = match &this.catalog.load {
                 CatalogLoadState::Idle => (
@@ -1210,6 +1262,7 @@ impl Client {
                 capacity: LOCAL_MAX_MODS,
                 notice: this.persist_notice_text(),
                 busy: this.busy,
+                hide_footer,
             }
             .view(size, safe, hover, scroll, reveal)
         };
@@ -1332,29 +1385,41 @@ impl Client {
                         } else {
                             Some("Stage disabled in draft")
                         };
-                    let mut note = String::from(
-                        "You have unapplied mod changes. Accepting stages this mod in Mods for explicit Apply.",
-                    );
+                    let mut notes: Vec<String> = Vec::new();
                     if target_incompatible && let Some(pack) = active_pack {
-                        note = format!(
-                            "{} targets {}, not {}. {note}",
+                        notes.push(format!(
+                            "{} targets {}, not {}.",
                             pkg.name(),
                             manifest_target.label(),
                             pack_label(pack)
-                        );
-                    } else if let Err(why) = &stage_on {
-                        note = format!("{why} {note}");
-                    } else if let RemoteMatch::Replaces { name, .. } = &conflict {
-                        note = format!("Replaces existing '{name}' in your draft. {note}");
-                    } else if matches!(conflict, RemoteMatch::Exact { enabled: true, .. }) {
-                        note = format!("Already staged and enabled in your draft. {note}");
+                        ));
                     }
+                    match &conflict {
+                        RemoteMatch::Exact { enabled: true, .. } => {
+                            notes.push("Already staged and enabled in your draft.".into());
+                        }
+                        RemoteMatch::Exact { enabled: false, .. } => {
+                            notes.push("Already staged in your draft (disabled).".into());
+                        }
+                        RemoteMatch::Replaces { name, .. } => {
+                            notes.push(format!("Replaces existing '{name}' in your library."));
+                        }
+                        RemoteMatch::None => {}
+                    }
+                    if let Some(why) = stage_on.as_ref().err().or_else(|| stage_off.as_ref().err())
+                    {
+                        notes.push(why.clone());
+                    }
+                    notes.push(
+                        "You have unapplied mod changes. Accepting stages this mod in Mods for explicit Apply."
+                            .into(),
+                    );
                     (
                         "Stage enabled in draft",
                         can_install,
                         add_disabled_label,
                         can_add_disabled,
-                        Some(note),
+                        Some(notes.join("\n")),
                         None,
                     )
                 } else {
@@ -1386,41 +1451,60 @@ impl Client {
                             name,
                             enabled: true,
                             ..
-                        } => Some(format!(
-                            "Replaces currently enabled '{name}'. Use Install and apply, or disable it in Mods first."
-                        )),
+                        } => Some(if target_incompatible {
+                            format!(
+                                "Replaces currently enabled '{name}'. Disable it in Mods first."
+                            )
+                        } else {
+                            format!(
+                                "Replaces currently enabled '{name}'. Use Install and apply, or disable it in Mods first."
+                            )
+                        }),
                         _ => None,
                     };
-                    let library_note = if target_incompatible {
-                        active_pack.map(|pack| {
-                            format!(
-                                "{} targets {}, not {}.",
-                                pkg.name(),
-                                manifest_target.label(),
-                                pack_label(pack)
-                            )
-                        })
-                    } else {
-                        match &conflict {
-                            RemoteMatch::Exact { enabled: true, .. } => Some(
+                    let mut notes: Vec<String> = Vec::new();
+                    if target_incompatible && let Some(pack) = active_pack {
+                        notes.push(format!(
+                            "{} targets {}, not {}.",
+                            pkg.name(),
+                            manifest_target.label(),
+                            pack_label(pack)
+                        ));
+                    }
+                    match &conflict {
+                        RemoteMatch::Exact { enabled: true, .. } => {
+                            notes.push(
                                 "Already installed and enabled in your local mod library.".into(),
-                            ),
-                            RemoteMatch::Exact { enabled: false, .. } => Some(
-                                "Already installed in your local mod library (disabled).".into(),
-                            ),
-                            RemoteMatch::Replaces {
-                                name,
-                                enabled: false,
-                                ..
-                            } => Some(format!("Replaces existing '{name}' in your library.")),
-                            RemoteMatch::Replaces { enabled: true, .. } => None,
-                            RemoteMatch::None => stage_on
-                                .as_ref()
-                                .err()
-                                .or_else(|| stage_off.as_ref().err())
-                                .cloned(),
+                            );
                         }
-                    };
+                        RemoteMatch::Exact { enabled: false, .. } => {
+                            notes.push(
+                                "Already installed in your local mod library (disabled).".into(),
+                            );
+                        }
+                        RemoteMatch::Replaces {
+                            name,
+                            enabled: false,
+                            ..
+                        } => {
+                            notes.push(format!("Replaces existing '{name}' in your library."));
+                        }
+                        RemoteMatch::Replaces {
+                            name,
+                            enabled: true,
+                            ..
+                        } => {
+                            if target_incompatible {
+                                notes.push(format!("Replaces existing '{name}' in your library."));
+                            }
+                        }
+                        RemoteMatch::None => {}
+                    }
+                    if let Some(why) = stage_on.as_ref().err().or_else(|| stage_off.as_ref().err())
+                    {
+                        notes.push(why.clone());
+                    }
+                    let library_note = (!notes.is_empty()).then(|| notes.join("\n"));
                     (
                         install_label,
                         can_install,
@@ -1630,7 +1714,8 @@ impl Client {
             return;
         }
 
-        // 3. Reject remote deep links cleanly when mods cannot be offered.
+        // 3. Mod-specific pending work requires offer_mod(); browser invites
+        //    still dispatch cleanly in local rules mode (?mode=game&rules=pick).
         if !self.offer_mod() {
             self.pending_open_mods = false;
             let had_link = self.pending_mod_link.take().is_some();
@@ -1638,81 +1723,82 @@ impl Client {
             if had_link || had_cat {
                 self.status = "Remote mod and catalog links are unavailable in this mode.".into();
             }
-            return;
-        }
-
-        // 4. Priority 1: ?mod=<url>&sha256=<hex> / --mod-url deep link.
-        if let Some(link_res) = self.pending_mod_link.take() {
-            match link_res {
-                Ok(link) => {
-                    self.start_remote_mod_download(RemoteModRequest {
-                        url: link.url,
-                        expected_sha256: link.sha256,
-                        expected_bytes: None,
-                        label: None,
-                        catalog_meta: None,
-                    });
-                }
-                Err(why) => {
-                    self.reset_mod_controls();
-                    self.remote_review = Some(RemoteReview::Error {
-                        title: "INVALID MOD LINK",
-                        message: why,
-                        origin_url: None,
-                        retry: None,
-                    });
-                }
-            }
-            return;
-        }
-
-        // 5. Priority 2: ?catalog=<url> / --catalog-url deep link.
-        if let Some(cat_res) = self.pending_catalog_url.take() {
-            match cat_res {
-                Ok(url) => {
-                    let canonical = url.as_str().to_owned();
-                    let curated = self.curated_catalog_url();
-                    if canonical == curated {
-                        self.settings.catalog_active.clear();
-                        self.catalog.selected_url = None;
-                    } else if self.settings.catalog_feeds.contains(&canonical) {
-                        self.settings.catalog_active = canonical;
-                        self.catalog.selected_url = None;
-                    } else {
-                        self.catalog.ephemeral_feed = Some(canonical.clone());
-                        self.catalog.selected_url = Some(canonical);
-                    }
-                    self.open_catalog_tab();
-                }
-                Err(why) => {
-                    if self.editor.is_none() {
-                        self.open_mod_manager(self.library.clone());
-                    }
-                    self.catalog.focus = None;
-                    self.catalog.adding_feed = false;
-                    self.catalog.feed_input_error = None;
-                    self.reset_mod_controls();
-                    if let Some(editor) = &mut self.editor {
-                        editor.tab = Tab::Catalog;
-                    }
-                    let feeds = self.catalog_feed_urls();
-                    let idx = self.active_catalog_feed_index(&feeds);
-                    self.catalog.loaded_url = Some(feeds[idx].clone());
-                    self.catalog.load = CatalogLoadState::Error(why);
-                }
-            }
-            return;
-        }
-
-        // 6. Priority 3: deferred user click on MenuHit::Mod while hydrating.
-        if std::mem::take(&mut self.pending_open_mods) {
-            self.open_mod_manager(self.library.clone());
         } else {
-            // 7. Priority 4: pending browser #invite=.
-            #[cfg(any(target_arch = "wasm32", test))]
-            if std::mem::take(&mut self.pending_browser_invite) {
-                self.show_browser_invite();
+            // 4. Priority 1: ?mod=<url>&sha256=<hex> / --mod-url deep link.
+            if let Some(link_res) = self.pending_mod_link.take() {
+                match link_res {
+                    Ok(link) => {
+                        self.start_remote_mod_download(RemoteModRequest {
+                            url: link.url,
+                            expected_sha256: link.sha256,
+                            expected_bytes: None,
+                            label: None,
+                            catalog_meta: None,
+                        });
+                    }
+                    Err(why) => {
+                        self.reset_mod_controls();
+                        self.remote_review = Some(RemoteReview::Error {
+                            title: "INVALID MOD LINK",
+                            message: why,
+                            origin_url: None,
+                            retry: None,
+                        });
+                    }
+                }
+                return;
             }
+
+            // 5. Priority 2: ?catalog=<url> / --catalog-url deep link.
+            if let Some(cat_res) = self.pending_catalog_url.take() {
+                match cat_res {
+                    Ok(url) => {
+                        let canonical = url.as_str().to_owned();
+                        let curated = self.curated_catalog_url();
+                        if canonical == curated {
+                            self.settings.catalog_active.clear();
+                            self.catalog.selected_url = None;
+                        } else if self.settings.catalog_feeds.contains(&canonical) {
+                            self.settings.catalog_active = canonical;
+                            self.catalog.selected_url = None;
+                        } else {
+                            self.catalog.ephemeral_feed = Some(canonical.clone());
+                            self.catalog.selected_url = Some(canonical);
+                        }
+                        self.open_catalog_tab();
+                    }
+                    Err(why) => {
+                        if self.editor.is_none() {
+                            self.open_mod_manager(self.library.clone());
+                        }
+                        self.catalog.focus = None;
+                        self.catalog.adding_feed = false;
+                        self.catalog.feed_input_error = None;
+                        self.reset_mod_controls();
+                        if let Some(editor) = &mut self.editor {
+                            editor.tab = Tab::Catalog;
+                        }
+                        let feeds = self.catalog_feed_urls();
+                        let idx = self.active_catalog_feed_index(&feeds);
+                        self.catalog.loaded_url = Some(feeds[idx].clone());
+                        self.catalog.load = CatalogLoadState::Error(why);
+                    }
+                }
+                return;
+            }
+
+            // 6. Priority 3: deferred user click on MenuHit::Mod while hydrating.
+            if std::mem::take(&mut self.pending_open_mods) {
+                self.open_mod_manager(self.library.clone());
+                #[cfg(any(target_arch = "wasm32", test))]
+                return;
+            }
+        }
+
+        // 7. Priority 4: pending browser #invite=.
+        #[cfg(any(target_arch = "wasm32", test))]
+        if !self.benchmark && std::mem::take(&mut self.pending_browser_invite) {
+            self.show_browser_invite();
         }
     }
 }

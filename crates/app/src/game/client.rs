@@ -1125,10 +1125,12 @@ impl Client {
             return false;
         }
         let before = self.screen_scroll;
-        if r.y < vp.y + 4 {
-            self.scroll_screen(r.y - vp.y - 6);
-        } else if r.bottom() > vp.bottom() - 4 {
-            self.scroll_screen(r.bottom() - vp.bottom() + 6);
+        let margin = 6.min((vp.h - r.h).max(0) / 2);
+        let pad = 4.min(margin);
+        if r.y < vp.y + pad {
+            self.scroll_screen(r.y - vp.y - margin);
+        } else if r.bottom() > vp.bottom() - pad {
+            self.scroll_screen(r.bottom() - vp.bottom() + margin);
         }
         self.screen_scroll != before
     }
@@ -4734,6 +4736,8 @@ pub use generation::{Generated, Generation};
 
 #[path = "client_mod_catalog.rs"]
 mod catalog;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use catalog::ModSaveTracker;
 pub use catalog::{
     CatalogMeta, PersistNotice, RemoteModError, RemoteModRequest, VerifiedRemoteMod,
 };
