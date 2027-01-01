@@ -126,6 +126,7 @@ fn install() -> Install {
             game_speed: 3,
             countries: vec!["Alphaland".into(), "Betaland".into()],
             country_names: Vec::new(),
+            mod_ais: Vec::new(),
             colours: (0..8u8)
                 .map(|i| [40 + 25 * i, 200 - 20 * i, 120, 255])
                 .collect(),

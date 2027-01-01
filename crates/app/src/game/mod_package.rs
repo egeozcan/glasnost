@@ -196,6 +196,8 @@ struct Manifest {
     #[serde(default, deserialize_with = "present")]
     ai: Option<String>,
     #[serde(default)]
+    ais: Vec<Box<RawValue>>,
+    #[serde(default)]
     scripts: Vec<Box<RawValue>>,
     #[serde(default)]
     generators: Vec<Box<RawValue>>,
@@ -273,7 +275,7 @@ impl Manifest {
         // declarations before parsing rules, compiling code or decoding maps.
         if verified.is_some_and(|info| {
             m.name != info.name
-                || m.ai.is_some() != info.scripts.ai
+                || (m.ai.is_some() || !m.ais.is_empty()) != info.scripts.ai
                 || m.scripts.len() != usize::from(info.scripts.gameplay)
                 || m.generators.is_empty() == info.scripts.generators
         }) {
@@ -290,6 +292,7 @@ impl Manifest {
         }
         if m.rules.is_empty()
             && m.ai.is_none()
+            && m.ais.is_empty()
             && m.scripts.is_empty()
             && m.generators.is_empty()
             && m.maps.is_empty()
@@ -300,7 +303,7 @@ impl Manifest {
             && m.effects.is_empty()
         {
             return Err(
-                "mod.json: declare rules, ai, scripts, generators, maps, art, strings, audio, vehicle_destroyed or effects"
+                "mod.json: declare rules, ai, ais, scripts, generators, maps, art, strings, audio, vehicle_destroyed or effects"
                     .into(),
             );
         }
@@ -416,6 +419,11 @@ struct Named {
     file: String,
 }
 
+pub(super) struct NamedAi {
+    pub name: String,
+    pub program: Program,
+}
+
 pub(super) struct Design {
     pub name: String,
     pub source: String,
@@ -441,6 +449,7 @@ pub struct ModPackage {
     metadata: Metadata,
     pub(super) rules: RuleFiles,
     pub(super) ai: Option<Program>,
+    pub(super) ais: Vec<Arc<NamedAi>>,
     pub(super) scripts: Vec<gameplay::Program>,
     pub(super) generators: Vec<Arc<Design>>,
     pub(super) maps: Vec<Arc<LocalMap>>,
@@ -556,6 +565,7 @@ fn object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
 }
 
 const MAX_NAMED: usize = 16;
+const _: () = assert!(MAX_NAMED == glasnost_ai::scripts::MAX_MOD_AIS);
 
 fn parse_named_entries(
     raw: Vec<Box<RawValue>>,
@@ -804,7 +814,7 @@ impl ModPackage {
         Contents {
             rules: !self.rules.is_empty(),
             gameplay: self.scripts.len(),
-            ai: self.ai.is_some(),
+            ai: self.ai.is_some() || !self.ais.is_empty(),
             maps: !self.maps.is_empty(),
             generators: !self.generators.is_empty(),
             art: self.art.is_some() || self.vehicle_destroyed.is_some() || !self.effects.is_empty(),
@@ -818,7 +828,7 @@ impl ModPackage {
             name: self.name.clone(),
             zip: self.file,
             scripts: Scripts {
-                ai: self.ai.is_some(),
+                ai: self.ai.is_some() || !self.ais.is_empty(),
                 gameplay: self.scripts.len() as u8,
                 generators: !self.generators.is_empty(),
             },
@@ -930,6 +940,14 @@ impl ModPackage {
                 Program::compile(&source).map_err(|why| format!("AI: {why}"))
             })
             .transpose()?;
+        let mut ais = Vec::new();
+        for Named { name, file } in parse_named_entries(m.ais, "ai", prior.ais)? {
+            let source =
+                text(&mut files, &file, ".lua").map_err(|why| format!("AI {name}: {why}"))?;
+            work.checkpoint(source.len().max(64 * 1024)).await?;
+            let program = Program::compile(&source).map_err(|why| format!("AI {name}: {why}"))?;
+            ais.push(Arc::new(NamedAi { name, program }));
+        }
         let mut scripts = Vec::new();
         for (i, value) in m.scripts.iter().enumerate() {
             work.checkpoint(64 * 1024).await?;
@@ -1057,6 +1075,7 @@ impl ModPackage {
             metadata,
             rules,
             ai,
+            ais,
             scripts,
             generators,
             maps,

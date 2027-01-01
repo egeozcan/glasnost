@@ -1061,6 +1061,7 @@ mod tests {
             game_speed: 3,
             countries: vec!["Frost".into(), "Ember".into()],
             country_names: Vec::new(),
+            mod_ais: Vec::new(),
             colours: Vec::new(),
         };
         apply_country_names(&mut setup, Some(&parsed));

@@ -62,6 +62,16 @@
       "items": { "$ref": "#/$defs/path", "pattern": "\\.[jJ][sS][oO][nN][cC]$" }
     },
     "ai": { "$ref": "#/$defs/lua" },
+    "ais": {
+      "description": "Named Lua AI opponents selectable per computer seat, up to 16 across enabled mods.",
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/named",
+        "properties": { "file": { "$ref": "#/$defs/lua" } }
+      }
+    },
     "scripts": {
       "description": "Gameplay Lua programs for local skirmishes, in execution order.",
       "type": "array",
@@ -202,6 +212,7 @@
   "anyOf": [
     { "required": ["rules"], "properties": { "rules": { "minItems": 1 } } },
     { "required": ["ai"] },
+    { "required": ["ais"], "properties": { "ais": { "minItems": 1 } } },
     { "required": ["scripts"], "properties": { "scripts": { "minItems": 1 } } },
     { "required": ["generators"], "properties": { "generators": { "minItems": 1 } } },
     { "required": ["maps"], "properties": { "maps": { "minItems": 1 } } },

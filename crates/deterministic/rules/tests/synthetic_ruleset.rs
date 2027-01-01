@@ -167,3 +167,162 @@ fn decimals_are_quoted_with_a_cell_unit() {
         walk(&node, "", &name);
     }
 }
+
+#[test]
+fn ai_role_parses_all_variants_and_omitting_it_preserves_rules_hash() {
+    use glasnost_rules::sim::AiRole;
+
+    let baseline = resolved();
+    let baseline_hash = baseline.sim_rules_hash.clone();
+    let (_, manifest) = load("manifest.jsonc");
+    let manifest: Manifest =
+        glasnost_rules::de::from_node(&manifest).expect("manifest matches the schema");
+    let schema = jsonc::object([(
+        "schema".to_owned(),
+        jsonc::integer(i128::from(manifest.schema)),
+    )]);
+
+    // Omitting ai_role keeps the exact sim_rules_hash.
+    let texts: Vec<(String, String)> = layers()
+        .into_iter()
+        .map(|name| {
+            let (src, _) = load(&name);
+            (name, src)
+        })
+        .collect();
+    let mut sources: Vec<Source> = texts
+        .iter()
+        .map(|(name, text)| Source {
+            layer: name,
+            file: name,
+            text,
+        })
+        .collect();
+    let rechecked =
+        glasnost_rules::resolve_ruleset(Some((schema.clone(), Default::default())), &sources)
+            .unwrap();
+    assert_eq!(rechecked.sim_rules_hash, baseline_hash);
+
+    // Every AiRole variant parses cleanly on units and buildings.
+    let patch_text = r#"{
+        "sim": {
+            "vehicles": {
+                "R_MCV":       { "ai_role": "mcv" },
+                "R_HARVESTER": { "ai_role": "harvester" },
+                "R_ARMY":      { "ai_role": "army" },
+                "R_OTHER":     { "ai_role": "other" }
+            },
+            "buildings": {
+                "B_YARD":     { "ai_role": "yard" },
+                "B_POWER":    { "ai_role": "power" },
+                "B_REFINERY": { "ai_role": "refinery" },
+                "B_BARRACKS": { "ai_role": "barracks" },
+                "B_FACTORY":  { "ai_role": "factory" },
+                "B_OTHER":    { "ai_role": "other" }
+            }
+        }
+    }"#;
+    sources.push(Source {
+        layer: "ai_role_patch",
+        file: "ai_role_patch.jsonc",
+        text: patch_text,
+    });
+    let with_roles =
+        glasnost_rules::resolve_ruleset(Some((schema, Default::default())), &sources).unwrap();
+    let sim = &with_roles.ruleset.sim;
+    assert_eq!(sim.vehicles["R_MCV"].ai_role, Some(AiRole::Mcv));
+    assert_eq!(sim.vehicles["R_HARVESTER"].ai_role, Some(AiRole::Harvester));
+    assert_eq!(sim.vehicles["R_ARMY"].ai_role, Some(AiRole::Army));
+    assert_eq!(sim.vehicles["R_OTHER"].ai_role, Some(AiRole::Other));
+    assert_eq!(sim.buildings["B_YARD"].ai_role, Some(AiRole::Yard));
+    assert_eq!(sim.buildings["B_POWER"].ai_role, Some(AiRole::Power));
+    assert_eq!(sim.buildings["B_REFINERY"].ai_role, Some(AiRole::Refinery));
+    assert_eq!(sim.buildings["B_BARRACKS"].ai_role, Some(AiRole::Barracks));
+    assert_eq!(sim.buildings["B_FACTORY"].ai_role, Some(AiRole::Factory));
+    assert_eq!(sim.buildings["B_OTHER"].ai_role, Some(AiRole::Other));
+}
+
+#[test]
+fn ai_role_rejects_cross_kind_hints() {
+    let (_, manifest) = load("manifest.jsonc");
+    let manifest: Manifest =
+        glasnost_rules::de::from_node(&manifest).expect("manifest matches the schema");
+    let schema = jsonc::object([(
+        "schema".to_owned(),
+        jsonc::integer(i128::from(manifest.schema)),
+    )]);
+    let texts: Vec<(String, String)> = layers()
+        .into_iter()
+        .map(|name| {
+            let (src, _) = load(&name);
+            (name, src)
+        })
+        .collect();
+    let base_sources: Vec<Source> = texts
+        .iter()
+        .map(|(name, text)| Source {
+            layer: name,
+            file: name,
+            text,
+        })
+        .collect();
+
+    // Unit-only hints on buildings must fail validation.
+    for role in ["mcv", "harvester", "army"] {
+        let patch = format!(r#"{{"sim": {{"buildings": {{"BAD_B": {{"ai_role": "{role}"}}}}}}}}"#);
+        let mut sources = base_sources.clone();
+        sources.push(Source {
+            layer: "bad",
+            file: "bad.jsonc",
+            text: &patch,
+        });
+        let err =
+            glasnost_rules::resolve_ruleset(Some((schema.clone(), Default::default())), &sources)
+                .expect_err(&format!("expected building ai_role {role:?} to fail"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("sim.buildings.BAD_B.ai_role") && msg.contains("unit-only"),
+            "{msg}"
+        );
+    }
+
+    // Building-only hints on infantry, vehicles, and aircraft must fail validation.
+    for kind in ["infantry", "vehicles", "aircraft"] {
+        for role in ["yard", "power", "refinery", "barracks", "factory"] {
+            let patch = format!(r#"{{"sim": {{"{kind}": {{"BAD_U": {{"ai_role": "{role}"}}}}}}}}"#);
+            let mut sources = base_sources.clone();
+            sources.push(Source {
+                layer: "bad",
+                file: "bad.jsonc",
+                text: &patch,
+            });
+            let err = glasnost_rules::resolve_ruleset(
+                Some((schema.clone(), Default::default())),
+                &sources,
+            )
+            .expect_err(&format!("expected {kind} ai_role {role:?} to fail"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("sim.{kind}.BAD_U.ai_role")) && msg.contains("building-only"),
+                "{msg}"
+            );
+        }
+    }
+
+    // `other` is valid on both buildings and all unit kinds.
+    let ok_patch = r#"{
+        "sim": {
+            "buildings": { "OK_B": { "ai_role": "other" } },
+            "infantry":  { "OK_I": { "ai_role": "other" } },
+            "vehicles":  { "OK_V": { "ai_role": "other" } },
+            "aircraft":  { "OK_A": { "ai_role": "other" } }
+        }
+    }"#;
+    let mut sources = base_sources;
+    sources.push(Source {
+        layer: "ok",
+        file: "ok.jsonc",
+        text: ok_patch,
+    });
+    glasnost_rules::resolve_ruleset(Some((schema, Default::default())), &sources).unwrap();
+}

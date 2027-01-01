@@ -13,7 +13,7 @@ use glasnost_net::lobby::content::{MAX_MODS, ModInfo};
 
 use super::{
     ArtLayers, Contents, Design, EffectTrigger, LocalMap, MAX_EFFECTS, ModEffects, ModPackage,
-    RuleFiles, Work, archive, layout, mod_audio, strings,
+    NamedAi, RuleFiles, Work, archive, layout, mod_audio, strings,
 };
 
 /// Aggregate retained pixel cap across all mod effect sheets (1x and HD)
@@ -30,6 +30,7 @@ pub(super) struct Budget {
     pub(super) layouts: layout::Budget,
     pub(super) maps: usize,
     pub(super) designs: usize,
+    pub(super) ais: usize,
     pub(super) effect_pixels: u64,
     pub(super) audio_bytes: usize,
 }
@@ -140,6 +141,7 @@ impl ModLibrary {
                 budget.layouts.include(p.layouts)?;
                 budget.maps += p.maps.len();
                 budget.designs += p.generators.len();
+                budget.ais += p.ais.len();
             }
         }
         let package = ModPackage::parse_buffer(bytes, &budget, verified, work).await?;
@@ -402,6 +404,7 @@ pub struct ModSet {
     pub(in crate::game) overrides: Vec<String>,
     pub(in crate::game) rules: RuleFiles,
     pub(in crate::game) ai: Option<Program>,
+    pub(in crate::game) ais: Arc<[Arc<NamedAi>]>,
     pub(in crate::game) scripts: Vec<gameplay::Program>,
     pub(in crate::game) duplicate_scripts: bool,
     pub(in crate::game) generators: Arc<[Arc<Design>]>,
@@ -454,6 +457,16 @@ impl ModSet {
     /// A single manifest name or the size of the active set.
     pub fn name(&self) -> &str {
         &self.title
+    }
+
+    /// Display names of active named mod AIs, in effective load order.
+    pub(in crate::game) fn ai_names(&self) -> Vec<String> {
+        self.ais.iter().map(|a| a.name.clone()).collect()
+    }
+
+    /// Compiled Lua programs of active named mod AIs, parallel to [`Self::ai_names`].
+    pub(in crate::game) fn ai_programs(&self) -> Vec<Program> {
+        self.ais.iter().map(|a| a.program.clone()).collect()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -712,6 +725,8 @@ impl ModSet {
             "design",
             &mut overrides,
         )?;
+        let ais =
+            resolve_named_overrides(&packages, |p| &p.ais, |a| &a.name, "AI", &mut overrides)?;
         let title = match &packages[..] {
             [p] => p.name.clone(),
             _ => format!("{} mods", packages.len()),
@@ -724,6 +739,7 @@ impl ModSet {
             overrides,
             rules,
             ai,
+            ais,
             scripts,
             duplicate_scripts,
             generators,

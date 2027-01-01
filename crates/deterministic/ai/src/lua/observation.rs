@@ -35,7 +35,29 @@ fn label(w: &World, t: TypeRef) -> Label {
         Kind::Aircraft => "aircraft",
         _ => "other",
     };
-    let role = if scripted::deploys_into_yard(w, t.kind, t.index) {
+    let role = if let Some(hint) = scripted::ai_role_hint(w, t) {
+        use glasnost_rules::sim::AiRole;
+        let valid = match t.kind {
+            Kind::Building => hint.valid_for_building(),
+            Kind::Vehicle | Kind::Infantry | Kind::Aircraft => hint.valid_for_unit(),
+            _ => false,
+        };
+        if !valid {
+            "other"
+        } else {
+            match hint {
+                AiRole::Mcv => "mcv",
+                AiRole::Yard => "yard",
+                AiRole::Power => "power",
+                AiRole::Refinery => "refinery",
+                AiRole::Barracks => "barracks",
+                AiRole::Factory => "factory",
+                AiRole::Harvester => "harvester",
+                AiRole::Army => "army",
+                AiRole::Other => "other",
+            }
+        }
+    } else if scripted::deploys_into_yard(w, t.kind, t.index) {
         "mcv"
     } else {
         match scripted::role_of(w, t) {

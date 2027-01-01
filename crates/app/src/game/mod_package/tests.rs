@@ -2488,3 +2488,167 @@ fn mod_library_enforces_cross_mod_32_mib_audio_budget() {
     assert!(err_import.contains("32 MiB"), "{err_import}");
     assert_eq!(lib.entries.len(), 1);
 }
+
+#[test]
+fn named_ais_parse_validate_reject_duplicates_layer_and_cap_at_sixteen() {
+    // 1. Valid manifest with multiple named `ais` (and no legacy `ai`).
+    let pkg = ModPackage::parse(&zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Strategists","ais":[
+                {"name":"Rusher","file":"rusher.lua"},
+                {"name":"Turtle","file":"turtle.lua"}
+            ]}"#,
+        ),
+        ("rusher.lua", b"memory.style = 'rush'"),
+        ("turtle.lua", b"memory.style = 'turtle'"),
+    ]))
+    .unwrap();
+    assert!(pkg.ai.is_none());
+    assert_eq!(pkg.ais.len(), 2);
+    assert_eq!(pkg.ais[0].name, "Rusher");
+    assert_eq!(pkg.ais[1].name, "Turtle");
+    assert!(pkg.contents().ai);
+    assert!(pkg.info().scripts.ai);
+
+    // Verified offer matches `scripts.ai = true` and rejects `scripts.ai = false`.
+    let info = pkg.info();
+    let mut bad_info = info.clone();
+    bad_info.scripts.ai = false;
+    let mut lib = ModLibrary::default();
+    assert!(
+        pollster::block_on(lib.import(pkg.archive.clone(), Some(&bad_info), &mut Work::default()))
+            .is_err()
+    );
+    pollster::block_on(lib.import(pkg.archive.clone(), Some(&info), &mut Work::default())).unwrap();
+
+    // 2. Empty `ais` alone is rejected by manifest emptiness check.
+    let why = error(&[("mod.json", br#"{"schema":1,"name":"Empty","ais":[]}"#)]);
+    assert!(why.contains("declare"), "{why}");
+
+    // 3. Duplicate case-folded AI names inside one manifest are rejected.
+    let why = error(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"DupName","ais":[
+                {"name":"Rusher","file":"a.lua"},
+                {"name":"rusher","file":"b.lua"}
+            ]}"#,
+        ),
+        ("a.lua", b"return"),
+        ("b.lua", b"return"),
+    ]);
+    assert!(why.contains("Duplicate ai name"), "{why}");
+
+    // 4. Duplicate file use: same file in `ai` and `ais`, within `ais`, or in `ais` and `scripts`.
+    for (manifest, files) in [
+        (
+            br#"{"schema":1,"name":"OverlapAi","ai":"bot.lua","ais":[{"name":"A","file":"BOT.LUA"}]}"#.as_slice(),
+            vec![("bot.lua", b"return".as_slice())],
+        ),
+        (
+            br#"{"schema":1,"name":"OverlapAis","ais":[{"name":"A","file":"a.lua"},{"name":"B","file":"a.lua"}]}"#.as_slice(),
+            vec![("a.lua", b"return".as_slice())],
+        ),
+        (
+            br#"{"schema":1,"name":"OverlapScript","ais":[{"name":"A","file":"a.lua"}],"scripts":[{"file":"a.lua","every":1}]}"#.as_slice(),
+            vec![("a.lua", b"return".as_slice())],
+        ),
+    ] {
+        let mut entries = vec![("mod.json", manifest)];
+        entries.extend(files);
+        let why = error(&entries);
+        assert!(why.contains("Missing or already used"), "{why}");
+    }
+
+    // 5. Invalid Lua syntax in a named AI is rejected.
+    let why = error(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Broken","ais":[{"name":"Bad","file":"bad.lua"}]}"#,
+        ),
+        ("bad.lua", b"if then"),
+    ]);
+    assert!(why.contains("AI Bad:"), "{why}");
+
+    // 6. Multi-mod layering: distinct names coexist; same case-folded name overrides earlier.
+    let mod_a = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Mod A","ai":"legacy.lua","ais":[
+                    {"name":"Rusher","file":"r1.lua"},
+                    {"name":"Boomer","file":"b1.lua"}
+                ]}"#,
+            ),
+            ("legacy.lua", b"memory.v = 0"),
+            ("r1.lua", b"memory.v = 1"),
+            ("b1.lua", b"memory.v = 2"),
+        ]))
+        .unwrap(),
+    );
+    let mod_b = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Mod B","ais":[
+                    {"name":"rusher","file":"r2.lua"},
+                    {"name":"Turtle","file":"t2.lua"}
+                ]}"#,
+            ),
+            ("r2.lua", b"memory.v = 10"),
+            ("t2.lua", b"memory.v = 20"),
+        ]))
+        .unwrap(),
+    );
+    let mut lib = ModLibrary::single(mod_a);
+    lib.add(mod_b).unwrap();
+    let set = lib.resolve().unwrap().unwrap();
+    assert!(set.ai.is_some());
+    assert_eq!(set.ai_names(), vec!["Boomer", "rusher", "Turtle"]);
+    assert!(
+        set.overrides
+            .iter()
+            .any(|o| o.contains("Mod B replaces AI rusher")),
+        "{:?}",
+        set.overrides
+    );
+    assert_eq!(
+        set.ais[1].program.digest(),
+        glasnost_ai::lua::Program::compile("memory.v = 10")
+            .unwrap()
+            .digest()
+    );
+
+    // 7. 16-AI cap: 17 in a single mod rejected; 16 across two mods accepted; 17 across two mods rejected.
+    let make_many = |mod_name: &str, prefix: &str, count: usize| {
+        let mut entries = Vec::new();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..count {
+            let file = format!("{prefix}{i}.lua");
+            entries.push(json!({"name": format!("{prefix}{i}"), "file": file}));
+            files.push((file, format!("memory.i = {i}").into_bytes()));
+        }
+        let manifest = json!({"schema": 1, "name": mod_name, "ais": entries}).to_string();
+        let mut zip_entries: Vec<(&str, &[u8])> = vec![("mod.json", manifest.as_bytes())];
+        for (f, b) in &files {
+            zip_entries.push((f.as_str(), b.as_slice()));
+        }
+        zip(&zip_entries)
+    };
+    let why = ModPackage::parse(&make_many("TooMany", "Bot", 17)).unwrap_err();
+    assert!(why.contains("16 ais"), "{why}");
+
+    let eight_a = Arc::new(ModPackage::parse(&make_many("PackA", "Alpha", 8)).unwrap());
+    let eight_b = Arc::new(ModPackage::parse(&make_many("PackB", "Beta", 8)).unwrap());
+    let nine_c = Arc::new(ModPackage::parse(&make_many("PackC", "Gamma", 9)).unwrap());
+    let mut lib16 = ModLibrary::single(eight_a.clone());
+    lib16.add(eight_b).unwrap();
+    let set16 = lib16.resolve().unwrap().unwrap();
+    assert_eq!(set16.ais.len(), 16);
+
+    let mut lib17 = ModLibrary::single(eight_a);
+    lib17.add(nine_c).unwrap();
+    let why = lib17.resolve().err().expect("17 AIs must be rejected");
+    assert!(why.contains("above 16 AIs"), "{why}");
+}

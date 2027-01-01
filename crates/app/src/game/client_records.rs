@@ -323,7 +323,11 @@ impl Client {
             loose_ai: begin.is_none()
                 && self.lua_ai.is_some()
                 && package.as_ref().is_none_or(|p| p.ai.is_none())
-                && s.play.game.replay().rules_hash.contains(":lua:"),
+                && s.play
+                    .game
+                    .seats()
+                    .iter()
+                    .any(|seat| seat.choice().script == glasnost_ai::lua::ID),
             package,
             origin: Origin::Exact,
         })

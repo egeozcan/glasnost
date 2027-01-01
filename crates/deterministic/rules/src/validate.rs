@@ -215,6 +215,36 @@ pub fn validate(r: &Ruleset) -> Vec<Problem> {
             }
         }
     }
+    for (id, b) in &r.sim.buildings {
+        if let Some(role) = b.ai_role
+            && !role.valid_for_building()
+        {
+            problem(
+                format!("sim.buildings.{id}.ai_role"),
+                format!(
+                    "unit-only ai_role {role:?} is not valid on a building (expected yard, power, refinery, barracks, factory, or other)"
+                ),
+            );
+        }
+    }
+    for (kind, units) in [
+        ("infantry", &r.sim.infantry),
+        ("vehicles", &r.sim.vehicles),
+        ("aircraft", &r.sim.aircraft),
+    ] {
+        for (id, u) in units {
+            if let Some(role) = u.ai_role
+                && !role.valid_for_unit()
+            {
+                problem(
+                    format!("sim.{kind}.{id}.ai_role"),
+                    format!(
+                        "building-only ai_role {role:?} is not valid on a unit (expected mcv, harvester, army, or other)"
+                    ),
+                );
+            }
+        }
+    }
     // spec: S-0214 and S-0404 Import mapping (one `Cloning` key); S-0308 Import mapping (`Naval`); S-0303 and S-0513 Import mapping (`LightningWarhead`, `WeatherConBoltExplosion`); S-0302, S-0303, S-0414 and S-0513 Import mapping (`C4Warhead`): one key each, stored in two fields that different consumers read, so the copies must agree (#323)
     let mut agree = |a: String, b: String, same: bool| {
         if !same {

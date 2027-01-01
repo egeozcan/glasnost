@@ -133,6 +133,8 @@ pub struct Sample {
     rules_hash: String,
     seed: u32,
     lua: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    named_ais: Vec<String>,
     scripts: usize,
     script_activations: Vec<u64>,
     credits_setting: i32,
@@ -275,15 +277,29 @@ fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, 
         }
     }
 
+    let package = c.active_mod().ok_or("Mod lost during start")?;
+    let has_legacy_ai = package.ai.is_some();
+    let named_ais = package.ai_names();
+    let primary_script = if has_legacy_ai {
+        glasnost_ai::lua::ID
+    } else if !named_ais.is_empty() {
+        glasnost_ai::scripts::MOD_ID_BASE
+    } else {
+        glasnost_sim::world::AiSeat::DEFAULT_SCRIPT
+    };
     let setup = c.shell.setup.as_mut().ok_or("Cannot open setup")?;
     for (slot, country) in setup.slots.iter_mut().zip(seats) {
         slot.country = country;
     }
+    setup.slots[1].ai.script = primary_script;
     c.next_seed = options.seed;
     c.setup_press(SetupHit::Start_);
     finish(c);
     let package = c.active_mod().ok_or("Mod lost during start")?;
-    let (lua, art) = (package.ai.is_some(), !package.art.is_empty());
+    let (lua, art) = (
+        package.ai.is_some() || !package.ais.is_empty(),
+        !package.art.is_empty(),
+    );
     let scripts = package.scripts.len();
     let session = c.session.as_mut().ok_or_else(|| c.status.clone())?;
     if session.map_id != target.map {
@@ -297,7 +313,7 @@ fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, 
         && !game
             .seats()
             .iter()
-            .any(|s| s.choice().script == glasnost_ai::lua::ID)
+            .any(|s| glasnost_ai::scripts::is_lua_script(s.choice().script))
     {
         return Err("No Lua seat in the skirmish".into());
     }
@@ -340,6 +356,7 @@ fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, 
         rules_hash: game.world.rules().hash.clone(),
         seed: game.replay().setup.seed,
         lua,
+        named_ais: named_ais.clone(),
         scripts,
         script_activations: game.gameplay_activations().to_vec(),
         credits_setting,
@@ -351,6 +368,34 @@ fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, 
         state: game.state_hash(),
     };
     c.session_event(SessionEvent::Leave);
+    let extra_start = usize::from(!has_legacy_ai);
+    for (idx, name) in named_ais.iter().enumerate().skip(extra_start) {
+        let script_id = glasnost_ai::scripts::MOD_ID_BASE + idx as u8;
+        c.menu_press(MenuHit::Skirmish);
+        let setup = c.shell.setup.as_mut().ok_or("Cannot open setup")?;
+        setup.slots[1].ai.script = script_id;
+        c.next_seed = options.seed;
+        c.setup_press(SetupHit::Start_);
+        finish(c);
+        let session = c.session.as_mut().ok_or_else(|| c.status.clone())?;
+        if session.map_id != sample.target.map {
+            c.session_event(SessionEvent::Leave);
+            return Err("The selected layout did not reach the match".into());
+        }
+        if !session
+            .play
+            .game
+            .seats()
+            .iter()
+            .any(|s| s.choice().script == script_id)
+        {
+            c.session_event(SessionEvent::Leave);
+            return Err(format!("Named AI {name} did not reach the skirmish"));
+        }
+        let res = sample_ticks(session, options.ticks);
+        c.session_event(SessionEvent::Leave);
+        res.map_err(|why| format!("Named AI {name}: {why}"))?;
+    }
     Ok(sample)
 }
 
@@ -792,5 +837,69 @@ mod tests {
         )))
         .unwrap();
         assert!(legacy.metadata().is_none());
+    }
+
+    #[test]
+    fn check_exercises_every_declared_named_ai_and_preserves_legacy_json() {
+        // Legacy mod without `ais` omits `named_ais` from JSON output.
+        let legacy = sample(&[
+            ("mod.json", br#"{"schema":1,"name":"Legacy","ai":"a.lua"}"#),
+            ("a.lua", b"memory.n = (memory.n or 0) + 1"),
+        ])
+        .unwrap();
+        assert!(legacy[0].lua);
+        assert!(legacy[0].named_ais.is_empty());
+        assert!(json!(legacy[0]).get("named_ais").is_none());
+
+        // Multiple named AIs (with a generator as well): all pass and are listed.
+        let multi = sample(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Duo","ais":[{"name":"Alpha","file":"a.lua"},{"name":"Beta","file":"b.lua"}],"generators":[{"name":"Bay","file":"g.lua"}]}"#,
+            ),
+            ("a.lua", b"memory.tag = 'a'"),
+            ("b.lua", b"memory.tag = 'b'"),
+            (
+                "g.lua",
+                b"map.require_version(1) for _, p in ipairs(map.ring(55)) do map.start(p.x,p.y) end",
+            ),
+        ])
+        .unwrap();
+        assert_eq!(multi.len(), 2);
+        assert!(
+            multi
+                .iter()
+                .all(|s| s.lua && s.named_ais == ["Alpha", "Beta"])
+        );
+
+        // Runtime fault in `ais[1]` (second named AI) is caught by `mod_tool check`.
+        let err_second = sample(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"SecondFault","ais":[{"name":"Good","file":"ok.lua"},{"name":"Broken","file":"bad.lua"}]}"#,
+            ),
+            ("ok.lua", b"memory.ok = 1"),
+            ("bad.lua", b"memory.bad = {}"),
+        ])
+        .unwrap_err();
+        assert!(
+            err_second.contains("Broken") && err_second.contains("Lua AI"),
+            "{err_second}"
+        );
+
+        // Runtime fault in `ais[0]` is ALSO caught when legacy `ai` is present alongside `ais`.
+        let err_alongside = sample(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Both","ai":"legacy.lua","ais":[{"name":"Sidekick","file":"bad.lua"}]}"#,
+            ),
+            ("legacy.lua", b"memory.ok = 1"),
+            ("bad.lua", b"missing()"),
+        ])
+        .unwrap_err();
+        assert!(
+            err_alongside.contains("Sidekick") && err_alongside.contains("Lua AI"),
+            "{err_alongside}"
+        );
     }
 }

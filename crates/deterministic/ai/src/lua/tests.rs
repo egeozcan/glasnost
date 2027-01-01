@@ -1097,3 +1097,508 @@ fn even_tiles_need_explored_ground_and_hostile_coordinates_are_refused() {
         }]
     );
 }
+
+#[test]
+fn named_mod_ais_run_distinct_programs_per_seat_and_preserve_legacy_hash() {
+    use crate::scripts::{MOD_ID_BASE, ScriptState};
+    use glasnost_sim::world::AiSeat;
+
+    // 1. Legacy single lua::ID keeps the exact `{rules_hash}:lua:{hex}` format.
+    let map = fixture::map();
+    let legacy_prog = Program::compile("memory.tag = 'legacy'").unwrap();
+    let mut legacy_game = match_with_lua(&map);
+    legacy_game.set_lua_program(&legacy_prog).unwrap();
+    assert!(
+        legacy_game.replay().rules_hash.contains(":lua:")
+            && !legacy_game.replay().rules_hash.contains(":luas:"),
+        "{}",
+        legacy_game.replay().rules_hash
+    );
+
+    // 2. Two AI seats running two distinct named Lua programs in the same match.
+    let mut setup = fixture::setup(5);
+    setup.ai = vec![
+        AiSeat {
+            script: MOD_ID_BASE,
+            difficulty: AiDifficulty::Normal,
+        },
+        AiSeat {
+            script: MOD_ID_BASE + 1,
+            difficulty: AiDifficulty::Hard,
+        },
+    ];
+    let rusher = Program::compile(
+        "memory.role = 'rusher'; memory.n = (memory.n or 0) + 1; if memory.n == 2 then order.deploy(game.own[1]) end",
+    )
+    .unwrap();
+    let turtle =
+        Program::compile("memory.role = 'turtle'; memory.n = (memory.n or 0) + 10").unwrap();
+    let other = Program::compile("memory.role = 'other'").unwrap();
+
+    let mut g = Game::new(
+        fixture::rules(),
+        &map,
+        "named-match",
+        fixture::catalogue(),
+        setup,
+    )
+    .unwrap();
+    // Missing named AI #2 is rejected before touching any seat.
+    assert!(
+        g.set_lua_programs(None, std::slice::from_ref(&rusher))
+            .is_err()
+    );
+
+    let named = [rusher.clone(), turtle.clone()];
+    g.set_lua_programs(None, &named).unwrap();
+    assert!(
+        g.replay().rules_hash.contains(":luas:"),
+        "{}",
+        g.replay().rules_hash
+    );
+    let opening = Game::new(
+        fixture::rules(),
+        &map,
+        "named-match",
+        fixture::catalogue(),
+        g.replay().setup.clone(),
+    )
+    .unwrap();
+    let mut opening = opening;
+    opening.set_lua_programs(None, &named).unwrap();
+
+    for _ in 0..45 {
+        g.step();
+    }
+    assert_eq!(g.lua_faults().next(), None);
+    let mem = |game: &Game, seat: usize| match game.seats()[seat].script() {
+        ScriptState::Lua(l) => l.memory.clone(),
+        _ => panic!("expected Lua seat {seat}"),
+    };
+    assert_eq!(mem(&g, 0)["role"], Scalar::Text("rusher".into()));
+    assert_eq!(mem(&g, 1)["role"], Scalar::Text("turtle".into()));
+    assert_eq!(mem(&g, 0)["n"], Scalar::Int(3));
+    assert_eq!(mem(&g, 1)["n"], Scalar::Int(30));
+
+    // Save/load round trip via load_with_all_scripts and restore_snapshot.
+    let (save, hash) = g.save_and_state_hash();
+    let mut loaded = Game::load_with_all_scripts(
+        &save,
+        fixture::rules(),
+        fixture::catalogue(),
+        None,
+        &named,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(loaded.state_hash(), hash);
+    let snapped = opening.restore_snapshot(&save).unwrap();
+    assert_eq!(snapped.state_hash(), hash);
+
+    // Mismatch rejection: wrong program, swapped order, missing program.
+    assert!(
+        Game::load_with_all_scripts(
+            &save,
+            fixture::rules(),
+            fixture::catalogue(),
+            None,
+            &[],
+            &[]
+        )
+        .is_err()
+    );
+    assert!(
+        Game::load_with_all_scripts(
+            &save,
+            fixture::rules(),
+            fixture::catalogue(),
+            None,
+            &[turtle.clone(), rusher.clone()],
+            &[],
+        )
+        .is_err()
+    );
+    assert!(
+        Game::load_with_all_scripts(
+            &save,
+            fixture::rules(),
+            fixture::catalogue(),
+            None,
+            &[rusher.clone(), other.clone()],
+            &[],
+        )
+        .is_err()
+    );
+
+    // Continue both original and loaded games and verify deterministic replay.
+    for _ in 0..45 {
+        g.step();
+        loaded.step();
+    }
+    assert_eq!(loaded.state_hash(), g.state_hash());
+    let replayed = Game::run_replay_with_all_scripts(
+        g.replay(),
+        fixture::rules(),
+        &map,
+        fixture::catalogue(),
+        None,
+        &named,
+        &[],
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(replayed.state_hash(), g.state_hash());
+    assert!(
+        Game::run_replay_with_all_scripts(
+            g.replay(),
+            fixture::rules(),
+            &map,
+            fixture::catalogue(),
+            None,
+            &[turtle, rusher],
+            &[],
+            |_| {},
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn ai_role_overrides_scripted_role_and_lua_observation_labels() {
+    use crate::scripted::{self, Role};
+    use glasnost_rules::sim::AiRole;
+    use glasnost_sim::econ::TypeRef;
+    use glasnost_sim::rules::{FactoryKind, Kind};
+
+    let mut rules = (*fixture::rules()).clone();
+    // Verify baseline heuristic roles without ai_role using actual fixture types.
+    let base_game = game();
+    let mcv_idx = (0..rules.vehicles.len() as u32)
+        .find(|&i| scripted::deploys_into_yard(&base_game.world, Kind::Vehicle, i))
+        .expect("fixture has an MCV");
+    let walker_idx = (0..rules.infantry.len() as u32)
+        .find(|&i| {
+            scripted::role_of(
+                &base_game.world,
+                TypeRef {
+                    kind: Kind::Infantry,
+                    index: i,
+                },
+            ) == Some(Role::Army)
+        })
+        .expect("fixture has armed infantry");
+    let yard_idx = (0..rules.buildings.len() as u32)
+        .find(|&i| {
+            scripted::role_of(
+                &base_game.world,
+                TypeRef {
+                    kind: Kind::Building,
+                    index: i,
+                },
+            ) == Some(Role::Yard)
+        })
+        .expect("fixture has a yard");
+    let mcv_ref = TypeRef {
+        kind: Kind::Vehicle,
+        index: mcv_idx,
+    };
+    let walker_ref = TypeRef {
+        kind: Kind::Infantry,
+        index: walker_idx,
+    };
+    let yard_ref = TypeRef {
+        kind: Kind::Building,
+        index: yard_idx,
+    };
+    assert_eq!(scripted::role_of(&base_game.world, mcv_ref), None);
+    assert_eq!(
+        scripted::role_of(&base_game.world, walker_ref),
+        Some(Role::Army)
+    );
+    assert_eq!(
+        scripted::role_of(&base_game.world, yard_ref),
+        Some(Role::Yard)
+    );
+    let (base_snap, _) = observe(&View::new(&base_game.world, ME), AiDifficulty::Normal);
+    assert!(base_snap.own.iter().any(|p| p.label.role == "mcv"));
+
+    // Override MCV -> other, WALKER -> other, CONYARD -> power.
+    rules.vehicles[mcv_idx as usize].raw.ai_role = Some(AiRole::Other);
+    rules.infantry[walker_idx as usize].raw.ai_role = Some(AiRole::Other);
+    rules.buildings[yard_idx as usize].raw.ai_role = Some(AiRole::Power);
+    let g_other = Game::new(
+        Arc::new(rules.clone()),
+        &fixture::map(),
+        "ai-role-test",
+        fixture::catalogue(),
+        fixture::setup(5),
+    )
+    .unwrap();
+    assert_eq!(scripted::role_of(&g_other.world, mcv_ref), None);
+    assert_eq!(scripted::role_of(&g_other.world, walker_ref), None);
+    assert_eq!(
+        scripted::role_of(&g_other.world, yard_ref),
+        Some(Role::Power)
+    );
+    let (other_snap, _) = observe(&View::new(&g_other.world, ME), AiDifficulty::Normal);
+    assert!(other_snap.own.iter().all(|p| p.label.role == "other"));
+
+    // Valid same-kind building overrides apply to both role_of and Lua observation labels.
+    let building_cases = [
+        (AiRole::Yard, Some(Role::Yard), "yard"),
+        (AiRole::Power, Some(Role::Power), "power"),
+        (AiRole::Refinery, Some(Role::Refinery), "refinery"),
+        (
+            AiRole::Barracks,
+            Some(Role::Factory(FactoryKind::Infantry)),
+            "barracks",
+        ),
+        (
+            AiRole::Factory,
+            Some(Role::Factory(FactoryKind::Vehicle)),
+            "factory",
+        ),
+        (AiRole::Other, None, "other"),
+    ];
+    for (hint, expected_role, expected_label) in building_cases {
+        rules.buildings[yard_idx as usize].raw.ai_role = Some(hint);
+        let mut g_case = Game::new(
+            Arc::new(rules.clone()),
+            &fixture::map(),
+            "ai-role-bldg",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .unwrap();
+        let home = g_case.world.objects.values().next().unwrap().pos.cell();
+        let yard_name = g_case.world.rules().buildings[yard_idx as usize]
+            .name
+            .clone();
+        glasnost_sim::testkit::spawn(&mut g_case.world, Kind::Building, &yard_name, 0, home, 0);
+        assert_eq!(scripted::role_of(&g_case.world, yard_ref), expected_role);
+        let (snap, _) = observe(&View::new(&g_case.world, ME), AiDifficulty::Normal);
+        assert!(
+            snap.own
+                .iter()
+                .any(|p| p.label.kind == "building" && p.label.role == expected_label),
+            "expected building {expected_label} in {:?}",
+            snap.own
+        );
+    }
+
+    // Valid same-kind unit overrides apply to both role_of and Lua observation labels.
+    let unit_cases = [
+        (AiRole::Mcv, None, "mcv"),
+        (AiRole::Harvester, Some(Role::Harvester), "harvester"),
+        (AiRole::Army, Some(Role::Army), "army"),
+        (AiRole::Other, None, "other"),
+    ];
+    for (hint, expected_role, expected_label) in unit_cases {
+        rules.vehicles[mcv_idx as usize].raw.ai_role = Some(hint);
+        let g_case = Game::new(
+            Arc::new(rules.clone()),
+            &fixture::map(),
+            "ai-role-unit",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .unwrap();
+        assert_eq!(scripted::role_of(&g_case.world, mcv_ref), expected_role);
+        let (snap, _) = observe(&View::new(&g_case.world, ME), AiDifficulty::Normal);
+        assert!(
+            snap.own
+                .iter()
+                .any(|p| p.label.kind == "vehicle" && p.label.role == expected_label),
+            "expected vehicle {expected_label} in {:?}",
+            snap.own
+        );
+    }
+
+    // Defensive gating: if cross-kind hints bypass rules validation, scripted role_of
+    // returns None and Lua observation falls back to "other".
+    for bad_building_hint in [AiRole::Mcv, AiRole::Harvester, AiRole::Army] {
+        rules.buildings[yard_idx as usize].raw.ai_role = Some(bad_building_hint);
+        let mut g_bad = Game::new(
+            Arc::new(rules.clone()),
+            &fixture::map(),
+            "ai-role-bad-bldg",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .unwrap();
+        let home = g_bad.world.objects.values().next().unwrap().pos.cell();
+        let yard_name = g_bad.world.rules().buildings[yard_idx as usize]
+            .name
+            .clone();
+        glasnost_sim::testkit::spawn(&mut g_bad.world, Kind::Building, &yard_name, 0, home, 0);
+        assert_eq!(scripted::role_of(&g_bad.world, yard_ref), None);
+        let (snap, _) = observe(&View::new(&g_bad.world, ME), AiDifficulty::Normal);
+        assert!(
+            snap.own
+                .iter()
+                .any(|p| p.label.kind == "building" && p.label.role == "other"),
+            "cross-kind building hint {bad_building_hint:?} must label as other: {:?}",
+            snap.own
+        );
+    }
+    for bad_unit_hint in [
+        AiRole::Yard,
+        AiRole::Power,
+        AiRole::Refinery,
+        AiRole::Barracks,
+        AiRole::Factory,
+    ] {
+        rules.vehicles[mcv_idx as usize].raw.ai_role = Some(bad_unit_hint);
+        let g_bad = Game::new(
+            Arc::new(rules.clone()),
+            &fixture::map(),
+            "ai-role-bad-unit",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .unwrap();
+        assert_eq!(scripted::role_of(&g_bad.world, mcv_ref), None);
+        let (snap, _) = observe(&View::new(&g_bad.world, ME), AiDifficulty::Normal);
+        assert!(
+            snap.own
+                .iter()
+                .any(|p| p.label.kind == "vehicle" && p.label.role == "other"),
+            "cross-kind unit hint {bad_unit_hint:?} must label as other: {:?}",
+            snap.own
+        );
+    }
+
+    // Verify WALKER with AiRole::Mcv gets Lua role "mcv" when spawned on map.
+    rules.infantry[walker_idx as usize].raw.ai_role = Some(AiRole::Mcv);
+    let mut g_mcv = Game::new(
+        Arc::new(rules),
+        &fixture::map(),
+        "ai-role-mcv",
+        fixture::catalogue(),
+        fixture::setup(5),
+    )
+    .unwrap();
+    let home = g_mcv.world.objects.values().next().unwrap().pos.cell();
+    let walker_name = g_mcv.world.rules().infantry[walker_idx as usize]
+        .name
+        .clone();
+    glasnost_sim::testkit::spawn(&mut g_mcv.world, Kind::Infantry, &walker_name, 0, home, 0);
+    assert_eq!(scripted::role_of(&g_mcv.world, walker_ref), None);
+    let (snap, _) = observe(&View::new(&g_mcv.world, ME), AiDifficulty::Normal);
+    assert!(
+        snap.own
+            .iter()
+            .any(|p| p.label.kind == "infantry" && p.label.role == "mcv"),
+        "{:?}",
+        snap.own
+    );
+}
+
+#[test]
+fn unbound_named_mod_ai_seats_fail_closed_across_restore_and_replay() {
+    use crate::scripts::MOD_ID_BASE;
+    use glasnost_sim::world::AiSeat;
+
+    let map = fixture::map();
+    let mut setup = fixture::setup(5);
+    setup.ai = vec![
+        AiSeat {
+            script: MOD_ID_BASE,
+            difficulty: AiDifficulty::Normal,
+        },
+        AiSeat {
+            script: crate::lua::ID,
+            difficulty: AiDifficulty::Normal,
+        },
+    ];
+    let named_prog = Program::compile("memory.bound = 1").unwrap();
+
+    // Local game with a named mod AI seat starts unbound.
+    let mut unbound = Game::new(
+        fixture::rules(),
+        &map,
+        "unbound-local",
+        fixture::catalogue(),
+        setup.clone(),
+    )
+    .unwrap();
+    assert!(unbound.has_unbound_named_ai());
+    assert!(unbound.seats()[0].is_unbound_named());
+    assert!(!unbound.seats()[1].is_unbound_named());
+
+    // Even if a save or replay is taken from an unbound game, every restore
+    // and replay path rejects it cleanly.
+    let save = unbound.save();
+    assert!(unbound.restore_snapshot(&save).is_err());
+    assert!(Game::load(&save, fixture::rules(), fixture::catalogue()).is_err());
+    assert!(
+        Game::load_with_all_scripts(
+            &save,
+            fixture::rules(),
+            fixture::catalogue(),
+            None,
+            &[],
+            &[]
+        )
+        .is_err()
+    );
+    assert!(
+        Game::run_replay(
+            unbound.replay(),
+            fixture::rules(),
+            &map,
+            fixture::catalogue(),
+            |_| {},
+        )
+        .is_err()
+    );
+
+    // Binding the named program clears the unbound flag and allows snapshot restore.
+    unbound
+        .set_lua_programs(None, std::slice::from_ref(&named_prog))
+        .unwrap();
+    assert!(!unbound.has_unbound_named_ai());
+    let bound_save = unbound.save();
+    let restored = unbound.restore_snapshot(&bound_save).unwrap();
+    assert!(!restored.has_unbound_named_ai());
+
+    // An unbound opening game still refuses to restore even a bound save.
+    let unbound_opening = Game::new(
+        fixture::rules(),
+        &map,
+        "unbound-local",
+        fixture::catalogue(),
+        setup.clone(),
+    )
+    .unwrap();
+    assert!(unbound_opening.has_unbound_named_ai());
+    assert!(unbound_opening.restore_snapshot(&bound_save).is_err());
+
+    // Network game: unbound named AI seat fails restore_room until explicitly bound.
+    let mut net_setup = setup;
+    net_setup.skirmish.network = true;
+    let mut net_game = Game::new(
+        fixture::rules(),
+        &map,
+        "unbound-net",
+        fixture::catalogue(),
+        net_setup,
+    )
+    .unwrap();
+    assert!(net_game.has_unbound_named_ai());
+    let net_unbound_save = net_game.save();
+    assert!(
+        net_game
+            .restore_room(&net_unbound_save, fixture::catalogue())
+            .is_err()
+    );
+    net_game
+        .install_room_scripts_with_named(None, std::slice::from_ref(&named_prog), &[])
+        .unwrap();
+    assert!(!net_game.has_unbound_named_ai());
+    let net_bound_save = net_game.save();
+    let net_restored = net_game
+        .restore_room(&net_bound_save, fixture::catalogue())
+        .unwrap();
+    assert!(!net_restored.has_unbound_named_ai());
+}

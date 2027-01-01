@@ -159,7 +159,12 @@ impl Core {
         self.formats.is_none()
             && self.origin == Origin::Unverified
             && !self.journal.setup.skirmish.network
-            && self.journal.rules_hash.contains(":lua:")
+            && (self.journal.rules_hash.contains(":lua:")
+                || (self.journal.rules_hash.contains(":luas:")
+                    && self.journal.setup.houses.iter().enumerate().any(|(i, h)| {
+                        h.ai && h.role == glasnost_sim::world::HouseRole::Player
+                            && self.journal.setup.ai_seat(i).script == glasnost_ai::lua::ID
+                    })))
     }
 
     pub fn current_layout(&self) -> bool {

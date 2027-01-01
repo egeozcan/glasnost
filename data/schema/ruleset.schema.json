@@ -155,6 +155,56 @@
     "schema"
   ],
   "$defs": {
+    "AiRole": {
+      "description": "Optional AI role hint for modded unit and building types.",
+      "oneOf": [
+        {
+          "description": "A mobile construction vehicle (deploys into a construction yard).",
+          "type": "string",
+          "const": "mcv"
+        },
+        {
+          "description": "A construction yard (factory of buildings).",
+          "type": "string",
+          "const": "yard"
+        },
+        {
+          "description": "A power plant.",
+          "type": "string",
+          "const": "power"
+        },
+        {
+          "description": "A resource refinery.",
+          "type": "string",
+          "const": "refinery"
+        },
+        {
+          "description": "An infantry factory (barracks).",
+          "type": "string",
+          "const": "barracks"
+        },
+        {
+          "description": "A vehicle factory (war factory).",
+          "type": "string",
+          "const": "factory"
+        },
+        {
+          "description": "A resource harvester.",
+          "type": "string",
+          "const": "harvester"
+        },
+        {
+          "description": "A combat army unit.",
+          "type": "string",
+          "const": "army"
+        },
+        {
+          "description": "Explicit opt-out: do not classify as any standard AI role.",
+          "type": "string",
+          "const": "other"
+        }
+      ]
+    },
     "AnimationType": {
       "description": "An animation type's fields that its creation draws read (S-0109; S-0202\nclaim 10).",
       "type": "object",
@@ -782,6 +832,18 @@
       "description": "A building type's simulation fields.",
       "type": "object",
       "properties": {
+        "ai_role": {
+          "description": "Optional AI role hint for modded building types (overrides heuristic AI\nclassification).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "armory": {
           "description": "`Armory`.",
           "type": [
@@ -12611,6 +12673,18 @@
           "type": [
             "boolean",
             "null"
+          ],
+          "default": null
+        },
+        "ai_role": {
+          "description": "Optional AI role hint for modded unit types (overrides heuristic AI\nclassification).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiRole"
+            },
+            {
+              "type": "null"
+            }
           ],
           "default": null
         },

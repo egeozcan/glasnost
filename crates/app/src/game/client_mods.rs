@@ -288,8 +288,12 @@ pub(super) fn ready(install: &Install, package: Option<&ModSet>) -> String {
             "Gameplay Lua runs automatically in shared rooms and in Skirmish with Deathmatch off.",
         )
     };
-    if m.ai.is_some() {
+    if m.ai.is_some() && !m.ais.is_empty() {
+        hint.push_str(" Choose Lua or a mod AI opponent.");
+    } else if m.ai.is_some() {
         hint.push_str(" Choose Lua for the mod opponent.");
+    } else if !m.ais.is_empty() {
+        hint.push_str(" Choose a mod AI in Skirmish Setup.");
     }
     if !m.maps.is_empty() {
         hint.push_str(" Extra maps start with Mod.");
@@ -358,18 +362,27 @@ impl Client {
         if game.replay().setup.sandbox || glasnost_sim::deathmatch::active(&game.world) {
             return Ok(());
         }
-        let ai = package.and_then(|m| m.ai.as_ref()).or(loose).filter(|_| {
+        let default_ai = package.and_then(|m| m.ai.as_ref()).or(loose).filter(|_| {
             game.seats()
                 .iter()
                 .any(|s| s.choice().script == glasnost_ai::lua::ID)
         });
-        if let Some(program) = ai {
-            game.set_lua_program(program)?;
+        let has_named_seat = game
+            .seats()
+            .iter()
+            .any(|s| glasnost_ai::scripts::mod_ai_index(s.choice().script).is_some());
+        let named = if has_named_seat {
+            package.map(ModSet::ai_programs).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if default_ai.is_some() || has_named_seat {
+            game.set_lua_programs(default_ai, &named)?;
         }
         if let Some(m) = package.filter(|m| !m.scripts.is_empty()) {
             game.set_gameplay_scripts(&m.scripts)?;
         }
-        if ai.is_some() || game.gameplay_script_count() != 0 {
+        if default_ai.is_some() || has_named_seat || game.gameplay_script_count() != 0 {
             session.play.capture.refresh_start(game);
         }
         Ok(())
@@ -510,6 +523,11 @@ impl Client {
             &mut i.setup,
             self.package.as_deref().and_then(|p| p.strings.as_ref()),
         );
+        i.setup.mod_ais = self
+            .package
+            .as_deref()
+            .map(ModSet::ai_names)
+            .unwrap_or_default();
         let mut blind = i.setup.clone();
         blind.colours = install::colour_blind_swatches();
         self.blind_rules = Some(blind);
@@ -532,6 +550,8 @@ impl Client {
         };
         if m.ai.is_some() {
             s.slots[1].ai.script = glasnost_ai::lua::ID;
+        } else if !m.ais.is_empty() {
+            s.slots[1].ai.script = glasnost_ai::scripts::MOD_ID_BASE;
         }
         if !m.maps.is_empty() {
             let at = i.maps.len();

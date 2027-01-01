@@ -171,8 +171,15 @@ impl Open {
                 &mut menu.setup,
                 package.and_then(|p| p.strings.as_ref()),
             );
-            work.pause().await?;
             let roster = core.roster.as_ref().ok_or("Missing saved players.")?;
+            menu.setup.mod_ais = if roster.shared_scripts {
+                package
+                    .map(crate::game::mod_package::ModSet::ai_names)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            work.pause().await?;
             let lobby =
                 crate::game::client::net::room_lobby(&roster.setup, &menu.setup, &core.map)?;
             room = Some((lobby, menu.setup.countries.clone()));
@@ -254,26 +261,51 @@ impl Open {
             if core.roster.as_ref().is_some_and(|r| r.shared_scripts)
                 && let Some(p) = package
             {
+                let named = p.ai_programs();
                 session
                     .play
                     .game
-                    .install_room_scripts(p.ai.as_ref(), &p.scripts)
+                    .install_room_scripts_with_named(p.ai.as_ref(), &named, &p.scripts)
                     .map_err(|why| why.to_string())?;
                 session.play.capture.refresh_start(&session.play.game);
+            } else if session.play.game.has_unbound_named_ai() {
+                return Err("Named mod AI requires shared mod scripts.".into());
             }
         } else {
             // A legacy Lua seat may already match the built-in strategy.
             // Only try the explicitly supplied program if it does not.
-            // Gameplay script identities can follow the Lua identifier.
-            let builtin = core.legacy_lua()
-                && core
+            // Bind any mod scripts first so `:luas:` hashes include named
+            // mod AIs before checking whether the `lua::ID` seat used the
+            // bundled strategy.
+            let mut strategy = self.strategy.as_ref();
+            if core.legacy_lua() && strategy.is_some() {
+                Client::bind_local_scripts(&mut session, package, None)
+                    .map_err(|why| why.to_string())?;
+                if core
                     .journal
                     .rules_hash
-                    .starts_with(&session.play.game.replay().rules_hash);
-            let strategy = self.strategy.as_ref().filter(|_| !builtin);
-            Client::bind_local_scripts(&mut session, package, strategy)
-                .map_err(|why| why.to_string())?;
-            inputs.loose_ai = strategy.is_some() && package.is_none_or(|p| p.ai.is_none());
+                    .starts_with(&session.play.game.replay().rules_hash)
+                {
+                    strategy = None;
+                } else {
+                    Client::bind_local_scripts(&mut session, package, strategy)
+                        .map_err(|why| why.to_string())?;
+                }
+            } else {
+                Client::bind_local_scripts(&mut session, package, strategy)
+                    .map_err(|why| why.to_string())?;
+            }
+            if session.play.game.has_unbound_named_ai() {
+                return Err("Named mod AI requires a regular skirmish.".into());
+            }
+            inputs.loose_ai = strategy.is_some()
+                && package.is_none_or(|p| p.ai.is_none())
+                && session
+                    .play
+                    .game
+                    .seats()
+                    .iter()
+                    .any(|seat| seat.choice().script == glasnost_ai::lua::ID);
         }
         core.check_start(&session.play.game)?;
         // An explicitly picked ZIP can provide an identical copy of

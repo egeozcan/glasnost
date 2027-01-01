@@ -174,6 +174,7 @@ pub fn setup_rules(r: &Ruleset, sim: &SimRules) -> SetupRules {
         game_speed: sim.general.lobby_game_speed,
         countries: offered_countries(r, sim),
         country_names: Vec::new(),
+        mod_ais: Vec::new(),
         colours: slot_swatches(),
     }
 }

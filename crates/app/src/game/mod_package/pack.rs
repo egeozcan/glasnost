@@ -93,6 +93,9 @@ impl Builder {
         if let Some(path) = m.ai {
             self.input(&path, ".lua", lua)?;
         }
+        for ai in parse_named_entries(m.ais, "ai", 0)? {
+            self.input(&ai.file, ".lua", lua)?;
+        }
         for design in parse_named_entries(m.generators, "generator", 0)? {
             self.input(&design.file, ".lua", lua)?;
         }

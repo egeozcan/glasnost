@@ -724,5 +724,65 @@ fn a_guest_sees_the_source_of_a_shared_script_fault_after_the_offer_closes() {
     assert!(Arc::ptr_eq(&local, b.package.as_ref().unwrap()));
 }
 
+#[test]
+fn prepare_room_game_fails_closed_for_unbound_named_mod_ai_without_shared_scripts() {
+    use glasnost_ai::scripts::MOD_ID_BASE;
+
+    let (_rt, relay) = relay(359);
+    let clock = Clock::new();
+    let named_zip = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Named","ais":[{"name":"Scout","file":"scout.lua"}]}"#,
+        ),
+        ("scout.lua", b"memory.n = 1"),
+    ]);
+
+    // 1. Plain room (no shared content): prepare_room_game refuses an unbound named mod AI seat.
+    let mut a = player(&relay, "Ann", None);
+    press_menu(&mut a, MenuHit::Multiplayer);
+    press_net(&mut a, NetHit::Host);
+    pump(&clock, &mut [&mut a], "host", |c| c[0].room().is_some());
+    press_room(&mut a, SetupHit::Start_);
+    pump(&clock, &mut [&mut a], "lockstep", |c| {
+        assert!(c[0].networked(), "{:?} {}", c[0].net_status, c[0].status);
+        c[0].lockstep()
+            .is_some_and(|ls| ls.phase() == Phase::Running)
+    });
+    // Replace the session's game with a network game carrying an unbound MOD_ID_BASE seat
+    // and verify prepare_room_game rejects it cleanly.
+    let mut session = a.session.take().unwrap();
+    let mut s2 = session.play.game.replay().setup.clone();
+    s2.ai = vec![
+        glasnost_sim::world::AiSeat {
+            script: MOD_ID_BASE,
+            difficulty: glasnost_sim::world::AiDifficulty::Normal,
+        };
+        s2.houses.len()
+    ];
+    let w = session.play.game.world.clone();
+    *session.play.game =
+        glasnost_ai::game::Game::from_start(w, &session.loaded.map, &session.map_id, s2);
+    assert!(session.play.game.has_unbound_named_ai());
+    let err = a.prepare_room_game(&mut session).unwrap_err();
+    assert!(
+        err.contains("Named mod AI requires shared mod scripts."),
+        "{err}"
+    );
+
+    // 2. A host with a local named-AI mod who opens a private (non-shared) room
+    //    must not expose local mod_ais in the room rules.
+    let mut host_mod = player(&relay, "ModHost", Some(&named_zip));
+    assert_eq!(host_mod.install.as_ref().unwrap().setup.mod_ais, ["Scout"]);
+    press_menu(&mut host_mod, MenuHit::Multiplayer);
+    press_net(&mut host_mod, NetHit::Host);
+    press_net(&mut host_mod, NetHit::Private);
+    pump(&clock, &mut [&mut host_mod], "private room", |c| {
+        c[0].room().is_some()
+    });
+    let frame_text = host_mod.frame().0.texts().join(" ");
+    assert!(!frame_text.contains("Scout"), "{frame_text}");
+}
+
 #[path = "client_saved_room_tests.rs"]
 mod saved;

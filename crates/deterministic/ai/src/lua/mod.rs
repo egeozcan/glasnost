@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::scripts::{AiScript, Schedule, View};
 
+pub use crate::scripts::{MAX_MOD_AIS, MOD_ID_BASE};
 pub use program::{Program, SOURCE_LIMIT};
 pub use vm::Fault;
 

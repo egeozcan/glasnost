@@ -262,14 +262,39 @@ impl Sharing {
         self.active.as_ref()?.package.as_deref()
     }
 
-    pub(super) fn rules<'a>(&'a self, install: &'a Install) -> &'a SetupRules {
-        self.rules.as_ref().map_or(&install.setup, |r| &r.setup)
+    fn allows_mod_ais(&self) -> bool {
+        self.active.as_ref().is_some_and(|s| {
+            s.package.is_some() && s.offer.resume.as_ref().is_none_or(|r| r.shared_scripts)
+        })
     }
 
-    pub(super) fn shown<'a>(&'a self, fallback: &'a SetupRules, blind: bool) -> &'a SetupRules {
-        self.rules
+    pub(super) fn rules<'a>(&'a self, install: &'a Install) -> std::borrow::Cow<'a, SetupRules> {
+        let base = self.rules.as_ref().map_or(&install.setup, |r| &r.setup);
+        if self.allows_mod_ais() || base.mod_ais.is_empty() {
+            std::borrow::Cow::Borrowed(base)
+        } else {
+            let mut stripped = base.clone();
+            stripped.mod_ais.clear();
+            std::borrow::Cow::Owned(stripped)
+        }
+    }
+
+    pub(super) fn shown<'a>(
+        &'a self,
+        fallback: &'a SetupRules,
+        blind: bool,
+    ) -> std::borrow::Cow<'a, SetupRules> {
+        let base = self
+            .rules
             .as_ref()
-            .map_or(fallback, |r| if blind { &r.blind } else { &r.setup })
+            .map_or(fallback, |r| if blind { &r.blind } else { &r.setup });
+        if self.allows_mod_ais() || base.mod_ais.is_empty() {
+            std::borrow::Cow::Borrowed(base)
+        } else {
+            let mut stripped = base.clone();
+            stripped.mod_ais.clear();
+            std::borrow::Cow::Owned(stripped)
+        }
     }
 
     pub(super) fn hash<'a>(&'a self, install: &'a Install) -> &'a str {
@@ -466,7 +491,7 @@ impl Client {
         self.net
             .as_ref()
             .and_then(|n| n.sharing.package())
-            .is_some_and(|p| p.ai.is_some() || !p.scripts.is_empty())
+            .is_some_and(|p| p.ai.is_some() || !p.ais.is_empty() || !p.scripts.is_empty())
     }
 
     pub(in crate::game::client) fn room_files(
@@ -882,6 +907,20 @@ impl Client {
             &mut i.setup,
             shared.package.as_deref().and_then(|p| p.strings.as_ref()),
         );
+        i.setup.mod_ais = if shared
+            .offer
+            .resume
+            .as_ref()
+            .is_some_and(|r| !r.shared_scripts)
+        {
+            Vec::new()
+        } else {
+            shared
+                .package
+                .as_deref()
+                .map(ModSet::ai_names)
+                .unwrap_or_default()
+        };
         n.sharing.rules = Some(Rules::new(*i));
         self.refresh_content(code, shared);
     }
@@ -894,6 +933,9 @@ impl Client {
             return Ok(());
         };
         let Some(shared) = &n.sharing.active else {
+            if s.play.game.has_unbound_named_ai() {
+                return Err("Named mod AI requires shared mod scripts.".into());
+            }
             return Ok(());
         };
         let b = n.begin.as_ref().ok_or(CHANGED)?;
@@ -908,13 +950,16 @@ impl Client {
             .as_ref()
             .is_none_or(|r| r.shared_scripts)
             && let Some(p) = &shared.package
-            && (p.ai.is_some() || !p.scripts.is_empty())
+            && (p.ai.is_some() || !p.ais.is_empty() || !p.scripts.is_empty())
         {
+            let named = p.ai_programs();
             s.play
                 .game
-                .install_room_scripts(p.ai.as_ref(), &p.scripts)
+                .install_room_scripts_with_named(p.ai.as_ref(), &named, &p.scripts)
                 .map_err(|e| format!("Cannot start the shared scripts. {e:?}"))?;
             s.play.capture.refresh_start(&s.play.game);
+        } else if s.play.game.has_unbound_named_ai() {
+            return Err("Named mod AI requires shared mod scripts.".into());
         }
         if let Some(saved) = &shared.saved {
             let file = &saved.file;
@@ -1057,4 +1102,73 @@ fn two_cold_downloads_leave_room_for_fast_frames_and_snapshot_parts() {
         sharing.windows.is_empty(),
         "both transfers fit in the grace period"
     );
+}
+
+#[test]
+fn sharing_strips_mod_ais_when_resumed_room_disables_shared_scripts() {
+    use crate::game::mod_package::{ModLibrary, ModPackage, tests::zip};
+    use glasnost_net::lobby::content::{FileInfo, Offer, Resume};
+
+    let bytes = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Named","ais":[{"name":"Scout","file":"scout.lua"}]}"#,
+        ),
+        ("scout.lua", b"memory.n = 1"),
+    ]);
+    let pkg = Arc::new(ModPackage::parse(&bytes).unwrap());
+    let set = ModLibrary::single(pkg).resolve().unwrap().unwrap();
+    let mut offer = Offer::new(descriptions(Some(&set)).collect(), None).unwrap();
+    let fallback = SetupRules {
+        money: 10000,
+        money_range: (0, 10000, 500),
+        units: 0,
+        units_range: (0, 10),
+        bases: true,
+        flags: [false; 5],
+        game_speed: 3,
+        countries: vec!["West".into()],
+        country_names: Vec::new(),
+        mod_ais: vec!["Scout".into()],
+        colours: Vec::new(),
+    };
+
+    // Regular shared room with a package keeps mod_ais.
+    let mut sharing = Sharing {
+        active: Some(Arc::new(Shared {
+            offer: offer.clone(),
+            saved: None,
+            package: Some(set.clone()),
+            generated: None,
+            maps: Vec::new(),
+        })),
+        ..Sharing::default()
+    };
+    assert_eq!(sharing.shown(&fallback, false).mod_ais, ["Scout"]);
+
+    // Resumed room with shared_scripts: false strips mod_ais.
+    offer.resume = Some(Box::new(Resume {
+        file: FileInfo::of(b"save"),
+        map: MapChoice {
+            hash: "map-0".into(),
+            label: "Test".into(),
+            starts: 2,
+        },
+        setup: glasnost_ui::setup::Setup::new(&fallback),
+        names: vec!["A".into(), "B".into()],
+        seed: 1,
+        tick: 10,
+        speed: 3,
+        state: [0; 32],
+        local_rules: false,
+        shared_scripts: false,
+    }));
+    sharing.active = Some(Arc::new(Shared {
+        offer,
+        saved: None,
+        package: Some(set),
+        generated: None,
+        maps: Vec::new(),
+    }));
+    assert!(sharing.shown(&fallback, false).mod_ais.is_empty());
 }

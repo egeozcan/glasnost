@@ -80,8 +80,9 @@ impl Shell {
     pub fn menu(&mut self, hit: MenuHit, rules: &SetupRules) -> Option<Event> {
         match hit {
             MenuHit::Skirmish => {
-                if self.setup.is_none() {
-                    self.setup = Some(Setup::new(rules));
+                match &mut self.setup {
+                    Some(setup) => setup.sanitize_scripts(rules),
+                    None => self.setup = Some(Setup::new(rules)),
                 }
                 self.screen = Screen::Setup;
                 None
@@ -286,6 +287,7 @@ mod tests {
             game_speed: 6,
             countries: vec!["Alphaland".into()],
             country_names: Vec::new(),
+            mod_ais: Vec::new(),
             colours: vec![[1, 2, 3, 255]; 8],
         }
     }

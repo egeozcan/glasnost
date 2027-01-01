@@ -1188,7 +1188,7 @@ impl Client {
                         && (v.build != self.build
                             || self.install.as_ref().is_none_or(|i| {
                                 net.sharing.hash(i) != v.rules_hash
-                                    || Offered::from(net.sharing.rules(i)) != v.offered
+                                    || Offered::from(net.sharing.rules(i).as_ref()) != v.offered
                             })))
                 {
                     return self
@@ -1380,7 +1380,7 @@ impl Client {
         let Some(file) = sharing.source(install, index) else {
             return fail(self, "The room's map is not available.".into());
         };
-        let lobby = match room_lobby(&b.local_setup(0), rules, &map) {
+        let lobby = match room_lobby(&b.local_setup(0), rules.as_ref(), &map) {
             Ok(lobby) => lobby,
             Err(why) => return fail(self, why),
         };
@@ -2003,7 +2003,7 @@ impl Client {
             | SetupHit::Script(i, _)
             | SetupHit::Difficulty(i, _) => {
                 // design: net (#508): the colour and start the other rows hold, which the relay refuses, are stepped over
-                setup.apply_free(&hit, net.sharing.rules(install), &maps);
+                setup.apply_free(&hit, net.sharing.rules(install).as_ref(), &maps);
                 let s = setup.slots[i];
                 ToRelay::Edit(Edit::Choices {
                     row: i as u8,
@@ -2019,7 +2019,7 @@ impl Client {
             | SetupHit::Toggle(_)
             | SetupHit::Fixes
             | SetupHit::Speed(_) => {
-                setup.apply(&hit, net.sharing.rules(install), &maps);
+                setup.apply(&hit, net.sharing.rules(install).as_ref(), &maps);
                 ToRelay::Edit(Edit::Game {
                     credits: setup.credits,
                     units: setup.units,
@@ -2171,7 +2171,7 @@ impl Client {
                 }
                 .view(size, safe, hover, scroll)
             };
-            let (mut d, t, metrics, chat) = make(rules, self.screen_scroll);
+            let (mut d, t, metrics, chat) = make(rules.as_ref(), self.screen_scroll);
             self.setup_targets = t;
             self.chat_field = chat;
             self.update_scroll_metrics(metrics);
@@ -2183,7 +2183,7 @@ impl Client {
         let (mut d, t, metrics, inline_chat) = setup.view_framed_safe(
             size,
             safe,
-            rules,
+            rules.as_ref(),
             &maps,
             hover,
             Some(&frame),
@@ -2221,7 +2221,7 @@ impl Client {
             let (d2, t2, m2, c2) = setup.view_framed_safe(
                 size,
                 safe,
-                rules,
+                rules.as_ref(),
                 &maps,
                 hover,
                 Some(&frame),

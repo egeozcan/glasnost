@@ -724,3 +724,42 @@ fn pack_stages_audio_manifest_and_referenced_files_deterministically() {
     dir.put("audio/theme.wav", b"not a wav");
     dir.rejects("WAV");
 }
+
+#[test]
+fn pack_stages_named_ais_deterministically_and_rejects_overlap() {
+    let dir = Folder::new();
+    dir.manifest(json!({
+        "ai": "ai/legacy.lua",
+        "ais": [
+            {"name": "Rusher", "file": "ai/rusher.lua"},
+            {"name": "Turtle", "file": "ai/turtle.lua"}
+        ]
+    }));
+    dir.put("ai/legacy.lua", "return");
+    dir.put("ai/rusher.lua", "memory.mode = 'rush'");
+    dir.put("ai/turtle.lua", "memory.mode = 'turtle'");
+    dir.put("ai/unused.lua", "private");
+
+    let files = dir.build("ais1.zip");
+    assert_eq!(
+        files,
+        json!([
+            "mod.json",
+            "ai/legacy.lua",
+            "ai/rusher.lua",
+            "ai/turtle.lua"
+        ])
+    );
+    assert_eq!(dir.build("ais2.zip"), files);
+    assert_eq!(
+        fs::read(dir.0.path().join("ais1.zip")).unwrap(),
+        fs::read(dir.0.path().join("ais2.zip")).unwrap()
+    );
+
+    // Same file referenced by `ai` and `ais` is rejected before writing.
+    dir.manifest(json!({
+        "ai": "ai/rusher.lua",
+        "ais": [{"name": "Rusher", "file": "AI/RUSHER.LUA"}]
+    }));
+    dir.rejects("Already declared");
+}

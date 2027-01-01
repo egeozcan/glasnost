@@ -1198,5 +1198,79 @@ fn all_gameplay_faults_are_reported_once_and_take_precedence_over_guest_notices(
     assert!(play.failed.is_none());
 }
 
+#[test]
+fn named_mod_ais_default_in_skirmish_run_distinct_seats_and_clear_on_remove() {
+    let mut c = base();
+    let manifest = br#"{"schema":1,"name":"DualAI","ais":[
+        {"name":"Rusher","file":"rusher.lua"},
+        {"name":"Turtle","file":"turtle.lua"}
+    ]}"#;
+    let rusher = b"memory.role = 'rusher'; memory.n = (memory.n or 0) + 1";
+    let turtle = b"memory.role = 'turtle'; memory.n = (memory.n or 0) + 2";
+    enter(
+        &mut c,
+        chosen(&[
+            ("mod.json", manifest),
+            ("rusher.lua", rusher),
+            ("turtle.lua", turtle),
+        ]),
+    );
+    // Mod with only `ais` populates SetupRules.mod_ais and defaults slot 1 to MOD_ID_BASE.
+    assert_eq!(
+        c.install.as_ref().unwrap().setup.mod_ais,
+        vec!["Rusher", "Turtle"]
+    );
+    let base_id = glasnost_ai::scripts::MOD_ID_BASE;
+    assert_eq!(c.shell.setup.as_ref().unwrap().slots[1].ai.script, base_id);
+    // Watch match: seat 0 = Rusher, seat 1 = Turtle.
+    c.setup_press(SetupHit::Kind(0, 1));
+    c.shell.setup.as_mut().unwrap().slots[0].ai.script = base_id;
+    c.setup_press(SetupHit::Script(1, 1));
+    assert_eq!(
+        c.shell.setup.as_ref().unwrap().slots[1].ai.script,
+        base_id + 1
+    );
+    let programs = c.active_mod().unwrap().ai_programs();
+    start(&mut c);
+    let s = c.session.as_mut().unwrap();
+    let g = &mut s.play.game;
+    assert!(g.replay().rules_hash.contains(":luas:"));
+    for _ in 0..30 {
+        g.step();
+    }
+    assert!(g.lua_faults().next().is_none());
+    let (save, hash) = g.save_and_state_hash();
+    let rules = g.world.rules_arc();
+    let catalog = g.world.catalogue.clone().unwrap();
+    let loaded =
+        Game::load_with_all_scripts(&save, rules.clone(), catalog.clone(), None, &programs, &[])
+            .unwrap();
+    assert_eq!(loaded.state_hash(), hash);
+    let g = &s.play.game;
+    let replayed = Game::run_replay_with_all_scripts(
+        g.replay(),
+        rules,
+        &s.loaded.map,
+        catalog,
+        None,
+        &programs,
+        &[],
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(replayed.state_hash(), hash);
+
+    // Leaving and removing the mod clears mod_ais and restores normal skirmish defaults.
+    c.session_event(SessionEvent::Leave);
+    c.select_mod(ModChoice::Remove);
+    finish(&mut c);
+    assert!(c.install.as_ref().unwrap().setup.mod_ais.is_empty());
+    c.menu_press(MenuHit::Skirmish);
+    assert_eq!(
+        c.shell.setup.as_ref().unwrap().slots[1].ai.script,
+        glasnost_sim::world::AiSeat::DEFAULT_SCRIPT
+    );
+}
+
 #[path = "client_mod_list_tests.rs"]
 mod list;

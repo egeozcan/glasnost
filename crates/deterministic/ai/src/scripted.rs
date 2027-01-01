@@ -310,8 +310,39 @@ pub(crate) fn name_of(w: &World, t: TypeRef) -> &str {
     .unwrap_or("")
 }
 
+/// The explicit `ai_role` hint declared on type `t`, if any.
+pub(crate) fn ai_role_hint(w: &World, t: TypeRef) -> Option<glasnost_rules::sim::AiRole> {
+    let r = w.rules();
+    match t.kind {
+        Kind::Building => r.buildings.get(t.index as usize)?.raw.ai_role,
+        Kind::Vehicle => r.vehicles.get(t.index as usize)?.raw.ai_role,
+        Kind::Infantry => r.infantry.get(t.index as usize)?.raw.ai_role,
+        Kind::Aircraft => r.aircraft.get(t.index as usize)?.raw.ai_role,
+        _ => None,
+    }
+}
+
+fn role_from_hint(kind: Kind, hint: glasnost_rules::sim::AiRole) -> Option<Role> {
+    use glasnost_rules::sim::AiRole;
+    match (kind, hint) {
+        (Kind::Building, AiRole::Yard) => Some(Role::Yard),
+        (Kind::Building, AiRole::Power) => Some(Role::Power),
+        (Kind::Building, AiRole::Refinery) => Some(Role::Refinery),
+        (Kind::Building, AiRole::Barracks) => Some(Role::Factory(FactoryKind::Infantry)),
+        (Kind::Building, AiRole::Factory) => Some(Role::Factory(FactoryKind::Vehicle)),
+        (Kind::Vehicle | Kind::Infantry | Kind::Aircraft, AiRole::Harvester) => {
+            Some(Role::Harvester)
+        }
+        (Kind::Vehicle | Kind::Infantry | Kind::Aircraft, AiRole::Army) => Some(Role::Army),
+        _ => None,
+    }
+}
+
 /// The role type `t` plays in the plan, if any (the first that fits).
 pub fn role_of(w: &World, t: TypeRef) -> Option<Role> {
+    if let Some(hint) = ai_role_hint(w, t) {
+        return role_from_hint(t.kind, hint);
+    }
     let r = w.rules();
     match t.kind {
         Kind::Building => {
@@ -367,6 +398,9 @@ pub fn role_of(w: &World, t: TypeRef) -> Option<Role> {
 
 /// Whether type `t` plays `role`.
 fn plays(w: &World, t: TypeRef, role: Role) -> bool {
+    if let Some(hint) = ai_role_hint(w, t) {
+        return role_from_hint(t.kind, hint) == Some(role);
+    }
     let r = w.rules();
     match t.kind {
         Kind::Building => {

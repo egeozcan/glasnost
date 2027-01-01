@@ -116,6 +116,7 @@ fn rich_install() -> Install {
             game_speed: 3,
             countries: vec!["Alphaland".into(), "Betaland".into(), "Gammaland".into()],
             country_names: Vec::new(),
+            mod_ais: Vec::new(),
             colours: vec![
                 [220, 48, 48, 255],  // Red
                 [48, 118, 232, 255], // Blue

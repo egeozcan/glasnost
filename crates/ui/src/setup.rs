@@ -80,6 +80,8 @@ pub struct SetupRules {
     /// Optional display names parallel to [`Self::countries`]; falls back to the
     /// raw rule ID when empty or unmapped.
     pub country_names: Vec<String>,
+    /// Display names of active named mod Lua AIs (`MOD_ID_BASE + i`), in load order.
+    pub mod_ais: Vec<String>,
     /// The swatch of each colour slot 0 … 7 (S-0103 claim 10).
     pub colours: Vec<Rgba>,
 }
@@ -517,7 +519,7 @@ impl Setup {
             });
             // design: own AI (#449): a computer row's script and difficulty; a person's row has none
             seats.push(if ai {
-                scripts::known(s.ai)
+                scripts::known_with_mods(s.ai, rules.mod_ais.len())
             } else {
                 AiSeat::DEFAULT
             });
@@ -553,6 +555,15 @@ impl Setup {
             dummy: false,
             ai: seats,
         })
+    }
+
+    /// Reset any seat whose AI script is no longer offered (for example after
+    /// disabling or replacing a mod) back to the default script.
+    pub fn sanitize_scripts(&mut self, rules: &SetupRules) {
+        let count = rules.mod_ais.len();
+        for slot in &mut self.slots {
+            slot.ai = scripts::known_with_mods(slot.ai, count);
+        }
     }
 
     /// Makes map `index` of `maps` the chosen map (nothing for an index
@@ -609,6 +620,7 @@ impl Setup {
 
     /// Applies one step of a control.
     pub fn apply(&mut self, hit: &SetupHit, rules: &SetupRules, maps: &[MapEntry]) {
+        self.sanitize_scripts(rules);
         let step = |v: i32, d: i32, lo: i32, hi: i32, s: i32| {
             v.saturating_add(d.saturating_mul(s.max(1)))
                 .clamp(lo, hi.max(lo))
@@ -653,14 +665,12 @@ impl Setup {
                 s.start = cycle_opt(s.start.map(|x| x as usize), d, n).map(|x| x as u32);
             }
             SetupHit::Script(i, d) => {
-                // design: own AI (#449): the registry's scripts in its order, round
+                // design: own AI (#449): the registry's scripts plus active named mod AIs, round
                 let s = &mut self.slots[i];
-                let n = REGISTRY.len() as i32;
-                let k = REGISTRY
-                    .iter()
-                    .position(|e| e.id == s.ai.script)
-                    .unwrap_or(0) as i32;
-                s.ai.script = REGISTRY[(k + d).rem_euclid(n) as usize].id;
+                let ids: Vec<u8> = offered_scripts(rules).collect();
+                let n = ids.len() as i32;
+                let k = ids.iter().position(|&id| id == s.ai.script).unwrap_or(0) as i32;
+                s.ai.script = ids[(k + d).rem_euclid(n) as usize];
             }
             SetupHit::Difficulty(i, d) => {
                 // design: own AI (#449): easy, normal, hard, round
@@ -997,7 +1007,7 @@ impl Setup {
                         );
                     }
                 } else if s.kind == SlotKind::Ai {
-                    let script = script_label(s.ai.script, room);
+                    let script = script_label(s.ai.script, rules, room);
                     cells.push((446, 76, script.to_owned(), SetupHit::Script));
                     cells.push((
                         526,
@@ -1586,7 +1596,7 @@ impl Setup {
                     }
                 } else if s.kind == SlotKind::Ai {
                     let w4 = (cw - 3 * gap) / 4;
-                    let script = script_label(s.ai.script, room);
+                    let script = script_label(s.ai.script, rules, room);
                     push_cell(
                         &mut body,
                         &mut t,
@@ -1733,7 +1743,7 @@ impl Setup {
 
                 // Row 3 (and Row 4 for standard AI): Start | Script / Difficulty
                 if s.kind == SlotKind::Ai && !dm {
-                    let script = script_label(s.ai.script, room);
+                    let script = script_label(s.ai.script, rules, room);
                     push_cell(
                         &mut body,
                         &mut t,
@@ -2140,7 +2150,20 @@ pub struct RoomFrame {
     pub chat: Option<RoomChat>,
 }
 
-fn script_label(id: u8, room: Option<&RoomFrame>) -> &'static str {
+fn offered_scripts(rules: &SetupRules) -> impl Iterator<Item = u8> + '_ {
+    let mod_count = rules.mod_ais.len().min(scripts::MAX_MOD_AIS);
+    REGISTRY
+        .iter()
+        .map(|e| e.id)
+        .chain((0..mod_count).map(|i| scripts::MOD_ID_BASE + i as u8))
+}
+
+fn script_label<'a>(id: u8, rules: &'a SetupRules, room: Option<&RoomFrame>) -> &'a str {
+    if let Some(idx) = scripts::mod_ai_index(id)
+        && let Some(name) = rules.mod_ais.get(idx)
+    {
+        return name.as_str();
+    }
     if id == glasnost_ai::lua::ID && room.is_some_and(|r| r.mod_ai) {
         "Mod Lua"
     } else {
@@ -2295,6 +2318,7 @@ mod tests {
             game_speed: 4,
             countries: vec!["Alphaland".into(), "Betaland".into()],
             country_names: Vec::new(),
+            mod_ais: Vec::new(),
             colours: vec![[200, 0, 0, 255]; 8],
         }
     }
@@ -3113,5 +3137,70 @@ mod tests {
         let lobby = s.lobby(&r, &m).unwrap();
         assert_eq!(lobby.players[0].country, "Alphaland");
         assert_eq!(lobby.players[1].country, "Betaland");
+    }
+
+    #[test]
+    fn named_mod_ais_cycle_display_and_sanitize_when_disabled() {
+        let mut r = rules();
+        r.mod_ais = vec!["Rusher".into(), "Turtle".into()];
+        let m = maps();
+        let mut s = Setup::new(&r);
+        let base = scripts::MOD_ID_BASE;
+
+        // Forward cycle passes through all built-ins, then Rusher, Turtle, and wraps to Default.
+        let mut seen = vec![s.slots[1].ai.script];
+        for _ in 0..(REGISTRY.len() + r.mod_ais.len()) {
+            s.apply(&SetupHit::Script(1, 1), &r, &m);
+            seen.push(s.slots[1].ai.script);
+        }
+        let mut expected: Vec<u8> = REGISTRY.iter().map(|e| e.id).collect();
+        expected.push(base);
+        expected.push(base + 1);
+        expected.push(AiSeat::DEFAULT_SCRIPT);
+        assert_eq!(seen, expected);
+
+        // Backward step from Default lands on the last named mod AI ("Turtle").
+        s.apply(&SetupHit::Script(1, -1), &r, &m);
+        assert_eq!(s.slots[1].ai.script, base + 1);
+        assert_eq!(s.lobby(&r, &m).unwrap().ai[1].script, base + 1);
+
+        // Desktop and compact views both display the named mod AI label.
+        let (desk, _) = s.view((800, 600), &r, &m, None);
+        assert!(desk.texts().contains(&"Turtle"), "{:?}", desk.texts());
+        let listed = Listed {
+            any: true,
+            shown: Shown::NONE,
+            dummy: false,
+            deathmatch: false,
+        };
+        let (compact, _, _) = s.view_listed_scrolled((360, 700), &r, &m, None, &listed, 0);
+        assert!(compact.texts().contains(&"Turtle"), "{:?}", compact.texts());
+
+        // When mods are disabled, lobby sanitizes stale mod AI seats to Default,
+        // and Setup::apply / Shell::menu(MenuHit::Skirmish) / sanitize_scripts
+        // all reset stale slot state cleanly.
+        let plain = rules();
+        assert_eq!(
+            s.lobby(&plain, &m).unwrap().ai[1].script,
+            AiSeat::DEFAULT_SCRIPT
+        );
+        let (desk_plain, _) = s.view((800, 600), &plain, &m, None);
+        assert!(desk_plain.texts().contains(&"Default"));
+        assert!(!desk_plain.texts().contains(&"Turtle"));
+
+        let mut via_apply = s.clone();
+        via_apply.apply(&SetupHit::Fixes, &plain, &m);
+        assert_eq!(via_apply.slots[1].ai.script, AiSeat::DEFAULT_SCRIPT);
+
+        let mut shell = crate::shell::Shell::new();
+        shell.setup = Some(s.clone());
+        shell.menu(crate::menu::MenuHit::Skirmish, &plain);
+        assert_eq!(
+            shell.setup.as_ref().unwrap().slots[1].ai.script,
+            AiSeat::DEFAULT_SCRIPT
+        );
+
+        s.sanitize_scripts(&plain);
+        assert_eq!(s.slots[1].ai.script, AiSeat::DEFAULT_SCRIPT);
     }
 }
