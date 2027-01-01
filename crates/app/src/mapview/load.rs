@@ -30,6 +30,8 @@ pub struct Loaded {
     pub map: Map,
     /// Importer warnings about the map file.
     pub map_warnings: Vec<String>,
+    /// Index of the selected biome fallback, for the match-start message.
+    biome_warning: Option<usize>,
     /// The rules import with the map layer.
     pub import: Import,
     /// The theater's tile catalogue.
@@ -82,6 +84,12 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    pub(crate) fn biome_warning(&self) -> Option<&str> {
+        self.map_warnings
+            .get(self.biome_warning?)
+            .map(String::as_str)
+    }
+
     /// The voxel buffer and depth-buffered mode as this map's drawing left
     /// them, for the next map loaded in the program: S-0105 claim 34 and
     /// S2 keep both across games.
@@ -212,6 +220,7 @@ impl Loaded {
         Ok(Loaded {
             map,
             map_warnings: Vec::new(),
+            biome_warning: None,
             import,
             catalogue,
             palettes,
@@ -623,9 +632,13 @@ pub(crate) async fn load_with_content(
         .await
     };
     // Resolve active Pillar 4 biome + provenance trace BEFORE building the scene.
+    let mut biome_warning = None;
     let (active_biome, resolved_biome_trace) = if let Some(pres) = content.presentation
-        && let Some(ref tilesets) = pres.tilesets
+        && (pres.tilesets.is_some() || pres.selected_biome.is_some())
     {
+        // Standalone Lua can request a biome even with no cosmetic packs.
+        let empty = Default::default();
+        let tilesets = pres.tilesets.as_deref().unwrap_or(&empty);
         let (resolved, warn) = tilesets.resolve_biome(
             pres.selected_biome.as_ref(),
             pres.map_label.as_deref(),
@@ -635,6 +648,7 @@ pub(crate) async fn load_with_content(
             None,
         );
         if let Some(w) = warn {
+            biome_warning = Some(map_warnings.len());
             map_warnings.push(w);
         }
         match resolved {
@@ -736,6 +750,7 @@ pub(crate) async fn load_with_content(
     Loaded {
         map,
         map_warnings,
+        biome_warning,
         import,
         catalogue,
         palettes,

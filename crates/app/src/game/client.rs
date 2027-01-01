@@ -1800,6 +1800,11 @@ impl Client {
         // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
         self.palettes = Some(Box::new(s.loaded.palettes.clone()));
         s.resize(self.size, self.ui_scale());
+        if s.play.status_font.is_some()
+            && let Some(warning) = s.loaded.biome_warning().map(str::to_owned)
+        {
+            s.play.say(warning);
+        }
         // spec: S-0214 claim 35 (e), S-0111 claim 20.
         // Restore the pointer on the current tooltip clock.
         s.clock_ms = self.clock;
@@ -3208,15 +3213,26 @@ impl Client {
     /// Check for art fallbacks on return, after the last live draw.
     fn close_session(&mut self) {
         self.clear_match_files();
-        if let Some(s) = self.session.take()
-            && let Some(name) = &s.art_mod
-            && let Some(warning) = s.art_warning()
-        {
-            self.status = mod_package::diagnostic(&if warning.starts_with(crate::art::DIRECTORY) {
-                format!("{name}: {warning}")
-            } else {
-                warning.to_owned()
-            });
+        if let Some(s) = self.session.take() {
+            // Without a game font, the match-start message could not be shown.
+            let mut warnings = Vec::new();
+            if s.play.status_font.is_none()
+                && let Some(warning) = s.loaded.biome_warning()
+            {
+                warnings.push(warning.to_owned());
+            }
+            if let Some(name) = &s.art_mod
+                && let Some(warning) = s.art_warning()
+            {
+                warnings.push(if warning.starts_with(crate::art::DIRECTORY) {
+                    format!("{name}: {warning}")
+                } else {
+                    warning.to_owned()
+                });
+            }
+            if !warnings.is_empty() {
+                self.status = mod_package::diagnostic(&warnings.join(" "));
+            }
         }
         self.captions.clear();
     }

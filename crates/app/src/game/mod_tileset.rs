@@ -257,6 +257,14 @@ pub(crate) enum BiomeBindingKind {
     AutoApplyTheater,
 }
 
+impl BiomeBindingKind {
+    /// Map labels and hashes share one key space. Only a resolution trace
+    /// distinguishes a hash-shaped label from a content hash.
+    pub(crate) fn is_map(self) -> bool {
+        matches!(self, Self::MapLabel | Self::MapHash)
+    }
+}
+
 /// Raw binding provenance preserved BEFORE `ModTilesets::order` biome
 /// deduplication so `mod_tool check` can distinguish `won` > `shadowed`
 /// (`superseded_by_binding` / `superseded_to_stock`) > `budget-skipped` > `unmatched`.
@@ -386,10 +394,8 @@ impl ModTilesets {
                 };
                 if map_bindings.contains_key(key) {
                     for decl in &mut declared_bindings {
-                        if matches!(
-                            decl.kind,
-                            BiomeBindingKind::MapLabel | BiomeBindingKind::MapHash
-                        ) && decl.key == *key
+                        if decl.kind.is_map()
+                            && decl.key == *key
                             && decl.superseded_by_provider.is_none()
                         {
                             decl.superseded_by_provider = Some(provider);

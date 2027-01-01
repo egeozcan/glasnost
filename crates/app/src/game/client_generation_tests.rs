@@ -24,6 +24,15 @@ pub(super) fn files_with_listings(extra: &str, include_solo: bool) -> Vec<Picked
 }
 
 pub(super) fn files_with_title(extra: &str, include_solo: bool, title: &str) -> Vec<PickedFile> {
+    files_with_titles(extra, include_solo, title, None)
+}
+
+pub(super) fn files_with_titles(
+    extra: &str,
+    include_solo: bool,
+    title: &str,
+    last: Option<&str>,
+) -> Vec<PickedFile> {
     use std::fmt::Write as _;
     fn tile(terrain_type: u8) -> Vec<u8> {
         TmpWriter {
@@ -71,7 +80,7 @@ pub(super) fn files_with_title(extra: &str, include_solo: bool, title: &str) -> 
         writeln!(rules, "[Patch{i}]\nTiberium=yes\nCellAnim=Flicker").unwrap();
     }
     use glasnost_convert::map::synth::{MapText, Record, record_bytes};
-    let installed = MapText {
+    let installed = |title: &str| MapText {
         ini: format!(
             "[Basic]\nName={title}\nNewINIFormat=4\n[Map]\nTheater=TEMPERATE\n\
               Size=0,0,40,40\nLocalSize=2,4,36,32\n[Waypoints]\n0=30030\n1=50050\n"
@@ -89,16 +98,19 @@ pub(super) fn files_with_title(extra: &str, include_solo: bool, title: &str) -> 
     rules.push_str(extra);
     let mut entries = vec![
         (id_hash("rulesmd.ini"), rules.into_bytes()),
-        (id_hash("north.map"), installed.text().into_bytes()),
+        (id_hash("north.map"), installed(title).text().into_bytes()),
     ];
     if include_solo {
         // A map in the original full listing but absent from the lobby.
-        let solo = installed
+        let solo = installed(title)
             .text()
             .replace("North", "Solo")
             .replace("1=50050", "");
         // MixWriter sorts IDs as signed integers.
         entries.push((i32::MIN as u32, solo.into_bytes()));
+    }
+    if let Some(last) = last {
+        entries.push((i32::MAX as u32, installed(last).text().into_bytes()));
     }
     for (name, ext) in [("temperatmd.ini", "tem"), ("snowmd.ini", "sno")] {
         entries.push((
@@ -649,6 +661,83 @@ fn generated_preview_remaps_minimap_roles_and_restores_auto() {
     assert!(accepted.bytes == original.bytes);
     assert_eq!(accepted.hash, original.hash);
     assert_eq!(accepted.info.marks, original.info.marks);
+}
+
+#[test]
+fn missing_lua_biome_warns_once_and_uses_stock_with_or_without_tilesets() {
+    use crate::game::mod_package::tests::zip;
+
+    let unrelated = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Ash","client_only":true,"tilesets":"tilesets.json"}"#,
+        ),
+        (
+            "tilesets.json",
+            br#"{"schema":1,"biomes":[{"id":"ash","name":"Ash"}]}"#,
+        ),
+    ]);
+    for (request, tilesets, font) in [
+        (true, false, true),
+        (true, true, true),
+        (true, false, false),
+        (false, false, true),
+    ] {
+        let mut c = Client::new();
+        c.resize((960, 600));
+        let selection = if request { "map.biome('missing')" } else { "" };
+        c.lua_map = Some(Ok(format!(
+            "map.require_version(1) {selection} for _, p in ipairs(map.ring(55)) do map.start(p.x,p.y) end"
+        )));
+        if tilesets {
+            c.startup_mod = Some(ModLibrary::single(Arc::new(
+                ModPackage::parse(&unrelated).unwrap(),
+            )));
+        }
+        let mut install = files();
+        if font {
+            // spec: S-0005, S-0213. The game reads the status font from a mounted archive.
+            let archive = MixWriter {
+                layout: WriteLayout::Plain,
+                files: vec![(
+                    id_hash("game.fnt"),
+                    glasnost_fmt::fnt::synthetic_font().write(),
+                )],
+            };
+            install.push(PickedFile {
+                path: "expandmd01.mix".into(),
+                source: Rc::new(MemSource(archive.write())),
+            });
+        }
+        c.mount(install);
+        finish(&mut c);
+        c.menu_press(MenuHit::Skirmish);
+        c.setup_press(SetupHit::OpenMaps);
+        press(&mut c, GenHit::Open);
+        press(&mut c, GenHit::Use);
+        c.setup_press(SetupHit::Start_);
+        finish(&mut c);
+        let session = c.session.as_ref().unwrap();
+        assert_eq!(session.play.status_font.is_some(), font);
+        assert!(session.resolved_biome_trace().is_none());
+        assert!(session.loaded.custom_radar_colours.is_empty());
+        let message = "Selected biome 'missing'";
+        assert_eq!(
+            session
+                .loaded
+                .map_warnings
+                .iter()
+                .filter(|w| w.contains(message))
+                .count(),
+            usize::from(request)
+        );
+        assert_eq!(
+            session.play.visible_messages().matches(message).count(),
+            usize::from(request && font)
+        );
+        c.session_event(SessionEvent::Leave);
+        assert_eq!(c.status.contains(message), request && !font);
+    }
 }
 
 #[test]

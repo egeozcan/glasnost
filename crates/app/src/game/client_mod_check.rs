@@ -274,8 +274,9 @@ fn binding_matches_map(
     theater: &str,
 ) -> bool {
     match decl.kind {
-        BiomeBindingKind::MapLabel => decl.key.eq_ignore_ascii_case(label),
-        BiomeBindingKind::MapHash => decl.key.eq_ignore_ascii_case(hash),
+        BiomeBindingKind::MapLabel | BiomeBindingKind::MapHash => {
+            decl.key.eq_ignore_ascii_case(label) || decl.key.eq_ignore_ascii_case(hash)
+        }
         BiomeBindingKind::AutoApplyTheater => decl.key.eq_ignore_ascii_case(theater),
         BiomeBindingKind::GeneratorBinding | BiomeBindingKind::ExplicitUiOrLua => false,
     }
@@ -295,9 +296,10 @@ fn classify_biome_coverage(
             // 1. Strict precedence: Won
             let won_trace = sampled.iter().enumerate().find_map(|(row, s)| {
                 let trace = s.trace.as_ref()?;
+                let (kind, key) = &trace.binding_kind_and_key;
                 (trace.declaring_provider == Some(decl.declaring_provider)
-                    && trace.binding_kind_and_key.0 == decl.kind
-                    && trace.binding_kind_and_key.1.eq_ignore_ascii_case(&decl.key)
+                    && (*kind == decl.kind || (kind.is_map() && decl.kind.is_map()))
+                    && key.eq_ignore_ascii_case(&decl.key)
                     && trace.biome_id == decl.biome_id)
                     .then_some((row, trace))
             });
@@ -308,7 +310,7 @@ fn classify_biome_coverage(
                     winning_provider: provider_index(trace.final_biome_provider),
                     row: Some(row),
                     biome_id: decl.biome_id.as_str().to_owned(),
-                    binding_kind: binding_kind_str(decl.kind),
+                    binding_kind: binding_kind_str(trace.binding_kind_and_key.0),
                     binding_key: decl.key.clone(),
                     status: BiomeCoverageStatus::Won,
                     reason: None,
@@ -1578,6 +1580,113 @@ mod tests {
                         .count(),
                     2
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_cosmetics_warn_and_keep_checker_and_match_order_distinct() {
+        fn names(name: &str, cosmetic: bool) -> Arc<ModPackage> {
+            let manifest =
+                json!({"schema":1,"name":name,"client_only":cosmetic,"strings":"strings.json"});
+            let strings = json!({"schema":1,"countries":{"East":name}});
+            package(&[
+                ("mod.json", manifest.to_string().as_bytes()),
+                ("strings.json", strings.to_string().as_bytes()),
+            ])
+        }
+
+        fn winner(c: &mut Client) -> String {
+            c.setup_press(SetupHit::Start_);
+            finish(c);
+            let session = c.session.as_ref().unwrap();
+            let name = session
+                .strings
+                .as_ref()
+                .unwrap()
+                .find_country("East")
+                .unwrap()
+                .to_owned();
+            c.session_event(SessionEvent::Leave);
+            name
+        }
+
+        let mut library = ModLibrary::single(names("Cosmetic", true));
+        library.add(names("Shared", false)).unwrap();
+        let selection = Selection::resolve(&library).unwrap();
+        let hint = "Move client-only cosmetics to the end";
+        assert_eq!(selection.names(), ["Cosmetic", "Shared"]);
+        assert_eq!(
+            selection
+                .notices()
+                .iter()
+                .filter(|n| n.contains(hint))
+                .count(),
+            1
+        );
+        let mut c = client();
+        let checked = selection.visit(&mut c, |c, _| Ok(winner(c))).unwrap();
+        assert_eq!(checked, ["Shared"]);
+
+        c.open_mod_manager(library.clone());
+        let text = c.frame().0.texts().join(" ");
+        assert!(text.contains(hint), "{text}");
+        c.apply_mods();
+        finish(&mut c);
+        c.menu_press(MenuHit::Skirmish);
+        assert_eq!(winner(&mut c), "Cosmetic");
+
+        assert!(library.sort_by_dependencies().unwrap());
+        let sorted = Selection::resolve(&library).unwrap();
+        assert_eq!(sorted.names(), ["Shared", "Cosmetic"]);
+        assert!(!sorted.notices().iter().any(|n| n.contains(hint)));
+    }
+
+    #[test]
+    fn hash_shaped_map_labels_win_on_default_and_extra_installed_rows() {
+        use crate::game::client::generation_tests::files_with_titles;
+
+        const LABEL: &str = "map-0000000000000000";
+        for (row, first, last) in [(0, LABEL, None), (1, "North", Some(LABEL))] {
+            let mut c = Client::new();
+            c.resize((960, 600));
+            c.mount(files_with_titles(BASE, false, first, last));
+            finish(&mut c);
+            let hash = &c.install.as_ref().unwrap().map_hashes[row];
+            assert_ne!(hash, LABEL);
+            let mut bindings = json!({"map_bindings":{"MAP-0000000000000000":"ash"}});
+            if row == 0 {
+                // Same provider and slug, but the hash loses to the label.
+                // Leave this out on the later row so only the label can trigger sampling.
+                bindings["map_bindings"][hash] = json!("ash");
+            }
+            let library = ModLibrary::single(tileset("Ash", bindings));
+            let report = Selection::resolve(&library)
+                .unwrap()
+                .run(
+                    &mut c,
+                    Options {
+                        ticks: 1,
+                        ..Options::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(report.samples.len(), row + 1);
+            let entries = &report.tileset_coverage;
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|e| e.status == BiomeCoverageStatus::Won)
+                    .count(),
+                1
+            );
+            let label = entries.iter().find(|e| e.binding_key == LABEL).unwrap();
+            assert_eq!(label.status, BiomeCoverageStatus::Won);
+            assert_eq!(label.binding_kind, "map_label");
+            assert_eq!(label.row, Some(row));
+            if row == 0 {
+                let other = entries.iter().find(|e| e.binding_key != LABEL).unwrap();
+                assert_eq!(other.status, BiomeCoverageStatus::Shadowed);
             }
         }
     }

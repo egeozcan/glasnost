@@ -402,6 +402,8 @@ The first command prints
 
 Add each further ZIP with `--mod FILE.zip` or unpacked folder with `--mod-dir DIR` in [load order](mod-packages.md#combine-mods). You can also use `--mod` or `--mod-dir` for the first input and `--game-dir DIR` for the folder. The same combined limits, overrides and duplicate script notices apply to archive and game checks. Use a game check to resolve the rules, load art, exercise the Lua hosts and play. The checker uses a fresh client, leaves each match and removes the selection without opening a window or changing saved settings.
 
+The checker uses the exact argument order. A live match layers client-only cosmetics after shared mods, preserving order within each group. If `notices` flags a cosmetic before a shared mod, pass all shared mods first and cosmetics last to reproduce the match’s presentation winners.
+
 For a game check, optionally give both country IDs, human first and CPU second. Omit both to use Random. Match seed `--seed` accepts 0 through 4294967295 and defaults to 193. Use `--ticks` from 1 through 1000000 to change the default 90-tick limit **per sample**. Matches can end earlier. These options require a game folder.
 
 | Field | What to assert |
@@ -423,7 +425,7 @@ For a game check, optionally give both country IDs, human first and CPU second. 
 
 A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an OS failure before the tool starts can give no report. A valid archive can still refer to the wrong game or fail in a match. The checker reports failed simulation ticks, sampled script errors and observed packaged-art fallbacks.
 
-In `tileset_coverage`, use `binding_kind`, `binding_key` and `biome_id` to identify a declaration. The zero-based `declaring_provider` indexes `mods`. A winning binding also reports `winning_provider`, which can differ when a later package redefines the biome. When present, `row` indexes `matches` from zero. Script log limits do not truncate coverage or diagnostics.
+In `tileset_coverage`, use `binding_kind`, `binding_key` and `biome_id` to identify a declaration. Map labels and content hashes share one set of keys. A winning map binding reports how it matched, so even a name like `map-0000000000000000` can win as `map_label`. The zero-based `declaring_provider` indexes `mods`. A winning binding also reports `winning_provider`, which can differ when a later package redefines the biome. When present, `row` indexes `matches` from zero. Script log limits do not truncate coverage or diagnostics.
 
 The checker assigns the first applicable `status` below. A binding that did not win gets a `reason` and can still pass the check.
 

@@ -21,6 +21,8 @@ Try [Frost and Ember](../../site/mods/Frost-and-Ember.zip?raw=1) and the [Second
 
 The manager reads enabled ZIPs from top to bottom. **Up** loads a mod earlier. **Down** loads it later. **Auto-sort load order** (**Auto-sort** on narrow screens) reorders enabled mods to satisfy declared `requires` and `load_after` relations. The order also applies on desktop when you repeat `--mod` or `--mod-dir`.
 
+**Match presentation** loads shared mods first, then your enabled client-only cosmetics. Each group keeps its list order. Gameplay keeps the shared mods’ order. The manager’s override notices and `mod_tool check` use the exact list or argument order. If a cosmetic comes before a shared mod and both set the same display name, the shared mod wins in the checker and the cosmetic wins in the match. Both tools flag this order. Move client-only cosmetics to the end or choose **Auto-sort** to align the two.
+
 ```sh
 cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack \
   --mod site/mods/Frost-and-Ember.zip --mod site/mods/Second-Wind-Ability.zip
@@ -271,7 +273,7 @@ Reference a strict UTF-8 JSON file (`schema: 1`, max 256 KiB, no duplicate keys 
 * **`generator_bindings`** (optional map, max 64 entries): case-insensitive generator design name (matches `<name>` and `Mod <name>`) mapped to a biome `id` declared in the same manifest.
 
 **Deterministic 5-step biome precedence** (zero effect on `.map` bytes, `map_id`, or simulation hashes):
-1. Explicit `selected_biome` (generator UI manual selection > standalone Lua `map.biome(slug)` > `tilesets.json` `generator_bindings[design_name]`; if the slug is not present in active biomes, emits a warning and falls back to the stock theater).
+1. Explicit `selected_biome` (generator UI manual selection > standalone Lua `map.biome(slug)` > `tilesets.json` `generator_bindings[design_name]`). If no active tileset provides the slug, the match uses the stock theater and names the missing biome at startup. If the game font is unavailable, the warning appears when you return to the menu.
 2. `map_bindings` exact match on normalized `map_label` (skipped for fingerprint-only replays or ambiguous installed/packaged label collisions).
 3. `map_bindings` exact match on `map_id` content hash (skipped on ambiguous installed/packaged label collisions).
 4. `auto_apply_theaters` scanning deduplicated biome load order (last matching active biome wins).

@@ -1339,6 +1339,14 @@ impl ModSet {
         let mut first_script = std::collections::BTreeMap::new();
         let mut layouts = layout::Budget::default();
         let mut overrides = Vec::new();
+        if packages
+            .windows(2)
+            .any(|pair| pair[0].is_local_cosmetic_only() && pair[1].is_shared_eligible())
+        {
+            overrides.push(
+                "The checker and override notices use list order. Matches load shared mods first. Move client-only cosmetics to the end or use Auto-sort.".into(),
+            );
+        }
         let mut ai = None;
         let mut art_layers = Vec::new();
         let mut mod_strings: Option<strings::ModStrings> = None;
