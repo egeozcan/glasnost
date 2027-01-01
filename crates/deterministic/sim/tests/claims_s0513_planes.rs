@@ -251,6 +251,24 @@ fn s0522_claim1_water_target_is_moved_to_land() {
 // --- Claim 43 ------------------------------------------------------------------------
 
 #[test]
+fn capped_flights_share_the_step_allowance_with_gameplay() {
+    // spec: S-0513 claims 42–43 and S-0522 claims 2–3 (one plane with three passengers and two spy planes)
+    let mut w = game(&ruleset());
+    w.activate_object_cap();
+    w.scripted_creations = 4_096 - 6;
+    let target = at(2, 1);
+    assert_eq!(planes::paradrop(&mut w, ALPHA, target, false).len(), 1);
+    assert_eq!(w.scripted_creations, 4_096 - 2);
+    let id = w.next_id;
+    assert!(planes::paradrop(&mut w, ALPHA, target, false).is_empty());
+    assert_eq!(w.next_id, id);
+    assert_eq!(planes::spy_plane(&mut w, BETA, target).len(), 2);
+    assert_eq!(w.scripted_creations, 4_096);
+    assert!(planes::spy_plane(&mut w, BETA, target).is_empty());
+    assert_eq!(w.next_id, id + 2);
+}
+
+#[test]
 fn claim43_spy_plane_count_from_the_first_paradrop_list() {
     // spec: S-0513 claim 43 (the count is the first side group's paradrop infantry list length, for every side; visiting, spy-plane approach, no passengers)
     let mut w = game(&ruleset());

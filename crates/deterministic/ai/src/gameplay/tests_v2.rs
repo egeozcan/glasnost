@@ -11879,3 +11879,199 @@ fn r28_building_terrain_and_paradrop_share_creation_allowance() {
     assert_eq!(w.obj(ObjectId(id + 2)).unwrap().kind, Kind::Terrain);
     assert_eq!(w.obj(ObjectId(id + 3)).unwrap().kind, Kind::Aircraft);
 }
+
+#[test]
+fn r29_deferred_makers_share_creation_allowance_across_retries_and_reload() {
+    use glasnost_rules::sim::{AnimationType, WarheadType};
+    use glasnost_sim::world::Pos;
+    use glasnost_sim::{anims, mutation, objects, save, tick};
+
+    // spec: S-0611 claims 4, 8, 14 and F5, S-0506 claim 1 (1 + 10 + 10 * 98).
+    let mut r = fixture::ruleset();
+    let mut made = r.sim.infantry["WALKER"].clone();
+    made.combat.spawns = Some("WING".into());
+    made.combat.spawns_number = Some(10);
+    r.sim.infantry.insert("GROWN".into(), made);
+    let mut wing = r.sim.aircraft["JET"].clone();
+    wing.combat.spawns = Some("JET".into());
+    wing.combat.spawns_number = Some(98);
+    r.sim.aircraft.insert("WING".into(), wing);
+    r.sim.warheads.insert(
+        "CHANGE".into(),
+        WarheadType {
+            inf_death: Some(9),
+            verses: Some(vec![Decimal("100%".into()); 11]),
+            ..Default::default()
+        },
+    );
+    r.sim.superweapons.insert(
+        "CONVERT".into(),
+        SuperweaponType {
+            kind: Some("GeneticConverter".into()),
+            recharge_time: Some(Decimal("1".into())),
+            ..Default::default()
+        },
+    );
+    for (registry, name) in [
+        ("infantry", "GROWN"),
+        ("aircraft", "WING"),
+        ("warheads", "CHANGE"),
+        ("superweapons", "CONVERT"),
+        ("animations", "MAKE"),
+        ("animations", "HOP"),
+    ] {
+        r.registries
+            .entry(registry.into())
+            .or_default()
+            .push(name.into());
+    }
+    for (name, bouncing) in [("MAKE", false), ("HOP", true)] {
+        r.sim.animations.insert(
+            name.into(),
+            AnimationType {
+                make_infantry: Some(0),
+                frame_count: Some(2),
+                rate: Some(900),
+                bouncer: Some(bouncing),
+                max_xy_vel: Some(Decimal("1".into())),
+                ..Default::default()
+            },
+        );
+    }
+    let g = &mut r.sim.general.superweapons;
+    g.mutate_explosion = Some(false);
+    g.mutate_warhead = Some("CHANGE".into());
+    g.infantry_mutate = Some("MAKE".into());
+    g.anim_to_infantry = Some(vec!["GROWN".into()]);
+    let rules = Arc::new(SimRules::new(&r, "synthetic-r29-makers"));
+    let mut w = glasnost_sim::load::new_game(
+        rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(431),
+    )
+    .unwrap();
+    let c = fixture::at(0, 0);
+    for dx in -1..=1 {
+        testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, fixture::at(dx, 0), 0);
+    }
+    let launch = compile_v2(
+        &format!("game.trigger_superweapon('CONVERT', 0, {}, {})", c.x, c.y),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut scripts = Scripts::new(&[launch]).unwrap();
+    scripts.before_tick(&mut w, 431);
+    assert_eq!(scripts.faults().next(), None);
+    assert_eq!(w.mutation.makers.len(), 3);
+    assert_eq!(w.scripted_creations, 0);
+
+    // spec: S-0611 claims 9 and 15, S-0319 claims 4 and 5. The ordinary
+    // animation and the one still in flight end alongside the conversions.
+    let ordinary = anims::spawn(
+        &mut w,
+        "MAKE",
+        Some(Pos::centre(fixture::at(2, 0), 0)),
+        anims::Spawn::default(),
+    )
+    .id
+    .unwrap();
+    w.anims
+        .anims
+        .get_mut(&ordinary)
+        .unwrap()
+        .making
+        .as_mut()
+        .unwrap()
+        .owner = Some(HouseId(0));
+    let hop = rules.anim_index(b"HOP").unwrap();
+    let flying = mutation::start(
+        &mut w,
+        hop,
+        Pos::centre(fixture::at(3, 0), 500),
+        Layer::Ground,
+        Some(HouseId(0)),
+        true,
+    )
+    .unwrap();
+    let blockers: Vec<_> = (-1..=3)
+        .map(|dx| testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, fixture::at(dx, 0), 0))
+        .collect();
+    let live = w.objects.len();
+    // spec: S-0109 claims 5 and 16, S-0611 claim 11 (first update, then
+    // two advances, then a fresh attempt every tick while blocked).
+    for _ in 0..3 {
+        tick::step(&mut w);
+    }
+    assert_eq!(w.scripted_creations, 4 * 991);
+    assert_eq!(w.objects.len(), live);
+    let checkpoint = save::save(&w);
+    let reload = || save::load(&checkpoint, rules.clone(), fixture::catalogue()).unwrap();
+    let mut restored = reload();
+    assert_eq!(restored.scripted_creations, 0);
+    assert_eq!(save::state_hash(&w), save::state_hash(&restored));
+
+    // Isolate just the five retry turns from unrelated tick draws. A vehicle
+    // blocks before the position-choice draw (S-0611 claims 10, 11 and 14).
+    for capped in [true, false] {
+        let mut retry = reload();
+        retry.gameplay_ext_mut().object_cap = capped;
+        let (id, draws) = (retry.next_id, retry.rng.taken());
+        let makers: Vec<_> = retry.mutation.makers.keys().copied().collect();
+        for maker in makers {
+            mutation::turn(&mut retry, maker);
+        }
+        anims::turn(&mut retry, ordinary);
+        anims::turn(&mut retry, flying);
+        let spent = if capped { 4 * 991 } else { 5 * 991 };
+        assert_eq!(retry.next_id - id, spent);
+        assert_eq!(retry.rng.taken() - draws, u64::from(spent));
+        assert_eq!(retry.objects.len(), live);
+        assert_eq!(retry.mutation.makers.len(), 3);
+        assert!(retry.anims.anims.contains_key(&ordinary));
+        assert!(retry.anims.anims.contains_key(&flying));
+        assert_eq!(retry.scripted_creations, if capped { 4 * 991 } else { 0 });
+    }
+
+    // A different script in the post-tick phase cannot fit another full
+    // set. The smaller blocked spawn still fits in the unused allowance.
+    let timer = compile_v2(
+        &format!(
+            "game.spawn_unit('GROWN', 0, {x}, {y})
+             game.spawn_unit('CART', 0, {x}, {y})",
+            x = c.x,
+            y = c.y
+        ),
+        &[],
+        Some(1),
+        false,
+    )
+    .unwrap();
+    for world in [&mut w, &mut restored] {
+        tick::step(world);
+        assert_eq!(world.scripted_creations, 4 * 991);
+        let id = world.next_id;
+        let mut post = Scripts::new(std::slice::from_ref(&timer)).unwrap();
+        post.after_tick(world, 431);
+        assert_eq!(post.faults().next(), None);
+        assert_eq!(world.next_id, id + 1);
+        assert_eq!(world.scripted_creations, 4 * 991 + 1);
+        assert_eq!(world.objects.len(), live);
+
+        // Let one conversion finish so the previously denied fifth attempt
+        // fits on a later step. Both ordinary animations can then finish too.
+        for i in [0, 3, 4] {
+            objects::remove(world, blockers[i]);
+        }
+        for _ in 0..3 {
+            tick::step(world);
+        }
+        assert_eq!(world.mutation.makers.len(), 2);
+        assert!(!world.anims.anims.contains_key(&ordinary));
+        assert!(!world.anims.anims.contains_key(&flying));
+        assert_eq!(world.objects.len(), live - 3 + 3 * 991);
+    }
+    assert_eq!(save::state_hash(&w), save::state_hash(&restored));
+}

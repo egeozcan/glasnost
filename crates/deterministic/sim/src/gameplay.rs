@@ -1972,11 +1972,13 @@ impl Action {
                     ) => (0, 1, true),
                     _ => (0, 0, true),
                 };
+                // Refuse before publishing launch events. The shared plane
+                // dispatch charges both normal and scripted launches once.
                 if !altitude_ok
                     || (id_cost > 0 && !w.has_id_headroom(id_cost, 0))
                     || (obj_cost > 0
                         && (w.objects.len().saturating_add(obj_cost) > MAX_WORLD_OBJECTS
-                            || !w.reserve_scripted_creation(obj_cost)))
+                            || !w.creation_budget_fits(obj_cost)))
                 {
                     return;
                 }
@@ -1997,7 +1999,7 @@ impl Action {
                 if cost == 0
                     || !w.has_id_headroom(cost, 0)
                     || w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS
-                    || !w.reserve_scripted_creation(cost)
+                    || !w.creation_budget_fits(cost)
                 {
                     return;
                 }

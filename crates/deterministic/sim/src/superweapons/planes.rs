@@ -186,12 +186,7 @@ pub fn paradrop(w: &mut World, h: HouseId, cell: CellXY, american: bool) -> Vec<
         return planes;
     };
     let cost = paradrop_creation_cost(w, h, american);
-    let reserve = w.gameplay_object_cap.unwrap_or(0);
-    if !w.has_id_headroom(cost, reserve)
-        || (w.object_cap_active()
-            && w.objects.len().saturating_add(cost).saturating_add(reserve)
-                > crate::gameplay::MAX_WORLD_OBJECTS)
-    {
+    if !reserve_flight(w, cost) {
         return planes;
     }
     // spec: S-0522 claim 2 (one plane per entry, in list order)
@@ -231,12 +226,7 @@ pub fn spy_plane(w: &mut World, h: HouseId, cell: CellXY) -> Vec<ObjectId> {
         return planes;
     };
     let cost = spy_plane_creation_cost(w);
-    let reserve = w.gameplay_object_cap.unwrap_or(0);
-    if !w.has_id_headroom(cost, reserve)
-        || (w.object_cap_active()
-            && w.objects.len().saturating_add(cost).saturating_add(reserve)
-                > crate::gameplay::MAX_WORLD_OBJECTS)
-    {
+    if !reserve_flight(w, cost) {
         return planes;
     }
     for _ in 0..spy_plane_count(w) {
@@ -244,4 +234,14 @@ pub fn spy_plane(w: &mut World, h: HouseId, cell: CellXY) -> Vec<ObjectId> {
         planes.push(send_plane(w, h, ti, cell, Behaviour::SpyPlaneApproach));
     }
     planes
+}
+
+/// Admit the whole flight, including passengers, before creating any plane.
+fn reserve_flight(w: &mut World, cost: usize) -> bool {
+    let reserve = w.gameplay_object_cap.unwrap_or(0);
+    w.has_id_headroom(cost, reserve)
+        && (!w.object_cap_active()
+            || (w.objects.len().saturating_add(cost).saturating_add(reserve)
+                <= crate::gameplay::MAX_WORLD_OBJECTS
+                && w.reserve_scripted_creation(cost)))
 }

@@ -688,8 +688,8 @@ pub struct World {
     /// matches. Reset once per game step across all gameplay dispatches.
     #[serde(skip)]
     pub scripted_secondary_ops: u32,
-    /// Objects allocated by gameplay actions in this complete game step,
-    /// including discarded placements and objects already removed from play.
+    /// Creation work in this complete capped game step, including deferred
+    /// attempts, discarded placements and objects already removed from play.
     #[serde(skip)]
     pub scripted_creations: usize,
 }
@@ -851,12 +851,17 @@ impl World {
         self.scripted_creations = 0;
     }
 
+    // nocite: design: bound cumulative creation independently of live capacity
+    const MAX_SCRIPTED_CREATIONS_PER_STEP: usize = 4_096;
+
+    pub(crate) fn creation_budget_fits(&self, count: usize) -> bool {
+        self.scripted_creations.saturating_add(count) <= Self::MAX_SCRIPTED_CREATIONS_PER_STEP
+    }
+
     /// Charge an entire creation set before allocating its first member or
     /// removing a transform source. Removal never refunds creation work.
     pub(crate) fn reserve_scripted_creation(&mut self, count: usize) -> bool {
-        // nocite: design: bound cumulative scripted creation independently of live capacity
-        const MAX_SCRIPTED_CREATIONS_PER_STEP: usize = 4_096;
-        if self.scripted_creations.saturating_add(count) > MAX_SCRIPTED_CREATIONS_PER_STEP {
+        if !self.creation_budget_fits(count) {
             return false;
         }
         self.scripted_creations += count;
@@ -882,11 +887,16 @@ impl World {
     }
 
     /// Check ID and live capacity, including a deferred FreeUnit in capped
-    /// matches. During a script action also charge the immediate allocation,
-    /// including synchronous effects such as survivors and production restarts.
+    /// matches. Charge the immediate set once, even outside a script action:
+    /// deferred effects such as infantry makers can discard it on every retry.
     pub(crate) fn gameplay_can_create(&mut self, kind: Kind, type_index: u32) -> bool {
+        let capped = self.object_cap_active();
+        // Every set has a root. Skip the nested walk once no root can fit.
+        if capped && !self.creation_budget_fits(1) {
+            return false;
+        }
         let immediate = crate::objects::creation_set_size(self, kind, type_index);
-        if !self.object_cap_active() {
+        if !capped {
             return self.has_id_headroom(immediate, 0);
         }
         let reserve = self.gameplay_object_cap.unwrap_or(0);
@@ -907,7 +917,7 @@ impl World {
             .saturating_add(cost)
             .saturating_add(reserve)
             <= crate::gameplay::MAX_WORLD_OBJECTS
-            && (self.gameplay_object_cap.is_none() || self.reserve_scripted_creation(immediate))
+            && self.reserve_scripted_creation(immediate)
     }
 
     /// Remove any gameplay tags attached to `id` and drop empty extension state.
