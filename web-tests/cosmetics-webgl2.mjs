@@ -88,9 +88,12 @@ function watchMatch({ synthetic, active }) {
 // Compare the interiors of the synthetic shapes, avoiding rasterisation
 // edges. Offsets from the first scout's anchor in the fixed camera (S-0101
 // F1). The second scout is 6 cells away, or (+180,+90) in map pixels.
+// The seeded first beacon starts at (+120,-60). Its square rises clear of
+// its footprint at tick 16. The shadow control lies outside that footprint.
 const targets = {
-  ground: [-180, -80], lit: [-30, 15], body: [0, -5], tipLow: [0, -22],
+  ground: [-180, -80], lit: [-30, 15], dim: [-37, 19], body: [0, -5], tipLow: [0, -22],
   tipHigh: [0, -42], vane: [21, -21], overlay: [0, -72],
+  beaconLow: [120, -63], beaconHigh: [120, -88], shadow: [120, -58], control: [152, -58],
   spark: [48, 0], decal: [-48, 0], beam: [90, 45],
 };
 
@@ -115,6 +118,21 @@ async function battlefield(page, frame, output) {
   }, { image: png.toString("base64"), targets });
 }
 
+// S-0104 claims 8, 11 and 15. The default ground bias leaves 950 per
+// mille. The shroud fixture sets alpha independently of the field light.
+// Non-emissive terrain mixes the fog colour in proportion to missing light,
+// before RGB565 truncation and bit replication for the displayed channels.
+function dimTerrain(brightness) {
+  const alpha = 64, rho = Math.floor(brightness * 261 / 2048);
+  const fog = [36, 52, 88], weight = Math.round(Math.round(0.45 * 255) * (127 - alpha) / 127);
+  assert.ok(weight > 0);
+  const graded = [160, 128 * 0.75, 96 * 0.5].map(v => Math.floor(v * alpha * rho / (127 * 127)));
+  const rgb565 = (v, i) => i === 1 ? (v & 252) | (v >> 6) : (v & 248) | (v >> 5);
+  const expected = graded.map((v, i) => Math.round((v * (255 - weight) + fog[i] * weight) / 255)).map(rgb565);
+  assert.ok(expected.some((v, i) => Math.abs(v - rgb565(graded[i], i)) > 2), "fog must survive quantisation");
+  return expected;
+}
+
 function checkPixels(stock, custom) {
   const early = custom[2], late = custom[16];
   // Fixed RGB565 references, independent of the app's compositor. The
@@ -129,6 +147,10 @@ function checkPixels(stock, custom) {
   expect(stock[16].lit, [99, 101, 99], "stock terrain after impact");
   expect(early.lit, amber, "graded terrain before impact");
   expect(late.lit, [189, 113, 57], "relit graded terrain");
+  expect(stock[2].dim, [41, 40, 41], "dim cover before impact");
+  expect(stock[16].dim, [49, 48, 49], "relit dim cover");
+  expect(early.dim, dimTerrain(950), "biome fog on dim terrain");
+  expect(late.dim, dimTerrain(950 + 240), "biome fog after relight");
   expect(late.ground, amber, "terrain outside the field");
   expect(early.body, pink, "status tint");
   expect(late.body, pink, "fixed root joint");
@@ -138,6 +160,13 @@ function checkPixels(stock, custom) {
   expect(late.tipLow, [181, 109, 49], "vacated tip position");
   expect(early.vane, amber, "vane destination before translation");
   expect(late.vane, pink, "translated unskinned node");
+  const cyan = [82, 223, 239];
+  expect(early.beaconLow, cyan, "transform-only GLB at tick 2");
+  expect(early.beaconHigh, amber, "empty beacon destination at tick 2");
+  expect(late.beaconHigh, cyan, "raised transform-only GLB at tick 16");
+  expect(late.control, amber, "unshadowed ground beside beacon");
+  // S-0102 claim 26, F7. The exposed shadow halves each destination channel.
+  expect(late.shadow, amber.map(v => Math.floor(v / 2)), "shadow below raised beacon");
   expect(late.overlay, [0, 255, 33], "status overlay");
   expect(early.beam, [16, 207, 214], "two overlapping alpha beams");
   expect(early.spark, [156, 89, 247], "additive sprite particle");

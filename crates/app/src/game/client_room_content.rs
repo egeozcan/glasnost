@@ -375,8 +375,8 @@ impl Sharing {
         has_extra && has_installed
     }
 
-    /// The room identifies maps by content. Skip aliases so selecting one
-    /// cannot keep moving the cursor back to the same entry indefinitely.
+    /// Skip aliases of the same hash and canonical label. Different labels
+    /// can select different biomes even when the layout bytes are identical.
     /// A smaller map must still include every occupied row (S-0412 claim 15).
     pub(super) fn next_map(
         &self,
@@ -392,7 +392,7 @@ impl Sharing {
             let map = self.choice(i, j)?;
             (map.starts > u32::from(last_seat)
                 && Some(j) != at
-                && self.index(i, &map.hash, None) == Some(j))
+                && self.index(i, &map.hash, Some(&map.label)) == Some(j))
             .then_some(map)
         })
     }
@@ -596,8 +596,7 @@ impl Client {
 
     pub(in crate::game::client) fn room_files(
         &self,
-        hash: &str,
-    ) -> (Option<Arc<ModSet>>, Option<Arc<LocalMap>>) {
+    ) -> (Option<Arc<ModSet>>, Option<&Arc<LocalMap>>) {
         let shared = self.net.as_ref().and_then(|n| n.sharing.active.as_ref());
         let package = if let Some(shared) = shared
             && shared.saved.is_some()
@@ -610,10 +609,7 @@ impl Client {
                     .and_then(|p| p.compose_shared().ok().flatten())
             })
         };
-        let layout = shared
-            .and_then(|s| s.generated.clone())
-            .filter(|m| m.hash == hash);
-        (package, layout)
+        (package, shared.and_then(|s| s.generated.as_ref()))
     }
 
     /// The accepted list replaces local mod inputs for this match only.

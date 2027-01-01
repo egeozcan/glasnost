@@ -4,7 +4,7 @@
 use super::super::generation_tests::{files_with_rules, finish, press};
 use super::*;
 use crate::game::mod_package::tests::{tiny, zip};
-use crate::game::session::content_hash;
+use crate::game::session::{MapOrigin, content_hash};
 
 #[path = "client_room_demo_tests.rs"]
 mod demos;
@@ -14,17 +14,70 @@ mod demos;
 const BASE: &str = "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nOwner=East,West\nStrength=50\nCost=100\n[AudioVisual]\nSellSound=TestChime\n[MultiplayerDialogSettings]\nBases=yes\n";
 
 fn player(relay: &Relay, name: &str, package: Option<&[u8]>) -> Client {
+    player_with_files(relay, name, package, files_with_rules(BASE))
+}
+
+fn player_with_files(
+    relay: &Relay,
+    name: &str,
+    package: Option<&[u8]>,
+    files: Vec<PickedFile>,
+) -> Client {
     let mut c = Client::new();
     c.direct = None;
     c.cpu_map = false;
     c.resize((960, 600));
-    c.mount(files_with_rules(BASE));
+    c.mount(files);
     c.startup_mod = package.map(|z| ModLibrary::single(Arc::new(ModPackage::parse(z).unwrap())));
     finish(&mut c);
     assert_eq!(c.active_mod().is_some(), package.is_some(), "{}", c.status);
     c.netform.relay = format!("ws://{}/", relay.addr);
     c.netform.name = name.into();
     c
+}
+
+/// Mount the same bytes under a second listing so the replay loader can
+/// actually read the installed file when it prefers that source.
+fn player_with_alias(
+    relay: &Relay,
+    name: &str,
+    package: &[u8],
+    bytes: &[u8],
+    label: &str,
+) -> Client {
+    use glasnost_fmt::mix::{MixWriter, WriteLayout, id_hash};
+    use glasnost_vfs::MemSource;
+    use std::rc::Rc;
+
+    let mut files = files_with_rules(BASE);
+    let archive = MixWriter {
+        layout: WriteLayout::Plain,
+        files: vec![(id_hash("copy.map"), bytes.to_vec())],
+    };
+    files.push(PickedFile {
+        path: "expandmd01.mix".into(),
+        source: Rc::new(MemSource(archive.write())),
+    });
+    let mut c = player_with_files(relay, name, Some(package), files);
+    let install = c.install.as_mut().unwrap();
+    let hash = content_hash(bytes);
+    let row = install.map_hashes.iter().position(|h| h == &hash).unwrap();
+    install.maps[row].1.label = label.into();
+    c
+}
+
+fn map_biomes() -> Vec<u8> {
+    zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Seasons","client_only":true,"tilesets":"tilesets.json"}"#,
+        ),
+        (
+            "tilesets.json",
+            br#"{"schema":1,"biomes":[{"id":"frost","name":"Frost"},{"id":"ash","name":"Ash"}],
+                "map_bindings":{"Mod North":"frost","Mod Copy":"ash","Generated map":"frost"}}"#,
+        ),
+    ])
 }
 
 fn example() -> Vec<u8> {
@@ -583,12 +636,143 @@ fn share_just_a_finished_layout_and_leave_without_changing_the_map_list() {
     assert_eq!(b.map_list.entries().len(), 1);
 }
 
+fn guest_with_legacy_art(relay: &Relay) -> Client {
+    let png = crate::art::tests::png(8, 8, [255, 80, 20, 255]);
+    let legacy = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Legacy","id":"legacy-art","art":"glasnost-art/pack.json",
+                "vehicle_destroyed":{"file":"flash.png","columns":1,"rows":1,"scale":2}}"#,
+        ),
+        ("flash.png", &png),
+        (
+            "glasnost-art/pack.json",
+            br#"{"version":1,"entries":[{"icon":"Cart","file":"cart.png"}]}"#,
+        ),
+        ("glasnost-art/cart.png", &png),
+    ]);
+    let cosmetic = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Accent","client_only":true,"requires":["legacy-art"],
+                "art":"glasnost-art/pack.json"}"#,
+        ),
+        (
+            "glasnost-art/pack.json",
+            br#"{"version":1,"entries":[{"model":"Cart","file":"cart.obj"}]}"#,
+        ),
+        (
+            "glasnost-art/cart.obj",
+            b"v 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n",
+        ),
+    ]);
+    let mut guest = player(relay, "Bea", Some(&legacy));
+    let mut list = guest.library.clone();
+    list.add(Arc::new(ModPackage::parse(&cosmetic).unwrap()))
+        .unwrap();
+    guest.open_mod_manager(list);
+    guest.apply_mods();
+    finish(&mut guest);
+    assert_eq!(guest.active_mod().unwrap().packages.len(), 2);
+    guest
+}
+
+#[test]
+fn layout_only_room_keeps_guest_legacy_art_and_dependent_cosmetics() {
+    use crate::game::client::records::tests::{export, hit, on_stack, panel, read};
+    use glasnost_ui::records::Hit;
+
+    fn no_guest_art(c: &Client) {
+        let s = c.session.as_ref().unwrap();
+        assert!(s.presentation_art_summary.is_none());
+        assert!(s.loaded.assets.modern.icons.is_empty());
+        assert!(s.loaded.assets.modern.models.is_empty());
+        assert!(!s.loaded.live.as_ref().unwrap().has_hd_vehicle_effect());
+    }
+
+    on_stack(|| {
+        let (_rt, relay) = relay(414);
+        let clock = Clock::new();
+        let mut a = player(&relay, "Ann", None);
+        let mut b = guest_with_legacy_art(&relay);
+        let hash = generate(&mut a);
+        host(&mut a, &clock, true);
+        ask(&mut a, &mut b, &clock);
+        accept(&mut a, &mut b, &clock);
+        begin(&mut a, &mut b, &clock);
+        let s = b.session.as_ref().unwrap();
+        assert_eq!(
+            s.presentation_art_summary.as_deref(),
+            Some("Legacy, Accent")
+        );
+        assert_eq!(s.loaded.assets.modern.icons.len(), 1);
+        assert!(s.loaded.live.as_ref().unwrap().has_hd_vehicle_effect());
+        assert_eq!(s.loaded.assets.modern.models.len(), 1);
+        assert!(a.shared_offer().unwrap().mods.is_empty());
+        assert!(a.files.active.as_ref().unwrap().zips().is_empty());
+        no_guest_art(&a);
+        agree(&mut a, &mut b, &clock, 5);
+
+        // The host's save has only the generated layout. On resume this is
+        // an explicit base-only game, even for the same modded guest.
+        panel(&mut a);
+        let save = export(&mut a, Hit::Save);
+        b.session_event(SessionEvent::Leave);
+        drop(a);
+        let mut a = player(&relay, "Ann", None);
+        press_menu(&mut a, MenuHit::Multiplayer);
+        press_net(&mut a, NetHit::OpenSave);
+        read(&mut a, save);
+        hit(&mut a, Hit::Host);
+        assert!(a.files.host.is_some());
+        press_net(&mut a, NetHit::Host);
+        press_net(&mut a, NetHit::Share { layout: true });
+        pump(&clock, &mut [&mut a], "saved layout", |c| {
+            c[0].room_code().is_some()
+        });
+        ask(&mut a, &mut b, &clock);
+        accept(&mut a, &mut b, &clock);
+        begin(&mut a, &mut b, &clock);
+        assert!(b.match_package().is_none());
+        no_guest_art(&b);
+        assert_eq!(
+            b.session.as_ref().unwrap().selected_map_origin,
+            Some(MapOrigin::Generated)
+        );
+        let inputs = b.files.active.as_ref().unwrap();
+        assert_eq!(inputs.layout.as_ref().unwrap().hash, hash);
+        b.session_event(SessionEvent::Leave);
+        drop(a);
+
+        // An explicitly shared base replaces Legacy, so Accent loses its provider.
+        let mut a = player(&relay, "Ann", Some(&example()));
+        generate(&mut a);
+        host(&mut a, &clock, true);
+        ask(&mut a, &mut b, &clock);
+        accept(&mut a, &mut b, &clock);
+        begin(&mut a, &mut b, &clock);
+        assert_eq!(b.match_package().unwrap().name(), "High Water");
+        no_guest_art(&b);
+        assert_eq!(b.active_mod().unwrap().packages.len(), 2);
+    });
+}
+
+fn cycle_map(c: &mut Client, clock: &Clock, step: i32, expected: &str) {
+    let previous = c.room().unwrap().map.label.clone();
+    c.room_press(SetupHit::Map(step));
+    pump(clock, &mut [c], "map change", |cs| {
+        cs[0].room().unwrap().map.label != previous
+    });
+    assert_eq!(c.room().unwrap().map.label, expected);
+}
+
 #[test]
 fn map_arrows_step_past_a_duplicate_layout_in_both_directions() {
     let (_rt, relay) = relay(313);
     let clock = Clock::new();
     let mut second = tiny();
     second.preview = Some(vec![122; 12]);
+    let south = second.text();
     let z = zip(&[
         (
             "mod.json",
@@ -599,16 +783,124 @@ fn map_arrows_step_past_a_duplicate_layout_in_both_directions() {
         ),
         ("a.map", tiny().text().as_bytes()),
         ("b.map", tiny().text().as_bytes()),
-        ("c.map", second.text().as_bytes()),
+        ("c.map", south.as_bytes()),
     ]);
-    let mut a = player(&relay, "Ann", Some(&z));
-    host(&mut a, &clock, false);
-    for (step, map) in [(1, "Mod South"), (-1, "Mod North")] {
-        a.room_press(SetupHit::Map(step));
-        pump(&clock, &mut [&mut a], "a distinct layout", |c| {
-            c[0].room().unwrap().map.label == map
-        });
+    for (index, label, biome) in [(0, "Mod North", "frost"), (1, "Mod Copy", "ash")] {
+        let mut a = player_with_alias(&relay, "Ann", &z, south.as_bytes(), "mOD sOUTH");
+        let mut b = player(&relay, "Bea", Some(&map_biomes()));
+        host(&mut a, &clock, false);
+        assert_eq!(a.room().unwrap().map.label, "Mod North");
+        let north = a.room().unwrap().map.hash.clone();
+        cycle_map(&mut a, &clock, 1, "Mod Copy");
+        assert_eq!(a.room().unwrap().map.hash, north);
+        cycle_map(&mut a, &clock, 1, "Mod South");
+        cycle_map(&mut a, &clock, -1, "Mod Copy");
+        cycle_map(&mut a, &clock, -1, "Mod North");
+        // Wrap through the installed rows both ways. Only the installed
+        // North is distinct. The case alias of Mod South must be skipped.
+        cycle_map(&mut a, &clock, -1, "North");
+        cycle_map(&mut a, &clock, -1, "Mod South");
+        cycle_map(&mut a, &clock, 1, "North");
+        cycle_map(&mut a, &clock, 1, "Mod North");
+        if index == 1 {
+            cycle_map(&mut a, &clock, 1, label);
+        }
+        ask(&mut a, &mut b, &clock);
+        accept(&mut a, &mut b, &clock);
+        begin(&mut a, &mut b, &clock);
+        for c in [&a, &b] {
+            let s = c.session.as_ref().unwrap();
+            assert_eq!(s.selected_map_label.as_deref(), Some(label));
+            assert_eq!(s.selected_map_origin, Some(MapOrigin::Packaged { index }));
+        }
+        let trace = b.session.as_ref().unwrap().resolved_biome_trace().unwrap();
+        assert_eq!(trace.biome_id.as_str(), biome);
     }
+}
+
+#[test]
+fn room_recordings_embed_only_the_selected_generated_layout_on_reopen_and_reexport() {
+    use crate::game::{
+        client::records::tests::{export, hit, on_stack, panel, read},
+        recording::MatchFile,
+    };
+    use glasnost_ui::records::Hit;
+
+    on_stack(|| {
+        let (_rt, relay) = relay(415);
+        let clock = Clock::new();
+        let mut source = player(&relay, "Ann", None);
+        let hash = generate(&mut source);
+        let layout = source.generation.selected.take().unwrap().map;
+        drop(source);
+        let copy = zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Tide","maps":[{"name":"Copy","file":"copy.map"}]}"#,
+            ),
+            ("copy.map", &layout.bytes),
+        ]);
+        let biomes = map_biomes();
+        let with_copy = || player_with_alias(&relay, "Bea", &biomes, &layout.bytes, "Mod Copy");
+        for (origin, label) in [
+            (MapOrigin::Generated, "Generated map"),
+            (MapOrigin::Packaged { index: 0 }, "Mod Copy"),
+        ] {
+            let generated = origin == MapOrigin::Generated;
+            let mut a = player(&relay, "Ann", Some(&copy));
+            let mut b = with_copy();
+            assert_eq!(generate(&mut a), hash);
+            host(&mut a, &clock, true);
+            if !generated {
+                cycle_map(&mut a, &clock, -1, label);
+            }
+            ask(&mut a, &mut b, &clock);
+            accept(&mut a, &mut b, &clock);
+            begin(&mut a, &mut b, &clock);
+            let s = b.session.as_ref().unwrap();
+            assert_eq!(s.selected_map_origin, Some(origin));
+            // Mod Copy would bind ash, but the installed row and ZIP both
+            // match its canonical pair. Generated map has a unique binding.
+            let expected_biome = generated.then_some("frost");
+            assert_eq!(
+                s.resolved_biome_trace().map(|t| t.biome_id.as_str()),
+                expected_biome
+            );
+            agree(&mut a, &mut b, &clock, 5);
+            panel(&mut b);
+            hit(&mut b, Hit::Include);
+            let bytes = export(&mut b, Hit::Export);
+            let check_file = |file: MatchFile| {
+                assert_eq!(file.core.map.label, label);
+                assert_eq!(file.core.map.hash, hash);
+                assert!(
+                    file.layout.as_deref() == generated.then_some(layout.bytes.as_slice()),
+                    "unexpected layout attachment for {label}"
+                );
+            };
+            check_file(MatchFile::decode(bytes.clone()).unwrap());
+            drop(a);
+            drop(b);
+
+            let mut viewer = with_copy();
+            panel(&mut viewer);
+            read(&mut viewer, bytes);
+            hit(&mut viewer, Hit::Watch);
+            assert!(viewer.files.viewer.is_some());
+            let s = viewer.session.as_ref().unwrap();
+            assert_eq!(s.selected_map_label.as_deref(), Some(label));
+            assert_eq!(
+                s.selected_map_origin == Some(MapOrigin::Generated),
+                generated
+            );
+            assert_eq!(
+                s.resolved_biome_trace().map(|t| t.biome_id.as_str()),
+                expected_biome
+            );
+            panel(&mut viewer);
+            check_file(MatchFile::decode(export(&mut viewer, Hit::Export)).unwrap());
+        }
+    });
 }
 
 /// spec: S-0701, S-0408. A rules-free ZIP uses the base sound table even

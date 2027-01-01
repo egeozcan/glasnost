@@ -832,8 +832,8 @@ impl LayerLoader<'_, '_> {
         };
 
         // A later failure (including rest-pose rasterization) must drop any
-        // new cached geometry along with its charges. Previously admitted
-        // files in either load mode must stay cached and charged.
+        // new cached geometry and restore its storage allowance. Sweep work
+        // stays charged across entries and layers once evaluation starts.
         let body = model.file.to_ascii_lowercase();
         let new_rig = !self.raw_rigs.contains_key(&body);
         let new_mesh = !self.meshes.contains_key(&body);
@@ -843,10 +843,10 @@ impl LayerLoader<'_, '_> {
             .map(|name| name.to_ascii_lowercase())
             .filter(|key| !self.raw_meshes.contains_key(key))
             .collect();
-        let before = (*self.rig_budget, *self.rig_sweep_tris, self.files.triangles);
+        let retained_before = (*self.rig_budget, self.files.triangles);
         let result = self.install_entry(id, entry_num, entry).await;
         if result.is_err() {
-            (*self.rig_budget, *self.rig_sweep_tris, self.files.triangles) = before;
+            (*self.rig_budget, self.files.triangles) = retained_before;
             // Rig decoding always comes first, so its failures remain valid
             // as the pack allowance shrinks. Keep those negative cache hits.
             if new_rig && self.raw_rigs.get(&body).is_some_and(|rig| rig.is_ok()) {

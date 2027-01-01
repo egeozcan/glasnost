@@ -1188,6 +1188,97 @@ fn deliver_one_redraw(events: &std::sync::mpsc::Receiver<AtlasRetired>, c: &mut 
 }
 
 #[test]
+fn paused_local_retirement_polls_after_last_submit_and_wakes_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    let Some((dev, queue)) = device() else {
+        return;
+    };
+    let mut c = client((800, 600), 100);
+    start_by_keyboard(&mut c);
+    session_mut(&mut c).paused = true;
+    let tick = session(&c).play.game.world.tick;
+    let (mut draw, events) = retirement_draw(&dev);
+    let mut completion = Some(
+        draw.retired_atlas_bytes()
+            .begin_retire(0, TEST_ATLAS_BUDGET),
+    );
+    let ready = Arc::new(AtomicBool::new(false));
+    let gpu_ready = Arc::clone(&ready);
+    let (polled, polls) = mpsc::channel();
+    draw.retire_poll = Some(Box::new(move || {
+        let finished = gpu_ready.load(Ordering::Acquire);
+        polled.send(finished).unwrap();
+        if finished {
+            completion.take().expect("only one completion")();
+        }
+    }));
+
+    wait_for_retirement(&dev, &queue, &mut draw, &mut c);
+    let timeout = Duration::from_secs(5);
+    assert!(!polls.recv_timeout(timeout).expect("native poller started"));
+    assert!(events.try_recv().is_err());
+    // The last frame has submitted. Only the worker can dispatch the callback.
+    ready.store(true, Ordering::Release);
+    let event = events.recv_timeout(timeout).expect("idle completion wake");
+    assert!(polls.try_iter().any(|finished| finished));
+    assert_eq!(
+        polls.recv_timeout(timeout),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(draw.retired_atlas_bytes().completed_epoch(), 1);
+    assert_eq!(draw.retired_atlas_bytes().total_bytes(), 0);
+    assert!(event.handle(&mut c));
+    assert!(session(&c).needs_immediate_redraw());
+    let (_, stats) = frame(&dev, &queue, &mut draw, &mut c);
+    assert!(stats.map.passes > 0);
+    assert_eq!(
+        session(&c).gpu_degrade_tier(),
+        crate::art::GpuDegradeTier::Normal
+    );
+    assert_eq!(session(&c).play.game.world.tick, tick);
+    assert!(!session(&c).pending_gpu_recheck);
+    assert!(!session(&c).needs_immediate_redraw());
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn dropping_draw_cancels_native_retirement_with_work_outstanding() {
+    use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+    use std::time::Duration;
+
+    let Some((dev, queue)) = device() else {
+        return;
+    };
+    let mut c = client((800, 600), 100);
+    start_by_keyboard(&mut c);
+    let (mut draw, events) = retirement_draw(&dev);
+    // Keep the queue's reference alive across teardown. The worker sends
+    // once, then owns its sender until the poll adapter is dropped.
+    let _outstanding = draw
+        .retired_atlas_bytes()
+        .begin_retire(0, TEST_ATLAS_BUDGET);
+    let (started, worker) = mpsc::channel();
+    let mut first = true;
+    draw.retire_poll = Some(Box::new(move || {
+        if std::mem::take(&mut first) {
+            started.send(()).unwrap();
+        }
+    }));
+    wait_for_retirement(&dev, &queue, &mut draw, &mut c);
+    let timeout = Duration::from_secs(5);
+    worker.recv_timeout(timeout).expect("native poller started");
+    drop(draw);
+    assert_eq!(
+        worker.recv_timeout(timeout),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Disconnected)));
+}
+
+#[test]
 fn retirement_during_registration_and_later_completions_share_one_wake() {
     let Some((dev, queue)) = device() else {
         return;

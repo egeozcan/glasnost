@@ -31,8 +31,8 @@ use super::protection;
 use super::watch::Sight as WatchSight;
 use crate::art::{EffectGrid, Frames, GpuDegradeTier, Sheet};
 use crate::game::mod_vfx::{
-    BeamBlend, BeamId, BlendMode, BuiltinSimState, CompiledHook, DecalEndMode, DecalFrameSelect,
-    DecalId, HookAnchor, HookEvent, ModVfx, ParticleId, StatusId, StatusStyleSpec, StatusTarget,
+    BeamBlend, BeamId, BlendMode, BuiltinSimState, DecalEndMode, DecalFrameSelect, DecalId,
+    HookAnchor, HookEvent, ModVfx, ParticleId, StatusId, StatusStyleSpec, StatusTarget,
     TagPredicate, VfxSpriteSheet, VfxTintMode,
 };
 use crate::settings::VfxQuality;
@@ -873,7 +873,7 @@ impl ModVfxPlayer {
         self.clock_ms = self.clock_ms.saturating_add(dt_i64);
         let dt_sec = dt_ms / 1000.0;
 
-        // 1. Prune expired tags & removed/unauthorized objects from unit_tags & trail_accum.
+        // 1. Prune expired tags and removed/unauthorized objects from unit_tags.
         let clock = self.clock_ms;
         self.unit_tags.retain(|&id, tags| {
             if !TickEffectIndex::live_body_authorized(w, view_mode, sight, id) {
@@ -881,9 +881,6 @@ impl ModVfxPlayer {
             }
             tags.prune(clock);
             !tags.is_empty()
-        });
-        self.trail_accum.retain(|&(id, _, _), _| {
-            TickEffectIndex::live_body_authorized(w, view_mode, sight, id)
         });
 
         // 2. Round 16 F06: transition any active ObjectTarget decals whose target
@@ -1596,98 +1593,87 @@ impl ModVfxPlayer {
         let has_move = vfx.hooks.iter().any(|h| h.on == HookEvent::MoveTrail);
         let has_dmg = vfx.hooks.iter().any(|h| h.on == HookEvent::DamagedTrail);
         if !has_move && !has_dmg {
+            self.trail_accum.clear();
             return;
         }
         let caps = VfxTierCaps::of(self.quality);
         let viewer = view_mode.house();
-        for o in w.objects.non_terrain_values() {
+        let active_hooks = |o: &Object| {
             if !TickEffectIndex::live_body_authorized(w, view_mode, sight, o.id)
                 || !point_visible(w, viewer, sight, o.pos)
             {
-                continue;
+                return [None; 2];
             }
             let Some(name) = Self::object_type_name(w, o.kind, o.type_index) else {
-                continue;
+                return [None; 2];
             };
             let upper = name.to_ascii_uppercase();
-
-            if has_move && o.kind.is_mobile() {
-                let moving = o.drive.as_ref().is_some_and(|d| d.step > 0)
+            let index = |event| {
+                let hook = vfx.find_hook(event, Some(&upper))?;
+                vfx.hook_index.get(&(event, hook.target.clone())).copied()
+            };
+            let moving = has_move
+                && o.kind.is_mobile()
+                && (o.drive.as_ref().is_some_and(|d| d.step > 0)
                     || o.walk.as_ref().is_some_and(|wk| wk.target.is_some())
-                    || o.air.as_ref().is_some_and(|a| a.cur.0 > 0);
-                if moving && let Some(hook) = vfx.find_hook(HookEvent::MoveTrail, Some(&upper)) {
-                    let hook_idx = vfx
-                        .hook_index
-                        .get(&(HookEvent::MoveTrail, hook.target.clone()))
-                        .copied()
-                        .unwrap_or(0);
-                    self.tick_trail_hook(
-                        o.id,
-                        o.pos,
-                        hook_idx,
-                        hook,
-                        vfx,
-                        dt_ms,
-                        caps.trails,
-                        spawns_left,
-                    );
-                }
-            }
+                    || o.air.as_ref().is_some_and(|a| a.cur.0 > 0));
+            let movement = if moving {
+                index(HookEvent::MoveTrail)
+            } else {
+                None
+            };
+            let damage = if has_dmg {
+                index(HookEvent::DamagedTrail).filter(|&idx| {
+                    let max_hp = match o.kind {
+                        SimKind::Building => w
+                            .rules()
+                            .buildings
+                            .get(o.type_index as usize)
+                            .map_or(0, |b| b.strength),
+                        _ => w
+                            .rules()
+                            .unit(o.kind, o.type_index)
+                            .map_or(0, |u| u.strength),
+                    };
+                    max_hp > 0
+                        && i64::from(o.health) * 100
+                            < i64::from(max_hp) * i64::from(vfx.hooks[idx].health_below_pct)
+                })
+            } else {
+                None
+            };
+            [movement, damage]
+        };
 
-            if has_dmg {
-                let max_hp = match o.kind {
-                    SimKind::Building => w
-                        .rules()
-                        .buildings
-                        .get(o.type_index as usize)
-                        .map_or(0, |b| b.strength),
-                    _ => w
-                        .rules()
-                        .unit(o.kind, o.type_index)
-                        .map_or(0, |u| u.strength),
-                };
-                if max_hp > 0
-                    && let Some(hook) = vfx.find_hook(HookEvent::DamagedTrail, Some(&upper))
-                    && i64::from(o.health) * 100
-                        < i64::from(max_hp) * i64::from(hook.health_below_pct)
-                {
-                    let hook_idx = vfx
-                        .hook_index
-                        .get(&(HookEvent::DamagedTrail, hook.target.clone()))
-                        .copied()
-                        .unwrap_or(0);
-                    self.tick_trail_hook(
-                        o.id,
-                        o.pos,
-                        hook_idx,
-                        hook,
-                        vfx,
-                        dt_ms,
-                        caps.trails,
-                        spawns_left,
-                    );
-                }
+        // Release inactive keys before the first admission, even when the new
+        // mover precedes the stopped one in world order. Preserve the exact
+        // accumulated fraction of every continuously eligible emitter.
+        self.trail_accum.retain(|&(id, idx, emitter), _| {
+            w.obj(id)
+                .is_some_and(|o| active_hooks(o).contains(&Some(idx)))
+                && emitter < vfx.hooks[idx].particles.len()
+        });
+        for o in w.objects.non_terrain_values() {
+            for idx in active_hooks(o).into_iter().flatten() {
+                self.tick_trail_hook(o, idx, vfx, dt_ms, caps.trails, spawns_left);
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn tick_trail_hook(
         &mut self,
-        id: ObjectId,
-        pos: Pos,
+        o: &Object,
         hook_idx: usize,
-        hook: &CompiledHook,
         vfx: &ModVfx,
         dt_ms: f32,
         max_trails: usize,
         spawns_left: &mut usize,
     ) {
-        for (ei, &pid) in hook.particles.iter().enumerate() {
+        for (ei, &pid) in vfx.hooks[hook_idx].particles.iter().enumerate() {
             let Some(spec) = vfx.particles.get(usize::from(pid.0)) else {
                 continue;
             };
-            let key = (id, hook_idx, ei);
+            let key = (o.id, hook_idx, ei);
             if !self.trail_accum.contains_key(&key) && self.trail_accum.len() >= max_trails {
                 continue;
             }
@@ -1696,7 +1682,7 @@ impl ModVfxPlayer {
             let interval = spec.trail_interval_ms.max(32) as f32;
             if *acc >= interval {
                 *acc -= interval;
-                self.spawn_particles_from_spec(pid, pos, ParticleProvenance::Free, spawns_left);
+                self.spawn_particles_from_spec(pid, o.pos, ParticleProvenance::Free, spawns_left);
             }
         }
     }
@@ -2121,25 +2107,13 @@ impl ModVfxPlayer {
             let core_kind = spec
                 .core_color
                 .and_then(|c| beam_spot_kind(spec.blend, c, fade_mult));
-            let half_w = i32::from(spec.width.saturating_sub(1)) / 2;
 
             for pair in pts.windows(2) {
-                let (ax, ay) = pair[0];
-                let (bx, by) = pair[1];
-                if let Some([vl, vt, vr, vb]) = drawn_view {
-                    let min_x = i64::from(ax.min(bx) - half_w);
-                    let max_x = i64::from(ax.max(bx) + half_w);
-                    let min_y = i64::from(ay.min(by) - half_w);
-                    let max_y = i64::from(ay.max(by) + half_w);
-                    if max_x < vl || min_x >= vr || max_y < vt || min_y >= vb {
-                        continue;
-                    }
-                }
                 if let Some(kind) = outer_kind {
                     raster_line_spots(
-                        (ax, ay),
-                        (bx, by),
-                        half_w,
+                        pair[0],
+                        pair[1],
+                        spec.width,
                         bias,
                         kind,
                         drawn_view,
@@ -2151,9 +2125,9 @@ impl ModVfxPlayer {
                 }
                 if let Some(ckind) = core_kind {
                     raster_line_spots(
-                        (ax, ay),
-                        (bx, by),
-                        0,
+                        pair[0],
+                        pair[1],
+                        1,
                         bias - 1,
                         ckind,
                         drawn_view,
@@ -2526,11 +2500,44 @@ fn beam_spot_kind(blend: BeamBlend, color: [u8; 4], fade_mult: f32) -> Option<Sp
     }
 }
 
+/// Intersect the original step indices with the half-open pixel bounds on
+/// one axis. Along the direction of travel the distance is `floor(|d| * k / steps)`,
+/// so the first step reaching each boundary is its inverse rounded *up*.
+/// Reflecting a decreasing axis swaps the inclusive and exclusive ends.
+fn clip_beam_axis(
+    range: &mut std::ops::Range<i64>,
+    steps: i64,
+    origin: i32,
+    delta: i32,
+    low: i64,
+    high: i64,
+) {
+    let origin = i64::from(origin);
+    if delta == 0 {
+        if !(low..high).contains(&origin) {
+            range.end = 0;
+        }
+        return;
+    }
+    let (near, far) = if delta > 0 {
+        (low.saturating_sub(origin), high.saturating_sub(origin))
+    } else {
+        (
+            (origin + 1).saturating_sub(high),
+            (origin + 1).saturating_sub(low),
+        )
+    };
+    let span = i64::from(delta).abs();
+    let first = |distance: i64| (distance.clamp(0, span + 1) * steps + span - 1) / span;
+    range.start = range.start.max(first(near));
+    range.end = range.end.min(first(far));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn raster_line_spots(
     a: (i32, i32),
     b: (i32, i32),
-    half_w: i32,
+    width: u8,
     bias: i32,
     kind: SpotKind,
     view: Option<[i64; 4]>,
@@ -2541,21 +2548,37 @@ fn raster_line_spots(
 ) {
     let dx = b.0 - a.0;
     let dy = b.1 - a.1;
-    let steps = dx.abs().max(dy.abs());
+    let steps = i64::from(dx.abs().max(dy.abs()));
     let horiz = dx.abs() >= dy.abs();
-    for k in 0..=steps {
-        if spots.len() >= max_acc || *tested >= max_test {
+    let width = i32::from(width);
+    let half = width / 2;
+    let offsets = -half..width - half;
+    let mut range = 0..steps + 1;
+    if let Some([left, top, right, bottom]) = view {
+        if left >= right || top >= bottom {
             return;
         }
-        let (x, y) = if steps == 0 {
-            a
-        } else {
-            (
-                a.0 + (i64::from(dx) * i64::from(k) / i64::from(steps)) as i32,
-                a.1 + (i64::from(dy) * i64::from(k) / i64::from(steps)) as i32,
-            )
+        // Only the minor axis is widened. A centre can lie just outside
+        // the view if the opposite edge of the asymmetric stroke reaches it.
+        let expand = |lo: i64, hi: i64, wide: bool| {
+            if wide {
+                (
+                    lo.saturating_sub(i64::from(offsets.end - 1)),
+                    hi.saturating_sub(i64::from(offsets.start)),
+                )
+            } else {
+                (lo, hi)
+            }
         };
-        for w in -half_w..=half_w {
+        let (xl, xr) = expand(left, right, !horiz);
+        let (yt, yb) = expand(top, bottom, horiz);
+        clip_beam_axis(&mut range, steps, a.0, dx, xl, xr);
+        clip_beam_axis(&mut range, steps, a.1, dy, yt, yb);
+    }
+    for k in range {
+        let x = a.0 + (i64::from(dx) * k / steps.max(1)) as i32;
+        let y = a.1 + (i64::from(dy) * k / steps.max(1)) as i32;
+        for w in offsets.clone() {
             if spots.len() >= max_acc || *tested >= max_test {
                 return;
             }
@@ -2590,6 +2613,290 @@ mod tests {
     use glasnost_sim::econ::shroud;
     use glasnost_sim::testkit;
     use image::{Rgba, RgbaImage};
+
+    // Load through the real package parser, including the omitted beam width.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn low_vfx(width: Option<u8>, core: bool) -> ModVfxPlayer {
+        use crate::game::mod_package::{ModPackage, layer_presentation_content};
+        use serde_json::json;
+        use std::io::{Cursor, Write};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let mut beam = json!({"duration_ms": 100, "color": [255, 0, 0, 255]});
+        if let Some(width) = width {
+            beam["width"] = json!(width);
+        }
+        if core {
+            beam["core_color"] = json!([0, 255, 0, 255]);
+        }
+        let manifest =
+            json!({"schema": 1, "name": "Trails", "client_only": true, "vfx": "vfx.json"});
+        let vfx = json!({
+            "schema": 1,
+            "beams": {"line": beam},
+            "particles": {"pixel": {"count": 1, "size": 1, "speed": [0, 0],
+                "lifetime_ms": [500, 500], "trail_interval_ms": 100}},
+            "hooks": [
+                {"on": "move_trail", "particles": ["pixel"]},
+                {"on": "damaged_trail", "particles": ["pixel"]}
+            ]
+        });
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [("mod.json", manifest), ("vfx.json", vfx)] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(data.to_string().as_bytes()).unwrap();
+        }
+        let package = ModPackage::parse(&zip.finish().unwrap().into_inner()).unwrap();
+        let (content, warnings) = layer_presentation_content(
+            None,
+            &[Arc::new(package)],
+            glasnost_mapgen::Pack::Free,
+            VfxQuality::Low,
+            false,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        ModVfxPlayer::new(content.vfx, VfxQuality::Low, None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn draw_pixels(player: &ModVfxPlayer, w: &World, view: Option<[i64; 4]>) -> Vec<Spot> {
+        let mut scene = Scene::default();
+        player.draw_spots(w, &mut scene, ViewMode::Overview, None, view);
+        scene
+            .spots
+            .iter()
+            .flat_map(|group| group.spots.iter().copied())
+            .collect()
+    }
+
+    /// spec: S-0101 F1. The endpoints project to (0,0) and (60,0) or (0,60).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn beam_widths_and_core_match_both_view_edges_in_each_direction() {
+        let w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        for declared in [None, Some(1), Some(2), Some(3), Some(4), Some(5)] {
+            let width = i32::from(declared.unwrap_or(2));
+            let low = -(width / 2);
+            let high = low + width;
+            for core in [false, true] {
+                let mut player = low_vfx(declared, core);
+                for (horizontal, end) in [
+                    (true, Pos::new(256, -256, 0)),
+                    (false, Pos::new(512, 512, 0)),
+                ] {
+                    for (a, b) in [(Pos::default(), end), (end, Pos::default())] {
+                        player.beams.clear();
+                        player.spawn_beam(
+                            BeamId(0),
+                            EffectEndpoint::Fixed(a),
+                            EffectEndpoint::Fixed(b),
+                        );
+                        let section = |lo: i32, hi: i32| {
+                            let view = if horizontal {
+                                [30, lo, 31, hi]
+                            } else {
+                                [lo, 30, hi, 31]
+                            };
+                            draw_pixels(&player, &w, Some(view.map(i64::from)))
+                        };
+                        let pixels = section(-4, 5);
+                        let outer: BTreeSet<_> = pixels
+                            .iter()
+                            .filter(|s| s.bias == -30)
+                            .map(|s| if horizontal { s.y } else { s.x })
+                            .collect();
+                        assert_eq!(outer, (low..high).collect());
+                        let centres: Vec<_> = pixels
+                            .iter()
+                            .filter(|s| s.bias == -31)
+                            .map(|s| if horizontal { s.y } else { s.x })
+                            .collect();
+                        assert_eq!(centres, if core { vec![0] } else { vec![] });
+                        for offset in [low - 1, low, high - 1, high] {
+                            let expected = usize::from((low..high).contains(&offset))
+                                + usize::from(core && offset == 0);
+                            assert_eq!(section(offset, offset + 1).len(), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// spec: S-0101 F1. The first beam spans -1100..=60 in logical pixels.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn clipped_crossing_leaves_low_budget_for_later_beam_and_particle() {
+        let w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let left = Pos::new(-4694, 4694, 0);
+        let right = Pos::new(256, -256, 0);
+        let view = [0, -4, 48, 40];
+        for (a, b) in [(left, right), (right, left)] {
+            let mut player = low_vfx(Some(3), false);
+            for (from, to) in [(a, b), (Pos::new(256, 256, 0), Pos::new(384, 128, 0))] {
+                player.spawn_beam(
+                    BeamId(0),
+                    EffectEndpoint::Fixed(from),
+                    EffectEndpoint::Fixed(to),
+                );
+            }
+            let mut budget = VfxTierCaps::of(VfxQuality::Low).spawns_per_tick;
+            player.spawn_particles_from_spec(
+                ParticleId(0),
+                Pos::new(192, 64, 0),
+                ParticleProvenance::Free,
+                &mut budget,
+            );
+            let pixels = draw_pixels(&player, &w, Some(view));
+            player.set_quality(VfxQuality::High);
+            let mut reference = draw_pixels(&player, &w, None);
+            assert_eq!(reference.len(), (1161 + 31) * 3 + 1);
+            reference.retain(|s| (0..48).contains(&s.x) && (-4..40).contains(&s.y));
+            assert_eq!(pixels, reference);
+            assert_eq!(pixels.len(), (48 + 31) * 3 + 1);
+            assert_eq!(pixels.last().map(|s| (s.x, s.y)), Some((15, 15)));
+        }
+    }
+
+    #[test]
+    fn clipped_steps_preserve_oblique_rounding_and_skip_disjoint_strokes() {
+        let kind = SpotKind::Additive { rgb: [255; 3] };
+        let caps = VfxTierCaps::of(VfxQuality::Low);
+        let view = [0, 0, 48, 40];
+        for (from, to) in [
+            ((-1100, 10), (60, 10)),
+            ((-1100, -357), (60, 37)),
+            ((-291, -1100), (33, 71)),
+            ((-100, 10), (10, -100)), // bounding box crosses the view, stroke misses
+            ((48, 4), (48, 4)),
+        ] {
+            for (a, b) in [(from, to), (to, from)] {
+                let (mut reference, mut pixels) = (Vec::new(), Vec::new());
+                let (mut full, mut tested) = (0, 0);
+                raster_line_spots(
+                    a,
+                    b,
+                    3,
+                    0,
+                    kind,
+                    None,
+                    &mut reference,
+                    &mut full,
+                    usize::MAX,
+                    usize::MAX,
+                );
+                reference.retain(|s| (0..48).contains(&s.x) && (0..40).contains(&s.y));
+                raster_line_spots(
+                    a,
+                    b,
+                    3,
+                    0,
+                    kind,
+                    Some(view),
+                    &mut pixels,
+                    &mut tested,
+                    caps.spots_acc,
+                    caps.spots_test,
+                );
+                assert_eq!(pixels, reference);
+                assert!(tested <= 48 * 3);
+                if reference.is_empty() {
+                    assert_eq!(tested, 0);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn low_trails_reclaim_stopped_repaired_and_replaced_hooks_before_admission() {
+        let caps = VfxTierCaps::of(VfxQuality::Low);
+        let tick = |player: &mut ModVfxPlayer, w: &World, dt| {
+            player.take_effects(
+                w,
+                &[],
+                &TickEffectIndex::build(&[]),
+                &[],
+                dt,
+                ViewMode::Overview,
+                None,
+            );
+            assert!(player.trail_accum.len() <= caps.trails);
+        };
+        let set_moving = |o: &mut Object, moving: bool| {
+            o.drive.as_mut().expect("CART drive").step = moving.into();
+        };
+        for (damaged, replace_hook) in [(false, false), (true, false), (false, true)] {
+            let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+            let mut player = low_vfx(None, false);
+            let ids: Vec<_> = (0..=caps.trails)
+                .map(|i| {
+                    let cell = testkit::mid(40, (i % 12) as i32 - 6, (i / 12) as i32 - 5);
+                    testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, cell, 0)
+                })
+                .collect();
+            let (new, control) = (ids[0], ids[1]);
+            let healthy = w.obj(control).unwrap().health;
+            // Fill the cap, leaving one control on the other hook. The
+            // newcomer has the lowest id and must not wait for a later tick.
+            for &id in &ids[1..] {
+                let o = w.obj_mut(id).unwrap();
+                if damaged != (id == control) {
+                    o.health = 1;
+                } else {
+                    set_moving(o, true);
+                }
+            }
+            tick(&mut player, &w, 100.0);
+            assert_eq!(player.trail_accum.len(), caps.trails);
+            assert_eq!(player.particles.len(), caps.spawns_per_tick);
+            player.particles.clear();
+            tick(&mut player, &w, 40.0);
+
+            if replace_hook {
+                // An exact hook supersedes the wildcard for every mover.
+                let vfx = Arc::make_mut(player.vfx.as_mut().unwrap());
+                let mut hook = vfx.find_hook(HookEvent::MoveTrail, None).unwrap().clone();
+                hook.target = Some("CART".into());
+                vfx.hook_index
+                    .insert((hook.on, hook.target.clone()), vfx.hooks.len());
+                vfx.hooks.push(hook);
+            } else {
+                for &id in &ids[2..] {
+                    let o = w.obj_mut(id).unwrap();
+                    if damaged {
+                        o.health = healthy;
+                    } else {
+                        set_moving(o, false);
+                    }
+                }
+                set_moving(w.obj_mut(new).unwrap(), true);
+            }
+            // Only the continuously eligible control keeps its first 40 ms.
+            tick(&mut player, &w, 60.0);
+            assert_eq!(
+                player.trail_accum.len(),
+                if replace_hook { caps.trails } else { 2 }
+            );
+            let emitted = |p: &ActiveParticle, id| {
+                let at = w.obj(id).unwrap().pos;
+                (p.x, p.y) == (at.x as f32, at.y as f32)
+            };
+            assert_eq!(player.particles.len(), 1);
+            assert!(emitted(&player.particles[0], control));
+            player.particles.clear();
+            tick(&mut player, &w, 40.0);
+            if replace_hook {
+                assert_eq!(player.particles.len(), caps.spawns_per_tick);
+                let vfx = player.vfx.as_ref().unwrap();
+                let old = vfx.hook_index[&(HookEvent::MoveTrail, None)];
+                assert!(player.trail_accum.keys().all(|&(_, idx, _)| idx != old));
+            } else {
+                assert_eq!(player.particles.len(), 1);
+                assert!(emitted(&player.particles[0], new));
+            }
+        }
+    }
 
     #[test]
     fn unit_tags_inline_refresh_expiry_and_shortest_remaining_eviction() {

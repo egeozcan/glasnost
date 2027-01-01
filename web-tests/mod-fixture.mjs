@@ -33,10 +33,28 @@ export function resident() {
   };
 }
 
-// Two squares on the root and tip joints plus a separate unskinned vane.
-// The idle clip lifts only the tip and animates the vane independently.
-// The move clip translates the vane on a different axis.
-function scoutRig() {
+// glTF 2.0 binary container. Chunk lengths include padding, the buffer's
+// byteLength excludes it. The JSON chunk precedes the URI-less BIN chunk.
+function glb(document, bin) {
+  const json = Buffer.from(JSON.stringify(document));
+  const chunk = (tag, bytes, fill) => {
+    const padding = Buffer.alloc((4 - bytes.length % 4) % 4, fill);
+    const header = Buffer.alloc(8);
+    header.writeUInt32LE(bytes.length + padding.length);
+    header.write(tag, 4, "ascii");
+    return Buffer.concat([header, bytes, padding]);
+  };
+  const chunks = [chunk("JSON", json, 0x20), chunk("BIN\0", bin, 0)];
+  const header = Buffer.alloc(12);
+  header.write("glTF");
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(header.length + chunks[0].length + chunks[1].length, 8);
+  return Buffer.concat([header, ...chunks]);
+}
+
+// The scout lifts its tip joint and translates a rigid vane. The separate
+// beacon has only a transform channel, no skin or joint attributes at all.
+function animatedModel(skinned) {
   const buffers = [], bufferViews = [], accessors = [];
   let byteLength = 0;
   function accessor(type, components, values, bounds = {}, bytes = false) {
@@ -54,14 +72,16 @@ function scoutRig() {
     -r, height, -r, -r, height, r, r, height, r,
     -r, height, -r, r, height, r, r, height, -r,
   ];
-  const body = {
+  const body = skinned ? {
     POSITION: accessor("VEC3", 3, [...square(1, 0), ...square(0.55, 1)], {
       min: [-1, 0, -1], max: [1, 1, 1],
     }),
     JOINTS_0: accessor("VEC4", 4, Array.from({ length: 12 }, (_, i) => [i < 6 ? 0 : 1, 0, 0, 0]).flat(), {}, true),
     WEIGHTS_0: accessor("VEC4", 4, Array(12).fill([1, 0, 0, 0]).flat()),
-  };
-  const vane = { POSITION: accessor("VEC3", 3, square(0.3, 0.6), {
+  } : { POSITION: accessor("VEC3", 3, square(1, 0), {
+    min: [-1, 0, -1], max: [1, 0, 1],
+  }) };
+  const vane = skinned && { POSITION: accessor("VEC3", 3, square(0.3, 0.6), {
     min: [-0.3, 0.6, -0.3], max: [0.3, 0.6, 0.3],
   }) };
   const input = accessor("SCALAR", 1, [0, 0.6, 1.8, 2.4], { min: [0], max: [2.4] });
@@ -69,20 +89,24 @@ function scoutRig() {
   const motion = (a, b) => ({
     input, output: accessor("VEC3", 3, [...a, ...b, ...b, ...a]), interpolation: "LINEAR",
   });
-  const animations = [
+  const animations = skinned ? [
     { name: "Lift", channels: [channel(2, 0), channel(3, 1)],
       samplers: [motion([0, 0, 0], [0, 1, 0]), motion([-1, 0, 0], [1, 0, 0])] },
     { name: "Travel", channels: [channel(3, 0)], samplers: [motion([0, 0, -1], [0, 0, 1])] },
+  ] : [
+    { name: "Rise", channels: [channel(0, 0)], samplers: [motion([0, 0, 0], [0, 1.6, 0])] },
   ];
-  return JSON.stringify({
-    asset: { version: "2.0" }, scene: 0, scenes: [{ nodes: [0, 1, 3] }],
-    nodes: [{ mesh: 0, skin: 0 }, { children: [2] }, {}, { mesh: 1 }],
-    skins: [{ joints: [1, 2], skeleton: 1 }],
-    meshes: [body, vane].map(attributes => ({ primitives: [{ attributes, material: 0 }] })),
-    materials: [{ doubleSided: true, pbrMetallicRoughness: { baseColorFactor: [0.8, 0.1, 0.1, 1] } }],
+  return glb({
+    asset: { version: "2.0" }, scene: 0, scenes: [{ nodes: skinned ? [0, 1, 3] : [0] }],
+    nodes: skinned ? [{ mesh: 0, skin: 0 }, { children: [2] }, {}, { mesh: 1 }] : [{ mesh: 0 }],
+    skins: skinned ? [{ joints: [1, 2], skeleton: 1 }] : undefined,
+    meshes: (skinned ? [body, vane] : [body]).map(attributes => ({ primitives: [{ attributes, material: 0 }] })),
+    materials: [{ doubleSided: true, pbrMetallicRoughness: {
+      baseColorFactor: skinned ? [0.8, 0.1, 0.1, 1] : [0.1, 0.8, 0.9, 1],
+    } }],
     animations, accessors, bufferViews,
-    buffers: [{ byteLength, uri: "data:application/octet-stream;base64," + Buffer.concat(buffers).toString("base64") }],
-  });
+    buffers: [{ byteLength }],
+  }, Buffer.concat(buffers));
 }
 
 export function cosmeticSuite(model = "SCOUT") {
@@ -92,10 +116,14 @@ export function cosmeticSuite(model = "SCOUT") {
   };
   const art = {
     version: 2, entries: [{
-      model, kind: "vehicle", file: "scout.gltf", size: 72, scale: 2,
+      model, kind: "vehicle", file: "scout.glb", size: 72, scale: 2,
       animations: { idle: "Lift", move: { clip: "Travel", scale_with_speed: false } },
     }],
   };
+  if (model === "SCOUT") art.entries.push({
+    model: "BEACON", kind: "vehicle", file: "beacon.glb", size: 56, scale: 2,
+    animations: { idle: "Rise" },
+  });
   const vfx = {
     schema: 1,
     particles: {
@@ -138,7 +166,8 @@ export function cosmeticSuite(model = "SCOUT") {
     buffer: zip([
       ["mod.json", JSON.stringify(manifest)],
       ["glasnost-art/pack.json", JSON.stringify(art)],
-      ["glasnost-art/scout.gltf", scoutRig()],
+      ["glasnost-art/scout.glb", animatedModel(true)],
+      ...(model === "SCOUT" ? [["glasnost-art/beacon.glb", animatedModel(false)]] : []),
       ["vfx.json", JSON.stringify(vfx)],
       ["tilesets.json", JSON.stringify(tilesets)],
       ["vfx/status.png", solidPng(10, 6, () => [0, 252, 32, 255])],
@@ -202,6 +231,8 @@ function zip(members) {
 
 // Tiny in-memory counterpart of crates/app/tests/modern_art.rs. The browser
 // CI artifact has no Free Pack. Two stationary scouts start in weapon range.
+// Each side buys one untargetable beacon, the only non-base type in its
+// starting pool (S-0009 claim 45, S-0309 table C).
 // See crates/fmt/src/{mix,tmp,csf,lzo}.rs for the plain archive, tile,
 // string table and literal block formats. All values and art are invented.
 export function cosmeticInstall() {
@@ -231,8 +262,8 @@ BaseUnit=SCOUT
 NormalTargetingDelay=1
 GuardAreaTargetingDelay=1
 [MultiplayerDialogSettings]
-MinUnitCount=0
-UnitCount=0
+MinUnitCount=1
+UnitCount=1
 Bases=yes
 Crates=no
 GameSpeed=3
@@ -250,6 +281,16 @@ Track=1
 Wheel=1
 [VehicleTypes]
 0=SCOUT
+1=BEACON
+[BEACON]
+Image=BEACON
+Strength=500
+Speed=0
+Cost=100
+TechLevel=1
+LegalTarget=no
+Owner=East,West
+SpeedType=Track
 [SCOUT]
 Image=SCOUT
 Strength=500
@@ -304,6 +345,12 @@ LocalSize=2,4,36,32
 1=${terrain.toString("base64")}
 `;
   const soil = Buffer.concat([u32(1), u32(1), u32(60), u32(30), u32(20), Buffer.alloc(52), Buffer.alloc(900, 1)]);
+  // S-0110 claims 2 and 5, F1/F2. In an explored cell, cover piece zero
+  // writes light-alpha 64 to a 6x6 patch seven pixels left and four below centre.
+  const shroud = Buffer.concat([
+    Buffer.from([0, 0, 60, 0, 30, 0, 1, 0, 20, 0, 16, 0, 6, 0, 6, 0]),
+    Buffer.alloc(12), u32(32), Buffer.alloc(36, 64),
+  ]);
   const table = Buffer.concat([
     Buffer.from(" FSC"), u32(3), u32(1), u32(1), u32(0), u32(0),
     Buffer.from(" LBL"), u32(1), u32(5), Buffer.from("North RTS"), u32(5),
@@ -312,7 +359,7 @@ LocalSize=2,4,36,32
   return {
     "langmd.mix": mix({ "ra2md.csf": table }),
     "ra2md.mix": mix({
-      "rulesmd.ini": rules, "north.map": map, "soil01.tem": soil,
+      "rulesmd.ini": rules, "north.map": map, "soil01.tem": soil, "shroud.shp": shroud,
       "temperatmd.ini": "[General]\nClearTile=0\n[TileSet0000]\nFileName=soil\nTilesInSet=1\n",
       "isotem.pal": Buffer.alloc(768, 22),
     }),

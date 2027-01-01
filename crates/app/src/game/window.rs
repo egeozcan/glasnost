@@ -2007,8 +2007,10 @@ pub struct GpuDraw {
     /// Deliver a queue completion in the gap between preflight and registration.
     #[cfg(test)]
     pub(super) before_retire_arm: Option<Box<dyn FnOnce() + Send + Sync>>,
-    /// Whether `retired_atlas_bytes` currently holds our F05 wake callback.
-    retire_wake_armed: bool,
+    /// One flag per wait. Posting the wake or disarming it also stops native polling.
+    retire_wake_armed: Option<Arc<AtomicBool>>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) retire_poll: Option<Box<dyn FnMut() + Send + Sync>>,
     /// Optional injected `(side, rgba_budget, indexed_budget)` for tests.
     #[cfg(test)]
     test_atlas_budgets: Option<(u32, u64, u64)>,
@@ -2064,6 +2066,12 @@ enum PreflightOutcome {
     PermanentFallback(String),
 }
 
+impl Drop for GpuDraw {
+    fn drop(&mut self) {
+        self.clear_retire_wake_arm();
+    }
+}
+
 impl GpuDraw {
     /// A drawer for targets of `format`.
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
@@ -2084,7 +2092,9 @@ impl GpuDraw {
             retire_wake: None,
             #[cfg(test)]
             before_retire_arm: None,
-            retire_wake_armed: false,
+            retire_wake_armed: None,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            retire_poll: None,
             #[cfg(test)]
             test_atlas_budgets: None,
             map_bound_gpu: false,
@@ -2095,6 +2105,7 @@ impl GpuDraw {
     /// Installs or clears the completion-driven wake callback used for F05
     /// recovery when atlas retirement takes more than `MAX_INFLIGHT_RETRIES`.
     pub(super) fn set_retire_wake(&mut self, cb: Option<Arc<dyn Fn(AtlasRetired) + Send + Sync>>) {
+        self.clear_retire_wake_arm();
         self.retire_wake = cb;
     }
 
@@ -2109,10 +2120,31 @@ impl GpuDraw {
     }
 
     fn clear_retire_wake_arm(&mut self) {
-        if self.retire_wake_armed {
+        if let Some(done) = self.retire_wake_armed.take() {
+            done.store(true, Ordering::Release);
             self.retired_atlas_bytes.set_wake_callback(None);
-            self.retire_wake_armed = false;
         }
+    }
+
+    // On native, completion callbacks need a submit or poll even after the
+    // GPU finishes. A paused game may have neither once winit goes to sleep.
+    // Keep the worker independent of redraws and never join it on the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_retirement(&mut self, device: &wgpu::Device, done: Arc<AtomicBool>) {
+        let device = device.clone();
+        let poll = move || {
+            let _ = device.poll(wgpu::PollType::Poll);
+        };
+        #[cfg(test)]
+        let mut poll = self.retire_poll.take().unwrap_or_else(|| Box::new(poll));
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Acquire) {
+                poll();
+                if !done.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+            }
+        });
     }
 
     fn preflight_current(
@@ -2188,9 +2220,16 @@ impl GpuDraw {
         if self.preflight_cold(device, s.scene(), &zero, scale).is_ok() {
             s.gpu_retry_redraw_pending = false;
             s.pending_gpu_recheck = true;
+            // An unrelated frame while waiting must not replace the callback
+            // or spawn another poller. Only AtlasRetired::handle consumes it.
+            if s.gpu_recheck_waiting_retire && self.retire_wake_armed.is_some() {
+                return Some(PreflightOutcome::TransientCpu);
+            }
             s.gpu_recheck_waiting_retire = true;
             if let Some(wake) = self.retire_wake.clone() {
-                let fired = AtomicBool::new(false);
+                self.clear_retire_wake_arm();
+                let done = Arc::new(AtomicBool::new(false));
+                let fired = Arc::clone(&done);
                 let post = Arc::new(move || {
                     if !fired.swap(true, Ordering::AcqRel) {
                         wake(AtlasRetired(serial));
@@ -2202,13 +2241,17 @@ impl GpuDraw {
                 }
                 self.retired_atlas_bytes
                     .set_wake_callback(Some(post.clone()));
-                self.retire_wake_armed = true;
+                self.retire_wake_armed = Some(Arc::clone(&done));
                 // If completion raced registration, post through the same
                 // one-shot as the queue. Only the event consumes the wait.
                 if self.retired_atlas_bytes.completed_epoch() != epoch_before
                     || self.retired_atlas_bytes.total_bytes() == 0
                 {
                     post();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if !done.load(Ordering::Acquire) {
+                    self.poll_retirement(device, done);
                 }
             }
             return Some(PreflightOutcome::TransientCpu);
@@ -2251,6 +2294,7 @@ impl GpuDraw {
         // lossless CPU `s.map_rgba()` and recheck at the current tier on the
         // first unsuppressed frame.
         if s.redraw_suppressed() {
+            self.clear_retire_wake_arm();
             s.pending_gpu_recheck = true;
             s.gpu_recheck_waiting_retire = false;
             s.gpu_retry_redraw_pending = false;

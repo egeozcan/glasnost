@@ -1397,12 +1397,11 @@ impl Client {
         let selected_label = crate::game::recording::map_label(b.map.label.clone());
         let selected_origin = sharing.map_origin(install, index);
         let selected_biome = sharing.generated_biome(install, index);
-        let shared_owned = if sharing.active.is_some() {
-            sharing.active.as_ref().and_then(|s| s.package.clone())
-        } else {
-            self.active_mod()
-                .and_then(|m| m.compose_shared().ok().flatten())
-        };
+        // A layout-only offer keeps the guest's base, except when resuming a
+        // save. The presentation builder adds committed local cosmetics once.
+        let shared_owned = self
+            .match_package()
+            .and_then(|m| m.compose_shared().ok().flatten());
         let presentation = self.build_presentation_content(
             shared_owned.as_deref(),
             selected_biome,

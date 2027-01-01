@@ -27,7 +27,7 @@ use super::{Client, Job, Session};
 use crate::game::{
     mod_package,
     recording::{Dependencies, Inputs, Kind, MatchFile, Origin, Playback, Roster, View, map_label},
-    session::SessionEvent,
+    session::{MapOrigin, SessionEvent},
 };
 use jobs::{Finished, Open, Staged, Task};
 pub use jobs::{MatchJob, MatchResult};
@@ -290,20 +290,17 @@ impl Client {
     pub(super) fn match_inputs(&self, s: &Session) -> Option<Inputs> {
         let hash = &s.map_id;
         let begin = self.net.as_ref().and_then(|n| n.begin.as_ref());
-        let (package, mut layout) = self.room_files(hash);
+        let (package, room_layout) = self.room_files();
         let resumed = self.resumed_game();
-        if begin.is_none()
-            && s.selected_map_origin == Some(crate::game::session::MapOrigin::Generated)
-        {
-            // Only a generated origin carries a portable map. An identical hash
-            // on an installed or mod map is not consent to include its bytes.
-            layout = self
-                .generation
-                .selected
-                .as_ref()
-                .map(|p| p.map.clone())
-                .filter(|m| m.hash == *hash);
+        // An identical hash on an installed or packaged map is not consent
+        // to attach the generated layout, even when the room offered both.
+        let layout = match s.selected_map_origin {
+            Some(MapOrigin::Generated) if begin.is_some() => room_layout,
+            Some(MapOrigin::Generated) => self.generation.selected.as_ref().map(|p| &p.map),
+            _ => None,
         }
+        .filter(|m| m.hash == *hash)
+        .cloned();
         let entry = layout
             .as_ref()
             .map(|m| &m.entry)

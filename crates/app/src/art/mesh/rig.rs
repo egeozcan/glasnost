@@ -23,6 +23,12 @@ pub(super) const MAX_CLIP_DURATION_SEC: f32 = 3600.0;
 pub(super) const MAX_COORD_ABS: f32 = 1e6;
 pub(super) const QUAT_NORM_TOL: f32 = 0.001;
 
+#[cfg(test)]
+thread_local! {
+    pub(in crate::art) static EVALUATED_SWEEP_TRIS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Canonical quantized sample-time grid shared across load-time excursion sweeps,
 /// runtime animation evaluation, looping clips, one-shots, and `AnimatedKey` caching.
 /// Returns exact `0.0` at `step == 0` / zero duration, and exact `duration` bit-for-bit
@@ -263,6 +269,13 @@ fn sample_quat(sampler: &SamplerData, time_sec: f32) -> Result<Quat> {
     Ok(Quat::from_vec4(q_vec).normalize())
 }
 
+fn matrix_in_range(matrix: &Mat4) -> bool {
+    matrix
+        .to_cols_array()
+        .into_iter()
+        .all(|v| v.is_finite() && v.abs() <= MAX_COORD_ABS)
+}
+
 impl RawRig {
     /// Evaluates world matrices for all scene nodes and skin matrices for all skins.
     /// `skin_mat[j] = world[joint[j]] * inv_bind[j]` (never multiplying by `world[mesh_node]`).
@@ -298,8 +311,8 @@ impl RawRig {
                 Some(p) => world[p] * local,
                 None => local,
             };
-            if !w.is_finite() {
-                return Err("non-finite node world matrix");
+            if !matrix_in_range(&w) {
+                return Err("node world matrix out of range");
             }
             world.push(w);
         }
@@ -308,8 +321,8 @@ impl RawRig {
             let mut mats = Vec::with_capacity(skin.joints.len());
             for (&joint_node, &ibm) in skin.joints.iter().zip(&skin.inv_bind) {
                 let sm = world[joint_node] * ibm;
-                if !sm.is_finite() {
-                    return Err("non-finite skin matrix");
+                if !matrix_in_range(&sm) {
+                    return Err("skin matrix out of range");
                 }
                 mats.push(sm);
             }
@@ -393,6 +406,8 @@ impl RawRig {
         time_sec: f32,
         centre: Vec3,
     ) -> Result<(Vec3, Vec3, f32)> {
+        #[cfg(test)]
+        EVALUATED_SWEEP_TRIS.with(|count| count.set(count.get() + self.total_triangles));
         let (world, skin_mats) = self.evaluate_transforms(Some(clip_idx), time_sec)?;
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = -min;

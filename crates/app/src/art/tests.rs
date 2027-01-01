@@ -5,6 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use glasnost_render::scene::Scene;
 use glasnost_vfs::{MemSource, PickedFile};
 use image::ImageFormat;
+use mesh::rig::EVALUATED_SWEEP_TRIS;
 use pollster::block_on;
 use serde_json::{Value, json};
 use std::rc::Rc;
@@ -863,18 +864,91 @@ fn gltf_skinned_rig_ignores_mesh_node_translation_and_evaluates_linear_and_cubic
     assert!((cubic_mid.triangles[0].vertices[2].position - expected_v2).length() < 1e-4);
 }
 
+fn try_rig(doc: Value, bin: Vec<u8>) -> Result<Arc<mesh::rig::RawRig>> {
+    let vfs = picked(vec![("rig.glb", glb(doc, bin))]);
+    block_on(mesh::load_rig(
+        &mut Resources::picked(&vfs).unwrap(),
+        "rig.glb",
+        &mut RigDecodeBudget::default(),
+    ))
+}
+
+fn write_view_floats(doc: &Value, bin: &mut [u8], view: usize, values: &[f32]) {
+    let view = &doc["bufferViews"][view];
+    let start = view["byteOffset"].as_u64().unwrap() as usize;
+    let len = std::mem::size_of_val(values);
+    assert!(len <= view["byteLength"].as_u64().unwrap() as usize);
+    for (dst, value) in bin[start..start + len]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(values)
+    {
+        dst.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+#[test]
+fn gltf_rig_rejects_oversized_parent_child_matrix_at_rest() {
+    // The triangle lies in the XY plane, so scaling Z cannot move its vertices.
+    let (mut doc, bin) = synthetic_skinned_source();
+    doc["nodes"][0]["scale"] = json!([1, 1, 2000]);
+    doc["nodes"][1]["scale"] = json!([1, 1, 1000]);
+    assert_eq!(
+        try_rig(doc, bin).unwrap_err(),
+        "node world matrix out of range"
+    );
+}
+
+#[test]
+fn gltf_rig_rejects_oversized_joint_inverse_bind_product_at_rest() {
+    let (mut doc, mut bin) = synthetic_skinned_source();
+    doc["nodes"][0]["scale"] = json!([1, 1, 2000]);
+    // Only joint 0's skin matrix crosses the limit, on the negative side.
+    let inverse_bind = glam::Mat4::from_scale(Vec3::new(1.0, 1.0, -1000.0));
+    write_view_floats(&doc, &mut bin, 3, &inverse_bind.to_cols_array());
+    assert_eq!(try_rig(doc, bin).unwrap_err(), "skin matrix out of range");
+}
+
+#[test]
+fn gltf_rig_accepts_world_and_skin_matrices_at_the_component_limit() {
+    let (mut doc, bin) = synthetic_skinned_source();
+    doc["nodes"][0]["scale"] = json!([1, 1, 2000]);
+    doc["nodes"][1]["scale"] = json!([1, 1, 500]);
+    let rig = try_rig(doc, bin).unwrap();
+    assert_eq!(rig.rest_min, Vec3::ZERO);
+    assert_eq!(rig.rest_max, Vec3::new(3.0, 1.0, 0.0));
+}
+
+#[test]
+fn gltf_rig_rejects_matrix_overflow_only_on_the_last_clip_step() {
+    let (mut doc, mut bin) = synthetic_skinned_source();
+    doc["nodes"][0]["scale"] = json!([1, 1, 2000]);
+    doc["animations"][0]["channels"][0]["target"]["path"] = json!("scale");
+    doc["animations"][0]["samplers"][0]["interpolation"] = json!("STEP");
+    write_view_floats(&doc, &mut bin, 5, &[1.0, 1.0, 500.0, 1.0, 1.0, 501.0]);
+    let rig = try_rig(doc, bin).unwrap();
+    let duration = rig.clip_duration(0).unwrap();
+    let steps = 12;
+    for step in 0..steps - 1 {
+        let t = sample_time(step, steps, duration);
+        let (min, max, _) = rig.evaluate_raw_bounds(0, t, Vec3::ZERO).unwrap();
+        assert_eq!((min, max), (rig.rest_min, rig.rest_max));
+    }
+    let end = sample_time(steps - 1, steps, duration);
+    assert_eq!(
+        rig.evaluate_raw_bounds(0, end, Vec3::ZERO).unwrap_err(),
+        "node world matrix out of range"
+    );
+    assert_eq!(
+        rig.evaluate_pose(0, end, Vec3::ZERO, 1.0).unwrap_err(),
+        "node world matrix out of range"
+    );
+}
+
 #[test]
 fn gltf_rig_rejects_invalid_targets_weights_and_non_unit_rotations() {
     let (base_doc, base_bin) = synthetic_skinned_source();
-    let try_rig = |doc: Value, bin: Vec<u8>| {
-        let vfs = picked(vec![("bad.glb", glb(doc, bin))]);
-        let mut files = Resources::picked(&vfs).unwrap();
-        block_on(mesh::load_rig(
-            &mut files,
-            "bad.glb",
-            &mut RigDecodeBudget::default(),
-        ))
-    };
 
     // 1. JOINTS_1 rejected.
     let mut d = base_doc.clone();
@@ -1019,6 +1093,10 @@ fn bundle_check_zip_enforces_cosmetic_animations_gate_and_explicit_kinds() {
 }
 
 fn rig_bundle(entries: Value, part_triangles: usize) -> Bundle {
+    rig_bundle_with_body(entries, part_triangles, synthetic_skinned_glb())
+}
+
+fn rig_bundle_with_body(entries: Value, part_triangles: usize, body: Vec<u8>) -> Bundle {
     let mut part = String::from("v 0 0 0\nv 0.1 0 0\nv 0 0 0.1\n");
     part.push_str(&"f 1 2 3\n".repeat(part_triangles));
     Bundle::new(
@@ -1029,7 +1107,7 @@ fn rig_bundle(entries: Value, part_triangles: usize) -> Bundle {
                     .to_string()
                     .into_bytes(),
             ),
-            ("one.glb".into(), synthetic_skinned_glb()),
+            ("one.glb".into(), body),
             ("two.glb".into(), synthetic_skinned_glb()),
             ("part.obj".into(), part.into_bytes()),
         ]
@@ -1163,13 +1241,15 @@ fn activation_rolls_back_rejected_rig_and_part_before_retry_across_layers() {
             ..RigDecodeBudget::default()
         },
         triangles: 1,
-        // The second attempt fits the full rest geometry but fails the
-        // sweep check. The third must be able to reuse both allowances.
+        // The second attempt fails preflight before any sweep work.
+        // The third must be able to reuse both allowances.
         rig_sweep_tris: 24,
         ..LoadBudgets::default()
     };
     let mut pack = Pack::default();
+    EVALUATED_SWEEP_TRIS.set(0);
     assert!(activate_rig_layer(&first, &mut budgets, &mut pack).is_empty());
+    assert_eq!(EVALUATED_SWEEP_TRIS.get(), 12);
     let spent = MAX_RIG_RETAINED_BYTES - budgets.rig_budget.bytes;
     let warnings = activate_rig_layer(&second, &mut budgets, &mut pack);
     assert_eq!(warnings.len(), 3, "{warnings:?}");
@@ -1178,11 +1258,58 @@ fn activation_rolls_back_rejected_rig_and_part_before_retry_across_layers() {
     assert!(warnings[2].contains("entry 4 skipped (rig triangle budget exceeded)"));
     assert_eq!(pack.models.len(), 2);
     assert_eq!(pack.models[&(ArtKind::Vehicles, 1)].entry, 3);
+    assert_eq!(EVALUATED_SWEEP_TRIS.get(), 24);
     assert_eq!(budgets.triangles, 1);
     assert_eq!(budgets.rig_sweep_tris, 0);
     assert_eq!(budgets.rig_budget.triangles, 0);
     assert_eq!(budgets.rig_budget.key_values, 0);
     assert_eq!(budgets.rig_budget.bytes, MAX_RIG_RETAINED_BYTES - 2 * spent);
+}
+
+#[test]
+fn failed_final_sample_keeps_sweep_charge_across_entries_and_layers() {
+    // Two triangles per sample. Only the exact endpoint exceeds the excursion limit.
+    let (mut doc, mut bin) = synthetic_skinned_source();
+    let primitive = &doc["meshes"][0]["primitives"][0];
+    doc["meshes"][0]["primitives"] = json!([primitive, primitive]);
+    doc["animations"][0]["samplers"][0]["interpolation"] = json!("STEP");
+    write_view_floats(&doc, &mut bin, 5, &[2.0, 0.0, 0.0, 2.0, 20.0, 0.0]);
+    let body = glb(doc, bin);
+    let failed = json!({
+        "model":"PINE", "file":"one.glb", "turret_file":"part.obj",
+        "animations":{"idle":{"clip":"move","steps":12}}
+    });
+    let retry = json!({
+        "model":"CEDAR", "file":"one.glb", "turret_file":"part.obj",
+        "animations":{"idle":{"clip":"spin","steps":12}}
+    });
+    let first = rig_bundle_with_body(json!([failed, retry]), 1, body.clone());
+    let next = rig_bundle_with_body(json!([retry]), 1, body);
+    let mut budgets = LoadBudgets {
+        rig_sweep_tris: 2 * 12,
+        triangles: 1,
+        ..LoadBudgets::default()
+    };
+    let storage = budgets.rig_budget;
+    let mut pack = Pack::default();
+    EVALUATED_SWEEP_TRIS.set(0);
+    let warnings = activate_rig_layer(&first, &mut budgets, &mut pack);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("entry 1 skipped (animated clip excursion exceeds limit)"));
+    assert!(warnings[1].contains("entry 2 skipped (animated rig sweep budget exceeded)"));
+    assert_eq!(EVALUATED_SWEEP_TRIS.get(), 2 * 12);
+    assert_eq!(budgets.rig_sweep_tris, 0);
+    assert_eq!(budgets.rig_budget.bytes, storage.bytes);
+    assert_eq!(budgets.rig_budget, storage);
+    assert_eq!(budgets.triangles, 1);
+
+    let warnings = activate_rig_layer(&next, &mut budgets, &mut pack);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("entry 1 skipped (animated rig sweep budget exceeded)"));
+    assert_eq!(EVALUATED_SWEEP_TRIS.get(), 2 * 12);
+    assert_eq!(budgets.rig_budget, storage);
+    assert_eq!(budgets.triangles, 1);
+    assert!(pack.models.is_empty());
 }
 
 #[test]
