@@ -845,7 +845,18 @@ impl Poses {
             .max(1)
     }
 
-    fn record_animated_failed(&mut self, key: AnimatedKey) {
+    /// Only permanent 1× failures belong here. A partly spent frame can retry
+    /// on the next redraw without warning or populating the negative cache.
+    fn fail_animated_pose(&mut self, idx: usize, req: &AnimatedPoseRequest<'_>, reason: &str) {
+        let key = req.key;
+        if self.warned.insert(req.model.id) {
+            let warning =
+                fallback_warning(req.model, key.body_dir32, reason, "using pinned rest pose");
+            log::warn!("{warning}");
+            self.warning.get_or_insert(warning);
+        }
+        self.release_reservation(&key);
+        self.admitted.slots[idx].1 = SlotState::Failed;
         if self.animated_failed_set.insert(key) {
             self.animated_failed_fifo.push_back(key);
             while self.animated_failed_fifo.len() > MAX_ANIMATED_FAILED {
@@ -1240,14 +1251,17 @@ impl Poses {
                 false,
                 1,
             );
-            // Individual fresh-frame impossibility -> immediate terminal SlotState::Failed.
-            if mandatory_tris > self.max_tri_rasters_per_redraw
-                || est_base_px > self.max_new_raster_px_per_redraw
-                || !scratch_ok
-            {
-                self.release_reservation(&key);
-                self.record_animated_failed(key);
-                self.admitted.slots[idx].1 = SlotState::Failed;
+            let failure = if mandatory_tris > self.max_tri_rasters_per_redraw {
+                Some("animated pose exceeds the triangle limit per redraw")
+            } else if est_base_px > self.max_new_raster_px_per_redraw {
+                Some("animated pose estimate exceeds the output pixel limit per redraw")
+            } else if !scratch_ok {
+                Some("model raster scratch limit exceeded")
+            } else {
+                None
+            };
+            if let Some(reason) = failure {
+                self.fail_animated_pose(idx, req, reason);
                 continue;
             }
             if work_units_rem == 0 || frame_area_rem == 0 {
@@ -1330,25 +1344,15 @@ impl Poses {
                     }
                 }
                 RasterOutcome::IntrinsicFailure(reason) => {
-                    if self.warned.insert(req.model.id) {
-                        let warning = fallback_warning(
-                            req.model,
-                            key.body_dir32,
-                            reason,
-                            "using pinned rest pose",
-                        );
-                        log::warn!("{warning}");
-                        self.warning.get_or_insert(warning);
-                    }
-                    let _ = self.release_reservation(&key);
-                    self.record_animated_failed(key);
-                    self.admitted.slots[idx].1 = SlotState::Failed;
+                    self.fail_animated_pose(idx, req, reason);
                 }
                 RasterOutcome::FrameBudgetExhausted => {
                     if frame_area_before == self.max_raster_area_per_redraw {
-                        let _ = self.release_reservation(&key);
-                        self.record_animated_failed(key);
-                        self.admitted.slots[idx].1 = SlotState::Failed;
+                        self.fail_animated_pose(
+                            idx,
+                            req,
+                            "animated pose exceeds the raster area limit per redraw",
+                        );
                     } else {
                         // Partially-used frame (K04): keep Pending without poisoning
                         // negative cache so the next fresh frame succeeds.
@@ -3178,6 +3182,55 @@ mod tests {
         for request in requests {
             assert!(poses.animated_hd_settled(request.key));
             assert_eq!(poses.animated_density(request.key), Some(1));
+        }
+    }
+
+    #[test]
+    fn oversized_animation_sweep_warns_once_and_uses_pinned_rest_without_retry() {
+        // A small triangle sweeping across X can fit at rest while its
+        // projected body and shadow together exceed a full redraw's budget.
+        let half_span = Vec3::new(2.2, 0.3, 0.4);
+        let bounds = compute_enclosing_bounds(128, 0.0, true, -half_span, half_span).unwrap();
+        let model = Model {
+            raster_origin: bounds.raster_origin,
+            max_body_w_1x: bounds.max_body_w_1x,
+            max_body_h_1x: bounds.max_body_h_1x,
+            max_shadow_w_1x: bounds.max_shadow_w_1x,
+            max_shadow_h_1x: bounds.max_shadow_h_1x,
+            ..unit_tri_model(6, 128, true, 1, 1)
+        };
+        assert!(model.est_base_px() > MAX_NEW_ANIM_RASTER_PIXELS_PER_REDRAW);
+        let mut scene = Scene::default();
+        let mut poses = Poses::default();
+        let rest = poses.ensure_pinned_rest(&mut scene, &model).unwrap();
+        for step in 0..2 {
+            let body = 8192;
+            let key = AnimatedKey::new(&model, 0, step, 2, body, 0, voxel::ELEVATION_LEVEL);
+            let req = AnimatedPoseRequest {
+                key,
+                model: &model,
+                body,
+                turret: 0,
+                duration_sec: 1.0,
+            };
+            let generation = u64::from(step) + 1;
+            poses.service_animated_frame(&mut scene, &[req], generation, 1, generation);
+            assert_eq!(poses.admitted_frame().slots, [(key, SlotState::Failed)]);
+            assert!(!poses.has_pending_redraw());
+            assert_eq!(poses.outstanding_reserved_px, 0);
+            let pose = poses.lookup_animated(&mut scene, &model, key).unwrap();
+            assert_eq!(pose.body, rest.body);
+            assert_eq!(pose.shadow, rest.shadow);
+            if step == 0 {
+                let warning = poses.warning.take().unwrap();
+                assert!(
+                    warning.contains(&format!("entry 7 could not draw facing {}", key.body_dir32))
+                );
+                assert!(warning.contains("output pixel limit per redraw"));
+                assert!(warning.contains("using pinned rest pose"));
+            } else {
+                assert!(poses.warning.is_none());
+            }
         }
     }
 
