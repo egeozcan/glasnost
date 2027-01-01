@@ -427,6 +427,10 @@ pub(crate) struct Frames {
     slot_bytes: BTreeMap<u32, usize>,
     cpu_bytes: usize,
     cpu_cap: usize,
+    /// Minimum headroom promised to offscreen deploy frames until playback
+    /// draws the full animation list later in the same redraw. No pixel buffers.
+    deferred: BTreeMap<(usize, u32), usize>,
+    deferred_bytes: usize,
     free_slots: Vec<u32>,
     /// Lazily allocated `1×1` transparent fallback slot (Round 16 F04: stays
     /// `None` until first actual fallback use so indexed-only scenes keep the
@@ -492,6 +496,8 @@ impl Frames {
             slot_bytes: BTreeMap::new(),
             cpu_bytes: 0,
             cpu_cap,
+            deferred: BTreeMap::new(),
+            deferred_bytes: 0,
             free_slots: Vec::new(),
             fallback_1x1_id: None,
             reserved_fallback_rgba: Some(vec![0u8; 4]),
@@ -544,6 +550,51 @@ impl Frames {
         id
     }
 
+    fn upload_bytes(&self, sheet: &Sheet, density: u8) -> Option<usize> {
+        let tw = (sheet.logical_size.0 as usize).checked_mul(usize::from(density))?;
+        let th = (sheet.logical_size.1 as usize).checked_mul(usize::from(density))?;
+        let bytes = tw.checked_mul(th)?.checked_mul(5)?;
+        let used = self.cpu_bytes.checked_add(self.deferred_bytes)?;
+        (used.checked_add(bytes)? <= self.cpu_cap).then_some(bytes)
+    }
+
+    /// Select the same source as `try_get_sprite` without cropping a culled cell.
+    /// Any permitted resident density suffices even with no upload headroom.
+    fn sprite_min_bytes(&self, sheet: &Sheet, cell: u32, max_density: u8) -> Option<usize> {
+        if self.deferred.contains_key(&(sheet.id, cell))
+            || (1..=sheet.scale.min(max_density.clamp(1, 4)))
+                .any(|d| self.entries.contains_key(&(sheet.id, cell, d)))
+        {
+            Some(0)
+        } else {
+            self.upload_bytes(sheet, 1)
+        }
+    }
+
+    /// An intervening upload must not turn a culled replacement into a
+    /// visible SHP after the deploy probe has already kept the custom pose.
+    pub(crate) fn can_cull_sprite(
+        &mut self,
+        sheet: &Sheet,
+        cell: u32,
+        max_density: u8,
+        defer: bool,
+    ) -> bool {
+        let Some(bytes) = self.sprite_min_bytes(sheet, cell, max_density) else {
+            return false;
+        };
+        if defer && bytes != 0 {
+            self.deferred.insert((sheet.id, cell), bytes);
+            self.deferred_bytes += bytes;
+        }
+        true
+    }
+
+    pub(crate) fn clear_deferred_sprites(&mut self) {
+        self.deferred.clear();
+        self.deferred_bytes = 0;
+    }
+
     /// Required sprite replacements can step down to any cheaper density before
     /// the painter falls back to the SHP. Optional effects request one density
     /// directly and skip the frame on failure.
@@ -554,6 +605,9 @@ impl Frames {
         cell: u32,
         max_density: u8,
     ) -> Option<u32> {
+        if let Some(bytes) = self.deferred.remove(&(sheet.id, cell)) {
+            self.deferred_bytes -= bytes;
+        }
         (1..=sheet.scale.min(max_density.clamp(1, 4)))
             .rev()
             .find_map(|d| self.try_get_scaled(scene, sheet, cell, d))
@@ -574,12 +628,7 @@ impl Frames {
         if let Some(&id) = self.entries.get(&key) {
             return Some(id);
         }
-        let tw = (sheet.logical_size.0 as usize).checked_mul(usize::from(d))?;
-        let th = (sheet.logical_size.1 as usize).checked_mul(usize::from(d))?;
-        let need_bytes = tw.checked_mul(th)?.checked_mul(5)?;
-        if self.cpu_bytes.saturating_add(need_bytes) > self.cpu_cap {
-            return None;
-        }
+        let need_bytes = self.upload_bytes(sheet, d)?;
         let (w, h, pixels, indices) = crop_cell_at_density(sheet, cell, d);
         let reuse = self.free_slots.pop();
         let Some(id) = scene.put_rgba_scaled_owned(reuse, w, h, d, pixels, indices) else {
@@ -761,16 +810,49 @@ mod tests {
         let mut scene = Scene::default();
         let cap = 6 * 6 * 5;
         let mut frames = Frames::with_cap(cap);
+        assert_eq!(frames.sprite_min_bytes(&sheet, 0, 4), Some(2 * 2 * 5));
+        assert_eq!(frames.cpu_bytes(), 0);
+        assert_eq!(frames.len(), 0);
         assert_eq!(frames.try_get_scaled(&mut scene, &sheet, 0, 4), None);
         assert!(scene.images.is_empty());
         let id = frames.try_get_sprite(&mut scene, &sheet, 0, 4).unwrap();
         assert_eq!(scene.image_scale(id), 3);
+        assert_eq!(frames.sprite_min_bytes(&sheet, 0, 4), Some(0));
+        assert_eq!(frames.sprite_min_bytes(&sheet, 0, 1), None);
         assert_eq!(frames.try_get_sprite(&mut scene, &sheet, 0, 4), Some(id));
         assert_eq!(frames.try_get_scaled(&mut scene, &sheet, 0, 4), None);
         assert_eq!(frames.try_get_sprite(&mut scene, &sheet, 0, 1), None);
         assert_eq!(frames.cpu_bytes(), cap);
         assert_eq!(frames.len(), 1);
         assert!(frames.fallback_1x1_id().is_none());
+    }
+
+    #[test]
+    fn deploy_probe_holds_only_minimum_headroom_until_playback() {
+        let sheet = make_sheet(1, 12, 4, 3, 1, 2, None, |_, _| [5, 15, 25, 255]);
+        let mut scene = Scene::default();
+        let cell_bytes = 2 * 2 * 5;
+        let mut frames = Frames::with_cap(2 * cell_bytes);
+        for _ in 0..2 {
+            assert!(frames.can_cull_sprite(&sheet, 0, 2, true));
+        }
+        assert!(frames.can_cull_sprite(&sheet, 1, 2, false));
+        assert_eq!(frames.cpu_bytes(), 0);
+        assert_eq!(frames.len(), 0);
+        assert!(scene.images.is_empty());
+        // A different sprite can spend the other cell's worth, but the
+        // final unrestricted playback still gets its 1× replacement.
+        assert!(frames.try_get_sprite(&mut scene, &sheet, 1, 2).is_some());
+        assert_eq!(frames.try_get_sprite(&mut scene, &sheet, 2, 2), None);
+        assert!(frames.can_cull_sprite(&sheet, 0, 2, true));
+        let id = frames.try_get_sprite(&mut scene, &sheet, 0, 2).unwrap();
+        assert_eq!(scene.image_scale(id), 1);
+        assert_eq!(frames.cpu_bytes(), 2 * cell_bytes);
+
+        let mut frames = Frames::with_cap(cell_bytes);
+        assert!(frames.can_cull_sprite(&sheet, 0, 2, true));
+        frames.clear_deferred_sprites();
+        assert!(frames.try_get_sprite(&mut scene, &sheet, 2, 2).is_some());
     }
 
     #[test]

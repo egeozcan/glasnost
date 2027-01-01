@@ -2108,6 +2108,14 @@ fn visible_stack_copies(
 /// A sprite frame: image index, the frame's offset on the canvas, and the
 /// canvas size.
 type SpriteFrame = (u32, (i32, i32), (i32, i32));
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpritePass {
+    Original,
+    Colour,
+    DeployProbe,
+}
+
 /// The vehicle-shadow cutout memo of [`Painter`]: by footprint number,
 /// part images ([`NO_PART`] after the last) and the parts' shift from the
 /// shadow's draw point, with the last redraw that used each.
@@ -2543,17 +2551,18 @@ impl<'a> Builder<'a> {
         file: &[u8],
         frame: usize,
         point: Option<(i32, i32)>,
-        colour: bool,
+        pass: SpritePass,
         paint: Paint,
     ) -> Option<SpriteFrame> {
         let assets = self.assets;
         let scene = &mut self.built.scene;
         let view = self.p.object_view;
-        if colour
+        if pass != SpritePass::Original
             && !assets.modern.sprites.is_empty()
             && let Some(sheet) = with_upper(file, |key| assets.modern.sprites.get(key))
             && let Some(cell) = sheet.cell(frame)
         {
+            let max_density = self.p.gpu_tier.max_scale();
             let (w, h) = sheet.logical_size;
             if let (Some(view), Some(point)) = (view, point)
                 && !frame_visible(
@@ -2563,12 +2572,20 @@ impl<'a> Builder<'a> {
                     (w as u32, h as u32),
                 )
             {
-                return None;
-            }
-            if let Some(id) =
-                self.p
-                    .frames
-                    .try_get_sprite(scene, sheet, cell, self.p.gpu_tier.max_scale())
+                // Only a drawable replacement owns this rectangle. Decide
+                // admission before culling without cropping the offscreen cell.
+                if self.p.frames.can_cull_sprite(
+                    sheet,
+                    cell,
+                    max_density,
+                    pass == SpritePass::DeployProbe,
+                ) {
+                    return None;
+                }
+            } else if let Some(id) = self
+                .p
+                .frames
+                .try_get_sprite(scene, sheet, cell, max_density)
             {
                 return Some((id, sheet.offset, sheet.logical_size));
             }
@@ -2667,8 +2684,12 @@ impl<'a> Builder<'a> {
         provisional: bool,
         object: Option<u32>,
     ) -> Option<Item> {
-        let (image, (fx, fy), (cw, ch)) =
-            self.sprite_frame(file, frame, Some(p), !matches!(paint, Paint::Shadow), paint)?;
+        let pass = if matches!(paint, Paint::Shadow) {
+            SpritePass::Original
+        } else {
+            SpritePass::Colour
+        };
+        let (image, (fx, fy), (cw, ch)) = self.sprite_frame(file, frame, Some(p), pass, paint)?;
         Some(Item {
             image,
             // spec: S-0102 F6 (⌊W/2⌋ and ⌊H/2⌋: W and H are positive, so truncation is the floor)
@@ -6643,17 +6664,17 @@ impl<'a> Builder<'a> {
                 items.extend(shadow_item(self, u - 2));
             }
             // A sprite frame as a part placed relative to the draw point (S-0102 F6).
-            let sprite_part = |b: &mut Self, f: usize, colour: bool| {
-                b.sprite_frame(sprite, f, None, colour, Paint::Lit(row))
+            let sprite_part = |b: &mut Self, f: usize, pass| {
+                b.sprite_frame(sprite, f, None, pass, Paint::Lit(row))
                     .map(|(id, (fx, fy), (cw, ch))| (id, [-cw / 2 + fx, -ch / 2 + fy]))
             };
-            let body_part = sprite_part(self, frame, true);
+            let body_part = sprite_part(self, frame, SpritePass::Colour);
             let barrel = self.sprite_body_barrel(m);
             // spec: S-0102 claim 22 (turret frame ((t₃₂ + 4) mod 32) + 8·F_w)
             let t = (n_step(m.turret, 32) as i32 + 4) % 32 + 8 * walk_frames;
             let turret_frame = usize::try_from(t).ok();
             let turret_part = turret_frame
-                .and_then(|t| sprite_part(self, t, true))
+                .and_then(|t| sprite_part(self, t, SpritePass::Colour))
                 // A single replacement repeated across the whole SHP
                 // already represents the turret. Don't blend it twice.
                 .filter(|&(id, _)| {
@@ -6720,9 +6741,9 @@ impl<'a> Builder<'a> {
                     Composite::Culled => return items,
                     Composite::Fallback => {
                         parts = sprite_turret_parts(
-                            sprite_part(self, frame, false),
+                            sprite_part(self, frame, SpritePass::Original),
                             barrel,
-                            turret_frame.and_then(|t| sprite_part(self, t, false)),
+                            turret_frame.and_then(|t| sprite_part(self, t, SpritePass::Original)),
                             m.turret,
                         );
                         if !visible(&self.built.scene, &parts) {
@@ -10040,6 +10061,7 @@ impl Painter {
     /// Finishes one redraw: retires unused transient voxel poses, cutouts and
     /// large images back into `self.pool.free`.
     pub fn end_redraw(&mut self, scene: &mut Scene) {
+        self.frames.clear_deferred_sprites();
         scene.indexed_coverage_scale = self.anim_coverage_cache.indexed_scale.take();
         std::mem::swap(
             &mut scene.coverage_scales,
@@ -10845,7 +10867,7 @@ impl Builder<'_> {
             } else {
                 Some(image_point)
             },
-            true,
+            SpritePass::DeployProbe,
             dummy_paint,
         );
         if let Some((img_id, (fx, fy), (cw, ch))) = color_placed {
@@ -10896,7 +10918,7 @@ impl Builder<'_> {
             && !t.tiled
             && let Some(sf) = frame_of(frame.saturating_add(n / 2))
             && let Some((img_id, (fx, fy), (cw, ch))) =
-                self.sprite_frame(&sprite, sf, Some(p), false, Paint::Shadow)
+                self.sprite_frame(&sprite, sf, Some(p), SpritePass::Original, Paint::Shadow)
         {
             let sx = p.0 - cw / 2 + fx;
             let sy = p.1 - ch / 2 + fy;
@@ -11045,9 +11067,9 @@ impl AnimCoverageCache {
                     if (dx, dy) != (start_x, start_y) {
                         self.remember(key, Coverage::Scanning { x: dx, y: dy });
                     }
-                    // Pending HD samples cannot prove the replacement will
-                    // survive a reduction. Keep the pose until the scan finishes.
-                    return !scene.is_rgba(img_id) && scene.image_scale(img_id) == 1;
+                    // A transparent prefix leaves coverage unknown even at
+                    // indexed 1×. Keep the pose until a covered sample is found.
+                    return false;
                 }
                 *coverage_budget -= 1;
                 let sx = if native {
@@ -11859,7 +11881,12 @@ mod coverage_tests {
         let mut left = LIMIT;
         assert!(!query(&mut cache, &scene, prior, &mut left));
         assert_eq!(left, 256);
-        assert!(query(&mut cache, &scene, id, &mut left));
+        assert!(!query(&mut cache, &scene, id, &mut left));
+        assert_eq!(left, 0);
+        assert!(cache.pending);
+        // A second query with no budget must preserve the partial scan.
+        cache.pending = false;
+        assert!(!query(&mut cache, &scene, id, &mut left));
         assert!(cache.pending);
         assert_eq!(left, 0);
         cache.pending = false;
@@ -11871,7 +11898,7 @@ mod coverage_tests {
 
         assert!(scene.replace_image(id, image(1)));
         left = LIMIT;
-        assert!(query(&mut cache, &scene, id, &mut left));
+        assert!(!query(&mut cache, &scene, id, &mut left));
         assert_eq!(left, 0);
         assert!(cache.pending);
         cache.pending = false;
@@ -11884,7 +11911,7 @@ mod coverage_tests {
 
         // A partial scan from another generation must not skip the first sample.
         assert!(scene.replace_image(id, image(0)));
-        assert!(query(&mut cache, &scene, id, &mut left));
+        assert!(!query(&mut cache, &scene, id, &mut left));
         let mut first = vec![0; 257 * 256];
         first[0] = 1;
         assert!(scene.replace_image(id, IndexedImage::new(257, 256, first).unwrap()));
