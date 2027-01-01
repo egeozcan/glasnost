@@ -2,15 +2,15 @@
 //! from the triangles. The resulting image uses the usual map depth reader,
 //! house palette, visibility, selection and object ordering (S-0102).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use glam::{Mat3, Vec2, Vec3, Vec4};
 use glasnost_fmt::image::IndexedImage;
 use glasnost_render::{scene::Scene, voxel};
 
 use super::{
-    Model,
-    mesh::{Alpha, Material, Triangle},
+    GpuDegradeTier, Model, Pack,
+    mesh::{Alpha, Material, Triangle, rig::sample_time},
     resources::Result,
 };
 
@@ -22,6 +22,117 @@ const MAX_ARTICULATED_POSES: usize = 512;
 const MAX_ARTICULATED_PIXELS: usize = 8 * 1024 * 1024;
 const MAX_SCRATCH_BYTES: usize = 24 * 1024 * 1024;
 const INITIAL_HD_WORK_BUDGET: usize = 12_000_000;
+
+pub(crate) const MAX_ANIMATED_POSES: usize = 512;
+pub(crate) const MAX_ANIMATED_PIXELS: usize = 8_000_000;
+const MAX_ANIMATED_FAILED: usize = 512;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const MAX_ANIM_WORK_UNITS_PER_REDRAW: usize = 6;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_ANIM_WORK_UNITS_PER_REDRAW: usize = 12;
+pub(crate) const MAX_ANIM_TRI_RASTERS_PER_REDRAW: usize = 65_536;
+pub(crate) const MAX_ANIM_RASTER_AREA_PER_REDRAW: u64 = 16_000_000;
+pub(crate) const MAX_POSE_RASTER_AREA: u64 = 8_000_000;
+pub(crate) const MAX_NEW_ANIM_RASTER_PIXELS_PER_REDRAW: usize = 256 * 1024;
+
+/// Proven enclosing 1× projected bounds computed at model load time.
+pub(super) struct EnclosingBounds {
+    pub raster_origin: i32,
+    pub max_body_w_1x: usize,
+    pub max_body_h_1x: usize,
+    pub max_shadow_w_1x: usize,
+    pub max_shadow_h_1x: usize,
+}
+
+/// Canonical cache key for animated glTF poses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct AnimatedKey {
+    pub(crate) model_id: usize,
+    pub(crate) clip_idx: u8,
+    pub(crate) frame_step: u8,
+    pub(crate) steps: u8,
+    pub(crate) body_dir32: u8,
+    pub(crate) turret_dir32: u8,
+    pub(crate) elev_step: u8,
+}
+
+impl AnimatedKey {
+    pub(crate) fn new(
+        model: &Model,
+        clip_idx: u8,
+        frame_step: u8,
+        steps: u8,
+        body: u16,
+        turret: u16,
+        elevation: u16,
+    ) -> Self {
+        Self {
+            model_id: model.id,
+            clip_idx,
+            frame_step,
+            steps,
+            body_dir32: voxel::facing32(body),
+            turret_dir32: voxel::facing32(turret),
+            elev_step: if model.barrel.is_some() {
+                elev_step(elevation)
+            } else {
+                0
+            },
+        }
+    }
+}
+
+/// Per-slot admission state inside a frozen `AdmittedFrame`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotState {
+    Ready,
+    Pending,
+    Failed,
+}
+
+/// Frozen per-`view_gen` animated pose working set.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AdmittedFrame {
+    pub(crate) view_gen: u64,
+    pub(crate) slots: Vec<(AnimatedKey, SlotState)>,
+}
+
+/// Outcome of a dual-counter metered rasterization pass (`frame_area_remaining`
+/// vs `pose_area_remaining`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RasterOutcome<T> {
+    Ok(T),
+    FrameBudgetExhausted,
+    IntrinsicFailure(&'static str),
+}
+
+/// Descriptor for one visible authorized animated pose submitted to `Poses::service_animated_frame`.
+#[derive(Clone, Copy)]
+pub(crate) struct AnimatedPoseRequest<'a> {
+    pub(crate) key: AnimatedKey,
+    pub(crate) model: &'a Model,
+    pub(crate) body: u16,
+    pub(crate) turret: u16,
+    pub(crate) duration_sec: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HdPlane {
+    rgba_id: u32,
+    px: usize,
+}
+
+#[derive(Clone, Copy)]
+struct AnimatedEntry {
+    base: BasePose,
+    base_px: usize,
+    hd_plane: Option<HdPlane>,
+    density: u8,
+    base_used: u64,
+    hd_used: u64,
+    hd_drawn_gen: u64,
+    hd_settled_gen: u64,
+}
 
 /// Quantizes raw barrel elevation into 8 steps `0..=7` from level (`16384`) to
 /// vertical (`0`, +90° upward pitch).
@@ -78,8 +189,11 @@ fn fallback_warning(model: &Model, facing: u8, err: &str) -> String {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Poses {
+    /// Pinned canonical 1× default-heading rest poses (`body=0, turret=0, elev=0`)
+    /// charged to load-time `model_pixels` and never evicted by LRU or tier changes.
+    pinned_rest: BTreeMap<usize, BasePose>,
+    pinned_rest_failed: BTreeSet<usize>,
     /// Pinned 1× poses for static models (reserved at load time across 32
     /// headings; `None` caches deterministic failures).
     cache: BTreeMap<(usize, u8), Option<BasePose>>,
@@ -102,9 +216,89 @@ pub(crate) struct Poses {
     /// sharing `hd_free` and `hd_pixels` against `MAX_HD_POSE_PIXELS`.
     articulated_hd_cache: BTreeMap<(ArticulatedKey, u8), (Pose, u64)>,
     articulated_hd_failed: BTreeSet<(ArticulatedKey, u8)>,
+    /// Bounded 2-phase animated pose cache (Section 1.4).
+    animated_cache: BTreeMap<AnimatedKey, AnimatedEntry>,
+    animated_failed_set: BTreeSet<AnimatedKey>,
+    animated_failed_fifo: VecDeque<AnimatedKey>,
+    animated_free_rgba: Vec<u32>,
+    animated_free_shadow: Vec<u32>,
+    retained_px: usize,
+    outstanding_reserved_px: usize,
+    admitted: AdmittedFrame,
+    admitted_reservations: BTreeMap<AnimatedKey, usize>,
+    quality_gen: u64,
+    last_scene_desired_density: u8,
+    gpu_tier: GpuDegradeTier,
+    frame_gen: u64,
+    hd_queue: VecDeque<AnimatedKey>,
+    hd_queue_epoch: (u64, u64),
+    hd_queue_populated: bool,
+    hd_passes_remaining: u8,
+    consecutive_no_progress: u8,
+    stalled_view_gen: Option<u64>,
+    // Injectable per-redraw & retained caps (default to spec constants).
+    max_work_units_per_redraw: usize,
+    max_tri_rasters_per_redraw: usize,
+    max_raster_area_per_redraw: u64,
+    max_pose_raster_area: u64,
+    max_new_raster_px_per_redraw: usize,
+    max_animated_pixels: usize,
+    max_animated_poses: usize,
     warned: BTreeSet<usize>,
     /// One representative fallback for the current drawing's notes.
     pub(crate) warning: Option<String>,
+}
+
+impl Default for Poses {
+    fn default() -> Self {
+        Self {
+            pinned_rest: BTreeMap::new(),
+            pinned_rest_failed: BTreeSet::new(),
+            cache: BTreeMap::new(),
+            hd_cache: BTreeMap::new(),
+            hd_failed: BTreeSet::new(),
+            hd_free: Vec::new(),
+            hd_pixels: 0,
+            articulated_cache: BTreeMap::new(),
+            articulated_failed: BTreeSet::new(),
+            articulated_free_rgba: Vec::new(),
+            articulated_free_shadow: Vec::new(),
+            articulated_pixels: 0,
+            articulated_hd_cache: BTreeMap::new(),
+            articulated_hd_failed: BTreeSet::new(),
+            animated_cache: BTreeMap::new(),
+            animated_failed_set: BTreeSet::new(),
+            animated_failed_fifo: VecDeque::new(),
+            animated_free_rgba: Vec::new(),
+            animated_free_shadow: Vec::new(),
+            retained_px: 0,
+            outstanding_reserved_px: 0,
+            admitted: AdmittedFrame {
+                view_gen: u64::MAX,
+                slots: Vec::new(),
+            },
+            admitted_reservations: BTreeMap::new(),
+            quality_gen: 1,
+            last_scene_desired_density: 1,
+            gpu_tier: GpuDegradeTier::Normal,
+            frame_gen: 0,
+            hd_queue: VecDeque::new(),
+            hd_queue_epoch: (u64::MAX, 0),
+            hd_queue_populated: false,
+            hd_passes_remaining: 0,
+            consecutive_no_progress: 0,
+            stalled_view_gen: None,
+            max_work_units_per_redraw: MAX_ANIM_WORK_UNITS_PER_REDRAW,
+            max_tri_rasters_per_redraw: MAX_ANIM_TRI_RASTERS_PER_REDRAW,
+            max_raster_area_per_redraw: MAX_ANIM_RASTER_AREA_PER_REDRAW,
+            max_pose_raster_area: MAX_POSE_RASTER_AREA,
+            max_new_raster_px_per_redraw: MAX_NEW_ANIM_RASTER_PIXELS_PER_REDRAW,
+            max_animated_pixels: MAX_ANIMATED_PIXELS,
+            max_animated_poses: MAX_ANIMATED_POSES,
+            warned: BTreeSet::new(),
+            warning: None,
+        }
+    }
 }
 
 impl Poses {
@@ -206,7 +400,10 @@ impl Poses {
                 }
             });
         let base = base?;
-        let want = model.max_scale.min(render_scale.clamp(1, 4) as u8);
+        let want = model
+            .max_scale
+            .min(render_scale.clamp(1, 4) as u8)
+            .min(self.gpu_tier.max_scale());
         if want <= 1 {
             return Some(base.pose);
         }
@@ -415,7 +612,10 @@ impl Poses {
             base
         };
 
-        let want = model.max_scale.min(render_scale.clamp(1, 4) as u8);
+        let want = model
+            .max_scale
+            .min(render_scale.clamp(1, 4) as u8)
+            .min(self.gpu_tier.max_scale());
         if want <= 1 {
             return Some(base.pose);
         }
@@ -537,6 +737,861 @@ impl Poses {
             }
         }
     }
+
+    /// Eagerly rasterizes and pins the canonical `1×` default-heading rest pose
+    /// (`body = 0`, `turret = 0`, `elev_step = 0`) for `model`, returning the
+    /// pinned `Pose`. Charged to load-time `model_pixels` and never evicted.
+    pub(crate) fn ensure_pinned_rest(&mut self, scene: &mut Scene, model: &Model) -> Option<Pose> {
+        if let Some(base) = self.pinned_rest.get(&model.id) {
+            return Some(base.pose);
+        }
+        if self.pinned_rest_failed.contains(&model.id) {
+            return None;
+        }
+        match draw_rest_images(model) {
+            Ok((body_img, shadow_img, rect)) => {
+                let Some(body_id) = scene.put_rgba_scaled_owned(
+                    None,
+                    body_img.w,
+                    body_img.h,
+                    1,
+                    body_img.rgba,
+                    Some(body_img.indices),
+                ) else {
+                    self.pinned_rest_failed.insert(model.id);
+                    return None;
+                };
+                let shadow = shadow_img.map(|s| {
+                    let image = IndexedImage::new(s.w, s.h, s.indices).expect("raster dimensions");
+                    (scene.add_image(image), s.offset)
+                });
+                let base = BasePose {
+                    pose: Pose {
+                        body: (body_id, body_img.offset),
+                        shadow,
+                    },
+                    rect,
+                };
+                self.pinned_rest.insert(model.id, base);
+                Some(base.pose)
+            }
+            Err(e) => {
+                self.pinned_rest_failed.insert(model.id);
+                if self.warned.insert(model.id) {
+                    let warning = fallback_warning(model, 0, e);
+                    log::warn!("{warning}");
+                    self.warning.get_or_insert(warning);
+                }
+                None
+            }
+        }
+    }
+
+    /// Eagerly rasterizes and pins canonical `1×` rest poses for all models in `pack`.
+    pub(crate) fn pin_all_rest_poses(&mut self, scene: &mut Scene, pack: &Pack) {
+        for model in pack.models.values() {
+            let _ = self.ensure_pinned_rest(scene, model);
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn retained_animated_px(&self) -> usize {
+        self.retained_px
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn outstanding_reserved_px(&self) -> usize {
+        self.outstanding_reserved_px
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn admitted_frame(&self) -> &AdmittedFrame {
+        &self.admitted
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn animated_density(&self, key: AnimatedKey) -> Option<u8> {
+        self.animated_cache.get(&key).map(|e| e.density)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn animated_hd_settled(&self, key: AnimatedKey) -> bool {
+        self.animated_cache
+            .get(&key)
+            .is_some_and(|e| e.hd_settled_gen >= self.quality_gen)
+    }
+
+    /// Whether pending mandatory 1× or bounded Phase B HD animated pose work
+    /// requires another redraw wakeup (strictly `false` at `Tier2+` or once settled).
+    pub(crate) fn has_pending_redraw(&self) -> bool {
+        if self.gpu_tier >= GpuDegradeTier::Tier2 {
+            return false;
+        }
+        if self.stalled_view_gen == Some(self.admitted.view_gen) {
+            return false;
+        }
+        let has_pending = self
+            .admitted
+            .slots
+            .iter()
+            .any(|(_, s)| *s == SlotState::Pending);
+        has_pending || (!self.hd_queue.is_empty() && self.hd_passes_remaining > 0)
+    }
+
+    fn target_density(model: &Model, scene_desired: u8, tier: GpuDegradeTier) -> u8 {
+        model
+            .max_scale
+            .min(scene_desired)
+            .min(tier.max_scale())
+            .max(1)
+    }
+
+    fn record_animated_failed(&mut self, key: AnimatedKey) {
+        if self.animated_failed_set.insert(key) {
+            self.animated_failed_fifo.push_back(key);
+            while self.animated_failed_fifo.len() > MAX_ANIMATED_FAILED {
+                if let Some(old) = self.animated_failed_fifo.pop_front() {
+                    self.animated_failed_set.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn release_reservation(&mut self, key: &AnimatedKey) -> usize {
+        let px = self.admitted_reservations.remove(key).unwrap_or(0);
+        self.outstanding_reserved_px = self.outstanding_reserved_px.saturating_sub(px);
+        px
+    }
+
+    fn release_animated_hd_plane(&mut self, scene: &mut Scene, key: AnimatedKey) -> bool {
+        let Some(entry) = self.animated_cache.get_mut(&key) else {
+            return false;
+        };
+        let Some(hd) = entry.hd_plane.take() else {
+            return false;
+        };
+        scene
+            .put_rgba_scaled(Some(hd.rgba_id), 0, 0, 1, Vec::new(), None)
+            .expect("animated hd slot");
+        self.animated_free_rgba.push(hd.rgba_id);
+        self.retained_px = self.retained_px.saturating_sub(hd.px);
+        entry.density = 1;
+        entry.hd_settled_gen = 0;
+        true
+    }
+
+    fn release_animated_entry(&mut self, scene: &mut Scene, entry: AnimatedEntry) {
+        if let Some(hd) = entry.hd_plane {
+            scene
+                .put_rgba_scaled(Some(hd.rgba_id), 0, 0, 1, Vec::new(), None)
+                .expect("animated hd slot");
+            self.animated_free_rgba.push(hd.rgba_id);
+            self.retained_px = self.retained_px.saturating_sub(hd.px);
+        }
+        let body_id = entry.base.pose.body.0;
+        scene
+            .put_rgba_scaled(Some(body_id), 0, 0, 1, Vec::new(), None)
+            .expect("animated base slot");
+        self.animated_free_rgba.push(body_id);
+        if let Some((shadow_id, _)) = entry.base.pose.shadow {
+            let empty = IndexedImage::new(0, 0, Vec::new()).expect("empty indexed image");
+            assert!(scene.resize_image(shadow_id, empty));
+            self.animated_free_shadow.push(shadow_id);
+        }
+        self.retained_px = self.retained_px.saturating_sub(entry.base_px);
+    }
+
+    /// Clears all transient animated poses and pending admission state while
+    /// preserving `pinned_rest` and pinned static 1× poses.
+    pub(crate) fn clear_animated(&mut self, scene: &mut Scene) {
+        let entries: Vec<AnimatedEntry> = std::mem::take(&mut self.animated_cache)
+            .into_values()
+            .collect();
+        for entry in entries {
+            self.release_animated_entry(scene, entry);
+        }
+        self.retained_px = 0;
+        self.admitted.view_gen = u64::MAX;
+        self.admitted.slots.clear();
+        self.admitted_reservations.clear();
+        self.outstanding_reserved_px = 0;
+        self.hd_queue.clear();
+        self.hd_queue_epoch = (u64::MAX, 0);
+        self.hd_queue_populated = false;
+        self.hd_passes_remaining = 0;
+        self.consecutive_no_progress = 0;
+        self.stalled_view_gen = None;
+    }
+
+    /// Applies a `GpuDegradeTier` change immediately, releasing prohibited HD
+    /// (`Tier1+`) or transient animated/articulated (`Tier2+`) pose slots while
+    /// ALWAYS keeping `pinned_rest` intact.
+    pub(crate) fn evict_for_tier(&mut self, scene: &mut Scene, tier: GpuDegradeTier) {
+        if tier != self.gpu_tier {
+            self.gpu_tier = tier;
+            self.quality_gen = self.quality_gen.wrapping_add(1);
+        }
+        let max_scale = tier.max_scale();
+        if max_scale <= 1 {
+            // Evict static HD poses.
+            let static_hd: Vec<_> = std::mem::take(&mut self.hd_cache).into_values().collect();
+            for (pose, _) in static_hd {
+                let id = pose.body.0;
+                self.hd_pixels = self
+                    .hd_pixels
+                    .saturating_sub(scene.images[id as usize].pixels().len());
+                scene
+                    .put_rgba_scaled(Some(id), 0, 0, 1, Vec::new(), None)
+                    .expect("an hd pose pair");
+                self.hd_free.push(id);
+            }
+            // Evict articulated HD poses.
+            let art_hd: Vec<_> = std::mem::take(&mut self.articulated_hd_cache)
+                .into_values()
+                .collect();
+            for (pose, _) in art_hd {
+                let id = pose.body.0;
+                self.hd_pixels = self
+                    .hd_pixels
+                    .saturating_sub(scene.images[id as usize].pixels().len());
+                scene
+                    .put_rgba_scaled(Some(id), 0, 0, 1, Vec::new(), None)
+                    .expect("an articulated hd pose pair");
+                self.hd_free.push(id);
+            }
+            // Evict animated HD planes (keeping 1× animated bases intact at Tier 1).
+            let keys: Vec<AnimatedKey> = self
+                .animated_cache
+                .iter()
+                .filter_map(|(&k, e)| e.hd_plane.is_some().then_some(k))
+                .collect();
+            for k in keys {
+                self.release_animated_hd_plane(scene, k);
+            }
+            self.hd_queue.clear();
+            self.hd_queue_populated = false;
+            self.hd_passes_remaining = 0;
+        }
+        if tier >= GpuDegradeTier::Tier2 {
+            self.clear_animated(scene);
+            let art_keys: Vec<ArticulatedKey> = self.articulated_cache.keys().copied().collect();
+            for key in art_keys {
+                if let Some((base, _)) = self.articulated_cache.remove(&key) {
+                    self.release_articulated_entry(scene, key, base);
+                }
+            }
+        }
+    }
+
+    /// Looks up a cached animated pose (marking any active HD plane drawn in the
+    /// current `frame_gen` so it cannot be reclaimed mid-frame), falling back to
+    /// the guaranteed pinned `1×` rest pose for `Pending`, `Failed`, overflow, or `Tier2+`.
+    pub(crate) fn lookup_animated(
+        &mut self,
+        scene: &mut Scene,
+        model: &Model,
+        key: AnimatedKey,
+    ) -> Option<Pose> {
+        if self.gpu_tier >= GpuDegradeTier::Tier2 {
+            return self.ensure_pinned_rest(scene, model);
+        }
+        if let Some(entry) = self.animated_cache.get_mut(&key) {
+            if let Some(hd) = entry.hd_plane {
+                entry.hd_drawn_gen = self.frame_gen;
+                return Some(Pose {
+                    body: (hd.rgba_id, entry.base.pose.body.1),
+                    shadow: entry.base.pose.shadow,
+                });
+            }
+            return Some(entry.base.pose);
+        }
+        self.ensure_pinned_rest(scene, model)
+    }
+
+    /// Runs the mandatory-drained-first 2-phase animated pose scheduler (Section 1.4):
+    /// 1. Enforces `GpuDegradeTier::Tier2+` disablement first,
+    /// 2. Releases over-target HD planes (`4× -> 2×`, `2× -> 1×`) & pins `base_used` vs `hd_used`,
+    /// 3. Builds/freezes `AdmittedFrame` on `view_gen` change with 2-stage pre-admission reclamation,
+    /// 4. Services Phase A (mandatory `1×`) completely before Phase B (bounded 2-pass HD queue),
+    /// 5. Terminally settles all admitted `Ready` entries when `hd_passes_remaining == 0`.
+    pub(crate) fn service_animated_frame(
+        &mut self,
+        scene: &mut Scene,
+        requests: &[AnimatedPoseRequest<'_>],
+        view_gen: u64,
+        scene_desired_density: u32,
+        now: u64,
+    ) {
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+        let frame_gen = self.frame_gen;
+        let desired = scene_desired_density.clamp(1, 4) as u8;
+        if desired != self.last_scene_desired_density {
+            self.last_scene_desired_density = desired;
+            self.quality_gen = self.quality_gen.wrapping_add(1);
+        }
+
+        // Tier2+ disables all transient animated pose admission and wakeups.
+        if self.gpu_tier >= GpuDegradeTier::Tier2 {
+            self.admitted.slots.clear();
+            self.admitted_reservations.clear();
+            self.outstanding_reserved_px = 0;
+            self.hd_queue.clear();
+            self.hd_queue_populated = false;
+            self.hd_passes_remaining = 0;
+            self.consecutive_no_progress = 0;
+            self.stalled_view_gen = None;
+            return;
+        }
+
+        // Deduplicate visible requests in deterministic caller order.
+        let mut req_by_key: BTreeMap<AnimatedKey, &AnimatedPoseRequest<'_>> = BTreeMap::new();
+        let mut unique_reqs: Vec<&AnimatedPoseRequest<'_>> = Vec::with_capacity(requests.len());
+        for req in requests {
+            if req_by_key.insert(req.key, req).is_none() {
+                unique_reqs.push(req);
+            }
+        }
+
+        // Step 1a: Over-target HD plane release (M08: e.g. 4× -> 2× or 2× -> 1×).
+        let over_target_keys: Vec<AnimatedKey> = self
+            .animated_cache
+            .iter()
+            .filter_map(|(&k, entry)| {
+                let target_d = req_by_key
+                    .get(&k)
+                    .map(|r| Self::target_density(r.model, desired, self.gpu_tier))
+                    .unwrap_or_else(|| desired.min(self.gpu_tier.max_scale()).max(1));
+                (entry.hd_plane.is_some()
+                    && entry.density > target_d
+                    && entry.hd_drawn_gen < frame_gen)
+                    .then_some(k)
+            })
+            .collect();
+        for k in over_target_keys {
+            self.release_animated_hd_plane(scene, k);
+        }
+
+        // Step 1b: Separate base_used vs hd_used pinning (L06, M08).
+        for req in &unique_reqs {
+            if let Some(entry) = self.animated_cache.get_mut(&req.key) {
+                entry.base_used = now;
+                let td = Self::target_density(req.model, desired, self.gpu_tier);
+                if td > 1 && entry.hd_plane.is_some() && entry.density <= td {
+                    entry.hd_used = now;
+                }
+            }
+        }
+
+        // Step 2: Rebuild frozen AdmittedFrame on view_gen change with 2-stage reclamation.
+        if self.admitted.view_gen != view_gen {
+            self.admitted_reservations.clear();
+            self.outstanding_reserved_px = 0;
+            self.consecutive_no_progress = 0;
+            self.stalled_view_gen = None;
+            self.admitted.view_gen = view_gen;
+            self.admitted.slots.clear();
+
+            // Admit already-cached visible keys first as SlotState::Ready.
+            for req in &unique_reqs {
+                if self.admitted.slots.len() >= self.max_animated_poses {
+                    break;
+                }
+                if self.animated_cache.contains_key(&req.key) {
+                    self.admitted.slots.push((req.key, SlotState::Ready));
+                }
+            }
+
+            // Admit remaining visible misses with pre-admission 2-stage reclamation.
+            let mut pending_count = 0usize;
+            for req in &unique_reqs {
+                if self.animated_cache.contains_key(&req.key) {
+                    continue;
+                }
+                if self.admitted.slots.len() >= self.max_animated_poses {
+                    break;
+                }
+                if self.animated_failed_set.contains(&req.key) {
+                    self.admitted.slots.push((req.key, SlotState::Failed));
+                    continue;
+                }
+                let est_base_px = req.model.est_base_px();
+                while self.animated_cache.len() + pending_count >= self.max_animated_poses
+                    || self
+                        .retained_px
+                        .saturating_add(self.outstanding_reserved_px)
+                        .saturating_add(est_base_px)
+                        > self.max_animated_pixels
+                {
+                    // Stage 1: Evict cold unpinned whole entries (`base_used < now`).
+                    let cold_victim = self
+                        .animated_cache
+                        .iter()
+                        .filter(|&(_, e)| e.base_used < now)
+                        .min_by_key(|&(&k, e)| (e.base_used, k))
+                        .map(|(&k, _)| k);
+                    if let Some(vk) = cold_victim
+                        && let Some(entry) = self.animated_cache.remove(&vk)
+                    {
+                        self.release_animated_entry(scene, entry);
+                        continue;
+                    }
+                    // Stage 2: Reclaim optional HD planes before rejecting mandatory 1×.
+                    if self.animated_cache.len() + pending_count < self.max_animated_poses
+                        && self
+                            .retained_px
+                            .saturating_add(self.outstanding_reserved_px)
+                            .saturating_add(est_base_px)
+                            > self.max_animated_pixels
+                    {
+                        let unpinned_hd = self
+                            .animated_cache
+                            .iter()
+                            .filter(|&(&k, e)| {
+                                if e.hd_plane.is_none() || e.hd_drawn_gen >= frame_gen {
+                                    return false;
+                                }
+                                let td = req_by_key
+                                    .get(&k)
+                                    .map(|r| Self::target_density(r.model, desired, self.gpu_tier))
+                                    .unwrap_or_else(|| {
+                                        desired.min(self.gpu_tier.max_scale()).max(1)
+                                    });
+                                e.density > td || e.hd_used < now
+                            })
+                            .min_by_key(|&(&k, e)| (e.hd_used, k))
+                            .map(|(&k, _)| k);
+                        let hd_victim = unpinned_hd.or_else(|| {
+                            self.animated_cache
+                                .iter()
+                                .filter(|&(_, e)| {
+                                    e.hd_plane.is_some() && e.hd_drawn_gen < frame_gen
+                                })
+                                .min_by_key(|&(&k, e)| (e.hd_used, k))
+                                .map(|(&k, _)| k)
+                        });
+                        if let Some(hk) = hd_victim
+                            && self.release_animated_hd_plane(scene, hk)
+                        {
+                            continue;
+                        }
+                    }
+                    // Stage 3: Nothing reclaimable.
+                    break;
+                }
+                if self.animated_cache.len() + pending_count < self.max_animated_poses
+                    && self
+                        .retained_px
+                        .saturating_add(self.outstanding_reserved_px)
+                        .saturating_add(est_base_px)
+                        <= self.max_animated_pixels
+                {
+                    self.admitted.slots.push((req.key, SlotState::Pending));
+                    self.admitted_reservations.insert(req.key, est_base_px);
+                    self.outstanding_reserved_px =
+                        self.outstanding_reserved_px.saturating_add(est_base_px);
+                    pending_count += 1;
+                }
+            }
+        }
+
+        // Step 3: Epoch reset for Phase B queue once per (view_gen, quality_gen).
+        if self.hd_queue_epoch != (view_gen, self.quality_gen) {
+            self.hd_queue_epoch = (view_gen, self.quality_gen);
+            self.hd_queue.clear();
+            self.hd_queue_populated = false;
+            self.hd_passes_remaining = 0;
+        }
+
+        if self.stalled_view_gen == Some(view_gen) {
+            return;
+        }
+
+        // Step 4: Service within unchanged view_gen.
+        let mut work_units_rem = self.max_work_units_per_redraw;
+        let mut tris_rem = self.max_tri_rasters_per_redraw;
+        let mut frame_area_rem = self.max_raster_area_per_redraw;
+        let mut output_px_rem = self.max_new_raster_px_per_redraw;
+
+        let pending_before = self
+            .admitted
+            .slots
+            .iter()
+            .filter(|(_, s)| *s == SlotState::Pending)
+            .count();
+        let hd_passes_before = self.hd_passes_remaining;
+
+        // Phase A — Mandatory 1× (base + shadow) over SlotState::Pending slots.
+        for idx in 0..self.admitted.slots.len() {
+            if self.admitted.slots[idx].1 != SlotState::Pending {
+                continue;
+            }
+            let key = self.admitted.slots[idx].0;
+            let Some(&req) = req_by_key.get(&key) else {
+                continue;
+            };
+            let assembled_tris = req.model.assembled_triangles();
+            let mandatory_tris = if req.model.shadow {
+                assembled_tris.saturating_mul(2)
+            } else {
+                assembled_tris
+            };
+            let est_base_px = req.model.est_base_px();
+            let scratch_ok = Raster::scratch_fits(
+                req.model.raster_origin.max(req.model.size as i32 + 1),
+                false,
+                1,
+            );
+            // Individual fresh-frame impossibility -> immediate terminal SlotState::Failed.
+            if mandatory_tris > self.max_tri_rasters_per_redraw
+                || est_base_px > self.max_new_raster_px_per_redraw
+                || !scratch_ok
+            {
+                self.release_reservation(&key);
+                self.record_animated_failed(key);
+                self.admitted.slots[idx].1 = SlotState::Failed;
+                continue;
+            }
+            if work_units_rem == 0 || frame_area_rem == 0 {
+                break;
+            }
+            if mandatory_tris > tris_rem || est_base_px > output_px_rem {
+                continue;
+            }
+            let frame_area_before = frame_area_rem;
+            work_units_rem -= 1;
+            tris_rem = tris_rem.saturating_sub(mandatory_tris);
+            match raster_animated_base_metered(req, &mut frame_area_rem, self.max_pose_raster_area)
+            {
+                RasterOutcome::Ok((body_img, shadow_img, rect)) => {
+                    let body_px = (body_img.w as usize).saturating_mul(body_img.h as usize);
+                    let shadow_px = shadow_img
+                        .as_ref()
+                        .map_or(0, |s| (s.w as usize).saturating_mul(s.h as usize));
+                    let actual_base_px = body_px.saturating_add(shadow_px);
+                    output_px_rem = output_px_rem.saturating_sub(actual_base_px);
+                    let _ = self.release_reservation(&key);
+                    // Strict J03 pre-insertion guard.
+                    if self
+                        .retained_px
+                        .saturating_add(self.outstanding_reserved_px)
+                        .saturating_add(actual_base_px)
+                        <= self.max_animated_pixels
+                        && self.animated_cache.len() < self.max_animated_poses
+                    {
+                        let reuse_body = self.animated_free_rgba.last().copied();
+                        if let Some(body_id) = scene.put_rgba_scaled_owned(
+                            reuse_body,
+                            body_img.w,
+                            body_img.h,
+                            1,
+                            body_img.rgba,
+                            Some(body_img.indices),
+                        ) {
+                            if reuse_body.is_some() {
+                                self.animated_free_rgba.pop();
+                            }
+                            let shadow = shadow_img.map(|s| {
+                                let image = IndexedImage::new(s.w, s.h, s.indices)
+                                    .expect("raster dimensions");
+                                let id = if let Some(reuse_s) = self.animated_free_shadow.pop() {
+                                    assert!(scene.resize_image(reuse_s, image));
+                                    reuse_s
+                                } else {
+                                    scene.add_image(image)
+                                };
+                                (id, s.offset)
+                            });
+                            let entry = AnimatedEntry {
+                                base: BasePose {
+                                    pose: Pose {
+                                        body: (body_id, body_img.offset),
+                                        shadow,
+                                    },
+                                    rect,
+                                },
+                                base_px: actual_base_px,
+                                hd_plane: None,
+                                density: 1,
+                                base_used: now,
+                                hd_used: 0,
+                                hd_drawn_gen: 0,
+                                hd_settled_gen: 0,
+                            };
+                            self.retained_px = self.retained_px.saturating_add(actual_base_px);
+                            self.animated_cache.insert(key, entry);
+                            self.admitted.slots[idx].1 = SlotState::Ready;
+                        } else {
+                            self.admitted.slots[idx].1 = SlotState::Failed;
+                        }
+                    } else {
+                        self.admitted.slots[idx].1 = SlotState::Failed;
+                    }
+                }
+                RasterOutcome::IntrinsicFailure(_) => {
+                    let _ = self.release_reservation(&key);
+                    self.record_animated_failed(key);
+                    self.admitted.slots[idx].1 = SlotState::Failed;
+                }
+                RasterOutcome::FrameBudgetExhausted => {
+                    if frame_area_before == self.max_raster_area_per_redraw {
+                        let _ = self.release_reservation(&key);
+                        self.record_animated_failed(key);
+                        self.admitted.slots[idx].1 = SlotState::Failed;
+                    } else {
+                        // Partially-used frame (K04): keep Pending without poisoning
+                        // negative cache so the next fresh frame succeeds.
+                        break;
+                    }
+                }
+            }
+        }
+
+        let pending_after = self
+            .admitted
+            .slots
+            .iter()
+            .filter(|(_, s)| *s == SlotState::Pending)
+            .count();
+
+        // Phase B — Mandatory-Drained-First, Per-Key-Capped, Terminating Optional HD Queue.
+        if pending_after == 0 {
+            if !self.hd_queue_populated {
+                self.hd_queue_populated = true;
+                for &(key, state) in &self.admitted.slots {
+                    if state != SlotState::Ready {
+                        continue;
+                    }
+                    let Some(&req) = req_by_key.get(&key) else {
+                        continue;
+                    };
+                    let Some(entry) = self.animated_cache.get(&key) else {
+                        continue;
+                    };
+                    let want = Self::target_density(req.model, desired, self.gpu_tier);
+                    if want > 1 && entry.density != want && entry.hd_settled_gen < self.quality_gen
+                    {
+                        self.hd_queue.push_back(key);
+                    }
+                }
+                self.hd_passes_remaining = if !self.hd_queue.is_empty() { 2 } else { 0 };
+            }
+
+            if !self.hd_queue.is_empty() && self.hd_passes_remaining > 0 {
+                // Transition-redraw guard (L05, M05): if Phase A spent frame budget
+                // on this redraw and cannot even start the first feasible HD item,
+                // keep `hd_passes_remaining` unchanged so Phase B gets fresh frames.
+                let transition_blocked = pending_before > 0
+                    && (work_units_rem == 0 || frame_area_rem == 0 || {
+                        self.hd_queue.front().is_some_and(|front_key| {
+                            if let (Some(&req), Some(entry)) = (
+                                req_by_key.get(front_key),
+                                self.animated_cache.get(front_key),
+                            ) {
+                                let want = Self::target_density(req.model, desired, self.gpu_tier);
+                                let lw = entry.base.rect.x1 - entry.base.rect.x0;
+                                let lh = entry.base.rect.y1 - entry.base.rect.y0;
+                                let old_hd_px = entry.hd_plane.map_or(0, |p| p.px);
+                                let assembled_tris = req.model.assembled_triangles();
+                                let origin = req.model.raster_origin.max(req.model.size as i32 + 1);
+                                let best_d = ((entry.density + 1)..=want).rev().find(|&d| {
+                                    let new_hd_px =
+                                        (lw * usize::from(d)).saturating_mul(lh * usize::from(d));
+                                    assembled_tris <= self.max_tri_rasters_per_redraw
+                                        && new_hd_px <= self.max_new_raster_px_per_redraw
+                                        && Raster::scratch_fits(origin, false, d)
+                                        && self
+                                            .retained_px
+                                            .saturating_sub(old_hd_px)
+                                            .saturating_add(self.outstanding_reserved_px)
+                                            .saturating_add(new_hd_px)
+                                            <= self.max_animated_pixels
+                                });
+                                if let Some(d) = best_d {
+                                    let new_hd_px =
+                                        (lw * usize::from(d)).saturating_mul(lh * usize::from(d));
+                                    tris_rem < assembled_tris || output_px_rem < new_hd_px
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        })
+                    });
+
+                if !transition_blocked {
+                    self.hd_passes_remaining -= 1;
+                    while let Some(key) = self.hd_queue.pop_front() {
+                        let Some(&req) = req_by_key.get(&key) else {
+                            continue;
+                        };
+                        let Some(&entry) = self.animated_cache.get(&key) else {
+                            continue;
+                        };
+                        let want = Self::target_density(req.model, desired, self.gpu_tier);
+                        if want <= 1
+                            || entry.density == want
+                            || entry.hd_settled_gen >= self.quality_gen
+                        {
+                            continue;
+                        }
+                        let assembled_tris = req.model.assembled_triangles();
+                        let lw = entry.base.rect.x1 - entry.base.rect.x0;
+                        let lh = entry.base.rect.y1 - entry.base.rect.y0;
+                        let old_hd_px = entry.hd_plane.map_or(0, |p| p.px);
+                        let origin = req.model.raster_origin.max(req.model.size as i32 + 1);
+
+                        // Highest missing density d in (entry.density + 1..=want) fitting
+                        // fresh-frame & L04 incremental retained limits simultaneously.
+                        let best_d = ((entry.density + 1)..=want).rev().find(|&d| {
+                            let new_hd_px =
+                                (lw * usize::from(d)).saturating_mul(lh * usize::from(d));
+                            assembled_tris <= self.max_tri_rasters_per_redraw
+                                && new_hd_px <= self.max_new_raster_px_per_redraw
+                                && Raster::scratch_fits(origin, false, d)
+                                && self
+                                    .retained_px
+                                    .saturating_sub(old_hd_px)
+                                    .saturating_add(self.outstanding_reserved_px)
+                                    .saturating_add(new_hd_px)
+                                    <= self.max_animated_pixels
+                        });
+                        let Some(d) = best_d else {
+                            if let Some(e) = self.animated_cache.get_mut(&key) {
+                                e.hd_settled_gen = self.quality_gen;
+                            }
+                            continue;
+                        };
+                        let new_hd_px = (lw * usize::from(d)).saturating_mul(lh * usize::from(d));
+                        if work_units_rem == 0
+                            || tris_rem < assembled_tris
+                            || output_px_rem < new_hd_px
+                            || frame_area_rem == 0
+                        {
+                            if self.hd_passes_remaining > 0 {
+                                self.hd_queue.push_front(key);
+                            } else if let Some(e) = self.animated_cache.get_mut(&key) {
+                                e.hd_settled_gen = self.quality_gen;
+                            }
+                            break;
+                        }
+                        let frame_area_before = frame_area_rem;
+                        work_units_rem -= 1;
+                        tris_rem = tris_rem.saturating_sub(assembled_tris);
+                        match raster_animated_hd_metered(
+                            req,
+                            d,
+                            entry.base.rect,
+                            &mut frame_area_rem,
+                            self.max_pose_raster_area,
+                        ) {
+                            RasterOutcome::Ok(hd_img) => {
+                                let actual_hd_px =
+                                    (hd_img.w as usize).saturating_mul(hd_img.h as usize);
+                                output_px_rem = output_px_rem.saturating_sub(actual_hd_px);
+                                // Exact incremental L04 guard (never double-counting 1× base).
+                                if self
+                                    .retained_px
+                                    .saturating_sub(old_hd_px)
+                                    .saturating_add(self.outstanding_reserved_px)
+                                    .saturating_add(actual_hd_px)
+                                    <= self.max_animated_pixels
+                                {
+                                    let reuse = entry
+                                        .hd_plane
+                                        .map(|p| p.rgba_id)
+                                        .or_else(|| self.animated_free_rgba.last().copied());
+                                    let used_free = entry.hd_plane.is_none() && reuse.is_some();
+                                    if let Some(rgba_id) = scene.put_rgba_scaled_owned(
+                                        reuse,
+                                        hd_img.w,
+                                        hd_img.h,
+                                        d,
+                                        hd_img.rgba,
+                                        Some(hd_img.indices),
+                                    ) {
+                                        if used_free {
+                                            self.animated_free_rgba.pop();
+                                        }
+                                        self.retained_px = self
+                                            .retained_px
+                                            .saturating_sub(old_hd_px)
+                                            .saturating_add(actual_hd_px);
+                                        if let Some(e) = self.animated_cache.get_mut(&key) {
+                                            e.hd_plane = Some(HdPlane {
+                                                rgba_id,
+                                                px: actual_hd_px,
+                                            });
+                                            e.density = d;
+                                            e.hd_used = now;
+                                            e.hd_settled_gen = self.quality_gen;
+                                        }
+                                    } else if let Some(e) = self.animated_cache.get_mut(&key) {
+                                        e.hd_settled_gen = self.quality_gen;
+                                    }
+                                } else if let Some(e) = self.animated_cache.get_mut(&key) {
+                                    e.hd_settled_gen = self.quality_gen;
+                                }
+                            }
+                            RasterOutcome::FrameBudgetExhausted => {
+                                if frame_area_before < self.max_raster_area_per_redraw
+                                    && self.hd_passes_remaining > 0
+                                {
+                                    self.hd_queue.push_front(key);
+                                } else if let Some(e) = self.animated_cache.get_mut(&key) {
+                                    e.hd_settled_gen = self.quality_gen;
+                                }
+                                break;
+                            }
+                            RasterOutcome::IntrinsicFailure(_) => {
+                                if let Some(e) = self.animated_cache.get_mut(&key) {
+                                    e.hd_settled_gen = self.quality_gen;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Deterministic terminal settlement drain & full-admitted sweep (L05, M05).
+            if self.hd_queue_populated && self.hd_passes_remaining == 0 {
+                while let Some(key) = self.hd_queue.pop_front() {
+                    if let Some(e) = self.animated_cache.get_mut(&key) {
+                        e.hd_settled_gen = self.quality_gen;
+                    }
+                }
+                for &(key, state) in &self.admitted.slots {
+                    if state == SlotState::Ready
+                        && let Some(e) = self.animated_cache.get_mut(&key)
+                    {
+                        e.hd_settled_gen = self.quality_gen;
+                    }
+                }
+            }
+        }
+
+        // Stall cutoff (`consecutive_no_progress >= 2`).
+        let transitioned_to_phase_b =
+            pending_before > 0 && pending_after == 0 && !self.hd_queue.is_empty();
+        let made_progress = pending_after < pending_before
+            || self.hd_passes_remaining < hd_passes_before
+            || transitioned_to_phase_b;
+        if made_progress {
+            self.consecutive_no_progress = 0;
+        } else if pending_after > 0 || (!self.hd_queue.is_empty() && self.hd_passes_remaining > 0) {
+            self.consecutive_no_progress = self.consecutive_no_progress.saturating_add(1);
+            if self.consecutive_no_progress >= 2 {
+                self.stalled_view_gen = Some(view_gen);
+                while let Some(key) = self.hd_queue.pop_front() {
+                    if let Some(e) = self.animated_cache.get_mut(&key) {
+                        e.hd_settled_gen = self.quality_gen;
+                    }
+                }
+                self.hd_passes_remaining = 0;
+            }
+        }
+    }
 }
 
 /// Projection in pixels, Y down on screen and +Z towards the viewer.
@@ -552,11 +1607,115 @@ fn projection(heading: u16, model: &Model) -> Mat3 {
 
 /// View-only projection (without body rotation), mapping world-aligned
 /// Y-up/+Z-forward coordinates into pixels.
-fn view_projection(model: &Model) -> Mat3 {
+fn view_projection_for(size: u32) -> Mat3 {
     let q = voxel::VoxelQuirks::default();
     let rows = voxel::view(&q).0;
     let [x, y, z] = rows.map(|[a, b, c, _]| Vec3::new(b, c, a));
-    Mat3::from_cols(x, -y, z).transpose() * model.size as f32
+    Mat3::from_cols(x, -y, z).transpose() * size as f32
+}
+
+fn view_projection(model: &Model) -> Mat3 {
+    view_projection_for(model.size)
+}
+
+/// Projects the swept normalized 3D AABB across all 32 body headings to compute
+/// proven enclosing 1× projected bounds (`raster_origin`, `max_body_w_1x`,
+/// `max_body_h_1x`, `max_shadow_w_1x`, `max_shadow_h_1x`).
+pub(super) fn compute_enclosing_bounds(
+    size: u32,
+    yaw: f32,
+    shadow: bool,
+    norm_min: Vec3,
+    norm_max: Vec3,
+) -> Result<EnclosingBounds> {
+    if !norm_min.is_finite() || !norm_max.is_finite() {
+        return Err("non-finite animation bounds");
+    }
+    let view_proj = view_projection_for(size);
+    let yaw_rad = f64::from(yaw).to_radians();
+    let corners = [
+        Vec3::new(norm_min.x, norm_min.y, norm_min.z),
+        Vec3::new(norm_max.x, norm_min.y, norm_min.z),
+        Vec3::new(norm_min.x, norm_max.y, norm_min.z),
+        Vec3::new(norm_max.x, norm_max.y, norm_min.z),
+        Vec3::new(norm_min.x, norm_min.y, norm_max.z),
+        Vec3::new(norm_max.x, norm_min.y, norm_max.z),
+        Vec3::new(norm_min.x, norm_max.y, norm_max.z),
+        Vec3::new(norm_max.x, norm_max.y, norm_max.z),
+    ];
+    let shadow_corners = [
+        Vec3::new(norm_min.x, 0.0, norm_min.z),
+        Vec3::new(norm_max.x, 0.0, norm_min.z),
+        Vec3::new(norm_min.x, 0.0, norm_max.z),
+        Vec3::new(norm_max.x, 0.0, norm_max.z),
+    ];
+
+    let mut max_abs = 0.0f32;
+    let mut max_body_span_x = 0.0f32;
+    let mut max_body_span_y = 0.0f32;
+    let mut max_shadow_span_x = 0.0f32;
+    let mut max_shadow_span_y = 0.0f32;
+
+    for dir in 0..32u16 {
+        let angle = (voxel::body_angle(dir * 2048) - yaw_rad) as f32;
+        let rot = Mat3::from_rotation_y(angle);
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        for c in corners {
+            let p = view_proj * (rot * c);
+            max_abs = max_abs.max(p.x.abs()).max(p.y.abs());
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
+        }
+        max_body_span_x = max_body_span_x.max(max_x - min_x);
+        max_body_span_y = max_body_span_y.max(max_y - min_y);
+        if shadow {
+            let (mut smin_x, mut smax_x) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut smin_y, mut smax_y) = (f32::INFINITY, f32::NEG_INFINITY);
+            for c in shadow_corners {
+                let p = view_proj * (rot * c);
+                max_abs = max_abs.max(p.x.abs()).max(p.y.abs());
+                smin_x = smin_x.min(p.x);
+                smax_x = smax_x.max(p.x);
+                smin_y = smin_y.min(p.y);
+                smax_y = smax_y.max(p.y);
+            }
+            max_shadow_span_x = max_shadow_span_x.max(smax_x - smin_x);
+            max_shadow_span_y = max_shadow_span_y.max(smax_y - smin_y);
+        }
+    }
+    if !max_abs.is_finite()
+        || !max_body_span_x.is_finite()
+        || !max_body_span_y.is_finite()
+        || !max_shadow_span_x.is_finite()
+        || !max_shadow_span_y.is_finite()
+    {
+        return Err("non-finite projected bounds");
+    }
+    let raster_origin = (max_abs.ceil() as i32 + 2).max(size as i32 + 1);
+    if !Raster::scratch_fits(raster_origin, false, 1) {
+        return Err("model raster scratch limit exceeded");
+    }
+    let grid_max = (2 * raster_origin as usize).max(1);
+    let max_body_w_1x = (max_body_span_x.ceil() as usize + 2).clamp(1, grid_max);
+    let max_body_h_1x = (max_body_span_y.ceil() as usize + 2).clamp(1, grid_max);
+    let (max_shadow_w_1x, max_shadow_h_1x) = if shadow {
+        (
+            (max_shadow_span_x.ceil() as usize + 2).clamp(1, grid_max),
+            (max_shadow_span_y.ceil() as usize + 2).clamp(1, grid_max),
+        )
+    } else {
+        (0, 0)
+    };
+    Ok(EnclosingBounds {
+        raster_origin,
+        max_body_w_1x,
+        max_body_h_1x,
+        max_shadow_w_1x,
+        max_shadow_h_1x,
+    })
 }
 
 fn srgb(x: f32) -> u8 {
@@ -645,10 +1804,33 @@ impl Raster {
         Self::with_density(model, shadow, 1).expect("1x scratch always fits")
     }
 
+    fn scratch_fits(origin: i32, shadow: bool, density: u8) -> bool {
+        if origin <= 0 {
+            return false;
+        }
+        let density = if shadow {
+            1
+        } else {
+            usize::from(density.clamp(1, 4))
+        };
+        let aa = if shadow || density >= 2 { 1 } else { 2 };
+        let total_scale = density * aa;
+        let Some(stride) = (origin as usize)
+            .checked_mul(2)
+            .and_then(|n| n.checked_mul(total_scale))
+        else {
+            return false;
+        };
+        stride
+            .checked_mul(stride)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<Sample>()))
+            .is_some_and(|bytes| bytes <= MAX_SCRATCH_BYTES)
+    }
+
     fn with_density(model: &Model, shadow: bool, density: u8) -> Result<Self> {
-        // The feet are the origin. Every normalized point is within one
-        // bounding-box diagonal. The extra pixel covers rounding at edges.
-        let origin = model.size as i32 + 1;
+        // The feet are the origin. `raster_origin` encloses all static, articulated,
+        // and swept animated excursions without clipping.
+        let origin = model.raster_origin.max(model.size as i32 + 1);
         let density = if shadow {
             1
         } else {
@@ -673,6 +1855,129 @@ impl Raster {
             shadow,
             samples: vec![Sample::default(); stride * stride],
         })
+    }
+
+    fn triangle_metered(
+        &mut self,
+        t: &Triangle,
+        m: &Material,
+        projection: Mat3,
+        frame_area_remaining: &mut u64,
+        pose_area_remaining: &mut u64,
+    ) -> RasterOutcome<()> {
+        let scale = self.total_scale as f32;
+        let projected = t.vertices.map(|mut vertex| {
+            if self.shadow {
+                vertex.position.y = 0.;
+            }
+            let p = projection * vertex.position;
+            let xy = (p.truncate() + self.origin as f32) * scale;
+            xy.extend(p.z)
+        });
+        self.rasterize_projected_metered(
+            t,
+            m,
+            projected,
+            scale,
+            frame_area_remaining,
+            pose_area_remaining,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn triangle_transformed_metered(
+        &mut self,
+        t: &Triangle,
+        m: &Material,
+        view_proj: Mat3,
+        part_rot: Mat3,
+        part_trans: Vec3,
+        frame_area_remaining: &mut u64,
+        pose_area_remaining: &mut u64,
+    ) -> RasterOutcome<()> {
+        let scale = self.total_scale as f32;
+        let projected = t.vertices.map(|vertex| {
+            let mut wp = part_rot * vertex.position + part_trans;
+            if self.shadow {
+                wp.y = 0.;
+            }
+            let p = view_proj * wp;
+            let xy = (p.truncate() + self.origin as f32) * scale;
+            xy.extend(p.z)
+        });
+        self.rasterize_projected_metered(
+            t,
+            m,
+            projected,
+            scale,
+            frame_area_remaining,
+            pose_area_remaining,
+        )
+    }
+
+    fn rasterize_projected_metered(
+        &mut self,
+        t: &Triangle,
+        m: &Material,
+        [a, b, c]: [Vec3; 3],
+        scale: f32,
+        frame_area_remaining: &mut u64,
+        pose_area_remaining: &mut u64,
+    ) -> RasterOutcome<()> {
+        let (ab, ac) = (b - a, c - a);
+        let normal = ab.cross(ac);
+        if normal.z.abs() < 1e-6 {
+            return RasterOutcome::Ok(());
+        }
+        let min = a
+            .min(b)
+            .min(c)
+            .truncate()
+            .floor()
+            .clamp(Vec2::ZERO, Vec2::splat(self.stride as f32))
+            .as_uvec2();
+        let max = a
+            .max(b)
+            .max(c)
+            .truncate()
+            .ceil()
+            .clamp(Vec2::ZERO, Vec2::splat(self.stride as f32))
+            .as_uvec2();
+        let area = u64::from(max.x - min.x) * u64::from(max.y - min.y);
+        // Check single-pose cap FIRST (intrinsic failure), then frame cap SECOND (K04).
+        if area > *pose_area_remaining {
+            return RasterOutcome::IntrinsicFailure("model raster work limit exceeded");
+        }
+        if area > *frame_area_remaining {
+            *frame_area_remaining = 0;
+            return RasterOutcome::FrameBudgetExhausted;
+        }
+        *pose_area_remaining -= area;
+        *frame_area_remaining -= area;
+        let n = Vec3::new(normal.x, normal.y, normal.z / scale).normalize() * normal.z.signum();
+        let light = 0.38 + 0.73 * n.dot(Vec3::new(-0.49, -0.75, 0.44)).max(0.0);
+        let d = normal.z.recip();
+        for y in min.y..max.y {
+            for x in min.x..max.x {
+                let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - a.truncate();
+                let v = p.perp_dot(ac.truncate()) * d;
+                let w = ab.truncate().perp_dot(p) * d;
+                let u = 1.0 - v - w;
+                if u < -1e-6 || v < -1e-6 || w < -1e-6 {
+                    continue;
+                }
+                let depth = a.z + ab.z * v + ac.z * w;
+                let dst = &mut self.samples[y as usize * self.stride + x as usize];
+                if dst.rgba[3] != 0 && (self.shadow || dst.depth >= depth) {
+                    continue;
+                }
+                let (rgba, index) = shade(t, m, Vec3::new(u, v, w), light, self.shadow);
+                if rgba[3] != 0 {
+                    *dst = Sample { depth, rgba, index };
+                }
+            }
+        }
+        RasterOutcome::Ok(())
     }
 
     fn triangle(
@@ -1002,6 +2307,247 @@ fn draw_articulated_base_images(
     Ok((body_img, shadow_img, rect))
 }
 
+fn draw_rest_images(model: &Model) -> Result<(Image, Option<Image>, CanonicalRect)> {
+    if model.is_articulated() {
+        return draw_articulated_base_images(model, 0, 0, 0);
+    }
+    let projection = projection(0, model);
+    let mut budget = 8_000_000;
+    let mut pass = |shadow| {
+        let mut raster = Raster::with_density(model, shadow, 1)?;
+        for t in &model.mesh.triangles {
+            raster.triangle(
+                t,
+                &model.mesh.materials[t.material],
+                projection,
+                &mut budget,
+            )?;
+        }
+        Ok::<_, &'static str>(raster.finish_with_rect(None))
+    };
+    let (body, rect) = pass(false)?.ok_or("no visible model pixels")?;
+    let shadow = if model.shadow {
+        pass(true)?.map(|(img, _)| img)
+    } else {
+        None
+    };
+    Ok((body, shadow, rect))
+}
+
+/// Validates at load time that a model's canonical 1× default-heading rest pose
+/// rasterizes cleanly within single-pose work and scratch budgets.
+pub(super) fn validate_rest_pose(model: &Model) -> Result<()> {
+    let _ = draw_rest_images(model)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_animated_triangles_metered(
+    raster: &mut Raster,
+    model: &Model,
+    body_tris: &[Triangle],
+    body_mats: &[Material],
+    body: u16,
+    turret: u16,
+    elev_step: u8,
+    frame_area_remaining: &mut u64,
+    pose_area_remaining: &mut u64,
+) -> RasterOutcome<()> {
+    if !model.is_articulated() {
+        let proj = projection(body, model);
+        for t in body_tris {
+            match raster.triangle_metered(
+                t,
+                &body_mats[t.material],
+                proj,
+                frame_area_remaining,
+                pose_area_remaining,
+            ) {
+                RasterOutcome::Ok(()) => {}
+                other => return other,
+            }
+        }
+        return RasterOutcome::Ok(());
+    }
+    let view_proj = view_projection(model);
+    let yaw_rad = f64::from(model.yaw).to_radians();
+    let body_angle = (voxel::body_angle(body) - yaw_rad) as f32;
+    let turret_angle = (voxel::body_angle(turret) - yaw_rad) as f32;
+    let rot_body = Mat3::from_rotation_y(body_angle);
+    let rot_turret = Mat3::from_rotation_y(turret_angle);
+    let turret_origin = rot_body * Vec3::from(model.turret_offset);
+    for t in body_tris {
+        match raster.triangle_transformed_metered(
+            t,
+            &body_mats[t.material],
+            view_proj,
+            rot_body,
+            Vec3::ZERO,
+            frame_area_remaining,
+            pose_area_remaining,
+        ) {
+            RasterOutcome::Ok(()) => {}
+            other => return other,
+        }
+    }
+    if let Some(turret_mesh) = &model.turret {
+        for t in &turret_mesh.triangles {
+            match raster.triangle_transformed_metered(
+                t,
+                &turret_mesh.materials[t.material],
+                view_proj,
+                rot_turret,
+                turret_origin,
+                frame_area_remaining,
+                pose_area_remaining,
+            ) {
+                RasterOutcome::Ok(()) => {}
+                other => return other,
+            }
+        }
+    }
+    if let Some(barrel_mesh) = &model.barrel {
+        let barrel_origin = turret_origin + rot_turret * Vec3::from(model.barrel_offset);
+        let rot_yaw = Mat3::from_rotation_y((-yaw_rad) as f32);
+        let rot_barrel = Mat3::from_rotation_y(voxel::body_angle(turret) as f32)
+            * Mat3::from_rotation_x(elev_pitch_rad(elev_step))
+            * rot_yaw;
+        for t in &barrel_mesh.triangles {
+            match raster.triangle_transformed_metered(
+                t,
+                &barrel_mesh.materials[t.material],
+                view_proj,
+                rot_barrel,
+                barrel_origin,
+                frame_area_remaining,
+                pose_area_remaining,
+            ) {
+                RasterOutcome::Ok(()) => {}
+                other => return other,
+            }
+        }
+    }
+    RasterOutcome::Ok(())
+}
+
+fn evaluate_request_body<'a>(
+    req: &'a AnimatedPoseRequest<'a>,
+) -> Result<(Option<Vec<Triangle>>, &'a [Material])> {
+    if let Some(rig) = &req.model.rig {
+        let t = sample_time(req.key.frame_step, req.key.steps, req.duration_sec);
+        let tris = rig.evaluate_pose_triangles(
+            usize::from(req.key.clip_idx),
+            t,
+            Vec3::from(req.model.rig_centre),
+            req.model.rig_inv_span,
+        )?;
+        Ok((Some(tris), &rig.materials))
+    } else {
+        Ok((None, &req.model.mesh.materials))
+    }
+}
+
+fn raster_animated_base_metered(
+    req: &AnimatedPoseRequest<'_>,
+    frame_area_remaining: &mut u64,
+    max_pose_area: u64,
+) -> RasterOutcome<(Image, Option<Image>, CanonicalRect)> {
+    let (deformed, mats) = match evaluate_request_body(req) {
+        Ok(v) => v,
+        Err(e) => return RasterOutcome::IntrinsicFailure(e),
+    };
+    let body_tris: &[Triangle] = deformed.as_deref().unwrap_or(&req.model.mesh.triangles);
+    let mut pose_area_rem = max_pose_area;
+
+    let mut body_raster = match Raster::with_density(req.model, false, 1) {
+        Ok(r) => r,
+        Err(e) => return RasterOutcome::IntrinsicFailure(e),
+    };
+    match rasterize_animated_triangles_metered(
+        &mut body_raster,
+        req.model,
+        body_tris,
+        mats,
+        req.body,
+        req.turret,
+        req.key.elev_step,
+        frame_area_remaining,
+        &mut pose_area_rem,
+    ) {
+        RasterOutcome::Ok(()) => {}
+        RasterOutcome::FrameBudgetExhausted => return RasterOutcome::FrameBudgetExhausted,
+        RasterOutcome::IntrinsicFailure(e) => return RasterOutcome::IntrinsicFailure(e),
+    }
+    let Some((body_img, rect)) = body_raster.finish_with_rect(None) else {
+        return RasterOutcome::IntrinsicFailure("no visible model pixels");
+    };
+
+    let shadow_img = if req.model.shadow {
+        let mut shadow_raster = match Raster::with_density(req.model, true, 1) {
+            Ok(r) => r,
+            Err(e) => return RasterOutcome::IntrinsicFailure(e),
+        };
+        match rasterize_animated_triangles_metered(
+            &mut shadow_raster,
+            req.model,
+            body_tris,
+            mats,
+            req.body,
+            req.turret,
+            req.key.elev_step,
+            frame_area_remaining,
+            &mut pose_area_rem,
+        ) {
+            RasterOutcome::Ok(()) => {}
+            RasterOutcome::FrameBudgetExhausted => return RasterOutcome::FrameBudgetExhausted,
+            RasterOutcome::IntrinsicFailure(e) => return RasterOutcome::IntrinsicFailure(e),
+        }
+        shadow_raster.finish_with_rect(None).map(|(img, _)| img)
+    } else {
+        None
+    };
+
+    RasterOutcome::Ok((body_img, shadow_img, rect))
+}
+
+fn raster_animated_hd_metered(
+    req: &AnimatedPoseRequest<'_>,
+    density: u8,
+    rect: CanonicalRect,
+    frame_area_remaining: &mut u64,
+    max_pose_area: u64,
+) -> RasterOutcome<Image> {
+    let (deformed, mats) = match evaluate_request_body(req) {
+        Ok(v) => v,
+        Err(e) => return RasterOutcome::IntrinsicFailure(e),
+    };
+    let body_tris: &[Triangle] = deformed.as_deref().unwrap_or(&req.model.mesh.triangles);
+    let mut pose_area_rem = max_pose_area;
+    let mut raster = match Raster::with_density(req.model, false, density) {
+        Ok(r) => r,
+        Err(e) => return RasterOutcome::IntrinsicFailure(e),
+    };
+    match rasterize_animated_triangles_metered(
+        &mut raster,
+        req.model,
+        body_tris,
+        mats,
+        req.body,
+        req.turret,
+        req.key.elev_step,
+        frame_area_remaining,
+        &mut pose_area_rem,
+    ) {
+        RasterOutcome::Ok(()) => {}
+        RasterOutcome::FrameBudgetExhausted => return RasterOutcome::FrameBudgetExhausted,
+        RasterOutcome::IntrinsicFailure(e) => return RasterOutcome::IntrinsicFailure(e),
+    }
+    match raster.finish_with_rect(Some(rect)) {
+        Some((img, _)) => RasterOutcome::Ok(img),
+        None => RasterOutcome::IntrinsicFailure("no visible model pixels"),
+    }
+}
+
 fn draw_articulated_hd_body(
     model: &Model,
     body: u16,
@@ -1024,26 +2570,50 @@ fn draw_articulated_hd_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::art::mesh::{Mesh, Vertex};
+    use crate::art::{
+        ModelAnimations,
+        mesh::{Mesh, Vertex},
+    };
     use std::sync::Arc;
 
-    #[test]
-    fn nearest_surface_wins_in_both_orders_and_work_is_bounded() {
-        let model = Model {
-            id: 0,
+    fn test_model(
+        id: usize,
+        entry: usize,
+        mesh: Arc<Mesh>,
+        size: u32,
+        shadow: bool,
+        max_scale: u8,
+    ) -> Model {
+        let s2 = (size + 2) as usize;
+        Model {
+            id,
             layer: None,
-            entry: 1,
-            mesh: Arc::new(Mesh::default()),
+            entry,
+            mesh,
             turret: None,
             barrel: None,
             turret_offset: [0.0; 3],
             barrel_offset: [0.0; 3],
-            size: 24,
+            rig: None,
+            rig_centre: [0.0; 3],
+            rig_inv_span: 1.0,
+            animations: ModelAnimations::default(),
+            size,
             yaw: 0.0,
-            shadow: false,
+            shadow,
             ground_anchor: false,
-            max_scale: 1,
-        };
+            max_scale,
+            raster_origin: size as i32 + 1,
+            max_body_w_1x: s2,
+            max_body_h_1x: s2,
+            max_shadow_w_1x: if shadow { s2 } else { 0 },
+            max_shadow_h_1x: if shadow { s2 } else { 0 },
+        }
+    }
+
+    #[test]
+    fn nearest_surface_wins_in_both_orders_and_work_is_bounded() {
+        let model = test_model(0, 1, Arc::new(Mesh::default()), 24, false, 1);
         let face = |z, colour| Triangle {
             material: 0,
             vertices: [[-4., -4.], [4., -4.], [0., 4.]].map(|[x, y]| Vertex {
@@ -1089,24 +2659,17 @@ mod tests {
                 colour: Vec4::ONE,
             }),
         };
-        let model = Model {
-            id: 0,
-            layer: None,
-            entry: 1,
-            mesh: Arc::new(Mesh {
+        let model = test_model(
+            0,
+            1,
+            Arc::new(Mesh {
                 triangles: vec![tri],
                 materials: vec![Material::default()],
             }),
-            turret: None,
-            barrel: None,
-            turret_offset: [0.0; 3],
-            barrel_offset: [0.0; 3],
-            size: 24,
-            yaw: 0.0,
-            shadow: true,
-            ground_anchor: false,
-            max_scale: 2,
-        };
+            24,
+            true,
+            2,
+        );
         let mut scene = Scene::default();
         let mut poses = Poses::default();
         let p1 = poses.get_scaled(&mut scene, &model, 0, 1, 0).unwrap();
@@ -1152,21 +2715,7 @@ mod tests {
                 }
             }),
         };
-        let probe_model = Model {
-            id: 0,
-            layer: None,
-            entry: 1,
-            mesh: Arc::new(Mesh::default()),
-            turret: None,
-            barrel: None,
-            turret_offset: [0.0; 3],
-            barrel_offset: [0.0; 3],
-            size: 64,
-            yaw: 0.0,
-            shadow: false,
-            ground_anchor: false,
-            max_scale: 4,
-        };
+        let probe_model = test_model(0, 1, Arc::new(Mesh::default()), 64, false, 4);
         let mut probe_raster = Raster::with_density(&probe_model, false, 4).unwrap();
         let mut probe_budget = INITIAL_HD_WORK_BUDGET;
         probe_raster
@@ -1242,19 +2791,11 @@ mod tests {
             materials: vec![Material::default()],
         });
         let model = Model {
-            id: 7,
-            layer: None,
-            entry: 8,
-            mesh: body_mesh,
             turret: Some(turret_mesh),
             barrel: Some(barrel_mesh),
             turret_offset: [0.0, 0.18, 0.0],
             barrel_offset: [0.0, 0.08, 0.15],
-            size: 32,
-            yaw: 0.0,
-            shadow: true,
-            ground_anchor: false,
-            max_scale: 1,
+            ..test_model(7, 8, body_mesh, 32, true, 1)
         };
         assert!(model.is_articulated());
         let mut scene = Scene::default();
@@ -1388,25 +2929,23 @@ mod tests {
             ]
             .map(|p| authored_rot * p);
             let model = Model {
-                id: i,
-                layer: None,
-                entry: i + 1,
-                mesh: Arc::new(Mesh {
-                    triangles: vec![make_tri(body_pts, Vec4::new(0.9, 0.1, 0.1, 1.0))],
-                    materials: vec![Material::default()],
-                }),
-                turret: None,
                 barrel: Some(Arc::new(Mesh {
                     triangles: vec![make_tri(barrel_pts, Vec4::new(0.1, 0.2, 1.0, 1.0))],
                     materials: vec![Material::default()],
                 })),
                 turret_offset: [0.0, 0.05, 0.0],
-                barrel_offset: [0.0, 0.0, 0.0],
-                size: 40,
                 yaw,
-                shadow: false,
-                ground_anchor: false,
-                max_scale: 1,
+                ..test_model(
+                    i,
+                    i + 1,
+                    Arc::new(Mesh {
+                        triangles: vec![make_tri(body_pts, Vec4::new(0.9, 0.1, 0.1, 1.0))],
+                        materials: vec![Material::default()],
+                    }),
+                    40,
+                    false,
+                    1,
+                )
             };
             let mut scene = Scene::default();
             let mut poses = Poses::default();
@@ -1443,5 +2982,271 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn unit_tri_model(
+        id: usize,
+        size: u32,
+        shadow: bool,
+        max_scale: u8,
+        tri_count: usize,
+    ) -> Model {
+        let tri = Triangle {
+            material: 0,
+            vertices: [[-0.4, 0.0, -0.4], [0.4, 0.0, -0.4], [0.0, 0.5, 0.4]].map(|[x, y, z]| {
+                Vertex {
+                    position: Vec3::new(x, y, z),
+                    uv: Vec2::ZERO,
+                    colour: Vec4::new(0.2, 0.8, 0.3, 1.0),
+                }
+            }),
+        };
+        let mesh = Arc::new(Mesh {
+            triangles: vec![tri; tri_count],
+            materials: vec![Material::default()],
+        });
+        test_model(id, id + 1, mesh, size, shadow, max_scale)
+    }
+
+    #[test]
+    fn pinned_rest_pose_survives_retire_clear_and_tier2_eviction() {
+        let model = unit_tri_model(1, 32, true, 2, 1);
+        let mut scene = Scene::default();
+        let mut poses = Poses::default();
+        let rest = poses.ensure_pinned_rest(&mut scene, &model).unwrap();
+        assert!(scene.images[rest.body.0 as usize].width() > 0);
+        assert!(rest.shadow.is_some());
+
+        let key = AnimatedKey::new(&model, 0, 0, 4, 0, 0, voxel::ELEVATION_LEVEL);
+        let req = AnimatedPoseRequest {
+            key,
+            model: &model,
+            body: 0,
+            turret: 0,
+            duration_sec: 1.0,
+        };
+        poses.service_animated_frame(&mut scene, &[req], 1, 2, 1);
+        assert_eq!(poses.animated_density(key), Some(2));
+        poses.evict_for_tier(&mut scene, GpuDegradeTier::Tier2);
+        assert!(!poses.has_pending_redraw());
+        assert_eq!(poses.retained_animated_px(), 0);
+        // Pinned rest stays valid and is returned by lookup_animated at Tier2+.
+        let fallback = poses.lookup_animated(&mut scene, &model, key).unwrap();
+        assert_eq!(fallback.body, rest.body);
+        assert!(scene.images[rest.body.0 as usize].width() > 0);
+    }
+
+    #[test]
+    fn k04_dual_counter_area_exhaustion_defers_pending_without_poisoning_negative_cache() {
+        let model = unit_tri_model(2, 32, false, 2, 4);
+        let mut scene = Scene::default();
+        let mut poses = Poses::default();
+        // Force a tiny frame area budget so the second pose hits FrameBudgetExhausted
+        // on a partially-used frame, while single-pose area cap stays generous.
+        let k0 = AnimatedKey::new(&model, 0, 0, 4, 0, 0, voxel::ELEVATION_LEVEL);
+        let k1 = AnimatedKey::new(&model, 0, 1, 4, 0, 0, voxel::ELEVATION_LEVEL);
+        let reqs = [
+            AnimatedPoseRequest {
+                key: k0,
+                model: &model,
+                body: 0,
+                turret: 0,
+                duration_sec: 1.0,
+            },
+            AnimatedPoseRequest {
+                key: k1,
+                model: &model,
+                body: 0,
+                turret: 0,
+                duration_sec: 1.0,
+            },
+        ];
+        // Measure exact single-pose area by probing one pose.
+        let mut probe_area = MAX_ANIM_RASTER_AREA_PER_REDRAW;
+        assert!(matches!(
+            raster_animated_base_metered(&reqs[0], &mut probe_area, MAX_POSE_RASTER_AREA),
+            RasterOutcome::Ok(_)
+        ));
+        let one_pose_area = MAX_ANIM_RASTER_AREA_PER_REDRAW - probe_area;
+        assert!(one_pose_area > 10);
+        // Set frame area to 1.5× one pose: k0 finishes, k1 exhausts partially-used frame!
+        poses.max_raster_area_per_redraw = one_pose_area + one_pose_area / 2;
+        poses.service_animated_frame(&mut scene, &reqs, 10, 1, 1);
+        assert_eq!(poses.admitted_frame().slots[0], (k0, SlotState::Ready));
+        assert_eq!(poses.admitted_frame().slots[1], (k1, SlotState::Pending));
+        assert!(!poses.animated_failed_set.contains(&k1));
+        assert!(poses.has_pending_redraw());
+
+        // Next fresh redraw finishes k1 cleanly!
+        poses.service_animated_frame(&mut scene, &reqs, 10, 1, 2);
+        assert_eq!(poses.admitted_frame().slots[1], (k1, SlotState::Ready));
+        assert!(!poses.has_pending_redraw());
+
+        // Intrinsic failure (> single-pose area cap) marks Failed immediately.
+        let k2 = AnimatedKey::new(&model, 0, 2, 4, 0, 0, voxel::ELEVATION_LEVEL);
+        let req_fail = AnimatedPoseRequest { key: k2, ..reqs[0] };
+        poses.max_pose_raster_area = 1;
+        poses.max_raster_area_per_redraw = MAX_ANIM_RASTER_AREA_PER_REDRAW;
+        poses.service_animated_frame(&mut scene, &[req_fail], 11, 1, 3);
+        assert_eq!(poses.admitted_frame().slots[0], (k2, SlotState::Failed));
+        assert!(poses.animated_failed_set.contains(&k2));
+        assert!(!poses.has_pending_redraw());
+    }
+
+    #[test]
+    fn m05_l05_m08_mandatory_drained_first_hd_termination_and_4x_to_2x_release() {
+        // 5 poses at 2× requested, triangle cap allowing 2 shadowed poses/redraw (M05).
+        let model_hd = unit_tri_model(3, 24, true, 4, 12);
+        let model_1x = unit_tri_model(4, 24, false, 1, 4);
+        let mut scene = Scene::default();
+        // Each shadowed model_hd base+shadow costs 24 tris; HD costs 12 tris.
+        // Set per-redraw tri cap = 52 -> 2 mandatory bases (48 tris) per redraw!
+        let mut poses = Poses {
+            max_tri_rasters_per_redraw: 52,
+            ..Poses::default()
+        };
+
+        let reqs: Vec<AnimatedPoseRequest<'_>> = (0..5u8)
+            .map(|step| AnimatedPoseRequest {
+                key: AnimatedKey::new(&model_hd, 0, step, 6, 0, 0, voxel::ELEVATION_LEVEL),
+                model: &model_hd,
+                body: 0,
+                turret: 0,
+                duration_sec: 1.0,
+            })
+            .chain(std::iter::once(AnimatedPoseRequest {
+                key: AnimatedKey::new(&model_1x, 0, 0, 4, 0, 0, voxel::ELEVATION_LEVEL),
+                model: &model_1x,
+                body: 0,
+                turret: 0,
+                duration_sec: 1.0,
+            }))
+            .collect();
+
+        // Redraw 1: Phase A renders 2 mandatory bases; Phase B MUST NOT start while pending > 0!
+        poses.service_animated_frame(&mut scene, &reqs, 1, 4, 1);
+        assert!(poses.has_pending_redraw());
+        assert!(
+            reqs[..5]
+                .iter()
+                .all(|r| poses.animated_density(r.key) != Some(4))
+        );
+
+        // Pump until settled (strictly bounded).
+        let mut redraws = 1;
+        while poses.has_pending_redraw() && redraws < 16 {
+            redraws += 1;
+            poses.service_animated_frame(&mut scene, &reqs, 1, 4, redraws);
+        }
+        assert!(!poses.has_pending_redraw(), "must terminate cleanly");
+        assert!(
+            redraws <= 6,
+            "bounded mandatory + <=2 Phase B passes: {redraws}"
+        );
+        // 1x-capped model stays at 1x (M08); all 5 HD models reach 4x and settle.
+        assert_eq!(poses.animated_density(reqs[5].key), Some(1));
+        for r in &reqs[..5] {
+            assert_eq!(poses.animated_density(r.key), Some(4));
+            assert!(poses.animated_hd_settled(r.key));
+        }
+
+        // M08: 4x -> 2x transition releases over-target 4x planes atomically, clears
+        // hd_settled_gen, and schedules/rasterizes 2x replacements cleanly!
+        poses.max_tri_rasters_per_redraw = MAX_ANIM_TRI_RASTERS_PER_REDRAW;
+        poses.service_animated_frame(&mut scene, &reqs, 1, 2, redraws + 1);
+        for r in &reqs[..5] {
+            assert_eq!(poses.animated_density(r.key), Some(2));
+            assert!(poses.animated_hd_settled(r.key));
+        }
+        assert!(!poses.has_pending_redraw());
+
+        // Tier 1 drops to 1x immediately and keeps 1x bases intact.
+        poses.evict_for_tier(&mut scene, GpuDegradeTier::Tier1);
+        for r in &reqs[..5] {
+            assert_eq!(poses.animated_density(r.key), Some(1));
+        }
+    }
+
+    #[test]
+    fn l04_l06_incremental_phase_b_guard_and_zoom_out_hd_reclamation() {
+        let model = unit_tri_model(5, 32, false, 2, 1);
+        let mut scene = Scene::default();
+        let mut poses = Poses::default();
+        // Pre-fill 4 keys at 2x, then measure exact retained px.
+        let reqs4: Vec<AnimatedPoseRequest<'_>> = (0..4u8)
+            .map(|step| AnimatedPoseRequest {
+                key: AnimatedKey::new(&model, 0, step, 8, 0, 0, voxel::ELEVATION_LEVEL),
+                model: &model,
+                body: 0,
+                turret: 0,
+                duration_sec: 1.0,
+            })
+            .collect();
+        poses.service_animated_frame(&mut scene, &reqs4, 1, 2, 1);
+        while poses.has_pending_redraw() {
+            poses.service_animated_frame(&mut scene, &reqs4, 1, 2, 1);
+        }
+        for r in &reqs4 {
+            assert_eq!(poses.animated_density(r.key), Some(2));
+        }
+        let one_entry = poses.animated_cache[&reqs4[0].key];
+        let base_px = one_entry.base_px;
+        let hd_px = one_entry.hd_plane.unwrap().px;
+        assert_eq!(poses.retained_animated_px(), 4 * (base_px + hd_px));
+
+        // L04: Admit k5 at 1x while reqs4[0..4] remain at 2x (using 1 work unit so
+        // Phase A finishes k5 and Phase B is deferred to the next redraw).
+        let k5 = AnimatedKey::new(&model, 0, 4, 8, 0, 0, voxel::ELEVATION_LEVEL);
+        let mut reqs5 = reqs4.clone();
+        reqs5.push(AnimatedPoseRequest {
+            key: k5,
+            ..reqs4[0]
+        });
+        let est_base = model.est_base_px();
+        poses.max_animated_pixels = (4 * (base_px + hd_px) + est_base).max(5 * (base_px + hd_px));
+        poses.max_work_units_per_redraw = 1;
+        poses.service_animated_frame(&mut scene, &reqs5, 2, 2, 2);
+        assert_eq!(poses.animated_density(k5), Some(1));
+        for r in &reqs4 {
+            assert_eq!(poses.animated_density(r.key), Some(2));
+        }
+        assert_eq!(
+            poses.retained_animated_px(),
+            4 * (base_px + hd_px) + base_px
+        );
+        // Now tighten cap to exact 5*(base+hd) so ONLY hd_px headroom remains (zero extra base_px)!
+        poses.max_animated_pixels = 4 * (base_px + hd_px) + base_px + hd_px;
+        poses.max_work_units_per_redraw = MAX_ANIM_WORK_UNITS_PER_REDRAW;
+        poses.service_animated_frame(&mut scene, &reqs5, 2, 2, 3);
+        assert_eq!(
+            poses.animated_density(k5),
+            Some(2),
+            "L04 incremental upgrade must not double-count base_px"
+        );
+        assert_eq!(poses.retained_animated_px(), poses.max_animated_pixels);
+        assert!(
+            poses.retained_animated_px() + poses.outstanding_reserved_px()
+                <= poses.max_animated_pixels
+        );
+
+        // L06: Zoom out (desired = 1) and reveal 2 new keys while first 5 stay visible:
+        // optional 2x planes are reclaimed atomically so all 7 1x bases fit!
+        poses.max_animated_pixels = 5 * base_px + 2 * est_base;
+        let mut reqs7 = reqs5.clone();
+        for step in 5..7u8 {
+            reqs7.push(AnimatedPoseRequest {
+                key: AnimatedKey::new(&model, 0, step, 8, 0, 0, voxel::ELEVATION_LEVEL),
+                ..reqs4[0]
+            });
+        }
+        poses.service_animated_frame(&mut scene, &reqs7, 3, 1, 4);
+        assert_eq!(poses.animated_cache.len(), 7);
+        for r in &reqs7 {
+            assert_eq!(poses.animated_density(r.key), Some(1));
+        }
+        assert!(
+            poses.retained_animated_px() + poses.outstanding_reserved_px()
+                <= poses.max_animated_pixels
+        );
     }
 }

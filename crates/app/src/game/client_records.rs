@@ -39,31 +39,52 @@ enum OpenAs {
     Host,
 }
 
+/// Whether a decoded `MatchFile` carries an explicit human map label or only
+/// the content-hash fingerprint sentinel (`map.label == map.hash`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::game) enum LabelProvenance {
+    Explicit(String),
+    FingerprintOnly,
+}
+
 #[derive(Clone)]
 struct Review {
     file: Arc<MatchFile>,
     legacy_map: Option<glasnost_vfs::FileRef>,
+    label_provenance: LabelProvenance,
+    /// Human-readable display title resolved strictly in UI view state for
+    /// `FingerprintOnly` files; NEVER written back into `file.core.map` or exports.
+    display_map_label: Option<String>,
     deps: Dependencies,
 }
 
 impl Review {
-    /// An older headless replay may carry just the map fingerprint.
-    /// A locally selected map ZIP can supply a readable title.
+    /// Display-only map choice for UI panels. For `FingerprintOnly` inputs,
+    /// resolves a readable title from a locally selected extra mod or the
+    /// mounted install without mutating `file.core.map` or serialized exports.
     fn map(&self) -> MapChoice {
         let map = &self.file.core.map;
-        if map.label == map.hash
-            && let Some(local) = self
+        if self.label_provenance == LabelProvenance::FingerprintOnly {
+            if let Some(local) = self
                 .deps
                 .extra
                 .iter()
                 .flat_map(|m| m.package.maps.iter())
                 .find(|m| m.hash == map.hash)
-        {
-            return MapChoice {
-                hash: map.hash.clone(),
-                label: map_label(local.entry.label.clone()),
-                starts: local.entry.starts,
-            };
+            {
+                return MapChoice {
+                    hash: map.hash.clone(),
+                    label: map_label(local.entry.label.clone()),
+                    starts: local.entry.starts,
+                };
+            }
+            if let Some(display) = &self.display_map_label {
+                return MapChoice {
+                    hash: map.hash.clone(),
+                    label: display.clone(),
+                    starts: map.starts,
+                };
+            }
         }
         map.clone()
     }
@@ -272,12 +293,10 @@ impl Client {
         let (package, mut layout) = self.room_files(hash);
         let resumed = self.resumed_game();
         if begin.is_none()
-            && let (Some(i), Some(setup)) = (&self.install, &self.shell.setup)
-            && setup.map == i.maps.len() + package.as_ref().map_or(0, |p| p.maps.len())
+            && s.selected_map_origin == Some(crate::game::session::MapOrigin::Generated)
         {
-            // Only the final, generated row carries a portable map. An
-            // identical hash on an installed or mod map is not consent
-            // to include that row's bytes.
+            // Only a generated origin carries a portable map. An identical hash
+            // on an installed or mod map is not consent to include its bytes.
             layout = self
                 .generation
                 .selected
@@ -303,7 +322,11 @@ impl Client {
             });
         let mut map = begin.map(|b| b.map.clone()).unwrap_or_else(|| MapChoice {
             hash: hash.clone(),
-            label: entry.map_or_else(|| "Skirmish".into(), |e| e.label.clone()),
+            label: s
+                .selected_map_label
+                .clone()
+                .or_else(|| entry.map(|e| e.label.clone()))
+                .unwrap_or_else(|| "Skirmish".into()),
             starts: entry.map_or(0, |e| e.starts),
         });
         map.label = map_label(map.label);
@@ -495,16 +518,23 @@ impl Client {
         self.busy = false;
         match done.result {
             Err(why) => self.files.fail(why),
-            Ok(Finished::Read(mut file, legacy_map)) => {
-                if file.core.origin == Origin::Unverified
-                    && file.core.map.label == file.core.map.hash
-                    && let Some(i) = &self.install
-                    && let Some(row) = i.map_hashes.iter().position(|h| *h == file.core.map.hash)
-                {
-                    let map = &mut Arc::make_mut(&mut file).core.map;
-                    map.label = map_label(i.maps[row].1.label.clone());
-                    map.starts = i.maps[row].1.starts;
-                }
+            Ok(Finished::Read(file, legacy_map)) => {
+                let (label_provenance, display_map_label) =
+                    if legacy_map.is_some() || file.core.map.label != file.core.map.hash {
+                        (
+                            LabelProvenance::Explicit(map_label(file.core.map.label.clone())),
+                            None,
+                        )
+                    } else {
+                        // FingerprintOnly: preserve `file.core.map.label == file.core.map.hash`
+                        // verbatim in `file.core.map`, `inputs.map`, `viewer.file`, and exports;
+                        // resolve any human-readable title strictly in UI view state.
+                        let display = self.install.as_ref().and_then(|i| {
+                            let row = i.map_hashes.iter().position(|h| *h == file.core.map.hash)?;
+                            Some(map_label(i.maps[row].1.label.clone()))
+                        });
+                        (LabelProvenance::FingerprintOnly, display)
+                    };
                 let active = self
                     .files
                     .active
@@ -515,6 +545,8 @@ impl Client {
                     file,
                     deps,
                     legacy_map,
+                    label_provenance,
+                    display_map_label,
                 });
                 self.files.set(Some(Page::Review));
             }
@@ -775,12 +807,22 @@ impl Client {
                     && r.deps.extra.is_empty()
                     && let Some(mounted) = self.package.as_ref()
                 {
-                    r.deps
-                        .extra
-                        .extend(mounted.packages.iter().cloned().map(Into::into));
-                    self.files.reset_controls();
-                    self.files
-                        .note("Review the enabled mods before continuing.");
+                    let shared: Vec<_> = mounted
+                        .packages
+                        .iter()
+                        .filter(|p| p.is_shared_eligible())
+                        .cloned()
+                        .collect();
+                    if shared.is_empty() {
+                        self.files.note(
+                            "Enabled mods are client-only visuals and already apply locally.",
+                        );
+                    } else {
+                        r.deps.extra.extend(shared.into_iter().map(Into::into));
+                        self.files.reset_controls();
+                        self.files
+                            .note("Review the enabled mods before continuing.");
+                    }
                 }
             }
             Hit::Changes => self.files.set(Some(Page::Changes)),

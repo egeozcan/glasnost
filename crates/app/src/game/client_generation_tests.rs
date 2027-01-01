@@ -578,3 +578,142 @@ fn touch_generator_from_picker_through_soft_keyboard_to_setup() {
         assert_eq!(c.map_list.entries()[1].label, "Switchyard #404");
     }
 }
+
+#[test]
+fn generator_biome_override_preserves_map_bytes_and_updates_preview() {
+    use crate::game::mod_package::tests::zip;
+
+    let biomes_zip = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Biome Pack","client_only":true,"tilesets":"tilesets.json"}"#,
+        ),
+        (
+            "tilesets.json",
+            br#"{"schema":1,"biomes":[
+                {"id":"alpha","name":"Alpha","ambiance":{"ground_tint":[1.8,0.4,0.4]}},
+                {"id":"beta","name":"Beta","ambiance":{"ground_tint":[0.4,0.4,1.8]}}
+            ]}"#,
+        ),
+    ]);
+    let mut c = Client::new();
+    c.resize((960, 600));
+    c.lua_map = Some(Ok(
+        "map.require_version(1)\nmap.biome('alpha')\nmap.start(20,0)\nmap.start(-20,0)\nmap.start(0,20)\nmap.start(0,-20)"
+            .into(),
+    ));
+    c.startup_mod = Some(ModLibrary::single(Arc::new(
+        ModPackage::parse(&biomes_zip).unwrap(),
+    )));
+    c.mount(files());
+    finish(&mut c);
+    assert!(c.active_mod().is_some(), "{}", c.status);
+
+    c.menu_press(MenuHit::Skirmish);
+    c.setup_press(SetupHit::OpenMaps);
+    press(&mut c, GenHit::Open);
+    let draft_a = c.generation.draft.as_ref().expect("draft from lua");
+    let map_hash = content_hash(&draft_a.map.bytes);
+    assert_eq!(
+        draft_a.auto_biome.as_ref().map(|b| b.as_str()),
+        Some("alpha")
+    );
+    assert_eq!(
+        draft_a.map.biome.as_ref().map(|b| b.as_str()),
+        Some("alpha")
+    );
+
+    // Decode & capture PREVIEW_IMAGE RGBA for Lua Auto ("alpha").
+    c.decode_preview();
+    let (_, imgs_a) = c.frame();
+    let preview_a = imgs_a
+        .changed
+        .iter()
+        .find(|(id, ..)| *id == maps::PREVIEW_IMAGE)
+        .expect("uploaded alpha preview")
+        .3
+        .clone();
+
+    // Step to Alpha (index 1), then Beta (index 2): .map bytes MUST stay identical!
+    press(&mut c, GenHit::Biome(2));
+    let draft_b = c.generation.draft.as_ref().expect("draft preserved");
+    assert_eq!(content_hash(&draft_b.map.bytes), map_hash);
+    assert_eq!(
+        draft_b.auto_biome.as_ref().map(|b| b.as_str()),
+        Some("alpha")
+    );
+    assert_eq!(draft_b.map.biome.as_ref().map(|b| b.as_str()), Some("beta"));
+    c.decode_preview();
+    let (_, imgs_b) = c.frame();
+    let preview_b = imgs_b
+        .changed
+        .iter()
+        .find(|(id, ..)| *id == maps::PREVIEW_IMAGE)
+        .expect("uploaded beta preview")
+        .3
+        .clone();
+    assert_ne!(
+        preview_a, preview_b,
+        "beta biome must change preview pixels"
+    );
+
+    // Step back to Auto (index 0): restores Lua auto_biome ("alpha") on identical .map bytes!
+    press(&mut c, GenHit::Biome(-2));
+    let draft_auto = c.generation.draft.as_ref().expect("draft still preserved");
+    assert_eq!(content_hash(&draft_auto.map.bytes), map_hash);
+    assert_eq!(
+        draft_auto.map.biome.as_ref().map(|b| b.as_str()),
+        Some("alpha")
+    );
+    c.decode_preview();
+    let (_, imgs_auto) = c.frame();
+    let preview_auto = imgs_auto
+        .changed
+        .iter()
+        .find(|(id, ..)| *id == maps::PREVIEW_IMAGE)
+        .expect("restored alpha preview")
+        .3
+        .clone();
+    assert_eq!(preview_auto, preview_a);
+
+    // Select Beta again and accept: accepted map keeps Beta biome & identical .map hash.
+    press(&mut c, GenHit::Biome(2));
+    press(&mut c, GenHit::Use);
+    let selected = c.generation.selected.as_ref().expect("accepted map");
+    assert_eq!(content_hash(&selected.map.bytes), map_hash);
+    assert_eq!(
+        selected.map.biome.as_ref().map(|b| b.as_str()),
+        Some("beta")
+    );
+
+    // Packaged mod generator calling map.biome(...) MUST fail cleanly!
+    let pkg_gen_zip = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Pkg Gen","generators":[{"name":"Bad","file":"gen.lua"}]}"#,
+        ),
+        (
+            "gen.lua",
+            b"map.require_version(1)\nmap.biome('alpha')\nmap.start(20,0)\nmap.start(-20,0)\nmap.start(0,20)\nmap.start(0,-20)",
+        ),
+    ]);
+    let mut c2 = Client::new();
+    c2.resize((960, 600));
+    c2.startup_mod = Some(ModLibrary::single(Arc::new(
+        ModPackage::parse(&pkg_gen_zip).unwrap(),
+    )));
+    c2.mount(files());
+    finish(&mut c2);
+    c2.menu_press(MenuHit::Skirmish);
+    c2.setup_press(SetupHit::OpenMaps);
+    press(&mut c2, GenHit::Open);
+    assert!(c2.generation.draft.is_none());
+    assert!(
+        c2.generation
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("map.biome")),
+        "packaged generator calling map.biome() must fail with map.biome diagnostic, got {:?}",
+        c2.generation.error
+    );
+}

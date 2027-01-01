@@ -946,3 +946,71 @@ fn map_log_is_bounded_sanitized_and_never_changes_map_bytes_or_op_budget() {
             .all(|l| l.bytes().all(|b| (0x20..=0x7E).contains(&b)))
     );
 }
+
+#[test]
+fn biome_slug_validation_and_map_biome_provenance() {
+    assert_eq!(BiomeSlug::parse("volcanic").unwrap().as_str(), "volcanic");
+    assert_eq!(
+        BiomeSlug::parse("0_ash-ridge.v2").unwrap().as_str(),
+        "0_ash-ridge.v2"
+    );
+    assert!(BiomeSlug::parse(&"a".repeat(48)).is_ok());
+    for bad in [
+        "",
+        "Volcanic",
+        "-leading",
+        ".dot",
+        "_under",
+        "has space",
+        "bad/slash",
+        &"a".repeat(49),
+    ] {
+        assert!(BiomeSlug::parse(bad).is_err(), "expected invalid: {bad}");
+    }
+
+    let r = recipe();
+    let p = palette(r.theater);
+    let plain = r#"
+        map.require_version(1)
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    let with_biome = r#"
+        map.require_version(1)
+        map.biome("first-biome")
+        map.start(-20, 0)
+        map.biome("second_biome.2")
+        map.start(20, 0)
+    "#;
+    let base = generate_with_metadata(r, plain, &p, true).unwrap();
+    assert_eq!(base.biome, None);
+
+    // Standalone script: last map.biome call wins and output .map bytes are bit-for-bit identical.
+    let styled = generate_with_metadata(r, with_biome, &p, true).unwrap();
+    assert_eq!(styled.bytes, base.bytes);
+    assert_eq!(
+        styled.biome.as_ref().map(BiomeSlug::as_str),
+        Some("second_biome.2")
+    );
+
+    // Packaged mod generator: map.biome() is rejected with guidance toward generator_bindings.
+    let err = generate_with_metadata(r, with_biome, &p, false).unwrap_err();
+    assert!(err.contains("generator_bindings"), "{err}");
+
+    // Invalid slug and non-string argument fail cleanly.
+    let bad_slug = r#"
+        map.require_version(1)
+        map.biome("Bad Slug!")
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    assert!(generate_with_metadata(r, bad_slug, &p, true).is_err());
+
+    let bad_arg = r#"
+        map.require_version(1)
+        map.biome(42)
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    assert!(generate_with_metadata(r, bad_arg, &p, true).is_err());
+}

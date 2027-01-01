@@ -118,7 +118,6 @@ fn local_mods_require_gameplay_and_report_failures_in_argument_order() {
         &["--check-rules"],
         &["--export-rules", "a.jsonc"],
         &["--map", "test"],
-        &["--lua-map", "a.lua"],
         &["--lua-ai", "b.lua"],
         &["--bench", "default"],
         &["--viewer"],
@@ -129,6 +128,61 @@ fn local_mods_require_gameplay_and_report_failures_in_argument_order() {
             "--mod",
         );
     }
+    // Gameplay mod combined with --lua-map is rejected with the cosmetic-only diagnostic.
+    rejected(
+        &[
+            "--game",
+            "--game-dir",
+            ".",
+            "--mod",
+            demo,
+            "--lua-map",
+            "a.lua",
+        ],
+        "--lua-map only allows client-only cosmetic --mod/--mod-dir packages",
+    );
+    // Client-only cosmetic --mod-dir combined with --lua-map passes CLI validation.
+    let cosmetic_dir =
+        std::env::temp_dir().join(format!("glasnost-cosmetic-lua-map-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cosmetic_dir);
+    std::fs::create_dir_all(&cosmetic_dir).unwrap();
+    std::fs::write(
+        cosmetic_dir.join("mod.json"),
+        r#"{"schema":1,"name":"Cosmetic Tiles","client_only":true,"tilesets":"tilesets.json"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cosmetic_dir.join("tilesets.json"),
+        r#"{"schema":1,"biomes":[{"id":"ash","name":"Ash"}]}"#,
+    )
+    .unwrap();
+    let cosmetic_out = Command::new(env!("CARGO_BIN_EXE_glasnost"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .args([
+            "--game",
+            "--game-dir",
+            ".",
+            "--frames",
+            "1",
+            "--lua-map",
+            "a.lua",
+            "--mod-dir",
+        ])
+        .arg(&cosmetic_dir)
+        .output()
+        .unwrap();
+    let cosmetic_err = String::from_utf8_lossy(&cosmetic_out.stderr);
+    let _ = std::fs::remove_dir_all(&cosmetic_dir);
+    assert_ne!(
+        cosmetic_out.status.code(),
+        Some(2),
+        "client-only cosmetic mod should pass --lua-map CLI validation: {cosmetic_err}"
+    );
+    assert!(
+        !cosmetic_err.contains("only allows client-only cosmetic"),
+        "{cosmetic_err}"
+    );
     rejected(&["--game", "--game-dir", ".", "--mod", "."], "regular ZIP");
     rejected(&["--game", "--game-dir", ".", "--mod", file!()], "ZIP");
 }

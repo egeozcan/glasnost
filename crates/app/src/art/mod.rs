@@ -24,17 +24,145 @@ use serde::Deserialize;
 
 use crate::mapview::build::{Assets, find_type, rule_bool};
 pub(crate) use composite::{Composite, Composites};
-pub(crate) use raster::Poses;
+pub(crate) use mesh::rig::{MAX_ANIMATED_TRIANGLES, sample_time};
+pub(crate) use raster::{AnimatedKey, AnimatedPoseRequest, Poses};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use resources::resource_name;
 pub use resources::{ArtLayers, Bundle};
-pub(crate) use resources::{MANIFEST, valid_name};
+pub(crate) use resources::{MANIFEST, decode_mod_image, valid_name};
 use resources::{Resources, Result};
-pub(crate) use sheet::{EffectGrid, Frames, Sheet};
+pub(crate) use sheet::{DowngradeReport, EffectGrid, Frames, Sheet};
 
 pub(crate) const DIRECTORY: &str = "glasnost-art";
 const MAX_ENTRIES: usize = 256;
 const MAX_WARNINGS: usize = 24;
+const ANIMATED_ZIP_ERROR: &str = "Animated models ('animations' in glasnost-art/pack.json) require a client-only cosmetic package (set \"client_only\": true in mod.json with no gameplay fields, or place animated overrides in visuals/ and use 'mod_tool pack --split-cosmetics').";
+
+/// Monotonic GPU memory degradation tier shared across render/app presentation caches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GpuDegradeTier {
+    #[default]
+    Normal = 0,
+    Tier1 = 1,
+    Tier2 = 2,
+    Tier3 = 3,
+}
+
+impl GpuDegradeTier {
+    /// Maximum allowed custom/composite texel density at this degradation tier.
+    pub fn max_scale(self) -> u8 {
+        match self {
+            Self::Normal => 4,
+            Self::Tier1 | Self::Tier2 | Self::Tier3 => 1,
+        }
+    }
+}
+
+/// Declarative animation states supported on custom glTF models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum AnimState {
+    Idle,
+    Move,
+    Attack,
+    TurretRotate,
+    RadarSpin,
+    Deploy,
+    Death,
+}
+
+impl AnimState {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Idle,
+        Self::Move,
+        Self::Attack,
+        Self::TurretRotate,
+        Self::RadarSpin,
+        Self::Deploy,
+        Self::Death,
+    ];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Move => "move",
+            Self::Attack => "attack",
+            Self::TurretRotate => "turret_rotate",
+            Self::RadarSpin => "radar_spin",
+            Self::Deploy => "deploy",
+            Self::Death => "death",
+        }
+    }
+
+    pub(crate) fn allows_loop(self) -> bool {
+        matches!(
+            self,
+            Self::Idle | Self::Move | Self::TurretRotate | Self::RadarSpin
+        )
+    }
+}
+
+/// Validated animation clip binding resolved against a glTF rig's clip list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ResolvedClip {
+    pub(crate) clip_idx: u8,
+    pub(crate) duration_sec: f32,
+    pub(crate) duration_ms: f32,
+    pub(crate) looping: bool,
+    pub(crate) speed: f32,
+    pub(crate) scale_with_speed: bool,
+    pub(crate) reference_speed: f32,
+    pub(crate) steps: u8,
+}
+
+/// Binding state for a declared animation state on a `Model`.
+/// `None` on `ModelAnimations` means the state was omitted; `Some(Missing)` means
+/// it was explicitly declared but failed to resolve (falling back to pinned `1×` rest).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ClipBinding {
+    Resolved(ResolvedClip),
+    Missing,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ModelAnimations {
+    pub(crate) idle: Option<ClipBinding>,
+    pub(crate) r#move: Option<ClipBinding>,
+    pub(crate) attack: Option<ClipBinding>,
+    pub(crate) turret_rotate: Option<ClipBinding>,
+    pub(crate) radar_spin: Option<ClipBinding>,
+    pub(crate) deploy: Option<ClipBinding>,
+    pub(crate) death: Option<ClipBinding>,
+}
+
+impl ModelAnimations {
+    pub(crate) fn get(&self, state: AnimState) -> Option<ClipBinding> {
+        match state {
+            AnimState::Idle => self.idle,
+            AnimState::Move => self.r#move,
+            AnimState::Attack => self.attack,
+            AnimState::TurretRotate => self.turret_rotate,
+            AnimState::RadarSpin => self.radar_spin,
+            AnimState::Deploy => self.deploy,
+            AnimState::Death => self.death,
+        }
+    }
+
+    fn set(&mut self, state: AnimState, binding: ClipBinding) {
+        match state {
+            AnimState::Idle => self.idle = Some(binding),
+            AnimState::Move => self.r#move = Some(binding),
+            AnimState::Attack => self.attack = Some(binding),
+            AnimState::TurretRotate => self.turret_rotate = Some(binding),
+            AnimState::RadarSpin => self.radar_spin = Some(binding),
+            AnimState::Deploy => self.deploy = Some(binding),
+            AnimState::Death => self.death = Some(binding),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        AnimState::ALL.iter().all(|&s| self.get(s).is_none())
+    }
+}
 
 /// Whether a map warning or live note originated from `glasnost-art` (with or
 /// without a multi-layer mod-name prefix).
@@ -75,17 +203,60 @@ pub(crate) struct Model {
     barrel: Option<Arc<mesh::Mesh>>,
     turret_offset: [f32; 3],
     barrel_offset: [f32; 3],
+    /// Optional validated skeletal/transform rig for animated models.
+    rig: Option<Arc<mesh::rig::RawRig>>,
+    /// Common normalization `(centre, inv_span)` shared by `rig`, `mesh`, `turret`, and `barrel`.
+    rig_centre: [f32; 3],
+    rig_inv_span: f32,
+    /// Resolved declarative animation bindings (`Resolved` or `Missing`).
+    pub(crate) animations: ModelAnimations,
     pub(crate) size: u32,
     yaw: f32,
     pub(crate) shadow: bool,
     pub(crate) ground_anchor: bool,
     /// Maximum HD rasterization density (`1` for v1 / default, `2..=4` for v2 opt-in).
     pub(crate) max_scale: u8,
+    /// Proven enclosing 1× raster origin (`>= size + 1`), sizing scratch without clipping.
+    pub(crate) raster_origin: i32,
+    /// Proven enclosing 1× upper bound on body `CanonicalRect` width.
+    pub(crate) max_body_w_1x: usize,
+    /// Proven enclosing 1× upper bound on body `CanonicalRect` height.
+    pub(crate) max_body_h_1x: usize,
+    /// Proven enclosing 1× upper bound on shadow cropped width (`0` when `!shadow`).
+    pub(crate) max_shadow_w_1x: usize,
+    /// Proven enclosing 1× upper bound on shadow cropped height (`0` when `!shadow`).
+    pub(crate) max_shadow_h_1x: usize,
 }
 
 impl Model {
     pub(crate) fn is_articulated(&self) -> bool {
         self.turret.is_some() || self.barrel.is_some()
+    }
+
+    pub(crate) fn is_animated(&self) -> bool {
+        self.rig.is_some() || !self.animations.is_empty()
+    }
+
+    pub(crate) fn assembled_triangles(&self) -> usize {
+        let body = self
+            .rig
+            .as_ref()
+            .map_or(self.mesh.triangles.len(), |r| r.total_triangles);
+        let turret = self.turret.as_ref().map_or(0, |m| m.triangles.len());
+        let barrel = self.barrel.as_ref().map_or(0, |m| m.triangles.len());
+        body.saturating_add(turret).saturating_add(barrel)
+    }
+
+    /// Proven enclosing 1× base + shadow pixel reservation (Section 1.2).
+    pub(crate) fn est_base_px(&self) -> usize {
+        self.max_body_w_1x
+            .saturating_mul(self.max_body_h_1x)
+            .saturating_add(self.max_shadow_w_1x.saturating_mul(self.max_shadow_h_1x))
+    }
+
+    /// Proven enclosing pixel cull radius covering animated & articulated excursions.
+    pub(crate) fn cull_radius(&self) -> i32 {
+        self.raster_origin
     }
 }
 
@@ -106,26 +277,175 @@ fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum ClipRef {
+    Name(String),
+    Index(usize),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnimSpecObj {
+    clip: ClipRef,
+    #[serde(default, rename = "loop", deserialize_with = "present")]
+    looping: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    speed: Option<f32>,
+    #[serde(default, deserialize_with = "present")]
+    scale_with_speed: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    reference_speed: Option<f32>,
+    #[serde(default, deserialize_with = "present")]
+    steps: Option<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AnimSpec {
+    Short(ClipRef),
+    Full(AnimSpecObj),
+}
+
+struct ValidatedAnimSpec {
+    clip: ClipRef,
+    looping: bool,
+    speed: f32,
+    scale_with_speed: bool,
+    reference_speed: f32,
+    steps: u8,
+}
+
+impl AnimSpec {
+    fn validate(&self, state: AnimState) -> Result<ValidatedAnimSpec> {
+        let (clip, looping, speed, scale_with_speed, reference_speed, steps) = match self {
+            Self::Short(c) => (
+                match c {
+                    ClipRef::Name(s) => ClipRef::Name(s.clone()),
+                    ClipRef::Index(i) => ClipRef::Index(*i),
+                },
+                state.allows_loop(),
+                1.0,
+                state == AnimState::Move,
+                6.0,
+                12,
+            ),
+            Self::Full(o) => {
+                let looping = o.looping.unwrap_or_else(|| state.allows_loop());
+                if looping && !state.allows_loop() {
+                    return Err("loop cannot be true for attack, deploy or death animations");
+                }
+                let speed = o.speed.unwrap_or(1.0);
+                if !speed.is_finite() || !(0.05..=20.0).contains(&speed) {
+                    return Err("animation speed out of range");
+                }
+                let scale_with_speed = o.scale_with_speed.unwrap_or(state == AnimState::Move);
+                let reference_speed = o.reference_speed.unwrap_or(6.0);
+                if !reference_speed.is_finite() || !(0.1..=100.0).contains(&reference_speed) {
+                    return Err("animation reference_speed out of range");
+                }
+                let steps = o.steps.unwrap_or(12);
+                if !(2..=24).contains(&steps) {
+                    return Err("animation steps must be between 2 and 24");
+                }
+                (
+                    match &o.clip {
+                        ClipRef::Name(s) => ClipRef::Name(s.clone()),
+                        ClipRef::Index(i) => ClipRef::Index(*i),
+                    },
+                    looping,
+                    speed,
+                    scale_with_speed,
+                    reference_speed,
+                    steps,
+                )
+            }
+        };
+        if let ClipRef::Name(ref s) = clip
+            && (s.trim().is_empty() || s.chars().any(char::is_control))
+        {
+            return Err("invalid animation clip name");
+        }
+        Ok(ValidatedAnimSpec {
+            clip,
+            looping,
+            speed,
+            scale_with_speed,
+            reference_speed,
+            steps,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAnimations {
+    #[serde(default, deserialize_with = "present")]
+    idle: Option<AnimSpec>,
+    #[serde(default, rename = "move", deserialize_with = "present")]
+    r#move: Option<AnimSpec>,
+    #[serde(default, deserialize_with = "present")]
+    attack: Option<AnimSpec>,
+    #[serde(default, deserialize_with = "present")]
+    turret_rotate: Option<AnimSpec>,
+    #[serde(default, deserialize_with = "present")]
+    radar_spin: Option<AnimSpec>,
+    #[serde(default, deserialize_with = "present")]
+    deploy: Option<AnimSpec>,
+    #[serde(default, deserialize_with = "present")]
+    death: Option<AnimSpec>,
+}
+
+impl RawAnimations {
+    fn iter(&self) -> impl Iterator<Item = (AnimState, &AnimSpec)> {
+        [
+            (AnimState::Idle, self.idle.as_ref()),
+            (AnimState::Move, self.r#move.as_ref()),
+            (AnimState::Attack, self.attack.as_ref()),
+            (AnimState::TurretRotate, self.turret_rotate.as_ref()),
+            (AnimState::RadarSpin, self.radar_spin.as_ref()),
+            (AnimState::Deploy, self.deploy.as_ref()),
+            (AnimState::Death, self.death.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(state, spec)| spec.map(|s| (state, s)))
+    }
+
+    fn validate_all(&self) -> Result<Vec<(AnimState, ValidatedAnimSpec)>> {
+        let mut out = Vec::new();
+        for (state, spec) in self.iter() {
+            out.push((state, spec.validate(state)?));
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelEntry {
+    model: String,
+    kind: Option<String>,
+    file: String,
+    size: Option<u32>,
+    #[serde(default)]
+    yaw: f32,
+    #[serde(default, deserialize_with = "present")]
+    scale: Option<u8>,
+    #[serde(default, deserialize_with = "present")]
+    turret_file: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    barrel_file: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    turret_offset: Option<[f32; 3]>,
+    #[serde(default, deserialize_with = "present")]
+    barrel_offset: Option<[f32; 3]>,
+    #[serde(default, deserialize_with = "present")]
+    animations: Option<RawAnimations>,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Entry {
-    Model {
-        model: String,
-        kind: Option<String>,
-        file: String,
-        size: Option<u32>,
-        #[serde(default)]
-        yaw: f32,
-        #[serde(default, deserialize_with = "present")]
-        scale: Option<u8>,
-        #[serde(default, deserialize_with = "present")]
-        turret_file: Option<String>,
-        #[serde(default, deserialize_with = "present")]
-        barrel_file: Option<String>,
-        #[serde(default, deserialize_with = "present")]
-        turret_offset: Option<[f32; 3]>,
-        #[serde(default, deserialize_with = "present")]
-        barrel_offset: Option<[f32; 3]>,
-    },
+    Model(Box<ModelEntry>),
     Sprite(sheet::Grid),
     Icon {
         icon: String,
@@ -160,25 +480,30 @@ impl Entry {
     fn declared_files(&self, version: u32) -> Result<Vec<&str>> {
         let mut files = Vec::with_capacity(3);
         let target = match self {
-            Self::Model {
-                model,
-                file,
-                size,
-                yaw,
-                kind,
-                scale,
-                turret_file,
-                barrel_file,
-                turret_offset,
-                barrel_offset,
-            } => {
+            Self::Model(m) => {
+                let ModelEntry {
+                    model,
+                    file,
+                    size,
+                    yaw,
+                    kind,
+                    scale,
+                    turret_file,
+                    barrel_file,
+                    turret_offset,
+                    barrel_offset,
+                    animations,
+                } = m.as_ref();
                 mesh::model_extension(file)?;
                 model_size(*size, *yaw)?;
                 entry_scale(version, *scale)?;
                 validate_offset(*turret_offset)?;
                 validate_offset(*barrel_offset)?;
+                if let Some(anims) = animations {
+                    anims.validate_all()?;
+                }
                 if let Some(k) = kind {
-                    named_kind(MODEL_KINDS, k)?;
+                    named_kind(EXPLICIT_MODEL_KINDS, k)?;
                 }
                 files.push(file.as_str());
                 if let Some(tf) = turret_file {
@@ -227,7 +552,7 @@ impl Entry {
         let (kind, target, file) = match self {
             Self::Icon { icon, file, .. } => ("icon", icon, file),
             Self::Sprite(grid) => ("sprite", &grid.sprite, &grid.file),
-            Self::Model { model, file, .. } => ("model", model, file),
+            Self::Model(m) => ("model", &m.model, &m.file),
         };
         // Don't echo arbitrary paths or malformed input to the log.
         let target = if valid_name(target) { target } else { "?" };
@@ -247,9 +572,15 @@ impl Entry {
     }
 }
 
-const MODEL_KINDS: &[(&str, ArtKind)] = &[
+const IMPLICIT_MODEL_KINDS: &[(&str, ArtKind)] = &[
     ("vehicle", ArtKind::Vehicles),
     ("aircraft", ArtKind::Aircraft),
+];
+const EXPLICIT_MODEL_KINDS: &[(&str, ArtKind)] = &[
+    ("vehicle", ArtKind::Vehicles),
+    ("aircraft", ArtKind::Aircraft),
+    ("building", ArtKind::Buildings),
+    ("infantry", ArtKind::Infantry),
 ];
 const ICON_KINDS: &[(&str, Kind)] = &[
     ("building", Kind::Building),
@@ -337,6 +668,7 @@ pub(crate) fn fit_icon(image: &Arc<RgbaImage>, bounds: (i32, i32)) -> Arc<RgbaIm
 struct LayerLoader<'a, 'b> {
     files: Resources<'a>,
     layer: Option<Arc<str>>,
+    log_warnings: bool,
     version: u32,
     import: &'a Import,
     assets: &'a Assets,
@@ -344,17 +676,36 @@ struct LayerLoader<'a, 'b> {
     /// Per-layer derivative cache keyed by `(folded_filename, target_scale)` so
     /// 1× and HD variants of the same image never alias, and layers stay isolated.
     fitted: BTreeMap<(String, u8), Arc<RgbaImage>>,
+    /// Separate static mesh vs animated rig caches (Section 1.1) so skinned GLBs
+    /// load in `AnimatedRig` without poisoning `Static` and vice versa.
     raw_meshes: BTreeMap<String, Result<Arc<mesh::RawMesh>>>,
+    raw_rigs: BTreeMap<String, Result<Arc<mesh::rig::RawRig>>>,
     meshes: BTreeMap<String, Result<Arc<mesh::Mesh>>>,
     seen_models: BTreeSet<(ArtKind, usize)>,
     seen_sprites: BTreeSet<Vec<u8>>,
     seen_icons: BTreeSet<TypeRef>,
     model_pixels: &'b mut u64,
     sheet_pixels: &'b mut u64,
+    rig_bytes: &'b mut u64,
+    rig_expanded_tris: &'b mut usize,
+    rig_keyframes: &'b mut usize,
+    rig_sweep_tris: &'b mut u64,
     pack: &'b mut Pack,
+    warnings: &'b mut Vec<String>,
 }
 
 impl LayerLoader<'_, '_> {
+    fn warn(&mut self, message: String) {
+        let full = match &self.layer {
+            Some(name) => format!("{name}: {message}"),
+            None => message,
+        };
+        if self.log_warnings {
+            log::warn!("{full}");
+        }
+        self.warnings.push(full);
+    }
+
     fn sprite_frames(&self, key: &[u8]) -> Result<Option<usize>> {
         // spec: S-0007 claims 6, 11, 13 and 15, S-0402 claim 5a. A file
         // extension alone can't distinguish map colour frames from tiles,
@@ -390,6 +741,35 @@ impl LayerLoader<'_, '_> {
         result
     }
 
+    async fn load_raw_rig(&mut self, file: &str) -> Result<Arc<mesh::rig::RawRig>> {
+        let key = file.to_ascii_lowercase();
+        if let Some(result) = self.raw_rigs.get(&key) {
+            return result.clone();
+        }
+        let result = match mesh::load_rig(&mut self.files, file).await {
+            Ok(rig) => {
+                // Charge cross-layer rig budgets before admitting the rig.
+                let next_bytes = self.rig_bytes.checked_sub(rig.retained_bytes);
+                let next_tris = self.rig_expanded_tris.checked_sub(rig.total_triangles);
+                let next_keys = self.rig_keyframes.checked_sub(rig.expanded_key_values);
+                match (next_bytes, next_tris, next_keys) {
+                    (Some(b), Some(t), Some(k)) => {
+                        *self.rig_bytes = b;
+                        *self.rig_expanded_tris = t;
+                        *self.rig_keyframes = k;
+                        Ok(rig)
+                    }
+                    (None, _, _) => Err("rig retained byte budget exceeded"),
+                    (_, None, _) => Err("rig triangle budget exceeded"),
+                    (_, _, None) => Err("rig keyframe budget exceeded"),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        self.raw_rigs.insert(key, result.clone());
+        result
+    }
+
     async fn load_static_mesh(&mut self, file: &str) -> Result<Arc<mesh::Mesh>> {
         let key = file.to_ascii_lowercase();
         if let Some(result) = self.meshes.get(&key) {
@@ -406,25 +786,96 @@ impl LayerLoader<'_, '_> {
         result
     }
 
+    #[allow(clippy::type_complexity)]
+    async fn load_static_or_articulated(
+        &mut self,
+        file: &str,
+        turret_file: Option<&str>,
+        barrel_file: Option<&str>,
+        turret_offset: [f32; 3],
+        barrel_offset: [f32; 3],
+    ) -> Result<(
+        Arc<mesh::Mesh>,
+        Option<Arc<mesh::Mesh>>,
+        Option<Arc<mesh::Mesh>>,
+        [f32; 3],
+        [f32; 3],
+    )> {
+        if turret_file.is_none() && barrel_file.is_none() {
+            let mesh = self.load_static_mesh(file).await?;
+            return Ok((mesh, None, None, [0.0; 3], [0.0; 3]));
+        }
+        let body_raw = self.load_raw_mesh(file).await?;
+        let turret_raw = match turret_file {
+            Some(tf) => Some(self.load_raw_mesh(tf).await?),
+            None => None,
+        };
+        let barrel_raw = match barrel_file {
+            Some(bf) => Some(self.load_raw_mesh(bf).await?),
+            None => None,
+        };
+        let centre = body_raw.min + (body_raw.max - body_raw.min) * Vec3::new(0.5, 0.0, 0.5);
+        let t_off = Vec3::from(turret_offset);
+        let b_off = Vec3::from(barrel_offset);
+        let mut norm_span = body_raw.span;
+        if let Some(t) = &turret_raw {
+            norm_span = norm_span.max(t_off.length() + t.max_radius);
+        }
+        if let Some(b) = &barrel_raw {
+            norm_span = norm_span.max(t_off.length() + b_off.length() + b.max_radius);
+        }
+        if !norm_span.is_finite() || norm_span <= 0.0 {
+            return Err("empty geometry");
+        }
+        let inv_span = 1.0 / norm_span;
+        let body_mesh = body_raw.normalize_body(centre, inv_span)?;
+        let turret_mesh = turret_raw
+            .as_ref()
+            .map(|t| t.scale_part(inv_span))
+            .transpose()?;
+        let barrel_mesh = barrel_raw
+            .as_ref()
+            .map(|b| b.scale_part(inv_span))
+            .transpose()?;
+        Ok((
+            body_mesh,
+            turret_mesh,
+            barrel_mesh,
+            (t_off * inv_span).to_array(),
+            (b_off * inv_span).to_array(),
+        ))
+    }
+
     async fn install(&mut self, id: usize, entry_num: usize, entry: Entry) -> Result<()> {
         match entry {
-            Entry::Model {
-                model,
-                kind,
-                file,
-                size,
-                yaw,
-                scale,
-                turret_file,
-                barrel_file,
-                turret_offset,
-                barrel_offset,
-            } => {
+            Entry::Model(m) => {
+                let ModelEntry {
+                    model,
+                    kind,
+                    file,
+                    size,
+                    yaw,
+                    scale,
+                    turret_file,
+                    barrel_file,
+                    turret_offset,
+                    barrel_offset,
+                    animations,
+                } = *m;
                 let max_scale = entry_scale(self.version, scale)?;
                 let turret_offset = validate_offset(turret_offset)?;
                 let barrel_offset = validate_offset(barrel_offset)?;
+                let validated_anims = animations
+                    .as_ref()
+                    .map(RawAnimations::validate_all)
+                    .transpose()?;
+                let kinds = if kind.is_some() {
+                    EXPLICIT_MODEL_KINDS
+                } else {
+                    IMPLICIT_MODEL_KINDS
+                };
                 let (kind, idx) = resolve_type(
-                    MODEL_KINDS,
+                    kinds,
                     kind.as_deref(),
                     |k| find_type(self.import, k, model.as_bytes()).map(|i| (k, i)),
                     "unknown vehicle or aircraft type",
@@ -434,18 +885,22 @@ impl LayerLoader<'_, '_> {
                 }
                 let size = model_size(size, yaw)?;
                 // Reserve the worst-case 1× cropped rectangles of all 32 headings
-                // at load time. Turning a unit can never evict another model; HD
-                // and articulated poses use separate bounded transient caches.
+                // at load time. Turning a unit can never evict another model; HD,
+                // articulated and animated poses use separate bounded caches.
                 let cost = 32 * u64::from(size + 2).pow(2);
                 if cost > *self.model_pixels {
                     return Err("model pixel limit exceeded");
                 }
-                let (mesh, turret, barrel, norm_turret_offset, norm_barrel_offset) =
-                    if turret_file.is_none() && barrel_file.is_none() {
-                        let mesh = self.load_static_mesh(&file).await?;
-                        (mesh, None, None, [0.0; 3], [0.0; 3])
-                    } else {
-                        let body_raw = self.load_raw_mesh(&file).await?;
+                // spec: S-0105 claims 29, 40 and 44 (no-shadow and ground anchors).
+                let shadow = !rule_bool(self.import, kind, idx, b"NoShadow", false);
+                let ground_anchor = kind == ArtKind::Aircraft
+                    || rule_bool(self.import, kind, idx, b"HunterSeeker", false);
+                let has_anim_decl = validated_anims.is_some();
+                let ext = mesh::model_extension(&file)?;
+
+                let candidate = if let Some(anim_specs) = validated_anims {
+                    if matches!(ext.as_str(), "gltf" | "glb") {
+                        let rig = self.load_raw_rig(&file).await?;
                         let turret_raw = match turret_file.as_deref() {
                             Some(tf) => Some(self.load_raw_mesh(tf).await?),
                             None => None,
@@ -454,11 +909,18 @@ impl LayerLoader<'_, '_> {
                             Some(bf) => Some(self.load_raw_mesh(bf).await?),
                             None => None,
                         };
+                        let assembled_tris = rig
+                            .total_triangles
+                            .saturating_add(turret_raw.as_ref().map_or(0, |t| t.triangle_count()))
+                            .saturating_add(barrel_raw.as_ref().map_or(0, |b| b.triangle_count()));
+                        if assembled_tris > MAX_ANIMATED_TRIANGLES {
+                            return Err("animated model exceeds 16384 triangle limit");
+                        }
                         let centre =
-                            body_raw.min + (body_raw.max - body_raw.min) * Vec3::new(0.5, 0.0, 0.5);
+                            rig.rest_min + (rig.rest_max - rig.rest_min) * Vec3::new(0.5, 0.0, 0.5);
                         let t_off = Vec3::from(turret_offset);
                         let b_off = Vec3::from(barrel_offset);
-                        let mut norm_span = body_raw.span;
+                        let mut norm_span = rig.rest_span;
                         if let Some(t) = &turret_raw {
                             norm_span = norm_span.max(t_off.length() + t.max_radius);
                         }
@@ -470,7 +932,101 @@ impl LayerLoader<'_, '_> {
                             return Err("empty geometry");
                         }
                         let inv_span = 1.0 / norm_span;
-                        let body_mesh = body_raw.normalize_body(centre, inv_span)?;
+                        let norm_t_off = t_off * inv_span;
+                        let norm_b_off = b_off * inv_span;
+
+                        // Resolve declared animation clips against the rig.
+                        let mut model_anims = ModelAnimations::default();
+                        let mut sweep_pairs: BTreeSet<(u8, u8)> = BTreeSet::new();
+                        let mut missing_states: Vec<AnimState> = Vec::new();
+                        for (state, spec) in anim_specs {
+                            let found = match &spec.clip {
+                                ClipRef::Name(name) => rig.find_clip_by_name(name),
+                                ClipRef::Index(i) => rig.find_clip_by_index(*i),
+                            };
+                            if let Some((clip_idx, duration_sec)) = found {
+                                sweep_pairs.insert((clip_idx, spec.steps));
+                                model_anims.set(
+                                    state,
+                                    ClipBinding::Resolved(ResolvedClip {
+                                        clip_idx,
+                                        duration_sec,
+                                        duration_ms: duration_sec * 1000.0,
+                                        looping: spec.looping,
+                                        speed: spec.speed,
+                                        scale_with_speed: spec.scale_with_speed,
+                                        reference_speed: spec.reference_speed,
+                                        steps: spec.steps,
+                                    }),
+                                );
+                            } else {
+                                model_anims.set(state, ClipBinding::Missing);
+                                missing_states.push(state);
+                            }
+                        }
+
+                        // Charge discrete excursion sweep budget before evaluating steps.
+                        let total_steps: u64 = sweep_pairs.iter().map(|&(_, s)| u64::from(s)).sum();
+                        let sweep_cost = (rig.total_triangles as u64)
+                            .checked_mul(total_steps)
+                            .ok_or("animated rig sweep budget exceeded")?;
+                        if sweep_cost > *self.rig_sweep_tris {
+                            return Err("animated rig sweep budget exceeded");
+                        }
+                        *self.rig_sweep_tris -= sweep_cost;
+
+                        // Load-time discrete sweep across all quantized steps via `sample_time`.
+                        let mut swept_min = (rig.rest_min - centre) * inv_span;
+                        let mut swept_max = (rig.rest_max - centre) * inv_span;
+                        for &(clip_idx, steps) in &sweep_pairs {
+                            let duration = rig.clip_duration(usize::from(clip_idx)).unwrap_or(0.0);
+                            for step in 0..steps {
+                                let t = sample_time(step, steps, duration);
+                                let (bmin, bmax, r_raw) =
+                                    rig.evaluate_raw_bounds(usize::from(clip_idx), t, centre)?;
+                                if !r_raw.is_finite() || r_raw > rig.rest_span * 2.5 {
+                                    return Err("animated clip excursion exceeds limit");
+                                }
+                                swept_min = swept_min.min((bmin - centre) * inv_span);
+                                swept_max = swept_max.max((bmax - centre) * inv_span);
+                            }
+                        }
+
+                        // Fold articulated turret & barrel worst-case reach into swept bounds.
+                        if let Some(t) = &turret_raw {
+                            let tr = norm_t_off.length() + t.max_radius * inv_span;
+                            swept_min = swept_min.min(Vec3::new(
+                                -tr,
+                                norm_t_off.y - t.max_radius * inv_span,
+                                -tr,
+                            ));
+                            swept_max = swept_max.max(Vec3::new(
+                                tr,
+                                norm_t_off.y + t.max_radius * inv_span,
+                                tr,
+                            ));
+                        }
+                        if let Some(b) = &barrel_raw {
+                            let br =
+                                norm_t_off.length() + norm_b_off.length() + b.max_radius * inv_span;
+                            let by = norm_t_off.y + norm_b_off.y;
+                            swept_min =
+                                swept_min.min(Vec3::new(-br, by - b.max_radius * inv_span, -br));
+                            swept_max =
+                                swept_max.max(Vec3::new(br, by + b.max_radius * inv_span, br));
+                        }
+
+                        let bounds = raster::compute_enclosing_bounds(
+                            size, yaw, shadow, swept_min, swept_max,
+                        )?;
+
+                        // Charge derived rest mesh triangles against cross-layer rig expanded tris.
+                        let next_tris = self
+                            .rig_expanded_tris
+                            .checked_sub(rig.total_triangles)
+                            .ok_or("rig triangle budget exceeded")?;
+                        let body_mesh = rig.evaluate_rest(centre, inv_span)?;
+                        *self.rig_expanded_tris = next_tris;
                         let turret_mesh = turret_raw
                             .as_ref()
                             .map(|t| t.scale_part(inv_span))
@@ -479,22 +1035,94 @@ impl LayerLoader<'_, '_> {
                             .as_ref()
                             .map(|b| b.scale_part(inv_span))
                             .transpose()?;
-                        (
-                            body_mesh,
-                            turret_mesh,
-                            barrel_mesh,
-                            (t_off * inv_span).to_array(),
-                            (b_off * inv_span).to_array(),
+
+                        for state in missing_states {
+                            self.warn(format!(
+                                "{DIRECTORY} entry {entry_num} animation '{}' clip not found, using rest pose fallback",
+                                state.as_str()
+                            ));
+                        }
+
+                        Model {
+                            id,
+                            layer: self.layer.clone(),
+                            entry: entry_num,
+                            mesh: body_mesh,
+                            turret: turret_mesh,
+                            barrel: barrel_mesh,
+                            turret_offset: norm_t_off.to_array(),
+                            barrel_offset: norm_b_off.to_array(),
+                            rig: Some(rig),
+                            rig_centre: centre.to_array(),
+                            rig_inv_span: inv_span,
+                            animations: model_anims,
+                            size,
+                            yaw,
+                            shadow,
+                            ground_anchor,
+                            max_scale,
+                            raster_origin: bounds.raster_origin,
+                            max_body_w_1x: bounds.max_body_w_1x,
+                            max_body_h_1x: bounds.max_body_h_1x,
+                            max_shadow_w_1x: bounds.max_shadow_w_1x,
+                            max_shadow_h_1x: bounds.max_shadow_h_1x,
+                        }
+                    } else {
+                        // OBJ model declaring `animations`: load static mesh and mark declared states `Missing`.
+                        let (mesh, turret, barrel, norm_turret_offset, norm_barrel_offset) = self
+                            .load_static_or_articulated(
+                                &file,
+                                turret_file.as_deref(),
+                                barrel_file.as_deref(),
+                                turret_offset,
+                                barrel_offset,
+                            )
+                            .await?;
+                        let mut model_anims = ModelAnimations::default();
+                        for (state, _) in anim_specs {
+                            model_anims.set(state, ClipBinding::Missing);
+                            self.warn(format!(
+                                "{DIRECTORY} entry {entry_num} animation '{}' unsupported on OBJ model, using rest pose fallback",
+                                state.as_str()
+                            ));
+                        }
+                        let s2 = (size + 2) as usize;
+                        Model {
+                            id,
+                            layer: self.layer.clone(),
+                            entry: entry_num,
+                            mesh,
+                            turret,
+                            barrel,
+                            turret_offset: norm_turret_offset,
+                            barrel_offset: norm_barrel_offset,
+                            rig: None,
+                            rig_centre: [0.0; 3],
+                            rig_inv_span: 1.0,
+                            animations: model_anims,
+                            size,
+                            yaw,
+                            shadow,
+                            ground_anchor,
+                            max_scale,
+                            raster_origin: size as i32 + 1,
+                            max_body_w_1x: s2,
+                            max_body_h_1x: s2,
+                            max_shadow_w_1x: if shadow { s2 } else { 0 },
+                            max_shadow_h_1x: if shadow { s2 } else { 0 },
+                        }
+                    }
+                } else {
+                    let (mesh, turret, barrel, norm_turret_offset, norm_barrel_offset) = self
+                        .load_static_or_articulated(
+                            &file,
+                            turret_file.as_deref(),
+                            barrel_file.as_deref(),
+                            turret_offset,
+                            barrel_offset,
                         )
-                    };
-                *self.model_pixels -= cost;
-                // spec: S-0105 claims 29, 40 and 44 (no-shadow and ground anchors).
-                let shadow = !rule_bool(self.import, kind, idx, b"NoShadow", false);
-                let ground_anchor = kind == ArtKind::Aircraft
-                    || rule_bool(self.import, kind, idx, b"HunterSeeker", false);
-                self.seen_models.insert((kind, idx));
-                self.pack.models.insert(
-                    (kind, idx),
+                        .await?;
+                    let s2 = (size + 2) as usize;
                     Model {
                         id,
                         layer: self.layer.clone(),
@@ -504,13 +1132,33 @@ impl LayerLoader<'_, '_> {
                         barrel,
                         turret_offset: norm_turret_offset,
                         barrel_offset: norm_barrel_offset,
+                        rig: None,
+                        rig_centre: [0.0; 3],
+                        rig_inv_span: 1.0,
+                        animations: ModelAnimations::default(),
                         size,
                         yaw,
                         shadow,
                         ground_anchor,
                         max_scale,
-                    },
-                );
+                        raster_origin: size as i32 + 1,
+                        max_body_w_1x: s2,
+                        max_body_h_1x: s2,
+                        max_shadow_w_1x: if shadow { s2 } else { 0 },
+                        max_shadow_h_1x: if shadow { s2 } else { 0 },
+                    }
+                };
+
+                // For animated models and explicit building/infantry models, validate
+                // the canonical 1× rest pose at load time before registering in `Pack::models`
+                // (preserving existing static vehicle/aircraft runtime fallback semantics).
+                if has_anim_decl || matches!(kind, ArtKind::Buildings | ArtKind::Infantry) {
+                    raster::validate_rest_pose(&candidate)?;
+                }
+
+                *self.model_pixels -= cost;
+                self.seen_models.insert((kind, idx));
+                self.pack.models.insert((kind, idx), candidate);
             }
             Entry::Sprite(grid) => {
                 grid.dimensions(self.version)?;
@@ -623,12 +1271,15 @@ fn declared_files(
 }
 
 impl Bundle {
-    /// Validate declarations before enabling a mod. Type lookup and decoding
-    /// still happen per entry, against the final rules of the selected map.
-    pub(crate) fn check(&self) -> std::result::Result<(), String> {
+    /// Validate declarations for a packaged ZIP, rejecting `"animations"` unless
+    /// `allow_animations` is `true` (client-only cosmetic package).
+    pub(crate) fn check_zip(&self, allow_animations: bool) -> std::result::Result<(), String> {
         let bytes = self.get(MANIFEST).ok_or("Missing glasnost-art/pack.json")?;
         let (version, entries) = package_entries(bytes)?;
         for (i, entry) in entries.iter().enumerate() {
+            if !allow_animations && matches!(entry, Entry::Model(m) if m.animations.is_some()) {
+                return Err(ANIMATED_ZIP_ERROR.into());
+            }
             for file in declared_files(entry, version, i)? {
                 if self.get(file).is_none() {
                     return Err(format!("Missing art file: {file}"));
@@ -637,10 +1288,26 @@ impl Bundle {
         }
         Ok(())
     }
+
+    /// Whether this bundle's `pack.json` declares any animated model (`"animations"`).
+    #[cfg(test)]
+    pub(crate) fn has_animations(&self) -> bool {
+        let Some(bytes) = self.get(MANIFEST) else {
+            return false;
+        };
+        let Ok((_, entries)) = package_entries(bytes) else {
+            return false;
+        };
+        entries
+            .iter()
+            .any(|entry| matches!(entry, Entry::Model(m) if m.animations.is_some()))
+    }
 }
 
 /// Decode each primary once without requiring an installation. The same
 /// reader stages just the files the game requests, with no directory glob.
+/// Dispatches by load mode (`Static` vs `AnimatedRig`) with separate caches so
+/// skinned GLBs load in animated entries without poisoning static entries.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn stage_files(
     read: &mut impl FnMut(&str, u64) -> Result<Vec<u8>>,
@@ -652,15 +1319,24 @@ pub(crate) async fn stage_files(
         let mut v2_upgraded = false;
         files.enable_v2_budgets(&mut v2_upgraded);
     }
-    let mut models = BTreeSet::new();
+    let mut static_models = BTreeSet::new();
+    let mut animated_rigs = BTreeSet::new();
     for (i, entry) in entries.iter().enumerate() {
         let names = declared_files(entry, version, i)?;
         match entry {
-            Entry::Model { .. } => {
-                for name in names {
+            Entry::Model(m) => {
+                for (pos, name) in names.into_iter().enumerate() {
                     let error =
                         |why: &'static str| format!("{DIRECTORY}/{name} (entry {}): {why}", i + 1);
-                    if models.insert(name.to_ascii_lowercase()) {
+                    let is_rig_body = pos == 0
+                        && m.animations.is_some()
+                        && matches!(resources::extension(name).as_str(), "gltf" | "glb");
+                    let folded = name.to_ascii_lowercase();
+                    if is_rig_body {
+                        if animated_rigs.insert(folded) {
+                            mesh::load_rig(&mut files, name).await.map_err(error)?;
+                        }
+                    } else if static_models.insert(folded) {
                         mesh::load_raw(&mut files, name).await.map_err(error)?;
                     }
                 }
@@ -682,6 +1358,10 @@ pub(crate) async fn stage_files(
 
 const V1_SHEET_PIXELS: u64 = 4 * 1024 * 1024;
 const HD_SHEET_PIXELS: u64 = 32 * 1024 * 1024;
+const MAX_RIG_RETAINED_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_RIG_EXPANDED_TRIS: usize = 131_072;
+const MAX_EXPANDED_KEY_VALUES_PACK: usize = 65_536;
+const MAX_SWEEP_TRIS_PACK: u64 = 2_000_000;
 
 struct LoadBudgets {
     model_pixels: u64,
@@ -692,6 +1372,10 @@ struct LoadBudgets {
     v1_decode_pixels: u64,
     v2_decode_upgraded: bool,
     triangles: usize,
+    rig_bytes: u64,
+    rig_expanded_tris: usize,
+    rig_keyframes: usize,
+    rig_sweep_tris: u64,
     next_id: usize,
 }
 
@@ -706,6 +1390,10 @@ impl Default for LoadBudgets {
             v1_decode_pixels: resources::PACK_PIXELS,
             v2_decode_upgraded: false,
             triangles: resources::PACK_TRIANGLES,
+            rig_bytes: MAX_RIG_RETAINED_BYTES,
+            rig_expanded_tris: MAX_RIG_EXPANDED_TRIS,
+            rig_keyframes: MAX_EXPANDED_KEY_VALUES_PACK,
+            rig_sweep_tris: MAX_SWEEP_TRIS_PACK,
             next_id: 0,
         }
     }
@@ -723,22 +1411,18 @@ async fn load_layer<'a>(
     pack: &mut Pack,
     warnings: &mut Vec<String>,
 ) {
-    let mut warn = |message: String| {
-        let full = match layer_prefix {
-            Some(name) => format!("{name}: {message}"),
-            None => message,
-        };
-        if log_warnings {
-            log::warn!("{full}");
-        }
-        warnings.push(full);
-    };
     let manifest = match files.read(MANIFEST).await.and_then(|b| manifest(&b)) {
         Ok(m) => m,
         Err(e) => {
-            warn(format!(
-                "{DIRECTORY}/{MANIFEST} ignored ({e}), using original art"
-            ));
+            let msg = format!("{DIRECTORY}/{MANIFEST} ignored ({e}), using original art");
+            let full = match layer_prefix {
+                Some(name) => format!("{name}: {msg}"),
+                None => msg,
+            };
+            if log_warnings {
+                log::warn!("{full}");
+            }
+            warnings.push(full);
             return;
         }
     };
@@ -763,19 +1447,26 @@ async fn load_layer<'a>(
     let mut loader = LayerLoader {
         files,
         layer: layer_prefix.map(Arc::<str>::from),
+        log_warnings,
         version,
         import,
         assets,
         rules,
         fitted: BTreeMap::new(),
         raw_meshes: BTreeMap::new(),
+        raw_rigs: BTreeMap::new(),
         meshes: BTreeMap::new(),
         seen_models: BTreeSet::new(),
         seen_sprites: BTreeSet::new(),
         seen_icons: BTreeSet::new(),
         model_pixels: &mut budgets.model_pixels,
         sheet_pixels: &mut layer_sheet,
+        rig_bytes: &mut budgets.rig_bytes,
+        rig_expanded_tris: &mut budgets.rig_expanded_tris,
+        rig_keyframes: &mut budgets.rig_keyframes,
+        rig_sweep_tris: &mut budgets.rig_sweep_tris,
         pack,
+        warnings,
     };
     let mut bad = 0;
     for (i, value) in manifest.entries.into_iter().enumerate() {
@@ -789,14 +1480,14 @@ async fn load_layer<'a>(
         if let Err(e) = result {
             bad += 1;
             if bad <= MAX_WARNINGS {
-                warn(format!(
+                loader.warn(format!(
                     "{DIRECTORY} entry {entry_num} skipped ({e}), keeping existing art ({label})"
                 ));
             }
         }
     }
     if bad > MAX_WARNINGS {
-        warn(format!(
+        loader.warn(format!(
             "{DIRECTORY} skipped {} more invalid entries",
             bad - MAX_WARNINGS
         ));

@@ -123,6 +123,8 @@ fn unit(kind: Kind) -> Mobile {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     }
 }
 

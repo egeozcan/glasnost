@@ -370,7 +370,7 @@ fn packaged_art_declarations_are_checked_even_without_a_game_folder() {
     for entry in [
         json!({"model":"Other","file":"a.obj","size":0}),
         json!({"model":"Other","file":"a.obj","yaw":400}),
-        json!({"model":"Other","file":"a.obj","kind":"building"}),
+        json!({"model":"Other","file":"a.obj","kind":"invalid"}),
         json!({"icon":"Other","file":"a.png","kind":"invalid"}),
         json!({"icon":"","file":"a.png"}),
         json!({"sprite":"Other.shp","file":"a.png","columns":0}),
@@ -3106,4 +3106,243 @@ fn richer_map_layouts_validate_objects_tags_caps_and_elevated_starts() {
         bad.terrain.as_mut().unwrap()[9] = bad_level;
         assert!(check(&bad).is_err(), "level {bad_level} should fail");
     }
+}
+
+#[test]
+fn client_only_vfx_tileset_isolation_partition_and_trial_layering() {
+    let vfx_json = json!({
+        "schema": 1,
+        "beams": {"ray": {"duration_ms": 150, "color": [255, 100, 0, 255]}},
+        "hooks": [{"on": "weapon", "target": "LASER", "beams": ["ray"]}]
+    })
+    .to_string();
+    let tilesets_json = json!({
+        "schema": 1,
+        "biomes": [{"id": "ash", "name": "Ash", "auto_apply_theaters": ["temperate"]}]
+    })
+    .to_string();
+
+    // Gameplay fields cannot be combined with client_only, vfx, or tilesets.
+    for bad_manifest in [
+        json!({"schema": 1, "name": "Bad1", "client_only": true, "rules": ["r.jsonc"]}),
+        json!({"schema": 1, "name": "Bad2", "vfx": "vfx.json", "rules": ["r.jsonc"]}),
+        json!({"schema": 1, "name": "Bad3", "tilesets": "tilesets.json", "ai": "a.lua"}),
+        json!({"schema": 1, "name": "Bad4", "client_only": null, "rules": ["r.jsonc"]}),
+    ] {
+        let err = error(&[
+            ("mod.json", bad_manifest.to_string().as_bytes()),
+            ("r.jsonc", RULE),
+            ("a.lua", SIMPLE),
+            ("vfx.json", vfx_json.as_bytes()),
+            ("tilesets.json", tilesets_json.as_bytes()),
+        ]);
+        assert!(!err.is_empty());
+    }
+
+    // VFX-only and tileset-only packages succeed, are marked local cosmetic only, and set the Art badge.
+    let vfx_bytes = zip(&[
+        (
+            "mod.json",
+            json!({"schema": 1, "name": "Cosmetic VFX", "id": "cos-vfx", "vfx": "vfx.json"})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("vfx.json", vfx_json.as_bytes()),
+    ]);
+    let vfx_pkg = Arc::new(ModPackage::parse(&vfx_bytes).unwrap());
+    assert!(vfx_pkg.is_local_cosmetic_only());
+    assert!(!vfx_pkg.is_shared_eligible());
+    assert!(vfx_pkg.contents().art);
+
+    let tiles_bytes = zip(&[
+        (
+            "mod.json",
+            json!({
+                "schema": 1,
+                "name": "Cosmetic Tiles",
+                "id": "cos-tiles",
+                "tilesets": "tilesets.json"
+            })
+            .to_string()
+            .as_bytes(),
+        ),
+        ("tilesets.json", tilesets_json.as_bytes()),
+    ]);
+    let tiles_pkg = Arc::new(ModPackage::parse(&tiles_bytes).unwrap());
+    assert!(tiles_pkg.is_local_cosmetic_only());
+    assert!(tiles_pkg.contents().art);
+
+    // Verified room import MUST reject client-only cosmetic packages with the exact mismatch message.
+    let forged_info = vfx_pkg.info();
+    let mut recv_lib = ModLibrary::default();
+    let recv_err = pollster::block_on(Box::pin(recv_lib.import(
+        Bytes::from(vfx_bytes.clone()),
+        Some(&forged_info),
+        &mut Work::default(),
+    )))
+    .unwrap_err();
+    assert_eq!(recv_err, "The received mod does not match its description.");
+
+    // all_local_cosmetic_only checks ALL rows including disabled entries.
+    let mut cos_lib = ModLibrary::default();
+    cos_lib.add(vfx_pkg.clone()).unwrap();
+    cos_lib.add(tiles_pkg.clone()).unwrap();
+    assert!(cos_lib.all_local_cosmetic_only());
+    let shared_bytes = zip(&[
+        (
+            "mod.json",
+            json!({"schema": 1, "name": "Shared Base", "id": "base", "rules": ["r.jsonc"]})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("r.jsonc", RULE),
+    ]);
+    let shared_pkg = Arc::new(ModPackage::parse(&shared_bytes).unwrap());
+    assert!(shared_pkg.is_shared_eligible());
+    cos_lib.add(shared_pkg.clone()).unwrap();
+    cos_lib.entries.last_mut().unwrap().enabled = false;
+    assert!(!cos_lib.all_local_cosmetic_only());
+
+    // Partition-first dependency rules:
+    // - Shared requiring a local cosmetic is rejected.
+    let bad_req_bytes = zip(&[
+        (
+            "mod.json",
+            json!({
+                "schema": 1,
+                "name": "Bad Req",
+                "requires": ["cos-vfx"],
+                "rules": ["r.jsonc"]
+            })
+            .to_string()
+            .as_bytes(),
+        ),
+        ("r.jsonc", RULE),
+    ]);
+    let mut bad_req_lib = ModLibrary::default();
+    bad_req_lib.add(vfx_pkg.clone()).unwrap();
+    bad_req_lib
+        .add(Arc::new(ModPackage::parse(&bad_req_bytes).unwrap()))
+        .unwrap();
+    assert!(
+        bad_req_lib
+            .resolve()
+            .unwrap_err()
+            .contains("client-only cosmetic")
+    );
+
+    // - Optional shared load_after targeting a local cosmetic is ignored and never reorders shared mods.
+    let shared_a = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "Shared A",
+                    "id": "shared-a",
+                    "load_after": ["cos-vfx"],
+                    "rules": ["r.jsonc"]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("r.jsonc", RULE),
+        ]))
+        .unwrap(),
+    );
+    let mut part_lib = ModLibrary::default();
+    part_lib.add(vfx_pkg.clone()).unwrap();
+    part_lib.add(shared_a.clone()).unwrap();
+    assert!(part_lib.resolve().unwrap().is_some());
+    assert!(part_lib.sort_by_dependencies().unwrap());
+    assert_eq!(part_lib.entries[0].package.name(), "Shared A");
+    assert_eq!(part_lib.entries[1].package.name(), "Cosmetic VFX");
+    let full_set = part_lib.resolve().unwrap().unwrap();
+    let shared_only = full_set.compose_shared().unwrap().unwrap();
+    assert_eq!(shared_only.packages.len(), 1);
+    assert_eq!(shared_only.packages[0].name(), "Shared A");
+
+    // Incremental trial-charging rolls back ONLY overflowing optional cosmetics (MAX_MODS = 8)
+    // and wrong-target / missing-requires candidates while keeping the required match intact.
+    let mut eight_lib = ModLibrary::default();
+    for i in 0..8 {
+        let bytes = zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": format!("Shared {i}"),
+                    "id": format!("shared-{i}"),
+                    "rules": ["r.jsonc"]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("r.jsonc", RULE),
+        ]);
+        eight_lib
+            .add(Arc::new(ModPackage::parse(&bytes).unwrap()))
+            .unwrap();
+    }
+    let eight_set = eight_lib.resolve().unwrap().unwrap();
+    let (pres, warns) = layer_presentation_content(
+        Some(&eight_set),
+        std::slice::from_ref(&vfx_pkg),
+        Pack::Free,
+        crate::settings::VfxQuality::High,
+        false,
+    );
+    assert!(pres.vfx.is_none());
+    assert_eq!(warns.len(), 1);
+    assert!(warns[0].contains("active mod limit"), "{}", warns[0]);
+
+    // Wrong target_game rolls back candidate A and cascade-skips dependent cosmetic B.
+    let yr_cos = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "YR Cosmetic",
+                    "id": "yr-cos",
+                    "target_game": "yr",
+                    "vfx": "vfx.json"
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("vfx.json", vfx_json.as_bytes()),
+        ]))
+        .unwrap(),
+    );
+    let dep_cos = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "Dep Cosmetic",
+                    "id": "dep-cos",
+                    "requires": ["yr-cos"],
+                    "tilesets": "tilesets.json"
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("tilesets.json", tilesets_json.as_bytes()),
+        ]))
+        .unwrap(),
+    );
+    let (pres2, warns2) = layer_presentation_content(
+        Some(&shared_only),
+        &[yr_cos, dep_cos, tiles_pkg.clone()],
+        Pack::Free,
+        crate::settings::VfxQuality::Medium,
+        false,
+    );
+    assert!(pres2.vfx.is_none());
+    assert!(pres2.tilesets.is_some());
+    assert_eq!(warns2.len(), 2);
+    assert!(warns2[0].contains("Yuri's Revenge"), "{}", warns2[0]);
+    assert!(warns2[1].contains("requires 'yr-cos'"), "{}", warns2[1]);
 }

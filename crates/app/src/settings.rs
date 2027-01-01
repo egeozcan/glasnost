@@ -260,6 +260,65 @@ impl SpriteFilter {
     }
 }
 
+/// Presentation-only VFX particle, beam and decal quality tier.
+// nocite: our own client visual presentation setting
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VfxQuality {
+    /// Full particle, beam, decal and sprite draw budgets (default on desktop).
+    High,
+    /// Balanced budgets (default on WebAssembly).
+    Medium,
+    /// Reduced budgets for lower-power devices.
+    Low,
+}
+
+#[allow(clippy::derivable_impls)] // platform-specific default: High on desktop, Medium on wasm32
+impl Default for VfxQuality {
+    fn default() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::Medium
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::High
+        }
+    }
+}
+
+impl VfxQuality {
+    /// All choices in settings step order.
+    pub const ALL: [Self; 3] = [Self::Low, Self::Medium, Self::High];
+
+    /// Display label on the settings screen.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+
+    /// Serialized key value.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Parses a persisted key value.
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s.trim() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
 /// The settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -285,6 +344,8 @@ pub struct Settings {
     pub enhanced_visuals: bool,
     /// Presentation-only 2D sprite and terrain filter (`Crisp`, `Sharp`, or `xBRZ 2x`).
     pub sprite_filter: SpriteFilter,
+    /// Presentation-only VFX particle, beam and decal quality tier (`High`, `Medium`, or `Low`).
+    pub vfx_quality: VfxQuality,
     /// Whether announcements are shown as captions.
     pub captions: bool,
     /// Whether house colours use our colour-blind palette (from the next
@@ -393,6 +454,8 @@ impl Default for Settings {
             enhanced_visuals: false,
             // nocite: our own client setting (crisp integer pixels by default)
             sprite_filter: SpriteFilter::Crisp,
+            // nocite: our own client setting (VFX quality tier: High on desktop, Medium on wasm32)
+            vfx_quality: VfxQuality::default(),
             // nocite: our own client setting (captions shown by default)
             captions: true,
             // nocite: our own client setting (the colour-blind palette is off by default)
@@ -441,6 +504,9 @@ impl Settings {
         }
         if self.sprite_filter != SpriteFilter::Crisp {
             s += &format!("sprite_filter={}\n", self.sprite_filter.key());
+        }
+        if self.vfx_quality != VfxQuality::default() {
+            s += &format!("vfx_quality={}\n", self.vfx_quality.key());
         }
         s += &format!(
             "captions={}\ncolour_blind={}\n",
@@ -531,6 +597,9 @@ impl Settings {
                 "enhanced_visuals" => s.enhanced_visuals = flag().unwrap_or(s.enhanced_visuals),
                 "sprite_filter" => {
                     s.sprite_filter = SpriteFilter::from_key(v).unwrap_or(s.sprite_filter);
+                }
+                "vfx_quality" => {
+                    s.vfx_quality = VfxQuality::from_key(v).unwrap_or(s.vfx_quality);
                 }
                 "captions" => s.captions = flag().unwrap_or(s.captions),
                 "colour_blind" => s.colour_blind = flag().unwrap_or(s.colour_blind),
@@ -654,6 +723,13 @@ impl Settings {
             .position(|x| *x == self.sprite_filter)
             .unwrap_or(0) as i32;
         self.sprite_filter = all[(at + d).clamp(0, all.len() as i32 - 1) as usize];
+    }
+
+    /// Steps the VFX quality tier through [`VfxQuality::ALL`].
+    pub fn step_vfx_quality(&mut self, d: i32) {
+        let all = VfxQuality::ALL;
+        let at = all.iter().position(|x| *x == self.vfx_quality).unwrap_or(0) as i32;
+        self.vfx_quality = all[(at + d).clamp(0, all.len() as i32 - 1) as usize];
     }
 }
 

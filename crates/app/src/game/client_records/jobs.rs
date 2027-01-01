@@ -7,14 +7,14 @@ use glasnost_net::lobby::MapChoice;
 use glasnost_vfs::{FileRef, Vfs};
 use std::sync::{Arc, Weak};
 
-use super::{Client, Hosted, OpenAs, Review};
+use super::{Client, Hosted, LabelProvenance, OpenAs, Review};
 use crate::game::{
     RuleFiles,
     client::{load_voices, net::Shared},
     install::Install,
-    mod_package::{Content, ModPackage, Work},
+    mod_package::{Content, ModPackage, Work, layer_presentation_content},
     recording::{Dependencies, InputError, Inputs, Kind, MatchFile, Origin, Seek, View, map_label},
-    session::{CursorPaletteKeep, MapSource, Session, content_hash},
+    session::{CursorPaletteKeep, MapOrigin, MapSource, Session, content_hash},
 };
 
 /// A private, cancellable file job. Only the mount has to be converted to
@@ -60,7 +60,12 @@ pub(super) struct Open {
     review: Review,
     opening: OpenAs,
     pack: Option<glasnost_mapgen::Pack>,
-    installed: Option<FileRef>,
+    target: glasnost_mapgen::Pack,
+    installed_candidates: Vec<(FileRef, String)>,
+    legacy_map: Option<FileRef>,
+    label_provenance: LabelProvenance,
+    local_cosmetics: Vec<Arc<ModPackage>>,
+    vfx_quality: crate::settings::VfxQuality,
     cursor: CursorPaletteKeep,
     palettes: Option<Box<glasnost_render::palette::PaletteState>>,
     blind: bool,
@@ -80,16 +85,27 @@ impl Open {
         trial: bool,
     ) -> Self {
         let c = &review.file.core;
-        let installed = review.legacy_map.or_else(|| {
-            i.map_hashes
-                .iter()
-                .position(|hash| *hash == c.map.hash)
-                .map(|p| i.maps[p].0.file)
-        });
+        let installed_candidates: Vec<(FileRef, String)> = i
+            .maps
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| {
+                i.map_hashes.get(*idx).map(String::as_str) == Some(c.map.hash.as_str())
+            })
+            .map(|(_, (listing, entry))| (listing.file, map_label(entry.label.clone())))
+            .collect();
+        let legacy_map = review.legacy_map;
+        let label_provenance = review.label_provenance.clone();
+        let local_cosmetics = client.committed_local_cosmetics();
         let explicit = client.package.is_none() && c.loose_rules;
         Self {
             pack: client.active_pack(),
-            installed,
+            target: client.generation.pack,
+            installed_candidates,
+            legacy_map,
+            label_provenance,
+            local_cosmetics,
+            vfx_quality: client.settings.vfx_quality,
             cursor: i.cursor_palette.clone(),
             palettes: client.palettes.clone(),
             blind: client.settings.colour_blind,
@@ -128,41 +144,134 @@ impl Open {
             Err(InputError::Included(i, why)) => return Ok(Finished::SkipIncluded(i, why)),
             Err(InputError::Other(why)) => return Err(why),
         };
-        inputs.map = self.review.map();
+        // Preserve `file.core.map` verbatim (keeping hash sentinel intact for
+        // `LabelProvenance::FingerprintOnly`).
+        inputs.map = self.review.file.core.map.clone();
         work.pause().await?;
         let package = inputs.package.as_deref();
         let rules = package.map_or(&self.loose, |p| &p.rules);
         let options = *vfs.game_options();
         vfs.mount_startup(options).await;
-        let supplied = inputs
-            .layout
-            .iter()
-            .chain(package.iter().flat_map(|p| p.maps.iter()))
-            .find(|m| m.hash == core.map.hash);
-        let mut installed = self.installed;
-        if installed.is_none()
-            && supplied.is_none()
+
+        // Canonical map row resolution BEFORE `supplied`, separating byte
+        // availability (`MapSource`) from biome identity (`map_label`, `decline_ambiguous_biome`).
+        let pkg_maps: &[Arc<crate::game::install::LocalMap>] = package.map_or(&[][..], |p| &p.maps);
+        let layout_match = inputs.layout.as_ref().filter(|m| m.hash == core.map.hash);
+        let (
+            mut installed_file,
+            supplied_bytes,
+            resolved_map_label,
+            decline_ambiguous_biome,
+            resolved_origin,
+        ) = match &self.label_provenance {
+            LabelProvenance::FingerprintOnly => {
+                let inst = self
+                    .legacy_map
+                    .or_else(|| self.installed_candidates.first().map(|(f, _)| *f));
+                let pkg = pkg_maps
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| m.hash == core.map.hash);
+                let supplied = layout_match
+                    .map(|m| m.bytes.clone())
+                    .or_else(|| pkg.map(|(_, m)| m.bytes.clone()));
+                let origin = if layout_match.is_some() {
+                    MapOrigin::Generated
+                } else if inst.is_some() {
+                    MapOrigin::Installed { row: 0 }
+                } else if let Some((idx, _)) = pkg {
+                    MapOrigin::Packaged { index: idx }
+                } else {
+                    MapOrigin::Installed { row: 0 }
+                };
+                (inst, supplied, None, false, origin)
+            }
+            LabelProvenance::Explicit(target) => {
+                if let Some(m) = layout_match {
+                    (
+                        None,
+                        Some(m.bytes.clone()),
+                        Some(target.clone()),
+                        false,
+                        MapOrigin::Generated,
+                    )
+                } else {
+                    let pkg_exact = pkg_maps.iter().enumerate().find(|(_, m)| {
+                        m.hash == core.map.hash
+                            && map_label(m.entry.label.clone()).eq_ignore_ascii_case(target)
+                    });
+                    let inst_exact = self
+                        .installed_candidates
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (_, lbl))| lbl.eq_ignore_ascii_case(target));
+                    let inst = self
+                        .legacy_map
+                        .or_else(|| inst_exact.map(|(_, (f, _))| *f))
+                        .or_else(|| self.installed_candidates.first().map(|(f, _)| *f));
+                    let pkg_fallback = pkg_exact.or_else(|| {
+                        pkg_maps
+                            .iter()
+                            .enumerate()
+                            .find(|(_, m)| m.hash == core.map.hash)
+                    });
+                    let supplied = pkg_fallback.map(|(_, m)| m.bytes.clone());
+                    let decline = pkg_exact.is_some() && inst_exact.is_some();
+                    let origin = if let Some((idx, _)) = pkg_exact {
+                        if inst.is_some() && inst_exact.is_some() {
+                            MapOrigin::Installed { row: 0 }
+                        } else {
+                            MapOrigin::Packaged { index: idx }
+                        }
+                    } else if inst.is_some() {
+                        MapOrigin::Installed { row: 0 }
+                    } else if let Some((idx, _)) = pkg_fallback {
+                        MapOrigin::Packaged { index: idx }
+                    } else {
+                        MapOrigin::Installed { row: 0 }
+                    };
+                    (inst, supplied, Some(target.clone()), decline, origin)
+                }
+            }
+        };
+
+        if installed_file.is_none()
+            && supplied_bytes.is_none()
             && core.formats.is_none()
             && core.origin == Origin::Unverified
         {
             // A re-export keeps a digest instead of the tool's listing
             // number. Search beyond the lobby only on a legacy miss.
             glasnost_convert::find::find_maps_with(&vfs, |entry, bytes, _| {
-                if installed.is_none() && content_hash(bytes) == core.map.hash {
-                    installed = Some(entry.file);
+                if installed_file.is_none() && content_hash(bytes) == core.map.hash {
+                    installed_file = Some(entry.file);
                 }
             })
             .await;
             work.pause().await?;
         }
-        let source = || match (installed, supplied) {
+        let source = || match (installed_file, supplied_bytes.as_ref()) {
             (Some(map), _) => Ok(MapSource::Installed(map)),
-            (_, Some(m)) => Ok(MapSource::Generated(m.bytes.clone())),
+            (_, Some(bytes)) => Ok(MapSource::Generated(bytes.clone())),
             _ => Err(format!(
                 "Missing map {}. Add its mod ZIP or choose the original game folder and reopen the file.",
                 core.map.label
             )),
         };
+
+        let (mut presentation, cosmetic_warnings) = layer_presentation_content(
+            package,
+            &self.local_cosmetics,
+            self.target,
+            self.vfx_quality,
+            false,
+        );
+        for w in cosmetic_warnings {
+            log::warn!("replay presentation cosmetic: {w}");
+        }
+        presentation.map_label = resolved_map_label.clone();
+        presentation.decline_ambiguous_biome = decline_ambiguous_biome;
+
         let mut room = None;
         let host_rules = if self.opening == OpenAs::Host {
             let mut menu =
@@ -208,6 +317,12 @@ impl Open {
             }
             Ok(original.clone())
         };
+        let art_slice = if !presentation.art.as_slice().is_empty() {
+            presentation.art.as_slice()
+        } else {
+            package.map_or(&[][..], |m| m.art.as_slice())
+        };
+        let presentation_ref = &presentation;
         let start = |mut vfs: Vfs, map, layers| {
             let make = &make;
             let cursor = &self.cursor;
@@ -226,8 +341,9 @@ impl Open {
                     layers,
                     Content {
                         rules,
-                        art: package.map_or(&[], |m| m.art.as_slice()),
+                        art: art_slice,
                         bind_base_sounds: true,
+                        presentation: Some(presentation_ref),
                     },
                 ))
                 .await?;
@@ -250,12 +366,8 @@ impl Open {
             };
             (session, mount) = Box::pin(start(vfs, source()?, other)).await?;
         }
-        if let Some(p) = package
-            && !p.effects.is_empty()
-            && let Some(live) = &mut session.loaded.live
-        {
-            live.set_mod_effects(p.effects.clone());
-        }
+        session.selected_map_label = resolved_map_label;
+        session.selected_map_origin = Some(resolved_origin);
         work.check()?;
         if core.journal.setup.skirmish.network {
             if core.roster.as_ref().is_some_and(|r| r.shared_scripts)

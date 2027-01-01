@@ -469,6 +469,7 @@ fn state_hash_is_the_same_under_any_settings() {
                 display_scale: 3,
                 enhanced_visuals: true,
                 sprite_filter: crate::settings::SpriteFilter::Xbrz,
+                vfx_quality: crate::settings::VfxQuality::Low,
                 captions: false,
                 colour_blind: true,
                 bindings: b,
@@ -787,7 +788,7 @@ fn client_and_job_futures_stay_bounded_on_the_stack() {
     );
     drop(f_prepare);
 
-    let f_mod = ModChoice::Remove.run(Vfs::default(), None, Arc::new(()), None);
+    let f_mod = ModChoice::Remove.run(Vfs::default(), None, false, Arc::new(()), None);
     assert!(
         size_of_val(&f_mod) <= 4 * 1024,
         "ModChoice::run future grew to {} bytes",

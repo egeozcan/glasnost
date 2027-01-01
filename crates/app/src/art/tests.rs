@@ -185,6 +185,8 @@ fn native_picks_are_lazy_flat_and_shareable() {
 }
 
 fn model(mesh: Arc<mesh::Mesh>) -> Model {
+    let size = 45;
+    let s2 = (size + 2) as usize;
     Model {
         id: 0,
         layer: None,
@@ -194,11 +196,20 @@ fn model(mesh: Arc<mesh::Mesh>) -> Model {
         barrel: None,
         turret_offset: [0.0; 3],
         barrel_offset: [0.0; 3],
-        size: 45,
+        rig: None,
+        rig_centre: [0.0; 3],
+        rig_inv_span: 1.0,
+        animations: ModelAnimations::default(),
+        size,
         yaw: 0.0,
         shadow: true,
         ground_anchor: false,
         max_scale: 1,
+        raster_origin: size as i32 + 1,
+        max_body_w_1x: s2,
+        max_body_h_1x: s2,
+        max_shadow_w_1x: s2,
+        max_shadow_h_1x: s2,
     }
 }
 
@@ -652,4 +663,351 @@ fn explicit_null_scale_is_rejected_in_v1_and_v2() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn sample_time_handles_zero_duration_and_exact_endpoint() {
+    assert_eq!(sample_time(0, 12, 0.0), 0.0);
+    assert_eq!(sample_time(11, 12, 0.0), 0.0);
+    assert_eq!(sample_time(0, 12, 1.5), 0.0);
+    assert_eq!(sample_time(11, 12, 1.5), 1.5);
+    assert_eq!(sample_time(20, 12, 1.5), 1.5);
+    assert!((sample_time(1, 3, 2.0) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn decode_mod_image_checks_header_bounds_and_format() {
+    let ok = png(4, 3, [10, 20, 30, 255]);
+    let img = decode_mod_image(&ok, ImageFormat::Png, 12, 4).unwrap();
+    assert_eq!(img.dimensions(), (4, 3));
+    assert!(decode_mod_image(&ok, ImageFormat::Png, 11, 4).is_err());
+    assert!(decode_mod_image(&ok, ImageFormat::Png, 100, 3).is_err());
+    assert!(decode_mod_image(&ok, ImageFormat::WebP, 100, 16).is_err());
+}
+
+/// Builds a synthetic 2-joint skinned GLB with non-identity `inverseBindMatrices`
+/// AND a translated mesh node (`translation: [100, 0, 0]`) so we prove vertex
+/// skinning computes `world[joint] * inv_bind` WITHOUT duplicating `world[mesh_node]`.
+fn synthetic_skinned_glb() -> Vec<u8> {
+    let mut bin = Vec::new();
+    let push_f32s = |buf: &mut Vec<u8>, vals: &[f32]| -> (usize, usize) {
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+        let off = buf.len();
+        for v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        (off, buf.len() - off)
+    };
+    let push_u8s = |buf: &mut Vec<u8>, vals: &[u8]| -> (usize, usize) {
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+        let off = buf.len();
+        buf.extend_from_slice(vals);
+        (off, buf.len() - off)
+    };
+
+    // 3 vertices: v0 bound to joint 0, v1 & v2 bound to joint 1 (placed at x=2 in bind pose).
+    // v2 is offset by +1 in X from joint 1 so Y-rotation moves it visibly in XZ.
+    let (pos_off, pos_len) = push_f32s(
+        &mut bin,
+        &[
+            0.0, 0.0, 0.0, // v0
+            2.0, 0.0, 0.0, // v1
+            3.0, 1.0, 0.0, // v2
+        ],
+    );
+    let (jnt_off, jnt_len) = push_u8s(&mut bin, &[0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    let (wgt_off, wgt_len) = push_f32s(
+        &mut bin,
+        &[
+            1.0, 0.0, 0.0, 0.0, // v0
+            1.0, 0.0, 0.0, 0.0, // v1
+            1.0, 0.0, 0.0, 0.0, // v2
+        ],
+    );
+    // Inverse bind matrices: joint 0 = identity, joint 1 = translate(-2, 0, 0).
+    let ibm0 = glam::Mat4::IDENTITY.to_cols_array();
+    let ibm1 = glam::Mat4::from_translation(Vec3::new(-2.0, 0.0, 0.0)).to_cols_array();
+    let mut ibms = Vec::with_capacity(32);
+    ibms.extend_from_slice(&ibm0);
+    ibms.extend_from_slice(&ibm1);
+    let (ibm_off, ibm_len) = push_f32s(&mut bin, &ibms);
+
+    // Animation clip "move": joint 1 translates from [2,0,0] at t=0 to [2,2,0] at t=1.
+    let (t_off, t_len) = push_f32s(&mut bin, &[0.0, 1.0]);
+    let (tr_off, tr_len) = push_f32s(&mut bin, &[2.0, 0.0, 0.0, 2.0, 2.0, 0.0]);
+    // Second animation clip "spin": joint 1 rotates 90 deg around Y via LINEAR hemisphere flip.
+    let q0 = glam::Quat::IDENTITY;
+    let q1 = -glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2); // opposite hemisphere
+    let (rot_off, rot_len) = push_f32s(&mut bin, &[q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w]);
+    // Third animation clip "cubic": CUBICSPLINE rotation with zero tangents from identity to 90 deg Y.
+    let q1_pos = glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+    let (cub_off, cub_len) = push_f32s(
+        &mut bin,
+        &[
+            0.0, 0.0, 0.0, 0.0, // in tangent 0
+            q0.x, q0.y, q0.z, q0.w, // value 0
+            0.0, 0.0, 0.0, 0.0, // out tangent 0
+            0.0, 0.0, 0.0, 0.0, // in tangent 1
+            q1_pos.x, q1_pos.y, q1_pos.z, q1_pos.w, // value 1
+            0.0, 0.0, 0.0, 0.0, // out tangent 1
+        ],
+    );
+
+    let doc = json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0, 2] }],
+        "nodes": [
+            { "children": [1] },                              // 0: joint 0 at origin
+            { "translation": [2.0, 0.0, 0.0] },               // 1: joint 1 at x=2
+            { "mesh": 0, "skin": 0, "translation": [100.0, 0.0, 0.0] } // 2: translated mesh node!
+        ],
+        "skins": [{ "joints": [0, 1], "inverseBindMatrices": 3 }],
+        "meshes": [{
+            "primitives": [{
+                "attributes": { "POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2 }
+            }]
+        }],
+        "animations": [
+            {
+                "name": "move",
+                "samplers": [{ "input": 4, "output": 5, "interpolation": "LINEAR" }],
+                "channels": [{ "sampler": 0, "target": { "node": 1, "path": "translation" } }]
+            },
+            {
+                "name": "spin",
+                "samplers": [{ "input": 4, "output": 6, "interpolation": "LINEAR" }],
+                "channels": [{ "sampler": 0, "target": { "node": 1, "path": "rotation" } }]
+            },
+            {
+                "name": "cubic",
+                "samplers": [{ "input": 4, "output": 7, "interpolation": "CUBICSPLINE" }],
+                "channels": [{ "sampler": 0, "target": { "node": 1, "path": "rotation" } }]
+            }
+        ],
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+            { "buffer": 0, "byteOffset": jnt_off, "byteLength": jnt_len },
+            { "buffer": 0, "byteOffset": wgt_off, "byteLength": wgt_len },
+            { "buffer": 0, "byteOffset": ibm_off, "byteLength": ibm_len },
+            { "buffer": 0, "byteOffset": t_off, "byteLength": t_len },
+            { "buffer": 0, "byteOffset": tr_off, "byteLength": tr_len },
+            { "buffer": 0, "byteOffset": rot_off, "byteLength": rot_len },
+            { "buffer": 0, "byteOffset": cub_off, "byteLength": cub_len }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4" },
+            { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4" },
+            { "bufferView": 3, "componentType": 5126, "count": 2, "type": "MAT4" },
+            { "bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR" },
+            { "bufferView": 5, "componentType": 5126, "count": 2, "type": "VEC3" },
+            { "bufferView": 6, "componentType": 5126, "count": 2, "type": "VEC4" },
+            { "bufferView": 7, "componentType": 5126, "count": 6, "type": "VEC4" }
+        ]
+    });
+    glb(doc, bin)
+}
+
+#[test]
+fn gltf_skinned_rig_ignores_mesh_node_translation_and_evaluates_linear_and_cubicspline_quats() {
+    let bytes = synthetic_skinned_glb();
+    let vfs = picked(vec![("mech.glb", bytes)]);
+    let mut files = Resources::picked(&vfs).unwrap();
+
+    // Static loader MUST reject skinned GLB, while rig loader accepts it cleanly!
+    assert!(block_on(mesh::load_raw(&mut files, "mech.glb")).is_err());
+    let rig = block_on(mesh::load_rig(&mut files, "mech.glb")).unwrap();
+    assert_eq!(rig.total_triangles, 1);
+
+    // Rest pose: joint 1 is at [2,0,0] and inv_bind is translate(-2,0,0) -> skin_mat = I.
+    // Mesh node's [100,0,0] translation MUST NOT be applied!
+    let rest = rig.evaluate_rest(Vec3::ZERO, 1.0).unwrap();
+    let rv = rest.triangles[0].vertices;
+    assert!((rv[0].position - Vec3::new(0.0, 0.0, 0.0)).length() < 1e-5);
+    assert!((rv[1].position - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-5);
+    assert!((rv[2].position - Vec3::new(3.0, 1.0, 0.0)).length() < 1e-5);
+
+    // Clip 0 ("move") at t=1.0: joint 1 moved +2 in Y -> v1 moves to (2,2,0), v2 to (3,3,0), v0 stays (0,0,0).
+    let moved = rig.evaluate_pose(0, 1.0, Vec3::ZERO, 1.0).unwrap();
+    let mv = moved.triangles[0].vertices;
+    assert!((mv[0].position - Vec3::new(0.0, 0.0, 0.0)).length() < 1e-5);
+    assert!((mv[1].position - Vec3::new(2.0, 2.0, 0.0)).length() < 1e-5);
+    assert!((mv[2].position - Vec3::new(3.0, 3.0, 0.0)).length() < 1e-5);
+
+    // Clip 1 ("spin", LINEAR with opposite hemisphere) and Clip 2 ("cubic", CUBICSPLINE) at t=0.5:
+    // Both rotate joint 1 by +45 deg around Y, moving v2 = joint1 + (1,1,0) -> (2+cos45, 1, -sin45)!
+    let spin_mid = rig.evaluate_pose(1, 0.5, Vec3::ZERO, 1.0).unwrap();
+    let cubic_mid = rig.evaluate_pose(2, 0.5, Vec3::ZERO, 1.0).unwrap();
+    let expected_v2 = Vec3::new(
+        2.0 + std::f32::consts::FRAC_1_SQRT_2,
+        1.0,
+        -std::f32::consts::FRAC_1_SQRT_2,
+    );
+    assert!((spin_mid.triangles[0].vertices[2].position - expected_v2).length() < 1e-4);
+    assert!((cubic_mid.triangles[0].vertices[2].position - expected_v2).length() < 1e-4);
+}
+
+#[test]
+fn gltf_rig_rejects_invalid_targets_weights_and_non_unit_rotations() {
+    let base_bytes = synthetic_skinned_glb();
+    // Extract JSON + BIN from synthetic_skinned_glb to mutate negative cases cleanly.
+    let json_len = u32::from_le_bytes(base_bytes[12..16].try_into().unwrap()) as usize;
+    let base_doc: Value = serde_json::from_slice(&base_bytes[20..20 + json_len]).unwrap();
+    let bin_start = 20 + json_len;
+    let bin_len =
+        u32::from_le_bytes(base_bytes[bin_start..bin_start + 4].try_into().unwrap()) as usize;
+    let base_bin = base_bytes[bin_start + 8..bin_start + 8 + bin_len].to_vec();
+
+    let try_rig = |doc: Value, bin: Vec<u8>| {
+        let vfs = picked(vec![("bad.glb", glb(doc, bin))]);
+        let mut files = Resources::picked(&vfs).unwrap();
+        block_on(mesh::load_rig(&mut files, "bad.glb"))
+    };
+
+    // 1. JOINTS_1 rejected.
+    let mut d = base_doc.clone();
+    d["meshes"][0]["primitives"][0]["attributes"]["JOINTS_1"] = json!(1);
+    assert!(try_rig(d, base_bin.clone()).is_err());
+
+    // 2. "weights" animation path rejected.
+    let mut d = base_doc.clone();
+    d["animations"][0]["channels"][0]["target"]["path"] = json!("weights");
+    assert!(try_rig(d, base_bin.clone()).is_err());
+
+    // 3. Duplicate (node, path) in one animation clip rejected.
+    let mut d = base_doc.clone();
+    let ch0 = d["animations"][0]["channels"][0].clone();
+    d["animations"][0]["channels"]
+        .as_array_mut()
+        .unwrap()
+        .push(ch0);
+    assert!(try_rig(d, base_bin.clone()).is_err());
+
+    // 4. Non-None bufferView.target on animation input rejected.
+    let mut d = base_doc.clone();
+    d["bufferViews"][4]["target"] = json!(34962);
+    assert!(try_rig(d, base_bin.clone()).is_err());
+
+    // 5. Non-None bufferView.target on inverseBindMatrices rejected.
+    let mut d = base_doc.clone();
+    d["bufferViews"][3]["target"] = json!(34962);
+    assert!(try_rig(d, base_bin.clone()).is_err());
+
+    // 6. Matrix-node animation target rejected.
+    let mut d = base_doc.clone();
+    d["nodes"][1] = json!({
+        "matrix": [1,0,0,0, 0,1,0,0, 0,0,1,0, 2,0,0,1]
+    });
+    assert!(try_rig(d, base_bin.clone()).is_err());
+}
+
+#[test]
+fn bundle_check_zip_enforces_cosmetic_animations_gate_and_explicit_kinds() {
+    let glb_bytes = synthetic_skinned_glb();
+    let pack = json!({
+        "version": 2,
+        "entries": [{
+            "model": "E1",
+            "kind": "infantry",
+            "file": "mech.glb",
+            "animations": {
+                "idle": "move",
+                "attack": { "clip": "spin", "loop": false, "steps": 6 }
+            }
+        }]
+    })
+    .to_string()
+    .into_bytes();
+
+    // Non-cosmetic ZIP rejects `animations` with the exact Section 0.1 message.
+    let err = Bundle::new_zip(
+        [
+            ("pack.json".into(), pack.clone()),
+            ("mech.glb".into(), glb_bytes.clone()),
+        ]
+        .into_iter(),
+        false,
+    )
+    .err()
+    .expect("non-cosmetic ZIP must reject animations");
+    assert_eq!(err, ANIMATED_ZIP_ERROR);
+
+    // Cosmetic ZIP accepts `animations` and explicit `infantry`/`building` kinds.
+    let ok = Bundle::new_zip(
+        [
+            ("pack.json".into(), pack),
+            ("mech.glb".into(), glb_bytes.clone()),
+        ]
+        .into_iter(),
+        true,
+    )
+    .expect("cosmetic ZIP accepts animations");
+    assert!(ok.has_animations());
+
+    // `"loop": true` on attack/deploy/death is rejected.
+    for state in ["attack", "deploy", "death"] {
+        let bad = json!({
+            "version": 1,
+            "entries": [{
+                "model": "E1",
+                "kind": "building",
+                "file": "mech.glb",
+                "animations": {
+                    state: { "clip": 0, "loop": true }
+                }
+            }]
+        })
+        .to_string()
+        .into_bytes();
+        assert!(
+            Bundle::new_zip(
+                [
+                    ("pack.json".into(), bad),
+                    ("mech.glb".into(), glb_bytes.clone()),
+                ]
+                .into_iter(),
+                true,
+            )
+            .is_err(),
+            "{state} must reject loop: true"
+        );
+    }
+
+    // Explicit null inside `animations` is rejected.
+    let null_anim = json!({
+        "version": 1,
+        "entries": [{
+            "model": "E1",
+            "file": "mech.glb",
+            "animations": { "idle": null }
+        }]
+    })
+    .to_string()
+    .into_bytes();
+    assert!(package_entries(&null_anim).is_err());
+
+    // stage_files dispatches skinned GLB in animated role cleanly!
+    let stage_pack = json!({
+        "version": 2,
+        "entries": [{
+            "model": "E1",
+            "kind": "infantry",
+            "file": "mech.glb",
+            "animations": { "idle": "move" }
+        }]
+    })
+    .to_string()
+    .into_bytes();
+    block_on(stage_files(&mut |name, _| match name {
+        "pack.json" => Ok(stage_pack.clone()),
+        "mech.glb" => Ok(glb_bytes.clone()),
+        _ => Err("missing"),
+    }))
+    .expect("stage_files must load skinned GLB in AnimatedRig mode");
 }

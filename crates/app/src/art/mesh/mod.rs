@@ -4,6 +4,7 @@
 
 mod gltf;
 mod obj;
+pub(super) mod rig;
 
 use std::sync::Arc;
 
@@ -169,6 +170,10 @@ pub(super) struct RawMesh {
 }
 
 impl RawMesh {
+    pub(super) fn triangle_count(&self) -> usize {
+        self.mesh.triangles.len()
+    }
+
     /// Centre the footprint on `(0, 0)` with feet at `Y = 0` and scale by `inv_span`.
     pub(super) fn normalize_body(&self, centre: Vec3, inv_span: f32) -> Result<Arc<Mesh>> {
         self.transform(|p| (p - centre) * inv_span)
@@ -223,6 +228,16 @@ pub(super) async fn load_raw(files: &mut Resources<'_>, name: &str) -> Result<Ar
         span,
         max_radius,
     }))
+}
+
+pub(super) async fn load_rig(files: &mut Resources<'_>, name: &str) -> Result<Arc<rig::RawRig>> {
+    let ext = model_extension(name)?;
+    if !matches!(ext.as_str(), "gltf" | "glb") {
+        return Err("expected a glTF or GLB animated rig");
+    }
+    let bytes = files.read(name).await?;
+    let rig = gltf::rig::load(files, &bytes, ext == "glb").await?;
+    Ok(Arc::new(rig))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

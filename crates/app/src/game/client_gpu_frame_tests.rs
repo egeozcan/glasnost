@@ -1055,3 +1055,120 @@ fn the_settings_say_what_a_sprite_filter_waits_for() {
     c.settings_click(SettingsHit::Reset);
     assert_eq!((c.settings.sprite_filter, &c.settings_note), (Crisp, &next));
 }
+
+#[test]
+fn suppressed_network_preflight_and_f05_late_retirement_recovery() {
+    use crate::art::GpuDegradeTier;
+    use crate::settings::VfxQuality;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut c = client((800, 600), 100);
+    start_by_keyboard(&mut c);
+    c.cpu_map = false;
+
+    // 1. VfxQuality changes while suppressed stay queued and produce zero wakeups.
+    {
+        let s = session_mut(&mut c);
+        s.network = true;
+        s.paused = true;
+        s.focused = true;
+        assert!(s.redraw_suppressed());
+    }
+    c.settings.vfx_quality = VfxQuality::Low;
+    c.apply_settings();
+    let _ = c.prepare_frame_with_limit(Some(4096));
+    {
+        let s = session(&c);
+        assert!(s.loaded.live.as_ref().unwrap().vfx_quality_stale());
+        assert!(
+            !s.needs_immediate_redraw(),
+            "suppressed network session must schedule zero wakeups"
+        );
+    }
+
+    // 2. Unpause -> unsuppressed redraw installs VfxQuality and clears pending work in 1 pass.
+    session_mut(&mut c).paused = false;
+    assert!(session(&c).needs_immediate_redraw());
+    let _ = c.prepare_frame_with_limit(Some(4096));
+    assert!(
+        !session(&c)
+            .loaded
+            .live
+            .as_ref()
+            .unwrap()
+            .vfx_quality_stale()
+    );
+    assert_eq!(
+        session(&c)
+            .loaded
+            .live
+            .as_ref()
+            .unwrap()
+            .installed_vfx_quality(),
+        VfxQuality::Low
+    );
+
+    // 3. GPU preflight under suppression (R07) & F05 late retirement (>4 retries):
+    let Some((dev, queue)) = device() else {
+        return;
+    };
+    let mut draw = GpuDraw::new(&dev, OFFSCREEN_FORMAT);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = wakes.clone();
+    draw.set_retire_wake(Some(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::AcqRel);
+    })));
+    // Tight budget that fits the cold scene (zero retired bytes) but overflows
+    // when retired bytes are held in flight.
+    draw.set_test_atlas_budgets(Some((1024, 32 * 1024 * 1024, 32 * 1024 * 1024)));
+
+    // Suppressed network preflight failure must NOT advance gpu_degrade_tier or fail permanently.
+    draw.retired_atlas_bytes()
+        .indexed
+        .store(32 * 1024 * 1024, Ordering::Relaxed);
+    session_mut(&mut c).paused = true;
+    let _ = frame(&dev, &queue, &mut draw, &mut c);
+    assert!(
+        !c.cpu_map,
+        "suppressed preflight failure must not permanently fallback"
+    );
+    assert_eq!(session(&c).gpu_degrade_tier(), GpuDegradeTier::Normal);
+    assert!(session(&c).pending_gpu_recheck);
+    assert!(!session(&c).needs_immediate_redraw());
+
+    // Unsuppress and hold retired bytes across >4 frames (F05): must NOT degrade Tier 0,
+    // and after retry 4 must stop active polling (`!needs_immediate_redraw`) while arming wake!
+    session_mut(&mut c).paused = false;
+    for _ in 0..5 {
+        let _ = frame(&dev, &queue, &mut draw, &mut c);
+    }
+    assert!(
+        !c.cpu_map,
+        "cold-fitting scene must not permanently fallback"
+    );
+    assert_eq!(
+        session(&c).gpu_degrade_tier(),
+        GpuDegradeTier::Normal,
+        "F05: scene fitting cold must remain at Tier 0"
+    );
+    assert!(session(&c).pending_gpu_recheck);
+    assert!(session(&c).gpu_recheck_waiting_retire);
+    assert!(
+        !session(&c).needs_immediate_redraw(),
+        "F05: must stop busy-polling after MAX_INFLIGHT_RETRIES"
+    );
+
+    // Complete retirement without a new tick or input -> next frame recovers cleanly at Tier 0!
+    draw.retired_atlas_bytes()
+        .indexed
+        .store(0, Ordering::Relaxed);
+    draw.retired_atlas_bytes()
+        .completed_epoch
+        .fetch_add(1, Ordering::Release);
+    session_mut(&mut c).gpu_recheck_waiting_retire = false;
+    assert!(session(&c).needs_immediate_redraw());
+    let _ = frame(&dev, &queue, &mut draw, &mut c);
+    assert!(!c.cpu_map);
+    assert_eq!(session(&c).gpu_degrade_tier(), GpuDegradeTier::Normal);
+    assert!(!session(&c).pending_gpu_recheck);
+}

@@ -314,6 +314,8 @@ fn dynamic_pass_places_mobiles_at_their_projected_point() {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     };
     let pos = (2 * 256 + 40, 3 * 256 + 200, 104);
     let (entries, _) = painter.mobiles(&inputs, &mut scene, &[man(pos, sim_code(ObjectId(7)))]);
@@ -451,6 +453,8 @@ fn sprite_bodies_in_the_air_and_on_a_deck_leave_the_cliff_fudge() {
         turret_index: None,
         walk: Default::default(),
         deck,
+        allow_custom_model: true,
+        anim_pose: None,
     };
     // (body bias, shadow biases)
     let mut drawn = |m: Mobile| {
@@ -542,6 +546,8 @@ fn claim_22_a_sprite_turret_vehicle_shadow_only_at_height_0() {
             turret_index: None,
             walk: Default::default(),
             deck,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[car]);
         let bias = |i: &glasnost_render::scene::Item| match i.depth {
@@ -627,6 +633,8 @@ fn harvesting_sprite_is_drawn_under_the_vehicle_body() {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     };
     let h = Some(Harvesting { frame: 97, anchor });
     // Without the file: no image, no failure.
@@ -1223,7 +1231,10 @@ fn drawn_rows<'a>(
 ) -> Vec<(Vec<[u16; 256]>, u16, u16)> {
     items
         .filter_map(|i| match i.paint {
-            Paint::Lit(s) | Paint::LitDiamond(s) | Paint::Translucent(s, _) => Some((
+            Paint::Lit(s)
+            | Paint::LitDiamond(s)
+            | Paint::Translucent(s, _)
+            | Paint::Additive(s, _) => Some((
                 scene.rows[s.base as usize..][..usize::from(s.rows)].to_vec(),
                 s.rho,
                 s.mask,
@@ -2479,6 +2490,9 @@ fn live_building_items_quirks(
             protection: None,
             adjust: Default::default(),
             buildup: None,
+            allow_custom_model: true,
+            transient_custom: false,
+            anim_pose: None,
         }],
     );
     // spec: S-0108 claim 8 (centred on the foundation's top corner; canvas 40 wide)
@@ -3785,6 +3799,8 @@ fn considered_aircraft_defaults_by_kind() {
             turret_index: None,
             walk: Default::default(),
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[m]);
         let s = entries[0]
@@ -3882,6 +3898,8 @@ fn flying_aircraft_shadow_lies_on_the_ground() {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     };
     let mut offset = |z| {
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[jet(z)]);
@@ -4079,6 +4097,8 @@ fn a_vehicle_shadow_lies_on_its_surface() {
             turret_index: None,
             walk: Default::default(),
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[m]);
         let items = &entries[0].items;
@@ -4203,6 +4223,8 @@ fn alternative_body_replaces_the_main_body_without_a_docked_spawn() {
             turret_index: None,
             walk: Default::default(),
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[car]);
         let size = |shadow: bool| {
@@ -4306,6 +4328,8 @@ fn multi_turret_draws_the_models_of_the_selected_index() {
             turret_index: index,
             walk: Default::default(),
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[car]);
         let sizes: Vec<(u32, u32)> = entries[0]
@@ -4500,6 +4524,8 @@ fn a_sprite_body_is_drawn_as_one_composed_image() {
             turret_index: index,
             walk: Default::default(),
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[car]);
         let (shadows, lit): (Vec<Item>, Vec<Item>) = entries[0]
@@ -4895,6 +4921,8 @@ fn aircraft_attitude_is_drawn() {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     };
     // The body and shadow images drawn: their scene image numbers.
     let mut images = |m: Mobile| {
@@ -5126,6 +5154,8 @@ fn claim_45_aircraft_draw_no_turret_or_barrel() {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     };
     let flying = |height: i32, turn: i32, crashing: bool| Attitude::Flying {
         height,
@@ -5231,6 +5261,8 @@ fn a_disabled_voxel_vehicle_is_drawn_at_half_brightness() {
             turret_index: None,
             walk: Default::default(),
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[car]);
         entries[0]
@@ -6553,6 +6585,8 @@ fn protection_curtain_vehicle_rows() {
                 turret_index: None,
                 walk: Default::default(),
                 deck: false,
+                allow_custom_model: true,
+                anim_pose: None,
             };
             let look = Look {
                 kind: ProtectKind::Curtain,
@@ -6604,6 +6638,9 @@ fn protection_building_body_rows() {
                     adjust: Default::default(),
                     slots: Vec::new(),
                     buildup: None,
+                    allow_custom_model: true,
+                    transient_custom: false,
+                    anim_pose: None,
                 }],
             );
             let body = drawn[0]
@@ -6751,6 +6788,9 @@ fn hut(protection: Option<super::protection::Look>, unloading: Option<Unloading>
         protection,
         adjust: Default::default(),
         buildup: None,
+        allow_custom_model: true,
+        transient_custom: false,
+        anim_pose: None,
     }
 }
 
@@ -7739,6 +7779,8 @@ fn plain_mobile(kind: Kind) -> Mobile {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     }
 }
 
@@ -10568,6 +10610,8 @@ fn voxel_mobile(kind: Kind, idx: usize, n: u32) -> Mobile {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     }
 }
 

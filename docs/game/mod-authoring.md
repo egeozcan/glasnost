@@ -89,7 +89,34 @@ With [the tools built](#build-the-tools-and-the-demos), run this from the checko
 cargo run --locked -q -p glasnost-app --example mod_tool -- pack funds target/Opening-Funds.zip
 ```
 
-The packer follows the manifest, including art dependencies such as model buffers, materials and textures. It skips unrelated files, refuses links in the inputs, validates the completed archive with the game’s reader and leaves existing destinations alone. Rebuilding unchanged inputs with the same tool gives identical ZIP bytes. Check the returned `files` list, `name` and `bytes` under `scope: "pack"`. Then [check the ZIP with your base game](#run-the-checker) to test the combination. The [agent workflow](mods-for-agents.md#pack-only-the-files-you-mean-to-ship) automates both steps.
+The packer follows the manifest, including art dependencies such as model buffers, materials and textures, as well as referenced `vfx.json` and `tilesets.json` images. It skips unrelated files, refuses links in the inputs, validates the completed archive with the game’s reader and leaves existing destinations alone. Rebuilding unchanged inputs with the same tool gives identical ZIP bytes. Check the returned `files` list, `name` and `bytes` under `scope: "pack"`. Then [check the ZIP with your base game](#run-the-checker) to test the combination. The [agent workflow](mods-for-agents.md#pack-only-the-files-you-mean-to-ship) automates both steps.
+
+### Split cosmetics for multiplayer
+
+Client-only visual layers (`vfx.json`, `tilesets.json`, and animated glTF `"animations"` in `glasnost-art/pack.json`) cannot be combined with gameplay fields in one `mod.json` so that optional visuals never alter multiplayer offers, replay dependencies or simulation hashes. To maintain both gameplay and client-only visuals in one source directory, keep the shared gameplay mod at `<dir>/mod.json` and place client-only visuals in `<dir>/visuals/`:
+
+```text
+my-mod/
+├── mod.json                    # shared gameplay mod (rules, ai, maps, static art)
+├── rules/setup.jsonc
+└── visuals/                    # reserved in --split-cosmetics mode
+    ├── manifest.json           # optional; or auto-discover vfx.json / tilesets.json / glasnost-art/pack.json / strings.json / audio.json
+    ├── vfx.json
+    ├── tilesets.json
+    └── glasnost-art/
+        ├── pack.json           # may include glTF "animations"
+        └── unit_rig.glb
+```
+
+Run:
+
+```sh
+cargo run --locked -q -p glasnost-app --example mod_tool -- pack --split-cosmetics my-mod target/My-Mod.zip
+```
+
+* **Immutable base ZIP (`target/My-Mod.zip`):** Packed verbatim from `<dir>/mod.json`. In `--split-cosmetics` mode, the top-level directory `visuals/` (case-insensitive) is reserved at the base reader boundary: any direct or transitive base reference under `visuals/` (such as `"Visuals/dust.png"` or an audio sample in `visuals/`) is rejected before writing either archive. Adding, editing or removing `<dir>/visuals/` therefore leaves `<base.zip>` bytes and multiplayer offers **100% bit-for-bit identical**.
+* **Client-only sidecar (`target/My-Mod-visuals.zip`):** Emitted beside `<base.zip>` whenever `<dir>/visuals/` declares at least one visual asset. If `<dir>/visuals/manifest.json` is present, it may declare `vfx`, `tilesets`, `art`, `strings`, `audio`, `vehicle_destroyed` and `effects` (forbidding gameplay fields); otherwise `vfx.json`, `tilesets.json`, `glasnost-art/pack.json`, `strings.json` and `audio.json` are auto-discovered. The tool synthesizes a canonical `mod.json` with `"client_only": true`, copies `version`, `author`, `description` and `target_game`, derives a unique display `name` and conflict-free slug `id` with `"load_after": [<base_effective_id>]`, validates both archives independently and pairwise before writing, and prints a `"visuals"` object in the JSON report.
+* **Standalone `--lua-map` with cosmetic packs:** On desktop you can combine `--lua-map my-map.lua` with one or more `client_only: true` cosmetic `--mod` / `--mod-dir` packages (for example a tileset pack providing the biome slug returned by `map.biome(slug)`). Passing a gameplay mod alongside `--lua-map` is rejected.
 
 To package by hand, select the **contents** of the staging folder. Opening the ZIP must reveal `mod.json` immediately. Put the output outside that folder. Use a fresh name each time. Updating an old ZIP can keep deleted files. For safety use only regular files you chose, with no links, backups, game archives or exported rules.
 
@@ -128,7 +155,7 @@ Play the version from your checkout, even before a Pages update, with
 cargo run --locked --release -p glasnost-platform-native -- --game --game-dir target/free-pack --mod site/mods/Frost-and-Ember.zip
 ```
 
-For fast local iteration on desktop, pass `--mod-dir DIR` instead of repacking a ZIP on every edit. It packs and loads the unpacked folder in memory, and the Mod Manager shows a one-click **Reload** button on its row to re-read changes from disk. You can also declare optional `strings.json` (labels, unit/building display names, lobby country names), `audio.json` (custom SFX, unit voices, EVA speech, music), `effects` (per-target `destroyed` and named `anim` VFX hooks) and `ais` (up to 16 named Lua AIs selectable per seat) in `mod.json`; see [manifest and limits](mod-packages.md#make-your-own-zip).
+For fast local iteration on desktop, pass `--mod-dir DIR` instead of repacking a ZIP on every edit. It packs and loads the unpacked folder in memory, and the Mod Manager shows a one-click **Reload** button on its row to re-read changes from disk. You can also declare optional `strings.json` (labels, unit/building display names, lobby country names), `audio.json` (custom SFX, unit voices, EVA speech, music), `effects` (per-target `destroyed` and named `anim` VFX hooks), `ais` (up to 16 named Lua AIs selectable per seat), and — in `client_only: true` cosmetic packages — `vfx.json` (particles, beams, decals, status shaders) and `tilesets.json` (custom biomes, terrain, props, ambiance and map/generator biome bindings) in `mod.json`; see [manifest and limits](mod-packages.md#make-your-own-zip).
 
 For the local browser game, follow [hosted site setup](../web.md#hosted-site) and run `cargo xtask site --serve`. Open the printed address, go to **Mods**, download the ZIP and click **Play Now**. The page never opens a mod automatically. A pull request builds and tests the site. Publication follows a push to `main` when Pages is enabled.
 
@@ -392,7 +419,11 @@ For a game check, optionally give both country IDs, human first and CPU second. 
 | `logs` | Optional array (omitted when empty, up to 64 lines per sample) containing bounded non-hashed `game.log` / `map.log` output from gameplay Lua, AI and mapgen previews. |
 | `start`, `ticks`, `state` | Simulation hash at launch, ticks run and final simulation hash. Repeat with identical inputs. |
 
-A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an OS failure before the tool starts can give no report. A valid archive can still refer to the wrong game or fail in a match. The checker reports failed simulation ticks, sampled script errors and observed packaged-art fallbacks. One short test cannot cover every seed, country, camera angle, long-game strategy or production chain. If a design deliberately requires two starts, test with `mod_tool map` using two starts and play the result. The default four-start preview will still fail. To ship just that result, use `maps` like Narrows.
+A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an OS failure before the tool starts can give no report. A valid archive can still refer to the wrong game or fail in a match. The checker reports failed simulation ticks, sampled script errors and observed packaged-art fallbacks.
+
+When the selection includes `tilesets.json`, `mod_tool check` samples up to **4 additional matching installed maps** covering declared `map_bindings` and `auto_apply_theaters`, records both the `declaring_provider` (the package that declared the winning binding) and `final_biome_provider` (the package whose biome definition won after overrides), and classifies every declared `map_bindings` and `auto_apply_theaters` entry by strict disjoint precedence: **`won` > `shadowed`** (including `superseded_by_binding` when another binding won, or `superseded_to_stock` when a later package redefined a biome without that theater and the map fell back to stock) **> `budget-skipped`** (matched valid installed maps beyond the 4-extra-map sampling cap) **> `unmatched`** (matched zero installed or packaged maps). Unmatched, shadowed and budget-skipped bindings emit nonblocking warnings while invalid assets or runtime errors fail the check.
+
+One short test cannot cover every seed, country, camera angle, long-game strategy or production chain. If a design deliberately requires two starts, test with `mod_tool map` using two starts and play the result. The default four-start preview will still fail. To ship just that result, use `maps` like Narrows.
 
 ### Explain a rules field
 
@@ -423,6 +454,8 @@ Choose a single field under `sim` or `globals.quirks`, or a whole `sides` or `co
 | Duplicate gameplay scripts | Switch off one copy if you only want the ability once. The standalone Second Wind already includes Second Wind Ability. |
 | AI loads but stands still | Look for **Lua AI stopped** during play or in the console. Run `mod_tool check` with the game folder. Verify **Lua**, regular Skirmish, compatible units, vision and available icons. Avoid storing tables in `memory`. Test in Watch mode. |
 | Missing MTL, wrong model or original sprite | Inspect the first `glasnost-art` warning after leaving. Check IDs, target kinds, sibling files, orientation, frame ranges and size. Ensure the object is actually on screen. |
+| `client_only` / `vfx` / `tilesets` or animated glTF rejected in ZIP | Remove gameplay fields (`rules`, `ai`, `ais`, `scripts`, `generators`, `maps`) from cosmetic ZIPs, or move client-only visuals and animated glTF models into `<dir>/visuals/` and run `mod_tool pack --split-cosmetics`. |
+| `map.biome()` rejected in a mod generator | Packaged mod generators cannot call `map.biome(slug)`. Bind the generator design name via `generator_bindings` in a client-only cosmetic `tilesets.json` instead. |
 | Edits have no effect | Close the match, build a new ZIP and use **Mods → Replace ZIP → Apply**. Check the displayed name and defaults. Files are held in memory during play. |
 
 For a successful change, try both desktop and web, return to the menu, remove the mod and start a base skirmish. If a selection fails, the current game stays usable. If only a particular map fails, try another or return to the menu and remove the mod. Tell players which build and base you used and how to reproduce a working matchup.

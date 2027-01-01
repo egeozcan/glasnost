@@ -147,6 +147,9 @@ enum GameEvent {
         Result<super::client::FileAnswer, String>,
     ),
     Graphics(Box<Result<Gfx, String>>),
+    /// Fired when a retired GPU atlas finishes via `queue.on_submitted_work_done`
+    /// so an F05 completion-driven recheck can run once without busy-polling.
+    AtlasRetired,
     #[cfg(not(target_arch = "wasm32"))]
     Done(Finished),
     #[cfg(target_arch = "wasm32")]
@@ -936,6 +939,30 @@ impl ApplicationHandler<GameEvent> for GameApp {
                         b.device = gfx.device_label.clone();
                         b.gpu_timer = gfx.timer.is_some();
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let wake_proxy = self.proxy.clone();
+                        gfx.draw.set_retire_wake(Some(Arc::new(move || {
+                            let _ = wake_proxy.send_event(GameEvent::AtlasRetired);
+                        })));
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        thread_local! {
+                            static WASM_RETIRE_PROXY: std::cell::RefCell<Option<EventLoopProxy<GameEvent>>> =
+                                const { std::cell::RefCell::new(None) };
+                        }
+                        WASM_RETIRE_PROXY.with(|slot| {
+                            *slot.borrow_mut() = Some(self.proxy.clone());
+                        });
+                        gfx.draw.set_retire_wake(Some(Arc::new(|| {
+                            WASM_RETIRE_PROXY.with(|slot| {
+                                if let Some(proxy) = slot.borrow().as_ref() {
+                                    let _ = proxy.send_event(GameEvent::AtlasRetired);
+                                }
+                            });
+                        })));
+                    }
                     gfx.window.request_redraw();
                     self.redraw_requested = true;
                     self.gfx = Some(gfx);
@@ -953,6 +980,14 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     event_loop.exit();
                 }
             },
+            GameEvent::AtlasRetired => {
+                if let Some(s) = self.client.session.as_mut() {
+                    s.gpu_recheck_waiting_retire = false;
+                    if s.pending_gpu_recheck && !s.redraw_suppressed() {
+                        self.request_redraw_if_shown();
+                    }
+                }
+            }
             #[cfg(not(target_arch = "wasm32"))]
             GameEvent::Done(f) => {
                 self.options.sync_event_clock(&mut self.client, now_ms());
@@ -1930,9 +1965,19 @@ pub struct GpuDraw {
     screen: (u32, (u32, u32)),
     /// Reusable quad buffer filled in place by [`super::paint::Painter::quads_into`].
     quads: Vec<glasnost_render::batch2d::Quad>,
-    /// Shared in-flight retired RGBA atlas bytes tracked across rebuilds until
-    /// queued GPU work finishes.
-    retired_rgba_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Shared in-flight retired RGBA & indexed atlas bytes tracked across
+    /// rebuilds until queued GPU work finishes.
+    retired_atlas_bytes: Arc<glasnost_render::map_gpu::RetiredAtlasBytes>,
+    /// Bounded active retry counter for transient in-flight atlas shortages.
+    inflight_retry_count: u8,
+    /// Optional completion-driven wake callback (EventLoopProxy or test hook)
+    /// armed when retirement takes longer than `MAX_INFLIGHT_RETRIES` (F05).
+    retire_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Whether `retired_atlas_bytes` currently holds our F05 wake callback.
+    retire_wake_armed: bool,
+    /// Optional injected `(side, rgba_budget, indexed_budget)` for tests.
+    #[cfg(test)]
+    test_atlas_budgets: Option<(u32, u64, u64)>,
     /// Whether `Batch2d`'s `MAP_IMAGE` binding currently points to our GPU
     /// `MapTargets::color_view` (false after CPU fallback or image removal).
     map_bound_gpu: bool,
@@ -1975,6 +2020,16 @@ pub struct DrawStats {
     pub atlas: glasnost_render::map_gpu::AtlasUse,
 }
 
+/// Maximum active retry frames for transient in-flight atlas shortages before
+/// switching to passive F05 completion-driven recovery when the scene fits cold.
+const MAX_INFLIGHT_RETRIES: u8 = 4;
+
+enum PreflightOutcome {
+    ProceedGpu,
+    TransientCpu,
+    PermanentFallback(String),
+}
+
 impl GpuDraw {
     /// A drawer for targets of `format`.
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
@@ -1989,10 +2044,242 @@ impl GpuDraw {
             size: (1, 1),
             screen: (1, (1, 1)),
             quads: Vec::new(),
-            retired_rgba_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            retired_atlas_bytes: Arc::new(glasnost_render::map_gpu::RetiredAtlasBytes::new()),
+            inflight_retry_count: 0,
+            retire_wake: None,
+            retire_wake_armed: false,
+            #[cfg(test)]
+            test_atlas_budgets: None,
             map_bound_gpu: false,
             icon_pages_serial: None,
         }
+    }
+
+    /// Installs or clears the completion-driven wake callback used for F05
+    /// recovery when atlas retirement takes more than `MAX_INFLIGHT_RETRIES`.
+    pub(crate) fn set_retire_wake(&mut self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.retire_wake = cb;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retired_atlas_bytes(&self) -> &Arc<glasnost_render::map_gpu::RetiredAtlasBytes> {
+        &self.retired_atlas_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_atlas_budgets(&mut self, budgets: Option<(u32, u64, u64)>) {
+        self.test_atlas_budgets = budgets;
+    }
+
+    fn clear_retire_wake_arm(&mut self) {
+        if self.retire_wake_armed {
+            self.retired_atlas_bytes.set_wake_callback(None);
+            self.retire_wake_armed = false;
+        }
+    }
+
+    fn preflight_current(
+        &self,
+        device: &wgpu::Device,
+        scene: &glasnost_render::scene::Scene,
+        retired: &glasnost_render::map_gpu::RetiredAtlasBytes,
+        scale: u32,
+        render_opts: glasnost_render::map_gpu::RenderOptions,
+        serial: u64,
+    ) -> Result<(), glasnost_render::map_gpu::AtlasCapacityError> {
+        if let Some(m) = self.map.as_ref().filter(|m| m.serial == serial) {
+            return m
+                .renderer
+                .preflight_scene(device, scene, retired, scale, render_opts);
+        }
+        self.preflight_cold(device, scene, retired, scale)
+    }
+
+    fn preflight_cold(
+        &self,
+        device: &wgpu::Device,
+        scene: &glasnost_render::scene::Scene,
+        retired: &glasnost_render::map_gpu::RetiredAtlasBytes,
+        scale: u32,
+    ) -> Result<(), glasnost_render::map_gpu::AtlasCapacityError> {
+        #[cfg(test)]
+        if let Some((side, rgba_budget, indexed_budget)) = self.test_atlas_budgets {
+            return MapRenderer::preflight_new_with_budgets(
+                device,
+                scene,
+                retired,
+                scale,
+                side,
+                rgba_budget,
+                indexed_budget,
+            );
+        }
+        MapRenderer::preflight_new(device, scene, retired, scale)
+    }
+
+    fn handle_transient_in_flight(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        s: &mut Session,
+        err: glasnost_render::map_gpu::AtlasCapacityError,
+        scale: u32,
+        epoch_before: u64,
+    ) -> Option<PreflightOutcome> {
+        if err.needs_live_retire {
+            self.retire_map(queue);
+            self.batch.remove_image(MAP_IMAGE);
+        } else {
+            self.map_bound_gpu = false;
+            if let Some(m) = self.map.as_mut() {
+                m.drawn = None;
+            }
+        }
+        if self.inflight_retry_count < MAX_INFLIGHT_RETRIES {
+            self.inflight_retry_count += 1;
+            s.pending_gpu_recheck = true;
+            s.gpu_recheck_waiting_retire = false;
+            s.gpu_retry_redraw_pending = true;
+            return Some(PreflightOutcome::TransientCpu);
+        }
+        // Round 16 F05: beyond MAX_INFLIGHT_RETRIES, verify cold fit with
+        // retired = 0. If the scene fits cold, stop active busy-polling and
+        // arm ONE completion-driven redraw via `RetiredAtlasBytes` instead of
+        // degrading Tier 0.
+        let zero = glasnost_render::map_gpu::RetiredAtlasBytes::new();
+        if self.preflight_cold(device, s.scene(), &zero, scale).is_ok() {
+            s.gpu_retry_redraw_pending = false;
+            s.pending_gpu_recheck = true;
+            s.gpu_recheck_waiting_retire = true;
+            if let Some(wake) = self.retire_wake.clone() {
+                let fired = Arc::new(AtomicBool::new(false));
+                let fired_cb = fired.clone();
+                self.retired_atlas_bytes
+                    .set_wake_callback(Some(Arc::new(move || {
+                        if !fired_cb.swap(true, Ordering::AcqRel) {
+                            wake();
+                        }
+                    })));
+                self.retire_wake_armed = true;
+                // Race guard: if retirement already completed between preflight
+                // and installing the callback, wake immediately without losing it.
+                if (self.retired_atlas_bytes.completed_epoch() != epoch_before
+                    || self.retired_atlas_bytes.total_bytes() == 0)
+                    && !fired.swap(true, Ordering::AcqRel)
+                {
+                    self.clear_retire_wake_arm();
+                    s.gpu_recheck_waiting_retire = false;
+                    s.gpu_retry_redraw_pending = true;
+                }
+            }
+            return Some(PreflightOutcome::TransientCpu);
+        }
+        // Does not fit cold -> intrinsic overflow; allow monotonic tier degradation.
+        None
+    }
+
+    fn preflight_and_degrade(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        s: &mut Session,
+        serial: u64,
+    ) -> PreflightOutcome {
+        let scale = s.render_scale().clamp(1, 4);
+        let render_opts = s.render_options();
+        let epoch_before = self.retired_atlas_bytes.completed_epoch();
+        let err = match self.preflight_current(
+            device,
+            s.scene(),
+            &self.retired_atlas_bytes,
+            scale,
+            render_opts,
+            serial,
+        ) {
+            Ok(()) => {
+                s.pending_gpu_recheck = false;
+                s.gpu_recheck_waiting_retire = false;
+                s.gpu_retry_redraw_pending = false;
+                self.inflight_retry_count = 0;
+                self.clear_retire_wake_arm();
+                return PreflightOutcome::ProceedGpu;
+            }
+            Err(err) => err,
+        };
+
+        // Suppressed network preflight failure (R07): NEVER mutate gpu_tier,
+        // Scene, or Live, and schedule ZERO wakeups; present this frame via
+        // lossless CPU `s.map_rgba()` and recheck at the current tier on the
+        // first unsuppressed frame.
+        if s.redraw_suppressed() {
+            s.pending_gpu_recheck = true;
+            s.gpu_recheck_waiting_retire = false;
+            s.gpu_retry_redraw_pending = false;
+            self.map_bound_gpu = false;
+            if let Some(m) = self.map.as_mut() {
+                m.drawn = None;
+            }
+            return PreflightOutcome::TransientCpu;
+        }
+
+        if err.transient_in_flight
+            && let Some(outcome) =
+                self.handle_transient_in_flight(device, queue, s, err, scale, epoch_before)
+        {
+            return outcome;
+        }
+
+        // Intrinsic overflow while unsuppressed: advance `gpu_tier` monotonically
+        // (Normal -> Tier1 -> Tier2 -> Tier3), re-running preflight after each step.
+        use crate::art::GpuDegradeTier;
+        let mut last_err = err;
+        let mut tier = s.gpu_degrade_tier();
+        while let Some(next_tier) = match tier {
+            GpuDegradeTier::Normal => Some(GpuDegradeTier::Tier1),
+            GpuDegradeTier::Tier1 => Some(GpuDegradeTier::Tier2),
+            GpuDegradeTier::Tier2 => Some(GpuDegradeTier::Tier3),
+            GpuDegradeTier::Tier3 => None,
+        } {
+            tier = next_tier;
+            s.apply_gpu_degrade_tier(tier);
+            let next_scale = s.render_scale().clamp(1, 4);
+            let next_opts = s.render_options();
+            let epoch_step = self.retired_atlas_bytes.completed_epoch();
+            match self.preflight_current(
+                device,
+                s.scene(),
+                &self.retired_atlas_bytes,
+                next_scale,
+                next_opts,
+                serial,
+            ) {
+                Ok(()) => {
+                    s.pending_gpu_recheck = false;
+                    s.gpu_recheck_waiting_retire = false;
+                    s.gpu_retry_redraw_pending = false;
+                    self.inflight_retry_count = 0;
+                    self.clear_retire_wake_arm();
+                    return PreflightOutcome::ProceedGpu;
+                }
+                Err(step_err) if step_err.transient_in_flight => {
+                    if let Some(outcome) = self.handle_transient_in_flight(
+                        device, queue, s, step_err, next_scale, epoch_step,
+                    ) {
+                        return outcome;
+                    }
+                    last_err = step_err;
+                }
+                Err(step_err) => {
+                    last_err = step_err;
+                }
+            }
+        }
+
+        s.pending_gpu_recheck = false;
+        s.gpu_recheck_waiting_retire = false;
+        s.gpu_retry_redraw_pending = false;
+        self.clear_retire_wake_arm();
+        PreflightOutcome::PermanentFallback(last_err.to_string())
     }
 
     #[cfg(test)]
@@ -2065,12 +2352,16 @@ impl GpuDraw {
         if goes {
             // design: render (#102): the atlas and targets of a finished game go now, not when the next game's are built
             self.retire_map(queue);
+            self.inflight_retry_count = 0;
+            self.clear_retire_wake_arm();
             self.batch.clear_icon_pages();
             self.icon_pages_serial = None;
             if in_game {
                 client.painter.touch_icon_pages();
             }
         } else if self.icon_pages_serial.is_some_and(|s| s != serial) {
+            self.inflight_retry_count = 0;
+            self.clear_retire_wake_arm();
             self.batch.clear_icon_pages();
             self.icon_pages_serial = None;
             if in_game {
@@ -2101,30 +2392,75 @@ impl GpuDraw {
             }
         }
         let mut actual_map_scale = 1u32;
-        if on_gpu && let Some(s) = client.session.as_ref() {
-            match self.render_map(device, queue, s, serial, encoder) {
-                Ok((phys, scale)) => {
-                    client.painter.set_image_hd(
-                        MAP_IMAGE,
-                        (phys.0 as i32, phys.1 as i32),
-                        scale > 1,
-                    );
-                    actual_map_scale = scale;
-                }
-                Err(e) => {
-                    log::warn!("this game's battlefield is drawn on the CPU: {e}");
-                    self.fallback.failed(&mut client.cpu_map, serial);
-                    self.retire_map(queue);
-                    // design: render (#101): this frame's battlefield is composed on the CPU too, so no frame shows a stale one
-                    let v = s.view();
-                    let (cw, ch, rgba) =
-                        fit_cpu_rgba_to_limit(v.size.0, v.size.1, s.map_rgba(), max_tex);
-                    self.batch
-                        .set_image(device, queue, MAP_IMAGE, cw, ch, &rgba);
-                    client
-                        .painter
-                        .set_image_hd(MAP_IMAGE, (cw as i32, ch as i32), false);
-                    actual_map_scale = 1;
+        if on_gpu {
+            let outcome = client
+                .session
+                .as_mut()
+                .map(|s| self.preflight_and_degrade(device, queue, s, serial));
+            if let (Some(outcome), Some(s)) = (outcome, client.session.as_ref()) {
+                match outcome {
+                    PreflightOutcome::ProceedGpu => {
+                        match self.render_map(device, queue, s, serial, encoder) {
+                            Ok((phys, scale)) => {
+                                self.inflight_retry_count = 0;
+                                client.painter.set_image_hd(
+                                    MAP_IMAGE,
+                                    (phys.0 as i32, phys.1 as i32),
+                                    scale > 1,
+                                );
+                                actual_map_scale = scale;
+                            }
+                            Err(e) => {
+                                log::warn!("this game's battlefield is drawn on the CPU: {e}");
+                                self.fallback.failed(&mut client.cpu_map, serial);
+                                self.retire_map(queue);
+                                self.clear_retire_wake_arm();
+                                // design: render (#101): this frame's battlefield is composed on the CPU too, so no frame shows a stale one
+                                let v = s.view();
+                                let (cw, ch, rgba) = fit_cpu_rgba_to_limit(
+                                    v.size.0,
+                                    v.size.1,
+                                    s.map_rgba(),
+                                    max_tex,
+                                );
+                                self.batch
+                                    .set_image(device, queue, MAP_IMAGE, cw, ch, &rgba);
+                                client.painter.set_image_hd(
+                                    MAP_IMAGE,
+                                    (cw as i32, ch as i32),
+                                    false,
+                                );
+                                actual_map_scale = 1;
+                            }
+                        }
+                    }
+                    PreflightOutcome::TransientCpu => {
+                        // Present ONLY this frame via lossless CPU composition
+                        // without entering permanent `self.fallback.failed`.
+                        let v = s.view();
+                        let (cw, ch, rgba) =
+                            fit_cpu_rgba_to_limit(v.size.0, v.size.1, s.map_rgba(), max_tex);
+                        self.batch
+                            .set_image(device, queue, MAP_IMAGE, cw, ch, &rgba);
+                        client
+                            .painter
+                            .set_image_hd(MAP_IMAGE, (cw as i32, ch as i32), false);
+                        actual_map_scale = 1;
+                    }
+                    PreflightOutcome::PermanentFallback(e) => {
+                        log::warn!("this game's battlefield is drawn on the CPU: {e}");
+                        self.fallback.failed(&mut client.cpu_map, serial);
+                        self.retire_map(queue);
+                        let v = s.view();
+                        let (cw, ch, rgba) =
+                            fit_cpu_rgba_to_limit(v.size.0, v.size.1, s.map_rgba(), max_tex);
+                        self.batch
+                            .set_image(device, queue, MAP_IMAGE, cw, ch, &rgba);
+                        client
+                            .painter
+                            .set_image_hd(MAP_IMAGE, (cw as i32, ch as i32), false);
+                        actual_map_scale = 1;
+                    }
                 }
             }
         }
@@ -2238,15 +2574,47 @@ impl GpuDraw {
             // design: render (#102): the old renderer and its target go before the new one is built, so the two atlases never exist at once
             self.retire_map(queue);
             self.batch.remove_image(MAP_IMAGE);
-            let mut renderer = MapRenderer::new_scaled(
-                device,
-                queue,
-                s.scene(),
-                COLOR_FORMAT,
-                self.retired_rgba_bytes.clone(),
-                scale,
-            )
-            .map_err(|e| e.to_string())?;
+            let mut renderer = {
+                #[cfg(test)]
+                {
+                    if let Some((side, rgba_budget, indexed_budget)) = self.test_atlas_budgets {
+                        MapRenderer::with_side_and_budgets(
+                            device,
+                            queue,
+                            s.scene(),
+                            COLOR_FORMAT,
+                            side,
+                            rgba_budget,
+                            indexed_budget,
+                            self.retired_atlas_bytes.clone(),
+                            scale,
+                        )
+                        .map_err(|e| e.to_string())?
+                    } else {
+                        MapRenderer::new_scaled(
+                            device,
+                            queue,
+                            s.scene(),
+                            COLOR_FORMAT,
+                            self.retired_atlas_bytes.clone(),
+                            scale,
+                        )
+                        .map_err(|e| e.to_string())?
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    MapRenderer::new_scaled(
+                        device,
+                        queue,
+                        s.scene(),
+                        COLOR_FORMAT,
+                        self.retired_atlas_bytes.clone(),
+                        scale,
+                    )
+                    .map_err(|e| e.to_string())?
+                }
+            };
             if render_opts.true_color {
                 renderer
                     .sync_for_scale_opts(device, queue, s.scene(), scale, render_opts)

@@ -1,0 +1,2761 @@
+//! Pillar 2 & Pillar 3 runtime: data-driven VFX particles, beams, decals,
+//! trails, status tag rules, and unit status styling.
+//!
+//! Strictly presentation-only: uses a dedicated cosmetic `Rng(0x6350_0001)`
+//! and never mutates simulation state or `World::rng`.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
+
+use glasnost_num::F64;
+use glasnost_render::compose::{
+    DepthTest, Paint, Profile, Shade, StatusTint, TintMode, Translucency,
+};
+use glasnost_render::projection::{height_lift, project_lifted};
+use glasnost_render::scene::{Group, Item, ItemDepth, Scene};
+use glasnost_render::spots::{Spot, SpotGroup, SpotKind};
+use glasnost_sim::cloak::CloakState;
+use glasnost_sim::combat::effects::Effect;
+use glasnost_sim::combat::veterancy::{Rank, rank_of};
+use glasnost_sim::mutation::MakerEvent;
+use glasnost_sim::rules::{Kind as SimKind, SimRules};
+use glasnost_sim::world::{HouseId, Object, ObjectId, Pos, Target, World};
+
+use super::FastHashMap;
+use super::combat::flat;
+use super::model_anim::{
+    DeployAnimSource, TickEffectIndex, ViewMode, offset_pos, point_visible, real_type_authorized,
+    sim_player_anim_bytes, warning_marker_authorized,
+};
+use super::protection;
+use super::watch::Sight as WatchSight;
+use crate::art::{EffectGrid, Frames, GpuDegradeTier, Sheet};
+use crate::game::mod_vfx::{
+    BeamBlend, BeamId, BlendMode, BuiltinSimState, CompiledHook, DecalEndMode, DecalFrameSelect,
+    DecalId, HookAnchor, HookEvent, ModVfx, ParticleId, StatusId, StatusStyleSpec, StatusTarget,
+    TagPredicate, VfxSpriteSheet, VfxTintMode,
+};
+use crate::settings::VfxQuality;
+
+/// Fixed seed for presentation-only cosmetic VFX randomness (NEVER touches `World::rng`).
+pub(crate) const COSMETIC_VFX_SEED: u32 = 0x6350_0001;
+
+/// Zero-dependency inline status tag storage per object (cap 8, shortest-remaining eviction).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnitTags {
+    entries: [(StatusId, i64); 8],
+    len: u8,
+}
+
+impl UnitTags {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    /// Inserts or refreshes `status` with `expires_at_ms`. On a 9th distinct
+    /// tag, evicts the entry with the smallest `(expires_at_ms, status_id)`.
+    pub(crate) fn insert(&mut self, status: StatusId, expires_at_ms: i64) {
+        let n = usize::from(self.len);
+        for slot in &mut self.entries[..n] {
+            if slot.0 == status {
+                slot.1 = slot.1.max(expires_at_ms);
+                return;
+            }
+        }
+        if n < 8 {
+            self.entries[n] = (status, expires_at_ms);
+            self.len += 1;
+            return;
+        }
+        let mut victim = 0usize;
+        for i in 1..8 {
+            let (si, ei) = self.entries[i];
+            let (sv, ev) = self.entries[victim];
+            if (ei, si) < (ev, sv) {
+                victim = i;
+            }
+        }
+        self.entries[victim] = (status, expires_at_ms);
+    }
+
+    /// Removes tags whose `expires_at_ms <= clock_ms`.
+    pub(crate) fn prune(&mut self, clock_ms: i64) {
+        let mut write = 0usize;
+        let n = usize::from(self.len);
+        for read in 0..n {
+            if self.entries[read].1 > clock_ms {
+                self.entries[write] = self.entries[read];
+                write += 1;
+            }
+        }
+        self.len = write as u8;
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = StatusId> + '_ {
+        self.entries[..usize::from(self.len)]
+            .iter()
+            .map(|&(id, _)| id)
+    }
+}
+
+/// Per-quality-tier runtime caps (Section 2.3).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VfxTierCaps {
+    pub particles: usize,
+    pub beams: usize,
+    pub decals: usize,
+    pub spawns_per_tick: usize,
+    pub spots_acc: usize,
+    pub spots_test: usize,
+    pub sprite_draws: usize,
+    pub sprite_sampled_px: usize,
+    pub sprite_screen_px: usize,
+    pub delayed: usize,
+    pub trails: usize,
+    pub tags: usize,
+    pub count_scale: f32,
+}
+
+impl VfxTierCaps {
+    pub(crate) fn of(q: VfxQuality) -> Self {
+        match q {
+            VfxQuality::High => Self {
+                particles: 1024,
+                beams: 128,
+                decals: 256,
+                spawns_per_tick: 128,
+                spots_acc: 8192,
+                spots_test: 16384,
+                sprite_draws: 128,
+                sprite_sampled_px: 2_000_000,
+                sprite_screen_px: 4_000_000,
+                delayed: 256,
+                trails: 512,
+                tags: 512,
+                count_scale: 1.0,
+            },
+            VfxQuality::Medium => Self {
+                particles: 512,
+                beams: 64,
+                decals: 128,
+                spawns_per_tick: 64,
+                spots_acc: 4096,
+                spots_test: 8192,
+                sprite_draws: 64,
+                sprite_sampled_px: 1_000_000,
+                sprite_screen_px: 2_000_000,
+                delayed: 128,
+                trails: 256,
+                tags: 384,
+                count_scale: 0.75,
+            },
+            VfxQuality::Low => Self {
+                particles: 128,
+                beams: 24,
+                decals: 48,
+                spawns_per_tick: 24,
+                spots_acc: 1536,
+                spots_test: 3072,
+                sprite_draws: 24,
+                sprite_sampled_px: 384_000,
+                sprite_screen_px: 1_000_000,
+                delayed: 64,
+                trails: 128,
+                tags: 256,
+                count_scale: 0.5,
+            },
+        }
+    }
+}
+
+/// Dual-metric per-draw sprite budget shared across decals, textured particles,
+/// and status overlays (carried from `effects_end` into `redraw_status`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpriteDrawBudget {
+    pub remaining_draws: usize,
+    pub remaining_sampled_px: usize,
+    pub remaining_screen_px: usize,
+    pub render_scale: u32,
+}
+
+impl SpriteDrawBudget {
+    pub(crate) fn for_quality(q: VfxQuality, render_scale: u32) -> Self {
+        let c = VfxTierCaps::of(q);
+        Self {
+            remaining_draws: c.sprite_draws,
+            remaining_sampled_px: c.sprite_sampled_px,
+            remaining_screen_px: c.sprite_screen_px,
+            render_scale: render_scale.clamp(1, 4),
+        }
+    }
+
+    /// Selects the highest affordable sheet density `d ∈ 1..=max_density` and
+    /// charges draw, sampled pixel, and screen pixel counters atomically.
+    pub(crate) fn try_charge(&mut self, sheet: &Sheet, max_density: u8) -> Option<u8> {
+        if self.remaining_draws == 0 {
+            return None;
+        }
+        let lw = sheet.logical_size.0.max(0) as usize;
+        let lh = sheet.logical_size.1.max(0) as usize;
+        if lw == 0 || lh == 0 {
+            return None;
+        }
+        let rs = self.render_scale as usize;
+        let screen_px = lw.saturating_mul(lh).saturating_mul(rs).saturating_mul(rs);
+        if screen_px > self.remaining_screen_px {
+            return None;
+        }
+        let cap = sheet.scale.min(max_density).max(1);
+        for d in (1..=cap).rev() {
+            let ds = usize::from(d);
+            let sampled_px = lw.saturating_mul(ds).saturating_mul(lh.saturating_mul(ds));
+            if sampled_px <= self.remaining_sampled_px {
+                self.remaining_draws -= 1;
+                self.remaining_sampled_px -= sampled_px;
+                self.remaining_screen_px -= screen_px;
+                return Some(d);
+            }
+        }
+        None
+    }
+}
+
+/// Geometry snapshot of visible decals for paint-only vs. geometry-rebuild cell-pass updates.
+pub(crate) type DecalSnapshot = Vec<(u64, u32, u64, i32, i32, u32, u32)>;
+/// Paint state snapshot of visible decals to detect Shade/opacity changes cleanly.
+pub(crate) type DecalPaintState = Vec<(u64, Paint)>;
+
+/// Anchor provenance for a spawned ground decal (incorporating Round 16 F06).
+#[derive(Clone, Debug)]
+pub(crate) enum DecalAnchor {
+    /// Fixed ground position, optionally retaining minimal kill provenance
+    /// (`hidden_from`) after an authorized lethal impact transitions to ground (F06).
+    Ground {
+        pos: Pos,
+        kill_hidden_from: Option<Vec<HouseId>>,
+    },
+    /// Live host attachment (`ShotAnim` or `Anim` with `owner`).
+    Attached { host: ObjectId, displacement: Pos },
+    /// Live object target (`weapon` hook with `anchor: Target` on `Target::Object`).
+    /// Transitions to `Ground { pos, kill_hidden_from }` if the target later dies
+    /// while authorized (F06).
+    ObjectTarget { target: ObjectId },
+    /// Deploy-attributed ground decal (`DeployAnimSource::Owned(vid)`).
+    SourceVehicleGround { pos: Pos, source_vehicle: ObjectId },
+    /// Warning-marker ground decal (`sim_anim.warning.is_some()`).
+    WarningGround { pos: Pos, sim_anim_id: ObjectId },
+}
+
+#[derive(Clone, Debug)]
+struct ActiveDecal {
+    uid: u64,
+    spec_id: DecalId,
+    anchor: DecalAnchor,
+    frame_seed: u32,
+    born_ms: i64,
+}
+
+/// Anchor provenance for an active particle.
+#[derive(Clone, Debug)]
+enum ParticleProvenance {
+    Free,
+    Attached { host: ObjectId, displacement: Pos },
+    SourceVehicle(ObjectId),
+    Warning(ObjectId),
+}
+
+#[derive(Clone, Debug)]
+struct ActiveParticle {
+    spec_id: ParticleId,
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    age_ms: f32,
+    lifetime_ms: f32,
+    provenance: ParticleProvenance,
+}
+
+/// Endpoint provenance for an active beam.
+#[derive(Clone, Copy, Debug)]
+enum BeamEndpoint {
+    Fixed(Pos),
+    LiveObject { id: ObjectId },
+    AuthorizedKill { pos: Pos },
+}
+
+#[derive(Clone, Debug)]
+struct ActiveBeam {
+    spec_id: BeamId,
+    from: BeamEndpoint,
+    to: BeamEndpoint,
+    age_ms: f32,
+    duration_ms: f32,
+    /// Pre-generated spawn-time arc jitter offsets (NEVER call `self.rng` in `draw_*`).
+    jitter: Vec<(i16, i16)>,
+}
+
+/// Pending authorization metadata shared by start-time (`loop_delay`) and delayed (`delay_ms`) hooks.
+#[derive(Clone, Debug)]
+struct HookExecution {
+    hook_idx: usize,
+    pos: Pos,
+    attached: Option<(ObjectId, Pos)>,
+    source_vehicle: Option<ObjectId>,
+    sim_anim_id: Option<ObjectId>,
+    maker_id: Option<ObjectId>,
+    is_warning: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PendingStartHook {
+    exec: HookExecution,
+}
+
+#[derive(Clone, Debug)]
+struct DelayedHook {
+    exec: HookExecution,
+    fire_at_ms: i64,
+}
+
+/// Pre-resolved `StatusTagRule` with unit type strings compiled to `(SimKind, u32)`.
+#[derive(Clone, Debug)]
+struct ResolvedTagRule {
+    status: StatusId,
+    unit_types: Option<BTreeSet<(SimKind, u32)>>,
+    when: TagPredicate,
+}
+
+/// Resolved winning custom status visual style for one unit/building on a frame.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedStatusStyle {
+    pub(crate) tint: Option<StatusTint>,
+    pub(crate) translucency: Option<Translucency>,
+    pub(crate) overlay_sheet_id: Option<usize>,
+    pub(crate) overlay_frame: u32,
+}
+
+fn to_render_tint_mode(m: VfxTintMode) -> TintMode {
+    match m {
+        VfxTintMode::Mix => TintMode::Mix,
+        VfxTintMode::Additive => TintMode::Additive,
+        VfxTintMode::Multiply => TintMode::Multiply,
+        VfxTintMode::Desaturate => TintMode::Desaturate,
+        VfxTintMode::Rim => TintMode::Rim,
+        VfxTintMode::Scanline => TintMode::Scanline,
+    }
+}
+
+fn sheet_from_vfx(s: &VfxSpriteSheet) -> Option<Sheet> {
+    let mut sheet = EffectGrid::new(s.file.clone(), s.columns, s.rows, s.offset, s.scale)
+        .with_decoded(s.image.clone(), 0)
+        .ok()?;
+    sheet.set_id(s.sheet_id);
+    Some(sheet)
+}
+
+/// Presentation-only runtime player for Pillar 2 (VFX) & Pillar 3 (Unit Status Styles).
+pub(crate) struct ModVfxPlayer {
+    vfx: Option<Arc<ModVfx>>,
+    sheets: BTreeMap<usize, Sheet>,
+    quality: VfxQuality,
+    gpu_tier: GpuDegradeTier,
+    rng: glasnost_sim::rng::Rng,
+    clock_ms: i64,
+    next_decal_uid: u64,
+    particles: VecDeque<ActiveParticle>,
+    beams: VecDeque<ActiveBeam>,
+    decals: VecDeque<ActiveDecal>,
+    pending_start: VecDeque<PendingStartHook>,
+    delayed: VecDeque<DelayedHook>,
+    trail_accum: FastHashMap<(ObjectId, usize, usize), f32>,
+    unit_tags: FastHashMap<ObjectId, UnitTags>,
+    tag_rules: Vec<ResolvedTagRule>,
+    frames: Frames,
+    decal_paint_dirty: bool,
+    last_decal_snapshot: DecalSnapshot,
+    last_decal_paints: DecalPaintState,
+    /// Sprite draw budget carried from `draw_effects` into `draw_status`.
+    carried_budget: Option<SpriteDrawBudget>,
+    /// Scene image IDs used by currently surviving visible decals (protected at Tier 2, F03).
+    active_decal_image_ids: HashSet<u32>,
+}
+
+impl Default for ModVfxPlayer {
+    fn default() -> Self {
+        Self::new(None, VfxQuality::default(), None)
+    }
+}
+
+impl ModVfxPlayer {
+    pub(crate) fn new(
+        vfx: Option<Arc<ModVfx>>,
+        quality: VfxQuality,
+        rules: Option<&SimRules>,
+    ) -> Self {
+        let mut sheets = BTreeMap::new();
+        if let Some(ref v) = vfx {
+            for p in &v.particles {
+                if let Some(sp) = &p.sprite
+                    && let Some(sh) = sheet_from_vfx(&sp.sheet)
+                {
+                    sheets.insert(sp.sheet.sheet_id, sh);
+                }
+            }
+            for d in &v.decals {
+                if let Some(sh) = sheet_from_vfx(&d.sheet) {
+                    sheets.insert(d.sheet.sheet_id, sh);
+                }
+            }
+            for st in &v.statuses {
+                if let Some(ov) = &st.overlay
+                    && let Some(sh) = sheet_from_vfx(&ov.sheet)
+                {
+                    sheets.insert(ov.sheet.sheet_id, sh);
+                }
+            }
+        }
+        let mut player = Self {
+            vfx,
+            sheets,
+            quality,
+            gpu_tier: GpuDegradeTier::Normal,
+            rng: glasnost_sim::rng::Rng::new(COSMETIC_VFX_SEED),
+            clock_ms: 0,
+            next_decal_uid: 1,
+            particles: VecDeque::new(),
+            beams: VecDeque::new(),
+            decals: VecDeque::new(),
+            pending_start: VecDeque::new(),
+            delayed: VecDeque::new(),
+            trail_accum: FastHashMap::default(),
+            unit_tags: FastHashMap::default(),
+            tag_rules: Vec::new(),
+            frames: Frames::default(),
+            decal_paint_dirty: false,
+            last_decal_snapshot: Vec::new(),
+            last_decal_paints: Vec::new(),
+            carried_budget: None,
+            active_decal_image_ids: HashSet::new(),
+        };
+        if let Some(r) = rules {
+            player.compile_tag_rules(r);
+        }
+        player
+    }
+
+    pub(crate) fn decal_paint_dirty(&self) -> bool {
+        self.decal_paint_dirty
+    }
+
+    pub(crate) fn clear_decal_paint_dirty(&mut self) {
+        self.decal_paint_dirty = false;
+    }
+
+    pub(crate) fn active_decal_image_ids(&self) -> &HashSet<u32> {
+        &self.active_decal_image_ids
+    }
+
+    /// Pre-resolves `ModVfx::tag_rules` unit type names into `(SimKind, u32)` once at load/reset.
+    pub(crate) fn compile_tag_rules(&mut self, rules: &SimRules) {
+        self.tag_rules.clear();
+        let Some(vfx) = &self.vfx else {
+            return;
+        };
+        for r in &vfx.tag_rules {
+            let unit_types = if r.when.unit_types.is_empty() {
+                None
+            } else {
+                let mut set = BTreeSet::new();
+                for name in &r.when.unit_types {
+                    for kind in [
+                        SimKind::Infantry,
+                        SimKind::Vehicle,
+                        SimKind::Aircraft,
+                        SimKind::Building,
+                    ] {
+                        if let Some(idx) = rules.index_of(kind, name) {
+                            set.insert((kind, idx));
+                        }
+                    }
+                }
+                Some(set)
+            };
+            self.tag_rules.push(ResolvedTagRule {
+                status: r.status,
+                unit_types,
+                when: r.when.clone(),
+            });
+        }
+    }
+
+    /// Clears all viewer-dependent state on `Live::resume` or `ViewMode` change.
+    pub(crate) fn reset(&mut self, rules: Option<&SimRules>) {
+        self.rng = glasnost_sim::rng::Rng::new(COSMETIC_VFX_SEED);
+        self.clock_ms = 0;
+        self.particles.clear();
+        self.beams.clear();
+        self.decals.clear();
+        self.pending_start.clear();
+        self.delayed.clear();
+        self.trail_accum.clear();
+        self.unit_tags.clear();
+        self.last_decal_snapshot.clear();
+        self.last_decal_paints.clear();
+        self.active_decal_image_ids.clear();
+        self.decal_paint_dirty = false;
+        if let Some(r) = rules {
+            self.compile_tag_rules(r);
+        }
+    }
+
+    /// Installs a new `VfxQuality` tier, trimming all active pools to the new caps.
+    pub(crate) fn set_quality(&mut self, quality: VfxQuality) {
+        self.quality = quality;
+        let caps = VfxTierCaps::of(quality);
+        while self.particles.len() > caps.particles {
+            self.particles.pop_front();
+        }
+        while self.beams.len() > caps.beams {
+            self.beams.pop_front();
+        }
+        while self.decals.len() > caps.decals {
+            self.decals.pop_front();
+        }
+        while self.delayed.len() > caps.delayed {
+            self.delayed.pop_front();
+        }
+        while self.pending_start.len() > caps.delayed {
+            self.pending_start.pop_front();
+        }
+        if self.trail_accum.len() > caps.trails {
+            let excess = self.trail_accum.len() - caps.trails;
+            let mut keys: Vec<_> = self.trail_accum.keys().copied().collect();
+            keys.sort_unstable();
+            for k in keys.into_iter().take(excess) {
+                self.trail_accum.remove(&k);
+            }
+        }
+        if self.unit_tags.len() > caps.tags {
+            let excess = self.unit_tags.len() - caps.tags;
+            let mut keys: Vec<_> = self.unit_tags.keys().copied().collect();
+            keys.sort_unstable();
+            for k in keys.into_iter().take(excess) {
+                self.unit_tags.remove(&k);
+            }
+        }
+    }
+
+    /// Sets `GpuDegradeTier`, downgrading HD sheet slots in place at Tier 1+ and
+    /// evicting unused optional VFX/status sheet slots at Tier 2+ (Round 16 F03).
+    pub(crate) fn apply_gpu_degrade_tier(
+        &mut self,
+        scene: &mut Scene,
+        tier: GpuDegradeTier,
+        protected_ids: &HashSet<u32>,
+    ) -> crate::art::DowngradeReport {
+        self.gpu_tier = tier;
+        let max_scale = tier.max_scale();
+        let sheets = &self.sheets;
+        let report = self
+            .frames
+            .downgrade_in_place_for_tier(scene, max_scale, |id| sheets.get(&id));
+        if tier >= GpuDegradeTier::Tier2 {
+            let mut keep = protected_ids.clone();
+            keep.extend(self.active_decal_image_ids.iter().copied());
+            self.frames.evict_unused_optional_for_tier2(scene, &keep);
+        }
+        report
+    }
+
+    pub(crate) fn release_redundant_slots(&mut self, scene: &mut Scene, ids: &[u32]) {
+        self.frames.release_redundant_slots(scene, ids);
+    }
+
+    pub(crate) fn mark_decals_paint_dirty(&mut self) {
+        if !self.decals.is_empty() || !self.last_decal_snapshot.is_empty() {
+            self.decal_paint_dirty = true;
+        }
+    }
+
+    fn rng_f32(&mut self) -> f32 {
+        (self.rng.raw() as f32) / (u32::MAX as f32)
+    }
+
+    fn rng_range(&mut self, lo: f32, hi: f32) -> f32 {
+        if hi <= lo {
+            lo
+        } else {
+            lo + (hi - lo) * self.rng_f32()
+        }
+    }
+
+    fn object_type_name(w: &World, kind: SimKind, index: u32) -> Option<&str> {
+        match kind {
+            SimKind::Building => w
+                .rules()
+                .buildings
+                .get(index as usize)
+                .map(|b| b.name.as_str()),
+            SimKind::Terrain => w
+                .rules()
+                .terrain
+                .get(index as usize)
+                .map(|t| t.name.as_str()),
+            _ => w.rules().unit(kind, index).map(|u| u.name.as_str()),
+        }
+    }
+
+    fn resolve_execution_anchor(
+        &self,
+        w: &World,
+        view_mode: ViewMode,
+        sight: Option<&WatchSight>,
+        exec: &HookExecution,
+        sensors: &mut Option<Vec<ObjectId>>,
+    ) -> Option<Pos> {
+        let viewer = view_mode.house();
+        if let Some(vid) = exec.source_vehicle
+            && !TickEffectIndex::live_body_authorized(w, view_mode, sight, vid)
+        {
+            return None;
+        }
+        if exec.is_warning {
+            let aid = exec.sim_anim_id?;
+            let s = w.anims.anims.get(&aid)?;
+            let warning = s.warning?;
+            let at = s.pos.unwrap_or(exec.pos);
+            if !warning_marker_authorized(w, view_mode, warning, at, sensors)
+                || !point_visible(w, viewer, sight, at)
+            {
+                return None;
+            }
+            return Some(at);
+        }
+        if let Some((host, disp)) = exec.attached {
+            if !TickEffectIndex::live_body_authorized(w, view_mode, sight, host) {
+                return None;
+            }
+            let h = w.obj(host)?;
+            let anchor = offset_pos(h.pos, disp);
+            if !point_visible(w, viewer, sight, anchor) {
+                return None;
+            }
+            return Some(anchor);
+        }
+        if !point_visible(w, viewer, sight, exec.pos) {
+            return None;
+        }
+        Some(exec.pos)
+    }
+
+    fn spawn_particles_from_spec(
+        &mut self,
+        spec_id: ParticleId,
+        pos: Pos,
+        provenance: ParticleProvenance,
+        spawns_left: &mut usize,
+    ) {
+        let Some(vfx) = self.vfx.as_ref().cloned() else {
+            return;
+        };
+        let Some(spec) = vfx.particles.get(usize::from(spec_id.0)) else {
+            return;
+        };
+        let caps = VfxTierCaps::of(self.quality);
+        let desired = ((f32::from(spec.count) * caps.count_scale).round() as usize).max(1);
+        let count = desired.min(*spawns_left);
+        if count == 0 {
+            return;
+        }
+        *spawns_left -= count;
+        let spread_rad = spec.spread_deg.to_radians();
+        for _ in 0..count {
+            let angle = self.rng_range(0.0, std::f32::consts::TAU);
+            let elev = if spread_rad <= 0.001 {
+                std::f32::consts::FRAC_PI_2
+            } else {
+                std::f32::consts::FRAC_PI_2 - self.rng_range(0.0, spread_rad * 0.5)
+            };
+            let spd = self.rng_range(spec.speed[0], spec.speed[1]);
+            let horiz = spd * elev.cos();
+            let vx = horiz * angle.cos();
+            let vy = horiz * angle.sin();
+            let vz = spd * elev.sin();
+            let life = self.rng_range(spec.lifetime_ms[0] as f32, spec.lifetime_ms[1] as f32);
+            if self.particles.len() >= caps.particles {
+                self.particles.pop_front();
+            }
+            self.particles.push_back(ActiveParticle {
+                spec_id,
+                x: pos.x as f32,
+                y: pos.y as f32,
+                z: (pos.z.saturating_add(spec.z_offset)) as f32,
+                vx,
+                vy,
+                vz,
+                age_ms: 0.0,
+                lifetime_ms: life.max(1.0),
+                provenance: provenance.clone(),
+            });
+        }
+    }
+
+    fn spawn_decal(&mut self, spec_id: DecalId, anchor: DecalAnchor) {
+        let caps = VfxTierCaps::of(self.quality);
+        let frame_seed = self.rng.raw();
+        if self.decals.len() >= caps.decals {
+            self.decals.pop_front();
+        }
+        let uid = self.next_decal_uid;
+        self.next_decal_uid = self.next_decal_uid.wrapping_add(1);
+        self.decals.push_back(ActiveDecal {
+            uid,
+            spec_id,
+            anchor,
+            frame_seed,
+            born_ms: self.clock_ms,
+        });
+    }
+
+    fn spawn_beam(&mut self, spec_id: BeamId, from: BeamEndpoint, to: BeamEndpoint) {
+        let Some(vfx) = self.vfx.as_ref().cloned() else {
+            return;
+        };
+        let Some(spec) = vfx.beams.get(usize::from(spec_id.0)) else {
+            return;
+        };
+        let caps = VfxTierCaps::of(self.quality);
+        let segs = usize::from(spec.arc_segments.max(1));
+        let mut jitter = Vec::with_capacity(segs.saturating_sub(1));
+        let j = i32::from(spec.arc_jitter);
+        if segs > 1 && j > 0 {
+            for _ in 1..segs {
+                let jx = self.rng.ranged(-j, j, false) as i16;
+                let jy = self.rng.ranged(-j, j, false) as i16;
+                jitter.push((jx, jy));
+            }
+        }
+        if self.beams.len() >= caps.beams {
+            self.beams.pop_front();
+        }
+        self.beams.push_back(ActiveBeam {
+            spec_id,
+            from,
+            to,
+            age_ms: 0.0,
+            duration_ms: spec.duration_ms.max(1) as f32,
+            jitter,
+        });
+    }
+
+    fn apply_status_tag(
+        &mut self,
+        w: &World,
+        view_mode: ViewMode,
+        sight: Option<&WatchSight>,
+        recipient: ObjectId,
+        status: StatusId,
+        duration_ms: u32,
+    ) {
+        if !TickEffectIndex::live_body_authorized(w, view_mode, sight, recipient) {
+            return;
+        }
+        let caps = VfxTierCaps::of(self.quality);
+        if !self.unit_tags.contains_key(&recipient) && self.unit_tags.len() >= caps.tags {
+            return;
+        }
+        let expires = self.clock_ms.saturating_add(i64::from(duration_ms));
+        self.unit_tags
+            .entry(recipient)
+            .or_default()
+            .insert(status, expires);
+    }
+
+    fn fire_anim_hook(
+        &mut self,
+        hook_idx: usize,
+        pos: Pos,
+        exec: &HookExecution,
+        spawns_left: &mut usize,
+    ) {
+        let Some(vfx) = self.vfx.as_ref().cloned() else {
+            return;
+        };
+        let Some(hook) = vfx.hooks.get(hook_idx) else {
+            return;
+        };
+        let provenance = if exec.is_warning {
+            exec.sim_anim_id
+                .map_or(ParticleProvenance::Free, ParticleProvenance::Warning)
+        } else if let Some((host, displacement)) = exec.attached {
+            ParticleProvenance::Attached { host, displacement }
+        } else if let Some(vid) = exec.source_vehicle {
+            ParticleProvenance::SourceVehicle(vid)
+        } else {
+            ParticleProvenance::Free
+        };
+        for &pid in &hook.particles {
+            self.spawn_particles_from_spec(pid, pos, provenance.clone(), spawns_left);
+        }
+        let decal_anchor = if exec.is_warning {
+            exec.sim_anim_id
+                .map(|sim_anim_id| DecalAnchor::WarningGround { pos, sim_anim_id })
+        } else if let Some((host, displacement)) = exec.attached {
+            Some(DecalAnchor::Attached { host, displacement })
+        } else if let Some(source_vehicle) = exec.source_vehicle {
+            Some(DecalAnchor::SourceVehicleGround {
+                pos,
+                source_vehicle,
+            })
+        } else {
+            Some(DecalAnchor::Ground {
+                pos,
+                kill_hidden_from: None,
+            })
+        };
+        if let Some(anchor) = decal_anchor {
+            for &did in &hook.decals {
+                self.spawn_decal(did, anchor.clone());
+            }
+        }
+    }
+
+    /// Per-tick update called ONCE in `Live::after_tick()` (NEVER in `redraw()`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn take_effects(
+        &mut self,
+        w: &World,
+        effects: &[Effect],
+        kill_index: &TickEffectIndex,
+        deploy_sources: &[DeployAnimSource],
+        dt_ms: f32,
+        view_mode: ViewMode,
+        sight: Option<&WatchSight>,
+    ) {
+        let Some(vfx) = self.vfx.clone() else {
+            return;
+        };
+        let viewer = view_mode.house();
+        let caps = VfxTierCaps::of(self.quality);
+        let dt_i64 = dt_ms.round().max(0.0) as i64;
+        self.clock_ms = self.clock_ms.saturating_add(dt_i64);
+        let dt_sec = dt_ms / 1000.0;
+
+        // 1. Prune expired tags & removed/unauthorized objects from unit_tags & trail_accum.
+        let clock = self.clock_ms;
+        self.unit_tags.retain(|&id, tags| {
+            if !TickEffectIndex::live_body_authorized(w, view_mode, sight, id) {
+                return false;
+            }
+            tags.prune(clock);
+            !tags.is_empty()
+        });
+        self.trail_accum.retain(|&(id, _, _), _| {
+            TickEffectIndex::live_body_authorized(w, view_mode, sight, id)
+        });
+
+        // 2. Round 16 F06: transition any active ObjectTarget decals whose target
+        //    was killed on this tick while authorized to a fixed ground anchor!
+        self.decals.retain_mut(|d| {
+            if let DecalAnchor::ObjectTarget { target } = d.anchor {
+                if let Some(kill) = kill_index.authorized_first_live_kill(w, target, viewer, sight)
+                {
+                    d.anchor = DecalAnchor::Ground {
+                        pos: kill.pos,
+                        kill_hidden_from: Some(kill.hidden_from.clone()),
+                    };
+                } else if !TickEffectIndex::live_body_authorized(w, view_mode, sight, target) {
+                    // Target died unauthorized (denied kill) or left the world -> discard!
+                    return false;
+                }
+            }
+            // Drop expired finite-lifetime decals.
+            let Some(spec) = vfx.decals.get(usize::from(d.spec_id.0)) else {
+                return false;
+            };
+            if spec.lifetime_ms > 0 {
+                let age = clock.saturating_sub(d.born_ms);
+                if age >= i64::from(spec.lifetime_ms) {
+                    return false;
+                }
+            }
+            true
+        });
+
+        // 3. Advance active particle kinematics ONCE per tick (semi-implicit Euler).
+        let particles_specs = &vfx.particles;
+        self.particles.retain_mut(|p| {
+            p.age_ms += dt_ms;
+            if p.age_ms >= p.lifetime_ms {
+                return false;
+            }
+            let Some(spec) = particles_specs.get(usize::from(p.spec_id.0)) else {
+                return false;
+            };
+            let drag_factor = (1.0 - spec.drag * dt_sec).max(0.0);
+            p.vx *= drag_factor;
+            p.vy *= drag_factor;
+            p.vz = p.vz * drag_factor - spec.gravity * dt_sec;
+            p.x += p.vx * dt_sec;
+            p.y += p.vy * dt_sec;
+            p.z += p.vz * dt_sec;
+            true
+        });
+
+        // 4. Advance active beams.
+        self.beams.retain_mut(|b| {
+            b.age_ms += dt_ms;
+            b.age_ms < b.duration_ms
+        });
+
+        let mut spawns_left = caps.spawns_per_tick;
+        let mut sensors: Option<Vec<ObjectId>> = None;
+
+        // 5. Release ready start-time hooks (loop_delay reached 0).
+        let mut still_pending_start = VecDeque::new();
+        while let Some(ps) = self.pending_start.pop_front() {
+            let ready = if let Some(aid) = ps.exec.sim_anim_id {
+                match w.anims.anims.get(&aid) {
+                    None => continue, // Anim left play -> drop.
+                    Some(s) => s.player.loop_delay() <= 0,
+                }
+            } else if let Some(mid) = ps.exec.maker_id {
+                match w.mutation.makers.get(&mid) {
+                    None => continue, // Maker left play -> drop.
+                    Some(m) => m.player.loop_delay() <= 0,
+                }
+            } else {
+                true
+            };
+            if !ready {
+                still_pending_start.push_back(ps);
+                continue;
+            }
+            let Some(anchor) =
+                self.resolve_execution_anchor(w, view_mode, sight, &ps.exec, &mut sensors)
+            else {
+                continue;
+            };
+            let delay_ms = vfx.hooks.get(ps.exec.hook_idx).map_or(0, |h| h.delay_ms);
+            if delay_ms > 0 {
+                if self.delayed.len() >= caps.delayed {
+                    self.delayed.pop_front();
+                }
+                self.delayed.push_back(DelayedHook {
+                    exec: ps.exec,
+                    fire_at_ms: self.clock_ms.saturating_add(i64::from(delay_ms)),
+                });
+            } else {
+                self.fire_anim_hook(ps.exec.hook_idx, anchor, &ps.exec, &mut spawns_left);
+            }
+        }
+        self.pending_start = still_pending_start;
+
+        // 6. Release ready delayed hooks (`delay_ms`).
+        let mut still_delayed = VecDeque::new();
+        while let Some(dh) = self.delayed.pop_front() {
+            if self.clock_ms < dh.fire_at_ms {
+                still_delayed.push_back(dh);
+                continue;
+            }
+            if let Some(anchor) =
+                self.resolve_execution_anchor(w, view_mode, sight, &dh.exec, &mut sensors)
+            {
+                self.fire_anim_hook(dh.exec.hook_idx, anchor, &dh.exec, &mut spawns_left);
+            }
+        }
+        self.delayed = still_delayed;
+
+        // 7. Process this tick's simulation effects with strict §0.4 positive authorization.
+        for (effect_idx, e) in effects.iter().enumerate() {
+            match e {
+                Effect::Killed {
+                    id,
+                    live_kind: Some(_),
+                    ..
+                } => {
+                    let Some(kill) = kill_index.authorized_first_live_kill(w, *id, viewer, sight)
+                    else {
+                        continue;
+                    };
+                    let target_upper = Self::object_type_name(w, kill.kind, kill.type_index)
+                        .map(|n| n.to_ascii_uppercase());
+                    let hook = vfx
+                        .find_hook(HookEvent::Destroyed, target_upper.as_deref())
+                        .filter(|h| h.target.is_some() || kill.kind == SimKind::Vehicle);
+                    if let Some(hook) = hook {
+                        for &pid in &hook.particles {
+                            self.spawn_particles_from_spec(
+                                pid,
+                                kill.pos,
+                                ParticleProvenance::Free,
+                                &mut spawns_left,
+                            );
+                        }
+                        for &did in &hook.decals {
+                            self.spawn_decal(
+                                did,
+                                DecalAnchor::Ground {
+                                    pos: kill.pos,
+                                    kill_hidden_from: Some(kill.hidden_from.clone()),
+                                },
+                            );
+                        }
+                    }
+                }
+                Effect::Hit {
+                    id,
+                    pos,
+                    attacker,
+                    warhead,
+                    ..
+                } => {
+                    let live_ok = TickEffectIndex::live_body_authorized(w, view_mode, sight, *id);
+                    let kill_opt = kill_index.authorized_first_live_kill(w, *id, viewer, sight);
+                    if !(live_ok || kill_opt.is_some()) || !point_visible(w, viewer, sight, *pos) {
+                        continue;
+                    }
+                    let Some(wh_rules) =
+                        (*warhead).and_then(|wh| w.rules().combat.warheads.get(wh as usize))
+                    else {
+                        continue;
+                    };
+                    let wh_upper = wh_rules.name.to_ascii_uppercase();
+                    let Some(hook) = vfx.find_hook(HookEvent::Warhead, Some(&wh_upper)) else {
+                        continue;
+                    };
+                    for &pid in &hook.particles {
+                        self.spawn_particles_from_spec(
+                            pid,
+                            *pos,
+                            ParticleProvenance::Free,
+                            &mut spawns_left,
+                        );
+                    }
+                    let decal_anchor = if let Some(kill) = kill_opt {
+                        DecalAnchor::Ground {
+                            pos: *pos,
+                            kill_hidden_from: Some(kill.hidden_from.clone()),
+                        }
+                    } else {
+                        DecalAnchor::Ground {
+                            pos: *pos,
+                            kill_hidden_from: None,
+                        }
+                    };
+                    for &did in &hook.decals {
+                        self.spawn_decal(did, decal_anchor.clone());
+                    }
+                    if let Some(apply) = hook.apply_status {
+                        let recipient = match apply.target {
+                            StatusTarget::Victim | StatusTarget::SelfTarget => Some(*id),
+                            StatusTarget::Attacker => *attacker,
+                        };
+                        if let Some(rec) = recipient {
+                            self.apply_status_tag(
+                                w,
+                                view_mode,
+                                sight,
+                                rec,
+                                apply.status,
+                                apply.duration_ms,
+                            );
+                        }
+                    }
+                }
+                Effect::Shot {
+                    firer,
+                    weapon,
+                    from,
+                    target,
+                    ..
+                } => {
+                    if !TickEffectIndex::live_body_authorized(w, view_mode, sight, *firer)
+                        || !point_visible(w, viewer, sight, *from)
+                    {
+                        continue;
+                    }
+                    let Some(wpn) = w.rules().combat.weapons.get(*weapon as usize) else {
+                        continue;
+                    };
+                    let wpn_upper = wpn.name.to_ascii_uppercase();
+                    let Some(hook) = vfx.find_hook(HookEvent::Weapon, Some(&wpn_upper)) else {
+                        continue;
+                    };
+
+                    // Resolve target anchor and target authorization (L08, F06).
+                    let resolved_target: Option<(Pos, BeamEndpoint, DecalAnchor)> = match *target {
+                        Target::Cell(c) => {
+                            let p = Pos::centre(c, 0);
+                            let tp = Pos::new(p.x, p.y, w.surface_at(p.x, p.y));
+                            point_visible(w, viewer, sight, tp).then_some((
+                                tp,
+                                BeamEndpoint::Fixed(tp),
+                                DecalAnchor::Ground {
+                                    pos: tp,
+                                    kill_hidden_from: None,
+                                },
+                            ))
+                        }
+                        Target::Object(tid) => {
+                            if TickEffectIndex::live_body_authorized(w, view_mode, sight, tid) {
+                                let tp = glasnost_sim::combat::range::target_point(
+                                    w,
+                                    Target::Object(tid),
+                                );
+                                point_visible(w, viewer, sight, tp).then_some((
+                                    tp,
+                                    BeamEndpoint::LiveObject { id: tid },
+                                    DecalAnchor::ObjectTarget { target: tid },
+                                ))
+                            } else {
+                                // Round 16 F06: authorized lethal shot immediately transitions
+                                // target decal to fixed ground anchor with kill provenance!
+                                kill_index
+                                    .authorized_first_live_kill(w, tid, viewer, sight)
+                                    .map(|kill| {
+                                        (
+                                            kill.pos,
+                                            BeamEndpoint::AuthorizedKill { pos: kill.pos },
+                                            DecalAnchor::Ground {
+                                                pos: kill.pos,
+                                                kill_hidden_from: Some(kill.hidden_from.clone()),
+                                            },
+                                        )
+                                    })
+                            }
+                        }
+                    };
+
+                    // Beams require BOTH muzzle and target anchor authorized & visible.
+                    if let Some((_, to_ep, _)) = resolved_target.as_ref() {
+                        for &bid in &hook.beams {
+                            self.spawn_beam(bid, BeamEndpoint::LiveObject { id: *firer }, *to_ep);
+                        }
+                    }
+
+                    // Particles & decals follow `hook.anchor`.
+                    match hook.anchor {
+                        HookAnchor::Muzzle => {
+                            for &pid in &hook.particles {
+                                self.spawn_particles_from_spec(
+                                    pid,
+                                    *from,
+                                    ParticleProvenance::Free,
+                                    &mut spawns_left,
+                                );
+                            }
+                            for &did in &hook.decals {
+                                self.spawn_decal(
+                                    did,
+                                    DecalAnchor::Ground {
+                                        pos: *from,
+                                        kill_hidden_from: None,
+                                    },
+                                );
+                            }
+                        }
+                        HookAnchor::Target => {
+                            if let Some((tp, _, decal_anchor)) = resolved_target {
+                                for &pid in &hook.particles {
+                                    self.spawn_particles_from_spec(
+                                        pid,
+                                        tp,
+                                        ParticleProvenance::Free,
+                                        &mut spawns_left,
+                                    );
+                                }
+                                for &did in &hook.decals {
+                                    self.spawn_decal(did, decal_anchor.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(apply) = hook.apply_status {
+                        let recipient = match apply.target {
+                            StatusTarget::Victim => match *target {
+                                Target::Object(tid) => Some(tid),
+                                Target::Cell(_) => None,
+                            },
+                            StatusTarget::Attacker | StatusTarget::SelfTarget => Some(*firer),
+                        };
+                        if let Some(rec) = recipient {
+                            self.apply_status_tag(
+                                w,
+                                view_mode,
+                                sight,
+                                rec,
+                                apply.status,
+                                apply.duration_ms,
+                            );
+                        }
+                    }
+                }
+                Effect::Detonation { pos, .. } => {
+                    if !point_visible(w, viewer, sight, *pos) {
+                        continue;
+                    }
+                    if let Some(hook) = vfx.find_hook(HookEvent::Detonation, None) {
+                        for &pid in &hook.particles {
+                            self.spawn_particles_from_spec(
+                                pid,
+                                *pos,
+                                ParticleProvenance::Free,
+                                &mut spawns_left,
+                            );
+                        }
+                        for &did in &hook.decals {
+                            self.spawn_decal(
+                                did,
+                                DecalAnchor::Ground {
+                                    pos: *pos,
+                                    kill_hidden_from: None,
+                                },
+                            );
+                        }
+                    }
+                }
+                Effect::ShotAnim {
+                    name,
+                    pos,
+                    attached,
+                    id,
+                    ..
+                } => {
+                    let upper = name.to_ascii_uppercase();
+                    let Some(&hook_idx) = vfx.hook_index.get(&(HookEvent::Anim, Some(upper)))
+                    else {
+                        continue;
+                    };
+                    if let Some((firer, disp)) = *attached {
+                        // Strict 3-way attached ShotAnim capture gate (M07).
+                        if !TickEffectIndex::live_body_authorized(w, view_mode, sight, firer) {
+                            continue;
+                        }
+                        let Some(host) = w.obj(firer) else {
+                            continue;
+                        };
+                        let current_anchor = offset_pos(host.pos, disp);
+                        if !point_visible(w, viewer, sight, *pos)
+                            || !point_visible(w, viewer, sight, current_anchor)
+                        {
+                            continue;
+                        }
+                        let wait_loop = id
+                            .and_then(|aid| w.anims.anims.get(&aid))
+                            .is_some_and(|s| s.player.loop_delay() > 0);
+                        if id.is_some() && id.and_then(|aid| w.anims.anims.get(&aid)).is_none() {
+                            continue;
+                        }
+                        let exec = HookExecution {
+                            hook_idx,
+                            pos: current_anchor,
+                            attached: Some((firer, disp)),
+                            source_vehicle: None,
+                            sim_anim_id: *id,
+                            maker_id: None,
+                            is_warning: false,
+                        };
+                        self.schedule_anim_execution(
+                            &vfx,
+                            exec,
+                            current_anchor,
+                            wait_loop,
+                            &mut spawns_left,
+                        );
+                    } else {
+                        self.handle_unattached_anim_event(
+                            w,
+                            &vfx,
+                            hook_idx,
+                            name,
+                            *pos,
+                            *id,
+                            deploy_sources
+                                .get(effect_idx)
+                                .copied()
+                                .unwrap_or(DeployAnimSource::Unrelated),
+                            view_mode,
+                            sight,
+                            &mut sensors,
+                            &mut spawns_left,
+                        );
+                    }
+                }
+                Effect::Anim { name, pos, id, .. } => {
+                    let upper = name.to_ascii_uppercase();
+                    let Some(&hook_idx) = vfx.hook_index.get(&(HookEvent::Anim, Some(upper)))
+                    else {
+                        continue;
+                    };
+                    self.handle_unattached_anim_event(
+                        w,
+                        &vfx,
+                        hook_idx,
+                        name,
+                        *pos,
+                        *id,
+                        deploy_sources
+                            .get(effect_idx)
+                            .copied()
+                            .unwrap_or(DeployAnimSource::Unrelated),
+                        view_mode,
+                        sight,
+                        &mut sensors,
+                        &mut spawns_left,
+                    );
+                }
+                Effect::Maker {
+                    id,
+                    pos,
+                    owner,
+                    event: MakerEvent::Made,
+                    ..
+                } => {
+                    // Forward-deploy maker dispatch (R05): strictly MakerEvent::Made only!
+                    if owner.is_some() {
+                        continue;
+                    }
+                    let Some(m) = w.mutation.makers.get(id) else {
+                        continue;
+                    };
+                    if m.conversion || m.owner.is_some() {
+                        continue;
+                    }
+                    let canon = sim_player_anim_bytes(&m.player.name);
+                    let upper = String::from_utf8_lossy(&canon).to_ascii_uppercase();
+                    let Some(&hook_idx) = vfx.hook_index.get(&(HookEvent::Anim, Some(upper)))
+                    else {
+                        continue;
+                    };
+                    let deploy_src = deploy_sources
+                        .get(effect_idx)
+                        .copied()
+                        .unwrap_or(DeployAnimSource::Unrelated);
+                    let source_vehicle = match deploy_src {
+                        DeployAnimSource::Owned(vid) => {
+                            if !TickEffectIndex::live_body_authorized(w, view_mode, sight, vid)
+                                || !point_visible(w, viewer, sight, *pos)
+                            {
+                                continue;
+                            }
+                            Some(vid)
+                        }
+                        DeployAnimSource::Ambiguous => {
+                            if view_mode.is_restricted() || !point_visible(w, viewer, sight, *pos) {
+                                continue;
+                            }
+                            None
+                        }
+                        DeployAnimSource::Unrelated => {
+                            if !point_visible(w, viewer, sight, *pos) {
+                                continue;
+                            }
+                            None
+                        }
+                    };
+                    let wait_loop = m.player.loop_delay() > 0;
+                    let exec = HookExecution {
+                        hook_idx,
+                        pos: *pos,
+                        attached: None,
+                        source_vehicle,
+                        sim_anim_id: None,
+                        maker_id: Some(*id),
+                        is_warning: false,
+                    };
+                    self.schedule_anim_execution(&vfx, exec, *pos, wait_loop, &mut spawns_left);
+                }
+                _ => {}
+            }
+        }
+
+        // 8. Continuous trails (`move_trail`, `damaged_trail`) for authorized live objects.
+        self.update_trails(w, &vfx, dt_ms, view_mode, sight, &mut spawns_left);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_unattached_anim_event(
+        &mut self,
+        w: &World,
+        vfx: &ModVfx,
+        hook_idx: usize,
+        name: &str,
+        pos: Pos,
+        id: Option<ObjectId>,
+        deploy_src: DeployAnimSource,
+        view_mode: ViewMode,
+        sight: Option<&WatchSight>,
+        sensors: &mut Option<Vec<ObjectId>>,
+        spawns_left: &mut usize,
+    ) {
+        let viewer = view_mode.house();
+        // Step 1: Deploy-event gate FIRST (N01, O01, R01).
+        match deploy_src {
+            DeployAnimSource::Owned(vid) => {
+                if !TickEffectIndex::live_body_authorized(w, view_mode, sight, vid)
+                    || !point_visible(w, viewer, sight, pos)
+                {
+                    return;
+                }
+                let wait_loop = id
+                    .and_then(|aid| w.anims.anims.get(&aid))
+                    .is_some_and(|s| s.player.loop_delay() > 0);
+                let exec = HookExecution {
+                    hook_idx,
+                    pos,
+                    attached: None,
+                    source_vehicle: Some(vid),
+                    sim_anim_id: id,
+                    maker_id: None,
+                    is_warning: false,
+                };
+                self.schedule_anim_execution(vfx, exec, pos, wait_loop, spawns_left);
+                return;
+            }
+            DeployAnimSource::Ambiguous => {
+                if view_mode.is_restricted() || !point_visible(w, viewer, sight, pos) {
+                    return;
+                }
+                let wait_loop = id
+                    .and_then(|aid| w.anims.anims.get(&aid))
+                    .is_some_and(|s| s.player.loop_delay() > 0);
+                let exec = HookExecution {
+                    hook_idx,
+                    pos,
+                    attached: None,
+                    source_vehicle: None,
+                    sim_anim_id: id,
+                    maker_id: None,
+                    is_warning: false,
+                };
+                self.schedule_anim_execution(vfx, exec, pos, wait_loop, spawns_left);
+                return;
+            }
+            DeployAnimSource::Unrelated => {}
+        }
+
+        // Step 2: ID-carrying sim anims.
+        if let Some(anim_id) = id {
+            let Some(s) = w.anims.anims.get(&anim_id) else {
+                return; // Unresolved ID-carrying sim anim -> fail closed.
+            };
+            let wait_loop = s.player.loop_delay() > 0;
+            if let Some(warning) = s.warning {
+                let at = s.pos.unwrap_or(pos);
+                if !warning_marker_authorized(w, view_mode, warning, at, sensors)
+                    || !point_visible(w, viewer, sight, at)
+                {
+                    return;
+                }
+                let exec = HookExecution {
+                    hook_idx,
+                    pos: at,
+                    attached: None,
+                    source_vehicle: None,
+                    sim_anim_id: Some(anim_id),
+                    maker_id: None,
+                    is_warning: true,
+                };
+                self.schedule_anim_execution(vfx, exec, at, wait_loop, spawns_left);
+                return;
+            }
+            if let Some((host, disp)) = s.owner {
+                if !TickEffectIndex::live_body_authorized(w, view_mode, sight, host) {
+                    return;
+                }
+                let Some(h) = w.obj(host) else {
+                    return;
+                };
+                let current_anchor = offset_pos(h.pos, disp);
+                if !point_visible(w, viewer, sight, pos)
+                    || !point_visible(w, viewer, sight, current_anchor)
+                {
+                    return;
+                }
+                let exec = HookExecution {
+                    hook_idx,
+                    pos: current_anchor,
+                    attached: Some((host, disp)),
+                    source_vehicle: None,
+                    sim_anim_id: Some(anim_id),
+                    maker_id: None,
+                    is_warning: false,
+                };
+                self.schedule_anim_execution(vfx, exec, current_anchor, wait_loop, spawns_left);
+                return;
+            }
+            if !point_visible(w, viewer, sight, pos) {
+                return;
+            }
+            let exec = HookExecution {
+                hook_idx,
+                pos,
+                attached: None,
+                source_vehicle: None,
+                sim_anim_id: Some(anim_id),
+                maker_id: None,
+                is_warning: false,
+            };
+            self.schedule_anim_execution(vfx, exec, pos, wait_loop, spawns_left);
+            return;
+        }
+
+        // Step 3: ID-less anims.
+        if name.eq_ignore_ascii_case(glasnost_sim::superweapons::WARNING_MARKER) {
+            return; // Fail closed.
+        }
+        if !point_visible(w, viewer, sight, pos) {
+            return;
+        }
+        let exec = HookExecution {
+            hook_idx,
+            pos,
+            attached: None,
+            source_vehicle: None,
+            sim_anim_id: None,
+            maker_id: None,
+            is_warning: false,
+        };
+        self.schedule_anim_execution(vfx, exec, pos, false, spawns_left);
+    }
+
+    fn schedule_anim_execution(
+        &mut self,
+        vfx: &ModVfx,
+        exec: HookExecution,
+        anchor: Pos,
+        wait_loop_delay: bool,
+        spawns_left: &mut usize,
+    ) {
+        let caps = VfxTierCaps::of(self.quality);
+        if wait_loop_delay {
+            if self.pending_start.len() >= caps.delayed {
+                self.pending_start.pop_front();
+            }
+            self.pending_start.push_back(PendingStartHook { exec });
+            return;
+        }
+        let delay_ms = vfx.hooks.get(exec.hook_idx).map_or(0, |h| h.delay_ms);
+        if delay_ms > 0 {
+            if self.delayed.len() >= caps.delayed {
+                self.delayed.pop_front();
+            }
+            self.delayed.push_back(DelayedHook {
+                exec,
+                fire_at_ms: self.clock_ms.saturating_add(i64::from(delay_ms)),
+            });
+        } else {
+            self.fire_anim_hook(exec.hook_idx, anchor, &exec, spawns_left);
+        }
+    }
+
+    fn update_trails(
+        &mut self,
+        w: &World,
+        vfx: &ModVfx,
+        dt_ms: f32,
+        view_mode: ViewMode,
+        sight: Option<&WatchSight>,
+        spawns_left: &mut usize,
+    ) {
+        let has_move = vfx.hooks.iter().any(|h| h.on == HookEvent::MoveTrail);
+        let has_dmg = vfx.hooks.iter().any(|h| h.on == HookEvent::DamagedTrail);
+        if !has_move && !has_dmg {
+            return;
+        }
+        let caps = VfxTierCaps::of(self.quality);
+        let viewer = view_mode.house();
+        for o in w.objects.non_terrain_values() {
+            if !TickEffectIndex::live_body_authorized(w, view_mode, sight, o.id)
+                || !point_visible(w, viewer, sight, o.pos)
+            {
+                continue;
+            }
+            let Some(name) = Self::object_type_name(w, o.kind, o.type_index) else {
+                continue;
+            };
+            let upper = name.to_ascii_uppercase();
+
+            if has_move && o.kind.is_mobile() {
+                let moving = o.drive.as_ref().is_some_and(|d| d.step > 0)
+                    || o.walk.as_ref().is_some_and(|wk| wk.target.is_some())
+                    || o.air.as_ref().is_some_and(|a| a.cur.0 > 0);
+                if moving && let Some(hook) = vfx.find_hook(HookEvent::MoveTrail, Some(&upper)) {
+                    let hook_idx = vfx
+                        .hook_index
+                        .get(&(HookEvent::MoveTrail, hook.target.clone()))
+                        .copied()
+                        .unwrap_or(0);
+                    self.tick_trail_hook(
+                        o.id,
+                        o.pos,
+                        hook_idx,
+                        hook,
+                        vfx,
+                        dt_ms,
+                        caps.trails,
+                        spawns_left,
+                    );
+                }
+            }
+
+            if has_dmg {
+                let max_hp = match o.kind {
+                    SimKind::Building => w
+                        .rules()
+                        .buildings
+                        .get(o.type_index as usize)
+                        .map_or(0, |b| b.strength),
+                    _ => w
+                        .rules()
+                        .unit(o.kind, o.type_index)
+                        .map_or(0, |u| u.strength),
+                };
+                if max_hp > 0
+                    && let Some(hook) = vfx.find_hook(HookEvent::DamagedTrail, Some(&upper))
+                    && i64::from(o.health) * 100
+                        < i64::from(max_hp) * i64::from(hook.health_below_pct)
+                {
+                    let hook_idx = vfx
+                        .hook_index
+                        .get(&(HookEvent::DamagedTrail, hook.target.clone()))
+                        .copied()
+                        .unwrap_or(0);
+                    self.tick_trail_hook(
+                        o.id,
+                        o.pos,
+                        hook_idx,
+                        hook,
+                        vfx,
+                        dt_ms,
+                        caps.trails,
+                        spawns_left,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tick_trail_hook(
+        &mut self,
+        id: ObjectId,
+        pos: Pos,
+        hook_idx: usize,
+        hook: &CompiledHook,
+        vfx: &ModVfx,
+        dt_ms: f32,
+        max_trails: usize,
+        spawns_left: &mut usize,
+    ) {
+        for (ei, &pid) in hook.particles.iter().enumerate() {
+            let Some(spec) = vfx.particles.get(usize::from(pid.0)) else {
+                continue;
+            };
+            let key = (id, hook_idx, ei);
+            if !self.trail_accum.contains_key(&key) && self.trail_accum.len() >= max_trails {
+                continue;
+            }
+            let acc = self.trail_accum.entry(key).or_insert(0.0);
+            *acc += dt_ms;
+            let interval = spec.trail_interval_ms.max(32) as f32;
+            if *acc >= interval {
+                *acc -= interval;
+                self.spawn_particles_from_spec(pid, pos, ParticleProvenance::Free, spawns_left);
+            }
+        }
+    }
+
+    /// Unified visible decals collector for BOTH cell-pass rebuild and paint-only update
+    /// (Section 2.3, F06). Returns `(items, snapshot, paints)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn collect_visible_decals(
+        &mut self,
+        w: &World,
+        scene: &mut Scene,
+        view_mode: ViewMode,
+        sight: Option<&WatchSight>,
+        budget: &mut SpriteDrawBudget,
+        mut shade_for_pos: impl FnMut(&mut Scene, Pos) -> Shade,
+    ) -> (Vec<Item>, DecalSnapshot, DecalPaintState) {
+        let Some(vfx) = self.vfx.clone() else {
+            self.active_decal_image_ids.clear();
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        let viewer = view_mode.house();
+        let max_scale = self.gpu_tier.max_scale();
+        let mut items = Vec::new();
+        let mut snapshot = Vec::new();
+        let mut paints = Vec::new();
+        let mut sensors: Option<Vec<ObjectId>> = None;
+        self.active_decal_image_ids.clear();
+
+        if scene.rows.is_empty() {
+            scene.add_row([0; 256]);
+        }
+
+        let clock = self.clock_ms;
+        for d in &self.decals {
+            let Some(spec) = vfx.decals.get(usize::from(d.spec_id.0)) else {
+                continue;
+            };
+            // Re-verify authorization & resolved world anchor on EVERY draw (L08, M07, F06).
+            let resolved_pos = match &d.anchor {
+                DecalAnchor::Ground {
+                    pos,
+                    kill_hidden_from,
+                } => {
+                    if kill_hidden_from
+                        .as_ref()
+                        .is_some_and(|hf| viewer.is_some_and(|h| hf.contains(&h)))
+                    {
+                        continue;
+                    }
+                    if !point_visible(w, viewer, sight, *pos) {
+                        continue;
+                    }
+                    *pos
+                }
+                DecalAnchor::Attached { host, displacement } => {
+                    if !TickEffectIndex::live_body_authorized(w, view_mode, sight, *host) {
+                        continue;
+                    }
+                    let Some(h) = w.obj(*host) else {
+                        continue;
+                    };
+                    let p = offset_pos(h.pos, *displacement);
+                    if !point_visible(w, viewer, sight, p) {
+                        continue;
+                    }
+                    p
+                }
+                DecalAnchor::ObjectTarget { target } => {
+                    if !TickEffectIndex::live_body_authorized(w, view_mode, sight, *target) {
+                        continue;
+                    }
+                    let p = glasnost_sim::combat::range::target_point(w, Target::Object(*target));
+                    if !point_visible(w, viewer, sight, p) {
+                        continue;
+                    }
+                    p
+                }
+                DecalAnchor::SourceVehicleGround {
+                    pos,
+                    source_vehicle,
+                } => {
+                    if !TickEffectIndex::live_body_authorized(w, view_mode, sight, *source_vehicle)
+                        || !point_visible(w, viewer, sight, *pos)
+                    {
+                        continue;
+                    }
+                    *pos
+                }
+                DecalAnchor::WarningGround { pos, sim_anim_id } => {
+                    let Some(s) = w.anims.anims.get(sim_anim_id) else {
+                        continue;
+                    };
+                    let Some(warning) = s.warning else {
+                        continue;
+                    };
+                    let at = s.pos.unwrap_or(*pos);
+                    if !warning_marker_authorized(w, view_mode, warning, at, &mut sensors)
+                        || !point_visible(w, viewer, sight, at)
+                    {
+                        continue;
+                    }
+                    at
+                }
+            };
+
+            // Compute opacity (0..=255) from lifetime & fade_ms.
+            let age_ms = clock.saturating_sub(d.born_ms).max(0) as f32;
+            let opacity: u8 = if spec.lifetime_ms == 0 {
+                255
+            } else {
+                let life = spec.lifetime_ms as f32;
+                if age_ms >= life {
+                    continue;
+                }
+                let fade = spec.fade_ms as f32;
+                if fade > 0.0 && age_ms > life - fade {
+                    let frac = ((life - age_ms) / fade).clamp(0.0, 1.0);
+                    (frac * 255.0).round() as u8
+                } else {
+                    255
+                }
+            };
+
+            // Blend culling rules (§2.3): alpha culls below 32 (< 0.125); additive culls at 0.
+            let shade = shade_for_pos(scene, resolved_pos);
+            let paint = match spec.blend {
+                BlendMode::Alpha => {
+                    if opacity < 32 {
+                        continue;
+                    } else if opacity > 223 {
+                        Paint::Lit(shade)
+                    } else if opacity > 159 {
+                        Paint::Translucent(shade, Translucency::Quarter)
+                    } else if opacity > 95 {
+                        Paint::Translucent(shade, Translucency::Half)
+                    } else {
+                        Paint::Translucent(shade, Translucency::ThreeQuarter)
+                    }
+                }
+                BlendMode::Additive => {
+                    if opacity == 0 {
+                        continue;
+                    }
+                    Paint::Additive(shade, opacity)
+                }
+            };
+
+            let Some(sheet) = self.sheets.get(&spec.sheet.sheet_id) else {
+                continue;
+            };
+            let Some(density) = budget.try_charge(sheet, max_scale) else {
+                continue;
+            };
+            let count = spec.sheet.frame_count().max(1) as u32;
+            let frame = match spec.frame_select {
+                DecalFrameSelect::Random => d.frame_seed % count,
+                DecalFrameSelect::Sequence => {
+                    let raw = ((age_ms / 1000.0) * spec.fps).floor().max(0.0) as u32;
+                    match spec.end_mode {
+                        DecalEndMode::Hold => raw.min(count - 1),
+                        DecalEndMode::Loop => raw % count,
+                    }
+                }
+            };
+            let Some(image) = self.frames.try_get_scaled(scene, sheet, frame, density) else {
+                continue;
+            };
+            self.active_decal_image_ids.insert(image);
+            let (px, py) = project_lifted(resolved_pos.x, resolved_pos.y, resolved_pos.z);
+            let x = px + sheet.offset.0 - sheet.logical_size.0 / 2;
+            let y = py + sheet.offset.1 - sheet.logical_size.1 / 2;
+            let (lw, lh) = scene.logical_size(image);
+            snapshot.push((d.uid, image, scene.image_gen(image), x, y, lw, lh));
+            paints.push((d.uid, paint));
+            items.push(Item {
+                image,
+                x,
+                y,
+                test: DepthTest::Ignore,
+                depth: flat(),
+                paint,
+                group: Group::Effects,
+                provisional: false,
+                object: None,
+                stack: None,
+            });
+        }
+        (items, snapshot, paints)
+    }
+
+    /// Compares new decal snapshot & paints against previous frame, updating
+    /// `decal_paint_dirty` and returning `(geom_changed, paint_changed)`.
+    pub(crate) fn commit_decal_state(
+        &mut self,
+        snapshot: DecalSnapshot,
+        paints: DecalPaintState,
+    ) -> (bool, bool) {
+        let geom_changed = snapshot != self.last_decal_snapshot;
+        let paint_changed = paints != self.last_decal_paints;
+        if geom_changed {
+            self.last_decal_snapshot = snapshot;
+            self.last_decal_paints = paints;
+            self.decal_paint_dirty = false;
+        } else if paint_changed {
+            self.last_decal_paints = paints;
+            self.decal_paint_dirty = true;
+        }
+        (geom_changed, paint_changed)
+    }
+
+    /// Draws textured sprite particles into `scene.items` (inside `draw_effects`,
+    /// BEFORE `effects_end`) and stores the remaining `SpriteDrawBudget` for `draw_status`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_textured_particles(
+        &mut self,
+        w: &World,
+        scene: &mut Scene,
+        view_mode: ViewMode,
+        sight: Option<&WatchSight>,
+        drawn_view: Option<[i64; 4]>,
+        mut budget: SpriteDrawBudget,
+    ) {
+        let Some(vfx) = self.vfx.clone() else {
+            self.carried_budget = Some(budget);
+            return;
+        };
+        if self.gpu_tier >= GpuDegradeTier::Tier2 {
+            // Tier 2 trims optional VFX sprite particles!
+            self.carried_budget = Some(budget);
+            return;
+        }
+        let viewer = view_mode.house();
+        let max_scale = self.gpu_tier.max_scale();
+        let mut sensors: Option<Vec<ObjectId>> = None;
+        if scene.rows.is_empty() {
+            scene.add_row([0; 256]);
+        }
+
+        for p in &self.particles {
+            let Some(spec) = vfx.particles.get(usize::from(p.spec_id.0)) else {
+                continue;
+            };
+            let Some(sp) = &spec.sprite else {
+                continue;
+            };
+            let pos = Pos::new(p.x.round() as i32, p.y.round() as i32, p.z.round() as i32);
+            if !Self::particle_authorized(w, view_mode, sight, pos, &p.provenance, &mut sensors) {
+                continue;
+            }
+            let Some(sheet) = self.sheets.get(&sp.sheet.sheet_id) else {
+                continue;
+            };
+            let (px, py) = project_lifted(pos.x, pos.y, pos.z);
+            let x = px + sheet.offset.0 - sheet.logical_size.0 / 2;
+            let y = py + sheet.offset.1 - sheet.logical_size.1 / 2;
+            if let Some([l, t, r, b]) = drawn_view
+                && (i64::from(x) >= r
+                    || i64::from(y) >= b
+                    || i64::from(x) + i64::from(sheet.logical_size.0) <= l
+                    || i64::from(y) + i64::from(sheet.logical_size.1) <= t)
+            {
+                continue;
+            }
+            let frac = (p.age_ms / p.lifetime_ms).clamp(0.0, 1.0);
+            let color = lerp_rgba(spec.color_start, spec.color_end, frac);
+            let opacity = color[3];
+            let tint = StatusTint {
+                rgb: [color[0], color[1], color[2]],
+                mode: TintMode::Multiply,
+                intensity: 31,
+            };
+            let shade = Shade::new(0, 1, 1000).with_tint(tint);
+            let paint = match spec.blend {
+                BlendMode::Alpha => {
+                    if opacity < 32 {
+                        continue;
+                    } else if opacity > 223 {
+                        Paint::Lit(shade)
+                    } else if opacity > 159 {
+                        Paint::Translucent(shade, Translucency::Quarter)
+                    } else if opacity > 95 {
+                        Paint::Translucent(shade, Translucency::Half)
+                    } else {
+                        Paint::Translucent(shade, Translucency::ThreeQuarter)
+                    }
+                }
+                BlendMode::Additive => {
+                    if opacity == 0 {
+                        continue;
+                    }
+                    Paint::Additive(shade, opacity)
+                }
+            };
+            let Some(density) = budget.try_charge(sheet, max_scale) else {
+                continue;
+            };
+            let count = sp.sheet.frame_count().max(1) as u32;
+            let raw = ((p.age_ms / 1000.0) * sp.fps).floor().max(0.0) as u32;
+            let frame = if sp.loop_frames {
+                raw % count
+            } else {
+                raw.min(count - 1)
+            };
+            let Some(image) = self.frames.try_get_scaled(scene, sheet, frame, density) else {
+                continue;
+            };
+            let lz = height_lift(pos.z);
+            scene.items.push(Item {
+                image,
+                x,
+                y,
+                test: DepthTest::Reader,
+                depth: ItemDepth::Profile {
+                    profile: Profile::Flat,
+                    bias: -15 - lz,
+                    companion: None,
+                },
+                paint,
+                group: Group::Effects,
+                provisional: false,
+                object: None,
+                stack: None,
+            });
+        }
+        let _ = viewer;
+        self.carried_budget = Some(budget);
+    }
+
+    fn particle_authorized(
+        w: &World,
+        view_mode: ViewMode,
+        sight: Option<&WatchSight>,
+        pos: Pos,
+        prov: &ParticleProvenance,
+        sensors: &mut Option<Vec<ObjectId>>,
+    ) -> bool {
+        let viewer = view_mode.house();
+        match prov {
+            ParticleProvenance::Free => point_visible(w, viewer, sight, pos),
+            ParticleProvenance::Attached { host, displacement } => {
+                if !TickEffectIndex::live_body_authorized(w, view_mode, sight, *host) {
+                    return false;
+                }
+                let Some(h) = w.obj(*host) else {
+                    return false;
+                };
+                let anchor = offset_pos(h.pos, *displacement);
+                point_visible(w, viewer, sight, anchor) && point_visible(w, viewer, sight, pos)
+            }
+            ParticleProvenance::SourceVehicle(vid) => {
+                TickEffectIndex::live_body_authorized(w, view_mode, sight, *vid)
+                    && point_visible(w, viewer, sight, pos)
+            }
+            ParticleProvenance::Warning(aid) => {
+                let Some(s) = w.anims.anims.get(aid) else {
+                    return false;
+                };
+                let Some(warning) = s.warning else {
+                    return false;
+                };
+                let at = s.pos.unwrap_or(pos);
+                warning_marker_authorized(w, view_mode, warning, at, sensors)
+                    && point_visible(w, viewer, sight, at)
+                    && point_visible(w, viewer, sight, pos)
+            }
+        }
+    }
+
+    /// Emits procedural beams & procedural particle `SpotGroup`s right after `draw_lines`,
+    /// BEFORE `watch_sight` clipping and `vehicle_effects.after_lines` (Section 2.3).
+    /// NEVER emits `SpotKind::Opaque`!
+    pub(crate) fn draw_spots(
+        &self,
+        w: &World,
+        scene: &mut Scene,
+        view_mode: ViewMode,
+        sight: Option<&WatchSight>,
+        drawn_view: Option<[i64; 4]>,
+    ) {
+        let Some(vfx) = &self.vfx else {
+            return;
+        };
+        let viewer = view_mode.house();
+        let caps = VfxTierCaps::of(self.quality);
+        let mut spots: Vec<Spot> = Vec::new();
+        let mut tested = 0usize;
+        let mut sensors: Option<Vec<ObjectId>> = None;
+
+        // 1. Beams (viewport AABB clipped before pixel expansion; NEVER SpotKind::Opaque).
+        for b in &self.beams {
+            if spots.len() >= caps.spots_acc || tested >= caps.spots_test {
+                break;
+            }
+            let Some(spec) = vfx.beams.get(usize::from(b.spec_id.0)) else {
+                continue;
+            };
+            let resolve_ep = |ep: BeamEndpoint| -> Option<Pos> {
+                match ep {
+                    BeamEndpoint::Fixed(p) => point_visible(w, viewer, sight, p).then_some(p),
+                    BeamEndpoint::LiveObject { id } => {
+                        if !TickEffectIndex::live_body_authorized(w, view_mode, sight, id) {
+                            return None;
+                        }
+                        let p = w.reference_point(id);
+                        point_visible(w, viewer, sight, p).then_some(p)
+                    }
+                    BeamEndpoint::AuthorizedKill { pos } => {
+                        point_visible(w, viewer, sight, pos).then_some(pos)
+                    }
+                }
+            };
+            let (Some(from_p), Some(to_p)) = (resolve_ep(b.from), resolve_ep(b.to)) else {
+                continue;
+            };
+            let (x0, y0) = project_lifted(from_p.x, from_p.y, from_p.z);
+            let (x1, y1) = project_lifted(to_p.x, to_p.y, to_p.z);
+            let bias = -30 - height_lift(from_p.z.max(to_p.z));
+            let frac = (b.age_ms / b.duration_ms).clamp(0.0, 1.0);
+            let fade_mult = if spec.fade { 1.0 - frac } else { 1.0 };
+
+            // Build polyline vertices using spawn-time jitter.
+            let segs = usize::from(spec.arc_segments.max(1));
+            let mut pts = Vec::with_capacity(segs + 1);
+            pts.push((x0, y0));
+            for i in 1..segs {
+                let t = (i as f32) / (segs as f32);
+                let (jx, jy) = b.jitter.get(i - 1).copied().unwrap_or((0, 0));
+                let px = (x0 as f32 + (x1 - x0) as f32 * t).round() as i32 + i32::from(jx);
+                let py = (y0 as f32 + (y1 - y0) as f32 * t).round() as i32 + i32::from(jy);
+                pts.push((px, py));
+            }
+            pts.push((x1, y1));
+
+            let outer_kind = beam_spot_kind(spec.blend, spec.color, fade_mult);
+            let core_kind = spec
+                .core_color
+                .and_then(|c| beam_spot_kind(spec.blend, c, fade_mult));
+            let half_w = i32::from(spec.width.saturating_sub(1)) / 2;
+
+            for pair in pts.windows(2) {
+                let (ax, ay) = pair[0];
+                let (bx, by) = pair[1];
+                if let Some([vl, vt, vr, vb]) = drawn_view {
+                    let min_x = i64::from(ax.min(bx) - half_w);
+                    let max_x = i64::from(ax.max(bx) + half_w);
+                    let min_y = i64::from(ay.min(by) - half_w);
+                    let max_y = i64::from(ay.max(by) + half_w);
+                    if max_x < vl || min_x >= vr || max_y < vt || min_y >= vb {
+                        continue;
+                    }
+                }
+                if let Some(kind) = outer_kind {
+                    raster_line_spots(
+                        (ax, ay),
+                        (bx, by),
+                        half_w,
+                        bias,
+                        kind,
+                        drawn_view,
+                        &mut spots,
+                        &mut tested,
+                        caps.spots_acc,
+                        caps.spots_test,
+                    );
+                }
+                if let Some(ckind) = core_kind {
+                    raster_line_spots(
+                        (ax, ay),
+                        (bx, by),
+                        0,
+                        bias - 1,
+                        ckind,
+                        drawn_view,
+                        &mut spots,
+                        &mut tested,
+                        caps.spots_acc,
+                        caps.spots_test,
+                    );
+                }
+            }
+        }
+
+        // 2. Procedural (non-sprite) particles.
+        for p in &self.particles {
+            if spots.len() >= caps.spots_acc || tested >= caps.spots_test {
+                break;
+            }
+            let Some(spec) = vfx.particles.get(usize::from(p.spec_id.0)) else {
+                continue;
+            };
+            if spec.sprite.is_some() {
+                continue;
+            }
+            let pos = Pos::new(p.x.round() as i32, p.y.round() as i32, p.z.round() as i32);
+            if !Self::particle_authorized(w, view_mode, sight, pos, &p.provenance, &mut sensors) {
+                continue;
+            }
+            let (px, py) = project_lifted(pos.x, pos.y, pos.z);
+            let sz = i32::from(spec.size.clamp(1, 6));
+            let x0 = px - sz / 2;
+            let y0 = py - sz / 2;
+            if let Some([vl, vt, vr, vb]) = drawn_view
+                && (i64::from(x0 + sz) <= vl
+                    || i64::from(x0) >= vr
+                    || i64::from(y0 + sz) <= vt
+                    || i64::from(y0) >= vb)
+            {
+                continue;
+            }
+            let frac = (p.age_ms / p.lifetime_ms).clamp(0.0, 1.0);
+            let color = lerp_rgba(spec.color_start, spec.color_end, frac);
+            let alpha = color[3];
+            if alpha == 0 {
+                continue;
+            }
+            let kind = match spec.blend {
+                BlendMode::Additive => {
+                    let premul = [0, 1, 2]
+                        .map(|c| ((u32::from(color[c]) * u32::from(alpha) + 127) / 255) as u8);
+                    SpotKind::Additive { rgb: premul }
+                }
+                BlendMode::Alpha => SpotKind::AlphaBlend {
+                    rgb: [color[0], color[1], color[2]],
+                    alpha,
+                },
+            };
+            let bias = -20 - height_lift(pos.z);
+            for dy in 0..sz {
+                for dx in 0..sz {
+                    if spots.len() >= caps.spots_acc || tested >= caps.spots_test {
+                        break;
+                    }
+                    tested += 1;
+                    let sx = x0 + dx;
+                    let sy = y0 + dy;
+                    if let Some([vl, vt, vr, vb]) = drawn_view
+                        && (i64::from(sx) < vl
+                            || i64::from(sx) >= vr
+                            || i64::from(sy) < vt
+                            || i64::from(sy) >= vb)
+                    {
+                        continue;
+                    }
+                    spots.push(Spot {
+                        x: sx,
+                        y: sy,
+                        bias,
+                        kind,
+                    });
+                }
+            }
+        }
+
+        if !spots.is_empty() {
+            scene.spots.push(SpotGroup {
+                at: usize::MAX,
+                group: Group::Effects,
+                provisional: false,
+                spots: Arc::new(spots),
+            });
+        }
+    }
+
+    /// Evaluates one built-in simulation status predicate on `o` using exact verified
+    /// sim APIs and mode-aware `F64` arithmetic (Section 3.2).
+    pub(crate) fn eval_builtin_state(
+        w: &World,
+        o: &Object,
+        state: BuiltinSimState,
+        shown_tick: i32,
+    ) -> bool {
+        let mode = w.rules().mode;
+        let one = glasnost_sim::combat::data::one(mode);
+        match state {
+            BuiltinSimState::MindControlled => glasnost_sim::mind::mind_controlled(w, o.id),
+            BuiltinSimState::Phased => glasnost_sim::teleport::phasing_in(w, o.id),
+            BuiltinSimState::BeingErased => glasnost_sim::econ::power::being_erased(w, o.id),
+            BuiltinSimState::Deactivated => o.econ.building.unit_disabled,
+            BuiltinSimState::BeingDrained => glasnost_sim::econ::power::being_drained(w, o.id),
+            BuiltinSimState::Smoking => o.combat.damage_smoke.is_some(),
+            BuiltinSimState::Shielded => protection::Look::of(o, shown_tick).is_some(),
+            BuiltinSimState::IronCurtain => matches!(
+                protection::Look::of(o, shown_tick),
+                Some(protection::Look {
+                    kind: glasnost_sim::superweapons::ProtectKind::Curtain,
+                    ..
+                })
+            ),
+            BuiltinSimState::ForceShield => matches!(
+                protection::Look::of(o, shown_tick),
+                Some(protection::Look {
+                    kind: glasnost_sim::superweapons::ProtectKind::ForceShield,
+                    ..
+                })
+            ),
+            BuiltinSimState::Cloaked => o.cloak.state != CloakState::Uncloaked,
+            BuiltinSimState::Slowed => o.speed_bonus.lt(one),
+            BuiltinSimState::Buffed => {
+                o.combat.firepower_mult.gt(one)
+                    || o.combat.armour_mult.gt(one)
+                    || o.speed_bonus.gt(one)
+            }
+            BuiltinSimState::Berserk => o.combat.berserk.is_some(),
+            BuiltinSimState::Veteran => rank_of(o.combat.experience) == Rank::Veteran,
+            BuiltinSimState::Elite => rank_of(o.combat.experience) == Rank::Elite,
+            BuiltinSimState::Damaged => {
+                let max_hp = Self::max_health(w, o);
+                max_hp > 0 && i64::from(o.health) * 2 <= i64::from(max_hp)
+            }
+        }
+    }
+
+    fn max_health(w: &World, o: &Object) -> i32 {
+        match o.kind {
+            SimKind::Building => w
+                .rules()
+                .buildings
+                .get(o.type_index as usize)
+                .map_or(0, |b| b.strength),
+            _ => w
+                .rules()
+                .unit(o.kind, o.type_index)
+                .map_or(0, |u| u.strength),
+        }
+    }
+
+    fn matches_tag_rule(w: &World, o: &Object, rule: &ResolvedTagRule, shown_tick: i32) -> bool {
+        if let Some(ref set) = rule.unit_types
+            && !set.contains(&(o.kind, o.type_index))
+        {
+            return false;
+        }
+        if let Some(st) = rule.when.state
+            && !Self::eval_builtin_state(w, o, st, shown_tick)
+        {
+            return false;
+        }
+        if let Some(pct) = rule.when.health_below_pct {
+            let max_hp = Self::max_health(w, o);
+            if max_hp <= 0 || i64::from(o.health) * 100 >= i64::from(max_hp) * i64::from(pct) {
+                return false;
+            }
+        }
+        let mode = w.rules().mode;
+        let pct_f64 =
+            |p: u16| F64::from_i64(i64::from(p), mode).div(F64::from_i64(100, mode), mode);
+        if let Some(p) = rule.when.speed_below_pct
+            && !o.speed_bonus.lt(pct_f64(p))
+        {
+            return false;
+        }
+        if let Some(p) = rule.when.speed_above_pct
+            && !o.speed_bonus.gt(pct_f64(p))
+        {
+            return false;
+        }
+        if let Some(p) = rule.when.firepower_above_pct
+            && !o.combat.firepower_mult.gt(pct_f64(p))
+        {
+            return false;
+        }
+        if let Some(p) = rule.when.armour_above_pct
+            && !o.combat.armour_mult.gt(pct_f64(p))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Evaluates the winning custom status style for object `o` (Section 3.2).
+    /// Strictly gated on `real_type_authorized` FIRST (suppressing disguised enemies).
+    pub(crate) fn winning_status_style(
+        &self,
+        w: &World,
+        o: &Object,
+        shown_tick: i32,
+        view_mode: ViewMode,
+        sight: Option<&WatchSight>,
+    ) -> Option<ResolvedStatusStyle> {
+        let vfx = self.vfx.as_ref()?;
+        if vfx.statuses.is_empty() {
+            return None;
+        }
+        if !real_type_authorized(w, view_mode, sight, o) {
+            return None;
+        }
+        let mut best: Option<(i32, StatusId, &StatusStyleSpec)> = None;
+        let mut consider = |sid: StatusId| {
+            let Some(spec) = vfx.statuses.get(usize::from(sid.0)) else {
+                return;
+            };
+            let better = match best {
+                None => true,
+                Some((bp, bs, _)) => spec.priority > bp || (spec.priority == bp && sid < bs),
+            };
+            if better {
+                best = Some((spec.priority, sid, spec));
+            }
+        };
+
+        // (1) Direct built-in status keys declared in `statuses`.
+        for &(builtin, sid) in &vfx.builtin_statuses {
+            if Self::eval_builtin_state(w, o, builtin, shown_tick) {
+                consider(sid);
+            }
+        }
+        // (2) Compiled tag_rules.
+        for rule in &self.tag_rules {
+            if Self::matches_tag_rule(w, o, rule, shown_tick) {
+                consider(rule.status);
+            }
+        }
+        // (3) Active timed `unit_tags`.
+        if let Some(tags) = self.unit_tags.get(&o.id) {
+            for sid in tags.iter() {
+                consider(sid);
+            }
+        }
+
+        let (_, _, spec) = best?;
+        let tint = spec.tint.as_ref().map(|t| {
+            let eff_intensity = if t.pulse_hz > 0.0 {
+                let min_i = t.pulse_min.unwrap_or(0.0);
+                let phase = (self.clock_ms as f32 / 1000.0) * t.pulse_hz * std::f32::consts::TAU;
+                let wave = 0.5 + 0.5 * phase.sin();
+                min_i + (t.intensity - min_i) * wave
+            } else {
+                t.intensity
+            };
+            StatusTint {
+                rgb: t.color,
+                mode: to_render_tint_mode(t.mode),
+                intensity: (eff_intensity * 31.0).round().clamp(0.0, 31.0) as u8,
+            }
+        });
+        let translucency = spec
+            .translucency
+            .and_then(|code| Translucency::from_code(i32::from(code)));
+        let (overlay_sheet_id, overlay_frame) = match &spec.overlay {
+            Some(ov) => {
+                let count = ov.sheet.frame_count().max(1) as u32;
+                let frame =
+                    (((self.clock_ms as f32 / 1000.0) * ov.fps).floor().max(0.0) as u32) % count;
+                (Some(ov.sheet.sheet_id), frame)
+            }
+            None => (None, 0),
+        };
+        Some(ResolvedStatusStyle {
+            tint,
+            translucency,
+            overlay_sheet_id,
+            overlay_frame,
+        })
+    }
+
+    /// Emits custom status overlay sprites in `draw_status` for actually drawn bodies,
+    /// enforcing `GpuDegradeTier` (`Tier2+` trims optional overlays) and carried `SpriteDrawBudget`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_status_overlay_for(
+        &mut self,
+        scene: &mut Scene,
+        anchor: (i32, i32),
+        object_code: u32,
+        style: &ResolvedStatusStyle,
+        render_scale: u32,
+        out: &mut Vec<Item>,
+    ) {
+        if self.gpu_tier >= GpuDegradeTier::Tier2 {
+            return;
+        }
+        let Some(sheet_id) = style.overlay_sheet_id else {
+            return;
+        };
+        let Some(sheet) = self.sheets.get(&sheet_id) else {
+            return;
+        };
+        let mut budget = self
+            .carried_budget
+            .unwrap_or_else(|| SpriteDrawBudget::for_quality(self.quality, render_scale));
+        let max_scale = self.gpu_tier.max_scale();
+        let Some(density) = budget.try_charge(sheet, max_scale) else {
+            self.carried_budget = Some(budget);
+            return;
+        };
+        self.carried_budget = Some(budget);
+        let Some(image) = self
+            .frames
+            .try_get_scaled(scene, sheet, style.overlay_frame, density)
+        else {
+            return;
+        };
+        if scene.rows.is_empty() {
+            scene.add_row([0; 256]);
+        }
+        out.push(Item {
+            image,
+            x: anchor.0 + sheet.offset.0 - sheet.logical_size.0 / 2,
+            y: anchor.1 + sheet.offset.1 - sheet.logical_size.1 / 2,
+            test: DepthTest::Ignore,
+            depth: flat(),
+            paint: Paint::Row(0),
+            group: Group::Effects,
+            provisional: false,
+            object: Some(object_code),
+            stack: None,
+        });
+    }
+}
+
+fn lerp_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    [0, 1, 2, 3].map(|c| {
+        (f32::from(a[c]) + (f32::from(b[c]) - f32::from(a[c])) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    })
+}
+
+fn beam_spot_kind(blend: BeamBlend, color: [u8; 4], fade_mult: f32) -> Option<SpotKind> {
+    let alpha = ((f32::from(color[3]) * fade_mult).round().clamp(0.0, 255.0)) as u8;
+    if alpha == 0 {
+        return None;
+    }
+    match blend {
+        BeamBlend::Additive => {
+            let premul =
+                [0, 1, 2].map(|c| ((u32::from(color[c]) * u32::from(alpha) + 127) / 255) as u8);
+            Some(SpotKind::Additive { rgb: premul })
+        }
+        BeamBlend::Alpha => Some(SpotKind::AlphaBlend {
+            rgb: [color[0], color[1], color[2]],
+            alpha,
+        }),
+        BeamBlend::Opaque => {
+            // NEVER emit SpotKind::Opaque (which ignores light_alpha)!
+            Some(SpotKind::Strike {
+                rgb: [color[0], color[1], color[2]],
+                alpha: 255,
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_line_spots(
+    a: (i32, i32),
+    b: (i32, i32),
+    half_w: i32,
+    bias: i32,
+    kind: SpotKind,
+    view: Option<[i64; 4]>,
+    spots: &mut Vec<Spot>,
+    tested: &mut usize,
+    max_acc: usize,
+    max_test: usize,
+) {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let steps = dx.abs().max(dy.abs());
+    let horiz = dx.abs() >= dy.abs();
+    for k in 0..=steps {
+        if spots.len() >= max_acc || *tested >= max_test {
+            return;
+        }
+        let (x, y) = if steps == 0 {
+            a
+        } else {
+            (
+                a.0 + (i64::from(dx) * i64::from(k) / i64::from(steps)) as i32,
+                a.1 + (i64::from(dy) * i64::from(k) / i64::from(steps)) as i32,
+            )
+        };
+        for w in -half_w..=half_w {
+            if spots.len() >= max_acc || *tested >= max_test {
+                return;
+            }
+            *tested += 1;
+            let (sx, sy) = if horiz { (x, y + w) } else { (x + w, y) };
+            if let Some([vl, vt, vr, vb]) = view
+                && (i64::from(sx) < vl
+                    || i64::from(sx) >= vr
+                    || i64::from(sy) < vt
+                    || i64::from(sy) >= vb)
+            {
+                continue;
+            }
+            spots.push(Spot {
+                x: sx,
+                y: sy,
+                bias,
+                kind,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::mod_package::ProviderId;
+    use crate::game::mod_vfx::{
+        CompiledHook, DecalSpec, HookAnchor, HookEvent, ModVfx, VfxSpriteSheet,
+    };
+    use glasnost_sim::combat::damage;
+    use glasnost_sim::econ::shroud;
+    use glasnost_sim::testkit;
+    use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn unit_tags_inline_refresh_expiry_and_shortest_remaining_eviction() {
+        let mut tags = UnitTags::default();
+        for i in 0..8u16 {
+            tags.insert(StatusId(i), 1000 + i64::from(i) * 100);
+        }
+        assert_eq!(tags.len(), 8);
+        // Refreshing existing tag extends expiry via max without evicting.
+        tags.insert(StatusId(0), 5000);
+        assert_eq!(tags.len(), 8);
+        // 9th distinct tag evicts StatusId(1) (shortest remaining = 1100, since 0 is now 5000).
+        tags.insert(StatusId(99), 2000);
+        assert_eq!(tags.len(), 8);
+        let ids: Vec<StatusId> = tags.iter().collect();
+        assert!(!ids.contains(&StatusId(1)));
+        assert!(ids.contains(&StatusId(0)));
+        assert!(ids.contains(&StatusId(99)));
+        // Prune at 1500 removes tags <= 1500.
+        tags.prune(1500);
+        let remaining: Vec<StatusId> = tags.iter().collect();
+        assert!(!remaining.contains(&StatusId(2))); // 1200
+        assert!(!remaining.contains(&StatusId(5))); // 1500
+        assert!(remaining.contains(&StatusId(6))); // 1600
+    }
+
+    #[test]
+    fn f06_persistent_target_decal_survives_lethal_shot_and_blocks_denied_kill() {
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let h0 = HouseId(0);
+        let c0 = testkit::mid(40, 0, 0);
+        let c1 = testkit::mid(40, 2, 0);
+        let firer = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, c0, 0);
+        let victim = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 1, c1, 0);
+        shroud::area_reveal(&mut w, h0, Pos::centre(c0, 0), 8);
+        let from_pos = w.obj(firer).unwrap().pos;
+        let victim_pos = w.obj(victim).unwrap().pos;
+        let wpn_name = w.rules().combat.weapons[0].name.to_ascii_uppercase();
+
+        let img = Arc::new(RgbaImage::from_pixel(4, 4, Rgba([255, 100, 50, 255])));
+        let sheet = VfxSpriteSheet {
+            file: "crater.png".into(),
+            image: img,
+            sheet_id: 0,
+            columns: 1,
+            rows: 1,
+            scale: 1,
+            physical_size: (4, 4),
+            logical_size: (4, 4),
+            offset: [0, 0],
+        };
+        let mod_vfx = Arc::new({
+            let mut v = ModVfx::default();
+            v.decals.push(DecalSpec {
+                id: "crater".into(),
+                sheet,
+                frame_select: DecalFrameSelect::Random,
+                fps: 10.0,
+                end_mode: DecalEndMode::Hold,
+                lifetime_ms: 0, // persistent!
+                fade_ms: 0,
+                blend: BlendMode::Alpha,
+                provider: ProviderId::Package(0),
+            });
+            v.hooks.push(CompiledHook {
+                on: HookEvent::Weapon,
+                target: Some(wpn_name.clone()),
+                particles: Vec::new(),
+                beams: Vec::new(),
+                decals: vec![DecalId(0)],
+                anchor: HookAnchor::Target,
+                apply_status: None,
+                health_below_pct: 50,
+                delay_ms: 0,
+                provider: ProviderId::Package(0),
+            });
+            v.hook_index.insert((HookEvent::Weapon, Some(wpn_name)), 0);
+            v
+        });
+
+        let mut player =
+            ModVfxPlayer::new(Some(mod_vfx.clone()), VfxQuality::High, Some(w.rules()));
+        let mode = ViewMode::LocalPlayer(h0);
+
+        // Lethal shot + authorized kill in the same tick!
+        damage::apply(
+            &mut w,
+            victim,
+            damage::Hit {
+                amount: 100_000,
+                warhead: None,
+                distance: 0,
+                attacker: Some(firer),
+                house: Some(h0),
+                ignore_defences: true,
+                no_escape: true,
+            },
+        );
+        w.effects.push(Effect::Shot {
+            firer,
+            weapon: 0,
+            from: from_pos,
+            report: 0,
+            gattling: false,
+            target: Target::Object(victim),
+        });
+        let effects = std::mem::take(&mut w.effects);
+        let kills = TickEffectIndex::build(&effects);
+        let deploy = vec![DeployAnimSource::Unrelated; effects.len()];
+        player.take_effects(&w, &effects, &kills, &deploy, 50.0, mode, None);
+        assert_eq!(player.decals.len(), 1);
+
+        // Empty next tick: victim is gone and batch has no kill -> decal MUST persist!
+        let empty_kills = TickEffectIndex::build(&[]);
+        player.take_effects(&w, &[], &empty_kills, &[], 50.0, mode, None);
+        assert_eq!(player.decals.len(), 1);
+
+        let mut scene = Scene::default();
+        let mut budget = SpriteDrawBudget::for_quality(VfxQuality::High, 1);
+        let (items, _, _) =
+            player.collect_visible_decals(&w, &mut scene, mode, None, &mut budget, |_, _| {
+                Shade::new(0, 1, 1000)
+            });
+        assert_eq!(
+            items.len(),
+            1,
+            "persistent target decal must draw after lethal shot"
+        );
+
+        // Under fog hiding the impact point, decal is hidden.
+        let fog = WatchSight::new(&w, h0, true);
+        let mut budget2 = SpriteDrawBudget::for_quality(VfxQuality::High, 1);
+        let (items_fog, _, _) = player.collect_visible_decals(
+            &w,
+            &mut scene,
+            ViewMode::WatchedHouse {
+                house: h0,
+                fog: true,
+            },
+            Some(&fog),
+            &mut budget2,
+            |_, _| Shade::new(0, 1, 1000),
+        );
+        assert!(items_fog.is_empty());
+
+        // Denied kill MUST NEVER create a retained anchor!
+        let mut denied_player = ModVfxPlayer::new(Some(mod_vfx), VfxQuality::High, Some(w.rules()));
+        let denied_effects = vec![
+            Effect::Killed {
+                id: ObjectId(777),
+                pos: victim_pos,
+                live_kind: Some(SimKind::Vehicle),
+                type_index: Some(0),
+                hidden_from: vec![h0],
+            },
+            Effect::Shot {
+                firer,
+                weapon: 0,
+                from: from_pos,
+                report: 0,
+                gattling: false,
+                target: Target::Object(ObjectId(777)),
+            },
+        ];
+        let denied_kills = TickEffectIndex::build(&denied_effects);
+        let deploy2 = vec![DeployAnimSource::Unrelated; denied_effects.len()];
+        denied_player.take_effects(
+            &w,
+            &denied_effects,
+            &denied_kills,
+            &deploy2,
+            50.0,
+            mode,
+            None,
+        );
+        assert!(
+            denied_player.decals.is_empty(),
+            "denied kill must never create a retained decal anchor"
+        );
+    }
+}

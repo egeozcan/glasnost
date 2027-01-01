@@ -12,11 +12,12 @@ const FOLDER: &str = "Choose a readable source directory without links";
 const READ: &str = "Cannot read the requested file or folder";
 const REGULAR: &str = "Include only regular files in ordinary folders, without links";
 
-pub(super) struct Source {
+pub(in super::super) struct Source {
     #[cfg(unix)]
     root: File,
     #[cfg(not(unix))]
     root: std::path::PathBuf,
+    reserved_top_dir: Option<&'static str>,
 }
 
 // Compare original bytes and ignore unrelated non-ASCII names. Avoid the
@@ -32,7 +33,14 @@ fn consider(found: &mut Option<String>, requested: &str, name: &[u8]) -> Result<
 }
 
 impl Source {
-    pub(super) fn new(dir: &Path) -> Result<Self, String> {
+    pub(in super::super) fn new(dir: &Path) -> Result<Self, String> {
+        Self::with_reserved_top_dir(dir, None)
+    }
+
+    pub(in super::super) fn with_reserved_top_dir(
+        dir: &Path,
+        reserved_top_dir: Option<&'static str>,
+    ) -> Result<Self, String> {
         // Remove a trailing slash or '/.' so the final link cannot be
         // followed as an intermediate component of the root path.
         let root = dir.components().collect::<std::path::PathBuf>();
@@ -49,10 +57,31 @@ impl Source {
         if !regular(&root, true) {
             return Err(FOLDER.into());
         }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            reserved_top_dir,
+        })
     }
 
-    pub(super) fn read(&self, name: &str, limit: u64) -> Result<(String, Vec<u8>), String> {
+    pub(in super::super) fn exists_regular(&self, name: &str) -> bool {
+        self.file(name).is_ok()
+    }
+
+    pub(in super::super) fn read(
+        &self,
+        name: &str,
+        limit: u64,
+    ) -> Result<(String, Vec<u8>), String> {
+        if let Some(reserved) = self.reserved_top_dir
+            && name
+                .split('/')
+                .next()
+                .is_some_and(|first| first.eq_ignore_ascii_case(reserved))
+        {
+            return Err(format!(
+                "{name}: base mod cannot reference files under '{reserved}/' in --split-cosmetics mode; keep independent copies outside '{reserved}/'"
+            ));
+        }
         let (actual, file) = self.file(name).map_err(|why| format!("{name}: {why}"))?;
         let info = file.metadata().map_err(|_| format!("{name}: {READ}"))?;
         if !info.is_file() {

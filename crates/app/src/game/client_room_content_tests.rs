@@ -784,5 +784,109 @@ fn prepare_room_game_fails_closed_for_unbound_named_mod_ai_without_shared_script
     assert!(!frame_text.contains("Scout"), "{frame_text}");
 }
 
+#[test]
+fn cosmetic_only_host_disclosure_and_two_client_lockstep_isolation() {
+    let cosmetic_zip = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Visuals Pack","id":"vis-pack","client_only":true,"vfx":"vfx.json","tilesets":"tilesets.json"}"#,
+        ),
+        (
+            "vfx.json",
+            br#"{"schema":1,"beams":{"ray":{"duration_ms":150,"color":[255,100,0,255]}},"hooks":[{"on":"weapon","target":"LASER","beams":["ray"]}]}"#,
+        ),
+        (
+            "tilesets.json",
+            br#"{"schema":1,"biomes":[{"id":"ash","name":"Ash","auto_apply_theaters":["temperate"],"ambiance":{"ground_tint":[1.4,0.7,0.7]}}]}"#,
+        ),
+    ]);
+
+    // (a) Cosmetic-only mod with NO generated layout: host_choice skips the share
+    //     prompt and opens a normal unshared room with NO Offer.
+    let (_rt, relay_a) = relay(411);
+    let clock = Clock::new();
+    let mut host_cos = player(&relay_a, "Ann", Some(&cosmetic_zip));
+    press_menu(&mut host_cos, MenuHit::Multiplayer);
+    press_net(&mut host_cos, NetHit::Host);
+    assert!(
+        host_cos.content_dialog().is_none(),
+        "cosmetic-only without generated layout must skip share prompt"
+    );
+    pump(&clock, &mut [&mut host_cos], "unshared room", |c| {
+        c[0].room().is_some()
+    });
+    assert!(host_cos.shared_offer().is_none());
+
+    // (b) Cosmetic-only mod WITH an accepted generated layout: ordinary host dialog
+    //     omits shared ZIPs (hiding "Share ZIP only") and exposes only layout sharing.
+    let (_rt2, relay_b) = relay(412);
+    let mut host_gen = player(&relay_b, "Ann", Some(&cosmetic_zip));
+    let _ = generate(&mut host_gen);
+    press_menu(&mut host_gen, MenuHit::Multiplayer);
+    press_net(&mut host_gen, NetHit::Host);
+    let dialog = host_gen
+        .content_dialog()
+        .expect("cosmetic + generated layout shows host dialog");
+    assert!(
+        dialog.mods.is_empty(),
+        "cosmetic-only mod must never appear in host share disclosure (got {} mods)",
+        dialog.mods.len()
+    );
+    assert!(
+        dialog.layout > 0,
+        "accepted generated layout must be disclosed"
+    );
+    let dialog_text = host_gen.frame().0.texts().join(" ");
+    assert!(
+        !dialog_text.contains("Share ZIP only"),
+        "cosmetic-only + layout must omit 'Share ZIP only': {dialog_text}"
+    );
+
+    // (c) Mixed required gameplay mod + client-only cosmetic sidecar:
+    //     host disclosure and Offer list ONLY the required shared package, and
+    //     Peer A (cosmetic sidecar + VfxQuality::High) vs Peer B (stock visuals +
+    //     VfxQuality::Low + deferred redraws) agree on identical state hashes.
+    let (_rt3, relay_c) = relay(413);
+    let mut a = player(&relay_c, "Ann", Some(&example()));
+    let mut lib = a.library.clone();
+    lib.add(Arc::new(ModPackage::parse(&cosmetic_zip).unwrap()))
+        .unwrap();
+    a.open_mod_manager(lib);
+    a.apply_mods();
+    finish(&mut a);
+    a.settings.vfx_quality = crate::settings::VfxQuality::High;
+
+    let mut b = player(&relay_c, "Bea", None);
+    b.settings.vfx_quality = crate::settings::VfxQuality::Low;
+
+    press_menu(&mut a, MenuHit::Multiplayer);
+    press_net(&mut a, NetHit::Host);
+    let mixed_dialog = a.content_dialog().expect("mixed share dialog");
+    assert_eq!(mixed_dialog.mods.len(), 1);
+    assert_eq!(mixed_dialog.mods[0].name, "High Water");
+
+    press_net(&mut a, NetHit::Share { layout: false });
+    pump(&clock, &mut [&mut a], "host mixed room", |c| {
+        c[0].room().is_some()
+    });
+    let offer_mods = &a.shared_offer().expect("mixed room offer").mods;
+    assert_eq!(offer_mods.len(), 1);
+    assert_eq!(offer_mods[0].name, "High Water");
+
+    ask(&mut a, &mut b, &clock);
+    accept(&mut a, &mut b, &clock);
+    begin(&mut a, &mut b, &clock);
+    b.session.as_mut().unwrap().put_off_frames = true;
+    pump(&clock, &mut [&mut a, &mut b], "lockstep ticks", |cs| {
+        cs.iter().all(|c| tick_of(c) >= 16)
+    });
+    assert!(a.net_desync().is_none());
+    assert!(b.net_desync().is_none());
+    assert_eq!(
+        a.session.as_ref().unwrap().play.game.state_hash(),
+        b.session.as_ref().unwrap().play.game.state_hash()
+    );
+}
+
 #[path = "client_saved_room_tests.rs"]
 mod saved;

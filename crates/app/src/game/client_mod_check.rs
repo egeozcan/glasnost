@@ -7,7 +7,9 @@ use super::{
     run_job,
 };
 use crate::game::{
-    mod_package::{Metadata, ModInput, ModPackage},
+    mod_package::{Metadata, ModInput, ModPackage, ProviderId},
+    mod_tileset::{BiomeBindingKind, DeclaredBiomeBinding, ResolvedBiomeTrace},
+    recording::map_label,
     session::content_hash,
 };
 use glasnost_sim::{
@@ -116,14 +118,334 @@ impl Selection {
     }
 
     fn run(&self, c: &mut Client, options: Options<'_>) -> Result<Vec<Sample>, String> {
+        self.run_with_coverage(c, options)
+            .map(|(samples, _)| samples)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn run_with_coverage(
+        &self,
+        c: &mut Client,
+        options: Options<'_>,
+    ) -> Result<(Vec<Sample>, Vec<BiomeCoverageEntry>), String> {
         if !(1..=1_000_000).contains(&options.ticks) {
             return Err("Use --ticks between 1 and 1000000".into());
         }
-        self.visit(c, |c, target| play(c, target, options))
+        let mut sampled_meta: Vec<SampledMapMeta> = Vec::new();
+        let mut unsampled_installed: Vec<(usize, String, String, String)> = Vec::new();
+        let mut samples = self.visit_with_tileset_sampling(
+            c,
+            &mut sampled_meta,
+            &mut unsampled_installed,
+            |c, target, trace_out| play(c, target, options, trace_out),
+        )?;
+        let coverage = if let Some(tilesets) = self.0.tilesets() {
+            let entries = classify_biome_coverage(
+                &tilesets.declared_bindings,
+                &sampled_meta,
+                &unsampled_installed,
+            );
+            if let Some(last) = samples.last_mut() {
+                for entry in &entries {
+                    if entry.status != BiomeCoverageStatus::Won {
+                        let mut line = format!(
+                            "tileset coverage: provider {} {:?} '{}' -> '{}' is {:?}",
+                            entry.declaring_provider,
+                            entry.binding_kind,
+                            entry.binding_key,
+                            entry.biome_id,
+                            entry.status
+                        );
+                        if let Some(reason) = entry.reason {
+                            line.push_str(&format!(" ({reason})"));
+                        }
+                        if let Some(sup) = entry.superseded_by_provider {
+                            line.push_str(&format!(" [superseded_by_provider={sup}]"));
+                        }
+                        if entry.also_matched_unsampled_rows > 0 {
+                            line.push_str(&format!(
+                                " [also_matched_unsampled_rows={}]",
+                                entry.also_matched_unsampled_rows
+                            ));
+                        }
+                        if last.logs.len() < MAX_SAMPLE_LOGS {
+                            last.logs.push(line);
+                        }
+                    }
+                }
+            }
+            entries
+        } else {
+            Vec::new()
+        };
+        Ok((samples, coverage))
     }
 }
 
 const MAX_SAMPLE_LOGS: usize = 64;
+/// Maximum additional matching installed maps sampled when a selection declares
+/// `tilesets` (§5 bounded coverage sampling).
+const MAX_EXTRA_TILESET_MAPS: usize = 4;
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn normalize_theater_id(label: &str) -> String {
+    label
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn provider_index(p: ProviderId) -> Option<usize> {
+    match p {
+        ProviderId::Package(i) => Some(i),
+        #[cfg(test)]
+        ProviderId::Loose => None,
+    }
+}
+
+/// Disjoint aggregate coverage status for a declared tileset biome binding (§5).
+/// Strict precedence: `Won > Shadowed > BudgetSkipped > Unmatched`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BiomeCoverageStatus {
+    /// Binding won biome resolution on at least one sampled map or generator.
+    Won,
+    /// Binding matched a sampled map or generator but lost to a higher-precedence binding or redefinition.
+    Shadowed,
+    /// Binding matched only unsampled installed maps skipped due to the extra-sample budget.
+    BudgetSkipped,
+    /// Binding matched neither sampled nor unsampled installed maps or generators.
+    Unmatched,
+}
+
+/// Structured coverage classification for one [`DeclaredBiomeBinding`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BiomeCoverageEntry {
+    /// Zero-based index of the provider package that declared this binding.
+    pub declaring_provider: usize,
+    /// Zero-based index of the provider supplying the winning biome definition, when `status` is `Won`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_biome_provider: Option<usize>,
+    /// Slug of the target biome declared by this binding.
+    pub biome_id: String,
+    /// Kind of binding (`"map_label"`, `"map_hash"`, `"generator_binding"`, `"auto_apply_theater"`, or `"explicit"`).
+    pub binding_kind: &'static str,
+    /// Normalized key matched by this binding (map label, map hash, generator design name, or theater).
+    pub binding_key: String,
+    /// Aggregate coverage classification for this binding.
+    pub status: BiomeCoverageStatus,
+    /// Reason code when shadowed (`"superseded_by_binding"` or `"superseded_to_stock"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    /// Zero-based index of the later provider package that superseded this binding, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by_provider: Option<usize>,
+    /// Number of additional unsampled installed map rows that also matched this binding.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub also_matched_unsampled_rows: usize,
+}
+
+#[derive(Clone, Debug)]
+struct SampledMapMeta {
+    hash: String,
+    label: String,
+    theater: String,
+    design_name: Option<String>,
+    trace: Option<ResolvedBiomeTrace>,
+}
+
+fn binding_kind_str(kind: BiomeBindingKind) -> &'static str {
+    match kind {
+        BiomeBindingKind::ExplicitUiOrLua => "explicit",
+        BiomeBindingKind::GeneratorBinding => "generator_binding",
+        BiomeBindingKind::MapLabel => "map_label",
+        BiomeBindingKind::MapHash => "map_hash",
+        BiomeBindingKind::AutoApplyTheater => "auto_apply_theater",
+    }
+}
+
+fn binding_matches_map(
+    decl: &DeclaredBiomeBinding,
+    hash: &str,
+    label: &str,
+    theater: &str,
+) -> bool {
+    match decl.kind {
+        BiomeBindingKind::MapLabel => decl.key.eq_ignore_ascii_case(label),
+        BiomeBindingKind::MapHash => decl.key.eq_ignore_ascii_case(hash),
+        BiomeBindingKind::AutoApplyTheater => decl.key.eq_ignore_ascii_case(theater),
+        BiomeBindingKind::GeneratorBinding | BiomeBindingKind::ExplicitUiOrLua => false,
+    }
+}
+
+fn binding_matches_generator(decl: &DeclaredBiomeBinding, design_name: &str) -> bool {
+    if decl.kind != BiomeBindingKind::GeneratorBinding {
+        return false;
+    }
+    let lower = design_name.to_ascii_lowercase();
+    if decl.key.eq_ignore_ascii_case(&lower) {
+        return true;
+    }
+    if let Some(stripped) = lower.strip_prefix("mod ")
+        && decl.key.eq_ignore_ascii_case(stripped)
+    {
+        return true;
+    }
+    let prefixed = format!("mod {lower}");
+    decl.key.eq_ignore_ascii_case(&prefixed)
+}
+
+fn classify_biome_coverage(
+    declared: &[DeclaredBiomeBinding],
+    sampled: &[SampledMapMeta],
+    unsampled_installed: &[(usize, String, String, String)],
+) -> Vec<BiomeCoverageEntry> {
+    declared
+        .iter()
+        .map(|decl| {
+            let declaring_provider = provider_index(decl.declaring_provider).unwrap_or(usize::MAX);
+            let superseded_by_provider = decl.superseded_by_provider.and_then(provider_index);
+
+            // 1. Strict precedence: Won
+            let won_trace = sampled.iter().find_map(|s| {
+                let trace = s.trace.as_ref()?;
+                if decl.kind == BiomeBindingKind::GeneratorBinding {
+                    let design = s.design_name.as_deref()?;
+                    if binding_matches_generator(decl, design)
+                        && trace.biome_id == decl.biome_id
+                        && decl.superseded_by_provider.is_none()
+                    {
+                        return Some(trace);
+                    }
+                    return None;
+                }
+                if trace.declaring_provider == Some(decl.declaring_provider)
+                    && trace.binding_kind_and_key.0 == decl.kind
+                    && trace.binding_kind_and_key.1.eq_ignore_ascii_case(&decl.key)
+                    && trace.biome_id == decl.biome_id
+                {
+                    Some(trace)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(trace) = won_trace {
+                return BiomeCoverageEntry {
+                    declaring_provider,
+                    final_biome_provider: provider_index(trace.final_biome_provider),
+                    biome_id: decl.biome_id.as_str().to_owned(),
+                    binding_kind: binding_kind_str(decl.kind),
+                    binding_key: decl.key.clone(),
+                    status: BiomeCoverageStatus::Won,
+                    reason: None,
+                    superseded_by_provider: None,
+                    also_matched_unsampled_rows: 0,
+                };
+            }
+
+            let unsampled_matches = unsampled_installed
+                .iter()
+                .filter(|(_, h, l, t)| binding_matches_map(decl, h, l, t))
+                .count();
+
+            // 2. Strict precedence: Shadowed
+            let matched_sampled: Vec<&SampledMapMeta> = sampled
+                .iter()
+                .filter(|s| {
+                    if decl.kind == BiomeBindingKind::GeneratorBinding {
+                        s.design_name
+                            .as_deref()
+                            .is_some_and(|d| binding_matches_generator(decl, d))
+                    } else {
+                        binding_matches_map(decl, &s.hash, &s.label, &s.theater)
+                    }
+                })
+                .collect();
+
+            if !matched_sampled.is_empty() {
+                let any_won = matched_sampled.iter().any(|s| s.trace.is_some());
+                let reason = if decl.superseded_by_provider.is_some() && !any_won {
+                    Some("superseded_to_stock")
+                } else {
+                    Some("superseded_by_binding")
+                };
+                return BiomeCoverageEntry {
+                    declaring_provider,
+                    final_biome_provider: None,
+                    biome_id: decl.biome_id.as_str().to_owned(),
+                    binding_kind: binding_kind_str(decl.kind),
+                    binding_key: decl.key.clone(),
+                    status: BiomeCoverageStatus::Shadowed,
+                    reason,
+                    superseded_by_provider,
+                    also_matched_unsampled_rows: unsampled_matches,
+                };
+            }
+
+            // 3. Strict precedence: BudgetSkipped
+            if unsampled_matches > 0 {
+                return BiomeCoverageEntry {
+                    declaring_provider,
+                    final_biome_provider: None,
+                    biome_id: decl.biome_id.as_str().to_owned(),
+                    binding_kind: binding_kind_str(decl.kind),
+                    binding_key: decl.key.clone(),
+                    status: BiomeCoverageStatus::BudgetSkipped,
+                    reason: None,
+                    superseded_by_provider,
+                    also_matched_unsampled_rows: unsampled_matches,
+                };
+            }
+
+            // 4. Strict precedence: Unmatched
+            BiomeCoverageEntry {
+                declaring_provider,
+                final_biome_provider: None,
+                biome_id: decl.biome_id.as_str().to_owned(),
+                binding_kind: binding_kind_str(decl.kind),
+                binding_key: decl.key.clone(),
+                status: BiomeCoverageStatus::Unmatched,
+                reason: None,
+                superseded_by_provider,
+                also_matched_unsampled_rows: 0,
+            }
+        })
+        .collect()
+}
+
+/// Drop guard scoping `Client::check_mode = true` to the entire `Selection::visit`.
+struct CheckModeGuard<'a>(&'a mut Client);
+
+impl<'a> CheckModeGuard<'a> {
+    fn enter(c: &'a mut Client) -> Self {
+        c.check_mode = true;
+        Self(c)
+    }
+}
+
+impl Drop for CheckModeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.check_mode = false;
+    }
+}
+
+impl std::ops::Deref for CheckModeGuard<'_> {
+    type Target = Client;
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for CheckModeGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
 
 /// A selected layout's content ID and position in the effective list.
 #[derive(Debug, Serialize)]
@@ -200,19 +522,58 @@ impl Selection {
         c: &mut Client,
         mut sample: impl FnMut(&mut Client, Target) -> Result<T, String>,
     ) -> Result<Vec<T>, String> {
+        let mut sampled_meta = Vec::new();
+        let mut unsampled = Vec::new();
+        self.visit_with_tileset_sampling(
+            c,
+            &mut sampled_meta,
+            &mut unsampled,
+            |c, target, _trace_out| sample(c, target),
+        )
+    }
+
+    fn visit_with_tileset_sampling<T>(
+        &self,
+        c: &mut Client,
+        sampled_meta: &mut Vec<SampledMapMeta>,
+        unsampled_installed: &mut Vec<(usize, String, String, String)>,
+        mut sample: impl FnMut(
+            &mut Client,
+            Target,
+            &mut Option<ResolvedBiomeTrace>,
+        ) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        let mut c = CheckModeGuard::enter(c);
         let package = &self.0;
         if let Some(pack) = c.active_pack() {
             package.check_target(pack)?;
         }
         c.select_mod(ModChoice::Apply(package.clone()));
-        finish(c);
+        finish(&mut c);
         if c.active_mod().is_none() {
             return Err(c.status.clone());
         }
-        let install = c.install.as_ref().ok_or("Missing base game")?;
-        let installed = install.maps.len();
-        let first_id = install.map_hashes.first().cloned();
+        let (installed_count, installed_snapshot): (usize, Vec<(usize, String, String, String)>) = {
+            let install = c.install.as_ref().ok_or("Missing base game")?;
+            let rows = install
+                .maps
+                .iter()
+                .enumerate()
+                .map(|(row, (_, entry))| {
+                    let hash = install.map_hashes.get(row).cloned().unwrap_or_default();
+                    let label = map_label(entry.label.clone());
+                    let theater = install
+                        .map_info
+                        .get(row)
+                        .map(|m| normalize_theater_id(&m.facts.theater))
+                        .unwrap_or_default();
+                    (row, hash, label, theater)
+                })
+                .collect();
+            (install.maps.len(), rows)
+        };
         let mut samples = Vec::new();
+        let mut sampled_keys: Vec<(Option<usize>, String, String)> = Vec::new();
         let source = if package.maps.is_empty() {
             "installed"
         } else {
@@ -220,35 +581,117 @@ impl Selection {
         };
         for i in 0..package.maps.len().max(1) {
             c.menu_press(MenuHit::Skirmish);
-            let (index, id) = if let Some(map) = package.maps.get(i) {
-                (installed + i, content_hash(&map.bytes))
+            let (index, id, row_opt, label, theater) = if let Some(map) = package.maps.get(i) {
+                (
+                    installed_count + i,
+                    content_hash(&map.bytes),
+                    None,
+                    map_label(map.entry.label.clone()),
+                    normalize_theater_id(&map.info.facts.theater),
+                )
             } else {
-                (0, first_id.clone().ok_or("No installed skirmish map")?)
+                let first = installed_snapshot
+                    .first()
+                    .ok_or("No installed skirmish map")?;
+                (
+                    0,
+                    first.1.clone(),
+                    Some(first.0),
+                    first.2.clone(),
+                    first.3.clone(),
+                )
             };
+            let map_entries = c.map_list.entries().to_vec();
             c.shell
                 .setup
                 .as_mut()
                 .ok_or("Cannot open setup")?
-                .choose_map(index, c.map_list.entries());
+                .choose_map(index, &map_entries);
+            let mut trace = None;
             samples.push(
                 sample(
-                    c,
+                    &mut c,
                     Target {
                         source,
                         index: i + 1,
-                        map: id,
+                        map: id.clone(),
                         preview_logs: Vec::new(),
                     },
+                    &mut trace,
                 )
                 .map_err(|why| format!("{source} {}: {why}", i + 1))?,
             );
+            sampled_keys.push((row_opt, id.clone(), label.clone()));
+            sampled_meta.push(SampledMapMeta {
+                hash: id,
+                label,
+                theater,
+                design_name: None,
+                trace,
+            });
+        }
+        // When the selection declares `tilesets`, additionally sample up to
+        // MAX_EXTRA_TILESET_MAPS (4) distinct matching installed maps in
+        // deterministic install order, recording remaining matching rows as
+        // unsampled for disjoint coverage classification (§5).
+        if let Some(tilesets) = package.tilesets() {
+            let mut extra_sampled = 0usize;
+            for (row, hash, label, theater) in &installed_snapshot {
+                let matches_any = tilesets
+                    .declared_bindings
+                    .iter()
+                    .any(|decl| binding_matches_map(decl, hash, label, theater));
+                if !matches_any {
+                    continue;
+                }
+                let already_sampled = sampled_keys.iter().any(|(r, h, l)| {
+                    *r == Some(*row) && h == hash && l.eq_ignore_ascii_case(label)
+                });
+                if already_sampled {
+                    continue;
+                }
+                if extra_sampled < MAX_EXTRA_TILESET_MAPS {
+                    extra_sampled += 1;
+                    c.menu_press(MenuHit::Skirmish);
+                    let map_entries = c.map_list.entries().to_vec();
+                    c.shell
+                        .setup
+                        .as_mut()
+                        .ok_or("Cannot open setup")?
+                        .choose_map(*row, &map_entries);
+                    let mut trace = None;
+                    samples.push(
+                        sample(
+                            &mut c,
+                            Target {
+                                source: "tileset_installed",
+                                index: row + 1,
+                                map: hash.clone(),
+                                preview_logs: Vec::new(),
+                            },
+                            &mut trace,
+                        )
+                        .map_err(|why| format!("tileset_installed {}: {why}", row + 1))?,
+                    );
+                    sampled_keys.push((Some(*row), hash.clone(), label.clone()));
+                    sampled_meta.push(SampledMapMeta {
+                        hash: hash.clone(),
+                        label: label.clone(),
+                        theater: theater.clone(),
+                        design_name: None,
+                        trace,
+                    });
+                } else {
+                    unsampled_installed.push((*row, hash.clone(), label.clone(), theater.clone()));
+                }
+            }
         }
         for (i, design) in package.generators.iter().enumerate() {
             c.menu_press(MenuHit::Skirmish);
             c.setup_press(SetupHit::OpenMaps);
             c.generation.select_mod_design(i)?;
             c.generate_press(GenHit::Open);
-            finish(c);
+            finish(&mut c);
             let draft = c.generation.draft.as_ref().ok_or_else(|| {
                 format!(
                     "{}: {}",
@@ -257,6 +700,8 @@ impl Selection {
                 )
             })?;
             let id = content_hash(&draft.map.bytes);
+            let label = map_label(draft.map.entry.label.clone());
+            let theater = normalize_theater_id(&draft.map.info.facts.theater);
             let preview_logs: Vec<String> = draft
                 .logs
                 .iter()
@@ -264,21 +709,30 @@ impl Selection {
                 .map(|line| format!("mapgen: {line}"))
                 .collect();
             c.generate_press(GenHit::Use);
+            let mut trace = None;
             samples.push(
                 sample(
-                    c,
+                    &mut c,
                     Target {
                         source: "generators",
                         index: i + 1,
-                        map: id,
+                        map: id.clone(),
                         preview_logs,
                     },
+                    &mut trace,
                 )
                 .map_err(|why| format!("{}: {why}", design.name))?,
             );
+            sampled_meta.push(SampledMapMeta {
+                hash: id,
+                label,
+                theater,
+                design_name: Some(design.name.clone()),
+                trace,
+            });
         }
         c.select_mod(ModChoice::Remove);
-        finish(c);
+        finish(&mut c);
         if c.active_mod().is_some() {
             return Err(c.status.clone());
         }
@@ -286,7 +740,12 @@ impl Selection {
     }
 }
 
-fn play(c: &mut Client, mut target: Target, options: Options<'_>) -> Result<Sample, String> {
+fn play(
+    c: &mut Client,
+    mut target: Target,
+    options: Options<'_>,
+    trace_out: &mut Option<ResolvedBiomeTrace>,
+) -> Result<Sample, String> {
     let install = c.install.as_ref().ok_or("Missing base game")?;
     let mut seats = [None; 2];
     if let Some(names) = options.countries {
@@ -316,12 +775,13 @@ fn play(c: &mut Client, mut target: Target, options: Options<'_>) -> Result<Samp
     c.setup_press(SetupHit::Start_);
     finish(c);
     let package = c.active_mod().ok_or("Mod lost during start")?;
-    let (lua, art) = (
+    let (lua, has_presentation) = (
         package.ai.is_some() || !package.ais.is_empty(),
-        !package.art.is_empty(),
+        !package.art.is_empty() || package.vfx().is_some() || package.tilesets().is_some(),
     );
     let scripts = package.scripts.len();
     let session = c.session.as_mut().ok_or_else(|| c.status.clone())?;
+    *trace_out = session.resolved_biome_trace().cloned();
     if session.map_id != target.map {
         return Err("The selected layout did not reach the match".into());
     }
@@ -366,32 +826,58 @@ fn play(c: &mut Client, mut target: Target, options: Options<'_>) -> Result<Samp
             ));
         }
     }
+    // Collect ALL presentation / art Error diagnostics BEFORE warning truncation
+    // and BEFORE `SessionEvent::Leave`.
+    let primary_art_error = if has_presentation {
+        session.art_warning().map(str::to_owned)
+    } else {
+        None
+    };
     let mut logs = std::mem::take(&mut target.preview_logs);
     logs.truncate(MAX_SAMPLE_LOGS);
     session
         .play
         .capture_script_logs(MAX_SAMPLE_LOGS.saturating_sub(logs.len()));
-    sample_ticks(session, options.ticks)?;
+    let tick_res = sample_ticks(session, options.ticks);
     logs.extend(session.play.take_captured_script_logs());
-    if art && let Some(why) = session.art_warning() {
-        return Err(why.to_owned());
+    let post_tick_art_error = if has_presentation {
+        session.art_warning().map(str::to_owned)
+    } else {
+        None
+    };
+    let (rules_hash, seed, script_activations, ticks, state) = {
+        let game = &session.play.game;
+        (
+            game.world.rules().hash.clone(),
+            game.replay().setup.seed,
+            game.gameplay_activations().to_vec(),
+            game.replay().ticks,
+            game.state_hash(),
+        )
+    };
+    if let Err(why) = tick_res {
+        c.session_event(SessionEvent::Leave);
+        return Err(why);
     }
-    let game = &session.play.game;
+    if let Some(why) = primary_art_error.or(post_tick_art_error) {
+        c.session_event(SessionEvent::Leave);
+        return Err(why);
+    }
     let mut sample = Sample {
         target,
-        rules_hash: game.world.rules().hash.clone(),
-        seed: game.replay().setup.seed,
+        rules_hash,
+        seed,
         lua,
         named_ais: named_ais.clone(),
         scripts,
-        script_activations: game.gameplay_activations().to_vec(),
+        script_activations,
         credits_setting,
         starting_credits,
         starting_units,
         starting_buildings,
         start,
-        ticks: game.replay().ticks,
-        state: game.state_hash(),
+        ticks,
+        state,
         logs,
     };
     c.session_event(SessionEvent::Leave);
@@ -419,13 +905,26 @@ fn play(c: &mut Client, mut target: Target, options: Options<'_>) -> Result<Samp
             c.session_event(SessionEvent::Leave);
             return Err(format!("Named AI {name} did not reach the skirmish"));
         }
+        let pre_art_err = if has_presentation {
+            session.art_warning().map(str::to_owned)
+        } else {
+            None
+        };
         session
             .play
             .capture_script_logs(MAX_SAMPLE_LOGS.saturating_sub(sample.logs.len()));
         let res = sample_ticks(session, options.ticks);
         sample.logs.extend(session.play.take_captured_script_logs());
+        let post_art_err = if has_presentation {
+            session.art_warning().map(str::to_owned)
+        } else {
+            None
+        };
         c.session_event(SessionEvent::Leave);
         res.map_err(|why| format!("Named AI {name}: {why}"))?;
+        if let Some(why) = pre_art_err.or(post_art_err) {
+            return Err(format!("Named AI {name}: {why}"));
+        }
     }
     Ok(sample)
 }
@@ -1005,5 +1504,124 @@ mod tests {
             .collect();
         assert!(logs1.iter().any(|l| l.contains("gen-ring")), "{logs1:?}");
         assert!(logs1.iter().any(|l| l.contains("gp-start")), "{logs1:?}");
+    }
+
+    #[test]
+    fn tileset_coverage_classification_obeys_strict_disjoint_precedence() {
+        use glasnost_mapgen::BiomeSlug;
+        let slug = |s: &str| BiomeSlug::parse(s).unwrap();
+
+        let declared = vec![
+            // 1. Won: provider 0 declared map_label binding, provider 1 overrode biome def.
+            DeclaredBiomeBinding {
+                declaring_provider: ProviderId::Package(0),
+                biome_id: slug("ash"),
+                kind: BiomeBindingKind::MapLabel,
+                key: "north".into(),
+                superseded_by_provider: None,
+            },
+            // 2. Shadowed (superseded_by_binding) AND also matched 2 unsampled rows.
+            DeclaredBiomeBinding {
+                declaring_provider: ProviderId::Package(0),
+                biome_id: slug("ash"),
+                kind: BiomeBindingKind::AutoApplyTheater,
+                key: "temperate".into(),
+                superseded_by_provider: None,
+            },
+            // 3. Shadowed (superseded_to_stock): provider 1 redefined biome without snow,
+            //    so the sampled snow map resolved to stock (`trace == None`).
+            DeclaredBiomeBinding {
+                declaring_provider: ProviderId::Package(0),
+                biome_id: slug("frost"),
+                kind: BiomeBindingKind::AutoApplyTheater,
+                key: "snow".into(),
+                superseded_by_provider: Some(ProviderId::Package(1)),
+            },
+            // 4. BudgetSkipped: matched no sampled map, matched 1 unsampled urban map.
+            DeclaredBiomeBinding {
+                declaring_provider: ProviderId::Package(1),
+                biome_id: slug("neon"),
+                kind: BiomeBindingKind::AutoApplyTheater,
+                key: "urban".into(),
+                superseded_by_provider: None,
+            },
+            // 5. Unmatched: matched neither sampled nor unsampled maps.
+            DeclaredBiomeBinding {
+                declaring_provider: ProviderId::Package(1),
+                biome_id: slug("crater"),
+                kind: BiomeBindingKind::AutoApplyTheater,
+                key: "lunar".into(),
+                superseded_by_provider: None,
+            },
+        ];
+
+        let sampled = vec![
+            SampledMapMeta {
+                hash: "map-0001".into(),
+                label: "North".into(),
+                theater: "temperate".into(),
+                design_name: None,
+                trace: Some(ResolvedBiomeTrace {
+                    declaring_provider: Some(ProviderId::Package(0)),
+                    final_biome_provider: ProviderId::Package(1),
+                    binding_kind_and_key: (BiomeBindingKind::MapLabel, "north".into()),
+                    biome_id: slug("ash"),
+                    sampled_row: Some(0),
+                }),
+            },
+            SampledMapMeta {
+                hash: "map-0002".into(),
+                label: "Tundra".into(),
+                theater: "snow".into(),
+                design_name: None,
+                trace: None,
+            },
+        ];
+
+        let unsampled = vec![
+            (
+                5,
+                "map-0005".into(),
+                "TempExtra1".into(),
+                "temperate".into(),
+            ),
+            (
+                6,
+                "map-0006".into(),
+                "TempExtra2".into(),
+                "temperate".into(),
+            ),
+            (7, "map-0007".into(), "CityExtra".into(), "urban".into()),
+        ];
+
+        let out = classify_biome_coverage(&declared, &sampled, &unsampled);
+        assert_eq!(out.len(), 5);
+
+        assert_eq!(out[0].status, BiomeCoverageStatus::Won);
+        assert_eq!(out[0].declaring_provider, 0);
+        assert_eq!(out[0].final_biome_provider, Some(1));
+
+        assert_eq!(out[1].status, BiomeCoverageStatus::Shadowed);
+        assert_eq!(out[1].reason, Some("superseded_by_binding"));
+        assert_eq!(out[1].also_matched_unsampled_rows, 2);
+
+        assert_eq!(out[2].status, BiomeCoverageStatus::Shadowed);
+        assert_eq!(out[2].reason, Some("superseded_to_stock"));
+        assert_eq!(out[2].superseded_by_provider, Some(1));
+
+        assert_eq!(out[3].status, BiomeCoverageStatus::BudgetSkipped);
+        assert_eq!(out[3].also_matched_unsampled_rows, 1);
+
+        assert_eq!(out[4].status, BiomeCoverageStatus::Unmatched);
+        assert_eq!(out[4].also_matched_unsampled_rows, 0);
+
+        // CheckModeGuard restores check_mode = false on exit.
+        let mut c = client();
+        assert!(!c.check_mode);
+        {
+            let guard = CheckModeGuard::enter(&mut c);
+            assert!(guard.check_mode);
+        }
+        assert!(!c.check_mode);
     }
 }

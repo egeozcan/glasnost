@@ -230,6 +230,13 @@ pub struct Built {
     /// The upper-case file name is shared by all cells that show the file
     /// (design: render (#149)).
     pub shown_tiles: BTreeMap<CellXY, (Arc<[u8]>, usize)>,
+    /// End index of terrain tile items in `scene.items` (right after `tiles()`).
+    pub terrain_items_end: usize,
+    /// End index of terrain + smudge items in `scene.items` (right after `smudges()`,
+    /// before `overlays()`), where Pillar 2 custom decals are inserted.
+    pub ground_pass_len: usize,
+    /// Optional per-cell custom biome minimap/radar RGB overrides.
+    pub custom_radar_colours: BTreeMap<CellXY, [u8; 3]>,
 }
 
 /// The fixed house names of S-0009 Import mapping (claim 27).
@@ -589,7 +596,7 @@ struct TransientPool {
 fn paint_colours(scene: &Scene, paint: Paint) -> Option<Palette> {
     let row = match paint {
         Paint::Row(r) | Paint::Diamond(r) => r,
-        Paint::Lit(s) | Paint::LitDiamond(s) | Paint::Translucent(s, _) => {
+        Paint::Lit(s) | Paint::LitDiamond(s) | Paint::Translucent(s, _) | Paint::Additive(s, _) => {
             // spec: S-0104 claim 15 (1000 ‰ at the default light-alpha is a table's normal row)
             let normal = Shade::new(s.base as usize, usize::from(s.rows), 1000);
             normal.row(light::DEFAULT_LIGHT_ALPHA as u8)
@@ -1751,7 +1758,19 @@ pub struct Painter {
     lit_with: Option<LitWith>,
     /// The cell-pass items of terrain tiles (diamonds and extra images)
     /// with their cells, for a relight.
-    tile_items: Vec<(usize, CellXY)>,
+    tile_items: Vec<TileItem>,
+    /// Optional resolved Pillar 4 biome active for this map.
+    biome: Option<Arc<crate::game::mod_tileset::Biome>>,
+    /// Statically graded tile palette when `biome` is active.
+    graded_tile_palette: Option<Palette>,
+    /// CPU-bounded cache of synthesized custom terrain diamonds, cliffs, props,
+    /// and pinned fallbacks (emergency 1x diamond + all 21 slope F3 depth planes).
+    tileset_cache: super::tileset_apply::TilesetCache,
+    /// Active monotonic GPU degradation tier.
+    gpu_tier: crate::art::GpuDegradeTier,
+    /// Bounded shared per-image/per-rect pixel-coverage memo for `anim_emits_visible_item`
+    /// (Round 16 F01/F02/F08).
+    anim_coverage_cache: super::FastHashMap<AnimCoverageKey, bool>,
     /// The look of the building occupying each cell and that cell's shroud
     /// answer, for the live game's building slot animations (S-0102 claim
     /// 34, animation rule; S-0513 claim 29b); empty for the static scene.
@@ -1973,15 +1992,29 @@ struct Builder<'a> {
 }
 
 /// A decoded tile cell: diamond image, its depth data and template
-/// position, and the extra image with its depth and offset from the
-/// diamond.
-type TileImages = (
-    u32,
-    Option<u32>,
-    i32,
-    i32,
-    Option<(u32, Option<u32>, i32, i32)>,
-);
+/// position, and the extra image with its depth, offset from the diamond,
+/// logical dimensions, and verbatim 1× logical silhouette pixels (for Case A
+/// custom biome cliff synthesis).
+type TileExtra = (u32, Option<u32>, i32, i32, u32, u32, Arc<Vec<u8>>);
+type TileImages = (u32, Option<u32>, i32, i32, Option<TileExtra>);
+
+/// One terrain tile item tracked for relighting under both stock and custom biomes.
+#[derive(Clone, Copy, Debug)]
+struct TileItem {
+    index: usize,
+    cell: CellXY,
+    emissive: f32,
+    is_custom_rgba: bool,
+}
+
+/// Cache key for shared animation frame visibility coverage queries (Round 16 F01/F02).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AnimCoverageKey {
+    image_id: u32,
+    image_gen: u64,
+    density: u8,
+    rect: [u32; 4],
+}
 
 /// A sprite frame: image index, the frame's offset on the canvas, and the
 /// canvas size.
@@ -2202,6 +2235,16 @@ pub(crate) fn build_parts_with_art(
     canvas: voxel::VoxelCanvas,
     art: Arc<Document>,
 ) -> (Built, Painter) {
+    build_parts_with_biome(inputs, live, canvas, art, None)
+}
+
+pub(crate) fn build_parts_with_biome(
+    inputs: &Inputs,
+    live: bool,
+    canvas: voxel::VoxelCanvas,
+    art: Arc<Document>,
+    biome: Option<Arc<crate::game::mod_tileset::Biome>>,
+) -> (Built, Painter) {
     let import = inputs.import;
     let mut b = Builder {
         map: inputs.map,
@@ -2217,16 +2260,28 @@ pub(crate) fn build_parts_with_art(
         live_slots: None,
         owners_checked: false,
     };
+    if let Some(ref bio) = biome {
+        b.p.graded_tile_palette = Some(super::tileset_apply::grade_tile_palette(
+            &inputs.palettes.tile,
+            &bio.ambiance,
+        ));
+        b.built.scene.biome_fog = super::tileset_apply::biome_fog_uniform(&bio.ambiance);
+        b.p.tileset_cache
+            .ensure_pinned_fallbacks(&mut b.built.scene, bio);
+    }
+    b.p.biome = biome;
     b.light_cells();
     b.tiles();
+    b.built.terrain_items_end = b.built.scene.items.len();
     // spec: S-0102 claim 25 (a smudge is painted right after the terrain tile; overlays come later)
     b.smudges();
+    b.built.ground_pass_len = b.built.scene.items.len();
     b.overlays();
     // spec: S-0102 claims 10, 16 and 23 (animated terrain objects leave the cell pass for the
     // ground layer of the object pass)
     let terrain = b.terrain_objects();
     let mut ground = Vec::new();
-    b.structures(&mut ground);
+    b.structures(&mut ground, live);
     b.built.scene.cell_pass_len = b.built.scene.items.len();
     if live {
         b.built.ground = terrain;
@@ -2423,7 +2478,10 @@ impl<'a> Builder<'a> {
             {
                 return None;
             }
-            let id = self.p.frames.get(scene, sheet, cell);
+            let id =
+                self.p
+                    .frames
+                    .try_get_scaled(scene, sheet, cell, self.p.gpu_tier.max_scale())?;
             return Some((id, sheet.offset, sheet.logical_size));
         }
         let heads = self.p.shp_heads(assets, file)?;
@@ -2562,7 +2620,13 @@ impl<'a> Builder<'a> {
     /// Decodes the tile file of upper-case name `key`, adding its images to
     /// the scene.
     fn decode_tile_file(&mut self, key: &[u8]) -> Option<TileFile> {
-        let hd_scale = self.assets.hd.tile_scale;
+        let custom_biome = self.p.biome.is_some();
+        let hd_scale = if custom_biome {
+            1
+        } else {
+            self.assets.hd.tile_scale
+        };
+        let use_xbrz = !custom_biome && self.options.xbrz_upscale;
         self.assets.get(key).and_then(|bytes| {
             let tmp = Tmp::parse(bytes).ok()?;
             let hd_tmp = (hd_scale > 1)
@@ -2594,8 +2658,7 @@ impl<'a> Builder<'a> {
                                 .add_image_scaled(h.diamond.image.clone(), hd_scale)
                         })
                         .or_else(|| {
-                            self.options
-                                .xbrz_upscale
+                            use_xbrz
                                 .then(|| {
                                     glasnost_render::upscale::upscale_2x_indexed(
                                         &dia.image,
@@ -2625,8 +2688,7 @@ impl<'a> Builder<'a> {
                                     .add_image_scaled(he.image.clone(), hd_scale)
                             })
                             .or_else(|| {
-                                self.options
-                                    .xbrz_upscale
+                                use_xbrz
                                     .then(|| {
                                         glasnost_render::upscale::upscale_2x_indexed(
                                             &e.image,
@@ -2643,7 +2705,15 @@ impl<'a> Builder<'a> {
                             .unwrap_or_else(|| self.built.scene.add_image(e.image.clone()));
                         let ed = e.depth.clone().map(|i| self.built.scene.add_image(i));
                         // spec: S-0010 claim 23 (only the difference of the two stored positions matters)
-                        (ei, ed, e.x - dia.x, e.y - dia.y)
+                        (
+                            ei,
+                            ed,
+                            e.x - dia.x,
+                            e.y - dia.y,
+                            e.image.width(),
+                            e.image.height(),
+                            Arc::new(e.image.pixels().to_vec()),
+                        )
                     });
                     (img, dep, dia.x, dia.y, extra)
                 }));
@@ -2695,6 +2765,12 @@ impl<'a> Builder<'a> {
         let exists = |n: &[u8]| assets.get(n).is_some();
         // design: render (#149) (each tile's file names found once and shared, not copied per cell)
         let mut images: BTreeMap<i32, Rc<glasnost_convert::theater::TileImages>> = BTreeMap::new();
+        let biome = self.p.biome.clone();
+        let max_density = (self.p.render_scale as u8)
+            .min(self.p.gpu_tier.max_scale())
+            .clamp(1, 4);
+        let allow_custom_terrain =
+            biome.is_some() && self.p.gpu_tier < crate::art::GpuDegradeTier::Tier3;
         for (c, cell) in all {
             let (t, s) = (cell.tile, i32::from(cell.sub_tile));
             let mut files = |b: &mut Self, t: i32| {
@@ -2719,76 +2795,86 @@ impl<'a> Builder<'a> {
             }
             // spec: S-0010 claim 13 (a no-tile cell shows the clear tile by the pattern; no mark is read for it)
             let mut read_mark = shown.is_some();
-            let (_, s, f) = match shown {
-                Some(x) => x,
+            let resolved_f = match shown {
+                Some((_, s, f)) => Some((s, f)),
                 None => {
                     read_mark = false;
                     let clear = self.catalogue.clear_base;
-                    if !(0..count).contains(&clear) {
-                        self.drop_object(
-                            "cell drawn blank: its tile and the clear tile are outside the catalogue",
-                        );
-                        continue;
+                    if (0..count).contains(&clear) {
+                        let f = files(self, clear);
+                        Some((0, f))
+                    } else {
+                        if biome.is_none() {
+                            self.drop_object(
+                                "cell drawn blank: its tile and the clear tile are outside the catalogue",
+                            );
+                        }
+                        None
                     }
-                    let f = files(self, clear);
-                    (clear, 0, f)
                 }
             };
-            let Some(plain) = f.plain.as_ref().and_then(|p| self.tile_file(p)) else {
-                // spec: S-0010 claim 24 (a tile without an image paints nothing)
-                self.drop_object("cell drawn blank: no file holds its tile image");
-                continue;
-            };
-            // spec: S-0010 claim 13 (the mark of the plain image's tile cell at index t mod (w × h), from the plain image's file only; none where it has no tile cell there)
-            let marked = read_mark
-                && plain
-                    .flags
-                    .get(s.rem_euclid((plain.width * plain.height).max(1)) as usize)
-                    .is_some_and(|&fl| alternate_image_mark(fl));
-            // spec: S-0010 claim 13 (the image is chosen with the plain image's size)
-            let v = variant_image(
-                (c.x, c.y),
-                s,
-                (plain.width, plain.height),
-                f.variants.len(),
-                &p8,
-                marked,
-            );
-            let file = if v == 0 {
-                f.plain.as_deref()
-            } else {
-                f.variants.get(v - 1).map(Vec::as_slice)
-            };
-            let Some(image) = file.and_then(|n| self.tile_file(n)) else {
-                self.drop_object("cell drawn blank: its tile file is missing or unreadable");
-                continue;
-            };
-            // spec: S-0010 claim 24 (index t mod N_s of the shown image, counted with its empty positions)
-            let n_s = (image.width * image.height).max(1);
-            let index = s.rem_euclid(n_s) as usize;
-            // spec: S-0010 claim 20 (the radar's tile colour comes from the image variant the cell shows)
-            self.built
-                .shown_tiles
-                .insert(c, (Arc::clone(&image.name), index));
-            let cell_images = match image.cells.get(index).copied().flatten() {
-                Some(i) => i,
-                // spec: S-0010 claim 24 (missing tile cells: the plain image's tile cell at t mod (w × h) instead, our engine's correction with no switch; none there either: nothing painted)
-                None => match plain
-                    .cells
-                    .get(s.rem_euclid((plain.width * plain.height).max(1)) as usize)
-                    .copied()
-                    .flatten()
-                {
-                    Some(i) => i,
-                    None => {
-                        self.drop_object(
-                            "cell paints nothing: neither its shown image nor the plain image has a tile cell there",
-                        );
-                        continue;
+            let stock_cell_images: Option<TileImages> = resolved_f.and_then(|(s, f)| {
+                let Some(plain) = f.plain.as_ref().and_then(|p| self.tile_file(p)) else {
+                    if biome.is_none() {
+                        self.drop_object("cell drawn blank: no file holds its tile image");
                     }
-                },
-            };
-            let (img, dep, _, _, extra) = cell_images;
+                    return None;
+                };
+                // spec: S-0010 claim 13 (the mark of the plain image's tile cell at index t mod (w × h), from the plain image's file only; none where it has no tile cell there)
+                let marked = read_mark
+                    && plain
+                        .flags
+                        .get(s.rem_euclid((plain.width * plain.height).max(1)) as usize)
+                        .is_some_and(|&fl| alternate_image_mark(fl));
+                // spec: S-0010 claim 13 (the image is chosen with the plain image's size)
+                let v = variant_image(
+                    (c.x, c.y),
+                    s,
+                    (plain.width, plain.height),
+                    f.variants.len(),
+                    &p8,
+                    marked,
+                );
+                let file = if v == 0 {
+                    f.plain.as_deref()
+                } else {
+                    f.variants.get(v - 1).map(Vec::as_slice)
+                };
+                let Some(image) = file.and_then(|n| self.tile_file(n)) else {
+                    if biome.is_none() {
+                        self.drop_object("cell drawn blank: its tile file is missing or unreadable");
+                    }
+                    return None;
+                };
+                // spec: S-0010 claim 24 (index t mod N_s of the shown image, counted with its empty positions)
+                let n_s = (image.width * image.height).max(1);
+                let index = s.rem_euclid(n_s) as usize;
+                // spec: S-0010 claim 20 (the radar's tile colour comes from the image variant the cell shows)
+                self.built
+                    .shown_tiles
+                    .insert(c, (Arc::clone(&image.name), index));
+                match image.cells.get(index).cloned().flatten() {
+                    Some(i) => Some(i),
+                    // spec: S-0010 claim 24 (missing tile cells: the plain image's tile cell at t mod (w × h) instead, our engine's correction with no switch; none there either: nothing painted)
+                    None => match plain
+                        .cells
+                        .get(s.rem_euclid((plain.width * plain.height).max(1)) as usize)
+                        .cloned()
+                        .flatten()
+                    {
+                        Some(i) => Some(i),
+                        None => {
+                            if biome.is_none() {
+                                self.drop_object(
+                                    "cell paints nothing: neither its shown image nor the plain image has a tile cell there",
+                                );
+                            }
+                            None
+                        }
+                    },
+                }
+            });
+
             let level = i32::from(cell.level);
             // spec: S-0010 claim 22 ((u, v) the view pixel of the top corner at height 0)
             let (u, v0) = cell_top(c.x, c.y);
@@ -2803,33 +2889,274 @@ impl<'a> Builder<'a> {
                 None => (TileTable::Neutral, NEUTRAL_BRIGHTNESS),
             };
             let row = self.tile_row(table, b);
-            let first = self.built.scene.items.len();
-            let mut push = |image: u32, depth: Option<u32>, x: i32, y: i32, paint: Paint| {
+
+            let Some(ref bio) = biome else {
+                let Some((img, dep, _, _, extra)) = stock_cell_images else {
+                    continue;
+                };
+                let first = self.built.scene.items.len();
+                let mut push = |image: u32, depth: Option<u32>, x: i32, y: i32, paint: Paint| {
+                    self.built.scene.items.push(Item {
+                        image,
+                        x,
+                        y,
+                        test: DepthTest::Tile,
+                        depth: ItemDepth::Tile {
+                            depth,
+                            reference_row,
+                        },
+                        paint,
+                        group: Group::Tiles,
+                        provisional: false,
+                        object: None,
+                        stack: None,
+                    });
+                };
+                // spec: S-0010 claim 22 (every pixel of the diamond is painted, index 0 included)
+                push(img, dep, left, top, Paint::LitDiamond(row));
+                if let Some((ei, ed, dx, dy, _, _, _)) = extra {
+                    // spec: S-0010 claim 23 (the extra image at the diamond box's corner plus the position difference;
+                    // index 0 transparent; drawn right after its own cell's diamond)
+                    push(ei, ed, left + dx, top + dy, Paint::Lit(row));
+                }
+                let pushed = first..self.built.scene.items.len();
+                self.p.tile_items.extend(pushed.map(|index| TileItem {
+                    index,
+                    cell: c,
+                    emissive: 0.0,
+                    is_custom_rgba: false,
+                }));
+                continue;
+            };
+
+            // Pillar 4 custom biome path with unified stock-or-emergency convergence.
+            use super::tileset_apply;
+            use crate::game::mod_tileset::TerrainRole;
+
+            let (se_drop, sw_drop) = tileset_apply::front_cliff_drops(grid, c, cell.level);
+            let base_role =
+                tileset_apply::resolve_base_role(self.catalogue, &cell, se_drop > 0 || sw_drop > 0);
+            if let Some(&rgb) = bio.ambiance.minimap_colors.get(&base_role) {
+                self.built.custom_radar_colours.insert(c, rgb);
+            }
+            let water_mask = tileset_apply::cardinal_water_mask(self.catalogue, grid, c);
+            let (primary_role, sec_role) =
+                tileset_apply::resolve_layer_roles(bio, base_role, water_mask);
+            let primary_layer = primary_role.and_then(|r| bio.terrain.get(r));
+            let custom_emissive = primary_layer.map_or(0.0, |l| l.emissive);
+
+            let custom_diamond = if allow_custom_terrain
+                && let Some(pr) = primary_role
+                && let Some(pl) = primary_layer
+            {
+                let (phase_u, phase_v, variant) = tileset_apply::layer_coords(pl, c, cell.sub_tile);
+                let (sec_phase_u, sec_phase_v, sec_variant) = sec_role
+                    .and_then(|sr| bio.terrain.get(sr))
+                    .map_or((0, 0, 0), |sl| {
+                        tileset_apply::layer_coords(sl, c, cell.sub_tile)
+                    });
+                let key = tileset_apply::SurfaceTileKey {
+                    primary_role: pr,
+                    phase_u,
+                    phase_v,
+                    variant,
+                    sec_role,
+                    sec_phase_u,
+                    sec_phase_v,
+                    sec_variant,
+                    slope: cell.slope,
+                    water_mask,
+                    density: max_density,
+                };
+                self.p
+                    .tileset_cache
+                    .try_get_surface_tile(&mut self.built.scene, bio, key)
+            } else {
+                None
+            };
+
+            let stock_present = stock_cell_images.is_some();
+            let stock_dep = stock_cell_images.as_ref().and_then(|x| x.1);
+            // Preserve intentionally depthless stock tiles (stock_present && stock_dep.is_none());
+            // use pinned exact F3 slope depth plane only when no stock tile existed.
+            let eff_depth = if stock_present {
+                stock_dep
+            } else {
+                self.p.tileset_cache.slope_depth_id(cell.slope)
+            };
+
+            let indexed_shade = tileset_apply::indexed_tile_shade(
+                row.base as usize,
+                usize::from(row.rows),
+                b,
+                &bio.ambiance,
+            );
+            let custom_shade = tileset_apply::custom_tile_shade(
+                row.base as usize,
+                usize::from(row.rows),
+                b,
+                table.tint(),
+                &bio.ambiance,
+                custom_emissive,
+            );
+
+            let (dia_id, dia_paint, dia_emissive, dia_is_custom) = if let Some(cid) = custom_diamond
+            {
+                (cid, Paint::Lit(custom_shade), custom_emissive, true)
+            } else if let Some((simg, _, _, _, _)) = &stock_cell_images {
+                (*simg, Paint::LitDiamond(indexed_shade), 0.0, false)
+            } else if let Some(em_id) = self.p.tileset_cache.emergency_diamond_id() {
+                let em_shade = tileset_apply::custom_tile_shade(
+                    row.base as usize,
+                    usize::from(row.rows),
+                    b,
+                    table.tint(),
+                    &bio.ambiance,
+                    0.0,
+                );
+                (em_id, Paint::Lit(em_shade), 0.0, true)
+            } else {
+                continue;
+            };
+
+            let dia_item_idx = self.built.scene.items.len();
+            self.built.scene.items.push(Item {
+                image: dia_id,
+                x: left,
+                y: top,
+                test: DepthTest::Tile,
+                depth: ItemDepth::Tile {
+                    depth: eff_depth,
+                    reference_row,
+                },
+                paint: dia_paint,
+                group: Group::Tiles,
+                provisional: false,
+                object: None,
+                stack: None,
+            });
+            self.p.tile_items.push(TileItem {
+                index: dia_item_idx,
+                cell: c,
+                emissive: dia_emissive,
+                is_custom_rgba: dia_is_custom,
+            });
+
+            // Cliff extra handling: Case A (stock extra mask + depth) vs Case B (synthetic drop).
+            let cliff_role = if bio.terrain.get(TerrainRole::Cliff).is_some() {
+                Some(TerrainRole::Cliff)
+            } else {
+                primary_role
+            };
+            let stock_extra = stock_cell_images.and_then(|x| x.4);
+            if let Some((stock_ei, stock_ed, dx, dy, ew, eh, mask)) = stock_extra {
+                let custom_extra = if allow_custom_terrain
+                    && let Some(cr) = cliff_role
+                    && let Some(cl) = bio.terrain.get(cr)
+                {
+                    let (pu, pv, var) = tileset_apply::layer_coords(cl, c, cell.sub_tile);
+                    let key = tileset_apply::CliffExtraColorKey {
+                        role: cr,
+                        phase_u: pu,
+                        phase_v: pv,
+                        variant: var,
+                        stock_extra_id: stock_ei,
+                        density: max_density,
+                    };
+                    self.p
+                        .tileset_cache
+                        .try_get_cliff_extra(&mut self.built.scene, bio, key, &mask, ew, eh)
+                        .map(|cid| (cid, cl.emissive))
+                } else {
+                    None
+                };
+                let (ei, epaint, e_emissive, e_custom) = if let Some((cid, em)) = custom_extra {
+                    let cs = tileset_apply::custom_tile_shade(
+                        row.base as usize,
+                        usize::from(row.rows),
+                        b,
+                        table.tint(),
+                        &bio.ambiance,
+                        em,
+                    );
+                    (cid, Paint::Lit(cs), em, true)
+                } else {
+                    (stock_ei, Paint::Lit(indexed_shade), 0.0, false)
+                };
+                let idx = self.built.scene.items.len();
                 self.built.scene.items.push(Item {
-                    image,
-                    x,
-                    y,
+                    image: ei,
+                    x: left + dx,
+                    y: top + dy,
                     test: DepthTest::Tile,
                     depth: ItemDepth::Tile {
-                        depth,
+                        depth: stock_ed,
                         reference_row,
                     },
-                    paint,
+                    paint: epaint,
                     group: Group::Tiles,
                     provisional: false,
                     object: None,
                     stack: None,
                 });
-            };
-            // spec: S-0010 claim 22 (every pixel of the diamond is painted, index 0 included)
-            push(img, dep, left, top, Paint::LitDiamond(row));
-            if let Some((ei, ed, dx, dy)) = extra {
-                // spec: S-0010 claim 23 (the extra image at the diamond box's corner plus the position difference;
-                // index 0 transparent; drawn right after its own cell's diamond)
-                push(ei, ed, left + dx, top + dy, Paint::Lit(row));
+                self.p.tile_items.push(TileItem {
+                    index: idx,
+                    cell: c,
+                    emissive: e_emissive,
+                    is_custom_rgba: e_custom,
+                });
+            } else if allow_custom_terrain
+                && let Some(cr) = cliff_role
+                && let Some(cl) = bio.terrain.get(cr)
+                && (se_drop > 0 || sw_drop > 0)
+            {
+                let (pu, pv, var) = tileset_apply::layer_coords(cl, c, cell.sub_tile);
+                let key = tileset_apply::CliffFaceKey {
+                    role: cr,
+                    phase_u: pu,
+                    phase_v: pv,
+                    variant: var,
+                    se_drop,
+                    sw_drop,
+                    density: max_density,
+                };
+                if let Some((cid, cdep)) =
+                    self.p
+                        .tileset_cache
+                        .try_get_synthetic_cliff(&mut self.built.scene, bio, key)
+                {
+                    let cs = tileset_apply::custom_tile_shade(
+                        row.base as usize,
+                        usize::from(row.rows),
+                        b,
+                        table.tint(),
+                        &bio.ambiance,
+                        cl.emissive,
+                    );
+                    let idx = self.built.scene.items.len();
+                    self.built.scene.items.push(Item {
+                        image: cid,
+                        x: left,
+                        y: top,
+                        test: DepthTest::Tile,
+                        depth: ItemDepth::Tile {
+                            depth: Some(cdep),
+                            reference_row,
+                        },
+                        paint: Paint::Lit(cs),
+                        group: Group::Tiles,
+                        provisional: false,
+                        object: None,
+                        stack: None,
+                    });
+                    self.p.tile_items.push(TileItem {
+                        index: idx,
+                        cell: c,
+                        emissive: cl.emissive,
+                        is_custom_rgba: true,
+                    });
+                }
             }
-            let pushed = first..self.built.scene.items.len();
-            self.p.tile_items.extend(pushed.map(|i| (i, c)));
         }
     }
 
@@ -3198,27 +3525,20 @@ impl<'a> Builder<'a> {
     fn terrain_objects(&mut self) -> Vec<GroundEntry> {
         let mut animated_entries = Vec::new();
         let list = self.map.objects.terrain.clone();
+        let biome = self.p.biome.clone();
+        let max_density = (self.p.render_scale as u8)
+            .min(self.p.gpu_tier.max_scale())
+            .clamp(1, 4);
+        let allow_custom_props =
+            biome.is_some() && self.p.gpu_tier < crate::art::GpuDegradeTier::Tier3;
         for t in list {
             let Some(i) = find_type(self.import, Kind::TerrainObjects, &t.type_name) else {
                 self.drop_object("unknown terrain object type");
                 continue;
             };
-            let Some(sprite) = self
-                .import
-                .arts
-                .get(&(Kind::TerrainObjects, i))
-                .and_then(|a| a.sprite.clone())
-            else {
-                self.drop_object("terrain object without art");
-                continue;
-            };
             if self.map.cells.get(t.cell).is_none() {
                 continue;
             }
-            // spec: S-0102 claim 23 (the centre of its cell at the terrain height: the surface height there, S-0106 claim 2, so a slope raises it)
-            let (x, y) = cell_centre(t.cell.x, t.cell.y);
-            let z = self.terrain_height(x, y);
-            let light = self.p.lights.get(t.cell).copied();
             let spawns = rule_bool(
                 self.import,
                 Kind::TerrainObjects,
@@ -3226,6 +3546,47 @@ impl<'a> Builder<'a> {
                 b"SpawnsTiberium",
                 false,
             );
+            // Resolve custom biome prop BEFORE checking missing stock sprite (Section 4.3).
+            let custom_prop = if allow_custom_props && let Some(ref bio) = biome {
+                let upper_id = String::from_utf8_lossy(&t.type_name).to_ascii_uppercase();
+                let is_tree = !spawns
+                    && (upper_id.starts_with("TREE")
+                        || rule_bool(
+                            self.import,
+                            Kind::TerrainObjects,
+                            i,
+                            b"TemperateOccupationBits",
+                            false,
+                        )
+                        || !rule_bool(self.import, Kind::TerrainObjects, i, b"IsAnimated", false));
+                bio.props
+                    .by_id
+                    .get(&upper_id)
+                    .or_else(|| {
+                        if is_tree {
+                            bio.props.default_tree.as_ref()
+                        } else {
+                            None
+                        }
+                    })
+                    .or(bio.props.default_prop.as_ref())
+                    .cloned()
+            } else {
+                None
+            };
+            let sprite = self
+                .import
+                .arts
+                .get(&(Kind::TerrainObjects, i))
+                .and_then(|a| a.sprite.clone());
+            if custom_prop.is_none() && sprite.is_none() {
+                self.drop_object("terrain object without art");
+                continue;
+            }
+            // spec: S-0102 claim 23 (the centre of its cell at the terrain height: the surface height there, S-0106 claim 2, so a slope raises it)
+            let (x, y) = cell_centre(t.cell.x, t.cell.y);
+            let z = self.terrain_height(x, y);
+            let light = self.p.lights.get(t.cell).copied();
             // spec: S-0112 claim 3 (plain: its cell's tile shade table and scaled ground; ore-spawning:
             // the start-up mine table and U)
             let row = if spawns {
@@ -3246,7 +3607,6 @@ impl<'a> Builder<'a> {
             } else {
                 point
             };
-            let frames = self.sprite_frames(&sprite).unwrap_or(0);
             // spec: S-0102 claim 23 (an animated terrain object: the type's animated flag; no
             // destruction sequence has begun at placement)
             let animated = rule_bool(self.import, Kind::TerrainObjects, i, b"IsAnimated", false);
@@ -3289,42 +3649,111 @@ impl<'a> Builder<'a> {
             });
             let lz = height_lift(z);
             let mut items = Vec::new();
-            // spec: S-0102 claim 13 (terrain object: −L(z) − 12, upright; writes in the cell pass,
-            // reads in the object pass)
-            items.extend(self.place_sprite(
-                &sprite,
-                frame,
-                p,
-                test,
-                ItemDepth::Profile {
-                    profile: Profile::Upright,
-                    bias: -lz - 12,
-                    companion: None,
-                },
-                Paint::Lit(row),
-                Group::TerrainObjects,
-                false,
-                Some(object),
-            ));
-            // spec: S-0102 claims 13 and 23 (its shadow: body frame + ⌊N/2⌋, −L(z) − 3, flat);
-            // claim 30 (an animated object's body ranks before its own shadow, in one group with
-            // nothing between them; the same for an ore mine)
-            if frame + frames / 2 < frames {
+
+            let mut used_custom = false;
+            if let (Some(prop), Some(bio)) = (&custom_prop, &biome) {
+                let prop_frame = if prop.frame_count() > 1 {
+                    let h = super::tileset_apply::mix_hash(t.cell.x, t.cell.y, frame as u8);
+                    h % (prop.frame_count() as u32)
+                } else {
+                    frame as u32
+                };
+                if let Some(img_id) = self.p.tileset_cache.try_get_prop(
+                    &mut self.built.scene,
+                    prop,
+                    prop_frame,
+                    max_density,
+                    &bio.ambiance,
+                ) {
+                    let (table, b) = light.map_or((TileTable::Neutral, NEUTRAL_BRIGHTNESS), |l| {
+                        (l.table, l.scaled_ground)
+                    });
+                    let prop_shade = super::tileset_apply::custom_tile_shade(
+                        row.base as usize,
+                        usize::from(row.rows),
+                        b,
+                        table.tint(),
+                        &bio.ambiance,
+                        0.0,
+                    );
+                    let px = p.0 + prop.offset[0] - prop.logical_size.0 / 2;
+                    let py = p.1 + prop.offset[1] - prop.logical_size.1 / 2;
+                    items.push(Item {
+                        image: img_id,
+                        x: px,
+                        y: py,
+                        test,
+                        depth: ItemDepth::Profile {
+                            profile: Profile::Upright,
+                            bias: -lz - 12,
+                            companion: None,
+                        },
+                        paint: Paint::Lit(prop_shade),
+                        group: Group::TerrainObjects,
+                        provisional: false,
+                        object: Some(object),
+                        stack: None,
+                    });
+                    if prop.shadow {
+                        items.push(Item {
+                            image: img_id,
+                            x: px + 4,
+                            y: py + 4,
+                            test,
+                            depth: ItemDepth::Profile {
+                                profile: Profile::Flat,
+                                bias: -lz - 3,
+                                companion: None,
+                            },
+                            paint: Paint::Shadow,
+                            group: Group::Shadows,
+                            provisional: false,
+                            object: Some(object),
+                            stack: None,
+                        });
+                    }
+                    used_custom = true;
+                }
+            }
+            if !used_custom && let Some(ref sprite) = sprite {
+                let frames = self.sprite_frames(sprite).unwrap_or(0);
+                // spec: S-0102 claim 13 (terrain object: −L(z) − 12, upright; writes in the cell pass,
+                // reads in the object pass)
                 items.extend(self.place_sprite(
-                    &sprite,
-                    frame + frames / 2,
+                    sprite,
+                    frame,
                     p,
                     test,
                     ItemDepth::Profile {
-                        profile: Profile::Flat,
-                        bias: -lz - 3,
+                        profile: Profile::Upright,
+                        bias: -lz - 12,
                         companion: None,
                     },
-                    Paint::Shadow,
-                    Group::Shadows,
+                    Paint::Lit(row),
+                    Group::TerrainObjects,
                     false,
                     Some(object),
                 ));
+                // spec: S-0102 claims 13 and 23 (its shadow: body frame + ⌊N/2⌋, −L(z) − 3, flat);
+                // claim 30 (an animated object's body ranks before its own shadow, in one group with
+                // nothing between them; the same for an ore mine)
+                if frame + frames / 2 < frames {
+                    items.extend(self.place_sprite(
+                        sprite,
+                        frame + frames / 2,
+                        p,
+                        test,
+                        ItemDepth::Profile {
+                            profile: Profile::Flat,
+                            bias: -lz - 3,
+                            companion: None,
+                        },
+                        Paint::Shadow,
+                        Group::Shadows,
+                        false,
+                        Some(object),
+                    ));
+                }
             }
             if animated {
                 animated_entries.push(GroundEntry {
@@ -3531,7 +3960,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Buildings in the cell pass (S-0108, S-0102 claims 13 and 16).
-    fn structures(&mut self, ground: &mut Vec<GroundEntry>) {
+    fn structures(&mut self, ground: &mut Vec<GroundEntry>, live: bool) {
         let list = self.map.objects.structures.clone();
         for (n, s) in list.iter().enumerate() {
             let p = &s.placed;
@@ -3569,10 +3998,16 @@ impl<'a> Builder<'a> {
                 self.drop_object("wall building placed as its wall overlay");
                 continue;
             }
-            let Some(art) = self.type_art((Kind::Buildings, i)) else {
+            let has_custom_model = self
+                .assets
+                .modern
+                .models
+                .contains_key(&(Kind::Buildings, i));
+            let art = self.type_art((Kind::Buildings, i));
+            if art.is_none() && !has_custom_model {
                 self.drop_object("building without art");
                 continue;
-            };
+            }
             let Some(cell) = self.map.cells.get(p.cell).copied() else {
                 self.drop_object("building on a non-legal cell");
                 continue;
@@ -3593,6 +4028,11 @@ impl<'a> Builder<'a> {
             if fields.upgrade_count.unwrap_or(0) > 0 {
                 self.note(notes::UPGRADES);
             }
+            // M01: in live builds, NEVER bake custom glTF building art into the
+            // frozen cell pass; emit only stock/placeholder items (zero items for
+            // custom-only buildings without stock art) and let Live::redraw own
+            // authorized custom rendering dynamically.
+            let allow_custom_model = !live;
             let condition = self.building_condition(i, p.health);
             // spec: S-0009 claim 39 (a building's turret starts at 256 × (v mod 256))
             let facing = facing_from_value(p.facing);
@@ -3614,6 +4054,8 @@ impl<'a> Builder<'a> {
                 Default::default(),
                 // spec: S-0009 claim 40 (a map-placed building is complete: not in the construction state)
                 None,
+                allow_custom_model,
+                None,
                 ground,
             );
             self.built.scene.items.extend(items);
@@ -3633,7 +4075,7 @@ impl<'a> Builder<'a> {
     fn building_items(
         &mut self,
         i: usize,
-        art: &glasnost_convert::art::TypeArt,
+        art: Option<&glasnost_convert::art::TypeArt>,
         cell: CellXY,
         level: i8,
         owner: &[u8],
@@ -3646,6 +4088,8 @@ impl<'a> Builder<'a> {
         gate_door: Option<unload::DoorView>,
         look: super::protection::BuildingLook,
         buildup: Option<Buildup>,
+        allow_custom_model: bool,
+        anim_pose: Option<super::model_anim::AnimPoseDraw>,
         ground: &mut Vec<GroundEntry>,
     ) -> Vec<Item> {
         let mut items = Vec::new();
@@ -3714,6 +4158,43 @@ impl<'a> Builder<'a> {
             lit(self, look).with_mask(shield_mask)
         } else {
             row
+        };
+        // Pillar 1: shared custom glTF model hook for authorized buildings (gated on
+        // allow_custom_model BEFORE legacy art lookup, Section 1.3 / M01).
+        if allow_custom_model
+            && buildup.is_none()
+            && self
+                .assets
+                .modern
+                .models
+                .contains_key(&(Kind::Buildings, i))
+        {
+            let (fw, fh) = self.foundation(i);
+            let center = project_lifted(
+                256 * cell.x + 128 * fw.max(1),
+                256 * cell.y + 128 * fh.max(1),
+                z,
+            );
+            if let Some(model_items) = self.model_items(
+                Kind::Buildings,
+                i,
+                center,
+                center,
+                -lz - 2,
+                body_row,
+                Group::Buildings,
+                object,
+                0,
+                facing,
+                0,
+                true,
+                anim_pose,
+            ) {
+                return model_items;
+            }
+        }
+        let Some(art) = art else {
+            return items;
         };
         // spec: S-0513 claim 29b (the bib, under-door and under-roof-door images, the image drawn
         // in place of the body and the door image take the body's envelope and mask: the
@@ -4906,12 +5387,13 @@ impl<'a> Builder<'a> {
         v: i32,
     ) -> ((i32, i32), Option<Stack>) {
         // spec: S-0109 claim 27 (h: the stored rectangle height of image frame 0, not the canvas
-        // and not the current frame)
+        // and not the current frame). Reuse cached SHP headers (Round 16 F02) instead of
+        // re-parsing the entire SHP file on every call.
+        let assets = self.assets;
         let h = self
-            .assets
-            .get(sprite)
-            .and_then(|b| Shp::parse(b).ok())
-            .and_then(|s| s.frames.first().map(|f| i32::from(f.height)))
+            .p
+            .shp_heads(assets, sprite)
+            .and_then(|heads| heads.frames.first().map(|f| i32::from(f[3])))
             .unwrap_or(0);
         if h <= 0 {
             // spec: S-0109 claim 27 (zero height: at most one copy at (pₓ, pᵧ + v), with a warning)
@@ -5311,6 +5793,8 @@ impl<'a> Builder<'a> {
             walk: Default::default(),
             // A map unit stands on its surface (S-0107 claim 19), on no deck.
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         Some(self.mobile(&m))
     }
@@ -5619,11 +6103,131 @@ impl<'a> Builder<'a> {
         )
     }
 
+    /// Shared custom glTF model emitter used by `vehicle_items`, `infantry_items`,
+    /// and `building_items`. Callers MUST check `allow_custom_model` before calling.
+    #[allow(clippy::too_many_arguments)]
+    fn model_items(
+        &mut self,
+        kind: Kind,
+        idx: usize,
+        point: (i32, i32),
+        ground: (i32, i32),
+        bias: i32,
+        row: Shade,
+        group: Group,
+        object: u32,
+        heading: u16,
+        turret: u16,
+        elevation: u16,
+        allow_shadow: bool,
+        anim_pose: Option<super::model_anim::AnimPoseDraw>,
+    ) -> Option<Vec<Item>> {
+        let model = self.assets.modern.models.get(&(kind, idx))?;
+        let shadow = model.shadow && allow_shadow;
+        let radius = model.cull_radius();
+        if let Some(view) = self.p.object_view
+            && outside(view, point, radius)
+            && (!shadow || outside(view, ground, radius))
+        {
+            return Some(Vec::new());
+        }
+        let pose = if let Some(ap) = anim_pose {
+            match ap {
+                super::model_anim::AnimPoseDraw::Clip {
+                    clip_idx,
+                    frame_step,
+                    steps,
+                    ..
+                } => {
+                    let key = crate::art::AnimatedKey::new(
+                        model, clip_idx, frame_step, steps, heading, turret, elevation,
+                    );
+                    self.p
+                        .poses
+                        .lookup_animated(&mut self.built.scene, model, key)
+                }
+                super::model_anim::AnimPoseDraw::PinnedRest => self
+                    .p
+                    .poses
+                    .ensure_pinned_rest(&mut self.built.scene, model),
+            }
+        } else if model.is_animated() {
+            self.p
+                .poses
+                .ensure_pinned_rest(&mut self.built.scene, model)
+        } else {
+            let scale = self
+                .p
+                .render_scale
+                .min(u32::from(self.p.gpu_tier.max_scale()))
+                .max(1);
+            self.p
+                .poses
+                .get_articulated_scaled(
+                    &mut self.built.scene,
+                    model,
+                    heading,
+                    turret,
+                    elevation,
+                    scale,
+                    self.p.pool.now,
+                )
+                .or_else(|| {
+                    self.p
+                        .poses
+                        .ensure_pinned_rest(&mut self.built.scene, model)
+                })
+        };
+        let pose = pose?;
+        let mut items = Vec::with_capacity(2);
+        if shadow && let Some(part) = pose.shadow {
+            items.push(Self::part_item(
+                part,
+                ground,
+                bias,
+                Paint::Shadow,
+                Group::Shadows,
+                object,
+            ));
+        }
+        items.push(Self::part_item(
+            pose.body,
+            point,
+            bias,
+            Paint::Lit(row),
+            group,
+            object,
+        ));
+        Some(items)
+    }
+
     /// An infantry unit's body and own shadow (S-0107 claims 2, 3, 19;
     /// S-0102 claims 13, 20 and 28): the shadow right after the body, both
     /// centred on the draw point. Units in the viewer stand on the ground
     /// (height above the surface 0).
     fn infantry_items(&mut self, m: &Mobile, point: (i32, i32), u: i32, row: Shade) -> Vec<Item> {
+        let lz = height_lift(m.pos.2);
+        if m.allow_custom_model && self.assets.modern.models.contains_key(&(m.kind, m.idx)) {
+            let bias = if m.above == 0 { u - 12 } else { -lz - 12 };
+            let ground = self.shadow_point(m, point, false);
+            if let Some(items) = self.model_items(
+                m.kind,
+                m.idx,
+                point,
+                ground,
+                bias,
+                row,
+                Group::Infantry,
+                m.object,
+                m.body,
+                m.turret,
+                m.elevation,
+                m.above == 0,
+                m.anim_pose,
+            ) {
+                return items;
+            }
+        }
         let Some(sprite) = self
             .import
             .arts
@@ -5640,7 +6244,6 @@ impl<'a> Builder<'a> {
         let Ok(frame) = usize::try_from(f.frame(m.body, skew)) else {
             return Vec::new();
         };
-        let lz = height_lift(m.pos.2);
         let mut items = Vec::new();
         // spec: S-0107 claim 19 (c, d) and S-0102 claim 20 (the generic shadow when h is not 0 and
         // hₛ > 0: image frame 1 of the fixed generic infantry-shadow sprite, a darkening, centred
@@ -5740,25 +6343,31 @@ impl<'a> Builder<'a> {
         } else {
             Group::Vehicles
         };
-        if let Some(model) = self.assets.modern.models.get(&(m.kind, m.idx)) {
+        if m.allow_custom_model
+            && let Some(model) = self.assets.modern.models.get(&(m.kind, m.idx))
+        {
             let heading = m.model_heading();
             let turret = m.turret;
             let elevation = m.elevation;
             // spec: S-0504 claim 16 (sinking).
-            let shadow = model.shadow && !matches!(m.attitude, Attitude::Sinking { .. });
+            let allow_shadow = !matches!(m.attitude, Attitude::Sinking { .. });
+            let shadow = model.shadow && allow_shadow;
             let ground = self.shadow_point(m, point, model.ground_anchor);
-            let radius = model.size as i32 + 1;
+            let radius = model.cull_radius();
             if let Some(view) = self.p.object_view
                 && outside(view, point, radius)
                 && (!shadow || outside(view, ground, radius))
             {
-                if self.p.poses.drawn(model, heading, turret, elevation) {
+                if m.anim_pose.is_some()
+                    || model.is_animated()
+                    || self.p.poses.drawn(model, heading, turret, elevation)
+                {
                     return Vec::new();
                 }
                 // A failed pose can reveal a wider or displaced fallback.
                 // Resolve an unseen heading only if that fallback intersects
                 // the view. A valid model still takes priority offscreen.
-                let fallback = self.vehicle_fallback(m, point, u, row, group);
+                let fallback = self.vehicle_fallback(m, point, u, row, group, false);
                 if !fallback.iter().any(|item| {
                     let size = self.built.scene.logical_size(item.image);
                     frame_visible(view, (item.x, item.y), [0, 0], size)
@@ -5780,38 +6389,26 @@ impl<'a> Builder<'a> {
                 }
                 return fallback;
             }
-            if let Some(pose) = self.p.poses.get_articulated_scaled(
-                &mut self.built.scene,
-                model,
+            if let Some(items) = self.model_items(
+                m.kind,
+                m.idx,
+                point,
+                ground,
+                u,
+                row,
+                group,
+                m.object,
                 heading,
                 turret,
                 elevation,
-                self.p.render_scale,
-                self.p.pool.now,
+                allow_shadow,
+                m.anim_pose,
             ) {
-                let mut items = Vec::with_capacity(2);
-                if shadow && let Some(part) = pose.shadow {
-                    items.push(Self::part_item(
-                        part,
-                        ground,
-                        u,
-                        Paint::Shadow,
-                        Group::Shadows,
-                        m.object,
-                    ));
-                }
-                items.push(Self::part_item(
-                    pose.body,
-                    point,
-                    u,
-                    Paint::Lit(row),
-                    group,
-                    m.object,
-                ));
                 return items;
             }
+            return self.vehicle_fallback(m, point, u, row, group, true);
         }
-        self.vehicle_fallback(m, point, u, row, group)
+        self.vehicle_fallback(m, point, u, row, group, !m.allow_custom_model)
     }
 
     fn vehicle_fallback(
@@ -5821,6 +6418,7 @@ impl<'a> Builder<'a> {
         u: i32,
         row: Shade,
         group: Group,
+        in_fallback: bool,
     ) -> Vec<Item> {
         let Some(art) = self.type_art((m.kind, m.idx)) else {
             return Vec::new();
@@ -5830,7 +6428,7 @@ impl<'a> Builder<'a> {
         } else if m.kind == Kind::Vehicles
             && let Some(sprite) = art.sprite.clone()
         {
-            self.sprite_vehicle(m, &sprite, point, u, row)
+            self.sprite_vehicle(m, &sprite, point, u, row, in_fallback)
         } else {
             // spec: S-0102 claim 21 (an aircraft is never drawn as a sprite)
             Vec::new()
@@ -5845,6 +6443,7 @@ impl<'a> Builder<'a> {
         point: (i32, i32),
         u: i32,
         row: Shade,
+        in_fallback: bool,
     ) -> Vec<Item> {
         let (k, i) = (m.kind, m.idx);
         let n = self.sprite_frames(sprite).unwrap_or(0);
@@ -5973,7 +6572,10 @@ impl<'a> Builder<'a> {
                 // vehicle_items can probe an offscreen model's wider fallback.
                 // Resolve that heading before spending composite cache space
                 // on a sprite which a successful model would replace.
-                if in_view
+                // Disabled when `in_fallback` or `!m.allow_custom_model` (Pillar 1).
+                if !in_fallback
+                    && m.allow_custom_model
+                    && in_view
                     && let Some(model) = self.assets.modern.models.get(&(k, i))
                     && self
                         .p
@@ -5991,13 +6593,14 @@ impl<'a> Builder<'a> {
                 {
                     return Vec::new();
                 }
-                match self.p.mixed.get(
+                match self.p.mixed.get_with_tier(
                     &mut self.built.scene,
                     &parts,
                     row,
                     self.p.pool.now,
                     sheet,
                     in_view,
+                    self.p.gpu_tier.max_scale(),
                 ) {
                     Composite::Draw(part) => {
                         items.push(Self::part_item(
@@ -7899,6 +8502,11 @@ pub struct Mobile {
     /// Whether it is on a bridge deck (S-0104 claim 13, the deck rows);
     /// `false` without a game state.
     pub deck: bool,
+    /// Whether custom glTF model substitution is authorized for this draw
+    /// (`false` for disguised enemies / unauthorized real types, Section 0.4).
+    pub allow_custom_model: bool,
+    /// Active animated clip/rest pose directive from `ModelAnimState`, if any.
+    pub(crate) anim_pose: Option<super::model_anim::AnimPoseDraw>,
 }
 
 impl Mobile {
@@ -8294,6 +8902,11 @@ impl Painter {
             field_sources: Vec::new(),
             lit_with: None,
             tile_items: Vec::new(),
+            biome: None,
+            graded_tile_palette: None,
+            tileset_cache: super::tileset_apply::TilesetCache::default(),
+            gpu_tier: crate::art::GpuDegradeTier::Normal,
+            anim_coverage_cache: super::FastHashMap::default(),
             protected_cells: BTreeMap::new(),
             pieces: Default::default(),
             piece_models: BTreeMap::new(),
@@ -8514,11 +9127,12 @@ impl Painter {
         table: TileTable,
         b: i32,
     ) -> Shade {
+        let pal = self.graded_tile_palette.as_ref().unwrap_or(palette);
         let (base, n) = match self.rows.tiles.get(&table) {
             Some(r) => *r,
             None => {
                 // spec: S-0103 claim 8 (terrain tiles use the tile palette, shaded by their cell's table)
-                let t = light::shade_table(palette, table.tint(), table.rows(), None);
+                let t = light::shade_table(pal, table.tint(), table.rows(), None);
                 let base = self.rows.place_rgb(scene, &t);
                 self.rows.tiles.insert(table, (base, t.len()));
                 (base, t.len())
@@ -8626,8 +9240,10 @@ impl Painter {
         }
         let mut changed = false;
         for item in items {
-            let (Paint::Lit(shade) | Paint::LitDiamond(shade) | Paint::Translucent(shade, _)) =
-                &mut item.paint
+            let (Paint::Lit(shade)
+            | Paint::LitDiamond(shade)
+            | Paint::Translucent(shade, _)
+            | Paint::Additive(shade, _)) = &mut item.paint
             else {
                 continue;
             };
@@ -8692,7 +9308,9 @@ impl Painter {
         // design: render (#145): the live buildings take the new cell light when next drawn
         self.relights += 1;
         let tiles = std::mem::take(&mut self.tile_items);
-        for &(i, c) in &tiles {
+        let biome = self.biome.clone();
+        for &ti in &tiles {
+            let c = ti.cell;
             // design: render (#132): a tile whose cell kept its light keeps the row it has, the
             // row its table and brightness give (a table a cell chooses keeps its rows)
             if let Some(changed) = &changed
@@ -8700,7 +9318,7 @@ impl Painter {
             {
                 continue;
             }
-            let Some(item) = items.get_mut(i) else {
+            let Some(item) = items.get_mut(ti.index) else {
                 continue;
             };
             let (table, b) = match self.lights.get(c) {
@@ -8709,9 +9327,30 @@ impl Painter {
                 None => (TileTable::Neutral, NEUTRAL_BRIGHTNESS),
             };
             let row = self.tile_row_in(scene, &inputs.palettes.tile, table, b);
+            let final_row = if let Some(ref bio) = biome {
+                if ti.is_custom_rgba {
+                    super::tileset_apply::custom_tile_shade(
+                        row.base as usize,
+                        usize::from(row.rows),
+                        b,
+                        table.tint(),
+                        &bio.ambiance,
+                        ti.emissive,
+                    )
+                } else {
+                    super::tileset_apply::indexed_tile_shade(
+                        row.base as usize,
+                        usize::from(row.rows),
+                        b,
+                        &bio.ambiance,
+                    )
+                }
+            } else {
+                row
+            };
             item.paint = match item.paint {
-                Paint::LitDiamond(_) => Paint::LitDiamond(row),
-                Paint::Lit(_) => Paint::Lit(row),
+                Paint::LitDiamond(_) => Paint::LitDiamond(final_row),
+                Paint::Lit(_) => Paint::Lit(final_row),
                 other => other,
             };
         }
@@ -8733,7 +9372,10 @@ impl Painter {
         let mut last: Option<(usize, usize)> = None;
         for item in held {
             let (base, end) = match item.paint {
-                Paint::Lit(s) | Paint::LitDiamond(s) | Paint::Translucent(s, _) => {
+                Paint::Lit(s)
+                | Paint::LitDiamond(s)
+                | Paint::Translucent(s, _)
+                | Paint::Additive(s, _) => {
                     let base = s.base as usize;
                     (base, base + usize::from(s.rows))
                 }
@@ -9439,30 +10081,42 @@ impl Painter {
                 .and_then(|g| g.get(d.cell))
                 .or_else(|| inputs.map.cells.get(d.cell))
                 .map_or(0, |c| c.level);
-            // design: render (#145): the same building in the same state draws as last time
-            // (its condition follows from its health and the game's rules, fixed for the game)
-            if let Some(entry) = cache.get_mut(&d.object)
+            let object = d.object;
+            let transient = d.transient_custom;
+            if transient {
+                // J05: bypass building cache BEFORE lookup and never insert back.
+                cache.remove(&object);
+            } else if let Some(entry) = cache.get_mut(&object)
                 && entry.key.building == d
                 && entry.key.level == level
             {
+                // design: render (#145): the same building in the same state draws as last time
+                // (its condition follows from its health and the game's rules, fixed for the game)
                 entry.stamp = stamp;
                 out.push(Arc::clone(&entry.drawn));
                 continue;
             }
-            let object = d.object;
-            let Some(art) = b.type_art((Kind::Buildings, d.idx)) else {
+            let art = b.type_art((Kind::Buildings, d.idx));
+            let has_custom = d.allow_custom_model
+                && b.assets
+                    .modern
+                    .models
+                    .contains_key(&(Kind::Buildings, d.idx));
+            if art.is_none() && !has_custom {
                 let drawn = Arc::new(LiveDrawn::default());
                 out.push(Arc::clone(&drawn));
-                cache.insert(
-                    object,
-                    CachedBuilding {
-                        key: BuildingKey { building: d, level },
-                        drawn,
-                        stamp,
-                    },
-                );
+                if !transient {
+                    cache.insert(
+                        object,
+                        CachedBuilding {
+                            key: BuildingKey { building: d, level },
+                            drawn,
+                            stamp,
+                        },
+                    );
+                }
                 continue;
-            };
+            }
             let condition = match inputs.rules {
                 Some(r) => condition_of(r, d.health.0, d.health.1),
                 None => (false, false),
@@ -9488,6 +10142,8 @@ impl Painter {
                     adjust: d.adjust,
                 },
                 d.buildup,
+                d.allow_custom_model,
+                d.anim_pose,
                 &mut ground,
             );
             d.slots = b.live_slots.take().unwrap_or_default();
@@ -9498,20 +10154,661 @@ impl Painter {
                 layered: std::mem::take(&mut b.built.layered),
             });
             out.push(Arc::clone(&drawn));
-            cache.insert(
-                object,
-                CachedBuilding {
-                    key: BuildingKey { building: d, level },
-                    drawn,
-                    stamp,
-                },
-            );
+            if !transient {
+                cache.insert(
+                    object,
+                    CachedBuilding {
+                        key: BuildingKey { building: d, level },
+                        drawn,
+                        stamp,
+                    },
+                );
+            }
         }
         cache.retain(|_, v| v.stamp == stamp);
         *self = b.p;
         *scene = b.built.scene;
         self.buildings = cache;
         (out, b.built.notes)
+    }
+
+    /// Evicts one building entry by object code (N08 authorization-delta eviction).
+    pub(super) fn evict_building(&mut self, code: u32) {
+        self.buildings.remove(&code);
+    }
+
+    /// Prunes cached live buildings using `keep` even when `own.is_empty()` (J05/N08).
+    pub(super) fn prune_buildings(&mut self, keep: impl Fn(u32) -> bool) {
+        self.buildings.retain(|&code, _| keep(code));
+    }
+
+    /// Sets the active monotonic GPU degradation tier.
+    pub(super) fn set_gpu_degrade_tier(&mut self, tier: crate::art::GpuDegradeTier) {
+        if self.gpu_tier != tier {
+            self.gpu_tier = tier;
+            self.anim_coverage_cache.clear();
+        }
+    }
+
+    /// Eagerly pins the canonical `1×` rest pose for every admitted custom model.
+    pub(super) fn pin_all_rest_poses(&mut self, scene: &mut Scene, assets: &Assets) {
+        self.poses.pin_all_rest_poses(scene, &assets.modern);
+    }
+
+    /// Advances the unified 2-phase animated pose admission/servicing scheduler.
+    pub(super) fn service_animated_frame(
+        &mut self,
+        scene: &mut Scene,
+        requests: &[crate::art::AnimatedPoseRequest<'_>],
+        view_gen: u64,
+        now: u64,
+    ) {
+        let desired = self
+            .render_scale
+            .min(u32::from(self.gpu_tier.max_scale()))
+            .max(1);
+        self.poses
+            .service_animated_frame(scene, requests, view_gen, desired, now);
+    }
+
+    /// Whether the animated pose scheduler has pending Phase A/B work requiring another redraw.
+    pub(super) fn has_pending_animated_redraw(&self) -> bool {
+        self.poses.has_pending_redraw()
+    }
+
+    /// Tile shade for `cell` (used by `ModVfxPlayer` ground decals).
+    pub(super) fn tile_shade_for_cell(
+        &mut self,
+        scene: &mut Scene,
+        palettes: &PaletteState,
+        cell: CellXY,
+    ) -> Shade {
+        let (table, b) = match self.lights.get(cell) {
+            Some(l) => (l.table, l.scaled_ground),
+            None => (TileTable::Neutral, NEUTRAL_BRIGHTNESS),
+        };
+        let row = self.tile_row_in(scene, &palettes.tile, table, b);
+        if let Some(ref bio) = self.biome {
+            super::tileset_apply::custom_tile_shade(
+                row.base as usize,
+                usize::from(row.rows),
+                b,
+                table.tint(),
+                &bio.ambiance,
+                0.0,
+            )
+        } else {
+            row
+        }
+    }
+
+    /// Evicts dynamic model/composite/tileset caches for `tier`, returning
+    /// `(tileset_rgba_slots, tileset_indexed_slots)` to release after cell-pass rebuild.
+    pub(super) fn evict_dynamic_caches_for_tier(
+        &mut self,
+        scene: &mut Scene,
+        tier: crate::art::GpuDegradeTier,
+    ) -> (Vec<u32>, Vec<u32>) {
+        self.gpu_tier = tier;
+        self.anim_coverage_cache.clear();
+        self.poses.evict_for_tier(scene, tier);
+        self.mixed.evict_for_tier(scene, tier.max_scale());
+        self.tileset_cache.take_evicted_slots_for_tier(tier)
+    }
+
+    /// In-place density downgrade of resident `Painter::frames` sheets for `tier`.
+    pub(super) fn downgrade_frames_in_place_for_tier(
+        &mut self,
+        scene: &mut Scene,
+        assets: &Assets,
+        max_scale: u8,
+    ) -> crate::art::DowngradeReport {
+        self.frames
+            .downgrade_in_place_for_tier(scene, max_scale, |sheet_id| {
+                assets.modern.sprites.values().find(|s| s.id == sheet_id)
+            })
+    }
+
+    /// Releases redundant frame & tileset slots AFTER retained item references
+    /// have been remapped or rebuilt.
+    pub(super) fn release_redundant_slots(
+        &mut self,
+        scene: &mut Scene,
+        frame_ids: &[u32],
+        tileset_rgba: &[u32],
+        tileset_idx: &[u32],
+    ) {
+        self.frames.release_redundant_slots(scene, frame_ids);
+        self.tileset_cache
+            .release_evicted_slots(scene, tileset_rgba, tileset_idx);
+    }
+
+    /// Round 16 F03: evicts unused optional sheet frames at Tier 2/3 while
+    /// preserving slots referenced by retained art or surviving decals.
+    pub(super) fn evict_unused_optional_for_tier2(
+        &mut self,
+        scene: &mut Scene,
+        protected: &std::collections::HashSet<u32>,
+    ) -> usize {
+        self.frames
+            .evict_unused_optional_for_tier2(scene, protected)
+    }
+
+    /// Round 15 R06: rebuilds terrain tiles and biome props into `cell_pass` and
+    /// `static_ground` for `tier`, recomputing `Painter::tile_items`,
+    /// `terrain_items_end`, and `ground_pass_len` directly from newly emitted items.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rebuild_terrain_and_props_for_tier(
+        &mut self,
+        inputs: &Inputs,
+        scene: &mut Scene,
+        tier: crate::art::GpuDegradeTier,
+        cell_pass: &mut Vec<Item>,
+        old_terrain_end: usize,
+        old_ground_pass_len: usize,
+        terrain_object_codes: &super::FastHashSet<u32>,
+        static_ground: &mut Vec<GroundEntry>,
+    ) -> (usize, usize) {
+        self.gpu_tier = tier;
+        self.buildings.clear();
+        self.tile_items.clear();
+
+        let old_smudges =
+            if old_terrain_end <= old_ground_pass_len && old_ground_pass_len <= cell_pass.len() {
+                cell_pass[old_terrain_end..old_ground_pass_len].to_vec()
+            } else {
+                Vec::new()
+            };
+        let old_tail = if old_ground_pass_len <= cell_pass.len() {
+            cell_pass[old_ground_pass_len..].to_vec()
+        } else {
+            Vec::new()
+        };
+        // Partition old tail into overlays (before terrain objects) and frozen buildings
+        // (after terrain objects), dropping old terrain objects so we can splice freshly
+        // built terrain objects cleanly without altering object codes.
+        let mut old_overlays = Vec::new();
+        let mut old_buildings = Vec::new();
+        let mut seen_post_overlay = false;
+        for item in old_tail {
+            let is_terrain = item
+                .object
+                .is_some_and(|code| terrain_object_codes.contains(&code));
+            if is_terrain {
+                seen_post_overlay = true;
+                continue;
+            }
+            if !seen_post_overlay
+                && matches!(item.group, Group::Overlays | Group::Shadows)
+                && item.object.is_none()
+            {
+                old_overlays.push(item);
+            } else {
+                seen_post_overlay = true;
+                old_buildings.push(item);
+            }
+        }
+
+        // Preserve existing terrain object code assignments in map list order.
+        let mut ordered_terrain_codes: Vec<u32> = terrain_object_codes.iter().copied().collect();
+        ordered_terrain_codes.sort_unstable();
+
+        let mut b = Builder {
+            map: inputs.map,
+            rules: inputs.rules,
+            cells_loaded: inputs.cells,
+            import: inputs.import,
+            catalogue: inputs.catalogue,
+            palettes: inputs.palettes,
+            assets: inputs.assets,
+            options: inputs.options,
+            p: std::mem::replace(
+                self,
+                Painter::new(
+                    Document::empty(Default::default()),
+                    voxel::VoxelCanvas::new(),
+                ),
+            ),
+            built: Built {
+                scene: std::mem::take(scene),
+                ..Default::default()
+            },
+            live_slots: None,
+            owners_checked: false,
+        };
+        b.built.scene.items.clear();
+        b.tiles();
+        let new_terrain_end = b.built.scene.items.len();
+        let new_tiles = std::mem::take(&mut b.built.scene.items);
+
+        let mut new_anim_props = b.terrain_objects();
+        let mut new_static_props = std::mem::take(&mut b.built.scene.items);
+        // Remap temporary sequential terrain object codes from this rebuild back onto
+        // the original `Built::objects` codes so picking & `gone` stay 100% consistent.
+        for item in &mut new_static_props {
+            if let Some(local_idx) = item.object
+                && let Some(&orig_code) = ordered_terrain_codes.get(local_idx as usize)
+            {
+                item.object = Some(orig_code);
+            }
+        }
+        for entry in &mut new_anim_props {
+            if let Some(local_idx) = entry.object
+                && let Some(&orig_code) = ordered_terrain_codes.get(local_idx as usize)
+            {
+                entry.object = Some(orig_code);
+                for item in &mut entry.items {
+                    item.object = Some(orig_code);
+                }
+            }
+        }
+
+        *self = b.p;
+        *scene = b.built.scene;
+
+        // Reassemble cell_pass: [tiles | smudges | overlays | static_props | frozen_buildings].
+        cell_pass.clear();
+        cell_pass.extend(new_tiles);
+        let new_ground_pass_len = cell_pass.len() + old_smudges.len();
+        cell_pass.extend(old_smudges);
+        cell_pass.extend(old_overlays);
+        cell_pass.extend(new_static_props);
+        cell_pass.extend(old_buildings);
+
+        // Replace animated terrain entries in static_ground while preserving building entries.
+        static_ground.retain(|g| {
+            !g.object
+                .is_some_and(|code| terrain_object_codes.contains(&code))
+        });
+        static_ground.extend(new_anim_props);
+
+        (new_terrain_end, new_ground_pass_len)
+    }
+
+    /// Renders one admitted `DeathGhost` into `Group::Effects` using its
+    /// resolved animated clip or pinned `1×` rest pose (Section 1.3).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_death_ghost(
+        &mut self,
+        inputs: &Inputs,
+        scene: &mut Scene,
+        ghost: &super::model_anim::DeathGhost,
+        pose_draw: super::model_anim::AnimPoseDraw,
+        owner_bytes: &[u8],
+    ) -> Vec<Item> {
+        let Some(model) = inputs
+            .assets
+            .modern
+            .models
+            .get(&(ghost.art_kind, ghost.art_idx))
+        else {
+            return Vec::new();
+        };
+        let pos = ghost.kill.pos;
+        let point = project_lifted(pos.x, pos.y, pos.z);
+        let radius = model.cull_radius();
+        if let Some(view) = self.object_view
+            && outside(view, point, radius)
+        {
+            return Vec::new();
+        }
+        let pose = match pose_draw {
+            super::model_anim::AnimPoseDraw::Clip {
+                clip_idx,
+                frame_step,
+                steps,
+                ..
+            } => {
+                let key = crate::art::AnimatedKey::new(
+                    model,
+                    clip_idx,
+                    frame_step,
+                    steps,
+                    ghost.snapshot.facing,
+                    ghost.snapshot.turret,
+                    ghost.snapshot.elevation,
+                );
+                self.poses.lookup_animated(scene, model, key)
+            }
+            super::model_anim::AnimPoseDraw::PinnedRest => {
+                self.poses.ensure_pinned_rest(scene, model)
+            }
+        };
+        let Some(pose) = pose else {
+            return Vec::new();
+        };
+        let cell = pos.cell();
+        let brightness = self
+            .lights
+            .get(cell)
+            .map_or(NEUTRAL_BRIGHTNESS, |l| l.unscaled_ground);
+        let hsv = if owner_bytes.is_empty() {
+            [0, 0, 0]
+        } else {
+            self.owner_hsv_in(inputs.import, inputs.options, owner_bytes)
+        };
+        let tint = self.house_tint();
+        let (base, n) = self.house_table_in(scene, inputs.palettes, Remap::from(hsv), tint);
+        let row = Shade::new(base, n, brightness);
+        let lz = height_lift(pos.z);
+        let bias = -lz - 2;
+        let mut out = Vec::with_capacity(2);
+        if model.shadow
+            && let Some(part) = pose.shadow
+        {
+            out.push(Item {
+                image: part.0,
+                x: point.0 + part.1[0],
+                y: point.1 + part.1[1],
+                test: DepthTest::Reader,
+                depth: ItemDepth::Profile {
+                    profile: Profile::Flat,
+                    bias: -lz - 4,
+                    companion: None,
+                },
+                paint: Paint::Shadow,
+                group: Group::Shadows,
+                provisional: false,
+                object: None,
+                stack: None,
+            });
+        }
+        out.push(Item {
+            image: pose.body.0,
+            x: point.0 + pose.body.1[0],
+            y: point.1 + pose.body.1[1],
+            test: DepthTest::Reader,
+            depth: ItemDepth::Profile {
+                profile: Profile::Upright,
+                bias,
+                companion: None,
+            },
+            paint: Paint::Lit(row),
+            group: Group::Effects,
+            provisional: false,
+            object: None,
+            stack: None,
+        });
+        out
+    }
+
+    fn owner_hsv_in(&mut self, import: &Import, options: &Options, owner: &[u8]) -> [u8; 3] {
+        if self.owner_options.as_ref() != Some(options) {
+            self.owners.clear();
+            self.owner_options = Some(options.clone());
+        }
+        if let Some(&(hsv, _)) = self.owners.get(owner) {
+            return hsv;
+        }
+        let def = owner_definition(import, options, owner);
+        self.owners.insert(owner.to_vec(), def);
+        def.0
+    }
+
+    /// Round 16 F01, F02, F08: painter-exact check of whether animation type `idx`
+    /// at `frame` and world `pos` emits at least one visibly covered pixel inside
+    /// `view` at the current render density (`render_scale.min(gpu_tier.max_scale())`).
+    ///
+    /// Keeps `AnimEntry` private to `live.rs` and `Painter::anim_type` unchanged.
+    /// Callers MUST run cheap viewer/route/name/distance filters FIRST (F02).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn anim_emits_visible_item(
+        &mut self,
+        inputs: &Inputs,
+        scene: &mut Scene,
+        idx: usize,
+        frame: i32,
+        pos: (i32, i32, i32),
+        view: Option<[i64; 4]>,
+        coverage_budget: &mut usize,
+    ) -> bool {
+        let target_density = (self.render_scale as u8)
+            .min(self.gpu_tier.max_scale())
+            .clamp(1, 4);
+        let mut b = Builder {
+            map: inputs.map,
+            rules: inputs.rules,
+            cells_loaded: inputs.cells,
+            import: inputs.import,
+            catalogue: inputs.catalogue,
+            palettes: inputs.palettes,
+            assets: inputs.assets,
+            options: inputs.options,
+            p: std::mem::replace(
+                self,
+                Painter::new(
+                    Document::empty(Default::default()),
+                    voxel::VoxelCanvas::new(),
+                ),
+            ),
+            built: Built {
+                scene: std::mem::take(scene),
+                ..Default::default()
+            },
+            live_slots: None,
+            owners_checked: false,
+        };
+        let saved_view = b.p.object_view;
+        b.p.object_view = view;
+        let visible =
+            b.check_anim_visible_coverage(idx, frame, pos, view, target_density, coverage_budget);
+        b.p.object_view = saved_view;
+        *self = b.p;
+        *scene = b.built.scene;
+        visible
+    }
+}
+
+impl Builder<'_> {
+    fn check_anim_visible_coverage(
+        &mut self,
+        idx: usize,
+        frame: i32,
+        pos: (i32, i32, i32),
+        view: Option<[i64; 4]>,
+        target_density: u8,
+        coverage_budget: &mut usize,
+    ) -> bool {
+        let Some(art) = self.type_art((Kind::Animations, idx)) else {
+            return false;
+        };
+        let Some(sprite) = art.sprite.clone() else {
+            return false;
+        };
+        let t = self.anim_fields(idx);
+        if !slots::shown_at(&t, self.options.detail.number()) {
+            return false;
+        }
+        let n = i32::try_from(self.sprite_frames(&sprite).unwrap_or(0)).unwrap_or(i32::MAX);
+        let frame_of = |x: i32| {
+            usize::try_from(x)
+                .ok()
+                .filter(|&x| (x as i64) < i64::from(n))
+        };
+        let Some(f) = frame_of(frame) else {
+            return false;
+        };
+        let p = project_lifted(pos.0, pos.1, pos.2);
+        let v = t.y_draw_offset;
+        let (image_point, stack) = if t.tiled {
+            self.tiled_placement(&sprite, p, v)
+        } else {
+            ((p.0, p.1 + v), None)
+        };
+
+        // 1. Color pass using admitted image & exact placement (replacement sheet -> HD SHP -> base SHP).
+        let dummy_paint = Paint::Lit(Shade::new(0, 1, NEUTRAL_BRIGHTNESS));
+        let color_placed = self.sprite_frame(
+            &sprite,
+            f,
+            if stack.is_some() {
+                None
+            } else {
+                Some(image_point)
+            },
+            true,
+            dummy_paint,
+        );
+        if let Some((img_id, (fx, fy), (cw, ch))) = color_placed {
+            let base_x = image_point.0 - cw / 2 + fx;
+            let base_y = image_point.1 - ch / 2 + fy;
+            if let Some(st) = stack {
+                // Check visible stack copies (bounded by view when available).
+                let view_top = view.map_or(0, |vw| vw[1] as i32);
+                let count = st.copies(view_top).max(1);
+                let step = st.spacing.max(1);
+                let (_lw, lh) = self.built.scene.logical_size(img_id);
+                let (j_lo, j_hi) = if let Some(vw) = view {
+                    let top_most = i64::from(base_y) + i64::from(lh);
+                    let lo = ((top_most - vw[3]).div_euclid(i64::from(step))).max(0) as i32;
+                    let hi = ((i64::from(base_y) - vw[1]).div_euclid(i64::from(step)) + 1)
+                        .clamp(0, i64::from(count)) as i32;
+                    (lo.min(count), hi)
+                } else {
+                    (0, count)
+                };
+                for j in j_lo..j_hi {
+                    let copy_y = base_y - j * step;
+                    if self.image_has_coverage_in_view(
+                        img_id,
+                        base_x,
+                        copy_y,
+                        view,
+                        target_density,
+                        coverage_budget,
+                    ) {
+                        return true;
+                    }
+                }
+            } else if self.image_has_coverage_in_view(
+                img_id,
+                base_x,
+                base_y,
+                view,
+                target_density,
+                coverage_budget,
+            ) {
+                return true;
+            }
+        }
+
+        // 2. Independent shadow pass (colour = false, unshifted p, NEVER replacement sheet).
+        if t.shadow
+            && !t.flat
+            && !t.tiled
+            && let Some(sf) = frame_of(frame.saturating_add(n / 2))
+            && let Some((img_id, (fx, fy), (cw, ch))) =
+                self.sprite_frame(&sprite, sf, Some(p), false, Paint::Shadow)
+        {
+            let sx = p.0 - cw / 2 + fx;
+            let sy = p.1 - ch / 2 + fy;
+            if self.image_has_coverage_in_view(
+                img_id,
+                sx,
+                sy,
+                view,
+                target_density,
+                coverage_budget,
+            ) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Queries non-zero coverage of admitted scene image `img_id` placed at `(px, py)`
+    /// clipped against `view`, sampled on the exact compositor center-sampling grid at
+    /// `target_density`, with bounded shared caching in `Painter::anim_coverage_cache`.
+    fn image_has_coverage_in_view(
+        &mut self,
+        img_id: u32,
+        px: i32,
+        py: i32,
+        view: Option<[i64; 4]>,
+        target_density: u8,
+        coverage_budget: &mut usize,
+    ) -> bool {
+        let (lw, lh) = self.built.scene.logical_size(img_id);
+        if lw == 0 || lh == 0 {
+            return false;
+        }
+        let (x0, y0, x1, y1) = if let Some([vl, vt, vr, vb]) = view {
+            let l = i64::from(px);
+            let t = i64::from(py);
+            let r = l + i64::from(lw);
+            let b = t + i64::from(lh);
+            let cl = l.max(vl);
+            let ct = t.max(vt);
+            let cr = r.min(vr);
+            let cb = b.min(vb);
+            if cr <= cl || cb <= ct {
+                return false;
+            }
+            (
+                (cl - l) as u32,
+                (ct - t) as u32,
+                (cr - l) as u32,
+                (cb - t) as u32,
+            )
+        } else {
+            (0, 0, lw, lh)
+        };
+        let img_scale = self.built.scene.image_scale(img_id).max(1);
+        let eff_d = target_density.clamp(1, img_scale);
+        let key = AnimCoverageKey {
+            image_id: img_id,
+            image_gen: self.built.scene.image_gen(img_id),
+            density: eff_d,
+            rect: [x0, y0, x1, y1],
+        };
+        if let Some(&cached) = self.p.anim_coverage_cache.get(&key) {
+            return cached;
+        }
+        let Some(img) = self.built.scene.images.get(img_id as usize) else {
+            return false;
+        };
+        let pw = img.width();
+        let ph = img.height();
+        let pixels = img.pixels();
+        if pw == 0 || ph == 0 || pixels.len() < (pw as usize).saturating_mul(ph as usize) {
+            return false;
+        }
+        let d = u32::from(eff_d);
+        let tw = lw * d;
+        let th = lh * d;
+        let native = d == u32::from(img_scale) && pw == tw && ph == th;
+        let mut covered = false;
+        'scan: for dy in (y0 * d)..(y1 * d) {
+            let sy = if native {
+                dy
+            } else {
+                (((2 * u64::from(dy) + 1) * u64::from(ph)) / (2 * u64::from(th))) as u32
+            };
+            let row_off = (sy * pw) as usize;
+            for dx in (x0 * d)..(x1 * d) {
+                if *coverage_budget == 0 {
+                    // Budget saturated before proving blank: conservatively report covered
+                    // so we match conservative draw safety without unbounded work (F02).
+                    return true;
+                }
+                *coverage_budget -= 1;
+                let sx = if native {
+                    dx
+                } else {
+                    (((2 * u64::from(dx) + 1) * u64::from(pw)) / (2 * u64::from(tw))) as u32
+                };
+                if pixels[row_off + sx as usize] != 0 {
+                    covered = true;
+                    break 'scan;
+                }
+            }
+        }
+        if self.p.anim_coverage_cache.len() >= 4096 {
+            self.p.anim_coverage_cache.clear();
+        }
+        self.p.anim_coverage_cache.insert(key, covered);
+        covered
     }
 }
 
@@ -9582,6 +10879,13 @@ pub struct LiveBuilding {
     /// Its build-up stage while it is in the construction state (S-0108
     /// claims 1 and 2); `None` outside it.
     pub buildup: Option<Buildup>,
+    /// Whether custom glTF model substitution is authorized for this draw.
+    pub allow_custom_model: bool,
+    /// Whether this building currently owns transient/animated custom presentation
+    /// (must bypass `Painter::buildings` cache BEFORE lookup and never be inserted, J05).
+    pub transient_custom: bool,
+    /// Active animated clip/rest pose directive from `ModelAnimState`, if any.
+    pub(crate) anim_pose: Option<super::model_anim::AnimPoseDraw>,
 }
 
 /// The build-up stage a live building in the construction state shows

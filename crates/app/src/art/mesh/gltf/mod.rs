@@ -4,6 +4,7 @@
 
 mod buffer;
 mod material;
+pub(super) mod rig;
 
 use glam::{Mat4, Quat};
 use serde::Deserialize;

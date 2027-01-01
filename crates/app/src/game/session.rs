@@ -245,9 +245,37 @@ pub struct Session {
     shadow: Option<Box<Shadow>>,
     /// The map's content hash.
     pub map_id: String,
+    /// Canonical label of the map selected at match start.
+    pub(crate) selected_map_label: Option<String>,
+    /// Origin of the map selected at match start (Installed / Packaged / Generated).
+    pub(crate) selected_map_origin: Option<MapOrigin>,
     /// Which ZIP supplied this game's graphics. The room can already have
     /// closed when the menu reports a fallback from the last live frame.
     pub(super) art_mod: Option<String>,
+    /// Resolved presentation-only string overrides layered for this session.
+    pub(crate) presentation_strings: Option<std::sync::Arc<strings::ModStrings>>,
+    /// Resolved presentation-only audio overrides layered for this session.
+    pub(crate) presentation_audio: Option<std::sync::Arc<super::mod_audio::ModAudio>>,
+    /// Resolved presentation-only art provider summary layered for this session.
+    pub(crate) presentation_art_summary: Option<String>,
+    /// Winning custom biome resolution trace for `mod_tool check` coverage tracking.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) resolved_biome_trace: Option<super::mod_tileset::ResolvedBiomeTrace>,
+    /// A network tick or world refresh ran while redraws were suppressed and
+    /// needs a full redraw on the first unsuppressed frame.
+    pub(crate) suppressed_redraw_pending: bool,
+    /// GPU atlas preflight failed while suppressed (or is waiting on retired
+    /// allocations to drain) and must be rechecked at the current tier.
+    pub(crate) pending_gpu_recheck: bool,
+    /// True while `pending_gpu_recheck` is passively waiting for an F05
+    /// completion-driven wake callback (no active per-frame polling).
+    pub(crate) gpu_recheck_waiting_retire: bool,
+    /// True during bounded in-flight retry frames (1..=4) while `!redraw_suppressed()`.
+    pub(crate) gpu_retry_redraw_pending: bool,
+    /// Monotonic GPU degradation tier active for this session (`Normal..=Tier3`).
+    pub(crate) gpu_degrade_tier: crate::art::GpuDegradeTier,
+    /// Whether active custom tilesets, props, VFX, or animated models supply HD (> 1x) art.
+    pub(crate) has_hd_custom_art: bool,
     /// The paced game-speed index (S-0201 claims 7, 8 and 17): in a
     /// single-player game the index the options menu last set, from the
     /// next cycle on; in a network game the index in force, which follows
@@ -837,6 +865,13 @@ pub enum SessionEvent {
     Settings,
 }
 
+/// Where the match's selected map came from (used for recording & biome resolution).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MapOrigin {
+    Installed { row: usize },
+    Packaged { index: usize },
+    Generated,
+}
 /// The exact map selected at setup, including a room's verified layouts.
 pub enum MapSource {
     /// A file in the install's map list.
@@ -933,6 +968,7 @@ impl Session {
                 rules: rule_files,
                 art: &[],
                 bind_base_sounds: false,
+                presentation: None,
             },
         )
         .await
@@ -952,6 +988,10 @@ impl Session {
         layers: Layers,
         content: crate::game::mod_package::Content<'_>,
     ) -> Result<Self, String> {
+        let presentation_strings = content.presentation.and_then(|p| p.strings.clone());
+        let presentation_audio = content.presentation.and_then(|p| p.audio.clone());
+        let presentation_art_summary = content.presentation.and_then(|p| p.art_summary.clone());
+        let presentation_map_label = content.presentation.and_then(|p| p.map_label.clone());
         let bytes = file.read(vfs).await?;
         let map_id = content_hash(&bytes);
         let options = Options {
@@ -998,6 +1038,12 @@ impl Session {
             local,
             watch,
         )?;
+        s.presentation_strings = presentation_strings;
+        s.presentation_audio = presentation_audio;
+        s.presentation_art_summary = presentation_art_summary;
+        if s.selected_map_label.is_none() {
+            s.selected_map_label = presentation_map_label;
+        }
         s.hd_base_icons = hd_base_icons;
         s.play.capture.layers = layers;
         // spec: S-0411 claim 19 (the button images resolved with the local player's side group mounted, S-0005 claims 13 and 13a)
@@ -1128,6 +1174,13 @@ impl Session {
             // spec: S-0111 claim 17 (the digit and its border in the owner's house display RGB of S-0103 claim 15, at display precision)
             l.set_house_colours(house_colours.clone());
         }
+        let resolved_biome_trace = loaded.resolved_biome_trace.clone();
+        let has_hd_custom_art = loaded.has_hd_custom_art;
+        if !loaded.custom_radar_colours.is_empty() {
+            for (&(x, y), &rgb) in &loaded.custom_radar_colours {
+                loaded.tile_colours.insert(CellXY::new(x, y), rgb);
+            }
+        }
         let mut radar = Radar::new_with(
             &game.world,
             loaded.map.theater,
@@ -1172,7 +1225,19 @@ impl Session {
             radar_changes: 0,
             shadow: None,
             map_id,
+            selected_map_label: None,
+            selected_map_origin: None,
             art_mod: None,
+            presentation_strings: None,
+            presentation_audio: None,
+            presentation_art_summary: None,
+            resolved_biome_trace,
+            suppressed_redraw_pending: false,
+            pending_gpu_recheck: false,
+            gpu_recheck_waiting_retire: false,
+            gpu_retry_redraw_pending: false,
+            gpu_degrade_tier: crate::art::GpuDegradeTier::Normal,
+            has_hd_custom_art,
             speed,
             menu_speed: None,
             resigned: false,
@@ -1352,6 +1417,42 @@ impl Session {
         self.with_live_kept(f)
     }
 
+    /// Whether battlefield body redraws and queued presentation setting installs
+    /// are currently suppressed (network game while options menu is open or
+    /// window lacks focus: S-0201 claims 15 & 16).
+    pub(crate) fn redraw_suppressed(&self) -> bool {
+        self.network && (self.paused || !self.focused)
+    }
+
+    /// Queue a requested VFX quality setting for installation on the next
+    /// unsuppressed full redraw (always recorded, even while suppressed).
+    pub(crate) fn set_requested_vfx_quality(&mut self, quality: crate::settings::VfxQuality) {
+        if let Some(live) = self.resources.loaded.live.as_mut() {
+            live.set_requested_vfx_quality(quality);
+        }
+    }
+
+    /// Current monotonic GPU degradation tier active for this session.
+    pub(crate) fn gpu_degrade_tier(&self) -> crate::art::GpuDegradeTier {
+        self.gpu_degrade_tier
+    }
+
+    /// Monotonically apply a lower GPU degradation tier across `Live`,
+    /// `Painter`, VFX/status caches, and retained map art (caller must ensure
+    /// `!self.redraw_suppressed()`).
+    pub(crate) fn apply_gpu_degrade_tier(&mut self, tier: crate::art::GpuDegradeTier) {
+        self.gpu_degrade_tier = tier;
+        self.with_live_redraw(|live, inputs, scene| {
+            live.apply_gpu_degrade_tier(inputs, scene, tier);
+        });
+    }
+
+    /// Winning biome resolution trace recorded at load time, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn resolved_biome_trace(&self) -> Option<&super::mod_tileset::ResolvedBiomeTrace> {
+        self.resolved_biome_trace.as_ref()
+    }
+
     /// [`Session::with_live`] for work that leaves the bodies and the
     /// picking inputs alone. The scene stamp still advances (#112).
     fn with_live_kept<R>(
@@ -1360,6 +1461,7 @@ impl Session {
     ) -> Option<R> {
         // spec: S-0201 claims 15 and 16. A resize can expose any part
         // of a network frame while a new body drawing is suppressed.
+        let install_queued = !self.redraw_suppressed();
         self.resources.loaded.live.as_mut()?.keep_all_objects = self.network;
         let view = self.view();
         let scene = &mut self.scene;
@@ -1373,6 +1475,11 @@ impl Session {
                 *stamp = next_stamp();
                 // spec: S-0519 claim 27 (no strike line while the local player is in route mode, S-0213 claim 16)
                 live.route_mode = route;
+                // Central universal gate for Issue #635 queued setting installs
+                // (VfxQuality, etc.) covering focus-loss `route_key(false)`,
+                // `#138` owed-frame flushes, `refresh_world`, and `close_options`.
+                live.set_install_queued_settings(install_queued);
+                live.consume_policy_reset();
                 f(live, inputs, scene)
             },
         )
@@ -1559,10 +1666,18 @@ impl Session {
     }
 
     fn refresh_world(&mut self) {
-        self.with_live_redraw(|live, inputs, scene| {
-            live.resume();
-            live.redraw(inputs, scene);
-        });
+        if self.redraw_suppressed() {
+            self.with_live_redraw(|live, _inputs, _scene| {
+                live.resume();
+            });
+            self.suppressed_redraw_pending = true;
+        } else {
+            self.suppressed_redraw_pending = false;
+            self.with_live_redraw(|live, inputs, scene| {
+                live.resume();
+                live.redraw(inputs, scene);
+            });
+        }
         let house = self.play.local;
         if let Some(r) = self.radar.as_mut() {
             r.observe(&self.play.game.world, house);
@@ -1648,6 +1763,9 @@ impl Session {
         });
         let (parts, owed) = parts.map_or((None, false), |(l, o)| (Some(l), o));
         self.frame_owed = owed;
+        if !draw {
+            self.suppressed_redraw_pending = true;
+        }
         let drawn = lap();
         let house = self.play.local;
         if let Some(r) = self.radar.as_mut() {
@@ -2047,6 +2165,7 @@ impl Session {
             || self.resources.loaded.options.xbrz_upscale
             || self.resources.loaded.assets.modern.has_hd_map_art()
             || self.resources.loaded.assets.hd.has_hd_map_art()
+            || self.has_hd_custom_art
             || self
                 .resources
                 .loaded
@@ -4986,8 +5105,13 @@ impl Session {
         // spec: S-0111 claim 20 (Options menu: when it closes nothing shows until the pointer moves and rests again; a tip hidden by the menu does not come back)
         self.name_tip.off();
         if self.network {
-            // spec: S-0201 claim 15 (closing the menu brings back drawing: the battlefield as the ticks left it, nothing to catch up)
-            self.with_live_redraw(|live, inputs, scene| live.redraw(inputs, scene));
+            if !self.redraw_suppressed() {
+                self.suppressed_redraw_pending = false;
+                // spec: S-0201 claim 15 (closing the menu brings back drawing: the battlefield as the ticks left it, nothing to catch up)
+                self.with_live_redraw(|live, inputs, scene| live.redraw(inputs, scene));
+            } else {
+                self.suppressed_redraw_pending = true;
+            }
         }
         // design: net (#513): S-0201 claim 17 sends a change made by setting the control; a control the person never set sends nothing, so it cannot undo another player's change carried out while the menu was open
         let Some(want) = self.menu_speed.take() else {
@@ -5341,13 +5465,18 @@ impl Session {
         // spec: S-0214 claim 35 (e). A body redraw renews the pick inputs,
         // so finish it before the frame's hover and cursor lookups.
         let view = self.view();
-        if !(self.network && (self.paused || !self.focused))
-            && self.resources.loaded.live.as_mut().is_some_and(|live| {
-                // Checking the bounds needs no world swap or scene mutation.
-                live.battlefield = Some((view.origin, view.size));
-                live.objects_view_stale() || live.density_stale()
-            })
+        if !self.redraw_suppressed()
+            && (self.suppressed_redraw_pending
+                || self.resources.loaded.live.as_mut().is_some_and(|live| {
+                    // Checking the bounds needs no world swap or scene mutation.
+                    live.battlefield = Some((view.origin, view.size));
+                    live.objects_view_stale()
+                        || live.density_stale()
+                        || live.vfx_quality_stale()
+                        || live.has_pending_redraw()
+                }))
         {
+            self.suppressed_redraw_pending = false;
             self.with_live_redraw(|live, inputs, scene| live.redraw(inputs, scene));
         }
         // spec: S-0214 r96 claim 35 (e) (a lookup is made while the pointer is over the battlefield view, outside a hold)
@@ -5891,9 +6020,22 @@ impl Session {
     }
 
     /// Whether the session requires an immediate redraw (e.g. a deferred tick
-    /// frame waiting to be drawn).
+    /// frame waiting to be drawn, or unsuppressed pending presentation work).
     pub(crate) fn needs_immediate_redraw(&self) -> bool {
-        self.frame_owed() || (!self.play.messages.is_empty() && !self.play.clock_started)
+        let unsuppressed = !self.redraw_suppressed();
+        let pending_presentation = unsuppressed
+            && (self.suppressed_redraw_pending
+                || (self.pending_gpu_recheck && !self.gpu_recheck_waiting_retire)
+                || self.gpu_retry_redraw_pending
+                || self.resources.loaded.live.as_ref().is_some_and(|live| {
+                    live.vfx_quality_stale()
+                        || live.has_pending_redraw()
+                        || live.objects_view_stale()
+                        || live.density_stale()
+                }));
+        self.frame_owed()
+            || (!self.play.messages.is_empty() && !self.play.clock_started)
+            || pending_presentation
     }
 
     /// Earliest real-time deadline (host ms) at which a purely visual element

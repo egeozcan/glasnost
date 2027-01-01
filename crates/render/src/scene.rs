@@ -366,6 +366,9 @@ pub struct Scene {
     /// [`Scene::rows_rewritten`] by revision and row, each row's last
     /// rewrite only (design: perf (#549)).
     pub(crate) row_rewrite_order: std::collections::BTreeSet<(u64, u32)>,
+    /// Biome fog parameters `[r, g, b, strength]` (`strength` in `0..=204`)
+    /// applied to terrain-graded drawings where `light_alpha < 127`.
+    pub biome_fog: [u8; 4],
 }
 
 impl Scene {
@@ -512,6 +515,99 @@ impl Scene {
         Some(id)
     }
 
+    /// Stores both planes atomically at integer texel density `scale` (`1..=4`),
+    /// taking ownership of optional `indices` (`N` bytes) and swapping each
+    /// pixel's alpha byte with its palette/team index IN PLACE so no extra
+    /// `N`-byte coverage buffer is allocated (exact `5N` bytes total).
+    pub fn put_rgba_scaled_owned(
+        &mut self,
+        reuse: Option<u32>,
+        width: u32,
+        height: u32,
+        scale: u8,
+        mut rgba: Vec<u8>,
+        indices: Option<Vec<u8>>,
+    ) -> Option<u32> {
+        if !(1..=4).contains(&scale) {
+            return None;
+        }
+        let s = u32::from(scale);
+        let n = (width as usize).checked_mul(height as usize)?;
+        if (n == 0 && (reuse.is_none() || width != 0 || height != 0))
+            || (n > 0 && (!width.is_multiple_of(s) || !height.is_multiple_of(s)))
+            || reuse.is_some_and(|i| !self.is_rgba(i))
+            || rgba.len() != n.checked_mul(4)?
+            || indices.as_ref().is_some_and(|i| i.len() != n)
+        {
+            return None;
+        }
+        let mut partial = false;
+        let mask = match indices {
+            Some(mut idx_buf) => {
+                for (pixel, slot) in rgba
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(idx_buf.iter_mut())
+                {
+                    partial |= matches!(pixel[3], 1..=254);
+                    std::mem::swap(&mut pixel[3], slot);
+                }
+                idx_buf
+            }
+            None => rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .map(|pixel| {
+                    partial |= matches!(pixel[3], 1..=254);
+                    std::mem::replace(&mut pixel[3], 0)
+                })
+                .collect(),
+        };
+        let bytes = IndexedImage::new(width.checked_mul(4)?, height, rgba).ok()?;
+        let coverage = IndexedImage::new(width, height, mask).ok()?;
+        let id = if let Some(id) = reuse {
+            self.images[id as usize] = coverage;
+            self.images[id as usize + 1] = bytes;
+            self.note_rewrite(id);
+            self.note_rewrite(id + 1);
+            id
+        } else {
+            let id = self.add_image(coverage);
+            self.add_image(bytes);
+            id
+        };
+        self.colours.insert(id, partial);
+        self.shaded_palette.remove(&id);
+        if n == 0 || scale == 1 {
+            self.scales.remove(&id);
+        } else {
+            self.scales.insert(id, scale);
+        }
+        Some(id)
+    }
+
+    /// Frees the coverage (`id`) and RGBA (`id + 1`) pixel buffers of an
+    /// existing direct-colour pair immediately while preserving its RGBA tag
+    /// in `self.colours` so `id` can be reused in place. Returns the exact
+    /// number of freed pixel bytes.
+    pub fn clear_image_slot_preserving_rgba_tag(&mut self, id: u32) -> usize {
+        let i = id as usize;
+        if !self.is_rgba(id) || i + 1 >= self.images.len() {
+            return 0;
+        }
+        let freed = self.images[i].pixels().len() + self.images[i + 1].pixels().len();
+        self.images[i] = IndexedImage::empty();
+        self.images[i + 1] = IndexedImage::empty();
+        self.colours.insert(id, false);
+        self.shaded_palette.remove(&id);
+        self.scales.remove(&id);
+        self.note_rewrite(id);
+        self.note_rewrite(id + 1);
+        freed
+    }
+
     /// Stores an enhanced smooth-shaded palette image pair (`rgba` holds
     /// `[mul_u8, spec_u8, 0, coverage_alpha]`, `indices` holds the base
     /// palette index `1..=255` for each opaque pixel) at density `scale`
@@ -556,6 +652,11 @@ impl Scene {
     /// Rewrite generation of image `id` (`0` before any in-place rewrite).
     pub fn image_generation(&self, id: u32) -> u64 {
         self.generations.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Alias for [`Self::image_generation`].
+    pub fn image_gen(&self, id: u32) -> u64 {
+        self.image_generation(id)
     }
 
     /// Whether the scene holds any image whose texel density exceeds 1×.
@@ -855,6 +956,7 @@ impl Scene {
         let (ox, oy) = view.origin;
         let (w, h) = view.size;
         let mut frame = Frame::new(w, h, oy, view.reference);
+        frame.set_biome_fog(self.biome_fog);
         if let Some(a) = alpha {
             frame.set_light_alpha(a);
         }
@@ -1784,5 +1886,118 @@ mod tests {
         assert!(s.resize_image_scaled(id, IndexedImage::empty(), 2));
         assert_eq!(s.image_scale(id), 1);
         assert_eq!(s.logical_size(id), (0, 0));
+    }
+
+    #[test]
+    fn clear_image_slot_preserving_rgba_tag_and_put_rgba_scaled_owned_inplace_swap() {
+        let mut s = Scene::default();
+        // 4×4 @ 2× HD RGBA image: N = 16 pixels -> 5N = 80 bytes total.
+        let hd_rgba: Vec<u8> = (0..16u8)
+            .flat_map(|i| [i * 10, i * 5, i * 3, 200 + (i % 50)])
+            .collect();
+        let hd_idx: Vec<u8> = (0..16u8).map(|i| if i % 2 == 0 { 0 } else { 17 }).collect();
+        let id = s
+            .put_rgba_scaled_owned(None, 4, 4, 2, hd_rgba, Some(hd_idx))
+            .expect("owned 2x rgba upload");
+        assert!(s.is_rgba(id));
+        assert_eq!(s.image_scale(id), 2);
+        assert_eq!(s.image_gen(id), s.image_generation(id));
+        // Verify alpha was swapped into coverage plane and team index into rgba[3].
+        assert_eq!(s.images[id as usize].pixels().len(), 16);
+        assert_eq!(s.images[id as usize + 1].pixels().len(), 64);
+        assert_eq!(s.images[id as usize].get(0, 0), Some(200));
+        assert_eq!(s.images[id as usize].get(1, 0), Some(201));
+        let rgb_idx = s.rgb_indices(id).unwrap();
+        assert_eq!(rgb_idx[0], [0, 0, 0, 0]);
+        assert_eq!(rgb_idx[1], [10, 5, 3, 17]);
+
+        // Clear slot first: frees exact 5N = 80 bytes while preserving RGBA tag.
+        let gen_before = s.image_gen(id);
+        let freed = s.clear_image_slot_preserving_rgba_tag(id);
+        assert_eq!(freed, 80);
+        assert!(
+            s.is_rgba(id),
+            "RGBA tag must stay preserved for in-place reuse"
+        );
+        assert_eq!(s.colours.get(&id), Some(&false));
+        assert_eq!(s.image_scale(id), 1);
+        assert_eq!(s.logical_size(id), (0, 0));
+        assert!(s.image_gen(id) > gen_before);
+        // Clearing again frees 0 bytes.
+        assert_eq!(s.clear_image_slot_preserving_rgba_tag(id), 0);
+
+        // Reuse the cleared slot in place at 1× (2×2 = 4 px -> 20 bytes total) via owned swap.
+        let lo_rgba = vec![
+            10, 20, 30, 128, 40, 50, 60, 255, 70, 80, 90, 0, 100, 110, 120, 64,
+        ];
+        let lo_idx = vec![5, 0, 9, 12];
+        let reused = s
+            .put_rgba_scaled_owned(Some(id), 2, 2, 1, lo_rgba, Some(lo_idx))
+            .expect("in-place reuse after clear");
+        assert_eq!(reused, id);
+        assert_eq!(s.colours.get(&id), Some(&true), "partial alpha tracked");
+        assert_eq!(s.images[id as usize].pixels(), &[128, 255, 0, 64]);
+        assert_eq!(
+            s.rgb_indices(id).unwrap(),
+            &[
+                [10, 20, 30, 5],
+                [40, 50, 60, 0],
+                [70, 80, 90, 9],
+                [100, 110, 120, 12],
+            ]
+        );
+    }
+
+    #[test]
+    fn compose_lit_forwards_scene_biome_fog() {
+        let mut s = Scene {
+            biome_fog: [30, 60, 120, 200],
+            ..Scene::default()
+        };
+        let img = s.add_image(IndexedImage::new(1, 1, vec![1]).unwrap());
+        let row = s.add_row([compose::pack565(Rgb8::new(200, 200, 200)); 256]);
+        let shade = compose::Shade::new(row, 1, 1000).with_tint(compose::StatusTint {
+            rgb: [128, 128, 128],
+            mode: compose::TintMode::TerrainGrade,
+            intensity: 0,
+        });
+        s.items.push(Item {
+            image: img,
+            x: 0,
+            y: 0,
+            test: DepthTest::Ignore,
+            depth: ItemDepth::Profile {
+                profile: Profile::Flat,
+                bias: 0,
+                companion: None,
+            },
+            paint: Paint::Lit(shade),
+            group: Group::Tiles,
+            provisional: false,
+            object: None,
+            stack: None,
+        });
+        let view = View {
+            origin: (0, 0),
+            size: (1, 1),
+            reference: compose::DEPTH_REFERENCE,
+        };
+        let f_dim = s.compose_lit(
+            &view,
+            &Filter::default(),
+            &ComposeQuirks::default(),
+            Some(vec![64]),
+        );
+        assert_eq!(f_dim.biome_fog, s.biome_fog);
+        let f_lit = s.compose_lit(
+            &view,
+            &Filter::default(),
+            &ComposeQuirks::default(),
+            Some(vec![127]),
+        );
+        assert_ne!(
+            f_dim.color[0], f_lit.color[0],
+            "biome_fog must tint dim terrain"
+        );
     }
 }

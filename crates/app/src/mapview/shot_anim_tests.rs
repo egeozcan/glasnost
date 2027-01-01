@@ -184,6 +184,8 @@ fn mobile(w: &World, a: ObjectId, cart: usize) -> Mobile {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     }
 }
 

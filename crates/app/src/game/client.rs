@@ -83,6 +83,8 @@ pub enum Job {
         vfs: Vfs,
         /// Base installation pack for target compatibility checks.
         pack: Option<glasnost_mapgen::Pack>,
+        /// Enforce client-only cosmetic packages when `--lua-map` is active.
+        cosmetic_only_required: bool,
         /// Identifies this request if a later job supersedes it.
         ticket: Arc<()>,
         /// A menu draft or room can close while the worker is queued.
@@ -103,6 +105,8 @@ pub enum Job {
         rule_files: super::RuleFiles,
         /// Optional local renderer inputs, separate from gameplay lookup.
         package_art: ArtLayers,
+        /// Resolved presentation-only cosmetic layers for this match.
+        presentation: mod_package::PresentationContent,
         /// The map file.
         file: MapSource,
         /// The setup screen's choices.
@@ -181,9 +185,10 @@ pub async fn run_job(job: Job) -> Done {
             choice,
             vfs,
             pack,
+            cosmetic_only_required,
             ticket,
             lifetime,
-        } => Box::pin(choice.run(vfs, pack, ticket, lifetime)).await,
+        } => Box::pin(choice.run(vfs, pack, cosmetic_only_required, ticket, lifetime)).await,
         Job::Prepare(mut vfs, rule_files) => {
             let r = Box::pin(install::prepare_with_rules(&mut vfs, &rule_files))
                 .await
@@ -195,6 +200,7 @@ pub async fn run_job(job: Job) -> Done {
             mut vfs,
             rule_files,
             package_art,
+            presentation,
             file,
             lobby,
             offered,
@@ -211,6 +217,11 @@ pub async fn run_job(job: Job) -> Done {
                 // spec: S-0202 claim 8 (both streams take the game's seed); the lobby's own stream
                 // takes it too (S-0412 claims 6 and 7)
                 ui_setup::game_setup(&lobby, rules, &offered, seed, seed).map_err(|e| e.to_string())
+            };
+            let art_slice = if !presentation.art.as_slice().is_empty() {
+                presentation.art.as_slice()
+            } else {
+                package_art.as_slice()
             };
             // Keep `Session::start_with_content`'s future and its unboxed
             // `Result<Session, String>` off `run_job`'s stack frame and state
@@ -229,8 +240,9 @@ pub async fn run_job(job: Job) -> Done {
                 lobby.layers,
                 mod_package::Content {
                     rules: &rule_files,
-                    art: package_art.as_slice(),
+                    art: art_slice,
                     bind_base_sounds: false,
+                    presentation: Some(&presentation),
                 },
             ))
             .await;
@@ -668,6 +680,15 @@ pub struct Client {
     /// Indexed once per successful install, alongside the preview cache.
     map_list: glasnost_ui::mappick::MapList<'static>,
     blind_rules: Option<ui_setup::SetupRules>,
+    /// True during headless `mod_tool check` visits: uses only the explicit
+    /// selection and omits ambient library cosmetics and loose `glasnost-art/`.
+    pub(super) check_mode: bool,
+    /// Presentation-layered audio staged for the loading screen before the
+    /// session is created.
+    pub(super) loading_audio: Option<Arc<super::mod_audio::ModAudio>>,
+    /// Canonical map label & origin captured at `start_game` / `net_begin`
+    /// and stamped onto `Session` on `Done::Started`.
+    pub(super) pending_map_origin: Option<(String, super::session::MapOrigin)>,
 }
 
 impl Client {
@@ -808,6 +829,9 @@ impl Client {
             previews: maps::Previews::default(),
             map_list: Default::default(),
             blind_rules: None,
+            check_mode: false,
+            loading_audio: None,
+            pending_map_origin: None,
         }
     }
 
@@ -1265,6 +1289,7 @@ impl Client {
         if let Some(s) = self.session.as_mut() {
             s.scroll_index = self.settings.scroll_index;
             s.set_presentation(self.settings.enhanced_visuals, self.settings.sprite_filter);
+            s.set_requested_vfx_quality(self.settings.vfx_quality);
             s.resize(self.size, scale);
         }
     }
@@ -1382,35 +1407,58 @@ impl Client {
             }
             Done::Mod {
                 vfs, package, menu, ..
-            } => match menu {
-                Ok(i) => {
-                    self.reset_mod_controls();
-                    self.installed(vfs, *i, package)
-                }
-                Err(e) if self.editor.is_some() => {
-                    self.persist_on_mod_commit = false;
-                    self.mod_error(e);
-                }
-                Err(e) if self.pending_restore_library.is_some() => {
-                    let restored = self.pending_restore_library.take().unwrap();
+            } => {
+                if self.lua_map.is_some()
+                    && (package.as_ref().is_some_and(|set| {
+                        !set.packages.iter().all(|p| p.is_local_cosmetic_only())
+                    }) || self
+                        .editor
+                        .as_ref()
+                        .is_some_and(|e| !e.draft.all_local_cosmetic_only())
+                        || self
+                            .pending_restore_library
+                            .as_ref()
+                            .is_some_and(|l| !l.all_local_cosmetic_only()))
+                {
+                    self.vfs = Some(vfs);
+                    self.pending_restore_library = None;
                     self.pending_restore_warnings.clear();
                     self.persist_on_mod_commit = false;
-                    self.library = restored;
-                    self.status = mod_package::diagnostic(&format!(
-                        "Saved mods not applied: {e} Open Mods to adjust."
-                    ));
+                    self.mod_error(packages::LUA_MAP_COSMETIC_ONLY.into());
+                } else {
+                    match menu {
+                        Ok(i) => {
+                            self.reset_mod_controls();
+                            self.installed(vfs, *i, package)
+                        }
+                        Err(e) if self.editor.is_some() => {
+                            self.persist_on_mod_commit = false;
+                            self.mod_error(e);
+                        }
+                        Err(e) if self.pending_restore_library.is_some() => {
+                            let restored = self.pending_restore_library.take().unwrap();
+                            self.pending_restore_warnings.clear();
+                            self.persist_on_mod_commit = false;
+                            if self.lua_map.is_none() || restored.all_local_cosmetic_only() {
+                                self.library = restored;
+                            }
+                            self.status = mod_package::diagnostic(&format!(
+                                "Saved mods not applied: {e} Open Mods to adjust."
+                            ));
+                        }
+                        Err(e) => {
+                            self.persist_on_mod_commit = false;
+                            let action = if self.active_mod().is_some() {
+                                "remove"
+                            } else {
+                                "load"
+                            };
+                            self.status =
+                                format!("Could not {action} mod / {}", mod_package::diagnostic(&e));
+                        }
+                    }
                 }
-                Err(e) => {
-                    self.persist_on_mod_commit = false;
-                    let action = if self.active_mod().is_some() {
-                        "remove"
-                    } else {
-                        "load"
-                    };
-                    self.status =
-                        format!("Could not {action} mod / {}", mod_package::diagnostic(&e));
-                }
-            },
+            }
             Done::Generated(reply) => self.generated(reply),
             Done::Mounted(Ok(vfs)) => {
                 self.status = "Reading the rules and maps...".into();
@@ -1445,6 +1493,8 @@ impl Client {
             }
             Done::Started(vfs, r, voices) => {
                 let net_start = std::mem::take(&mut self.net_loading);
+                let pending_origin = self.pending_map_origin.take();
+                self.loading_audio = None;
                 let shared = self.finish_room_start();
                 if let Some(lifetime) = &shared {
                     if lifetime.upgrade().is_none() {
@@ -1458,6 +1508,10 @@ impl Client {
                     // (the multiplayer screen says so): no game.
                     Ok(_) if net_start && self.net.is_none() => {}
                     Ok(mut s) => {
+                        if let Some((label, origin)) = pending_origin {
+                            s.selected_map_label = Some(label);
+                            s.selected_map_origin = Some(origin);
+                        }
                         if net_start && let Err(why) = self.prepare_room_game(&mut s) {
                             return self.content_error(why);
                         }
@@ -1515,7 +1569,10 @@ impl Client {
         }
         // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)
         let base_strings = self.install.as_ref().and_then(|i| i.strings.as_ref());
-        let mod_strings = self.match_package().and_then(|m| m.strings.as_ref());
+        let mod_strings = s
+            .presentation_strings
+            .as_deref()
+            .or_else(|| self.match_package().and_then(|m| m.strings.as_ref()));
         let resolved_strings = match (base_strings, mod_strings) {
             (Some(base), Some(ov)) => Some(base.with_overrides(ov)),
             (None, Some(ov)) => Some(super::strings::StringTable::from_overrides(ov)),
@@ -1545,15 +1602,10 @@ impl Client {
         self.captions.clear();
         // A fresh atlas per game: the icons of the last one go.
         self.painter = Painter::with_side(self.atlas_side);
-        s.art_mod = self.match_package().and_then(ModSet::art_provider_summary);
-        if let Some(effects) = self
-            .match_package()
-            .map(|m| &m.effects)
-            .filter(|e| !e.is_empty())
-            && let Some(live) = &mut s.loaded.live
-        {
-            live.set_mod_effects(effects.clone());
-        }
+        s.art_mod = s
+            .presentation_art_summary
+            .clone()
+            .or_else(|| self.match_package().and_then(ModSet::art_provider_summary));
         s.register_art(&mut self.painter);
         // spec: S-0202 claim 8 (the unsynchronised stream takes the game's seed)
         self.unsync = Rng::new(s.play.game.replay().setup.seed);
@@ -1582,7 +1634,12 @@ impl Client {
         };
         let w = &s.play.game.world;
         let q = w.rules().quirks;
-        let mod_audio = self.match_package().and_then(|m| m.audio.as_ref()).cloned();
+        let mod_audio = s.presentation_audio.clone().or_else(|| {
+            self.match_package()
+                .and_then(|m| m.audio.as_ref())
+                .cloned()
+                .map(Arc::new)
+        });
         let audio = self.audio.get_or_insert_with(Audio::platform);
         audio.set_quirks(q);
         let mut sounds = install
@@ -1629,7 +1686,7 @@ impl Client {
                 .music
                 .as_ref()
                 .map(|m| super::music_share::track_source(&m.files)),
-            mod_audio.as_ref(),
+            mod_audio.as_deref(),
             &sides,
         ));
         audio.set_sides(sides);
@@ -1646,13 +1703,18 @@ impl Client {
     /// menus stops at once and the loading track, if any, starts.
     pub(super) fn loading_music(&mut self) {
         let music = self.install.as_ref().and_then(|i| i.music.as_ref());
-        let mod_audio = self.match_package().and_then(|m| m.audio.as_ref()).cloned();
+        let mod_audio = self.loading_audio.clone().or_else(|| {
+            self.match_package()
+                .and_then(|m| m.audio.as_ref())
+                .cloned()
+                .map(Arc::new)
+        });
         #[cfg(not(target_arch = "wasm32"))]
         let base_source = music.map(|m| super::native_jobs::loading_source(&m.files));
         #[cfg(target_arch = "wasm32")]
         let base_source = music.map(|m| super::music_share::track_source(&m.files));
         let Some(player) =
-            super::mod_audio::build_music_player(music, base_source, mod_audio.as_ref(), &[])
+            super::mod_audio::build_music_player(music, base_source, mod_audio.as_deref(), &[])
         else {
             if let Some(a) = self.audio.as_mut() {
                 a.stop_music();
@@ -1775,16 +1837,96 @@ impl Client {
         }
     }
 
+    /// Committed client-only cosmetic packages from `self.active_mod()` ONLY
+    /// (never scanning unapplied or failed-restore rows in `self.library`).
+    pub(super) fn committed_local_cosmetics(&self) -> Vec<Arc<mod_package::ModPackage>> {
+        self.active_mod()
+            .map(ModSet::local_cosmetics)
+            .unwrap_or_default()
+    }
+
+    /// Build layered presentation-only cosmetics for a match start without
+    /// mutating authoritative shared packages or failing the required match.
+    pub(super) fn build_presentation_content(
+        &self,
+        shared: Option<&ModSet>,
+        selected_biome: Option<glasnost_mapgen::BiomeSlug>,
+        map_label: Option<String>,
+        decline_ambiguous_biome: bool,
+    ) -> mod_package::PresentationContent {
+        let local_cosmetics = if self.check_mode {
+            Vec::new()
+        } else {
+            self.committed_local_cosmetics()
+        };
+        let target = self.generation.pack;
+        let (mut presentation, warnings) = mod_package::layer_presentation_content(
+            shared,
+            &local_cosmetics,
+            target,
+            self.settings.vfx_quality,
+            self.check_mode,
+        );
+        for w in warnings {
+            log::warn!("presentation cosmetic: {w}");
+        }
+        presentation.selected_biome = selected_biome;
+        presentation.map_label = map_label;
+        presentation.decline_ambiguous_biome = decline_ambiguous_biome;
+        presentation
+    }
+
     fn start_game(&mut self, lobby: Lobby) {
         let (Some(install), Some(file)) = (self.install.as_ref(), self.map_source(lobby.map))
         else {
             self.shell.start_failed();
             return;
         };
+        let (selected_label, selected_origin, selected_biome) = if lobby.map < install.maps.len() {
+            (
+                super::recording::map_label(install.maps[lobby.map].1.label.clone()),
+                super::session::MapOrigin::Installed { row: lobby.map },
+                None,
+            )
+        } else {
+            let offset = lobby.map - install.maps.len();
+            if let Some(m) = self.generation.local(offset) {
+                let origin = if offset == self.generation.maps.len() {
+                    super::session::MapOrigin::Generated
+                } else {
+                    super::session::MapOrigin::Packaged { index: offset }
+                };
+                (
+                    super::recording::map_label(m.entry.label.clone()),
+                    origin,
+                    m.biome.clone(),
+                )
+            } else {
+                (
+                    "Skirmish".into(),
+                    super::session::MapOrigin::Generated,
+                    None,
+                )
+            }
+        };
+        let shared_owned = if self.check_mode {
+            self.package.clone()
+        } else {
+            self.active_mod()
+                .and_then(|m| m.compose_shared().ok().flatten())
+        };
+        let presentation = self.build_presentation_content(
+            shared_owned.as_deref(),
+            selected_biome,
+            Some(selected_label.clone()),
+            false,
+        );
         let Some(vfs) = self.vfs.take() else {
             self.shell.start_failed();
             return;
         };
+        self.loading_audio = presentation.audio.clone();
+        self.pending_map_origin = Some((selected_label, selected_origin));
         self.session = None;
         self.files = records::Files::default();
         self.rules_error = None;
@@ -1793,7 +1935,8 @@ impl Client {
         self.job = Some(Job::Start {
             vfs,
             rule_files: self.rule_files.clone(),
-            package_art: self.active_mod().map(|m| m.art.clone()).unwrap_or_default(),
+            package_art: presentation.art.clone(),
+            presentation,
             file,
             lobby,
             offered: install.setup.countries.clone(),

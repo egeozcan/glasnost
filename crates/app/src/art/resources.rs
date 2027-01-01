@@ -107,8 +107,16 @@ impl ArtLayers {
 }
 
 impl Bundle {
+    #[cfg(test)]
     pub(crate) fn new(
         files: impl Iterator<Item = (String, Vec<u8>)>,
+    ) -> std::result::Result<Self, String> {
+        Self::new_zip(files, true)
+    }
+
+    pub(crate) fn new_zip(
+        files: impl Iterator<Item = (String, Vec<u8>)>,
+        allow_animations: bool,
     ) -> std::result::Result<Self, String> {
         let mut remaining = INPUT_BYTES;
         let mut all = BTreeMap::new();
@@ -129,7 +137,7 @@ impl Bundle {
             all.insert(name, Arc::new(data));
         }
         let bundle = Self(all);
-        bundle.check()?;
+        bundle.check_zip(allow_animations)?;
         Ok(bundle)
     }
 
@@ -366,35 +374,65 @@ impl<'a> Resources<'a> {
     }
 
     pub(super) fn decode(&mut self, bytes: &[u8], format: ImageFormat) -> Result<Arc<RgbaImage>> {
-        if image::guess_format(bytes).ok() != Some(format) {
-            return Err("image header does not match its format");
-        }
-        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        limits.max_alloc = Some(if self.max_image_pixels > IMAGE_PIXELS {
-            128 * 1024 * 1024
-        } else {
-            64 * 1024 * 1024
-        });
-        reader.limits(limits);
-        let decoder = reader
-            .into_decoder()
-            .map_err(|_| "invalid or oversized image header")?;
-        let (w, h) = decoder.dimensions();
-        let pixels = u64::from(w) * u64::from(h);
-        if !(1..=self.max_image_pixels).contains(&pixels) || w > 4096 || h > 4096 {
-            return Err("image exceeds the pixel limit");
-        }
-        // Count attempted expansions as well, including corrupt streams.
-        self.pixels = self
-            .pixels
+        decode_image_with_budget(
+            bytes,
+            format,
+            self.max_image_pixels,
+            4096,
+            Some(&mut self.pixels),
+        )
+    }
+}
+
+/// Validates image header format and dimensions BEFORE full decode, optionally
+/// charging a shared pixel budget against attempted expansions.
+fn decode_image_with_budget(
+    bytes: &[u8],
+    format: ImageFormat,
+    max_pixels: u64,
+    max_side: u32,
+    budget: Option<&mut u64>,
+) -> Result<Arc<RgbaImage>> {
+    if image::guess_format(bytes).ok() != Some(format) {
+        return Err("image header does not match its format");
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
+    limits.max_alloc = Some(if max_pixels > IMAGE_PIXELS {
+        128 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    });
+    reader.limits(limits);
+    let decoder = reader
+        .into_decoder()
+        .map_err(|_| "invalid or oversized image header")?;
+    let (w, h) = decoder.dimensions();
+    let pixels = u64::from(w) * u64::from(h);
+    if !(1..=max_pixels).contains(&pixels) || w > max_side || h > max_side {
+        return Err("image exceeds the pixel limit");
+    }
+    // Count attempted expansions as well, including corrupt streams.
+    if let Some(remaining) = budget {
+        *remaining = remaining
             .checked_sub(pixels)
             .ok_or("pack pixel limit exceeded")?;
-        let img = DynamicImage::from_decoder(decoder).map_err(|_| "invalid image data")?;
-        Ok(Arc::new(img.into_rgba8()))
     }
+    let img = DynamicImage::from_decoder(decoder).map_err(|_| "invalid image data")?;
+    Ok(Arc::new(img.into_rgba8()))
+}
+
+/// Shared crate-visible mod image decoder checking format and header dimensions
+/// BEFORE full pixel expansion.
+pub(crate) fn decode_mod_image(
+    bytes: &[u8],
+    format: ImageFormat,
+    max_pixels: u64,
+    max_side: u32,
+) -> Result<Arc<RgbaImage>> {
+    decode_image_with_budget(bytes, format, max_pixels, max_side, None)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

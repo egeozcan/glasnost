@@ -1,0 +1,1677 @@
+//! Pillar 1 runtime & shared visibility / deploy attribution helpers.
+//!
+//! Strictly presentation-only: never mutates simulation state, `World::rng`,
+//! layout hashes, or multiplayer content hashes.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
+
+use glasnost_convert::Import;
+use glasnost_convert::kinds::Kind;
+use glasnost_map::CellXY;
+use glasnost_render::voxel;
+use glasnost_sim::anims::{Role, WarningMarker};
+use glasnost_sim::cloak::view;
+use glasnost_sim::combat::effects::{DiscEvent, Effect};
+use glasnost_sim::econ::inplace::Form;
+use glasnost_sim::econ::shroud;
+use glasnost_sim::mutation::MakerEvent;
+use glasnost_sim::rules::{AnimRules, Kind as SimKind, SimRules};
+use glasnost_sim::world::{HouseId, Object, ObjectId, Pos, World};
+
+use super::build::find_type;
+use super::live::{import_kind, name_bytes, type_name};
+use super::watch::Sight as WatchSight;
+use super::{FastHashMap, FastHashSet};
+use crate::art::{AnimState, ClipBinding, Model, ResolvedClip};
+
+/// Maximum queued/active death ghosts per match (bounded oldest-evict).
+pub(crate) const MAX_DEATH_GHOSTS: usize = 64;
+/// Maximum wall-clock lifetime of any one-shot animation in milliseconds (10 s).
+pub(crate) const MAX_ONESHOT_WALL_MS: f32 = 10_000.0;
+
+/// Explicit 3-way viewpoint policy shared across `VehicleEffects`,
+/// `ModVfxPlayer`, and `ModelAnimState` (Section 0.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewMode {
+    LocalPlayer(HouseId),
+    WatchedHouse { house: HouseId, fog: bool },
+    Overview,
+}
+
+impl ViewMode {
+    /// Whether this view mode restricts visibility relative to full overview.
+    #[inline]
+    pub(crate) fn is_restricted(self) -> bool {
+        !matches!(self, Self::Overview)
+    }
+
+    /// The viewing house, if any (`None` in `Overview`).
+    #[inline]
+    pub(crate) fn house(self) -> Option<HouseId> {
+        match self {
+            Self::LocalPlayer(h) | Self::WatchedHouse { house: h, .. } => Some(h),
+            Self::Overview => None,
+        }
+    }
+}
+
+/// Component-wise saturating position offset (Section 0.4, zero edits to `sim::Pos`).
+#[inline]
+pub(crate) fn offset_pos(base: Pos, displacement: Pos) -> Pos {
+    Pos::new(
+        base.x.saturating_add(displacement.x),
+        base.y.saturating_add(displacement.y),
+        base.z.saturating_add(displacement.z),
+    )
+}
+
+/// World-point visibility predicate matching `vehicle_effects.rs:96` and Section 0.4.
+#[inline]
+pub(crate) fn point_visible(
+    w: &World,
+    viewer: Option<HouseId>,
+    sight: Option<&WatchSight>,
+    pos: Pos,
+) -> bool {
+    viewer.is_none_or(|h| shroud::explored(w, h, pos.cell()) && !shroud::point_shrouded(w, h, pos))
+        && sight.is_none_or(|s| s.active_cell(w, pos.cell()))
+}
+
+fn any_cell_explored(w: &World, house: HouseId, o: &Object) -> bool {
+    let c = o.pos.cell();
+    if shroud::explored(w, house, c) {
+        return true;
+    }
+    if o.kind != SimKind::Building {
+        return false;
+    }
+    let Some(b) = w.rules().buildings.get(o.type_index as usize) else {
+        return false;
+    };
+    let (width, height) = b.foundation;
+    let refinery = b.raw.foundation_refinery.unwrap_or(false);
+    (0..height).any(|dy| {
+        (0..width).any(|dx| {
+            (dx, dy) != (0, 0)
+                && !(refinery && (dx, dy) == (2, 1))
+                && shroud::explored(w, house, CellXY::new(c.x + dx, c.y + dy))
+        })
+    })
+}
+
+/// Positive real-type & object authorization predicate (Section 0.4, L01).
+///
+/// Must pass BEFORE any custom model lookup/dispatch, custom shadow or pinned
+/// `1×` rest fallback, custom deploy ownership/suppression, custom animated pose
+/// admission/history tracking, or custom status styling.
+pub(crate) fn real_type_authorized(
+    w: &World,
+    view_mode: ViewMode,
+    watch_sight: Option<&WatchSight>,
+    o: &Object,
+) -> bool {
+    match view_mode {
+        ViewMode::Overview => o.on_map,
+        ViewMode::WatchedHouse { .. } => watch_sight.is_some_and(|s| s.body(w, o)),
+        ViewMode::LocalPlayer(h) => {
+            if !o.on_map {
+                return false;
+            }
+            let own_or_allied = o.owner.is_some_and(|oh| {
+                oh == h
+                    || w.houses
+                        .get(usize::from(h.0))
+                        .is_some_and(|hh| hh.allied_with(oh))
+            });
+            let known = own_or_allied
+                || (any_cell_explored(w, h, o)
+                    && !glasnost_sim::cloak::hidden_from(w, o.id, Some(h)));
+            known
+                && view::look(w, o.id, Some(h)) != view::Look::Hidden
+                && (o.owner == Some(h) || view::shown_disguise(w, o.id, Some(h)).is_none())
+        }
+    }
+}
+
+/// Shared nuclear/psychic warning-marker authorization predicate (Section 0.4).
+///
+/// `Overview` always returns `false`; `LocalPlayer`/`WatchedHouse` requires a
+/// non-allied enemy strike covered by an operating psychic sensor of the viewing house.
+pub(crate) fn warning_marker_authorized(
+    w: &World,
+    view_mode: ViewMode,
+    warning: WarningMarker,
+    at: Pos,
+    sensors: &mut Option<Vec<ObjectId>>,
+) -> bool {
+    let v = match view_mode {
+        ViewMode::LocalPlayer(h) | ViewMode::WatchedHouse { house: h, .. } => h,
+        ViewMode::Overview => return false,
+    };
+    if warning.house == Some(v) || w.allied(Some(v), warning.house) {
+        return false;
+    }
+    let list = sensors.get_or_insert_with(|| glasnost_sim::psychic::sensors(w, v));
+    list.iter()
+        .any(|&b| glasnost_sim::psychic::within_reach(w, b, at))
+}
+
+/// First live kill record indexed from a tick's `World::effects` batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IndexedKill {
+    pub id: ObjectId,
+    pub pos: Pos,
+    pub kind: SimKind,
+    pub type_index: u32,
+    pub hidden_from: Vec<HouseId>,
+}
+
+/// Whole-batch index over `World::effects` constructed once per tick before
+/// consuming effects across `VehicleEffects`, `ModVfxPlayer`, and `ModelAnimState`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TickEffectIndex {
+    pub first_live_kills: FastHashMap<ObjectId, IndexedKill>,
+}
+
+impl TickEffectIndex {
+    /// Scan `effects` once, recording ONLY the first `Effect::Killed` per
+    /// `ObjectId` where `live_kind.is_some()` and `type_index.is_some()`.
+    pub(crate) fn build(effects: &[Effect]) -> Self {
+        let mut first_live_kills = FastHashMap::default();
+        for e in effects {
+            if let Effect::Killed {
+                id,
+                pos,
+                live_kind: Some(kind),
+                type_index: Some(type_index),
+                hidden_from,
+            } = e
+            {
+                first_live_kills.entry(*id).or_insert_with(|| IndexedKill {
+                    id: *id,
+                    pos: *pos,
+                    kind: *kind,
+                    type_index: *type_index,
+                    hidden_from: hidden_from.clone(),
+                });
+            }
+        }
+        Self { first_live_kills }
+    }
+
+    /// Returns the indexed first live kill for `id` iff authorized for `(viewer, sight)`.
+    pub(crate) fn authorized_first_live_kill(
+        &self,
+        w: &World,
+        id: ObjectId,
+        viewer: Option<HouseId>,
+        sight: Option<&WatchSight>,
+    ) -> Option<&IndexedKill> {
+        let kill = self.first_live_kills.get(&id)?;
+        let allowed = viewer.is_none_or(|h| !kill.hidden_from.contains(&h))
+            && point_visible(w, viewer, sight, kill.pos);
+        allowed.then_some(kill)
+    }
+
+    /// Positive live-body authorization: object exists, `!o.combat.killed`, and
+    /// passes `real_type_authorized`. Sinking/crashing wrecks NEVER qualify.
+    pub(crate) fn live_body_authorized(
+        w: &World,
+        view_mode: ViewMode,
+        sight: Option<&WatchSight>,
+        id: ObjectId,
+    ) -> bool {
+        w.obj(id)
+            .is_some_and(|o| !o.combat.killed && real_type_authorized(w, view_mode, sight, o))
+    }
+}
+
+/// Unified wall-clock one-shot timer shared across `attack`, `PendingDeathGhost`,
+/// and resolved `DeathGhost` (Section 1.3, J06).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OneShotClock {
+    pub prev_wall_ms: f32,
+    pub cur_wall_ms: f32,
+    pub ticks_elapsed: u32,
+}
+
+impl OneShotClock {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            prev_wall_ms: 0.0,
+            cur_wall_ms: 0.0,
+            ticks_elapsed: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn advance(&mut self, dt_ms: f32) {
+        self.prev_wall_ms = self.cur_wall_ms;
+        self.cur_wall_ms += dt_ms;
+        self.ticks_elapsed = self.ticks_elapsed.saturating_add(1);
+    }
+
+    /// Evaluates the quantized step `0..steps` or returns `None` once expired.
+    /// Guarantees identical behavior across immediate and deferred resolution.
+    pub(crate) fn sample_and_expire(&self, duration_ms: f32, speed: f32, steps: u8) -> Option<u8> {
+        let steps = steps.max(1);
+        if duration_ms <= 0.0 || speed <= 0.0 {
+            return (self.ticks_elapsed == 0 && self.cur_wall_ms == 0.0).then_some(0);
+        }
+        let wall_life_ms = (duration_ms / speed).min(MAX_ONESHOT_WALL_MS);
+        let max_step = steps - 1;
+        if self.ticks_elapsed == 0 {
+            return Some(0);
+        }
+        if self.cur_wall_ms < wall_life_ms {
+            let u = ((self.cur_wall_ms * speed) / duration_ms).clamp(0.0, 1.0);
+            let step = (u * f32::from(max_step))
+                .round()
+                .clamp(0.0, f32::from(max_step)) as u8;
+            return Some(step);
+        }
+        let prev_showed_endpoint = self.prev_wall_ms >= wall_life_ms
+            || (self.ticks_elapsed > 1 && {
+                let prev_u = ((self.prev_wall_ms * speed) / duration_ms).clamp(0.0, 1.0);
+                let prev_step = (prev_u * f32::from(max_step))
+                    .round()
+                    .clamp(0.0, f32::from(max_step)) as u8;
+                prev_step >= max_step
+            });
+        if !prev_showed_endpoint {
+            Some(max_step)
+        } else {
+            None
+        }
+    }
+}
+
+/// Reproduces `sim/econ/inplace.rs:128-146` `(stage_delay, end_field)` using
+/// public `AnimRules` fields and `glasnost_sim::rules::anim_delay`.
+pub(crate) fn deploy_stage_params(w: &World, a: &AnimRules) -> (i32, i32) {
+    let q = &w.rules().quirks;
+    let d = match a.rate {
+        None => 1,
+        Some(r) => glasnost_sim::rules::anim_delay(r, q.anim_fast_rate_freezes),
+    };
+    let e = match a.end {
+        Some(end) if end != -1 => end,
+        _ => a.frames.map_or(0, |n| if a.shadow { n / 2 } else { n }),
+    };
+    (d, e)
+}
+
+/// Exact stage-first deploy progress equation reproducing `inplace.rs:150-166`
+/// with widened `u64`/`i64` presentation arithmetic (Section 1.4, J16, K10).
+pub(crate) fn deploy_progress_step(
+    w: &World,
+    a: &AnimRules,
+    since: i32,
+    shown_tick: i32,
+    is_undeploying: bool,
+    speed: f32,
+    steps: u8,
+) -> u8 {
+    let steps = steps.max(1);
+    let max_step = steps - 1;
+    let (d, end_field) = deploy_stage_params(w, a);
+    let less = if is_undeploying { 2 } else { 1 };
+    let stages = i64::from(end_field) - i64::from(less);
+    // 1. Nonpositive stages FIRST (`stages <= 0`), BEFORE zero-delay stall quirk!
+    let p: f32 = if stages <= 0 {
+        1.0
+    // 2. Positive stages with zero delay SECOND.
+    } else if d == 0 {
+        if w.rules().quirks.deploy_stall_zero_delay {
+            0.0
+        } else {
+            1.0
+        }
+    // 3. Normal multi-tick THIRD with widened u64/i64 arithmetic.
+    } else {
+        let total_ticks: u64 = (stages as u64)
+            .saturating_mul(d.max(0) as u64)
+            .saturating_add(1);
+        let elapsed: u64 = i64::from(shown_tick)
+            .saturating_sub(i64::from(since))
+            .max(0) as u64;
+        ((elapsed as f64 * f64::from(speed)) / (total_ticks as f64)).clamp(0.0, 1.0) as f32
+    };
+    let u = if is_undeploying { 1.0 - p } else { p };
+    (u * f32::from(max_step))
+        .round()
+        .clamp(0.0, f32::from(max_step)) as u8
+}
+
+/// Source-aware canonicalizer for simulation-spelled `Player::name` bytes
+/// (which carry rules-format UTF-8 with `U+F780..=U+F7FF`, Q10).
+pub(crate) fn sim_player_anim_bytes(raw: &[u8]) -> Cow<'_, [u8]> {
+    match std::str::from_utf8(raw) {
+        Ok(s) => Cow::Owned(name_bytes(s)),
+        Err(_) => Cow::Borrowed(raw),
+    }
+}
+
+/// Strict source-aware animation byte canonicalization (Q10): NEVER tests both
+/// raw and UTF-8 bytes on the same player (preventing `[0x80]` vs `[0xEF, 0x9E, 0x80]` aliasing).
+#[inline]
+pub(crate) fn canonical_anim_bytes<'a>(raw: &'a [u8], is_sim_or_maker: bool) -> Cow<'a, [u8]> {
+    if is_sim_or_maker {
+        sim_player_anim_bytes(raw)
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
+/// Source-aware ASCII-case-insensitive animation byte equality (Q10).
+#[inline]
+pub(crate) fn anim_bytes_eq(raw: &[u8], is_sim_or_maker: bool, orig_anim_bytes: &[u8]) -> bool {
+    canonical_anim_bytes(raw, is_sim_or_maker).eq_ignore_ascii_case(orig_anim_bytes)
+}
+
+/// Viewer-independent per-vehicle previous-tick state for creation-time deploy
+/// correspondence & same-tick removal/retype attribution (O01, Q01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrevVehicleState {
+    pub kind: SimKind,
+    pub type_index: u32,
+    pub form: Form,
+    pub pos: Pos,
+    pub on_map: bool,
+}
+
+/// Unique playback handle identifying an active `LiveAnim` across `Sim`, `Maker`, and `Serial`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PlaybackHandle {
+    Sim(ObjectId),
+    Maker(ObjectId),
+    Serial(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DeployDir {
+    Deploying,
+    Undeploying,
+}
+
+impl DeployDir {
+    pub(crate) fn of_form(form: Form) -> Option<(Self, i32)> {
+        match form {
+            Form::Deploying { since } => Some((Self::Deploying, since)),
+            Form::Undeploying { since } => Some((Self::Undeploying, since)),
+            Form::Mobile | Form::Deployed => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeployProvenance {
+    /// Provably 1-to-1 matched at creation tick; ONLY variant allowed to suppress a `LiveAnim`.
+    Linked(PlaybackHandle),
+    /// Fresh transition with no unique creation-tick bind (or bound handle exited/switched).
+    FreshUnmatched,
+    /// Transition already in progress at `Live::resume` (no creation-tick provenance).
+    Resumed,
+}
+
+/// Viewer-independent active deploy link retained across `ViewMode` switches (N02).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveDeployLink {
+    pub dir: DeployDir,
+    pub transition_tick: i32,
+    pub orig_kind: SimKind,
+    pub orig_type_index: u32,
+    pub orig_anim_bytes: Vec<u8>,
+    pub uses_maker_route: bool,
+    pub expected_reverse: bool,
+    pub provenance: DeployProvenance,
+}
+
+/// Viewer-independent classification of each `Effect::Anim` / forward `Effect::Maker` event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeployAnimSource {
+    Owned(ObjectId),
+    Ambiguous,
+    Unrelated,
+}
+
+/// Whether `anim_name` in direction `dir` routes through `glasnost_sim::mutation::start`
+/// (`Effect::Maker { event: Made }`) rather than `Effect::Anim` (Section 0.4, P02).
+pub(crate) fn uses_maker_route(w: &World, anim_name: &str, dir: DeployDir) -> bool {
+    if dir != DeployDir::Deploying {
+        return false;
+    }
+    let Some(idx) = w.rules().anim_index(anim_name.as_bytes()) else {
+        return false;
+    };
+    let bouncing = w
+        .rules()
+        .animations
+        .get(idx as usize)
+        .is_some_and(|a| a.bouncing);
+    !bouncing && glasnost_sim::mutation::makes_infantry(w, idx)
+}
+
+/// Creation-time hover-safe positional correspondence predicate (Section 1.4, N03, Q01).
+pub(crate) fn deploy_event_matches_vehicle(
+    w: &World,
+    event_pos: Pos,
+    pre_tick_pos: Pos,
+    cur_pos: Pos,
+) -> bool {
+    if event_pos == pre_tick_pos || event_pos == cur_pos {
+        return true;
+    }
+    let xy_match = (event_pos.x, event_pos.y) == (pre_tick_pos.x, pre_tick_pos.y)
+        || (event_pos.x, event_pos.y) == (cur_pos.x, cur_pos.y);
+    if !xy_match {
+        return false;
+    }
+    let surface_z = w.surface_at(event_pos.x, event_pos.y);
+    let min_z = pre_tick_pos.z.min(cur_pos.z).min(surface_z);
+    let max_z = pre_tick_pos.z.max(cur_pos.z);
+    event_pos.z >= min_z && event_pos.z <= max_z
+}
+
+fn disappeared_pos_matches(
+    w: &World,
+    event_pos: Pos,
+    prev_pos: Pos,
+    kill_pos: Option<Pos>,
+    cur_pos: Option<Pos>,
+) -> bool {
+    let surface_z = w.surface_at(event_pos.x, event_pos.y);
+    if event_pos == prev_pos {
+        return true;
+    }
+    if (event_pos.x, event_pos.y) == (prev_pos.x, prev_pos.y)
+        && event_pos.z >= prev_pos.z.min(surface_z)
+        && event_pos.z <= prev_pos.z.max(surface_z)
+    {
+        return true;
+    }
+    if let Some(kp) = kill_pos
+        && (kp == event_pos
+            || ((kp.x, kp.y) == (event_pos.x, event_pos.y)
+                && event_pos.z >= kp.z.min(surface_z)
+                && event_pos.z <= kp.z.max(surface_z)))
+    {
+        return true;
+    }
+    if let Some(cp) = cur_pos
+        && deploy_event_matches_vehicle(w, event_pos, prev_pos, cp)
+    {
+        return true;
+    }
+    false
+}
+
+/// Captures viewer-independent `PrevVehicleState` snapshot for all vehicles in `w`.
+pub(crate) fn snapshot_vehicle_states(w: &World) -> FastHashMap<ObjectId, PrevVehicleState> {
+    let mut out = FastHashMap::default();
+    for o in w.objects.non_terrain_values() {
+        if o.kind == SimKind::Vehicle {
+            out.insert(
+                o.id,
+                PrevVehicleState {
+                    kind: o.kind,
+                    type_index: o.type_index,
+                    form: o.econ.deploy.form,
+                    pos: o.pos,
+                    on_map: o.on_map,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// Maximum plausible deploy travel speed in leptons/tick for draw-time spatial reach.
+pub(crate) fn max_deploy_travel_speed(rules: &SimRules, o: &Object) -> i64 {
+    let Some(u) = rules.unit(o.kind, o.type_index) else {
+        return 0;
+    };
+    i64::from(u.speed.max(0))
+}
+
+#[derive(Clone)]
+struct DeployCandidateEvent {
+    effect_idx: usize,
+    pos: Pos,
+    anim_upper: Vec<u8>,
+    maker_route: bool,
+    eff_reverse: bool,
+}
+
+#[derive(Clone)]
+struct SurvivingTransition {
+    id: ObjectId,
+    pre_pos: Pos,
+    cur_pos: Pos,
+    anim_upper: Vec<u8>,
+    maker_route: bool,
+    expected_reverse: bool,
+}
+
+#[derive(Clone)]
+struct DisappearedCandidate {
+    id: ObjectId,
+    prev_pos: Pos,
+    cur_pos: Option<Pos>,
+    anim_upper: Vec<u8>,
+    maker_route: bool,
+    expected_reverse: bool,
+}
+
+/// Viewer-independent deploy-event attribution pass over `&w.effects` (Section 0.4,
+/// N01, O01, P02, P07, Q01, R01, R05).
+///
+/// Runs BEFORE `VehicleEffects::tick`, `ModVfxPlayer::take_effects`, and `LiveAnim`
+/// creation. Never consults `ViewMode`, `WatchSight`, or `assets.modern.models`.
+pub(crate) fn attribute_deploy_events(
+    w: &World,
+    effects: &[Effect],
+    kill_index: &TickEffectIndex,
+    prev_vehicle_state: &FastHashMap<ObjectId, PrevVehicleState>,
+) -> Vec<DeployAnimSource> {
+    let mut sources = vec![DeployAnimSource::Unrelated; effects.len()];
+    let rules = w.rules();
+
+    // Precompute set of all vehicle deploying_anim byte names (ASCII uppercase).
+    let deploy_anim_set: FastHashSet<Vec<u8>> = rules
+        .vehicles
+        .iter()
+        .filter_map(|u| u.deploying_anim.as_deref())
+        .map(|s| name_bytes(s).to_ascii_uppercase())
+        .collect();
+    if deploy_anim_set.is_empty() {
+        return sources;
+    }
+
+    let type_reverse =
+        |anim_name: &str| -> bool { rules.animation(anim_name).is_some_and(|a| a.reverse) };
+
+    // Step 0: Exclude provably foreign simulation events BEFORE counting any matches (R01).
+    let mut candidate_events: Vec<DeployCandidateEvent> = Vec::new();
+    for (idx, e) in effects.iter().enumerate() {
+        match e {
+            Effect::Anim {
+                name,
+                pos,
+                reverse,
+                id,
+                ..
+            } => {
+                if let Some(anim_id) = id
+                    && let Some(s) = w.anims.anims.get(anim_id)
+                    && (s.warning.is_some() || s.owner.is_some() || s.role != Role::Ordinary)
+                {
+                    // Provably foreign (warning marker, attached, or non-ordinary role).
+                    sources[idx] = DeployAnimSource::Unrelated;
+                    continue;
+                }
+                let anim_upper = name_bytes(name).to_ascii_uppercase();
+                if !deploy_anim_set.contains(&anim_upper) {
+                    continue;
+                }
+                let eff_reverse = *reverse || type_reverse(name);
+                candidate_events.push(DeployCandidateEvent {
+                    effect_idx: idx,
+                    pos: *pos,
+                    anim_upper,
+                    maker_route: false,
+                    eff_reverse,
+                });
+            }
+            Effect::Maker {
+                id,
+                name,
+                pos,
+                owner,
+                event,
+                ..
+            } => {
+                if !matches!(event, MakerEvent::Made) {
+                    sources[idx] = DeployAnimSource::Unrelated;
+                    continue;
+                }
+                if owner.is_some() {
+                    sources[idx] = DeployAnimSource::Unrelated;
+                    continue;
+                }
+                if let Some(m) = w.mutation.makers.get(id)
+                    && (m.conversion || m.owner.is_some())
+                {
+                    sources[idx] = DeployAnimSource::Unrelated;
+                    continue;
+                }
+                let anim_upper = name_bytes(name).to_ascii_uppercase();
+                if !deploy_anim_set.contains(&anim_upper) {
+                    continue;
+                }
+                // Forward-deploy maker route is always Deploying (`!reverse`).
+                let eff_reverse = type_reverse(name);
+                candidate_events.push(DeployCandidateEvent {
+                    effect_idx: idx,
+                    pos: *pos,
+                    anim_upper,
+                    maker_route: true,
+                    eff_reverse,
+                });
+            }
+            _ => {}
+        }
+    }
+    if candidate_events.is_empty() {
+        return sources;
+    }
+
+    // (a) Collect surviving freshly transitioning vehicles.
+    let mut surviving: Vec<SurvivingTransition> = Vec::new();
+    for o in w.objects.non_terrain_values() {
+        if o.kind != SimKind::Vehicle || !o.on_map {
+            continue;
+        }
+        let Some((dir, since)) = DeployDir::of_form(o.econ.deploy.form) else {
+            continue;
+        };
+        let was_same_transition = prev_vehicle_state.get(&o.id).is_some_and(|prev| {
+            prev.kind == o.kind
+                && prev.type_index == o.type_index
+                && DeployDir::of_form(prev.form) == Some((dir, since))
+        });
+        if was_same_transition {
+            continue;
+        }
+        let Some(anim_name) = rules
+            .unit(o.kind, o.type_index)
+            .and_then(|u| u.deploying_anim.as_deref())
+        else {
+            continue;
+        };
+        let pre_pos = prev_vehicle_state.get(&o.id).map_or(o.pos, |p| p.pos);
+        let maker_route = uses_maker_route(w, anim_name, dir);
+        let expected_reverse = (dir == DeployDir::Undeploying) || type_reverse(anim_name);
+        surviving.push(SurvivingTransition {
+            id: o.id,
+            pre_pos,
+            cur_pos: o.pos,
+            anim_upper: name_bytes(anim_name).to_ascii_uppercase(),
+            maker_route,
+            expected_reverse,
+        });
+    }
+
+    // (b) Collect disappeared / removed / retyped eligible on-map same-tick candidates (O01, Q01).
+    let mut disappeared: Vec<DisappearedCandidate> = Vec::new();
+    for (&vid, prev) in prev_vehicle_state {
+        if !prev.on_map {
+            continue;
+        }
+        let cur_obj = w.obj(vid);
+        let vanished_or_retyped = match cur_obj {
+            None => true,
+            Some(cur) => !cur.on_map || (cur.kind, cur.type_index) != (prev.kind, prev.type_index),
+        };
+        if !vanished_or_retyped {
+            continue;
+        }
+        let eligible_dir = match prev.form {
+            Form::Mobile => Some(DeployDir::Deploying),
+            Form::Deployed => Some(DeployDir::Undeploying),
+            Form::Deploying { .. } | Form::Undeploying { .. } => None,
+        };
+        let Some(dir) = eligible_dir else {
+            continue;
+        };
+        let Some(anim_name) = rules
+            .unit(prev.kind, prev.type_index)
+            .and_then(|u| u.deploying_anim.as_deref())
+        else {
+            continue;
+        };
+        let maker_route = uses_maker_route(w, anim_name, dir);
+        let expected_reverse = (dir == DeployDir::Undeploying) || type_reverse(anim_name);
+        disappeared.push(DisappearedCandidate {
+            id: vid,
+            prev_pos: prev.pos,
+            cur_pos: cur_obj.map(|c| c.pos),
+            anim_upper: name_bytes(anim_name).to_ascii_uppercase(),
+            maker_route,
+            expected_reverse,
+        });
+    }
+
+    // Build bipartite match sets between candidate_events and surviving vehicles,
+    // and check positionally matching disappeared candidates.
+    let mut ev_matches: Vec<Vec<usize>> = vec![Vec::new(); candidate_events.len()];
+    let mut veh_matches: Vec<Vec<usize>> = vec![Vec::new(); surviving.len()];
+    let mut ev_has_disappeared: Vec<bool> = vec![false; candidate_events.len()];
+    let mut ev_has_any_surviving_same_key: Vec<bool> = vec![false; candidate_events.len()];
+
+    for (ei, ev) in candidate_events.iter().enumerate() {
+        for (vi, v) in surviving.iter().enumerate() {
+            if v.maker_route == ev.maker_route
+                && v.anim_upper == ev.anim_upper
+                && v.expected_reverse == ev.eff_reverse
+            {
+                ev_has_any_surviving_same_key[ei] = true;
+                if deploy_event_matches_vehicle(w, ev.pos, v.pre_pos, v.cur_pos) {
+                    ev_matches[ei].push(vi);
+                    veh_matches[vi].push(ei);
+                }
+            }
+        }
+        for d in &disappeared {
+            if d.maker_route == ev.maker_route
+                && d.anim_upper == ev.anim_upper
+                && d.expected_reverse == ev.eff_reverse
+            {
+                let kp = kill_index.first_live_kills.get(&d.id).map(|k| k.pos);
+                if disappeared_pos_matches(w, ev.pos, d.prev_pos, kp, d.cur_pos) {
+                    ev_has_disappeared[ei] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    for (ei, ev) in candidate_events.iter().enumerate() {
+        if ev_has_disappeared[ei] {
+            sources[ev.effect_idx] = DeployAnimSource::Ambiguous;
+            continue;
+        }
+        if ev_matches[ei].len() == 1 {
+            let vi = ev_matches[ei][0];
+            if veh_matches[vi].len() == 1 {
+                sources[ev.effect_idx] = DeployAnimSource::Owned(surviving[vi].id);
+            } else {
+                sources[ev.effect_idx] = DeployAnimSource::Ambiguous;
+            }
+        } else if ev_matches[ei].len() > 1 {
+            sources[ev.effect_idx] = DeployAnimSource::Ambiguous;
+        } else if ev_has_any_surviving_same_key[ei] {
+            // A surviving vehicle with the same deploying_anim, route & direction
+            // started transitioning on this tick without a unique match.
+            sources[ev.effect_idx] = DeployAnimSource::Ambiguous;
+        } else {
+            sources[ev.effect_idx] = DeployAnimSource::Unrelated;
+        }
+    }
+
+    sources
+}
+
+/// Snapshot of an authorized object's last visible pose for death ghosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnitSnapshot {
+    pub kind: SimKind,
+    pub type_index: u32,
+    pub art_idx: Option<usize>,
+    pub facing: u16,
+    pub turret: u16,
+    pub elevation: u16,
+    pub owner: Option<HouseId>,
+}
+
+/// Unresolved death ghost frozen at kill time before `Live::redraw` resolves art.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingDeathGhost {
+    pub kill: IndexedKill,
+    pub snapshot: UnitSnapshot,
+    pub birth_tick: i32,
+    pub clock: OneShotClock,
+}
+
+/// Resolved death ghost participating in the unified animated pose queue.
+#[derive(Clone, Debug)]
+pub(crate) struct DeathGhost {
+    pub kill: IndexedKill,
+    pub snapshot: UnitSnapshot,
+    pub art_kind: Kind,
+    pub art_idx: usize,
+    pub binding: ClipBinding,
+    pub clock: OneShotClock,
+}
+
+/// Animated pose directive carried on `Mobile` / `LiveBuilding` into `Builder::model_items`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnimPoseDraw {
+    /// Sample resolved clip `clip_idx` at discrete `frame_step / steps` (duration stored as f32 bits).
+    Clip {
+        clip_idx: u8,
+        frame_step: u8,
+        steps: u8,
+        duration_bits: u32,
+    },
+    /// Explicitly missing clip binding: draw pinned `1×` rest pose directly (never substituting `idle`).
+    PinnedRest,
+}
+
+impl AnimPoseDraw {
+    #[inline]
+    pub(crate) fn from_clip(clip: ResolvedClip, frame_step: u8) -> Self {
+        Self::Clip {
+            clip_idx: clip.clip_idx,
+            frame_step,
+            steps: clip.steps,
+            duration_bits: clip.duration_sec.to_bits(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn duration_sec(duration_bits: u32) -> f32 {
+        f32::from_bits(duration_bits)
+    }
+}
+
+/// Per-match presentation-only animation state machine for Pillar 1.
+#[derive(Default)]
+pub(crate) struct ModelAnimState {
+    /// Per-object continuous clip time accumulator `(last_state, clip_time_ms)`.
+    clip_times: FastHashMap<ObjectId, (AnimState, f32)>,
+    /// Per-object active one-shot attack clocks.
+    attack_clocks: FastHashMap<ObjectId, OneShotClock>,
+    /// Cutoff tick set on `Live::resume` and `ViewMode` switches so `Overview`
+    /// `last_fired == shown_tick` fallback cannot replay pre-switch shots (J13).
+    pub(crate) attack_cutoff_tick: Option<i32>,
+    /// Per-tick positive shot authorizations (populated from `Effect::Shot` & `Effect::Disc`).
+    shot_authorized: FastHashSet<ObjectId>,
+    /// Per-tick denied shots (NEVER fall back to `last_fired == shown_tick`, K01).
+    shot_denied: FastHashSet<ObjectId>,
+    /// Previous observable positions for movement detection (teleport-safe).
+    prev_pos: FastHashMap<ObjectId, Pos>,
+    /// Last tick on which each authorized unit had nonzero horizontal displacement.
+    moved_tick: FastHashMap<ObjectId, i32>,
+    /// Previous observable turret heading and last tick it changed.
+    prev_turret: FastHashMap<ObjectId, (u16, i32)>,
+    /// Last authorized visible snapshot per object (for death ghosts).
+    last_seen: FastHashMap<ObjectId, UnitSnapshot>,
+    /// Set of objects authorized on the previous tick (resets pose history on
+    /// individual visibility or disguise-authorization change without `ViewMode` change).
+    prev_authorized: FastHashSet<ObjectId>,
+    /// Frozen pending death ghosts awaiting resolution at the start of `Live::redraw`.
+    pending_ghosts: VecDeque<PendingDeathGhost>,
+    /// Resolved active death ghosts.
+    death_ghosts: VecDeque<DeathGhost>,
+}
+
+impl ModelAnimState {
+    /// Clears all viewer-dependent animation state and sets `attack_cutoff_tick`.
+    pub(crate) fn reset(&mut self, cutoff_tick: Option<i32>) {
+        self.clip_times.clear();
+        self.attack_clocks.clear();
+        self.attack_cutoff_tick = cutoff_tick;
+        self.shot_authorized.clear();
+        self.shot_denied.clear();
+        self.prev_pos.clear();
+        self.moved_tick.clear();
+        self.prev_turret.clear();
+        self.last_seen.clear();
+        self.prev_authorized.clear();
+        self.pending_ghosts.clear();
+        self.death_ghosts.clear();
+    }
+
+    /// Reseeds observable pose history from the canonical world after a
+    /// `ViewMode` switch or `Live::resume`, setting `attack_cutoff_tick = Some(shown_tick)`.
+    pub(crate) fn reseed_from_world(
+        &mut self,
+        w: &World,
+        view_mode: ViewMode,
+        watch_sight: Option<&WatchSight>,
+        types: &FastHashMap<(SimKind, u32), Option<usize>>,
+        shown_tick: i32,
+    ) {
+        self.reset(Some(shown_tick));
+        for o in w.objects.non_terrain_values() {
+            if !real_type_authorized(w, view_mode, watch_sight, o) {
+                continue;
+            }
+            self.prev_authorized.insert(o.id);
+            self.prev_pos.insert(o.id, o.pos);
+            let t_ang = o.turret.value(if o.kind == SimKind::Building {
+                w.tick
+            } else {
+                shown_tick
+            });
+            self.prev_turret
+                .insert(o.id, (t_ang, shown_tick.saturating_sub(1)));
+            self.last_seen.insert(
+                o.id,
+                UnitSnapshot {
+                    kind: o.kind,
+                    type_index: o.type_index,
+                    art_idx: types.get(&(o.kind, o.type_index)).copied().flatten(),
+                    facing: o.body.value(w.tick),
+                    turret: o.turret.value(w.tick),
+                    elevation: voxel::ELEVATION_LEVEL,
+                    owner: o.owner,
+                },
+            );
+        }
+    }
+
+    /// Captures per-tick shot authorizations/denials and freezes `PendingDeathGhost`s
+    /// immediately from `effects` BEFORE `last_seen` is pruned for removed objects.
+    pub(crate) fn capture_tick_events(
+        &mut self,
+        w: &World,
+        effects: &[Effect],
+        kill_index: &TickEffectIndex,
+        view_mode: ViewMode,
+        watch_sight: Option<&WatchSight>,
+    ) {
+        self.shot_authorized.clear();
+        self.shot_denied.clear();
+        let viewer = view_mode.house();
+
+        for e in effects {
+            match e {
+                Effect::Shot { firer, from, .. } => {
+                    if TickEffectIndex::live_body_authorized(w, view_mode, watch_sight, *firer)
+                        && point_visible(w, viewer, watch_sight, *from)
+                    {
+                        self.shot_authorized.insert(*firer);
+                    } else {
+                        self.shot_denied.insert(*firer);
+                    }
+                }
+                Effect::Disc {
+                    firer,
+                    event: DiscEvent::Shot,
+                    pos,
+                    ..
+                } => {
+                    if TickEffectIndex::live_body_authorized(w, view_mode, watch_sight, *firer)
+                        && point_visible(w, viewer, watch_sight, *pos)
+                    {
+                        self.shot_authorized.insert(*firer);
+                    } else {
+                        self.shot_denied.insert(*firer);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Freeze PendingDeathGhost for every authorized non-hidden first live kill
+        // (skipping objects staying on_map as sim sinking/crashing wrecks).
+        let mut kill_ids: Vec<ObjectId> = kill_index.first_live_kills.keys().copied().collect();
+        kill_ids.sort_unstable();
+        for id in kill_ids {
+            let Some(kill) = kill_index.authorized_first_live_kill(w, id, viewer, watch_sight)
+            else {
+                continue;
+            };
+            // Skip sinking/crashing wrecks that remain on_map.
+            if w.obj(id).is_some_and(|o| o.on_map) {
+                continue;
+            }
+            let snapshot = self
+                .last_seen
+                .get(&id)
+                .copied()
+                .filter(|s| s.kind == kill.kind && s.type_index == kill.type_index)
+                .unwrap_or(UnitSnapshot {
+                    kind: kill.kind,
+                    type_index: kill.type_index,
+                    art_idx: None,
+                    facing: 0,
+                    turret: 0,
+                    elevation: voxel::ELEVATION_LEVEL,
+                    owner: None, // Neutral fallback palette, NEVER HouseId(0)!
+                });
+            if self.pending_ghosts.len() >= MAX_DEATH_GHOSTS {
+                self.pending_ghosts.pop_front();
+            }
+            self.pending_ghosts.push_back(PendingDeathGhost {
+                kill: kill.clone(),
+                snapshot,
+                birth_tick: w.tick,
+                clock: OneShotClock::new(),
+            });
+        }
+    }
+
+    fn clear_object_history(&mut self, id: ObjectId) {
+        self.clip_times.remove(&id);
+        self.attack_clocks.remove(&id);
+        self.prev_pos.remove(&id);
+        self.moved_tick.remove(&id);
+        self.prev_turret.remove(&id);
+        self.last_seen.remove(&id);
+    }
+
+    /// Advances all per-object clocks, attack clocks, movement/turret deltas,
+    /// `last_seen`, and active/pending death ghosts ONCE per tick in `after_tick()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn advance_tick(
+        &mut self,
+        w: &World,
+        dt_ms: f32,
+        shown_tick: i32,
+        view_mode: ViewMode,
+        watch_sight: Option<&WatchSight>,
+        types: &FastHashMap<(SimKind, u32), Option<usize>>,
+        models: &BTreeMap<(Kind, usize), Model>,
+    ) {
+        // 1. Advance existing pending & resolved death ghosts (including deferred ticks).
+        self.pending_ghosts.retain_mut(|pg| {
+            if pg.birth_tick < w.tick {
+                pg.clock.advance(dt_ms);
+            }
+            pg.clock.prev_wall_ms < MAX_ONESHOT_WALL_MS
+        });
+        self.death_ghosts.retain_mut(|g| {
+            g.clock.advance(dt_ms);
+            match g.binding {
+                ClipBinding::Resolved(c) => g
+                    .clock
+                    .sample_and_expire(c.duration_ms, c.speed, c.steps)
+                    .is_some(),
+                ClipBinding::Missing => g.clock.sample_and_expire(0.0, 1.0, 1).is_some(),
+            }
+        });
+
+        // 2. Advance existing attack clocks.
+        for clock in self.attack_clocks.values_mut() {
+            clock.advance(dt_ms);
+        }
+
+        // 3. Track current authorized objects and clear history on individual loss.
+        let mut cur_authorized = FastHashSet::default();
+        for o in w.objects.non_terrain_values() {
+            if !real_type_authorized(w, view_mode, watch_sight, o) {
+                continue;
+            }
+            cur_authorized.insert(o.id);
+        }
+
+        // Clear history for any previously authorized object that is no longer
+        // authorized or has been removed from the world.
+        let lost: Vec<ObjectId> = self
+            .prev_authorized
+            .iter()
+            .copied()
+            .filter(|id| !cur_authorized.contains(id))
+            .collect();
+        for id in lost {
+            self.clear_object_history(id);
+        }
+        // Also immediately drop attack clocks for any object failing live_body_authorized
+        // (e.g., killed wreck staying on_map or sight loss, K01).
+        self.attack_clocks
+            .retain(|&id, _| TickEffectIndex::live_body_authorized(w, view_mode, watch_sight, id));
+
+        // 4. Update observable state, triggers, and continuous clip times for authorized objects.
+        for o in w.objects.non_terrain_values() {
+            if !cur_authorized.contains(&o.id) {
+                continue;
+            }
+            let newly_authorized = !self.prev_authorized.contains(&o.id);
+
+            // Movement tracking (reseed cleanly on newly authorized or teleport).
+            let mut horizontal_disp_leptons = 0.0f32;
+            if newly_authorized {
+                self.prev_pos.insert(o.id, o.pos);
+            } else if let Some(&prev) = self.prev_pos.get(&o.id) {
+                let dx = i64::from(o.pos.x) - i64::from(prev.x);
+                let dy = i64::from(o.pos.y) - i64::from(prev.y);
+                let dist2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+                // Teleport jump (> 512 leptons in a single tick) resets without synthesizing move.
+                if dist2 > 0 && dist2 <= 512 * 512 {
+                    self.moved_tick.insert(o.id, shown_tick);
+                    horizontal_disp_leptons = (dist2 as f64).sqrt() as f32;
+                }
+                self.prev_pos.insert(o.id, o.pos);
+            } else {
+                self.prev_pos.insert(o.id, o.pos);
+            }
+
+            // Turret rotation tracking (world.tick for buildings, shown_tick for mobiles).
+            let cur_turret = o.turret.value(if o.kind == SimKind::Building {
+                w.tick
+            } else {
+                shown_tick
+            });
+            if newly_authorized {
+                self.prev_turret
+                    .insert(o.id, (cur_turret, shown_tick.saturating_sub(1)));
+            } else if let Some(&(prev_t, _)) = self.prev_turret.get(&o.id) {
+                if cur_turret != prev_t {
+                    self.prev_turret.insert(o.id, (cur_turret, shown_tick));
+                }
+            } else {
+                self.prev_turret
+                    .insert(o.id, (cur_turret, shown_tick.saturating_sub(1)));
+            }
+
+            // Strict K01 attack start gate:
+            let start_attack = if self.shot_authorized.contains(&o.id) {
+                true
+            } else if self.shot_denied.contains(&o.id) {
+                false
+            } else if view_mode.is_restricted() {
+                // Restricted views suppress raw `o.last_fired == shown_tick` fallback!
+                false
+            } else {
+                o.last_fired == shown_tick
+                    && self
+                        .attack_cutoff_tick
+                        .is_none_or(|cutoff| shown_tick > cutoff)
+            };
+            if start_attack
+                && TickEffectIndex::live_body_authorized(w, view_mode, watch_sight, o.id)
+            {
+                self.attack_clocks.insert(o.id, OneShotClock::new());
+            }
+
+            // Update `last_seen` snapshot for potential death ghosts.
+            let art_idx = types.get(&(o.kind, o.type_index)).copied().flatten();
+            self.last_seen.insert(
+                o.id,
+                UnitSnapshot {
+                    kind: o.kind,
+                    type_index: o.type_index,
+                    art_idx,
+                    facing: o.body.value(w.tick),
+                    turret: o.turret.value(w.tick),
+                    elevation: voxel::ELEVATION_LEVEL,
+                    owner: o.owner,
+                },
+            );
+
+            // Advance model-specific attack expiry & continuous clip_time accumulators.
+            let Some(art_kind) = import_kind(o.kind) else {
+                continue;
+            };
+            let Some(idx) = art_idx else {
+                continue;
+            };
+            let Some(model) = models.get(&(art_kind, idx)) else {
+                continue;
+            };
+            if !model.is_animated() {
+                continue;
+            }
+
+            // Expire attack clock against this model's attack binding if expired.
+            if let Some(clock) = self.attack_clocks.get(&o.id) {
+                let alive = match model.animations.attack {
+                    Some(ClipBinding::Resolved(c)) => clock
+                        .sample_and_expire(c.duration_ms, c.speed, c.steps)
+                        .is_some(),
+                    Some(ClipBinding::Missing) => clock.sample_and_expire(0.0, 1.0, 1).is_some(),
+                    None => false,
+                };
+                if !alive {
+                    self.attack_clocks.remove(&o.id);
+                }
+            }
+
+            // Determine active continuous state and advance clip_time_ms.
+            if let Some((state, Some(ClipBinding::Resolved(clip)))) =
+                self.select_continuous_state(w, o, model, shown_tick)
+            {
+                let move_mult = if state == AnimState::Move && clip.scale_with_speed {
+                    let speed_lpt = if horizontal_disp_leptons > 0.0 {
+                        horizontal_disp_leptons
+                    } else if o.kind == SimKind::Infantry {
+                        glasnost_sim::walk::walking_speed(w, o.id).max(0) as f32
+                    } else {
+                        glasnost_sim::drive::speed_estimate(w, o.id).max(0) as f32
+                    };
+                    (speed_lpt / clip.reference_speed.max(0.1)).clamp(0.25, 4.0)
+                } else {
+                    1.0
+                };
+                let entry = self.clip_times.entry(o.id).or_insert((state, 0.0));
+                if entry.0 != state {
+                    entry.0 = state;
+                    entry.1 = 0.0;
+                } else {
+                    entry.1 += dt_ms * clip.speed * move_mult;
+                }
+            }
+        }
+
+        self.prev_authorized = cur_authorized;
+    }
+
+    /// Resolves all `pending_ghosts` into `death_ghosts` AT THE START OF `Live::redraw`,
+    /// BEFORE animated pose admission (Section 1.4, J06, K11).
+    pub(crate) fn resolve_pending_ghosts(
+        &mut self,
+        rules: &SimRules,
+        import: &Import,
+        models: &BTreeMap<(Kind, usize), Model>,
+    ) {
+        while let Some(pg) = self.pending_ghosts.pop_front() {
+            let Some(art_kind) = import_kind(pg.kill.kind) else {
+                continue;
+            };
+            let art_idx = pg.snapshot.art_idx.or_else(|| {
+                let name = type_name(rules, pg.kill.kind, pg.kill.type_index);
+                find_type(import, art_kind, &name_bytes(&name))
+            });
+            let Some(art_idx) = art_idx else {
+                continue;
+            };
+            let Some(model) = models.get(&(art_kind, art_idx)) else {
+                continue;
+            };
+            let Some(binding) = model.animations.death else {
+                // Omitted `death` binding -> spawn NO DeathGhost (never substitute `idle`).
+                continue;
+            };
+            let unexpired = match binding {
+                ClipBinding::Resolved(c) => pg
+                    .clock
+                    .sample_and_expire(c.duration_ms, c.speed, c.steps)
+                    .is_some(),
+                ClipBinding::Missing => pg.clock.sample_and_expire(0.0, 1.0, 1).is_some(),
+            };
+            if !unexpired {
+                continue;
+            }
+            if self.death_ghosts.len() >= MAX_DEATH_GHOSTS {
+                self.death_ghosts.pop_front();
+            }
+            self.death_ghosts.push_back(DeathGhost {
+                kill: pg.kill,
+                snapshot: pg.snapshot,
+                art_kind,
+                art_idx,
+                binding,
+                clock: pg.clock,
+            });
+        }
+    }
+
+    /// Read-only access to active resolved death ghosts.
+    pub(crate) fn death_ghosts(&self) -> &VecDeque<DeathGhost> {
+        &self.death_ghosts
+    }
+
+    /// Evaluates the current animation pose directive for a death ghost,
+    /// returning `None` if expired.
+    pub(crate) fn evaluate_ghost(ghost: &DeathGhost) -> Option<AnimPoseDraw> {
+        match ghost.binding {
+            ClipBinding::Resolved(clip) => {
+                let step =
+                    ghost
+                        .clock
+                        .sample_and_expire(clip.duration_ms, clip.speed, clip.steps)?;
+                Some(AnimPoseDraw::from_clip(clip, step))
+            }
+            ClipBinding::Missing => {
+                let _ = ghost.clock.sample_and_expire(0.0, 1.0, 1)?;
+                Some(AnimPoseDraw::PinnedRest)
+            }
+        }
+    }
+
+    fn is_moving(&self, o: &Object, shown_tick: i32) -> bool {
+        self.moved_tick.get(&o.id) == Some(&shown_tick)
+    }
+
+    fn is_turret_rotating(&self, o: &Object, shown_tick: i32) -> bool {
+        self.prev_turret
+            .get(&o.id)
+            .is_some_and(|&(_, tick)| tick == shown_tick)
+    }
+
+    fn is_radar_spinning(&self, w: &World, o: &Object) -> bool {
+        if o.kind == SimKind::Building {
+            glasnost_sim::econ::power::in_operation(w, o.id)
+        } else {
+            !o.econ.building.unit_disabled && o.health > 0 && !o.combat.killed
+        }
+    }
+
+    /// Selects the highest-priority continuous state (`move`, `turret_rotate`,
+    /// `radar_spin`, `idle`) and its resolved/missing binding (with fallback to `idle`).
+    fn select_continuous_state(
+        &self,
+        w: &World,
+        o: &Object,
+        model: &Model,
+        shown_tick: i32,
+    ) -> Option<(AnimState, Option<ClipBinding>)> {
+        let try_state = |state: AnimState| -> Option<(AnimState, Option<ClipBinding>)> {
+            match model.animations.get(state) {
+                Some(b) => Some((state, Some(b))),
+                None => model.animations.idle.map(|b| (AnimState::Idle, Some(b))),
+            }
+        };
+        if self.is_moving(o, shown_tick) {
+            return try_state(AnimState::Move);
+        }
+        if self.is_turret_rotating(o, shown_tick) {
+            return try_state(AnimState::TurretRotate);
+        }
+        if self.is_radar_spinning(w, o) && model.animations.radar_spin.is_some() {
+            return try_state(AnimState::RadarSpin);
+        }
+        model.animations.idle.map(|b| (AnimState::Idle, Some(b)))
+    }
+
+    /// Evaluates the active `AnimPoseDraw` for an authorized object `o` with
+    /// custom model `model`, obeying exact Section 1.4 state precedence:
+    /// (2) `deploy` active transition, (3) `attack`, (4) `deploy` held end-pose,
+    /// (5) `move`, (6) `turret_rotate`, (7) `radar_spin`, (8) `idle`.
+    /// Returns `None` if `model` has no applicable animation binding (static rest).
+    pub(crate) fn evaluate_object(
+        &self,
+        w: &World,
+        o: &Object,
+        model: &Model,
+        shown_tick: i32,
+    ) -> Option<AnimPoseDraw> {
+        if !model.is_animated() {
+            return None;
+        }
+        // (2) Active deploy / undeploy transition.
+        if let Some((dir, since)) = DeployDir::of_form(o.econ.deploy.form)
+            && let Some(binding) = model.animations.deploy
+        {
+            return Some(match binding {
+                ClipBinding::Resolved(clip) => {
+                    let is_undeploying = dir == DeployDir::Undeploying;
+                    let step = w
+                        .rules()
+                        .unit(o.kind, o.type_index)
+                        .and_then(|u| u.deploying_anim.as_deref())
+                        .and_then(|name| w.rules().animation(name))
+                        .map_or_else(
+                            || if is_undeploying { 0 } else { clip.steps - 1 },
+                            |anim| {
+                                deploy_progress_step(
+                                    w,
+                                    anim,
+                                    since,
+                                    shown_tick,
+                                    is_undeploying,
+                                    clip.speed,
+                                    clip.steps,
+                                )
+                            },
+                        );
+                    AnimPoseDraw::from_clip(clip, step)
+                }
+                ClipBinding::Missing => AnimPoseDraw::PinnedRest,
+            });
+        }
+
+        // (3) Attack one-shot.
+        if let Some(clock) = self.attack_clocks.get(&o.id)
+            && let Some(binding) = model.animations.attack
+        {
+            match binding {
+                ClipBinding::Resolved(clip) => {
+                    if let Some(step) =
+                        clock.sample_and_expire(clip.duration_ms, clip.speed, clip.steps)
+                    {
+                        return Some(AnimPoseDraw::from_clip(clip, step));
+                    }
+                }
+                ClipBinding::Missing => {
+                    if clock.sample_and_expire(0.0, 1.0, 1).is_some() {
+                        return Some(AnimPoseDraw::PinnedRest);
+                    }
+                }
+            }
+        }
+
+        // (4) Deployed held end-pose (`Form::Deployed`).
+        if o.econ.deploy.form == Form::Deployed
+            && let Some(binding) = model.animations.deploy
+        {
+            return Some(match binding {
+                ClipBinding::Resolved(clip) => {
+                    AnimPoseDraw::from_clip(clip, clip.steps.saturating_sub(1))
+                }
+                ClipBinding::Missing => AnimPoseDraw::PinnedRest,
+            });
+        }
+
+        // (5)-(8) Continuous states: move > turret_rotate > radar_spin > idle.
+        let (state, binding) = self.select_continuous_state(w, o, model, shown_tick)?;
+        match binding? {
+            ClipBinding::Missing => Some(AnimPoseDraw::PinnedRest),
+            ClipBinding::Resolved(clip) => {
+                let time_ms = self
+                    .clip_times
+                    .get(&o.id)
+                    .filter(|&&(st, _)| st == state)
+                    .map_or(0.0, |&(_, t)| t);
+                let steps = clip.steps.max(1);
+                let u = if clip.duration_ms <= 0.0 {
+                    0.0
+                } else {
+                    time_ms / clip.duration_ms
+                };
+                let step = if clip.looping {
+                    ((u.rem_euclid(1.0) * f32::from(steps)).floor() as u8).min(steps - 1)
+                } else {
+                    (u.clamp(0.0, 1.0) * f32::from(steps - 1))
+                        .round()
+                        .clamp(0.0, f32::from(steps - 1)) as u8
+                };
+                Some(AnimPoseDraw::from_clip(clip, step))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glasnost_sim::cloak::disguise::{Disguise, DisguiseAs};
+    use glasnost_sim::econ::shroud;
+    use glasnost_sim::testkit;
+
+    #[test]
+    fn oneshot_clock_matches_exact_50ms_network_ticks_and_20s_cap() {
+        // 1s 2x clip => wall_life_ms = 500ms, 12 steps:
+        // 450ms -> 10, 500ms (prev 450) -> 11, 550ms (prev 500) -> None.
+        let mut c = OneShotClock::new();
+        assert_eq!(c.sample_and_expire(1000.0, 2.0, 12), Some(0));
+        for _ in 0..9 {
+            c.advance(50.0);
+        }
+        assert_eq!(c.cur_wall_ms, 450.0);
+        assert_eq!(c.sample_and_expire(1000.0, 2.0, 12), Some(10));
+        c.advance(50.0);
+        assert_eq!(c.cur_wall_ms, 500.0);
+        assert_eq!(c.sample_and_expire(1000.0, 2.0, 12), Some(11));
+        c.advance(50.0);
+        assert_eq!(c.cur_wall_ms, 550.0);
+        assert_eq!(c.sample_and_expire(1000.0, 2.0, 12), None);
+
+        // 20s 1x capped clip => wall_life_ms = 10_000ms, 12 steps:
+        // 9_950ms -> round(0.4975 * 11) = 5, 10_000ms -> 11, 10_050ms -> None.
+        let mut c20 = OneShotClock::new();
+        for _ in 0..199 {
+            c20.advance(50.0);
+        }
+        assert_eq!(c20.cur_wall_ms, 9950.0);
+        assert_eq!(c20.sample_and_expire(20_000.0, 1.0, 12), Some(5));
+        c20.advance(50.0);
+        assert_eq!(c20.cur_wall_ms, 10_000.0);
+        assert_eq!(c20.sample_and_expire(20_000.0, 1.0, 12), Some(11));
+        c20.advance(50.0);
+        assert_eq!(c20.cur_wall_ms, 10_050.0);
+        assert_eq!(c20.sample_and_expire(20_000.0, 1.0, 12), None);
+
+        // Constant 0-duration clip: tick 0 -> Some(0), tick 1 -> None.
+        let mut c0 = OneShotClock::new();
+        assert_eq!(c0.sample_and_expire(0.0, 1.0, 12), Some(0));
+        c0.advance(50.0);
+        assert_eq!(c0.sample_and_expire(0.0, 1.0, 12), None);
+    }
+
+    #[test]
+    fn deploy_progress_stage_first_precedence_and_widened_arithmetic() {
+        let mut rules = testkit::combat_ruleset();
+        rules.globals.quirks.deploy_stall_zero_delay = true;
+        let w = testkit::game_with(&rules, 24, 3);
+        let mut a = AnimRules {
+            // d = 0 (rate = 0 => anim_delay = 0) with deploy_stall_zero_delay = true:
+            rate: Some(0),
+            // end_field = 1, Deploying => stages = 0 <= 0 => completes in 1 tick (step = 11) BEFORE stall!
+            end: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(deploy_progress_step(&w, &a, 10, 10, false, 1.0, 12), 11);
+        // end_field = 2, Undeploying => stages = 0 <= 0 => completes in 1 tick (step = 0) BEFORE stall!
+        a.end = Some(2);
+        assert_eq!(deploy_progress_step(&w, &a, 10, 10, true, 1.0, 12), 0);
+        // end_field = 3 => stages > 0 && d == 0 => stalls at starting endpoint!
+        a.end = Some(3);
+        assert_eq!(deploy_progress_step(&w, &a, 10, 50, false, 1.0, 12), 0);
+        assert_eq!(deploy_progress_step(&w, &a, 10, 50, true, 1.0, 12), 11);
+
+        // Widened arithmetic safety when stages * d overflows i32:
+        a.rate = Some(1); // d = 900
+        a.end = Some(i32::MAX / 2);
+        let step = deploy_progress_step(&w, &a, 0, 100, false, 1.0, 12);
+        assert_eq!(step, 0);
+    }
+
+    #[test]
+    fn canonical_anim_bytes_distinguishes_raw_0x80_from_literal_ef_9e_80() {
+        // Rules UTF-8 encoding of single raw byte 0x80 is U+F780 = [0xEF, 0x9E, 0x80].
+        let utf8_u_f780 = "\u{F780}".as_bytes();
+        assert_eq!(utf8_u_f780, &[0xEF, 0x9E, 0x80]);
+
+        // For a simulation/maker player, [0xEF, 0x9E, 0x80] decodes to raw [0x80] ONLY.
+        assert!(anim_bytes_eq(utf8_u_f780, true, &[0x80]));
+        assert!(!anim_bytes_eq(utf8_u_f780, true, &[0xEF, 0x9E, 0x80]));
+
+        // For a local serial player, raw bytes [0xEF, 0x9E, 0x80] stay [0xEF, 0x9E, 0x80] ONLY.
+        assert!(anim_bytes_eq(utf8_u_f780, false, &[0xEF, 0x9E, 0x80]));
+        assert!(!anim_bytes_eq(utf8_u_f780, false, &[0x80]));
+    }
+
+    #[test]
+    fn step0_excludes_foreign_warning_anim_before_counting_deploy_matches() {
+        use glasnost_sim::anim_clock::{AnimQuirks, Playback, Player};
+        use glasnost_sim::anims::{Anim, Role, WarningMarker};
+
+        let mut rules = testkit::combat_ruleset();
+        rules.sim.vehicles.get_mut("CART").unwrap().deploying_anim = Some("DEPLOYX".into());
+        let mut w = testkit::game_with(&rules, 24, 3);
+        let cell = testkit::mid(24, 0, 0);
+        let v = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, cell, 0);
+        let pos = w.obj(v).unwrap().pos;
+        let prev = snapshot_vehicle_states(&w);
+
+        // Transition v into Form::Deploying at pos.
+        w.obj_mut(v).unwrap().econ.deploy.form = Form::Deploying { since: w.tick };
+
+        // Insert a foreign warning-marker sim anim with the SAME name & pos!
+        let warn_id = ObjectId(9001);
+        let mut env = DummyEnv;
+        let player = Player::new(
+            b"DEPLOYX",
+            Playback::missing(),
+            w.tick,
+            None,
+            &mut env,
+            &AnimQuirks::default(),
+        );
+        w.anims.anims.insert(
+            warn_id,
+            Anim {
+                anim: None,
+                player,
+                pos: Some(pos),
+                owner: None,
+                acc: glasnost_num::F64::ZERO,
+                role: Role::Ordinary,
+                flight: None,
+                looped: false,
+                making: None,
+                warning: Some(WarningMarker {
+                    missile: ObjectId(9002),
+                    house: Some(HouseId(1)),
+                }),
+            },
+        );
+
+        let effects = vec![
+            Effect::Anim {
+                name: "DEPLOYX".into(),
+                pos,
+                delay: None,
+                reverse: false,
+                z_adjust: None,
+                id: Some(warn_id),
+            },
+            Effect::Anim {
+                name: "DEPLOYX".into(),
+                pos,
+                delay: None,
+                reverse: false,
+                z_adjust: None,
+                id: None,
+            },
+        ];
+        let kills = TickEffectIndex::build(&effects);
+        let sources = attribute_deploy_events(&w, &effects, &kills, &prev);
+        assert_eq!(sources[0], DeployAnimSource::Unrelated);
+        assert_eq!(sources[1], DeployAnimSource::Owned(v));
+    }
+
+    struct DummyEnv;
+    impl glasnost_sim::anim_clock::Env for DummyEnv {
+        fn follow_up(&mut self, _: &[u8]) -> glasnost_sim::anim_clock::Playback {
+            glasnost_sim::anim_clock::Playback::missing()
+        }
+        fn draw(&mut self, lo: i32, _: i32) -> i32 {
+            lo
+        }
+        fn speed(&self) -> u8 {
+            3
+        }
+        fn normalise(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn local_player_real_type_authorized_blocks_disguised_enemy_and_clears_history() {
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 24, 3);
+        let h0 = HouseId(0);
+        let c = testkit::mid(24, 0, 0);
+        let enemy = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 1, c, 0);
+        shroud::area_reveal(&mut w, h0, Pos::centre(c, 0), 4);
+
+        let mode = ViewMode::LocalPlayer(h0);
+        assert!(real_type_authorized(&w, mode, None, w.obj(enemy).unwrap()));
+
+        let mut anim = ModelAnimState::default();
+        let types = FastHashMap::default();
+        let models = BTreeMap::new();
+        anim.reseed_from_world(&w, mode, None, &types, 0);
+        anim.attack_clocks.insert(enemy, OneShotClock::new());
+        assert!(anim.prev_pos.contains_key(&enemy));
+
+        // Disguise the enemy without changing ViewMode -> authorization becomes false
+        // and advance_tick immediately clears pose history & attack clock!
+        w.obj_mut(enemy).unwrap().cloak.disguise = Some(Disguise {
+            what: Some(DisguiseAs::Vehicle(0)),
+            house: Some(h0),
+            since: 0,
+        });
+        assert!(!real_type_authorized(&w, mode, None, w.obj(enemy).unwrap()));
+
+        anim.advance_tick(&w, 50.0, 1, mode, None, &types, &models);
+        assert!(!anim.prev_pos.contains_key(&enemy));
+        assert!(!anim.attack_clocks.contains_key(&enemy));
+    }
+}
