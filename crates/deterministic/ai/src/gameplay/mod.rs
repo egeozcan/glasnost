@@ -31,7 +31,7 @@ pub const API_VERSION: i32 = 2; // nocite: design: gameplay v2 API level
 // nocite: design: gameplay program identity in local replays
 pub(crate) const REPLAY_TAG: &str = ":gameplay:";
 
-// nocite: design: per-script save byte limit covering 18 KiB weighted GameplayMemory + digest + fault + PRNG
+// nocite: design: per-script save byte limit covering maximum weighted v1 or v2 GameplayMemory + digest + fault + PRNG
 const RESTORE_BYTES_PER_SCRIPT: usize = 28 * 1024;
 const RESTORE_OVERHEAD_BYTES: usize = 64; // nocite: design: ScriptsExt framing overhead
 
@@ -249,13 +249,16 @@ impl State {
 
     // nocite: design: two 32-bit PRNG state lanes
     fn valid_at(&self, p: &Program, ticks: i32, prng: Option<[u32; 2]>) -> bool {
-        if self.digest != p.digest || !memory::valid_memory(&self.memory) || ticks < 0 {
+        if self.digest != p.digest || ticks < 0 {
             return false;
         }
-        if !p.v2
-            && (!memory::valid_v1_memory(&self.memory)
-                || prng.is_some()
-                || matches!(self.fault, Some((_, Fault::Budget | Fault::Query))))
+        if p.v2 {
+            if !memory::valid_v2_memory(&self.memory) {
+                return false;
+            }
+        } else if !memory::valid_v1_memory(&self.memory)
+            || prng.is_some()
+            || matches!(self.fault, Some((_, Fault::Budget | Fault::Query)))
         {
             return false;
         }

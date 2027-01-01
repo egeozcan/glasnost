@@ -25,10 +25,13 @@ pub const MAX_MEMORY_KEYS: usize = 256; // nocite: design: bounded gameplay nest
 pub const MAX_V1_MEMORY_KEYS: usize = 64; // nocite: design: legacy v1 flat memory key cap
 /// Maximum UTF-8 byte length of any string key or string value.
 pub const MAX_STRING_BYTES: usize = 128; // nocite: design: bounded gameplay memory string length
-/// Maximum deterministic byte-weight of a script's `memory` tree (sized to
-/// accept worst-case v1 flat memory of 64 x (128B key + 128B value) plus
-/// structural overhead, while staying strictly under the 28 KiB restore cap).
-pub const MAX_MEMORY_BYTES: usize = 18 * 1024; // nocite: design: 18 KiB bounded gameplay memory weight
+/// Maximum deterministic byte-weight of a v2 script's memory tree.
+const MAX_V2_MEMORY_BYTES: usize = 16 * 1024; // nocite: design: v2 persistent memory budget
+/// Decode before the program version is known, allowing the largest legal
+/// flat v1 map. State validation then enforces the program's own limits.
+// nocite: design: each v1 entry has at most two full-length strings
+const MAX_V1_MEMORY_BYTES: usize =
+    MAX_V1_MEMORY_KEYS * 2 * (MAX_STRING_BYTES + WEIGHT_TEXT_OVERHEAD);
 
 // nocite: design: deterministic byte-weight accounting constants for memory budget
 const WEIGHT_INT: usize = 8;
@@ -82,13 +85,21 @@ impl Serialize for GameplayMemory {
     }
 }
 
-#[derive(Default)]
 struct Budget {
+    byte_limit: usize,
     keys: usize,
     bytes: usize,
 }
 
 impl Budget {
+    fn new(byte_limit: usize) -> Self {
+        Self {
+            byte_limit,
+            keys: 0,
+            bytes: 0,
+        }
+    }
+
     fn add_entry_key_str(&mut self, s: &str) -> Result<(), ()> {
         if s.len() > MAX_STRING_BYTES {
             return Err(());
@@ -118,7 +129,7 @@ impl Budget {
 
     fn add_bytes(&mut self, n: usize) -> Result<(), ()> {
         self.bytes = self.bytes.checked_add(n).ok_or(())?;
-        if self.bytes > MAX_MEMORY_BYTES {
+        if self.bytes > self.byte_limit {
             return Err(());
         }
         Ok(())
@@ -126,8 +137,8 @@ impl Budget {
 }
 
 /// Validate all depth, key-count, string-length, and byte-weight bounds.
-pub fn valid_memory(mem: &GameplayMemory) -> bool {
-    let mut b = Budget::default();
+pub fn valid_v2_memory(mem: &GameplayMemory) -> bool {
+    let mut b = Budget::new(MAX_V2_MEMORY_BYTES);
     for (k, v) in &mem.0 {
         if b.add_entry_key_str(k).is_err() || check_value(v, 0, &mut b).is_err() {
             return false;
@@ -330,7 +341,7 @@ impl<'de> Deserialize<'de> for GameplayMemory {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-                let mut budget = Budget::default();
+                let mut budget = Budget::new(MAX_V1_MEMORY_BYTES);
                 let mut map = BTreeMap::new();
                 while let Some(key) = access.next_key::<String>()? {
                     budget
@@ -405,7 +416,11 @@ pub fn read_memory(
 ) -> Result<GameplayMemory, VmFault> {
     let mut visited = BTreeSet::new();
     visited.insert(state.id());
-    let mut budget = Budget::default();
+    let mut budget = Budget::new(if v2 {
+        MAX_V2_MEMORY_BYTES
+    } else {
+        MAX_V1_MEMORY_BYTES
+    });
     let mut map = BTreeMap::new();
     let mut prev = None;
     while let Some((key, value)) = state.next(rt, prev.as_ref())? {

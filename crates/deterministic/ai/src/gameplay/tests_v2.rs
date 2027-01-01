@@ -1527,7 +1527,7 @@ fn adversarial_memory_postcard_nesting_cycles_handles_and_weights() {
     malicious.push(0);
     assert!(postcard::from_bytes::<GameplayMemory>(&malicious).is_err());
 
-    // 2. Cycles, aliased DAGs, depth > 4, > 256 keys, > 18 KiB weight (including
+    // 2. Cycles, aliased DAGs, depth > 4, > 256 keys, > 16 KiB weight (including
     //    256 empty tables with extra payload), and storing unit/building/pending handles.
     let mut w = glasnost_sim::load::new_game(
         extended_rules(),
@@ -12172,4 +12172,50 @@ fn transform_static_vehicle_discounts_only_its_own_claim() {
             .values()
             .any(|o| o.kind == Kind::Infantry && o.pos.cell() == cell)
     );
+}
+
+#[test]
+fn v2_memory_weight_limit_applies_to_invocation_and_restore_without_shrinking_v1() {
+    // Each entry weighs 128 + 112 bytes of text and two 8-byte headers.
+    let src = format!(
+        "for i in range(0, 63) do memory['{}' .. (100 + i)] = '{}' end",
+        "k".repeat(125),
+        "x".repeat(112)
+    );
+    let over = format!(
+        "{src}\nmemory['{}100'] = '{}'",
+        "k".repeat(125),
+        "x".repeat(113)
+    );
+    let mut game = skirmish_game(434);
+    for (program, accepted) in [
+        (compile_v2(&src, &["start"], None, false).unwrap(), true),
+        (compile_v2(&over, &["start"], None, false).unwrap(), false),
+        (
+            Program::compile(&over, &["start"], None, false).unwrap(),
+            true,
+        ),
+    ] {
+        let programs = [program];
+        let mut scripts = Scripts::new(&programs).unwrap();
+        scripts.before_tick(&mut game.world, 434);
+        if accepted {
+            assert_eq!(scripts.faults().next(), None);
+            assert_eq!(scripts.states[0].memory.0.len(), 64);
+            Scripts::restore(&programs, &scripts.encode(Vec::new()), 1, false).unwrap();
+        } else {
+            assert_eq!(
+                scripts.faults().next(),
+                Some((1, 0, Fault::Vm(VmFault::State)))
+            );
+            assert!(scripts.states[0].memory.is_empty());
+        }
+        if accepted && programs[0].v2 {
+            scripts.states[0].memory.0.insert(
+                format!("{}100", "k".repeat(125)),
+                MemValue::Text("x".repeat(113)),
+            );
+            assert!(Scripts::restore(&programs, &scripts.encode(Vec::new()), 1, false).is_err());
+        }
+    }
 }
