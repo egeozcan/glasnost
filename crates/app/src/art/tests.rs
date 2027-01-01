@@ -1164,6 +1164,64 @@ fn activate_rig_layer(bundle: &Bundle, budgets: &mut LoadBudgets, pack: &mut Pac
 }
 
 #[test]
+fn collapsed_animation_step_warns_once_per_model_and_keeps_pinned_rest() {
+    let (doc, mut bin) = synthetic_skinned_source();
+    // At the last key, joint 1 moves vertex 1 onto vertex 0, collapsing the triangle.
+    write_view_floats(&doc, &mut bin, 5, &[2.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let bundle = rig_bundle_with_body(
+        json!([{"model":"PINE","file":"one.glb","animations":{"idle":"move"}}]),
+        1,
+        glb(doc, bin),
+    );
+    let mut pack = Pack::default();
+    let warnings = activate_rig_layer(&bundle, &mut LoadBudgets::default(), &mut pack);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let model = &pack.models[&(ArtKind::Vehicles, 0)];
+    let Some(ClipBinding::Resolved(clip)) = model.animations.idle else {
+        panic!("expected resolved idle clip");
+    };
+    let mut scene = Scene::default();
+    let mut poses = Poses::default();
+    let rest = poses.ensure_pinned_rest(&mut scene, model).unwrap();
+
+    // Re-admit the failed key, then fail a distinct facing of the same model.
+    for (generation, body) in [(1, 0), (2, 0), (3, 16384)] {
+        let key = AnimatedKey::new(
+            model,
+            clip.clip_idx,
+            clip.steps - 1,
+            clip.steps,
+            body,
+            0,
+            glasnost_render::voxel::ELEVATION_LEVEL,
+        );
+        let request = AnimatedPoseRequest {
+            key,
+            model,
+            body,
+            turret: 0,
+            duration_sec: clip.duration_sec,
+        };
+        poses.service_animated_frame(&mut scene, &[request], generation, 1, generation);
+        assert_eq!(
+            poses.admitted_frame().slots,
+            [(key, raster::SlotState::Failed)]
+        );
+        let fallback = poses.lookup_animated(&mut scene, model, key).unwrap();
+        assert_eq!(fallback.body, rest.body);
+        assert_eq!(fallback.shadow, rest.shadow);
+        if generation == 1 {
+            let warning = poses.warning.take().unwrap();
+            assert!(warning.contains("glasnost-art entry 1"), "{warning}");
+            assert!(warning.contains("no visible model pixels"), "{warning}");
+            assert!(warning.contains("pinned rest pose"), "{warning}");
+        } else {
+            assert!(poses.warning.is_none());
+        }
+    }
+}
+
+#[test]
 fn staging_shares_rig_limits_across_files_and_rolls_back_rejected_layers() {
     let first = json!({"model":"PINE","file":"one.glb","animations":{"idle":"move"}});
     let single = rig_bundle(json!([first]), 1);

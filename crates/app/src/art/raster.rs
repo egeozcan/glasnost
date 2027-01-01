@@ -176,14 +176,14 @@ struct BasePose {
     rect: CanonicalRect,
 }
 
-fn fallback_warning(model: &Model, facing: u8, err: &str) -> String {
+fn fallback_warning(model: &Model, facing: u8, err: &str, fallback: &str) -> String {
     match &model.layer {
         Some(name) => format!(
-            "{name}: glasnost-art entry {} could not draw facing {facing} ({err}), keeping original art",
+            "{name}: glasnost-art entry {} could not draw facing {facing} ({err}), {fallback}",
             model.entry
         ),
         None => format!(
-            "glasnost-art entry {} could not draw facing {facing} ({err}), keeping original art",
+            "glasnost-art entry {} could not draw facing {facing} ({err}), {fallback}",
             model.entry
         ),
     }
@@ -392,7 +392,7 @@ impl Poses {
                 Ok(base) => Some(base),
                 Err(e) => {
                     if self.warned.insert(model.id) {
-                        let warning = fallback_warning(model, facing, e);
+                        let warning = fallback_warning(model, facing, e, "keeping original art");
                         log::warn!("{warning}");
                         self.warning.get_or_insert(warning);
                     }
@@ -559,7 +559,7 @@ impl Poses {
                     Err(e) => {
                         self.articulated_failed.insert(key);
                         if self.warned.insert(model.id) {
-                            let warning = fallback_warning(model, key.1, e);
+                            let warning = fallback_warning(model, key.1, e, "keeping original art");
                             log::warn!("{warning}");
                             self.warning.get_or_insert(warning);
                         }
@@ -778,7 +778,7 @@ impl Poses {
             Err(e) => {
                 self.pinned_rest_failed.insert(model.id);
                 if self.warned.insert(model.id) {
-                    let warning = fallback_warning(model, 0, e);
+                    let warning = fallback_warning(model, 0, e, "keeping original art");
                     log::warn!("{warning}");
                     self.warning.get_or_insert(warning);
                 }
@@ -1327,7 +1327,17 @@ impl Poses {
                         self.admitted.slots[idx].1 = SlotState::Failed;
                     }
                 }
-                RasterOutcome::IntrinsicFailure(_) => {
+                RasterOutcome::IntrinsicFailure(reason) => {
+                    if self.warned.insert(req.model.id) {
+                        let warning = fallback_warning(
+                            req.model,
+                            key.body_dir32,
+                            reason,
+                            "using pinned rest pose",
+                        );
+                        log::warn!("{warning}");
+                        self.warning.get_or_insert(warning);
+                    }
                     let _ = self.release_reservation(&key);
                     self.record_animated_failed(key);
                     self.admitted.slots[idx].1 = SlotState::Failed;
@@ -3089,6 +3099,7 @@ mod tests {
         assert_eq!(poses.admitted_frame().slots[0], (k0, SlotState::Ready));
         assert_eq!(poses.admitted_frame().slots[1], (k1, SlotState::Pending));
         assert!(!poses.animated_failed_set.contains(&k1));
+        assert!(poses.warning.is_none());
         assert!(poses.has_pending_redraw());
 
         // Next fresh redraw finishes k1 cleanly!
