@@ -792,6 +792,24 @@ pub(super) fn run(
     .map_err(|fault| (fault, detail))
 }
 
+/// A wait must leave at least one instruction for the resumed VM.
+fn query_resume_fuel(remaining: u64, spent: u64) -> Result<u64, Fault> {
+    remaining
+        .checked_sub(spent)
+        .and_then(|left| left.checked_sub(QUERY_FUEL_COST))
+        .filter(|&left| left > 0)
+        .ok_or(Fault::Vm(VmFault::Fuel))
+}
+
+#[test]
+fn query_resume_fuel_requires_a_positive_balance() {
+    let spent = FUEL - QUERY_FUEL_COST;
+    assert_eq!(query_resume_fuel(FUEL, spent - 1), Ok(1));
+    for used in [spent, spent + 1, u64::MAX] {
+        assert_eq!(query_resume_fuel(FUEL, used), Err(Fault::Vm(VmFault::Fuel)));
+    }
+}
+
 // nocite: design: two 32-bit PRNG state lanes
 fn run_inner(
     w: &World,
@@ -881,10 +899,20 @@ fn run_inner(
                 }
                 let spent = rt.fuel_consumed().saturating_sub(last_fuel);
                 last_fuel = rt.fuel_consumed();
-                remaining_fuel = remaining_fuel
-                    .checked_sub(spent.saturating_add(QUERY_FUEL_COST))
-                    .filter(|&r| r > 0)
-                    .ok_or(Fault::Vm(VmFault::Fuel))?;
+                remaining_fuel = query_resume_fuel(remaining_fuel, spent)?;
+                let info = rt.wait(key).ok_or(Fault::Query)?;
+                if info.operation != QUERY_SYMBOL || info.payload.len() > MAX_QUERY_ARGS {
+                    return Err(Fault::Query);
+                }
+                // Group validation reads only the argument table. Charge the
+                // wait fuel but leave the world-query budget untouched.
+                if let [Value::String(op), units] = info.payload.as_slice()
+                    && op.to_str(&rt)? == "order_group"
+                {
+                    let len = group_len(&mut rt, &handles, units)?;
+                    rt.complete(key, Completion::Return(vec![Value::Integer(len)]))?;
+                    continue;
+                }
                 if queries_used >= MAX_QUERIES {
                     *detail = Some(format!(
                         "host queries exceeded limit of {MAX_QUERIES} per batch"
@@ -892,10 +920,6 @@ fn run_inner(
                     return Err(Fault::Budget);
                 }
                 queries_used += 1;
-                let info = rt.wait(key).ok_or(Fault::Query)?;
-                if info.operation != QUERY_SYMBOL || info.payload.len() > MAX_QUERY_ARGS {
-                    return Err(Fault::Query);
-                }
                 let reply = handle_query(&mut rt, w, &mut handles, info.payload.as_slice())?;
                 rt.complete(key, Completion::Return(vec![reply]))?;
             }
@@ -1008,6 +1032,36 @@ fn run_inner(
 
 // ---------------------------------------------------------------------------
 // On-demand bounded queries (Wait API)
+
+/// Distinct positive indices form a dense array iff the largest equals
+/// their count. The normal order decoder validates each capability against
+/// the snapshot and the pending tokens from earlier commands in this batch.
+fn group_len(rt: &mut Runtime, handles: &Handles, value: &Value) -> Result<i64, Fault> {
+    let Value::Table(group) = value else {
+        return Err(Fault::Value);
+    };
+    if handles.resolve_any(group).is_some() {
+        return Err(Fault::Value);
+    }
+    let mut prev = None;
+    let mut count = 0;
+    let mut largest = 0;
+    while let Some((key, _)) = group.next(rt, prev.as_ref())? {
+        count += 1;
+        if count > COMMAND_LIMIT {
+            return Err(Fault::TooMany);
+        }
+        let Value::Integer(index @ 1..) = key else {
+            return Err(Fault::Value);
+        };
+        largest = largest.max(index);
+        prev = Some(key);
+    }
+    if largest != count as i64 {
+        return Err(Fault::Value);
+    }
+    Ok(largest)
+}
 
 struct QueryFilter {
     owner: Option<HouseId>,

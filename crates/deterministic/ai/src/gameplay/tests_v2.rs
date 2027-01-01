@@ -1718,6 +1718,41 @@ fn adversarial_queries_budgets_handles_and_atomic_rollback() {
             "game.order_group({}, 'bogus')".to_owned(),
             Fault::Value,
         ),
+        (
+            "order_group_hole",
+            "local u = game.units[1]; game.order_group({[1]=u, [3]=u}, 'stop')".to_owned(),
+            Fault::Value,
+        ),
+        (
+            "order_group_single_handle",
+            "game.order_group(game.units[1], 'guard')".to_owned(),
+            Fault::Value,
+        ),
+        (
+            "order_group_single_token",
+            format!("local u = game.spawn_unit('WALKER', 0, {}, {}); game.order_group(u, 'stop')", mid.x, mid.y),
+            Fault::Value,
+        ),
+        (
+            "order_group_extra_key",
+            "local t = {game.units[1], x=1}; game.order_group(t, 'stop'); t.x = nil".to_owned(),
+            Fault::Value,
+        ),
+        (
+            "order_group_zero",
+            "game.order_group({[0]=game.units[1]}, 'stop')".to_owned(),
+            Fault::Value,
+        ),
+        (
+            "order_group_wrong_handle",
+            "game.order_group({game.units[1], game.buildings[1]}, 'guard')".to_owned(),
+            Fault::Target,
+        ),
+        (
+            "order_group_too_many",
+            "local t = {}; for i in range(1,129) do t[i]=game.units[1] end; game.order_group(t, 'stop')".to_owned(),
+            Fault::TooMany,
+        ),
         // Per-batch budgets: spawns > 16, transforms > 16, weapons > 8, sw > 4, shroud > 16, terrain > 32
         (
             "spawn_budget",
@@ -1913,11 +1948,34 @@ fn adversarial_queries_budgets_handles_and_atomic_rollback() {
 }
 
 #[test]
-fn prelude_fuel_neutrality_and_query_zero_fuel_boundary() {
-    // Verify PRELUDE + EXT_PRELUDE + LOG_PRELUDE do not steal a single instruction
-    // from the user's 200_000 fuel budget by binary-searching the exact max `while`
-    // iterations that fit in 200_000 fuel (and confirming that 1 extra query right at
-    // the boundary faults with `VmFault::Fuel` when remaining_fuel <= 500).
+fn order_group_snapshots_dense_arrays_without_spending_world_queries() {
+    let mut w = skirmish_game(193).world;
+    let p = compile_v2(
+        "local u = game.units[1]
+         local t = {}
+         t[2] = u
+         t[1] = u
+         game.order_group({}, 'stop')
+         for i in range(1, 32) do game.house(0) end
+         game.order_group(t, 'guard')
+         t[1] = nil
+         t.extra = true
+         game.notify('ordered')",
+        &["start"],
+        None,
+        true,
+    )
+    .unwrap();
+    let mut scripts = Scripts::new(&[p]).unwrap();
+    scripts.before_tick(&mut w, 193);
+    assert_eq!(scripts.faults().next(), None);
+    assert_eq!(scripts.notices, ["ordered"]);
+}
+
+#[test]
+fn prelude_fuel_neutrality_and_query_exhaustion() {
+    // Exercise the real VM close to its instruction limit. The exact
+    // resumption boundary is checked separately in the host fuel test.
     let mut w = testkit::combat_game(193);
     let mid = testkit::cell(0, 0);
     let runs_ok = |w: &mut World, src: &str| {
@@ -1941,7 +1999,7 @@ fn prelude_fuel_neutrality_and_query_zero_fuel_boundary() {
         runs_ok(&mut w, "local i = 0; while i < 50050 do i = i + 1 end"),
         Some((1, 0, Fault::Vm(VmFault::Fuel)))
     );
-    // A query executed with <= 500 fuel remaining (including exact 0) faults with VmFault::Fuel.
+    // The remaining fuel cannot pay for the query.
     assert_eq!(
         runs_ok(
             &mut w,

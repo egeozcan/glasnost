@@ -215,7 +215,7 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 | `game.set_ore(x, y, stage [, tiberium])` | Sets ore/gems at usable cell `(x, y)`: `stage = 0` clears ore; `1..=12` places ore if cell is flat, buildable, non-bridge, and free of buildings/terrain/non-ore overlays. |
 | `game.clear_overlay(x, y)` | Clears a non-bridge overlay (walls cleared without refund, ore cleared via resource removal). Refuses bridge cells/overlays. |
 | `game.set_terrain(x, y, terrain_type)` / `game.clear_terrain(x, y)` | Places (on clear buildable land) or removes terrain objects on usable cell `(x, y)`. |
-| `game.order_group(units, kind, a, b)` | Helper issuing `"move"`, `"attack_move"`, `"attack"`, `"attack_cell"`, `"stop"`, `"deploy"`, `"guard"` or `"scatter"` to every unit in array `units`. |
+| `game.order_group(units, kind, a, b)` | Issues `"move"`, `"attack_move"`, `"attack"`, `"attack_cell"`, `"stop"`, `"deploy"`, `"guard"` or `"scatter"` in array order. Pass a dense one-based array of unit handles or pending unit tokens. Each entry counts as one command. An empty array issues no orders. Gaps, extra keys or a single handle in place of an array fault the batch. |
 | `game.defeat_house(house_id [, destroy_units])` | Defeats a contender player house (`destroy_units` defaults to `true`). |
 | `game.declare_winner(house_or_array)` | Commits a win for one player house or an array of up to 16 player houses (all other player houses receive a loss). Commands are decoded when the callback finishes, so pass a dedicated array and do not mutate it afterwards in the same batch. When called in `after_tick`, the match finalizes on the next tick; when called in the `start` batch (tick 0), it finalizes at the end of tick 0. |
 | `game.declare_draw()` | Commits a draw (all player houses receive a loss) with the same finalization timing as `declare_winner`. |
@@ -234,7 +234,7 @@ Each batch gets a fresh VM with the shared integer Lua profile. Use local functi
 ### Hard budgets and failure isolation
 
 * Source: 64 KiB, 16,384 compiled instructions, 2,048 constants, 128 functions.
-* Per-invocation VM: 200,000 units of fuel (preludes do not consume user fuel; each host query costs 500 fuel), 8 MiB logical Lua heap, 32,768 objects, 4,096 stack slots, 16 KiB string limit.
+* Each invocation has 200,000 units of fuel, an 8 MiB logical Lua heap, 32,768 objects, 4,096 stack slots and a 16 KiB string limit. Prelude initialization is free. Each host query and each `game.order_group` array check costs 500 fuel. Array checks leave the 32 world queries available.
 * Each script receives up to **128** matching simulation events per batch plus **one** timer event when due, for at most **129** entries in `game.events`.
 * Each of `game.units` and `game.buildings` scans up to **8,192** object records and returns up to **256** entries. Either limit can set the roster’s truncation flag.
 * Per-batch action budgets:

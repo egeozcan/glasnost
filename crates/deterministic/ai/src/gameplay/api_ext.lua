@@ -98,13 +98,22 @@ game.is_explored = function(h, x, y)
 end
 
 -- World, weapon, superweapon, terrain and custom outcome actions.
-game.spawn_unit = function(name, owner, x, y, facing)
+-- Pending handles are empty tables until the host decodes the queue. Keep
+-- their identities private so a lone token cannot masquerade as an empty group.
+local pending = {}
+local function new_token()
     local tok = {}
+    pending[tok] = true
+    return tok
+end
+
+game.spawn_unit = function(name, owner, x, y, facing)
+    local tok = new_token()
     emit("spawn_unit", tok, name, owner, x, y, facing)
     return tok
 end
 game.spawn_building = function(name, owner, x, y, instant)
-    local tok = {}
+    local tok = new_token()
     emit("spawn_building", tok, name, owner, x, y, instant)
     return tok
 end
@@ -147,7 +156,7 @@ unit.despawn = function(u)
     emit("despawn_unit", u)
 end
 unit.transform = function(u, name)
-    local tok = {}
+    local tok = new_token()
     emit("transform_unit", tok, u, name)
     return tok
 end
@@ -204,11 +213,16 @@ game.order_group = function(units, kind, a, b)
         emit("bad_order")
         return
     end
-    if units == nil then
+    if units == nil or pending[units] then
         emit("bad_order")
         return
     end
-    for _, u in ipairs(units) do
+    -- Check the entire shape now, before the caller can reuse the array.
+    local n = query_yield("order_group", units)
+    local i = 0
+    while i < n do
+        i = i + 1
+        local u = units[i]
         if kind == "move" then
             emit("order_move", u, a, b)
         elseif kind == "attack_move" then
@@ -241,7 +255,7 @@ building = {
         emit("despawn_bldg", b)
     end,
     transform = function(b, name)
-        local tok = {}
+        local tok = new_token()
         emit("transform_bldg", tok, b, name)
         return tok
     end,
