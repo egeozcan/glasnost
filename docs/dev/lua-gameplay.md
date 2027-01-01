@@ -96,9 +96,11 @@ The main menu warns when two enabled scripts have identical source text, event s
 * `game.events` is a one-based array in simulation order. Each script receives up to 128 events matching **its** subscriptions (`EVENT_LIMIT = 128` per kind per tick, and 128 delivered events per script per batch). `game.dropped` counts additional matches for this script in this batch. The timer still arrives last.
 * Unit events carry `id`, `name`, `unit_kind`, `owner` when known, cell `x` and `y`, and `health`. Names are rules IDs (up to 96 UTF-8 bytes). Owners are zero-based house indices.
 * `e.unit` / `e.building` / `e.attacker` / `e.attacker_building` / `e.target` / `e.target_building` are **current** capability handles if still live and eligible, or `nil`. Always check handles before writing. Multiple references to the same entity share one table in a batch.
-* With `units: true`, `game.units` lists up to 256 live mobile units in ascending object ID order (scanning at most 8,192 records), with `game.units_truncated`.
-* With `buildings: true`, `game.buildings` lists up to 256 live on-map buildings in ascending object ID order, with `game.buildings_truncated`.
+* With `units: true`, `game.units` lists up to 256 live mobile units in ascending object ID order.
+* With `buildings: true`, `game.buildings` lists up to 256 live on-map buildings in ascending object ID order.
 * With `houses: true`, `game.houses` lists every house summary in house order.
+
+The unit and building rosters each scan at most 8,192 world object records, including records that do not match. The corresponding flag (`game.units_truncated` or `game.buildings_truncated`) is `true` if another match would exceed 256 entries or if records remain unscanned. A roster can therefore be truncated even when it contains fewer than 256 entries.
 
 ### Unit handles (`u`)
 
@@ -233,6 +235,7 @@ Each batch gets a fresh VM with the shared integer Lua profile. Use local functi
 
 * Source: 64 KiB, 16,384 compiled instructions, 2,048 constants, 128 functions.
 * Per-invocation VM: 200,000 units of fuel (preludes do not consume user fuel; each host query costs 500 fuel), 8 MiB logical Lua heap, 32,768 objects, 4,096 stack slots, 16 KiB string limit.
+* Each of `game.units` and `game.buildings` scans up to **8,192** object records and returns up to **256** entries. Either limit can set the roster’s truncation flag.
 * Per-batch action budgets:
   * **128** total commands (including `game.notify`)
   * **32** host queries (`r <= 25`, rect area `<= 2048` cells, `<= 64` results per query)

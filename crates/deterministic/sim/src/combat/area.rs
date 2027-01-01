@@ -319,7 +319,8 @@ pub fn wall_success(w: &mut World, c: CellXY, absolute: bool) {
     if let Some(g) = w.cells.grid.get_mut(c) {
         g.overlay_data = v.clamp(0, 255) as u8; // nocite: the overlay data value is one byte
     }
-    if s == l - 1 && l > 2 {
+    // spec: S-0303 F4 (only walls with more than two stages can hit neighbours)
+    if l > 2 && s == l - 1 {
         // spec: S-0303 F4 (the new stage is L − 1 and L > 2: neighbours of the same type at stage 0 take a wall hit of 200, north, east, south, west)
         for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
             let n = CellXY::new(c.x + dx, c.y + dy);

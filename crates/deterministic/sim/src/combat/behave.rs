@@ -450,9 +450,10 @@ pub fn building_process(w: &mut World, id: ObjectId) -> i32 {
                     crate::combat::fire::shot(w, id, 1, t);
                 } else if b.building.anim_delayed_fire {
                     // spec: S-0301 claim 14 (the ordinary path, the gate not applying or quirks.upgrade_attack_weapon_gate off with a failed gate: an animation-delayed building starts its delayed shot instead)
-                    let d = b.building.delayed_fire_delay;
+                    let due =
+                        crate::combat::fire::delayed_fire_due(w, b.building.delayed_fire_delay);
                     if let Some(ob) = w.obj_mut(id) {
-                        ob.combat.delayed_shot = Some(tick.wrapping_add((d - 1).max(0)));
+                        ob.combat.delayed_shot = Some(due);
                         // spec: S-0301 claim 14 and S-0308 claim 14 (the weapon slot chosen when the delay starts is kept for the check and the shot that end it)
                         ob.combat.delayed_slot = slot as u8;
                     }

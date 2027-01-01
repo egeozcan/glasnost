@@ -9871,3 +9871,253 @@ fn r20_wide_nuclear_fields_share_a_persistent_clipped_cell_budget() {
     assert_eq!(legacy.radiation, retained);
     check(&legacy);
 }
+
+#[test]
+fn r21_vehicle_reload_and_warp_elapsed_survive_minimum_saved_countdowns() {
+    use glasnost_sim::{combat::fire, save, superweapons::warp, tick};
+
+    let mut r = testkit::combat_ruleset();
+    let tc = &mut r.sim.vehicles.get_mut("CART").unwrap().combat;
+    tc.ammo = Some(2);
+    tc.initial_ammo = Some(0);
+    tc.reload = Some(i32::MAX);
+    tc.reload_increment = Some(1);
+    tc.pip_wrap = Some(0);
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, 20, 401);
+        if capped {
+            w.activate_object_cap();
+        }
+        let source = testkit::mid(20, 4, 0);
+        let ordinary = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, testkit::mid(20, -4, 0), 0);
+        let warped = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, source, 0);
+        let state = |w: &World, id| {
+            let c = &w.obj(id).unwrap().combat;
+            (c.ammo, c.reload_left)
+        };
+        let delay = if capped { i32::MAX } else { i32::MIN };
+        for id in [ordinary, warped] {
+            fire::reload_turn(&mut w, id);
+            assert_eq!(state(&w, id), (1, Some(delay)));
+        }
+        fire::reload_turn(&mut w, ordinary);
+        fire::reload_elapsed(&mut w, warped);
+        for id in [ordinary, warped] {
+            assert_eq!(state(&w, id), (1, Some(delay.wrapping_sub(1))));
+            w.obj_mut(id).unwrap().combat.reload_left = Some(i32::MIN);
+        }
+
+        // A saved minimum can predate cap activation. Only an ordinary turn
+        // grants a round when the expired countdown stays expired.
+        warp::launch(&mut w, HouseId(0), source, testkit::mid(20, 4, 4));
+        assert!(warp::is_member(&w, warped));
+        let mut restored =
+            save::load(&save::save(&w), w.rules_arc(), testkit::catalogue()).unwrap();
+        for world in [&mut w, &mut restored] {
+            assert_eq!(state(world, ordinary), (1, Some(i32::MIN)));
+            assert_eq!(state(world, warped), (1, Some(i32::MIN)));
+            tick::step(world);
+            let rounds = if capped { 2 } else { 1 };
+            assert_eq!(state(world, ordinary), (rounds, Some(i32::MAX)));
+            let elapsed = if capped { i32::MIN } else { i32::MAX };
+            assert_eq!(state(world, warped), (1, Some(elapsed)));
+        }
+        assert_eq!(save::state_hash(&w), save::state_hash(&restored));
+    }
+}
+
+#[test]
+fn r21_shots_and_readiness_restart_reload_with_the_full_squared_quotient() {
+    use glasnost_sim::{combat::fire, world::Target};
+
+    let mut r = testkit::combat_ruleset();
+    let cart = r.sim.vehicles.get_mut("CART").unwrap();
+    cart.primary = Some("Rifle".into());
+    cart.combat.ammo = Some(i32::MAX);
+    cart.combat.pip_wrap = Some(1);
+    cart.combat.reload_increment = Some(3);
+    cart.combat.damage_reduces_readiness = Some(true);
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, 20, 402);
+        if capped {
+            w.activate_object_cap();
+        }
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, testkit::mid(20, 0, 0), 0);
+        let target = Target::Cell(testkit::mid(20, 2, 0));
+        assert!(fire::shot(&mut w, id, 0, target));
+        // 3 × (2^31 − 2)² exceeds i64 and has low word 12.
+        let delay = if capped { i32::MAX } else { 12 };
+        assert_eq!(w.obj(id).unwrap().combat.reload_left, Some(delay));
+        w.obj_mut(id).unwrap().combat.reload_left = None;
+        hit(&mut w, id, None, 1);
+        assert_eq!(w.obj(id).unwrap().combat.reload_left, Some(delay));
+    }
+}
+
+#[test]
+fn r21_paradrop_minimum_ammo_keeps_the_odd_side_and_rolls_back_a_refusal() {
+    use glasnost_sim::{air, objects, paradrop, transport, world::Target};
+
+    let mut r = fixture::ruleset();
+    let jet = r.sim.aircraft.get_mut("JET").unwrap();
+    jet.passengers = Some(1);
+    jet.combat.ammo = Some(-1);
+    jet.combat.initial_ammo = Some(i32::MIN);
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, fixture::SIZE, 403);
+        if capped {
+            w.activate_object_cap();
+        }
+        let cell = fixture::at(0, 0);
+        let plane = testkit::spawn(&mut w, Kind::Aircraft, "JET", 0, cell, 0);
+        let p = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, fixture::at(2, 0), 0);
+        transport::board(&mut w, p, plane);
+        air::make_airborne(&mut w, plane, None);
+        let tick = w.tick;
+        let o = w.obj_mut(plane).unwrap();
+        assert_eq!(o.combat.ammo, i32::MIN);
+        o.target = Some(Target::Cell(cell));
+        o.dest = o.target;
+        o.air.as_mut().unwrap().passes = i32::MIN;
+        // Face north at the west edge. An odd count drops into the west cell.
+        o.body.set(0, tick, false);
+        o.pos.x -= 128;
+        paradrop::approach(&mut w, plane);
+        let passes = if capped { i32::MIN } else { i32::MAX };
+        assert_eq!(w.obj(plane).unwrap().air.as_ref().unwrap().passes, passes);
+
+        let west = fixture::at(-1, 0);
+        let blocker = testkit::spawn(&mut w, Kind::Building, "TOWER", 0, west, 0);
+        let rng = w.rng.clone();
+        assert!(!paradrop::attempt(&mut w, plane));
+        assert_eq!(w.rng, rng, "entry refusal skips the standing-position draw");
+        assert_eq!(transport::passengers(&w, plane), vec![p]);
+        assert_eq!(w.obj(plane).unwrap().combat.ammo, i32::MIN);
+
+        objects::remove(&mut w, blocker);
+        assert!(paradrop::attempt(&mut w, plane));
+        assert!(transport::passengers(&w, plane).is_empty());
+        assert_eq!(w.obj(p).unwrap().pos.cell(), west);
+        assert!(w.obj(p).unwrap().fall.falling);
+        let o = w.obj(plane).unwrap();
+        assert_eq!(o.combat.ammo, if capped { i32::MIN } else { i32::MAX });
+        assert_eq!(o.air.as_ref().unwrap().passes, paradrop::PASSES);
+    }
+}
+
+#[test]
+fn r21_trigger_weapon_destroys_walls_with_extreme_damage_levels_without_a_draw() {
+    let mut r = testkit::combat_ruleset();
+    r.sim
+        .warheads
+        .get_mut("SA")
+        .unwrap()
+        .wall_absolute_destroyer = Some(true);
+    r.registries
+        .entry("overlays".into())
+        .or_default()
+        .push("WALL".into());
+    let program = compile_v2(
+        "game.trigger_weapon('Rifle', 20, 20)",
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    for levels in [i32::MIN, i32::MAX] {
+        r.sim.overlays.insert(
+            "WALL".into(),
+            OverlayType {
+                wall: Some(true),
+                damage_levels: Some(levels),
+                strength: Some(100),
+                ..Default::default()
+            },
+        );
+        let mut w = testkit::game_with(&r, 20, 404);
+        let wall = w.rules().overlays.iter().position(|o| o.wall).unwrap();
+        let c = testkit::mid(20, 0, 0);
+        w.cells.grid.get_mut(c).unwrap().overlay = wall as u8;
+        let rng = w.rng.clone();
+        let mut scripts = Scripts::new(std::slice::from_ref(&program)).unwrap();
+        scripts.before_tick(&mut w, 404);
+        assert_eq!(scripts.faults().next(), None);
+        assert_eq!(w.cells.cell(c).unwrap().overlay, glasnost_map::NO_OVERLAY);
+        assert_eq!(w.rng, rng);
+    }
+}
+
+#[cfg(test)]
+fn r21_delayed_tower(capped: bool, prism: bool) -> (World, ObjectId) {
+    let mut r = testkit::combat_ruleset();
+    let tower = r.sim.buildings.get_mut("TOWER").unwrap();
+    tower.turret = Some(false);
+    tower.primary = Some("Rifle".into());
+    tower.is_anim_delayed_fire = Some(!prism);
+    tower.delayed_fire_delay = Some(i32::MIN);
+    if prism {
+        tower.secondary = Some("Rifle".into());
+        r.sim.general.prism_type = Some("TOWER".into());
+        r.sim.general.prism_support_max = Some(1);
+    }
+    let mut w = testkit::game_with(&r, 20, 405);
+    if capped {
+        w.activate_object_cap();
+    }
+    let cell = testkit::mid(20, 0, 0);
+    let tower = testkit::spawn(&mut w, Kind::Building, "TOWER", 0, cell, 0);
+    (w, tower)
+}
+
+#[test]
+fn r21_minimum_delay_for_ordinary_buildings_and_prism_masters() {
+    use glasnost_sim::{combat::behave, linked, rules::Behaviour, world::Target};
+
+    for capped in [false, true] {
+        for prism in [false, true] {
+            let (mut w, tower) = r21_delayed_tower(capped, prism);
+            let victim =
+                testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 1, testkit::mid(20, 2, 0), 0);
+            assert_eq!(linked::master_path(&w, tower), prism);
+            let tick = w.tick;
+            let stale = w.rules().quirks.stale_suspended_revert;
+            let o = w.obj_mut(tower).unwrap();
+            o.beh.force(Behaviour::Attack, tick, stale);
+            o.target = Some(Target::Object(victim));
+            let rng = w.rng.clone();
+            behave::building_process(&mut w, tower);
+            let due = if capped { tick } else { i32::MAX };
+            assert_eq!(w.obj(tower).unwrap().combat.delayed_shot, Some(due));
+            assert_eq!(w.rng, rng);
+            behave::delayed_shot_turn(&mut w, tower);
+            let o = w.obj(tower).unwrap();
+            assert_eq!(o.last_fired == tick, capped);
+            assert_eq!(o.combat.delayed_shot, (!capped).then_some(due));
+        }
+    }
+}
+
+#[test]
+fn r21_minimum_prism_beam_delay_preserves_supporter_turn_order() {
+    use glasnost_sim::linked;
+
+    for capped in [false, true] {
+        for before in [false, true] {
+            let (mut w, first) = r21_delayed_tower(capped, true);
+            let cell = testkit::mid(20, 1, 0);
+            let second = testkit::spawn(&mut w, Kind::Building, "TOWER", 0, cell, 0);
+            let (master, supporter) = if before {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            let rng = w.rng.clone();
+            assert!(linked::recruit(&mut w, master));
+            assert_eq!(w.obj(master).unwrap().combat.support, 1);
+            let (due, _) = w.obj(supporter).unwrap().combat.support_beam.unwrap();
+            let wait = if capped { 0 } else { i32::MAX };
+            assert_eq!(due, wait.wrapping_add(i32::from(before)));
+            assert_eq!(w.rng, rng);
+        }
+    }
+}

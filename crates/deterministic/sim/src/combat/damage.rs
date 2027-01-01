@@ -801,10 +801,11 @@ fn readiness_loss(w: &mut World, id: ObjectId, dd: i32) {
         // spec: S-0302 Edge cases (readiness_heal_over_max off: at most the type's field)
         a2 = tc.ammo.max(a);
     }
+    let delay = crate::combat::fire::reload_delay_for(tc, a2, w.object_cap_active());
     if let Some(ob) = w.obj_mut(id) {
         ob.combat.ammo = a2;
         // spec: S-0301 claim 17 (the reload countdown restarts at once)
-        ob.combat.reload_left = Some(crate::combat::fire::reload_delay(tc, a2));
+        ob.combat.reload_left = Some(delay);
     }
 }
 

@@ -86,8 +86,12 @@ pub fn house_combat(
     }
 }
 
-/// The reload delay of S-0301 F3 for ammunition `a`.
+/// The original 32-bit reload delay of S-0301 F3 for ammunition `a`.
 pub fn reload_delay(tc: &crate::combat::data::TypeCombat, a: i32) -> i32 {
+    reload_delay_for(tc, a, false)
+}
+
+pub(super) fn reload_delay_for(tc: &crate::combat::data::TypeCombat, a: i32, capped: bool) -> i32 {
     // spec: S-0301 F3 (E when a = 0 and E ≠ −1)
     if a == 0 && tc.empty_reload != -1 {
         return tc.empty_reload;
@@ -98,8 +102,31 @@ pub fn reload_delay(tc: &crate::combat::data::TypeCombat, a: i32) -> i32 {
     } else {
         glasnost_num::int::div(a, tc.pip_wrap)
     };
-    tc.reload
-        .wrapping_add(tc.reload_increment.wrapping_mul(q.wrapping_mul(q)))
+    if capped {
+        // The increment times the squared quotient can exceed even i64.
+        // Clamp once, after adding the base delay, so opposite signs cancel.
+        let q = i128::from(q);
+        let delay = i128::from(tc.reload) + i128::from(tc.reload_increment) * q * q;
+        delay.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
+    } else {
+        tc.reload
+            .wrapping_add(tc.reload_increment.wrapping_mul(q.wrapping_mul(q)))
+    }
+}
+
+/// In capped worlds an expired countdown stays expired, even after a load.
+fn countdown_step(left: i32, capped: bool) -> i32 {
+    if capped {
+        left.saturating_sub(1)
+    } else {
+        left.wrapping_sub(1)
+    }
+}
+
+/// S-0301 claim 14 and S-0518 claims 6 and 7 count the current tick first.
+pub(crate) fn delayed_fire_due(w: &World, delay: i32) -> i32 {
+    let wait = countdown_step(delay, w.object_cap_active()).max(0);
+    w.tick.wrapping_add(wait)
 }
 
 /// Makes a shot with the weapon in `slot` at `target` (S-0301 claims 1 to
@@ -333,6 +360,7 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
         _ => None,
     };
     let flyer = crate::air::is_aircraft(w, firer);
+    let capped = w.object_cap_active();
     let Some(ob) = w.obj_mut(firer) else {
         return false;
     };
@@ -357,7 +385,7 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
         && !tc.manual_reload
         && ob.combat.ammo < tc.ammo
     {
-        ob.combat.reload_left = Some(reload_delay(tc, ob.combat.ammo));
+        ob.combat.reload_left = Some(reload_delay_for(tc, ob.combat.ammo, capped));
     }
     if let Some(frame) = firing_frame {
         ob.combat.firing_frame = Some(frame);
@@ -560,18 +588,19 @@ pub fn reload_turn(w: &mut World, id: ObjectId) {
         return;
     }
     let moving = crate::occupancy::in_progress(w, id);
+    let capped = w.object_cap_active();
     let Some(ob) = w.obj_mut(id) else { return };
     // spec: S-0301 claim 11 (while a vehicle without the mobile-fire flag is moved, its reload countdown does not advance)
     if let Some(left) = ob.combat.reload_left.as_mut()
         && (tc.mobile_fire || !moving)
     {
-        *left -= 1;
+        *left = countdown_step(*left, capped);
     }
     let over = ob.combat.reload_left.is_none_or(|l| l <= 0);
     // spec: S-0301 claim 11 (countdown over and a < A: a grows by 1 and the countdown restarts; one round per turn at most)
     if over && ob.combat.ammo < tc.ammo {
         ob.combat.ammo += 1;
-        ob.combat.reload_left = Some(reload_delay(tc, ob.combat.ammo));
+        ob.combat.reload_left = Some(reload_delay_for(tc, ob.combat.ammo, capped));
     }
 }
 
@@ -607,13 +636,14 @@ pub fn building_refill(w: &mut World, id: ObjectId) {
 /// advances one, nothing is granted and nothing is restarted. Not the
 /// moving-vehicle freeze.
 pub fn reload_elapsed(w: &mut World, id: ObjectId) {
+    let capped = w.object_cap_active();
     let Some(ob) = w.obj_mut(id) else { return };
     if ob.kind != Kind::Vehicle {
         return;
     }
     // spec: S-0301 claim 11 (warp exclusion: elapsed time on an existing countdown still passes; a never-started countdown stays unstarted)
     if let Some(left) = ob.combat.reload_left.as_mut() {
-        *left -= 1;
+        *left = countdown_step(*left, capped);
     }
 }
 
