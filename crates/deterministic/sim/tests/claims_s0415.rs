@@ -559,6 +559,79 @@ fn yard_move_click_refuses_a_wall_and_falls_back_when_the_search_fails() {
     );
 }
 
+fn pack_up_spawner(slaves: i32) -> (World, ObjectId) {
+    let mut r = rules();
+    r.registries.insert("aircraft".into(), vec!["WING".into()]);
+    r.sim.aircraft.insert(
+        "WING".into(),
+        UnitType {
+            strength: Some(50),
+            ..Default::default()
+        },
+    );
+    let kit = r.sim.vehicles.get_mut("KIT").unwrap();
+    kit.econ.enslaves = Some("WALKER".into());
+    kit.econ.slaves_number = Some(slaves);
+    let walker = r.sim.infantry.get_mut("WALKER").unwrap();
+    for unit in [kit, walker] {
+        unit.combat.spawns = Some("WING".into());
+        unit.combat.spawns_number = Some(1);
+    }
+    let mut w = game(&r);
+    w.activate_object_cap();
+    let id = testkit::spawn(&mut w, Kind::Building, "SHOP", 0, c(0, 0), 0);
+    (w, id)
+}
+
+// spec: S-0415 claims 10–11 and S-0402 claim 19a (only the initial slave group is created on conversion)
+#[test]
+fn pack_up_spawner_at_live_cap_skips_root_aircraft() {
+    let (mut w, id) = pack_up_spawner(0);
+    assert!(w.rules().quirks.failed_packup_keeps_vehicle);
+    let cap = glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+    while w.objects.len() < cap {
+        glasnost_sim::objects::create(&mut w, Kind::Vehicle, 0, Some(A));
+    }
+    let vid = ObjectId(w.next_id);
+    deploy::pack_up(&mut w, id);
+    assert!(w.obj(id).is_none());
+    let v = w.obj(vid).unwrap();
+    assert!(
+        w.rules()
+            .missiles
+            .spawners
+            .contains_key(&(v.kind, v.type_index))
+    );
+    assert!(v.on_map && v.spawn.is_none());
+    assert_eq!(w.next_id, vid.0 + 1);
+    assert_eq!(w.objects.len(), cap);
+    assert_eq!(w.scripted_creations, 1);
+}
+
+// spec: S-0402 claim 19a and S-0611 claim 14 (the temporary slaves and their own aircraft consume creation numbers)
+#[test]
+fn pack_up_spawner_counts_nested_sets_at_id_and_step_limits() {
+    let (mut w, id) = pack_up_spawner(2);
+    // One return vehicle and two workers with one aircraft each.
+    let limit = u32::MAX - 1;
+    w.next_id = limit - 4;
+    let draws = w.rng.taken();
+    deploy::pack_up(&mut w, id);
+    assert_eq!(w.next_id, limit - 4);
+    assert_eq!(w.scripted_creations, 0);
+    w.next_id = limit - 5;
+    w.scripted_creations = 4_096 - 4;
+    deploy::pack_up(&mut w, id);
+    assert!(w.obj(id).is_some());
+    assert_eq!(w.next_id, limit - 5);
+    assert_eq!(w.rng.taken(), draws);
+    w.scripted_creations = 4_096 - 5;
+    deploy::pack_up(&mut w, id);
+    assert!(w.obj(id).is_none());
+    assert_eq!(w.next_id, limit);
+    assert_eq!(w.scripted_creations, 4_096);
+}
+
 // spec: S-0415 claims 9 and 10 (a yard with a guard spot packs up: deploy sound, build-down, the vehicle at the return cell facing D × 256, health max(1, trunc(r × S)), the guard spot as destination with move queued in the conversion tick, no refund)
 // spec: S-0408 claim 6 and S-0415 claim 9 (no sell sound for a packing building)
 #[test]

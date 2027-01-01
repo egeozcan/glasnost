@@ -90,6 +90,11 @@ impl Chain {
     }
 }
 
+enum RootFill {
+    Full,
+    SlavesOnly,
+}
+
 /// Iterative, work-bounded creation-set size computation, capped at `limit`.
 /// Because every productive step adds at least 1 to `total`, the loop executes
 /// at most `limit` productive steps without call-stack recursion while
@@ -100,6 +105,7 @@ fn creation_set_size_bounded(
     kind: Kind,
     type_index: u32,
     limit: usize,
+    root_fill: RootFill,
 ) -> usize {
     type Ty = (Kind, u32);
     enum Step {
@@ -136,7 +142,9 @@ fn creation_set_size_bounded(
                         ));
                     }
                 }
-                if let Some(s) = missiles.spawners.get(&t) {
+                if (path.len() > 1 || matches!(root_fill, RootFill::Full))
+                    && let Some(s) = missiles.spawners.get(&t)
+                {
                     let c = cap(s.count);
                     if c > 0 {
                         stack.push(Step::Enter(
@@ -161,6 +169,22 @@ pub(crate) fn creation_set_size(w: &World, kind: Kind, type_index: u32) -> usize
         kind,
         type_index,
         MAX_CREATION_SET,
+        RootFill::Full,
+    )
+}
+
+/// A converted vehicle fills only its slave group. Each worker still
+/// creates its complete set, including any aircraft it carries.
+pub(crate) fn pack_up_creation_size(w: &World, vehicle: u32) -> usize {
+    // spec: S-0415 claims 10–11, S-0402 claim 19a and S-0611 claim 14 (temporary slave sets)
+    let r = w.rules();
+    creation_set_size_bounded(
+        &r.missiles,
+        &r.econ.harvest,
+        Kind::Vehicle,
+        vehicle,
+        MAX_CREATION_SET,
+        RootFill::SlavesOnly,
     )
 }
 
@@ -434,7 +458,9 @@ pub(crate) fn creation_set_limits(
     roots.dedup();
     let mut warnings = Vec::new();
     for (kind, i) in roots {
-        if creation_set_size_bounded(missiles, harvest, kind, i, over) > MAX_CREATION_SET {
+        if creation_set_size_bounded(missiles, harvest, kind, i, over, RootFill::Full)
+            > MAX_CREATION_SET
+        {
             warnings.push(format!(
                 "the {kind:?} type at index {i} has a creation set of more than {MAX_CREATION_SET} objects; our engine creates at most {MAX_CREATION_SET} (#344)"
             ));

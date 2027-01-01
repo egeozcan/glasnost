@@ -429,6 +429,7 @@ fn complete(w: &mut World, id: ObjectId, b: u32, at: CellXY) -> Option<ObjectId>
     if !crate::econ::placement::foundation_allocation_safe(w, b, at)
         || !crate::econ::placement::cell_test(w, b, at, &test)
         || !w.has_id_headroom(1, 0)
+        || (w.object_cap_active() && !w.reserve_scripted_creation(1))
     {
         return None;
     }
@@ -524,12 +525,13 @@ pub fn pack_up(w: &mut World, id: ObjectId) {
     let Some(v) = undeploys_into(w, o.type_index) else {
         return;
     };
-    let pack_cost = crate::objects::creation_set_size(w, Kind::Vehicle, v);
+    let pack_cost = crate::objects::pack_up_creation_size(w, v);
     if !w.has_id_headroom(pack_cost, 0)
         || (w.object_cap_active()
             && w.rules().quirks.failed_packup_keeps_vehicle
             && w.objects.len().saturating_sub(1).saturating_add(pack_cost)
                 > crate::gameplay::MAX_WORLD_OBJECTS)
+        || (w.object_cap_active() && !w.reserve_scripted_creation(pack_cost))
     {
         return;
     }
