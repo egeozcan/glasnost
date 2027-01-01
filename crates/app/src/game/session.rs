@@ -626,7 +626,10 @@ impl NameCache {
                 // spec: S-0004 claim 17 (a type that never had a label has an empty display name)
                 None => (None, false, false, false, false),
             };
-        let display_u16 = strings::resolve(strings, ui_label, &raw);
+        let display_u16 = match strings.and_then(|t| t.find_unit(kind, &raw)) {
+            Some(text) => text.to_vec(),
+            None => strings::resolve(strings, ui_label, &raw),
+        };
         let display_utf8 = String::from_utf16_lossy(&display_u16);
         CachedType {
             raw,
@@ -746,6 +749,7 @@ struct HudCacheKey {
     tick: i32,
     world_rev: u64,
     art_rev: u64,
+    strings_rev: u64,
     local: Option<HouseId>,
     tab: usize,
     scroll: usize,
@@ -3026,12 +3030,19 @@ impl Session {
         drop(slot);
 
         let colours = &self.house_colours;
-        let (houses, units) = watch::roster(
+        let (mut houses, units) = watch::roster(
             w,
             key.house,
             |h| colours.get(usize::from(h.0)).copied().unwrap_or([255; 3]),
             |h| self.observer.activity.current(h).map(|c| c.label),
         );
+        if let Some(strings) = self.strings.as_ref() {
+            for row in &mut houses {
+                if let Some(display) = strings.find_country(&row.country) {
+                    row.country = display.to_owned();
+                }
+            }
+        }
         let model = watch::WatchModel {
             zoom,
             // spec: S-0201 F1 (900 ticks per game minute, at any speed)
@@ -5617,12 +5628,16 @@ impl Session {
     /// (S-0411 Import mapping): its text, the placeholder when it is
     /// missing, our `stand_in` without a table.
     fn entry(&self, label: &str, stand_in: &str) -> Looked {
-        match self.strings.as_ref().map(|t| t.find(label.as_bytes())) {
-            Some(strings::Found::Text(t)) => Looked::Text(t),
-            // spec: S-0411 Import mapping (a missing money-format or power entry shows S-0004 claim 17's placeholder alone)
-            Some(strings::Found::Missing) => {
-                Looked::Missing(strings::placeholder(label.as_bytes()))
-            }
+        match self.strings.as_ref() {
+            Some(t) => match t.find(label.as_bytes()) {
+                strings::Found::Text(text) => Looked::Text(text),
+                // spec: S-0411 Import mapping (a missing money-format or power entry shows S-0004 claim 17's placeholder alone)
+                strings::Found::Missing if t.has_base() => {
+                    Looked::Missing(strings::placeholder(label.as_bytes()))
+                }
+                // design: S-0015 claim 1 (without a base table, show our stand-in even when mod overrides exist)
+                strings::Found::Missing => Looked::Text(stand_in.encode_utf16().collect()),
+            },
             // design: S-0015 claim 1 (only a game built without an install has no table: our stand-in)
             None => Looked::Text(stand_in.encode_utf16().collect()),
         }
@@ -5831,11 +5846,12 @@ impl Session {
         })
     }
 
-    fn hud_cache_key(&self) -> HudCacheKey {
+    fn hud_cache_key(&self, strings_rev: u64) -> HudCacheKey {
         HudCacheKey {
             tick: self.play.world().tick,
             world_rev: self.play.game.revision(),
             art_rev: self.art_rev,
+            strings_rev,
             local: self.play.local,
             tab: self.play.tab,
             scroll: self.play.scroll,
@@ -6323,7 +6339,8 @@ impl Session {
             self.watch_scroll_metrics = glasnost_ui::widget::ScrollMetrics::default();
             let (populated_groups, active_group) = self.play.quick_groups();
             let commands = self.command_bar();
-            let hud_key = self.hud_cache_key();
+            let strings_rev = *ensured_names.get_or_insert_with(|| self.ensure_name_cache());
+            let hud_key = self.hud_cache_key(strings_rev);
             let buttons = self.buttons;
             let scroll_pressed = self.scroll_pressed();
             let view_box = self.radar_view_box();
@@ -6341,12 +6358,18 @@ impl Session {
             let mut slot = self.hud_cache.borrow_mut();
             let need_rebuild = slot.as_ref().is_none_or(|c| c.key != hud_key);
             if need_rebuild {
-                ensured_names.get_or_insert_with(|| self.ensure_name_cache());
                 let cache = self.name_cache.borrow();
+                let display_or_raw = |e: &CachedType| {
+                    if e.display_utf8.is_empty() {
+                        e.raw.clone()
+                    } else {
+                        e.display_utf8.clone()
+                    }
+                };
                 let name = |t: TypeRef| {
                     cache
                         .sim_entry(t.kind, t.index)
-                        .map(|e| e.raw.clone())
+                        .map(display_or_raw)
                         .unwrap_or_default()
                 };
                 let ids = &self.icon_ids;
@@ -6364,7 +6387,14 @@ impl Session {
                     let &(id, w, h) = ids.get(&t)?;
                     Some((id, 0, w, h))
                 };
-                let model = self.play.hud_model(&name, &art);
+                let mut model = self.play.hud_model(&name, &art);
+                for c in &mut model.cameos {
+                    if let hud::Entry::Superweapon(k) = c.entry
+                        && let Some(e) = cache.superweapons.get(k as usize)
+                    {
+                        c.name = display_or_raw(e);
+                    }
+                }
                 *slot = Some(HudModelCache {
                     key: hud_key,
                     model,
@@ -7531,7 +7561,7 @@ mod aim_tests {
 
         // Warm the actual session's HUD cache and leave its inputs alone.
         black_box(s.draw(DrawList::new()));
-        let hud_key = s.hud_cache_key();
+        let hud_key = s.hud_cache_key(s.ensure_name_cache());
         let t0 = Instant::now();
         for _ in 0..n {
             black_box(s.draw(DrawList::new()));
@@ -7971,6 +8001,199 @@ pub(super) mod cache_and_deadline_tests {
             s.name_tip_text(at, Some(enemy)),
             "Updated".encode_utf16().collect::<Vec<u16>>()
         );
+    }
+
+    #[test]
+    fn mod_string_overrides_apply_to_units_superweapons_and_labels() {
+        let mut rs = fixture::ruleset();
+        for t in rs.sim.superweapons.values_mut() {
+            t.show_timer = Some(true);
+        }
+        let rules = Arc::new(SimRules::new(&rs, "synthetic-mod-strings"));
+        let mut s = bare_session(rules, false);
+        let me = s.play.me();
+        let at = fixture::at(0, 0);
+        glasnost_sim::econ::shroud::area_reveal(
+            &mut s.play.game.world,
+            me,
+            glasnost_sim::world::Pos::centre(at, 0),
+            6,
+        );
+        // Empty import simulates a newly added JSONC type (import_idx == None).
+        let unit = testkit::spawn(&mut s.play.game.world, SKind::Vehicle, "GUNNER", 1, at, 0);
+        glasnost_sim::superweapons::charge::permanent_grant(&mut s.play.game.world, me, 0);
+
+        let base = strings::StringTable::new(vec![(
+            b"TXT_SHADOW".to_vec(),
+            "Shroud".encode_utf16().collect(),
+        )]);
+        let ov = strings::ModStrings::parse(
+            serde_json::json!({
+                "schema": 1,
+                "labels": {"TXT_SHADOW": "Uncharted"},
+                "units": {
+                    "vehicle:GUNNER": "Relay Rover",
+                    "building:GUNNER": "Relay Depot",
+                    "superweapon:MEGATON": "Orbital Pulse"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        s.set_strings(Some(base.with_overrides(&ov)));
+        assert_eq!(
+            s.name_tip_text(at, Some(unit)),
+            "Relay Rover".encode_utf16().collect::<Vec<u16>>()
+        );
+        assert_eq!(s.countdown_rows()[0].name, "Orbital Pulse");
+        assert_eq!(
+            s.strings.as_ref().unwrap().find(b"TXT_SHADOW"),
+            strings::Found::Text("Uncharted".encode_utf16().collect())
+        );
+
+        // Removing overrides (turning mods off) restores the untouched base table.
+        s.set_strings(Some(base));
+        assert_eq!(s.countdown_rows()[0].name, "");
+        assert_eq!(
+            s.strings.as_ref().unwrap().find(b"TXT_SHADOW"),
+            strings::Found::Text("Shroud".encode_utf16().collect())
+        );
+
+        // Override-only table (no base .csf) falls back to stand_in in Session::entry.
+        s.set_strings(Some(strings::StringTable::from_overrides(&ov)));
+        assert_eq!(
+            s.entry("TXT_SHADOW", "StandIn"),
+            Looked::Text("Uncharted".encode_utf16().collect())
+        );
+        assert_eq!(
+            s.entry("UNMAPPED_ENTRY", "StandIn"),
+            Looked::Text("StandIn".encode_utf16().collect())
+        );
+    }
+
+    #[test]
+    fn watch_model_uses_mod_country_display_names() {
+        let mut s = bare_session(fixture::rules(), true);
+        let raw_country = s.play.game.world.rules().country_names
+            [s.play.game.world.houses[0].country as usize]
+            .clone();
+        let ov = strings::ModStrings::parse(
+            serde_json::json!({
+                "schema": 1,
+                "countries": {
+                    raw_country.clone(): "Display Realm"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        s.set_strings(Some(strings::StringTable::from_overrides(&ov)));
+        assert_eq!(s.watch_model().houses[0].country, "Display Realm");
+
+        s.set_strings(None);
+        assert_eq!(s.watch_model().houses[0].country, raw_country);
+    }
+
+    #[test]
+    fn cameo_names_use_mod_strings_and_track_strings_rev() {
+        let rs = fixture::ruleset();
+        let sw_name = rs.sim.superweapons.keys().next().unwrap().clone();
+        let rules = Arc::new(SimRules::new(&rs, "synthetic-cameo-strings"));
+        let mut s = bare_session(rules, false);
+        let me = s.play.me();
+        let gunner = TypeRef {
+            kind: SKind::Vehicle,
+            index: s
+                .play
+                .game
+                .world
+                .rules()
+                .index_of(SKind::Vehicle, "GUNNER")
+                .unwrap(),
+        };
+        let icons = &mut s.play.game.world.houses[usize::from(me.0)].econ.tech.icons[0];
+        icons.clear();
+        icons.push(Icon {
+            t: gunner,
+            cost: 700,
+        });
+        glasnost_sim::superweapons::charge::permanent_grant(&mut s.play.game.world, me, 0);
+
+        let ov = strings::ModStrings::parse(
+            serde_json::json!({
+                "schema": 1,
+                "units": {
+                    "vehicle:GUNNER": "Mod Rover",
+                    format!("superweapon:{sw_name}"): "Mod Strike"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        s.set_strings(Some(strings::StringTable::from_overrides(&ov)));
+
+        // Vehicle cameo on tab 0.
+        s.play.tab = 0;
+        let _ = s.draw(DrawList::new());
+        let unit_cameo_mod = s
+            .hud_cache
+            .borrow()
+            .as_ref()
+            .expect("hud cache")
+            .model
+            .cameos
+            .iter()
+            .find(|c| matches!(c.entry, hud::Entry::Type(t) if t == gunner))
+            .map(|c| c.name.clone());
+        assert_eq!(unit_cameo_mod.as_deref(), Some("Mod Rover"));
+
+        // Superweapon cameo on tab 1.
+        s.play.tab = 1;
+        let _ = s.draw(DrawList::new());
+        let sw_cameo_mod = s
+            .hud_cache
+            .borrow()
+            .as_ref()
+            .expect("hud cache")
+            .model
+            .cameos
+            .iter()
+            .find(|c| matches!(c.entry, hud::Entry::Superweapon(0)))
+            .map(|c| c.name.clone());
+        assert_eq!(sw_cameo_mod.as_deref(), Some("Mod Strike"));
+
+        // Clearing overrides on the same tick invalidates HudCacheKey via strings_rev.
+        s.set_strings(None);
+        let _ = s.draw(DrawList::new());
+        let sw_cameo_raw = s
+            .hud_cache
+            .borrow()
+            .as_ref()
+            .expect("hud cache")
+            .model
+            .cameos
+            .iter()
+            .find(|c| matches!(c.entry, hud::Entry::Superweapon(0)))
+            .map(|c| c.name.clone());
+        assert_eq!(sw_cameo_raw.as_deref(), Some(sw_name.as_str()));
+
+        s.play.tab = 0;
+        let _ = s.draw(DrawList::new());
+        let unit_cameo_raw = s
+            .hud_cache
+            .borrow()
+            .as_ref()
+            .expect("hud cache")
+            .model
+            .cameos
+            .iter()
+            .find(|c| matches!(c.entry, hud::Entry::Type(t) if t == gunner))
+            .map(|c| c.name.clone());
+        assert_eq!(unit_cameo_raw.as_deref(), Some("GUNNER"));
     }
 
     // spec: S-0512 claim 18. Shared with the client's snapshot tests.

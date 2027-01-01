@@ -173,6 +173,7 @@ pub fn setup_rules(r: &Ruleset, sim: &SimRules) -> SetupRules {
         // spec: S-0201 claim 7 (the lobby's game-speed index from the rules)
         game_speed: sim.general.lobby_game_speed,
         countries: offered_countries(r, sim),
+        country_names: Vec::new(),
         colours: slot_swatches(),
     }
 }

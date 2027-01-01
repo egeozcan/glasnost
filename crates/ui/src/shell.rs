@@ -285,6 +285,7 @@ mod tests {
             flags: [false; 5],
             game_speed: 6,
             countries: vec!["Alphaland".into()],
+            country_names: Vec::new(),
             colours: vec![[1, 2, 3, 255]; 8],
         }
     }

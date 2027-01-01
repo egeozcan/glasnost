@@ -43,6 +43,7 @@ pub fn setup_rules() -> SetupRules {
         flags: [false, true, true, true, true],
         game_speed: 4,
         countries: vec!["Alphaland".into(), "Betaland".into()],
+        country_names: Vec::new(),
         colours: vec![[200, 0, 0, 255]; 8],
     }
 }

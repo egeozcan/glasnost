@@ -165,7 +165,12 @@ impl Open {
         };
         let mut room = None;
         let host_rules = if self.opening == OpenAs::Host {
-            let menu = Box::pin(crate::game::install::prepare_with_rules(&mut vfs, rules)).await?;
+            let mut menu =
+                Box::pin(crate::game::install::prepare_with_rules(&mut vfs, rules)).await?;
+            crate::game::strings::apply_country_names(
+                &mut menu.setup,
+                package.and_then(|p| p.strings.as_ref()),
+            );
             work.pause().await?;
             let roster = core.roster.as_ref().ok_or("Missing saved players.")?;
             let lobby =

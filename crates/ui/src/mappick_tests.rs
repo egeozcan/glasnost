@@ -162,6 +162,7 @@ fn rules() -> SetupRules {
         flags: [false; 5],
         game_speed: 3,
         countries: vec!["Alphaland".into(), "Betaland".into()],
+        country_names: Vec::new(),
         colours: vec![[1, 2, 3, 255]; 8],
     }
 }

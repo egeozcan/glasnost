@@ -22,7 +22,7 @@ use glasnost_mapgen::Pack;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
-use super::{RuleFiles, install::LocalMap};
+use super::{RuleFiles, install::LocalMap, strings};
 use crate::art;
 pub use crate::art::{ArtLayers, Bundle as PackageArt};
 use archive::Files;
@@ -204,6 +204,8 @@ struct Manifest {
     #[serde(default, deserialize_with = "present")]
     art: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    strings: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     vehicle_destroyed: Option<Box<RawValue>>,
     #[serde(default)]
     effects: Vec<Box<RawValue>>,
@@ -290,11 +292,12 @@ impl Manifest {
             && m.generators.is_empty()
             && m.maps.is_empty()
             && m.art.is_none()
+            && m.strings.is_none()
             && m.vehicle_destroyed.is_none()
             && m.effects.is_empty()
         {
             return Err(
-                "mod.json: declare rules, ai, scripts, generators, maps, art, vehicle_destroyed or effects"
+                "mod.json: declare rules, ai, scripts, generators, maps, art, strings, vehicle_destroyed or effects"
                     .into(),
             );
         }
@@ -439,6 +442,7 @@ pub struct ModPackage {
     pub(super) generators: Vec<Arc<Design>>,
     pub(super) maps: Vec<Arc<LocalMap>>,
     pub(super) art: Option<Arc<art::Bundle>>,
+    pub(super) strings: Option<strings::ModStrings>,
     pub(super) vehicle_destroyed: Option<art::Sheet>,
     pub(super) effects: Vec<(EffectTrigger, art::Sheet)>,
 }
@@ -793,6 +797,7 @@ impl ModPackage {
             maps: !self.maps.is_empty(),
             generators: !self.generators.is_empty(),
             art: self.art.is_some() || self.vehicle_destroyed.is_some() || !self.effects.is_empty(),
+            strings: self.strings.is_some(),
         }
     }
 
@@ -989,6 +994,15 @@ impl ModPackage {
             };
             effects.push((trigger, sheet));
         }
+        let mod_strings = if let Some(path) = m.strings {
+            let data = files
+                .take(&path, ".json")
+                .map_err(|why| format!("Strings: {why}"))?;
+            work.checkpoint(data.len()).await?;
+            Some(strings::ModStrings::parse(&data).map_err(|why| format!("Strings: {why}"))?)
+        } else {
+            None
+        };
         let art = if let Some(path) = m.art {
             if !path.eq_ignore_ascii_case("glasnost-art/pack.json") {
                 return Err("Set art to glasnost-art/pack.json".into());
@@ -1022,6 +1036,7 @@ impl ModPackage {
             generators,
             maps,
             art,
+            strings: mod_strings,
             vehicle_destroyed,
             effects,
         })

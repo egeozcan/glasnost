@@ -1442,8 +1442,16 @@ impl Client {
                 .collect();
         }
         // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)
-        if s.strings.is_none() {
-            s.set_strings(self.install.as_ref().and_then(|i| i.strings.clone()));
+        let base_strings = self.install.as_ref().and_then(|i| i.strings.as_ref());
+        let mod_strings = self.match_package().and_then(|m| m.strings.as_ref());
+        let resolved_strings = match (base_strings, mod_strings) {
+            (Some(base), Some(ov)) => Some(base.with_overrides(ov)),
+            (None, Some(ov)) => Some(super::strings::StringTable::from_overrides(ov)),
+            (Some(base), None) if s.strings.is_none() => Some(base.clone()),
+            _ => None,
+        };
+        if let Some(table) = resolved_strings {
+            s.set_strings(Some(table));
         }
         if !private && self.rule_files.is_empty() && self.active_mod().is_none() {
             for p in &s.problems {
@@ -4599,6 +4607,7 @@ pub(super) mod idle_loop_tests {
                 flags: [false, true, true, true, true],
                 game_speed: 3,
                 countries: vec!["Alphaland".into(), "Betaland".into()],
+                country_names: Vec::new(),
                 colours: vec![[200, 0, 0, 255]; 8],
             },
             maps: vec![(

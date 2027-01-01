@@ -77,8 +77,22 @@ pub struct SetupRules {
     pub game_speed: u8,
     /// The countries offered (S-0412 claim 15), in registration order.
     pub countries: Vec<String>,
+    /// Optional display names parallel to [`Self::countries`]; falls back to the
+    /// raw rule ID when empty or unmapped.
+    pub country_names: Vec<String>,
     /// The swatch of each colour slot 0 … 7 (S-0103 claim 10).
     pub colours: Vec<Rgba>,
+}
+
+impl SetupRules {
+    /// Display label for country index `idx`, falling back to the raw rule ID.
+    pub fn country_label(&self, idx: usize) -> Option<&str> {
+        self.country_names
+            .get(idx)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.countries.get(idx))
+            .map(String::as_str)
+    }
 }
 
 /// A map the screen offers.
@@ -958,8 +972,8 @@ impl Setup {
             if s.kind != SlotKind::Closed {
                 let country = s
                     .country
-                    .and_then(|c| rules.countries.get(c))
-                    .map_or("Random", String::as_str);
+                    .and_then(|c| rules.country_label(c))
+                    .unwrap_or("Random");
                 let colour_name = s
                     .colour
                     .map_or("Random".to_owned(), |c| format!("Slot {}", c + 1));
@@ -1455,8 +1469,8 @@ impl Setup {
 
             let country = s
                 .country
-                .and_then(|c| rules.countries.get(c))
-                .map_or("Random", String::as_str);
+                .and_then(|c| rules.country_label(c))
+                .unwrap_or("Random");
             let colour_label = match swatch {
                 Some(rgb) => colour_name(rgb),
                 None => "Random",
@@ -2280,6 +2294,7 @@ mod tests {
             flags: [false, true, true, true, true],
             game_speed: 4,
             countries: vec!["Alphaland".into(), "Betaland".into()],
+            country_names: Vec::new(),
             colours: vec![[200, 0, 0, 255]; 8],
         }
     }
@@ -3065,5 +3080,38 @@ mod tests {
             assert!(t_end.rect_of(&SetupHit::Fixes).is_some(), "{size:?}");
             assert!(t_end.rect_of(&SetupHit::Start_).is_some(), "{size:?}");
         }
+    }
+
+    #[test]
+    fn country_names_display_without_changing_lobby_rule_ids() {
+        let mut r = rules();
+        r.country_names = vec!["Northern Alpha".into(), String::new()];
+        let m = maps();
+        let mut s = Setup::new(&r);
+        s.slots[0].country = Some(0);
+        s.slots[1].country = Some(1);
+
+        // Desktop skirmish setup renders the display name for slot 0 and raw fallback for slot 1.
+        let (desk, _) = s.view((960, 600), &r, &m, None);
+        assert!(desk.texts().contains(&"Northern Alpha"));
+        assert!(desk.texts().contains(&"Betaland"));
+        assert!(!desk.texts().contains(&"Alphaland"));
+
+        // Compact card view renders the same display name and fallback.
+        let listed = Listed {
+            any: true,
+            shown: Shown::NONE,
+            dummy: false,
+            deathmatch: false,
+        };
+        let (compact, _, _) = s.view_listed_scrolled((393, 733), &r, &m, None, &listed, 0);
+        assert!(compact.texts().contains(&"Northern Alpha"));
+        assert!(compact.texts().contains(&"Betaland"));
+        assert!(!compact.texts().contains(&"Alphaland"));
+
+        // Lobby / GameSetup still receives the authoritative raw rule IDs.
+        let lobby = s.lobby(&r, &m).unwrap();
+        assert_eq!(lobby.players[0].country, "Alphaland");
+        assert_eq!(lobby.players[1].country, "Betaland");
     }
 }

@@ -1153,6 +1153,7 @@ pub mod synthetic {
                 // Index 0: 16 ms ticks in a network game (S-0201 claim 17, F5).
                 game_speed: 0,
                 countries: vec!["Alphaland".into(), "Betaland".into()],
+                country_names: Vec::new(),
                 colours: vec![[200, 0, 0, 255]; 8],
             },
             maps: vec![(

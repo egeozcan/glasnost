@@ -65,6 +65,8 @@ pub struct Contents {
     pub generators: bool,
     /// An art pack.
     pub art: bool,
+    /// Custom strings, display names or tooltip overrides.
+    pub strings: bool,
 }
 
 impl Contents {
@@ -76,6 +78,7 @@ impl Contents {
         self.maps |= row.maps;
         self.generators |= row.generators;
         self.art |= row.art;
+        self.strings |= row.strings;
     }
 
     /// Only enabled rows get global gameplay script numbers.
@@ -93,6 +96,7 @@ impl Contents {
             ("Maps", self.maps),
             ("Generators", self.generators),
             ("Art", self.art),
+            ("Strings", self.strings),
         ]
         .into_iter()
         .filter_map(|(label, has)| has.then_some(label))
@@ -769,6 +773,7 @@ mod tests {
                         maps: true,
                         generators: true,
                         art: true,
+                        strings: true,
                     },
                     bytes: 42,
                     enabled: i % 2 == 0,

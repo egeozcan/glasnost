@@ -116,6 +116,11 @@
       "pattern": "^[gG][lL][aA][sS][nN][oO][sS][tT]-[aA][rR][tT]/[pP][aA][cC][kK]\\.[jJ][sS][oO][nN]$",
       "examples": ["glasnost-art/pack.json"]
     },
+    "strings": {
+      "description": "Optional UTF-8 JSON file with custom labels, unit display names, and country display names (max 256 KiB).",
+      "$ref": "#/$defs/path",
+      "pattern": "\\.[jJ][sS][oO][nN]$"
+    },
     "vehicle_destroyed": {
       "description": "Play this PNG grid once at each visible vehicle loss. Up to 64 frames in row-major order, 48 ms per frame.",
       "type": "object",
@@ -196,6 +201,7 @@
     { "required": ["generators"], "properties": { "generators": { "minItems": 1 } } },
     { "required": ["maps"], "properties": { "maps": { "minItems": 1 } } },
     { "required": ["art"] },
+    { "required": ["strings"] },
     { "required": ["vehicle_destroyed"] },
     { "required": ["effects"], "properties": { "effects": { "minItems": 1 } } }
   ],

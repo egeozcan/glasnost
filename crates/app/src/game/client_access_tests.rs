@@ -47,6 +47,7 @@ pub(super) fn install() -> Install {
             flags: [false, true, true, true, true],
             game_speed: 3,
             countries: vec!["Alphaland".into(), "Betaland".into()],
+            country_names: Vec::new(),
             colours: vec![[200, 0, 0, 255]; 8],
         },
         maps: vec![(

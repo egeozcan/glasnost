@@ -629,3 +629,37 @@ fn pack_surfaces_optional_manifest_metadata_when_present() {
     assert_eq!(report["conflicts"], json!(["old-ai"]));
     assert_eq!(report["load_after"], json!(["base-ai"]));
 }
+
+#[test]
+fn pack_includes_strings_json_and_rejects_invalid() {
+    let dir = Folder::new();
+    dir.put(
+        "strings.json",
+        json!({
+            "schema": 1,
+            "labels": {"NAME:E1": "Rifle Trooper"},
+            "units": {"LANTERN": "Relay Rover"},
+            "countries": {"Frost": "Northern Frost"}
+        })
+        .to_string(),
+    );
+    dir.manifest(json!({"strings": "strings.json"}));
+    assert_eq!(
+        dir.build("strings.zip"),
+        json!(["mod.json", "strings.json"])
+    );
+
+    dir.put(
+        "strings.json",
+        r#"{"schema":1,"labels":{"A":"line1\nline2"}}"#,
+    );
+    assert_eq!(
+        dir.build("multiline_label.zip"),
+        json!(["mod.json", "strings.json"])
+    );
+
+    dir.put("strings.json", r#"{"schema":1,"labels":{"A":"bad\rline"}}"#);
+    dir.rejects("control characters");
+    dir.put("strings.json", r#"{"schema":1,"units":{"A":"bad\nline"}}"#);
+    dir.rejects("control characters");
+}

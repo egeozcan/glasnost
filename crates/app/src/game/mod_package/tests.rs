@@ -1833,3 +1833,151 @@ fn effect_image_deduplication_mixed_scale_and_1x_aggregate_budget() {
         .contains("16M pixel budget")
     );
 }
+
+#[test]
+fn strings_manifest_and_json_validation() {
+    let valid = json!({
+        "schema": 1,
+        "labels": {"NAME:E1": "Rifle Trooper"},
+        "units": {"LANTERN": "Relay Rover", "vehicle:DUAL": "Dual Tank"},
+        "countries": {"Frost": "Northern Frost"}
+    })
+    .to_string();
+    let pkg = ModPackage::parse(&zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Labels","strings":"strings.json"}"#,
+        ),
+        ("strings.json", valid.as_bytes()),
+    ]))
+    .unwrap();
+    let contents = pkg.contents();
+    assert!(contents.strings);
+    assert_eq!(contents.summary(None), "Strings");
+    assert!(pkg.strings.is_some());
+
+    // Explicit null on strings must be rejected.
+    assert!(
+        error(&[(
+            "mod.json",
+            br#"{"schema":1,"name":"NullStrings","strings":null}"#,
+        )])
+        .contains("wrong field type")
+    );
+    // Missing declared file and non-.json extension must be rejected.
+    assert!(
+        error(&[(
+            "mod.json",
+            br#"{"schema":1,"name":"MissingStrings","strings":"strings.json"}"#,
+        )])
+        .contains("Strings")
+    );
+    assert!(
+        error(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"WrongExt","strings":"strings.txt"}"#,
+            ),
+            ("strings.txt", valid.as_bytes()),
+        ])
+        .contains(".json")
+    );
+    // Invalid strings.json content is rejected with a Strings diagnostic.
+    assert!(
+        error(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"BadStrings","strings":"strings.json"}"#,
+            ),
+            (
+                "strings.json",
+                br#"{"schema":1,"labels":{"Name:A":"1","name:a":"2"}}"#,
+            ),
+        ])
+        .contains("duplicate key")
+    );
+}
+
+#[test]
+fn strings_layer_in_load_order_and_enforce_combined_cap() {
+    let make = |name: &str, data: serde_json::Value| {
+        Arc::new(
+            ModPackage::parse(&zip(&[
+                (
+                    "mod.json",
+                    json!({"schema": 1, "name": name, "strings": "strings.json"})
+                        .to_string()
+                        .as_bytes(),
+                ),
+                ("strings.json", data.to_string().as_bytes()),
+            ]))
+            .unwrap(),
+        )
+    };
+    let a = make(
+        "First",
+        json!({
+            "schema": 1,
+            "labels": {"NAME:E1": "First Trooper", "ONLY_A": "From A"},
+            "units": {"vehicle:DUAL": "First Dual"},
+            "countries": {"Frost": "First Frost"}
+        }),
+    );
+    let b = make(
+        "Second",
+        json!({
+            "schema": 1,
+            "labels": {"NAME:E1": "Second Trooper"},
+            "units": {"VEHICLE:DUAL": "Second Dual"},
+            "countries": {"frost": "Second Frost", "Ember": "Southern Ember"}
+        }),
+    );
+    let mut lib = ModLibrary::single(a.clone());
+    lib.add(b.clone()).unwrap();
+    let set = lib.resolve().unwrap().unwrap();
+    let s = set.strings.as_ref().unwrap();
+    let u = |t: &str| t.encode_utf16().collect::<Vec<u16>>();
+    assert_eq!(s.labels.get(&b"name:e1"[..]), Some(&u("Second Trooper")));
+    assert_eq!(s.labels.get(&b"only_a"[..]), Some(&u("From A")));
+    assert_eq!(
+        s.qualified_units.get(&("vehicle", b"dual".to_vec())),
+        Some(&u("Second Dual"))
+    );
+    assert_eq!(s.find_country("Frost"), Some("Second Frost"));
+    assert_eq!(s.find_country("Ember"), Some("Southern Ember"));
+    assert!(
+        set.overrides
+            .iter()
+            .any(|msg| msg == "Second layers custom strings over earlier mods."),
+        "{:?}",
+        set.overrides
+    );
+
+    // Reordering flips the winner cleanly.
+    let mut rev = ModLibrary::single(b);
+    rev.add(a).unwrap();
+    let set_rev = rev.resolve().unwrap().unwrap();
+    let sr = set_rev.strings.as_ref().unwrap();
+    assert_eq!(sr.labels.get(&b"name:e1"[..]), Some(&u("First Trooper")));
+    assert_eq!(sr.find_country("Frost"), Some("First Frost"));
+
+    // Combined entries > MAX_COMBINED_ENTRIES (4,096) are rejected.
+    let bulk = |prefix: &str, count: usize| {
+        let mut map = serde_json::Map::new();
+        for i in 0..count {
+            map.insert(format!("{prefix}{i}"), json!("v"));
+        }
+        json!({"schema": 1, "labels": map})
+    };
+    let mut cap_lib = ModLibrary::single(make("CapA", bulk("A", 2048)));
+    cap_lib.add(make("CapB", bulk("B", 2048))).unwrap();
+    assert!(cap_lib.resolve().is_ok());
+    cap_lib.add(make("CapC", bulk("C", 1))).unwrap();
+    assert!(
+        cap_lib
+            .resolve()
+            .err()
+            .expect("should exceed combined custom string cap")
+            .contains("4096 custom strings")
+    );
+}

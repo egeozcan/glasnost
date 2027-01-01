@@ -865,7 +865,7 @@ impl Client {
                 return self.shared_files_error(why);
             }
         };
-        let i = match menu {
+        let mut i = match menu {
             Ok(i) => i,
             Err(why) if matches!(n.intent, Intent::Rejoin(_)) => {
                 // The verified patch may reference a unit missing from this
@@ -878,6 +878,10 @@ impl Client {
             }
             Err(why) => return self.shared_files_error(why),
         };
+        crate::game::strings::apply_country_names(
+            &mut i.setup,
+            shared.package.as_deref().and_then(|p| p.strings.as_ref()),
+        );
         n.sharing.rules = Some(Rules::new(*i));
         self.refresh_content(code, shared);
     }

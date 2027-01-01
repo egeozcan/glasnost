@@ -141,6 +141,9 @@ impl Builder {
         if let Some(path) = m.art {
             self.art(&path)?;
         }
+        if let Some(path) = m.strings {
+            self.input(&path, ".json", super::strings::MAX_BYTES)?;
+        }
         Ok(())
     }
 }

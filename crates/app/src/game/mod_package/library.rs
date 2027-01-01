@@ -13,7 +13,7 @@ use glasnost_net::lobby::content::{MAX_MODS, ModInfo};
 
 use super::{
     ArtLayers, Contents, Design, EffectTrigger, LocalMap, MAX_EFFECTS, ModEffects, ModPackage,
-    RuleFiles, Work, archive, layout,
+    RuleFiles, Work, archive, layout, strings,
 };
 
 /// Aggregate retained pixel cap across all mod effect sheets (1x and HD)
@@ -399,6 +399,7 @@ pub struct ModSet {
     pub(in crate::game) generators: Arc<[Arc<Design>]>,
     pub(in crate::game) maps: Arc<[Arc<LocalMap>]>,
     pub(in crate::game) art: ArtLayers,
+    pub(in crate::game) strings: Option<strings::ModStrings>,
     pub(in crate::game) effects: ModEffects,
 }
 
@@ -544,6 +545,7 @@ impl ModSet {
         let mut overrides = Vec::new();
         let mut ai = None;
         let mut art_layers = Vec::new();
+        let mut mod_strings: Option<strings::ModStrings> = None;
         let mut effects = ModEffects::default();
         let mut effect_count = 0usize;
         let mut contents = Contents::default();
@@ -589,6 +591,27 @@ impl ModSet {
                     overrides.push(format!("{} layers art over earlier mods.", package.name));
                 }
                 art_layers.push((package.name.clone(), bundle.clone()));
+            }
+            if let Some(s) = &package.strings {
+                if let Some(existing) = &mut mod_strings {
+                    overrides.push(format!(
+                        "{} layers custom strings over earlier mods.",
+                        package.name
+                    ));
+                    existing.merge_from(s);
+                } else {
+                    mod_strings = Some(s.clone());
+                }
+                if mod_strings
+                    .as_ref()
+                    .is_some_and(|m| m.len() > strings::MAX_COMBINED_ENTRIES)
+                {
+                    return Err(format!(
+                        "{} brings the total above {} custom strings. Disable a mod.",
+                        package.name,
+                        strings::MAX_COMBINED_ENTRIES
+                    ));
+                }
             }
             if let Some(sheet) = &package.vehicle_destroyed {
                 effect_count += 1;
@@ -682,6 +705,7 @@ impl ModSet {
             generators,
             maps,
             art,
+            strings: mod_strings,
             effects,
         })
     }

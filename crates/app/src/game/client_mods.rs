@@ -499,13 +499,17 @@ impl Client {
         self.captions.clear();
     }
 
-    pub(super) fn installed(&mut self, vfs: Vfs, i: Install, package: Option<Arc<ModSet>>) {
+    pub(super) fn installed(&mut self, vfs: Vfs, mut i: Install, package: Option<Arc<ModSet>>) {
         crate::status::publish_mount(Some(vfs.archives().len()));
         self.vfs = Some(vfs);
         self.rules_error = None;
         self.status = ready(&i, package.as_deref());
         self.replace_package(package);
         self.reset_generator(&i);
+        crate::game::strings::apply_country_names(
+            &mut i.setup,
+            self.package.as_deref().and_then(|p| p.strings.as_ref()),
+        );
         let mut blind = i.setup.clone();
         blind.colours = install::colour_blind_swatches();
         self.blind_rules = Some(blind);
