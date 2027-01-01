@@ -12305,9 +12305,93 @@ fn r29_deferred_makers_share_creation_allowance_across_retries_and_reload() {
     assert_eq!(save::state_hash(&w), save::state_hash(&restored));
 }
 
+fn add_planned_move(w: &mut World, actor: ObjectId, cell: CellXY) {
+    use glasnost_sim::{routes, rules::Behaviour, world::Target};
+    let dest = Some(Target::Cell(cell));
+    routes::apply_point(
+        w,
+        HouseId(0),
+        actor,
+        routes::Step {
+            point: 0,
+            behaviour: Behaviour::Move,
+            attack_move: false,
+            target: None,
+            dest,
+            committed: false,
+            since: 0,
+        },
+        dest,
+    );
+}
+
+#[test]
+fn transfer_after_route_issue_respects_pending_order_timing() {
+    use glasnost_sim::{orders, routes, rules::Behaviour, world::Target};
+
+    for network in [false, true] {
+        let mut game = skirmish_game(435);
+        let w = &mut game.world;
+        w.econ.settings.network = network;
+        while orders::blocked(w) {
+            testkit::run(w, 1);
+        }
+        let actor = testkit::spawn(w, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+        w.obj_mut(actor).unwrap().beh.current = Some(Behaviour::Guard);
+        let planned = fixture::at(4, 0);
+        add_planned_move(w, actor, planned);
+        // spec: S-0213 claim 16c (a ready guarding actor immediately issues the first point).
+        routes::apply_commit(w, HouseId(0));
+        assert_eq!(w.obj(actor).unwrap().beh.current, Some(Behaviour::Wait));
+        assert!(!routes::holds(w, actor));
+        let pending = w.houses[0].pending.clone();
+        assert!(
+            matches!(pending.as_slice(), [orders::Order::Routed(point)] if point.actor == actor && point.dest == Some(Target::Cell(planned)))
+        );
+        let program = compile_v2(
+            &format!("unit.set_owner(game.unit_by_id({}), 1)", actor.0),
+            &[],
+            Some(1),
+            false,
+        )
+        .unwrap();
+        let mut scripts = Scripts::new(&[program]).unwrap();
+        scripts.after_tick(w, 435);
+        assert_eq!(scripts.faults().next(), None);
+        assert_eq!(w.obj(actor).unwrap().owner, Some(HouseId(1)));
+        assert_eq!(w.houses[0].pending, pending);
+        orders::apply_pending(w);
+        assert!(w.houses[0].pending.is_empty());
+        // spec: S-0213 claim 15 and S-0215 claim 7 (network owner check,
+        // Wait refuses the Guard request during the ownership reset).
+        if network {
+            assert_eq!(w.obj(actor).unwrap().dest, None);
+            assert_eq!(w.obj(actor).unwrap().beh.current, Some(Behaviour::Wait));
+        } else {
+            assert_eq!(w.obj(actor).unwrap().dest, Some(Target::Cell(planned)));
+        }
+        let fresh = fixture::at(-4, 0);
+        let program = compile_v2(
+            &format!(
+                "unit.order_move(game.unit_by_id({}), {}, {})",
+                actor.0, fresh.x, fresh.y
+            ),
+            &[],
+            Some(1),
+            false,
+        )
+        .unwrap();
+        let mut scripts = Scripts::new(&[program]).unwrap();
+        w.tick += 1;
+        scripts.after_tick(w, 435);
+        assert_eq!(scripts.faults().next(), None);
+        assert_eq!(w.obj(actor).unwrap().dest, Some(Target::Cell(fresh)));
+    }
+}
+
 #[test]
 fn scripted_transfer_ends_committed_and_uncommitted_routes_before_reset() {
-    use glasnost_sim::{orders, routes, rules::Behaviour, world::Target};
+    use glasnost_sim::{orders, routes, rules::Behaviour};
     for committed in [false, true] {
         let mut game = skirmish_game(432);
         let w = &mut game.world;
@@ -12316,22 +12400,7 @@ fn scripted_transfer_ends_committed_and_uncommitted_routes_before_reset() {
         // spec: S-0213 claims 16b–16d (a non-continual behaviour leaves
         // a committed point waiting until fall-back).
         w.obj_mut(actor).unwrap().beh.current = Some(Behaviour::Move);
-        let dest = Some(Target::Cell(fixture::at(4, 0)));
-        routes::apply_point(
-            w,
-            HouseId(0),
-            actor,
-            routes::Step {
-                point: 0,
-                behaviour: Behaviour::Move,
-                attack_move: false,
-                target: None,
-                dest,
-                committed: false,
-                since: 0,
-            },
-            dest,
-        );
+        add_planned_move(w, actor, fixture::at(4, 0));
         if committed {
             routes::apply_commit(w, HouseId(0));
         }
