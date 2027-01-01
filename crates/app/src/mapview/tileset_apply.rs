@@ -535,6 +535,9 @@ pub(crate) struct TilesetCache {
     slot_bytes: BTreeMap<u32, usize>,
     cpu_bytes: usize,
     cpu_cap: usize,
+    capacity_miss: bool,
+    #[cfg(test)]
+    peak_bytes: usize,
     free_rgba: Vec<u32>,
     free_indexed: Vec<u32>,
 }
@@ -557,6 +560,9 @@ impl TilesetCache {
             slot_bytes: BTreeMap::new(),
             cpu_bytes: 0,
             cpu_cap,
+            capacity_miss: false,
+            #[cfg(test)]
+            peak_bytes: 0,
             free_rgba: Vec::new(),
             free_indexed: Vec::new(),
         }
@@ -565,6 +571,31 @@ impl TilesetCache {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cpu_bytes(&self) -> usize {
         self.cpu_bytes
+    }
+
+    /// Check the full scratch and resident cost before synthesizing any pixels.
+    fn fits(&mut self, need: usize) -> bool {
+        if need > self.cpu_cap.saturating_sub(self.cpu_bytes) {
+            self.capacity_miss = true;
+            return false;
+        }
+        #[cfg(test)]
+        {
+            self.peak_bytes = self.peak_bytes.max(self.cpu_bytes + need);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn cap_at_residency(&mut self) -> usize {
+        self.cpu_cap = self.cpu_bytes;
+        self.peak_bytes = self.cpu_bytes;
+        self.cpu_cap
+    }
+
+    #[cfg(test)]
+    pub(super) fn peak_bytes(&self) -> usize {
+        self.peak_bytes
     }
 
     /// Eagerly pre-reserves ONE shared emergency `1×` diamond (`9,000` B) AND
@@ -657,7 +688,7 @@ impl TilesetCache {
             let w = DIAMOND_BOX_W * s;
             let h = DIAMOND_BOX_H * s;
             let need = (w as usize).checked_mul(h as usize)?.checked_mul(5)?;
-            if self.cpu_bytes.saturating_add(need) > self.cpu_cap {
+            if !self.fits(need) {
                 continue;
             }
             let sec_layer = key.sec_role.and_then(|r| biome.terrain.get(r));
@@ -751,7 +782,7 @@ impl TilesetCache {
             let w = lw.checked_mul(s)?;
             let h = lh.checked_mul(s)?;
             let need = (w as usize).checked_mul(h as usize)?.checked_mul(5)?;
-            if self.cpu_bytes.saturating_add(need) > self.cpu_cap {
+            if !self.fits(need) {
                 continue;
             }
             let shade = layer.face_shade.clamp(0.2, 1.0);
@@ -827,7 +858,7 @@ impl TilesetCache {
             let color_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(5)?;
             let depth_bytes = (lw as usize).checked_mul(lh as usize)?;
             let need = color_bytes.checked_add(depth_bytes)?;
-            if self.cpu_bytes.saturating_add(need) > self.cpu_cap {
+            if !self.fits(need) {
                 continue;
             }
             let shade = layer.face_shade.clamp(0.2, 1.0);
@@ -929,7 +960,7 @@ impl TilesetCache {
             let (lw, lh) = (prop.logical_size.0 as u32, prop.logical_size.1 as u32);
             let (tw, th) = (lw * s, lh * s);
             let need = (tw as usize).checked_mul(th as usize)?.checked_mul(5)?;
-            if self.cpu_bytes.saturating_add(need) > self.cpu_cap {
+            if !self.fits(need) {
                 continue;
             }
             let mut rgba = Vec::with_capacity((tw * th * 4) as usize);
@@ -973,6 +1004,8 @@ impl TilesetCache {
         &mut self,
         tier: GpuDegradeTier,
     ) -> (Vec<u32>, Vec<u32>) {
+        // Only capacity misses during the upcoming rebuild can require a retry.
+        self.capacity_miss = false;
         let mut rgba_ids = Vec::new();
         let mut idx_ids = Vec::new();
         let drop_all_optional = tier >= GpuDegradeTier::Tier3;
@@ -1015,12 +1048,13 @@ impl TilesetCache {
     }
 
     /// Releases previously evicted tileset slots AFTER retained map art has been rebuilt.
+    /// Returns whether any synthesis was blocked while these slots were still charged.
     pub(crate) fn release_evicted_slots(
         &mut self,
         scene: &mut Scene,
         rgba_ids: &[u32],
         idx_ids: &[u32],
-    ) {
+    ) -> bool {
         for &id in rgba_ids {
             let freed = scene.clear_image_slot_preserving_rgba_tag(id);
             let charged = self.slot_bytes.remove(&id).unwrap_or(freed);
@@ -1042,6 +1076,7 @@ impl TilesetCache {
                 self.free_indexed.push(id);
             }
         }
+        std::mem::take(&mut self.capacity_miss)
     }
 
     /// Convenience immediate eviction helper for tests / standalone use (preserves

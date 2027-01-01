@@ -10475,6 +10475,11 @@ impl Painter {
     }
 
     #[cfg(test)]
+    pub(super) fn tileset_cache_for_test(&mut self) -> &mut super::tileset_apply::TilesetCache {
+        &mut self.tileset_cache
+    }
+
+    #[cfg(test)]
     pub(super) fn poses_for_test(&mut self) -> &mut crate::art::Poses {
         &mut self.poses
     }
@@ -10548,18 +10553,20 @@ impl Painter {
             })
     }
 
-    /// Releases redundant frame & tileset slots AFTER retained item references
-    /// have been remapped or rebuilt.
-    pub(super) fn release_redundant_slots(
+    /// Release retired tileset slots only after replacing every retained reference.
+    /// A blocked allocation can now be retried against the reduced residency.
+    pub(super) fn release_evicted_tileset_slots(
         &mut self,
         scene: &mut Scene,
-        frame_ids: &[u32],
-        tileset_rgba: &[u32],
-        tileset_idx: &[u32],
-    ) {
-        self.frames.release_redundant_slots(scene, frame_ids);
+        rgba: &[u32],
+        indexed: &[u32],
+    ) -> bool {
         self.tileset_cache
-            .release_evicted_slots(scene, tileset_rgba, tileset_idx);
+            .release_evicted_slots(scene, rgba, indexed)
+    }
+
+    pub(super) fn release_redundant_slots(&mut self, scene: &mut Scene, frame_ids: &[u32]) {
+        self.frames.release_redundant_slots(scene, frame_ids);
     }
 
     /// Round 16 F03: evicts unused optional sheet frames at Tier 2/3 while

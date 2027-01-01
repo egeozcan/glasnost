@@ -5638,23 +5638,15 @@ impl Live {
 
         // 3. Regenerate all references before releasing prohibited map art.
         if !tileset_rgba.is_empty() || !tileset_idx.is_empty() {
-            let lighting_inputs = Inputs {
-                cells: Some(&self.world.cells.grid),
-                ..*inputs
-            };
-            let (new_terrain_end, new_ground_pass_len) =
-                self.painter.rebuild_terrain_and_props_for_tier(
-                    &lighting_inputs,
-                    scene,
-                    tier,
-                    &mut self.cell_pass,
-                    self.terrain_items_end,
-                    self.ground_pass_len,
-                    &mut self.terrain_layout,
-                    &mut self.static_ground,
-                );
-            self.terrain_items_end = new_terrain_end;
-            self.ground_pass_len = new_ground_pass_len;
+            self.rebuild_map_art(inputs, scene);
+            if self
+                .painter
+                .release_evicted_tileset_slots(scene, &tileset_rgba, &tileset_idx)
+            {
+                // Outgoing HD buffers can leave no room even for 1×. Retry once
+                // after retirement, before exposing or protecting the final references.
+                self.rebuild_map_art(inputs, scene);
+            }
         }
 
         for item in self
@@ -5681,12 +5673,8 @@ impl Live {
         }
 
         // 6. Release redundant slots AFTER remapping/rebuilding all retained references.
-        self.painter.release_redundant_slots(
-            scene,
-            &frame_report.redundant_hd_ids,
-            &tileset_rgba,
-            &tileset_idx,
-        );
+        self.painter
+            .release_redundant_slots(scene, &frame_report.redundant_hd_ids);
         self.mod_vfx
             .release_redundant_slots(scene, &vfx_report.redundant_hd_ids);
 
@@ -5695,6 +5683,26 @@ impl Live {
         self.mod_vfx.mark_decals_paint_dirty();
         self.anim_view_gen = self.anim_view_gen.wrapping_add(1);
         self.last_anim_sig.clear();
+    }
+
+    fn rebuild_map_art(&mut self, inputs: &Inputs, scene: &mut Scene) {
+        let lighting_inputs = Inputs {
+            cells: Some(&self.world.cells.grid),
+            ..*inputs
+        };
+        let (new_terrain_end, new_ground_pass_len) =
+            self.painter.rebuild_terrain_and_props_for_tier(
+                &lighting_inputs,
+                scene,
+                self.gpu_degrade_tier,
+                &mut self.cell_pass,
+                self.terrain_items_end,
+                self.ground_pass_len,
+                &mut self.terrain_layout,
+                &mut self.static_ground,
+            );
+        self.terrain_items_end = new_terrain_end;
+        self.ground_pass_len = new_ground_pass_len;
     }
 
     /// Whether a frame put off ([`Live::put_off_frame`]) waits for a

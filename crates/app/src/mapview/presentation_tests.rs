@@ -1215,6 +1215,85 @@ fn tier_three_preserves_ground_order_picking_and_individual_prop_removal() {
     );
 }
 
+/// spec: S-0102 claims 10 and 23. Both a static and an animated prop
+/// have no usable stock art. The HD set fills the entire injected cap.
+#[test]
+fn tier_one_retries_custom_only_props_and_terrain_at_the_cpu_cap() {
+    // Exercise each admission path independently as well as a shared budget.
+    for (tiles, props) in [(false, true), (true, false), (true, true)] {
+        check_tier_one_at_cap(tiles, props);
+    }
+}
+
+fn check_tier_one_at_cap(tiles: bool, props: bool) {
+    let mut map = testkit::empty_map(SIDE);
+    if props {
+        for (x, name) in [(-2, "ONLYX"), (2, "MINEX")] {
+            map.objects
+                .terrain
+                .push(glasnost_map::objects::TerrainObject {
+                    cell: cell(x, 0),
+                    type_name: name.as_bytes().to_vec(),
+                });
+        }
+    }
+    let snapshot = |scene: &Scene, scale| {
+        assert_resident(scene);
+        scene
+            .items
+            .iter()
+            .filter(|item| {
+                item.group == Group::TerrainObjects || (tiles && item.group == Group::Tiles)
+            })
+            .map(|i| {
+                assert!(scene.is_rgba(i.image));
+                assert_eq!(scene.image_scale(i.image), scale);
+                (i.group, i.object, i.x, i.y, scene.logical_size(i.image))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut cold = Vec::new();
+    let mut cold_bytes = 0;
+    for scale in [1, 4] {
+        let world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+        let mut bio = biome(scale);
+        if !tiles {
+            bio.terrain.layers.clear();
+        }
+        with_scene(
+            &map,
+            world,
+            Some(bio),
+            |_, assets| assets.set(b"minex.shp", None),
+            |live, inputs, scene| {
+                live.redraw(inputs, scene);
+                let before = snapshot(scene, scale);
+                if scale == 1 {
+                    cold = before;
+                    cold_bytes = live.painter.tileset_cache_for_test().cpu_bytes();
+                    assert_eq!(cold.iter().any(|i| i.0 == Group::Tiles), tiles);
+                    if props {
+                        assert_eq!(cold.iter().filter_map(|i| i.1).collect::<Vec<_>>(), [1, 0]);
+                    }
+                    return;
+                }
+                assert_eq!(before, cold);
+                let cap = live.painter.tileset_cache_for_test().cap_at_residency();
+                assert!(cold_bytes < cap);
+                for tier in [GpuDegradeTier::Tier1, GpuDegradeTier::Tier2] {
+                    live.apply_gpu_degrade_tier(inputs, scene, tier);
+                    assert!(scene.items.is_empty());
+                    live.redraw(inputs, scene);
+                    assert_eq!(snapshot(scene, 1), cold);
+                    let cache = live.painter.tileset_cache_for_test();
+                    assert_eq!(cache.cpu_bytes(), cold_bytes);
+                    assert_eq!(cache.peak_bytes(), cap);
+                }
+            },
+        );
+    }
+}
+
 #[test]
 fn retained_tile_cliff_and_prop_keep_source_density_until_tier_one() {
     for scale in [2, 4] {
