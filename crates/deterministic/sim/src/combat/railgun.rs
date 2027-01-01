@@ -181,9 +181,22 @@ pub fn line_distance(p: Pos, q: Pos, c: Pos, table: bool, mode: Rounding) -> F64
 /// through `p` and `q`, from `p` for a zero-length beam, in double
 /// precision with the table root of S-0204 claim 5.
 pub fn euclidean_line_distance(p: Pos, q: Pos, c: Pos, table: bool, mode: Rounding) -> F64 {
-    let f = |v: i32| F64::from_i64(i64::from(v), mode);
-    let d = [q.x - p.x, q.y - p.y, q.z - p.z].map(f);
-    let e = [c.x - p.x, c.y - p.y, c.z - p.z].map(f);
+    euclidean_distance_by(p, q, c, table, mode, |x, y| i64::from(x.wrapping_sub(y)))
+}
+
+fn euclidean_distance_by(
+    p: Pos,
+    q: Pos,
+    c: Pos,
+    table: bool,
+    mode: Rounding,
+    delta: impl Fn(i32, i32) -> i64,
+) -> F64 {
+    let vector = |a: Pos| {
+        [delta(a.x, p.x), delta(a.y, p.y), delta(a.z, p.z)].map(|v| F64::from_i64(v, mode))
+    };
+    let d = vector(q);
+    let e = vector(c);
     type V3 = [F64; 3]; // nocite: vector and matrix dimensions (three axes)
     let sq = |v: V3| {
         v.iter()
@@ -220,7 +233,10 @@ pub fn near_line(w: &World, p: Pos, q: Pos, c: Pos, radius: i32) -> bool {
         return d.lt(r);
     }
     // spec: S-0306 Edge cases (quirks.railgun_collinear_hits off: the finite distance strictly below the threshold)
-    euclidean_line_distance(p, q, c, table, mode).lt(r)
+    euclidean_distance_by(p, q, c, table, mode, |x, y| {
+        super::projectile::difference(w, x, y)
+    })
+    .lt(r)
 }
 
 /// S-0306 claim 27 and S-0616 claim 1: the railgun shot of `firer` with

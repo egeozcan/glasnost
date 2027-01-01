@@ -1320,9 +1320,8 @@ pub(crate) struct OwnSummary {
     /// be sold (matching `tech::could_make` / `crate::could_start`, with no
     /// `health > 0` filter).
     pub(crate) switched_on_factories: Vec<ObjectId>,
-    /// Sum of `power::building_output(w, o.id)` over owned on-map buildings
-    /// (matching `crate::power::plant_output`).
-    pub(crate) plant_output: i32,
+    /// Signed plant totals for power planning, independent of temporary blackouts.
+    pub(crate) plants: crate::power::PlantPower,
     /// Owned buildings currently selling (`!s.packs`), for `watch_income`.
     pub(crate) selling_buildings: Vec<ObjectId>,
     /// Living on-map infantry absorbers (`absorber::absorbers`).
@@ -1338,7 +1337,10 @@ pub(crate) struct OwnSummary {
 impl OwnSummary {
     /// Builds the summary for `house` in one pass over `w.objects`.
     fn build(w: &World, house: HouseId, supplied: Option<&[ObjectId]>) -> Self {
-        let mut s = Self::default();
+        let mut s = Self {
+            plants: crate::power::PlantPower::new(w, house),
+            ..Self::default()
+        };
         let mut inside: usize = 0;
         let buildings = &w.rules().buildings;
         for o in w.objects.non_terrain_values() {
@@ -1362,9 +1364,7 @@ impl OwnSummary {
                 }
                 if o.on_map {
                     // spec: S-0405 claim 3 (all on-map buildings, regardless of state)
-                    s.plant_output = s
-                        .plant_output
-                        .saturating_add(glasnost_sim::econ::power::building_output(w, o.id));
+                    s.plants.count(w, o);
                     // spec: S-0404 Terms and claim 3 (eligible switched-on factories)
                     if !o.econ.building.switched_off
                         && !tech::being_sold(o)
@@ -2147,19 +2147,14 @@ impl Script {
         )
     }
 
-    /// Cached [`crate::power::plant_output`] for the house.
-    pub(crate) fn plant_output(&self, w: &World) -> i32 {
-        self.own_summary(w).plant_output
-    }
-
     /// Cached [`crate::power::short`] for the house.
     pub(crate) fn power_short(&self, w: &World) -> bool {
-        crate::power::short_with(w, self.house, self.plant_output(w))
+        crate::power::short_with(w, self.house, self.own_summary(w).plants)
     }
 
     /// Cached [`crate::power::short_after`] for the house.
     pub(crate) fn power_short_after(&self, w: &World, t: TypeRef) -> bool {
-        crate::power::short_after_with(w, self.house, self.plant_output(w), t)
+        crate::power::short_after_with(w, self.house, self.own_summary(w).plants, t)
     }
 
     /// The house's living objects on the map, in object order; one scan a
@@ -6883,7 +6878,7 @@ mod perf_equivalence_tests {
             let s = Script::new(house, Plan::default());
             s.begin_think_with_roster(Arc::clone(&roster));
             let sum = s.own_summary(w);
-            assert_eq!(sum.plant_output, crate::power::plant_output(w, house));
+            assert_eq!(sum.plants.output(), crate::power::plant_output(w, house));
             assert_eq!(sum.absorbers, crate::absorber::absorbers(w, house));
             assert_eq!(sum.grinders, crate::grinder::grinders(w, house));
             assert_eq!(sum.bunkers, crate::bunker::bunkers(w, house));

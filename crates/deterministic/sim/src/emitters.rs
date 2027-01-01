@@ -479,7 +479,9 @@ pub fn natural_smoke(w: &mut World, id: ObjectId, uncloak: bool) {
 pub fn natural_smoke_cloaked(w: &mut World, id: ObjectId) {
     let Some(sys) = natural_of(w, id) else { return };
     // spec: S-0616 claim 1 and S-0516 claim 18 (full cloaking removes the system at once, with its particles; it is not a mark)
-    w.gas.systems.remove(&sys);
+    if let Some(gone) = w.gas.systems.remove(&sys) {
+        w.gas.note_particles_removed(gone.particles.len());
+    }
     let skip = w.rules().quirks.update_order_removal_skip;
     // spec: S-0203 claim 10 (a removal from the update order, counting during the turn pass)
     w.update.leave(sys, skip);

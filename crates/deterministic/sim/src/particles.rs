@@ -20,6 +20,7 @@
 
 use glasnost_num::{F32, F64, Rounding};
 
+use crate::combat::projectile::{d3, difference, spatial_length};
 use crate::gas::{Behaviour, Particle, ParticleSystem, ParticleType};
 use crate::rules::Kind;
 use crate::world::{HouseId, Layer, ObjectId, Pos, World};
@@ -145,14 +146,14 @@ pub fn mark(w: &mut World, sys: ObjectId) {
 // nocite: vector and matrix dimensions (three axes)
 pub fn heading(w: &World, at: Pos, target: Pos) -> [F32; 3] {
     let m = mode(w);
-    // spec: S-0205 claim 1 (32-bit integer arithmetic wraps)
+    // spec: S-0616 F1 and S-0205 claim 1 (legacy differences wrap before conversion)
     let v = [
-        target.x.wrapping_sub(at.x),
-        target.y.wrapping_sub(at.y),
-        target.z.wrapping_sub(at.z), // nocite: vector and matrix dimensions (three axes)
+        difference(w, target.x, at.x),
+        difference(w, target.y, at.y),
+        difference(w, target.z, at.z),
     ];
     // spec: S-0616 F1 (v = Q − P per component in single precision; m = r(vₓ² + vᵧ² + v_z²), the sum in double precision)
-    let vs = v.map(|x| d(i64::from(x), m).to_f32(m));
+    let vs = v.map(|x| d(x, m).to_f32(m));
     let sum = vs
         .iter()
         .fold(d(0, m), |a, x| a.add(x.to_f64().mul(x.to_f64(), m), m));
@@ -205,9 +206,15 @@ pub fn own_advance(w: &World, t: &ParticleType, at: Pos, target: Pos, u: [F32; 3
 
 /// A new system of type `ti` at `pos`, entered in the update order.
 pub(crate) fn create(w: &mut World, ti: u32, pos: Pos, house: Option<HouseId>) -> Option<ObjectId> {
+    if w.object_cap_active()
+        && (w.gas.systems.len() >= crate::gas::MAX_SCRIPTED_PARTICLE_SYSTEMS
+            || !w.consume_scripted_secondary())
+    {
+        return None;
+    }
     let rules = w.rules_arc();
     let t = rules.gas.systems.get(ti as usize)?;
-    let id = w.new_id();
+    let id = w.try_new_id()?;
     w.gas
         .systems
         .insert(id, ParticleSystem::new(ti, t, pos, house, rules.mode));
@@ -366,6 +373,7 @@ pub fn smoke_turn(w: &mut World, sys: ObjectId) {
     // spec: S-0616 claims 5 and 7 (then each particle without the dead mark moves)
     // The list is taken out while its particles move and put back after:
     // a move reads no system's particles.
+    let _ = w.gas.live_particle_count();
     let Some(mut list) = w
         .gas
         .systems
@@ -492,6 +500,7 @@ fn split_and_remove(w: &mut World, sys: ObjectId, i: usize) {
     {
         s.particles.remove(i);
         s.looped.remove(&p.id);
+        w.gas.note_particles_removed(1);
     }
 }
 
@@ -660,6 +669,7 @@ pub fn fire_turn(w: &mut World, sys: ObjectId) {
     }
     // The list is taken out while its particles move and put back after:
     // a move reads no system's particles.
+    let _ = w.gas.live_particle_count();
     let Some(mut list) = w
         .gas
         .systems
@@ -672,12 +682,15 @@ pub fn fire_turn(w: &mut World, sys: ObjectId) {
         // spec: S-0616 claim 10 (a particle marked dead in its update still moves in that turn)
         move_one(w, p);
     }
+    let before = list.len();
     // spec: S-0616 claim 10 (particles with the dead mark are removed in a second pass, before the emission; no successors)
     list.retain(|p| !p.dead);
+    let removed = before - list.len();
     let owner = w.gas.systems.get(&sys).and_then(|s| s.owner_object);
     if let Some(s) = w.gas.systems.get_mut(&sys) {
         s.particles = list;
     }
+    w.gas.note_particles_removed(removed);
     // spec: S-0616 claim 10 (no owner object, one that is not an infantry, vehicle, aircraft or building object, or one no longer alive: marked)
     let alive = owner.and_then(|o| w.obj(o)).is_some_and(|o| {
         matches!(
@@ -773,12 +786,16 @@ pub fn flame_sweep(w: &mut World, sys: ObjectId, o: ObjectId, g: ObjectId) {
     let f = i64::from(ob.body.value(w.tick) as i16);
     let table = w.rules().quirks.table_root_distance;
     // spec: S-0616 F5 (d = trunc(r((Gₓ − Oₓ)² + (Gᵧ − Oᵧ)² + (G_z − O_z)²)), the table root of S-0204 F1)
-    let sum = [gp.x - op.x, gp.y - op.y, gp.z - op.z]
-        .iter()
-        .fold(d(0, m), |a, &v| {
-            let x = d(i64::from(v), m);
-            a.add(x.mul(x, m), m)
-        });
+    let sum = [
+        difference(w, gp.x, op.x),
+        difference(w, gp.y, op.y),
+        difference(w, gp.z, op.z),
+    ]
+    .into_iter()
+    .fold(d(0, m), |a, v| {
+        let x = d(v, m);
+        a.add(x.mul(x, m), m)
+    });
     let dist = d(
         i64::from(glasnost_num::geom::table_root_real(sum, table, m).to_i32_common()),
         m,
@@ -823,7 +840,17 @@ pub fn swing(i: i32, m: Rounding) -> i32 {
 
 /// F6: the 8-way step direction δ from `p` to `q`.
 pub fn step_direction(p: Pos, q: Pos, m: Rounding) -> usize {
-    let up = p.y - q.y;
+    step_direction_in(p, q, m, false)
+}
+
+// The legacy ratio already widened both x coordinates before subtracting.
+// Only its numerator was a signed, wrapping difference.
+fn step_direction_in(p: Pos, q: Pos, m: Rounding, capped: bool) -> usize {
+    let up = if capped {
+        i64::from(p.y) - i64::from(q.y)
+    } else {
+        i64::from(p.y.wrapping_sub(q.y))
+    };
     let ahead = || if up > 0 { 0 } else { 4 }; // spec: S-0616 F6 (Qₓ = Pₓ: δ = 0 when Pᵧ − Qᵧ > 0, else 4)
     if q.x == p.x {
         // spec: S-0616 F6 (Qₓ = Pₓ: δ = 0 when Pᵧ − Qᵧ > 0, else 4)
@@ -831,7 +858,7 @@ pub fn step_direction(p: Pos, q: Pos, m: Rounding) -> usize {
     }
     let right = q.x > p.x;
     // spec: S-0616 F6 (q = (Pᵧ − Qᵧ) / (Qₓ − Pₓ) and t₈ = sinₜ(π/8) / cosₜ(π/8), double precision)
-    let q_ = d(i64::from(up), m).div(d(i64::from(q.x) - i64::from(p.x), m), m);
+    let q_ = d(up, m).div(d(i64::from(q.x) - i64::from(p.x), m), m);
     let eighth = crate::consts::TWO_PI.div(d(16, m), m); // spec: S-0616 F6 (π/8 = 2π / 16)
     // spec: S-0105 F1 (π/8 is positive, so quirks.table_trig_negative_bias changes nothing)
     let t8 = glasnost_num::trig::sin_t(eighth, m).div(glasnost_num::trig::cos_t(eighth, m), m);
@@ -863,9 +890,13 @@ fn fire_emission(w: &mut World, sys: ObjectId) {
     let k = glasnost_num::int::rem(w.tick, SWING_PERIOD);
     let v = swing(k, m);
     // spec: S-0616 F6 (ℓ = r(sum of squares in 32-bit integers), compared with 200.0 as a floating-point number)
-    let sum = [p.x - q.x, p.y - q.y, p.z - q.z]
-        .iter()
-        .fold(0i32, |a, &x| a.wrapping_add(x.wrapping_mul(x)));
+    let sum = [
+        p.x.wrapping_sub(q.x),
+        p.y.wrapping_sub(q.y),
+        p.z.wrapping_sub(q.z),
+    ]
+    .into_iter()
+    .fold(0i32, |a, x| a.wrapping_add(x.wrapping_mul(x)));
     let table = w.rules().quirks.table_root_distance;
     let l = glasnost_num::geom::table_root_real(d(i64::from(sum), m), table, m);
     let near = if l.lt(d(SWING_NEAR, m)) { 3 } else { 1 }; // spec: S-0616 F6 (m = 3 when ℓ < 200.0, otherwise 1)
@@ -873,7 +904,7 @@ fn fire_emission(w: &mut World, sys: ObjectId) {
     let a = d(12 * i64::from(v), m)
         .div(d(3 * near, m), m)
         .to_i32_common();
-    let (ex, ey) = SIDE[step_direction(p, q, m)];
+    let (ex, ey) = SIDE[step_direction_in(p, q, m, w.object_cap_active())];
     // spec: S-0616 F6 (the particle aims at Q + (a × eₓ(δ), a × eᵧ(δ), 0))
     let aim = Pos::new(q.x.wrapping_add(a * ex), q.y.wrapping_add(a * ey), q.z);
     // spec: S-0616 claim 11 (made 1 lepton above the system's position, with its creation draws)
@@ -1003,8 +1034,6 @@ fn fire_hit(w: &mut World, sys: ObjectId, t: &ParticleType, pos: Pos) {
     } else {
         house
     };
-    let m = mode(w);
-    let table = w.rules().quirks.table_root_distance;
     let list: Vec<ObjectId> = w.cells.list(cell, layer).to_vec();
     for target in list {
         // spec: S-0616 claim 14 (every listed object alive with health above 0, not the system's owner object, in listing order)
@@ -1022,12 +1051,7 @@ fn fire_hit(w: &mut World, sys: ObjectId, t: &ParticleType, pos: Pos) {
             continue;
         };
         // spec: S-0616 F9 (R = trunc(r(Δₓ² + Δᵧ² + Δ_z²)); the hit's distance trunc(R / 10))
-        let dl = [o.pos.x - pos.x, o.pos.y - pos.y, o.pos.z - pos.z];
-        let sum: u64 = dl
-            .iter()
-            .map(|&v| (i64::from(v) * i64::from(v)) as u64)
-            .sum();
-        let r = glasnost_num::geom::root_floor(sum, table, m) as i32;
+        let r = d3(w, o.pos, pos);
         let hit = crate::combat::damage::Hit {
             amount: t.damage,
             warhead: Some(warhead),
@@ -1095,9 +1119,13 @@ pub fn spark_turn(w: &mut World, sys: ObjectId) {
     for i in 0..n {
         update_one(w, sys, i);
     }
+    let mut removed = 0;
     if let Some(x) = w.gas.systems.get_mut(&sys) {
+        let before = x.particles.len();
         x.particles.retain(|p| !p.dead);
+        removed = before - x.particles.len();
     }
+    w.gas.note_particles_removed(removed);
 }
 
 /// F10: one burst of sparks of held type `held` at `at`.
@@ -1127,7 +1155,16 @@ fn spark_burst(w: &mut World, sys: ObjectId, t: &crate::gas::SystemType, held: u
     };
     let table = w.rules().quirks.table_root_distance;
     // spec: S-0616 r29 claim 20a (at most BURST_CEILING sparks, with their draws, in one burst)
-    for _ in 0..count.clamp(0, BURST_CEILING) {
+    let capped = w.object_cap_active();
+    let mut limit = count.clamp(0, BURST_CEILING);
+    if capped {
+        let room = crate::gas::MAX_SCRIPTED_PARTICLES.saturating_sub(w.gas.live_particle_count());
+        limit = limit.min(i32::try_from(room).unwrap_or(i32::MAX));
+    }
+    for _ in 0..limit {
+        if capped && !w.consume_scripted_secondary() {
+            break;
+        }
         // spec: S-0616 claim 15 (each spark: the creation draws of one particle at the system's position, the system's position its target point)
         if crate::gas::add_particle(w, sys, held, at, at).is_none() {
             break;
@@ -1282,18 +1319,8 @@ pub fn railgun_turn(w: &mut World, sys: ObjectId) {
     let m = mode(w);
     if !s_ending && s_empty {
         // spec: S-0616 F12 (L = trunc(r(Δₓ² + Δᵧ² + Δ_z²)), n = trunc(L × p) in double precision)
-        let dl = [
-            s_target.x - s_pos.x,
-            s_target.y - s_pos.y,
-            s_target.z - s_pos.z,
-        ];
-        let sum: u64 = dl
-            .iter()
-            .map(|&v| (i64::from(v) * i64::from(v)) as u64)
-            .sum();
-        let table = w.rules().quirks.table_root_distance;
-        let l = glasnost_num::geom::root_floor(sum, table, m);
-        let n = d(l as i64, m).mul(t.per_coord, m).to_i32_common();
+        let l = spatial_length(w, s_target, s_pos);
+        let n = d(l, m).mul(t.per_coord, m).to_i32_common();
         // spec: S-0616 claim 31 (the laser beam, from the system's position to its target point, is made in every line turn whatever n, with or without a held type; a detonation railgun's is of zero length) and claim 20 (with n ≥ 1 and no held type our engine makes it too, a departure)
         w.effects.push(crate::combat::effects::Effect::RailLine {
             system_type: s_type_index,
@@ -1304,12 +1331,24 @@ pub fn railgun_turn(w: &mut World, sys: ObjectId) {
             Some(held) => {
                 // spec: S-0616 claim 17 (n ≤ 0: no particle and no ranged draw)
                 // spec: S-0616 r29 claim 20a (at most BURST_CEILING particles, with their draws, in one line)
-                for _ in 0..n.clamp(0, BURST_CEILING) {
+                let capped = w.object_cap_active();
+                let mut limit = n.clamp(0, BURST_CEILING);
+                if capped {
+                    let room = crate::gas::MAX_SCRIPTED_PARTICLES
+                        .saturating_sub(w.gas.live_particle_count());
+                    limit = limit.min(i32::try_from(room).unwrap_or(i32::MAX));
+                }
+                for _ in 0..limit {
+                    if capped && !w.consume_scripted_secondary() {
+                        break;
+                    }
                     // spec: S-0616 claim 17 (per particle: three ranged draws, its creation draws, four more ranged draws; the line's shape is drawing only, so each particle is kept at the system's position)
                     for _ in 0..RAIL_BEFORE {
                         let _ = w.rng.ranged(0, DRAW_TOP, half);
                     }
-                    crate::gas::add_particle(w, sys, held, s_pos, s_target);
+                    if crate::gas::add_particle(w, sys, held, s_pos, s_target).is_none() && capped {
+                        break;
+                    }
                     for _ in 0..RAIL_AFTER {
                         let _ = w.rng.ranged(0, DRAW_TOP, half);
                     }
@@ -1327,9 +1366,13 @@ pub fn railgun_turn(w: &mut World, sys: ObjectId) {
     for i in 0..n {
         update_one(w, sys, i);
     }
+    let mut removed = 0;
     if let Some(x) = w.gas.systems.get_mut(&sys) {
+        let before = x.particles.len();
         x.particles.retain(|p| !p.dead);
+        removed = before - x.particles.len();
     }
+    w.gas.note_particles_removed(removed);
 }
 
 /// Claim 18: a railgun particle's update: two ranged draws, its speed

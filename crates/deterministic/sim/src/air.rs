@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 use crate::combat::check::Answer;
+use crate::combat::range::{RING_STEP, first_reachable_radius};
 use crate::rules::{Behaviour, Kind};
 use crate::world::{HouseId, Layer, ObjectId, Pos, Target, World};
 
@@ -374,6 +375,15 @@ pub fn deck_marked(w: &World, id: ObjectId) -> bool {
         .is_some_and(|a| a.deck)
 }
 
+#[inline]
+fn rel_surface(w: &World, z: i32, surface: i32) -> i32 {
+    if w.object_cap_active() {
+        z.saturating_sub(surface)
+    } else {
+        z.wrapping_sub(surface)
+    }
+}
+
 /// Whether altitude calculations use the bridge deck as the reference:
 /// the aircraft is marked, or it is unmarked, over a high-bridge cell and at
 /// least 416 leptons above the terrain (S-0501 Terms, *height*).
@@ -382,8 +392,9 @@ fn deck_reference(w: &World, id: ObjectId) -> bool {
     if o.air.as_ref().is_some_and(|a| a.deck) {
         return true;
     }
+    let surf = w.surface_at(o.pos.x, o.pos.y);
     // spec: S-0501 Terms (height: an unmarked aircraft at least 416 leptons above terrain on a high-bridge cell also uses the deck as its reference; claim 43 distinguishes this temporary reference from the mark)
-    w.high_bridge(o.pos.cell()) && o.pos.z - w.surface_at(o.pos.x, o.pos.y) >= DECK_ALLOWANCE
+    w.high_bridge(o.pos.cell()) && rel_surface(w, o.pos.z, surf) >= DECK_ALLOWANCE
 }
 
 /// The world height that *h* = 0 stands for (S-0501 Terms): the terrain
@@ -402,7 +413,14 @@ fn base(w: &World, id: ObjectId) -> i32 {
 /// minus the terrain surface height at the aircraft's horizontal position,
 /// minus 416 leptons when the deck is its reference (claim 43).
 pub fn height(w: &World, id: ObjectId) -> i32 {
-    w.obj(id).map_or(0, |o| o.pos.z - base(w, id))
+    let b = base(w, id);
+    w.obj(id).map_or(0, |o| {
+        if w.object_cap_active() {
+            o.pos.z.saturating_sub(b)
+        } else {
+            o.pos.z.wrapping_sub(b)
+        }
+    })
 }
 
 /// The listing height in leptons (S-0209 claim 13): world height minus the
@@ -411,13 +429,17 @@ pub fn height(w: &World, id: ObjectId) -> i32 {
 pub fn listing_height(w: &World, id: ObjectId) -> i32 {
     // spec: S-0209 claim 13 (listing height = world height − terrain surface height − deck allowance; the allowance is 416 when the aircraft's own deck mark is set, else 0)
     w.obj(id).map_or(0, |o| {
-        o.pos.z
-            - w.surface_at(o.pos.x, o.pos.y)
-            - if deck_marked(w, id) {
-                DECK_ALLOWANCE
-            } else {
-                0
-            }
+        let surf = w.surface_at(o.pos.x, o.pos.y);
+        let deck = if deck_marked(w, id) {
+            DECK_ALLOWANCE
+        } else {
+            0
+        };
+        if w.object_cap_active() {
+            o.pos.z.saturating_sub(surf).saturating_sub(deck)
+        } else {
+            o.pos.z.wrapping_sub(surf).wrapping_sub(deck)
+        }
     })
 }
 
@@ -790,7 +812,8 @@ pub fn placed(w: &mut World, id: ObjectId) {
     }
     a.entered = usable;
     // spec: S-0513 r115 claim 36 (a member that does not move from one bridge deck to another appears on the deck when it lands on a high-bridge cell from the ground; on a high-bridge cell the bridge lift is added) and S-0501 claim 43 (the deck mark is the aircraft's own standing-on-deck state)
-    let on_deck = warped && w.high_bridge(cell) && o.pos.z - surface >= DECK_ALLOWANCE;
+    let on_deck =
+        warped && w.high_bridge(cell) && rel_surface(w, o.pos.z, surface) >= DECK_ALLOWANCE;
     // spec: S-0501 claim 43 (ordinary fresh ground placement replaces the requested height with the terrain height; a placement is no way to require a deck landing: the mark is clear)
     a.deck = on_deck;
     let z = if ground {
@@ -807,12 +830,21 @@ pub fn placed(w: &mut World, id: ObjectId) {
     } else {
         a.ground = false;
         a.held = t.cruise;
-        surface + t.cruise
+        if w.object_cap_active() {
+            surface.saturating_add(t.cruise)
+        } else {
+            surface.wrapping_add(t.cruise)
+        }
     };
     let mode = w.rules().mode;
     // spec: S-0501 claim 1 (the current speed fraction starts at 1 exactly at cruise height, else 0)
     // spec: S-0306 r75 claim 17 (an aircraft member stays at rest at that height after its hold, as an aircraft the map places on the ground does)
-    a.cur = if !warped && z - surface == t.cruise {
+    let rel = if w.object_cap_active() {
+        z.saturating_sub(surface)
+    } else {
+        z.wrapping_sub(surface)
+    };
+    a.cur = if !warped && rel == t.cruise {
         F64::from_i64(1, mode)
     } else {
         F64::ZERO
@@ -833,6 +865,106 @@ pub fn placed(w: &mut World, id: ObjectId) {
     sync_listing(w, id);
     // spec: S-0501 claim 47 (a) (placed with its in-the-air answer yes and its type's counts-as-aircraft flag set: tracked from the placement; placed on the ground, it is first tracked when its take-off starts)
     if !ground && in_the_air(w, id) && counts_as_aircraft(w, id) {
+        start_tracking(w, id);
+    }
+}
+
+/// Safe maximum cruise altitude for scripted/visiting aircraft in leptons,
+/// leaving headroom above maximum map terrain and bridge elevation so flight
+/// arithmetic (`surface + cruise`, `surface + nh`, `h - held`) cannot overflow.
+// nocite: design: bounded aircraft altitude ceiling for overflow-safe flight arithmetic
+pub const MAX_SAFE_ALTITUDE: i32 = 1_000_000;
+
+/// Whether aircraft type `type_index` has a safe positive cruise altitude
+/// (`1..=MAX_SAFE_ALTITUDE`) that remains overflow-free across terrain and
+/// bridge transitions.
+pub fn cruise_altitude_safe(w: &World, type_index: u32) -> bool {
+    let r = w.rules();
+    let Some(u) = r.unit(Kind::Aircraft, type_index) else {
+        return false;
+    };
+    // spec: S-0501 Import mapping (FlightLevel -1 means use the game-wide value)
+    let raw_cruise = u
+        .raw
+        .econ
+        .flight_level
+        .filter(|&v| v != -1)
+        .unwrap_or(r.air.flight_level);
+    (1..=MAX_SAFE_ALTITUDE).contains(&raw_cruise)
+}
+
+/// Validates and computes `(z, held)` for placing an aircraft of `type_index`
+/// airborne at world point `(x, y)` without integer overflow at placement or
+/// during subsequent flight across terrain/bridge height transitions.
+pub fn checked_airborne_altitude(
+    w: &World,
+    type_index: u32,
+    x: i32,
+    y: i32,
+    target_z: Option<i32>,
+) -> Option<(i32, i32)> {
+    if !cruise_altitude_safe(w, type_index) {
+        return None;
+    }
+    let r = w.rules();
+    let u = r.unit(Kind::Aircraft, type_index)?;
+    // spec: S-0501 Import mapping (FlightLevel -1 means use the game-wide value)
+    let cruise = u
+        .raw
+        .econ
+        .flight_level
+        .filter(|&v| v != -1)
+        .unwrap_or(r.air.flight_level);
+    let surface = w.surface_at(x, y);
+    let min_z = surface.checked_add(1)?;
+    let max_z = surface.checked_add(MAX_SAFE_ALTITUDE)?;
+    let default_z = surface.checked_add(cruise)?;
+    let z = match target_z {
+        Some(tz) => {
+            if tz > max_z {
+                return None;
+            }
+            tz.max(min_z)
+        }
+        None => default_z.max(min_z),
+    };
+    let held = z.checked_sub(surface)?.max(cruise);
+    if held > MAX_SAFE_ALTITUDE {
+        return None;
+    }
+    let _ = surface.checked_add(held)?;
+    Some((z, held))
+}
+
+/// Transitions a newly placed flying aircraft into airborne flight for
+/// gameplay-mod spawns and transforms. Clears any ground occupancy mark
+/// before lifting `pos.z` so removal never double-decrements `rec.others`,
+/// syncs cell listings, and starts flying tracking when eligible.
+pub fn make_airborne(w: &mut World, id: ObjectId, target_z: Option<i32>) {
+    if !is_aircraft(w, id) {
+        return;
+    }
+    let Some((type_index, x, y)) = w.obj(id).map(|o| (o.type_index, o.pos.x, o.pos.y)) else {
+        return;
+    };
+    let Some((z, held)) = checked_airborne_altitude(w, type_index, x, y, target_z) else {
+        return;
+    };
+    let mode = w.rules().mode;
+    clear_mark(w, id);
+    if let Some(ob) = w.obj_mut(id) {
+        ob.pos.z = z;
+        ob.layer = Layer::Ground;
+        let a = ob.air.get_or_insert_with(AirState::default);
+        a.ground = false;
+        a.deck = false;
+        a.kept_filed = false;
+        a.held = held;
+        a.cur = F64::from_i64(1, mode);
+        a.tgt = a.cur;
+    }
+    sync_listing(w, id);
+    if in_the_air(w, id) && counts_as_aircraft(w, id) {
         start_tracking(w, id);
     }
 }
@@ -873,7 +1005,8 @@ fn mark_layer(w: &World, id: ObjectId) -> Layer {
     let Some(o) = w.obj(id) else {
         return Layer::Ground;
     };
-    if w.high_bridge(o.pos.cell()) && o.pos.z - w.surface_at(o.pos.x, o.pos.y) >= DECK_ALLOWANCE {
+    let surf = w.surface_at(o.pos.x, o.pos.y);
+    if w.high_bridge(o.pos.cell()) && rel_surface(w, o.pos.z, surf) >= DECK_ALLOWANCE {
         Layer::Deck
     } else {
         Layer::Ground
@@ -1214,14 +1347,36 @@ fn stop_start(w: &World, id: ObjectId, a: &AirState, here: CellXY) -> CellXY {
 pub fn climb(h: i32, held: i32, passengers: bool) -> i32 {
     // spec: S-0501 F1 (c = 10 with passengers, else 20)
     let c = if passengers { 10 } else { 20 };
-    h + (held - h).min(c)
+    h.wrapping_add(held.wrapping_sub(h).min(c))
+}
+
+/// Overflow-safe [`climb`] used in capped gameplay-scripted matches.
+fn climb_capped(h: i32, held: i32, passengers: bool) -> i32 {
+    // spec: S-0501 F1 (c = 10 with passengers, else 20)
+    let c = if passengers { 10 } else { 20 };
+    let step = (i64::from(held) - i64::from(h)).min(i64::from(c));
+    let sum = i64::from(h) + step;
+    i32::try_from(sum).unwrap_or(if sum < 0 { i32::MIN } else { i32::MAX })
 }
 
 /// F2: the descent step (claim 3), with the dead-aircraft floor.
 pub fn descend(h: i32, held: i32, dead: bool) -> i32 {
     // spec: S-0501 F2 (δ = min(50, max(20, ⌊(h − FLₕ) / 20⌋)))
-    let delta = ((h - held) / 20).clamp(20, 50);
-    let mut n = h - delta;
+    let delta = (h.wrapping_sub(held) / 20).clamp(20, 50);
+    let mut n = h.wrapping_sub(delta);
+    if dead {
+        // spec: S-0501 F2 (a dead aircraft: at least 1 lepton)
+        n = n.max(1);
+    }
+    // spec: S-0501 F2 (then at least 0)
+    n.max(0)
+}
+
+/// Overflow-safe [`descend`] used in capped gameplay-scripted matches.
+fn descend_capped(h: i32, held: i32, dead: bool) -> i32 {
+    // spec: S-0501 F2 (δ = min(50, max(20, ⌊(h − FLₕ) / 20⌋)))
+    let delta = (h.saturating_sub(held) / 20).clamp(20, 50);
+    let mut n = h.saturating_sub(delta);
     if dead {
         // spec: S-0501 F2 (a dead aircraft: at least 1 lepton)
         n = n.max(1);
@@ -1379,7 +1534,12 @@ fn point_from(
     // spec: S-0501 claim 6 (a movement point accepted while the aircraft has a target and ammunition: its world height becomes the terrain height there plus the cruise height)
     if raised {
         let cruise = ty_or(w, id, t).cruise;
-        p.z = w.surface_at(p.x, p.y) + cruise;
+        let surface = w.surface_at(p.x, p.y);
+        p.z = if w.object_cap_active() {
+            surface.saturating_add(cruise)
+        } else {
+            surface.wrapping_add(cruise)
+        };
     }
     if let Target::Object(k) = d
         && w.obj(id).is_some_and(|o| o.contact == Some(k))
@@ -1426,23 +1586,32 @@ fn heading_point(w: &World, d: Target) -> Pos {
 /// The truncated table root of the planar squared difference (S-0204
 /// claim 5).
 pub(crate) fn planar(w: &World, a: Pos, b: Pos) -> i32 {
-    let dx = i64::from(a.x - b.x);
-    let dy = i64::from(a.y - b.y);
     let q = w.rules().quirks;
-    root_floor(
-        (dx * dx + dy * dy) as u64,
-        q.table_root_distance,
-        w.rules().mode,
-    )
-    .min(i32::MAX as u64) as i32
+    let sq = if w.object_cap_active() {
+        let dx = i128::from(a.x) - i128::from(b.x);
+        let dy = i128::from(a.y) - i128::from(b.y);
+        u64::try_from(dx * dx + dy * dy).unwrap_or(u64::MAX)
+    } else {
+        let dx = i64::from(a.x.wrapping_sub(b.x));
+        let dy = i64::from(a.y.wrapping_sub(b.y));
+        dx.wrapping_mul(dx).wrapping_add(dy.wrapping_mul(dy)) as u64
+    };
+    root_floor(sq, q.table_root_distance, w.rules().mode).min(i32::MAX as u64) as i32
 }
 
 fn toward(w: &World, from: Pos, to: Pos) -> Facing {
-    direction(
-        i64::from(to.x - from.x),
-        i64::from(to.y - from.y),
-        w.rules().quirks.table_direction,
-    )
+    let (dx, dy) = if w.object_cap_active() {
+        (
+            i64::from(to.x) - i64::from(from.x),
+            i64::from(to.y) - i64::from(from.y),
+        )
+    } else {
+        (
+            i64::from(to.x.wrapping_sub(from.x)),
+            i64::from(to.y.wrapping_sub(from.y)),
+        )
+    };
+    direction(dx, dy, w.rules().quirks.table_direction)
 }
 
 /// Whether the locomotor has stopped (claim 40): no unfinished flight and
@@ -1817,6 +1986,16 @@ impl Reserved {
     }
 }
 
+/// The legacy subtraction wraps before widening, so even a negative range
+/// can enter the search and eventually take the selection draw.
+pub(crate) fn firing_spot_start_radius(rho: i32, capped: bool) -> i64 {
+    if capped {
+        i64::from(rho) - RING_STEP
+    } else {
+        i64::from(rho.wrapping_sub(RING_STEP as i32))
+    }
+}
+
 /// The firing spot of a non-strafer (claim 39) against target `tg`, with
 /// its selection draw; `None` when no circle has an eligible candidate.
 fn firing_spot(w: &mut World, id: ObjectId, tg: Target) -> Option<CellXY> {
@@ -1839,9 +2018,17 @@ fn firing_spot(w: &mut World, id: ObjectId, tg: Target) -> Option<CellXY> {
     }
     .unwrap_or(own_pos);
     // spec: S-0501 claim 39 (radii rho − 256, rho − 512, …, only those strictly above 256; the largest circle with any eligible candidate)
-    let mut radius = rho - 256; // spec: S-0501 Constants (firing-spot radius interval 256)
+    let capped = w.object_cap_active();
+    let mut radius = firing_spot_start_radius(rho, capped);
+    if capped && radius > RING_STEP {
+        radius = first_reachable_radius(w, tp, radius);
+    }
     // spec: S-0501 claim 39 (only radii strictly above 256)
-    while radius > 256 {
+    while radius > RING_STEP {
+        if capped && !w.consume_scripted_secondary() {
+            return None;
+        }
+        let r_i32 = radius as i32;
         let mut records: Vec<CellXY> = Vec::new();
         let mut best: Option<i32> = None;
         // spec: S-0501 claim 39 (facings 0, 4096, …, 61440 in order)
@@ -1849,7 +2036,7 @@ fn firing_spot(w: &mut World, id: ObjectId, tg: Target) -> Option<CellXY> {
             let f = (k * 4096) as Facing; // spec: S-0501 Constants (firing-spot angular interval 4096)
             // spec: S-0501 claim 39 (F3's trigonometry and truncation applied to T and the radius)
             let bias = w.rules().quirks.table_trig_negative_bias; // spec: S-0105 F1 (quirks.table_trig_negative_bias)
-            let (x, y) = crate::walk::step_point_b(tp.x, tp.y, f, radius, true, mode, bias);
+            let (x, y) = crate::walk::step_point_b(tp.x, tp.y, f, r_i32, true, mode, bias);
             // spec: S-0501 claim 39 (the cell: integer division toward zero by 256)
             let c = CellXY::new(x / 256, y / 256);
             // spec: S-0501 claim 39 (inside the height-aware usable area and passing the reservation test, the aircraft itself counting; no passability or F7 test)
@@ -1876,7 +2063,7 @@ fn firing_spot(w: &mut World, id: ObjectId, tg: Target) -> Option<CellXY> {
             let prev = records.len().checked_sub(2).map_or(last, |i| records[i]); // spec: S-0501 claim 39 (the preceding record; with one record the last)
             return Some(if u < 50 { last } else { prev }); // spec: S-0501 claim 39 (below 50 the last record's cell)
         }
-        radius -= 256; // spec: S-0501 Constants (firing-spot radius interval 256)
+        radius -= RING_STEP;
     }
     None
 }
@@ -2005,8 +2192,8 @@ fn touchdown(w: &mut World, id: ObjectId, forget_dest: bool) {
     let Some(o) = w.obj(id).cloned() else { return };
     let surface = w.surface_at(o.pos.x, o.pos.y);
     // spec: S-0501 claim 43 (landing finishes on a high-bridge cell while the world height is at least the terrain surface height plus 416 leptons: the deck mark is set before settling at landing height; an already marked aircraft keeps it)
-    let marked =
-        deck_marked(w, id) || (w.high_bridge(o.pos.cell()) && o.pos.z - surface >= DECK_ALLOWANCE);
+    let marked = deck_marked(w, id)
+        || (w.high_bridge(o.pos.cell()) && rel_surface(w, o.pos.z, surface) >= DECK_ALLOWANCE);
     if let Some(ob) = w.obj_mut(id) {
         ob.pos.z = surface + if marked { DECK_ALLOWANCE } else { 0 };
     }
@@ -2050,8 +2237,8 @@ fn untested_kept(w: &mut World, id: ObjectId) {
     let Some(o) = w.obj(id).cloned() else { return };
     let surface = w.surface_at(o.pos.x, o.pos.y);
     // spec: S-0501 claim 43 (landing finishes on a high-bridge cell while the world height is at least the terrain surface height plus 416 leptons: the deck mark is set; an already marked aircraft keeps it)
-    let marked =
-        deck_marked(w, id) || (w.high_bridge(o.pos.cell()) && o.pos.z - surface >= DECK_ALLOWANCE);
+    let marked = deck_marked(w, id)
+        || (w.high_bridge(o.pos.cell()) && rel_surface(w, o.pos.z, surface) >= DECK_ALLOWANCE);
     if let Some(ob) = w.obj_mut(id) {
         ob.pos.z = surface + if marked { DECK_ALLOWANCE } else { 0 };
     }
@@ -2650,7 +2837,7 @@ fn tick_flight(w: &mut World, id: ObjectId, started_landing: bool) -> bool {
     }
     let dp = dest.map(|d| flight_point_of(w, id, d, Some(&t)));
     let d = dp.map(|p| planar(w, here, p));
-    let dest_above = dp.map(|p| p.z - w.surface_at(p.x, p.y));
+    let dest_above = dp.map(|p| rel_surface(w, p.z, w.surface_at(p.x, p.y)));
     // spec: S-0501 claim 6 (holding height: destination more than 120 leptons above terrain, a target with ammunition left, the run lock, or a type that is not landable)
     // spec: S-0501 claim 6 (an enter movement update clears the mark)
     let entering = current == Some(Behaviour::Enter);
@@ -2823,10 +3010,19 @@ fn tick_flight(w: &mut World, id: ObjectId, started_landing: bool) -> bool {
     let h = height(w, id);
     if !a.ground {
         let climbing = h < a.held && alive;
+        let capped = w.object_cap_active();
         let nh = if climbing {
-            climb(h, a.held, passengers(w, id) > 0)
+            if capped {
+                climb_capped(h, a.held, passengers(w, id) > 0)
+            } else {
+                climb(h, a.held, passengers(w, id) > 0)
+            }
         } else if h > a.held {
-            descend(h, a.held, dead)
+            if capped {
+                descend_capped(h, a.held, dead)
+            } else {
+                descend(h, a.held, dead)
+            }
         } else {
             h
         };
@@ -2843,7 +3039,11 @@ fn tick_flight(w: &mut World, id: ObjectId, started_landing: bool) -> bool {
         }
         // spec: S-0501 claim 43 (horizontal flight or hovering alone, without one of these altitude or landing transitions, leaves the mark unchanged)
         if let Some(ob) = w.obj_mut(id) {
-            ob.pos.z = surface + nh;
+            ob.pos.z = if capped {
+                surface.saturating_add(nh)
+            } else {
+                surface.wrapping_add(nh)
+            };
         }
         if a.taking_off && nh >= a.held {
             a.taking_off = false;
@@ -3031,8 +3231,14 @@ fn landing_step(w: &mut World, id: ObjectId, t: &Ty, started: bool) -> bool {
         touchdown(w, id, true);
     } else {
         // spec: S-0501 claim 7 (a refused cell: it rises by 10 leptons and starts to take off again)
+        const REFUSED_RISE: i32 = 10; // spec: S-0501 claim 7 (rises by 10 leptons)
+        let capped = w.object_cap_active();
         if let Some(ob) = w.obj_mut(id) {
-            ob.pos.z += 10;
+            ob.pos.z = if capped {
+                ob.pos.z.saturating_add(REFUSED_RISE)
+            } else {
+                ob.pos.z.wrapping_add(REFUSED_RISE)
+            };
         }
         if let Some(s) = st_mut(w, id) {
             s.landing = false;
@@ -3180,8 +3386,8 @@ fn refusal_touchdown_kept(w: &mut World, id: ObjectId) {
     let Some(o) = w.obj(id).cloned() else { return };
     let surface = w.surface_at(o.pos.x, o.pos.y);
     // spec: S-0501 claim 43 (landing finishes on a high-bridge cell while the world height is at least the terrain surface height plus 416 leptons: the deck mark is set; an already marked aircraft keeps it)
-    let marked =
-        deck_marked(w, id) || (w.high_bridge(o.pos.cell()) && o.pos.z - surface >= DECK_ALLOWANCE);
+    let marked = deck_marked(w, id)
+        || (w.high_bridge(o.pos.cell()) && rel_surface(w, o.pos.z, surface) >= DECK_ALLOWANCE);
     if let Some(ob) = w.obj_mut(id) {
         ob.pos.z = surface + if marked { DECK_ALLOWANCE } else { 0 };
     }
@@ -4977,8 +5183,13 @@ pub(crate) fn set_lock(w: &mut World, id: ObjectId, on: bool) {
 /// (claim 20's kamikaze removal).
 fn full_burst(w: &mut World, id: ObjectId, tg: Target) -> bool {
     let b = primary(w, id).map_or(1, |wp| w.rules().combat.weapon(wp).burst.max(1));
+    let capped = w.object_cap_active();
     let mut ordinary = false;
-    for _ in 0..b {
+    for i in 0..b {
+        // nocite: design: bound repeated same-tick burst shots in capped scripted matches
+        if i > 0 && capped && !w.consume_scripted_secondary() {
+            break;
+        }
         ordinary |= not_a_drop(w, id);
         if !crate::combat::fire::shot(w, id, 0, tg) {
             break;
@@ -5087,7 +5298,16 @@ pub fn strafe_wait(range: i32, speed: i32) -> i32 {
         return 0;
     }
     // spec: S-0501 F6 (⌊(R + 1024) / Vₜ⌋, integer division toward zero)
-    (range + 1024) / speed
+    range.wrapping_add(1024) / speed
+}
+
+fn strafe_wait_capped(range: i32, speed: i32) -> i32 {
+    if speed <= 0 {
+        return 0;
+    }
+    // spec: S-0501 F6 (the offset is added before dividing by the converted speed)
+    let delay = (i64::from(range) + 1024) / i64::from(speed);
+    delay.clamp(0, i64::from(i32::MAX)) as i32
 }
 
 /// The processing of *attack* (table T1).
@@ -5391,7 +5611,11 @@ fn attack_stage(w: &mut World, id: ObjectId) -> Option<i32> {
                     set_stage(w, id, Stage::Approaching);
                     let range = primary(w, id).map_or(0, |wp| w.rules().combat.weapon(wp).range);
                     let vt = ty(w, id).map_or(0, |t| t.speed);
-                    Some(strafe_wait(range, vt))
+                    Some(if w.object_cap_active() {
+                        strafe_wait_capped(range, vt)
+                    } else {
+                        strafe_wait(range, vt)
+                    })
                 } else {
                     set_stage(w, id, Stage::Strafe(n + 1));
                     Some(bare_rof(w, id))
@@ -5637,6 +5861,15 @@ mod reserved_tests {
     use glasnost_rules::sim::UnitType;
 
     const SIZE: i32 = 30;
+
+    #[test]
+    fn extreme_firing_spot_radius_and_strafe_delay() {
+        assert_eq!(firing_spot_start_radius(i32::MIN, false), 2_147_483_392);
+        assert_eq!(firing_spot_start_radius(i32::MIN, true), -2_147_483_904);
+        assert_eq!(strafe_wait_capped(i32::MAX, 1), i32::MAX);
+        assert_eq!(strafe_wait_capped(i32::MIN, 1), 0);
+        assert_eq!(strafe_wait_capped(i32::MAX, 0), 0);
+    }
 
     /// The combat test rules with LIFT, an unarmed landable aircraft
     /// (invented values).

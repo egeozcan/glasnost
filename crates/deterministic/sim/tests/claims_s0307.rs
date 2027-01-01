@@ -967,18 +967,34 @@ fn f4_approach_radii() {
     let s = setup(&r, 1, 0);
     let w = &s.w;
     // ρ = 1280: ρ′ = 1152; vehicle u = trunc(972.8) = 972, infantry trunc(870.4) = 870.
-    assert_eq!(approach_radii(w, 1152, 0, false), vec![972, 716, 460]);
-    assert_eq!(approach_radii(w, 1152, 0, true), vec![870, 614, 358]);
+    assert!(approach_radii(w, 1152, 0, false).eq([972, 716, 460]));
+    assert!(approach_radii(w, 1152, 0, true).eq([870, 614, 358]));
     // u′ = 256 for 0 < u ≤ 256: 400 − 179.2 = 220.8 and 482 − 281.6 = 200.4.
-    assert_eq!(approach_radii(w, 400, 0, false), vec![256]);
-    assert_eq!(approach_radii(w, 482, 0, true), vec![256]);
+    assert!(approach_radii(w, 400, 0, false).eq([256]));
+    assert!(approach_radii(w, 482, 0, true).eq([256]));
     // u = 0 (no radius at all) and the 204.8 cut: 435 − 179.2 = 255.8 → 256; 692 − 179.2 = 512.8 → 512, 256.
-    assert_eq!(approach_radii(w, 100, 0, false), Vec::<i32>::new());
-    assert_eq!(approach_radii(w, 692, 0, false), vec![512, 256]);
+    assert_eq!(approach_radii(w, 100, 0, false).len(), 0);
+    assert!(approach_radii(w, 692, 0, false).eq([512, 256]));
     // β, the building lengthening, adds to ρ′.
+    assert!(approach_radii(w, 1152, 256, false).eq([1228, 972, 716, 460]));
+    assert!(
+        approach_radii(w, 1152, 256, false)
+            .rev()
+            .eq([460, 716, 972, 1228])
+    );
+    // At the signed limit both ends are available without materializing the rings.
+    let mut huge = approach_radii(w, i32::MAX, 0, false);
+    assert_eq!(huge.len(), 8_388_607);
+    assert_eq!(huge.next(), Some(i32::MAX - 180));
+    assert_eq!(huge.next_back(), Some(331));
+
+    let mut capped = s.w;
+    capped.activate_object_cap();
+    assert_eq!(approach_radii(&capped, i32::MIN, 0, false).len(), 0);
+    // A bonus beyond the signed limit skips whole rings, preserving the residue.
     assert_eq!(
-        approach_radii(w, 1152, 256, false),
-        vec![1228, 972, 716, 460]
+        approach_radii(&capped, i32::MAX, 320, false).next(),
+        Some(i32::MAX - 116)
     );
 }
 
@@ -1193,7 +1209,7 @@ fn claim_17_failure_anchor_is_the_last_ranged_primary() {
     // The target stands in a rock field: every candidate passes the range
     // test at radius 256 but none is enterable.
     rock(&mut s.w, t, 4);
-    assert_eq!(approach_radii(&s.w, 400, 0, false), vec![256]);
+    assert!(approach_radii(&s.w, 400, 0, false).eq([256]));
     let got = approach_search(&mut s.w, s.a, 400);
     let around = |c: CellXY| nearby(&s.w, c, NearbyUse::Approach { unit: s.a });
     // F4's last primary at radius 256 is a quarter turn off the attacker's
@@ -1230,7 +1246,7 @@ fn claim_17_failure_anchor_outside_the_usable_area() {
         }
     }
     glasnost_sim::regions::ensure(&mut w);
-    assert_eq!(approach_radii(&w, 400, 0, false), vec![256]);
+    assert!(approach_radii(&w, 400, 0, false).eq([256]));
     let got = approach_search(&mut w, a, 400);
     let around = |c: CellXY| nearby(&w, c, NearbyUse::Approach { unit: a });
     // F4's last primary at radius 256, a quarter turn off the attacker's
@@ -1356,7 +1372,7 @@ fn claim_22_single_close_radius() {
     let t = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 1, cell_of(10, 0), 0);
     w.obj_mut(a).unwrap().target = Some(Target::Object(t));
     glasnost_sim::regions::ensure(&mut w);
-    assert_eq!(approach_radii(&w, 200, 0, true), Vec::<i32>::new());
+    assert_eq!(approach_radii(&w, 200, 0, true).len(), 0);
     let before = w.rng.clone();
     assert_eq!(
         approach_search(&mut w, a, 200),

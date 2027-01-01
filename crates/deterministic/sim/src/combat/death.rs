@@ -9,6 +9,7 @@ use glasnost_num::F64;
 use crate::combat::damage::{self, Hit};
 use crate::combat::data::WeaponId;
 use crate::combat::effects::{self, Effect};
+use crate::combat::projectile::offset;
 use crate::combat::veterancy::{self, Rank, type_combat};
 use crate::infantry::Seq;
 use crate::rules::Kind;
@@ -74,21 +75,32 @@ fn debris(w: &mut World, id: ObjectId) {
     }
 }
 
+/// Maximum debris items created per destruction or detonation in a capped
+/// gameplay-scripted match (prevents pathological mod debris counts from
+/// exhausting host memory or CPU outside Lua budgets).
+pub(crate) const MAX_SCRIPTED_DEBRIS: i32 = 256; // nocite: design: bounded debris count per destruction in gameplay-scripted matches
+
 /// Throws the debris of a plan, with its draws (S-0312 claim 4, F1).
 fn throw_debris(w: &mut World, p: &DebrisPlan) {
     let tc = &p.tc;
     let half = w.rules().quirks.ranged_draw_half_span;
     // spec: S-0312 F1 (N = R(Y, X − 1))
-    let n = w.rng.ranged(tc.min_debris, tc.max_debris - 1, half);
+    let mut n = w.rng.ranged(tc.min_debris, tc.max_debris - 1, half);
+    if w.object_cap_active() {
+        n = n.min(MAX_SCRIPTED_DEBRIS);
+    }
     let metallic = w.rules().combat.general.metallic_debris.clone();
     // spec: S-0312 F1 (debris animations raised by 20 leptons)
-    let raised = Pos::new(p.pos.x, p.pos.y, p.pos.z + 20);
+    let raised = Pos::new(p.pos.x, p.pos.y, offset(w, p.pos.z, 20));
     if !tc.debris_types.is_empty() {
         // spec: S-0312 claim 4 (revision 44: the voxel debris consists of S-0317 pieces, objects of play created at the unraised position with S-0317 claims 3 and 4 draws, owned by the object's house; that house changes neither their ground-impact hits nor their end's area damage, which carry no attacking house, S-0317 claims 1, 7 and 11)
         deal_debris(w, n, &tc.debris_types, &tc.debris_maximums, p.pos, p.owner);
     } else if !tc.debris_anims.is_empty() {
         let c = tc.debris_anims.len() as i32;
         for _ in 0..n.max(0) {
+            if !w.consume_scripted_secondary() {
+                break;
+            }
             let k = w.rng.ranged(0, c - 1, half);
             let name = tc.debris_anims[k as usize].clone();
             effects::anim(w, &name, raised);
@@ -96,6 +108,9 @@ fn throw_debris(w: &mut World, p: &DebrisPlan) {
     } else {
         let c = metallic.len() as i32;
         for _ in 0..n.max(0) {
+            if !w.consume_scripted_secondary() {
+                break;
+            }
             // spec: S-0312 Edge cases (an empty metallic list: the draws are taken, nothing is created)
             let k = w.rng.ranged(0, c - 1, half);
             if let Some(name) = metallic.get(k as usize).cloned() {
@@ -125,10 +140,20 @@ pub fn deal_debris(
     let max_of = |i: usize| maxima.get(i).copied().unwrap_or(0);
     // spec: S-0303 Edge cases (departure: debris that can never be placed: every paired maximum 0 or −2, so every remainder is 0)
     let never = (0..m).all(|i| matches!(max_of(i), 0 | -2));
-    let mut left = n;
+    let capped = w.object_cap_active();
+    const MAX_SCRIPTED_DEBRIS_STEPS: usize = 1024; // nocite: design: bounded loop iterations for debris dealing in gameplay-scripted matches
+    let mut left = if capped {
+        n.min(MAX_SCRIPTED_DEBRIS)
+    } else {
+        n
+    };
+    let mut created: i32 = 0;
     let mut j: usize = 0;
     while left > 0 {
-        if never && j == m {
+        if (never && j == m)
+            || (capped && (j >= MAX_SCRIPTED_DEBRIS_STEPS || created >= MAX_SCRIPTED_DEBRIS))
+            || !w.consume_scripted_secondary()
+        {
             // spec: S-0303 Edge cases (departure: stop after one full pass over the types, having taken its raw values)
             break;
         }
@@ -146,9 +171,18 @@ pub fn deal_debris(
             // spec: S-0303 Edge cases (departure: a zero divisor, maximum −1, gives the remainder aⱼ; −2147483648 rem −1 is 0; S-0205 claim 3)
             glasnost_num::int::rem(raw.wrapping_abs(), b).min(left)
         };
-        for _ in 0..g.max(0) {
+        let to_make = if capped {
+            g.max(0).min(MAX_SCRIPTED_DEBRIS.saturating_sub(created))
+        } else {
+            g.max(0)
+        };
+        for _ in 0..to_make {
+            if !w.consume_scripted_secondary() {
+                break;
+            }
             // spec: S-0317 Changes for other specs (S-0303 claim 22 and S-0312 claim 4: the debris pieces are objects of play, created with the draws of S-0317 claims 3 and 4)
             crate::pieces::create_named(w, &types[i], at, house);
+            created = created.saturating_add(1);
         }
         // spec: S-0303 F6 (ℓⱼ₊₁ = wrap(ℓⱼ − gⱼ): a negative allocation raises the remaining count)
         left = left.wrapping_sub(g);
@@ -203,14 +237,23 @@ impl<T> Flow<T> {
     }
 }
 
-/// A death weapon to set off: weapon, damage, position, source and house.
+/// A death detonation to set off iteratively on [`DeathChain`].
 #[derive(Clone, Copy, Debug)]
-struct Pending {
-    weapon: WeaponId,
-    damage: i32,
-    pos: Pos,
-    source: ObjectId,
-    house: Option<crate::world::HouseId>,
+enum Pending {
+    /// A killed exploding object's death weapon (S-0312 claim 6).
+    Weapon {
+        weapon: WeaponId,
+        damage: i32,
+        pos: Pos,
+        source: ObjectId,
+        house: Option<crate::world::HouseId>,
+    },
+    /// A destroyed resource-spawning terrain object's demolition blast (S-0302 claim 20).
+    Terrain {
+        warhead: crate::combat::data::WarheadId,
+        damage: i32,
+        pos: Pos,
+    },
 }
 
 /// The rest of a killing hit's death effects after its death weapon
@@ -239,6 +282,8 @@ pub(crate) enum Frame {
     Area(Box<crate::combat::area::AreaRest>),
     /// The rest of a projectile detonation after its area damage.
     Inner(Box<crate::combat::projectile::InnerRest>),
+    /// Removing a destroyed terrain object after its nested demolition blast (S-0302 claim 20).
+    Terrain(ObjectId),
 }
 
 /// The death-weapon chain under way inside one killing hit (S-0312 claim
@@ -278,29 +323,56 @@ fn set_off_death_weapon(
     source: ObjectId,
     house: Option<crate::world::HouseId>,
 ) {
+    run_death_chain(
+        w,
+        Pending::Weapon {
+            weapon,
+            damage,
+            pos,
+            source,
+            house,
+        },
+    );
+}
+
+fn run_death_chain(w: &mut World, first: Pending) {
     use crate::combat::area::DetonationResult;
     let base = w.death_chain.frames.len();
-    let mut next = Some(Pending {
-        weapon,
-        damage,
-        pos,
-        source,
-        house,
-    });
+    let mut next = Some(first);
     let mut last = DetonationResult::Missed;
     loop {
         if let Some(p) = next.take() {
             let mark = w.death_chain.frames.len();
-            // spec: S-0312 claims 6 and 33 (the death weapon goes off at once, inside the killing hit; a death weapon its hits reach nests inside it)
-            let flow = crate::combat::projectile::detonate_weapon_in(
-                w,
-                p.weapon,
-                p.damage,
-                p.pos,
-                Some(p.source),
-                p.house,
-                true,
-            );
+            let flow = match p {
+                Pending::Weapon {
+                    weapon,
+                    damage,
+                    pos,
+                    source,
+                    house,
+                } => {
+                    // spec: S-0312 claims 6 and 33 (the death weapon goes off at once, inside the killing hit; a death weapon its hits reach nests inside it)
+                    crate::combat::projectile::detonate_weapon_in(
+                        w,
+                        weapon,
+                        damage,
+                        pos,
+                        Some(source),
+                        house,
+                        true,
+                    )
+                }
+                Pending::Terrain {
+                    warhead,
+                    damage,
+                    pos,
+                } => {
+                    // spec: S-0302 claim 20 (an ore-spawning terrain object's demolition blast runs iteratively depth-first on DeathChain)
+                    crate::combat::projectile::detonate_area_in(
+                        w, warhead, damage, pos, None, None, true, true,
+                    )
+                }
+            };
             if flow == Flow::Suspended {
                 next = stopped(w, mark);
             }
@@ -327,6 +399,7 @@ fn set_off_death_weapon(
             Frame::Inner(r) => {
                 let _ = crate::combat::projectile::inner_rest(w, *r, last);
             }
+            Frame::Terrain(id) => leave_play(w, id),
         }
     }
 }
@@ -719,7 +792,7 @@ pub(crate) fn kill_in(
         };
         if chain {
             // spec: S-0312 claim 33 (inside a death weapon's detonation this death weapon nests: it goes off before the rest of this object's effects and before the outer detonation's later hits, at any depth)
-            w.death_chain.pending = Some(Pending {
+            w.death_chain.pending = Some(Pending::Weapon {
                 weapon: wp,
                 damage: dmg,
                 pos: rest.o.pos,
@@ -821,7 +894,7 @@ fn passenger_killed_inside(
     if exploding && let Some((wp, dmg)) = death_weapon(w, id) {
         if chain {
             // spec: S-0312 claim 33 (inside a death weapon's detonation this death weapon nests: it goes off before the rest of this object's effects and before the outer detonation's later hits, at any depth)
-            w.death_chain.pending = Some(Pending {
+            w.death_chain.pending = Some(Pending::Weapon {
                 weapon: wp,
                 damage: dmg,
                 pos: rest.o.pos,
@@ -1450,6 +1523,9 @@ fn crew(w: &mut World, id: ObjectId, hit: &Hit) {
         .map_or(0, |u| u.strength);
     let top = s / 2; // spec: S-0312 claim 13 (crew health R(5, trunc(S / 2)))
     // spec: S-0312 claim 13 (a crew that is due takes the creation draw whether or not it can then be placed)
+    if !w.gameplay_can_create(Kind::Infantry, crew_type) {
+        return;
+    }
     let cid = crate::objects::create(w, Kind::Infantry, crew_type, o.owner);
     let Some((pos, layer)) = crew_position(w, id, cid) else {
         // spec: S-0312 claim 13 (a crew that gets no position, or whose placement is refused, never enters play and takes no health draw); S-0611 claim 14 (nor does its creation set)
@@ -1684,19 +1760,42 @@ fn survivors(w: &mut World, id: ObjectId, hit: &Hit, used: usize) {
 
 /// A destroyed terrain object (S-0302 claim 20).
 pub fn terrain_destroyed(w: &mut World, id: ObjectId) {
-    let Some(o) = w.obj(id).cloned() else { return };
+    let _ = terrain_destroyed_in(w, id, false);
+}
+
+/// [`terrain_destroyed`] participating in [`DeathChain`] when `chain` is true
+/// so long connected terrain destruction chains run iteratively without deep
+/// native stack recursion.
+pub(crate) fn terrain_destroyed_in(w: &mut World, id: ObjectId, chain: bool) -> Flow<()> {
+    let Some(o) = w.obj(id).cloned() else {
+        return Flow::Done(());
+    };
     let rules = w.rules_arc();
     let spawns = rules
         .terrain
         .get(o.type_index as usize)
         .is_some_and(|t| t.spawns_resources);
-    if spawns && let Some(h) = rules.combat.general.c4_warhead {
+    if spawns
+        && let Some(h) = rules.combat.general.c4_warhead
+        && w.consume_scripted_secondary()
+    {
         // spec: S-0302 claim 20 (an ore-spawning type: the explosion for 100 with the demolition warhead, and a detonation of 100)
-        crate::combat::projectile::detonate_area(w, h, 100, o.pos, None, None, true);
+        let blast = Pending::Terrain {
+            warhead: h,
+            damage: 100, // spec: S-0302 claim 20 (explosion and detonation of 100)
+            pos: o.pos,
+        };
+        if chain {
+            keep(w, Frame::Terrain(id));
+            w.death_chain.pending = Some(blast);
+            return Flow::Suspended;
+        }
+        run_death_chain(w, blast);
     }
     // spec: S-0302 claim 20 (any other terrain type crumbles and leaves play; its timing is not traced)
     leave_play(w, id);
     let _ = Rank::Rookie;
+    Flow::Done(())
 }
 
 #[cfg(test)]

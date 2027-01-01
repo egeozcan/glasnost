@@ -25,6 +25,7 @@ use glasnost_num::geom::{Facing, direction, eight_direction, root_floor};
 use glasnost_num::{F64, Rounding};
 use serde::{Deserialize, Serialize};
 
+use crate::air::MAX_SAFE_ALTITUDE;
 use crate::combat::damage::{self, Hit};
 use crate::rules::{Behaviour, JumpFields, Kind};
 use crate::turning::Turning;
@@ -219,11 +220,36 @@ fn int(v: i32, mode: Rounding) -> F64 {
     F64::from_i64(i64::from(v), mode)
 }
 
+/// Bound a flight step before the common integer conversion can wrap it.
+/// The legacy conversion is part of the movement formulas.
+fn flight_step(w: &World, v: F64, limit: i32, mode: Rounding) -> i32 {
+    if w.object_cap_active() {
+        let limit = int(limit, mode);
+        v.max(limit.negated()).min(limit).to_i32_common()
+    } else {
+        v.to_i32_common()
+    }
+}
+
+fn difference(w: &World, a: i32, b: i32) -> i32 {
+    if w.object_cap_active() {
+        a.saturating_sub(b)
+    } else {
+        a.wrapping_sub(b)
+    }
+}
+
 /// The jumpjet fields of an object's type (claim 1).
 pub fn fields(w: &World, id: ObjectId) -> Option<JumpFields> {
     let o = w.obj(id)?;
     o.jump.as_ref()?;
-    Some(w.rules().unit(o.kind, o.type_index)?.jump)
+    let mut f = w.rules().unit(o.kind, o.type_index)?.jump;
+    if w.object_cap_active() {
+        // Use the same reachable target on every path into flight, including
+        // factory releases and units that predate the script.
+        f.height = f.height.min(MAX_SAFE_ALTITUDE);
+    }
+    Some(f)
 }
 
 /// Whether the object moves with the jumpjet locomotor.
@@ -399,7 +425,9 @@ fn adjusted_height(w: &World, id: ObjectId) -> i32 {
 }
 
 fn centre_height(w: &World, c: CellXY) -> i32 {
-    w.surface_at(256 * c.x + 128, 256 * c.y + 128) // spec: S-0204 claim 3 (the centre of a cell is (256x + 128, 256y + 128))
+    // spec: S-0204 claim 3 (the centre of a cell is (256x + 128, 256y + 128))
+    let centre = |v: i32| v.wrapping_mul(256).wrapping_add(128);
+    w.surface_at(centre(c.x), centre(c.y))
 }
 
 // ---------------------------------------------------------------------------
@@ -586,7 +614,12 @@ pub fn start_in_flight(w: &mut World, id: ObjectId, phase: Phase, height: i32) {
     }
     leave_ground(w, id);
     let Some(o) = w.obj(id) else { return };
-    let z = w.surface_at(o.pos.x, o.pos.y) + height;
+    let height = if w.object_cap_active() {
+        height.clamp(-MAX_SAFE_ALTITUDE, MAX_SAFE_ALTITUDE)
+    } else {
+        height
+    };
+    let z = w.surface_at(o.pos.x, o.pos.y).wrapping_add(height);
     if let Some(ob) = w.obj_mut(id) {
         ob.pos.z = z;
     }
@@ -972,8 +1005,8 @@ fn retention_rejects(w: &mut World, id: ObjectId) -> bool {
         // spec: S-0502 claim 28 (row 3: the target direction, S-0204 claim 8's horizontal direction from the vehicle to its target, is at most 16384 facing units from the current turret facing, not the movement heading; a type without a turret uses the same facing; inclusive at 16384)
         let t = crate::process::target_pos(w, target);
         let d = direction(
-            i64::from(t.x - o.pos.x),
-            i64::from(t.y - o.pos.y),
+            i64::from(difference(w, t.x, o.pos.x)),
+            i64::from(difference(w, t.y, o.pos.y)),
             w.rules().quirks.table_direction,
         );
         facing_difference(d, o.turret.value(w.tick)).abs() <= 16384 // spec: S-0502 claim 28 (at most 16384 facing units)
@@ -1395,11 +1428,18 @@ fn clearance(w: &World, c: CellXY) -> (i32, i32) {
         .filter_map(|&x| w.obj(x))
         .find(|x| x.kind == Kind::Building)
     {
-        allowance = BUILDING_LEVEL
-            * w.rules()
-                .buildings
-                .get(b.type_index as usize)
-                .map_or(0, |t| t.building.art_height);
+        let levels = w
+            .rules()
+            .buildings
+            .get(b.type_index as usize)
+            .map_or(0, |t| t.building.art_height);
+        allowance = if w.object_cap_active() {
+            BUILDING_LEVEL
+                .saturating_mul(levels)
+                .clamp(-MAX_SAFE_ALTITUDE, MAX_SAFE_ALTITUDE)
+        } else {
+            BUILDING_LEVEL.wrapping_mul(levels)
+        };
     } else if list
         .iter()
         .filter_map(|&x| w.obj(x))
@@ -1408,7 +1448,7 @@ fn clearance(w: &World, c: CellXY) -> (i32, i32) {
         allowance = OCCUPIED_CLEARANCE;
     }
     let bridge = if w.high_bridge(c) { BRIDGE_HEIGHT } else { 0 };
-    (base + allowance, bridge)
+    (base.wrapping_add(allowance), bridge)
 }
 
 /// F3: the ground reference with the look-ahead.
@@ -1416,7 +1456,9 @@ fn look_ahead(w: &World, id: ObjectId, j: &JumpState, mode: Rounding) -> i32 {
     let p = pos(w, id);
     let own = p.cell();
     let (c_base, c_bridge) = clearance(w, own);
-    let mut c = c_base + c_bridge;
+    // Capped clearances are bounded above the terrain and below it, so
+    // even the sum of both cells and decks fits. Legacy sums wrap.
+    let mut c = c_base.wrapping_add(c_bridge);
     let mut n = c;
     if j.vc.gt(F64::ZERO) {
         // spec: S-0502 F3 (N counts only while v_c > 0: the clearance of the neighbouring cell in the 8-direction of the movement heading, S-0204 claim 10)
@@ -1426,15 +1468,15 @@ fn look_ahead(w: &World, id: ObjectId, j: &JumpState, mode: Rounding) -> i32 {
         let (n_base, n_bridge) = clearance(w, ahead);
         if w.rules().quirks.jumpjet_lookahead_bridge {
             // spec: S-0502 F3 and quirks.jumpjet_lookahead_bridge (the original adds the neighbouring cell's bridge height to the own cell's clearance instead of to N)
-            c += n_bridge;
+            c = c.wrapping_add(n_bridge);
             n = n_base;
         } else {
-            n = n_base + n_bridge;
+            n = n_base.wrapping_add(n_bridge);
         }
     }
     let _ = mode;
     // spec: S-0502 F3 (g = N when N > C; otherwise trunc((N + C) / 2))
-    if n > c { n } else { (n + c) / 2 }
+    if n > c { n } else { n.wrapping_add(c) / 2 }
 }
 
 /// The ordinary height step of F2 to F4: the new world height, and whether
@@ -1442,6 +1484,9 @@ fn look_ahead(w: &World, id: ObjectId, j: &JumpState, mode: Rounding) -> i32 {
 fn height_step(w: &World, id: ObjectId, j: &mut JumpState, f: &JumpFields, mode: Rounding) -> i32 {
     let p = pos(w, id);
     let phase = j.phase;
+    if w.object_cap_active() {
+        j.ht = j.ht.clamp(-MAX_SAFE_ALTITUDE, MAX_SAFE_ALTITUDE);
+    }
     let wobbles = matches!(phase, Phase::Hovering | Phase::Cruising) && !f.no_wobble;
     // spec: S-0502 F2 (φ′ = φ + 2π / (15 / W) in hovering and cruising without the no-wobble flag, otherwise 0; each division and the addition rounded separately)
     j.phi = if wobbles {
@@ -1451,11 +1496,12 @@ fn height_step(w: &World, id: ObjectId, j: &mut JumpState, f: &JumpFields, mode:
         F64::ZERO
     };
     // spec: S-0502 F2 (h_d = trunc(sin φ′ × d + h_t), table sine)
-    let hd = sin_q(w, j.phi, mode)
+    let desired = sin_q(w, j.phi, mode)
         .mul(int(f.deviation, mode), mode)
-        .add(int(j.ht, mode), mode)
-        .to_i32_common();
+        .add(int(j.ht, mode), mode);
+    let hd = flight_step(w, desired, MAX_SAFE_ALTITUDE, mode);
     let direct = direct_reference(w, p, f.crash, mode);
+    let ceiling = direct + MAX_SAFE_ALTITUDE;
     let over_dest = j.dest.is_some_and(|d| d.cell() == p.cell());
     // spec: S-0502 claim 9 and F3 (revision 14: the look-ahead in every state except grounded and descending, crashing included even at zero speed, when the movement point, not the order-level destination, is in another cell, and always for a balloon-hover type; otherwise, no movement point included, the direct reference)
     let elsewhere = j.dest.is_some_and(|d| d.cell() != p.cell());
@@ -1470,24 +1516,32 @@ fn height_step(w: &World, id: ObjectId, j: &mut JumpState, f: &JumpFields, mode:
     } else {
         direct
     };
-    let u = p.z - g;
+    let u = difference(w, p.z, g);
     let c = f.climb;
+    let target = if w.object_cap_active() {
+        g.saturating_add(hd)
+    } else {
+        g.wrapping_add(hd)
+    };
     // spec: S-0502 F4 (the climb or descent by c per tick, snapping to g + h_d when within one step; never below the terrain or the deck)
     let mut z = if u < hd {
         if int(u, mode).add(c, mode).ge(int(hd, mode)) {
-            g + hd
+            target
         } else {
-            int(p.z, mode).add(c, mode).to_i32_common()
+            flight_step(w, int(p.z, mode).add(c, mode), ceiling, mode)
         }
     } else if u > hd {
         if int(hd, mode).ge(int(u, mode).sub(c, mode)) {
-            g + hd
+            target
         } else {
-            int(p.z, mode).sub(c, mode).to_i32_common()
+            flight_step(w, int(p.z, mode).sub(c, mode), ceiling, mode)
         }
     } else {
         p.z
     };
+    if w.object_cap_active() {
+        z = z.min(ceiling);
+    }
     z = z.max(direct);
     // spec: S-0502 claim 8 and F4 (r24, Q-3042: ground hold: with u from before the step, u_h = u when u ≤ h_d and max(u, 0) when u > h_d; not over its movement point's cell and u_h < trunc(h_d / 2) sets the current speed to 0, so for a negative h_d, as in crashing, exactly when u ≤ h_d)
     let uh = if u <= hd { u } else { u.max(0) };
@@ -1498,20 +1552,41 @@ fn height_step(w: &World, id: ObjectId, j: &mut JumpState, f: &JumpFields, mode:
     z
 }
 
+// spec: S-0204 claim 2 (leptons per cell in the order window)
+const MAX_STEP: i32 = (crate::orders::WINDOW_MAX + 1) * 256 - 1;
+
 /// F5: the new horizontal position after a step of `v` leptons along the
 /// heading `f`.
 pub fn step_position(w: &World, p: Pos, heading: Facing, v: i32, mode: Rounding) -> (i32, i32) {
     if v == 0 {
         return (p.x, p.y);
     }
-    if w.rules().quirks.jumpjet_step_truncation {
+    let capped = w.object_cap_active();
+    // Keep even repeated extreme steps within the same coordinate window
+    // used for order destinations. Bound the displacement before F5 too.
+    let lo = crate::orders::WINDOW_MIN * 256; // spec: S-0204 claim 2 (leptons per cell)
+    let v = if capped {
+        v.clamp(-MAX_STEP, MAX_STEP)
+    } else {
+        v
+    };
+    let (x, y) = if w.rules().quirks.jumpjet_step_truncation {
         // spec: S-0502 F5 and quirks.jumpjet_step_truncation (x′ = trunc(x + v cos θ), y′ = trunc(y − v sin θ), θ = (F_s − 16383) × (−2π / 65534), table trigonometry)
         let bias = crate::table_trig::bias(w);
         crate::walk::step_point_b(p.x, p.y, heading, v, true, mode, bias)
     } else {
         // spec: S-0502 Edge cases (step truncation off: x′ = x + round(v sin α), y′ = y − round(v cos α), α = 2πF / 65536, rounding half away from zero, exact functions)
         let (sx, cy) = glasnost_num::bigmath::rounded_sin_cos(heading, v);
-        (p.x + sx, p.y - cy)
+        if capped {
+            (p.x.saturating_add(sx), p.y.saturating_sub(cy))
+        } else {
+            (p.x.wrapping_add(sx), p.y.wrapping_sub(cy))
+        }
+    };
+    if capped {
+        (x.clamp(lo, MAX_STEP), y.clamp(lo, MAX_STEP))
+    } else {
+        (x, y)
     }
 }
 
@@ -1720,7 +1795,7 @@ pub fn lift_onto_deck(w: &mut World, id: ObjectId) {
 pub fn lift_descend(w: &mut World, id: ObjectId) {
     let Some(o) = w.obj(id) else { return };
     let r = height_above(w, id);
-    let below = Pos::new(o.pos.x, o.pos.y, o.pos.z - r);
+    let below = Pos::new(o.pos.x, o.pos.y, difference(w, o.pos.z, r));
     release_slot(w, id);
     // spec: S-0607 claim 17 (it releases its hover slot and enters descending with no destination) and S-0502 claim 15 (descent: target height 0)
     upd(w, id, |j| {
@@ -1743,11 +1818,12 @@ pub fn lift_settle(w: &mut World, id: ObjectId) {
         Layer::Ground
     };
     let below = height_above(w, id).min(0);
+    let z = difference(w, o.pos.z, below);
     if below < 0
         && let Some(ob) = w.obj_mut(id)
     {
         // spec: S-0607 claim 13 and Edge cases (quirks.lift_impact_removes_survivor off: a survivor is placed on the surface below its impact point, grounded and set down)
-        ob.pos.z -= below;
+        ob.pos.z = z;
     }
     release_slot(w, id);
     release_reservation(w, id);

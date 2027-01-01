@@ -71,15 +71,26 @@ pub fn create(w: &mut World, anim: u32, pos: Pos) {
     let Some(a) = rules.animations.get(anim as usize) else {
         return;
     };
+    if w.object_cap_active()
+        && (crate::anims::live_cap_reached(w) || !w.consume_scripted_secondary())
+    {
+        return;
+    }
     // spec: S-0615 claim 2 (creation and immediate start-event effects have their usual conditional draws; the stage is frozen, so no later middle event, claim 4)
     crate::load::anim_created(w, &a.name, Some((pos.x, pos.y, pos.z)), true);
+    // Start effects can themselves create animations, as for infantry makers.
+    if w.object_cap_active() && crate::anims::live_cap_reached(w) {
+        return;
+    }
     // spec: S-0109 claim 17 and F5 (A₀ = 1.0; quirks.anim_damage_starts_at_one off: 0.0)
     let acc = if rules.quirks.anim_damage_starts_at_one {
         F64::from_i64(1, rules.mode)
     } else {
         F64::ZERO
     };
-    let id = w.new_id();
+    let Some(id) = w.try_new_id() else {
+        return;
+    };
     w.walkers.insert(
         id,
         Walker {
@@ -265,8 +276,9 @@ fn removal_test(w: &mut World, id: ObjectId, wk: &Walker) -> bool {
         .and_then(|a| a.frames)
         // spec: S-0615 claim 11 and Import mapping (Unknown frame count: N = 0, as S-0109 F2 for a type with no sprite, so the threshold is −1; a departure with no switch, the importer warns)
         .unwrap_or(0);
+    // A walker may have already wrapped before the first v2 mutation.
     // spec: S-0615 claim 11 (an expiring walker whose stage is at least ⌊N / 2⌋ − 1 is removed; Short sprites: the formula stands)
-    if wk.stage >= n / 2 - 1 {
+    if wk.stage >= n / 2 - 1 || (wk.stage < 0 && w.object_cap_active()) {
         remove(w, id);
         return true;
     }
@@ -283,7 +295,12 @@ fn expire(w: &World, wk: &mut Walker, clear: bool) {
         .map_or(0, |a| a.running_frames);
     wk.expiring = true;
     // spec: S-0615 claim 11 (the stage is set to 8R + 1) and S-0205 claim 1 (an integer result outside the range wraps)
-    wk.stage = 8i32.wrapping_mul(r).wrapping_add(1);
+    wk.stage = if w.object_cap_active() {
+        // nocite: design: a malformed running-frame count must not wrap expiry below zero
+        r.max(0).saturating_mul(8).saturating_add(1)
+    } else {
+        r.wrapping_mul(8).wrapping_add(1) // spec: S-0205 claim 1
+    };
     if clear {
         // spec: S-0615 claim 11 (expiry from claims 4 or 9 clears the destination; on landing it can be kept)
         wk.dest = None;

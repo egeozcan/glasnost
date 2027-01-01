@@ -275,6 +275,36 @@ pub fn blocked(w: &World) -> bool {
     w.tick <= w.orders_blocked_through
 }
 
+/// Orders still permitted after a house is defeated: breaking an existing
+/// alliance (S-0414 claim 13; forming one is still rejected by
+/// `victory::alliance` under claim 12), changing game speed (S-0201 claim 17),
+/// and closing route mode (S-0213 claim 16h; `routes::apply_commit` is a no-op
+/// once defeated so surviving units cannot be moved).
+pub(crate) fn allowed_when_defeated(order: &Order) -> bool {
+    matches!(
+        order,
+        Order::Alliance { .. } | Order::GameSpeed { .. } | Order::RouteCommit
+    )
+}
+
+/// Pending-queue filter for a defeated house: keeps [`allowed_when_defeated`]
+/// orders as well as already-admitted [`Order::Detonate`] orders routed into
+/// a defeated planter's queue under `quirks.detonate_in_planter_name` on
+/// behalf of an undefeated carrier owner (S-0213 claim 11).
+pub(crate) fn keep_pending_when_defeated(w: &World, order: &Order) -> bool {
+    if allowed_when_defeated(order) {
+        return true;
+    }
+    matches!(
+        order,
+        Order::Detonate { actor }
+            if w.rules().quirks.detonate_in_planter_name
+                && w.obj(*actor)
+                    .and_then(|o| o.owner)
+                    .is_none_or(|owner| !w.is_defeated_locked(owner))
+    )
+}
+
 /// Issues an order in a house's name during the current tick. Returns
 /// whether it was taken (S-0213 claims 1 and 2).
 ///
@@ -286,6 +316,12 @@ pub fn blocked(w: &World) -> bool {
 pub fn issue(w: &mut World, house: HouseId, order: Order) -> bool {
     // nocite: our own input validation (#155): the route marker is the simulation's own (S-0213 claim 17 lets a route-issued order keep the route), never an input
     if matches!(order, Order::Routed(_)) {
+        return false;
+    }
+    // A house defeated via gameplay script `defeat_house` (which can leave units alive)
+    // cannot submit external gameplay orders, while keeping S-0414 claim 13 alliance-breaking,
+    // S-0201 claim 17 game-speed changes, and S-0213 claim 16h route-mode closure intact.
+    if w.is_defeated_locked(house) && !allowed_when_defeated(&order) {
         return false;
     }
     // nocite: our own input validation (#219): a cell outside the window is refused before any arithmetic on it; S-0213 claim 4 checks no cell, and S-0513 claims 1 and 3 take off-map cells, which the window keeps
@@ -450,6 +486,35 @@ fn refused_while_disabled(w: &World, order: &Order) -> bool {
         && crate::econ::power::unit_disabled(w, actor)
 }
 
+/// Applies a gameplay-scripted unit order directly between ticks without
+/// touching `House::pending` or `orders::blocked`.
+pub fn apply_scripted(w: &mut World, house: HouseId, order: Order) -> bool {
+    if matches!(order, Order::Routed(_)) || !in_window(&order) || refused_while_disabled(w, &order)
+    {
+        return false;
+    }
+    let Some(actor) = order.actor() else {
+        return false;
+    };
+    if w.obj(actor).and_then(|o| o.owner) != Some(house) {
+        return false;
+    }
+    crate::routes::order_ends(w, &order);
+    crate::infantry::watch_test(w, actor);
+    if is_behaviour(&order) {
+        let dest = match &order {
+            Order::Behaviour { dest, .. } => *dest,
+            _ => None,
+        };
+        apply_behaviour(w, &order, dest);
+    } else {
+        apply_other(w, house, &order);
+    }
+    crate::infantry::watch_test(w, actor);
+    crate::strike::sweep(w);
+    true
+}
+
 /// Applies every house's pending orders (S-0213 claims 1 and 3): houses
 /// in house order; per house the orders that are not behaviour orders in
 /// issue order, then the behaviour orders in issue order.
@@ -459,6 +524,17 @@ pub fn apply_pending(w: &mut World) {
     for hi in 0..w.houses.len() {
         let house = HouseId(hi as u8);
         let orders = std::mem::take(&mut w.houses[hi].pending);
+        let orders: Vec<Order> = if w.is_defeated_locked(house) {
+            orders
+                .into_iter()
+                .filter(|o| keep_pending_when_defeated(w, o))
+                .collect()
+        } else {
+            orders
+        };
+        if orders.is_empty() {
+            continue;
+        }
         // spec: S-0213 claim 3 (non-behaviour orders first, in issue order)
         // design: C7-P5 yield (only an order that takes effect ends a unit's giving way: `path::order_given` in the stop, scatter and deploy arms and in `apply_behaviour`, #300)
         for o in orders.iter().filter(|o| !is_behaviour(o)) {

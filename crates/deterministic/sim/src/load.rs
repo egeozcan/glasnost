@@ -323,8 +323,15 @@ pub(crate) fn middle_event(
 ) {
     let q = w.rules().quirks;
     if let Some((p, n)) = a.particles {
+        let mut count = n.max(0);
+        if w.object_cap_active() {
+            count = count.min(crate::combat::death::MAX_SCRIPTED_DEBRIS);
+        }
         // spec: S-0109 claim 14 (particles requested when a type is given and the count is positive; not gated by height; created in the shared gas system of S-0613 claim 1)
-        for _ in 0..n.max(0) {
+        for _ in 0..count {
+            if !w.consume_scripted_secondary() {
+                break;
+            }
             crate::gas::middle_event_particle(w, p, at);
         }
     }
@@ -576,6 +583,11 @@ pub fn new_game(
         trace: Default::default(),
         gameplay_events: None,
         upgrades: None,
+        gameplay_ext: None,
+        v2_id_reserve: false,
+        gameplay_object_cap: None,
+        scripted_secondary_ops: 0,
+        scripted_creations: 0,
         pathfinder: Default::default(),
     };
     let q = rules.quirks;

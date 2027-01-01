@@ -503,6 +503,45 @@ pub fn meter(b: i32, o: i32, d: i32, n: i32, mode: Rounding) -> (i32, [F64; 3]) 
     (a, [ext(i64::from(o.max(0))), ext(v), ext(wv)])
 }
 
+/// Apply script offsets to the signed building sums, after wrapping and
+/// before blackouts. AI projections use the same meter without the blackout.
+pub fn with_offsets(output: i32, drain: i32, offsets: (i32, i32)) -> (i32, i32) {
+    (
+        output.saturating_add(offsets.0).max(0),
+        drain.saturating_add(offsets.1).max(0),
+    )
+}
+
+fn compute_totals(w: &World, h: HouseId, timed: bool) -> (i32, i32, bool) {
+    let ids = counted(w, h);
+    let mut o = 0i32;
+    let mut d = 0i32;
+    let mut drained = false;
+    for &id in &ids {
+        // spec: S-0405 claim 7 and F1 (each building's output uses its health at this moment)
+        let out = building_output(w, id);
+        // spec: S-0405 claim 7 (O and D: the sums over the counted buildings); S-0205 claim 1 (an integer result outside the range wraps)
+        o = o.wrapping_add(out);
+        d = d.wrapping_add(building_drain(w, id));
+        // spec: S-0405 claim 5 (a counted building whose output is above 0 and that is being drained)
+        if out > 0 && being_drained(w, id) {
+            drained = true;
+        }
+    }
+    if let Some(&offsets) = w
+        .gameplay_ext
+        .as_ref()
+        .and_then(|g| g.power_offsets.get(&h))
+    {
+        (o, d) = with_offsets(o, d, offsets);
+    }
+    // spec: S-0405 claim 5 (during a blackout the output O is 0; the drain is unchanged)
+    if timed || drained {
+        o = 0;
+    }
+    (o, d, drained)
+}
+
 /// The power part of a house's update (claims 4 to 7 and 11): a running
 /// timed blackout that ends here ends first; then a due house works out its
 /// power. Returns whether the totals changed (S-0410 claim 2).
@@ -528,25 +567,7 @@ pub fn house_update(w: &mut World, h: HouseId) -> bool {
     p.due = false;
     let timed = p.blackout_end.is_some_and(|end| t < end);
     let before = (p.output, p.drain);
-    let ids = counted(w, h);
-    let mut o = 0i32;
-    let mut d = 0i32;
-    let mut drained = false;
-    for &id in &ids {
-        // spec: S-0405 claim 7 and F1 (each building's output uses its health at this moment)
-        let out = building_output(w, id);
-        // spec: S-0405 claim 7 (O and D: the sums over the counted buildings); S-0205 claim 1 (an integer result outside the range wraps)
-        o = o.wrapping_add(out);
-        d = d.wrapping_add(building_drain(w, id));
-        // spec: S-0405 claim 5 (a counted building whose output is above 0 and that is being drained)
-        if out > 0 && being_drained(w, id) {
-            drained = true;
-        }
-    }
-    // spec: S-0405 claim 5 (during a blackout the output O is 0; the drain is unchanged)
-    if timed || drained {
-        o = 0;
-    }
+    let (o, d, drained) = compute_totals(w, h, timed);
     let p = &mut w.houses[hi].econ.power;
     p.output = o;
     p.drain = d;
@@ -556,6 +577,30 @@ pub fn house_update(w: &mut World, h: HouseId) -> bool {
     crate::econ::production::power_changed(w, h);
     // S-0405 claim 15 (the charge hold of superweapons that depend on power) is S-0512's: `superweapons::charge::availability` suspends and resumes on the low-power state, and `charge::house_update` runs it when that state changed (S-0512 claims 2, 4 and 6).
     changed
+}
+
+/// Recomputes a house's power totals immediately after a gameplay-scripted
+/// power-offset change without advancing `p.updated`, ending timed blackouts,
+/// or ticking superweapon readiness.
+pub fn recalc(w: &mut World, h: HouseId) {
+    let hi = usize::from(h.0);
+    if hi >= w.houses.len() {
+        return;
+    }
+    let was_low = low_power(w, h);
+    let timed = blackout_running(w, h);
+    let (o, d, drained) = compute_totals(w, h, timed);
+    let p = &mut w.houses[hi].econ.power;
+    p.output = o;
+    p.drain = d;
+    p.drain_blackout = drained;
+    p.due = false;
+    crate::econ::production::power_changed(w, h);
+    crate::econ::radar::mark_due(w, h);
+    let now_low = low_power(w, h);
+    if now_low != was_low && !w.rules().superweapons.types.is_empty() {
+        crate::superweapons::charge::availability(w, h, None);
+    }
 }
 
 /// The in-operation test (claim 8), read live.

@@ -14,8 +14,6 @@
 //! Every object on the map has the in-the-playfield mark (no object arrives
 //! from outside the usable area yet).
 
-use glasnost_num::geom::root_floor;
-
 use crate::infantry::{self, Seq};
 use crate::rules::{Behaviour, Kind};
 use crate::world::{ObjectId, Pos, Target, World};
@@ -31,18 +29,7 @@ fn point(w: &World, t: Target) -> Pos {
 
 /// ρ₃ between two points (S-0215 F4).
 pub(crate) fn rho3(w: &World, a: Pos, b: Pos) -> i64 {
-    let r = w.rules();
-    let (dx, dy, dz) = (
-        i64::from(a.x - b.x),
-        i64::from(a.y - b.y),
-        i64::from(a.z - b.z),
-    );
-    // spec: S-0215 F4 (ρ₃ = trunc(r(n₃)), the table square root; quirks.table_root_distance)
-    root_floor(
-        (dx * dx + dy * dy + dz * dz) as u64,
-        r.quirks.table_root_distance,
-        r.mode,
-    ) as i64
+    crate::combat::range::distance(w, a, b, true)
 }
 
 /// Whether the actor's target is in range for the approach step (S-0215
@@ -213,17 +200,8 @@ fn crushing_approach(w: &World, id: ObjectId) -> bool {
     ) {
         return false;
     }
-    let (dx, dy, dz) = (
-        i64::from(t.pos.x - o.pos.x),
-        i64::from(t.pos.y - o.pos.y),
-        i64::from(t.pos.z - o.pos.z),
-    );
-    // spec: S-0210 F2 (d = trunc(√̃(Δx² + Δy² + Δz²)) between the centres; the attack-target variant needs d < R, strict)
-    let d = root_floor(
-        (dx * dx + dy * dy + dz * dz) as u64,
-        r.quirks.table_root_distance,
-        r.mode,
-    ) as i64;
+    // spec: S-0210 F2 (d between the centres, d < R strict)
+    let d = rho3(w, t.pos, o.pos);
     d < i64::from(r.general.crush_range)
 }
 
@@ -345,10 +323,14 @@ pub fn step(w: &mut World, id: ObjectId) {
         if can_recalculate && !ranged {
             let rp = r_prime(w, id, t, f2);
             let m = rules.general.approach_reset_multiplier;
-            // spec: S-0215 F10 (m × r′, a signed 32-bit product that wraps)
-            let threshold = m.wrapping_mul(rp);
+            // spec: S-0215 F10 (m × r′, a signed 32-bit product in legacy matches)
+            let threshold = if w.object_cap_active() {
+                i64::from(m) * i64::from(rp)
+            } else {
+                i64::from(m.wrapping_mul(rp))
+            };
             // spec: S-0215 F10 (cleared when ρ₃(target, destination) > m × r′, strictly)
-            if rho3(w, point(w, t), point(w, d)) > i64::from(threshold) {
+            if rho3(w, point(w, t), point(w, d)) > threshold {
                 if let Some(ob) = w.obj_mut(id) {
                     ob.dest = None;
                 }

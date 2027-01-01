@@ -409,12 +409,20 @@ fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 #[serde(deny_unknown_fields)]
 struct Script {
     file: String,
+    #[serde(default, deserialize_with = "present")]
+    api_version: Option<i32>,
     #[serde(default)]
     events: Vec<String>,
     #[serde(default, deserialize_with = "present")]
     every: Option<u32>,
     #[serde(default)]
     units: bool,
+    #[serde(default)]
+    buildings: bool,
+    #[serde(default)]
+    houses: bool,
+    #[serde(default)]
+    override_victory: bool,
 }
 
 #[derive(Deserialize)]
@@ -999,9 +1007,21 @@ impl ModPackage {
             let source = text(&mut files, &script.file, ".lua")
                 .map_err(|why| format!("Script {n}: {why}"))?;
             let events: Vec<_> = script.events.iter().map(String::as_str).collect();
+            let options = gameplay::ProgramOptions {
+                api_version: script.api_version,
+                buildings: script.buildings,
+                houses: script.houses,
+                override_victory: script.override_victory,
+            };
             scripts.push(
-                gameplay::Program::compile(&source, &events, script.every, script.units)
-                    .map_err(|why| format!("Script {n} {}: {why}", script.file))?,
+                gameplay::Program::compile_with(
+                    &source,
+                    &events,
+                    script.every,
+                    script.units,
+                    options,
+                )
+                .map_err(|why| format!("Script {n} {}: {why}", script.file))?,
             );
         }
         let mut generators = Vec::new();

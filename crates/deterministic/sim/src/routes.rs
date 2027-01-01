@@ -621,7 +621,7 @@ fn drop_orphans(w: &mut World) {
 
 /// Ends the object's route (S-0213 claims 16f and 17): a holder stops
 /// holding and lowers its house's count at once. The record stays.
-fn end(w: &mut World, id: ObjectId) {
+pub(crate) fn end(w: &mut World, id: ObjectId) {
     let Some(r) = w.routes.routes.get_mut(&id) else {
         return;
     };
@@ -965,6 +965,9 @@ fn loop_attack_moves(w: &mut World, house: HouseId, actor: ObjectId) {
 /// committed, and a holder that had no committed point left to follow
 /// starts at once if its current behaviour is *guard* or continual.
 pub fn apply_commit(w: &mut World, house: HouseId) {
+    if w.is_defeated_locked(house) {
+        return;
+    }
     let waiting: Vec<ObjectId> = w
         .routes
         .routes

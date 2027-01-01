@@ -2005,7 +2005,9 @@ pub fn shot(w: &mut World, firer: ObjectId, target: Target, fire_point: Pos, imp
     if d.lt(F64::from_i64(240, mode)) {
         return;
     }
-    let id = w.new_id();
+    let Some(id) = w.try_new_id() else {
+        return;
+    };
     w.waves.insert(
         id,
         Wave {

@@ -10,6 +10,7 @@ use glasnost_num::geom::isqrt;
 
 use crate::combat::check::{Answer, check};
 use crate::combat::effects::Effect;
+use crate::combat::fire::delayed_fire_due;
 use crate::rules::{Behaviour, Kind};
 use crate::world::{ObjectId, Target, World};
 
@@ -136,10 +137,7 @@ pub fn recruit(w: &mut World, master: ObjectId) -> bool {
         _ => false,
     };
     // spec: S-0518 claim 6 (max(d − 1, 0) ticks after recruitment for a supporter that takes its turns after the master in the update order, S-0203 claim 3; one tick later for one before it)
-    let due = w
-        .tick
-        .wrapping_add((delay_field(w) - 1).max(0))
-        .wrapping_add(i32::from(before));
+    let due = delayed_fire_due(w, delay_field(w)).wrapping_add(i32::from(before));
     if let Some(ob) = w.obj_mut(master) {
         // spec: S-0518 claim 4 (the support count rises by 1; no shot in this processing)
         ob.combat.support = ob.combat.support.wrapping_add(1);
@@ -154,7 +152,7 @@ pub fn recruit(w: &mut World, master: ObjectId) -> bool {
 /// The master's own delayed shot starts (claim 7): always, whatever the
 /// type's animation flag; the countdown is the delayed-fire field.
 pub fn start_shot(w: &mut World, master: ObjectId) {
-    let due = w.tick.wrapping_add((delay_field(w) - 1).max(0));
+    let due = delayed_fire_due(w, delay_field(w));
     if let Some(ob) = w.obj_mut(master) {
         ob.combat.delayed_shot = Some(due);
         // spec: S-0518 claim 7 (the master's shot and its final check use slot 0)

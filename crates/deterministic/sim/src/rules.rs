@@ -1112,6 +1112,8 @@ pub struct SimRules {
     pub triggers: crate::triggers::Rules,
     /// Spawners and rocket parameter sets (S-0506).
     pub missiles: crate::spawn::MissileRules,
+    /// Capped creation costs derived once from spawn and slave rules (S-0611 F5).
+    pub(crate) creation_set_sizes: crate::objects::CreationSetSizes,
     /// Aircraft flight and pads (S-0501).
     pub air: crate::air::AirRules,
     /// Cloak and disguise (S-0516).
@@ -1587,12 +1589,9 @@ impl SimRules {
             .warnings
             .extend(crate::spawn::count_limits(&missiles, &econ.harvest));
         // design: #344 (a full creation set above our engine's limit: the importer warns)
-        missiles
-            .warnings
-            .extend(crate::objects::creation_set_limits(
-                &missiles,
-                &econ.harvest,
-            ));
+        let (creation_set_sizes, warnings) =
+            crate::objects::creation_set_limits(&missiles, &econ.harvest);
+        missiles.warnings.extend(warnings);
         let superweapons = crate::superweapons::SwRules::new(r, &names, &combat, &animations, mode);
         let warhead_names: Vec<String> = combat.warheads.iter().map(|h| h.name.clone()).collect();
         for a in &mut animations {
@@ -1626,6 +1625,7 @@ impl SimRules {
             crates,
             superweapons,
             missiles,
+            creation_set_sizes,
             air: crate::air::AirRules::new(r, mode),
             cloak: crate::cloak::CloakRules::new(g, &names, mode),
             econ,

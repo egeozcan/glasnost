@@ -4,12 +4,12 @@
 
 use glasnost_map::{CellXY, NO_OVERLAY};
 use glasnost_num::F64;
-use glasnost_num::geom::root_floor;
 
 use crate::combat::damage::{self, Hit};
 use crate::combat::data::{WarheadId, WarheadRules};
 use crate::combat::death::{Flow, Frame};
 use crate::combat::effects::Effect;
+use crate::combat::projectile::{d3 as dist, difference};
 use crate::rules::Kind;
 use crate::world::{HouseId, Layer, ObjectId, Pos, World};
 
@@ -183,12 +183,6 @@ pub fn radii(w: &World, warhead: WarheadId) -> (i32, i32) {
     (big_r, k)
 }
 
-/// ⌊r(n)⌋ of a squared distance.
-fn root(w: &World, n: i64) -> i32 {
-    let r = w.rules();
-    root_floor(n as u64, r.quirks.table_root_distance, r.mode) as i32
-}
-
 /// The epicentre distance after claim 10 (S-0303): an aircraft in the air
 /// (S-0308's test) counts at half its distance, truncated.
 fn half_in_air(w: &World, id: ObjectId, d: i32) -> i32 {
@@ -199,16 +193,6 @@ fn half_in_air(w: &World, id: ObjectId, d: i32) -> i32 {
     } else {
         d
     }
-}
-
-/// The spatial distance of S-0303 claim 7 from P to a point.
-fn dist(w: &World, p: Pos, q: Pos) -> i32 {
-    let (dx, dy, dz) = (
-        i64::from(p.x - q.x),
-        i64::from(p.y - q.y),
-        i64::from(p.z - q.z),
-    );
-    root(w, dx * dx + dy * dy + dz * dz)
 }
 
 /// The distance S-0303 claims 7 and 10 give object `id` from a detonation
@@ -254,8 +238,9 @@ fn building_cell_distance(w: &World, p: Pos, c: CellXY, centre: CellXY) -> i32 {
     let z = w.surface_at(cc.x, cc.y);
     let cp = Pos::new(cc.x, cc.y, z);
     if c == centre {
-        if p.z - z > 208 {
-            dist(w, p, cp) - 208
+        let allowance = 208; // spec: S-0303 claim 7 (raised detonation)
+        if difference(w, p.z, z) > i64::from(allowance) {
+            dist(w, p, cp).wrapping_sub(allowance)
         } else {
             0
         }
@@ -319,7 +304,8 @@ pub fn wall_success(w: &mut World, c: CellXY, absolute: bool) {
     if let Some(g) = w.cells.grid.get_mut(c) {
         g.overlay_data = v.clamp(0, 255) as u8; // nocite: the overlay data value is one byte
     }
-    if s == l - 1 && l > 2 {
+    // spec: S-0303 F4 (only walls with more than two stages can hit neighbours)
+    if l > 2 && s == l - 1 {
         // spec: S-0303 F4 (the new stage is L − 1 and L > 2: neighbours of the same type at stage 0 take a wall hit of 200, north, east, south, west)
         for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
             let n = CellXY::new(c.x + dx, c.y + dy);
@@ -413,7 +399,7 @@ pub(crate) fn detonate_in(w: &mut World, det: Detonation, chain: bool) -> Flow<D
     let centre = p.cell();
     let terrain_at_p = w.surface_at(p.x, p.y);
     // spec: S-0303 claim 4 (a high bridge in the centre cell and P more than 208 above the terrain: the deck layer)
-    let layer = if w.high_bridge(centre) && p.z - terrain_at_p > 208 {
+    let layer = if w.high_bridge(centre) && difference(w, p.z, terrain_at_p) > 208 {
         Layer::Deck
     } else {
         Layer::Ground
@@ -728,7 +714,9 @@ fn exploding_overlay(w: &mut World, centre: CellXY, det: &Detonation) {
     let g = &rules.combat.general;
     // spec: S-0303 claim 19 (the overlay is removed, the barrel explosion appears at P)
     crate::crush::remove_overlay(w, centre);
-    if let Some(a) = g.barrel_explode.clone() {
+    if let Some(a) = g.barrel_explode.clone()
+        && w.consume_scripted_secondary()
+    {
         crate::combat::effects::anim(w, &a, det.point);
     }
     // spec: S-0303 claim 19 (a nested detonation with the ammunition-crate damage, the demolition warhead, no source object, the outer house)
@@ -748,9 +736,11 @@ fn exploding_overlay(w: &mut World, centre: CellXY, det: &Detonation) {
     let debris = g.barrel_debris.clone();
     for name in &debris {
         if w.rng.percent() < 15 {
-            // spec: S-0317 claim 11 (claim 19's barrel debris is a piece of S-0317) and claim 1 (a detonation's pieces have no house)
-            // spec: S-0303 claim 19 (revision 25: the piece is created at P with the creation draws of S-0317 claim 3, or claim 4 for a meteor type, right after the draw rᵢ* that chose it and before the particle system's percent draw r)
-            crate::pieces::create_named(w, name, det.point, None);
+            if w.consume_scripted_secondary() {
+                // spec: S-0317 claim 11 (claim 19's barrel debris is a piece of S-0317) and claim 1 (a detonation's pieces have no house)
+                // spec: S-0303 claim 19 (revision 25: the piece is created at P with the creation draws of S-0317 claim 3, or claim 4 for a meteor type, right after the draw rᵢ* that chose it and before the particle system's percent draw r)
+                crate::pieces::create_named(w, name, det.point, None);
+            }
             break;
         }
     }

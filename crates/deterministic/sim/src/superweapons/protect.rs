@@ -227,9 +227,9 @@ pub fn force_shield(w: &mut World, h: HouseId, i: u32, cell: CellXY) {
         // spec: S-0513 claim 31 (the reference point, S-0204 claim 4)
         let p = w.reference_point(id);
         let (dx, dy, dz) = (
-            i64::from(p.x - centre.x),
-            i64::from(p.y - centre.y),
-            i64::from(p.z - z),
+            i64::from(p.x) - i64::from(centre.x),
+            i64::from(p.y) - i64::from(centre.y),
+            i64::from(p.z) - i64::from(z),
         );
         let n = (dx * dx + dy * dy + dz * dz) as u64;
         // spec: S-0513 F3 (the table square root truncated, strictly below 256 × R)
@@ -240,7 +240,11 @@ pub fn force_shield(w: &mut World, h: HouseId, i: u32, cell: CellXY) {
             start(w, id, ProtectKind::ForceShield, duration);
         }
     }
-    let lead = duration - fade;
+    let lead = if w.object_cap_active() {
+        i64::from(duration) - i64::from(fade)
+    } else {
+        i64::from(duration.wrapping_sub(fade))
+    };
     let p = super::cell_point(w, cell, false);
     let hs = super::house_mut(w, h);
     hs.fade = if lead < 0 {
@@ -248,7 +252,8 @@ pub fn force_shield(w: &mut World, h: HouseId, i: u32, cell: CellXY) {
         None
     } else {
         // spec: S-0513 claim 32 (the house update D − P house updates after the launch, the next one when D − P = 0)
-        Some((lead.max(1), p, i))
+        let wait = i32::try_from(lead).unwrap_or(i32::MAX).max(1);
+        Some((wait, p, i))
     };
 }
 

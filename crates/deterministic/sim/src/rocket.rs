@@ -12,12 +12,13 @@
 //! (claim 20). The phase boundaries are claim 24's; the raw arctangent of
 //! F6 and F7 is S-0204 F7's exact table.
 
-use glasnost_num::geom::{direction, direction_constants, root_floor, table_root_real};
+use glasnost_num::geom::{direction, direction_constants, table_root_real};
 use glasnost_num::trig::{cos_tb, sin_tb};
 use glasnost_num::{F32, F64, Rounding};
 use serde::{Deserialize, Serialize};
 
 use crate::combat::effects::{self, Effect, Sound};
+use crate::combat::projectile::{difference, offset};
 use crate::rules::Kind;
 use crate::spawn::{RocketSet, RocketSetId};
 use crate::world::{ObjectId, Pos, Target, World};
@@ -101,6 +102,16 @@ fn trunc(x: F64) -> i64 {
     x.trunc_i128().unwrap_or(0) as i64
 }
 
+/// Narrow only the finished coordinate or distance. In legacy flight the
+/// low word is stored even when the result crossed a coordinate boundary.
+fn stored(value: i64, capped: bool) -> i32 {
+    if capped {
+        value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    } else {
+        value as i32 // spec: S-0205 claim 1
+    }
+}
+
 /// The step of S-0506 Formulas F1: the new position for speed `v`, pitch
 /// `p` and body facing `f`.
 pub fn step(pos: Pos, v: F64, p: F32, f: u16, mode: Rounding) -> Pos {
@@ -109,17 +120,7 @@ pub fn step(pos: Pos, v: F64, p: F32, f: u16, mode: Rounding) -> Pos {
 
 /// [`step`] with `quirks.table_trig_negative_bias` at `bias` (S-0105 F1).
 pub fn step_b(pos: Pos, v: F64, p: F32, f: u16, mode: Rounding, bias: bool) -> Pos {
-    let cos_t = |x: F64| cos_tb(x, mode, bias);
-    let sin_t = |x: F64| sin_tb(x, mode, bias);
-    // spec: S-0506 F1 (s = trunc(v); h = trunc(cos(p) × s); x′ = trunc(x + h cos θ), y′ = trunc(y − h sin θ), z′ = trunc(z + sin(p) × s))
-    let s = trunc(v);
-    let pd = p.to_f64();
-    let h = trunc(cos_t(pd).mul(fi(s, mode), mode));
-    let th = theta(f, mode);
-    let x = trunc(fi(pos.x.into(), mode).add(fi(h, mode).mul(cos_t(th), mode), mode));
-    let y = trunc(fi(pos.y.into(), mode).sub(fi(h, mode).mul(sin_t(th), mode), mode));
-    let z = trunc(fi(pos.z.into(), mode).add(sin_t(pd).mul(fi(s, mode), mode), mode));
-    Pos::new(x as i32, y as i32, z as i32)
+    projected_point(pos, trunc(v), p, f, mode, bias, false)
 }
 
 /// The nose point of S-0506 Formulas F9.
@@ -129,25 +130,38 @@ pub fn nose(pos: Pos, length: i32, p: F32, f: u16, mode: Rounding) -> Pos {
 
 /// [`nose`] with `quirks.table_trig_negative_bias` at `bias` (S-0105 F1).
 pub fn nose_b(pos: Pos, length: i32, p: F32, f: u16, mode: Rounding, bias: bool) -> Pos {
+    projected_point(pos, length.into(), p, f, mode, bias, false)
+}
+
+/// F1 advances by the truncated speed and F9 by the body length. Both
+/// truncate each coordinate after adding the displacement in soft double.
+fn projected_point(
+    pos: Pos,
+    length: i64,
+    p: F32,
+    f: u16,
+    mode: Rounding,
+    bias: bool,
+    capped: bool,
+) -> Pos {
     let cos_t = |x: F64| cos_tb(x, mode, bias);
     let sin_t = |x: F64| sin_tb(x, mode, bias);
-    // spec: S-0506 F9 (b = trunc(L × cos(p)); nose = (trunc(x + b cos θ), trunc(y − b sin θ), trunc(z + L × sin(p))))
+    // spec: S-0506 F1 and F9 (b = trunc(L × cos(p)); point = (trunc(x + b cos θ), trunc(y − b sin θ), trunc(z + L × sin(p))))
     let pd = p.to_f64();
-    let l = fi(length.into(), mode);
+    let l = fi(length, mode);
     let b = trunc(l.mul(cos_t(pd), mode));
     let th = theta(f, mode);
     let x = trunc(fi(pos.x.into(), mode).add(fi(b, mode).mul(cos_t(th), mode), mode));
     let y = trunc(fi(pos.y.into(), mode).sub(fi(b, mode).mul(sin_t(th), mode), mode));
-    let z = nose_height(pos, length, p, mode, bias);
-    Pos::new(x as i32, y as i32, z as i32)
+    let z = nose_height(pos, l, p, mode, bias);
+    Pos::new(stored(x, capped), stored(y, capped), stored(z, capped))
 }
 
 /// The world height of the nose point of S-0506 Formulas F9, which does
 /// not depend on the heading: trunc(z + L × sin(p)).
-fn nose_height(pos: Pos, length: i32, p: F32, mode: Rounding, bias: bool) -> i64 {
+fn nose_height(pos: Pos, length: F64, p: F32, mode: Rounding, bias: bool) -> i64 {
     // spec: S-0506 F9 (the nose's height trunc(z + L × sin(p)), truncated only after adding the position)
-    let l = fi(length.into(), mode);
-    trunc(fi(pos.z.into(), mode).add(l.mul(sin_tb(p.to_f64(), mode, bias), mode), mode))
+    trunc(fi(pos.z.into(), mode).add(length.mul(sin_tb(p.to_f64(), mode, bias), mode), mode))
 }
 
 /// The pitch P × π/2 narrowed once (S-0506 F3: α and β).
@@ -206,13 +220,22 @@ pub fn raw_atan(u: F64, mode: Rounding) -> F64 {
 
 /// ℓ of S-0506 Formulas F6 and F7: the line-of-sight angle, from the
 /// integer squared-distance domain.
-fn line_of_sight(d: (i32, i32, i32), table: bool, mode: Rounding) -> F64 {
-    // spec: S-0506 F6 (nᵢ = wrap(wrap(Dₓ × Dₓ) + wrap(D_y × D_y)), ρ = r(nᵢ) after exact widening)
-    let ni = d.0.wrapping_mul(d.0).wrapping_add(d.1.wrapping_mul(d.1));
-    let rho = table_root_real(fi(ni.into(), mode), table, mode);
+fn line_of_sight((dx, dy, dz): (i64, i64, i64), table: bool, mode: Rounding, capped: bool) -> F64 {
+    let ni = if capped {
+        // The sum of two full coordinate squares can exceed u64.
+        let x = u128::from(dx.unsigned_abs());
+        let y = u128::from(dy.unsigned_abs());
+        F64::from_parts(false, x * x + y * y, 0, mode)
+    } else {
+        // spec: S-0506 F6 (nᵢ = wrap(wrap(Dₓ × Dₓ) + wrap(D_y × D_y)), ρ = r(nᵢ) after exact widening)
+        let (x, y) = (dx as i32, dy as i32);
+        let n = x.wrapping_mul(x).wrapping_add(y.wrapping_mul(y));
+        fi(n.into(), mode)
+    };
+    let rho = table_root_real(ni, table, mode);
     // spec: S-0506 F6 (ℓ = A(RZ₅₃(D_z / ρ)) when ρ > 0, otherwise −π/2)
     if rho.gt(F64::ZERO) {
-        raw_atan(fi(d.2.into(), mode).div(rho, mode), mode)
+        raw_atan(fi(dz, mode).div(rho, mode), mode)
     } else {
         half_pi().negated()
     }
@@ -220,21 +243,34 @@ fn line_of_sight(d: (i32, i32, i32), table: bool, mode: Rounding) -> F64 {
 
 /// r(n_d) of S-0506 Formulas F6: the table root of the double sum of the
 /// double squares.
-fn root_nd(dx: i32, dy: i32, table: bool, mode: Rounding) -> F64 {
+fn root_nd(dx: i64, dy: i64, table: bool, mode: Rounding) -> F64 {
     // spec: S-0506 F6 (n_d = RZ₅₃(RZ₅₃(Dₓ²) + RZ₅₃(D_y²)) in double precision)
-    let x = fi(dx.into(), mode);
-    let y = fi(dy.into(), mode);
+    let x = fi(dx, mode);
+    let y = fi(dy, mode);
     let nd = x.mul(x, mode).add(y.mul(y, mode), mode);
     table_root_real(nd, table, mode)
 }
 
 /// The lazy curve pitch of S-0506 Formulas F6.
 pub fn lazy_pitch(d: (i32, i32, i32), d0: i32, pf: F32, table: bool, mode: Rounding) -> F32 {
+    let (x, y, z) = d;
+    let d = (x.into(), y.into(), z.into());
+    lazy_pitch_for(d, d0, pf, table, mode, false)
+}
+
+fn lazy_pitch_for(
+    d: (i64, i64, i64),
+    d0: i32,
+    pf: F32,
+    table: bool,
+    mode: Rounding,
+    capped: bool,
+) -> F32 {
     let one = fi(1, mode);
     // spec: S-0506 F6 (q = RZ₅₃(trunc(r(n_d)) / d₀))
     let r = trunc(root_nd(d.0, d.1, table, mode));
     let q = fi(r, mode).div(fi(d0.into(), mode), mode);
-    let l = line_of_sight(d, table, mode);
+    let l = line_of_sight(d, table, mode, capped);
     // spec: S-0506 F6 (p′ = RZ₂₄(RZ₅₃(RZ₅₃(ℓ × RZ₅₃(1 − q)) + RZ₅₃(RZ₅₃(P_f × q) × π/2))))
     let a = l.mul(one.sub(q, mode), mode);
     let b = pf.to_f64().mul(q, mode).mul(half_pi(), mode);
@@ -243,7 +279,12 @@ pub fn lazy_pitch(d: (i32, i32, i32), d0: i32, pf: F32, table: bool, mode: Round
 
 /// The descent pitch of S-0506 Formulas F7.
 pub fn descent_pitch(d: (i32, i32, i32), p: F32, tau: F32, table: bool, mode: Rounding) -> F32 {
-    let l = line_of_sight(d, table, mode);
+    let (x, y, z) = d;
+    let d = (x.into(), y.into(), z.into());
+    steer_pitch(line_of_sight(d, table, mode, false), p, tau, mode)
+}
+
+fn steer_pitch(l: F64, p: F32, tau: F32, mode: Rounding) -> F32 {
     let pd = p.to_f64();
     let t = tau.to_f64();
     // spec: S-0506 F7 (δ = RZ₅₃(ℓ − p); |δ| ≤ τ: p + δ; otherwise p + τ × sign(δ))
@@ -263,8 +304,16 @@ fn legal(w: &World, p: Pos) -> bool {
 }
 
 /// A position's height above the terrain.
-fn height_above_terrain(w: &World, p: Pos) -> i32 {
-    p.z - w.surface_at(p.x, p.y)
+fn height_above_terrain(w: &World, p: Pos) -> i64 {
+    difference(w, p.z, w.surface_at(p.x, p.y))
+}
+
+fn aim_delta(w: &World, pos: Pos, aim: Pos) -> (i64, i64, i64) {
+    (
+        difference(w, aim.x, pos.x),
+        difference(w, aim.y, pos.y),
+        difference(w, aim.z, pos.z),
+    )
 }
 
 /// What the drawing of a rocket missile reads, as single-precision bit
@@ -340,10 +389,11 @@ pub fn heading_point(w: &World, dest: Target) -> Option<Pos> {
 pub fn heading_point_with(w: &World, dest: Target, moving_point: bool) -> Option<Pos> {
     match dest {
         // spec: S-0506 claim 14 (a cell: its centre point, S-0204)
-        Target::Cell(c) => Some(Pos::centre(
-            c,
-            w.surface_at(c.x * 256 + 128, c.y * 256 + 128),
-        )), // spec: S-0204 claim 2 (the cell centre, 128 leptons in)
+        Target::Cell(c) => {
+            let mut p = Pos::centre(c, 0);
+            p.z = w.surface_at(p.x, p.y);
+            Some(p)
+        }
         Target::Object(x) => {
             let o = w.obj(x)?;
             if o.kind == Kind::Building {
@@ -450,6 +500,7 @@ pub fn tick(w: &mut World, id: ObjectId) -> bool {
     let mode = rules.mode;
     let q = rules.quirks;
     let table = q.table_root_distance;
+    let capped = w.object_cap_active();
     let t = w.tick;
     let Some(o) = w.obj(id).cloned() else {
         return false;
@@ -507,7 +558,7 @@ pub fn tick(w: &mut World, id: ObjectId) -> bool {
                         end_of_tilt(w, id, &mut rs, &p, mode);
                     } else {
                         // spec: S-0506 Rocket table (raise: world height + raise rate, when that position is legal)
-                        let up = Pos::new(o.pos.x, o.pos.y, o.pos.z.wrapping_add(p.raise_rate));
+                        let up = Pos::new(o.pos.x, o.pos.y, offset(w, o.pos.z, p.raise_rate));
                         if legal(w, up)
                             && let Some(ob) = w.obj_mut(id)
                         {
@@ -520,19 +571,19 @@ pub fn tick(w: &mut World, id: ObjectId) -> bool {
         Phase::Ascent => {
             // spec: S-0506 Rocket table (ascent: speed by F4; cruise at the cruise altitude above the terrain, recording d₀)
             // spec: S-0506 claim 24 (ascent tests the altitude before F1 moves it; the update first finding cruise altitude records d₀ before that movement, still accelerates and moves with ascent pitch, and applies no cruise steering)
-            if height_above_terrain(w, o.pos) >= p.altitude {
+            if height_above_terrain(w, o.pos) >= i64::from(p.altitude) {
                 rs.phase = Some(Phase::Cruise);
-                let (dx, dy) = (aim.x - o.pos.x, aim.y - o.pos.y);
+                let (dx, dy, _) = aim_delta(w, o.pos, aim);
                 // spec: S-0506 F6 (d₀ = trunc(r(n_d)))
-                rs.d0 = trunc(root_nd(dx, dy, table, mode)) as i32;
+                rs.d0 = stored(trunc(root_nd(dx, dy, table, mode)), capped);
             }
             rs.speed = next_speed(rs.speed, p.acceleration, cap, mode);
         }
         Phase::Cruise => {
             let pos = o.pos;
-            let d = (aim.x - pos.x, aim.y - pos.y, aim.z - pos.z);
+            let d = aim_delta(w, pos, aim);
             // spec: S-0506 claim 17 (in cruise the body turns towards the direction to the aim point at the type's turn rate)
-            let dir = direction(d.0.into(), d.1.into(), q.table_direction);
+            let dir = direction(d.0, d.1, q.table_direction);
             if let Some(ob) = w.obj_mut(id) {
                 ob.body.turn_to(dir, t, omega);
             }
@@ -543,8 +594,8 @@ pub fn tick(w: &mut World, id: ObjectId) -> bool {
                 // spec: S-0506 claim 17 (plain cruise: F4, F5, descent once ⌊r(dx² + dy²)⌋ ≤ z − z_aim)
                 rs.speed = next_speed(rs.speed, p.acceleration, cap, mode);
                 rs.pitch = plain_pitch(rs.pitch, p.turn_rate, mode);
-                let n = i64::from(d.0) * i64::from(d.0) + i64::from(d.1) * i64::from(d.1);
-                let horizontal = root_floor(n as u64, table, mode) as i64;
+                let horizontal = crate::combat::range::distance(w, pos, aim, false);
+                // This comparison already widened the height difference in legacy flight.
                 if horizontal <= i64::from(pos.z) - i64::from(aim.z) {
                     rs.phase = Some(Phase::Descent);
                 }
@@ -554,18 +605,19 @@ pub fn tick(w: &mut World, id: ObjectId) -> bool {
             } else {
                 // spec: S-0506 Rocket table (lazy cruise: speed by F4, pitch by F6)
                 rs.speed = next_speed(rs.speed, p.acceleration, cap, mode);
-                rs.pitch = lazy_pitch(d, rs.d0, p.pitch_final, table, mode);
+                rs.pitch = lazy_pitch_for(d, rs.d0, p.pitch_final, table, mode, capped);
             }
         }
         Phase::Descent => {
             let pos = o.pos;
-            let d = (aim.x - pos.x, aim.y - pos.y, aim.z - pos.z);
+            let d = aim_delta(w, pos, aim);
             if contact(w, pos, aim, &rs, p.body_length, mode) {
                 // spec: S-0506 Rocket table (descent: the claim 19 test detonates)
                 detonate = true;
             } else {
                 // spec: S-0506 Rocket table (descent: pitch by F7, speed unchanged)
-                rs.pitch = descent_pitch(d, rs.pitch, p.turn_rate, table, mode);
+                let sight = line_of_sight(d, table, mode, capped);
+                rs.pitch = steer_pitch(sight, rs.pitch, p.turn_rate, mode);
             }
         }
     }
@@ -579,7 +631,15 @@ pub fn tick(w: &mut World, id: ObjectId) -> bool {
     if rs.speed.gt(F64::ZERO) {
         let pos = w.obj(id).map_or(o.pos, |ob| ob.pos);
         let f = w.obj(id).map_or(f, |ob| ob.body.value(t));
-        let next = step_b(pos, rs.speed, rs.pitch, f, mode, crate::table_trig::bias(w));
+        let next = projected_point(
+            pos,
+            trunc(rs.speed),
+            rs.pitch,
+            f,
+            mode,
+            crate::table_trig::bias(w),
+            capped,
+        );
         if legal(w, next) {
             if let Some(ob) = w.obj_mut(id) {
                 ob.pos = next;
@@ -657,7 +717,8 @@ fn end_of_tilt(w: &mut World, id: ObjectId, rs: &mut RocketState, p: &RocketSet,
 /// `length` the set's body length.
 fn contact(w: &World, pos: Pos, aim: Pos, rs: &RocketState, length: i32, mode: Rounding) -> bool {
     // spec: S-0506 claim 19 (r43, Q-3066: the world height of its nose point, Formulas F9, from its position and pitch before the move)
-    let z_nose = nose_height(pos, length, rs.pitch, mode, crate::table_trig::bias(w));
+    let bias = crate::table_trig::bias(w);
+    let z_nose = nose_height(pos, fi(length.into(), mode), rs.pitch, mode, bias);
     let aim_z = i64::from(aim.z);
     if z_nose <= aim_z {
         return true;
@@ -665,9 +726,10 @@ fn contact(w: &World, pos: Pos, aim: Pos, rs: &RocketState, length: i32, mode: R
     let c = pos.cell();
     // spec: S-0506 claim 19 (over a high bridge: aim height equal to the cell's terrain height, and that nose-point height at or below aim + 416, the bridge deck)
     if w.high_bridge(c) {
-        let terrain = w.surface_at(c.x * 256 + 128, c.y * 256 + 128); // spec: S-0204 claim 2 (the cell centre)
+        let centre = Pos::centre(c, 0);
+        let terrain = w.surface_at(centre.x, centre.y);
+        // spec: S-0506 claim 19 (the 416-lepton bridge deck height)
         if aim.z == terrain && z_nose <= aim_z + 416 {
-            // spec: S-0506 claim 19 (the 416-lepton bridge deck height)
             return true;
         }
     }
@@ -686,13 +748,14 @@ pub fn detonation(w: &mut World, id: ObjectId) {
     let p = set_of(w, rs.set);
     crate::combat::flying::unregister(w, id);
     let bias = crate::table_trig::bias(w);
-    let at = nose_b(
+    let at = projected_point(
         o.pos,
-        p.body_length,
+        p.body_length.into(),
         rs.pitch,
         o.body.value(w.tick),
         mode,
         bias,
+        w.object_cap_active(),
     );
     // spec: S-0506 claim 19 (the set's damage and warhead, or the elite ones for an elite launch)
     let (damage, warhead) = if rs.elite {

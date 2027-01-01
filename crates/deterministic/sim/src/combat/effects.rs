@@ -952,9 +952,15 @@ fn anim_spawned(
     z_adjust: Option<i32>,
     mut spawn: crate::anims::Spawn,
 ) -> crate::anims::Spawned {
+    if w.object_cap_active() && index.is_some() && crate::anims::live_cap_reached(w) {
+        return crate::anims::Spawned::default();
+    }
     // spec: S-0109 claim 29 and Terms (a reverse request: the deploying presentation of an undeploy, S-0517 claim 7)
     spawn.creation.reverse |= reverse;
     let made = crate::anims::spawn_index(w, index, Some(pos), spawn);
+    if w.object_cap_active() && index.is_some() && made.id.is_none() {
+        return made;
+    }
     w.effects.push(Effect::Anim {
         name: name.to_owned(),
         pos,

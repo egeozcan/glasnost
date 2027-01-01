@@ -10,6 +10,7 @@ use glasnost_num::{F64, int};
 use crate::combat::ballistics;
 use crate::combat::data::WeaponId;
 use crate::combat::lof;
+use crate::combat::projectile::difference;
 use crate::combat::weapon::{range_airborne, range_floor_bound};
 use crate::rules::Kind;
 use crate::world::{Layer, ObjectId, Pos, Target, World};
@@ -83,10 +84,45 @@ fn root(w: &World, n: i64) -> i64 {
     root_floor(n as u64, r.quirks.table_root_distance, r.mode) as i64
 }
 
+/// Distance for range, acquisition and approach. A wrapped legacy difference
+/// is at most 32 signed bits, so its three squares fit together in a u64.
+pub(crate) fn distance(w: &World, a: Pos, b: Pos, height: bool) -> i64 {
+    let square = |x, y| {
+        let d = difference(w, x, y).unsigned_abs();
+        d * d
+    };
+    let mut n = square(a.x, b.x).saturating_add(square(a.y, b.y));
+    if height {
+        n = n.saturating_add(square(a.z, b.z));
+    }
+    let r = w.rules();
+    root_floor(n, r.quirks.table_root_distance, r.mode) as i64
+}
+
 /// The 32-bit wrap of S-0307 Formulas.
 fn wrap(n: i64) -> i32 {
     // spec: S-0307 Formulas (w(n): the integer congruent to n modulo 2³² in [−2³¹, 2³¹ − 1])
     n as i32
+}
+
+/// Keep a long positive range positive when applying bonuses in a capped match.
+fn range_value(w: &World, n: i64) -> i32 {
+    if w.object_cap_active() {
+        n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    } else {
+        wrap(n)
+    }
+}
+
+/// Building lengthening β shared by the range and approach tests.
+fn building_bonus(w: &World, t: Target) -> i32 {
+    let Target::Object(x) = t else { return 0 };
+    let Some(o) = w.obj(x).filter(|o| o.kind == Kind::Building) else {
+        return 0;
+    };
+    // spec: S-0307 claim 9 (64 leptons per foundation cell of width plus height)
+    let bonus = 64 * (i64::from(o.foundation.0) + i64::from(o.foundation.1));
+    range_value(w, bonus)
 }
 
 /// The elevation bonuses (E₁, E₂) of S-0307 F2.
@@ -172,9 +208,16 @@ pub fn in_range(
     let rr = if crate::structures::garrison::garrisoned(w, firer) {
         // spec: S-0307 claim 4 (a garrisoned building's range is 256 × (⌊min(W, H) / 2⌋ + G) leptons: the weapon's own range is not used, nor, with quirks.garrison_range_drops_air_bonus, the air bonus)
         let (fw, fh) = w.obj(firer).map_or((0, 0), |o| o.foundation);
-        let cells = fw.min(fh) / 2 + r.combat.general.occupy_weapon_range;
-        wrap(
-            256 * i64::from(cells)
+        let half = fw.min(fh) / 2; // spec: S-0307 claim 4
+        let occupy = r.combat.general.occupy_weapon_range;
+        let cells = if w.object_cap_active() {
+            i64::from(half) + i64::from(occupy)
+        } else {
+            i64::from(half.wrapping_add(occupy))
+        };
+        range_value(
+            w,
+            256 * cells // spec: S-0307 claim 4 (leptons per cell)
                 + if target_air && !r.quirks.garrison_range_drops_air_bonus {
                     i64::from(air_bonus)
                 } else {
@@ -182,25 +225,27 @@ pub fn in_range(
                 },
         )
     } else {
-        wrap(i64::from(wr.range) + if target_air { i64::from(air_bonus) } else { 0 })
+        range_value(
+            w,
+            i64::from(wr.range) + if target_air { i64::from(air_bonus) } else { 0 },
+        )
     };
     // spec: S-0307 claim 5 and F1 (R = R_b + 256 B_k when the firer is bunkered and is not a building; signed 32-bit wrapping, S-0205 claim 1)
     let rr = if crate::structures::bunker::bunkered(w, firer)
         && w.obj(firer)
             .is_some_and(|o| o.kind != crate::rules::Kind::Building)
     {
-        wrap(i64::from(rr) + 256 * i64::from(r.combat.general.bunker_range_bonus))
+        range_value(
+            w,
+            // spec: S-0307 F1 (bunker bonus in cells)
+            i64::from(rr) + 256 * i64::from(r.combat.general.bunker_range_bonus),
+        )
     } else {
         rr
     };
     let proj = r.combat.projectile_of(weapon);
     let (e1, e2) = elevation(w, firer, t, proj.is_some_and(|p| p.elevation));
-    let (dx, dy, dz) = (
-        i64::from(s.x - m.x),
-        i64::from(s.y - m.y),
-        i64::from(s.z - m.z),
-    );
-    let d3 = root(w, dx * dx + dy * dy + dz * dz);
+    let d3 = distance(w, s, m, true);
     // spec: S-0307 claim 9 (minimum range, both branches: out when ⌊r⌋ < m)
     if wr.min_range != 0 && d3 < i64::from(wr.min_range) {
         return false;
@@ -208,38 +253,26 @@ pub fn in_range(
     let arcing = proj.is_some_and(|p| p.arcing);
     if arcing {
         // spec: S-0307 claim 9 (arcing: planar distance ≤ L = R + E₂ and reachable at v(L, g))
-        let l = wrap(i64::from(rr) + i64::from(e2));
-        let d2 = root(w, dx * dx + dy * dy);
+        let l = range_value(w, i64::from(rr) + i64::from(e2));
+        let d2 = distance(w, s, m, false);
         if d2 > i64::from(l) {
             return false;
         }
         let floater = proj.is_some_and(|p| p.floater);
         let g = ballistics::gravity(r.combat.general.gravity, floater, r.mode);
         let v = ballistics::arc_speed_g(l, g, r.mode);
-        if !ballistics::reachable(
-            v,
-            d2 as i32,
-            m.z - s.z,
-            g,
-            r.quirks.table_root_distance,
-            r.mode,
-        ) {
+        let rise = range_value(w, i64::from(m.z) - i64::from(s.z));
+        if !ballistics::reachable(v, d2 as i32, rise, g, r.quirks.table_root_distance, r.mode) {
             return false;
         }
         // spec: S-0307 claim 10 (arcing: out when M_T's cell carries a high bridge and M_T.z − S.z ≥ 312)
-        if w.high_bridge(m.cell()) && m.z - s.z >= 312 {
+        if w.high_bridge(m.cell()) && rise >= 312 {
             return false;
         }
     } else {
         // spec: S-0307 claim 9 (not arcing: ⌊r⌋ ≤ R + E₁ + β, β = 64 (W + H) for a building target)
-        let beta = match t {
-            Target::Object(x) => w
-                .obj(x)
-                .filter(|o| o.kind == Kind::Building)
-                .map_or(0, |o| 64 * (o.foundation.0 + o.foundation.1)), // spec: S-0307 Constants (building lengthening 64)
-            Target::Cell(_) => 0,
-        };
-        let limit = wrap(i64::from(rr) + i64::from(e1) + i64::from(beta));
+        let beta = building_bonus(w, t);
+        let limit = range_value(w, i64::from(rr) + i64::from(e1) + i64::from(beta));
         if d3 > i64::from(limit) {
             return false;
         }
@@ -335,27 +368,61 @@ fn approach_u_prime(w: &World, r_prime: i32, beta: i32, infantry: bool) -> i32 {
     } else {
         crate::consts::APPROACH_MARGIN_VEHICLE
     };
-    // spec: S-0307 F4 (u = max(0, trunc(RZ₅₃(ρ′ + β − a))); ρ′ + β wraps as a 32-bit sum)
-    let sum = wrap(i64::from(r_prime) + i64::from(beta));
-    let u = F64::from_i64(i64::from(sum), mode)
-        .sub(margin, mode)
-        .to_i32_common()
-        .max(0);
+    // spec: S-0307 F4 (u = max(0, trunc(RZ₅₃(ρ′ + β − a))))
+    let u = if w.object_cap_active() {
+        let sum = i64::from(r_prime) + i64::from(beta);
+        let raw = F64::from_i64(sum, mode).sub(margin, mode);
+        // Keep the residue even when the building bonus takes the first
+        // circle beyond the largest representable radius.
+        let radius = raw.trunc_i128().unwrap_or(0).max(0) as i64;
+        skip_outer_rings(radius, i64::from(i32::MAX)) as i32
+    } else {
+        let sum = r_prime.wrapping_add(beta);
+        F64::from_i64(i64::from(sum), mode)
+            .sub(margin, mode)
+            .to_i32_common()
+            .max(0)
+    };
     // spec: S-0307 F4 (u′ = 256 when 0 < u ≤ 256, else u)
     if u > 0 && u <= 256 { 256 } else { u }
 }
 
+/// Spacing of the approach and aircraft firing circles in leptons.
+// spec: S-0307 F4 and S-0501 claim 39 (one cell)
+pub(crate) const RING_STEP: i64 = 256;
+
+/// Skip only complete rings outside the map's coordinate square, keeping
+/// the residue of the original radius. Call only for capped searches.
+pub(crate) fn first_reachable_radius(w: &World, target: Pos, radius: i64) -> i64 {
+    let side = i64::from(w.cells.footprint().coordinate_side()) * RING_STEP;
+    let far = |v: i32| i64::from(v).abs().max((side - i64::from(v)).abs());
+    // nocite: design: triangle inequality plus two cells for trig and cell rounding
+    let reach = far(target.x) + far(target.y) + 2 * RING_STEP;
+    skip_outer_rings(radius, reach)
+}
+
+fn skip_outer_rings(radius: i64, reach: i64) -> i64 {
+    let skip = (radius - reach + RING_STEP - 1).max(0) / RING_STEP;
+    radius - skip * RING_STEP
+}
+
 /// The radii of S-0307 F4 for the adjusted reach `r_prime` (ρ′), the
 /// building lengthening `beta` and whether the actor is infantry.
-pub fn approach_radii(w: &World, r_prime: i32, beta: i32, infantry: bool) -> Vec<i32> {
-    let mode = w.rules().mode;
-    let first = approach_u_prime(w, r_prime, beta, infantry);
-    // spec: S-0307 F4 and Constants (radii u′, u′ − 256, …, strictly greater than 204.8 leptons)
-    let cut = crate::consts::APPROACH_RADIUS_CUT;
-    (0..)
-        .map(|k: i32| first.wrapping_sub(k.wrapping_mul(256))) // spec: S-0307 F4 (steps of 256 leptons)
-        .take_while(|&rad| F64::from_i64(i64::from(rad), mode).gt(cut))
-        .collect()
+pub fn approach_radii(
+    w: &World,
+    r_prime: i32,
+    beta: i32,
+    infantry: bool,
+) -> impl DoubleEndedIterator<Item = i32> + ExactSizeIterator + Clone + use<> {
+    radii_from(approach_u_prime(w, r_prime, beta, infantry))
+}
+
+fn radii_from(first: i32) -> impl DoubleEndedIterator<Item = i32> + ExactSizeIterator + Clone {
+    // spec: S-0307 F4 (integer radii strictly greater than 204.8, descending by 256)
+    let cut = crate::consts::APPROACH_RADIUS_CUT.to_i32_common();
+    let count = (first - cut).max(0) as usize;
+    let step = RING_STEP as usize;
+    (0..count.div_ceil(step)).map(move |k| first - (k * step) as i32)
 }
 
 /// The approach-position search of S-0307 claims 15 to 17 and 19 to 24,
@@ -407,34 +474,24 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
     // spec: S-0307 F4 (T: the target's reference point; the attacker's reference point)
     let tp = target_point(w, t);
     let ap = w.reference_point(id);
-    let beta = match t {
-        Target::Object(x) => w
-            .obj(x)
-            .filter(|x| x.kind == Kind::Building)
-            .map_or(0, |x| 64 * (x.foundation.0 + x.foundation.1)), // spec: S-0307 F4 and Constants (β: the building lengthening of claim 9, 64 leptons per foundation cell of width plus height)
-        Target::Cell(_) => 0,
-    };
-    let radii = if close && infantry && approach_u_prime(w, r_prime, beta, true) <= CLOSE_RADIUS {
-        // spec: S-0307 claim 22 (a) (close-range infantry with u′ ≤ 332: the single radius 332)
-        vec![CLOSE_RADIUS]
-    } else {
-        approach_radii(w, r_prime, beta, infantry)
-    };
+    let beta = building_bonus(w, t);
+    let mut first = approach_u_prime(w, r_prime, beta, infantry);
+    if close && infantry && first <= CLOSE_RADIUS {
+        // spec: S-0307 claim 22 (a) (a single radius, as the next lies below the cut)
+        first = CLOSE_RADIUS;
+    }
+    let capped = w.object_cap_active();
+    if capped {
+        first = first_reachable_radius(w, tp, i64::from(first)) as i32;
+    }
+    let radii = radii_from(first);
     // spec: S-0307 claim 22 (f) (the class of T is the desired class of every position choice)
     let t_class = crate::walk::position_class(
         tp.x.rem_euclid(256), // spec: S-0204 claim 2 (the position within the cell)
         tp.y.rem_euclid(256), // spec: S-0204 claim 2 (the position within the cell)
         true,
     );
-    let planar = |w: &World, a: Pos, b: Pos| -> i64 {
-        let (dx, dy) = (i64::from(a.x - b.x), i64::from(a.y - b.y));
-        // spec: S-0204 claim 6 (the planar distance: ⌊r(Δx² + Δy²)⌋, the table square root)
-        root_floor(
-            (dx * dx + dy * dy) as u64,
-            w.rules().quirks.table_root_distance,
-            w.rules().mode,
-        ) as i64
-    };
+    let planar = |w: &World, a: Pos, b: Pos| distance(w, a, b, false);
     if close {
         // spec: S-0307 claim 22 (b) (q: the centre of the target's cell for a vehicle, infantry unit, aircraft or building, else T)
         let q = match t {
@@ -470,8 +527,8 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
     }
     // spec: S-0307 F4 (b: S-0204's 256-step facing of the direction from T to the attacker's reference point)
     let f = glasnost_num::geom::direction(
-        i64::from(ap.x - tp.x),
-        i64::from(ap.y - tp.y),
+        difference(w, ap.x, tp.x),
+        difference(w, ap.y, tp.y),
         r.quirks.table_direction,
     );
     let b = glasnost_num::geom::n_step(f, 256) as i32; // spec: S-0307 F4 (a 256-step facing)
@@ -609,8 +666,11 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
     // The first primary, as (radius index, bearing index), whose range test
     // waits, since the last anchor set (#254).
     let mut waiting: Option<(usize, usize)> = None;
-    for (ri, &radius) in radii.iter().enumerate() {
+    for (ri, radius) in radii.clone().enumerate() {
         for (bi, &d) in BEARINGS.iter().enumerate() {
+            if capped && !w.consume_scripted_secondary() {
+                return Some(Approach::Drop(None));
+            }
             let mut cell = primary_cell(w, radius, d);
             if defer && !usable(w, cell, false) {
                 waiting.get_or_insert((ri, bi));
@@ -684,12 +744,15 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
         // The primaries whose range test waited, from the last back to the
         // first: the last that passes it (and the deploy-to-fire cell test)
         // is the anchor, as it would have been in F4 order (#254).
-        'back: for ri in (first.0..radii.len()).rev() {
+        'back: for (ri, radius) in radii.enumerate().rev() {
             for bi in (0..BEARINGS.len()).rev() {
                 if (ri, bi) < first {
                     break 'back;
                 }
-                let cell = primary_cell(w, radii[ri], BEARINGS[bi]);
+                if capped && !w.consume_scripted_secondary() {
+                    return Some(Approach::Drop(None));
+                }
+                let cell = primary_cell(w, radius, BEARINGS[bi]);
                 // A usable primary here failed its range test or the
                 // deploy-to-fire cell test when it was reached.
                 if usable(w, cell, false)

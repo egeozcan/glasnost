@@ -84,7 +84,13 @@ pub fn approach(w: &mut World, id: ObjectId) -> i32 {
             // spec: S-0522 claim 6 (planar distance at most the paradrop radius: next behaviour paradrop overfly, pass counter down by 1)
             if target_distance(w, id).is_some_and(|d| d <= radius) {
                 air::queue(w, id, Behaviour::ParadropOverfly);
-                set_passes(w, id, passes(w, id) - 1);
+                let left = passes(w, id);
+                let next = if w.object_cap_active() {
+                    left.saturating_sub(1)
+                } else {
+                    left.wrapping_sub(1)
+                };
+                set_passes(w, id, next);
             }
         }
     }
@@ -140,13 +146,21 @@ pub fn attempt(w: &mut World, plane: ObjectId) -> bool {
         return false;
     };
     // spec: S-0522 claim 9 (the plane's ammunition goes down by 1)
-    let ammo = o.combat.ammo - 1;
+    let orig_ammo = o.combat.ammo;
+    let capped = w.object_cap_active();
+    // Choose the side before saturation. Legacy wrapping preserves parity.
+    let remaining = i64::from(orig_ammo) - 1;
+    let ammo = if capped {
+        orig_ammo.saturating_sub(1)
+    } else {
+        orig_ammo.wrapping_sub(1)
+    };
     if let Some(ob) = w.obj_mut(plane) {
         ob.combat.ammo = ammo;
     }
     let f = o.body.value(w.tick);
     // spec: S-0522 F4 (odd new ammunition: f − 16383, the plane's left; even: f + 16383; wrapped to 16 bits)
-    let side = if ammo.rem_euclid(2) == 1 {
+    let side = if remaining.rem_euclid(2) == 1 {
         f.wrapping_sub(SIDE_TURN)
     } else {
         f.wrapping_add(SIDE_TURN)
@@ -163,7 +177,11 @@ pub fn attempt(w: &mut World, plane: ObjectId) -> bool {
         None => {
             // spec: S-0522 claim 9 (on failure the ammunition goes back up by 1; the paratrooper stays first passenger)
             if let Some(ob) = w.obj_mut(plane) {
-                ob.combat.ammo = ammo + 1;
+                ob.combat.ammo = if capped {
+                    orig_ammo
+                } else {
+                    ammo.wrapping_add(1)
+                };
             }
             false
         }

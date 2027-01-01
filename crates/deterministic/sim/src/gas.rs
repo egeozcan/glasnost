@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 
 use crate::combat::damage::Hit;
 use crate::combat::data::WarheadId;
+use crate::combat::projectile::difference;
 use crate::rules::{AnimRules, Kind, ParticleRules};
 use crate::world::{HouseId, Layer, ObjectId, Pos, World};
 
@@ -910,6 +911,19 @@ pub struct VirusAnim {
     pub updated: bool,
 }
 
+/// Non-serialized derived live particle count cache; ignored by `PartialEq`
+/// so save/load round-trip equality reflects authoritative simulation state.
+#[derive(Clone, Debug, Default)]
+struct ParticleCountCache(Option<usize>);
+
+impl PartialEq for ParticleCountCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ParticleCountCache {}
+
 /// Gas state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GasWorld {
@@ -919,6 +933,32 @@ pub struct GasWorld {
     pub shared: Option<ObjectId>,
     /// Virus-death animations playing, by object number.
     pub anims: BTreeMap<ObjectId, VirusAnim>,
+    /// Lazily initialized cached total live particle count across all systems
+    /// for O(1) capped admission checks without traversing every system.
+    #[serde(skip)]
+    live_particles: ParticleCountCache,
+}
+
+impl GasWorld {
+    /// Total live particles across all systems in O(1) amortized time.
+    pub(crate) fn live_particle_count(&mut self) -> usize {
+        *self
+            .live_particles
+            .0
+            .get_or_insert_with(|| self.systems.values().map(|s| s.particles.len()).sum())
+    }
+
+    pub(crate) fn note_particle_added(&mut self) {
+        if let Some(n) = self.live_particles.0.as_mut() {
+            *n = n.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn note_particles_removed(&mut self, removed: usize) {
+        if let Some(n) = self.live_particles.0.as_mut() {
+            *n = n.saturating_sub(removed);
+        }
+    }
 }
 
 /// Creates the shared gas system at game start (claim 1): no owner, the
@@ -932,7 +972,9 @@ pub fn create_shared(w: &mut World) {
     };
     let rules = w.rules_arc();
     let t = &rules.gas.systems[ti as usize];
-    let id = w.new_id();
+    let Some(id) = w.try_new_id() else {
+        return;
+    };
     // spec: S-0613 claim 1 (no owner house, no target, the system lifetime of its type; it starts empty) and S-0616 claim 1 and Constants (its position, an engine constant: (2688, 2688, 0) leptons, the hypothesis P1 decides)
     let pos = Pos::new(2688, 2688, 0); // spec: S-0616 Constants (shared gas system position (2688, 2688, 0) leptons)
     w.gas
@@ -948,6 +990,11 @@ fn magnitude(r: i32) -> i32 {
     r.wrapping_abs()
 }
 
+/// Maximum live particle systems in a capped gameplay-scripted match.
+pub(crate) const MAX_SCRIPTED_PARTICLE_SYSTEMS: usize = 1_024; // nocite: design: bounded live particle systems in gameplay-scripted matches
+/// Maximum total live particles across all systems in a capped gameplay-scripted match.
+pub(crate) const MAX_SCRIPTED_PARTICLES: usize = 4_096; // nocite: design: bounded total live particles in gameplay-scripted matches
+
 /// Creates one particle of type `ti` in system `sys` at `at` (claim 5),
 /// aimed at target point `target` (S-0616 F1), with its creation draws
 /// (S-0202 claim 15). Returns its object number.
@@ -958,11 +1005,14 @@ pub(crate) fn add_particle(
     at: Pos,
     target: Pos,
 ) -> Option<ObjectId> {
+    if w.object_cap_active() && w.gas.live_particle_count() >= MAX_SCRIPTED_PARTICLES {
+        return None;
+    }
     let rules = w.rules_arc();
     let t = rules.gas.particles.get(ti as usize)?;
     let (life, smoke, colour) = creation_draws(w, t.draw);
     let h = w.surface_at(at.x, at.y);
-    let id = w.new_id();
+    let id = w.try_new_id()?;
     let mode = rules.mode;
     // spec: S-0616 Terms (S starts at the type's speed field plus the smoke variation of S-0202 claim 15, formed in double precision and held in single)
     let speed = t
@@ -1002,6 +1052,7 @@ pub(crate) fn add_particle(
     };
     // spec: S-0613 claim 5 (a new particle is added at the end of its system's list)
     w.gas.systems.get_mut(&sys)?.particles.push(p);
+    w.gas.note_particle_added();
     Some(id)
 }
 
@@ -1061,6 +1112,11 @@ pub fn middle_event_particle(w: &mut World, p: ParticleRules, at: Option<(i32, i
 /// owner object, target point `p`, and one particle of its held type at
 /// once, whatever its kind; its turns are S-0613's (gas) and S-0616's.
 pub fn warhead_system(w: &mut World, name: &str, p: Pos, house: Option<HouseId>) {
+    if w.object_cap_active()
+        && (w.gas.systems.len() >= MAX_SCRIPTED_PARTICLE_SYSTEMS || !w.consume_scripted_secondary())
+    {
+        return;
+    }
     let rules = w.rules_arc();
     let Some(ti) = rules.gas.system(name) else {
         w.note(format!(
@@ -1069,7 +1125,9 @@ pub fn warhead_system(w: &mut World, name: &str, p: Pos, house: Option<HouseId>)
         return;
     };
     let t = &rules.gas.systems[ti as usize];
-    let id = w.new_id();
+    let Some(id) = w.try_new_id() else {
+        return;
+    };
     // spec: S-0303 claim 20, S-0613 claim 4 and S-0616 claim 1 (created at P, owned by the source house, no owner object, target point the detonation point, with its type's lifetime; every system, whatever its kind, takes a turn each tick)
     let mut sys = ParticleSystem::new(ti, t, p, house, rules.mode);
     sys.target = p;
@@ -1116,7 +1174,11 @@ pub fn virus_death(w: &mut World, pos: Pos, owner: Option<HouseId>, extra: bool)
         crate::load::anim_created(w, &name, Some(at), true);
         // spec: S-0613 claim 3 (then exactly one particle of its particle type in the shared gas system at the unit's position; the animation is removed in the same step)
         match a.particles {
-            Some((p, _)) => middle_event_particle(w, p, Some(at)),
+            Some((p, _)) => {
+                if w.consume_scripted_secondary() {
+                    middle_event_particle(w, p, Some(at));
+                }
+            }
             // spec: S-0613 Edge cases (no particle type: no particle, a departure; the importer warns)
             None => w.note("S-0613 Edge cases: the virus-death animation names no particle type; no extra particle is made"),
         }
@@ -1141,9 +1203,17 @@ pub fn virus_death(w: &mut World, pos: Pos, owner: Option<HouseId>, extra: bool)
         w.note("S-0109 claim 25: the virus-death animation has no image, so its playback and later middle event are not modelled");
         return;
     }
+    if w.object_cap_active()
+        && (w.gas.anims.len() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+            || !w.consume_scripted_secondary())
+    {
+        return;
+    }
     let t = w.tick;
     let d = crate::superweapons::storm::stage_delay(w, a, delay);
-    let id = w.new_id();
+    let Some(id) = w.try_new_id() else {
+        return;
+    };
     w.gas.anims.insert(
         id,
         VirusAnim {
@@ -1255,6 +1325,9 @@ pub fn system_turn(w: &mut World, id: ObjectId) {
     if s.ending && s.particles.is_empty() {
         // spec: S-0613 claim 17 (then, in the same turn, a marked system that holds no particles leaves play; the shared system is not created again)
         let gone = w.gas.systems.remove(&id);
+        if let Some(ref g) = gone {
+            w.gas.note_particles_removed(g.particles.len());
+        }
         // spec: S-0616 claim 1 and Terms (a system held in an emitter place, damage smoke included, stays there until it leaves play)
         if let Some(o) = gone.and_then(|g| g.owner_object) {
             crate::emitters::release_places(w, o, id);
@@ -1371,12 +1444,13 @@ fn ground(w: &World, x: i32, y: i32, z: i32) -> i32 {
 
 /// Claim 9, F4: the vertical speed on an even tick.
 fn vertical(w: &World, p: &mut Particle) {
-    let a = p.pos.z - ground(w, p.pos.x, p.pos.y, p.pos.z);
+    let a = difference(w, p.pos.z, ground(w, p.pos.x, p.pos.y, p.pos.z));
+    let vz = &mut p.vel[2]; // spec: S-0613 F4 (vertical component)
     // spec: S-0613 F4 (v_z ← max(v_z − 1, −5) when a > 5, otherwise max(v_z, 0))
-    p.vel[2] = if a > HOVER {
-        (p.vel[2] - 1).max(FALL_LIMIT)
+    *vz = if a > i64::from(HOVER) {
+        difference(w, *vz, 1).max(i64::from(FALL_LIMIT)) as i32
     } else {
-        p.vel[2].max(0)
+        (*vz).max(0)
     };
 }
 
@@ -1550,9 +1624,15 @@ fn damage_step(w: &mut World, sys: ObjectId, i: usize) {
         }
         let at = o.pos;
         // spec: S-0613 F7 (D = L(|xₒ − x| + |yₒ − y|), S-0409 F2's lift applied to the horizontal sum, used as the lepton distance)
-        let sum = (at.x - pos.x)
-            .wrapping_abs()
-            .wrapping_add((at.y - pos.y).wrapping_abs());
+        let sum = if w.object_cap_active() {
+            let dx = i64::from(at.x) - i64::from(pos.x);
+            let dy = i64::from(at.y) - i64::from(pos.y);
+            i32::try_from(dx.abs() + dy.abs()).unwrap_or(i32::MAX)
+        } else {
+            at.x.wrapping_sub(pos.x)
+                .wrapping_abs()
+                .wrapping_add(at.y.wrapping_sub(pos.y).wrapping_abs())
+        };
         let d = crate::econ::shroud::height_lift(sum, mode);
         let hit = Hit {
             amount: t.damage,
@@ -1633,11 +1713,23 @@ pub(crate) fn move_particle(w: &World, t: &ParticleType, p: &mut Particle) {
     // spec: S-0613 claim 19 Off (each position's test uses the height z before the move)
     let h1 = ground(w, x1, y1, z);
     // spec: S-0613 F5 (z₁ = z − clamp(z − h₁ − 5, 0, 2))
-    let z1 = z - (z - h1 - HOVER).clamp(0, SINK_STEP);
+    let z1 = if w.object_cap_active() {
+        let sink = z.saturating_sub(h1).saturating_sub(HOVER);
+        z.saturating_sub(sink.clamp(0, SINK_STEP))
+    } else {
+        let sink = z.wrapping_sub(h1).wrapping_sub(HOVER);
+        z.wrapping_sub(sink.clamp(0, SINK_STEP))
+    };
     // spec: S-0613 F5 ((x′, y′) = (x₁ + vₓ, y₁ + vᵧ); z′ = max(z₁ + v_z, H(x′, y′) + 5))
     let x2 = x1.wrapping_add(p.vel[0]);
     let y2 = y1.wrapping_add(p.vel[1]);
-    let z2 = (z1 + p.vel[2]).max(ground(w, x2, y2, z) + HOVER); // spec: S-0613 F5 (never below the hover height above the terrain)
+    let vz = p.vel[2]; // spec: S-0613 F5 (vertical component)
+    let moved = if w.object_cap_active() {
+        z1.saturating_add(vz)
+    } else {
+        z1.wrapping_add(vz)
+    };
+    let z2 = moved.max(ground(w, x2, y2, z) + HOVER);
     p.pos = Pos::new(x2, y2, z2);
 }
 
@@ -1647,6 +1739,7 @@ fn second_pass(w: &mut World, sys: ObjectId) {
     let rules = w.rules_arc();
     // The list is taken out while its particles move and put back after:
     // a move reads no system's particles.
+    let _ = w.gas.live_particle_count();
     let Some(mut list) = w
         .gas
         .systems
@@ -1660,10 +1753,13 @@ fn second_pass(w: &mut World, sys: ObjectId) {
         crate::particles::move_one(w, p);
     }
     let dead: Vec<Particle> = list.iter().filter(|p| p.dead).cloned().collect();
+    let before = list.len();
     list.retain(|p| !p.dead);
+    let removed = before - list.len();
     if let Some(s) = w.gas.systems.get_mut(&sys) {
         s.particles = list;
     }
+    w.gas.note_particles_removed(removed);
     // spec: S-0613 claims 6 and 7 (successor creation follows all update effects, newest dead particle first; a dead particle of any kind in a gas system gets one successor) and S-0616 claim 3 (successors follow the system's kind, not the particle's)
     for d in dead.iter().rev() {
         let Some(t) = rules.gas.particles.get(d.type_index as usize) else {

@@ -453,8 +453,14 @@ fn sample_ticks(session: &mut Session, ticks: u32) -> Result<(), String> {
                 .get(index - 1)
                 .map(|(name, local)| format!("{name} / script {local}: "))
                 .unwrap_or_default();
+            let detail = session
+                .play
+                .game
+                .gameplay_fault_detail(index)
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default();
             return Err(format!(
-                "{source}Gameplay script {index} at tick {at}: {fault}"
+                "{source}Gameplay script {index} at tick {at}: {fault}{detail}"
             ));
         }
     }
@@ -1005,5 +1011,56 @@ mod tests {
             .collect();
         assert!(logs1.iter().any(|l| l.contains("gen-ring")), "{logs1:?}");
         assert!(logs1.iter().any(|l| l.contains("gp-start")), "{logs1:?}");
+    }
+
+    #[test]
+    fn custom_koth_game_mode_mod_passes_mod_tool_check_cleanly() {
+        let manifest = json!({
+            "schema": 1,
+            "name": "KOTH Mode",
+            "scripts": [{
+                "file": "koth.lua",
+                "events": ["start", "victory"],
+                "every": 5,
+                "units": true,
+                "buildings": true,
+                "houses": true,
+                "override_victory": true
+            }]
+        });
+        let script = r#"
+            if game.tick == 0 then
+                memory.scores = { [0] = 0, [1] = 0 }
+                local r = game.rand_int(1, 10)
+                memory.seed_roll = r
+                local u = game.units[1]
+                unit.set_tag(u, "captain", true)
+                house.add_credits(0, 500)
+                game.notify("KOTH active")
+                return
+            end
+            local caps = game.units_with_tag("captain", true)
+            if #caps == 1 then
+                memory.scores[0] = memory.scores[0] + 1
+                if memory.scores[0] >= 3 then
+                    game.declare_winner(0)
+                end
+            end
+        "#;
+        let report = sample(&[
+            ("mod.json", manifest.to_string().as_bytes()),
+            ("koth.lua", script.as_bytes()),
+        ])
+        .unwrap();
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].scripts, 1);
+        // start + 3 timer ticks (5, 10, 15) = 4 activations;
+        // match ends early at tick 16 via declare_winner(0) well before 90 ticks.
+        assert!(
+            report[0].ticks < 90,
+            "expected early KOTH finish: {:?}",
+            report[0]
+        );
+        assert_eq!(report[0].script_activations, [4]);
     }
 }

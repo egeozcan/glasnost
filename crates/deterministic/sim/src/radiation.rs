@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use glasnost_map::{CellXY, Theater};
+use glasnost_map::{CellXY, Footprint, Theater};
 use glasnost_num::geom::root_floor;
 use glasnost_num::{F64, Rounding};
 use serde::{Deserialize, Serialize};
@@ -96,6 +96,49 @@ fn zero() -> F64 {
     F64::ZERO
 }
 
+/// Clamp before conversion in capped matches. The common conversion alone
+/// wraps large finite values, including an otherwise positive damage amount.
+fn truncate(w: &World, v: F64) -> i32 {
+    if w.object_cap_active() {
+        let mode = w.rules().mode;
+        v.max(big(i64::from(i32::MIN), mode))
+            .min(big(i64::from(i32::MAX), mode))
+            .to_i32_common()
+    } else {
+        v.to_i32_common()
+    }
+}
+
+/// F4 and F7 divide *after* multiplying. Keep the product wide until then
+/// in capped matches. Legacy fields use a signed, wrapping product.
+fn scaled(capped: bool, value: i32, left: i32, duration: i32) -> i32 {
+    if capped {
+        (i64::from(value) * i64::from(left))
+            .checked_div(i64::from(duration))
+            .unwrap_or(0)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    } else {
+        value.wrapping_mul(left).checked_div(duration).unwrap_or(0)
+    }
+}
+
+fn duration_for(w: &World, level: i32) -> i32 {
+    let multiple = w.rules().combat.general.radiation.duration_multiple;
+    if w.object_cap_active() {
+        level.saturating_mul(multiple)
+    } else {
+        level.wrapping_mul(multiple)
+    }
+}
+
+fn difference(capped: bool, a: i32, b: i32) -> i32 {
+    if capped {
+        a.saturating_sub(b)
+    } else {
+        a.wrapping_sub(b)
+    }
+}
+
 /// Stores a cell's radiation, dropping the entry at 0.
 fn store(cells: &mut BTreeMap<CellXY, F64>, c: CellXY, v: F64) {
     if v.eq_num(zero()) {
@@ -124,38 +167,100 @@ fn take_from(cells: &mut BTreeMap<CellXY, F64>, c: CellXY, amount: F64, mode: Ro
     store(cells, c, if v.lt(zero()) { zero() } else { v });
 }
 
-/// Whether a cell is a map cell (Edge cases of F1: other cells take and
-/// keep no radiation).
-fn map_cell(w: &World, c: CellXY) -> bool {
-    w.cells.idx(c).is_some()
+/// Maximum total square cells visited in one decay pass, counting overlaps.
+// nocite: design: bound radiation maintenance across all scripted fields
+pub const MAX_SCRIPTED_RAD_CELLS: usize = 16_384;
+
+/// Clip each column of the F1 square to the legal map diamond. Counting
+/// and visiting use the same intervals, in the original x-then-y order.
+fn columns(
+    fp: Footprint,
+    centre: CellXY,
+    spread: i32,
+) -> impl Iterator<Item = (i32, std::ops::RangeInclusive<i32>)> + Clone {
+    let (width, height) = (i64::from(fp.width), i64::from(fp.height));
+    let end = i64::from(fp.coordinate_side()) - 1;
+    let s = i64::from(spread);
+    let bounds = |v: i32| ((i64::from(v) - s).max(0), (i64::from(v) + s).min(end));
+    let (x0, x1) = bounds(centre.x);
+    let (y0, y1) = bounds(centre.y);
+    (x0..=x1).filter_map(move |x| {
+        // spec: S-0009 claim 1 (W < x + y ≤ W + 2H and −W < x − y < W)
+        let lo = y0.max(width + 1 - x).max(x - width + 1);
+        let hi = y1.min(width + 2 * height - x).min(x + width - 1); // spec: S-0009 claim 1
+        (lo <= hi).then_some((x as i32, lo as i32..=hi as i32))
+    })
 }
 
-/// The cells of a field's square (F1: |x − x₀| ≤ s and |y − y₀| ≤ s), kept
-/// to the cells the map has.
-fn square(w: &World, centre: CellXY, s: i32) -> Vec<CellXY> {
-    if s < 0 {
-        return Vec::new();
+fn square(w: &World, centre: CellXY, spread: i32) -> impl Iterator<Item = CellXY> + Clone + use<> {
+    columns(*w.cells.footprint(), centre, spread)
+        .flat_map(|(x, ys)| ys.map(move |y| CellXY::new(x, y)))
+}
+
+/// Charge even an empty or negative-spread field one slot for its timers.
+fn footprint_cost(fp: Footprint, centre: CellXY, spread: i32) -> usize {
+    columns(fp, centre, spread)
+        .map(|(_, ys)| (ys.end() - ys.start() + 1) as usize)
+        .sum::<usize>()
+        .max(1)
+}
+
+/// Reserve from serialized fields only. An existing centre keeps its
+/// original spread on top-up (claim 4), so only new fields need admission.
+fn fits(w: &World, centre: CellXY, spread: i32) -> bool {
+    let fp = *w.cells.footprint();
+    let Some(remaining) = MAX_SCRIPTED_RAD_CELLS.checked_sub(footprint_cost(fp, centre, spread))
+    else {
+        return false;
+    };
+    w.radiation
+        .fields
+        .iter()
+        .try_fold(remaining, |left, f| {
+            left.checked_sub(footprint_cost(fp, f.centre, f.spread))
+        })
+        .is_some()
+}
+
+/// At the first v2 mutation keep the oldest fields that fit. If any are
+/// refused, rebuild the running sum from the retained fields only: visiting
+/// every discarded square could itself take unbounded work.
+pub(crate) fn limit_running_fields(w: &mut World) {
+    let fp = *w.cells.footprint();
+    let mut remaining = MAX_SCRIPTED_RAD_CELLS;
+    let before = w.radiation.fields.len();
+    w.radiation.fields.retain(|f| {
+        let cost = footprint_cost(fp, f.centre, f.spread);
+        if cost > remaining {
+            return false;
+        }
+        remaining -= cost;
+        true
+    });
+    if before == w.radiation.fields.len() {
+        return;
     }
-    let fp = w.cells.footprint();
-    let lim = fp.width.saturating_add(fp.height).saturating_add(2); // spec: S-0525 F1 (distance in the plane: 256 leptons per cell)
-    let lo = |v: i32| v.saturating_sub(s).max(0);
-    let hi = |v: i32| v.saturating_add(s).min(lim);
-    let mut out = Vec::new();
-    for x in lo(centre.x)..=hi(centre.x) {
-        for y in lo(centre.y)..=hi(centre.y) {
-            let c = CellXY::new(x, y);
-            if map_cell(w, c) {
-                out.push(c);
+    let mode = w.rules().mode;
+    w.radiation.cells.clear();
+    for f in &w.radiation.fields {
+        for c in square(w, f.centre, f.spread) {
+            let mut amount = contribution(w, f.centre, f.reach, f.level, c);
+            if f.level_steps != 0 && f.steps_taken != 0 {
+                // spec: S-0525 F3 (each decay removed c / n_L)
+                let removed = step_amount(amount, f.level_steps, mode)
+                    .mul(big(i64::from(f.steps_taken), mode), mode);
+                amount = amount.sub(removed, mode).max(zero());
             }
+            add_to(&mut w.radiation.cells, c, amount, mode);
         }
     }
-    out
 }
 
 /// The ground height at the centre point of a cell (F1).
 fn ground(w: &World, c: CellXY) -> i32 {
     // spec: S-0525 F1 (h, the ground height at the cell's centre point, S-0204)
-    w.surface_at(256 * c.x + 128, 256 * c.y + 128)
+    let centre = |v: i32| v.wrapping_mul(256).wrapping_add(128);
+    w.surface_at(centre(c.x), centre(c.y))
 }
 
 /// The contribution of F1 of a field (centre, reach *R*, level *L*) to the
@@ -167,9 +272,19 @@ fn contribution(w: &World, centre: CellXY, reach: i32, level: i32, c: CellXY) ->
     let dx = i64::from(c.x) - i64::from(centre.x);
     let dy = i64::from(c.y) - i64::from(centre.y);
     let dz = i64::from(ground(w, c)) - i64::from(ground(w, centre));
-    let n = (dx * 256).pow(2) + (dy * 256).pow(2) + dz.pow(2); // spec: S-0525 F1 (reach R = 256 s + 128)
+    // spec: S-0525 F1 (256 leptons per cell, squared distance)
+    let sides = [dx * 256, dy * 256, dz];
+    let n = if w.object_cap_active() {
+        sides.into_iter().fold(0u64, |sum, d| {
+            sum.saturating_add(d.unsigned_abs().saturating_pow(2)) // spec: S-0525 F1
+        })
+    } else {
+        sides.into_iter().fold(0u64, |sum, d| {
+            sum.wrapping_add(d.unsigned_abs().wrapping_pow(2)) // spec: S-0525 F1
+        })
+    };
     // spec: S-0525 F1 (d = ⌊√ₜ(n)⌋, the table square root of S-0204 F1)
-    let d = root_floor(n as u64, r.quirks.table_root_distance, mode) as i64;
+    let d = root_floor(n, r.quirks.table_root_distance, mode) as i64;
     let big_r = i64::from(reach);
     // spec: S-0525 F1 (c = ((R − d)/R) × L when d ≤ R, else 0; the quotient first, then the product)
     if d > big_r || big_r == 0 {
@@ -187,17 +302,19 @@ pub fn field_level(f: &Field) -> i32 {
     if f.duration < 1 {
         return 0;
     }
-    f.left.wrapping_mul(f.level) / f.duration
+    scaled(false, f.level, f.left, f.duration)
 }
 
 /// The field level of the field centred on a cell, if there is one
 /// (S-0215 claim 31: only a field centred on the unit's cell counts).
 pub fn centre_field_level(w: &World, c: CellXY) -> Option<i32> {
-    w.radiation
-        .fields
-        .iter()
-        .find(|f| f.centre == c)
-        .map(field_level)
+    w.radiation.fields.iter().find(|f| f.centre == c).map(|f| {
+        if w.object_cap_active() && f.duration > 0 {
+            scaled(true, f.level, f.left, f.duration)
+        } else {
+            field_level(f)
+        }
+    })
 }
 
 /// A cell's radiation *C* as the hit reads it.
@@ -212,7 +329,7 @@ pub fn exposure(w: &World, c: CellXY) -> i32 {
     let cap = big(i64::from(r.combat.general.radiation.level_max), mode);
     let cur = cell_radiation(w, c);
     // spec: S-0525 F6 (the comparison is exact; ℓ = trunc(min(C, C_max)))
-    (if cur.gt(cap) { cap } else { cur }).to_i32_common()
+    truncate(w, if cur.gt(cap) { cap } else { cur })
 }
 
 /// The light of a field made or topped up for level `level` (F7, claims 13
@@ -222,10 +339,18 @@ fn make_light(w: &World, level: i32, duration: i32) -> FieldLight {
     let mode = r.mode;
     let g = &r.combat.general.radiation;
     let cap = big(2000, mode); // spec: S-0525 Constants (light cap 2000 ‰)
-    let upper = |v: F64| if v.gt(cap) { cap } else { v };
+    let capped = w.object_cap_active();
+    let light = |v: F64| {
+        let v = if capped { v.max(cap.negated()) } else { v };
+        v.min(cap).to_i32_common()
+    };
     // spec: S-0525 F7 (I = trunc(min(L × k_I, 2000)), one rounded multiplication)
-    let intensity = upper(big(i64::from(level), mode).mul(g.light_factor, mode)).to_i32_common();
+    let intensity = light(big(i64::from(level), mode).mul(g.light_factor, mode));
     let mut colour = g.colour;
+    if capped {
+        // spec: S-0525 Import mapping (RadColor is a byte triple before the snow override)
+        colour = colour.map(|k| k.clamp(0, 255));
+    }
     if w.theater == Theater::Snow {
         // spec: S-0525 claim 15 (on a snow-theater map the red and blue channels are −128 before the conversion)
         colour[0] = -128;
@@ -234,9 +359,9 @@ fn make_light(w: &World, level: i32, duration: i32) -> FieldLight {
     let mut tint = [0; 3]; // spec: S-0525 claim 15 (snow: red and blue −128)
     for (t, k) in tint.iter_mut().zip(colour) {
         // spec: S-0525 F7 (q_c = trunc(1000 × κ_c / 255), toward zero)
-        let q = 1000 * k / 255;
-        // spec: S-0525 F7 (t_c = trunc(min(q_c × k_T, 2000)); an upper cap only)
-        *t = upper(big(i64::from(q), mode).mul(g.tint_factor, mode)).to_i32_common();
+        let q = scaled(capped, 1000, k, 255);
+        // spec: S-0525 F7 (t_c = trunc(min(q_c × k_T, 2000)); legacy has an upper cap only)
+        *t = light(big(i64::from(q), mode).mul(g.tint_factor, mode));
     }
     // spec: S-0525 F2 (n_I = trunc(N / D_I); ΔI = trunc(I / n_I), 0 for a divisor of 0, claim 16)
     let steps = duration.checked_div(g.light_delay).unwrap_or(0);
@@ -276,11 +401,11 @@ pub fn detonation(w: &mut World, weapon: WeaponId, cell: CellXY) {
     let spread = rules
         .combat
         .warhead_of(weapon)
-        .map_or(0, |h| h.spread.to_i32_common());
+        .map_or(0, |h| truncate(w, h.spread));
     // spec: S-0525 claim 2 (a detonation on the centre cell of a live field adds to it, whatever spread it has; otherwise a new field)
     if let Some(i) = w.radiation.fields.iter().position(|f| f.centre == cell) {
         top_up(w, i, level);
-    } else {
+    } else if !w.object_cap_active() || fits(w, cell, spread) {
         make(w, cell, spread, level);
     }
 }
@@ -288,11 +413,15 @@ pub fn detonation(w: &mut World, weapon: WeaponId, cell: CellXY) {
 /// Makes a new field (claim 2).
 fn make(w: &mut World, cell: CellXY, spread: i32, level: i32) {
     let rules = w.rules_arc();
-    let g = &rules.combat.general.radiation;
     let mode = rules.mode;
-    // spec: S-0525 F1 and F2 (R = 256 s + 128, wrapping; N = L × M, wrapping, T starts at N)
-    let reach = spread.wrapping_mul(256).wrapping_add(128);
-    let duration = level.wrapping_mul(g.duration_multiple);
+    let reach = if w.object_cap_active() {
+        // spec: S-0525 F1 (R = 256 s + 128)
+        (i64::from(spread) * 256 + 128).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    } else {
+        // spec: S-0525 F1 (legacy reach wraps)
+        spread.wrapping_mul(256).wrapping_add(128)
+    };
+    let duration = duration_for(w, level);
     let f = Field {
         centre: cell,
         spread,
@@ -324,34 +453,41 @@ fn top_up(w: &mut World, i: usize, added: i32) {
     let current = if f.duration < 1 {
         0
     } else {
-        big(i64::from(f.level), mode)
+        let remaining = big(i64::from(f.level), mode)
             .mul(big(i64::from(f.left), mode), mode)
-            .div(big(i64::from(f.duration), mode), mode)
-            .to_i32_common()
+            .div(big(i64::from(f.duration), mode), mode);
+        truncate(w, remaining)
     };
-    let level = current.wrapping_add(added);
+    let capped = w.object_cap_active();
+    let level = if capped {
+        current.saturating_add(added)
+    } else {
+        current.wrapping_add(added)
+    };
     let cells = square(w, f.centre, f.spread);
     // spec: S-0525 claim 4 and claim 16 (the old field's remaining radiation is taken from every cell of its square; with no level steps nothing is removed)
     if f.level_steps != 0 {
         let steps = f.level_steps;
         let times = if rules.quirks.radiation_add_overdraw {
             // spec: S-0525 F5 (r = (c / n_L) × (⌊T / D_L⌋ + 1): one decay step more than remains when ρ ≥ σ; quirks.radiation_add_overdraw)
-            f.left
-                .checked_div(g.level_delay)
-                .unwrap_or(0)
-                .wrapping_add(1)
+            let remaining = f.left.checked_div(g.level_delay).unwrap_or(0);
+            if capped {
+                remaining.saturating_add(1)
+            } else {
+                remaining.wrapping_add(1)
+            }
         } else {
             // spec: S-0525 F5 (the field's own remaining contribution, c × (1 − k / n_L); quirks.radiation_add_overdraw off)
-            (steps - f.steps_taken).max(0)
+            difference(capped, steps, f.steps_taken).max(0)
         };
-        for &c in &cells {
+        for c in cells.clone() {
             let amount = contribution(w, f.centre, f.reach, f.level, c);
             let r = step_amount(amount, steps, mode).mul(big(i64::from(times), mode), mode);
             take_from(&mut w.radiation.cells, c, r, mode);
         }
     }
     // spec: S-0525 claim 4 (N′ = T′ = L′ × M; both timers start again now; the steps are recomputed for N′; the spread and light radius unchanged)
-    let duration = level.wrapping_mul(g.duration_multiple);
+    let duration = duration_for(w, level);
     let nf = Field {
         level,
         duration,
@@ -365,7 +501,7 @@ fn top_up(w: &mut World, i: usize, added: i32) {
         ..f
     };
     // spec: S-0525 claim 4 (it then adds the contribution of L′ over its old reach)
-    for &c in &cells {
+    for c in cells {
         let amount = contribution(w, nf.centre, nf.reach, nf.level, c);
         add_to(&mut w.radiation.cells, c, amount, mode);
     }
@@ -387,9 +523,10 @@ fn update(w: &mut World, i: usize) {
     let t = w.tick;
     let mut f = w.radiation.fields[i].clone();
     // spec: S-0525 claim 5 (each field update lowers the time left by 1)
-    f.left = f.left.wrapping_sub(1);
+    let capped = w.object_cap_active();
+    f.left = difference(capped, f.left, 1);
     // spec: S-0525 claim 5 and F2 (a decay step falls due at the first update with t − t_s ≥ D_L, and restarts the timer)
-    if t.wrapping_sub(f.level_start) >= g.level_delay {
+    if difference(capped, t, f.level_start) >= g.level_delay {
         if f.level_steps != 0 {
             for c in square(w, f.centre, f.spread) {
                 let amount = contribution(w, f.centre, f.reach, f.level, c);
@@ -399,16 +536,17 @@ fn update(w: &mut World, i: usize) {
             }
         }
         f.level_start = t;
-        f.steps_taken = f.steps_taken.wrapping_add(1);
+        f.steps_taken = if capped {
+            f.steps_taken.saturating_add(1)
+        } else {
+            f.steps_taken.wrapping_add(1)
+        };
     }
     // spec: S-0525 claim 14 and F7 (a light step at the first update with t − t_s ≥ D_I: the intensity drops by ΔI and each tint channel becomes trunc(t_c × T / N), integers)
-    if t.wrapping_sub(f.light_start) >= g.light_delay {
-        f.light.intensity = f.light.intensity.wrapping_sub(f.light.step);
-        for k in 0..3 {
-            f.light.tint[k] = f.light.tint_start[k]
-                .wrapping_mul(f.left)
-                .checked_div(f.duration)
-                .unwrap_or(0);
+    if difference(capped, t, f.light_start) >= g.light_delay {
+        f.light.intensity = difference(capped, f.light.intensity, f.light.step);
+        for (tint, start) in f.light.tint.iter_mut().zip(f.light.tint_start) {
+            *tint = scaled(capped, start, f.left, f.duration);
         }
         f.light_start = t;
     }
@@ -419,7 +557,7 @@ fn update(w: &mut World, i: usize) {
             let remain = if f.level_steps == 0 {
                 None
             } else {
-                Some((f.level_steps - f.steps_taken).max(0))
+                Some(difference(capped, f.level_steps, f.steps_taken).max(0))
             };
             for c in square(w, f.centre, f.spread) {
                 let amount = contribution(w, f.centre, f.reach, f.level, c);
@@ -486,9 +624,10 @@ pub fn hit_turn(w: &mut World, id: ObjectId) {
     // spec: S-0525 Edge cases (radiation-site warhead absent: fields make no hits, a departure)
     let Some(site) = g.site_warhead else { return };
     // spec: S-0525 F6 (the amount trunc(ℓ × k_L), one rounded multiplication)
-    let amount = big(i64::from(l), rules.mode)
-        .mul(g.level_factor, rules.mode)
-        .to_i32_common();
+    let amount = truncate(
+        w,
+        big(i64::from(l), rules.mode).mul(g.level_factor, rules.mode),
+    );
     // spec: S-0525 claim 10 (the radiation-site warhead at distance 0, defences applied, no attacker and no attacking house, the no-escape marker; delivered even when the amount is 0)
     damage::apply(
         w,
@@ -520,4 +659,37 @@ pub fn lights(w: &World) -> Vec<LightSource> {
             tint: f.light.tint,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipped_columns_match_the_legal_cells_in_legacy_order() {
+        for (width, height) in [(1, 5), (10, 6), (6, 10)] {
+            let fp = Footprint::new(width, height, [0, 0, width, height]);
+            let side = i32::from(fp.coordinate_side());
+            for centre in [CellXY::new(1, width), fp.home_default(), CellXY::new(-1, 5)] {
+                for spread in [-1, 0, 1, 4, i32::MAX] {
+                    let mut expected = Vec::new();
+                    for x in 0..side {
+                        for y in 0..side {
+                            let cell = CellXY::new(x, y);
+                            if fp.is_legal(cell)
+                                && (x - centre.x).abs() <= spread
+                                && (y - centre.y).abs() <= spread
+                            {
+                                expected.push(cell);
+                            }
+                        }
+                    }
+                    let actual = columns(fp, centre, spread)
+                        .flat_map(|(x, ys)| ys.map(move |y| CellXY::new(x, y)));
+                    assert_eq!(footprint_cost(fp, centre, spread), expected.len().max(1));
+                    assert!(actual.eq(expected));
+                }
+            }
+        }
+    }
 }

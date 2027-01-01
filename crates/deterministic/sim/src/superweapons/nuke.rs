@@ -110,13 +110,16 @@ fn missile(
     vel: [F64; 3], // nocite: three components x, y, z
     target: CellXY,
     top_speed: i32,
-) -> ObjectId {
+) -> Option<ObjectId> {
     let rules = w.rules_arc();
     let wr = rules.combat.weapon(weapon);
     let arm = wr
         .projectile
         .map_or(0, |p| rules.combat.projectiles[p as usize].arm);
-    let id = w.new_id();
+    if !crate::combat::projectile::can_spawn_projectile(w) {
+        return None;
+    }
+    let id = w.try_new_id()?;
     let tc = Pos::centre(target, 0);
     let stored = Pos::new(tc.x, tc.y, w.surface_at(tc.x, tc.y));
     // spec: S-0306 claim 8 (revision 45: a superweapon payload is placed at its start point, 1 lepton above the terrain when its position is not above it); the line-of-fire walk's X₁ keeps the given position
@@ -156,7 +159,7 @@ fn missile(
     w.projectiles.insert(id, pr);
     // spec: S-0306 claim 8 (the projectile enters play; its first turn is in the same tick)
     w.update.enter(id);
-    id
+    Some(id)
 }
 
 /// The warning marker at the target cell's centre (claim 11), made just
@@ -191,6 +194,14 @@ fn sounds(w: &mut World, h: Option<HouseId>, i: Option<u32>, cell: CellXY) {
     super::event(w, SwEvent::Siren, h, i, Some(p));
 }
 
+/// Whether a one-time nuclear launch at `cell` has a non-overflowing starting
+/// altitude within [`crate::air::MAX_SAFE_ALTITUDE`].
+pub(crate) fn one_time_altitude_safe(w: &World, cell: CellXY) -> bool {
+    let p = super::cell_point(w, cell, true);
+    p.z.checked_add(ONE_TIME_HEIGHT)
+        .is_some_and(|z| (0..=crate::air::MAX_SAFE_ALTITUDE).contains(&z))
+}
+
 /// A one-time strike (claim 10): the falling missile at once, no owner.
 pub fn one_time(w: &mut World, h: Option<HouseId>, i: u32, cell: CellXY) {
     sounds(w, h, Some(i), cell);
@@ -200,14 +211,31 @@ pub fn one_time(w: &mut World, h: Option<HouseId>, i: u32, cell: CellXY) {
     };
     let mut p = super::cell_point(w, cell, true);
     // spec: S-0513 F2 (z₀ = h(c) + b + 20 000 leptons)
-    p.z += ONE_TIME_HEIGHT;
+    if w.object_cap_active() {
+        let Some(z) = p.z.checked_add(ONE_TIME_HEIGHT) else {
+            return;
+        };
+        if !(0..=crate::air::MAX_SAFE_ALTITUDE).contains(&z)
+            || w.projectiles.len() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+        {
+            return;
+        }
+        p.z = z;
+    } else {
+        p.z = p.z.wrapping_add(ONE_TIME_HEIGHT);
+    }
     let mode = w.rules().mode;
     let speed = w.rules().combat.weapon(payload).speed;
     // spec: S-0513 claim 10 and F2 (straight down at 100 leptons per tick; no owner, the payload weapon's damage, warhead and speed)
     let vel = [F64::ZERO, F64::ZERO, F64::from_i64(-ONE_TIME_SPEED, mode)];
     // spec: S-0513 claim 11 (r129: made just before its missile)
     let m = marker(w, cell);
-    let fall = missile(w, payload, None, None, p, vel, cell, speed);
+    let Some(fall) = missile(w, payload, None, None, p, vel, cell, speed) else {
+        if let Some(m) = m {
+            crate::anims::remove(w, m);
+        }
+        return;
+    };
     // spec: S-0513 claims 10 and 11 (in a one-time launch the warning marker is tied to the falling missile; the launching house is the strike's)
     tie(w, m, fall, h);
 }
@@ -297,7 +325,12 @@ pub fn silo_turn(w: &mut World, s: ObjectId) {
     let vel = [F64::ZERO, F64::ZERO, F64::from_i64(UP_START_SPEED, mode)];
     // spec: S-0513 claim 11 (r129: made in the silo's update in which the upward missile leaves, just before that missile)
     let m = marker(w, target);
-    let up = missile(w, weapon, Some(s), owner, from, vel, target, UP_TOP_SPEED);
+    let Some(up) = missile(w, weapon, Some(s), owner, from, vel, target, UP_TOP_SPEED) else {
+        if let Some(m) = m {
+            crate::anims::remove(w, m);
+        }
+        return;
+    };
     // spec: S-0513 claim 11 (in a silo launch the marker is tied to the upward missile; the launching house is the silo's)
     tie(w, m, up, owner);
     if let Some(a) = rules.superweapons.nuke_take_off.clone() {
@@ -315,6 +348,13 @@ pub fn burst(w: &mut World, up: &Projectile) {
         // spec: S-0513 Edge cases (a missing payload weapon: no projectile)
         return;
     };
+    if w.object_cap_active()
+        && (up.weapon == payload
+            || w.projectiles.len() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+            || !w.consume_scripted_secondary())
+    {
+        return;
+    }
     let Some(Target::Cell(cell)) = up.target else {
         return;
     };
@@ -323,7 +363,17 @@ pub fn burst(w: &mut World, up: &Projectile) {
     });
     let mut p = super::cell_point(w, cell, false);
     // spec: S-0513 F8 (z₀ = h(c) + A_up, the upward projectile type's detonation altitude, no bridge lift)
-    p.z += alt;
+    if w.object_cap_active() {
+        let Some(z) = p.z.checked_add(alt) else {
+            return;
+        };
+        if !(0..=crate::air::MAX_SAFE_ALTITUDE).contains(&z) {
+            return;
+        }
+        p.z = z;
+    } else {
+        p.z = p.z.wrapping_add(alt);
+    }
     // spec: S-0513 claim 9 (owned by the upward missile's owner: the silo, or no object if it left play; its current house is credited, claim 13)
     let owner = up.attacker.filter(|&s| w.obj(s).is_some());
     let house = owner.and_then(|s| w.obj(s)).and_then(|o| o.owner);
@@ -343,7 +393,19 @@ pub fn waypoint(w: &mut World, cell: CellXY) {
     };
     let mut p = super::cell_point(w, cell, true);
     // spec: S-0524 claim 3 and Formulas (start = surface-centre point + bridge lift + (0, 0, 20 000))
-    p.z += ONE_TIME_HEIGHT;
+    if w.object_cap_active() {
+        let Some(z) = p.z.checked_add(ONE_TIME_HEIGHT) else {
+            return;
+        };
+        if !(0..=crate::air::MAX_SAFE_ALTITUDE).contains(&z)
+            || w.projectiles.len() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+        {
+            return;
+        }
+        p.z = z;
+    } else {
+        p.z = p.z.wrapping_add(ONE_TIME_HEIGHT);
+    }
     let mode = w.rules().mode;
     // spec: S-0524 Formulas (p = 1.5707483884323126 radians, table sine and cosine of S-0105 F1)
     let angle = crate::rules::nearest_double("1.5707483884323126");
