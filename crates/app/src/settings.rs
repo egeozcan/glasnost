@@ -739,19 +739,28 @@ pub fn config_path(host: Host, env: impl Fn(&str) -> Option<String>) -> Option<P
     Some(base.join("glasnost").join("settings.txt"))
 }
 
+/// The platform's configuration folder (`<config>/glasnost`), or `None` when
+/// no absolute folder can be named.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    let host = if cfg!(windows) {
+        Host::Windows
+    } else if cfg!(target_os = "macos") {
+        Host::Mac
+    } else {
+        Host::Unix
+    };
+    config_path(host, |k| std::env::var(k).ok())?
+        .parent()
+        .map(PathBuf::from)
+}
+
 /// The store of this platform: the settings file natively, `localStorage`
 /// on the web; `None` when there is nowhere to keep them.
 pub fn platform_store() -> Option<Box<dyn Store>> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let host = if cfg!(windows) {
-            Host::Windows
-        } else if cfg!(target_os = "macos") {
-            Host::Mac
-        } else {
-            Host::Unix
-        };
-        let path = config_path(host, |k| std::env::var(k).ok())?;
+        let path = config_dir()?.join("settings.txt");
         Some(Box::new(FileStore(path)))
     }
     #[cfg(target_arch = "wasm32")]

@@ -773,10 +773,11 @@ impl Client {
                 if let Some(r) = self.files.review.as_mut()
                     && r.file.core.mods.is_empty()
                     && r.deps.extra.is_empty()
+                    && let Some(mounted) = self.package.as_ref()
                 {
                     r.deps
                         .extra
-                        .extend(self.library.active().cloned().map(Into::into));
+                        .extend(mounted.packages.iter().cloned().map(Into::into));
                     self.files.reset_controls();
                     self.files
                         .note("Review the enabled mods before continuing.");

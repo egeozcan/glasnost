@@ -81,6 +81,7 @@ fn build(reuse_pack: bool) -> Result<PathBuf, String> {
         "browser-peer.js",
         "browser-invite.js",
         "browser-signal.js",
+        "mod-store.js",
     ] {
         client.push((name, read(&root.join("web").join(name))?));
     }

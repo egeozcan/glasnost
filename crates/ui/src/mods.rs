@@ -28,6 +28,12 @@ pub enum Action {
     Replace(usize),
     /// Forget the in-memory copy.
     Remove(usize),
+    /// Save the current mod order and enabled states as a named profile.
+    SaveProfile,
+    /// Switch to the next saved load-order profile.
+    NextProfile,
+    /// Delete the currently active load-order profile.
+    DeleteProfile,
     /// Commit the current list.
     Apply,
     /// Abandon changes.
@@ -37,7 +43,22 @@ pub enum Action {
 impl Action {
     /// Whether this action scrolls with the mod list.
     pub fn in_list(self) -> bool {
-        self.row().is_some() || matches!(self, Self::AddBundled | Self::Sort)
+        self.row().is_some()
+            || matches!(
+                self,
+                Self::AddBundled
+                    | Self::Sort
+                    | Self::SaveProfile
+                    | Self::NextProfile
+                    | Self::DeleteProfile
+            )
+    }
+
+    fn is_profile(self) -> bool {
+        matches!(
+            self,
+            Self::SaveProfile | Self::NextProfile | Self::DeleteProfile
+        )
     }
 
     fn row(self) -> Option<usize> {
@@ -137,6 +158,14 @@ pub struct Manager<'a> {
     pub bundled: Option<(&'a str, &'a str)>,
     /// Maximum number of ZIPs retained.
     pub capacity: usize,
+    /// Maximum number of mods enabled simultaneously for play and sharing.
+    pub max_active: usize,
+    /// Names of saved load-order profiles.
+    pub profiles: Vec<&'a str>,
+    /// Index of the currently active profile in `profiles`, if any.
+    pub active_profile: Option<usize>,
+    /// Maximum number of saved profiles allowed.
+    pub profile_capacity: usize,
     /// Does Apply change the list?
     pub pending: bool,
     /// Does Apply change the game?
@@ -213,7 +242,7 @@ impl Controls {
                 };
                 widget::button_primary(draw, rect, label, hot, enabled && visible, scale);
             }
-            Action::Cancel | Action::Remove(_) | Action::AllOff => {
+            Action::Cancel | Action::Remove(_) | Action::AllOff | Action::DeleteProfile => {
                 widget::button_quiet(draw, rect, label, hot, enabled && visible)
             }
             _ => widget::button(draw, rect, label, hot, enabled && visible),
@@ -343,7 +372,7 @@ impl Manager<'_> {
                 colour::TEXT,
             ));
             intro.push((
-                "Your list lasts until you change game folders or close the game.",
+                "Your mod library and profiles are saved when you apply.",
                 colour::DIM,
             ));
         } else {
@@ -563,10 +592,16 @@ impl Manager<'_> {
             active > 0,
         );
         if layout == Layout::Inline && !compact {
+            let max_active = self.max_active.max(1);
+            let ink = if active > max_active {
+                colour::BAD
+            } else {
+                colour::TEXT
+            };
             d.text_centred_med(
                 Rect::new(x + half, top + GAP, inner - 2 * half, BUTTON),
-                &format!("{active} enabled"),
-                colour::TEXT,
+                &format!("{active}/{max_active} enabled"),
+                ink,
             );
         }
 
@@ -587,9 +622,43 @@ impl Manager<'_> {
             intro_text_h + GAP * 3
         };
         let rows = self.rows(text_width, layout);
+        let rows_h: i32 = rows.iter().map(|r| r.height + GAP).sum();
+        let show_profiles = !self.items.is_empty() || !self.profiles.is_empty();
+        let profile_label =
+            if let Some(i) = self.active_profile.filter(|&i| i < self.profiles.len()) {
+                if self.profiles.len() > 1 {
+                    format!(
+                        "Profile: {}  ({}/{})",
+                        self.profiles[i],
+                        i + 1,
+                        self.profiles.len()
+                    )
+                } else {
+                    format!("Profile: {}", self.profiles[i])
+                }
+            } else if !self.profiles.is_empty() {
+                format!("Profile: Custom  ({} saved)", self.profiles.len())
+            } else {
+                "Profile: Custom".to_owned()
+            };
+        let profile_text_lines = font::lines_med(&profile_label, text_width);
+        let profile_text_h = LINE * (1 + profile_text_lines.len() as i32);
+        let profile_h = 2 * GAP
+            + if layout == Layout::Inline {
+                profile_text_h.max(BUTTON)
+            } else {
+                profile_text_h + GAP + BUTTON
+            };
+        let profile_btn_y = if layout == Layout::Inline {
+            (profile_h - BUTTON) / 2
+        } else {
+            profile_h - GAP - BUTTON
+        };
+        let profile_y = intro_h + rows_h;
+        let profiles_total_h = if show_profiles { profile_h + GAP } else { 0 };
         let metrics = ScrollMetrics {
             viewport,
-            content_h: intro_h + rows.iter().map(|r| r.height + GAP).sum::<i32>(),
+            content_h: intro_h + rows_h + profiles_total_h,
         };
         let mut scroll = metrics.clamp(scroll);
         if let Some(action) = reveal.filter(|a| a.in_list()) {
@@ -600,6 +669,20 @@ impl Manager<'_> {
                         scroll = metrics.clamp(sort_y - margin);
                     } else if sort_y + BUTTON > scroll + viewport.h {
                         scroll = metrics.clamp(sort_y + BUTTON + margin - viewport.h);
+                    }
+                }
+            } else if action.is_profile() {
+                if show_profiles {
+                    let (p_top, p_h) = if profile_h <= viewport.h {
+                        (profile_y, profile_h)
+                    } else {
+                        (profile_y + profile_btn_y, BUTTON)
+                    };
+                    let margin = GAP.min((viewport.h - p_h).max(0) / 2);
+                    if p_top < scroll {
+                        scroll = metrics.clamp(p_top - margin);
+                    } else if p_top + p_h > scroll + viewport.h {
+                        scroll = metrics.clamp(p_top + p_h + margin - viewport.h);
                     }
                 }
             } else {
@@ -683,6 +766,7 @@ impl Manager<'_> {
                     "Enable",
                     count < self.capacity,
                 );
+                y += height + GAP;
                 break;
             }
             let mut ax = left;
@@ -716,6 +800,58 @@ impl Manager<'_> {
                 ax += bw + GAP;
             }
             y += height + GAP;
+        }
+        if show_profiles {
+            body.fill(Rect::new(x, y, inner, profile_h), colour::BACKDROP);
+            body.fill(
+                Rect::new(x, y, 3, profile_h),
+                if self.active_profile.is_some() {
+                    colour::ACCENT
+                } else {
+                    colour::DIM
+                },
+            );
+            let mut line_y = y + GAP;
+            body.text_left_med(
+                Rect::new(x + 6, line_y, text_width, LINE),
+                "PROFILES",
+                colour::ACCENT,
+            );
+            line_y += LINE;
+            for line in profile_text_lines {
+                body.text_left_med(
+                    Rect::new(x + 6, line_y, text_width, LINE),
+                    line,
+                    colour::TEXT,
+                );
+                line_y += LINE;
+            }
+            let left = x + inner - actions_width - 5;
+            let third = ((actions_width - 2 * GAP) / 3).max(1);
+            let p_widths = [third, third, (actions_width - 2 * (third + GAP)).max(1)];
+            let can_switch = !self.profiles.is_empty();
+            let can_save =
+                !self.items.is_empty() && self.profiles.len() < self.profile_capacity.max(1);
+            let can_delete = self.active_profile.is_some_and(|i| i < self.profiles.len());
+            let mut ax = left;
+            let ay = y + profile_btn_y;
+            for ((action, label, enabled), bw) in [
+                (Action::NextProfile, "Switch", can_switch),
+                (Action::SaveProfile, "Save", can_save),
+                (Action::DeleteProfile, "Delete", can_delete),
+            ]
+            .into_iter()
+            .zip(p_widths)
+            {
+                c.button(
+                    &mut body,
+                    Rect::new(ax, ay, bw, BUTTON),
+                    action,
+                    label,
+                    enabled,
+                );
+                ax += bw + GAP;
+            }
         }
         d.clipped(viewport, body);
         widget::scroll_fades(&mut d, metrics, scroll);
@@ -785,6 +921,10 @@ mod tests {
                 })
                 .collect(),
             capacity: 8,
+            max_active: 8,
+            profiles: Vec::new(),
+            active_profile: None,
+            profile_capacity: 16,
             pending: true,
             reset: true,
             preview: Ok(&[]),
@@ -1079,6 +1219,10 @@ mod tests {
                 },
             ],
             capacity: 8,
+            max_active: 8,
+            profiles: Vec::new(),
+            active_profile: None,
+            profile_capacity: 16,
             pending: true,
             reset: true,
             preview: Err("Alpha Overhaul must load after 'legacy-patch'."),
@@ -1120,5 +1264,76 @@ mod tests {
         let (_, targets, _, scroll) = m.view((264, 195), inset(), None, 0, Some(Action::Sort));
         assert_eq!(scroll, 0);
         assert!(targets.rect_of(&MenuHit::Manage(Action::Sort)).is_none());
+    }
+
+    #[test]
+    fn profile_bar_renders_and_remains_reachable_across_desktop_phone_and_short_landscape() {
+        let names = vec!["Alpha".into(), "Beta".into(), "Gamma".into()];
+        let mut m = manager(&names);
+        m.capacity = 32;
+        m.max_active = 8;
+        m.profiles = vec!["Skirmish", "Heavy"];
+        m.active_profile = Some(0);
+        m.profile_capacity = 16;
+
+        for size in [(960, 600), (320, 480), (264, 195)] {
+            for action in [
+                Action::NextProfile,
+                Action::SaveProfile,
+                Action::DeleteProfile,
+            ] {
+                let (draw, targets, metrics, _) = m.view(size, inset(), None, 0, Some(action));
+                let text = draw.texts().concat();
+                assert!(text.contains("PROFILES"), "{size:?} {text}");
+                assert!(text.contains("Profile: Skirmish  (1/2)"), "{size:?} {text}");
+                let rect = targets
+                    .rect_of(&MenuHit::Manage(action))
+                    .unwrap_or_else(|| panic!("missing {action:?} at {size:?}"));
+                assert_eq!(rect.h, BUTTON, "{size:?} {action:?}");
+                assert!(rect.w >= BUTTON, "{size:?} {action:?} {rect:?}");
+                assert_eq!(
+                    rect.intersect(&metrics.viewport),
+                    rect,
+                    "{size:?} {action:?} outside viewport"
+                );
+                assert_eq!(
+                    targets.hit(rect.centre()),
+                    Some(MenuHit::Manage(action)),
+                    "{size:?} {action:?}"
+                );
+            }
+        }
+
+        // With no active profile, Delete is disabled while Switch and Save stay enabled.
+        m.active_profile = None;
+        let (draw, targets, ..) = m.view((960, 600), inset(), None, 0, Some(Action::SaveProfile));
+        assert!(draw.texts().concat().contains("Profile: Custom  (2 saved)"));
+        assert!(
+            targets
+                .rect_of(&MenuHit::Manage(Action::NextProfile))
+                .is_some()
+        );
+        assert!(
+            targets
+                .rect_of(&MenuHit::Manage(Action::SaveProfile))
+                .is_some()
+        );
+        assert!(
+            targets
+                .rect_of(&MenuHit::Manage(Action::DeleteProfile))
+                .is_none()
+        );
+
+        // With empty list and no profiles, the profile bar is hidden cleanly.
+        let mut empty = manager(&[]);
+        empty.profiles.clear();
+        let (draw, targets, ..) =
+            empty.view((960, 600), inset(), None, 0, Some(Action::SaveProfile));
+        assert!(!draw.texts().concat().contains("PROFILES"));
+        assert!(
+            targets
+                .rect_of(&MenuHit::Manage(Action::SaveProfile))
+                .is_none()
+        );
     }
 }

@@ -48,6 +48,7 @@ use super::link::{BrowserConnect, Connect, DEFAULT_RELAY, platform_connect};
 #[cfg(test)]
 use super::mod_package::ModPackage;
 use super::mod_package::{self, ArtLayers, ModLibrary, ModSet};
+use super::mod_store::{self, ModStore};
 use super::paint::Painter;
 use super::play::Button;
 use super::report::{SaveReport, platform_save};
@@ -405,6 +406,15 @@ pub struct Client {
     pub(super) startup_mod: Option<ModLibrary>,
     library: ModLibrary,
     editor: Option<packages::Editor>,
+    mod_store: Option<Box<dyn ModStore>>,
+    mod_store_restored: bool,
+    pending_restore_library: Option<ModLibrary>,
+    pending_restore_warnings: Vec<String>,
+    persist_on_mod_commit: bool,
+    #[cfg(any(target_arch = "wasm32", test))]
+    pending_web_hydrated: Option<mod_store::Hydrated>,
+    #[cfg(target_arch = "wasm32")]
+    pending_mod_save: Option<mod_store::PendingSave>,
     pub(super) benchmark: bool,
     mod_ticket: Option<Arc<()>>,
     mod_picker: packages::Picker,
@@ -640,6 +650,15 @@ impl Client {
             startup_mod: None,
             library: ModLibrary::default(),
             editor: None,
+            mod_store: None,
+            mod_store_restored: false,
+            pending_restore_library: None,
+            pending_restore_warnings: Vec::new(),
+            persist_on_mod_commit: false,
+            #[cfg(any(target_arch = "wasm32", test))]
+            pending_web_hydrated: None,
+            #[cfg(target_arch = "wasm32")]
+            pending_mod_save: None,
             benchmark: false,
             mod_ticket: None,
             mod_picker: Default::default(),
@@ -1334,8 +1353,21 @@ impl Client {
                     self.reset_mod_controls();
                     self.installed(vfs, *i, package)
                 }
-                Err(e) if self.editor.is_some() => self.mod_error(e),
+                Err(e) if self.editor.is_some() => {
+                    self.persist_on_mod_commit = false;
+                    self.mod_error(e);
+                }
+                Err(e) if self.pending_restore_library.is_some() => {
+                    let restored = self.pending_restore_library.take().unwrap();
+                    self.pending_restore_warnings.clear();
+                    self.persist_on_mod_commit = false;
+                    self.library = restored;
+                    self.status = mod_package::diagnostic(&format!(
+                        "Saved mods not applied: {e} Open Mods to adjust."
+                    ));
+                }
                 Err(e) => {
+                    self.persist_on_mod_commit = false;
                     let action = if self.active_mod().is_some() {
                         "remove"
                     } else {
@@ -1362,6 +1394,12 @@ impl Client {
             }
             Done::Prepared(vfs, Ok(i)) => {
                 self.editor = None;
+                self.pending_restore_library = None;
+                self.pending_restore_warnings.clear();
+                self.persist_on_mod_commit = false;
+                if self.mod_store.is_some() {
+                    self.mod_store_restored = false;
+                }
                 self.installed(vfs, *i, None)
             }
             Done::Prepared(vfs, Err(e)) => {

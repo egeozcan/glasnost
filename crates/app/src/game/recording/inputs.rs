@@ -361,7 +361,9 @@ impl Dependencies {
         if count + active.entries.len() > MAX_MODS {
             return Err(format!("Choose at most {MAX_MODS} mods for this match."));
         }
-        if included != 0 && included > active.remaining()? {
+        picked.check_active_budget()?;
+        let remaining = active.check_active_budget()?;
+        if included != 0 && included > remaining {
             return Err("Use at most 64 MiB of ZIPs including the bundled mods.".into());
         }
         Ok(())

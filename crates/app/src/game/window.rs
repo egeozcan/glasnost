@@ -108,6 +108,9 @@ pub struct GameOptions {
     pub lua_map: Option<Result<String, String>>,
     /// Desktop mod snapshot to apply once the install is ready.
     pub mod_package: Option<super::mod_package::ModLibrary>,
+    /// Async IndexedDB persistence hooks for browser builds.
+    #[cfg(target_arch = "wasm32")]
+    pub web_mod_store: Option<super::mod_store::WebModStore>,
 }
 
 impl GameOptions {
@@ -152,6 +155,8 @@ enum GameEvent {
     Picked(Vec<PickedFile>),
     #[cfg(target_arch = "wasm32")]
     ModPicked(Arc<()>, Option<web_sys::File>),
+    #[cfg(target_arch = "wasm32")]
+    ModStoreLoaded(u64, Option<super::mod_store::Hydrated>),
     #[cfg(target_arch = "wasm32")]
     Mobile(u8, MobileInput),
     #[cfg(target_arch = "wasm32")]
@@ -199,6 +204,16 @@ pub fn run_game(mut options: GameOptions) -> Result<(), winit::error::EventLoopE
     client.lua_map = options.lua_map.clone();
     client.startup_mod = options.mod_package.take();
     client.benchmark = options.bench.is_some();
+    #[cfg(not(target_arch = "wasm32"))]
+    if options.rule_files.is_empty()
+        && options.lua_ai.is_none()
+        && options.lua_map.is_none()
+        && options.bench.is_none()
+        && client.startup_mod.is_none()
+        && let Some(store) = super::mod_store::platform_mod_store()
+    {
+        client.attach_mod_store(store);
+    }
     if cfg!(not(target_arch = "wasm32")) && options.game_dir.is_none() {
         client.status = "Start with --game-dir DIR to read an install.".into();
     }
@@ -247,6 +262,8 @@ pub fn run_game(mut options: GameOptions) -> Result<(), winit::error::EventLoopE
         recovery: Recovery::default(),
         #[cfg(target_arch = "wasm32")]
         mobile_bridge: std::rc::Rc::new(MobileBridgeState::default()),
+        #[cfg(target_arch = "wasm32")]
+        web_mod_load_gen: 0,
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -320,6 +337,9 @@ struct GameApp {
     /// Shared state for the live mobile IME composition bridge (`#glasnost-text`).
     #[cfg(target_arch = "wasm32")]
     mobile_bridge: std::rc::Rc<MobileBridgeState>,
+    /// Monotonic generation for async IndexedDB mod library loads (ignores stale replies).
+    #[cfg(target_arch = "wasm32")]
+    web_mod_load_gen: u64,
 }
 
 /// Layout is sampled only on browser viewport events. Keep the CSS distances
@@ -657,6 +677,37 @@ impl GameApp {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn flush_web_mod_save(&mut self) {
+        if let Some(web_store) = self.options.web_mod_store
+            && let Some(save) = self.client.take_pending_mod_save()
+        {
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Err(e) = (web_store.save)(save.state_json, save.zips, save.keep).await {
+                    log::warn!("web mod library not persisted: {e}");
+                }
+            });
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn spawn_web_mod_load(&mut self) {
+        let Some(web_store) = self.options.web_mod_store else {
+            return;
+        };
+        self.web_mod_load_gen = self.web_mod_load_gen.wrapping_add(1);
+        let generation = self.web_mod_load_gen;
+        let loaded_proxy = self.proxy.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let loaded = super::mod_store::hydrate_raw(
+                (web_store.load)().await,
+                &mut super::mod_package::Work::default(),
+            )
+            .await;
+            let _ = loaded_proxy.send_event(GameEvent::ModStoreLoaded(generation, loaded));
+        });
+    }
+
     /// Hands the client's pending job to the runner: on the web at once,
     /// natively when `now` (after a presented frame, so the status shows).
     /// Returns `true` when native dispatch synchronously completed or failed
@@ -666,6 +717,7 @@ impl GameApp {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = now;
+            self.flush_web_mod_save();
             spawn_web_job(&self.proxy, &mut self.client, self.options.probe);
             false
         }
@@ -844,6 +896,9 @@ impl ApplicationHandler<GameEvent> for GameApp {
             });
             install_mobile_text(proxy.clone(), self.mobile_bridge.clone());
             install_web_insets(proxy.clone());
+            if self.options.web_mod_store.is_some() && self.web_mod_load_gen == 0 {
+                self.spawn_web_mod_load();
+            }
         }
         let backend = self.options.backend;
         let timing = self.options.bench.as_ref().map(|b| b.vsync);
@@ -911,9 +966,20 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 let changed = matches!(*d, Done::Mod { .. } | Done::Prepared(..));
                 let started = matches!(*d, Done::Started(..));
                 let mounted = matches!(*d, Done::Prepared(_, Ok(_)));
+                let invite_ready = matches!(*d, Done::Prepared(_, Ok(_)) | Done::Mod { .. });
+                let had_install = self.client.install.is_some();
                 self.client.done(*d);
                 self.file_dialog();
                 if mounted
+                    && had_install
+                    && self.options.web_mod_store.is_some()
+                    && self.client.reset_web_mod_store_for_remount()
+                {
+                    self.flush_web_mod_save();
+                    self.spawn_web_mod_load();
+                }
+                if invite_ready
+                    && self.client.idle_menu()
                     && let Some(rooms) = self.options.browser_rooms.as_mut()
                     && std::mem::take(&mut rooms.invited)
                 {
@@ -965,6 +1031,13 @@ impl ApplicationHandler<GameEvent> for GameApp {
             GameEvent::ModPicked(ticket, file) => {
                 self.client.mod_picked(ticket, file.map(ModChoice::File));
                 self.request_redraw_if_shown();
+            }
+            #[cfg(target_arch = "wasm32")]
+            GameEvent::ModStoreLoaded(generation, loaded) => {
+                if generation == self.web_mod_load_gen {
+                    self.client.web_mod_store_loaded(loaded);
+                    self.request_redraw_if_shown();
+                }
             }
             #[cfg(target_arch = "wasm32")]
             GameEvent::Mobile(field_tag, input) => {

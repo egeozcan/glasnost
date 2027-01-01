@@ -7,7 +7,9 @@ mod library;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pack;
 use library::Budget;
-pub use library::{ModLibrary, ModSet};
+pub use library::{
+    LOCAL_MAX_BYTES, LOCAL_MAX_MODS, MAX_PROFILES, ModLibrary, ModProfile, ModSet, ProfileEntry,
+};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
@@ -735,6 +737,11 @@ impl ModPackage {
         &self.name
     }
 
+    /// Lowercase 64-character hex SHA-256 of the validated ZIP archive bytes.
+    pub fn sha256_hex(&self) -> String {
+        glasnost_net::sim::hex(&self.file.digest)
+    }
+
     /// Explicit stable slug from the validated manifest, if declared.
     pub fn id(&self) -> Option<&str> {
         self.metadata.id.as_deref()
@@ -838,11 +845,28 @@ impl ModPackage {
     /// Read one standalone ZIP for the authoring tools.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(path: &std::path::Path) -> Result<Self, String> {
-        Self::standalone(Self::read_file(path, MAX_BYTES)?)
+        Self::standalone(Self::read_file(path, MAX_BYTES, MAX_BYTES)?)
+    }
+
+    pub(super) fn check_file_size(len: u64, limit: usize, cap_bytes: usize) -> Result<(), String> {
+        if len > MAX_BYTES as u64 {
+            return Err("Choose a ZIP no larger than 64 MiB".into());
+        }
+        if len > limit as u64 {
+            let mib = cap_bytes / (1024 * 1024);
+            return Err(format!(
+                "Use at most {mib} MiB of ZIPs. Remove an unused mod."
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn read_file(path: &std::path::Path, limit: usize) -> Result<Bytes, String> {
+    pub(super) fn read_file(
+        path: &std::path::Path,
+        limit: usize,
+        cap_bytes: usize,
+    ) -> Result<Bytes, String> {
         use std::{fs, io::Read};
 
         let io = |_| "Cannot read the selected mod ZIP";
@@ -850,15 +874,14 @@ impl ModPackage {
         if !info.is_file() {
             return Err("Choose a regular ZIP file".into());
         }
-        if info.len() > limit as u64 {
-            return Err("Use at most 64 MiB of ZIPs. Remove an unused mod.".into());
-        }
+        Self::check_file_size(info.len(), limit, cap_bytes)?;
         let mut bytes = Vec::with_capacity(info.len() as usize);
         fs::File::open(path)
             .map_err(io)?
             .take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(io)?;
+        Self::check_file_size(bytes.len() as u64, limit, cap_bytes)?;
         Ok(bytes.into())
     }
 
@@ -877,28 +900,39 @@ impl ModPackage {
             bytes,
             &Budget::default(),
             None,
+            None,
             &mut Work::default(),
         )))
     }
 
     /// Local inputs are hashed once here. A room has already checked each
-    /// digest incrementally as the transfer arrived.
+    /// digest incrementally as the transfer arrived, and hydration passes
+    /// a verified `prehashed` digest so each archive is hashed only once.
     async fn parse_buffer(
         bytes: Bytes,
         prior: &Budget,
         verified: Option<&ModInfo>,
+        prehashed: Option<FileInfo>,
         work: &mut Work,
     ) -> Result<Self, String> {
         work.check()?;
+        if bytes.len() > MAX_BYTES {
+            return Err("Choose a ZIP no larger than 64 MiB".into());
+        }
         if bytes.len() > prior.remaining() {
-            return Err("Use at most 64 MiB of ZIPs. Remove an unused mod.".into());
+            return Err(format!(
+                "Use at most {} MiB of ZIPs. Remove an unused mod.",
+                prior.limit_mib()
+            ));
         }
         let file = if let Some(info) = verified {
             info.zip
+        } else if let Some(info) = prehashed {
+            info
         } else {
             work.file_info(&bytes).await?
         };
-        let (files, usage) = Files::read(&bytes, prior.zip, work)
+        let (files, usage) = Files::read(&bytes, prior.zip, prior.archive_limits, work)
             .await
             .map_err(|e| diagnostic(&e))?;
         Self::load(files, bytes, file, usage, prior, verified, work)
@@ -986,16 +1020,20 @@ impl ModPackage {
             ));
         }
         let mut decoded_effects: BTreeMap<String, (usize, Arc<image::RgbaImage>)> = BTreeMap::new();
+        let mut pkg_effect_pixels = 0u64;
         let mut effect_pixels = prior.effect_pixels;
         let vehicle_destroyed = if let Some(raw) = m.vehicle_destroyed {
             let grid = effect_grid(&raw)?;
             let key = archive::key(&grid.file)?;
             let data = files.take(&grid.file, ".png")?;
             work.checkpoint(data.len()).await?;
-            let remaining = library::MAX_EFFECT_PIXELS.saturating_sub(effect_pixels);
+            let remaining = library::MAX_EFFECT_PIXELS
+                .saturating_sub(pkg_effect_pixels)
+                .min(prior.effect_pixel_limit.saturating_sub(effect_pixels));
             let sheet = grid
                 .decode_within(&data, remaining)
                 .map_err(|why| format!("vehicle_destroyed: {why}"))?;
+            pkg_effect_pixels = pkg_effect_pixels.saturating_add(sheet.image_pixels());
             effect_pixels = effect_pixels.saturating_add(sheet.image_pixels());
             decoded_effects.insert(key, (data.len(), sheet.image().clone()));
             Some(sheet)
@@ -1014,10 +1052,13 @@ impl ModPackage {
             } else {
                 let data = files.take(&grid.file, ".png")?;
                 work.checkpoint(data.len()).await?;
-                let remaining = library::MAX_EFFECT_PIXELS.saturating_sub(effect_pixels);
+                let remaining = library::MAX_EFFECT_PIXELS
+                    .saturating_sub(pkg_effect_pixels)
+                    .min(prior.effect_pixel_limit.saturating_sub(effect_pixels));
                 let sheet = grid
                     .decode_within(&data, remaining)
                     .map_err(|why| format!("effects {}: {why}", i + 1))?;
+                pkg_effect_pixels = pkg_effect_pixels.saturating_add(sheet.image_pixels());
                 effect_pixels = effect_pixels.saturating_add(sheet.image_pixels());
                 decoded_effects.insert(key, (data.len(), sheet.image().clone()));
                 sheet
@@ -1039,9 +1080,15 @@ impl ModPackage {
                 .map_err(|why| format!("Audio: {why}"))?;
             work.checkpoint(data.len()).await?;
             Some(
-                mod_audio::load_from_archive(&data, &mut files, prior.audio_bytes, work)
-                    .await
-                    .map_err(|why| format!("Audio: {why}"))?,
+                mod_audio::load_from_archive(
+                    &data,
+                    &mut files,
+                    prior.audio_bytes,
+                    prior.audio_byte_limit,
+                    work,
+                )
+                .await
+                .map_err(|why| format!("Audio: {why}"))?,
             )
         } else {
             None

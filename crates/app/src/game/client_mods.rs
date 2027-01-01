@@ -7,7 +7,7 @@ use crate::game::recording::SavedRoom;
 use bytes::Bytes;
 use glasnost_net::lobby::content::Offer;
 
-use super::{Client, Done, Install, Job, Screen, Vfs, install, mod_package};
+use super::{Client, Done, Install, Job, Screen, Vfs, install, mod_package, mod_store};
 use glasnost_ui::widget::Focus;
 use mod_package::{ModLibrary, ModPackage, ModSet, Work};
 
@@ -191,17 +191,30 @@ impl ModChoice {
             Self::Loaded(m) => return library.add(m),
             Self::Apply(_) | Self::Remove => return Err("Choose a mod ZIP.".into()),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::File(path) => ModPackage::read_file(&path, limit)?,
+            Self::File(path) => ModPackage::read_file(&path, limit, mod_package::LOCAL_MAX_BYTES)?,
             #[cfg(target_arch = "wasm32")]
             Self::File(file) => {
-                if file.size() > limit as f64 {
-                    return Err("Use at most 64 MiB of ZIPs. Remove an unused mod.".into());
+                let size = file.size();
+                if size > mod_package::MAX_BYTES as f64 {
+                    return Err("Choose a ZIP no larger than 64 MiB".into());
+                }
+                if size > limit as f64 {
+                    return Err(format!(
+                        "Use at most {} MiB of ZIPs. Remove an unused mod.",
+                        mod_package::LOCAL_MAX_BYTES / (1024 * 1024)
+                    ));
                 }
                 let data = wasm_bindgen_futures::JsFuture::from(file.array_buffer())
                     .await
                     .map_err(|_| "Cannot read the selected mod ZIP")?;
                 work.check()?;
-                Bytes::from(js_sys::Uint8Array::new(&data).to_vec())
+                let bytes = Bytes::from(js_sys::Uint8Array::new(&data).to_vec());
+                ModPackage::check_file_size(
+                    bytes.len() as u64,
+                    limit,
+                    mod_package::LOCAL_MAX_BYTES,
+                )?;
+                bytes
             }
         };
         library.import(bytes, None, work).await
@@ -327,6 +340,126 @@ impl Editor {
 }
 
 impl Client {
+    /// Attach a persistent mod store (desktop file store or test memory store).
+    /// Persisted mods are hydrated once an install is mounted unless CLI `--mod`
+    /// overrides startup.
+    pub fn attach_mod_store(&mut self, store: Box<dyn mod_store::ModStore>) {
+        self.mod_store = Some(store);
+        self.mod_store_restored = false;
+    }
+
+    /// Receive asynchronously hydrated browser mod library data from IndexedDB.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(in crate::game) fn web_mod_store_loaded(&mut self, hydrated: Option<mod_store::Hydrated>) {
+        if self.install.is_none() {
+            if !self.mod_store_restored {
+                if hydrated.is_some() {
+                    self.pending_web_hydrated = hydrated;
+                } else {
+                    self.mod_store_restored = true;
+                }
+            }
+            return;
+        }
+        let was_restored = std::mem::replace(&mut self.mod_store_restored, true);
+        let Some(hydrated) = hydrated else {
+            return;
+        };
+        if !was_restored
+            && self.startup_mod.is_none()
+            && self.offer_mod()
+            && self.idle_menu()
+            && self.library.entries.is_empty()
+            && self.library.profiles.is_empty()
+        {
+            self.apply_restored_library(hydrated);
+        }
+    }
+
+    /// Re-arm web mod store hydration after mounting a different install folder.
+    /// Returns `true` when the web shell should re-load IndexedDB state.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(in crate::game) fn reset_web_mod_store_for_remount(&mut self) -> bool {
+        if !self.offer_mod() || self.startup_mod.is_some() {
+            return false;
+        }
+        self.mod_store_restored = false;
+        self.pending_web_hydrated = None;
+        true
+    }
+
+    /// Take the latest queued browser IndexedDB persistence payload, if any.
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::game) fn take_pending_mod_save(&mut self) -> Option<mod_store::PendingSave> {
+        self.pending_mod_save.take()
+    }
+
+    pub(super) fn persist_library(&mut self) {
+        self.mod_store_restored = true;
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            self.pending_web_hydrated = None;
+        }
+        let state = mod_store::PersistedState::from_library(&self.library);
+        let zips = mod_store::collect_library_zips(&self.library);
+        if let Some(store) = self.mod_store.as_ref()
+            && let Err(e) = store.save(&state, &zips)
+        {
+            log::warn!("mod library not persisted: {e}");
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Ok(state_json) = state.to_json() {
+            let keep = state.referenced_digests().into_iter().collect();
+            self.pending_mod_save = Some(mod_store::PendingSave {
+                state_json,
+                zips,
+                keep,
+            });
+        }
+    }
+
+    fn apply_restored_library(&mut self, hydrated: mod_store::Hydrated) {
+        if hydrated.library.entries.is_empty() && hydrated.library.profiles.is_empty() {
+            if !hydrated.warnings.is_empty() {
+                self.status = mod_package::diagnostic(&format!(
+                    "Saved mods could not be loaded: {}",
+                    hydrated.warnings.join(" ")
+                ));
+            }
+            return;
+        }
+        let pack = self.active_pack();
+        match hydrated.library.resolve_for(pack) {
+            Ok(Some(set)) => {
+                self.pending_restore_library = Some(hydrated.library);
+                self.pending_restore_warnings = hydrated.warnings;
+                self.persist_on_mod_commit = false;
+                self.apply_selection(ModChoice::Apply(set));
+            }
+            Ok(None) => {
+                self.library = hydrated.library;
+                if !hydrated.warnings.is_empty() {
+                    self.status = mod_package::diagnostic(&format!(
+                        "{} ({})",
+                        self.status,
+                        hydrated.warnings.join(" ")
+                    ));
+                }
+            }
+            Err(why) => {
+                self.library = hydrated.library;
+                let suffix = if hydrated.warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", hydrated.warnings.join(" "))
+                };
+                self.status = mod_package::diagnostic(&format!(
+                    "Saved mods not applied: {why} Open Mods to adjust.{suffix}"
+                ));
+            }
+        }
+    }
+
     pub(super) fn imported(&mut self, done: Imported) {
         if self.preparing_content() {
             return self.imported_room(done.ticket, done.result);
@@ -335,9 +468,10 @@ impl Client {
             return;
         };
         match done.result {
-            Ok(FilesRead { library: draft, .. }) => {
-                let row = done.replaced.unwrap_or(draft.entries.len() - 1);
-                editor.draft = draft;
+            Ok(FilesRead { mut library, .. }) => {
+                let row = done.replaced.unwrap_or(library.entries.len() - 1);
+                library.active_profile = None;
+                editor.draft = library;
                 self.edited_mods(Some(row));
             }
             Err(why) => self.mod_error(why),
@@ -463,6 +597,12 @@ impl Client {
         {
             return;
         }
+        self.mod_store_restored = true;
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            self.pending_web_hydrated = None;
+        }
+        self.persist_on_mod_commit = true;
         self.apply_selection(choice);
     }
 
@@ -492,6 +632,7 @@ impl Client {
             .editor
             .take()
             .map(|e| e.draft)
+            .or_else(|| self.pending_restore_library.take())
             .unwrap_or_else(|| ModLibrary::from_active(package.as_deref()));
         if self.package.is_none() && package.is_none() {
             return; // Keep standalone overrides and ordinary remounts intact.
@@ -517,7 +658,20 @@ impl Client {
         self.vfs = Some(vfs);
         self.rules_error = None;
         self.status = ready(&i, package.as_deref());
+        let restore_warnings = std::mem::take(&mut self.pending_restore_warnings);
+        let is_base_mount =
+            package.is_none() && self.editor.is_none() && self.pending_restore_library.is_none();
         self.replace_package(package);
+        if !restore_warnings.is_empty() {
+            self.status = mod_package::diagnostic(&format!(
+                "{} ({})",
+                self.status,
+                restore_warnings.join(" ")
+            ));
+        }
+        if std::mem::take(&mut self.persist_on_mod_commit) {
+            self.persist_library();
+        }
         self.reset_generator(&i);
         crate::game::strings::apply_country_names(
             &mut i.setup,
@@ -538,8 +692,24 @@ impl Client {
         self.previews = Default::default();
         self.palettes = None;
         if let Some(library) = self.startup_mod.take() {
+            self.mod_store_restored = true;
             self.open_mod_manager(library);
-            self.apply_mods();
+            self.apply_mods_internal(false);
+        } else if is_base_mount && self.offer_mod() && !self.mod_store_restored {
+            #[cfg(any(target_arch = "wasm32", test))]
+            if let Some(hydrated) = self.pending_web_hydrated.take() {
+                self.mod_store_restored = true;
+                self.apply_restored_library(hydrated);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.mod_store_restored
+                && let Some(store) = self.mod_store.as_deref()
+            {
+                self.mod_store_restored = true;
+                if let Some(hydrated) = mod_store::hydrate_from_store(store) {
+                    self.apply_restored_library(hydrated);
+                }
+            }
         }
     }
 

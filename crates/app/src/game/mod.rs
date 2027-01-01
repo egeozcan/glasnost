@@ -39,6 +39,7 @@ pub mod install;
 pub mod link;
 pub mod mod_audio;
 pub mod mod_package;
+pub mod mod_store;
 pub mod music_share;
 pub mod name_tip;
 #[cfg(not(target_arch = "wasm32"))]

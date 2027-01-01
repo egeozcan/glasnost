@@ -5,7 +5,9 @@ use glasnost_net::lobby::content::MAX_MODS;
 use glasnost_ui::mods::{Action, Item, Manager};
 
 use super::{
-    Client, DrawList, Focus, MenuHit, ModChoice, ModLibrary, Nav, Point, mod_package, packages,
+    Client, DrawList, Focus, MenuHit, ModChoice, ModLibrary, Nav, Point,
+    mod_package::{self, LOCAL_MAX_MODS, MAX_PROFILES},
+    packages,
 };
 
 const COMIC_BOOM: &[u8] = include_bytes!("../../../../site/mods/Comic-Boom.zip");
@@ -31,6 +33,11 @@ impl Client {
     }
 
     pub(super) fn open_mod_manager(&mut self, draft: ModLibrary) {
+        self.mod_store_restored = true;
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            self.pending_web_hydrated = None;
+        }
         self.reset_mod_controls();
         let pack = self.active_pack();
         self.editor = Some(packages::Editor::new(draft, pack));
@@ -46,6 +53,7 @@ impl Client {
             self.job = None;
             self.busy = false;
         }
+        self.persist_on_mod_commit = false;
         self.reset_mod_controls();
     }
 
@@ -59,23 +67,42 @@ impl Client {
     }
 
     pub(super) fn apply_mods(&mut self) {
+        self.apply_mods_internal(true);
+    }
+
+    pub(super) fn apply_mods_internal(&mut self, persist: bool) {
         let Some(editor) = &self.editor else { return };
         let Ok(resolved) = &editor.preview else {
             return;
         };
-        if editor.draft.same_active(&self.library) {
+        if editor.draft.matches_set(self.package.as_deref()) {
             self.library = self.editor.take().unwrap().draft;
             self.reset_mod_controls();
+            if persist {
+                self.persist_library();
+            }
             return;
         }
         let choice = resolved
             .as_ref()
             .map_or(ModChoice::Remove, |p| ModChoice::Apply(p.clone()));
+        self.persist_on_mod_commit = persist;
         self.reset_mod_controls();
         self.apply_selection(choice);
     }
 
     pub(super) fn edited_mods(&mut self, at: Option<usize>) {
+        let count = self.editor.as_ref().map_or(0, |e| e.draft.entries.len());
+        let next = match (at, count) {
+            (_, 0) => Action::Add,
+            (Some(i), count) => Action::Toggle(i.min(count - 1)),
+            (None, LOCAL_MAX_MODS) => Action::Toggle(0),
+            (None, _) => Action::Add,
+        };
+        self.edited_mods_at(next);
+    }
+
+    fn edited_mods_at(&mut self, next: Action) {
         self.cancel_game_gesture();
         self.menu_targets = Default::default();
         self.mod_picker = Default::default();
@@ -86,12 +113,6 @@ impl Client {
         let was_valid = editor.preview.is_ok();
         editor.preview = editor.draft.resolve_for(pack);
         editor.error = None;
-        let next = match (at, editor.draft.entries.len()) {
-            (_, 0) => Action::Add,
-            (Some(i), count) => Action::Toggle(i.min(count - 1)),
-            (None, MAX_MODS) => Action::Toggle(0),
-            (None, _) => Action::Add,
-        };
         // Show a new combination error once. Further edits to an invalid
         // draft keep the current row on screen while the player repairs it.
         self.menu_focus.at = Some(MenuHit::Manage(next));
@@ -112,14 +133,66 @@ impl Client {
             return;
         };
         if action == Action::AddBundled {
-            if editor.draft.entries.len() < MAX_MODS && bundled(&editor.draft).is_some() {
+            if editor.draft.entries.len() < LOCAL_MAX_MODS && bundled(&editor.draft).is_some() {
                 return self.import_mod(ModChoice::Bundled(COMIC_BOOM), None);
             }
             return;
         }
+        match action {
+            Action::SaveProfile => {
+                if editor.draft.entries.is_empty() {
+                    return;
+                }
+                match editor.draft.save_profile(None) {
+                    Ok(_) => {
+                        let focus = if editor.draft.profiles().len() >= MAX_PROFILES {
+                            if editor.draft.active_profile_index().is_some() {
+                                Action::DeleteProfile
+                            } else {
+                                Action::NextProfile
+                            }
+                        } else {
+                            Action::SaveProfile
+                        };
+                        return self.edited_mods_at(focus);
+                    }
+                    Err(why) => return self.mod_error(why),
+                }
+            }
+            Action::NextProfile => {
+                let Some(idx) = editor.draft.next_profile_index() else {
+                    return;
+                };
+                match editor.draft.apply_profile(idx) {
+                    Ok(_) => return self.edited_mods_at(Action::NextProfile),
+                    Err(why) => return self.mod_error(why),
+                }
+            }
+            Action::DeleteProfile => {
+                let Some(idx) = editor.draft.active_profile_index() else {
+                    return;
+                };
+                match editor.draft.delete_profile(idx) {
+                    Ok(_) => {
+                        let focus = if editor.draft.profiles().is_empty() {
+                            if editor.draft.entries.is_empty() {
+                                Action::Add
+                            } else {
+                                Action::SaveProfile
+                            }
+                        } else {
+                            Action::NextProfile
+                        };
+                        return self.edited_mods_at(focus);
+                    }
+                    Err(why) => return self.mod_error(why),
+                }
+            }
+            _ => {}
+        }
         let rows = &mut editor.draft.entries;
         let at = match action {
-            Action::Add if rows.len() < MAX_MODS => {
+            Action::Add if rows.len() < LOCAL_MAX_MODS => {
                 self.mod_picker = packages::Picker::Requested(None);
                 return;
             }
@@ -131,10 +204,14 @@ impl Client {
                 for entry in rows {
                     entry.enabled = false;
                 }
+                editor.draft.active_profile = None;
                 None
             }
             Action::Sort => match editor.draft.sort_by_dependencies() {
-                Ok(true) => Some(0),
+                Ok(true) => {
+                    editor.draft.active_profile = None;
+                    Some(0)
+                }
                 Ok(false) => return,
                 Err(why) => {
                     self.mod_error(why);
@@ -143,18 +220,22 @@ impl Client {
             },
             Action::Toggle(i) if i < rows.len() => {
                 rows[i].enabled = !rows[i].enabled;
+                editor.draft.active_profile = None;
                 Some(i)
             }
             Action::Up(i) if i > 0 && i < rows.len() => {
                 rows.swap(i, i - 1);
+                editor.draft.active_profile = None;
                 Some(i - 1)
             }
             Action::Down(i) if i < rows.len().saturating_sub(1) => {
                 rows.swap(i, i + 1);
+                editor.draft.active_profile = None;
                 Some(i + 1)
             }
             Action::Remove(i) if i < rows.len() => {
                 rows.remove(i);
+                editor.draft.active_profile = None;
                 Some(i)
             }
             Action::Apply => return self.apply_mods(),
@@ -203,18 +284,30 @@ impl Client {
                 enabled: e.enabled,
             })
             .collect();
+        let profiles: Vec<&str> = editor
+            .draft
+            .profiles()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        let active_profile = editor.draft.active_profile_index();
         let preview = match &editor.preview {
             Ok(Some(p)) => Ok(&p.overrides[..]),
             Ok(None) => Ok(&[][..]),
             Err(why) => Err(why.as_str()),
         };
         let can_sort = editor.draft.can_sort_by_dependencies();
+        let matches_live = editor.draft.matches_set(self.package.as_deref());
         let (mut draw, targets, metrics, scroll) = Manager {
             items,
             bundled: bundled(&editor.draft),
-            capacity: MAX_MODS,
-            pending: !editor.draft.same_list(&self.library),
-            reset: !editor.draft.same_active(&self.library),
+            capacity: LOCAL_MAX_MODS,
+            max_active: MAX_MODS,
+            profiles,
+            active_profile,
+            profile_capacity: MAX_PROFILES,
+            pending: !editor.draft.same_list(&self.library) || !matches_live,
+            reset: !matches_live,
             preview,
             error: editor.error.as_deref(),
             busy: self.busy,
@@ -235,9 +328,9 @@ impl Client {
     }
 
     /// Opt-in browser test observation. No paths, labels or order.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", test))]
     pub(in crate::game) fn mods_probe(&self) -> String {
-        let active = self.library.active().count();
+        let active = self.package.as_ref().map_or(0, |set| set.packages.len());
         let Some(editor) = &self.editor else {
             return format!("closed/{active}");
         };

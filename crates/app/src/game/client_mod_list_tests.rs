@@ -238,35 +238,55 @@ fn replacement_keeps_the_chosen_slot_and_cannot_displace_the_live_game_until_app
 
 #[test]
 fn replacement_counts_only_the_other_rows_even_at_both_the_slot_and_entry_limit() {
-    fn archive(extra: usize) -> Vec<u8> {
+    fn archive(name: &str, extra: usize) -> Vec<u8> {
+        let manifest = json!({"schema":1,"name":name,"rules":["setup.jsonc"]}).to_string();
         let names = (0..extra).map(|i| format!("dir{i}/")).collect::<Vec<_>>();
-        let mut files = vec![("mod.json", RULE_MANIFEST), ("setup.jsonc", SETUP)];
-        files.extend(names.iter().map(|name| (name.as_str(), &b""[..])));
+        let mut files = vec![("mod.json", manifest.as_bytes()), ("setup.jsonc", SETUP)];
+        files.extend(names.iter().map(|n| (n.as_str(), &b""[..])));
         zip(&files)
     }
     let mut c = base();
-    let mut list = ModLibrary::single(Arc::new(ModPackage::parse(&archive(496)).unwrap()));
-    for i in 1..8 {
+    // Fill all 32 local slots and all 2048 local ZIP entries:
+    // 4 rows of 498 entries (= 1992) + 28 rows of 2 entries (= 56) = 2048 entries.
+    let mut list = ModLibrary::single(Arc::new(ModPackage::parse(&archive("Dawn", 496)).unwrap()));
+    for i in 1..4 {
+        list.add(Arc::new(
+            ModPackage::parse(&archive(&format!("Big {i}"), 496)).unwrap(),
+        ))
+        .unwrap();
+    }
+    for i in 4..mod_package::LOCAL_MAX_MODS {
         list.add(money(&format!("Other {i}"), 5000)).unwrap();
     }
-    list.entries[0].enabled = false;
+    assert_eq!(list.entries.len(), mod_package::LOCAL_MAX_MODS);
+    for entry in &mut list.entries {
+        entry.enabled = false;
+    }
     c.open_mod_manager(list.clone());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("archive.zip");
-    for (bytes, reason) in [(b"incomplete".to_vec(), "ZIP"), (archive(497), "512")] {
+    for (bytes, reason) in [
+        (b"incomplete".to_vec(), "ZIP"),
+        (archive("Dawn", 497), "2048"),
+    ] {
         std::fs::write(&path, bytes).unwrap();
         replace(&mut c, 0, ModChoice::File(path.clone()));
         assert!(problem(&c).contains(reason), "{}", problem(&c));
         assert!(c.editor.as_ref().unwrap().draft.same_list(&list));
     }
-    std::fs::write(&path, archive(496)).unwrap();
+    std::fs::write(&path, archive("Dawn", 496)).unwrap();
     replace(&mut c, 0, ModChoice::File(path));
     let editor = c.editor.as_ref().unwrap();
     assert!(editor.error.is_none());
-    assert_eq!(editor.draft.entries.len(), 8);
+    assert_eq!(editor.draft.entries.len(), mod_package::LOCAL_MAX_MODS);
     assert_eq!(editor.draft.entries[0].package.name(), "Dawn");
     assert!(!editor.draft.entries[0].enabled);
-    assert_eq!(editor.draft.entries[7].package.name(), "Other 7");
+    assert_eq!(
+        editor.draft.entries[mod_package::LOCAL_MAX_MODS - 1]
+            .package
+            .name(),
+        format!("Other {}", mod_package::LOCAL_MAX_MODS - 1)
+    );
 }
 
 #[test]
@@ -705,7 +725,8 @@ fn keyboard_reveals_each_action_and_follows_moved_and_removed_rows() {
         assert_eq!(rect.h, 44);
         assert!(rect.y >= 21 && rect.bottom() <= 480 - 32);
     }
-    for _ in 0..4 {
+    // Step back past Apply, Cancel, SaveProfile, AddBundled, Remove(7) and Replace(7).
+    for _ in 0..6 {
         key(&mut c, Key::Up);
     }
     assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(Action::Up(7))));
@@ -888,4 +909,276 @@ fn mod_manager_enforces_target_game_renders_metadata_and_auto_sorts() {
     apply(&mut c);
     // Core Rules (12000) loads before Addon Rules (15000), so Addon wins.
     assert_eq!(credits(&mut c), 15000);
+}
+
+#[test]
+fn persisted_library_profiles_cli_override_and_incompatible_fallback() {
+    use crate::game::mod_store::MemoryModStore;
+
+    let store = MemoryModStore::new();
+
+    // Session 1: install two mods, save two profiles, switch, delete one, apply.
+    let mut c1 = Client::new();
+    c1.resize((960, 600));
+    c1.attach_mod_store(Box::new(store.clone()));
+    c1.mount(files());
+    finish(&mut c1);
+    let base_credits = credits(&mut c1);
+
+    stage(&mut c1, money("Alpha", 12000));
+    stage(&mut c1, money("Beta", 15000));
+    // Save Profile 1: [Alpha (on), Beta (on)] -> 15000.
+    click(&mut c1, Action::SaveProfile);
+    assert_eq!(
+        c1.editor.as_ref().unwrap().draft.active_profile(),
+        Some("Profile 1")
+    );
+    // Reorder & turn off Beta -> Save Profile 2: [Beta (off), Alpha (on)] -> 12000.
+    click(&mut c1, Action::Toggle(1));
+    assert!(c1.editor.as_ref().unwrap().draft.active_profile().is_none());
+    click(&mut c1, Action::Up(1));
+    click(&mut c1, Action::SaveProfile);
+    assert_eq!(
+        c1.editor.as_ref().unwrap().draft.active_profile(),
+        Some("Profile 2")
+    );
+    // Cycle to Profile 1 via Switch -> restores [Alpha (on), Beta (on)].
+    click(&mut c1, Action::NextProfile);
+    assert_eq!(
+        c1.editor.as_ref().unwrap().draft.active_profile(),
+        Some("Profile 1")
+    );
+    assert!(c1.editor.as_ref().unwrap().draft.entries[0].enabled);
+    assert!(c1.editor.as_ref().unwrap().draft.entries[1].enabled);
+    // Switch back to Profile 2 and Apply.
+    click(&mut c1, Action::NextProfile);
+    assert_eq!(
+        c1.editor.as_ref().unwrap().draft.active_profile(),
+        Some("Profile 2")
+    );
+    apply(&mut c1);
+    assert_eq!(credits(&mut c1), 12000);
+    assert_eq!(c1.library.entries.len(), 2);
+    assert_eq!(c1.library.profiles().len(), 2);
+    assert_eq!(store.state().unwrap().entries.len(), 2);
+    assert_eq!(store.state().unwrap().profiles.len(), 2);
+
+    // Session 2: simulated restart restores persisted library, disabled row and profiles.
+    let mut c2 = Client::new();
+    c2.resize((960, 600));
+    c2.attach_mod_store(Box::new(store.clone()));
+    c2.mount(files());
+    finish(&mut c2);
+    assert!(c2.idle_menu());
+    assert_eq!(c2.library.entries.len(), 2);
+    assert_eq!(c2.library.entries[0].package.name(), "Beta");
+    assert!(!c2.library.entries[0].enabled);
+    assert_eq!(c2.library.entries[1].package.name(), "Alpha");
+    assert!(c2.library.entries[1].enabled);
+    assert_eq!(c2.library.profiles().len(), 2);
+    assert_eq!(c2.library.active_profile(), Some("Profile 2"));
+    assert_eq!(credits(&mut c2), 12000);
+
+    // Deleting the active profile and clicking Apply persists without reloading the game.
+    open_manager(&mut c2);
+    click(&mut c2, Action::DeleteProfile);
+    assert_eq!(c2.editor.as_ref().unwrap().draft.profiles().len(), 1);
+    assert!(c2.editor.as_ref().unwrap().draft.active_profile().is_none());
+    apply(&mut c2);
+    assert_eq!(store.state().unwrap().profiles.len(), 1);
+    assert_eq!(credits(&mut c2), 12000);
+
+    // Session 3: CLI --mod (`startup_mod`) applies without clobbering the persisted library.
+    let mut c3 = Client::new();
+    c3.resize((960, 600));
+    c3.attach_mod_store(Box::new(store.clone()));
+    c3.startup_mod = Some(ModLibrary::single(money("CliOverride", 19000)));
+    c3.mount(files());
+    finish(&mut c3);
+    assert!(c3.idle_menu());
+    assert_eq!(credits(&mut c3), 19000);
+    assert_eq!(c3.active_mod().unwrap().name(), "CliOverride");
+    // Persisted store still holds Alpha & Beta untouched!
+    let saved = store.state().unwrap();
+    assert_eq!(saved.entries.len(), 2);
+    assert_eq!(saved.entries[1].name, "Alpha");
+
+    // Session 4: persisted mod targeting Free Pack fails safely on a YR install.
+    let free_store = MemoryModStore::new();
+    let free_manifest = json!({
+        "schema": 1,
+        "name": "Free Pack Only",
+        "target_game": "free",
+        "rules": ["setup.jsonc"]
+    });
+    let rule = json!({"schema":1,"mode":"patch","sim":{"general":{"economy":{
+        "min_money":2000, "max_money":26000, "money":14500, "money_increment":500, "crates":false
+    }}}});
+    let free_pkg = Arc::new(
+        ModPackage::parse(&zip(&[
+            ("mod.json", free_manifest.to_string().as_bytes()),
+            ("setup.jsonc", rule.to_string().as_bytes()),
+        ]))
+        .unwrap(),
+    );
+    let mut free_lib = ModLibrary::single(free_pkg);
+    free_lib.save_profile(Some("FreePreset")).unwrap();
+    let state = crate::game::mod_store::PersistedState::from_library(&free_lib);
+    let zips = crate::game::mod_store::collect_library_zips(&free_lib);
+    free_store.save(&state, &zips).unwrap();
+
+    let mut c4 = Client::new();
+    c4.resize((960, 600));
+    c4.attach_mod_store(Box::new(free_store.clone()));
+    c4.mount(files());
+    finish(&mut c4);
+    // Stays on playable base game with a non-fatal notice, library & store preserved!
+    assert!(c4.idle_menu());
+    assert!(c4.active_mod().is_none());
+    assert_eq!(credits(&mut c4), base_credits);
+    assert_eq!(c4.library.entries.len(), 1);
+    assert_eq!(c4.library.profiles().len(), 1);
+    assert!(
+        c4.status.contains("Saved mods not applied") && c4.status.contains("Free Pack"),
+        "{}",
+        c4.status
+    );
+    assert_eq!(free_store.state().unwrap().entries.len(), 1);
+}
+
+#[test]
+fn failed_startup_restore_shows_pending_allows_retry_and_probe_reflects_mounted_package() {
+    use crate::game::mod_store::MemoryModStore;
+
+    let store = MemoryModStore::new();
+    // Valid mod archive that passes ModPackage::parse and resolve_for, but fails prepare_with_rules.
+    let bad_rules = br#"{"schema":1,"mode":"patch","sim":{"weapons":{"Unknown":{"damage":77}}}}"#;
+    let bad_pkg = package("BrokenRule", bad_rules);
+    let lib = ModLibrary::single(bad_pkg);
+    let state = crate::game::mod_store::PersistedState::from_library(&lib);
+    let zips = crate::game::mod_store::collect_library_zips(&lib);
+    store.save(&state, &zips).unwrap();
+
+    let mut c = Client::new();
+    c.resize((960, 600));
+    c.attach_mod_store(Box::new(store));
+    c.mount(files());
+    finish(&mut c);
+
+    // Base game stayed mounted; library keeps the unapplied enabled entry so the user can inspect/fix it.
+    assert!(c.idle_menu());
+    assert!(c.active_mod().is_none());
+    assert_eq!(c.library.entries.len(), 1);
+    assert!(c.library.entries[0].enabled);
+    assert_eq!(c.mods_probe(), "closed/0");
+    assert!(c.status.contains("Saved mods not applied"), "{}", c.status);
+
+    // Opening Mods must show "Pending" (not "Applied") and probe active=0 (mounted), draft_active=1.
+    open_manager(&mut c);
+    let text = c.frame().0.texts().join(" ");
+    assert!(text.contains("Pending"), "{text}");
+    assert!(!text.contains("Applied"), "{text}");
+    assert_eq!(c.mods_probe(), "draft/0/1/1");
+
+    // Clicking Apply WITHOUT toggling retries Job::Mod instead of returning early!
+    click(&mut c, Action::Apply);
+    assert!(
+        c.job.is_some(),
+        "Apply must retry Job::Mod after failed restore"
+    );
+    finish(&mut c);
+    assert!(problem(&c).contains("Unknown"), "{}", problem(&c));
+    assert!(c.active_mod().is_none());
+    assert_eq!(c.mods_probe(), "rejected/0/1/1");
+
+    // Replacing with a valid mod and applying mounts it and updates mods_probe to 1.
+    replace(&mut c, 0, ModChoice::Loaded(money("FixedRule", 14000)));
+    apply(&mut c);
+    assert_eq!(c.mods_probe(), "closed/1");
+    assert_eq!(credits(&mut c), 14000);
+}
+
+#[test]
+fn late_web_hydration_does_not_clobber_user_edits_and_remount_rearms_hydration() {
+    use crate::game::mod_store::Hydrated;
+
+    // 1. User opens Mods, adds and removes a mod, applies empty library; late startup hydration must NOT clobber.
+    let mut c = base();
+    stage(&mut c, money("UserMod", 13000));
+    click(&mut c, Action::Remove(0));
+    apply(&mut c);
+    assert!(c.library.entries.is_empty() && c.active_mod().is_none());
+
+    c.web_mod_store_loaded(Some(Hydrated {
+        library: ModLibrary::single(money("StaleSaved", 16000)),
+        warnings: Vec::new(),
+    }));
+    assert!(c.job.is_none());
+    assert!(c.library.entries.is_empty());
+    assert!(c.active_mod().is_none());
+
+    // 2. Delivering None while install is mounted marks hydration finished so a later reply is ignored.
+    let mut c2 = base();
+    c2.web_mod_store_loaded(None);
+    c2.web_mod_store_loaded(Some(Hydrated {
+        library: ModLibrary::single(money("LateMod", 17000)),
+        warnings: Vec::new(),
+    }));
+    assert!(c2.job.is_none());
+    assert!(c2.library.entries.is_empty());
+
+    // 3. After remounting a folder on web, reset_web_mod_store_for_remount re-arms hydration.
+    assert!(c2.reset_web_mod_store_for_remount());
+    c2.web_mod_store_loaded(Some(Hydrated {
+        library: ModLibrary::single(money("RestoredAfterSwitch", 15500)),
+        warnings: Vec::new(),
+    }));
+    finish(&mut c2);
+    assert_eq!(c2.active_mod().unwrap().name(), "RestoredAfterSwitch");
+    assert_eq!(credits(&mut c2), 15500);
+}
+
+#[test]
+fn profile_bar_focus_moves_off_save_when_reaching_max_profiles_and_size_errors_distinguish_caps() {
+    let mut c = base();
+    stage(&mut c, money("Alpha", 12000));
+    for _ in 0..mod_package::MAX_PROFILES {
+        click(&mut c, Action::SaveProfile);
+    }
+    assert_eq!(
+        c.editor.as_ref().unwrap().draft.profiles().len(),
+        mod_package::MAX_PROFILES
+    );
+    assert_eq!(
+        c.menu_focus.at,
+        Some(MenuHit::Manage(Action::DeleteProfile))
+    );
+    let _ = c.frame();
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::SaveProfile))
+            .is_none()
+    );
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::DeleteProfile))
+            .is_some()
+    );
+
+    // Single-file > 64 MiB vs aggregate local library cap (256 MiB) produce distinct messages.
+    let single_err = ModPackage::check_file_size(
+        mod_package::MAX_BYTES as u64 + 1,
+        mod_package::MAX_BYTES,
+        mod_package::LOCAL_MAX_BYTES,
+    )
+    .unwrap_err();
+    assert!(single_err.contains("no larger than 64 MiB"), "{single_err}");
+
+    let library_err = ModPackage::check_file_size(
+        10 * 1024 * 1024,
+        5 * 1024 * 1024,
+        mod_package::LOCAL_MAX_BYTES,
+    )
+    .unwrap_err();
+    assert!(library_err.contains("256 MiB"), "{library_err}");
 }

@@ -27,6 +27,8 @@ mod browser;
 pub mod described;
 #[cfg(target_arch = "wasm32")]
 pub mod download;
+#[cfg(all(target_arch = "wasm32", feature = "start"))]
+mod mod_store;
 pub mod queue;
 #[cfg(target_arch = "wasm32")]
 pub mod rtc;
@@ -111,6 +113,8 @@ mod web {
             return;
         }
         let result = if mode == "game" {
+            let web_mod_store =
+                (rules.is_empty() && bench.is_none()).then_some(crate::mod_store::store());
             let options = GameOptions {
                 backend,
                 game_dir: None,
@@ -142,6 +146,7 @@ mod web {
                 lua_ai: None,
                 lua_map: None,
                 mod_package: None,
+                web_mod_store,
             };
             if rules == "pick" {
                 wasm_bindgen_futures::spawn_local(crate::rules::launch(options));

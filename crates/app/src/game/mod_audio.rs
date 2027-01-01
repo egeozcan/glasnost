@@ -685,11 +685,13 @@ pub(super) async fn load_from_archive(
     manifest_bytes: &[u8],
     files: &mut archive::Files,
     prior_audio_bytes: usize,
+    audio_limit: usize,
     work: &mut Work,
 ) -> Result<ModAudio, String> {
     let parsed = parse_manifest(manifest_bytes)?;
     let mut loaded: BTreeMap<String, (Arc<Vec<u8>>, &'static str, bool)> = BTreeMap::new();
     let mut validated_music: BTreeSet<String> = BTreeSet::new();
+    let mut pkg_audio_bytes = 0usize;
     let mut audio_bytes = prior_audio_bytes;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -698,12 +700,15 @@ pub(super) async fn load_from_archive(
         Music,
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch(
         path: &str,
         role: AudioRole,
         files: &mut archive::Files,
         loaded: &mut BTreeMap<String, (Arc<Vec<u8>>, &'static str, bool)>,
+        pkg_audio_bytes: &mut usize,
         audio_bytes: &mut usize,
+        audio_limit: usize,
         work: &mut Work,
     ) -> Result<(String, Arc<Vec<u8>>, &'static str), String> {
         let as_clip = role == AudioRole::Clip;
@@ -732,9 +737,14 @@ pub(super) async fn load_from_archive(
         if raw.len() > MAX_FILE_BYTES {
             return Err(format!("audio file exceeds 8 MiB: {path}"));
         }
-        let next_total = audio_bytes.saturating_add(raw.len());
-        if next_total > MAX_AUDIO_BYTES {
+        let next_pkg = pkg_audio_bytes.saturating_add(raw.len());
+        if next_pkg > MAX_AUDIO_BYTES {
             return Err("combined mod audio exceeds 32 MiB budget".into());
+        }
+        let next_total = audio_bytes.saturating_add(raw.len());
+        if next_total > audio_limit {
+            let mib = audio_limit / (1024 * 1024);
+            return Err(format!("combined mod audio exceeds {mib} MiB budget"));
         }
         work.checkpoint(raw.len()).await?;
         if ext == ".wav" {
@@ -755,6 +765,7 @@ pub(super) async fn load_from_archive(
                 work.checkpoint(decoded_bytes).await?;
             }
         }
+        *pkg_audio_bytes = next_pkg;
         *audio_bytes = next_total;
         let shared = Arc::new(raw);
         loaded.insert(key.clone(), (shared.clone(), ext, as_clip));
@@ -771,7 +782,9 @@ pub(super) async fn load_from_archive(
                 AudioRole::Clip,
                 files,
                 &mut loaded,
+                &mut pkg_audio_bytes,
                 &mut audio_bytes,
+                audio_limit,
                 work,
             )
             .await?;
@@ -803,7 +816,9 @@ pub(super) async fn load_from_archive(
             AudioRole::Clip,
             files,
             &mut loaded,
+            &mut pkg_audio_bytes,
             &mut audio_bytes,
+            audio_limit,
             work,
         )
         .await?;
@@ -825,7 +840,9 @@ pub(super) async fn load_from_archive(
             AudioRole::Music,
             files,
             &mut loaded,
+            &mut pkg_audio_bytes,
             &mut audio_bytes,
+            audio_limit,
             work,
         )
         .await?;

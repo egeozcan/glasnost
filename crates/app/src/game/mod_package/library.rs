@@ -9,20 +9,63 @@ use std::sync::Arc;
 use bytes::Bytes;
 use glasnost_ai::{gameplay, lua::Program};
 use glasnost_mapgen::Pack;
-use glasnost_net::lobby::content::{MAX_MODS, ModInfo};
+use glasnost_net::lobby::content::{FileInfo, MAX_MODS, ModInfo, valid_label};
+use serde::{Deserialize, Serialize};
 
 use super::{
     ArtLayers, Contents, Design, EffectTrigger, LocalMap, MAX_EFFECTS, ModEffects, ModPackage,
     NamedAi, RuleFiles, Work, archive, layout, mod_audio, strings,
 };
 
-/// Aggregate retained pixel cap across all mod effect sheets (1x and HD)
-/// in a [`ModLibrary`] (64 MiB decoded RGBA across up to `MAX_MODS` packages).
+/// Maximum number of installed mods retained in a local [`ModLibrary`]
+/// (including disabled rows). Active matches and multiplayer rooms remain
+/// capped at [`MAX_MODS`] (8) enabled mods.
+pub const LOCAL_MAX_MODS: usize = 32;
+
+/// Maximum combined compressed ZIP bytes across all installed mods in a
+/// local [`ModLibrary`] (256 MiB). Active matches and multiplayer rooms remain
+/// capped at [`archive::MAX_BYTES`] (64 MiB) across enabled mods.
+pub const LOCAL_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum number of saved load-order profiles in a [`ModLibrary`].
+pub const MAX_PROFILES: usize = 16;
+
+/// Aggregate retained pixel cap across all enabled mod effect sheets (1x and HD)
+/// (64 MiB decoded RGBA across up to `MAX_MODS` active packages).
 /// Unique decoded images within a package are charged once.
 pub(super) const MAX_EFFECT_PIXELS: u64 = 16 * 1024 * 1024;
 
-#[derive(Default)]
+/// Aggregate retained pixel cap across all installed mod effect sheets in a local library.
+pub(super) const LOCAL_MAX_EFFECT_PIXELS: u64 = 4 * MAX_EFFECT_PIXELS;
+
+/// Aggregate retained audio byte cap across all installed mods in a local library.
+pub(super) const LOCAL_MAX_AUDIO_BYTES: usize = 4 * mod_audio::MAX_AUDIO_BYTES;
+
+/// One mod reference stored in a saved load-order [`ModProfile`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileEntry {
+    /// Lowercase 64-character hex SHA-256 of the mod ZIP archive.
+    pub sha256: String,
+    /// Whether this mod is enabled when the profile is active.
+    pub enabled: bool,
+}
+
+/// A named load-order and enabled-state preset for a [`ModLibrary`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModProfile {
+    /// Display name (1-24 valid ASCII label characters).
+    pub name: String,
+    /// Ordered mod archive digests and enabled flags.
+    pub entries: Vec<ProfileEntry>,
+}
+
 pub(super) struct Budget {
+    pub(super) archive_limits: archive::Limits,
+    pub(super) effect_pixel_limit: u64,
+    pub(super) audio_byte_limit: usize,
+    pub(super) check_rules_aggregate: bool,
     pub(super) zip: archive::Usage,
     pub(super) rules: RuleFiles,
     // A room must use the whole list. Charge earlier layouts before
@@ -35,28 +78,79 @@ pub(super) struct Budget {
     pub(super) audio_bytes: usize,
 }
 
+impl Default for Budget {
+    fn default() -> Self {
+        Self::active()
+    }
+}
+
 impl Budget {
+    /// Strict active-match / room transfer budget (64 MiB, 512 entries, 16M px, 32 MiB audio).
+    pub(super) fn active() -> Self {
+        Self {
+            archive_limits: archive::Limits::ACTIVE,
+            effect_pixel_limit: MAX_EFFECT_PIXELS,
+            audio_byte_limit: mod_audio::MAX_AUDIO_BYTES,
+            check_rules_aggregate: true,
+            zip: archive::Usage::default(),
+            rules: RuleFiles::default(),
+            layouts: layout::Budget::default(),
+            maps: 0,
+            designs: 0,
+            ais: 0,
+            effect_pixels: 0,
+            audio_bytes: 0,
+        }
+    }
+
+    /// Wider local installed library budget (256 MiB, 2048 entries, 64M px, 128 MiB audio).
+    pub(super) fn local() -> Self {
+        Self {
+            archive_limits: archive::Limits::LOCAL,
+            effect_pixel_limit: LOCAL_MAX_EFFECT_PIXELS,
+            audio_byte_limit: LOCAL_MAX_AUDIO_BYTES,
+            check_rules_aggregate: false,
+            zip: archive::Usage::default(),
+            rules: RuleFiles::default(),
+            layouts: layout::Budget::default(),
+            maps: 0,
+            designs: 0,
+            ais: 0,
+            effect_pixels: 0,
+            audio_bytes: 0,
+        }
+    }
+
     fn include(&mut self, package: &ModPackage) -> Result<(), String> {
-        self.zip.add(package.usage)?;
+        self.zip.add_within(package.usage, self.archive_limits)?;
         let total = self
             .effect_pixels
             .saturating_add(package.unique_effect_pixels());
-        if total > MAX_EFFECT_PIXELS {
-            return Err("combined effect sheets exceed 16M pixel budget".into());
+        if total > self.effect_pixel_limit {
+            let m = self.effect_pixel_limit / (1024 * 1024);
+            return Err(format!("combined effect sheets exceed {m}M pixel budget"));
         }
         self.effect_pixels = total;
         let total_audio = self
             .audio_bytes
             .saturating_add(package.unique_audio_bytes());
-        if total_audio > mod_audio::MAX_AUDIO_BYTES {
-            return Err("combined mod audio exceeds 32 MiB budget".into());
+        if total_audio > self.audio_byte_limit {
+            let mib = self.audio_byte_limit / (1024 * 1024);
+            return Err(format!("combined mod audio exceeds {mib} MiB budget"));
         }
         self.audio_bytes = total_audio;
-        self.rules.append(&package.rules)
+        if self.check_rules_aggregate {
+            self.rules.append(&package.rules)?;
+        }
+        Ok(())
     }
 
     pub(super) fn remaining(&self) -> usize {
-        archive::MAX_BYTES - self.zip.compressed
+        archive::MAX_BYTES.min(self.archive_limits.compressed - self.zip.compressed)
+    }
+
+    pub(super) fn limit_mib(&self) -> usize {
+        self.archive_limits.compressed / (1024 * 1024)
     }
 }
 
@@ -66,10 +160,12 @@ pub(in crate::game) struct Entry {
     pub package: Arc<ModPackage>,
 }
 
-/// In-memory local files and their proposed or committed order.
+/// In-memory local files, their proposed or committed order, and saved profiles.
 #[derive(Clone, Debug, Default)]
 pub struct ModLibrary {
     pub(in crate::game) entries: Vec<Entry>,
+    pub(in crate::game) profiles: Vec<ModProfile>,
+    pub(in crate::game) active_profile: Option<String>,
 }
 
 impl ModLibrary {
@@ -80,8 +176,11 @@ impl ModLibrary {
         let mut library = Self::default();
         for (i, path) in paths.iter().enumerate() {
             let mut read = || {
-                let bytes =
-                    ModPackage::read_file(std::path::Path::new(path), library.remaining()?)?;
+                let bytes = ModPackage::read_file(
+                    std::path::Path::new(path),
+                    library.remaining()?,
+                    LOCAL_MAX_BYTES,
+                )?;
                 pollster::block_on(Box::pin(library.import(bytes, None, &mut Work::default())))
             };
             read().map_err(|why| format!("ZIP {}: {why}", i + 1))?;
@@ -96,6 +195,8 @@ impl ModLibrary {
                 package,
                 enabled: true,
             }],
+            profiles: Vec::new(),
+            active_profile: None,
         }
     }
 
@@ -109,20 +210,49 @@ impl ModLibrary {
                     enabled: true,
                 })
                 .collect(),
+            profiles: Vec::new(),
+            active_profile: None,
         }
     }
 
     fn budget(&self) -> Result<Budget, String> {
+        if self.entries.len() >= LOCAL_MAX_MODS {
+            return Err(format!(
+                "Keep up to {LOCAL_MAX_MODS} mods. Remove one to add another."
+            ));
+        }
+        let mut used = Budget::local();
+        for entry in &self.entries {
+            used.include(&entry.package)?;
+        }
+        Ok(used)
+    }
+
+    fn active_import_budget(&self) -> Result<Budget, String> {
         if self.entries.len() >= MAX_MODS {
             return Err(format!(
                 "Keep up to {MAX_MODS} mods. Remove one to add another."
             ));
         }
-        let mut used = Budget::default();
+        let mut used = Budget::active();
         for entry in &self.entries {
             used.include(&entry.package)?;
         }
         Ok(used)
+    }
+
+    /// Check that all entries currently in this library fit within the active
+    /// match / multiplayer room budget ([`MAX_MODS`], 64 MiB, 512 entries, etc.)
+    /// and return remaining compressed bytes under the 64 MiB cap.
+    pub(in crate::game) fn check_active_budget(&self) -> Result<usize, String> {
+        if self.entries.len() > MAX_MODS {
+            return Err(format!("Choose at most {MAX_MODS} mods for this match."));
+        }
+        let mut used = Budget::active();
+        for entry in &self.entries {
+            used.include(&entry.package)?;
+        }
+        Ok(used.remaining())
     }
 
     pub(in crate::game) fn remaining(&self) -> Result<usize, String> {
@@ -135,20 +265,49 @@ impl ModLibrary {
         verified: Option<&ModInfo>,
         work: &mut Work,
     ) -> Result<(), String> {
-        let mut budget = self.budget()?;
-        if verified.is_some() {
+        let mut budget = if verified.is_some() {
+            let mut active = self.active_import_budget()?;
             for p in self.active() {
-                budget.layouts.include(p.layouts)?;
-                budget.maps += p.maps.len();
-                budget.designs += p.generators.len();
-                budget.ais += p.ais.len();
+                active.layouts.include(p.layouts)?;
+                active.maps += p.maps.len();
+                active.designs += p.generators.len();
+                active.ais += p.ais.len();
             }
+            active
+        } else {
+            self.budget()?
+        };
+        let package = ModPackage::parse_buffer(bytes, &budget, verified, None, work).await?;
+        let arc = Arc::new(package);
+        if verified.is_some() {
+            self.add_with_budget(arc, &mut budget)
+        } else {
+            self.add(arc)
         }
-        let package = ModPackage::parse_buffer(bytes, &budget, verified, work).await?;
-        self.add(Arc::new(package))
+    }
+
+    /// Import an archive whose SHA-256 [`FileInfo`] was already verified during hydration.
+    pub(in crate::game) async fn import_hashed(
+        &mut self,
+        bytes: Bytes,
+        file: FileInfo,
+        work: &mut Work,
+    ) -> Result<(), String> {
+        let mut budget = self.budget()?;
+        let package = ModPackage::parse_buffer(bytes, &budget, None, Some(file), work).await?;
+        self.add_with_budget(Arc::new(package), &mut budget)
     }
 
     pub(in crate::game) fn add(&mut self, package: Arc<ModPackage>) -> Result<(), String> {
+        let mut budget = self.budget()?;
+        self.add_with_budget(package, &mut budget)
+    }
+
+    fn add_with_budget(
+        &mut self,
+        package: Arc<ModPackage>,
+        budget: &mut Budget,
+    ) -> Result<(), String> {
         if self
             .entries
             .iter()
@@ -173,7 +332,7 @@ impl ModLibrary {
                 incoming_id, existing.package.name
             ));
         }
-        self.budget()?.include(&package)?;
+        budget.include(&package)?;
         self.entries.push(Entry {
             package,
             enabled: true,
@@ -201,10 +360,11 @@ impl ModLibrary {
             .map(|e| &e.package)
     }
 
-    pub(in crate::game) fn same_active(&self, other: &Self) -> bool {
+    pub(in crate::game) fn matches_set(&self, mounted: Option<&ModSet>) -> bool {
+        let mounted_pkgs = mounted.map_or(&[][..], |set| set.packages.as_slice());
         self.active()
             .map(Arc::as_ptr)
-            .eq(other.active().map(Arc::as_ptr))
+            .eq(mounted_pkgs.iter().map(Arc::as_ptr))
     }
 
     pub(in crate::game) fn same_list(&self, other: &Self) -> bool {
@@ -213,6 +373,142 @@ impl ModLibrary {
             .iter()
             .map(identity)
             .eq(other.entries.iter().map(identity))
+            && self.profiles == other.profiles
+            && self.active_profile == other.active_profile
+    }
+
+    /// Saved load-order profiles.
+    pub fn profiles(&self) -> &[ModProfile] {
+        &self.profiles
+    }
+
+    /// Name of the currently active load-order profile, if any.
+    pub fn active_profile(&self) -> Option<&str> {
+        self.active_profile.as_deref()
+    }
+
+    /// Index of the currently active load-order profile in [`Self::profiles`], if any.
+    pub fn active_profile_index(&self) -> Option<usize> {
+        let active = self.active_profile.as_deref()?;
+        self.profiles
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(active))
+    }
+
+    /// Next profile index to switch to when cycling saved profiles.
+    pub fn next_profile_index(&self) -> Option<usize> {
+        if self.profiles.is_empty() {
+            return None;
+        }
+        match self.active_profile_index() {
+            Some(i) => Some((i + 1) % self.profiles.len()),
+            None => Some(0),
+        }
+    }
+
+    /// Save the current mod order and enabled states as a named profile.
+    ///
+    /// When `name` is `None`, assigns the first unused `"Profile N"` label.
+    /// When `name` matches an existing profile (case-insensitively), updates it in place.
+    pub fn save_profile(&mut self, name: Option<&str>) -> Result<String, String> {
+        let resolved_name = match name {
+            Some(n) => {
+                if !valid_label(n, 24) {
+                    return Err(
+                        "Use a profile name of 1-24 letters, digits, spaces or simple punctuation."
+                            .into(),
+                    );
+                }
+                n.to_owned()
+            }
+            None => {
+                let mut n = 1usize;
+                loop {
+                    let candidate = format!("Profile {n}");
+                    if !self
+                        .profiles
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(&candidate))
+                    {
+                        break candidate;
+                    }
+                    n += 1;
+                }
+            }
+        };
+        let entries: Vec<ProfileEntry> = self
+            .entries
+            .iter()
+            .map(|e| ProfileEntry {
+                sha256: e.package.sha256_hex(),
+                enabled: e.enabled,
+            })
+            .collect();
+        if let Some(existing) = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&resolved_name))
+        {
+            existing.name = resolved_name.clone();
+            existing.entries = entries;
+        } else {
+            if self.profiles.len() >= MAX_PROFILES {
+                return Err(format!(
+                    "Keep up to {MAX_PROFILES} profiles. Delete one to save another."
+                ));
+            }
+            self.profiles.push(ModProfile {
+                name: resolved_name.clone(),
+                entries,
+            });
+        }
+        self.active_profile = Some(resolved_name.clone());
+        Ok(resolved_name)
+    }
+
+    /// Reorder and toggle installed mods to match saved profile `index`.
+    ///
+    /// Profile entries whose archives are no longer installed are ignored.
+    /// Installed mods not listed in the profile are kept at the bottom, disabled.
+    pub fn apply_profile(&mut self, index: usize) -> Result<&str, String> {
+        let Some(profile) = self.profiles.get(index).cloned() else {
+            return Err("Profile not found.".into());
+        };
+        let mut remaining = std::mem::take(&mut self.entries);
+        let mut ordered = Vec::with_capacity(remaining.len());
+        for pe in &profile.entries {
+            if let Some(pos) = remaining
+                .iter()
+                .position(|e| e.package.sha256_hex() == pe.sha256)
+            {
+                let mut entry = remaining.remove(pos);
+                entry.enabled = pe.enabled;
+                ordered.push(entry);
+            }
+        }
+        for mut entry in remaining {
+            entry.enabled = false;
+            ordered.push(entry);
+        }
+        self.entries = ordered;
+        self.active_profile = Some(profile.name);
+        Ok(self.profiles[index].name.as_str())
+    }
+
+    /// Delete saved profile `index`, returning its name.
+    pub fn delete_profile(&mut self, index: usize) -> Result<String, String> {
+        if index >= self.profiles.len() {
+            return Err("Profile not found.".into());
+        }
+        let removed = self.profiles.remove(index);
+        if self
+            .active_profile
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&removed.name))
+        {
+            self.active_profile = None;
+        }
+        Ok(removed.name)
     }
 
     pub(in crate::game) fn resolve(&self) -> Result<Option<Arc<ModSet>>, String> {
@@ -559,6 +855,33 @@ impl ModSet {
         packages: Vec<Arc<ModPackage>>,
         disabled: &[&Arc<ModPackage>],
     ) -> Result<Self, String> {
+        if packages.len() > MAX_MODS {
+            return Err(format!(
+                "Enable at most {MAX_MODS} mods ({} currently on). Disable a mod to apply.",
+                packages.len()
+            ));
+        }
+        let mut active_zip = archive::Usage::default();
+        let mut active_effect_pixels = 0u64;
+        let mut active_audio_bytes = 0usize;
+        for package in &packages {
+            active_zip.add_active(package.usage)?;
+            active_effect_pixels =
+                active_effect_pixels.saturating_add(package.unique_effect_pixels());
+            if active_effect_pixels > MAX_EFFECT_PIXELS {
+                return Err(format!(
+                    "{} brings enabled effect sheets above the 16M pixel budget. Disable a mod.",
+                    package.name
+                ));
+            }
+            active_audio_bytes = active_audio_bytes.saturating_add(package.unique_audio_bytes());
+            if active_audio_bytes > mod_audio::MAX_AUDIO_BYTES {
+                return Err(format!(
+                    "{} brings enabled mod audio above the 32 MiB budget. Disable a mod.",
+                    package.name
+                ));
+            }
+        }
         Self::check_relations(&packages, disabled)?;
         let mut rules = RuleFiles::default();
         let mut scripts = Vec::new();

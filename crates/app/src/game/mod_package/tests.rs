@@ -745,17 +745,39 @@ fn same_paths_stay_private_and_each_last_provider_wins_in_its_own_category() {
 #[test]
 fn hard_library_limits_include_disabled_entries_and_active_limits_can_be_edited() {
     let mut list = ModLibrary::default();
-    for i in 0..8 {
+    for i in 0..LOCAL_MAX_MODS {
         list.add(packed(&format!("Set {i}"), "Dawn", SIMPLE))
             .unwrap();
     }
-    assert!(list.resolve().is_err());
+    assert_eq!(list.entries.len(), LOCAL_MAX_MODS);
+    // 32 installed mods exceed the 8-enabled-mod active cap.
+    assert!(list.resolve().err().unwrap().contains("at most 8"));
+    // Enabling 9 mods still fails active cap (using script-free packages so the 8-mod cap fires).
+    let mut active_cap = ModLibrary::default();
+    for i in 0..10 {
+        let m = json!({"schema": 1, "name": format!("Rule {i}"), "rules": ["r.jsonc"]});
+        let p = Arc::new(
+            ModPackage::parse(&zip(&[
+                ("mod.json", m.to_string().as_bytes()),
+                ("r.jsonc", RULE),
+            ]))
+            .unwrap(),
+        );
+        active_cap.add(p).unwrap();
+    }
+    assert!(active_cap.resolve().err().unwrap().contains("at most 8"));
+    active_cap.entries[8].enabled = false;
+    active_cap.entries[9].enabled = false;
+    assert_eq!(active_cap.resolve().unwrap().unwrap().packages.len(), 8);
+
+    // Disabling down to 4 script mods satisfies both 8-mod and 4-script active caps.
     for row in &mut list.entries[4..] {
         row.enabled = false;
     }
     assert_eq!(list.resolve().unwrap().unwrap().scripts.len(), 4);
-    assert!(list.remaining().unwrap_err().contains("8 mods"));
-    list.entries.remove(7);
+    // Local library is full at 32 mods even when 28 are disabled.
+    assert!(list.remaining().unwrap_err().contains("32 mods"));
+    list.entries.remove(LOCAL_MAX_MODS - 1);
     assert!(
         list.add(packed("sEt 6", "Dusk", SIMPLE))
             .unwrap_err()
@@ -768,6 +790,67 @@ fn hard_library_limits_include_disabled_entries_and_active_limits_can_be_edited(
 }
 
 #[test]
+fn active_compose_enforces_64_mib_expanded_cap_while_local_library_holds_more() {
+    // Three 24 MiB expanded ZIPs (72 MiB combined > 64 MiB active cap) fit in
+    // the 256 MiB local library so profiles can switch between them, while
+    // enabling all three at once fails ModSet::compose with the 64 MiB cap.
+    let pad = vec![b'z'; 12 * 1024 * 1024];
+    let make_padded = |name: &str| {
+        let manifest = json!({"schema": 1, "name": name, "rules": ["r.jsonc"]}).to_string();
+        Arc::new(
+            ModPackage::parse(&zip(&[
+                ("mod.json", manifest.as_bytes()),
+                ("r.jsonc", RULE),
+                ("pad1.bin", &pad),
+                ("pad2.bin", &pad),
+            ]))
+            .unwrap(),
+        )
+    };
+    let mut lib = ModLibrary::default();
+    lib.add(make_padded("Heavy A")).unwrap();
+    lib.add(make_padded("Heavy B")).unwrap();
+    lib.add(make_padded("Heavy C")).unwrap();
+    let err = lib.resolve().err().unwrap();
+    assert!(err.contains("64 MiB"), "{err}");
+    lib.entries[2].enabled = false;
+    assert_eq!(lib.resolve().unwrap().unwrap().packages.len(), 2);
+
+    // Save/apply/delete profiles and ignore removed entries cleanly.
+    let p1 = lib.save_profile(None).unwrap();
+    assert_eq!(p1, "Profile 1");
+    lib.entries.reverse();
+    lib.entries[0].enabled = true;
+    lib.entries[1].enabled = false;
+    lib.entries[2].enabled = false;
+    let p2 = lib.save_profile(Some("Solo C")).unwrap();
+    assert_eq!(p2, "Solo C");
+    assert_eq!(lib.profiles().len(), 2);
+
+    // Switch back to Profile 1 -> restores order [Heavy A (on), Heavy B (on), Heavy C (off)].
+    lib.apply_profile(0).unwrap();
+    assert_eq!(lib.active_profile(), Some("Profile 1"));
+    assert_eq!(lib.entries[0].package.name(), "Heavy A");
+    assert!(lib.entries[0].enabled);
+    assert_eq!(lib.entries[1].package.name(), "Heavy B");
+    assert!(lib.entries[1].enabled);
+    assert!(!lib.entries[2].enabled);
+
+    // Removing Heavy A and re-applying Profile 1 ignores the missing mod gracefully.
+    lib.entries.remove(0);
+    lib.apply_profile(0).unwrap();
+    assert_eq!(lib.entries.len(), 2);
+    assert_eq!(lib.entries[0].package.name(), "Heavy B");
+    assert!(lib.entries[0].enabled);
+    assert!(!lib.entries[1].enabled);
+
+    // Deleting the active profile clears active_profile.
+    assert_eq!(lib.delete_profile(0).unwrap(), "Profile 1");
+    assert!(lib.active_profile().is_none());
+    assert_eq!(lib.profiles().len(), 1);
+}
+
+#[test]
 fn actual_import_charges_every_extra_entry_before_inflating_the_next_archive() {
     let make = |name: &str, extra: usize| {
         let manifest = json!({"schema":1,"name":name,"ai":"bot.lua"}).to_string();
@@ -776,19 +859,65 @@ fn actual_import_charges_every_extra_entry_before_inflating_the_next_archive() {
         files.extend(names.iter().map(|n| (n.as_str(), &b""[..])));
         zip(&files)
     };
-    let mut list = ModLibrary::default();
-    let mut add = |name, count| {
-        pollster::block_on(Box::pin(list.import(
-            make(name, count).into(),
-            None,
+    // Active / verified room import enforces the strict 512-entry cap before inflating.
+    let mut room = ModLibrary::default();
+    let import_verified = |lib: &mut ModLibrary, name: &str, count: usize| {
+        let bytes = make(name, count);
+        let info = ModInfo {
+            name: name.into(),
+            zip: FileInfo::of(&bytes),
+            scripts: Scripts {
+                ai: true,
+                gameplay: 0,
+                generators: false,
+            },
+        };
+        pollster::block_on(Box::pin(lib.import(
+            bytes.into(),
+            Some(&info),
             &mut Work::default(),
         )))
     };
-    add("A", 254).unwrap();
-    assert!(add("B", 255).unwrap_err().contains("512"));
-    add("B", 254).unwrap();
-    assert!(add("C", 0).unwrap_err().contains("512"));
-    assert_eq!(list.entries.len(), 2);
+    import_verified(&mut room, "A", 254).unwrap();
+    assert!(
+        import_verified(&mut room, "B", 255)
+            .unwrap_err()
+            .contains("512")
+    );
+    import_verified(&mut room, "B", 254).unwrap();
+    assert!(
+        import_verified(&mut room, "C", 0)
+            .unwrap_err()
+            .contains("512")
+    );
+    assert_eq!(room.entries.len(), 2);
+
+    // Local library allows up to 2048 entries across installed mods, while
+    // ModSet::compose still caps enabled mods at 512 entries.
+    let mut local = ModLibrary::default();
+    for (i, name) in ["L1", "L2", "L3", "L4"].into_iter().enumerate() {
+        let extra = if i < 4 { 510 } else { 0 };
+        pollster::block_on(Box::pin(local.import(
+            make(name, extra).into(),
+            None,
+            &mut Work::default(),
+        )))
+        .unwrap();
+    }
+    assert!(
+        pollster::block_on(Box::pin(local.import(
+            make("L5", 0).into(),
+            None,
+            &mut Work::default(),
+        )))
+        .unwrap_err()
+        .contains("2048")
+    );
+    assert!(local.resolve().err().unwrap().contains("512"));
+    for e in &mut local.entries[1..] {
+        e.enabled = false;
+    }
+    assert!(local.resolve().is_ok());
 }
 
 #[test]
@@ -807,7 +936,7 @@ fn rule_read_failures_identify_the_package_and_layer_without_a_directory() {
 }
 
 #[test]
-fn the_aggregate_rules_budget_is_checked_during_import_even_for_disabled_mods() {
+fn the_aggregate_rules_budget_is_enforced_for_active_mods_and_rooms() {
     let make = |name: &str, n: usize| {
         let paths = (0..n).map(|i| format!("p{i}.jsonc")).collect::<Vec<_>>();
         let manifest = json!({"schema":1,"name":name,"rules":paths}).to_string();
@@ -815,24 +944,36 @@ fn the_aggregate_rules_budget_is_checked_during_import_even_for_disabled_mods() 
         files.extend(paths.iter().map(|p| (p.as_str(), RULE)));
         zip(&files)
     };
+    // Verified room import rejects > 32 combined rules up front.
+    let mut room = ModLibrary::single(Arc::new(ModPackage::parse(&make("A", 20)).unwrap()));
+    let b13 = make("B", 13);
+    let info13 = ModInfo {
+        name: "B".into(),
+        zip: FileInfo::of(&b13),
+        scripts: Scripts::default(),
+    };
+    let why = pollster::block_on(Box::pin(room.import(
+        b13.clone().into(),
+        Some(&info13),
+        &mut Work::default(),
+    )))
+    .unwrap_err();
+    assert!(why.contains("B - Rules 13 p12.jsonc"), "{why}");
+    assert!(why.contains("32 rules"), "{why}");
+
+    // Local library can hold disabled + enabled mods exceeding 32 rules combined,
+    // while enabling > 32 rules fails ModSet::compose.
     let mut list = ModLibrary::single(Arc::new(ModPackage::parse(&make("A", 20)).unwrap()));
     list.entries[0].enabled = false;
-    for n in [13, 12] {
-        let result = pollster::block_on(Box::pin(list.import(
-            make("B", n).into(),
-            None,
-            &mut Work::default(),
-        )));
-        if n == 13 {
-            let why = result.unwrap_err();
-            assert!(why.contains("B - Rules 13 p12.jsonc"), "{why}");
-            assert!(why.contains("32 rules"), "{why}");
-        } else {
-            result.unwrap();
-        }
-    }
-    list.entries[0].enabled = true;
+    pollster::block_on(Box::pin(list.import(
+        b13.into(),
+        None,
+        &mut Work::default(),
+    )))
+    .unwrap();
     assert!(list.resolve().is_ok());
+    list.entries[0].enabled = true;
+    assert!(list.resolve().err().unwrap().contains("32 rules"));
 }
 
 #[test]
@@ -957,33 +1098,63 @@ fn hd_vehicle_destroyed_scale_divisibility_and_aggregate_budget() {
         &mut Work::default(),
     )))
     .unwrap();
-    let third = pollster::block_on(Box::pin(lib.import(
+    // Third 8M-pixel sheet can be installed locally (within 64M local budget),
+    // but enabling all three together exceeds the 16M active pixel budget.
+    pollster::block_on(Box::pin(lib.import(
         make_big("BigC").into(),
         None,
+        &mut Work::default(),
+    )))
+    .unwrap();
+    assert!(
+        lib.resolve().err().unwrap().contains("16M pixel budget"),
+        "three enabled 8M-pixel HD effect sheets must hit the 16M active cap"
+    );
+    lib.entries[2].enabled = false;
+    assert!(lib.resolve().is_ok());
+
+    // Verified room import rejects a third 8M-pixel sheet immediately against 16M.
+    let mut room = ModLibrary::default();
+    for name in ["RoomA", "RoomB"] {
+        let bytes = make_big(name);
+        let info = ModInfo {
+            name: name.into(),
+            zip: FileInfo::of(&bytes),
+            scripts: Scripts::default(),
+        };
+        pollster::block_on(Box::pin(room.import(
+            bytes.into(),
+            Some(&info),
+            &mut Work::default(),
+        )))
+        .unwrap();
+    }
+    let third_bytes = make_big("RoomC");
+    let third_info = ModInfo {
+        name: "RoomC".into(),
+        zip: FileInfo::of(&third_bytes),
+        scripts: Scripts::default(),
+    };
+    let third = pollster::block_on(Box::pin(room.import(
+        third_bytes.into(),
+        Some(&third_info),
         &mut Work::default(),
     )));
     assert!(
         third.unwrap_err().contains("16M pixel budget"),
-        "third 8M-pixel HD effect sheet must hit the 16M aggregate cap"
+        "third 8M-pixel HD effect sheet in a room must hit the 16M cap"
     );
 
-    // ModLibrary::add must also enforce the 16M aggregate HD effect pixel cap
-    // for pre-parsed Arc<ModPackage> instances.
+    // Combined 16M active pixel cap covers 1x effect sheets as well: when 16M is
+    // already active, enabling another 1x effect sheet fails resolve(); when
+    // headroom remains, it resolves cleanly.
     let mut add_lib = ModLibrary::default();
-    let pkg_a = Arc::new(ModPackage::parse(&make_big("PreA")).unwrap());
-    let pkg_b = Arc::new(ModPackage::parse(&make_big("PreB")).unwrap());
-    let pkg_c = Arc::new(ModPackage::parse(&make_big("PreC")).unwrap());
-    add_lib.add(pkg_a).unwrap();
-    add_lib.add(pkg_b).unwrap();
-    let rejected = add_lib.add(pkg_c);
-    assert!(
-        rejected.unwrap_err().contains("16M pixel budget"),
-        "ModLibrary::add must reject pre-parsed HD effect sheets exceeding 16M pixels"
-    );
-    assert_eq!(add_lib.entries.len(), 2);
-
-    // Combined 16M pixel cap covers 1x effect sheets as well: when the 16M cap is
-    // already full, adding another 1x effect sheet is rejected; when headroom remains, it fits.
+    add_lib
+        .add(Arc::new(ModPackage::parse(&make_big("PreA")).unwrap()))
+        .unwrap();
+    add_lib
+        .add(Arc::new(ModPackage::parse(&make_big("PreB")).unwrap()))
+        .unwrap();
     let legacy_png = make_fx_png(16, 16);
     let legacy_zip = zip(&[
         (
@@ -993,17 +1164,21 @@ fn hd_vehicle_destroyed_scale_divisibility_and_aggregate_budget() {
         ("fx.png", &legacy_png),
     ]);
     let legacy_pkg = Arc::new(ModPackage::parse(&legacy_zip).unwrap());
+    add_lib.add(legacy_pkg.clone()).unwrap();
     assert!(
         add_lib
-            .add(legacy_pkg.clone())
-            .unwrap_err()
+            .resolve()
+            .err()
+            .unwrap()
             .contains("16M pixel budget"),
-        "1x effect sheet must be charged against the combined 16M pixel budget"
+        "1x effect sheet must be charged against the combined 16M active pixel budget"
     );
-    assert_eq!(add_lib.entries.len(), 2);
+    add_lib.entries[2].enabled = false;
+    assert!(add_lib.resolve().is_ok());
 
     let mut mixed_lib = ModLibrary::single(Arc::new(ModPackage::parse(&make_big("PreD")).unwrap()));
     mixed_lib.add(legacy_pkg).unwrap();
+    assert!(mixed_lib.resolve().is_ok());
     assert_eq!(mixed_lib.entries.len(), 2);
 }
 
@@ -1652,12 +1827,12 @@ fn effects_validation_layering_cap_and_hd_budget() {
     hd_lib
         .add(Arc::new(ModPackage::parse(&make_big_fx("BigFx2")).unwrap()))
         .unwrap();
-    assert!(
-        hd_lib
-            .add(Arc::new(ModPackage::parse(&make_big_fx("BigFx3")).unwrap()))
-            .unwrap_err()
-            .contains("16M pixel budget")
-    );
+    hd_lib
+        .add(Arc::new(ModPackage::parse(&make_big_fx("BigFx3")).unwrap()))
+        .unwrap();
+    assert!(hd_lib.resolve().err().unwrap().contains("16M pixel budget"));
+    hd_lib.entries[2].enabled = false;
+    assert!(hd_lib.resolve().is_ok());
 }
 
 #[test]
@@ -1801,32 +1976,49 @@ fn effect_image_deduplication_mixed_scale_and_1x_aggregate_budget() {
             .contains("16M pixel budget")
     );
 
-    // Two mods of 9 distinct 1M-px 1x PNGs each (18M > 16M) are rejected in ModLibrary::add.
+    // Two mods of 9 distinct 1M-px 1x PNGs each (18M > 16M) can both be
+    // installed locally, but enabling both fails resolve() against the 16M cap.
     let zip_9a = build_distinct_1x("NineA", 9);
     let zip_9b = build_distinct_1x("NineB", 9);
     let mut add_lib = ModLibrary::default();
     add_lib
         .add(Arc::new(ModPackage::parse(&zip_9a).unwrap()))
         .unwrap();
+    add_lib
+        .add(Arc::new(ModPackage::parse(&zip_9b).unwrap()))
+        .unwrap();
     assert!(
         add_lib
-            .add(Arc::new(ModPackage::parse(&zip_9b).unwrap()))
-            .unwrap_err()
+            .resolve()
+            .err()
+            .unwrap()
             .contains("16M pixel budget")
     );
+    add_lib.entries[1].enabled = false;
+    assert!(add_lib.resolve().is_ok());
 
-    // Same pair is rejected during ModLibrary::import before accepting the second package.
+    // In a verified room import, the second package is rejected before accepting.
     let mut import_lib = ModLibrary::default();
+    let info_a = ModInfo {
+        name: "NineA".into(),
+        zip: FileInfo::of(&zip_9a),
+        scripts: Scripts::default(),
+    };
+    let info_b = ModInfo {
+        name: "NineB".into(),
+        zip: FileInfo::of(&zip_9b),
+        scripts: Scripts::default(),
+    };
     pollster::block_on(Box::pin(import_lib.import(
         zip_9a.into(),
-        None,
+        Some(&info_a),
         &mut Work::default(),
     )))
     .unwrap();
     assert!(
         pollster::block_on(Box::pin(import_lib.import(
             zip_9b.into(),
-            None,
+            Some(&info_b),
             &mut Work::default(),
         )))
         .unwrap_err()
@@ -2477,16 +2669,42 @@ fn mod_library_enforces_cross_mod_32_mib_audio_budget() {
     assert!(pkg_a.unique_audio_bytes() > 18 * 1024 * 1024);
     assert!(pkg_b.unique_audio_bytes() > 18 * 1024 * 1024);
 
+    // Both audio packs can live in the local library so profiles can switch
+    // between them, while enabling both at once fails ModSet::compose against
+    // the 32 MiB active audio cap.
     let mut lib = ModLibrary::single(pkg_a);
-    let err_add = lib.add(pkg_b).unwrap_err();
-    assert!(err_add.contains("32 MiB"), "{err_add}");
-    assert_eq!(lib.entries.len(), 1);
+    lib.add(pkg_b).unwrap();
+    let err_resolve = lib.resolve().err().unwrap();
+    assert!(err_resolve.contains("32 MiB"), "{err_resolve}");
+    lib.entries[1].enabled = false;
+    assert!(lib.resolve().is_ok());
 
-    let err_import =
-        pollster::block_on(lib.import(bytes::Bytes::from(zip_b), None, &mut Work::default()))
-            .unwrap_err();
+    // Verified room import rejects the second package up front against 32 MiB.
+    let mut room = ModLibrary::default();
+    let info_a = ModInfo {
+        name: "AudioHeavyA".into(),
+        zip: FileInfo::of(&zip_a),
+        scripts: Scripts::default(),
+    };
+    let info_b = ModInfo {
+        name: "AudioHeavyB".into(),
+        zip: FileInfo::of(&zip_b),
+        scripts: Scripts::default(),
+    };
+    pollster::block_on(room.import(
+        bytes::Bytes::from(zip_a),
+        Some(&info_a),
+        &mut Work::default(),
+    ))
+    .unwrap();
+    let err_import = pollster::block_on(room.import(
+        bytes::Bytes::from(zip_b),
+        Some(&info_b),
+        &mut Work::default(),
+    ))
+    .unwrap_err();
     assert!(err_import.contains("32 MiB"), "{err_import}");
-    assert_eq!(lib.entries.len(), 1);
+    assert_eq!(room.entries.len(), 1);
 }
 
 #[test]
