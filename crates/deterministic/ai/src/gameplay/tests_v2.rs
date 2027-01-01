@@ -11271,7 +11271,7 @@ fn r24_storm_cloud_height_and_expiry_at_integer_limits() {
 }
 
 #[test]
-fn r24_scripted_carrier_aircraft_removal_regenerates_and_relaunches_after_load() {
+fn scripted_carrier_aircraft_removal_or_transfer_regenerates_and_relaunches_after_load() {
     use glasnost_sim::{
         save,
         spawn::{self, ControllerState, SlotState, SpawnController},
@@ -11298,7 +11298,13 @@ fn r24_scripted_carrier_aircraft_removal_regenerates_and_relaunches_after_load()
     carrier.combat.primary_fire_flh = Some([0, 0, 0]);
     let start = testkit::mid(32, 0, 0);
     let target = Target::Cell(testkit::mid(32, 8, 0));
-    for transform in [false, true] {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Action {
+        Despawn,
+        Transform,
+        Transfer,
+    }
+    for action in [Action::Despawn, Action::Transform, Action::Transfer] {
         let mut w = testkit::game_with(&r, 32, 412);
         let id = testkit::spawn(&mut w, Kind::Vehicle, "LOBBER", 0, start, 0);
         spawn::shot(&mut w, id, target);
@@ -11317,7 +11323,15 @@ fn r24_scripted_carrier_aircraft_removal_regenerates_and_relaunches_after_load()
         spawn::lost(&mut w, old);
         assert_eq!(controller(&w, id), &launched);
         let unit = format!("game.unit_by_id({})", old.0);
-        if transform {
+        if action == Action::Transfer {
+            r24_after_launch(&mut w, &format!("unit.set_owner({unit}, 0)"));
+            assert_eq!(controller(&w, id), &launched);
+            assert_eq!(spawn::launcher_of(&w, old), Some(id));
+            r24_after_launch(&mut w, &format!("unit.set_owner({unit}, 1)"));
+            let transferred = live_unit(&w, old).unwrap();
+            assert_eq!(transferred.owner, Some(HouseId(1)));
+            assert_eq!(transferred.target, None);
+        } else if action == Action::Transform {
             // The carrier occupies the launch cell, blocking a ground replacement.
             r24_after_launch(&mut w, &format!("unit.transform({unit}, 'CART')"));
             assert_eq!(controller(&w, id), &launched);
@@ -11334,7 +11348,7 @@ fn r24_scripted_carrier_aircraft_removal_regenerates_and_relaunches_after_load()
         } else {
             r24_after_launch(&mut w, &format!("unit.despawn({unit})"));
         }
-        assert!(w.obj(old).is_none());
+        assert_eq!(w.obj(old).is_some(), action == Action::Transfer);
         assert_eq!(spawn::launcher_of(&w, old), None);
         let slot = &controller(&w, id).slots[0];
         assert_eq!(slot.state, SlotState::Empty);
@@ -11363,9 +11377,30 @@ fn r24_scripted_carrier_aircraft_removal_regenerates_and_relaunches_after_load()
             assert_eq!(slot.state, SlotState::Attacking);
             assert_eq!(slot.object, Some(fresh));
             assert_eq!(live_unit(world, fresh).unwrap().target, Some(target));
+            if action == Action::Transfer {
+                let transferred = live_unit(world, old).unwrap();
+                assert_eq!(transferred.owner, Some(HouseId(1)));
+                assert_eq!(transferred.target, None);
+                assert_eq!(spawn::launcher_of(world, old), None);
+                assert_eq!(live_unit(world, fresh).unwrap().owner, Some(HouseId(0)));
+            }
         }
         assert_eq!(save::state_hash(&w), save::state_hash(&restored));
     }
+}
+
+#[test]
+fn carrier_missile_keeps_its_launch_owner_and_flight() {
+    use glasnost_sim::spawn;
+    let (mut w, id, _) = r23_launch(&fixture::ruleset(), true, 0, 0);
+    let launcher = spawn::launcher_of(&w, id).unwrap();
+    let before = live_unit(&w, id).unwrap().clone();
+    r24_after_launch(
+        &mut w,
+        &format!("unit.set_owner(game.unit_by_id({}), 1)", id.0),
+    );
+    assert_eq!(live_unit(&w, id).unwrap(), &before);
+    assert_eq!(spawn::launcher_of(&w, id), Some(launcher));
 }
 
 #[cfg(test)]

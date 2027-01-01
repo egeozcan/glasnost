@@ -171,7 +171,7 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 | `unit.set_speed(u, pct)` | Speed multiplier (`25..=300`) for drive, ship, walk or hover units. |
 | `unit.despawn(u)` | Cleanly removes `u` from play and prunes its tags. |
 | `unit.transform(u, new_type)` | Replaces `u` with mobile type `new_type`, preserving owner, scaled HP (`>= 1`), facing and tags; returns a unit token. Safely no-ops without deleting `u` if terrain/occupancy is incompatible, `u` carries passengers or an attached parasite, or `u` is falling/gripped/bunkered/warping. |
-| `unit.set_owner(u, house_id)` | Transfers `u` to non-removed `house_id` (detaching mind control and resetting orders). |
+| `unit.set_owner(u, house_id)` | Transfers `u` to non-removed `house_id`, detaching mind control and resetting orders. A transferred aircraft leaves its carrier and the carrier regenerates its slot. Launched carrier missiles keep their original owner and flight orders. |
 | `unit.order_move(u, x, y)` | Direct move order to cell `(x, y)`. |
 | `unit.order_attack_move(u, x, y)` | Direct attack-move order to cell `(x, y)`. |
 | `unit.order_attack(u, target)` | Direct attack order against a live unit or building handle/token. |

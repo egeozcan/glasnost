@@ -2575,6 +2575,17 @@ fn set_unit_owner_in_world(w: &mut World, id: ObjectId, new: HouseId) {
         return;
     }
     let spawner = o.spawn.is_some();
+    if let Some(&launcher) = w.spawned.launcher.get(&id) {
+        // A launched missile keeps its fixed aim or shared reorders
+        // (S-0506 claims 12, 14 and 26). It cannot become an independent unit.
+        if o.rocket.is_some() || crate::spawn::missile_type(w, id) {
+            return;
+        }
+        // A transferred aircraft must no longer receive orders from, or
+        // return to, the old carrier (S-0506 claims 8–9 and Slot table).
+        w.spawned.launcher.remove(&id);
+        crate::spawn::regenerate_slot(w, launcher, id);
+    }
     crate::mind::trigger_owner_change(w, id);
     crate::mind::detach_victim_silently(w, id);
     if let Some(ob) = w.obj_mut(id) {
