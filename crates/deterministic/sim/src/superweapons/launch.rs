@@ -271,13 +271,7 @@ fn drain(w: &mut World, h: HouseId, i: u32, cell: CellXY) {
 
 /// Starts a gameplay-scripted superweapon effect directly (as a one-time
 /// launch, respecting single-active storm and dominator guards).
-pub fn trigger_scripted(
-    w: &mut World,
-    h: HouseId,
-    sw: u32,
-    cell: CellXY,
-    source: Option<CellXY>,
-) {
+pub fn trigger_scripted(w: &mut World, h: HouseId, sw: u32, cell: CellXY, source: Option<CellXY>) {
     let Some(ty) = w.rules().superweapons.types.get(sw as usize).cloned() else {
         return;
     };

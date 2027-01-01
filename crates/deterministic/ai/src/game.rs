@@ -1349,11 +1349,17 @@ impl Game {
             .seats
             .iter()
             .any(|s| crate::scripts::mod_ai_index(s.choice().script).is_some());
-        if program.is_some() || !named_ais.is_empty() || has_named_seat {
-            g.set_lua_programs(program, named_ais)?;
-        }
-        if !scripts.is_empty() {
-            g.set_gameplay_scripts(scripts)?;
+        if replay.setup.skirmish.network {
+            if program.is_some() || !named_ais.is_empty() || has_named_seat || !scripts.is_empty() {
+                g.install_room_scripts_with_named(program, named_ais, scripts)?;
+            }
+        } else {
+            if program.is_some() || !named_ais.is_empty() || has_named_seat {
+                g.set_lua_programs(program, named_ais)?;
+            }
+            if !scripts.is_empty() {
+                g.set_gameplay_scripts(scripts)?;
+            }
         }
         if g.replay.rules_hash != replay.rules_hash {
             return Err(SaveError::Format(

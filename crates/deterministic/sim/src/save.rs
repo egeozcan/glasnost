@@ -229,6 +229,11 @@ pub fn load(
         tail
     };
     let tail = if s.version & GAMEPLAY_EXT_BIT != 0 {
+        if tail.len() > crate::gameplay::MAX_GAMEPLAY_EXT_SAVE_BYTES {
+            return Err(SaveError::Format(
+                "gameplay extension exceeds size cap".into(),
+            ));
+        }
         let (ext, rest): (Option<Box<crate::gameplay::GameplayExt>>, _) =
             postcard::take_from_bytes(tail).map_err(|e| SaveError::Format(e.to_string()))?;
         let Some(ext) = ext.filter(|g| !g.is_empty()) else {

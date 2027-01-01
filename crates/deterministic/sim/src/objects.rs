@@ -90,6 +90,47 @@ impl Chain {
     }
 }
 
+/// The total number of objects [`create`] allocates for `(kind, type_index)`,
+/// including recursive initial spawn slots and slaves, capped at [`MAX_CREATION_SET`].
+pub(crate) fn creation_set_size(w: &World, kind: Kind, type_index: u32) -> usize {
+    type Ty = (Kind, u32);
+    let r = w.rules();
+    let cap = |n: i32| n.clamp(0, crate::spawn::MAX_CREATED_COUNT) as usize;
+    fn visit(
+        r: &crate::rules::SimRules,
+        t: Ty,
+        path: &mut Vec<Ty>,
+        cap: &dyn Fn(i32) -> usize,
+    ) -> usize {
+        if path.contains(&t) {
+            return 1;
+        }
+        path.push(t);
+        let mut n: usize = 1;
+        if let Some(s) = r.missiles.spawners.get(&t) {
+            let count = cap(s.count);
+            if count > 0 && n < MAX_CREATION_SET {
+                let each = visit(r, (Kind::Aircraft, s.spawned), path, cap);
+                n = n
+                    .saturating_add(each.saturating_mul(count))
+                    .min(MAX_CREATION_SET);
+            }
+        }
+        if let Some(g) = r.econ.harvest.group_of(t.0, t.1)
+            && g.count >= 1
+            && n < MAX_CREATION_SET
+        {
+            let each = visit(r, (Kind::Infantry, g.slave), path, cap);
+            n = n
+                .saturating_add(each.saturating_mul(cap(g.count)))
+                .min(MAX_CREATION_SET);
+        }
+        path.pop();
+        n
+    }
+    visit(r, (kind, type_index), &mut Vec::new(), &cap)
+}
+
 /// [`create`] inside a creation set whose enclosing creations are `chain`.
 pub(crate) fn create_in(
     w: &mut World,

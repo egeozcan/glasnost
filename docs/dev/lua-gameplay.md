@@ -79,7 +79,7 @@ Supply at least one event or an interval.
 | `"weapon_fired"` | A unit or building fires a non-void weapon shot | `id`, `owner`, `x`, `y`, `weapon`, `target_x`, `target_y`, optional `target_id`, `unit`/`building`, `target`/`target_building` |
 | `"superweapon_launched"` | A superweapon launches its effect (two-stage ChronoWarp fires once on launch) | `owner`, `superweapon`, `superweapon_kind`, `x`, `y` |
 | `"house_defeated"` | Simulation defeats a house | `house` |
-| `"victory"` | Simulation determines match outcome | `winners` (array of house IDs), `losers`, `draw` (boolean) |
+| `"victory"` | Simulation triggers match end (before any end-delay countdown; under `defeat_during_end_delay`, a pending winner can still change before final commitment) | `winners` (array of house IDs), `losers`, `draw` (boolean) |
 | `"timer"` | At each positive multiple of `every`, after any simulation events | None |
 
 Setup placement, terrain, healing, property setters and scripted commands applied between ticks never generate gameplay events (no re-entrancy within a tick). A sinking or crashing unit is already lost, even if it retains HP. A death weapon can complete nested hits before the original killing hit completes.
@@ -133,7 +133,7 @@ Avoid requesting full rosters when you only need a zone or specific entities. Qu
 | `game.buildings_with_tag(key [, value [, limit]])` | Map-wide O(tagged) search across tagged live buildings (`limit` `1..=64`, default `64`). Reads batch-start snapshot tags. |
 | `game.unit_by_id(id)` / `game.building_by_id(id)` | O(log N) lookup returning a live capability handle or `nil`. |
 | `game.house(house_id)` | Returns the house summary table for `house_id`. |
-| `game.cell(x, y)` | Returns `{ legal, usable, level, ore_stage, ore_type, has_overlay, building_id }`. `ore_stage` is `0..=12` (`ore_type` is `nil` when `0`). |
+| `game.cell(x, y)` | Returns `{ legal, usable, level, ore_stage, ore_type, has_overlay, building_id }`. `ore_stage` is `0..=12` (`ore_type` is `nil` when `0`). When `legal` is `false`, only `legal = false, usable = false` are set and the remaining fields are `nil`. |
 | `game.is_explored(house_id, x, y)` | Returns `true` if `house_id` has explored cell `(x, y)`. |
 
 Optional `filter` table fields (all ANDed; unknown keys or > 8 keys fault with `Query`): `owner` (house ID), `ally_of` (house ID), `enemy_of` (house ID; matches owned non-allied objects), `kind` (`"infantry"`, `"vehicle"`, `"aircraft"`, `"building"`), `name` (rules ID, case-insensitive), `tag` (tag key), `tag_value` (scalar tag value; requires `tag`), `limit` (`1..=64`).
@@ -165,9 +165,9 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 | `unit.repair(u, amount)` | Positive integer up to `2,147,483,647`. Adds HP up to maximum. |
 | `unit.set_firepower(u, pct)` | Outgoing firepower multiplier (`25..=300`, replaces crate bonus). |
 | `unit.set_armour(u, pct)` | Armour multiplier (`25..=300`). |
-| `unit.set_speed(u, pct)` | Speed multiplier (`25..=300`) for drive, walk or hover units. |
+| `unit.set_speed(u, pct)` | Speed multiplier (`25..=300`) for drive, ship, walk or hover units. |
 | `unit.despawn(u)` | Cleanly removes `u` from play and prunes its tags. |
-| `unit.transform(u, new_type)` | Replaces `u` with mobile type `new_type`, preserving owner, scaled HP (`>= 1`), facing and tags; returns a unit token. Safely no-ops without deleting `u` if terrain/occupancy is incompatible, `u` carries passengers, or `u` is falling/gripped/bunkered/warping. |
+| `unit.transform(u, new_type)` | Replaces `u` with mobile type `new_type`, preserving owner, scaled HP (`>= 1`), facing and tags; returns a unit token. Safely no-ops without deleting `u` if terrain/occupancy is incompatible, `u` carries passengers or an attached parasite, or `u` is falling/gripped/bunkered/warping. |
 | `unit.set_owner(u, house_id)` | Transfers `u` to non-removed `house_id` (detaching mind control and resetting orders). |
 | `unit.order_move(u, x, y)` | Direct move order to cell `(x, y)`. |
 | `unit.order_attack_move(u, x, y)` | Direct attack-move order to cell `(x, y)`. |
@@ -192,8 +192,8 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 
 | Call | Effect |
 | --- | --- |
-| `house.add_credits(h, delta)` / `house.set_credits(h, amount)` | Adjusts or sets `h`'s credits, clamped to `0 ..= 1,000,000,000`. |
-| `house.set_power_offset(h, out, drain)` / `house.add_power_offset(h, out, drain)` | Sets or adds signed power output/drain offsets (each clamped to `-100,000 ..= 100,000`) and immediately recalculates power, production speed, radar and superweapon availability. |
+| `house.add_credits(h, delta)` / `house.set_credits(h, amount)` | `add_credits` accepts `delta` in `-1,000,000,000 ..= 1,000,000,000` and clamps the resulting balance to `0 ..= 1,000,000,000`; `set_credits` accepts `amount` in `0 ..= 1,000,000,000`. Out-of-range arguments fault with `Fault::Value`. |
+| `house.set_power_offset(h, out, drain)` / `house.add_power_offset(h, out, drain)` | Each argument must be in `-100,000 ..= 100,000` (otherwise `Fault::Value`); resulting offsets are clamped to `-100,000 ..= 100,000`. Immediately recalculates power totals, production speed and superweapon availability (without ending timed blackouts), and marks radar for recheck on the next house update. |
 | `house.set_ally(a, b, allied [, mutual])` | Forms or breaks alliance between distinct non-removed houses `a` and `b` (`mutual` defaults to `true`). |
 | `house.reveal_area(h, x, y, r)` | Reveals cells around `(x, y)` (radius `1..=10`, using terrain height lift; shared with allies when `ally_reveal` is enabled). |
 | `house.reveal_map(h)` | Reveals the entire map for `h`. |
@@ -255,19 +255,16 @@ if game.tick == 0 then
     return
 end
 local hill = memory.hill
-local units = game.units_in_radius(hill.x, hill.y, hill.r)
-local p0, p1 = 0, 0
-for _, u in ipairs(units) do
-    if u.owner == 0 then p0 = p0 + 1 elseif u.owner == 1 then p1 = p1 + 1 end
-end
-if p0 > 0 and p1 == 0 then
+local p0 = #game.units_in_radius(hill.x, hill.y, hill.r, { owner = 0, limit = 1 }) > 0
+local p1 = #game.units_in_radius(hill.x, hill.y, hill.r, { owner = 1, limit = 1 }) > 0
+if p0 and not p1 then
     memory.scores[0] = memory.scores[0] + 1
     house.add_credits(0, 100)
     if memory.scores[0] >= 20 then
         game.notify("House 0 wins King of the Hill!")
         game.declare_winner(0)
     end
-elseif p1 > 0 and p0 == 0 then
+elseif p1 and not p0 then
     memory.scores[1] = memory.scores[1] + 1
     house.add_credits(1, 100)
     if memory.scores[1] >= 20 then

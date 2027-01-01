@@ -118,6 +118,37 @@ fn send_plane(w: &mut World, h: HouseId, ti: u32, target: CellXY, b: Behaviour) 
     id
 }
 
+/// Exact number of objects [`paradrop`] will allocate for `(h, american)`
+/// (planes + boarded passengers + their creation sets).
+pub(crate) fn paradrop_creation_cost(w: &World, h: HouseId, american: bool) -> usize {
+    let Some(plane) = w.rules().superweapons.para_plane else {
+        return 0;
+    };
+    let g = payload_group(w, h, american);
+    let Some(list) = w.rules().superweapons.payloads[g].as_ref() else {
+        return 0;
+    };
+    let plane_cost = crate::objects::creation_set_size(w, Kind::Aircraft, plane);
+    let mut total: usize = 0;
+    for &(inf, n) in list {
+        let inf_cost = crate::objects::creation_set_size(w, Kind::Infantry, inf);
+        let count = n.max(0) as usize;
+        total = total
+            .saturating_add(plane_cost)
+            .saturating_add(inf_cost.saturating_mul(count));
+    }
+    total
+}
+
+/// Exact number of objects [`spy_plane`] will allocate.
+pub(crate) fn spy_plane_creation_cost(w: &World) -> usize {
+    let Some(ti) = w.rules().superweapons.spy_plane else {
+        return 0;
+    };
+    let plane_cost = crate::objects::creation_set_size(w, Kind::Aircraft, ti);
+    spy_plane_count(w).saturating_mul(plane_cost)
+}
+
 /// A paradrop launch (S-0513 claim 42; S-0522 claims 1 to 3 and 16).
 /// Sends nothing for an illegal cell, a missing plane type or a rejected
 /// payload list; the launch counts as carried out either way.

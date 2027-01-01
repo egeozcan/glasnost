@@ -1162,7 +1162,7 @@ fn all_gameplay_faults_are_reported_once_and_take_precedence_over_guest_notices(
         chosen(&[
             ("mod.json", manifest),
             ("one.lua", b"missing()"),
-            ("two.lua", b"memory.bad = {}"),
+            ("two.lua", b"memory = {}"),
             ("three.lua", b"game.notify('Guest')"),
         ]),
     );

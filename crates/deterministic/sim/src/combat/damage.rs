@@ -409,10 +409,12 @@ fn hit_done(w: &mut World, r: &ApplyRest, result: HitResult) {
         && let Some(events) = &mut w.gameplay_events
     {
         use crate::gameplay::{Event, EventKind};
-        // spec: S-0302 claims 12 and 15, S-0312 claim 10. A lethal hit
-        // can leave a sinking vessel with 1 HP. A crippled survivor is
-        // damaged only if it actually lost health.
-        let lethal = result == HitResult::NowDead;
+        // spec: S-0302 claims 12, 15 and 16, S-0312 claim 10. A lethal hit
+        // can leave a sinking vessel or delayed-kill building with 1 HP
+        // (`PostMortem` sets `combat.killed = true`, excluding subsequent
+        // hits via `live_building` so `building_destroyed` emits once).
+        let lethal = result == HitResult::NowDead
+            || (r.gameplay_building && result == HitResult::PostMortem);
         if lethal || (r.share.dealt > 0 && after > 0 && after < r.health) {
             let kind = match (r.gameplay_building, lethal) {
                 (false, true) => EventKind::Destroyed,

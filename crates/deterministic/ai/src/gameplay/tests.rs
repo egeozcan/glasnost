@@ -171,7 +171,10 @@ fn a_real_handle_controls_the_unit_even_after_mutating_its_lua_copy() {
     scripts.before_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(scripts.notices, ["Boost ready"]);
-    assert_eq!(scripts.states[0].memory.0["id"], MemValue::Int(i64::from(id.0)));
+    assert_eq!(
+        scripts.states[0].memory.0["id"],
+        MemValue::Int(i64::from(id.0))
+    );
     assert_eq!(w.obj(id).unwrap().health, 78);
     assert!(shot > 0 && walk > 0);
     assert_eq!(damage::shot_damage(&w, id, gun), 2 * shot);
@@ -739,7 +742,10 @@ fn program_inputs_and_saved_memory_are_checked_before_execution() {
     extra.push(0);
     assert!(load(&extra, &scripts).is_err());
     let mut bad = Scripts::new(&scripts).unwrap();
-    bad.states[0].memory.0.insert("a".repeat(129), MemValue::Int(1));
+    bad.states[0]
+        .memory
+        .0
+        .insert("a".repeat(129), MemValue::Int(1));
     assert!(Scripts::restore(&scripts, &bad.encode(Vec::new()), 1, false).is_err());
     bad.states[0].memory.0.clear();
     bad.states[0].fault = Some((2, Fault::TooMany));

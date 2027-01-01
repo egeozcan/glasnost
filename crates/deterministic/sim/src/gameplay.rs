@@ -683,8 +683,14 @@ pub(crate) fn victory_ended(w: &mut World) {
     }
 }
 
+/// Maximum serialized byte size accepted for a `World::gameplay_ext` save tail.
+// nocite: design: bounded gameplay extension save cap (512 KiB > worst-case 512x8 tags + 256 power offsets)
+pub const MAX_GAMEPLAY_EXT_SAVE_BYTES: usize = 512 * 1024;
+// nocite: design: HouseId(u8) allows at most 256 houses
+const MAX_EXT_HOUSES: usize = 256;
+
 /// Scalar metadata value attached to an object by gameplay scripts.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum TagValue {
     /// 64-bit signed integer.
     Int(i64),
@@ -694,9 +700,101 @@ pub enum TagValue {
     Text(String),
 }
 
+struct BoundedTagStr<const MAX: usize, const NON_EMPTY: bool>(String);
+
+impl<'de, const MAX: usize, const NON_EMPTY: bool> Deserialize<'de>
+    for BoundedTagStr<MAX, NON_EMPTY>
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V<const MAX: usize, const NON_EMPTY: bool>;
+        impl<const MAX: usize, const NON_EMPTY: bool> serde::de::Visitor<'_> for V<MAX, NON_EMPTY> {
+            type Value = BoundedTagStr<MAX, NON_EMPTY>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a UTF-8 string of at most {MAX} bytes")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if (NON_EMPTY && v.is_empty()) || v.len() > MAX {
+                    return Err(E::custom("gameplay tag string length out of bounds"));
+                }
+                Ok(BoundedTagStr(v.to_owned()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                if (NON_EMPTY && v.is_empty()) || v.len() > MAX {
+                    return Err(E::custom("gameplay tag string length out of bounds"));
+                }
+                Ok(BoundedTagStr(v))
+            }
+        }
+        deserializer.deserialize_str(V::<MAX, NON_EMPTY>)
+    }
+}
+
+impl<'de> Deserialize<'de> for TagValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum TagField {
+            Int,
+            Bool,
+            Text,
+        }
+        impl<'de> Deserialize<'de> for TagField {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct FV;
+                impl serde::de::Visitor<'_> for FV {
+                    type Value = TagField;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("TagValue variant")
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                        match v {
+                            0 => Ok(TagField::Int),
+                            1 => Ok(TagField::Bool),
+                            // nocite: design: TagValue enum discriminant 2 (Text)
+                            2 => Ok(TagField::Text),
+                            _ => Err(E::custom("unknown TagValue variant")),
+                        }
+                    }
+                    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        match v {
+                            "Int" => Ok(TagField::Int),
+                            "Bool" => Ok(TagField::Bool),
+                            "Text" => Ok(TagField::Text),
+                            _ => Err(E::custom("unknown TagValue variant")),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(FV)
+            }
+        }
+        struct TV;
+        impl<'de> serde::de::Visitor<'de> for TV {
+            type Value = TagValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("TagValue")
+            }
+            fn visit_enum<A: serde::de::EnumAccess<'de>>(
+                self,
+                data: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::VariantAccess;
+                let (tag, variant) = data.variant::<TagField>()?;
+                match tag {
+                    TagField::Int => Ok(TagValue::Int(variant.newtype_variant()?)),
+                    TagField::Bool => Ok(TagValue::Bool(variant.newtype_variant()?)),
+                    TagField::Text => {
+                        let s: BoundedTagStr<MAX_TAG_VALUE_BYTES, false> =
+                            variant.newtype_variant()?;
+                        Ok(TagValue::Text(s.0))
+                    }
+                }
+            }
+        }
+        deserializer.deserialize_enum("TagValue", &["Int", "Bool", "Text"], TV)
+    }
+}
+
 /// Optional gameplay-mod state stored on `World` and persisted in the
 /// `GAMEPLAY_EXT_BIT` save extension.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct GameplayExt {
     /// Suppresses default elimination checks in `econ::victory`.
     pub override_victory: bool,
@@ -704,6 +802,148 @@ pub struct GameplayExt {
     pub power_offsets: BTreeMap<HouseId, (i32, i32)>,
     /// Bounded per-object lifetime metadata tags, pruned on object removal.
     pub tags: BTreeMap<ObjectId, BTreeMap<String, TagValue>>,
+}
+
+struct BoundedPowerOffsets(BTreeMap<HouseId, (i32, i32)>);
+
+impl<'de> Deserialize<'de> for BoundedPowerOffsets {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = BoundedPowerOffsets;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded power offsets map")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let mut out = BTreeMap::new();
+                while let Some((h, (o, d))) = map.next_entry::<HouseId, (i32, i32)>()? {
+                    if out.len() >= MAX_EXT_HOUSES {
+                        return Err(A::Error::custom("too many gameplay power offsets"));
+                    }
+                    if (o, d) == (0, 0)
+                        || !(-POWER_OFFSET_LIMIT..=POWER_OFFSET_LIMIT).contains(&o)
+                        || !(-POWER_OFFSET_LIMIT..=POWER_OFFSET_LIMIT).contains(&d)
+                    {
+                        return Err(A::Error::custom("invalid gameplay power offset"));
+                    }
+                    if out.insert(h, (o, d)).is_some() {
+                        return Err(A::Error::custom("duplicate gameplay power offset house"));
+                    }
+                }
+                Ok(BoundedPowerOffsets(out))
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+struct BoundedObjectTags(BTreeMap<String, TagValue>);
+
+impl<'de> Deserialize<'de> for BoundedObjectTags {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = BoundedObjectTags;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded per-object tag map")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) =
+                    map.next_entry::<BoundedTagStr<MAX_TAG_KEY_BYTES, true>, TagValue>()?
+                {
+                    if out.len() >= MAX_TAGS_PER_OBJECT {
+                        return Err(A::Error::custom("too many tags on object"));
+                    }
+                    if out.insert(k.0, v).is_some() {
+                        return Err(A::Error::custom("duplicate tag key on object"));
+                    }
+                }
+                if out.is_empty() {
+                    return Err(A::Error::custom("empty tag map for object"));
+                }
+                Ok(BoundedObjectTags(out))
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+struct BoundedTagsMap(BTreeMap<ObjectId, BTreeMap<String, TagValue>>);
+
+impl<'de> Deserialize<'de> for BoundedTagsMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = BoundedTagsMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded gameplay tags map")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let mut out = BTreeMap::new();
+                while let Some((id, tags)) = map.next_entry::<ObjectId, BoundedObjectTags>()? {
+                    if out.len() >= MAX_TAGGED_OBJECTS {
+                        return Err(A::Error::custom("too many gameplay-tagged objects"));
+                    }
+                    if out.insert(id, tags.0).is_some() {
+                        return Err(A::Error::custom("duplicate gameplay-tagged object"));
+                    }
+                }
+                Ok(BoundedTagsMap(out))
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for GameplayExt {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = GameplayExt;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("GameplayExt")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let override_victory: bool = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let power_offsets: BoundedPowerOffsets = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                let tags: BoundedTagsMap = seq.next_element()?.ok_or_else(|| {
+                    // nocite: design: 3rd field index (2) of GameplayExt struct
+                    A::Error::invalid_length(2, &self)
+                })?;
+                Ok(GameplayExt {
+                    override_victory,
+                    power_offsets: power_offsets.0,
+                    tags: tags.0,
+                })
+            }
+        }
+        deserializer.deserialize_struct(
+            "GameplayExt",
+            &["override_victory", "power_offsets", "tags"],
+            V,
+        )
+    }
 }
 
 impl GameplayExt {
@@ -787,9 +1027,12 @@ pub fn speed_supported(o: &Object) -> bool {
 
 /// Whether a mobile unit type's locomotor supports the per-object speed multiplier.
 pub fn type_speed_supported(w: &World, kind: Kind, type_index: u32) -> bool {
-    w.rules()
-        .unit(kind, type_index)
-        .is_some_and(|u| matches!(u.locomotor, Locomotor::Drive | Locomotor::Ship | Locomotor::Hover | Locomotor::Walk))
+    w.rules().unit(kind, type_index).is_some_and(|u| {
+        matches!(
+            u.locomotor,
+            Locomotor::Drive | Locomotor::Ship | Locomotor::Hover | Locomotor::Walk
+        )
+    })
 }
 
 /// Whether `(kind, type_index)` is a valid spawnable/transformable mobile unit
@@ -802,6 +1045,9 @@ pub fn is_spawnable_mobile(w: &World, kind: Kind, type_index: u32) -> bool {
     let Some(u) = w.rules().unit(kind, type_index) else {
         return false;
     };
+    if u.locomotor == Locomotor::Rocket {
+        return false;
+    }
     if kind == Kind::Aircraft {
         if u.locomotor != Locomotor::Fly {
             return false;
@@ -854,12 +1100,15 @@ pub fn resolve_building_type(w: &World, name: &str) -> Option<u32> {
 /// case-insensitive) or canonical kind keyword.
 pub fn resolve_superweapon(w: &World, name_or_kind: &str) -> Option<u32> {
     let types = &w.rules().superweapons.types;
-    if let Some(i) = types.iter().position(|t| t.name == name_or_kind) {
+    if let Some(i) = types
+        .iter()
+        .position(|t| t.kind.is_some() && t.name == name_or_kind)
+    {
         return Some(i as u32);
     }
     if let Some(i) = types
         .iter()
-        .position(|t| t.name.eq_ignore_ascii_case(name_or_kind))
+        .position(|t| t.kind.is_some() && t.name.eq_ignore_ascii_case(name_or_kind))
     {
         return Some(i as u32);
     }
@@ -877,7 +1126,10 @@ pub fn resolve_superweapon(w: &World, name_or_kind: &str) -> Option<u32> {
         "psychic_dominator" | "dominator" => SwKind::Dominator,
         _ => return None,
     };
-    types.iter().position(|t| t.kind == Some(want)).map(|i| i as u32)
+    types
+        .iter()
+        .position(|t| t.kind == Some(want))
+        .map(|i| i as u32)
 }
 
 /// Canonical lowercase kind string for a superweapon kind.
@@ -1342,7 +1594,8 @@ impl Action {
                 cell,
                 facing,
             } => {
-                if let Some(id) = spawn_unit_in_world(w, kind, type_index, owner, cell, facing, None)
+                if let Some(id) =
+                    spawn_unit_in_world(w, kind, type_index, owner, cell, facing, None)
                 {
                     ctx.created.insert(seq, id);
                 }
@@ -1576,12 +1829,25 @@ impl Action {
                 if !valid_house(w, house) {
                     return;
                 }
-                let kind = w.rules().superweapons.types.get(sw as usize).and_then(|t| t.kind);
-                if matches!(
-                    kind,
-                    Some(SwKind::Paradrop | SwKind::AmerParadrop | SwKind::SpyPlane)
-                ) && w.objects.len() >= MAX_WORLD_OBJECTS
-                {
+                let kind = w
+                    .rules()
+                    .superweapons
+                    .types
+                    .get(sw as usize)
+                    .and_then(|t| t.kind);
+                let cost = match kind {
+                    Some(SwKind::Paradrop) => {
+                        crate::superweapons::planes::paradrop_creation_cost(w, house, false)
+                    }
+                    Some(SwKind::AmerParadrop) => {
+                        crate::superweapons::planes::paradrop_creation_cost(w, house, true)
+                    }
+                    Some(SwKind::SpyPlane) => {
+                        crate::superweapons::planes::spy_plane_creation_cost(w)
+                    }
+                    _ => 0,
+                };
+                if cost > 0 && w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
                     return;
                 }
                 crate::superweapons::launch::trigger_scripted(w, house, sw, cell, source);
@@ -1591,10 +1857,11 @@ impl Action {
                 cell,
                 american,
             } => {
-                if !valid_house(w, house)
-                    || !w.cells.usable(cell)
-                    || w.objects.len() >= MAX_WORLD_OBJECTS
-                {
+                if !valid_house(w, house) || !w.cells.usable(cell) {
+                    return;
+                }
+                let cost = crate::superweapons::planes::paradrop_creation_cost(w, house, american);
+                if cost == 0 || w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
                     return;
                 }
                 crate::superweapons::planes::paradrop(w, house, cell, american);
@@ -1665,16 +1932,19 @@ impl Action {
                 let Some(id) = ctx.resolve(target) else {
                     return;
                 };
-                let alive = if building {
-                    live_building(w, id).is_some()
-                } else {
-                    live_unit(w, id).is_some()
-                };
-                if !alive || key.is_empty() || key.len() > MAX_TAG_KEY_BYTES {
+                if key.is_empty() || key.len() > MAX_TAG_KEY_BYTES {
                     return;
                 }
                 match value {
                     Some(v) => {
+                        let alive = if building {
+                            live_building(w, id).is_some()
+                        } else {
+                            live_unit(w, id).is_some()
+                        };
+                        if !alive {
+                            return;
+                        }
                         if let TagValue::Text(ref s) = v
                             && s.len() > MAX_TAG_VALUE_BYTES
                         {
@@ -1697,6 +1967,9 @@ impl Action {
                         obj_tags.insert(key, v);
                     }
                     None => {
+                        // Unconditionally remove `key` for `id` even if an earlier
+                        // action in this batch put `id` into delayed-kill/sinking/crashing,
+                        // keeping capacity aligned with decode-time `TagSim`.
                         if let Some(ext) = w.gameplay_ext.as_deref_mut()
                             && let Some(obj_tags) = ext.tags.get_mut(&id)
                         {
@@ -1709,18 +1982,13 @@ impl Action {
                     }
                 }
             }
-            Self::ClearTags { target, building } => {
+            Self::ClearTags { target, .. } => {
                 let Some(id) = ctx.resolve(target) else {
                     return;
                 };
-                let alive = if building {
-                    live_building(w, id).is_some()
-                } else {
-                    live_unit(w, id).is_some()
-                };
-                if alive {
-                    w.prune_gameplay_tags(id);
-                }
+                // Unconditionally free `id`'s tags even if an earlier action in this
+                // batch made `id` non-live (delayed-kill, sinking, crashing).
+                w.prune_gameplay_tags(id);
             }
         }
     }
@@ -1752,11 +2020,12 @@ fn spawn_unit_in_world(
     facing: u8,
     airborne_z: Option<i32>,
 ) -> Option<ObjectId> {
-    if !is_spawnable_mobile(w, kind, type_index)
-        || !valid_house(w, owner)
-        || !w.cells.usable(cell)
-        || w.objects.len() >= MAX_WORLD_OBJECTS
+    if !is_spawnable_mobile(w, kind, type_index) || !valid_house(w, owner) || !w.cells.usable(cell)
     {
+        return None;
+    }
+    let cost = crate::objects::creation_set_size(w, kind, type_index);
+    if w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
         return None;
     }
     let id = crate::objects::create(w, kind, type_index, Some(owner));
@@ -1784,10 +2053,11 @@ fn spawn_building_in_world(
     cell: CellXY,
     instant: bool,
 ) -> Option<ObjectId> {
-    if !is_spawnable_building(w, type_index)
-        || !valid_house(w, owner)
-        || w.objects.len() >= MAX_WORLD_OBJECTS
-    {
+    if !is_spawnable_building(w, type_index) || !valid_house(w, owner) {
+        return None;
+    }
+    let cost = crate::objects::creation_set_size(w, Kind::Building, type_index);
+    if w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
         return None;
     }
     let test = Test {
@@ -1811,6 +2081,8 @@ fn spawn_building_in_world(
 fn unit_in_special_transform_state(w: &World, id: ObjectId, o: &Object) -> bool {
     o.layer != Layer::Ground
         || crate::transport::count(w, id) > 0
+        || crate::parasite::carries_parasite(w, id)
+        || crate::parasite::host_of(w, id).is_some()
         || o.contact.is_some()
         || o.fall.falling
         || o.lift.seized
@@ -1864,10 +2136,16 @@ fn own_ground_claims(w: &World, id: ObjectId, o: &Object, cell: CellXY) -> (u8, 
                 }
             }
         }
+        if o.drive.is_none() && crate::teleport::is_teleporter(w, id) {
+            vehicles = vehicles.saturating_add(
+                crate::teleport::removal_marks(w, id)
+                    .into_iter()
+                    .filter(|&(c, l)| c == cell && l == Layer::Ground)
+                    .count() as u8,
+            );
+        }
     }
-    if o.kind == Kind::Aircraft
-        && o.air.as_ref().is_some_and(|a| a.mark == Some(cell))
-    {
+    if o.kind == Kind::Aircraft && o.air.as_ref().is_some_and(|a| a.mark == Some(cell)) {
         others = others.saturating_add(1);
     }
     (marks, vehicles, others)
@@ -1949,7 +2227,11 @@ fn transform_unit_in_world(
     new_kind: Kind,
     new_type: u32,
 ) -> Option<ObjectId> {
-    if !is_spawnable_mobile(w, new_kind, new_type) || w.objects.len() >= MAX_WORLD_OBJECTS {
+    if !is_spawnable_mobile(w, new_kind, new_type) {
+        return None;
+    }
+    let cost = crate::objects::creation_set_size(w, new_kind, new_type);
+    if w.objects.len().saturating_sub(1).saturating_add(cost) > MAX_WORLD_OBJECTS {
         return None;
     }
     let old = live_unit(w, old_id)?.clone();
@@ -2004,7 +2286,11 @@ fn building_has_occupants(w: &World, id: ObjectId) -> bool {
 }
 
 fn transform_building_in_world(w: &mut World, old_id: ObjectId, new_type: u32) -> Option<ObjectId> {
-    if !is_spawnable_building(w, new_type) || w.objects.len() >= MAX_WORLD_OBJECTS {
+    if !is_spawnable_building(w, new_type) {
+        return None;
+    }
+    let cost = crate::objects::creation_set_size(w, Kind::Building, new_type);
+    if w.objects.len().saturating_sub(1).saturating_add(cost) > MAX_WORLD_OBJECTS {
         return None;
     }
     let old = live_building(w, old_id)?.clone();
@@ -2108,8 +2394,8 @@ fn set_ore_in_world(w: &mut World, cell: CellXY, stage: u8, tiberium: usize) {
     if c.slope != 0 {
         return;
     }
-    let existing_ore =
-        c.overlay != NO_OVERLAY && crate::econ::resource::tiberium_of_overlay(w, c.overlay).is_some();
+    let existing_ore = c.overlay != NO_OVERLAY
+        && crate::econ::resource::tiberium_of_overlay(w, c.overlay).is_some();
     if c.overlay != NO_OVERLAY && !existing_ore {
         return;
     }
@@ -2198,15 +2484,9 @@ fn set_terrain_in_world(w: &mut World, cell: CellXY, type_index: u32) {
     if !w.cells.list(cell, Layer::Ground).is_empty() {
         return;
     }
-    if w.cells
-        .occ(cell, Layer::Ground)
-        .is_some_and(|r| {
-            r.buildings > 0
-                || r.vehicles > 0
-                || r.others > 0
-                || r.marks.iter().any(Option::is_some)
-        })
-    {
+    if w.cells.occ(cell, Layer::Ground).is_some_and(|r| {
+        r.buildings > 0 || r.vehicles > 0 || r.others > 0 || r.marks.iter().any(Option::is_some)
+    }) {
         return;
     }
     let id = crate::objects::create(w, Kind::Terrain, type_index, None);

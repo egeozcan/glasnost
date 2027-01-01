@@ -136,6 +136,20 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
     if rules.combat.weapon(weapon).suicide {
         // spec: S-0519 claim 11 (a suicide shot creates no projectile, plays no report, starts no rearm countdown and uses no ammunition: the firer takes one hit of its type's strength instead)
         crate::bomb::suicide(w, firer);
+        if w.gameplay_events.is_some() {
+            crate::gameplay::weapon_fired(
+                w,
+                firer,
+                crate::econ::TypeRef {
+                    kind,
+                    index: type_index,
+                },
+                owner,
+                pos,
+                weapon,
+                target,
+            );
+        }
         return true;
     }
     if rules.combat.weapon(weapon).drain {
@@ -154,6 +168,20 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
             ob.combat.rearm_until = t;
         }
         // A firing pass that reaches the attempt still makes a round pending (S-0501 claim 15), even if the drop was refused: the shot counts as made.
+        if w.gameplay_events.is_some() {
+            crate::gameplay::weapon_fired(
+                w,
+                firer,
+                crate::econ::TypeRef {
+                    kind,
+                    index: type_index,
+                },
+                owner,
+                pos,
+                weapon,
+                target,
+            );
+        }
         return true;
     }
     let wr = rules.combat.weapon(weapon);

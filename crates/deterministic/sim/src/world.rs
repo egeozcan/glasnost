@@ -761,11 +761,7 @@ impl World {
 
     /// Drop `gameplay_ext` when all of its fields are back to default/empty.
     pub fn prune_gameplay_ext(&mut self) {
-        if self
-            .gameplay_ext
-            .as_ref()
-            .is_some_and(|g| g.is_empty())
-        {
+        if self.gameplay_ext.as_ref().is_some_and(|g| g.is_empty()) {
             self.gameplay_ext = None;
         }
     }

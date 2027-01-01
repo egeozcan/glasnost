@@ -8,16 +8,14 @@ use std::sync::Arc;
 use super::*;
 use crate::{fixture, game::Game};
 use glasnost_map::CellXY;
-use glasnost_rules::sim::{
-    BuildingType, Decimal, OverlayType, TerrainObjectType, WeaponType,
-};
+use glasnost_rules::sim::{BuildingType, Decimal, OverlayType, TerrainObjectType, WeaponType};
 use glasnost_rules::sim_econ::SuperweaponType;
 use glasnost_sim::combat::damage::{self, Hit};
 use glasnost_sim::econ::{placement, production, shroud, victory};
 use glasnost_sim::gameplay::{MAX_TAGGED_OBJECTS, TagValue, live_building, live_unit};
 use glasnost_sim::rules::{Kind, SimRules};
-use glasnost_sim::world::{HouseId, Layer, ObjectId, World};
 use glasnost_sim::testkit;
+use glasnost_sim::world::{HouseId, Layer, ObjectId, World};
 
 fn skirmish_game(seed: u32) -> Game {
     Game::new(
@@ -83,6 +81,8 @@ fn extended_rules() -> Arc<SimRules> {
             kind: Some("ChronoWarp".into()),
             action: Some("ChronoWarp".into()),
             recharge_time: Some(Decimal("1".into())),
+            post_click: Some(true),
+            pre_dependent: Some("ChronoSphere".into()),
             ..Default::default()
         },
     );
@@ -99,9 +99,12 @@ fn extended_rules() -> Arc<SimRules> {
             kind: Some("ChronoSphere".into()),
             action: Some("ChronoSphere".into()),
             recharge_time: Some(Decimal("1".into())),
+            pre_click: Some(true),
             ..Default::default()
         },
     );
+    // Ensure `pre_dependent: "ChronoSphere"` resolves by SwKind rather than list index 3.
+    r.globals.quirks.predependent_kind_as_list_position = false;
     r.registries
         .entry("superweapons".into())
         .or_default()
@@ -110,8 +113,8 @@ fn extended_rules() -> Arc<SimRules> {
     // Paradrop config (PDPLANE aircraft + infantry list).
     let pdplane = glasnost_rules::sim::UnitType {
         strength: Some(200), // nocite: synthetic test fixture
-        speed: Some(30), // nocite: synthetic test fixture
-        rot: Some(12), // nocite: synthetic test fixture
+        speed: Some(30),     // nocite: synthetic test fixture
+        rot: Some(12),       // nocite: synthetic test fixture
         locomotor: Some(glasnost_rules::sim::Locomotor::Fly),
         passengers: Some(6), // nocite: synthetic test fixture
         size_limit: Some(Decimal("10".into())),
@@ -131,7 +134,7 @@ fn extended_rules() -> Arc<SimRules> {
 
     // A 2x2 garrisonable bunker building for transform-refusal checks.
     let mut bnk = BuildingType {
-        strength: Some(600), // nocite: synthetic test fixture
+        strength: Some(600),      // nocite: synthetic test fixture
         foundation: Some([2, 2]), // nocite: synthetic test fixture
         tech_level: Some(1),
         owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
@@ -162,13 +165,69 @@ fn extended_rules() -> Arc<SimRules> {
         .entry("buildings".into())
         .or_default()
         .push("GATE".into());
+    let mut fence = BuildingType {
+        strength: Some(200), // nocite: synthetic test fixture
+        foundation: Some([1, 1]),
+        tech_level: Some(1),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        cost: Some(100), // nocite: synthetic test fixture
+        laser_fence: Some(true),
+        ..Default::default()
+    };
+    fence.econ.sight = Some(2); // nocite: synthetic test fixture
+    r.sim.buildings.insert("FENCE".into(), fence);
+    r.registries
+        .entry("buildings".into())
+        .or_default()
+        .push("FENCE".into());
 
-    // Extra direct-fire weapon for trigger_weapon tests.
+    // Extra direct-fire weapon and delayed-kill demolition weapon/warhead/building.
+    r.sim.warheads.insert(
+        "DEMO_WH".into(),
+        glasnost_rules::sim::WarheadType {
+            causes_delay_kill: Some(true),
+            delay_kill_frames: Some(4), // nocite: synthetic test fixture
+            verses: Some((0..11).map(|_| Decimal("1".into())).collect()), // nocite: synthetic test fixture
+            ..Default::default()
+        },
+    );
+    r.sim.weapons.insert(
+        "DEMOLITION".into(),
+        WeaponType {
+            damage: Some(5000), // nocite: synthetic test fixture
+            rof: Some(10),      // nocite: synthetic test fixture
+            range: Some(Decimal("5".into())),
+            speed: Some(100), // nocite: synthetic test fixture
+            projectile: Some("Bullet".into()),
+            warhead: Some("DEMO_WH".into()),
+            ..Default::default()
+        },
+    );
+    if let Some(p) = r.sim.buildings.get_mut("POWERPLANT") {
+        p.eligible_for_delay_kill = Some(true);
+    }
+    // A Locomotor::Teleport vehicle to test teleport transform claim handling.
+    let tele = glasnost_rules::sim::UnitType {
+        strength: Some(400), // nocite: synthetic test fixture
+        speed: Some(6),      // nocite: synthetic test fixture
+        rot: Some(6),        // nocite: synthetic test fixture
+        locomotion_class: Some(glasnost_rules::sim::LocomotionClass::Wheel),
+        locomotor: Some(glasnost_rules::sim::Locomotor::Teleport),
+        tech_level: Some(1),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        cost: Some(800), // nocite: synthetic test fixture
+        ..Default::default()
+    };
+    r.sim.vehicles.insert("TELECART".into(), tele);
+    r.registries
+        .entry("vehicles".into())
+        .or_default()
+        .push("TELECART".into());
     r.sim.weapons.insert(
         "ZAP".into(),
         WeaponType {
             damage: Some(75), // nocite: synthetic test fixture
-            rof: Some(10), // nocite: synthetic test fixture
+            rof: Some(10),    // nocite: synthetic test fixture
             range: Some(Decimal("5".into())),
             speed: Some(100), // nocite: synthetic test fixture
             projectile: Some("Bullet".into()),
@@ -257,7 +316,9 @@ fn koth_custom_game_mode_and_victory_timing() {
     assert!(g.outcome().is_none());
     assert_eq!(g.gameplay_notices(), ["House 0 wins KOTH"]);
     g.step(); // tick 4 -> outcome committed!
-    let outcome = g.outcome().expect("KOTH match finishes on tick after declare_winner");
+    let outcome = g
+        .outcome()
+        .expect("KOTH match finishes on tick after declare_winner");
     assert_eq!(
         outcome.results,
         vec![
@@ -291,7 +352,9 @@ fn koth_custom_game_mode_and_victory_timing() {
     let mut g2 = skirmish_game(193);
     g2.set_gameplay_scripts(&[instant_win]).unwrap();
     g2.step();
-    let out2 = g2.outcome().expect("start-batch declare_winner finishes on tick 1");
+    let out2 = g2
+        .outcome()
+        .expect("start-batch declare_winner finishes on tick 1");
     assert_eq!(
         out2.results,
         vec![
@@ -315,7 +378,9 @@ fn koth_custom_game_mode_and_victory_timing() {
     let mut g3 = skirmish_game(193);
     g3.set_gameplay_scripts(&[draw_prog]).unwrap();
     g3.step();
-    let out3 = g3.outcome().expect("start-batch declare_draw finishes on tick 1");
+    let out3 = g3
+        .outcome()
+        .expect("start-batch declare_draw finishes on tick 1");
     assert_eq!(
         out3.results,
         vec![
@@ -343,7 +408,10 @@ fn koth_custom_game_mode_and_victory_timing() {
     assert!(!victory::defeated(&g4.world, HouseId(0)));
     g4.step(); // tick 1 executes the pending tick-0 surrender!
     assert!(victory::defeated(&g4.world, HouseId(0)));
-    assert!(g4.outcome().is_none(), "override_victory keeps match open after surrender");
+    assert!(
+        g4.outcome().is_none(),
+        "override_victory keeps match open after surrender"
+    );
 }
 
 #[test]
@@ -447,7 +515,10 @@ fn regicide_mode_transform_tags_and_refusals() {
         .unwrap()
         .claims
         .push((blocked_cell, Layer::Ground));
-    w.cells.occ_mut(blocked_cell, Layer::Ground).unwrap().vehicles += 1;
+    w.cells
+        .occ_mut(blocked_cell, Layer::Ground)
+        .unwrap()
+        .vehicles += 1;
 
     // Unit on clear land that will attempt transform into naval BOAT (incompatible terrain -> refuse).
     let land_unit = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, water_test_cell, 0);
@@ -457,7 +528,8 @@ fn regicide_mode_transform_tags_and_refusals() {
     let inf_cell = fixture::at(0, 4);
     let inf_src = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, inf_cell, 0);
     let incoming_inf = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, fixture::at(1, 4), 0);
-    w.cells.mark_infantry(inf_cell, Layer::Ground, 2, incoming_inf, HouseId(1));
+    w.cells
+        .mark_infantry(inf_cell, Layer::Ground, 2, incoming_inf, HouseId(1));
 
     // Friendly vehicle standing on a cell with a stale hostile `rec.house` under
     // `occupancy_house_stale` (must refuse transform to infantry without deleting source vehicle!).
@@ -559,7 +631,10 @@ fn regicide_mode_transform_tags_and_refusals() {
     scripts.after_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(w.houses[1].econ.result.verdict, Some(victory::Verdict::Win));
-    assert_eq!(w.houses[0].econ.result.verdict, Some(victory::Verdict::Loss));
+    assert_eq!(
+        w.houses[0].econ.result.verdict,
+        Some(victory::Verdict::Loss)
+    );
     // Dead king's tags were pruned automatically!
     assert!(
         w.gameplay_ext
@@ -588,14 +663,10 @@ fn aircraft_spawn_and_transform_and_building_lifecycle() {
     let inf = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, fixture::at(5, 9), 0);
     w.obj_mut(occ_bldg).unwrap().structure.bunker_occupant = Some(inf);
 
-    // Place an owned wall at overlay 0 on a separate gate cell to verify put_instant wall cleanup.
+    // Place an owned laser-fence building on `gate_cell` so `put_instant`'s
+    // `remove_underneath` cleanup (S-0406 claim 9) is genuinely exercised by spawning `GATE`.
     let gate_cell = fixture::at(8, 0);
-    if let Some(c) = w.cells.grid.get_mut(gate_cell) {
-        c.overlay = 0;
-    }
-    if let Some(idx) = w.cells.idx(gate_cell) {
-        w.cells.wall_owner[idx] = Some(HouseId(0));
-    }
+    let fence_id = testkit::spawn(&mut w, Kind::Building, "FENCE", 0, gate_cell, 0);
 
     let src = format!(
         r#"
@@ -614,6 +685,8 @@ fn aircraft_spawn_and_transform_and_building_lifecycle() {
             -- Transform POWERPLANT into LAB (2x2 -> 2x2), migrating tag and scaling health.
             local b2 = building.transform(b, "LAB")
             building.set_owner(b2, 1)
+            -- Spawn GATE instantly on top of owned wall at overlay 0 (must clean wall underneath).
+            game.spawn_building("GATE", 0, {gx}, {gy}, true)
             -- Attempt transform on occupied bunker building (must no-op without deleting).
             local g = game.building_by_id({occ_id})
             building.transform(g, "POWERPLANT")
@@ -634,6 +707,8 @@ fn aircraft_spawn_and_transform_and_building_lifecycle() {
         ay = air_cell.y,
         bx = b_cell.x,
         by = b_cell.y,
+        gx = gate_cell.x,
+        gy = gate_cell.y,
         occ_id = occ_bldg.0,
     );
     let prog = Program::compile_with(
@@ -650,6 +725,12 @@ fn aircraft_spawn_and_transform_and_building_lifecycle() {
     let mut scripts = Scripts::new(&[prog]).unwrap();
     scripts.before_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
+
+    // Owned laser-fence building under `gate_cell` was removed by `put_instant`!
+    assert!(
+        w.obj(fence_id).is_none(),
+        "GATE put_instant must clean owned laser-fence underneath"
+    );
 
     // Garrisoned/bunker building was NOT deleted or transformed.
     assert_eq!(
@@ -753,7 +834,8 @@ fn all_v2_events_buildings_production_weapons_superweapons_defeat_victory() {
     let yard = glasnost_sim::objects::create(&mut w, Kind::Building, yard_ti, Some(HouseId(0)));
     placement::put_on_map(&mut w, yard, fixture::at(-10, -4), true);
 
-    let sell_yard = glasnost_sim::objects::create(&mut w, Kind::Building, yard_ti, Some(HouseId(0)));
+    let sell_yard =
+        glasnost_sim::objects::create(&mut w, Kind::Building, yard_ti, Some(HouseId(0)));
     placement::put_instant(&mut w, sell_yard, fixture::at(-6, -10));
 
     let fact_ti = w.rules().index_of(Kind::Building, "FOUNDRY").unwrap();
@@ -837,7 +919,9 @@ fn all_v2_events_buildings_production_weapons_superweapons_defeat_victory() {
         glasnost_sim::world::Target::Object(gunner),
     ));
 
-    // 7. superweapon_launched: two-stage ChronoWarp must emit ONCE (not twice).
+    // 7. superweapon_launched: exercise the REAL two-stage ChronoSphere -> ChronoWarp
+    //    order path (`launch::fire` stage 1 `effect` + stage 2 `second_stage`) and verify
+    //    it emits `superweapon_launched` ONCE (not twice), while sourceless ChronoWarp emits 0.
     let cw_idx = w
         .rules()
         .superweapons
@@ -852,15 +936,13 @@ fn all_v2_events_buildings_production_weapons_superweapons_defeat_victory() {
         .iter()
         .position(|t| t.name == "CHRONOSPHERE")
         .unwrap() as u32;
-    // Direct SwKind::Chrono via trigger_scripted with source emits once (via second_stage).
-    glasnost_sim::superweapons::launch::trigger_scripted(
-        &mut w,
-        HouseId(0),
-        cs_idx,
-        fixture::at(2, 2),
-        Some(fixture::at(0, 2)),
-    );
-    // Direct ChronoWarp without source does NOT emit (guarded).
+    glasnost_sim::superweapons::charge::one_time_grant(&mut w, HouseId(0), cs_idx);
+    glasnost_sim::superweapons::charge::one_time_grant(&mut w, HouseId(0), cw_idx);
+    // Stage 1: ChronoSphere picks source (must NOT emit `superweapon_launched`).
+    glasnost_sim::superweapons::launch::fire(&mut w, HouseId(0), cs_idx, fixture::at(0, 2));
+    // Stage 2: ChronoWarp launches via `second_stage` (MUST emit `superweapon_launched` once).
+    glasnost_sim::superweapons::launch::fire(&mut w, HouseId(0), cw_idx, fixture::at(2, 2));
+    // Sourceless scripted ChronoWarp must NOT emit.
     glasnost_sim::superweapons::launch::trigger_scripted(
         &mut w,
         HouseId(0),
@@ -1004,12 +1086,15 @@ fn diplomacy_shroud_ore_overlay_terrain_power_and_read_queries() {
         wx = c_wall.x,
         wy = c_wall.y,
     );
-    let prog = Program::compile_with(&src, &["start"], Some(1), false, ProgramOptions::default())
-        .unwrap();
+    let prog =
+        Program::compile_with(&src, &["start"], Some(1), false, ProgramOptions::default()).unwrap();
     let mut scripts = Scripts::new(&[prog]).unwrap();
     scripts.before_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
-    assert_eq!(w.houses[0].credits, credits_before, "wall clear must not refund");
+    assert_eq!(
+        w.houses[0].credits, credits_before,
+        "wall clear must not refund"
+    );
     assert_eq!(w.cells.wall_owner[wall_idx], None);
 
     // Verify S-0409 S1 SURROUNDED invariant on house 0 after shroud_area:
@@ -1042,7 +1127,10 @@ fn diplomacy_shroud_ore_overlay_terrain_power_and_read_queries() {
     scripts.after_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
     assert!(shroud::explored(&w, HouseId(0), c_shroud));
-    assert_eq!(w.cells.cell(c_ore).unwrap().overlay, glasnost_map::NO_OVERLAY);
+    assert_eq!(
+        w.cells.cell(c_ore).unwrap().overlay,
+        glasnost_map::NO_OVERLAY
+    );
     assert!(w.cells.list(c_tree, Layer::Ground).is_empty());
 
     // Verify shroud_area also shrouds cells explored with k == 1 (e.g. lobby_shroud == false).
@@ -1159,37 +1247,63 @@ fn determinism_save_load_replay_and_regions_after_mutations() {
 
 #[test]
 fn world_save_flag_combos_reconnect_and_tamper_rejection() {
-    // 1. All 4 World save flag combinations: none, upgrades, gameplay_ext, upgrades+gameplay_ext.
+    // 1. All 4 real World save flag combinations (`0`, `UPGRADE_BIT`, `GAMEPLAY_EXT_BIT`,
+    //    `UPGRADE_BIT | GAMEPLAY_EXT_BIT`), verified by checking the actual serialized version flags!
+    let mut upg_rs = fixture::ruleset();
+    upg_rs.sim.general.upgrades = Some(glasnost_rules::sim::Upgrades {
+        xp_per_kill: 10,
+        tanks: Vec::new(),
+        offers: Vec::new(),
+    });
+    let upg_rules = Arc::new(SimRules::new(&upg_rs, "synthetic-upgrades"));
     for (with_upg, with_ext) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut w = testkit::combat_game(193);
-        if with_upg {
-            let id = w.objects.values().next().unwrap().id;
-            w.obj_mut(id).unwrap().econ.building.upgrades[0] = Some(1);
-        }
+        let rules = if with_upg {
+            upg_rules.clone()
+        } else {
+            fixture::rules()
+        };
+        let mut g_combo = Game::new(
+            rules.clone(),
+            &fixture::map(),
+            "duel",
+            fixture::catalogue(),
+            fixture::setup(193),
+        )
+        .unwrap();
+        assert_eq!(g_combo.world.upgrades.is_some(), with_upg);
         if with_ext {
-            w.gameplay_ext_mut().override_victory = true;
-            w.gameplay_ext_mut().power_offsets.insert(HouseId(0), (50, -10));
-            let id = w
+            g_combo.world.gameplay_ext_mut().override_victory = true;
+            g_combo
+                .world
+                .gameplay_ext_mut()
+                .power_offsets
+                .insert(HouseId(0), (50, -10));
+            let id = g_combo
+                .world
                 .objects
                 .values()
-                .find(|o| live_unit(&w, o.id).is_some())
+                .find(|o| live_unit(&g_combo.world, o.id).is_some())
                 .unwrap()
                 .id;
-            w.gameplay_ext_mut()
+            g_combo
+                .world
+                .gameplay_ext_mut()
                 .tags
                 .entry(id)
                 .or_default()
                 .insert("k".into(), TagValue::Int(9));
         }
-        let bytes = glasnost_sim::save::save(&w);
-        let hash = glasnost_sim::save::state_hash(&w);
-        let loaded = glasnost_sim::save::load(&bytes, testkit::combat_rules(), testkit::catalogue())
+        let bytes = glasnost_sim::save::save(&g_combo.world);
+        let hash = glasnost_sim::save::state_hash(&g_combo.world);
+        let loaded = glasnost_sim::save::load(&bytes, rules, fixture::catalogue())
             .expect("world flag combo loads");
+        assert_eq!(loaded.upgrades.is_some(), with_upg);
+        assert_eq!(loaded.gameplay_ext.is_some(), with_ext);
         assert_eq!(glasnost_sim::save::state_hash(&loaded), hash);
         assert_eq!(glasnost_sim::save::save(&loaded), bytes);
     }
 
-    // 2. Room install + restore_room reconnect round-trip with v2 state.
+    // 2. Room install + restore_room reconnect round-trip + network replay with v2 state.
     let prog = Program::compile_with(
         r#"
         if game.tick == 0 then
@@ -1237,6 +1351,18 @@ fn world_save_flag_combos_reconnect_and_tamper_rejection() {
     host.step();
     rejoined.step();
     assert_eq!(rejoined.state_hash(), host.state_hash());
+    // Network replay reproduces the exact state hash via `run_replay_with_scripts`!
+    let net_rerun = Game::run_replay_with_scripts(
+        host.replay(),
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        None,
+        std::slice::from_ref(&prog),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(net_rerun.state_hash(), host.state_hash());
 
     // 3. Tag pruning resets empty GameplayExt back to None.
     let mut w = testkit::combat_game(193);
@@ -1316,7 +1442,14 @@ fn adversarial_memory_postcard_nesting_cycles_handles_and_weights() {
     )
     .unwrap();
     let mid = fixture::at(0, 0);
-    testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 0, fixture::at(4, 0), 0);
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "POWERPLANT",
+        0,
+        fixture::at(4, 0),
+        0,
+    );
 
     for (label, source) in [
         ("cycle", "local t = {}; t.self = t; memory.t = t".to_owned()),
@@ -1449,7 +1582,10 @@ fn adversarial_queries_budgets_handles_and_atomic_rollback() {
         // Unknown filter key, > 8 filter keys, tag_value without tag
         (
             "filter_unknown_key",
-            format!("game.units_in_radius({}, {}, 3, {{ bogus = 1 }})", mid.x, mid.y),
+            format!(
+                "game.units_in_radius({}, {}, 3, {{ bogus = 1 }})",
+                mid.x, mid.y
+            ),
             Fault::Query,
         ),
         (
@@ -1471,7 +1607,8 @@ fn adversarial_queries_budgets_handles_and_atomic_rollback() {
         // Oversized declare_winner array (> 16), empty array
         (
             "declare_winner_oversized",
-            "local t = {}; for i in range(1, 17) do t[i] = 0 end; game.declare_winner(t)".to_owned(),
+            "local t = {}; for i in range(1, 17) do t[i] = 0 end; game.declare_winner(t)"
+                .to_owned(),
             Fault::Value,
         ),
         (
@@ -1591,7 +1728,14 @@ fn adversarial_queries_budgets_handles_and_atomic_rollback() {
             &fixture::setup(193),
         )
         .unwrap();
-        testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 0, fixture::at(6, 0), 0);
+        testkit::spawn(
+            &mut w,
+            Kind::Building,
+            "POWERPLANT",
+            0,
+            fixture::at(6, 0),
+            0,
+        );
         let before_hash = glasnost_sim::save::state_hash(&w);
 
         // Prefix with a state mutation + PRNG draw + memory write + notice to verify atomic rollback!
@@ -1608,8 +1752,8 @@ fn adversarial_queries_budgets_handles_and_atomic_rollback() {
             },
         )
         .unwrap();
-        let sibling = Program::compile("game.notify('sibling-ok')", &["start"], None, false)
-            .unwrap();
+        let sibling =
+            Program::compile("game.notify('sibling-ok')", &["start"], None, false).unwrap();
 
         let mut scripts = Scripts::new(&[fault_prog, sibling]).unwrap();
         scripts.before_tick(&mut w, 193);
@@ -1626,9 +1770,16 @@ fn adversarial_queries_budgets_handles_and_atomic_rollback() {
             }
         }
         // Atomic rollback: world, memory, and PRNG of script 1 are untouched; sibling committed!
-        assert_eq!(glasnost_sim::save::state_hash(&w), before_hash, "case {label}");
+        assert_eq!(
+            glasnost_sim::save::state_hash(&w),
+            before_hash,
+            "case {label}"
+        );
         assert!(scripts.states[0].memory.is_empty(), "case {label}");
-        assert!(scripts.prng[0].is_none(), "case {label}: PRNG must roll back");
+        assert!(
+            scripts.prng[0].is_none(),
+            "case {label}: PRNG must roll back"
+        );
         assert_eq!(scripts.notices, ["sibling-ok"], "case {label}");
     }
 
@@ -1650,7 +1801,10 @@ fn adversarial_queries_budgets_handles_and_atomic_rollback() {
     }
     let extra_id = *created.last().unwrap();
     let tag_over = Program::compile(
-        &format!("local u = game.unit_by_id({}); unit.set_tag(u, 'b', 1)", extra_id.0),
+        &format!(
+            "local u = game.unit_by_id({}); unit.set_tag(u, 'b', 1)",
+            extra_id.0
+        ),
         &["start"],
         None,
         false,
@@ -1662,24 +1816,625 @@ fn adversarial_queries_budgets_handles_and_atomic_rollback() {
 }
 
 #[test]
-fn prelude_fuel_neutrality_preserves_full_user_fuel_budget() {
-    // A loop that executes just under 200_000 VM instructions must succeed even
-    // though PRELUDE + EXT_PRELUDE + LOG_PRELUDE ran before user code.
+fn prelude_fuel_neutrality_and_query_zero_fuel_boundary() {
+    // Verify PRELUDE + EXT_PRELUDE + LOG_PRELUDE do not steal a single instruction
+    // from the user's 200_000 fuel budget by binary-searching the exact max `while`
+    // iterations that fit in 200_000 fuel (and confirming that 1 extra query right at
+    // the boundary faults with `VmFault::Fuel` when remaining_fuel <= 500).
     let mut w = testkit::combat_game(193);
-    // Each `for i in range(...)` iteration costs ~3 VM instructions; 30_000 iterations
-    // is ~90_000 instructions, and we verify fuel_limit isn't prematurely hit by preludes,
-    // while an infinite loop still trips Fault::Vm(VmFault::Fuel).
-    // Verify PRELUDE + EXT_PRELUDE + LOG_PRELUDE do not steal user fuel:
-    // calibrate a `while` loop near the 200_000 fuel budget (~4 instructions per iteration).
-    let heavy = Program::compile(
-        "local i = 0; while i < 48000 do i = i + 1 end; memory.s = i",
+    let mid = testkit::cell(0, 0);
+    let runs_ok = |w: &mut World, src: &str| {
+        let p = Program::compile(src, &["start"], None, false).unwrap();
+        let mut sc = Scripts::new(&[p]).unwrap();
+        sc.before_tick(w, 193);
+        sc.faults().next()
+    };
+    // Calibrate: `while i < N do i = i + 1 end` uses 4 Moonseed instructions/iter.
+    // 49_990 iterations = ~199_960+ instructions (would fail if preludes stole even 50 fuel!).
+    assert_eq!(
+        runs_ok(
+            &mut w,
+            "local i = 0; while i < 49990 do i = i + 1 end; memory.s = i"
+        ),
+        None,
+        "preludes must not steal user fuel from the 200_000 budget"
+    );
+    // Just above 200_000 instructions hits VmFault::Fuel.
+    assert_eq!(
+        runs_ok(&mut w, "local i = 0; while i < 50050 do i = i + 1 end"),
+        Some((1, 0, Fault::Vm(VmFault::Fuel)))
+    );
+    // A query executed with <= 500 fuel remaining (including exact 0) faults with VmFault::Fuel.
+    assert_eq!(
+        runs_ok(
+            &mut w,
+            &format!(
+                "local i = 0; while i < 49900 do i = i + 1 end; game.cell({}, {})",
+                mid.x, mid.y
+            )
+        ),
+        Some((1, 0, Fault::Vm(VmFault::Fuel)))
+    );
+}
+
+#[test]
+fn world_object_cap_accounts_for_full_creation_sets_and_paradrop_payloads() {
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+
+    let rules = extended_rules();
+    let mid = fixture::at(0, 0);
+
+    // 1. Paradrop creates 1 PDPLANE + 2 WALKERs = 3 objects.
+    //    At MAX_WORLD_OBJECTS - 2 (4094), paradrop MUST refuse so world never exceeds 4096.
+    //    At MAX_WORLD_OBJECTS - 3 (4093), paradrop MUST succeed and hit exact 4096!
+    for (fill_to, expect_spawned) in [
+        (MAX_WORLD_OBJECTS - 1, false),
+        (MAX_WORLD_OBJECTS - 2, false),
+        (MAX_WORLD_OBJECTS - 3, true),
+    ] {
+        let mut w = glasnost_sim::load::new_game(
+            rules.clone(),
+            &fixture::map(),
+            fixture::catalogue(),
+            &fixture::setup(193),
+        )
+        .unwrap();
+        while w.objects.len() < fill_to {
+            glasnost_sim::objects::create(&mut w, Kind::Vehicle, 0, Some(HouseId(0)));
+        }
+        assert_eq!(w.objects.len(), fill_to);
+        let p = Program::compile(
+            &format!("game.trigger_paradrop(0, {}, {}, false)", mid.x, mid.y),
+            &["start"],
+            None,
+            false,
+        )
+        .unwrap();
+        let mut sc = Scripts::new(&[p]).unwrap();
+        sc.before_tick(&mut w, 193);
+        assert_eq!(sc.faults().next(), None);
+        assert!(
+            w.objects.len() <= MAX_WORLD_OBJECTS,
+            "world cap exceeded: {} > {}",
+            w.objects.len(),
+            MAX_WORLD_OBJECTS
+        );
+        assert_eq!(
+            w.objects.len() == fill_to + 3,
+            expect_spawned,
+            "fill_to={fill_to}"
+        );
+    }
+
+    // 2. Multi-object spawner (`LOBBER` spawns 1 `ROCKET` -> creation set size = 2):
+    //    spawn_unit at MAX_WORLD_OBJECTS - 1 refuses; transform from 1-object unit to
+    //    LOBBER at MAX_WORLD_OBJECTS refuses WITHOUT deleting the source unit!
+    let mut w = glasnost_sim::load::new_game(
+        rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(193),
+    )
+    .unwrap();
+    let src_u = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, fixture::at(2, 0), 0);
+    while w.objects.len() < MAX_WORLD_OBJECTS {
+        glasnost_sim::objects::create(&mut w, Kind::Vehicle, 0, Some(HouseId(0)));
+    }
+    let p = Program::compile(
+        &format!(
+            "game.spawn_unit('LOBBER', 0, {}, {}, 0)\nlocal u = game.unit_by_id({})\nunit.transform(u, 'LOBBER')",
+            mid.x, mid.y, src_u.0
+        ),
         &["start"],
         None,
         false,
     )
     .unwrap();
-    let mut scripts = Scripts::new(&[heavy]).unwrap();
-    scripts.before_tick(&mut w, 193);
-    assert_eq!(scripts.faults().next(), None);
-    assert_eq!(scripts.states[0].memory.0["s"], MemValue::Int(48_000));
+    let mut sc = Scripts::new(&[p]).unwrap();
+    sc.before_tick(&mut w, 193);
+    assert_eq!(sc.faults().next(), None);
+    assert_eq!(w.objects.len(), MAX_WORLD_OBJECTS);
+    assert!(
+        live_unit(&w, src_u).is_some(),
+        "source unit must survive cap-refused multi-object transform"
+    );
+}
+
+#[test]
+fn parasite_host_transform_refusal_and_teleport_vehicle_transform() {
+    let rules = extended_rules();
+    let mut w = glasnost_sim::load::new_game(
+        rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(193),
+    )
+    .unwrap();
+
+    // 1. Host vehicle carrying an attached parasite refuses transform without deletion.
+    let host_cell = fixture::at(0, 0);
+    let host = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, host_cell, 0);
+    let para = glasnost_sim::objects::create(&mut w, Kind::Vehicle, 0, Some(HouseId(1)));
+    w.obj_mut(host).unwrap().parasite = Some(glasnost_sim::parasite::ParasiteState {
+        attached: Some(para),
+        ..Default::default()
+    });
+    w.obj_mut(para).unwrap().parasite = Some(glasnost_sim::parasite::ParasiteState {
+        host: Some(host),
+        ..Default::default()
+    });
+    w.gameplay_ext_mut()
+        .tags
+        .entry(host)
+        .or_default()
+        .insert("keep".into(), TagValue::Bool(true));
+    let host_hp = w.obj(host).unwrap().health;
+
+    // 2. Locomotor::Teleport vehicle (`TELECART`) transforms cleanly into `WALKER`.
+    let tele_cell = fixture::at(4, 0);
+    let tele = testkit::spawn(&mut w, Kind::Vehicle, "TELECART", 0, tele_cell, 0);
+    w.gameplay_ext_mut()
+        .tags
+        .entry(tele)
+        .or_default()
+        .insert("tele".into(), TagValue::Int(7));
+
+    let p = Program::compile(
+        &format!(
+            "unit.transform(game.unit_by_id({}), 'WALKER')\nunit.transform(game.unit_by_id({}), 'WALKER')",
+            host.0, tele.0
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc = Scripts::new(&[p]).unwrap();
+    sc.before_tick(&mut w, 193);
+    assert_eq!(sc.faults().next(), None);
+
+    // Parasite host preserved: same ID, HP, tag, and parasite attachment intact!
+    assert_eq!(live_unit(&w, host).map(|o| o.health), Some(host_hp));
+    assert_eq!(
+        w.gameplay_ext
+            .as_ref()
+            .and_then(|g| g.tags.get(&host))
+            .and_then(|m| m.get("keep")),
+        Some(&TagValue::Bool(true))
+    );
+    assert_eq!(glasnost_sim::parasite::parasite_of(&w, host), Some(para));
+
+    // Teleport vehicle transformed cleanly into WALKER with migrated tag!
+    assert!(w.obj(tele).is_none());
+    let new_walker = w
+        .objects
+        .values()
+        .find(|o| o.on_map && o.kind == Kind::Infantry && o.pos.cell() == tele_cell)
+        .expect("teleport vehicle transformed into WALKER");
+    assert_eq!(
+        w.gameplay_ext
+            .as_ref()
+            .and_then(|g| g.tags.get(&new_walker.id))
+            .and_then(|m| m.get("tele")),
+        Some(&TagValue::Int(7))
+    );
+}
+
+#[test]
+fn delayed_kill_building_emits_building_destroyed_once_and_tag_capacity_is_atomic() {
+    let rules = extended_rules();
+    let mut w = glasnost_sim::load::new_game(
+        rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(193),
+    )
+    .unwrap();
+    let bldg = testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "POWERPLANT",
+        0,
+        fixture::at(0, 0),
+        0,
+    );
+    let demo_w = w.rules().combat.weapon_index["DEMOLITION"];
+    let demo_wh = w.rules().combat.weapon(demo_w).warhead.unwrap();
+
+    let p = Program::compile_with(
+        r#"
+        for _, e in ipairs(game.events) do
+            if e.kind == "building_destroyed" then
+                memory.b_destroyed = (memory.b_destroyed or 0) + 1
+            elseif e.kind == "building_damaged" then
+                memory.b_damaged = (memory.b_damaged or 0) + 1
+            end
+        end
+        "#,
+        &["building_damaged", "building_destroyed"],
+        None,
+        false,
+        ProgramOptions::default(),
+    )
+    .unwrap();
+    let mut sc = Scripts::new(&[p]).unwrap();
+    sc.before_tick(&mut w, 193);
+    // Initial delayed-kill demolition hit (returns PostMortem, sets combat.killed = true, HP = 1).
+    damage::apply(
+        &mut w,
+        bldg,
+        Hit {
+            amount: 5000,
+            warhead: Some(demo_wh),
+            distance: 0,
+            attacker: None,
+            house: Some(HouseId(1)),
+            ignore_defences: true,
+            no_escape: true,
+        },
+    );
+    assert!(w.obj(bldg).unwrap().combat.killed);
+    w.tick += 1;
+    sc.after_tick(&mut w, 193);
+    assert_eq!(sc.faults().next(), None);
+    assert_eq!(sc.states[0].memory.0["b_destroyed"], MemValue::Int(1));
+    assert!(!sc.states[0].memory.0.contains_key("b_damaged"));
+
+    // Run until delayed-kill countdown expires -> MUST NOT emit a second building_destroyed!
+    for _ in 0..10 {
+        sc.before_tick(&mut w, 193);
+        glasnost_sim::tick::step(&mut w);
+        sc.after_tick(&mut w, 193);
+    }
+    assert_eq!(sc.faults().next(), None);
+    assert_eq!(sc.states[0].memory.0["b_destroyed"], MemValue::Int(1));
+
+    // Tag capacity at 512 with delayed-kill weapon + clear_tags + set_tag MUST NOT lose tag write!
+    let mut w2 = glasnost_sim::load::new_game(
+        rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(193),
+    )
+    .unwrap();
+    let b2 = testkit::spawn(
+        &mut w2,
+        Kind::Building,
+        "POWERPLANT",
+        0,
+        fixture::at(0, 0),
+        0,
+    );
+    let u2 = testkit::spawn(&mut w2, Kind::Vehicle, "CART", 0, fixture::at(6, 0), 0);
+    w2.gameplay_ext_mut()
+        .tags
+        .entry(b2)
+        .or_default()
+        .insert("old".into(), TagValue::Int(1));
+    while w2.gameplay_ext.as_ref().unwrap().tags.len() < MAX_TAGGED_OBJECTS {
+        let dummy = glasnost_sim::objects::create(&mut w2, Kind::Vehicle, 0, Some(HouseId(0)));
+        w2.gameplay_ext_mut()
+            .tags
+            .entry(dummy)
+            .or_default()
+            .insert("x".into(), TagValue::Int(1));
+    }
+    // (a) Delayed-kill + clear_tags(b2) + set_tag(u2) commits cleanly AND writes u2's tag!
+    let p_ok = Program::compile(
+        &format!(
+            "local b = game.building_by_id({})\nlocal u = game.unit_by_id({})\ngame.trigger_weapon_on('DEMOLITION', b, 1)\nbuilding.clear_tags(b)\nunit.set_tag(u, 'king', true)",
+            b2.0, u2.0
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc2 = Scripts::new(&[p_ok]).unwrap();
+    sc2.before_tick(&mut w2, 193);
+    assert_eq!(sc2.faults().next(), None);
+    assert_eq!(
+        w2.gameplay_ext
+            .as_ref()
+            .and_then(|g| g.tags.get(&u2))
+            .and_then(|m| m.get("king")),
+        Some(&TagValue::Bool(true)),
+        "u2 tag must not be silently dropped at capacity"
+    );
+
+    // (b) At 512 tagged objects, despawn(b) does NOT free simulated capacity so
+    //     `trigger_weapon_on + despawn + set_tag` faults atomically with Fault::Budget!
+    let u3 = testkit::spawn(&mut w2, Kind::Vehicle, "CART", 0, fixture::at(8, 0), 0);
+    let b3 = testkit::spawn(
+        &mut w2,
+        Kind::Building,
+        "POWERPLANT",
+        0,
+        fixture::at(10, 0),
+        0,
+    );
+    // Replace one dummy's tag with b3 so total is exactly 512 including b3.
+    let first_dummy = *w2
+        .gameplay_ext
+        .as_ref()
+        .unwrap()
+        .tags
+        .keys()
+        .find(|&&k| k != u2)
+        .unwrap();
+    w2.gameplay_ext_mut().tags.remove(&first_dummy);
+    w2.gameplay_ext_mut()
+        .tags
+        .entry(b3)
+        .or_default()
+        .insert("old".into(), TagValue::Int(1));
+    assert_eq!(
+        w2.gameplay_ext.as_ref().unwrap().tags.len(),
+        MAX_TAGGED_OBJECTS
+    );
+    let p_despawn_cap = Program::compile(
+        &format!(
+            "local b = game.building_by_id({})\nlocal u = game.unit_by_id({})\ngame.trigger_weapon_on('DEMOLITION', b, 1)\nbuilding.despawn(b)\nunit.set_tag(u, 'king', true)",
+            b3.0, u3.0
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_dc = Scripts::new(&[p_despawn_cap]).unwrap();
+    let before_dc = glasnost_sim::save::state_hash(&w2);
+    sc_dc.before_tick(&mut w2, 193);
+    assert_eq!(sc_dc.faults().next(), Some((1, 0, Fault::Budget)));
+    assert_eq!(glasnost_sim::save::state_hash(&w2), before_dc);
+
+    // (c) At 511 tagged objects, transforming a tagged unit + tagging an unrelated unit
+    //     MUST succeed without double-counting mutually exclusive transform results!
+    w2.gameplay_ext_mut().tags.remove(&b3);
+    assert_eq!(
+        w2.gameplay_ext.as_ref().unwrap().tags.len(),
+        MAX_TAGGED_OBJECTS - 1
+    );
+    let p_xform_511 = Program::compile(
+        &format!(
+            "local u = game.unit_by_id({})\nlocal other = game.unit_by_id({})\nunit.transform(u, 'BUGGY')\nunit.set_tag(other, 'slot512', true)",
+            u2.0, u3.0
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_x = Scripts::new(&[p_xform_511]).unwrap();
+    sc_x.before_tick(&mut w2, 193);
+    assert_eq!(sc_x.faults().next(), None);
+    assert_eq!(
+        w2.gameplay_ext.as_ref().unwrap().tags.len(),
+        MAX_TAGGED_OBJECTS
+    );
+}
+
+#[test]
+fn house_classification_mind_control_transfer_out_of_order_winners_and_malformed_ext() {
+    use glasnost_sim::econ::setup::{Player, Settings, skirmish};
+    use glasnost_sim::gameplay::{GameplayExt, MAX_GAMEPLAY_EXT_SAVE_BYTES};
+    use glasnost_sim::world::{HouseRole, HouseSetup};
+
+    // 1. House summaries distinguish human, AI, observer, neutral, and special houses.
+    let rules = fixture::rules();
+    let mut setup = skirmish(
+        &rules,
+        &[
+            Player {
+                name: "Human".into(),
+                country: "Alphaland".into(),
+                start: Some(0),
+                ai: false,
+                values: Default::default(),
+            },
+            Player {
+                name: "Bot".into(),
+                country: "Betaland".into(),
+                start: Some(1),
+                ai: true,
+                values: Default::default(),
+            },
+            Player {
+                name: "Watcher".into(),
+                country: "Alphaland".into(),
+                start: None,
+                ai: false,
+                values: glasnost_sim::econ::setup::HouseValues {
+                    observer: true,
+                    ..Default::default()
+                },
+            },
+        ],
+        Settings::default(),
+        0,
+        193,
+    );
+    setup.houses.push(HouseSetup {
+        name: "Neutral".into(),
+        country: "Alphaland".into(),
+        human: false,
+        start: None,
+        role: HouseRole::Neutral,
+        ai: false,
+    });
+    setup.houses.push(HouseSetup {
+        name: "Special".into(),
+        country: "Betaland".into(),
+        human: false,
+        start: None,
+        role: HouseRole::Special,
+        ai: false,
+    });
+    let mut w =
+        glasnost_sim::load::new_game(rules, &fixture::map(), fixture::catalogue(), &setup).unwrap();
+    let p_houses = Program::compile_with(
+        r#"
+        local check = function(h, role, hum, ai, obs)
+            if h.role ~= role or h.human ~= hum or h.ai ~= ai or h.observer ~= obs then missing() end
+        end
+        check(game.houses[1], "player", true, false, false)
+        check(game.houses[2], "player", false, true, false)
+        check(game.houses[3], "player", false, false, true)
+        check(game.houses[4], "neutral", false, false, false)
+        check(game.houses[5], "special", false, false, false)
+        check(game.house(0), "player", true, false, false)
+        check(game.house(1), "player", false, true, false)
+        check(game.house(2), "player", false, false, true)
+        check(game.house(3), "neutral", false, false, false)
+        check(game.house(4), "special", false, false, false)
+        -- Also verify out-of-order 1-based Lua sequence accepted by declare_winner!
+        local win = {}
+        win[2] = 1
+        win[1] = 0
+        game.declare_winner(win)
+        "#,
+        &["start"],
+        None,
+        false,
+        ProgramOptions {
+            houses: true,
+            override_victory: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut sc_h = Scripts::new(&[p_houses]).unwrap();
+    sc_h.before_tick(&mut w, 193);
+    assert_eq!(sc_h.faults().next(), None);
+
+    // 2. Bounded GameplayExt deserialization rejects oversized counts, oversized strings,
+    //    duplicate keys, and oversized tails BEFORE allocation!
+    // (a) Oversized power_offsets count (257 entries).
+    let mut bad_po = Vec::new();
+    bad_po.push(0); // override_victory = false
+    bad_po.extend_from_slice(&[0x81, 0x02]); // map len 257 (varint)
+    for i in 0..257u16 {
+        bad_po.push((i & 0xFF) as u8); // HouseId
+        bad_po.push(2); // zigzag 1
+        bad_po.push(0); // zigzag 0
+    }
+    bad_po.push(0); // tags len 0
+    assert!(postcard::from_bytes::<GameplayExt>(&bad_po).is_err());
+
+    // (b) Duplicate power_offsets house key.
+    let mut dup_po = Vec::new();
+    dup_po.push(0); // override_victory
+    dup_po.push(2); // map len 2
+    for _ in 0..2 {
+        dup_po.push(0); // HouseId(0)
+        dup_po.push(2); // output 1
+        dup_po.push(0); // drain 0
+    }
+    dup_po.push(0); // tags len 0
+    assert!(postcard::from_bytes::<GameplayExt>(&dup_po).is_err());
+
+    // (c) Duplicate tag key on an object.
+    let mut dup_tag = vec![
+        0, // override_victory
+        0, // power_offsets len 0
+        1, // tags len 1
+        1, // ObjectId(1)
+        2, // inner tag map len 2
+    ];
+    for _ in 0..2 {
+        dup_tag.extend_from_slice(&[1, b'a', 0, 2]);
+    }
+    assert!(postcard::from_bytes::<GameplayExt>(&dup_tag).is_err());
+
+    // (d) Oversized TagValue::Text (> 64 bytes).
+    let mut big_val = vec![
+        0,    // override_victory
+        0,    // power_offsets len 0
+        1,    // tags len 1
+        1,    // ObjectId(1)
+        1,    // inner map len 1
+        1,    // key len 1
+        b'k', // key
+        2,    // TagValue::Text
+        65,   // len 65 > MAX_TAG_VALUE_BYTES (64)
+    ];
+    big_val.extend(std::iter::repeat_n(b'x', 65));
+    assert!(postcard::from_bytes::<GameplayExt>(&big_val).is_err());
+
+    // (e) Oversized extension tail rejected by `save::load`.
+    let mut w_ext = testkit::combat_game(193);
+    w_ext.gameplay_ext_mut().override_victory = true;
+    let mut oversized_save = glasnost_sim::save::save(&w_ext);
+    oversized_save.resize(oversized_save.len() + MAX_GAMEPLAY_EXT_SAVE_BYTES + 16, 0);
+    assert!(
+        glasnost_sim::save::load(
+            &oversized_save,
+            testkit::combat_rules(),
+            testkit::catalogue()
+        )
+        .is_err()
+    );
+
+    // 3. Mind-control detachment on `unit.set_owner` and `building.set_owner`.
+    let mut r_mc = fixture::ruleset();
+    r_mc.sim.warheads.insert(
+        "MC_WH".into(),
+        glasnost_rules::sim::WarheadType {
+            mind_control: Some(true),
+            verses: Some((0..11).map(|_| Decimal("1".into())).collect()),
+            ..Default::default()
+        },
+    );
+    r_mc.sim.weapons.insert(
+        "MC_BEAM".into(),
+        WeaponType {
+            damage: Some(2),
+            rof: Some(10),
+            range: Some(Decimal("6".into())),
+            speed: Some(100),
+            projectile: Some("Bullet".into()),
+            warhead: Some("MC_WH".into()),
+            ..Default::default()
+        },
+    );
+    r_mc.sim.vehicles.get_mut("CART").unwrap().primary = Some("MC_BEAM".into());
+    let mc_rules = Arc::new(SimRules::new(&r_mc, "synthetic-mc"));
+    let mut w_mc = glasnost_sim::load::new_game(
+        mc_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(193),
+    )
+    .unwrap();
+    let ctrl = testkit::spawn(&mut w_mc, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+    let vic_u = testkit::spawn(&mut w_mc, Kind::Vehicle, "BUGGY", 1, fixture::at(2, 0), 0);
+    let vic_b = testkit::spawn(
+        &mut w_mc,
+        Kind::Building,
+        "POWERPLANT",
+        1,
+        fixture::at(4, 0),
+        0,
+    );
+    assert!(glasnost_sim::mind::take(&mut w_mc, ctrl, vic_u));
+    assert!(glasnost_sim::mind::take(&mut w_mc, ctrl, vic_b));
+    assert!(glasnost_sim::mind::mind_controlled(&w_mc, vic_u));
+    assert!(glasnost_sim::mind::mind_controlled(&w_mc, vic_b));
+    let p_mc = Program::compile(
+        &format!(
+            "unit.set_owner(game.unit_by_id({}), 1)\nbuilding.set_owner(game.building_by_id({}), 1)",
+            vic_u.0, vic_b.0
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_mc = Scripts::new(&[p_mc]).unwrap();
+    sc_mc.before_tick(&mut w_mc, 193);
+    assert_eq!(sc_mc.faults().next(), None);
+    assert!(!glasnost_sim::mind::mind_controlled(&w_mc, vic_u));
+    assert!(!glasnost_sim::mind::mind_controlled(&w_mc, vic_b));
+    assert_eq!(w_mc.obj(vic_u).unwrap().owner, Some(HouseId(1)));
+    assert_eq!(w_mc.obj(vic_b).unwrap().owner, Some(HouseId(1)));
 }

@@ -96,9 +96,9 @@ impl From<moonseed::Error> for Fault {
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Vm(VmFault::State) => f.write_str(
-                "invalid memory (use bounded tables: depth <= 4, <= 256 keys, <= 18 KiB, no cycles or handles)",
-            ),
+            Self::Vm(VmFault::State) => {
+                f.write_str("invalid memory (depth <= 4, <= 256 keys, <= 18 KiB)")
+            }
             Self::Vm(e) => e.fmt(f),
             Self::Target => f.write_str("expected a current live unit or building handle"),
             Self::Value => f.write_str(
@@ -109,12 +109,12 @@ impl fmt::Display for Fault {
                 f,
                 "use one notice of 1-{MESSAGE_BYTES} printable ASCII characters"
             ),
-            Self::Budget => f.write_str(
-                "gameplay per-batch or world budget exceeded (spawns, transforms, weapons, queries or tags)",
-            ),
-            Self::Query => f.write_str(
-                "invalid gameplay query arguments (check coordinates, radius <= 25, rect <= 2048 cells and filter)",
-            ),
+            Self::Budget => {
+                f.write_str("gameplay budget exceeded (spawns, transforms, weapons, queries or tags)")
+            }
+            Self::Query => {
+                f.write_str("invalid gameplay query (check coords, radius <= 25, rect <= 2048, filter)")
+            }
         }
     }
 }
@@ -171,7 +171,13 @@ impl Handles {
         t.raw_set(rt, &*key, value)
     }
 
-    fn set_tags(&mut self, rt: &mut Runtime, w: &World, t: &Table, id: ObjectId) -> moonseed::Result<()> {
+    fn set_tags(
+        &mut self,
+        rt: &mut Runtime,
+        w: &World,
+        t: &Table,
+        id: ObjectId,
+    ) -> moonseed::Result<()> {
         let Some(tags) = w.gameplay_ext.as_ref().and_then(|g| g.tags.get(&id)) else {
             return Ok(());
         };
@@ -301,7 +307,12 @@ impl Handles {
         Ok(Some(t))
     }
 
-    fn house_table(&mut self, rt: &mut Runtime, w: &World, h: HouseId) -> moonseed::Result<Option<Table>> {
+    fn house_table(
+        &mut self,
+        rt: &mut Runtime,
+        w: &World,
+        h: HouseId,
+    ) -> moonseed::Result<Option<Table>> {
         let Some(house) = w.houses.get(usize::from(h.0)) else {
             return Ok(None);
         };
@@ -333,8 +344,8 @@ impl Handles {
         self.set(rt, &t, "low_power", power::low_power(w, h))?;
         self.set(rt, &t, "defeated", victory::defeated(w, h))?;
         self.set(rt, &t, "removed", house.removed)?;
-        self.set(rt, &t, "human", house.human)?;
-        self.set(rt, &t, "ai", !house.human && house.role == HouseRole::Player)?;
+        self.set(rt, &t, "human", house.econ.setup.person_played)?;
+        self.set(rt, &t, "ai", house.econ.setup.ai)?;
         self.set(rt, &t, "observer", house.econ.setup.observer)?;
         let allies = rt.create_table()?;
         for (idx, &ally) in house.allies.iter().enumerate() {
@@ -350,7 +361,10 @@ impl Handles {
 
     fn event(&mut self, rt: &mut Runtime, w: &World, event: &Event) -> moonseed::Result<Table> {
         match event.kind {
-            EventKind::Entered | EventKind::Captured | EventKind::Damaged | EventKind::Destroyed => {
+            EventKind::Entered
+            | EventKind::Captured
+            | EventKind::Damaged
+            | EventKind::Destroyed => {
                 let (t, kind) = self.describe(rt, w, event.id, event.of, event.owner, event.pos)?;
                 self.set(rt, &t, "kind", event.kind.name())?;
                 self.set(rt, &t, "unit_kind", kind)?;
@@ -498,12 +512,7 @@ impl Handles {
                         "superweapon",
                         &ty.name[..ty.name.floor_char_boundary(NAME_BYTES)],
                     )?;
-                    self.set(
-                        rt,
-                        &t,
-                        "superweapon_kind",
-                        superweapon_kind_name(ty.kind),
-                    )?;
+                    self.set(rt, &t, "superweapon_kind", superweapon_kind_name(ty.kind))?;
                 }
                 Ok(t)
             }
@@ -525,9 +534,9 @@ impl Handles {
                 } = event.extra
                 {
                     let wt = rt.create_table()?;
-                    let mut wi = 0usize;
+                    let mut wi: usize = 0;
                     let lt = rt.create_table()?;
-                    let mut li = 0usize;
+                    let mut li: usize = 0;
                     for i in 0..w.houses.len() {
                         // nocite: design: bit index within 64-bit word
                         let word = i / 64;
@@ -587,7 +596,9 @@ impl Handles {
         if let Some(&id) = self.building_ids.get(&oid) {
             return Some(TargetRef::Live(id));
         }
-        self.pending.get(&oid).map(|tok| TargetRef::Pending(tok.seq))
+        self.pending
+            .get(&oid)
+            .map(|tok| TargetRef::Pending(tok.seq))
     }
 
     fn register_pending(
@@ -839,7 +850,12 @@ pub(super) fn run(
                 | StepOutcome::Terminated(TerminationReason::FuelLimitExceeded),
             ) => return Err(Fault::Vm(VmFault::Fuel)),
             Ok(StepOutcome::Terminated(_)) => return Err(Fault::Vm(VmFault::Memory)),
-            _ => return Err(Fault::Vm(VmFault::Runtime(traceback_line(&rt, "gameplay:")))),
+            _ => {
+                return Err(Fault::Vm(VmFault::Runtime(traceback_line(
+                    &rt,
+                    "gameplay:",
+                ))));
+            }
         }
     }
 
@@ -1047,7 +1063,7 @@ fn parse_filter(rt: &mut Runtime, w: &World, v: Option<&Value>) -> Result<QueryF
     let Value::Table(tbl) = v else {
         return Err(Fault::Query);
     };
-    let mut count = 0usize;
+    let mut count: usize = 0;
     let mut prev = None;
     while let Some((k, val)) = tbl.next(rt, prev.as_ref())? {
         count += 1;
@@ -1152,10 +1168,13 @@ fn collect_in_box<F: Fn(CellXY) -> bool>(
         }
     }
     if !buildings {
+        // Expand by 1 sector in each direction because `air` updates flying
+        // sector membership before movement, so a moving aircraft can briefly
+        // straddle an adjacent sector boundary.
         let s_min = glasnost_sim::combat::flying::sector(w, CellXY::new(x1, y1));
         let s_max = glasnost_sim::combat::flying::sector(w, CellXY::new(x2, y2));
-        for sy in s_min.1..=s_max.1 {
-            for sx in s_min.0..=s_max.0 {
+        for sy in s_min.1.saturating_sub(1)..=s_max.1.saturating_add(1) {
+            for sx in s_min.0.saturating_sub(1)..=s_max.0.saturating_add(1) {
                 let Some(ids) = w.flying.sectors.get(&(sx, sy)) else {
                     continue;
                 };
@@ -1167,7 +1186,12 @@ fn collect_in_box<F: Fn(CellXY) -> bool>(
                         continue;
                     };
                     let c = o.pos.cell();
-                    if c.x >= x1 && c.x <= x2 && c.y >= y1 && c.y <= y2 && in_shape(c) && filter.matches(w, id, o)
+                    if c.x >= x1
+                        && c.x <= x2
+                        && c.y >= y1
+                        && c.y <= y2
+                        && in_shape(c)
+                        && filter.matches(w, id, o)
                     {
                         found.insert(id);
                     }
@@ -1186,7 +1210,7 @@ fn materialize_handles(
     buildings: bool,
 ) -> Result<Value, Fault> {
     let tbl = rt.create_table()?;
-    let mut len = 0usize;
+    let mut len: usize = 0;
     for &id in ids {
         let h = if buildings {
             handles.building(rt, w, id)?
@@ -1255,7 +1279,10 @@ fn handle_query(
             }
             let w_span = i64::from(x2) - i64::from(x1) + 1;
             let h_span = i64::from(y2) - i64::from(y1) + 1;
-            if w_span.checked_mul(h_span).is_none_or(|a| a > MAX_RECT_CELLS) {
+            if w_span
+                .checked_mul(h_span)
+                .is_none_or(|a| a > MAX_RECT_CELLS)
+            {
                 return Err(Fault::Query);
             }
             // nocite: design: positional argument index 5 (optional filter)
@@ -1409,11 +1436,17 @@ impl From<TargetRef> for SimEntity {
 }
 
 /// Decode-time tag-count simulator that guarantees valid batches never overflow
-/// `MAX_TAGGED_OBJECTS` or `MAX_TAGS_PER_OBJECT` (even on transforms).
+/// `MAX_TAGGED_OBJECTS` or `MAX_TAGS_PER_OBJECT` (conservatively across fallible
+/// transforms and despawns, without double-counting mutually exclusive transform
+/// source/replacement pairs).
 struct TagSim {
     initialized: bool,
     tags: BTreeMap<SimEntity, BTreeSet<String>>,
-    despawned: BTreeSet<SimEntity>,
+    /// Maps every entity to its mutually-exclusive global slot root.
+    slot_of: BTreeMap<SimEntity, SimEntity>,
+    /// Slot roots pinned for the rest of the batch (e.g., despawned or transformed
+    /// tagged entities whose live source may survive if an action skips or fails).
+    pinned_slots: BTreeSet<SimEntity>,
 }
 
 impl TagSim {
@@ -1421,7 +1454,8 @@ impl TagSim {
         Self {
             initialized: false,
             tags: BTreeMap::new(),
-            despawned: BTreeSet::new(),
+            slot_of: BTreeMap::new(),
+            pinned_slots: BTreeSet::new(),
         }
     }
 
@@ -1433,19 +1467,41 @@ impl TagSim {
         if let Some(ext) = w.gameplay_ext.as_ref() {
             for (&id, map) in &ext.tags {
                 if !map.is_empty() {
-                    self.tags
-                        .insert(SimEntity::Live(id), map.keys().cloned().collect());
+                    let e = SimEntity::Live(id);
+                    self.tags.insert(e, map.keys().cloned().collect());
+                    self.slot_of.insert(e, e);
                 }
             }
         }
     }
 
-    fn set_tag(&mut self, w: &World, target: TargetRef, key: &str, adding: bool) -> Result<(), Fault> {
+    fn slot_root(&self, e: SimEntity) -> SimEntity {
+        self.slot_of.get(&e).copied().unwrap_or(e)
+    }
+
+    fn active_slots(&self) -> BTreeSet<SimEntity> {
+        let mut active = self.pinned_slots.clone();
+        for (e, keys) in &self.tags {
+            if !keys.is_empty() {
+                active.insert(self.slot_root(*e));
+            }
+        }
+        active
+    }
+
+    fn set_tag(
+        &mut self,
+        w: &World,
+        target: TargetRef,
+        key: &str,
+        adding: bool,
+    ) -> Result<(), Fault> {
         self.ensure(w);
         let e = SimEntity::from(target);
+        let root = self.slot_root(e);
         if adding {
-            let already = self.tags.contains_key(&e);
-            if !already && self.tags.len() >= MAX_TAGGED_OBJECTS {
+            let active = self.active_slots();
+            if !active.contains(&root) && active.len() >= MAX_TAGGED_OBJECTS {
                 return Err(Fault::Budget);
             }
             let set = self.tags.entry(e).or_default();
@@ -1455,6 +1511,7 @@ impl TagSim {
                 }
                 return Err(Fault::Budget);
             }
+            self.slot_of.entry(e).or_insert(root);
             set.insert(key.to_owned());
         } else if let Some(set) = self.tags.get_mut(&e) {
             set.remove(key);
@@ -1472,21 +1529,31 @@ impl TagSim {
 
     fn on_despawn(&mut self, w: &World, target: TargetRef) {
         self.ensure(w);
+        // Conservative: do not credit freed capacity on despawn in case an earlier
+        // action in the same batch left the target non-live (sinking/crashing/delayed-kill)
+        // so `Action::Despawn` skips it while its tags remain on the object.
         let e = SimEntity::from(target);
-        if self.despawned.insert(e) {
-            self.tags.remove(&e);
+        let root = self.slot_root(e);
+        if self.tags.get(&e).is_some_and(|s| !s.is_empty()) {
+            self.pinned_slots.insert(root);
         }
     }
 
     fn on_transform(&mut self, w: &World, src: TargetRef, dst_seq: u16) {
         self.ensure(w);
-        // Copy source's tag keys onto the pending replacement token, and do NOT
-        // decrement `src`'s entry because a fallible transform may no-op at apply
-        // time, leaving `src`'s tags intact.
-        if let Some(keys) = self.tags.get(&SimEntity::from(src)).cloned()
+        let src_e = SimEntity::from(src);
+        let dst_e = SimEntity::Pending(dst_seq);
+        let root = self.slot_root(src_e);
+        // `dst_e` and `src_e` are mutually exclusive in `w.gameplay_ext.tags` at apply
+        // time, so they share one global slot root (`root`) instead of double-counting.
+        self.slot_of.insert(dst_e, root);
+        if let Some(keys) = self.tags.get(&src_e).cloned()
             && !keys.is_empty()
         {
-            self.tags.insert(SimEntity::Pending(dst_seq), keys);
+            self.tags.insert(dst_e, keys);
+            // Pin `root` because a failed transform leaves `src_e`'s tags intact even
+            // if the script subsequently calls `clear_tags(dst_e)`.
+            self.pinned_slots.insert(root);
         }
     }
 }
@@ -1722,7 +1789,11 @@ fn decode(
                     u8::try_from(f).map_err(|_| Fault::Value)?
                 }
             };
-            let max_hp = w.rules().unit(kind, type_index).map_or(1, |u| u.strength).max(1);
+            let max_hp = w
+                .rules()
+                .unit(kind, type_index)
+                .map_or(1, |u| u.strength)
+                .max(1);
             let spd = type_speed_supported(w, kind, type_index);
             let seq = handles.register_pending(&tok, false, max_hp, spd)?;
             budgets.spawns += 1;
@@ -1967,8 +2038,11 @@ fn decode(
                 _ => Some(req_house(w, &a5)?),
             };
             budgets.weapons += 1;
-            out.actions
-                .push(Action::TriggerWeaponCell { weapon, cell, owner });
+            out.actions.push(Action::TriggerWeaponCell {
+                weapon,
+                cell,
+                owner,
+            });
         }
         "trigger_weapon_on" => {
             if budgets.weapons >= MAX_WEAPONS_PER_BATCH {
@@ -2090,7 +2164,7 @@ fn decode(
                 }
             } else {
                 let t = match a5 {
-                    Value::Nil => 0usize,
+                    Value::Nil => 0,
                     _ => usize::try_from(req_i32(&a5)?).map_err(|_| Fault::Value)?,
                 };
                 if t >= w.rules().econ.resource.tiberiums.len() {
@@ -2119,12 +2193,9 @@ fn decode(
             }
             let cell = req_usable_cell(w, &a2, &a3)?;
             let tname = req_str(rt, &a4, NAME_BYTES)?;
-            let type_index = glasnost_sim::objects::type_index(
-                w.rules(),
-                Kind::Terrain,
-                tname.as_bytes(),
-            )
-            .ok_or(Fault::Value)?;
+            let type_index =
+                glasnost_sim::objects::type_index(w.rules(), Kind::Terrain, tname.as_bytes())
+                    .ok_or(Fault::Value)?;
             budgets.terrain_ops += 1;
             out.actions.push(Action::SetTerrain { cell, type_index });
         }
@@ -2151,24 +2222,36 @@ fn decode(
                     winners.push(req_player_house(w, &a2)?);
                 }
                 Value::Table(tbl) => {
-                    let mut count = 0usize;
+                    let mut slots: [Option<HouseId>; MAX_WINNER_LIST] = [None; MAX_WINNER_LIST];
+                    let mut count: usize = 0;
                     let mut prev = None;
                     while let Some((k, v)) = tbl.next(rt, prev.as_ref())? {
                         count += 1;
                         if count > MAX_WINNER_LIST {
                             return Err(Fault::Value);
                         }
-                        if !matches!(k, Value::Integer(n) if n == count as i64) {
+                        let Value::Integer(n) = k else {
+                            return Err(Fault::Value);
+                        };
+                        let Ok(pos) = usize::try_from(n) else {
+                            return Err(Fault::Value);
+                        };
+                        if !(1..=MAX_WINNER_LIST).contains(&pos) || slots[pos - 1].is_some() {
                             return Err(Fault::Value);
                         }
-                        let h = req_player_house(w, &v)?;
+                        slots[pos - 1] = Some(req_player_house(w, &v)?);
+                        prev = Some(k);
+                    }
+                    if count == 0 {
+                        return Err(Fault::Value);
+                    }
+                    for slot in &slots[..count] {
+                        let Some(h) = *slot else {
+                            return Err(Fault::Value);
+                        };
                         if !winners.contains(&h) {
                             winners.push(h);
                         }
-                        prev = Some(k);
-                    }
-                    if winners.is_empty() {
-                        return Err(Fault::Value);
                     }
                 }
                 _ => return Err(Fault::Value),

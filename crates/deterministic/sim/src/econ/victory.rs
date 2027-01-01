@@ -943,11 +943,7 @@ pub fn set_ally_scripted(w: &mut World, a: HouseId, b: HouseId, allied: bool, mu
     {
         return;
     }
-    let pairs: &[(HouseId, HouseId)] = if mutual {
-        &[(a, b), (b, a)]
-    } else {
-        &[(a, b)]
-    };
+    let pairs: &[(HouseId, HouseId)] = if mutual { &[(a, b), (b, a)] } else { &[(a, b)] };
     let mut changed = false;
     for &(from, to) in pairs {
         if allied {

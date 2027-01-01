@@ -398,7 +398,9 @@ pub fn read_memory(
             return Err(VmFault::State);
         };
         let kstr = ks.to_str(rt).map_err(|_| VmFault::State)?.to_owned();
-        budget.add_entry_key_str(&kstr).map_err(|_| VmFault::State)?;
+        budget
+            .add_entry_key_str(&kstr)
+            .map_err(|_| VmFault::State)?;
         let mv = read_value(rt, &value, 0, &mut budget, &mut visited, forbidden)?;
         map.insert(kstr, mv);
         prev = Some(key);
