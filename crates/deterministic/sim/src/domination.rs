@@ -227,6 +227,15 @@ pub struct DominationWorld {
     pub anims: BTreeMap<ObjectId, DomAnim>,
     /// Blast rings present (S-0203 row 15).
     pub rings: Vec<BlastRing>,
+    /// Animations temporarily removed during playback still count toward the shared cap.
+    #[serde(skip)]
+    in_turn: usize,
+}
+
+impl DominationWorld {
+    pub(crate) fn live_count(&self) -> usize {
+        self.anims.len().saturating_add(self.in_turn)
+    }
 }
 
 /// What happened to a domination (presentation and counting).
@@ -338,10 +347,19 @@ fn anim_index(w: &World, name: &str) -> Option<u32> {
 /// Starts a domination animation of type `anim` at `pos` in the update
 /// order (S-0109 claims 1, 5 and 29).
 fn start_anim(w: &mut World, anim: u32, pos: Pos) -> Option<ObjectId> {
+    // At capacity, use the same timing fallback as an early removal for
+    // either phase (S-0612 claim 6). No creation draws or ID on refusal.
+    if w.object_cap_active() && crate::anims::live_cap_reached(w) {
+        return None;
+    }
     let rules = w.rules_arc();
     let a = rules.animations.get(anim as usize)?;
     // spec: S-0109 claim 29 and S-0202 claim 10 (the creation and start-event draws at the creation)
     let drawn = crate::load::anim_created(w, &a.name, Some((pos.x, pos.y, pos.z)), true);
+    // A start event may itself consume the last slot.
+    if w.object_cap_active() && crate::anims::live_cap_reached(w) {
+        return None;
+    }
     let play = crate::mutation::playback(w, a);
     let id = w.try_new_id()?;
     let aq = AnimQuirks::from(&w.rules().quirks);
@@ -379,6 +397,7 @@ pub fn anim_turn(w: &mut World, id: ObjectId) {
     let Some(mut a) = w.domination.anims.remove(&id) else {
         return;
     };
+    w.domination.in_turn += 1;
     let aq = AnimQuirks::from(&w.rules().quirks);
     let t = w.tick;
     let mut env = crate::mutation::SimEnv {
@@ -388,6 +407,7 @@ pub fn anim_turn(w: &mut World, id: ObjectId) {
     };
     let playing = a.player.update(t, &mut env, &aq);
     a.anim = env.anim;
+    w.domination.in_turn -= 1;
     if playing {
         w.domination.anims.insert(id, a);
         return;
@@ -447,14 +467,20 @@ pub fn update(w: &mut World) {
         }
         Phase::Swept { near } => {
             let enter_final = match stage_of(w, d.sweep) {
-                // spec: S-0612 F2 (the final phase starts at the first update after t₁ at which k₂ ≥ N₂ − 1)
-                Some((k, n)) if near => k >= n - FINAL,
                 Some((k, n)) => {
-                    // spec: S-0612 F2 (t₁: the first update after the sweep at which k₂ ≥ N₂ − 10)
-                    if k >= n - NEAR_END {
+                    // spec: S-0612 F2 (first reach N₂ − 10, then N₂ − 1 on a later update)
+                    let offset = if near { FINAL } else { NEAR_END };
+                    let reached = if w.object_cap_active() {
+                        // A scripted launch can name a sprite with any signed frame count.
+                        i64::from(k) >= i64::from(n) - i64::from(offset)
+                    } else {
+                        // spec: S-0205 claim 1 (legacy signed subtraction wraps)
+                        k >= n.wrapping_sub(offset)
+                    };
+                    if reached && !near {
                         d.phase = Phase::Swept { near: true };
                     }
-                    false
+                    near && reached
                 }
                 // spec: S-0612 claim 6 (the sweep animation removed before F2's final threshold: the final phase starts at the next domination update; a departure)
                 None => true,

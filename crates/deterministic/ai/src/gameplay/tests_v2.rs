@@ -11284,3 +11284,213 @@ fn r24_scripted_carrier_aircraft_removal_regenerates_and_relaunches_after_load()
         assert_eq!(save::state_hash(&w), save::state_hash(&restored));
     }
 }
+
+#[cfg(test)]
+fn r25_dominator_world(sweep_frames: i32, ordinary: usize) -> World {
+    use glasnost_rules::sim::AnimationType;
+    use glasnost_sim::anims;
+
+    // spec: S-0612 claims 1, 4–8, S-0104 claim 4. With a frozen ambient
+    // the final phase restores the original target and ends on the next tick.
+    let mut r = testkit::ruleset();
+    r.registries
+        .insert("superweapons".into(), vec!["PSI".into()]);
+    r.sim.superweapons.insert(
+        "PSI".into(),
+        SuperweaponType {
+            kind: Some("PsychicDominator".into()),
+            action: Some("PsychicDominator".into()),
+            ..Default::default()
+        },
+    );
+    r.sim.general.ambient_change_rate = Some(Decimal("0".into()));
+    let sw = &mut r.sim.general.superweapons;
+    sw.dominator_first_anim = Some("LEAD".into());
+    sw.dominator_second_anim = Some("SWEEP".into());
+    sw.dominator_fire_at_percentage = Some(0);
+    // spec: S-0109 claims 2, 13–14, S-0202 claim 15. Both domination
+    // animations stay at stage zero but draw a scorch-or-crater choice at creation.
+    for (name, frames) in [("STILL", 1), ("LEAD", 1), ("SWEEP", sweep_frames)] {
+        r.registries
+            .entry("animations".into())
+            .or_default()
+            .push(name.into());
+        r.sim.animations.insert(
+            name.into(),
+            AnimationType {
+                frame_count: Some(frames),
+                rate: Some(0),
+                middle_frame: Some(0),
+                scorch: Some(name != "STILL"),
+                crater: Some(name != "STILL"),
+                ..Default::default()
+            },
+        );
+    }
+    let mut w = testkit::game_with(&r, 20, 425);
+    for _ in 0..ordinary {
+        assert!(
+            anims::spawn(&mut w, "STILL", None, anims::Spawn::default())
+                .id
+                .is_some()
+        );
+    }
+    w
+}
+
+#[cfg(test)]
+fn r25_dominator_program() -> Program {
+    let c = testkit::mid(20, 0, 0);
+    compile_v2(
+        &format!(
+            "game.trigger_superweapon('psychic_dominator', 0, {}, {})",
+            c.x, c.y
+        ),
+        &["start"],
+        Some(6),
+        false,
+    )
+    .unwrap()
+}
+
+#[test]
+fn r25_dominator_sweep_thresholds_widen_only_in_scripted_matches() {
+    use glasnost_sim::{
+        domination::{self, Phase},
+        tick,
+    };
+
+    // spec: S-0612 claims 4–5 and F2, S-0205 claim 1.
+    for capped in [false, true] {
+        let mut w = r25_dominator_world(i32::MIN, 0);
+        if capped {
+            let mut scripts = Scripts::new(&[r25_dominator_program()]).unwrap();
+            scripts.before_tick(&mut w, 425);
+            assert_eq!(scripts.faults().next(), None);
+        } else {
+            domination::launch(&mut w, HouseId(0), 0, testkit::mid(20, 0, 0));
+        }
+        assert_eq!(w.object_cap_active(), capped);
+        let phase = |w: &World| w.domination.current.as_ref().unwrap().phase;
+        tick::step(&mut w);
+        assert_eq!(phase(&w), Phase::LeadIn { first: true });
+        tick::step(&mut w);
+        assert_eq!(phase(&w), Phase::Swept { near: false });
+        assert!(w.domination.current.as_ref().unwrap().sweep.is_some());
+        tick::step(&mut w);
+        assert_eq!(phase(&w), Phase::Swept { near: capped });
+        if !capped {
+            // The wrapped near threshold is unreachable. Exercise the legacy
+            // final comparison independently from a synthetic near-end state.
+            w.domination.current.as_mut().unwrap().phase = Phase::Swept { near: true };
+        }
+        tick::step(&mut w);
+        assert_eq!(
+            phase(&w),
+            if capped {
+                Phase::Final
+            } else {
+                Phase::Swept { near: true }
+            }
+        );
+        tick::step(&mut w);
+        assert_eq!(domination::in_force(&w), !capped);
+    }
+}
+
+#[test]
+fn r25_dominator_timer_shares_animation_slots_across_save_load() {
+    use glasnost_sim::{anims, domination, save, tick};
+
+    // spec: S-0612 claims 3–8, S-0109 claims 2 and 29, S-0202 claim 15,
+    // S-0203 claim 3. The second launch has room only for its lead-in.
+    let programs = [r25_dominator_program()];
+    let mut scripts = Scripts::new(&programs).unwrap();
+    let mut w = r25_dominator_world(1, 4_093);
+    let initial_order = w.update.order.len();
+    let step = |w: &mut World, scripts: &mut Scripts| {
+        scripts.before_tick(w, 425);
+        tick::step(w);
+        scripts.after_tick(w, 425);
+        assert_eq!(scripts.faults().next(), None);
+    };
+    let before = w.rng.taken();
+    step(&mut w, &mut scripts);
+    let lead = w.rng.taken();
+    assert!(lead > before);
+    step(&mut w, &mut scripts);
+    assert!(w.rng.taken() > lead);
+    for _ in 2..6 {
+        step(&mut w, &mut scripts);
+    }
+    assert_eq!(scripts.activations(), &[2]);
+    assert_eq!(w.domination.anims.len(), 3);
+    assert!(w.domination.current.as_ref().unwrap().lead.is_some());
+    let mut restored = save::load(&save::save(&w), w.rules_arc(), testkit::catalogue()).unwrap();
+    let mut resumed = Scripts::restore(
+        &programs,
+        &scripts.encode(Vec::new()),
+        w.tick,
+        scripts.has_ext_state(),
+    )
+    .unwrap();
+    assert_eq!(save::state_hash(&w), save::state_hash(&restored));
+    for (world, timer) in [(&mut w, &mut scripts), (&mut restored, &mut resumed)] {
+        assert!(world.object_cap_active());
+        let prior = timer.activations()[0];
+        let full = (world.next_id, world.rng.taken());
+        assert!(
+            anims::spawn(world, "STILL", None, anims::Spawn::default())
+                .id
+                .is_none()
+        );
+        // The second sweep and both animations of the third launch are
+        // refused. The sweep itself still runs and both dominations end.
+        for t in 7..=16 {
+            step(world, timer);
+            assert_eq!((world.next_id, world.rng.taken()), full);
+            assert_eq!(
+                world.anims.anims.len() + world.domination.anims.len(),
+                4_096
+            );
+            assert_eq!(world.update.order.len(), initial_order + 3);
+            match t {
+                8 | 14 => assert!(world.domination.current.as_ref().unwrap().sweep.is_none()),
+                10 | 16 => assert!(!domination::in_force(world)),
+                12 => assert!(world.domination.current.as_ref().unwrap().lead.is_none()),
+                _ => {}
+            }
+        }
+        assert_eq!(world.domination.rings.len(), 3);
+        // Free one ordinary slot. The next launch can use it exactly once,
+        // even as the timer keeps firing past the first rings' lifetimes.
+        let still = *world.anims.anims.keys().next().unwrap();
+        anims::remove(world, still);
+        for _ in 17..=18 {
+            step(world, timer);
+        }
+        assert!(world.domination.current.as_ref().unwrap().lead.is_some());
+        assert_eq!(world.domination.anims.len(), 4);
+        let refilled = (world.next_id, world.rng.taken());
+        assert_ne!(refilled, full);
+        for _ in 19..=100 {
+            step(world, timer);
+            assert_eq!((world.next_id, world.rng.taken()), refilled);
+            assert_eq!(world.update.order.len(), initial_order + 3);
+        }
+        assert_eq!(timer.activations(), &[prior + 15]);
+        assert_eq!(world.domination.anims.len(), 4);
+        // spec: S-0612 claim 8 (rings expire after 80 updates)
+        assert!(world.domination.rings.len() <= 14);
+    }
+    assert_eq!(save::state_hash(&w), save::state_hash(&restored));
+
+    // Legacy launches still admit both animations above the scripted limit.
+    let mut legacy = r25_dominator_world(1, 4_096);
+    let before = legacy.rng.taken();
+    domination::launch(&mut legacy, HouseId(0), 0, testkit::mid(20, 0, 0));
+    tick::step(&mut legacy);
+    tick::step(&mut legacy);
+    assert_eq!(legacy.domination.anims.len(), 2);
+    assert!(legacy.rng.taken() > before);
+}
