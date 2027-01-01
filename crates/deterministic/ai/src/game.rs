@@ -1175,6 +1175,7 @@ impl Game {
                         !g.power_offsets.is_empty()
                             || !g.tags.is_empty()
                             || !g.scripted_free_units.is_empty()
+                            || !g.defeated_locked.is_empty()
                     })
                 {
                     return Err(SaveError::Format(

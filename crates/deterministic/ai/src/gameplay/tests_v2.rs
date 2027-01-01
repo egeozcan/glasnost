@@ -3323,6 +3323,19 @@ fn deploy_oom_flight_altitude_trigger_cap_v2_digest_and_published_wave_survival(
 -- Replace "MTNK" with any valid mobile unit ID from your active ruleset.
 if game.tick == 0 then
     memory.wave = 0
+    local mid = game.map.coordinate_side // 2
+    if game.cell(mid, mid).usable then
+        memory.spawn = { x = mid, y = mid }
+    else
+        local h1 = game.house(1)
+        if h1 and h1.start_x and game.cell(h1.start_x, h1.start_y).usable then
+            memory.spawn = { x = h1.start_x, y = h1.start_y }
+        else
+            game.notify("No usable wave spawn cell on this map")
+            game.declare_draw()
+            return
+        end
+    end
     return
 end
 local h0_alive = false
@@ -3352,9 +3365,11 @@ if memory.wave >= 5 then
     end
     return
 end
-local mid = game.map.coordinate_side // 2
-local sx = mid + game.rand_int(-2, 2)
-local sy = mid + game.rand_int(-2, 2)
+local sx = memory.spawn.x + game.rand_int(-2, 2)
+local sy = memory.spawn.y + game.rand_int(-2, 2)
+if not game.cell(sx, sy).usable then
+    sx, sy = memory.spawn.x, memory.spawn.y
+end
 if game.cell(sx, sy).usable then
     memory.wave = memory.wave + 1
     local u = game.spawn_unit("MTNK", 1, sx, sy)
@@ -4037,5 +4052,224 @@ fn r6_trigger_restore_free_unit_cap_defeated_planter_detonate_and_ownership_prun
     assert!(
         glasnost_sim::save::load(&bad_save, tr_rules, fixture::catalogue()).is_err(),
         "save::load must reject scripted_free_units referencing already-opened building"
+    );
+}
+
+#[test]
+fn r7_id_headroom_post_vs_gate_s0406_legacy_defeat_orders_and_depth_warning() {
+    use glasnost_rules::sim::{BuildingType, UnitType};
+    use glasnost_sim::orders::Order;
+    use glasnost_sim::rules::Behaviour;
+    use glasnost_sim::world::Target;
+
+    // 1. P0-1: Exhausted u32 `next_id` headroom must refuse scripted spawn, transform,
+    //    and secondary creation cleanly without overflow or wraparound, and `save::load`
+    //    must reject `next_id == u32::MAX`.
+    let mut w_id = glasnost_sim::load::new_game(
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(240),
+    )
+    .unwrap();
+    let existing = testkit::spawn(&mut w_id, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+    // Leave room for 0 more IDs (`next_id == u32::MAX`): spawn, transform, terrain all refuse.
+    w_id.next_id = u32::MAX;
+    let c_id = fixture::at(2, 0);
+    let p_id = compile_v2(
+        &format!(
+            "game.spawn_unit('CART', 0, {x}, {y})\n\
+             game.spawn_building('POWERPLANT', 0, {bx}, {by}, true)\n\
+             unit.transform(game.unit_by_id({u}), 'GUNNER')",
+            x = c_id.x,
+            y = c_id.y,
+            bx = fixture::at(6, 0).x,
+            by = fixture::at(6, 0).y,
+            u = existing.0,
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_id = Scripts::new(&[p_id]).unwrap();
+    let before_count = w_id.objects.len();
+    sc_id.before_tick(&mut w_id, 240);
+    assert_eq!(sc_id.faults().next(), None);
+    assert_eq!(w_id.objects.len(), before_count);
+    assert!(w_id.obj(existing).is_some());
+    assert_eq!(w_id.next_id, u32::MAX);
+    // Save validation must reject an exhausted `next_id == u32::MAX`.
+    let exhausted_save = glasnost_sim::save::save(&w_id);
+    assert!(
+        glasnost_sim::save::load(&exhausted_save, fixture::rules(), fixture::catalogue()).is_err(),
+        "save::load must reject exhausted next_id == u32::MAX"
+    );
+    // With headroom = 1 (`next_id == u32::MAX - 1`), a 2-object creation set (LOBBER) refuses
+    // while a 1-object spawn (CART) succeeds without overflowing `next_id`.
+    w_id.next_id = u32::MAX - 1;
+    let p_id_one = compile_v2(
+        &format!(
+            "game.spawn_unit('LOBBER', 0, {x}, {y})\n\
+             game.spawn_unit('CART', 0, {x}, {y})",
+            x = c_id.x,
+            y = c_id.y,
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_id_one = Scripts::new(&[p_id_one]).unwrap();
+    sc_id_one.before_tick(&mut w_id, 240);
+    assert_eq!(sc_id_one.faults().next(), None);
+    assert_eq!(w_id.objects.len(), before_count + 1);
+    assert_eq!(w_id.next_id, u32::MAX);
+
+    // 2. P1-1: S-0406 claim 3b & claim 9 — gate removes own laser fence underneath,
+    //    whereas a laser-fence post does NOT remove an existing laser fence.
+    let mut r_lf = fixture::ruleset();
+    let mut fence = BuildingType {
+        strength: Some(200),
+        foundation: Some([1, 1]),
+        cost: Some(50),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    fence.laser_fence = Some(true);
+    let mut gate = BuildingType {
+        strength: Some(300),
+        foundation: Some([1, 1]),
+        cost: Some(100),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    gate.gate = Some(true);
+    let mut post = BuildingType {
+        strength: Some(300),
+        foundation: Some([1, 1]),
+        cost: Some(100),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    post.econ.laser_fence_post = Some(true);
+    r_lf.sim.buildings.insert("FENCE".into(), fence);
+    r_lf.sim.buildings.insert("GATE".into(), gate);
+    r_lf.sim.buildings.insert("POST".into(), post);
+    let breg = r_lf.registries.entry("buildings".into()).or_default();
+    breg.push("FENCE".into());
+    breg.push("GATE".into());
+    breg.push("POST".into());
+    let lf_rules = Arc::new(SimRules::new(&r_lf, "synthetic-gate-vs-post"));
+    let mut w_lf = glasnost_sim::load::new_game(
+        lf_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(241),
+    )
+    .unwrap();
+    let c_gate = fixture::at(-4, 0);
+    let c_post = fixture::at(4, 0);
+    let f_gate = testkit::spawn(&mut w_lf, Kind::Building, "FENCE", 0, c_gate, 0);
+    let f_post = testkit::spawn(&mut w_lf, Kind::Building, "FENCE", 0, c_post, 0);
+    let p_lf = compile_v2(
+        &format!(
+            "game.spawn_building('GATE', 0, {}, {}, true)\n\
+             game.spawn_building('POST', 0, {}, {}, true)",
+            c_gate.x, c_gate.y, c_post.x, c_post.y,
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_lf = Scripts::new(&[p_lf]).unwrap();
+    sc_lf.before_tick(&mut w_lf, 241);
+    assert_eq!(sc_lf.faults().next(), None);
+    assert!(
+        w_lf.obj(f_gate).is_none(),
+        "S-0406 claim 9: gate placement must remove owned laser fence underneath"
+    );
+    assert!(
+        w_lf.obj(f_post).is_some(),
+        "S-0406 claim 3b: post placement must NOT remove owned laser fence underneath"
+    );
+
+    // 3. P1-2: Legacy/ordinary non-scripted defeat after ownership transfer in the same
+    //    tick preserves previously admitted skirmish orders (S-0213 claim 15), while
+    //    scripted `defeat_house(h, false)` locks external control via `defeated_locked`.
+    let mut w_leg = glasnost_sim::load::new_game(
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(242),
+    )
+    .unwrap();
+    // Remove all initial house 0 objects except a single vehicle we track.
+    let init_h0: Vec<ObjectId> = w_leg
+        .objects
+        .iter()
+        .filter(|(_, o)| o.owner == Some(HouseId(0)))
+        .map(|(&id, _)| id)
+        .collect();
+    for id in init_h0 {
+        glasnost_sim::objects::remove(&mut w_leg, id);
+    }
+    let veh = testkit::spawn(&mut w_leg, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+    for _ in 0..4 {
+        glasnost_sim::tick::step(&mut w_leg);
+    }
+    let dest = fixture::at(4, 0);
+    assert!(glasnost_sim::orders::issue(
+        &mut w_leg,
+        HouseId(0),
+        Order::Behaviour {
+            actor: veh,
+            behaviour: Behaviour::Move,
+            attack_move: false,
+            target: None,
+            dest: Some(Target::Cell(dest)),
+        },
+    ));
+    // Simulate permanent ownership transfer to house 1, causing ordinary (non-scripted) defeat of house 0.
+    w_leg.obj_mut(veh).unwrap().owner = Some(HouseId(1));
+    glasnost_sim::econ::events::owner_changed(&mut w_leg, veh, Some(HouseId(0)));
+    glasnost_sim::econ::victory::defeat(&mut w_leg, HouseId(0));
+    assert!(glasnost_sim::econ::victory::defeated(&w_leg, HouseId(0)));
+    assert!(w_leg.gameplay_ext.is_none());
+    glasnost_sim::orders::apply_pending(&mut w_leg);
+    assert_eq!(
+        w_leg.obj(veh).unwrap().dest,
+        Some(Target::Cell(dest)),
+        "S-0213 claim 15: ordinary non-scripted defeat after ownership change must preserve admitted skirmish order"
+    );
+
+    // 4. P2-1: Importer reports a distinct warning when a creation chain exceeds MAX_CREATION_DEPTH.
+    let mut r_warn = fixture::ruleset();
+    let base_plane: UnitType = r_warn.sim.aircraft.get("JET").unwrap().clone();
+    let n = glasnost_sim::objects::MAX_CREATION_DEPTH + 2;
+    for i in 0..n {
+        let name = format!("WARN_{i:03}");
+        let mut p = base_plane.clone();
+        if i + 1 < n {
+            p.combat.spawns = Some(format!("WARN_{:03}", i + 1));
+            p.combat.spawns_number = Some(1);
+        }
+        r_warn.sim.aircraft.insert(name.clone(), p);
+        r_warn
+            .registries
+            .entry("aircraft".into())
+            .or_default()
+            .push(name);
+    }
+    let warn_rules = SimRules::new(&r_warn, "synthetic-depth-warn");
+    assert!(
+        warn_rules
+            .missiles
+            .warnings
+            .iter()
+            .any(|msg| msg.contains("creation chain deeper than")),
+        "SimRules::new must warn when a creation chain exceeds MAX_CREATION_DEPTH: {:?}",
+        warn_rules.missiles.warnings
     );
 }

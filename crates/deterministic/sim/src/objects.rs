@@ -97,13 +97,14 @@ impl Chain {
 }
 
 /// Iterative, work- and depth-bounded creation-set size computation.
+/// Returns `(size, depth_truncated)`.
 fn creation_set_size_bounded(
     missiles: &crate::spawn::MissileRules,
     harvest: &crate::econ::harvest::Rules,
     kind: Kind,
     type_index: u32,
     limit: usize,
-) -> usize {
+) -> (usize, bool) {
     type Ty = (Kind, u32);
     enum Step {
         Enter(Ty, usize),
@@ -111,6 +112,7 @@ fn creation_set_size_bounded(
     }
     let cap = |n: i32| n.clamp(0, crate::spawn::MAX_CREATED_COUNT) as usize;
     let mut total: usize = 0;
+    let mut truncated = false;
     let mut path: Vec<Ty> = Vec::new();
     let mut stack: Vec<Step> = vec![Step::Enter((kind, type_index), 1)];
     while let Some(step) = stack.pop() {
@@ -123,7 +125,17 @@ fn creation_set_size_bounded(
                     continue;
                 }
                 total = total.saturating_add(mult).min(limit);
-                if total >= limit || path.contains(&t) || path.len() + 1 >= MAX_CREATION_DEPTH {
+                if total >= limit || path.contains(&t) {
+                    continue;
+                }
+                let has_children = harvest
+                    .group_of(t.0, t.1)
+                    .is_some_and(|g| g.count >= 1 && cap(g.count) > 0)
+                    || missiles.spawners.get(&t).is_some_and(|s| cap(s.count) > 0);
+                if path.len() + 1 >= MAX_CREATION_DEPTH {
+                    if has_children {
+                        truncated = true;
+                    }
                     continue;
                 }
                 path.push(t);
@@ -151,7 +163,7 @@ fn creation_set_size_bounded(
             }
         }
     }
-    total
+    (total, truncated)
 }
 
 /// The total number of objects [`create`] allocates for `(kind, type_index)`,
@@ -165,6 +177,7 @@ pub(crate) fn creation_set_size(w: &World, kind: Kind, type_index: u32) -> usize
         type_index,
         MAX_CREATION_SET,
     )
+    .0
 }
 
 /// [`create`] inside a creation set whose enclosing creations are `chain`.
@@ -232,13 +245,20 @@ pub(crate) fn creation_set_limits(
     roots.extend(harvest.masters());
     roots.sort();
     roots.dedup();
-    roots
-        .into_iter()
-        .filter(|&(kind, i)| creation_set_size_bounded(missiles, harvest, kind, i, over) > MAX_CREATION_SET)
-        .map(|(kind, i)| {
-            format!("the {kind:?} type at index {i} has a creation set of more than {MAX_CREATION_SET} objects; our engine creates at most {MAX_CREATION_SET} (#344)")
-        })
-        .collect()
+    let mut warnings = Vec::new();
+    for (kind, i) in roots {
+        let (size, depth_hit) = creation_set_size_bounded(missiles, harvest, kind, i, over);
+        if size > MAX_CREATION_SET {
+            warnings.push(format!(
+                "the {kind:?} type at index {i} has a creation set of more than {MAX_CREATION_SET} objects; our engine creates at most {MAX_CREATION_SET} (#344)"
+            ));
+        } else if depth_hit {
+            warnings.push(format!(
+                "the {kind:?} type at index {i} has a creation chain deeper than {MAX_CREATION_DEPTH}; our engine stops expanding at depth {MAX_CREATION_DEPTH}"
+            ));
+        }
+    }
+    warnings
 }
 
 /// The warnings of S-0611 F5: each spawned or slave type that closes a

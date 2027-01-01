@@ -1374,10 +1374,10 @@ fn remove_underneath(w: &mut World, t: u32, p: &PlaceType, house: HouseId, cell:
         if owned(w, cell) && overlay_at(w, cell) == ov {
             crate::econ::sell::wall_sale(w, house, cell, true);
         }
-    } else if p.gate || p.post {
-        // spec: S-0406 claim 9 (a gate-flag type: each foundation cell's own wall of index 0, 2 or 26, and own laser-fence buildings; a post also clears accepted own laser-fence buildings underneath)
+    } else if p.gate {
+        // spec: S-0406 claim 9 (a gate-flag type: each foundation cell's own wall of index 0, 2 or 26, and own laser-fence buildings; S-0406 claim 3b explicitly does not remove laser fences under a post)
         for c in cells_of(p, cell) {
-            if p.gate && owned(w, c) && matches!(overlay_at(w, c), 0 | 2 | 26) {
+            if owned(w, c) && matches!(overlay_at(w, c), 0 | 2 | 26) {
                 crate::econ::sell::wall_sale(w, house, c, true);
             }
             let fences: Vec<ObjectId> = w

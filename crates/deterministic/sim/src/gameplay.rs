@@ -802,6 +802,9 @@ pub struct GameplayExt {
     /// Non-instant gameplay-spawned buildings awaiting `grand_opening` whose
     /// deferred `free_unit` creation must still obey `MAX_WORLD_OBJECTS`.
     pub scripted_free_units: BTreeSet<ObjectId>,
+    /// Houses defeated via gameplay script `defeat_house` whose external unit/building
+    /// commands are blocked (preserving surviving armies under `defeat_house(h, false)`).
+    pub defeated_locked: BTreeSet<HouseId>,
 }
 
 struct BoundedPowerOffsets(BTreeMap<HouseId, (i32, i32)>);
@@ -939,6 +942,37 @@ impl<'de> Deserialize<'de> for BoundedScriptedFreeUnits {
     }
 }
 
+struct BoundedDefeatedLocked(BTreeSet<HouseId>);
+
+impl<'de> Deserialize<'de> for BoundedDefeatedLocked {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = BoundedDefeatedLocked;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded defeated-locked house set")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let mut out = BTreeSet::new();
+                while let Some(h) = seq.next_element::<HouseId>()? {
+                    if out.len() >= MAX_EXT_HOUSES {
+                        return Err(A::Error::custom("too many defeated-locked houses"));
+                    }
+                    if !out.insert(h) {
+                        return Err(A::Error::custom("duplicate defeated-locked house"));
+                    }
+                }
+                Ok(BoundedDefeatedLocked(out))
+            }
+        }
+        deserializer.deserialize_seq(V)
+    }
+}
+
 impl<'de> Deserialize<'de> for GameplayExt {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct V;
@@ -967,11 +1001,17 @@ impl<'de> Deserialize<'de> for GameplayExt {
                         // nocite: design: 4th field index (3) of GameplayExt struct
                         A::Error::invalid_length(3, &self)
                     })?;
+                let defeated_locked: BoundedDefeatedLocked =
+                    seq.next_element()?.ok_or_else(|| {
+                        // nocite: design: 5th field index (4) of GameplayExt struct
+                        A::Error::invalid_length(4, &self)
+                    })?;
                 Ok(GameplayExt {
                     override_victory,
                     power_offsets: power_offsets.0,
                     tags: tags.0,
                     scripted_free_units: scripted_free_units.0,
+                    defeated_locked: defeated_locked.0,
                 })
             }
         }
@@ -982,6 +1022,7 @@ impl<'de> Deserialize<'de> for GameplayExt {
                 "power_offsets",
                 "tags",
                 "scripted_free_units",
+                "defeated_locked",
             ],
             V,
         )
@@ -995,6 +1036,7 @@ impl GameplayExt {
             && self.power_offsets.is_empty()
             && self.tags.is_empty()
             && self.scripted_free_units.is_empty()
+            && self.defeated_locked.is_empty()
     }
 }
 
@@ -1060,6 +1102,14 @@ pub(crate) fn validate_ext(w: &World) -> Result<(), String> {
                 "scripted free-unit tracking references ineligible or already-opened building"
                     .into(),
             );
+        }
+    }
+    for &h in &ext.defeated_locked {
+        let Some(house) = w.houses.get(usize::from(h.0)) else {
+            return Err("defeated-locked house index out of bounds".into());
+        };
+        if house.removed || !crate::econ::victory::defeated(w, h) {
+            return Err("defeated-locked entry references non-defeated or removed house".into());
         }
     }
     Ok(())
@@ -1945,7 +1995,9 @@ impl Action {
                     _ => (0, true),
                 };
                 if !altitude_ok
-                    || (cost > 0 && w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS)
+                    || (cost > 0
+                        && (!w.has_id_headroom(cost, 0)
+                            || w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS))
                 {
                     return;
                 }
@@ -1963,7 +2015,10 @@ impl Action {
                     return;
                 }
                 let cost = crate::superweapons::planes::paradrop_creation_cost(w, house, american);
-                if cost == 0 || w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
+                if cost == 0
+                    || !w.has_id_headroom(cost, 0)
+                    || w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS
+                {
                     return;
                 }
                 crate::superweapons::planes::paradrop(w, house, cell, american);
@@ -2127,7 +2182,7 @@ fn spawn_unit_in_world(
         return None;
     }
     let cost = crate::objects::creation_set_size(w, kind, type_index);
-    if w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
+    if !w.has_id_headroom(cost, 0) || w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
         return None;
     }
     if kind == Kind::Aircraft {
@@ -2171,7 +2226,7 @@ fn spawn_building_in_world(
         return None;
     }
     let cost = building_creation_cost(w, type_index);
-    if w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
+    if !w.has_id_headroom(cost, 0) || w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
         return None;
     }
     let test = Test {
@@ -2349,7 +2404,9 @@ fn transform_unit_in_world(
         return None;
     }
     let cost = crate::objects::creation_set_size(w, new_kind, new_type);
-    if w.objects.len().saturating_sub(1).saturating_add(cost) > MAX_WORLD_OBJECTS {
+    if !w.has_id_headroom(cost, 0)
+        || w.objects.len().saturating_sub(1).saturating_add(cost) > MAX_WORLD_OBJECTS
+    {
         return None;
     }
     let old = live_unit(w, old_id)?.clone();
@@ -2416,7 +2473,9 @@ fn transform_building_in_world(w: &mut World, old_id: ObjectId, new_type: u32) -
         return None;
     }
     let cost = building_creation_cost(w, new_type);
-    if w.objects.len().saturating_sub(1).saturating_add(cost) > MAX_WORLD_OBJECTS {
+    if !w.has_id_headroom(cost, 0)
+        || w.objects.len().saturating_sub(1).saturating_add(cost) > MAX_WORLD_OBJECTS
+    {
         return None;
     }
     let old = live_building(w, old_id)?.clone();
@@ -2603,6 +2662,7 @@ fn clear_overlay_in_world(w: &mut World, cell: CellXY) {
 fn set_terrain_in_world(w: &mut World, cell: CellXY, type_index: u32) {
     if !w.cells.usable(cell)
         || is_bridge_cell_or_overlay(w, cell)
+        || !w.has_id_headroom(1, 0)
         || w.objects.len() >= MAX_WORLD_OBJECTS
         || w.rules().terrain.get(type_index as usize).is_none()
     {

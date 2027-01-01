@@ -965,7 +965,7 @@ fn loop_attack_moves(w: &mut World, house: HouseId, actor: ObjectId) {
 /// committed, and a holder that had no committed point left to follow
 /// starts at once if its current behaviour is *guard* or continual.
 pub fn apply_commit(w: &mut World, house: HouseId) {
-    if crate::econ::victory::defeated(w, house) {
+    if w.is_defeated_locked(house) {
         return;
     }
     let waiting: Vec<ObjectId> = w

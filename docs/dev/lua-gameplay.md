@@ -253,9 +253,23 @@ Each batch gets a fresh VM with the shared integer Lua profile. Use local functi
 -- manifest: { "file": "koth.lua", "events": ["start"], "every": 15, "override_victory": true }
 if game.tick == 0 then
     memory.scores = { [0] = 0, [1] = 0 }
-    -- Derive a playable hill center from the active map's isometric grid.
+    -- Pick a validated usable hill center, falling back to a house start cell or draw.
     local mid = game.map.coordinate_side // 2
-    memory.hill = { x = mid, y = mid, r = 5 }
+    local hx, hy = nil, nil
+    if game.cell(mid, mid).usable then
+        hx, hy = mid, mid
+    else
+        local h0 = game.house(0)
+        if h0 and h0.start_x and game.cell(h0.start_x, h0.start_y).usable then
+            hx, hy = h0.start_x, h0.start_y
+        end
+    end
+    if not hx then
+        game.notify("No usable hill cell on this map")
+        game.declare_draw()
+        return
+    end
+    memory.hill = { x = hx, y = hy, r = 5 }
     return
 end
 local hill = memory.hill
@@ -286,6 +300,19 @@ end
 -- Replace "MTNK" with any valid mobile unit ID from your active ruleset.
 if game.tick == 0 then
     memory.wave = 0
+    local mid = game.map.coordinate_side // 2
+    if game.cell(mid, mid).usable then
+        memory.spawn = { x = mid, y = mid }
+    else
+        local h1 = game.house(1)
+        if h1 and h1.start_x and game.cell(h1.start_x, h1.start_y).usable then
+            memory.spawn = { x = h1.start_x, y = h1.start_y }
+        else
+            game.notify("No usable wave spawn cell on this map")
+            game.declare_draw()
+            return
+        end
+    end
     return
 end
 local h0_alive = false
@@ -315,9 +342,11 @@ if memory.wave >= 5 then
     end
     return
 end
-local mid = game.map.coordinate_side // 2
-local sx = mid + game.rand_int(-2, 2)
-local sy = mid + game.rand_int(-2, 2)
+local sx = memory.spawn.x + game.rand_int(-2, 2)
+local sy = memory.spawn.y + game.rand_int(-2, 2)
+if not game.cell(sx, sy).usable then
+    sx, sy = memory.spawn.x, memory.spawn.y
+end
 if game.cell(sx, sy).usable then
     memory.wave = memory.wave + 1
     local u = game.spawn_unit("MTNK", 1, sx, sy)

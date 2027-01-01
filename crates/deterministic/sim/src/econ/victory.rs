@@ -607,6 +607,18 @@ pub fn defeat_scripted(w: &mut World, h: HouseId, destroy_units: bool) {
         return;
     }
     defeat_with_destroy(w, h, destroy_units);
+    // Lock external unit/building control for houses defeated via gameplay script
+    // (critical when `destroy_units == false` preserves surviving objects) without
+    // altering legacy non-scripted S-0213 claim 11/15 order semantics.
+    w.gameplay_ext_mut().defeated_locked.insert(h);
+    let hi = usize::from(h.0);
+    if hi < w.houses.len() {
+        let pending = std::mem::take(&mut w.houses[hi].pending);
+        w.houses[hi].pending = pending
+            .into_iter()
+            .filter(|o| crate::orders::keep_pending_when_defeated(w, o))
+            .collect();
+    }
 }
 
 fn defeat_with_destroy(w: &mut World, h: HouseId, destroy_units: bool) {
@@ -621,14 +633,6 @@ fn defeat_with_destroy(w: &mut World, h: HouseId, destroy_units: bool) {
     if let Some(r) = result_mut(w, h) {
         // spec: S-0414 claim 5 (the house is marked defeated, whatever happens to its objects afterwards)
         r.defeated = true;
-    }
-    let hi = usize::from(h.0);
-    if hi < w.houses.len() {
-        let pending = std::mem::take(&mut w.houses[hi].pending);
-        w.houses[hi].pending = pending
-            .into_iter()
-            .filter(|o| crate::orders::keep_pending_when_defeated(w, o))
-            .collect();
     }
     // spec: S-0414 claim 5, S-0409 claim 15 and S-0410 claim 1 (the whole map explored and radar on, at once)
     crate::econ::radar::on_defeat(w, h);

@@ -772,10 +772,27 @@ impl World {
         }
     }
 
+    /// Whether creating `count` objects (while reserving `reserve` additional IDs)
+    /// fits within the remaining non-wrapping `u32` object ID space (`next_id..u32::MAX`).
+    pub(crate) fn has_id_headroom(&self, count: usize, reserve: usize) -> bool {
+        let need = count.saturating_add(reserve);
+        let remaining =
+            usize::try_from(u32::MAX.saturating_sub(self.next_id)).unwrap_or(usize::MAX);
+        need <= remaining
+    }
+
+    /// Whether house `h` was defeated via gameplay script `defeat_house` and
+    /// therefore locked from issuing external unit/building control orders.
+    pub(crate) fn is_defeated_locked(&self, h: HouseId) -> bool {
+        self.gameplay_ext
+            .as_ref()
+            .is_some_and(|g| g.defeated_locked.contains(&h))
+    }
+
     /// Whether synchronous secondary object creation during a gameplay action
-    /// fits within `gameplay::MAX_WORLD_OBJECTS` (including any reserved slots
-    /// for an in-flight transform replacement). Always `true` outside gameplay
-    /// action application.
+    /// fits within `gameplay::MAX_WORLD_OBJECTS` and remaining `u32` object IDs
+    /// (including any reserved slots for an in-flight transform replacement).
+    /// Always `true` outside gameplay action application.
     pub(crate) fn gameplay_can_create(&self, kind: Kind, type_index: u32) -> bool {
         let Some(reserve) = self.gameplay_object_cap else {
             return true;
@@ -788,11 +805,13 @@ impl World {
                 self, free.kind, free.index,
             ));
         }
-        self.objects
-            .len()
-            .saturating_add(cost)
-            .saturating_add(reserve)
-            <= crate::gameplay::MAX_WORLD_OBJECTS
+        self.has_id_headroom(cost, reserve)
+            && self
+                .objects
+                .len()
+                .saturating_add(cost)
+                .saturating_add(reserve)
+                <= crate::gameplay::MAX_WORLD_OBJECTS
     }
 
     /// Removes `id` from `gameplay_ext.scripted_free_units`, prunes empty

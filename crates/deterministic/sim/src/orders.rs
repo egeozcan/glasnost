@@ -301,7 +301,7 @@ pub(crate) fn keep_pending_when_defeated(w: &World, order: &Order) -> bool {
             if w.rules().quirks.detonate_in_planter_name
                 && w.obj(*actor)
                     .and_then(|o| o.owner)
-                    .is_none_or(|owner| !crate::econ::victory::defeated(w, owner))
+                    .is_none_or(|owner| !w.is_defeated_locked(owner))
     )
 }
 
@@ -318,10 +318,10 @@ pub fn issue(w: &mut World, house: HouseId, order: Order) -> bool {
     if matches!(order, Order::Routed(_)) {
         return false;
     }
-    // A defeated house (including one with surviving units under `defeat_house(h, false)`)
-    // cannot submit external gameplay orders, while keeping S-0414 claim 13 alliance-breaking
-    // and S-0201 claim 17 game-speed changes intact.
-    if crate::econ::victory::defeated(w, house) && !allowed_when_defeated(&order) {
+    // A house defeated via gameplay script `defeat_house` (which can leave units alive)
+    // cannot submit external gameplay orders, while keeping S-0414 claim 13 alliance-breaking,
+    // S-0201 claim 17 game-speed changes, and S-0213 claim 16h route-mode closure intact.
+    if w.is_defeated_locked(house) && !allowed_when_defeated(&order) {
         return false;
     }
     // nocite: our own input validation (#219): a cell outside the window is refused before any arithmetic on it; S-0213 claim 4 checks no cell, and S-0513 claims 1 and 3 take off-map cells, which the window keeps
@@ -524,7 +524,7 @@ pub fn apply_pending(w: &mut World) {
     for hi in 0..w.houses.len() {
         let house = HouseId(hi as u8);
         let orders = std::mem::take(&mut w.houses[hi].pending);
-        let orders: Vec<Order> = if crate::econ::victory::defeated(w, house) {
+        let orders: Vec<Order> = if w.is_defeated_locked(house) {
             orders
                 .into_iter()
                 .filter(|o| keep_pending_when_defeated(w, o))
