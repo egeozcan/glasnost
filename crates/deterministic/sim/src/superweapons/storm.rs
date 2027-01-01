@@ -229,6 +229,13 @@ fn make_cloud(w: &mut World, cell: CellXY) {
     let mut pos = level_point(w, cell, BRIDGE_LIFT);
     // spec: S-0513 F4 (z = h_level + b₄ + h_c)
     pos.z += h_c;
+    // nocite: design: bounded live lightning storm clouds in gameplay-scripted matches
+    const MAX_SCRIPTED_CLOUDS: usize = 512;
+    if w.object_cap_active()
+        && (w.sw.clouds.len() >= MAX_SCRIPTED_CLOUDS || !w.consume_scripted_secondary())
+    {
+        return;
+    }
     // spec: S-0513 claim 17 (its creation then takes the animation's own creation draws, S-0109)
     // The cloud's playback is the storm's model (claim 46, `Cloud`), so it is not an ordinary animation in play here.
     let delay = crate::load::anim_created(w, &name, Some((pos.x, pos.y, pos.z)), true);
@@ -498,6 +505,9 @@ fn strike(w: &mut World, cell: CellXY) {
         let n = w.rng.ranged(2, 4, half);
         let list = w.rules().combat.general.metallic_debris.clone();
         for _ in 0..n {
+            if !w.consume_scripted_secondary() {
+                break;
+            }
             // spec: S-0513 claim 18 (each chosen by R(0, n − 1) over the metallic debris list, then its animation-creation draws)
             let k = w.rng.ranged(0, list.len() as i32 - 1, half);
             if let Some(name) = list.get(k as usize) {

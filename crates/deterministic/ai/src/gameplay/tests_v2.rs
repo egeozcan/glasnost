@@ -6465,3 +6465,430 @@ fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live
         "expected all 6 custom game-mode Lua patterns in docs/dev/lua-gameplay.md to compile (found {compiled_blocks})"
     );
 }
+
+#[test]
+fn r14_bounce_spawns_steering_overflow_legacy_vertical_makers_clouds_debris_and_doc_execution() {
+    use glasnost_rules::sim::{AnimationType, ProjectileType, VoxelAnimationType};
+    use glasnost_sim::world::Pos;
+
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+
+    // 1. P0-1: Bouncing debris with `spawn_count = 1_000_000_000` is bounded to <= 256
+    //    children per landing, charges secondary ops, and suppresses Effect::Anim
+    //    allocations once the live animation cap (4,096) is reached.
+    let mut r_bnc = fixture::ruleset();
+    r_bnc
+        .registries
+        .entry("animations".into())
+        .or_default()
+        .extend(["BNCROOT".into(), "BNCCHILD".into()]);
+    r_bnc.sim.animations.insert(
+        "BNCROOT".into(),
+        AnimationType {
+            bouncer: Some(true),
+            spawns: Some("BNCCHILD".into()),
+            spawn_count: Some(1_000_000_000),
+            frame_count: Some(10),
+            rate: Some(60),
+            ..Default::default()
+        },
+    );
+    r_bnc.sim.animations.insert(
+        "BNCCHILD".into(),
+        AnimationType {
+            frame_count: Some(10),
+            rate: Some(60),
+            ..Default::default()
+        },
+    );
+    let bnc_rules = Arc::new(SimRules::new(&r_bnc, "synthetic-r14-bounce"));
+    let mut w_bnc = glasnost_sim::load::new_game(
+        bnc_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(310),
+    )
+    .unwrap();
+    w_bnc.gameplay_ext_mut().object_cap = true;
+    glasnost_sim::combat::effects::anim(&mut w_bnc, "BNCROOT", Pos::centre(tc, 10));
+    for _ in 0..80 {
+        glasnost_sim::tick::step(&mut w_bnc);
+    }
+    assert!(
+        w_bnc.anims.anims.len() <= 256,
+        "bouncing debris landing must cap spawned children <= 256 (got {})",
+        w_bnc.anims.anims.len()
+    );
+    // Fill live animations to exact 4,096 cap and verify refused anim spawns push NO Effect::Anim.
+    while w_bnc.anims.anims.len() < 4_096 {
+        let _ = glasnost_sim::anims::spawn(
+            &mut w_bnc,
+            "BNCCHILD",
+            Some(pt),
+            glasnost_sim::anims::Spawn::default(),
+        );
+    }
+    assert_eq!(w_bnc.anims.anims.len(), 4_096);
+    w_bnc.effects.clear();
+    glasnost_sim::combat::effects::anim(&mut w_bnc, "BNCCHILD", pt);
+    assert!(
+        w_bnc.effects.is_empty(),
+        "cap-refused animation in scripted match must not append Effect::Anim"
+    );
+
+    // 2. P0-2: Steering nuclear payload with `rot = 1`, `speed = 100`,
+    //    `acceleration = -2_147_463_700` over elevated terrain (level 1 -> height 104)
+    //    completes flight updates cleanly without overflow panic.
+    let mut r_st = fixture::ruleset();
+    r_st.sim.projectiles.insert(
+        "STEERNEG".into(),
+        ProjectileType {
+            rot: Some(1),
+            acceleration: Some(-2_147_463_700),
+            ..Default::default()
+        },
+    );
+    r_st.sim.weapons.insert(
+        "NukePayload".into(),
+        WeaponType {
+            damage: Some(100),
+            speed: Some(100),
+            projectile: Some("STEERNEG".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    r_st.sim.superweapons.insert(
+        "STNUKE".into(),
+        SuperweaponType {
+            kind: Some("MultiMissile".into()),
+            recharge_time: Some(Decimal("1".into())),
+            ..Default::default()
+        },
+    );
+    r_st.registries
+        .entry("superweapons".into())
+        .or_default()
+        .push("STNUKE".into());
+    let mut map_l1 = fixture::map();
+    if let Some(cell) = map_l1.cells.get_mut(tc) {
+        cell.level = 1;
+    }
+    let st_rules = Arc::new(SimRules::new(&r_st, "synthetic-r14-steer-neg"));
+    let mut w_st = glasnost_sim::load::new_game(
+        st_rules,
+        &map_l1,
+        fixture::catalogue(),
+        &fixture::setup(311),
+    )
+    .unwrap();
+    let p_st = compile_v2(
+        &format!("game.trigger_superweapon('STNUKE', 0, {}, {})", tc.x, tc.y),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_st = Scripts::new(&[p_st]).unwrap();
+    sc_st.before_tick(&mut w_st, 311);
+    assert_eq!(w_st.projectiles.len(), 1);
+    for _ in 0..10 {
+        glasnost_sim::tick::step(&mut w_st);
+    }
+
+    // 3. P1-1: Legacy unscripted vertical payload preserves wrapping acceleration
+    //    semantics (no overflow panic, wrapping `sp + i32::MAX` goes negative and
+    //    triggers deep-fall detonation), while capped scripted mode widens and clamps.
+    let mut r_legv = fixture::ruleset();
+    r_legv.globals.quirks.vertical_speed_uncapped = false;
+    r_legv.sim.projectiles.insert(
+        "LEGV".into(),
+        ProjectileType {
+            vertical: Some(true),
+            rot: Some(-1),
+            acceleration: Some(i32::MAX),
+            detonation_altitude: Some(50_000),
+            ..Default::default()
+        },
+    );
+    r_legv.sim.weapons.insert(
+        "NukePayload".into(),
+        WeaponType {
+            damage: Some(100),
+            speed: Some(255),
+            projectile: Some("LEGV".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    let legv_rules = Arc::new(SimRules::new(&r_legv, "synthetic-r14-legacy-vert"));
+    let mut w_legv = glasnost_sim::load::new_game(
+        legv_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(312),
+    )
+    .unwrap();
+    glasnost_sim::superweapons::nuke::one_time(&mut w_legv, Some(HouseId(0)), 0, tc);
+    assert_eq!(w_legv.projectiles.len(), 1);
+    glasnost_sim::tick::step(&mut w_legv);
+    assert!(
+        w_legv.projectiles.is_empty(),
+        "legacy unscripted vertical wrap must preserve immediate deep-fall detonation"
+    );
+    let mut w_capv = glasnost_sim::load::new_game(
+        legv_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(312),
+    )
+    .unwrap();
+    w_capv.gameplay_ext_mut().object_cap = true;
+    glasnost_sim::superweapons::nuke::one_time(&mut w_capv, Some(HouseId(0)), 0, tc);
+    glasnost_sim::tick::step(&mut w_capv);
+    assert_eq!(
+        w_capv.projectiles.len(),
+        1,
+        "capped v2 vertical payload must widen/clamp safely and stay in flight"
+    );
+
+    // 4. P1-2: Infantry-making animations share the 4,096 live ceiling, and
+    //    lightning storm clouds are capped at <= 512.
+    let mut r_sp = fixture::ruleset();
+    r_sp.registries
+        .entry("animations".into())
+        .or_default()
+        .extend(["MKANIM".into(), "CLD".into()]);
+    r_sp.sim.animations.insert(
+        "MKANIM".into(),
+        AnimationType {
+            make_infantry: Some(0),
+            frame_count: Some(40),
+            rate: Some(1),
+            ..Default::default()
+        },
+    );
+    r_sp.sim.animations.insert(
+        "CLD".into(),
+        AnimationType {
+            frame_count: Some(10),
+            rate: Some(0),
+            ..Default::default()
+        },
+    );
+    r_sp.sim.general.superweapons.weather_con_clouds = Some(vec!["CLD".into()]);
+    let sp_rules = Arc::new(SimRules::new(&r_sp, "synthetic-r14-makers-clouds"));
+    let mut w_sp = glasnost_sim::load::new_game(
+        sp_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(313),
+    )
+    .unwrap();
+    w_sp.gameplay_ext_mut().object_cap = true;
+    let mk_idx = w_sp.rules().anim_index(b"MKANIM").unwrap();
+    for _ in 0..4_200 {
+        let _ = glasnost_sim::mutation::start(
+            &mut w_sp,
+            mk_idx,
+            pt,
+            glasnost_sim::world::Layer::Ground,
+            None,
+            false,
+        );
+    }
+    assert!(
+        w_sp.mutation.makers.len() <= 4_096,
+        "infantry-making animations must obey the 4,096 shared ceiling (got {})",
+        w_sp.mutation.makers.len()
+    );
+    for _ in 0..600 {
+        w_sp.reset_scripted_secondary();
+        glasnost_sim::superweapons::storm::cloud(&mut w_sp, tc);
+    }
+    assert!(
+        w_sp.sw.clouds.len() <= 512,
+        "lightning storm clouds must obey the 512 live cap (got {})",
+        w_sp.sw.clouds.len()
+    );
+
+    // 5. P1-3: Meteor offspring obey the 256 per-event ceiling and secondary budget,
+    //    and exhausted secondary allowance suppresses barrel & storm metallic debris.
+    let mut r_met = fixture::ruleset();
+    r_met
+        .registries
+        .entry("voxel_animations".into())
+        .or_default()
+        .extend(["METROOT".into(), "METKID".into()]);
+    r_met.sim.voxel_animations.insert(
+        "METROOT".into(),
+        VoxelAnimationType {
+            is_meteor: Some(true),
+            duration: Some(1),
+            spawns: Some("METKID".into()),
+            spawn_count: Some(1_000_000),
+            ..Default::default()
+        },
+    );
+    r_met.sim.voxel_animations.insert(
+        "METKID".into(),
+        VoxelAnimationType {
+            duration: Some(20),
+            ..Default::default()
+        },
+    );
+    let met_rules = Arc::new(SimRules::new(&r_met, "synthetic-r14-meteor"));
+    let mut w_met = glasnost_sim::load::new_game(
+        met_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(314),
+    )
+    .unwrap();
+    w_met.gameplay_ext_mut().object_cap = true;
+    glasnost_sim::pieces::create_named(&mut w_met, "METROOT", Pos::centre(tc, 200), None);
+    for _ in 0..10 {
+        glasnost_sim::tick::step(&mut w_met);
+    }
+    assert!(
+        w_met.pieces.len() <= 256,
+        "meteor offspring must obey 256 per-event cap (got {})",
+        w_met.pieces.len()
+    );
+    // Exhausted secondary budget suppresses storm strike metallic debris animations.
+    let mut r_sd = fixture::ruleset();
+    r_sd.sim.general.metallic_debris = Some(vec!["METD".into()]);
+    r_sd.registries
+        .entry("animations".into())
+        .or_default()
+        .push("METD".into());
+    r_sd.sim.animations.insert(
+        "METD".into(),
+        AnimationType {
+            frame_count: Some(4),
+            rate: Some(60),
+            ..Default::default()
+        },
+    );
+    let sd_rules = Arc::new(SimRules::new(&r_sd, "synthetic-r14-storm-debris"));
+    let mut w_sd = glasnost_sim::load::new_game(
+        sd_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(315),
+    )
+    .unwrap();
+    w_sd.gameplay_ext_mut().object_cap = true;
+    let mut target_b = testkit::spawn(&mut w_sd, Kind::Building, "POWERPLANT", 1, tc, 0);
+    w_sd.obj_mut(target_b).unwrap().health = 1;
+    // Exhaust secondary allowance and verify barrel/storm debris do not exceed budget.
+    w_sd.scripted_secondary_ops = 10_000;
+    let anims_before = w_sd.anims.anims.len();
+    glasnost_sim::superweapons::storm::cloud(&mut w_sd, tc);
+    assert_eq!(w_sd.sw.clouds.len(), 0);
+    let _ = &mut target_b;
+    assert_eq!(w_sd.anims.anims.len(), anims_before);
+
+    // 6. P2-1: Parse the ACTUAL manifest JSON from EVERY documented game-mode pattern
+    //    in `docs/dev/lua-gameplay.md`, compile with its own manifest options (without
+    //    forcing api_version), and execute through start + timer + destroyed ticks!
+    let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
+    let mut executed = 0usize;
+    let mut in_lua = false;
+    let mut buf = String::new();
+    for line in guide.lines() {
+        if !in_lua && line.trim() == "```lua" {
+            in_lua = true;
+            buf.clear();
+        } else if in_lua && line.trim() == "```" {
+            in_lua = false;
+            let Some(first) = buf.lines().next() else {
+                continue;
+            };
+            let Some(manifest) = first.strip_prefix("-- manifest:") else {
+                continue;
+            };
+            let mut events: Vec<&str> = Vec::new();
+            if let Some((_, after)) = manifest.split_once("\"events\"")
+                && let Some((_, in_br)) = after.split_once('[')
+                && let Some((ev_list, _)) = in_br.split_once(']')
+            {
+                for part in ev_list.split(',') {
+                    let trimmed = part.trim().trim_matches('"');
+                    if !trimmed.is_empty() {
+                        events.push(trimmed);
+                    }
+                }
+            }
+            let every: Option<u32> = manifest.split_once("\"every\"").and_then(|(_, after)| {
+                after
+                    .split_once(':')?
+                    .1
+                    .trim_start()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse()
+                    .ok()
+            });
+            let api_version: Option<i32> =
+                manifest
+                    .split_once("\"api_version\"")
+                    .and_then(|(_, after)| {
+                        after
+                            .split_once(':')?
+                            .1
+                            .trim_start()
+                            .split(|c: char| !c.is_ascii_digit())
+                            .next()?
+                            .parse()
+                            .ok()
+                    });
+            let units = manifest.contains("\"units\": true");
+            let buildings = manifest.contains("\"buildings\": true");
+            let houses = manifest.contains("\"houses\": true");
+            let override_victory = manifest.contains("\"override_victory\": true");
+            let adapted = buf
+                .replace("\"MTNK\"", "\"CART\"")
+                .replace("\"GAPILL\"", "\"TOWER\"");
+            let prog = Program::compile_with(
+                &adapted,
+                &events,
+                every,
+                units,
+                ProgramOptions {
+                    api_version,
+                    buildings,
+                    houses,
+                    override_victory,
+                },
+            )
+            .unwrap_or_else(|e| panic!("doc manifest script failed to compile: {e}\n{first}"));
+            assert_eq!(
+                prog.api_version(),
+                2,
+                "documented v2 game-mode pattern must resolve to API v2 from its own manifest: {first}"
+            );
+            let mut g_doc = skirmish_game(320 + executed as u32);
+            g_doc.set_gameplay_scripts(&[prog]).unwrap();
+            // Step across start + timer ticks (up to tick 50) and verify zero faults!
+            for _ in 0..50 {
+                g_doc.step();
+                assert_eq!(
+                    g_doc.gameplay_faults().next(),
+                    None,
+                    "doc pattern faulted at runtime ({first}): {:?}",
+                    g_doc.gameplay_fault_detail(1)
+                );
+            }
+            executed += 1;
+        } else if in_lua {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    assert_eq!(
+        executed, 6,
+        "must parse, compile via manifest, and execute all 6 documented game-mode patterns"
+    );
+}

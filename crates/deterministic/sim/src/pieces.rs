@@ -941,7 +941,11 @@ fn end(w: &mut World, id: ObjectId) {
                 let a = w.rng.ranged(0, t.spawn_count, half);
                 let b = w.rng.ranged(0, t.spawn_count, half);
                 let n = a.wrapping_add(b);
-                for _ in 0..n.max(0) {
+                let mut count = n.max(0);
+                if w.object_cap_active() {
+                    count = count.min(crate::combat::death::MAX_SCRIPTED_DEBRIS);
+                }
+                for _ in 0..count {
                     if !w.consume_scripted_secondary() {
                         break;
                     }

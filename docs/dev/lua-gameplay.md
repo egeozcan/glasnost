@@ -244,7 +244,7 @@ Each batch gets a fresh VM with the shared integer Lua profile. Use local functi
   * **32** terrain/ore/overlay mutations
 * A runtime error, exhausted VM/per-batch limit, invalid query, invalid command or invalid memory discards the **entire batch**, including commands, notice, memory edits and PRNG advances. Earlier batches remain committed. That script stops for the match and reports its one-based position, batch tick and reason while other scripts keep running.
 * Dynamic apply-time refusals—such as the 4,096-object global world cap, a blocked spawn cell, or an unsafe `transform`—safely no-op that individual action (and any same-batch follow-up commands on its pending token) without faulting the script or rolling back unrelated commands. A blocked ground-unit `spawn_unit` leaves no unit on the map while deterministically retaining any simulation RNG draws and object IDs consumed during placement creation.
-* **Persistent simulation-side caps in v2 matches:** Once any v2 gameplay script commits actions, the match persistently enforces simulation-side resource ceilings so mod rules cannot exhaust host memory or CPU outside Lua budgets: **4,096** live world objects, **4,096** live projectiles, **4,096** live animations, **4,096** live voxel debris pieces, **1,024** live particle systems, **4,096** live particles across all systems, **16,384** foundation cells per placement/deploy, **32** cluster detonations per projectile, **256** debris or middle-event particle requests per event, and a shared **2,048/step** cumulative allowance across secondary operations (extra cluster iterations, shrapnel fragments, airburst children, debris animations/pieces, middle-event particles, particle systems, missile-maker replacements, and destructible-terrain chain blasts). Each ordinary projectile's primary detonation is always preserved even when the secondary allowance is exhausted. Unscripted and legacy v1 matches never activate these caps.
+* **Persistent simulation-side caps in v2 matches:** Once any v2 gameplay script commits actions, the match persistently enforces simulation-side resource ceilings so mod rules cannot exhaust host memory or CPU outside Lua budgets: **4,096** live world objects, **4,096** live projectiles, **4,096** combined live animations and infantry-making animations, **512** live lightning-storm clouds, **4,096** live voxel debris pieces, **1,024** live particle systems, **4,096** live particles across all systems, **16,384** foundation cells per placement/deploy, **32** cluster detonations per projectile, **256** debris, bouncing-spawn, meteor-offspring, or middle-event particle requests per event, and a shared **2,048/step** cumulative allowance across secondary operations (extra cluster iterations, shrapnel fragments, airburst children, debris animations/pieces, bouncing-debris spawns, barrel/storm debris, middle-event particles, particle systems, storm clouds, missile-maker replacements, and destructible-terrain chain blasts). Each ordinary projectile's primary detonation is always preserved even when the secondary allowance is exhausted. Unscripted and legacy v1 matches never activate these caps.
 
 ## Custom game-mode patterns
 
@@ -455,14 +455,14 @@ end
 ### Regicide — tracked king destruction
 
 ```lua
--- manifest: { "file": "regicide.lua", "events": ["start", "destroyed"], "every": 15, "override_victory": true }
+-- manifest: { "file": "regicide.lua", "events": ["start", "destroyed"], "every": 15, "houses": true, "override_victory": true }
 if game.tick == 0 then
     memory.kings = {}
     for _, h in ipairs(game.houses) do
-        if h.playable and h.start_x and game.cell(h.start_x, h.start_y).usable then
+        if h.role == "player" and not h.removed and not h.observer and h.start_x and game.cell(h.start_x, h.start_y).usable then
             local k = game.spawn_unit("MTNK", h.id, h.start_x, h.start_y)
             unit.set_tag(k, "king", h.id)
-            unit.set_health(k, 1000)
+            unit.set_armour(k, 50)
             memory.kings[h.id] = true
         end
     end
@@ -487,7 +487,7 @@ end
 ### Direct Strike / Tug-of-War — periodic lane spawning
 
 ```lua
--- manifest: { "file": "tug_of_war.lua", "events": ["start"], "every": 45 }
+-- manifest: { "file": "tug_of_war.lua", "api_version": 2, "events": ["start"], "every": 45 }
 if game.tick == 0 then
     local h0 = game.house(0)
     local h1 = game.house(1)
@@ -500,11 +500,14 @@ for side in range(0, 1) do
     local enemy = 1 - side
     local src = memory.lanes[side]
     local dst = memory.lanes[enemy]
-    if game.cell(src.x, src.y).usable then
-        local squad = {}
-        for i in range(1, 2) do
-            squad[i] = game.spawn_unit("MTNK", side, src.x, src.y)
+    local squad = {}
+    for i in range(0, 1) do
+        local sx = src.x + i
+        if game.cell(sx, src.y).usable then
+            squad[#squad + 1] = game.spawn_unit("MTNK", side, sx, src.y)
         end
+    end
+    if #squad > 0 then
         game.order_group(squad, "attack_move", dst.x, dst.y)
     end
 end

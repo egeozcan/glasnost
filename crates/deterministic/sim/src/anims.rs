@@ -60,10 +60,17 @@ pub struct AnimWorld {
 }
 
 impl AnimWorld {
-    /// Total live animations, including any temporarily popped for `turn`.
+    /// Total live ordinary animations, including any temporarily popped for `turn`.
     pub(crate) fn live_count(&self) -> usize {
         self.anims.len().saturating_add(self.in_turn)
     }
+}
+
+/// Whether the shared live animation ceiling (ordinary animations + infantry-making
+/// animations) is reached in a capped gameplay-scripted match.
+pub(crate) fn live_cap_reached(w: &World) -> bool {
+    w.anims.live_count().saturating_add(w.mutation.live_count())
+        >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
 }
 
 /// The animation taking its turn.
@@ -207,9 +214,7 @@ pub fn spawn(w: &mut World, name: &str, at: Option<Pos>, s: Spawn) -> Spawned {
 /// [`spawn`] for the type with registration index `index` (`None`: no
 /// such type), already looked up by name.
 pub fn spawn_index(w: &mut World, index: Option<u32>, at: Option<Pos>, s: Spawn) -> Spawned {
-    if w.object_cap_active()
-        && w.anims.live_count() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
-    {
+    if w.object_cap_active() && live_cap_reached(w) {
         return Spawned::default();
     }
     let rules = w.rules_arc();
@@ -253,9 +258,7 @@ pub fn spawn_index(w: &mut World, index: Option<u32>, at: Option<Pos>, s: Spawn)
     } else {
         F64::ZERO
     };
-    if w.object_cap_active()
-        && w.anims.live_count() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
-    {
+    if w.object_cap_active() && live_cap_reached(w) {
         return Spawned {
             id: None,
             delay: drawn,

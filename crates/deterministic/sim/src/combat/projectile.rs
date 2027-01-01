@@ -68,16 +68,16 @@ fn f(n: i64, mode: Rounding) -> F64 {
 /// ⌊r(n)⌋ of a squared distance formed exactly (S-0306 Terms, d₃ and d₂).
 fn root_n(w: &World, n: i128) -> i32 {
     let r = w.rules();
-    let n = n.max(0) as u64;
+    let n = u64::try_from(n.max(0)).unwrap_or(u64::MAX);
     root_floor(n, r.quirks.table_root_distance, r.mode) as i32
 }
 
 /// d₃ between two points (S-0306 Terms).
 pub fn d3(w: &World, a: Pos, b: Pos) -> i32 {
     let (dx, dy, dz) = (
-        i128::from(a.x - b.x),
-        i128::from(a.y - b.y),
-        i128::from(a.z - b.z),
+        i128::from(a.x) - i128::from(b.x),
+        i128::from(a.y) - i128::from(b.y),
+        i128::from(a.z) - i128::from(b.z),
     );
     root_n(w, dx * dx + dy * dy + dz * dz)
 }
@@ -106,7 +106,10 @@ pub fn flak_distance(w: &World, x: Pos, y: Pos) -> i32 {
 
 /// d₂ between two points (S-0306 Terms).
 pub fn d2(w: &World, a: Pos, b: Pos) -> i32 {
-    let (dx, dy) = (i128::from(a.x - b.x), i128::from(a.y - b.y));
+    let (dx, dy) = (
+        i128::from(a.x) - i128::from(b.x),
+        i128::from(a.y) - i128::from(b.y),
+    );
     root_n(w, dx * dx + dy * dy)
 }
 
@@ -192,7 +195,10 @@ fn shot_speed(w: &World, weapon: WeaponId, from: Pos, to: Pos) -> i32 {
     if p.rot != 0 {
         return wr.speed;
     }
-    let (dx, dy) = (i64::from(to.x - from.x), i64::from(to.y - from.y));
+    let (dx, dy) = (
+        i64::from(to.x) - i64::from(from.x),
+        i64::from(to.y) - i64::from(from.y),
+    );
     let n = dx * dx + dy * dy;
     // spec: S-0306 claim 1 (the sum of squares wraps in 32-bit arithmetic, quirks.shot_distance_wrap; d = trunc(r(|n|)))
     let n = if r.quirks.shot_distance_wrap {
@@ -855,12 +861,24 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
     };
     // spec: S-0306 F10 (|V| < S: rescaled to min(|V| + a, S); |V| > S: max(|V| − trunc(a / 2), 0))
     let mut v = if speed_before.lt(s_top) {
-        let l = speed_before.add(f(i64::from(a), mode), mode).min(s_top);
+        let mut l = speed_before.add(f(i64::from(a), mode), mode).min(s_top);
+        if w.object_cap_active() {
+            // nocite: design: bounded steering projectile speed in capped scripted matches
+            const MAX_SCRIPTED_STEER_SPEED: i64 = 1_000_000;
+            let lim = f(MAX_SCRIPTED_STEER_SPEED, mode);
+            l = l.max(lim.negated()).min(lim);
+        }
         rescale(w, pr.vel, l)
     } else if speed_before.gt(s_top) {
-        let l = speed_before
+        let mut l = speed_before
             .sub(f(i64::from(a / 2), mode), mode)
             .max(F64::ZERO);
+        if w.object_cap_active() {
+            // nocite: design: bounded steering projectile speed in capped scripted matches
+            const MAX_SCRIPTED_STEER_SPEED: i64 = 1_000_000;
+            let lim = f(MAX_SCRIPTED_STEER_SPEED, mode);
+            l = l.min(lim);
+        }
         rescale(w, pr.vel, l)
     } else {
         pr.vel
@@ -896,8 +914,8 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
             q.table_direction,
             mode,
         ));
-        let wdx = f(i64::from(tp.x - pprime.x), mode);
-        let wdy = f(i64::from(tp.y - pprime.y), mode);
+        let wdx = f(i64::from(tp.x) - i64::from(pprime.x), mode);
+        let wdy = f(i64::from(tp.y) - i64::from(pprime.y), mode);
         let yg = i32::from(glasnost_num::geom::direction_real_b(
             wdx,
             wdy.negated(),
@@ -920,7 +938,11 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
             v[2],
         ];
         // F12: the pitch.
-        let wv = [wdx, wdy.negated(), f(i64::from(tp.z - pprime.z), mode)];
+        let wv = [
+            wdx,
+            wdy.negated(),
+            f(i64::from(tp.z) - i64::from(pprime.z), mode),
+        ];
         let dp = d2(w, pprime, tp);
         let aircraft = matches!(pr.target, Some(Target::Object(x)) if w.obj(x).is_some_and(|o| o.kind == Kind::Aircraft));
         // spec: S-0306 claim 15 (direct mode: an aircraft target, within 3 cells (6 very high) and not airburst, or t of 0 or 256)
@@ -1139,15 +1161,21 @@ pub fn turn(w: &mut World, id: ObjectId) {
             let sw = pr.top_speed;
             // spec: S-0306 F10 (vertical: trunc(|V|) < S_w: rescaled to trunc(|V|) + α; quirks.vertical_speed_uncapped)
             if sp < sw {
-                let mut l = i64::from(sp) + i64::from(p.acceleration);
-                if !q.vertical_speed_uncapped {
-                    l = l.min(i64::from(sw));
-                }
-                if w.object_cap_active() {
+                let l = if w.object_cap_active() {
                     // nocite: design: bounded vertical projectile speed in capped scripted matches
                     const MAX_SCRIPTED_VERTICAL_SPEED: i64 = 1_000_000;
-                    l = l.clamp(-MAX_SCRIPTED_VERTICAL_SPEED, MAX_SCRIPTED_VERTICAL_SPEED);
-                }
+                    let mut v = i64::from(sp) + i64::from(p.acceleration);
+                    if !q.vertical_speed_uncapped {
+                        v = v.min(i64::from(sw));
+                    }
+                    v.clamp(-MAX_SCRIPTED_VERTICAL_SPEED, MAX_SCRIPTED_VERTICAL_SPEED)
+                } else {
+                    let mut v = sp.wrapping_add(p.acceleration);
+                    if !q.vertical_speed_uncapped {
+                        v = v.min(sw);
+                    }
+                    i64::from(v)
+                };
                 pr.vel = rescale(w, pr.vel, f(l, mode));
             }
             (add_trunc(start, pr.vel), pr.vel)
@@ -1164,10 +1192,14 @@ pub fn turn(w: &mut World, id: ObjectId) {
     // spec: S-0306 claim 15 and T1 (a steering projectile's new position P′ includes the cruise lift in every row of T1, the closing step, the deck test and T2; only the steering distance is measured before the lift)
     let newpos = Pos::new(unlifted.x, unlifted.y, unlifted.z.wrapping_add(lift));
     pr.turns += 1;
-    let hp = newpos.z.saturating_sub(w.surface_at(newpos.x, newpos.y));
-    let mut rows = Rows::default();
     let nc = newpos.cell();
     let terrain_new = w.surface_at(newpos.x, newpos.y);
+    let hp = if w.object_cap_active() {
+        newpos.z.saturating_sub(terrain_new)
+    } else {
+        newpos.z.wrapping_sub(terrain_new)
+    };
+    let mut rows = Rows::default();
     let crossing = |a: i32, b: i32, deck: Option<i32>| -> Option<i32> {
         let d = deck?;
         // spec: S-0306 T1 row 1 (revision 89: crossing a bridge deck height going up, from P below it to P′ at or above it, gives 20 below it; going down, from P at or above it to P′ below it, the deck height)
@@ -1228,12 +1260,15 @@ pub fn turn(w: &mut World, id: ObjectId) {
         let sd = if has_target {
             let tp = target_pt.unwrap_or_default();
             // spec: S-0306 claim 15 (the steering distance is measured at P′ before the cruise lift)
-            let (dx, dy) = (i128::from(tp.x - unlifted.x), i128::from(tp.y - unlifted.y));
+            let (dx, dy) = (
+                i128::from(tp.x) - i128::from(unlifted.x),
+                i128::from(tp.y) - i128::from(unlifted.y),
+            );
             // spec: S-0306 Terms (steering distance: ζ = trunc(Δz / 4), 0 for airburst)
             let zeta = if p.airburst {
                 0
             } else {
-                i128::from((tp.z - unlifted.z) / 4)
+                (i128::from(tp.z) - i128::from(unlifted.z)) / 4
             };
             root_n(w, dx * dx + dy * dy + zeta * zeta)
         } else {
@@ -1248,8 +1283,8 @@ pub fn turn(w: &mut World, id: ObjectId) {
             pr.unlocked += 1;
             let reference = target_pt.unwrap_or_default();
             // spec: S-0306 T1 (closing step c_k = d₃(P, target point) − d₃(P′, target point))
-            let ck = d3(w, start, reference) - d3(w, newpos, reference);
-            let ckd = f(i64::from(ck), mode);
+            let ck = i64::from(d3(w, start, reference)) - i64::from(d3(w, newpos, reference));
+            let ckd = f(ck, mode);
             pr.closing = if pr.unlocked <= 60 {
                 pr.closing.add(ckd, mode)
             } else {
@@ -1547,8 +1582,11 @@ fn burst_point(
     let snap = if arrival {
         true
     } else if reached {
-        let zeta = (f9_point.z + pt.z) / 2 - f9_point.z; // spec: S-0306 F9 (ζ = trunc((P_R.z + P.z) / 2) − P_R.z)
-        let (dx, dy) = (i128::from(pt.x - f9_point.x), i128::from(pt.y - f9_point.y));
+        let zeta = (i64::from(f9_point.z) + i64::from(pt.z)) / 2 - i64::from(f9_point.z); // spec: S-0306 F9 (ζ = trunc((P_R.z + P.z) / 2) − P_R.z)
+        let (dx, dy) = (
+            i128::from(pt.x) - i128::from(f9_point.x),
+            i128::from(pt.y) - i128::from(f9_point.y),
+        );
         let nu = root_n(w, dx * dx + dy * dy + i128::from(zeta) * i128::from(zeta));
         let nup = nu / 3; // spec: S-0306 F9 (ν′ = trunc(ν / 3))
         let thr = speed_start.mul(f(2, mode), mode).max(f(128, mode));

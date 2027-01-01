@@ -728,7 +728,9 @@ fn exploding_overlay(w: &mut World, centre: CellXY, det: &Detonation) {
     let g = &rules.combat.general;
     // spec: S-0303 claim 19 (the overlay is removed, the barrel explosion appears at P)
     crate::crush::remove_overlay(w, centre);
-    if let Some(a) = g.barrel_explode.clone() {
+    if let Some(a) = g.barrel_explode.clone()
+        && w.consume_scripted_secondary()
+    {
         crate::combat::effects::anim(w, &a, det.point);
     }
     // spec: S-0303 claim 19 (a nested detonation with the ammunition-crate damage, the demolition warhead, no source object, the outer house)
@@ -748,9 +750,11 @@ fn exploding_overlay(w: &mut World, centre: CellXY, det: &Detonation) {
     let debris = g.barrel_debris.clone();
     for name in &debris {
         if w.rng.percent() < 15 {
-            // spec: S-0317 claim 11 (claim 19's barrel debris is a piece of S-0317) and claim 1 (a detonation's pieces have no house)
-            // spec: S-0303 claim 19 (revision 25: the piece is created at P with the creation draws of S-0317 claim 3, or claim 4 for a meteor type, right after the draw rᵢ* that chose it and before the particle system's percent draw r)
-            crate::pieces::create_named(w, name, det.point, None);
+            if w.consume_scripted_secondary() {
+                // spec: S-0317 claim 11 (claim 19's barrel debris is a piece of S-0317) and claim 1 (a detonation's pieces have no house)
+                // spec: S-0303 claim 19 (revision 25: the piece is created at P with the creation draws of S-0317 claim 3, or claim 4 for a meteor type, right after the draw rᵢ* that chose it and before the particle system's percent draw r)
+                crate::pieces::create_named(w, name, det.point, None);
+            }
             break;
         }
     }

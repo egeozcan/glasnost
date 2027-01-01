@@ -505,7 +505,14 @@ pub(crate) fn land(
             // spec: S-0319 claim 9 and F4 (n = R(0, c) + R(0, c), both draws before the first creation, a signed 32-bit sum that wraps; n ≤ 0 makes none)
             let first = w.rng.ranged(0, b.spawn_count, half);
             let n = first.wrapping_add(w.rng.ranged(0, b.spawn_count, half));
-            for _ in 0..n.max(0) {
+            let mut count = n.max(0);
+            if w.object_cap_active() {
+                count = count.min(crate::combat::death::MAX_SCRIPTED_DEBRIS);
+            }
+            for _ in 0..count {
+                if !w.consume_scripted_secondary() {
+                    break;
+                }
                 // spec: S-0319 claim 9 (each at the landing point with no loop delay, repeat factor 1, no reverse request, its own creation draws in turn)
                 crate::combat::effects::anim_marked(w, &name, at, looped);
             }
