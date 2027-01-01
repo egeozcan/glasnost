@@ -10919,3 +10919,284 @@ fn r23_ai_sums_both_building_lines_before_comparing_power() {
         assert_eq!(power::coming_drain(&w, h), expected);
     }
 }
+
+/// Run a timer after the controller or rocket turns that made the target live.
+#[cfg(test)]
+fn r24_after_launch(w: &mut World, source: &str) {
+    let p = compile_v2(source, &[], Some(1), false).unwrap();
+    let mut scripts = Scripts::new(&[p]).unwrap();
+    scripts.after_tick(w, 412);
+    assert_eq!(scripts.faults().next(), None);
+    assert_eq!(scripts.activations(), &[1]);
+}
+
+#[test]
+fn r24_rocket_interception_raises_debris_at_the_height_limit() {
+    use glasnost_sim::{
+        combat::{area, effects::Effect, flying},
+        rocket::{self, Phase},
+    };
+
+    // spec: S-0506 claims 7, 15 and 20, S-0303 claim 6, S-0312 F1, S-0205 claim 1.
+    let mut r = fixture::ruleset();
+    let debris = &mut r.sim.aircraft.get_mut("ROCKET").unwrap().combat;
+    debris.min_debris = Some(1);
+    debris.max_debris = Some(2);
+    debris.debris_anims = Some(vec!["CHIP".into()]);
+    r.sim.general.v3_rocket_pause_frames = Some(1);
+    r.sim.general.v3_rocket_tilt_frames = Some(1);
+    r.sim.weapons.get_mut("Missile").unwrap().damage = Some(500);
+    for capped in [false, true] {
+        // Leave room for the launch lift in legacy play, but not the debris lift.
+        let (height, level) = if capped {
+            (2_147_482_496, 11)
+        } else {
+            (2_147_483_520, 1)
+        };
+        let launcher = r.sim.vehicles.get_mut("LOBBER").unwrap();
+        launcher.combat.primary_fire_flh = Some([0, 0, height]);
+        let (mut w, id, _) = r23_launch(&r, capped, level, 0);
+        for phase in [Phase::Tilt, Phase::Ascent] {
+            w.tick += 1;
+            rocket::tick(&mut w, id);
+            assert_eq!(
+                w.obj(id).unwrap().rocket.as_ref().unwrap().phase,
+                Some(phase)
+            );
+        }
+        assert!(flying::tracked(&w, id));
+        let point = live_unit(&w, id).unwrap().pos;
+        assert_eq!(point.z, if capped { i32::MAX } else { 2_147_483_634 });
+        if capped {
+            r24_after_launch(
+                &mut w,
+                &format!(
+                    "game.trigger_weapon_on('Missile', game.unit_by_id({}), 1)",
+                    id.0
+                ),
+            );
+        } else {
+            // A v2 mutation enables the cap. Detonate the same weapon directly.
+            let combat = &w.rules().combat;
+            let wr = combat.weapon(combat.weapon_index["Missile"]);
+            let det = area::Detonation {
+                point,
+                damage: wr.damage,
+                warhead: wr.warhead,
+                source: None,
+                house: Some(HouseId(1)),
+                resources: true,
+            };
+            area::detonate(&mut w, det);
+        }
+        assert_eq!(w.object_cap_active(), capped);
+        assert!(w.obj(id).unwrap().combat.killed);
+        let z = if capped {
+            i32::MAX
+        } else {
+            point.z.wrapping_add(20)
+        };
+        assert!(w.effects.iter().any(|e| matches!(e,
+            Effect::Anim { name, pos, .. } if name == "CHIP" && pos.z == z
+        )));
+    }
+}
+
+#[test]
+fn r24_storm_cloud_height_and_expiry_at_integer_limits() {
+    use glasnost_rules::sim::AnimationType;
+    use glasnost_sim::{
+        combat::effects::Effect,
+        superweapons::{StormState, storm},
+    };
+
+    // spec: S-0513 claims 14, 16–19 and 46, F4, S-0011, S-0205 claim 1.
+    let mut r = fixture::ruleset();
+    r.registries
+        .entry("superweapons".into())
+        .or_default()
+        .push("STORM".into());
+    r.sim.superweapons.insert(
+        "STORM".into(),
+        SuperweaponType {
+            kind: Some("LightningStorm".into()),
+            action: Some("LightningStorm".into()),
+            ..Default::default()
+        },
+    );
+    r.registries
+        .entry("animations".into())
+        .or_default()
+        .extend(["CLOUD".into(), "BOLT".into()]);
+    let height = 616_343_272;
+    r.sim.animations.insert(
+        "BOLT".into(),
+        AnimationType {
+            canvas_height: Some(height),
+            frame_count: Some(3),
+            ..Default::default()
+        },
+    );
+    let weather = &mut r.sim.general.superweapons;
+    weather.weather_con_clouds = Some(vec!["CLOUD".into()]);
+    weather.weather_con_bolts = Some(vec!["BOLT".into()]);
+    weather.lightning_deferment = Some(0);
+    weather.lightning_storm_duration = Some(0);
+    weather.lightning_hit_delay = Some(1);
+    weather.lightning_scatter_delay = Some(0);
+    let cell = testkit::mid(32, 0, 0);
+    let p = compile_v2(
+        &format!(
+            "game.trigger_superweapon('lightning_storm', 0, {}, {})",
+            cell.x, cell.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    for frames in [3, i32::MIN] {
+        r.sim.animations.insert(
+            "CLOUD".into(),
+            AnimationType {
+                frame_count: Some(frames),
+                ..Default::default()
+            },
+        );
+        for capped in [false, true] {
+            let mut w = testkit::game_with(&r, 32, 416);
+            w.cells.grid.get_mut(cell).unwrap().level = 1;
+            if capped {
+                let mut scripts = Scripts::new(std::slice::from_ref(&p)).unwrap();
+                scripts.before_tick(&mut w, 416);
+                assert_eq!(scripts.faults().next(), None);
+            } else {
+                storm::request(&mut w, Some(HouseId(0)), cell, 0, 0);
+            }
+            assert_eq!(w.object_cap_active(), capped);
+            assert_eq!(w.sw.storm.state, StormState::Raging);
+            storm::update(&mut w);
+            assert_eq!(w.sw.clouds.len(), 1);
+            let lift = storm::cloud_lift(height, w.rules().mode);
+            assert!(lift.checked_add(104).is_none());
+            let z = if capped {
+                i32::MAX
+            } else {
+                lift.wrapping_add(104)
+            };
+            assert_eq!(w.sw.clouds[0].pos.z, z);
+            // A three-frame cloud strikes and expires at c + 3. A negative
+            // count is empty in capped play, while legacy F - 1 wraps.
+            for tick in 1..=4 {
+                w.tick = tick;
+                storm::update(&mut w);
+                let present = if frames == 3 { tick < 3 } else { !capped };
+                assert_eq!(!w.sw.clouds.is_empty(), present);
+            }
+            let struck = w
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::Anim { name, .. } if name == "BOLT"));
+            assert_eq!(struck, frames == 3 || !capped);
+            assert_eq!(w.sw.storm.state == StormState::Idle, frames == 3 || capped);
+        }
+    }
+}
+
+#[test]
+fn r24_scripted_carrier_aircraft_removal_regenerates_and_relaunches_after_load() {
+    use glasnost_sim::{
+        save,
+        spawn::{self, ControllerState, SlotState, SpawnController},
+        world::Target,
+    };
+
+    fn controller(w: &World, id: ObjectId) -> &SpawnController {
+        w.obj(id).unwrap().spawn.as_ref().unwrap()
+    }
+
+    // spec: S-0506 claims 2–9, S-0501 claims 35–36 and T4.
+    let mut r = fixture::ruleset();
+    let mut wing = r.sim.aircraft["JET"].clone();
+    wing.spawned = Some(true);
+    r.sim.aircraft.insert("WING".into(), wing);
+    r.registries
+        .get_mut("aircraft")
+        .unwrap()
+        .push("WING".into());
+    let carrier = r.sim.vehicles.get_mut("LOBBER").unwrap();
+    carrier.missile_spawn = Some(false);
+    carrier.combat.spawns = Some("WING".into());
+    carrier.combat.spawn_regen_rate = Some(20);
+    carrier.combat.primary_fire_flh = Some([0, 0, 0]);
+    let start = testkit::mid(32, 0, 0);
+    let target = Target::Cell(testkit::mid(32, 8, 0));
+    for transform in [false, true] {
+        let mut w = testkit::game_with(&r, 32, 412);
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "LOBBER", 0, start, 0);
+        spawn::shot(&mut w, id, target);
+        spawn::pass(&mut w, id);
+        w.tick += 10;
+        spawn::pass(&mut w, id);
+        let launched = controller(&w, id).clone();
+        let old = launched.slots[0].object.unwrap();
+        assert_eq!(launched.state, ControllerState::CoolingDown);
+        assert_eq!(launched.slots[0].state, SlotState::Attacking);
+        assert_eq!(live_unit(&w, old).unwrap().target, Some(target));
+        assert!(!spawn::missile_type(&w, old));
+        assert!(!spawn::kamikaze(&w, old));
+
+        // A normal loss notification for a healthy aircraft changes nothing.
+        spawn::lost(&mut w, old);
+        assert_eq!(controller(&w, id), &launched);
+        let unit = format!("game.unit_by_id({})", old.0);
+        if transform {
+            // The carrier occupies the launch cell, blocking a ground replacement.
+            r24_after_launch(&mut w, &format!("unit.transform({unit}, 'CART')"));
+            assert_eq!(controller(&w, id), &launched);
+            assert_eq!(spawn::launcher_of(&w, old), Some(id));
+            let replacement = ObjectId(w.next_id);
+            r24_after_launch(&mut w, &format!("unit.transform({unit}, 'JET')"));
+            let jet = live_unit(&w, replacement).unwrap();
+            assert_eq!(jet.kind, Kind::Aircraft);
+            assert_eq!(
+                Some(jet.type_index),
+                w.rules().index_of(Kind::Aircraft, "JET")
+            );
+            assert_eq!(spawn::launcher_of(&w, replacement), None);
+        } else {
+            r24_after_launch(&mut w, &format!("unit.despawn({unit})"));
+        }
+        assert!(w.obj(old).is_none());
+        assert_eq!(spawn::launcher_of(&w, old), None);
+        let slot = &controller(&w, id).slots[0];
+        assert_eq!(slot.state, SlotState::Empty);
+        assert_eq!(slot.object, None);
+        assert_eq!(slot.until, w.tick + 20);
+
+        let mut restored =
+            save::load(&save::save(&w), w.rules_arc(), testkit::catalogue()).unwrap();
+        assert_eq!(save::state_hash(&w), save::state_hash(&restored));
+        for world in [&mut w, &mut restored] {
+            world.tick += 10;
+            spawn::pass(world, id);
+            assert_eq!(controller(world, id).state, ControllerState::Idle);
+            assert_eq!(controller(world, id).slots[0].state, SlotState::Empty);
+            world.tick += 10;
+            spawn::pass(world, id);
+            let slot = &controller(world, id).slots[0];
+            assert_eq!(slot.state, SlotState::Docked);
+            let fresh = slot.object.unwrap();
+            assert_ne!(fresh, old);
+            assert!(!world.obj(fresh).unwrap().on_map);
+            assert_eq!(spawn::launcher_of(world, fresh), Some(id));
+            world.tick += 10;
+            spawn::pass(world, id);
+            let slot = &controller(world, id).slots[0];
+            assert_eq!(slot.state, SlotState::Attacking);
+            assert_eq!(slot.object, Some(fresh));
+            assert_eq!(live_unit(world, fresh).unwrap().target, Some(target));
+        }
+        assert_eq!(save::state_hash(&w), save::state_hash(&restored));
+    }
+}

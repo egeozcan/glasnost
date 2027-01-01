@@ -9,6 +9,7 @@ use glasnost_num::F64;
 use crate::combat::damage::{self, Hit};
 use crate::combat::data::WeaponId;
 use crate::combat::effects::{self, Effect};
+use crate::combat::projectile::offset;
 use crate::combat::veterancy::{self, Rank, type_combat};
 use crate::infantry::Seq;
 use crate::rules::Kind;
@@ -90,7 +91,7 @@ fn throw_debris(w: &mut World, p: &DebrisPlan) {
     }
     let metallic = w.rules().combat.general.metallic_debris.clone();
     // spec: S-0312 F1 (debris animations raised by 20 leptons)
-    let raised = Pos::new(p.pos.x, p.pos.y, p.pos.z + 20);
+    let raised = Pos::new(p.pos.x, p.pos.y, offset(w, p.pos.z, 20));
     if !tc.debris_types.is_empty() {
         // spec: S-0312 claim 4 (revision 44: the voxel debris consists of S-0317 pieces, objects of play created at the unraised position with S-0317 claims 3 and 4 draws, owned by the object's house; that house changes neither their ground-impact hits nor their end's area damage, which carry no attacking house, S-0317 claims 1, 7 and 11)
         deal_debris(w, n, &tc.debris_types, &tc.debris_maximums, p.pos, p.owner);

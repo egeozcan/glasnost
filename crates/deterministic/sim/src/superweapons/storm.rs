@@ -14,6 +14,7 @@ use glasnost_num::{F64, Rounding};
 
 use super::{Cloud, StormState, SwEvent};
 use crate::combat::area::{Detonation, detonate};
+use crate::combat::projectile::offset;
 use crate::rules::{Kind, nearest_double};
 use crate::world::{HouseId, Layer, ObjectId, Pos, World};
 
@@ -235,7 +236,7 @@ fn make_cloud(w: &mut World, cell: CellXY) {
     };
     let mut pos = level_point(w, cell, BRIDGE_LIFT);
     // spec: S-0513 F4 (z = h_level + b₄ + h_c)
-    pos.z += h_c;
+    pos.z = offset(w, pos.z, h_c);
     // spec: S-0513 claim 17 (its creation then takes the animation's own creation draws, S-0109)
     // The cloud's playback is the storm's model (claim 46, `Cloud`), so it is not an ordinary animation in play here.
     let delay = crate::load::anim_created(w, &name, Some((pos.x, pos.y, pos.z)), true);
@@ -266,10 +267,19 @@ fn make_cloud(w: &mut World, cell: CellXY) {
 /// sprite.
 fn frames(w: &World, c: &Cloud) -> i32 {
     // spec: S-0513 claim 46 (F is the frame count of the cloud's current image, not twice a middle field)
-    w.rules()
+    let count = w
+        .rules()
         .animation(&c.anim)
         .and_then(|a| a.frames)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    // spec: S-0513 claim 18 (a short forward cloud never strikes).
+    // Treat a malformed negative count as zero in scripted worlds, so
+    // neither the strike nor the removal threshold can underflow.
+    if w.object_cap_active() {
+        count.max(0)
+    } else {
+        count
+    }
 }
 
 /// A cloud's stage as the weather update of tick `t` finds it (claim 46):
@@ -321,7 +331,7 @@ pub fn update(w: &mut World) {
     let keep: Vec<bool> =
         w.sw.clouds
             .iter()
-            .map(|c| stage(c, t) < frames(w, c) - 1)
+            .map(|c| stage(c, t) < frames(w, c).wrapping_sub(1)) // spec: S-0205 claim 1
             .collect();
     let mut it = keep.into_iter();
     w.sw.clouds.retain(|_| it.next().unwrap_or(false));

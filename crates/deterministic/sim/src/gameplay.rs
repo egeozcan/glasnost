@@ -1719,7 +1719,7 @@ impl Action {
                     live_unit(w, id).is_some()
                 };
                 if ok {
-                    crate::objects::remove(w, id);
+                    remove_scripted_object(w, id);
                     if let Some((j, cell, foundation)) = joiner {
                         crate::walls::joiner_changed(w, j, cell, foundation);
                     }
@@ -2414,6 +2414,18 @@ fn ground_transform_cell_clear(
     rem_marks == 0 && rem_vehicles == 0 && rem_others == 0
 }
 
+/// Scripted removal ends even a healthy aircraft's sortie. Save its launcher
+/// before removal prunes the link, then start the normal regeneration timer.
+fn remove_scripted_object(w: &mut World, id: ObjectId) {
+    let launcher = crate::spawn::launcher_of(w, id);
+    crate::objects::remove(w, id);
+    if let Some(spawner) = launcher
+        && w.obj(id).is_none()
+    {
+        crate::spawn::regenerate_slot(w, spawner, id);
+    }
+}
+
 fn transform_unit_in_world(
     w: &mut World,
     old_id: ObjectId,
@@ -2462,7 +2474,7 @@ fn transform_unit_in_world(
         .and_then(|g| g.tags.get(&old_id).cloned());
     let prev_cap = w.gameplay_object_cap;
     w.gameplay_object_cap = Some(cost);
-    crate::objects::remove(w, old_id);
+    remove_scripted_object(w, old_id);
     w.gameplay_object_cap = prev_cap;
     let new_id = spawn_unit_in_world(w, new_kind, new_type, owner, cell, facing_u8, airborne_z)?;
     let max_hp = crate::combat::damage::strength(w, new_id).max(1);

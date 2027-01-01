@@ -1449,6 +1449,16 @@ pub fn lost(w: &mut World, x: ObjectId) {
     let Some(spawner) = w.spawned.launcher.get(&x).copied() else {
         return;
     };
+    let Some(o) = w.obj(x) else { return };
+    // spec: S-0506 claim 9 (health below 1, a kamikaze, or a rocket type: empty with the regeneration countdown; otherwise unchanged)
+    if o.health < 1 || kamikaze(w, x) || rocket_type(w, x).is_some() {
+        regenerate_slot(w, spawner, x);
+    }
+}
+
+/// Start regeneration only if the launcher still holds this exact object.
+/// A script can permanently remove even a healthy aircraft without a kill.
+pub(crate) fn regenerate_slot(w: &mut World, spawner: ObjectId, x: ObjectId) {
     let Some(c) = controller(w, spawner) else {
         return;
     };
@@ -1459,12 +1469,9 @@ pub fn lost(w: &mut World, x: ObjectId) {
     else {
         return;
     };
-    let Some(o) = w.obj(x) else { return };
-    // spec: S-0506 claim 9 (health below 1, a kamikaze, or a rocket type: empty with the regeneration countdown; otherwise unchanged)
-    if o.health < 1 || kamikaze(w, x) || rocket_type(w, x).is_some() {
-        let r = spawn_rules(w, spawner).unwrap_or_default();
-        empty_slot(w, spawner, i, w.tick.wrapping_add(r.regen));
-    }
+    // spec: S-0506 claim 9 (empty with the spawner type's regeneration countdown)
+    let r = spawn_rules(w, spawner).unwrap_or_default();
+    empty_slot(w, spawner, i, w.tick.wrapping_add(r.regen));
 }
 
 // ---------------------------------------------------------------------
