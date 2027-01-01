@@ -1396,6 +1396,7 @@ impl OwnSummary {
                 *s.on_map_live_counts.entry(tech::type_of(o)).or_default() += 1;
             }
         }
+        s.plant_output = crate::power::adjusted_output(w, house, s.plant_output);
         s.inside_count = i32::try_from(inside).unwrap_or(i32::MAX);
         s
     }

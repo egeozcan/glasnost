@@ -27,15 +27,26 @@ use glasnost_sim::world::{HouseId, ObjectId, World};
 
 /// The output the house's buildings give without a blackout: the sum of
 /// each counted building's output with its health as it is (S-0405 claims 1
-/// and 3, F1). A timed or drain blackout sets the house total to 0 (claim
-/// 5) but not this sum.
+/// and 3, F1), adjusted by the gameplay script. A timed or drain blackout
+/// sets the house total to 0 (claim 5) but does not affect this projection.
 pub fn plant_output(w: &World, house: HouseId) -> i32 {
-    w.objects
+    let output = w
+        .objects
         .values()
         // spec: S-0405 claim 3 (the counted buildings: every building of the house on the map)
         .filter(|o| o.kind == Kind::Building && o.owner == Some(house) && o.on_map)
         .map(|o| power::building_output(w, o.id))
-        .fold(0i32, i32::saturating_add)
+        .fold(0i32, i32::saturating_add);
+    adjusted_output(w, house, output)
+}
+
+/// Apply the same persistent adjustment as the power meter after summing
+/// buildings, so a negative offset can consume output from any plant.
+pub(crate) fn adjusted_output(w: &World, house: HouseId, output: i32) -> i32 {
+    w.gameplay_ext
+        .as_ref()
+        .and_then(|ext| ext.power_offsets.get(&house))
+        .map_or(output, |&(offset, _)| output.saturating_add(offset).max(0))
 }
 
 /// The base drain of building type `t` (S-0405 claim 2, F2, without

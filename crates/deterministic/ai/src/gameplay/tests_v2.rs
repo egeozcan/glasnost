@@ -10758,6 +10758,60 @@ fn r23_turret_attack_uses_the_shifted_aim_point_for_check_and_turn() {
 }
 
 #[test]
+fn ai_counts_scripted_output_after_summing_plants_even_during_temporary_blackouts() {
+    use crate::{power, scripted::Script};
+    use glasnost_sim::econ::{TypeRef, power as sim_power};
+
+    // The fixture plant supplies 100. The prospective foundry consumes 30.
+    let h = HouseId(0);
+    for (offset, drain, expected) in [(-50, 80, 50), (50, 110, 150), (-120, 10, 0), (0, 80, 100)] {
+        let mut w = skirmish_game(416).world;
+        testkit::spawn(
+            &mut w,
+            Kind::Building,
+            "POWERPLANT",
+            0,
+            fixture::at(0, 0),
+            0,
+        );
+        let candidate = TypeRef {
+            kind: Kind::Building,
+            index: w.rules().index_of(Kind::Building, "FOUNDRY").unwrap(),
+        };
+        let p = compile_v2(
+            &format!("house.set_power_offset(0, {offset}, {drain})"),
+            &["start"],
+            None,
+            false,
+        )
+        .unwrap();
+        let mut scripts = Scripts::new(&[p]).unwrap();
+        scripts.before_tick(&mut w, 416);
+        assert_eq!(scripts.faults().next(), None);
+        assert_eq!(w.houses[0].econ.power.output, expected);
+        assert_eq!(w.houses[0].econ.power.drain, drain);
+        for blackout in [false, true] {
+            if blackout {
+                // spec: S-0405 claims 5 and 6 (temporary output loss)
+                sim_power::start_blackout(&mut w, h, 10);
+                sim_power::recalc(&mut w, h);
+                assert_eq!(w.houses[0].econ.power.output, 0);
+            }
+            let plan = Script::new(h, fixture::plan());
+            assert_eq!(plan.plant_output(&w), expected);
+            assert_eq!(power::plant_output(&w, h), expected);
+            assert_eq!(plan.power_short(&w), expected <= drain);
+            assert_eq!(power::short(&w, h), expected <= drain);
+            assert_eq!(
+                plan.power_short_after(&w, candidate),
+                expected <= drain + 30
+            );
+            assert_eq!(power::short_after(&w, h, candidate), expected <= drain + 30);
+        }
+    }
+}
+
+#[test]
 fn r23_ai_projects_scripted_power_at_the_limit_with_and_without_a_running_item() {
     use crate::{brain::Brain, power, scripted::Script};
     use glasnost_sim::econ::{TypeRef, power as sim_power};
