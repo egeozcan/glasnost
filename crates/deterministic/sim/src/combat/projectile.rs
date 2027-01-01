@@ -93,7 +93,7 @@ pub(crate) fn difference(w: &World, a: i32, b: i32) -> i64 {
 }
 
 /// Apply an offset to a stored coordinate, preserving the legacy wrap.
-fn offset(w: &World, coordinate: i32, shift: i32) -> i32 {
+pub(crate) fn offset(w: &World, coordinate: i32, shift: i32) -> i32 {
     if w.object_cap_active() {
         coordinate.saturating_add(shift)
     } else {

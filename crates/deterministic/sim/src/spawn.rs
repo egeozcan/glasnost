@@ -18,6 +18,7 @@ use glasnost_rules::sim::{Decimal, SimData};
 use serde::{Deserialize, Serialize};
 
 use crate::combat::data::WarheadId;
+use crate::combat::projectile::{difference, offset};
 use crate::rules::Kind;
 use crate::world::{HouseId, ObjectId, Pos, Target, World};
 
@@ -968,7 +969,7 @@ pub fn docks(w: &World, x: ObjectId, spawner: ObjectId) -> bool {
         return false;
     };
     // spec: S-0506 Slot table and Constants (return height margin 20 leptons, signed)
-    a.on_map && a.pos.cell() == s.pos.cell() && a.pos.z - s.pos.z < 20
+    a.on_map && a.pos.cell() == s.pos.cell() && difference(w, a.pos.z, s.pos.z) < 20
 }
 
 fn set_slot(w: &mut World, spawner: ObjectId, i: usize, state: SlotState, until: i32) {
@@ -1065,11 +1066,11 @@ fn launch(w: &mut World, spawner: ObjectId, i: usize) {
     };
     let fp = crate::combat::position::fire_point(w, spawner, wslot, k);
     // spec: S-0506 claim 7 and Constants (raised by 10 leptons)
-    let mut pos = Pos::new(fp.x, fp.y, fp.z + 10);
+    let mut pos = Pos::new(fp.x, fp.y, offset(w, fp.z, 10));
     let set = rocket_type(w, x);
     if set == Some(RocketSetId::C) {
         // spec: S-0506 claim 7 and Constants (the set-C type: 40 leptons towards map north and map west)
-        pos = Pos::new(pos.x - 40, pos.y - 40, pos.z);
+        pos = Pos::new(offset(w, fp.x, -40), offset(w, fp.y, -40), pos.z);
         // The take-off animation here is cosmetic and no import key names it (S-0506 Import mapping).
     }
     let facing = placement_facing(s.body.value(t));

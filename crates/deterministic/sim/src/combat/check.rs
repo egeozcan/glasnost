@@ -7,6 +7,7 @@ use glasnost_num::F64;
 use glasnost_num::geom::{Facing, delta, direction};
 
 use crate::combat::data::WeaponId;
+use crate::combat::projectile::{difference, offset};
 use crate::combat::range;
 use crate::combat::veterancy::type_combat;
 use crate::combat::weapon::{range_airborne, slot_weapon, versus};
@@ -78,7 +79,7 @@ pub fn building_aim_point(w: &World, id: ObjectId) -> Pos {
     match shift {
         Some([px, py]) => {
             let (dx, dy) = crate::combat::position::pixel_to_leptons(w, px, py);
-            Pos::new(p.x + dx, p.y + dy, p.z)
+            Pos::new(offset(w, p.x, dx), offset(w, p.y, dy), p.z)
         }
         None => p,
     }
@@ -87,8 +88,8 @@ pub fn building_aim_point(w: &World, id: ObjectId) -> Pos {
 /// The direction of a target from a point (S-0204 claim 8).
 pub(crate) fn direction_to(w: &World, from: Pos, to: Pos) -> Facing {
     direction(
-        i64::from(to.x - from.x),
-        i64::from(to.y - from.y),
+        difference(w, to.x, from.x),
+        difference(w, to.y, from.y),
         w.rules().quirks.table_direction,
     )
 }

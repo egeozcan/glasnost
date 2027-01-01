@@ -3,9 +3,9 @@
 //! attack (S-0215 claim 32) and animation-delayed building shots (S-0301
 //! claim 14).
 
-use glasnost_num::geom::{delta, direction};
+use glasnost_num::geom::delta;
 
-use crate::combat::check::{Answer, building_aim_point, check};
+use crate::combat::check::{Answer, building_aim_point, check, direction_to};
 use crate::combat::range::target_point;
 use crate::combat::weapon::{choose_slot, slot_weapon};
 use crate::infantry::Seq;
@@ -14,12 +14,7 @@ use crate::world::{ObjectId, Pos, Target, World};
 
 /// The direction of a target from a point (S-0204 claim 8).
 fn dir(w: &World, from: Pos, t: Target) -> u16 {
-    let to = target_point(w, t);
-    direction(
-        i64::from(to.x - from.x),
-        i64::from(to.y - from.y),
-        w.rules().quirks.table_direction,
-    )
+    direction_to(w, from, target_point(w, t))
 }
 
 /// The stop of a body turn at the target's direction (S-0206 r19 claim 16,

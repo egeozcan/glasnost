@@ -69,9 +69,25 @@ pub fn type_output(w: &World, t: TypeRef) -> i32 {
 /// The drain the house will have once the buildings on its lines are
 /// placed: its drain (S-0405 claim 4) plus the drain of every building item
 /// on its lines, finished or not, less the output those items will add.
+/// Capped matches clamp this public reading only after the full sum.
 pub fn coming_drain(w: &World, house: HouseId) -> i32 {
-    let p = &w.houses[usize::from(house.0)].econ.power;
-    let lines: i32 = w
+    projected_drain(w, house, 0).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+fn net_drain(w: &World, t: TypeRef) -> i64 {
+    let (drain, output) = (type_drain(w, t), type_output(w, t));
+    if w.object_cap_active() {
+        i64::from(drain) - i64::from(output)
+    } else {
+        i64::from(drain.wrapping_sub(output))
+    }
+}
+
+/// Keep the full projection through the candidate comparison. A scripted
+/// offset can already have brought the house drain to the storage limit.
+fn projected_drain(w: &World, house: HouseId, candidate: i64) -> i64 {
+    let current = w.houses[usize::from(house.0)].econ.power.drain;
+    let lines = w
         .econ
         .lines
         .lines
@@ -79,9 +95,13 @@ pub fn coming_drain(w: &World, house: HouseId) -> i32 {
         .filter(|l| l.house == house)
         .filter_map(|l| l.item.as_ref())
         .filter(|i| i.t.kind == Kind::Building)
-        .map(|i| type_drain(w, i.t) - type_output(w, i.t))
-        .sum();
-    p.drain + lines
+        .map(|i| net_drain(w, i.t));
+    if w.object_cap_active() {
+        i64::from(current) + lines.sum::<i64>() + candidate
+    } else {
+        let drain = lines.fold(current, |d, item| d.wrapping_add(item as i32));
+        i64::from(drain.wrapping_add(candidate as i32))
+    }
 }
 
 /// Whether the house's plants leave it short of power, read as a person
@@ -93,7 +113,7 @@ pub fn short(w: &World, house: HouseId) -> bool {
 
 /// [`short`] with a precomputed [`plant_output`] for `house`.
 pub(crate) fn short_with(w: &World, house: HouseId, output: i32) -> bool {
-    output <= coming_drain(w, house)
+    i64::from(output) <= projected_drain(w, house, 0)
 }
 
 /// Whether building `t` now would leave the house short of power: its
@@ -110,8 +130,8 @@ pub(crate) fn short_after_with(w: &World, house: HouseId, output: i32, t: TypeRe
 
 // nocite: design: only positive net drain needs a plant scan.
 fn short_after_lazy(w: &World, house: HouseId, output: impl FnOnce() -> i32, t: TypeRef) -> bool {
-    let d = type_drain(w, t) - type_output(w, t);
-    d > 0 && output() <= coming_drain(w, house) + d
+    let d = net_drain(w, t);
+    d > 0 && i64::from(output()) <= projected_drain(w, house, d)
 }
 
 /// Power before a building (M7b AI round 2): for every build order for a

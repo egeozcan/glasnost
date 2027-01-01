@@ -826,7 +826,7 @@ impl World {
     /// Whether object creation is currently subject to `MAX_WORLD_OBJECTS`
     /// (during gameplay action application or for the remainder of a v2
     /// gameplay-scripted match).
-    pub(crate) fn object_cap_active(&self) -> bool {
+    pub fn object_cap_active(&self) -> bool {
         self.gameplay_object_cap.is_some()
             || self.gameplay_ext.as_ref().is_some_and(|g| g.object_cap)
     }

@@ -10476,3 +10476,386 @@ fn r22_projectile_detonation_uses_extreme_heights_for_area_and_debris() {
         assert_eq!(w.rng, rng);
     }
 }
+
+/// The fixture's LOBBER is a one-slot launcher. Run the two controller
+/// passes separately so the placement can be checked before any flight.
+#[cfg(test)]
+fn r23_launch(
+    r: &glasnost_rules::schema::Ruleset,
+    capped: bool,
+    level: i8,
+    target_level: i8,
+) -> (World, ObjectId, glasnost_sim::world::Pos) {
+    use glasnost_sim::{combat::position, rocket::Phase, spawn, world::Target};
+
+    let mut w = testkit::game_with(r, 32, 412);
+    if capped {
+        w.activate_object_cap();
+    }
+    let start = testkit::mid(32, 0, 0);
+    let end = testkit::mid(32, 8, 0);
+    w.cells.grid.get_mut(start).unwrap().level = level;
+    w.cells.grid.get_mut(end).unwrap().level = target_level;
+    let launcher = testkit::spawn(&mut w, Kind::Vehicle, "LOBBER", 0, start, 16384);
+    let id = w.obj(launcher).unwrap().spawn.as_ref().unwrap().slots[0]
+        .object
+        .unwrap();
+    let fp = position::fire_point(&w, launcher, 0, 0);
+    let next = w.next_id;
+    let rng = w.rng.clone();
+    spawn::shot(&mut w, launcher, Target::Cell(end));
+    spawn::pass(&mut w, launcher);
+    w.tick += 10;
+    spawn::pass(&mut w, launcher);
+    let o = w.obj(id).unwrap();
+    assert!(o.on_map);
+    let rs = o.rocket.as_ref().unwrap();
+    assert_eq!(rs.phase, Some(Phase::Pause));
+    assert_eq!(rs.aim.unwrap().cell(), end);
+    assert_eq!(w.next_id, next);
+    assert_eq!(w.rng, rng);
+    (w, id, fp)
+}
+
+#[test]
+fn r23_launch_offsets_at_both_coordinate_limits() {
+    use glasnost_sim::{spawn::RocketSetId, world::Pos};
+
+    // spec: S-0506 claim 7. The level-11 surface leaves only seven
+    // leptons above the set-A fire point for the ten-lepton lift.
+    let mut r = fixture::ruleset();
+    let launcher = r.sim.vehicles.get_mut("LOBBER").unwrap();
+    launcher.combat.primary_fire_flh = Some([0, 0, 2_147_482_496]);
+    for capped in [false, true] {
+        let (w, id, fp) = r23_launch(&r, capped, 11, 0);
+        assert_eq!(fp.z, 2_147_483_640);
+        let o = w.obj(id).unwrap();
+        assert_eq!(o.rocket.as_ref().unwrap().set, RocketSetId::A);
+        let z = if capped { i32::MAX } else { i32::MIN + 2 };
+        assert_eq!(o.pos, Pos::new(fp.x, fp.y, z));
+    }
+
+    // Facing east, both muzzle translations plus the base point give
+    // i32::MIN under S-0313. Set C then shifts both axes by -40.
+    r.sim.general.c_misl_type = r.sim.general.v3_rocket_type.take();
+    let launcher = r.sim.vehicles.get_mut("LOBBER").unwrap();
+    launcher.combat.primary_fire_flh = Some([2_147_475_328, -2_147_475_328, 0]);
+    for capped in [false, true] {
+        let (w, id, fp) = r23_launch(&r, capped, 0, 0);
+        assert_eq!(fp, Pos::new(i32::MIN, i32::MIN, 0));
+        let o = w.obj(id).unwrap();
+        assert_eq!(o.rocket.as_ref().unwrap().set, RocketSetId::C);
+        let xy = if capped { i32::MIN } else { i32::MAX - 39 };
+        assert_eq!(o.pos, Pos::new(xy, xy, 10));
+    }
+}
+
+#[test]
+fn r23_set_c_raise_and_flight_across_the_height_boundary() {
+    use glasnost_sim::{
+        rocket::{self, Phase},
+        spawn::RocketSetId,
+        world::Pos,
+    };
+
+    // spec: S-0506 claims 14–19 and 24. A single raise adds fourteen
+    // leptons. A positive ascent keeps legacy flight below the aim point.
+    // With negative final pitch the first step wraps it back above the
+    // target, so both modes also reach descent with an extreme z delta.
+    for downward in [false, true] {
+        let mut r = fixture::ruleset();
+        let launcher = r.sim.vehicles.get_mut("LOBBER").unwrap();
+        launcher.combat.primary_fire_flh = Some([0, 0, 2_147_483_520]);
+        let g = &mut r.sim.general;
+        g.c_misl_type = g.v3_rocket_type.take();
+        g.c_misl_pause_frames = Some(1);
+        g.c_misl_tilt_frames = Some(2);
+        g.c_misl_raise_rate = Some(Decimal("14".into()));
+        g.c_misl_acceleration = Some(Decimal("4".into()));
+        if downward {
+            g.c_misl_pitch_final = Some(Decimal("-1".into()));
+            g.c_misl_turn_rate = Some(Decimal("4".into()));
+        }
+        for capped in [false, true] {
+            let target_level = if downward { -1 } else { 1 };
+            let (mut w, id, fp) = r23_launch(&r, capped, 1, target_level);
+            let start = Pos::new(fp.x - 40, fp.y - 40, 2_147_483_634);
+            assert_eq!(w.obj(id).unwrap().pos, start);
+            assert_eq!(w.surface_at(start.x, start.y), 104);
+            let next = w.next_id;
+            let rng = w.rng.clone();
+            let raised = if capped { i32::MAX } else { i32::MIN };
+            for (phase, height) in [
+                (Phase::Raise, start.z),
+                (Phase::Raise, raised),
+                (Phase::Ascent, raised),
+            ] {
+                w.tick += 1;
+                rocket::tick(&mut w, id);
+                let o = w.obj(id).unwrap();
+                let rs = o.rocket.as_ref().unwrap();
+                assert_eq!(rs.set, RocketSetId::C);
+                assert_eq!(rs.phase, Some(phase));
+                assert_eq!(o.pos.z, height);
+            }
+            w.tick += 1;
+            rocket::tick(&mut w, id);
+            let o = w.obj(id).unwrap();
+            let rs = o.rocket.as_ref().unwrap();
+            assert_eq!(rs.phase, Some(Phase::Cruise));
+            assert!(rs.d0 > 0);
+            if downward || !capped {
+                assert!(rs.aim.unwrap().z.checked_sub(o.pos.z).is_none());
+            } else {
+                assert_eq!(o.pos.z, i32::MAX);
+            }
+
+            w.tick += 1;
+            rocket::tick(&mut w, id);
+            let phase = w.obj(id).unwrap().rocket.as_ref().unwrap().phase;
+            if capped || downward {
+                assert_eq!(phase, Some(Phase::Descent));
+                w.tick += 1;
+                rocket::tick(&mut w, id);
+                let rs = w.obj(id).unwrap().rocket.as_ref().unwrap();
+                assert_eq!(rs.phase, Some(Phase::Descent));
+                assert_eq!(rs.pitch.to_f64().is_sign_negative(), capped);
+            } else {
+                assert_eq!(phase, Some(Phase::Cruise));
+                assert!(w.obj(id).unwrap().pos.z < 0);
+            }
+            assert_eq!(w.next_id, next);
+            assert_eq!(w.rng, rng);
+        }
+    }
+}
+
+#[test]
+fn r23_lazy_cruise_widens_both_horizontal_differences() {
+    use glasnost_num::{F64, geom::direction};
+    use glasnost_sim::{
+        rocket::{self, Phase},
+        world::Pos,
+    };
+
+    // spec: S-0506 F6. Hold position while the ascent records the
+    // distance and the first lazy cruise tick steers toward a far aim.
+    let mut r = fixture::ruleset();
+    let launcher = r.sim.vehicles.get_mut("LOBBER").unwrap();
+    launcher.combat.primary_fire_flh = Some([0, 0, 1024]);
+    let g = &mut r.sim.general;
+    g.v3_rocket_pause_frames = Some(1);
+    g.v3_rocket_tilt_frames = Some(0);
+    g.v3_rocket_pitch_final = Some(Decimal("0".into()));
+    g.v3_rocket_acceleration = Some(Decimal("0".into()));
+    for capped in [false, true] {
+        let (mut w, id, fp) = r23_launch(&r, capped, 0, 0);
+        let rs = w.obj_mut(id).unwrap().rocket.as_mut().unwrap();
+        rs.aim = Some(Pos::new(i32::MIN, i32::MIN, 0));
+        for phase in [Phase::Tilt, Phase::Ascent, Phase::Cruise, Phase::Cruise] {
+            w.tick += 1;
+            rocket::tick(&mut w, id);
+            assert_eq!(
+                w.obj(id).unwrap().rocket.as_ref().unwrap().phase,
+                Some(phase)
+            );
+        }
+        let o = w.obj(id).unwrap();
+        let rs = o.rocket.as_ref().unwrap();
+        let d = if capped {
+            assert_eq!(rs.d0, i32::MAX);
+            i64::from(i32::MIN) - i64::from(fp.x)
+        } else {
+            assert!(rs.d0 < 0);
+            i64::from(i32::MIN.wrapping_sub(fp.x))
+        };
+        assert_eq!(
+            o.body.target,
+            direction(d, d, w.rules().quirks.table_direction)
+        );
+        assert_eq!(rs.pitch.to_f64().lt(F64::ZERO), !capped);
+    }
+}
+
+#[test]
+fn r23_turret_attack_uses_the_shifted_aim_point_for_check_and_turn() {
+    use glasnost_num::geom::direction;
+    use glasnost_sim::{
+        combat::{behave, check, position},
+        rules::Behaviour,
+        world::{Pos, Target},
+    };
+
+    // spec: S-0310 claim 4 and S-0215 claim 32. The positive shift
+    // overflows both additions. The negative one gives a representable
+    // origin but both target differences exceed the signed range.
+    for row in [251_656_000, -251_656_288] {
+        let mut r = testkit::combat_ruleset();
+        let tower = r.sim.buildings.get_mut("TOWER").unwrap();
+        tower.primary_fire_pixel_offset = Some([0, row]);
+        for capped in [false, true] {
+            let mut w = testkit::game_with(&r, 32, 413);
+            if capped {
+                w.activate_object_cap();
+            }
+            let start = testkit::mid(32, 0, 0);
+            let end = testkit::mid(32, 2, 2);
+            let id = testkit::spawn(&mut w, Kind::Building, "TOWER", 0, start, 0);
+            let victim = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 1, end, 0);
+            let target = Some(Target::Object(victim));
+            let stale = w.rules().quirks.stale_suspended_revert;
+            let tick = w.tick;
+            let o = w.obj_mut(id).unwrap();
+            o.beh.force(Behaviour::Attack, tick, stale);
+            o.target = target;
+
+            let base = w.reference_point(id);
+            assert_eq!(base, Pos::new(8320, 8320, 0));
+            let (dx, dy) = position::pixel_to_leptons(&w, 0, row);
+            assert_eq!(dx, dy);
+            assert_eq!(base.x.checked_add(dx).is_none(), row > 0);
+            let origin = if capped {
+                base.x.saturating_add(dx)
+            } else {
+                base.x.wrapping_add(dx)
+            };
+            assert_eq!(
+                check::building_aim_point(&w, id),
+                Pos::new(origin, origin, 0)
+            );
+            let to = w.reference_point(victim);
+            assert_eq!(to.x.checked_sub(origin).is_none(), !capped || row < 0);
+            let d = if capped {
+                i64::from(to.x) - i64::from(origin)
+            } else {
+                i64::from(to.x.wrapping_sub(origin))
+            };
+            let facing = direction(d, d, w.rules().quirks.table_direction);
+            let next = w.next_id;
+            let rng = w.rng.clone();
+            assert_eq!(
+                check::check(&w, id, target, 0, true),
+                check::Answer::NotFacing
+            );
+            assert_eq!(behave::building_process(&mut w, id), 2);
+            let turn = w.obj(id).unwrap().turret;
+            assert_eq!(turn.target, facing);
+            w.tick += turn.duration;
+            assert_eq!(
+                check::check(&w, id, target, 0, true),
+                check::Answer::CanFire
+            );
+            assert_eq!(w.next_id, next);
+            assert_eq!(w.rng, rng);
+        }
+    }
+}
+
+#[test]
+fn r23_ai_projects_scripted_power_at_the_limit_with_and_without_a_running_item() {
+    use crate::{brain::Brain, power, scripted::Script};
+    use glasnost_sim::econ::{TypeRef, power as sim_power};
+
+    let mut r = fixture::ruleset();
+    r.sim.buildings.get_mut("YARD").unwrap().econ.power = Some(-2_147_383_647);
+    r.sim.buildings.get_mut("REFINERY").unwrap().econ.power = Some(-100);
+    r.sim.buildings.get_mut("SCANNER").unwrap().econ.power = Some(-100_000);
+    let rules = Arc::new(SimRules::new(&r, "synthetic-r23-power"));
+    let building = |name| TypeRef {
+        kind: Kind::Building,
+        index: rules.index_of(Kind::Building, name).unwrap(),
+    };
+    let item = building("REFINERY");
+    let candidate = building("FOUNDRY");
+    let h = HouseId(0);
+    let p = compile_v2(
+        "house.set_power_offset(0, 0, 100000)",
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let map = fixture::map();
+    for capped in [false, true] {
+        for running in [false, true] {
+            let mut w = Game::new(
+                rules.clone(),
+                &map,
+                "duel",
+                fixture::catalogue(),
+                fixture::setup(414),
+            )
+            .unwrap()
+            .world;
+            testkit::spawn(&mut w, Kind::Building, "YARD", 0, fixture::at(-6, 0), 0);
+            sim_power::recalc(&mut w, h);
+            assert_eq!(w.houses[0].econ.power.drain, 2_147_383_647);
+            if running {
+                production::build(&mut w, h, item);
+                let line = production::line_of(&w, h, item).unwrap();
+                assert_eq!(line.item.as_ref().unwrap().t, item);
+                assert_eq!(power::coming_drain(&w, h), 2_147_383_747);
+            }
+            if capped {
+                let mut scripts = Scripts::new(std::slice::from_ref(&p)).unwrap();
+                scripts.before_tick(&mut w, 414);
+                assert_eq!(scripts.faults().next(), None);
+            } else {
+                // A v2 mutation activates the cap. Reach the identical
+                // legacy meter reading with a second on-map building.
+                testkit::spawn(&mut w, Kind::Building, "SCANNER", 0, fixture::at(0, 0), 0);
+                sim_power::recalc(&mut w, h);
+            }
+            assert_eq!(w.object_cap_active(), capped);
+            assert_eq!(w.houses[0].econ.power.drain, i32::MAX);
+            let expected = if running && !capped {
+                i32::MAX.wrapping_add(100)
+            } else {
+                i32::MAX
+            };
+            assert_eq!(power::coming_drain(&w, h), expected);
+            let plan = Script::new(h, fixture::plan());
+            assert_eq!(plan.power_short(&w), capped || !running);
+            assert_eq!(plan.power_short_after(&w, candidate), capped);
+            assert_eq!(power::short_after(&w, h, candidate), capped);
+            assert!(!plan.power_short_after(&w, building("POWERPLANT")));
+
+            // A normal brain's economy pass also reads the cached output.
+            let mut brain = Brain::new(&w, &map, h);
+            assert!(brain.thinks_at(w.tick));
+            let _ = brain.think(&w);
+        }
+    }
+}
+
+#[test]
+fn r23_ai_sums_both_building_lines_before_comparing_power() {
+    use crate::power;
+    use glasnost_sim::econ::TypeRef;
+
+    let mut r = fixture::ruleset();
+    let defence = r.sim.buildings.get_mut("PARADEGROUND").unwrap();
+    defence.defense = Some(true);
+    defence.econ.power = Some(-i32::MAX);
+    r.sim.buildings.get_mut("REFINERY").unwrap().econ.power = Some(-100);
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, fixture::SIZE, 415);
+        if capped {
+            w.activate_object_cap();
+        }
+        let h = HouseId(0);
+        testkit::spawn(&mut w, Kind::Building, "YARD", 0, fixture::at(-6, 0), 0);
+        for name in ["REFINERY", "PARADEGROUND"] {
+            let item = TypeRef {
+                kind: Kind::Building,
+                index: w.rules().index_of(Kind::Building, name).unwrap(),
+            };
+            production::build(&mut w, h, item);
+            let line = production::line_of(&w, h, item).unwrap();
+            assert_eq!(line.item.as_ref().unwrap().t, item);
+        }
+        assert_eq!(power::short(&w, h), capped);
+        let expected = if capped { i32::MAX } else { i32::MIN + 99 };
+        assert_eq!(power::coming_drain(&w, h), expected);
+    }
+}
