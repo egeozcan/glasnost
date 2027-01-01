@@ -146,6 +146,7 @@ struct PendingToken {
 
 #[derive(Default)]
 struct Handles {
+    v2: bool,
     unit_tables: BTreeMap<ObjectId, Table>,
     unit_ids: BTreeMap<moonseed::ObjectId, ObjectId>,
     building_tables: BTreeMap<ObjectId, Table>,
@@ -156,6 +157,13 @@ struct Handles {
 }
 
 impl Handles {
+    fn new(v2: bool) -> Self {
+        Self {
+            v2,
+            ..Self::default()
+        }
+    }
+
     fn set(
         &mut self,
         rt: &mut Runtime,
@@ -178,6 +186,9 @@ impl Handles {
         t: &Table,
         id: ObjectId,
     ) -> moonseed::Result<()> {
+        if !self.v2 {
+            return Ok(());
+        }
         let Some(tags) = w.gameplay_ext.as_ref().and_then(|g| g.tags.get(&id)) else {
             return Ok(());
         };
@@ -648,22 +659,24 @@ fn install(
 ) -> moonseed::Result<Handles> {
     let game: Table = rt.globals().raw_get(rt, "game")?;
     game.raw_set(rt, "version", VERSION)?;
-    game.raw_set(rt, "api_version", API_VERSION)?;
     game.raw_set(rt, "tick", batch.tick)?;
-    let fp = w.cells.footprint();
-    let map_tbl = rt.create_table()?;
-    map_tbl.raw_set(rt, "width", fp.width)?;
-    map_tbl.raw_set(rt, "height", fp.height)?;
-    map_tbl.raw_set(rt, "coordinate_side", i32::from(fp.coordinate_side()))?;
-    map_tbl.raw_set(rt, "playable_x", fp.local[0])?;
-    map_tbl.raw_set(rt, "playable_y", fp.local[1])?;
-    // nocite: design: Footprint::local array indices 2 and 3 (width and height)
-    map_tbl.raw_set(rt, "playable_width", fp.local[2])?;
-    // nocite: design: Footprint::local array index 3
-    map_tbl.raw_set(rt, "playable_height", fp.local[3])?;
-    game.raw_set(rt, "map", map_tbl)?;
+    if p.v2 {
+        game.raw_set(rt, "api_version", API_VERSION)?;
+        let fp = w.cells.footprint();
+        let map_tbl = rt.create_table()?;
+        map_tbl.raw_set(rt, "width", fp.width)?;
+        map_tbl.raw_set(rt, "height", fp.height)?;
+        map_tbl.raw_set(rt, "coordinate_side", i32::from(fp.coordinate_side()))?;
+        map_tbl.raw_set(rt, "playable_x", fp.local[0])?;
+        map_tbl.raw_set(rt, "playable_y", fp.local[1])?;
+        // nocite: design: Footprint::local array indices 2 and 3 (width and height)
+        map_tbl.raw_set(rt, "playable_width", fp.local[2])?;
+        // nocite: design: Footprint::local array index 3
+        map_tbl.raw_set(rt, "playable_height", fp.local[3])?;
+        game.raw_set(rt, "map", map_tbl)?;
+    }
 
-    let mut handles = Handles::default();
+    let mut handles = Handles::new(p.v2);
     let events = rt.create_table()?;
     let mut count: usize = 0;
     if let Some(facts) = batch.facts {
@@ -794,19 +807,25 @@ pub(super) fn run(
     globals.raw_set(&mut rt, "_changes", queue.clone())?;
     run_prelude(&mut rt, &PRELUDE, "api:")?;
 
-    // Re-expose `_changes`, `_prng`, and `_query_yield` for `EXT_PRELUDE`.
-    let init_prng = prior_prng.unwrap_or(prng_seed);
-    let prng_tbl = rt.create_table()?;
-    prng_tbl.raw_set(&mut rt, 1, i64::from(init_prng[0]))?;
-    // nocite: design: 1-based Lua indices 2 and 3 for PRNG state lane 1 and touched flag
-    prng_tbl.raw_set(&mut rt, 2, i64::from(init_prng[1]))?;
-    // nocite: design: 1-based Lua index 3 for PRNG touched flag
-    prng_tbl.raw_set(&mut rt, 3, false)?;
-    let query_fn = rt.make_closure(QUERY_SYMBOL, ())?;
-    globals.raw_set(&mut rt, "_changes", queue.clone())?;
-    globals.raw_set(&mut rt, "_prng", prng_tbl.clone())?;
-    globals.raw_set(&mut rt, "_query_yield", query_fn)?;
-    run_prelude(&mut rt, &EXT_PRELUDE, "api_ext:")?;
+    // Only install `EXT_PRELUDE` (PRNG, queries, v2 commands) for v2 programs
+    // so legacy v1 programs run in a strictly v1-compatible environment.
+    let prng_tbl = if program.v2 {
+        let init_prng = prior_prng.unwrap_or(prng_seed);
+        let prng_tbl = rt.create_table()?;
+        prng_tbl.raw_set(&mut rt, 1, i64::from(init_prng[0]))?;
+        // nocite: design: 1-based Lua indices 2 and 3 for PRNG state lane 1 and touched flag
+        prng_tbl.raw_set(&mut rt, 2, i64::from(init_prng[1]))?;
+        // nocite: design: 1-based Lua index 3 for PRNG touched flag
+        prng_tbl.raw_set(&mut rt, 3, false)?;
+        let query_fn = rt.make_closure(QUERY_SYMBOL, ())?;
+        globals.raw_set(&mut rt, "_changes", queue.clone())?;
+        globals.raw_set(&mut rt, "_prng", prng_tbl.clone())?;
+        globals.raw_set(&mut rt, "_query_yield", query_fn)?;
+        run_prelude(&mut rt, &EXT_PRELUDE, "api_ext:")?;
+        Some(prng_tbl)
+    } else {
+        None
+    };
 
     let logs_tbl = rt.create_table()?;
     globals.raw_set(&mut rt, "_logs", logs_tbl.clone())?;
@@ -828,6 +847,9 @@ pub(super) fn run(
         match rt.run(remaining_fuel, &mut journal) {
             Ok(StepOutcome::Completed) => break,
             Ok(StepOutcome::Waiting(key)) => {
+                if !program.v2 {
+                    return Err(Fault::Query);
+                }
                 let spent = rt.fuel_consumed().saturating_sub(last_fuel);
                 last_fuel = rt.fuel_consumed();
                 remaining_fuel = remaining_fuel
@@ -860,17 +882,21 @@ pub(super) fn run(
     }
 
     // Read PRNG state back (preserving prior_prng if untouched).
-    // nocite: design: 1-based Lua index 3 for PRNG touched flag
-    let prng_touched: bool = prng_tbl.raw_get(&mut rt, 3).unwrap_or(false);
-    let next_prng = if prng_touched {
-        let s0: i64 = prng_tbl.raw_get(&mut rt, 1).map_err(|_| Fault::Value)?;
-        // nocite: design: 1-based Lua index 2 for PRNG state lane 1
-        let s1: i64 = prng_tbl.raw_get(&mut rt, 2).map_err(|_| Fault::Value)?;
-        let s0 = u32::try_from(s0).map_err(|_| Fault::Value)?;
-        let s1 = u32::try_from(s1).map_err(|_| Fault::Value)?;
-        Some([s0, s1])
+    let next_prng = if let Some(ref prng_tbl) = prng_tbl {
+        // nocite: design: 1-based Lua index 3 for PRNG touched flag
+        let prng_touched: bool = prng_tbl.raw_get(&mut rt, 3).unwrap_or(false);
+        if prng_touched {
+            let s0: i64 = prng_tbl.raw_get(&mut rt, 1).map_err(|_| Fault::Value)?;
+            // nocite: design: 1-based Lua index 2 for PRNG state lane 1
+            let s1: i64 = prng_tbl.raw_get(&mut rt, 2).map_err(|_| Fault::Value)?;
+            let s0 = u32::try_from(s0).map_err(|_| Fault::Value)?;
+            let s1 = u32::try_from(s1).map_err(|_| Fault::Value)?;
+            Some([s0, s1])
+        } else {
+            prior_prng
+        }
     } else {
-        prior_prng
+        None
     };
 
     // Decode and validate all queued commands against the snapshot first so
@@ -926,9 +952,11 @@ pub(super) fn run(
         .copied()
         .collect();
     forbidden.insert(queue.id());
-    forbidden.insert(prng_tbl.id());
+    if let Some(ref prng_tbl) = prng_tbl {
+        forbidden.insert(prng_tbl.id());
+    }
     forbidden.insert(logs_tbl.id());
-    out.memory = read_memory(&mut rt, &state_tbl, &forbidden)?;
+    out.memory = read_memory(&mut rt, &state_tbl, &forbidden, program.v2)?;
     out.logs = read_logs(&mut rt, &logs_tbl);
     Ok(out)
 }
@@ -1687,6 +1715,14 @@ fn decode(
     // nocite: design: positional argument 7 of the trusted API prelude
     let a7: Value = t.raw_get(rt, 7)?;
     let name = tag.to_str(rt).map_err(|_| Fault::Value)?.to_owned();
+    if !handles.v2
+        && !matches!(
+            name.as_str(),
+            "notify" | "health" | "repair" | "speed" | "armour" | "firepower"
+        )
+    {
+        return Err(Fault::Value);
+    }
 
     match name.as_str() {
         "notify" => {

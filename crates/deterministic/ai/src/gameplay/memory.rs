@@ -19,8 +19,10 @@ use crate::lua_host::VmFault;
 
 /// Maximum nested table depth (`memory` itself is depth 0; nested tables allowed at depths `1..=4`).
 pub const MAX_MEMORY_DEPTH: usize = 4; // nocite: design: bounded gameplay nested memory depth
-/// Maximum total key-value entries across the entire `memory` tree.
+/// Maximum total key-value entries across the entire `memory` tree (v2).
 pub const MAX_MEMORY_KEYS: usize = 256; // nocite: design: bounded gameplay nested memory keys
+/// Maximum top-level key-value entries in legacy v1 flat scalar memory.
+pub const MAX_V1_MEMORY_KEYS: usize = 64; // nocite: design: legacy v1 flat memory key cap
 /// Maximum UTF-8 byte length of any string key or string value.
 pub const MAX_STRING_BYTES: usize = 128; // nocite: design: bounded gameplay memory string length
 /// Maximum deterministic byte-weight of a script's `memory` tree (sized to
@@ -381,12 +383,25 @@ fn value_to_lua(rt: &mut Runtime, v: &MemValue) -> Result<Value, VmFault> {
     })
 }
 
+/// Validate that `memory` satisfies legacy v1 flat scalar memory bounds
+/// (at most 64 top-level string keys, scalar values only, `<= MAX_STRING_BYTES`).
+pub fn valid_v1_memory(memory: &GameplayMemory) -> bool {
+    memory.0.len() <= MAX_V1_MEMORY_KEYS
+        && memory.0.iter().all(|(k, v)| {
+            k.len() <= MAX_STRING_BYTES
+                && !matches!(v, MemValue::Table(_))
+                && !matches!(v, MemValue::Text(s) if s.len() > MAX_STRING_BYTES)
+        })
+}
+
 /// Read back the `memory` table after script execution, enforcing depth, key,
 /// string, byte-weight, forbidden-handle, and cycle/alias-DAG invariants.
+/// When `v2` is `false`, enforces legacy v1 flat scalar memory bounds.
 pub fn read_memory(
     rt: &mut Runtime,
     state: &Table,
     forbidden: &BTreeSet<moonseed::ObjectId>,
+    v2: bool,
 ) -> Result<GameplayMemory, VmFault> {
     let mut visited = BTreeSet::new();
     visited.insert(state.id());
@@ -394,6 +409,9 @@ pub fn read_memory(
     let mut map = BTreeMap::new();
     let mut prev = None;
     while let Some((key, value)) = state.next(rt, prev.as_ref())? {
+        if !v2 && map.len() >= MAX_V1_MEMORY_KEYS {
+            return Err(VmFault::State);
+        }
         let Value::String(ks) = &key else {
             return Err(VmFault::State);
         };
@@ -401,7 +419,7 @@ pub fn read_memory(
         budget
             .add_entry_key_str(&kstr)
             .map_err(|_| VmFault::State)?;
-        let mv = read_value(rt, &value, 0, &mut budget, &mut visited, forbidden)?;
+        let mv = read_value(rt, &value, 0, &mut budget, &mut visited, forbidden, v2)?;
         map.insert(kstr, mv);
         prev = Some(key);
     }
@@ -415,6 +433,7 @@ fn read_value(
     budget: &mut Budget,
     visited: &mut BTreeSet<moonseed::ObjectId>,
     forbidden: &BTreeSet<moonseed::ObjectId>,
+    v2: bool,
 ) -> Result<MemValue, VmFault> {
     match value {
         Value::Integer(n) => {
@@ -436,6 +455,9 @@ fn read_value(
             Ok(MemValue::Text(text.to_owned()))
         }
         Value::Table(t) => {
+            if !v2 {
+                return Err(VmFault::State);
+            }
             let next = depth + 1;
             if next > MAX_MEMORY_DEPTH {
                 return Err(VmFault::State);
@@ -467,7 +489,7 @@ fn read_value(
                     _ => return Err(VmFault::State),
                 };
                 budget.add_entry_key(&mk).map_err(|_| VmFault::State)?;
-                let mv = read_value(rt, &v, next, budget, visited, forbidden)?;
+                let mv = read_value(rt, &v, next, budget, visited, forbidden, v2)?;
                 map.insert(mk, mv);
                 prev = Some(k);
             }

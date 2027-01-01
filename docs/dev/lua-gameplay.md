@@ -40,6 +40,7 @@ Add up to four entries to `scripts` in [mod.json](../game/mod-packages.md). The 
 | Field | Meaning |
 | --- | --- |
 | `file` | Required ZIP path. A file can serve only one role. |
+| `api_version` | Optional integer (`1` or `2`). Defaults to `2` automatically whenever any v2 event or `buildings`/`houses`/`override_victory` is present, and `1` (strict legacy v1 environment) otherwise. Set `"api_version": 2` explicitly to use v2 queries, commands, PRNG or nested `memory` from a script with only v1 events/timers. |
 | `events` | Optional array of unique names from the table below, excluding `timer`. |
 | `every` | Optional integer from 1 to 1,000,000. Add a timer at that interval in simulation ticks. |
 | `units` | Optional boolean, default `false`. Include the bounded mobile-unit roster (`game.units`) on each invocation. |
@@ -109,11 +110,11 @@ Each live mobile-unit handle exposes `id`, `name`, `kind` (`"vehicle"`, `"infant
 | `u.ammo` | Current rounds. `0` means empty and `-1` means unlimited. |
 | `u.reload_left` | Stored reload countdown in ticks, or `nil` if never started. |
 | `u.rearm_until` | Absolute tick when the rearm delay ends, initially `0`. |
-| `u.tags` | Optional read-only table of scalar tags attached to this unit (`nil` when untagged). Reflects batch-start snapshot state, not queued same-batch writes. |
+| `u.tags` | Optional batch-start snapshot table of scalar tags attached to this unit (`nil` when untagged). Local Lua mutations to this table do not modify persisted world tags or host `*_with_tag` queries; use `unit.set_tag` / `unit.clear_tags` to persist changes. |
 
 ### Building handles (`b`)
 
-Each live building handle exposes `id`, `name`, `kind` (`"building"`), `owner` when known, top-left cell `x` and `y`, `width`, `height`, `health`, `max_health`, `power_output`, `power_drain`, `operating` (boolean), `selling` (boolean), `ammo`, and optional read-only `tags`.
+Each live building handle exposes `id`, `name`, `kind` (`"building"`), `owner` when known, top-left cell `x` and `y`, `width`, `height`, `health`, `max_health`, `power_output`, `power_drain`, `operating` (boolean), `selling` (boolean), `ammo`, and optional batch-start snapshot `tags` table (same snapshot semantics as `u.tags`).
 
 ### House summaries (`h`)
 
@@ -280,20 +281,34 @@ end
 ### Wave Survival with seeded PRNG & spawn tokens
 
 ```lua
--- manifest: { "file": "waves.lua", "events": ["start"], "every": 30, "override_victory": true }
+-- manifest: { "file": "waves.lua", "events": ["start"], "every": 30, "units": true, "buildings": true, "override_victory": true }
 -- Replace "MTNK" with any valid mobile unit ID from your active ruleset.
 if game.tick == 0 then
     memory.wave = 0
     return
 end
-local h0 = game.house(0)
-if h0.buildings == 0 and h0.units == 0 then
+local h0_alive = false
+for _, b in ipairs(game.buildings) do
+    if b.owner == 0 then
+        h0_alive = true
+        break
+    end
+end
+if not h0_alive then
+    for _, u in ipairs(game.units) do
+        if u.owner == 0 then
+            h0_alive = true
+            break
+        end
+    end
+end
+if not h0_alive then
     game.notify("Defenders wiped out!")
     game.declare_winner(1)
     return
 end
 if memory.wave >= 5 then
-    if game.house(1).units == 0 then
+    if #game.units_with_tag("wave") == 0 then
         game.notify("House 0 survived all 5 waves!")
         game.declare_winner(0)
     end
@@ -306,6 +321,7 @@ local sy = mid + game.rand_int(-2, 2)
 if game.cell(sx, sy).usable then
     local u = game.spawn_unit("MTNK", 1, sx, sy)
     unit.set_tag(u, "wave", memory.wave)
+    local h0 = game.house(0)
     if h0.start_x then
         unit.order_attack_move(u, h0.start_x, h0.start_y)
     end

@@ -149,6 +149,22 @@ pub(crate) fn spy_plane_creation_cost(w: &World) -> usize {
     spy_plane_count(w).saturating_mul(plane_cost)
 }
 
+/// Whether the paradrop aircraft type has a safe cruise altitude for flight.
+pub(crate) fn paradrop_altitude_safe(w: &World) -> bool {
+    w.rules()
+        .superweapons
+        .para_plane
+        .is_some_and(|ti| crate::air::cruise_altitude_safe(w, ti))
+}
+
+/// Whether the spy-plane aircraft type has a safe cruise altitude for flight.
+pub(crate) fn spy_plane_altitude_safe(w: &World) -> bool {
+    w.rules()
+        .superweapons
+        .spy_plane
+        .is_some_and(|ti| crate::air::cruise_altitude_safe(w, ti))
+}
+
 /// A paradrop launch (S-0513 claim 42; S-0522 claims 1 to 3 and 16).
 /// Sends nothing for an illegal cell, a missing plane type or a rejected
 /// payload list; the launch counts as carried out either way.

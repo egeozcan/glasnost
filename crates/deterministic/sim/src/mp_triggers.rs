@@ -482,6 +482,11 @@ fn occupants(w: &World, cells: &[CellXY]) -> Vec<Displaced> {
 /// The forced replacement of a missing starting building (S-0524 claims 9
 /// and 13).
 fn replace(w: &mut World, b: &StartingBuilding) {
+    if !w.gameplay_can_create(Kind::Building, b.type_index)
+        || !crate::econ::placement::foundation_dimensions_safe(w, b.type_index, b.cell)
+    {
+        return;
+    }
     let cells = crate::econ::placement::foundation_cells(w, b.type_index, b.cell);
     // spec: S-0524 claim 9 (its foundation overlays are removed; not restored on failure)
     for &c in &cells {

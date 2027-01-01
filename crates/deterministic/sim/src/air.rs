@@ -807,7 +807,7 @@ pub fn placed(w: &mut World, id: ObjectId) {
     } else {
         a.ground = false;
         a.held = t.cruise;
-        surface + t.cruise
+        surface.saturating_add(t.cruise)
     };
     let mode = w.rules().mode;
     // spec: S-0501 claim 1 (the current speed fraction starts at 1 exactly at cruise height, else 0)
@@ -837,17 +837,20 @@ pub fn placed(w: &mut World, id: ObjectId) {
     }
 }
 
-/// Validates and computes `(z, held)` for placing an aircraft of `type_index`
-/// airborne at world point `(x, y)` without integer overflow.
-pub fn checked_airborne_altitude(
-    w: &World,
-    type_index: u32,
-    x: i32,
-    y: i32,
-    target_z: Option<i32>,
-) -> Option<(i32, i32)> {
+/// Safe maximum cruise altitude for scripted/visiting aircraft in leptons,
+/// leaving headroom above maximum map terrain and bridge elevation so flight
+/// arithmetic (`surface + cruise`, `surface + nh`, `h - held`) cannot overflow.
+// nocite: design: bounded aircraft altitude ceiling for overflow-safe flight arithmetic
+pub const MAX_SAFE_ALTITUDE: i32 = 1_000_000;
+
+/// Whether aircraft type `type_index` has a safe positive cruise altitude
+/// (`1..=MAX_SAFE_ALTITUDE`) that remains overflow-free across terrain and
+/// bridge transitions.
+pub fn cruise_altitude_safe(w: &World, type_index: u32) -> bool {
     let r = w.rules();
-    let u = r.unit(Kind::Aircraft, type_index)?;
+    let Some(u) = r.unit(Kind::Aircraft, type_index) else {
+        return false;
+    };
     // spec: S-0501 Import mapping (FlightLevel -1 means use the game-wide value)
     let raw_cruise = u
         .raw
@@ -855,12 +858,48 @@ pub fn checked_airborne_altitude(
         .flight_level
         .filter(|&v| v != -1)
         .unwrap_or(r.air.flight_level);
-    let cruise = raw_cruise.max(1);
+    (1..=MAX_SAFE_ALTITUDE).contains(&raw_cruise)
+}
+
+/// Validates and computes `(z, held)` for placing an aircraft of `type_index`
+/// airborne at world point `(x, y)` without integer overflow at placement or
+/// during subsequent flight across terrain/bridge height transitions.
+pub fn checked_airborne_altitude(
+    w: &World,
+    type_index: u32,
+    x: i32,
+    y: i32,
+    target_z: Option<i32>,
+) -> Option<(i32, i32)> {
+    if !cruise_altitude_safe(w, type_index) {
+        return None;
+    }
+    let r = w.rules();
+    let u = r.unit(Kind::Aircraft, type_index)?;
+    // spec: S-0501 Import mapping (FlightLevel -1 means use the game-wide value)
+    let cruise = u
+        .raw
+        .econ
+        .flight_level
+        .filter(|&v| v != -1)
+        .unwrap_or(r.air.flight_level);
     let surface = w.surface_at(x, y);
     let min_z = surface.checked_add(1)?;
+    let max_z = surface.checked_add(MAX_SAFE_ALTITUDE)?;
     let default_z = surface.checked_add(cruise)?;
-    let z = target_z.unwrap_or(default_z).max(min_z);
+    let z = match target_z {
+        Some(tz) => {
+            if tz > max_z {
+                return None;
+            }
+            tz.max(min_z)
+        }
+        None => default_z.max(min_z),
+    };
     let held = z.checked_sub(surface)?.max(cruise);
+    if held > MAX_SAFE_ALTITUDE {
+        return None;
+    }
     let _ = surface.checked_add(held)?;
     Some((z, held))
 }
@@ -1281,8 +1320,8 @@ pub fn climb(h: i32, held: i32, passengers: bool) -> i32 {
 /// F2: the descent step (claim 3), with the dead-aircraft floor.
 pub fn descend(h: i32, held: i32, dead: bool) -> i32 {
     // spec: S-0501 F2 (δ = min(50, max(20, ⌊(h − FLₕ) / 20⌋)))
-    let delta = ((h - held) / 20).clamp(20, 50);
-    let mut n = h - delta;
+    let delta = (h.saturating_sub(held) / 20).clamp(20, 50);
+    let mut n = h.saturating_sub(delta);
     if dead {
         // spec: S-0501 F2 (a dead aircraft: at least 1 lepton)
         n = n.max(1);
@@ -2904,7 +2943,7 @@ fn tick_flight(w: &mut World, id: ObjectId, started_landing: bool) -> bool {
         }
         // spec: S-0501 claim 43 (horizontal flight or hovering alone, without one of these altitude or landing transitions, leaves the mark unchanged)
         if let Some(ob) = w.obj_mut(id) {
-            ob.pos.z = surface + nh;
+            ob.pos.z = surface.saturating_add(nh);
         }
         if a.taking_off && nh >= a.held {
             a.taking_off = false;

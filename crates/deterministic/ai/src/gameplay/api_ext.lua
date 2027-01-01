@@ -1,6 +1,6 @@
--- Gameplay API v2 extension prelude. Installed separately from api.lua so v1
--- manifests preserve their exact Program::digest(). Uses strictly integer Lua
--- 5.4 syntax (no floats, no /, no ^, no numeric for, no long brackets).
+-- Gameplay API v2 extension prelude. Loaded alongside api.lua and bound into
+-- every Program::digest() with API_VERSION. Uses strictly integer Lua 5.4
+-- syntax (no floats, no /, no ^, no numeric for, no long brackets).
 local queue = _changes
 local prng = _prng
 local query_yield = _query_yield

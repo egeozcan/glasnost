@@ -979,8 +979,11 @@ pub(crate) fn validate_ext(w: &World) -> Result<(), String> {
         if map.is_empty() || map.len() > MAX_TAGS_PER_OBJECT {
             return Err("invalid gameplay tag count on object".into());
         }
-        if w.obj(id).is_none() {
+        let Some(o) = w.obj(id) else {
             return Err("gameplay tag references missing object".into());
+        };
+        if !(o.kind.is_mobile() || o.kind == Kind::Building) {
+            return Err("gameplay tag references non-entity object".into());
         }
         for (k, v) in map {
             if k.is_empty() || k.len() > MAX_TAG_KEY_BYTES {
@@ -1860,19 +1863,24 @@ impl Action {
                     .types
                     .get(sw as usize)
                     .and_then(|t| t.kind);
-                let cost = match kind {
-                    Some(SwKind::Paradrop) => {
-                        crate::superweapons::planes::paradrop_creation_cost(w, house, false)
-                    }
-                    Some(SwKind::AmerParadrop) => {
-                        crate::superweapons::planes::paradrop_creation_cost(w, house, true)
-                    }
-                    Some(SwKind::SpyPlane) => {
-                        crate::superweapons::planes::spy_plane_creation_cost(w)
-                    }
-                    _ => 0,
+                let (cost, altitude_ok) = match kind {
+                    Some(SwKind::Paradrop) => (
+                        crate::superweapons::planes::paradrop_creation_cost(w, house, false),
+                        crate::superweapons::planes::paradrop_altitude_safe(w),
+                    ),
+                    Some(SwKind::AmerParadrop) => (
+                        crate::superweapons::planes::paradrop_creation_cost(w, house, true),
+                        crate::superweapons::planes::paradrop_altitude_safe(w),
+                    ),
+                    Some(SwKind::SpyPlane) => (
+                        crate::superweapons::planes::spy_plane_creation_cost(w),
+                        crate::superweapons::planes::spy_plane_altitude_safe(w),
+                    ),
+                    _ => (0, true),
                 };
-                if cost > 0 && w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
+                if !altitude_ok
+                    || (cost > 0 && w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS)
+                {
                     return;
                 }
                 crate::superweapons::launch::trigger_scripted(w, house, sw, cell, source);
@@ -1882,7 +1890,10 @@ impl Action {
                 cell,
                 american,
             } => {
-                if !valid_house(w, house) || !w.cells.usable(cell) {
+                if !valid_house(w, house)
+                    || !w.cells.usable(cell)
+                    || !crate::superweapons::planes::paradrop_altitude_safe(w)
+                {
                     return;
                 }
                 let cost = crate::superweapons::planes::paradrop_creation_cost(w, house, american);

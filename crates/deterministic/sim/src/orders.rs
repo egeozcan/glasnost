@@ -277,9 +277,14 @@ pub fn blocked(w: &World) -> bool {
 
 /// Orders still permitted after a house is defeated: breaking an existing
 /// alliance (S-0414 claim 13; forming one is still rejected by
-/// `victory::alliance` under claim 12) and changing game speed (S-0201 claim 17).
+/// `victory::alliance` under claim 12), changing game speed (S-0201 claim 17),
+/// and closing route mode (S-0213 claim 16h; `routes::apply_commit` is a no-op
+/// once defeated so surviving units cannot be moved).
 pub(crate) fn allowed_when_defeated(order: &Order) -> bool {
-    matches!(order, Order::Alliance { .. } | Order::GameSpeed { .. })
+    matches!(
+        order,
+        Order::Alliance { .. } | Order::GameSpeed { .. } | Order::RouteCommit
+    )
 }
 
 /// Issues an order in a house's name during the current tick. Returns

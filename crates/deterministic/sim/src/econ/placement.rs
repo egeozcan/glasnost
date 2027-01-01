@@ -265,13 +265,16 @@ pub fn foundation_cells_of(p: &PlaceType, top_left: CellXY) -> Vec<CellXY> {
     cells_of(p, top_left)
 }
 
-/// Checks whether every foundation cell of building type `t` at `top_left`
-/// lies inside the map's usable area without allocating a cell vector.
-pub fn foundation_fits_usable(w: &World, t: u32, top_left: CellXY) -> bool {
+/// Checks whether building type `t`'s foundation dimensions fit within the
+/// map's coordinate square without integer overflow or allocating a cell vector.
+pub fn foundation_dimensions_safe(w: &World, t: u32, top_left: CellXY) -> bool {
     let p = place_type(w, t);
     let (fw, fh) = p.size;
-    if fw <= 0 || fh <= 0 {
+    if fw < 0 || fh < 0 {
         return false;
+    }
+    if fw == 0 || fh == 0 {
+        return true;
     }
     let side = i32::from(w.cells.footprint().coordinate_side());
     if fw > side || fh > side {
@@ -283,7 +286,15 @@ pub fn foundation_fits_usable(w: &World, t: u32, top_left: CellXY) -> bool {
     let Some(max_y) = top_left.y.checked_add(fh - 1) else {
         return false;
     };
-    if top_left.x < 0 || top_left.y < 0 || max_x >= side || max_y >= side {
+    top_left.x >= 0 && top_left.y >= 0 && max_x < side && max_y < side
+}
+
+/// Checks whether every foundation cell of building type `t` at `top_left`
+/// lies inside the map's usable area without allocating a cell vector.
+pub fn foundation_fits_usable(w: &World, t: u32, top_left: CellXY) -> bool {
+    let p = place_type(w, t);
+    let (fw, fh) = p.size;
+    if fw <= 0 || fh <= 0 || !foundation_dimensions_safe(w, t, top_left) {
         return false;
     }
     for dy in 0..fh {
@@ -1026,7 +1037,9 @@ pub fn place_building(w: &mut World, house: HouseId, t: TypeRef, cell: CellXY) -
         add_upgrade(w, target, t.index);
         return true;
     }
-    if !cell_test(w, t.index, cell, &Test::order(house)) {
+    if !foundation_dimensions_safe(w, t.index, cell)
+        || !cell_test(w, t.index, cell, &Test::order(house))
+    {
         refused_cue(w, house, t);
         return false;
     }

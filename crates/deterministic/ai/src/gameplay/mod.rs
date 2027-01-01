@@ -53,6 +53,10 @@ static EXT_PRELUDE: LazyLock<CompiledChunk> =
 /// Optional v2 manifest options for a gameplay script.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProgramOptions {
+    /// Explicit API version (`Some(1)` enforces legacy v1; `Some(2)` enables v2
+    /// even when only v1 events/timers are subscribed; `None` defaults to v2
+    /// whenever any v2 event or v2 option is used, else legacy v1).
+    pub api_version: Option<i32>,
     /// Populate `game.buildings` (bounded up to 256 buildings) on every batch.
     pub buildings: bool,
     /// Populate `game.houses` on every batch.
@@ -62,7 +66,15 @@ pub struct ProgramOptions {
 }
 
 impl ProgramOptions {
-    fn has_any(self) -> bool {
+    /// Opt into gameplay API v2 without enabling eager rosters or victory override.
+    pub fn v2() -> Self {
+        Self {
+            api_version: Some(API_VERSION),
+            ..Self::default()
+        }
+    }
+
+    fn has_v2_options(self) -> bool {
         self.buildings || self.houses || self.override_victory
     }
 }
@@ -78,6 +90,7 @@ pub struct Program {
     buildings: bool,
     houses: bool,
     override_victory: bool,
+    v2: bool,
     digest: [u8; 32], // nocite: SHA-256
 }
 
@@ -125,20 +138,33 @@ impl Program {
                 return Err("Duplicate gameplay event".into());
             }
         }
+        let needs_v2 = options.has_v2_options() || interests.has_v2();
+        let v2 = match options.api_version {
+            None => needs_v2,
+            Some(VERSION) => {
+                if needs_v2 {
+                    return Err("Gameplay api_version 1 cannot use v2 events or options".into());
+                }
+                false
+            }
+            Some(API_VERSION) => true,
+            Some(_) => return Err("Unknown gameplay api_version (expected 1 or 2)".into()),
+        };
         let chunk = Arc::new(glasnost_lua::compile(source, b"=gameplay")?);
         let mut hash = Sha256::new();
         hash.update(b"glasnost-gameplay\0");
         hash.update(VERSION.to_le_bytes());
         hash.update([u8::from(start), u8::from(units)]);
-        // Hash only the original 4 v1 events here so v1 scripts preserve their
-        // exact Program::digest() and golden hashes.
         hash.update(EventKind::V1.map(|k| u8::from(interests.contains(k))));
         hash.update(every.unwrap_or(0).to_le_bytes());
         hash.update((API.len() as u32).to_le_bytes());
         hash.update(API);
         hash.update(source);
-        if options.has_any() || interests.has_v2() {
+        if v2 {
+            // Bind the full v2 execution environment (`API_VERSION`, `EXT_API`,
+            // v2 subscriptions, and manifest options) whenever v2 is active.
             hash.update(b"\0v2\0");
+            hash.update(API_VERSION.to_le_bytes());
             hash.update([
                 u8::from(options.buildings),
                 u8::from(options.houses),
@@ -157,6 +183,7 @@ impl Program {
             buildings: options.buildings,
             houses: options.houses,
             override_victory: options.override_victory,
+            v2,
             digest: hash.finalize().into(),
         })
     }
@@ -165,6 +192,11 @@ impl Program {
     // nocite: SHA-256
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
+    }
+
+    /// The gameplay API version active for this program (`1` or `2`).
+    pub fn api_version(&self) -> i32 {
+        if self.v2 { API_VERSION } else { VERSION }
     }
 
     /// Whether this program overrides default victory/elimination checks.
@@ -202,6 +234,9 @@ impl State {
     // nocite: design: two 32-bit PRNG state lanes
     fn valid_at(&self, p: &Program, ticks: i32, prng: Option<[u32; 2]>) -> bool {
         if self.digest != p.digest || !memory::valid_memory(&self.memory) || ticks < 0 {
+            return false;
+        }
+        if !p.v2 && (!memory::valid_v1_memory(&self.memory) || prng.is_some()) {
             return false;
         }
         if ticks == 0 {

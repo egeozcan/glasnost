@@ -17,6 +17,15 @@ use glasnost_sim::rules::{Kind, SimRules};
 use glasnost_sim::testkit;
 use glasnost_sim::world::{HouseId, Layer, ObjectId, World};
 
+fn compile_v2(
+    source: &str,
+    events: &[&str],
+    every: Option<u32>,
+    units: bool,
+) -> Result<Program, String> {
+    Program::compile_with(source, events, every, units, ProgramOptions::v2())
+}
+
 fn skirmish_game(seed: u32) -> Game {
     Game::new(
         fixture::rules(),
@@ -284,6 +293,7 @@ fn koth_custom_game_mode_and_victory_timing() {
         Some(1),
         false,
         ProgramOptions {
+            api_version: None,
             buildings: false,
             houses: true,
             override_victory: true,
@@ -344,6 +354,7 @@ fn koth_custom_game_mode_and_victory_timing() {
         None,
         false,
         ProgramOptions {
+            api_version: None,
             override_victory: true,
             ..Default::default()
         },
@@ -370,6 +381,7 @@ fn koth_custom_game_mode_and_victory_timing() {
         None,
         false,
         ProgramOptions {
+            api_version: None,
             override_victory: true,
             ..Default::default()
         },
@@ -396,6 +408,7 @@ fn koth_custom_game_mode_and_victory_timing() {
         None,
         false,
         ProgramOptions {
+            api_version: None,
             override_victory: true,
             ..Default::default()
         },
@@ -468,6 +481,7 @@ fn wave_survival_mode_with_prng_spawns_tokens_orders_weapons_and_defeat() {
         Some(1),
         false,
         ProgramOptions {
+            api_version: None,
             buildings: true,
             houses: true,
             override_victory: true,
@@ -588,6 +602,7 @@ fn regicide_mode_transform_tags_and_refusals() {
         Some(1),
         false,
         ProgramOptions {
+            api_version: None,
             override_victory: true,
             ..Default::default()
         },
@@ -717,6 +732,7 @@ fn aircraft_spawn_and_transform_and_building_lifecycle() {
         Some(1),
         false,
         ProgramOptions {
+            api_version: None,
             buildings: true,
             ..Default::default()
         },
@@ -1087,7 +1103,7 @@ fn diplomacy_shroud_ore_overlay_terrain_power_and_read_queries() {
         wy = c_wall.y,
     );
     let prog =
-        Program::compile_with(&src, &["start"], Some(1), false, ProgramOptions::default()).unwrap();
+        Program::compile_with(&src, &["start"], Some(1), false, ProgramOptions::v2()).unwrap();
     let mut scripts = Scripts::new(&[prog]).unwrap();
     scripts.before_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
@@ -1150,7 +1166,7 @@ fn diplomacy_shroud_ore_overlay_terrain_power_and_read_queries() {
     // and set_ore on a sloped cell is a no-op.
     let mut w_notib = testkit::combat_game(193);
     assert!(w_notib.rules().econ.resource.tiberiums.is_empty());
-    let p_notib = Program::compile(
+    let p_notib = compile_v2(
         &format!(
             "game.set_ore({}, {}, 0)",
             testkit::cell(0, 0).x,
@@ -1202,6 +1218,7 @@ fn determinism_save_load_replay_and_regions_after_mutations() {
         Some(1),
         false,
         ProgramOptions {
+            api_version: None,
             buildings: true,
             houses: true,
             override_victory: true,
@@ -1316,6 +1333,7 @@ fn world_save_flag_combos_reconnect_and_tamper_rejection() {
         Some(2),
         true,
         ProgramOptions {
+            api_version: None,
             override_victory: true,
             ..Default::default()
         },
@@ -1494,6 +1512,7 @@ fn adversarial_memory_postcard_nesting_cycles_handles_and_weights() {
             None,
             true,
             ProgramOptions {
+                api_version: None,
                 buildings: true,
                 ..Default::default()
             },
@@ -1747,6 +1766,7 @@ fn adversarial_queries_budgets_handles_and_atomic_rollback() {
             None,
             true,
             ProgramOptions {
+                api_version: None,
                 buildings: true,
                 ..Default::default()
             },
@@ -1800,7 +1820,7 @@ fn adversarial_queries_budgets_handles_and_atomic_rollback() {
         created.push(id);
     }
     let extra_id = *created.last().unwrap();
-    let tag_over = Program::compile(
+    let tag_over = compile_v2(
         &format!(
             "local u = game.unit_by_id({}); unit.set_tag(u, 'b', 1)",
             extra_id.0
@@ -1824,7 +1844,7 @@ fn prelude_fuel_neutrality_and_query_zero_fuel_boundary() {
     let mut w = testkit::combat_game(193);
     let mid = testkit::cell(0, 0);
     let runs_ok = |w: &mut World, src: &str| {
-        let p = Program::compile(src, &["start"], None, false).unwrap();
+        let p = compile_v2(src, &["start"], None, false).unwrap();
         let mut sc = Scripts::new(&[p]).unwrap();
         sc.before_tick(w, 193);
         sc.faults().next()
@@ -1883,7 +1903,7 @@ fn world_object_cap_accounts_for_full_creation_sets_and_paradrop_payloads() {
             glasnost_sim::objects::create(&mut w, Kind::Vehicle, 0, Some(HouseId(0)));
         }
         assert_eq!(w.objects.len(), fill_to);
-        let p = Program::compile(
+        let p = compile_v2(
             &format!("game.trigger_paradrop(0, {}, {}, false)", mid.x, mid.y),
             &["start"],
             None,
@@ -1920,7 +1940,7 @@ fn world_object_cap_accounts_for_full_creation_sets_and_paradrop_payloads() {
     while w.objects.len() < MAX_WORLD_OBJECTS {
         glasnost_sim::objects::create(&mut w, Kind::Vehicle, 0, Some(HouseId(0)));
     }
-    let p = Program::compile(
+    let p = compile_v2(
         &format!(
             "game.spawn_unit('LOBBER', 0, {}, {}, 0)\nlocal u = game.unit_by_id({})\nunit.transform(u, 'LOBBER')",
             mid.x, mid.y, src_u.0
@@ -1979,7 +1999,7 @@ fn parasite_host_transform_refusal_and_teleport_vehicle_transform() {
         .or_default()
         .insert("tele".into(), TagValue::Int(7));
 
-    let p = Program::compile(
+    let p = compile_v2(
         &format!(
             "unit.transform(game.unit_by_id({}), 'WALKER')\nunit.transform(game.unit_by_id({}), 'WALKER')",
             host.0, tele.0
@@ -2120,7 +2140,7 @@ fn delayed_kill_building_emits_building_destroyed_once_and_tag_capacity_is_atomi
             .insert("x".into(), TagValue::Int(1));
     }
     // (a) Delayed-kill + clear_tags(b2) + set_tag(u2) commits cleanly AND writes u2's tag!
-    let p_ok = Program::compile(
+    let p_ok = compile_v2(
         &format!(
             "local b = game.building_by_id({})\nlocal u = game.unit_by_id({})\ngame.trigger_weapon_on('DEMOLITION', b, 1)\nbuilding.clear_tags(b)\nunit.set_tag(u, 'king', true)",
             b2.0, u2.0
@@ -2172,7 +2192,7 @@ fn delayed_kill_building_emits_building_destroyed_once_and_tag_capacity_is_atomi
         w2.gameplay_ext.as_ref().unwrap().tags.len(),
         MAX_TAGGED_OBJECTS
     );
-    let p_despawn_cap = Program::compile(
+    let p_despawn_cap = compile_v2(
         &format!(
             "local b = game.building_by_id({})\nlocal u = game.unit_by_id({})\ngame.trigger_weapon_on('DEMOLITION', b, 1)\nbuilding.despawn(b)\nunit.set_tag(u, 'king', true)",
             b3.0, u3.0
@@ -2195,7 +2215,7 @@ fn delayed_kill_building_emits_building_destroyed_once_and_tag_capacity_is_atomi
         w2.gameplay_ext.as_ref().unwrap().tags.len(),
         MAX_TAGGED_OBJECTS - 1
     );
-    let p_xform_511 = Program::compile(
+    let p_xform_511 = compile_v2(
         &format!(
             "local u = game.unit_by_id({})\nlocal other = game.unit_by_id({})\nunit.transform(u, 'BUGGY')\nunit.set_tag(other, 'slot512', true)",
             u2.0, u3.0
@@ -2297,6 +2317,7 @@ fn house_classification_mind_control_transfer_out_of_order_winners_and_malformed
         None,
         false,
         ProgramOptions {
+            api_version: None,
             houses: true,
             override_victory: true,
             ..Default::default()
@@ -2420,7 +2441,7 @@ fn house_classification_mind_control_transfer_out_of_order_winners_and_malformed
     assert!(glasnost_sim::mind::take(&mut w_mc, ctrl, vic_b));
     assert!(glasnost_sim::mind::mind_controlled(&w_mc, vic_u));
     assert!(glasnost_sim::mind::mind_controlled(&w_mc, vic_b));
-    let p_mc = Program::compile(
+    let p_mc = compile_v2(
         &format!(
             "unit.set_owner(game.unit_by_id({}), 1)\nbuilding.set_owner(game.building_by_id({}), 1)",
             vic_u.0, vic_b.0
@@ -2457,6 +2478,7 @@ fn defeated_house_orders_blocked_power_health_synced_and_scripted_survivors_capp
             None,
             false,
             ProgramOptions {
+                api_version: None,
                 override_victory: true,
                 ..Default::default()
             },
@@ -2520,7 +2542,7 @@ fn defeated_house_orders_blocked_power_health_synced_and_scripted_survivors_capp
     glasnost_sim::econ::power::recalc(&mut w, HouseId(0));
     let full_out = glasnost_sim::econ::power::totals(&w, HouseId(0)).0;
     assert_eq!(full_out, 100);
-    let p_hp = Program::compile(
+    let p_hp = compile_v2(
         &format!(
             "local b = game.building_by_id({})\nbuilding.set_health(b, 1)\nhouse.set_power_offset(0, 10, 0)\nbuilding.set_health(b, b.max_health)",
             plant.0
@@ -2594,7 +2616,7 @@ fn defeated_house_orders_blocked_power_health_synced_and_scripted_survivors_capp
         .iter()
         .filter(|(_, o)| o.kind == Kind::Infantry)
         .count();
-    let p_below = Program::compile(
+    let p_below = compile_v2(
         &format!(
             "game.trigger_weapon_on('NUKE_KILL', game.building_by_id({}), 1)",
             b_below.0
@@ -2637,7 +2659,7 @@ fn defeated_house_orders_blocked_power_health_synced_and_scripted_survivors_capp
         glasnost_sim::objects::create(&mut w_cap, Kind::Vehicle, 0, Some(HouseId(0)));
     }
     assert_eq!(w_cap.objects.len(), MAX_WORLD_OBJECTS);
-    let p_kill = Program::compile(
+    let p_kill = compile_v2(
         &format!(
             "game.trigger_weapon_on('NUKE_KILL', game.building_by_id({}), 1)",
             crew_bldg.0
@@ -2690,7 +2712,7 @@ fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude
     )
     .unwrap();
     let c = fixture::at(0, 0);
-    let p_spawn_huge = Program::compile(
+    let p_spawn_huge = compile_v2(
         &format!("game.spawn_building('GIGANTIC', 0, {}, {}, true)", c.x, c.y),
         &["start"],
         None,
@@ -2704,7 +2726,7 @@ fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude
         "huge foundation spawn_building must fail fast with Fault::Value"
     );
     let orig_b = testkit::spawn(&mut w_huge, Kind::Building, "POWERPLANT", 0, c, 0);
-    let p_xf_huge = Program::compile(
+    let p_xf_huge = compile_v2(
         &format!(
             "building.transform(game.building_by_id({}), 'GIGANTIC')",
             orig_b.0
@@ -2812,7 +2834,7 @@ fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude
         glasnost_sim::objects::create(&mut w_prod, Kind::Vehicle, 0, Some(HouseId(0)));
     }
     assert_eq!(w_prod.objects.len(), MAX_WORLD_OBJECTS);
-    let p_xf_fa = Program::compile(
+    let p_xf_fa = compile_v2(
         &format!(
             "building.transform(game.building_by_id({}), 'POWERPLANT')",
             fa.0
@@ -2867,7 +2889,7 @@ fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude
         HouseId(0),
         Order::Alliance { house: HouseId(1) },
     ));
-    let p_def = Program::compile("game.defeat_house(0, false)", &[], Some(1), true).unwrap();
+    let p_def = compile_v2("game.defeat_house(0, false)", &[], Some(1), true).unwrap();
     let mut sc_def = Scripts::new(&[p_def]).unwrap();
     sc_def.after_tick(&mut w_ally, 203);
     assert_eq!(sc_def.faults().next(), None);
@@ -2939,7 +2961,7 @@ fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude
         "test cell must be on elevated terrain"
     );
     let before_objs = w_air.objects.len();
-    let p_air_spawn = Program::compile(
+    let p_air_spawn = compile_v2(
         &format!(
             "game.spawn_unit('MAXJET', 0, {}, {})",
             elev_cell.x, elev_cell.y
@@ -2958,7 +2980,7 @@ fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude
         "extreme flight_level aircraft spawn on elevated terrain must refuse cleanly"
     );
     // Spawn a normal airborne JET on elevated terrain and attempt to transform it into MAXJET.
-    let p_air_xf = Program::compile(
+    let p_air_xf = compile_v2(
         &format!(
             "local j = game.spawn_unit('JET', 0, {}, {})\nunit.transform(j, 'MAXJET')",
             elev_cell.x, elev_cell.y
@@ -2975,5 +2997,509 @@ fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude
         w_air.objects.len(),
         before_objs + 1,
         "transform into extreme flight_level aircraft must refuse without deleting the original JET"
+    );
+}
+
+#[test]
+fn deploy_oom_flight_altitude_trigger_cap_v2_digest_and_published_wave_survival() {
+    use glasnost_map::triggers::{
+        Action as TrigAction, Event as TrigEvent, Owner as TrigOwner, TagDef, TriggerDef,
+    };
+    use glasnost_rules::sim::{BuildingType, Decimal, UnitType, WeaponType};
+    use glasnost_sim::econ::victory::Verdict;
+    use glasnost_sim::gameplay::{MAX_WORLD_OBJECTS, TagValue};
+    use sha2::{Digest, Sha256};
+
+    // 1. P0-1: Scripted vehicle deployment (`unit.order_deploy`) into a PlaceAnywhere
+    //    building with a huge [32_768, 32_768] foundation must refuse cleanly without
+    //    allocating a massive Vec<CellXY> or removing the vehicle.
+    let mut r_dep = fixture::ruleset();
+    let mut huge_yard = BuildingType {
+        strength: Some(500),
+        foundation: Some([32_768, 32_768]),
+        cost: Some(100),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    huge_yard.econ.place_anywhere = Some(true);
+    r_dep.sim.buildings.insert("HUGEYARD".into(), huge_yard);
+    r_dep
+        .registries
+        .entry("buildings".into())
+        .or_default()
+        .push("HUGEYARD".into());
+    r_dep.sim.vehicles.get_mut("MASON").unwrap().deploys_into = Some("HUGEYARD".into());
+    let dep_rules = Arc::new(SimRules::new(&r_dep, "synthetic-dep-oom"));
+    let mut w_dep = glasnost_sim::load::new_game(
+        dep_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(210),
+    )
+    .unwrap();
+    let mcv = testkit::spawn(&mut w_dep, Kind::Vehicle, "MASON", 0, fixture::at(0, 0), 0);
+    let p_dep = compile_v2(
+        &format!("unit.order_deploy(game.unit_by_id({}))", mcv.0),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_dep = Scripts::new(&[p_dep]).unwrap();
+    sc_dep.before_tick(&mut w_dep, 210);
+    assert_eq!(sc_dep.faults().next(), None);
+    for _ in 0..8 {
+        glasnost_sim::tick::step(&mut w_dep);
+    }
+    assert!(
+        w_dep.obj(mcv).is_some(),
+        "deferred deploy into PlaceAnywhere huge foundation must refuse without deleting vehicle or OOM"
+    );
+
+    // 2. P0-2: Aircraft altitude safety across negative FlightLevel, level-0 i32::MAX,
+    //    visiting paradrop planes, and multi-tick flight across elevated terrain.
+    let mut r_air = fixture::ruleset();
+    let mut neg_jet: UnitType = r_air.sim.aircraft.get("JET").unwrap().clone();
+    neg_jet.econ.flight_level = Some(i32::MIN);
+    let mut max_jet: UnitType = r_air.sim.aircraft.get("JET").unwrap().clone();
+    max_jet.econ.flight_level = Some(i32::MAX);
+    r_air.sim.aircraft.insert("NEGJET".into(), neg_jet);
+    r_air.sim.aircraft.insert("MAXJET".into(), max_jet.clone());
+    r_air.sim.aircraft.insert("PDPLANE".into(), max_jet);
+    let areg = r_air.registries.entry("aircraft".into()).or_default();
+    areg.push("NEGJET".into());
+    areg.push("MAXJET".into());
+    areg.push("PDPLANE".into());
+    r_air.sim.general.superweapons.sov_para_drop_inf = Some(vec!["WALKER".into()]);
+    r_air.sim.general.superweapons.sov_para_drop_num = Some(vec![1]);
+    let air_rules = Arc::new(SimRules::new(&r_air, "synthetic-air-range"));
+    let mut map_step = fixture::map();
+    let flat_c = fixture::at(0, 0);
+    for dx in -4i32..=4 {
+        for dy in -4i32..=4 {
+            if (dx.abs() >= 2 || dy.abs() >= 2)
+                && let Some(cm) = map_step.cells.get_mut(fixture::at(dx, dy))
+            {
+                cm.level = 6;
+            }
+        }
+    }
+    let mut w_air = glasnost_sim::load::new_game(
+        air_rules,
+        &map_step,
+        fixture::catalogue(),
+        &fixture::setup(211),
+    )
+    .unwrap();
+    let before_air = w_air.objects.len();
+    let p_bad_air = compile_v2(
+        &format!(
+            "game.spawn_unit('NEGJET', 0, {x}, {y})\n\
+             game.spawn_unit('MAXJET', 0, {x}, {y})\n\
+             game.trigger_paradrop(0, {x}, {y}, false)",
+            x = flat_c.x,
+            y = flat_c.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_bad_air = Scripts::new(&[p_bad_air]).unwrap();
+    sc_bad_air.before_tick(&mut w_air, 211);
+    assert_eq!(sc_bad_air.faults().next(), None);
+    assert_eq!(
+        w_air.objects.len(),
+        before_air,
+        "negative FlightLevel, level-0 i32::MAX, and extreme paradrop plane must all refuse cleanly"
+    );
+    // Spawn a valid JET on level-0 terrain and fly it across elevated terrain without panic.
+    let p_good_air = compile_v2(
+        &format!(
+            "local j = game.spawn_unit('JET', 0, {}, {})\n\
+             unit.order_move(j, {}, {})",
+            flat_c.x,
+            flat_c.y,
+            fixture::at(4, 0).x,
+            fixture::at(4, 0).y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_good_air = Scripts::new(&[p_good_air]).unwrap();
+    sc_good_air.before_tick(&mut w_air, 211);
+    assert_eq!(sc_good_air.faults().next(), None);
+    assert_eq!(w_air.objects.len(), before_air + 1);
+    for _ in 0..10 {
+        glasnost_sim::tick::step(&mut w_air);
+    }
+
+    // 3. P1-1: Map trigger action 130 (starting building restoration) fired synchronously
+    //    by a scripted weapon detonation at MAX_WORLD_OBJECTS must not exceed MAX_WORLD_OBJECTS.
+    let mut r_trig = fixture::ruleset();
+    r_trig.sim.weapons.insert(
+        "KILLER".into(),
+        WeaponType {
+            damage: Some(10_000),
+            rof: Some(10),
+            range: Some(Decimal("5".into())),
+            speed: Some(100),
+            projectile: Some("Bullet".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    let trig_rules = Arc::new(SimRules::new(&r_trig, "synthetic-trig-cap"));
+    let mut map_trig = fixture::map();
+    let house_idx = 0;
+    let trig_def = TriggerDef {
+        owner: TrigOwner::Name(b"Alphaland".to_vec()),
+        events: vec![TrigEvent {
+            code: 48,
+            kind: 0,
+            value: 0,
+            type_name: None,
+        }],
+        actions: vec![TrigAction {
+            code: 130,
+            number: house_idx,
+            ..Default::default()
+        }],
+        ..TriggerDef::created(b"T0".to_vec())
+    };
+    map_trig.triggers.triggers.push(trig_def);
+    map_trig.triggers.tags.push(TagDef {
+        id: b"TAG0".to_vec(),
+        repeat: 0,
+        name: b"tag0".to_vec(),
+        first: Some(0),
+        chain: vec![0],
+    });
+    let mut w_trig = glasnost_sim::load::new_game(
+        trig_rules.clone(),
+        &map_trig,
+        fixture::catalogue(),
+        &fixture::setup(212),
+    )
+    .unwrap();
+    let pp_idx = trig_rules.names[&(Kind::Building, "POWERPLANT".into())];
+    // Record two missing starting buildings for House 0 so action 130 attempts to restore both.
+    w_trig
+        .triggers
+        .mp
+        .starting
+        .push(glasnost_sim::mp_triggers::StartingBuilding {
+            house: HouseId(0),
+            type_index: pp_idx,
+            cell: fixture::at(-6, 0),
+        });
+    w_trig
+        .triggers
+        .mp
+        .starting
+        .push(glasnost_sim::mp_triggers::StartingBuilding {
+            house: HouseId(0),
+            type_index: pp_idx,
+            cell: fixture::at(6, 0),
+        });
+    let victim = testkit::spawn(&mut w_trig, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+    w_trig.triggers.objects.insert(victim, 0);
+    while w_trig.objects.len() < MAX_WORLD_OBJECTS {
+        glasnost_sim::objects::create(&mut w_trig, Kind::Vehicle, 0, Some(HouseId(0)));
+    }
+    assert_eq!(w_trig.objects.len(), MAX_WORLD_OBJECTS);
+    let p_trig = compile_v2(
+        &format!(
+            "game.trigger_weapon_on('KILLER', game.unit_by_id({}), 1)",
+            victim.0
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_trig = Scripts::new(&[p_trig]).unwrap();
+    sc_trig.before_tick(&mut w_trig, 212);
+    assert_eq!(sc_trig.faults().next(), None);
+    assert!(
+        w_trig.objects.len() <= MAX_WORLD_OBJECTS,
+        "map trigger action 130 restoration during scripted detonation must never exceed MAX_WORLD_OBJECTS: {}",
+        w_trig.objects.len()
+    );
+
+    // 4. P1-2: Explicit v1/v2 API compatibility boundary:
+    //    - A legacy v1 manifest retains the exact legacy v1 digest AND runs in the
+    //      strict v1 environment (`game.api_version` is `nil`, so `memory.version == 1`,
+    //      and nested memory tables fault with `VmFault::State`).
+    //    - Opting into v2 (`ProgramOptions::v2()`) binds `API_VERSION` and `EXT_API`
+    //      into a strictly distinct digest and runs in the v2 environment (`memory.version == 2`).
+    //    - Combining `api_version: Some(1)` with v2 options or events is rejected.
+    let v1_src = "memory.version = game.api_version or 1";
+    let p_v1 = Program::compile(v1_src, &["start"], None, false).unwrap();
+    let p_v2 = compile_v2(v1_src, &["start"], None, false).unwrap();
+    assert_eq!(p_v1.api_version(), 1);
+    assert_eq!(p_v2.api_version(), 2);
+    let mut legacy_hash = Sha256::new();
+    legacy_hash.update(b"glasnost-gameplay\0");
+    legacy_hash.update(1i32.to_le_bytes());
+    legacy_hash.update([1u8, 0u8]);
+    legacy_hash.update([0u8; 4]);
+    legacy_hash.update(0u32.to_le_bytes());
+    let api_bytes = include_bytes!("api.lua");
+    legacy_hash.update((api_bytes.len() as u32).to_le_bytes());
+    legacy_hash.update(api_bytes);
+    legacy_hash.update(v1_src);
+    let legacy_digest: [u8; 32] = legacy_hash.finalize().into();
+    assert_eq!(
+        p_v1.digest(),
+        &legacy_digest,
+        "legacy v1 manifest must preserve exact v1 Program::digest()"
+    );
+    assert_ne!(
+        p_v2.digest(),
+        &legacy_digest,
+        "v2 execution environment must never share a legacy v1 Program::digest()"
+    );
+    let mut w_compat = glasnost_sim::load::new_game(
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(216),
+    )
+    .unwrap();
+    let mut sc_v1 = Scripts::new(&[p_v1]).unwrap();
+    sc_v1.before_tick(&mut w_compat, 216);
+    assert_eq!(sc_v1.faults().next(), None);
+    assert_eq!(sc_v1.states[0].memory.0["version"], MemValue::Int(1));
+    let mut sc_v2 = Scripts::new(&[p_v2]).unwrap();
+    sc_v2.before_tick(&mut w_compat, 216);
+    assert_eq!(sc_v2.faults().next(), None);
+    assert_eq!(sc_v2.states[0].memory.0["version"], MemValue::Int(2));
+    // Legacy v1 must still reject nested tables in `memory`.
+    let p_v1_nested = Program::compile("memory.t = { a = 1 }", &["start"], None, false).unwrap();
+    let mut sc_v1_nested = Scripts::new(&[p_v1_nested]).unwrap();
+    sc_v1_nested.before_tick(&mut w_compat, 216);
+    assert!(matches!(
+        sc_v1_nested.faults().next(),
+        Some((1, 0, Fault::Vm(VmFault::State)))
+    ));
+    // Conflicting `api_version: Some(1)` with v2 options/events must fail compilation.
+    assert!(
+        Program::compile_with(
+            "memory.ok = true",
+            &["start"],
+            None,
+            false,
+            ProgramOptions {
+                api_version: Some(1),
+                override_victory: true,
+                ..ProgramOptions::default()
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        Program::compile_with(
+            "memory.ok = true",
+            &["building_destroyed"],
+            None,
+            false,
+            ProgramOptions {
+                api_version: Some(1),
+                ..ProgramOptions::default()
+            },
+        )
+        .is_err()
+    );
+
+    // 5. P1-3: Execute the EXACT published Wave Survival cookbook script from
+    //    docs/dev/lua-gameplay.md through BOTH Victory and Defeat!
+    const PUBLISHED_WAVE_SCRIPT: &str = r#"-- manifest: { "file": "waves.lua", "events": ["start"], "every": 30, "units": true, "buildings": true, "override_victory": true }
+-- Replace "MTNK" with any valid mobile unit ID from your active ruleset.
+if game.tick == 0 then
+    memory.wave = 0
+    return
+end
+local h0_alive = false
+for _, b in ipairs(game.buildings) do
+    if b.owner == 0 then
+        h0_alive = true
+        break
+    end
+end
+if not h0_alive then
+    for _, u in ipairs(game.units) do
+        if u.owner == 0 then
+            h0_alive = true
+            break
+        end
+    end
+end
+if not h0_alive then
+    game.notify("Defenders wiped out!")
+    game.declare_winner(1)
+    return
+end
+if memory.wave >= 5 then
+    if #game.units_with_tag("wave") == 0 then
+        game.notify("House 0 survived all 5 waves!")
+        game.declare_winner(0)
+    end
+    return
+end
+memory.wave = memory.wave + 1
+local mid = game.map.coordinate_side // 2
+local sx = mid + game.rand_int(-2, 2)
+local sy = mid + game.rand_int(-2, 2)
+if game.cell(sx, sy).usable then
+    local u = game.spawn_unit("MTNK", 1, sx, sy)
+    unit.set_tag(u, "wave", memory.wave)
+    local h0 = game.house(0)
+    if h0.start_x then
+        unit.order_attack_move(u, h0.start_x, h0.start_y)
+    end
+end"#;
+    assert!(
+        include_str!("../../../../../docs/dev/lua-gameplay.md").contains(PUBLISHED_WAVE_SCRIPT),
+        "PUBLISHED_WAVE_SCRIPT test copy must match docs/dev/lua-gameplay.md verbatim"
+    );
+    let mut r_wave = fixture::ruleset();
+    let mtnk = r_wave.sim.vehicles["CART"].clone();
+    r_wave.sim.vehicles.insert("MTNK".into(), mtnk);
+    r_wave
+        .registries
+        .entry("vehicles".into())
+        .or_default()
+        .push("MTNK".into());
+    let wave_rules = Arc::new(SimRules::new(&r_wave, "synthetic-wave-doc"));
+    let wave_opts = ProgramOptions {
+        api_version: None,
+        buildings: true,
+        houses: false,
+        override_victory: true,
+    };
+    let wave_prog =
+        Program::compile_with(PUBLISHED_WAVE_SCRIPT, &["start"], Some(30), true, wave_opts)
+            .unwrap();
+
+    // 5a. Victory path: survive 5 waves and clear wave attackers -> House 0 wins!
+    let mut g_win = Game::new(
+        wave_rules.clone(),
+        &fixture::map(),
+        "duel",
+        fixture::catalogue(),
+        fixture::setup(213),
+    )
+    .unwrap();
+    g_win
+        .set_gameplay_scripts(std::slice::from_ref(&wave_prog))
+        .unwrap();
+    for _ in 0..160 {
+        g_win.step();
+    }
+    assert_eq!(g_win.gameplay_faults().next(), None);
+    assert!(
+        !g_win.world.econ.end.finished,
+        "match must stay live while wave attackers survive"
+    );
+    // Destroy all wave-tagged attackers, then step to next wave check (tick 180 + finalization).
+    let wave_ids: Vec<ObjectId> = g_win
+        .world
+        .gameplay_ext
+        .as_ref()
+        .map(|ext| {
+            ext.tags
+                .iter()
+                .filter(|(_, m)| m.contains_key("wave"))
+                .map(|(&id, _)| id)
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(!wave_ids.is_empty(), "waves must have spawned tagged MTNKs");
+    for id in wave_ids {
+        glasnost_sim::objects::remove(&mut g_win.world, id);
+    }
+    for _ in 0..35 {
+        g_win.step();
+        if g_win.world.econ.end.finished {
+            break;
+        }
+    }
+    assert_eq!(g_win.gameplay_faults().next(), None);
+    assert!(
+        g_win.world.econ.end.finished,
+        "Wave Survival victory must finish"
+    );
+    assert_eq!(
+        glasnost_sim::econ::victory::verdict(&g_win.world, HouseId(0)),
+        Some(Verdict::Win)
+    );
+    assert_eq!(
+        glasnost_sim::econ::victory::verdict(&g_win.world, HouseId(1)),
+        Some(Verdict::Loss)
+    );
+
+    // 5b. Defeat path: remove all House 0 units and buildings -> House 1 wins!
+    let mut g_loss = Game::new(
+        wave_rules,
+        &fixture::map(),
+        "duel",
+        fixture::catalogue(),
+        fixture::setup(214),
+    )
+    .unwrap();
+    g_loss.set_gameplay_scripts(&[wave_prog]).unwrap();
+    let h0_objs: Vec<ObjectId> = g_loss
+        .world
+        .objects
+        .iter()
+        .filter(|(_, o)| o.owner == Some(HouseId(0)))
+        .map(|(&id, _)| id)
+        .collect();
+    for id in h0_objs {
+        glasnost_sim::objects::remove(&mut g_loss.world, id);
+    }
+    for _ in 0..35 {
+        g_loss.step();
+        if g_loss.world.econ.end.finished {
+            break;
+        }
+    }
+    assert_eq!(g_loss.gameplay_faults().next(), None);
+    assert!(
+        g_loss.world.econ.end.finished,
+        "Wave Survival defeat must finish"
+    );
+    assert_eq!(
+        glasnost_sim::econ::victory::verdict(&g_loss.world, HouseId(1)),
+        Some(Verdict::Win)
+    );
+    assert_eq!(
+        glasnost_sim::econ::victory::verdict(&g_loss.world, HouseId(0)),
+        Some(Verdict::Loss)
+    );
+
+    // 6. P2-1: save::load (GameplayExt validation) rejects tags attached to terrain objects.
+    let terr_rules = Arc::new(SimRules::new(&fixture::ruleset(), "synthetic-terr-tag"));
+    let mut w_terr = glasnost_sim::load::new_game(
+        terr_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(215),
+    )
+    .unwrap();
+    let terr_id = glasnost_sim::objects::create(&mut w_terr, Kind::Terrain, 0, None);
+    w_terr
+        .gameplay_ext_mut()
+        .tags
+        .entry(terr_id)
+        .or_default()
+        .insert("bad".into(), TagValue::Bool(true));
+    let terr_save = glasnost_sim::save::save(&w_terr);
+    assert!(
+        glasnost_sim::save::load(&terr_save, terr_rules, fixture::catalogue()).is_err(),
+        "save::load must reject gameplay tags referencing terrain objects"
     );
 }
