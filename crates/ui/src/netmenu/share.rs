@@ -1,8 +1,7 @@
 //! Explicit consent for sharing or accepting content, in the same keyboard,
 //! pointer and touch target system as the multiplayer form.
-use super::{
-    DrawList, NetHit, Point, Rect, SafeArea, ScrollMetrics, Targets, colour, font, widget,
-};
+use super::{DrawList, NetHit, Point, SafeArea, ScrollMetrics, Targets, colour};
+use crate::consent::{Button, Panel, Style};
 use crate::mods::{file_size, script_range};
 
 /// Only the actions for the current stage are available.
@@ -125,12 +124,23 @@ impl Dialog {
         hover: Option<Point>,
         scroll: i32,
     ) -> (DrawList, Targets<NetHit>, ScrollMetrics) {
-        let mut d = DrawList::new();
-        let mut t = Targets::new();
-        d.fill(Rect::new(0, 0, size.0, size.1), colour::BACKDROP);
-        let width = (size.0 - safe.left - safe.right).clamp(1, 484);
-        let inner = (width - 36).max(1);
-        let actions = self.actions();
+        let actions: Vec<_> = self
+            .actions()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (hit, label))| Button {
+                style: if i == 0 && hit != NetHit::Back {
+                    Style::Primary
+                } else if hit == NetHit::Back {
+                    Style::Quiet
+                } else {
+                    Style::Secondary
+                },
+                hit,
+                label,
+                enabled: true,
+            })
+            .collect();
         let (heading, copy) = match self.stage {
             Stage::Host if self.saved.is_some() => (
                 "HOST A SAVED GAME",
@@ -161,12 +171,15 @@ impl Dialog {
                 "Checking the shared files against your game.",
             ),
         };
-        let lines = font::lines_med(copy, inner);
-        let progress = matches!(self.stage, Stage::Receiving(_) | Stage::Preparing);
+        let progress = match self.stage {
+            Stage::Receiving(percent) => Some(percent.min(100)),
+            Stage::Preparing => Some(100),
+            Stage::Host | Stage::Offer => None,
+        };
         let mut details = Vec::new();
         let mut total = self.layout;
         let mut next = 1;
-        if !progress {
+        if progress.is_none() {
             if let Some(s) = &self.saved {
                 details.push((format!("{}   /   Tick {}", s.map, s.tick), colour::TEXT));
                 details.push((format!("Save   {}", file_size(s.bytes)), colour::ACCENT));
@@ -232,108 +245,14 @@ impl Dialog {
                 details.push(("Gameplay Lua affects all sides.".to_owned(), colour::ACCENT));
             }
         }
-        let details_lines: Vec<_> = details
-            .iter()
-            .flat_map(|(text, ink)| {
-                font::lines_med(text, inner)
-                    .into_iter()
-                    .map(move |line| (line, *ink))
-            })
-            .collect();
-        let height = 40
-            + 18 * (details_lines.len() + lines.len()) as i32
-            + if progress { 40 } else { 0 }
-            + 50 * actions.len() as i32;
-        let area_h = (size.1 - safe.top - safe.bottom).max(1);
-        let h = (height + 36).min(area_h);
-        let outer = Rect::new(
-            safe.left + (size.0 - safe.left - safe.right - width) / 2,
-            safe.top + (area_h - h) / 2,
-            width,
-            h,
-        );
-        let scale = DrawList::left_text_scale(width - 2, heading);
-        let top = widget::panel_scaled(&mut d, outer, Some(heading), scale);
-        let viewport = Rect::new(
-            outer.x + 1,
-            top,
-            width - 2,
-            (outer.bottom() - top - 1).max(1),
-        );
-        let metrics = ScrollMetrics {
-            viewport,
-            content_h: height,
+        let panel = Panel {
+            heading,
+            details,
+            copy,
+            progress,
+            actions,
         };
-        let scroll = metrics.clamp(scroll);
-        let x = outer.x + 16;
-        let mut y = top + 10 - scroll;
-        let mut body = DrawList::new();
-        for (line, ink) in details_lines {
-            body.text_left_med(Rect::new(x, y, inner, 18), line, ink);
-            y += 18;
-        }
-        y += 8;
-        body.fill(Rect::new(x, y, inner, 1), colour::EDGE);
-        y += 9;
-        for line in lines {
-            body.text_left_med(Rect::new(x, y, inner, 18), line, colour::TEXT);
-            y += 18;
-        }
-        if progress {
-            let percent = match self.stage {
-                Stage::Receiving(percent) => i32::from(percent.min(100)),
-                _ => 100,
-            };
-            body.text_right_med(
-                Rect::new(x, y, inner, 18),
-                &format!("{percent}%"),
-                colour::TEXT,
-            );
-            body.fill(Rect::new(x, y + 21, inner, 6), colour::RAISED);
-            body.fill(
-                Rect::new(x, y + 21, inner * percent / 100, 6),
-                colour::ACCENT,
-            );
-            y += 40;
-        }
-        y += 10;
-        for (i, (hit, label)) in actions.into_iter().enumerate() {
-            let r = Rect::new(x, y, inner, 44);
-            // Keep the focus stop so Tab can reveal the action. An exposed
-            // strip at either edge must not accept a click without its label.
-            let label_area = r.inset(10);
-            let enabled = label_area.intersect(&viewport) == label_area;
-            t.push_focus(r, hit);
-            if enabled {
-                t.push_hit_clipped(r, viewport, hit);
-            }
-            let hot = enabled && hover.is_some_and(|p| viewport.contains(p) && r.contains(p));
-            let scale = if font::text_width(label) * 2 + 16 <= inner {
-                2
-            } else {
-                1
-            };
-            if i == 0 && hit != NetHit::Back {
-                widget::button_primary(&mut body, r, label, hot, enabled, scale);
-            } else if hit == NetHit::Back {
-                widget::button_quiet(&mut body, r, label, hot, enabled);
-            } else {
-                widget::button_scaled(&mut body, r, label, hot, enabled, scale);
-            }
-            y += 50;
-        }
-        d.clipped(viewport, body);
-        widget::scroll_fades(&mut d, metrics, scroll);
-        if metrics.overflows() {
-            widget::scrollbar(
-                &mut d,
-                Rect::new(viewport.right() - 7, top + 2, 6, viewport.h - 4),
-                scroll,
-                viewport.h,
-                height,
-            );
-        }
-        (d, t, metrics)
+        panel.view(size, safe, hover, scroll)
     }
 }
 

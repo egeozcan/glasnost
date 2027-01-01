@@ -542,7 +542,7 @@ fn room_maps(v: &RoomView, have: bool) -> Vec<MapEntry> {
 impl Client {
     /// Opening a link is only an invitation. Wait for the player to choose
     /// their name and confirm before exchanging any connection details.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", test))]
     pub(in crate::game) fn show_browser_invite(&mut self) {
         if self.idle_menu() && self.browser_connect.is_some() && !self.benchmark {
             self.shell.screen = Screen::Multiplayer;
@@ -629,6 +629,7 @@ impl Client {
                 self.netform.focus = None;
                 self.files.host = None;
                 self.shell.screen = Screen::Menu;
+                self.dispatch_pending_startup();
             }
             NetHit::Share { .. } | NetHit::Accept | NetHit::Private => {}
             NetHit::Host => self.host_choice(Intent::Host),
@@ -1777,6 +1778,7 @@ impl Client {
     /// then do not act).
     pub(super) fn typing(&self) -> bool {
         match self.shell.screen {
+            Screen::Menu => self.mod_catalog_typing(),
             Screen::Multiplayer => self.netform.focus.is_some(),
             Screen::Room | Screen::Game => self.net.as_ref().is_some_and(|n| n.typing),
             Screen::Setup => !self.busy && self.shell.picker.open && self.shell.picker.typing,
@@ -1791,6 +1793,7 @@ impl Client {
             return;
         }
         match self.shell.screen {
+            Screen::Menu => self.mod_catalog_typed(&text),
             Screen::Multiplayer => self.netform.type_text(&text),
             Screen::Setup => self.search_typed(&text),
             Screen::Room | Screen::Game => {

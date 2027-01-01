@@ -42,6 +42,11 @@ fn custom() -> Settings {
             preview: glasnost_ui::mappick::PreviewFilter::With,
             sort: glasnost_ui::mappick::Sort::Players,
         },
+        catalog_feeds: vec![
+            "https://mods.example/catalog.json".into(),
+            "http://localhost:8080/mods/catalog.json".into(),
+        ],
+        catalog_active: "https://mods.example/catalog.json".into(),
     }
 }
 
@@ -526,4 +531,52 @@ fn enhanced_visuals_and_sprite_filter_default_step_and_round_trip() {
     let bad = Settings::from_text("enhanced_visuals=maybe\nsprite_filter=blurry\n");
     assert!(!bad.enhanced_visuals);
     assert_eq!(bad.sprite_filter, SpriteFilter::Crisp);
+}
+
+#[test]
+fn catalog_feeds_and_active_round_trip_dedup_cap_and_reject_invalid() {
+    let def = Settings::default();
+    assert!(def.catalog_feeds.is_empty());
+    assert!(def.catalog_active.is_empty());
+    let def_text = def.to_text();
+    assert!(!def_text.contains("catalog."), "{def_text}");
+
+    // Round-trip valid feeds and active selection.
+    let s = custom();
+    let text = s.to_text();
+    assert!(
+        text.contains("catalog.feed=https://mods.example/catalog.json\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("catalog.feed=http://localhost:8080/mods/catalog.json\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("catalog.active=https://mods.example/catalog.json\n"),
+        "{text}"
+    );
+    let parsed = Settings::from_text(&text);
+    assert_eq!(parsed.catalog_feeds, s.catalog_feeds);
+    assert_eq!(parsed.catalog_active, s.catalog_active);
+
+    // Deduplicates normalized URLs, ignores invalid/non-HTTPS feeds, and caps at MAX_CUSTOM_FEEDS.
+    let mut lines = String::new();
+    lines += "catalog.feed=http://insecure.example/feed.json\n";
+    lines += "catalog.feed=javascript:alert(1)\n";
+    lines += "catalog.feed=https://mods.example/a.json#frag\n";
+    lines += "catalog.feed=HTTPS://MODS.EXAMPLE:443/feed0.json\n";
+    lines += "catalog.feed=https://mods.example/feed0.json\n";
+    for i in 1..25 {
+        lines += &format!("catalog.feed=https://mods.example/feed{i}.json\n");
+    }
+    lines += "catalog.active=http://insecure.example/feed.json\n";
+    let read = Settings::from_text(&lines);
+    assert_eq!(
+        read.catalog_feeds.len(),
+        crate::game::mod_catalog::MAX_CUSTOM_FEEDS
+    );
+    assert_eq!(read.catalog_feeds[0], "https://mods.example/feed0.json");
+    assert_eq!(read.catalog_feeds[1], "https://mods.example/feed1.json");
+    assert!(read.catalog_active.is_empty());
 }

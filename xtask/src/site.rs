@@ -82,6 +82,7 @@ fn build(reuse_pack: bool) -> Result<PathBuf, String> {
         "browser-invite.js",
         "browser-signal.js",
         "mod-store.js",
+        "mod-fetch.js",
     ] {
         client.push((name, read(&root.join("web").join(name))?));
     }

@@ -419,6 +419,9 @@ impl Client {
         };
         files.set(next);
         self.cancel_game_gesture();
+        if next.is_none() && self.shell.screen == Screen::Menu {
+            self.dispatch_pending_startup();
+        }
     }
 
     pub(in crate::game) fn take_file_request(&mut self) -> Option<FileRequest> {

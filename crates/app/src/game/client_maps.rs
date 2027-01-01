@@ -190,6 +190,9 @@ impl Client {
         self.reveal_picker_selection();
         self.keep_map_query();
         self.event(e);
+        if hit == SetupHit::Back && self.shell.screen == Screen::Menu {
+            self.dispatch_pending_startup();
+        }
     }
 
     /// Scrolls the compact map picker's list smoothly by `dy` logical pixels.

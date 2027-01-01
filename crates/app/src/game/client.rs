@@ -45,10 +45,13 @@ use super::direct::{Ice, OpenPair, Shape, Timeouts, platform_direct};
 use super::display::Display;
 use super::install::{self, Install};
 use super::link::{BrowserConnect, Connect, DEFAULT_RELAY, platform_connect};
+use super::mod_catalog::{DEFAULT_CATALOG_URL, ModCatalog};
+use super::mod_fetch::{FetchError, RemoteFetcher};
 #[cfg(test)]
 use super::mod_package::ModPackage;
 use super::mod_package::{self, ArtLayers, ModLibrary, ModSet};
 use super::mod_store::{self, ModStore};
+use super::mod_url::{ModLink, ValidatedUrl};
 use super::paint::Painter;
 use super::play::Button;
 use super::report::{SaveReport, platform_save};
@@ -75,6 +78,32 @@ pub enum Job {
     Match(Option<Vfs>, Box<MatchJob>),
     /// Validate a local import or a verified room transfer.
     Import(Import),
+    /// Fetch and validate a remote static-JSON community mod catalog feed.
+    FetchCatalog {
+        /// Monotonic fetch identifier (used on wasm for immediate abort).
+        id: u64,
+        /// Validated remote catalog URL.
+        url: ValidatedUrl,
+        /// Platform HTTP(S) transport.
+        fetcher: RemoteFetcher,
+        /// Identifies this request if superseded or cancelled.
+        ticket: Arc<()>,
+        /// Dropped when the catalog tab closes or switches feeds.
+        lifetime: std::sync::Weak<()>,
+    },
+    /// Fetch, SHA-256 verify, and parse a remote mod ZIP in isolation.
+    FetchRemoteMod {
+        /// Monotonic fetch identifier (used on wasm for immediate abort).
+        id: u64,
+        /// Validated remote mod request with pinned SHA-256 digest.
+        request: RemoteModRequest,
+        /// Platform HTTP(S) transport.
+        fetcher: RemoteFetcher,
+        /// Identifies this request if superseded or cancelled.
+        ticket: Arc<()>,
+        /// Dropped when the review modal closes or cancels.
+        lifetime: std::sync::Weak<()>,
+    },
     /// Rebuild setup on a private mount.
     Mod {
         /// Explicit selection.
@@ -144,6 +173,20 @@ pub enum Done {
     Match(Box<MatchResult>),
     /// Parsed archives for the draft or current room.
     Imported(Imported),
+    /// Result of fetching and parsing a remote catalog feed.
+    CatalogFetched {
+        /// Request identity.
+        ticket: Arc<()>,
+        /// Parsed catalog or fetch/validation error.
+        result: Result<ModCatalog, FetchError>,
+    },
+    /// Result of fetching, verifying, and parsing a remote mod ZIP.
+    RemoteModFetched {
+        /// Request identity.
+        ticket: Arc<()>,
+        /// Verified remote mod package or failure reason.
+        result: Result<VerifiedRemoteMod, RemoteModError>,
+    },
     /// Commit the returned snapshot only together with a successful menu.
     Mod {
         /// Private search order.
@@ -177,6 +220,26 @@ pub async fn run_job(job: Job) -> Done {
         Job::Mount(files) => Box::pin(mount(files)).await,
         Job::Match(vfs, job) => Done::Match(Box::pin(job.run(vfs)).await),
         Job::Import(request) => Done::Imported(Box::pin(request.run()).await),
+        Job::FetchCatalog {
+            id,
+            url,
+            fetcher,
+            ticket,
+            lifetime,
+        } => Done::CatalogFetched {
+            ticket,
+            result: Box::pin(catalog::fetch_catalog(id, url, fetcher, lifetime)).await,
+        },
+        Job::FetchRemoteMod {
+            id,
+            request,
+            fetcher,
+            ticket,
+            lifetime,
+        } => Done::RemoteModFetched {
+            ticket,
+            result: Box::pin(catalog::fetch_remote_mod(id, request, fetcher, lifetime)).await,
+        },
         Job::Mod {
             choice,
             vfs,
@@ -442,15 +505,35 @@ pub struct Client {
     editor: Option<packages::Editor>,
     mod_store: Option<Box<dyn ModStore>>,
     mod_store_restored: bool,
+    mod_store_read_only: bool,
+    web_mod_store_attached: bool,
+    #[cfg(any(target_arch = "wasm32", test))]
+    needs_web_mod_reload: bool,
+    mod_persist_notice: Option<PersistNotice>,
     pending_restore_library: Option<ModLibrary>,
     pending_restore_warnings: Vec<String>,
     persist_on_mod_commit: bool,
     #[cfg(any(target_arch = "wasm32", test))]
-    pending_web_hydrated: Option<mod_store::Hydrated>,
+    pending_web_hydrated: Option<mod_store::HydrateOutcome>,
     #[cfg(target_arch = "wasm32")]
     pending_mod_save: Option<mod_store::PendingSave>,
     pub(super) benchmark: bool,
     mod_ticket: Option<Arc<()>>,
+    remote_ticket: Option<Arc<()>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_fetcher: RemoteFetcher,
+    #[cfg(target_arch = "wasm32")]
+    remote_fetcher: Option<RemoteFetcher>,
+    next_remote_fetch_id: u64,
+    default_catalog_url: String,
+    pending_mod_link: Option<Result<ModLink, String>>,
+    pending_catalog_url: Option<Result<ValidatedUrl, String>>,
+    pending_open_mods: bool,
+    #[cfg(any(target_arch = "wasm32", test))]
+    pending_browser_invite: bool,
+    pending_mount_error: Option<String>,
+    remote_review: Option<catalog::RemoteReview>,
+    catalog: catalog::CatalogState,
     mod_picker: packages::Picker,
     /// A file may apply to the menu and conflict with a particular map.
     rules_error: Option<(usize, String)>,
@@ -685,7 +768,12 @@ impl Client {
             library: ModLibrary::default(),
             editor: None,
             mod_store: None,
-            mod_store_restored: false,
+            mod_store_restored: true,
+            mod_store_read_only: false,
+            web_mod_store_attached: false,
+            #[cfg(any(target_arch = "wasm32", test))]
+            needs_web_mod_reload: false,
+            mod_persist_notice: None,
             pending_restore_library: None,
             pending_restore_warnings: Vec::new(),
             persist_on_mod_commit: false,
@@ -695,6 +783,21 @@ impl Client {
             pending_mod_save: None,
             benchmark: false,
             mod_ticket: None,
+            remote_ticket: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            remote_fetcher: RemoteFetcher::default_native(),
+            #[cfg(target_arch = "wasm32")]
+            remote_fetcher: None,
+            next_remote_fetch_id: 0,
+            default_catalog_url: DEFAULT_CATALOG_URL.to_owned(),
+            pending_mod_link: None,
+            pending_catalog_url: None,
+            pending_open_mods: false,
+            #[cfg(any(target_arch = "wasm32", test))]
+            pending_browser_invite: false,
+            pending_mount_error: None,
+            remote_review: None,
+            catalog: catalog::CatalogState::default(),
             mod_picker: Default::default(),
             rules_error: None,
             shell: Shell::new(),
@@ -845,7 +948,8 @@ impl Client {
             && (self.shell.screen == Screen::Game
                 || self.sharing_dialog_open()
                 || self.files.modal()
-                || self.editor.is_some())
+                || self.editor.is_some()
+                || self.remote_review.is_some())
     }
 
     /// Text delivered by the window's keyboard event.
@@ -867,7 +971,9 @@ impl Client {
         self.safe_insets = safe;
         self.keyboard_inset = keyboard_inset.max(0);
         self.check_keyboard_gesture();
-        if !self.typing_text() || !matches!(self.shell.screen, Screen::Multiplayer | Screen::Room) {
+        let scrollable_typing = matches!(self.shell.screen, Screen::Multiplayer | Screen::Room)
+            || (self.shell.screen == Screen::Menu && self.editor.is_some());
+        if !self.typing_text() || !scrollable_typing {
             self.pending_typing_scroll = false;
         } else if self.keyboard_inset > prev_kb {
             self.pending_typing_scroll = true;
@@ -883,6 +989,14 @@ impl Client {
 
     fn active_field(&self) -> Option<(u8, &str)> {
         match self.shell.screen {
+            Screen::Menu if self.mod_catalog_typing() => match self.catalog.focus? {
+                catalog::CatalogFocus::Search => {
+                    Some((MOD_CATALOG_SEARCH_FIELD, &self.catalog.search))
+                }
+                catalog::CatalogFocus::FeedUrl => {
+                    Some((MOD_CATALOG_FEED_FIELD, &self.catalog.feed_input))
+                }
+            },
             Screen::Multiplayer => match self.netform.focus? {
                 NetField::Name => Some((1, &self.netform.name)),
                 NetField::Relay => Some((2, &self.netform.relay)),
@@ -913,6 +1027,10 @@ impl Client {
     /// mirrored into `#glasnost-text`'s `maxlength` attribute on the web.
     pub fn active_text_max_len(&self) -> Option<usize> {
         match self.shell.screen {
+            Screen::Menu if self.mod_catalog_typing() => match self.catalog.focus? {
+                catalog::CatalogFocus::Search => Some(catalog::MOD_CATALOG_SEARCH_MAX),
+                catalog::CatalogFocus::FeedUrl => Some(catalog::MOD_CATALOG_FEED_MAX),
+            },
             Screen::Multiplayer => match self.netform.focus? {
                 NetField::Name => Some(glasnost_ui::netmenu::NAME_CHARS),
                 NetField::Relay => Some(glasnost_ui::netmenu::RELAY_CHARS),
@@ -942,6 +1060,9 @@ impl Client {
         }
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
         match self.shell.screen {
+            Screen::Menu if self.mod_catalog_typing() => {
+                self.set_catalog_mobile_text(&clean);
+            }
             Screen::Multiplayer => {
                 match self.netform.focus {
                     Some(NetField::Name) => self.netform.name.clear(),
@@ -1004,10 +1125,12 @@ impl Client {
             return false;
         }
         let before = self.screen_scroll;
-        if r.y < vp.y + 4 {
-            self.scroll_screen(r.y - vp.y - 6);
-        } else if r.bottom() > vp.bottom() - 4 {
-            self.scroll_screen(r.bottom() - vp.bottom() + 6);
+        let margin = 6.min((vp.h - r.h).max(0) / 2);
+        let pad = 4.min(margin);
+        if r.y < vp.y + pad {
+            self.scroll_screen(r.y - vp.y - margin);
+        } else if r.bottom() > vp.bottom() - pad {
+            self.scroll_screen(r.bottom() - vp.bottom() + margin);
         }
         self.screen_scroll != before
     }
@@ -1109,6 +1232,11 @@ impl Client {
     /// Suggested HTML `enterkeyhint` attribute for the active mobile text input.
     pub fn enter_key_hint(&self) -> &'static str {
         match self.shell.screen {
+            Screen::Menu if self.mod_catalog_typing() => match self.catalog.focus {
+                Some(catalog::CatalogFocus::Search) => "search",
+                Some(catalog::CatalogFocus::FeedUrl) => "go",
+                None => "done",
+            },
             Screen::Setup if self.generation.open => "done",
             Screen::Setup if self.shell.picker.open && self.shell.picker.typing => "search",
             Screen::Room | Screen::Game if self.net.as_ref().is_some_and(|n| n.typing) => "send",
@@ -1142,6 +1270,22 @@ impl Client {
 
     fn active_typing_rect(&self) -> Option<Rect> {
         match self.shell.screen {
+            Screen::Menu if self.mod_catalog_typing() => {
+                let target = match self.catalog.focus? {
+                    catalog::CatalogFocus::Search => {
+                        MenuHit::Manage(glasnost_ui::mods::Action::CatalogSearchField)
+                    }
+                    catalog::CatalogFocus::FeedUrl => {
+                        MenuHit::Manage(glasnost_ui::mods::Action::CatalogFeedUrlField)
+                    }
+                };
+                self.menu_targets
+                    .stops
+                    .iter()
+                    .find(|s| s.main == target)
+                    .map(|s| s.rect)
+                    .or_else(|| self.menu_targets.rect_of(&target))
+            }
             Screen::Multiplayer => self.netform.focus.and_then(|f| {
                 self.net_targets
                     .stops
@@ -1216,6 +1360,9 @@ impl Client {
             Screen::Multiplayer => {
                 self.netform.focus = None;
             }
+            Screen::Menu if self.mod_catalog_typing() => {
+                self.dismiss_catalog_typing();
+            }
             _ => {}
         }
         if !self.typing_text() {
@@ -1278,6 +1425,12 @@ impl Client {
             Job::Import(request) => Some(request.ticket.clone()),
             _ => None,
         };
+        self.remote_ticket = match &job {
+            Job::FetchCatalog { ticket, .. } | Job::FetchRemoteMod { ticket, .. } => {
+                Some(ticket.clone())
+            }
+            _ => None,
+        };
         if !matches!(job, Job::Generate { .. }) {
             self.generation.cancel_pending();
         }
@@ -1315,7 +1468,21 @@ impl Client {
                 "The room loader failed. Your local selection is unchanged.".into(),
             );
         }
+        if self.remote_ticket.take().is_some() {
+            self.remote_job_failed();
+            return;
+        }
         if self.mod_ticket.take().is_some() {
+            if let Some(restored) = self.pending_restore_library.take() {
+                self.pending_restore_warnings.clear();
+                self.persist_on_mod_commit = false;
+                self.library = restored;
+                self.status = "Saved mods not applied: loader failed. Open Mods to adjust.".into();
+                self.preserve_pending_mount_error();
+                self.surface_persist_notice_on_status();
+                self.dispatch_pending_startup();
+                return;
+            }
             self.mod_error("Mod change failed. The previous game is still available.".into());
             return;
         }
@@ -1356,6 +1523,16 @@ impl Client {
             }
             self.mod_ticket = None;
         }
+        if let Done::CatalogFetched { ticket, .. } | Done::RemoteModFetched { ticket, .. } = &d {
+            if !self
+                .remote_ticket
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(t, ticket))
+            {
+                return;
+            }
+            self.remote_ticket = None;
+        }
         // A folder result can change the grid, even putting Quit where
         // Settings was. Drop the gesture and its targets before redrawing.
         if self.shell.screen == Screen::Menu
@@ -1372,6 +1549,8 @@ impl Client {
         match d {
             Done::Match(_) => unreachable!(),
             Done::Imported(done) => self.imported(done),
+            Done::CatalogFetched { result, .. } => self.catalog_fetched(result),
+            Done::RemoteModFetched { result, .. } => self.remote_mod_fetched(result),
             Done::Mod {
                 ticket,
                 package,
@@ -1399,6 +1578,9 @@ impl Client {
                     self.status = mod_package::diagnostic(&format!(
                         "Saved mods not applied: {e} Open Mods to adjust."
                     ));
+                    self.preserve_pending_mount_error();
+                    self.surface_persist_notice_on_status();
+                    self.dispatch_pending_startup();
                 }
                 Err(e) => {
                     self.persist_on_mod_commit = false;
@@ -1409,6 +1591,8 @@ impl Client {
                     };
                     self.status =
                         format!("Could not {action} mod / {}", mod_package::diagnostic(&e));
+                    self.preserve_pending_mount_error();
+                    self.dispatch_pending_startup();
                 }
             },
             Done::Generated(reply) => self.generated(reply),
@@ -1424,15 +1608,35 @@ impl Client {
             }
             Done::Mounted(Err(e)) => {
                 crate::status::publish_mount(None);
+                if self.install.is_some() {
+                    self.pending_mount_error = Some(e.clone());
+                }
                 self.status = e;
+                self.dispatch_pending_startup();
             }
             Done::Prepared(vfs, Ok(i)) => {
+                let had_install = self.install.is_some();
+                self.pending_mount_error = None;
+                self.cancel_catalog_fetch();
                 self.editor = None;
+                self.clear_remote_review();
                 self.pending_restore_library = None;
                 self.pending_restore_warnings.clear();
                 self.persist_on_mod_commit = false;
                 if self.mod_store.is_some() {
                     self.mod_store_restored = false;
+                }
+                if had_install
+                    && self.web_mod_store_attached
+                    && self.startup_mod.is_none()
+                    && self.allows_mod_store()
+                {
+                    self.mod_store_restored = false;
+                    #[cfg(any(target_arch = "wasm32", test))]
+                    {
+                        self.pending_web_hydrated = None;
+                        self.needs_web_mod_reload = true;
+                    }
                 }
                 self.installed(vfs, *i, None)
             }
@@ -1440,8 +1644,11 @@ impl Client {
                 crate::status::publish_mount(None);
                 if self.install.is_none() {
                     self.vfs = Some(vfs);
+                } else {
+                    self.pending_mount_error = Some(e.clone());
                 }
                 self.status = e;
+                self.dispatch_pending_startup();
             }
             Done::Started(vfs, r, voices) => {
                 let net_start = std::mem::take(&mut self.net_loading);
@@ -1993,7 +2200,9 @@ impl Client {
             if self.screen_scroll != before {
                 // Input can arrive before the next frame. Invalidate the
                 // moving targets now, keeping the focus order for Tab.
-                if self.editor.is_some() {
+                if self.remote_review.is_some() {
+                    self.menu_targets.list.clear();
+                } else if self.editor.is_some() {
                     self.menu_targets.list.retain(
                         |(_, hit)| !matches!(hit, MenuHit::Manage(action) if action.in_list()),
                     );
@@ -2743,8 +2952,9 @@ impl Client {
                     n.typing = true;
                 }
             }
-            _ if b != Button::Left || pressed.is_none() || (self.busy && self.editor.is_none()) => {
-            }
+            _ if b != Button::Left
+                || pressed.is_none()
+                || (self.busy && self.editor.is_none() && self.remote_review.is_none()) => {}
             Screen::Menu => {
                 if let Some(hit) = self.menu_targets.hit(q) {
                     if !matches!(pressed, Some((Button::Left, origin)) if origin.menu == Some(hit))
@@ -2759,6 +2969,8 @@ impl Client {
                     }
                     self.menu_focus.at = Some(hit);
                     self.menu_press(hit);
+                } else if self.mod_catalog_typing() {
+                    self.catalog.focus = None;
                 }
             }
             Screen::Setup => {
@@ -2878,6 +3090,7 @@ impl Client {
                 self.shell.leave_game();
                 // spec: S-0703 claim 13 (our engine: leaving through the options menu stops the track at once, with no music update or pick; the main menu starts the menu track)
                 self.main_menu_music();
+                self.dispatch_pending_startup();
             }
             SessionEvent::Settings => self.open_settings(true),
             SessionEvent::None => {}
@@ -2886,6 +3099,12 @@ impl Client {
 
     /// A main-menu control pressed (a click or the keyboard).
     fn menu_press(&mut self, hit: MenuHit) {
+        if self.remote_review.is_some() {
+            if let MenuHit::Manage(action) = hit {
+                self.remote_review_action(action);
+            }
+            return;
+        }
         if self.editor.is_some() {
             if let MenuHit::Manage(action) = hit {
                 self.manage_mods(action);
@@ -2903,7 +3122,12 @@ impl Client {
         }
         if hit == MenuHit::Mod {
             if self.offer_mod() && self.idle_menu() {
-                self.open_mod_manager(self.library.clone());
+                if !self.mod_store_restored {
+                    self.pending_open_mods = true;
+                    self.status = "Loading saved mod library...".into();
+                } else {
+                    self.open_mod_manager(self.library.clone());
+                }
             }
             return;
         }
@@ -2949,6 +3173,7 @@ impl Client {
         self.shell.end_done();
         // spec: S-0703 claim 12 (leaving the end screen for the main menu stops the score track at once; the menu track, if any, starts)
         self.main_menu_music();
+        self.dispatch_pending_startup();
     }
 
     /// A key went down or up.
@@ -2961,7 +3186,10 @@ impl Client {
     pub(super) fn key_event(&mut self, k: Key, down: bool, synthetic: bool) {
         if down {
             if self.game_input_blocked()
-                || (synthetic && (self.sharing_dialog_open() || self.editor.is_some()))
+                || (synthetic
+                    && (self.sharing_dialog_open()
+                        || self.editor.is_some()
+                        || self.remote_review.is_some()))
             {
                 return;
             }
@@ -3006,7 +3234,7 @@ impl Client {
         }
         // Text fields and the chat take their keys first; a letter typed
         // into one is no command.
-        if down && (self.net_key(k) || self.picker_key(k)) {
+        if down && (self.net_key(k) || self.picker_key(k) || self.mod_catalog_key(k)) {
             self.check_keyboard_gesture();
             return;
         }
@@ -3020,7 +3248,7 @@ impl Client {
             return;
         }
         if self.shell.screen != Screen::Game {
-            if down && (!self.busy || self.editor.is_some()) {
+            if down && (!self.busy || self.editor.is_some() || self.remote_review.is_some()) {
                 self.menu_key(k);
                 self.check_keyboard_gesture();
             }
@@ -3187,7 +3415,9 @@ impl Client {
             self.menu_back();
             return;
         }
-        if (self.editor.is_some() || self.shell.screen == Screen::Multiplayer)
+        if (self.remote_review.is_some()
+            || self.editor.is_some()
+            || self.shell.screen == Screen::Multiplayer)
             && matches!(k, Key::PageUp | Key::PageDown)
         {
             self.fling = None;
@@ -3199,6 +3429,7 @@ impl Client {
             return;
         };
         match self.shell.screen {
+            Screen::Menu if self.remote_review.is_some() => self.remote_review_nav(nav),
             Screen::Menu if self.editor.is_some() => self.mod_nav(nav),
             Screen::Menu => {
                 if let Some(hit) = self.menu_focus.nav(&self.menu_targets, nav) {
@@ -3289,6 +3520,7 @@ impl Client {
             Screen::Room => self.room_press(SetupHit::Back),
             Screen::Multiplayer => self.net_menu(NetHit::Back),
             Screen::End(_) => self.end_press(),
+            Screen::Menu if self.remote_review.is_some() => self.close_remote_review(),
             Screen::Menu => self.cancel_mods(),
             Screen::Settings | Screen::Game => {}
         }
@@ -3305,7 +3537,7 @@ impl Client {
             s.focused = on;
         }
         if !on {
-            if self.editor.is_some() {
+            if self.editor.is_some() || self.remote_review.is_some() {
                 self.menu_focus = Focus::new();
             }
             if self.sharing_dialog_open() {
@@ -4018,6 +4250,7 @@ impl Client {
         self.keyboard = self.keyboard_layout();
         let safe = self.effective_safe();
         let list = match &self.shell.screen {
+            Screen::Menu if self.remote_review.is_some() => self.remote_review_frame(hover),
             Screen::Menu if self.editor.is_some() => self.mod_manager_frame(hover),
             Screen::Menu => {
                 self.reset_scroll();
@@ -4238,6 +4471,11 @@ impl Client {
         let mut list = list;
         if let Some(KeyboardBar { bar, done: br, .. }) = self.keyboard {
             let (hint, label): (String, &str) = match self.shell.screen {
+                Screen::Menu if self.mod_catalog_typing() => match self.catalog.focus {
+                    Some(catalog::CatalogFocus::Search) => ("Catalog search".to_owned(), "Done"),
+                    Some(catalog::CatalogFocus::FeedUrl) => ("Catalog feed URL".to_owned(), "Done"),
+                    None => ("Text input".to_owned(), "Done"),
+                },
                 Screen::Room => ("Room chat".to_owned(), "Send"),
                 Screen::Setup if self.generation.open => ("Map seed".to_owned(), "Preview"),
                 Screen::Setup if self.shell.picker.open && self.shell.picker.typing => {
@@ -4486,9 +4724,23 @@ mod settings_screen;
 /// Mobile text bridge tag distinct from search, multiplayer and chat.
 pub(super) const MAP_SEED_FIELD: u8 = 7;
 
+/// Mobile text bridge tag for the Mod Manager catalog search field.
+pub(super) const MOD_CATALOG_SEARCH_FIELD: u8 = 8;
+
+/// Mobile text bridge tag for the Mod Manager custom catalog feed URL field.
+pub(super) const MOD_CATALOG_FEED_FIELD: u8 = 9;
+
 #[path = "client_generation.rs"]
 mod generation;
 pub use generation::{Generated, Generation};
+
+#[path = "client_mod_catalog.rs"]
+mod catalog;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use catalog::ModSaveTracker;
+pub use catalog::{
+    CatalogMeta, PersistNotice, RemoteModError, RemoteModRequest, VerifiedRemoteMod,
+};
 
 #[path = "client_mod_manager.rs"]
 mod manager;
@@ -4534,6 +4786,10 @@ mod generation_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "client_mod_tests.rs"]
 mod mod_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "client_mod_catalog_tests.rs"]
+mod mod_catalog_tests;
 
 #[cfg(test)]
 #[path = "client_maps_tests.rs"]

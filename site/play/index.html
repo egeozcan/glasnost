@@ -354,6 +354,7 @@
     try {
       const site = await (await get(new URL("site.json", siteRoot), { cache: "no-cache" })).json();
       if (site.signal) data.glasnostSignal = site.signal;
+      data.glasnostCatalog = new URL("mods/catalog.json", siteRoot).href;
       $("source").href += `/tree/${site.commit}`;
       // A local rules file can target the player's own installation.
       // Let them choose it without fetching or trying the built-in pack.
