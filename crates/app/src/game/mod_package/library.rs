@@ -369,7 +369,10 @@ impl ModLibrary {
         } else {
             self.budget()?
         };
-        let package = ModPackage::parse_buffer(bytes, &budget, verified, None, work).await?;
+        let package = Box::pin(ModPackage::parse_buffer(
+            bytes, &budget, verified, None, work,
+        ))
+        .await?;
         let arc = Arc::new(package);
         if verified.is_some() {
             self.add_with_budget(arc, &mut budget)
@@ -386,7 +389,14 @@ impl ModLibrary {
         work: &mut Work,
     ) -> Result<(), String> {
         let mut budget = self.budget()?;
-        let package = ModPackage::parse_buffer(bytes, &budget, None, Some(file), work).await?;
+        let package = Box::pin(ModPackage::parse_buffer(
+            bytes,
+            &budget,
+            None,
+            Some(file),
+            work,
+        ))
+        .await?;
         self.add_with_budget(Arc::new(package), &mut budget)
     }
 

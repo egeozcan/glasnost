@@ -202,7 +202,7 @@ fn claim_3_the_start_job_carries_the_session_palettes() {
     assert!(c.palettes.is_none(), "no game yet");
     let mut kept = PaletteState::at_program_start(None, None, PaletteQuirks::default());
     kept.start_game(glasnost_vfs::theater::Theater::Snow, |_| None);
-    c.palettes = Some(kept.clone());
+    c.palettes = Some(Box::new(kept.clone()));
     let _ = c.frame_rgba();
     let r = c.menu_targets.rect_of(&MenuHit::Skirmish).unwrap();
     click(&mut c, r);
@@ -210,7 +210,7 @@ fn claim_3_the_start_job_carries_the_session_palettes() {
     let r = c.setup_targets.rect_of(&SetupHit::Start_).unwrap();
     click(&mut c, r);
     match c.job.take() {
-        Some(Job::Start { palettes, .. }) => assert_eq!(palettes, Some(kept)),
+        Some(Job::Start { palettes, .. }) => assert_eq!(palettes.as_deref(), Some(&kept)),
         _ => panic!("Start hands out a start job"),
     }
     // A failed start keeps the session's palettes.
@@ -739,4 +739,69 @@ fn a_new_device_gets_everything_again() {
     assert!(c.painter.dirty, "the palettes");
     assert!(c.painter.atlas.dirty(), "the atlas");
     assert!(radar(&mut c), "the radar, in the same tick");
+}
+
+/// Guard against unboxed fields or nested async state machines inflating
+/// native debug stacks (`CARGO_PROFILE_DEV_DEBUG=0`, 2 MiB test thread stack)
+/// or the 1 MiB `wasm32` stack.
+#[test]
+fn client_and_job_futures_stay_bounded_on_the_stack() {
+    use std::mem::{size_of, size_of_val};
+
+    assert!(
+        size_of::<Client>() <= 24 * 1024,
+        "Client grew to {} bytes",
+        size_of::<Client>()
+    );
+    assert!(
+        size_of::<Session>() <= 12 * 1024,
+        "Session grew to {} bytes",
+        size_of::<Session>()
+    );
+    assert!(
+        size_of::<Painter>() <= 1024,
+        "Painter grew to {} bytes",
+        size_of::<Painter>()
+    );
+    assert!(
+        size_of::<Job>() <= 1024,
+        "Job grew to {} bytes",
+        size_of::<Job>()
+    );
+
+    let f_run_job = run_job(Job::Mount(Vec::new()));
+    assert!(
+        size_of_val(&f_run_job) <= 4 * 1024,
+        "run_job future grew to {} bytes",
+        size_of_val(&f_run_job)
+    );
+    drop(f_run_job);
+
+    let mut vfs = Vfs::default();
+    let rules = crate::game::RuleFiles::default();
+    let f_prepare = install::prepare_with_rules(&mut vfs, &rules);
+    assert!(
+        size_of_val(&f_prepare) <= 8 * 1024,
+        "prepare_with_rules future grew to {} bytes",
+        size_of_val(&f_prepare)
+    );
+    drop(f_prepare);
+
+    let f_mod = ModChoice::Remove.run(Vfs::default(), None, Arc::new(()), None);
+    assert!(
+        size_of_val(&f_mod) <= 4 * 1024,
+        "ModChoice::run future grew to {} bytes",
+        size_of_val(&f_mod)
+    );
+    drop(f_mod);
+
+    let mut lib = ModLibrary::default();
+    let mut work = crate::game::mod_package::Work::default();
+    let f_import = lib.import(bytes::Bytes::new(), None, &mut work);
+    assert!(
+        size_of_val(&f_import) <= 1024,
+        "ModLibrary::import future grew to {} bytes",
+        size_of_val(&f_import)
+    );
+    drop(f_import);
 }

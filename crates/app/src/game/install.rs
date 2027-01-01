@@ -350,36 +350,45 @@ pub async fn prepare_with_rules(
             ),
         )
     });
-    let glasnost_rules::Resolved {
-        ruleset,
-        sim_rules_hash,
-        ..
-    } = files
-        .resolve_menu((tree, provenance), layers, opts)
-        .map_err(|e| format!("the rules did not resolve: {e}"))?;
-    let setup = setup_rules(&ruleset, &SimRules::new(&ruleset, &sim_rules_hash));
-    if setup.countries.len() < 2 {
-        return Err(files.diagnostic_text("the rules offer fewer than two countries"));
-    }
-    if let Some((money, units)) = original_ranges {
-        let g = &ruleset.sim.general.economy;
-        let (min, max, _) = setup.money_range;
-        if money != (g.min_money, g.money, g.max_money)
-            && (min < 0 || !(min..=max).contains(&setup.money))
-        {
-            return Err(files.diagnostic_text(
-                "sim.general.economy needs 0 <= min_money <= money <= max_money",
-            ));
+    let (setup, sim_rules_hash, names, sides) = {
+        let glasnost_rules::Resolved {
+            ruleset,
+            sim_rules_hash,
+            ..
+        } = files
+            .resolve_menu((tree, provenance), layers, opts)
+            .map_err(|e| format!("the rules did not resolve: {e}"))?;
+        let setup = setup_rules(&ruleset, &SimRules::new(&ruleset, &sim_rules_hash));
+        if setup.countries.len() < 2 {
+            return Err(files.diagnostic_text("the rules offer fewer than two countries"));
         }
-        let (min, max) = setup.units_range;
-        // A limit on custom setup inputs, independent of the importer's
-        // treatment of existing packs.
-        if units != (g.min_unit_count, g.unit_count, g.max_unit_count)
-            && (min < 0 || max > 1024 || !(min..=max).contains(&setup.units))
-        {
-            return Err(files.diagnostic_text("sim.general.economy needs 0 <= min_unit_count <= unit_count <= max_unit_count <= 1024"));
+        if let Some((money, units)) = original_ranges {
+            let g = &ruleset.sim.general.economy;
+            let (min, max, _) = setup.money_range;
+            if money != (g.min_money, g.money, g.max_money)
+                && (min < 0 || !(min..=max).contains(&setup.money))
+            {
+                return Err(files.diagnostic_text(
+                    "sim.general.economy needs 0 <= min_money <= money <= max_money",
+                ));
+            }
+            let (min, max) = setup.units_range;
+            // A limit on custom setup inputs, independent of the importer's
+            // treatment of existing packs.
+            if units != (g.min_unit_count, g.unit_count, g.max_unit_count)
+                && (min < 0 || max > 1024 || !(min..=max).contains(&setup.units))
+            {
+                return Err(files.diagnostic_text("sim.general.economy needs 0 <= min_unit_count <= unit_count <= max_unit_count <= 1024"));
+            }
         }
-    }
+        let names = if files.is_empty() {
+            SoundNames::from_ruleset(&ruleset)
+        } else {
+            SoundNames::default()
+        };
+        let sides: Vec<String> = ruleset.sides.iter().map(|s| s.name.clone()).collect();
+        (setup, sim_rules_hash, names, sides)
+    };
     let mut maps = Vec::new();
     let mut map_hashes = Vec::new();
     let mut map_info = Vec::new();
@@ -402,11 +411,6 @@ pub async fn prepare_with_rules(
     if maps.is_empty() {
         return Err("no multiplayer map with two start positions was found".into());
     }
-    let names = if files.is_empty() {
-        SoundNames::from_ruleset(&ruleset)
-    } else {
-        SoundNames::default()
-    };
     // spec: S-0005 Import mapping (`soundmd.ini`, the sound database; `evamd.ini`, the speech database)
     let [sounds, speech] = databases(vfs, ["soundmd.ini", "evamd.ini"]).await;
     let (bank, report) = bank::discover(vfs).await;
@@ -414,7 +418,6 @@ pub async fn prepare_with_rules(
     let music = InstallMusic::read(vfs).await;
     if let Some(m) = music.as_ref() {
         // spec: S-0703 Edge cases (outside a game the side restrictions are checked against the sides of the rules data)
-        let sides: Vec<String> = ruleset.sides.iter().map(|s| s.name.clone()).collect();
         music_warnings(files, &m.db.side_warnings(&sides));
         // spec: S-0703 claim 8a (our engine: the importer warning for a found sound file that does not parse, naming the entry)
         music_warnings(files, &m.warnings);

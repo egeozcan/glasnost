@@ -121,7 +121,7 @@ pub enum Job {
         cursor: super::session::CursorPaletteKeep,
         /// The session's palette state after its previous game, `None` for
         /// its first (S-0103 claims 2 and 3; [`Client::palettes`]).
-        palettes: Option<glasnost_render::palette::PaletteState>,
+        palettes: Option<Box<glasnost_render::palette::PaletteState>>,
         /// The player houses show our colour-blind colours (the person's
         /// setting; presentation only).
         colour_blind: bool,
@@ -171,10 +171,10 @@ pub async fn run_job(job: Job) -> Done {
     match job {
         #[cfg(not(target_arch = "wasm32"))]
         Job::Folder(dir) => match crate::files::native_files(&dir) {
-            Ok(files) => mount(files).await,
+            Ok(files) => Box::pin(mount(files)).await,
             Err(e) => Done::Mounted(Err(e)),
         },
-        Job::Mount(files) => mount(files).await,
+        Job::Mount(files) => Box::pin(mount(files)).await,
         Job::Match(vfs, job) => Done::Match(Box::pin(job.run(vfs)).await),
         Job::Import(request) => Done::Imported(Box::pin(request.run()).await),
         Job::Mod {
@@ -185,12 +185,12 @@ pub async fn run_job(job: Job) -> Done {
             lifetime,
         } => Box::pin(choice.run(vfs, pack, ticket, lifetime)).await,
         Job::Prepare(mut vfs, rule_files) => {
-            let r = install::prepare_with_rules(&mut vfs, &rule_files)
+            let r = Box::pin(install::prepare_with_rules(&mut vfs, &rule_files))
                 .await
                 .map(Box::new);
             Done::Prepared(vfs, r)
         }
-        Job::Generate { request, vfs } => Done::Generated(request.run(vfs).await),
+        Job::Generate { request, vfs } => Done::Generated(Box::pin(request.run(vfs)).await),
         Job::Start {
             mut vfs,
             rule_files,
@@ -212,15 +212,17 @@ pub async fn run_job(job: Job) -> Done {
                 // takes it too (S-0412 claims 6 and 7)
                 ui_setup::game_setup(&lobby, rules, &offered, seed, seed).map_err(|e| e.to_string())
             };
-            // The import holds large temporary maps across await points.
-            // Keep its future off callers' stacks, including on the web.
-            let r = Box::pin(Session::start_with_content(
+            // Keep `Session::start_with_content`'s future and its unboxed
+            // `Result<Session, String>` off `run_job`'s stack frame and state
+            // machine before awaiting `load_voices` (native debug stacks and
+            // the 1 MiB web stack).
+            let r = Box::pin(start_session(
                 &mut vfs,
                 file,
                 &make,
                 local,
                 &cursor,
-                palettes,
+                palettes.map(|p| *p),
                 colour_blind,
                 xbrz_upscale,
                 watch,
@@ -232,13 +234,45 @@ pub async fn run_job(job: Job) -> Done {
                 },
             ))
             .await;
-            let voices = match &r {
-                Ok(s) => load_voices(&mut vfs, &speech, s).await,
+            let voices = match &*r {
+                Ok(s) => Box::pin(load_voices(&mut vfs, &speech, s)).await,
                 Err(_) => SoundBank::new(),
             };
-            Done::Started(vfs, Box::new(r), voices)
+            Done::Started(vfs, r, voices)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_session(
+    vfs: &mut Vfs,
+    file: MapSource,
+    make: crate::mapview::live::MakeSetup<'_>,
+    local: Option<HouseId>,
+    cursor: &super::session::CursorPaletteKeep,
+    palettes: Option<glasnost_render::palette::PaletteState>,
+    colour_blind: bool,
+    xbrz_upscale: bool,
+    watch: bool,
+    layers: glasnost_rules::layers::Layers,
+    content: mod_package::Content<'_>,
+) -> Box<Result<Session, String>> {
+    Box::new(
+        Box::pin(Session::start_with_content(
+            vfs,
+            file,
+            make,
+            local,
+            cursor,
+            palettes,
+            colour_blind,
+            xbrz_upscale,
+            watch,
+            layers,
+            content,
+        ))
+        .await,
+    )
 }
 
 async fn load_voices(vfs: &mut Vfs, speech: &SpeechCatalog, s: &Session) -> SoundBank {
@@ -394,7 +428,7 @@ pub struct Client {
     /// The session's palette state as its last started game left it,
     /// handed to the next game (S-0103 claims 2 and 3); `None` before the
     /// first game of an install.
-    pub palettes: Option<glasnost_render::palette::PaletteState>,
+    pub palettes: Option<Box<glasnost_render::palette::PaletteState>>,
     /// The mounted file system, while no job holds it.
     pub vfs: Option<Vfs>,
     /// The running game.
@@ -533,7 +567,7 @@ pub struct Client {
     /// The settings screen was opened from the game's options menu.
     settings_from_game: bool,
     store: Option<Box<dyn Store>>,
-    net: Option<net::Net>,
+    net: Option<Box<net::Net>>,
     /// Pending explicit decision to share the selected ZIP or generated map.
     share_host: Option<net::Intent>,
     /// One verified snapshot retained only for an interrupted relay game.
@@ -1499,7 +1533,7 @@ impl Client {
             self.status = packages::ready(i, self.active_mod());
         }
         // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
-        self.palettes = Some(s.loaded.palettes.clone());
+        self.palettes = Some(Box::new(s.loaded.palettes.clone()));
         s.resize(self.size, self.ui_scale());
         // spec: S-0214 claim 35 (e), S-0111 claim 20.
         // Restore the pointer on the current tooltip clock.
@@ -1576,7 +1610,7 @@ impl Client {
             s.loaded
                 .rule_sounds
                 .as_deref()
-                .or_else(|| self.net.as_ref().and_then(net::Net::room_sound_names))
+                .or_else(|| self.net.as_deref().and_then(net::Net::room_sound_names))
                 .unwrap_or(&install.names)
                 .clone(),
         );

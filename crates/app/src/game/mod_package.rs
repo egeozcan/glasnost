@@ -935,10 +935,10 @@ impl ModPackage {
         } else {
             work.file_info(&bytes).await?
         };
-        let (files, usage) = Files::read(&bytes, prior.zip, prior.archive_limits, work)
+        let (files, usage) = Box::pin(Files::read(&bytes, prior.zip, prior.archive_limits, work))
             .await
             .map_err(|e| diagnostic(&e))?;
-        Self::load(files, bytes, file, usage, prior, verified, work)
+        Box::pin(Self::load(files, bytes, file, usage, prior, verified, work))
             .await
             .map_err(|e| diagnostic(&e))
     }
@@ -1083,13 +1083,13 @@ impl ModPackage {
                 .map_err(|why| format!("Audio: {why}"))?;
             work.checkpoint(data.len()).await?;
             Some(
-                mod_audio::load_from_archive(
+                Box::pin(mod_audio::load_from_archive(
                     &data,
                     &mut files,
                     prior.audio_bytes,
                     prior.audio_byte_limit,
                     work,
-                )
+                ))
                 .await
                 .map_err(|why| format!("Audio: {why}"))?,
             )

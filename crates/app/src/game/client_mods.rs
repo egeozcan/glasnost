@@ -117,21 +117,23 @@ impl Import {
                 // charging the new archive against slot and byte budgets.
                 // The live draft survives a failed read or cancellation.
                 let old = replace.map(|i| (i, draft.entries.remove(i).enabled));
-                choice.add_to(&mut draft, &mut work).await.map(|()| {
-                    if let Some((i, enabled)) = old {
-                        draft.entries[i..].rotate_right(1);
-                        draft.entries[i].enabled = enabled;
-                        replaced = Some(i);
-                    }
-                    draft.reuse(&committed);
-                    FilesRead {
-                        library: draft,
-                        layout: None,
-                        saved: None,
-                    }
-                })
+                Box::pin(choice.add_to(&mut draft, &mut work))
+                    .await
+                    .map(|()| {
+                        if let Some((i, enabled)) = old {
+                            draft.entries[i..].rotate_right(1);
+                            draft.entries[i].enabled = enabled;
+                            replaced = Some(i);
+                        }
+                        draft.reuse(&committed);
+                        FilesRead {
+                            library: draft,
+                            layout: None,
+                            saved: None,
+                        }
+                    })
             }
-            Source::Room(offer, bytes, work) => Self::receive(offer, bytes, work).await,
+            Source::Room(offer, bytes, work) => Box::pin(Self::receive(offer, bytes, work)).await,
         };
         Imported {
             ticket: self.ticket,
@@ -154,8 +156,7 @@ impl Import {
                 work.pause().await?;
             }
             let end = at + info.zip.len as usize;
-            library
-                .import(bytes.slice(at..end), Some(info), &mut work)
+            Box::pin(library.import(bytes.slice(at..end), Some(info), &mut work))
                 .await
                 .map_err(|why| format!("ZIP {} / {} / {why}", i + 1, info.name))?;
             at = end;
@@ -173,7 +174,7 @@ impl Import {
         work.check()?;
         let saved = if offer.resume.is_some() {
             work.pause().await?;
-            Some(SavedRoom::receive(bytes.slice(at..), &offer, &mut work).await?)
+            Some(Box::pin(SavedRoom::receive(bytes.slice(at..), &offer, &mut work)).await?)
         } else {
             None
         };
@@ -258,7 +259,7 @@ impl ModChoice {
         lifetime: Option<Weak<()>>,
     ) -> Done {
         let mut work = lifetime.map(Work::until_cancelled).unwrap_or_default();
-        let package = match self.read(&mut work).await {
+        let package = match Box::pin(self.read(&mut work)).await {
             Ok(m) => m,
             Err(e) => {
                 return Done::Mod {
@@ -288,7 +289,7 @@ impl ModChoice {
             .map(|p| p.rules.clone())
             .unwrap_or_default();
         let menu = match work.check() {
-            Ok(()) => install::prepare_with_rules(&mut vfs, &rules)
+            Ok(()) => Box::pin(install::prepare_with_rules(&mut vfs, &rules))
                 .await
                 .map(Box::new),
             Err(why) => Err(why),

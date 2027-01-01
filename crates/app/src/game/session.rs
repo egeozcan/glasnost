@@ -220,7 +220,7 @@ impl std::ops::DerefMut for Session {
 /// A game on a loaded map. Borrow its [`SessionResources`] through the
 /// session or take ownership with [`Session::into_resources`].
 pub struct Session {
-    resources: SessionResources,
+    resources: Box<SessionResources>,
     /// The scene (the live objects redrawn into it after every tick),
     /// read through [`Session::scene`] and changed only through
     /// [`Session::scene_mut`] and [`Session::with_live`].
@@ -242,7 +242,7 @@ pub struct Session {
     radar_changes: u64,
     /// The replay of a rejoined game's history beside it, for the radar's
     /// arrivals (design: render (#482)).
-    shadow: Option<Shadow>,
+    shadow: Option<Box<Shadow>>,
     /// The map's content hash.
     pub map_id: String,
     /// Which ZIP supplied this game's graphics. The room can already have
@@ -310,10 +310,10 @@ pub struct Session {
     /// Sprite ids of the registered alternate icons.
     alt_icon_ids: BTreeMap<TypeRef, u32>,
     /// The icon palette's RGBA (S-0103 claim 13).
-    icon_palette: Option<[u8; 1024]>,
+    icon_palette: Option<Box<[u8; 1024]>>,
     /// The install's sidebar button images and palette, read at the game's
     /// start (S-0411 claim 19); `None` without the palette.
-    sidebar_art: Option<SidebarArt>,
+    sidebar_art: Option<Box<SidebarArt>>,
     /// Configured skirmish and network command bars, in that order.
     command_lists: [Option<std::sync::Arc<[hud::Command]>>; 2],
     /// The button images the sidebar draws and lays out (S-0411 claim 19).
@@ -392,7 +392,7 @@ pub struct Session {
     /// when the last scroll cycle made no drag update.
     drag_refused: Option<[bool; 4]>,
     /// The imported cursor image (S-0214 claim 22), when the install has it.
-    cursor_art: Option<CursorArt>,
+    cursor_art: Option<Box<CursorArt>>,
     /// The cursor palette's painter row, once registered.
     cursor_row: Option<u32>,
     /// The status glyphs' painter row (index 1 the foreground), once
@@ -965,19 +965,21 @@ impl Session {
             }),
             ..Options::default()
         };
-        let mut loaded = load::load_with_content(
-            vfs,
-            bytes,
-            map_id.clone(),
-            &options,
-            true,
-            glasnost_render::voxel::VoxelCanvas::new(),
-            palettes,
-            Some(make),
-            layers,
-            content,
-        )
-        .await;
+        let mut loaded = Box::new(
+            Box::pin(load::load_with_content(
+                vfs,
+                bytes,
+                map_id.clone(),
+                &options,
+                true,
+                glasnost_render::voxel::VoxelCanvas::new(),
+                palettes,
+                Some(make),
+                layers,
+                content,
+            ))
+            .await,
+        );
         // spec: S-0111 claim 19a (one cursor palette for the cursor images, the wrench and the bomb icon: the session's kept copy with quirks.art_cache_never_invalidated on, this game's read with it off)
         let palette = cursor.for_game(vfs).await;
         loaded.assets.set(CURSOR_PALETTE, palette.clone());
@@ -986,10 +988,10 @@ impl Session {
         }
         let (icons, alt_icons) = read_icons(vfs, &loaded).await;
         let hd_base_icons = read_hd_base_icons(vfs, &loaded).await;
-        let cursor_art = read_cursor(vfs, palette.as_deref()).await;
+        let cursor_art = read_cursor(vfs, palette.as_deref()).await.map(Box::new);
         let status_font = status_font::read(vfs).await;
         let mut s = Self::assemble(
-            loaded,
+            *loaded,
             map_id,
             (icons, alt_icons, cursor_art),
             status_font,
@@ -1039,7 +1041,7 @@ impl Session {
             .as_ref()
             .map(|a| sidebar_art::button_art(a, |_, _| true))
             .unwrap_or_default();
-        self.sidebar_art = art;
+        self.sidebar_art = art.map(Box::new);
     }
 
     /// A game on `loaded`, a map loaded without art (the synthetic
@@ -1073,9 +1075,11 @@ impl Session {
             .get(glasnost_render::palette::ICON_PALETTE_FILE)
             .and_then(|b| glasnost_fmt::pal::Palette6::parse(b).ok());
         let icon_missing = icon_file.is_none();
-        let icon_palette = Some(icon_rgba(&glasnost_render::palette::icon_palette_565(
-            icon_file.as_ref(),
-            &glasnost_render::palette::PaletteQuirks::default(),
+        let icon_palette = Some(Box::new(icon_rgba(
+            &glasnost_render::palette::icon_palette_565(
+                icon_file.as_ref(),
+                &glasnost_render::palette::PaletteQuirks::default(),
+            ),
         )));
         let scene = std::mem::take(&mut loaded.built.scene);
         let mut problems = std::mem::take(&mut loaded.problems);
@@ -1155,11 +1159,11 @@ impl Session {
         let radar_seen = (glasnost_sim::tick::ticks_run(&game.world) == 0).then_some(0);
         let mut s = Self {
             // spec: S-0015 (install::prepare reads the table once, the client attaches it at start)
-            resources: SessionResources {
+            resources: Box::new(SessionResources {
                 loaded,
                 strings: None,
                 house_colours,
-            },
+            }),
             scene,
             scene_stamp: next_stamp(),
             play: Play::new(game, local),
@@ -1295,7 +1299,7 @@ impl Session {
     /// moves out the loaded map as held by the session. The canonical
     /// world and scene belong to the game and session and are dropped.
     pub fn into_resources(self) -> SessionResources {
-        self.resources
+        *self.resources
     }
 
     /// The scene the battlefield is drawn from.
@@ -1452,7 +1456,7 @@ impl Session {
         // design: render (#482): when the game put in place carries on the history of the one it replaces (a rejoin into a fresh game of the same setup), that history is replayed beside it, so that the radar's arrivals become the ones a peer that saw every tick keeps
         self.shadow = match (arrivals, self.play.local) {
             (Some(arrivals), Some(house)) if whole => {
-                Shadow::new(old, &self.play.game, arrivals, house)
+                Shadow::new(old, &self.play.game, arrivals, house).map(Box::new)
             }
             _ => None,
         };
@@ -3131,8 +3135,8 @@ impl Session {
             }
             self.buttons = sidebar_art::button_art(art, |k, i| ok.contains(&(k, i)));
         }
-        if let Some(pal) = self.icon_palette {
-            let row = painter.add_palette(pal);
+        if let Some(pal) = self.icon_palette.as_deref() {
+            let row = painter.add_palette(*pal);
             for (next, (t, img)) in (ICON_SPRITES..).zip(&self.icons) {
                 if painter.add_sprite(next, 0, img, row) {
                     self.icon_ids
@@ -6815,7 +6819,7 @@ fn brackets(d: &mut DrawList, cx: i32, cy: i32, hw: i32, hh: i32) {
 type Art = (
     BTreeMap<hud::Entry, IndexedImage>,
     BTreeMap<TypeRef, IndexedImage>,
-    Option<CursorArt>,
+    Option<Box<CursorArt>>,
 );
 
 /// The imported cursor image and palette (S-0214 claim 22, Import
@@ -6858,11 +6862,11 @@ impl Session {
                 .collect(),
         }
         .write();
-        self.cursor_art = Some(CursorArt {
+        self.cursor_art = Some(Box::new(CursorArt {
             bytes,
             size: (i32::from(w), i32::from(h)),
             palette: [0; 1024],
-        });
+        }));
     }
 
     /// The battlefield cursor frame drawn this frame, if any (tests only).

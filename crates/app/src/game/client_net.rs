@@ -787,7 +787,7 @@ impl Client {
         } else {
             "Waiting for a browser connection..."
         };
-        self.net = Some(net);
+        self.net = Some(Box::new(net));
         self.netform.focus = None;
         self.net_status = (status.into(), false);
     }
@@ -2321,7 +2321,7 @@ impl Client {
         let busy = self.net.as_ref().is_some_and(|n| n.room.is_none());
         let (status, bad) = if busy && self.net.as_ref().is_some_and(|n| n.relay.is_none()) {
             ("Waiting for a browser connection...".to_owned(), false)
-        } else if busy && self.net.as_ref().is_some_and(Net::connecting) {
+        } else if busy && self.net.as_deref().is_some_and(Net::connecting) {
             ("Connecting to the relay...".to_owned(), false)
         } else if busy {
             ("Waiting for the relay...".to_owned(), false)
@@ -2466,7 +2466,7 @@ impl Client {
 
     /// The chat log and notices, oldest first.
     pub fn chat_lines(&self) -> Vec<Line> {
-        self.net.as_ref().map(Net::lines).unwrap_or_default()
+        self.net.as_deref().map(Net::lines).unwrap_or_default()
     }
 
     /// The network game's banner: why it cannot start, or whom it waits for.
