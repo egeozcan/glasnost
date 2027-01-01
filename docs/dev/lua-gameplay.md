@@ -96,6 +96,7 @@ For example, `u.rank == "elite" and u.ammo ~= 0 and game.tick >= u.rearm_until` 
 | `unit.set_armour(u, percent)` | Higher armour reduces damage for hits that apply defences. |
 | `unit.set_speed(u, percent)` | Movement factor for units with `u.speed`, using drive, walk or hover movement. |
 | `game.notify(text)` | One message per batch of 1–96 printable ASCII characters. Appears with a `Mod /` prefix when the status font is available. |
+| `game.log(value)` | Bounded developer log helper: up to 32 lines per invocation and 160 printable ASCII bytes per line. Surfaces in the dev log and `mod_tool check` JSON `logs` without entering `Program::digest()` or simulation hashes. |
 
 All percentage arguments are whole numbers from 25 to 300. They **replace** the same per-instance bonuses used by crates. Use 100 to reset. Other modifiers such as terrain still apply. The engine does not undo a change after a timer expires. The script must do that itself.
 
@@ -103,7 +104,7 @@ Assigning to a handle's fields edits the Lua copy only. Setters queue changes ag
 
 ## Keep state and stay within budget
 
-Each batch gets a fresh VM with the shared integer Lua profile. Use local functions, conditionals, `ipairs`, `#`, `//` for integer division and `for i in range(1, 4) do` for an inclusive loop. Use decimal integers and quoted strings. Numeric `for`, floats, `/`, `^` and long bracket strings or comments are rejected. There are no standard libraries, host callbacks, system clock, random generator, files, network, `require`, `load` or `print`.
+Each batch gets a fresh VM with the shared integer Lua profile. Use local functions, conditionals, `ipairs`, `#`, `//` for integer division and `for i in range(1, 4) do` for an inclusive loop. Use decimal integers and quoted strings. Numeric `for`, floats, `/`, `^` and long bracket strings or comments are rejected. There are no standard libraries, host callbacks, system clock, random generator, files, network, `require`, `load` or `print`. Use `game.log(value)` for non-hashed diagnostics (installed separately so it does not consume user VM fuel).
 
 Only `memory` persists. Each script has its own table of up to 64 string keys with integer, boolean or string values. Keys and strings are UTF-8, at most 128 bytes each. Remove a key by assigning `nil`. Keep the table itself. Storing handles, tables or functions, using numeric keys, or replacing `memory` stops the script. Track a small set of active abilities and clear spent entries when appropriate. For a large army, plan for dropped events and units outside the roster.
 
@@ -116,7 +117,7 @@ Only `memory` persists. Each script has its own table of up to 64 string keys wi
 
 Run [mod_tool check](../game/mod-authoring.md#run-the-checker) with a game folder. The default sample runs up to 90 ticks. Use `--ticks` to sample longer and `--seed` to vary the match. A sampled script fault fails the check. The `scripts` count is separate from the `lua` opponent flag. Each entry in `script_activations` counts successful batches for one gameplay script in global order, including any start batch. Several hits and a timer in one batch count once. A script can run without using an ability, so also check the effect and its expiry in play.
 
-Unshared rooms, Deathmatch and the map viewer exclude gameplay Lua. In shared rooms, the start handshake binds the exact ZIPs and the ordered program identities. A reconnect uses the same accepted programs and restores the snapshot’s memory and faults. Saves retain the ordered program identifiers, memory and fault state. Replays identify the inputs and rerun the match. Neither carries executable code. Keep the same build, resolved rules, map, exact script sources, order, options and any AI strategy. For local skirmishes, the engine APIs `Game::load_with_scripts` and `Game::run_replay_with_scripts` require those programs from an explicit local selection. The headless replay and `path-report` commands cannot load a gameplay ZIP and reject these recordings. The `--lua-ai` option supplies only an opponent.
+Unshared rooms, Deathmatch and the map viewer exclude gameplay Lua. In shared rooms, the start handshake binds the exact ZIPs and the ordered program identities. A reconnect uses the same accepted programs and restores the snapshot’s memory and faults. Saves retain the ordered program identifiers, memory and fault state. Replays identify the inputs and rerun the match. Neither carries executable code. Keep the same build, resolved rules, map, exact script sources, order, options and any AI strategy. For local skirmishes, the engine APIs `Game::load_with_scripts` and `Game::run_replay_with_scripts` require those programs from an explicit local selection. The headless `ai-tournament`, `ai-replay` and `path-report` commands accept `--mod ZIP` and `--mod-dir DIR` (repeatable in load order; `ai-tournament` and `ai-replay` also accept `mod=ZIP` / `mod-dir=DIR`) to load gameplay mods and reproduce their recordings. The `--lua-ai` option supplies only an opponent.
 
 ## Measure the cost
 

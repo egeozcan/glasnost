@@ -128,6 +128,8 @@ Play the version from your checkout, even before a Pages update, with
 cargo run --locked --release -p glasnost-platform-native -- --game --game-dir target/free-pack --mod site/mods/Frost-and-Ember.zip
 ```
 
+For fast local iteration on desktop, pass `--mod-dir DIR` instead of repacking a ZIP on every edit. It packs and loads the unpacked folder in memory, and the Mod Manager shows a one-click **Reload** button on its row to re-read changes from disk. You can also declare optional `strings.json` (labels, unit/building display names, lobby country names), `audio.json` (custom SFX, unit voices, EVA speech, music), `effects` (per-target `destroyed` and named `anim` VFX hooks) and `ais` (up to 16 named Lua AIs selectable per seat) in `mod.json`; see [manifest and limits](mod-packages.md#make-your-own-zip).
+
 For the local browser game, follow [hosted site setup](../web.md#hosted-site) and run `cargo xtask site --serve`. Open the printed address, go to **Mods**, download the ZIP and click **Play Now**. The page never opens a mod automatically. A pull request builds and tests the site. Publication follows a push to `main` when Pages is enabled.
 
 ## Six independent recipes
@@ -371,7 +373,7 @@ The first command prints
 {"matches":[],"mods":["Frost and Ember"],"name":"Frost and Ember","notices":[],"ok":true,"scope":"archive"}
 ```
 
-Add each further ZIP with `--mod FILE.zip` in [load order](mod-packages.md#combine-mods). You can also use `--mod` for the first ZIP and `--game-dir DIR` for the folder. The same combined limits, overrides and duplicate script notices apply to archive and game checks. Use a game check to resolve the rules, load art, exercise the Lua hosts and play. The checker uses a fresh client, leaves each match and removes the selection without opening a window or changing saved settings.
+Add each further ZIP with `--mod FILE.zip` or unpacked folder with `--mod-dir DIR` in [load order](mod-packages.md#combine-mods). You can also use `--mod` or `--mod-dir` for the first input and `--game-dir DIR` for the folder. The same combined limits, overrides and duplicate script notices apply to archive and game checks. Use a game check to resolve the rules, load art, exercise the Lua hosts and play. The checker uses a fresh client, leaves each match and removes the selection without opening a window or changing saved settings.
 
 For a game check, optionally give both country IDs, human first and CPU second. Omit both to use Random. Match seed `--seed` accepts 0 through 4294967295 and defaults to 193. Use `--ticks` from 1 through 1000000 to change the default 90-tick limit **per sample**. Matches can end earlier. These options require a game folder.
 
@@ -385,15 +387,16 @@ For a game check, optionally give both country IDs, human first and CPU second. 
 | `rules_hash` | Resolved simulation rules for this layout. A weapon edit can change it before any vehicle fires. |
 | `credits_setting`, `starting_credits` | Selected starting money and the two actual balances at spawn. Unspent unit budget can affect balances. |
 | `starting_units`, `starting_buildings` | Counts of on-map mobile units and buildings for each seat at spawn. A seat with neither fails the sample. |
-| `lua` | The selection supplied an AI and a Lua seat was selected. Check the actual tactics in play. |
+| `lua`, `named_ais` | The selection supplied an AI and a Lua seat was selected. `named_ais` appears when named `ais` are present. Check the actual tactics in play. |
 | `scripts`, `script_activations` | Number of gameplay programs and successful event batches per program in load order. One batch can contain several events or produce no effects. A runtime fault fails the check. |
+| `logs` | Optional array (omitted when empty, up to 64 lines per sample) containing bounded non-hashed `game.log` / `map.log` output from gameplay Lua, AI and mapgen previews. |
 | `start`, `ticks`, `state` | Simulation hash at launch, ticks run and final simulation hash. Repeat with identical inputs. |
 
 A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an OS failure before the tool starts can give no report. A valid archive can still refer to the wrong game or fail in a match. The checker reports failed simulation ticks, sampled script errors and observed packaged-art fallbacks. One short test cannot cover every seed, country, camera angle, long-game strategy or production chain. If a design deliberately requires two starts, test with `mod_tool map` using two starts and play the result. The default four-start preview will still fail. To ship just that result, use `maps` like Narrows.
 
 ### Explain a rules field
 
-Pass a dotted path, the same ZIPs and a game folder. This resolves the same layouts as `check` without playing the matches.
+Pass a dotted path, the same ZIPs (or `--mod-dir DIR` folders) and a game folder. This resolves the same layouts as `check` without playing the matches.
 
 ```sh
 cargo run --locked -q -p glasnost-app --example mod_tool -- explain sim.weapons.IceNeedle.damage site/mods/Frost-and-Ember.zip target/free-pack
@@ -428,4 +431,4 @@ For a successful change, try both desktop and web, return to the menu, remove th
 
 Keep the intended ZIP order when testing a combination. The host can [share the selection](../multiplayer.md#play-with-a-mod) in a browser or relay room. Give the ZIP a clear name and include only files you want every guest to receive. Test with a guest who has just the target base game. Check your map, artwork, country choices and any **Mod Lua** seats on both clients. Gameplay scripts run for all sides after acceptance. An unshared room uses matching local rules, installed maps and the bundled Lua strategy, with gameplay scripts off. Keep the exact game, base, map, ordered rules and Lua sources for a saved game or replay.
 
-Ship only your own or permitted files. Exclude local exports, archives and extracted assets. Keep source scripts for any frozen layout, along with the map seed, size, theater, starts and intended base. A package can change the armies and how they fight within the engine’s existing mechanics. There is no hook for a custom simulation loop, native code, campaigns, audio packs or arbitrary loose game data in this format.
+Ship only your own or permitted files. Exclude local exports, archives and extracted assets. Keep source scripts for any frozen layout, along with the map seed, size, theater, starts and intended base. A package can change armies, display strings, audio, layered art, VFX hooks and how battles play within the engine’s existing mechanics. There is no hook for a custom simulation loop, native code, campaigns or arbitrary loose game data in this format.

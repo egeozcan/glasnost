@@ -72,12 +72,27 @@ files in the `generators` array of a [mod package](../game/mod-packages.md).
 **Generate map** starts on the first mod design. Use the arrows to switch
 between your designs and the built-ins.
 
-## API version 1
+## API versions 1 and 2
 
 The file runs once from the top in a fresh integer Lua environment per preview.
-Begin your drawing with `map.require_version(1)`. The host checks this declaration
+Begin your drawing with `map.require_version(1)` or `map.require_version(2)`. The host checks this declaration
 exactly once. Ignore return values from drawing calls. There is no update callback.
 The result goes through the usual map loader when you start a game.
+
+### API version 2 additions
+
+Declare `map.require_version(2)` to unlock elevation, trees and neutral structures (rejected by the host under version 1):
+
+| Call | Effect |
+| --- | --- |
+| `map.elevate(x, y, radius, level)` | Raise a filled circle to elevation `level` (`0..=8`) |
+| `map.elevate_rect(x, y, x2, y2, level)` | Raise an inclusive rectangle to elevation `level` (`0..=8`) |
+| `map.tree(x, y, variant)` | Place a tree (`variant >= 1`, up to `1,024` trees) on dry non-resource ground outside start clearings and structures |
+| `map.structure(x, y, role)` | Place a non-overlapping neutral structure (up to `256`); `role` is `"oil"`, `"hospital"`, `"airport"`, `"bunker"` or `"tech"` |
+| `map.has_trees()` | Whether the active theater palette provides trees |
+| `map.has_structure(role)` | Whether the active palette provides that neutral structure role |
+
+Both API versions also expose `map.log(value)` (up to 32 lines per preview, 160 printable ASCII bytes per line), surfaced in `mod_tool check` and `mod_tool map` JSON `logs` without affecting determinism.
 
 ### Inputs
 
@@ -86,7 +101,7 @@ the chosen recipe, reset the random stream or extend the map.
 
 | Field | Value |
 |---|---|
-| `map.version` | `1` |
+| `map.version` | `1` or `2` (updated when `map.require_version` runs) |
 | `map.pack` | `"yr"` or `"free"` |
 | `map.theater` | `"temperate"` or `"snow"` |
 | `map.seed` | A decimal integer from 0 through 4294967295 |

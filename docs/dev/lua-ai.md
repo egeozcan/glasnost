@@ -32,7 +32,9 @@ For a desktop match, add `--lua-ai my-bot.lua` to your usual `glasnost --game`
 command. The native client reads one UTF-8 file at launch. Restart it after editing.
 All Lua seats in a local regular skirmish use that program with separate memory.
 For desktop or browser play, put the same file in a [mod package](../game/mod-packages.md)
-as `ai`. Choose **Mods → Add ZIP → Apply** and the first computer starts on **Lua**. The last enabled ZIP declaring `ai` supplies the opponent.
+as legacy `ai` (last enabled wins) or inside `ais` (up to 16 named Lua AIs across enabled mods, selectable per computer seat).
+Choose **Mods → Add ZIP → Apply** and the first computer starts on **Lua**.
+`glasnost-headless` supports `--mod ZIP` and `--mod-dir DIR` (repeatable in load order) in `ai-tournament`, `ai-replay` and `path-report`; `ai-tournament` and `ai-replay` also accept `mod=ZIP` / `mod-dir=DIR`.
 In [shared rooms](../multiplayer.md#play-with-a-mod) that include an opponent,
 choose **Mod Lua** for that strategy. Other rooms use the bundled strategy.
 The desktop `--lua-ai` override stays local. Deathmatch retains
@@ -91,7 +93,7 @@ the actors again next time. Assign `nil` to forget a key. Other globals disappea
 | `ore` | Up to 64 explored resource cells with `x` and `y`, in map scan order |
 
 `kind` is `building`, `vehicle`, `infantry`, `aircraft` or `other`. `role` is an
-estimate from the loaded rules, one of `mcv`, `yard`, `power`, `refinery`,
+estimate from the loaded rules (overridable via optional [`ai_role`](../game/rules-files.md#format-reference)), one of `mcv`, `yard`, `power`, `refinery`,
 `barracks`, `factory`, `harvester`, `army` or `other`. `name` is the type name
 from those rules, limited to 96 UTF-8 bytes. Base vehicles and yards come first in
 the piece lists, followed by other pieces in cell order. Filtering precedes truncation.
@@ -142,7 +144,10 @@ ascending integers including both ends. Use decimal integer literals, `//` for
 division, quoted strings and `--` line comments. The compiler rejects floating
 point, exponent and hex literals, `/`, `^`, numeric `for` and long brackets.
 There are no standard libraries, file or network operations, timers, randomness,
-module loading, debug hooks or printing.
+module loading, debug hooks or printing. For debugging, call `game.log(value)`
+(up to 32 lines per invocation, 160 printable ASCII bytes per line); it writes to
+the dev log and `mod_tool check` JSON `logs` without stealing user VM fuel or
+affecting `Program::digest()` or simulation hashes.
 
 - Source is limited to 64 KiB, 32 levels of block and delimiter nesting, 128 functions,
   2,048 constants per function and 16,384 instructions in total.
@@ -167,7 +172,7 @@ rules hash is unchanged. The loader rejects a different strategy or a replay wit
 a different preview summary before running a decision.
 
 For a pathing report from a custom match, supply the strategy explicitly with
-`glasnost-headless path-report FILE --lua-ai my-bot.lua`. The snapshot includes
+`glasnost-headless path-report FILE --lua-ai my-bot.lua` (or `--mod ZIP` / `--mod-dir DIR` for a mod package). The snapshot includes
 the program identity, even when captured before the first tick. With `--any-build`,
 the tool still checks your file and API version. A change to the bundled Tide alone
 does not invalidate a report from a custom strategy.
@@ -181,8 +186,7 @@ Shared games bind the accepted files and the active program identities.
 `Game::restore_room` takes the same programs from the receiving client’s fresh game.
 
 For a mod that also includes [gameplay scripts](lua-gameplay.md#check-and-reproduce),
-the engine needs those programs too. The standalone AI command line cannot
-restore a gameplay mod.
+pass `--mod ZIP` or `--mod-dir DIR` (in load order) to `ai-tournament`, `ai-replay` or `path-report` so the engine receives both AI and gameplay programs.
 
 When extending the API, update the projection, order translation and tests together.
 Keep the VM independent of the world. Check the [Lua tests](../../crates/deterministic/ai/src/lua/tests.rs)
