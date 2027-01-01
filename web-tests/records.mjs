@@ -66,11 +66,11 @@ async function button(label, tap = false) {
   if (tap) { await page.touchscreen.tap(...point); await frames(); }
   else await click(...point);
 }
-async function wait(state, fields = {}) {
+async function wait(state, fields = {}, options) {
   await page.waitForFunction(expected => {
     const data = JSON.parse(document.body.dataset.glasnostFiles);
     return Object.entries(expected).every(([k,v]) => data[k] === v);
-  }, { state, ...fields });
+  }, { state, ...fields }, options);
   await frames();
 }
 async function shot(name) {
@@ -135,7 +135,8 @@ async function download(action, ext, state="files", tap=false) {
   const manifest = JSON.parse(buffer.subarray(44,44+buffer.readUInt32LE(8)));
   if (values.out) await result.saveAs(path.join(values.out, name));
   console.log(name, buffer.length, "bytes", manifest.parts.map(p=>p.kind).join(" "));
-  await wait(state);
+  // Playwright can miss its frame callback after a download while the game keeps rendering.
+  await wait(state, {}, { polling: 50 });
   return { file: { name, buffer, mimeType:"application/octet-stream" }, ...manifest };
 }
 
