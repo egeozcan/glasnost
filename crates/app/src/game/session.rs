@@ -7152,6 +7152,7 @@ fn placeholder(w: &glasnost_sim::world::World) -> glasnost_sim::world::World {
         upgrades: None,
         gameplay_ext: None,
         gameplay_object_cap: None,
+        scripted_secondary_ops: 0,
         houses: Default::default(),
         objects: Default::default(),
         update: Default::default(),

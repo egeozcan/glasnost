@@ -236,6 +236,14 @@ pub fn spawn_index(w: &mut World, index: Option<u32>, at: Option<Pos>, s: Spawn)
     } else {
         F64::ZERO
     };
+    if w.object_cap_active()
+        && w.anims.anims.len() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+    {
+        return Spawned {
+            id: None,
+            delay: drawn,
+        };
+    }
     let Some(id) = w.try_new_id() else {
         return Spawned {
             id: None,

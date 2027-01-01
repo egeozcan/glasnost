@@ -463,6 +463,7 @@ impl Scripts {
     }
 
     fn dispatch(&mut self, w: &mut World, facts: Option<&Events>, start: bool, seed: u32) {
+        w.reset_scripted_secondary();
         let tick = ticks_run(w);
         let mut mutated = false;
         for index in 0..self.programs.len() {

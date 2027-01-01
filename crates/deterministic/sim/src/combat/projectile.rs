@@ -1666,6 +1666,9 @@ fn explode(w: &mut World, pr: &mut Projectile, p: &ProjectileRules) {
         clusters = clusters.min(MAX_SCRIPTED_CLUSTER);
     }
     for _ in 0..clusters {
+        if !w.consume_scripted_secondary() {
+            break;
+        }
         // spec: S-0306 claim 21 and S-0302 claim 1 (each detonation carries the firer and its house unless the firer was killed between the shot and that detonation, an earlier detonation of this projectile included)
         drop_killed_firer(w, pr);
         // spec: S-0525 claim 1 (each detonation of a projectile with a cluster count above 1 leaves radiation at its own point; a child of an airburst leaves none)
@@ -1790,6 +1793,9 @@ fn airburst_children(w: &mut World, pr: &Projectile, aw: WeaponId) {
         let omega = d3(w, at, stored);
         if w.object_cap_active() && w.projectiles.len() >= MAX_SCRIPTED_PROJECTILES {
             continue;
+        }
+        if !w.consume_scripted_secondary() {
+            break;
         }
         let Some(id) = w.try_new_id() else {
             continue;
@@ -1999,7 +2005,9 @@ pub(crate) fn inner_rest(
         let u = w.rng.raw();
         anim_at = crate::combat::death::nearby_point(w, point, 32, u & 255, false);
     }
-    if let Some(name) = explosion_anim(w, h, damage, q, res == DetonationResult::Hit) {
+    if let Some(name) = explosion_anim(w, h, damage, q, res == DetonationResult::Hit)
+        && w.consume_scripted_secondary()
+    {
         if res == DetonationResult::Nullified {
             // spec: S-0303 claim 21 (a nullified detonation shows the nullify animation instead)
             if let Some(n) = rules.combat.general.nullify_anim.as_deref() {
@@ -2020,6 +2028,9 @@ pub(crate) fn inner_rest(
             let list = &rules.combat.general.metallic_debris;
             let c = list.len() as i32;
             for _ in 0..n.max(0) {
+                if !w.consume_scripted_secondary() {
+                    break;
+                }
                 let k = w.rng.ranged(0, c - 1, half);
                 if let Some(name) = list.get(k as usize) {
                     // spec: S-0303 F6 (metallic debris at Q raised by 20 leptons)

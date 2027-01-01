@@ -676,6 +676,13 @@ pub struct World {
     /// `Some(reserve)` reserves `reserve` extra slots (e.g. for a transform's replacement).
     #[serde(skip)]
     pub gameplay_object_cap: Option<usize>,
+    /// Transient per-tick cumulative counter of secondary operations (cluster
+    /// detonations, fragments, airburst children, debris animations/pieces,
+    /// missile-maker replacements) in capped gameplay-scripted matches. Reset at
+    /// the start of every tick and gameplay dispatch so saves between ticks stay
+    /// deterministic.
+    #[serde(skip)]
+    pub scripted_secondary_ops: u32,
 }
 
 impl World {
@@ -808,6 +815,28 @@ impl World {
     pub(crate) fn object_cap_active(&self) -> bool {
         self.gameplay_object_cap.is_some()
             || self.gameplay_ext.as_ref().is_some_and(|g| g.object_cap)
+    }
+
+    /// Resets the per-tick cumulative secondary-effect counter.
+    pub fn reset_scripted_secondary(&mut self) {
+        self.scripted_secondary_ops = 0;
+    }
+
+    /// Consumes one unit of the per-tick cumulative secondary-effect budget
+    /// (cluster detonations, fragments, airburst children, debris animations,
+    /// voxel pieces, missile-maker replacements) when `object_cap_active()` is
+    /// enabled. Always returns `true` for unscripted and legacy v1 matches.
+    pub(crate) fn consume_scripted_secondary(&mut self) -> bool {
+        // nocite: design: cumulative per-tick cap on secondary detonations, projectiles, debris and animations in gameplay-scripted matches
+        const MAX_SCRIPTED_SECONDARY_PER_TICK: u32 = 2_048;
+        if !self.object_cap_active() {
+            return true;
+        }
+        if self.scripted_secondary_ops >= MAX_SCRIPTED_SECONDARY_PER_TICK {
+            return false;
+        }
+        self.scripted_secondary_ops += 1;
+        true
     }
 
     /// Whether creating an object of `(kind, type_index)` (plus its creation

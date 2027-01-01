@@ -138,6 +138,9 @@ pub fn burst(
                 }
                 let c = CellXY::new(bc.x + dx, bc.y + dy);
                 if let Some(x) = candidate(w, c, a, &given) {
+                    if !w.consume_scripted_secondary() {
+                        break 'scan;
+                    }
                     // spec: S-0318 claim 3 (each candidate receives one fragment, at once and in visiting order)
                     fragment(w, pr, fw, burst, Target::Object(x), Some(a));
                     given.push(x);
@@ -148,6 +151,9 @@ pub fn burst(
     }
     // spec: S-0318 claim 4 (each remaining fragment: Δx = R(−2, 2), then Δy = R(−2, 2), aimed at that cell itself)
     while launched < n {
+        if !w.consume_scripted_secondary() {
+            break;
+        }
         let dx = w.rng.ranged(-2, 2, half);
         let dy = w.rng.ranged(-2, 2, half);
         let c = CellXY::new(bc.x + dx, bc.y + dy);

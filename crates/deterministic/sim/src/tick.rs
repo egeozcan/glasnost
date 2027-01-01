@@ -28,6 +28,7 @@ pub fn step(w: &mut World) {
 /// [`step`], telling `p` where the tick is (the tools' benchmark,
 /// `crate::probe`); `p` reads nothing and changes nothing.
 pub fn step_with<P: Probe>(w: &mut World, p: &mut P) {
+    w.reset_scripted_secondary();
     let on = p.on();
     let mark = |p: &mut P, phase| {
         if on {

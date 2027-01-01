@@ -578,6 +578,7 @@ pub fn new_game(
         upgrades: None,
         gameplay_ext: None,
         gameplay_object_cap: None,
+        scripted_secondary_ops: 0,
         pathfinder: Default::default(),
     };
     let q = rules.quirks;

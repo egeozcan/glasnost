@@ -5397,3 +5397,419 @@ fn r11_cluster_shrapnel_cap_uninvoked_v2_ext_legacy_129x128_and_ore_stage_clamp(
         Some(&MemValue::Int(12))
     );
 }
+
+#[test]
+fn r12_cumulative_secondary_budget_nuke_maker_cycle_alt_jumpjet_spatial_and_disarm_weapon() {
+    use glasnost_rules::sim::{ProjectileType, WarheadType};
+    use glasnost_sim::world::Pos;
+
+    // 1. P0-1: Combined shrapnel (invisible, 0 damage) x cluster x metallic debris
+    //    must obey the cumulative per-tick secondary budget instead of multiplying
+    //    across independent stage caps (4095 * 32 * 256).
+    let mut r_comb = fixture::ruleset();
+    r_comb.sim.general.metallic_debris = Some(vec!["METDEB".into()]);
+    r_comb.sim.warheads.insert(
+        "DEBWH".into(),
+        WarheadType {
+            max_debris: Some(10_000),
+            min_debris: Some(10_000),
+            verses: Some(vec![Decimal("100%".into()); 11]),
+            ..Default::default()
+        },
+    );
+    r_comb.sim.projectiles.insert(
+        "FRAGP".into(),
+        ProjectileType {
+            inviso: Some(true),
+            cluster: Some(32),
+            ..Default::default()
+        },
+    );
+    r_comb.sim.weapons.insert(
+        "FRAGW".into(),
+        WeaponType {
+            damage: Some(0),
+            speed: Some(100),
+            range: Some(Decimal("5".into())),
+            projectile: Some("FRAGP".into()),
+            warhead: Some("DEBWH".into()),
+            ..Default::default()
+        },
+    );
+    r_comb.sim.projectiles.insert(
+        "ROOTP".into(),
+        ProjectileType {
+            inviso: Some(false),
+            cluster: Some(32),
+            shrapnel_weapon: Some("FRAGW".into()),
+            shrapnel_count: Some(256),
+            ..Default::default()
+        },
+    );
+    r_comb.sim.weapons.insert(
+        "NukePayload".into(),
+        WeaponType {
+            damage: Some(0),
+            speed: Some(100),
+            projectile: Some("ROOTP".into()),
+            warhead: Some("DEBWH".into()),
+            ..Default::default()
+        },
+    );
+    r_comb.sim.superweapons.insert(
+        "COMBNUKE".into(),
+        SuperweaponType {
+            kind: Some("MultiMissile".into()),
+            recharge_time: Some(Decimal("1".into())),
+            ..Default::default()
+        },
+    );
+    r_comb
+        .registries
+        .entry("superweapons".into())
+        .or_default()
+        .push("COMBNUKE".into());
+    let comb_rules = Arc::new(SimRules::new(&r_comb, "synthetic-r12-combined"));
+    let mut w_comb = glasnost_sim::load::new_game(
+        comb_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(290),
+    )
+    .unwrap();
+    let tc = fixture::at(0, 0);
+    // Keep a zero-damage survivor target at burst cell so shrapnel triggers cleanly.
+    let _target = testkit::spawn(&mut w_comb, Kind::Vehicle, "CART", 1, tc, 0);
+    let p_comb = compile_v2(
+        &format!(
+            "game.trigger_superweapon('COMBNUKE', 0, {}, {})",
+            tc.x, tc.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_comb = Scripts::new(&[p_comb]).unwrap();
+    sc_comb.before_tick(&mut w_comb, 290);
+    assert_eq!(sc_comb.faults().next(), None);
+    let mut peak_tick_effects = 0usize;
+    for _ in 0..250 {
+        w_comb.effects.clear();
+        glasnost_sim::tick::step(&mut w_comb);
+        peak_tick_effects = peak_tick_effects.max(w_comb.effects.len());
+    }
+    assert!(
+        peak_tick_effects <= 8_192,
+        "cumulative secondary budget must cap per-tick effects (got {peak_tick_effects})"
+    );
+
+    // 2. P0-2: Self-referential NukePayload with NukeMaker warhead and
+    //    `update_order_removal_skip = false` must not loop infinitely or exhaust IDs.
+    let mut r_cyc = fixture::ruleset();
+    r_cyc.globals.quirks.update_order_removal_skip = false;
+    r_cyc.sim.warheads.insert(
+        "NMWH".into(),
+        WarheadType {
+            nuke_maker: Some(true),
+            verses: Some(vec![Decimal("100%".into()); 11]),
+            ..Default::default()
+        },
+    );
+    r_cyc.sim.projectiles.insert(
+        "NMP".into(),
+        ProjectileType {
+            inviso: Some(true),
+            detonation_altitude: Some(0),
+            ..Default::default()
+        },
+    );
+    r_cyc.sim.weapons.insert(
+        "NukePayload".into(),
+        WeaponType {
+            damage: Some(100),
+            speed: Some(100),
+            projectile: Some("NMP".into()),
+            warhead: Some("NMWH".into()),
+            ..Default::default()
+        },
+    );
+    r_cyc.sim.superweapons.insert(
+        "CYCNUKE".into(),
+        SuperweaponType {
+            kind: Some("MultiMissile".into()),
+            recharge_time: Some(Decimal("1".into())),
+            ..Default::default()
+        },
+    );
+    r_cyc
+        .registries
+        .entry("superweapons".into())
+        .or_default()
+        .push("CYCNUKE".into());
+    let cyc_rules = Arc::new(SimRules::new(&r_cyc, "synthetic-r12-nuke-cycle"));
+    let mut w_cyc = glasnost_sim::load::new_game(
+        cyc_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(291),
+    )
+    .unwrap();
+    let p_cyc = compile_v2(
+        &format!("game.trigger_superweapon('CYCNUKE', 0, {}, {})", tc.x, tc.y),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_cyc = Scripts::new(&[p_cyc]).unwrap();
+    sc_cyc.before_tick(&mut w_cyc, 291);
+    let id_before = w_cyc.next_id;
+    for _ in 0..250 {
+        glasnost_sim::tick::step(&mut w_cyc);
+    }
+    assert!(
+        w_cyc.next_id - id_before < 16,
+        "self-referential NukeMaker payload must break immediately without consuming IDs"
+    );
+    assert!(w_cyc.projectiles.is_empty());
+
+    // 3. P0-3: NukeMaker detonation with `detonation_altitude = i32::MAX` over
+    //    positive terrain elevation must refuse cleanly without overflow panic.
+    let mut r_alt = fixture::ruleset();
+    r_alt.sim.warheads.insert(
+        "NMWH".into(),
+        WarheadType {
+            nuke_maker: Some(true),
+            verses: Some(vec![Decimal("100%".into()); 11]),
+            ..Default::default()
+        },
+    );
+    r_alt.sim.projectiles.insert(
+        "UPP".into(),
+        ProjectileType {
+            inviso: Some(true),
+            detonation_altitude: Some(i32::MAX),
+            ..Default::default()
+        },
+    );
+    r_alt.sim.weapons.insert(
+        "UPW".into(),
+        WeaponType {
+            damage: Some(100),
+            speed: Some(100),
+            projectile: Some("UPP".into()),
+            warhead: Some("NMWH".into()),
+            ..Default::default()
+        },
+    );
+    r_alt.sim.weapons.insert(
+        "NukePayload".into(),
+        WeaponType {
+            damage: Some(100),
+            speed: Some(100),
+            projectile: Some("P_STD".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    r_alt.sim.projectiles.insert(
+        "P_STD".into(),
+        ProjectileType {
+            inviso: Some(false),
+            ..Default::default()
+        },
+    );
+    let mut map_elev = fixture::map();
+    let elev_c = fixture::at(1, 1);
+    if let Some(cell) = map_elev.cells.get_mut(elev_c) {
+        cell.level = 4;
+    }
+    let alt_rules = Arc::new(SimRules::new(&r_alt, "synthetic-r12-nuke-alt"));
+    let mut w_alt = glasnost_sim::load::new_game(
+        alt_rules,
+        &map_elev,
+        fixture::catalogue(),
+        &fixture::setup(292),
+    )
+    .unwrap();
+    w_alt.gameplay_ext_mut().object_cap = true;
+    let up_weapon = w_alt.rules().combat.weapon_index["UPW"];
+    let dummy_up = glasnost_sim::combat::state::Projectile {
+        id: w_alt.new_id(),
+        weapon: up_weapon,
+        attacker: None,
+        house: Some(HouseId(0)),
+        firer: None,
+        firer_house: Some(HouseId(0)),
+        pos: Pos::centre(elev_c, 500),
+        vel: [glasnost_num::F64::ZERO; 3],
+        target: Some(glasnost_sim::world::Target::Cell(elev_c)),
+        stored: Pos::centre(elev_c, 0),
+        placed_at: Pos::centre(elev_c, 500),
+        arm: 0,
+        placed: 0,
+        damage: 100,
+        omega: 0,
+        top_speed: 100,
+        turns: 0,
+        unlocked: 0,
+        locked: false,
+        closing: glasnost_num::F64::ZERO,
+        prev_cell: elev_c,
+        fire_point: Pos::centre(elev_c, 500),
+        nuke_wait: None,
+        vehicle_scalable: false,
+        airburst_child: false,
+        chain: 0,
+        looped: false,
+        multiplier: 256,
+        seize_void: false,
+    };
+    glasnost_sim::superweapons::nuke::burst(&mut w_alt, &dummy_up);
+    assert!(
+        w_alt.projectiles.is_empty(),
+        "overflowing detonation_altitude in nuke::burst must refuse cleanly"
+    );
+
+    // 4. P1-1: Cruising jumpjet whose ground-layer listing remains in its old cell
+    //    must NOT be returned by spatial queries at its old cell, and MUST be returned
+    //    at its true position cell.
+    let mut w_jj = glasnost_sim::load::new_game(
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(293),
+    )
+    .unwrap();
+    let old_c = fixture::at(0, 0);
+    let new_c = fixture::at(4, 0);
+    let jj = testkit::spawn(&mut w_jj, Kind::Vehicle, "CART", 0, old_c, 0);
+    // Simulate a cruising jumpjet: listed in `old_c` on Layer::Ground while
+    // physically over `new_c` and tracked in flying sectors at `new_c`.
+    assert!(
+        w_jj.cells
+            .list(old_c, glasnost_sim::world::Layer::Ground)
+            .contains(&jj)
+    );
+    w_jj.obj_mut(jj).unwrap().pos = Pos::centre(new_c, 300);
+    glasnost_sim::combat::flying::register(&mut w_jj, jj);
+    let p_jj = compile_v2(
+        &format!(
+            "memory.at_old = #game.units_in_radius({}, {}, 0)\n\
+             memory.at_new = #game.units_in_radius({}, {}, 0)",
+            old_c.x, old_c.y, new_c.x, new_c.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_jj = Scripts::new(&[p_jj]).unwrap();
+    sc_jj.before_tick(&mut w_jj, 293);
+    assert_eq!(sc_jj.faults().next(), None);
+    assert_eq!(
+        sc_jj.states[0].memory.0.get("at_old"),
+        Some(&MemValue::Int(0)),
+        "cruising jumpjet must not match its departed cell"
+    );
+    assert_eq!(
+        sc_jj.states[0].memory.0.get("at_new"),
+        Some(&MemValue::Int(1)),
+        "cruising jumpjet must match its actual cell once"
+    );
+
+    // 5. P1-2: `trigger_weapon_on` with a `bomb_disarm` weapon disarms a planted bomb
+    //    without dealing ordinary damage; firer-dependent special weapons fault with
+    //    `Fault::Value` on both `trigger_weapon` and `trigger_weapon_on`.
+    let mut r_sp = fixture::ruleset();
+    r_sp.sim.warheads.insert(
+        "DISARMWH".into(),
+        WarheadType {
+            bomb_disarm: Some(true),
+            verses: Some(vec![Decimal("100%".into()); 11]),
+            ..Default::default()
+        },
+    );
+    r_sp.sim.weapons.insert(
+        "DISARMW".into(),
+        WeaponType {
+            damage: Some(999),
+            warhead: Some("DISARMWH".into()),
+            ..Default::default()
+        },
+    );
+    r_sp.sim.warheads.insert(
+        "MCWH".into(),
+        WarheadType {
+            mind_control: Some(true),
+            verses: Some(vec![Decimal("100%".into()); 11]),
+            ..Default::default()
+        },
+    );
+    r_sp.sim.weapons.insert(
+        "MCW".into(),
+        WeaponType {
+            damage: Some(50),
+            warhead: Some("MCWH".into()),
+            ..Default::default()
+        },
+    );
+    let sp_rules = Arc::new(SimRules::new(&r_sp, "synthetic-r12-special-weapons"));
+    let mut w_sp = glasnost_sim::load::new_game(
+        sp_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(294),
+    )
+    .unwrap();
+    let carrier = testkit::spawn(&mut w_sp, Kind::Vehicle, "CART", 0, tc, 0);
+    let hp_before = w_sp.obj(carrier).unwrap().health;
+    w_sp.obj_mut(carrier).unwrap().combat.bomb = Some(glasnost_sim::bomb::Bomb {
+        planter: None,
+        house: Some(HouseId(1)),
+        planted: 0,
+    });
+    assert!(glasnost_sim::bomb::carries(&w_sp, carrier));
+    let p_disarm = compile_v2(
+        &format!(
+            "local u = game.units_in_radius({}, {}, 0)[1]\n\
+             game.trigger_weapon_on('DISARMW', u)",
+            tc.x, tc.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_disarm = Scripts::new(&[p_disarm]).unwrap();
+    sc_disarm.before_tick(&mut w_sp, 294);
+    assert_eq!(sc_disarm.faults().next(), None);
+    assert!(
+        !glasnost_sim::bomb::carries(&w_sp, carrier),
+        "trigger_weapon_on with bomb_disarm must remove the planted bomb"
+    );
+    assert_eq!(
+        w_sp.obj(carrier).unwrap().health,
+        hp_before,
+        "bomb_disarm must suppress ordinary area damage"
+    );
+
+    // Cell-only `trigger_weapon` rejects `bomb_disarm`, and both reject `mind_control`.
+    for bad_src in [
+        format!("game.trigger_weapon('DISARMW', {}, {})", tc.x, tc.y),
+        format!("game.trigger_weapon('MCW', {}, {})", tc.x, tc.y),
+        format!(
+            "local u = game.units_in_radius({}, {}, 0)[1]\ngame.trigger_weapon_on('MCW', u)",
+            tc.x, tc.y
+        ),
+    ] {
+        let p_bad = compile_v2(&bad_src, &["start"], None, false).unwrap();
+        let mut sc_bad = Scripts::new(&[p_bad]).unwrap();
+        sc_bad.before_tick(&mut w_sp, 294);
+        assert!(
+            matches!(sc_bad.faults().next(), Some((_, _, Fault::Value))),
+            "unsupported special weapon must fault with Fault::Value for: {bad_src}"
+        );
+    }
+}

@@ -1903,7 +1903,7 @@ impl Action {
                 // spec: S-0204 claim 3 (cell centre)
                 let (cx, cy) = (256 * cell.x + 128, 256 * cell.y + 128);
                 let point = Pos::new(cx, cy, w.surface_at(cx, cy));
-                trigger_weapon_at(w, weapon, point, owner);
+                trigger_weapon_inner(w, weapon, point, None, owner);
             }
             Self::TriggerWeaponTarget {
                 weapon,
@@ -1919,7 +1919,13 @@ impl Action {
                 let Some(point) = w.obj(id).map(|o| o.pos) else {
                     return;
                 };
-                trigger_weapon_at(w, weapon, point, owner);
+                trigger_weapon_inner(
+                    w,
+                    weapon,
+                    point,
+                    Some(crate::world::Target::Object(id)),
+                    owner,
+                );
             }
             Self::TriggerSuperweapon {
                 sw,
@@ -1955,7 +1961,13 @@ impl Action {
                         )
                     }
                     // nocite: design: one-time nuclear launch allocates warning marker + falling missile (2 IDs)
-                    Some(SwKind::Missile) => (0, 2, true),
+                    Some(SwKind::Missile) => (
+                        0,
+                        2,
+                        crate::superweapons::nuke::one_time_altitude_safe(w, cell)
+                            && w.projectiles.len()
+                                < crate::combat::projectile::MAX_SCRIPTED_PROJECTILES,
+                    ),
                     Some(
                         SwKind::Dominator | SwKind::Genetic | SwKind::Chrono | SwKind::ChronoWarp,
                     ) => (0, 1, true),
@@ -2118,7 +2130,51 @@ impl Action {
     }
 }
 
-fn trigger_weapon_at(w: &mut World, weapon: WeaponId, point: Pos, owner: Option<HouseId>) {
+/// Whether `weapon` is supported by scripted `game.trigger_weapon` (`has_target = false`)
+/// or `game.trigger_weapon_on` (`has_target = true`).
+///
+/// Ordinary damaging warheads are supported on both calls. Firer-dependent
+/// special warheads (mind control, Ivan bomb, electric assault, parasite,
+/// temporal, locomotor seize, airstrike, direct rocker, disguise, missile
+/// maker) are rejected because scripted triggers have no firer object.
+/// `bomb_disarm` is supported on `trigger_weapon_on` (`has_target = true`) and
+/// disarms the target's planted bomb without dealing ordinary area damage.
+pub fn trigger_weapon_supported(w: &World, weapon: WeaponId, has_target: bool) -> bool {
+    let Some(h) = w.rules().combat.warhead_of(weapon) else {
+        return true;
+    };
+    if h.mind_control
+        || h.ivan_bomb
+        || h.electric_assault
+        || h.parasite
+        || h.temporal
+        || h.is_locomotor
+        || h.airstrike
+        || h.direct_rocker
+        || h.makes_disguise
+        || h.nuke_maker
+    {
+        return false;
+    }
+    if h.bomb_disarm {
+        return has_target;
+    }
+    true
+}
+
+fn trigger_weapon_inner(
+    w: &mut World,
+    weapon: WeaponId,
+    point: Pos,
+    target: Option<crate::world::Target>,
+    owner: Option<HouseId>,
+) {
+    if let Some(sp) = crate::combat::projectile::special_of(w, weapon, target) {
+        if sp == crate::combat::projectile::Special::Disarm {
+            crate::bomb::disarm(w, target);
+        }
+        return;
+    }
     let wr = w.rules().combat.weapon(weapon);
     let damage = wr.damage;
     let warhead = wr.warhead;

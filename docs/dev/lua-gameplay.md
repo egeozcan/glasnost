@@ -207,7 +207,7 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 | --- | --- |
 | `game.spawn_unit(type, house_id, x, y [, facing])` | Spawns infantry, vehicle or flying aircraft (airborne at cruise height; rockets and spawner-only aircraft rejected) on usable cell `(x, y)` with `facing` (`0..=255`, default `0`); returns a unit token. |
 | `game.spawn_building(type, house_id, x, y [, instant])` | Spawns a non-wall/non-upgrade building at top-left usable cell `(x, y)`. `instant = true` skips construction buildup; default `false` plays normal buildup. Returns a building token. |
-| `game.trigger_weapon(weapon, x, y [, owner])` / `game.trigger_weapon_on(weapon, target [, owner])` | Detonates rules `weapon` at cell `(x, y)` or live unit/building `target`. |
+| `game.trigger_weapon(weapon, x, y [, owner])` / `game.trigger_weapon_on(weapon, target [, owner])` | Detonates an ordinary damaging rules `weapon` at cell `(x, y)` or live unit/building `target`. `trigger_weapon_on` also supports `bomb_disarm` weapons (removing a planted bomb without dealing ordinary damage); firer-dependent special warheads (mind control, Ivan bomb, electric assault, parasite, temporal, locomotor seize, airstrike, direct rocker, disguise, missile maker) fault with `Fault::Value`. |
 | `game.trigger_superweapon(name_or_kind, house_id, x, y [, src_x, src_y])` | Triggers a rules superweapon (by name or kind alias: `"nuke"`, `"iron_curtain"`, `"lightning_storm"`, `"chrono_warp"`, `"paradrop"`, `"amer_paradrop"`, `"spy_plane"`, `"force_shield"`, `"psychic_reveal"`, `"genetic_mutator"`, `"psychic_dominator"`). `chrono_warp` requires explicit legal `(src_x, src_y)`. |
 | `game.trigger_paradrop(house_id, x, y [, american])` | Dispatches a paradrop flight at usable cell `(x, y)`. |
 | `game.set_ore(x, y, stage [, tiberium])` | Sets ore/gems at usable cell `(x, y)`: `stage = 0` clears ore; `1..=12` places ore if cell is flat, buildable, non-bridge, and free of buildings/terrain/non-ore overlays. |
@@ -243,7 +243,7 @@ Each batch gets a fresh VM with the shared integer Lua profile. Use local functi
   * **16** shroud/reveal operations
   * **32** terrain/ore/overlay mutations
 * A runtime error, exhausted VM/per-batch limit, invalid query, invalid command or invalid memory discards the **entire batch**, including commands, notice, memory edits and PRNG advances. Earlier batches remain committed. That script stops for the match and reports its one-based position, batch tick and reason while other scripts keep running.
-* Dynamic apply-time refusals—such as the 4,096-object global world cap, a blocked spawn cell, or an unsafe `transform`—safely no-op that individual action (and any same-batch follow-up commands on its pending token) without faulting the script or rolling back unrelated commands.
+* Dynamic apply-time refusals—such as the 4,096-object global world cap, a blocked spawn cell, or an unsafe `transform`—safely no-op that individual action (and any same-batch follow-up commands on its pending token) without faulting the script or rolling back unrelated commands. A blocked ground-unit `spawn_unit` leaves no unit on the map while deterministically retaining any simulation RNG draws and object IDs consumed during placement creation.
 
 ## Custom game-mode patterns
 
@@ -357,6 +357,8 @@ if game.cell(sx, sy).usable then
     end
 end
 ```
+
+Note that `game.units_with_tag("wave")` counts live on-map attackers (assuming wave attackers are not loaded into transports or temporarily warped off-map).
 
 ## Check and reproduce
 

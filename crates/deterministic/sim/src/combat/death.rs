@@ -97,6 +97,9 @@ fn throw_debris(w: &mut World, p: &DebrisPlan) {
     } else if !tc.debris_anims.is_empty() {
         let c = tc.debris_anims.len() as i32;
         for _ in 0..n.max(0) {
+            if !w.consume_scripted_secondary() {
+                break;
+            }
             let k = w.rng.ranged(0, c - 1, half);
             let name = tc.debris_anims[k as usize].clone();
             effects::anim(w, &name, raised);
@@ -104,6 +107,9 @@ fn throw_debris(w: &mut World, p: &DebrisPlan) {
     } else {
         let c = metallic.len() as i32;
         for _ in 0..n.max(0) {
+            if !w.consume_scripted_secondary() {
+                break;
+            }
             // spec: S-0312 Edge cases (an empty metallic list: the draws are taken, nothing is created)
             let k = w.rng.ranged(0, c - 1, half);
             if let Some(name) = metallic.get(k as usize).cloned() {
@@ -145,6 +151,7 @@ pub fn deal_debris(
     while left > 0 {
         if (never && j == m)
             || (capped && (j >= MAX_SCRIPTED_DEBRIS_STEPS || created >= MAX_SCRIPTED_DEBRIS))
+            || !w.consume_scripted_secondary()
         {
             // spec: S-0303 Edge cases (departure: stop after one full pass over the types, having taken its raw values)
             break;
@@ -169,6 +176,9 @@ pub fn deal_debris(
             g.max(0)
         };
         for _ in 0..to_make {
+            if !w.consume_scripted_secondary() {
+                break;
+            }
             // spec: S-0317 Changes for other specs (S-0303 claim 22 and S-0312 claim 4: the debris pieces are objects of play, created with the draws of S-0317 claims 3 and 4)
             crate::pieces::create_named(w, &types[i], at, house);
             created = created.saturating_add(1);

@@ -270,6 +270,11 @@ fn create_marked(
     house: Option<HouseId>,
     looped: bool,
 ) -> Option<ObjectId> {
+    if w.object_cap_active()
+        && w.pieces.len() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+    {
+        return None;
+    }
     let rules = w.rules_arc();
     let t = rules.pieces.types.get(ti as usize)?;
     let mode = rules.mode;
@@ -937,6 +942,9 @@ fn end(w: &mut World, id: ObjectId) {
                 let b = w.rng.ranged(0, t.spawn_count, half);
                 let n = a.wrapping_add(b);
                 for _ in 0..n.max(0) {
+                    if !w.consume_scripted_secondary() {
+                        break;
+                    }
                     // spec: S-0317 claim 12 (each further piece at the flight point, with no house, created as claims 3 and 4 say, in turn)
                     create_marked(w, s, fp, None, looped);
                 }

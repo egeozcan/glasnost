@@ -1204,10 +1204,19 @@ fn collect_in_box<F: Fn(CellXY) -> bool>(
                     } else {
                         live_unit(w, id)
                     };
-                    if let Some(o) = obj
-                        && filter.matches(w, id, o)
-                    {
-                        found.insert(id);
+                    if let Some(o) = obj {
+                        if !buildings {
+                            // A cruising jumpjet keeps its ground-layer listing in
+                            // its departure cell while flying; verify its actual
+                            // cell against the query bounds and shape.
+                            let oc = o.pos.cell();
+                            if oc.x < x1 || oc.x > x2 || oc.y < y1 || oc.y > y2 || !in_shape(oc) {
+                                continue;
+                            }
+                        }
+                        if filter.matches(w, id, o) {
+                            found.insert(id);
+                        }
                     }
                 }
             }
@@ -2086,6 +2095,9 @@ fn decode(
                 .weapon_index
                 .get(wname)
                 .ok_or(Fault::Value)?;
+            if !glasnost_sim::gameplay::trigger_weapon_supported(w, weapon, false) {
+                return Err(Fault::Value);
+            }
             let cell = req_legal_cell(w, &a3, &a4)?;
             let owner = match a5 {
                 Value::Nil => None,
@@ -2109,6 +2121,9 @@ fn decode(
                 .weapon_index
                 .get(wname)
                 .ok_or(Fault::Value)?;
+            if !glasnost_sim::gameplay::trigger_weapon_supported(w, weapon, true) {
+                return Err(Fault::Value);
+            }
             let target = req_any_handle(handles, &a3)?;
             let owner = match a4 {
                 Value::Nil => None,
