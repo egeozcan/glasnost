@@ -1661,7 +1661,11 @@ fn explode(w: &mut World, pr: &mut Projectile, p: &ProjectileRules) {
     }
     // spec: S-0306 Edge cases (a cluster count of 0 or less: no detonation, no draw)
     let mut q = point;
-    for _ in 0..p.cluster.max(0) {
+    let mut clusters = p.cluster.max(0);
+    if w.object_cap_active() {
+        clusters = clusters.min(MAX_SCRIPTED_CLUSTER);
+    }
+    for _ in 0..clusters {
         // spec: S-0306 claim 21 and S-0302 claim 1 (each detonation carries the firer and its house unless the firer was killed between the shot and that detonation, an earlier detonation of this projectile included)
         drop_killed_firer(w, pr);
         // spec: S-0525 claim 1 (each detonation of a projectile with a cluster count above 1 leaves radiation at its own point; a child of an airburst leaves none)
@@ -1692,6 +1696,12 @@ fn explode(w: &mut World, pr: &mut Projectile, p: &ProjectileRules) {
         q = crate::combat::death::nearby_point(w, q, lambda, b, false);
     }
 }
+
+/// Maximum cluster detonations per projectile in gameplay-scripted matches.
+const MAX_SCRIPTED_CLUSTER: i32 = 32; // nocite: design: bounded cluster detonations per projectile in gameplay-scripted matches
+/// Maximum live projectiles allowed for secondary creation (shrapnel / airburst)
+/// in gameplay-scripted matches.
+pub(crate) const MAX_SCRIPTED_PROJECTILES: usize = 4_096; // nocite: design: bounded live projectiles in gameplay-scripted matches
 
 /// Drops the firer and its house from the turn's copy of a projectile when
 /// a killing hit since the turn began has dropped them from the stored
@@ -1778,6 +1788,9 @@ fn airburst_children(w: &mut World, pr: &Projectile, aw: WeaponId) {
         let stored = cell_target_point(w, Target::Cell(cell));
         // spec: S-0306 T1 (Ω at placement is the full spatial distance from the placed position to K, for every placed projectile; claim 21: the children are placed as claim 8 gives)
         let omega = d3(w, at, stored);
+        if w.object_cap_active() && w.projectiles.len() >= MAX_SCRIPTED_PROJECTILES {
+            continue;
+        }
         let Some(id) = w.try_new_id() else {
             continue;
         };

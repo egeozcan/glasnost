@@ -4641,13 +4641,14 @@ fn r8_nuke_id_headroom_delayed_mutation_scripted_deploy_and_place_anywhere() {
         glasnost_sim::econ::deploy::fits(&w_pa, dummy_veh, pa_idx, edge_cell),
         "legacy 2x1 PlaceAnywhere at coordinate-square edge must still pass deploy::fits"
     );
+    w_pa.gameplay_ext_mut().object_cap = true;
     assert!(
         !glasnost_sim::econ::deploy::fits(&w_pa, dummy_veh, huge_idx, fixture::at(0, 0)),
-        "pathological 32768x32768 foundation must be rejected"
+        "pathological 32768x32768 foundation must be rejected under v2 budget"
     );
     assert!(
         !glasnost_sim::econ::deploy::fits(&w_pa, dummy_veh, asym_idx, fixture::at(0, 0)),
-        "pathological 1000000x0 foundation must be rejected"
+        "pathological 1000000x0 foundation must be rejected under v2 budget"
     );
 }
 
@@ -5124,9 +5125,10 @@ fn r10_idle_production_debris_cap_inconsistent_ext_wide_place_anywhere_and_seed_
         glasnost_sim::econ::deploy::fits(&w_wide, dummy_v, idx33, fixture::at(0, 0)),
         "safe 33x1 PlaceAnywhere foundation must pass deploy::fits regardless of map coordinate_side"
     );
+    w_wide.gameplay_ext_mut().object_cap = true;
     assert!(
         !glasnost_sim::econ::deploy::fits(&w_wide, dummy_v, idx513, fixture::at(0, 0)),
-        "oversized 513x1 foundation must be rejected by allocation cap"
+        "oversized 513x1 foundation must be rejected under v2 allocation cap"
     );
 
     // 5. P1-5: Local v2 saves with delayed first PRNG draw bind `replay.setup.seed` into
@@ -5165,4 +5167,233 @@ fn r10_idle_production_debris_cap_inconsistent_ext_wide_place_anywhere_and_seed_
     // 6. P2-1: Budget diagnostic includes terrain and shroud categories.
     let budget_msg = Fault::Budget.to_string();
     assert!(budget_msg.contains("terrain") && budget_msg.contains("shroud"));
+}
+
+#[test]
+fn r11_cluster_shrapnel_cap_uninvoked_v2_ext_legacy_129x128_and_ore_stage_clamp() {
+    use glasnost_rules::sim::{BuildingType, ProjectileType};
+
+    // 1. P0-1: Scripted nuclear missile with extreme cluster count (with and without shrapnel)
+    //    stays bounded in cluster iterations, effects, and live projectiles.
+    for with_shrapnel in [false, true] {
+        let mut r_cl = fixture::ruleset();
+        let mut proj = ProjectileType {
+            inviso: Some(false),
+            cluster: Some(1_000_000),
+            ..Default::default()
+        };
+        if with_shrapnel {
+            r_cl.sim.projectiles.insert(
+                "SHP".into(),
+                ProjectileType {
+                    inviso: Some(false),
+                    ..Default::default()
+                },
+            );
+            r_cl.sim.weapons.insert(
+                "SHW".into(),
+                WeaponType {
+                    damage: Some(10),
+                    speed: Some(100),
+                    range: Some(Decimal("5".into())),
+                    projectile: Some("SHP".into()),
+                    warhead: Some("HE".into()),
+                    ..Default::default()
+                },
+            );
+            proj.shrapnel_weapon = Some("SHW".into());
+            proj.shrapnel_count = Some(1_000_000);
+        }
+        r_cl.sim.projectiles.insert("CLUSTP".into(), proj);
+        r_cl.sim.weapons.insert(
+            "NukePayload".into(),
+            WeaponType {
+                damage: Some(100),
+                speed: Some(100),
+                projectile: Some("CLUSTP".into()),
+                warhead: Some("HE".into()),
+                ..Default::default()
+            },
+        );
+        r_cl.sim.superweapons.insert(
+            "CLNUKE".into(),
+            SuperweaponType {
+                kind: Some("MultiMissile".into()),
+                recharge_time: Some(Decimal("1".into())),
+                ..Default::default()
+            },
+        );
+        r_cl.registries
+            .entry("superweapons".into())
+            .or_default()
+            .push("CLNUKE".into());
+        let cl_rules = Arc::new(SimRules::new(&r_cl, "synthetic-r11-cluster"));
+        let mut w_cl = glasnost_sim::load::new_game(
+            cl_rules,
+            &fixture::map(),
+            fixture::catalogue(),
+            &fixture::setup(280),
+        )
+        .unwrap();
+        let tc = fixture::at(0, 0);
+        let p_cl = compile_v2(
+            &format!("game.trigger_superweapon('CLNUKE', 0, {}, {})", tc.x, tc.y),
+            &["start"],
+            None,
+            false,
+        )
+        .unwrap();
+        let mut sc_cl = Scripts::new(&[p_cl]).unwrap();
+        sc_cl.before_tick(&mut w_cl, 280);
+        assert_eq!(sc_cl.faults().next(), None);
+        assert_eq!(w_cl.projectiles.len(), 1);
+        let mut max_proj = 0usize;
+        let mut max_effects = 0usize;
+        for _ in 0..260 {
+            glasnost_sim::tick::step(&mut w_cl);
+            max_proj = max_proj.max(w_cl.projectiles.len());
+            max_effects = max_effects.max(w_cl.effects.len());
+        }
+        assert!(
+            max_proj <= 4_096,
+            "aggregate secondary projectiles must stay <= 4096 (with_shrapnel={with_shrapnel}, got {max_proj})"
+        );
+        assert!(
+            max_effects <= 20_000,
+            "bounded cluster must not explode per-tick effects (with_shrapnel={with_shrapnel}, got {max_effects})"
+        );
+    }
+
+    // 2. P1-1: Save validation rejects committed GameplayExt before any v2 script could
+    //    have committed (uninvoked timer script at tick 1, or start-faulted v2 script),
+    //    while preserving setup-only `override_victory = true`.
+    let timer_only = Program::compile_with(
+        "memory.ran = true",
+        &[],
+        Some(10),
+        false,
+        ProgramOptions {
+            api_version: Some(2),
+            override_victory: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut g_wait = skirmish_game(281);
+    g_wait
+        .set_gameplay_scripts(std::slice::from_ref(&timer_only))
+        .unwrap();
+    g_wait.step(); // tick 1: timer due at 10, so no v2 script could have committed yet
+    assert!(
+        load_skirmish(&g_wait.save(), std::slice::from_ref(&timer_only)).is_ok(),
+        "setup-only override_victory must load cleanly before timer tick 10"
+    );
+    let uid = g_wait
+        .world
+        .objects
+        .values()
+        .find(|o| live_unit(&g_wait.world, o.id).is_some())
+        .unwrap()
+        .id;
+    g_wait.world.gameplay_ext_mut().object_cap = true;
+    g_wait
+        .world
+        .gameplay_ext_mut()
+        .tags
+        .entry(uid)
+        .or_default()
+        .insert("smuggled".into(), TagValue::Bool(true));
+    assert!(
+        load_skirmish(&g_wait.save(), std::slice::from_ref(&timer_only)).is_err(),
+        "committed world extension at tick 1 before every=10 timer must be rejected"
+    );
+    // Sole v2 script that faults at `start`: also cannot have committed any world extension.
+    let fault_start = compile_v2("missing()", &["start"], None, false).unwrap();
+    let mut g_fs = skirmish_game(282);
+    g_fs.set_gameplay_scripts(std::slice::from_ref(&fault_start))
+        .unwrap();
+    g_fs.step();
+    g_fs.step();
+    g_fs.world.gameplay_ext_mut().object_cap = true;
+    assert!(
+        load_skirmish(&g_fs.save(), &[fault_start]).is_err(),
+        "committed world extension after start-faulted sole v2 script must be rejected"
+    );
+
+    // 3. P1-2: Legacy unscripted deployment accepts a safely representable 129x128
+    //    non-naval `PlaceAnywhere` foundation (16,512 cells > v2's 16,384 cap), while
+    //    v2-scripted matches enforce the 16,384-cell budget.
+    let mut r_leg = fixture::ruleset();
+    let mut pa129 = BuildingType {
+        strength: Some(300),
+        foundation: Some([129, 128]),
+        cost: Some(100),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    pa129.econ.place_anywhere = Some(true);
+    r_leg.sim.buildings.insert("PA129X128".into(), pa129);
+    r_leg
+        .registries
+        .entry("buildings".into())
+        .or_default()
+        .push("PA129X128".into());
+    let leg_rules = Arc::new(SimRules::new(&r_leg, "synthetic-r11-129x128"));
+    let mut w_leg = glasnost_sim::load::new_game(
+        leg_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(283),
+    )
+    .unwrap();
+    let v_leg = testkit::spawn(&mut w_leg, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+    let idx129 = w_leg.rules().index_of(Kind::Building, "PA129X128").unwrap();
+    assert!(
+        glasnost_sim::econ::deploy::fits(&w_leg, v_leg, idx129, fixture::at(0, 0)),
+        "legacy unscripted deploy::fits must still accept 129x128 PlaceAnywhere foundation"
+    );
+    w_leg.gameplay_ext_mut().object_cap = true;
+    assert!(
+        !glasnost_sim::econ::deploy::fits(&w_leg, v_leg, idx129, fixture::at(0, 0)),
+        "v2-capped deploy::fits must enforce the 16,384-cell allocation budget on 129x128"
+    );
+
+    // 4. P2-1: `game.cell().ore_stage` clamps raw stage 12 to documented `12` (not `13`)
+    //    so it round-trips cleanly into `game.set_ore`.
+    let mut w_ore = glasnost_sim::load::new_game(
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(284),
+    )
+    .unwrap();
+    let oc = fixture::at(0, 0);
+    let [p, _, _] = w_ore.rules().econ.resource.tiberiums[0].run.unwrap();
+    if let Some(cell) = w_ore.cells.grid.get_mut(oc) {
+        cell.overlay = p as u8;
+        cell.overlay_data = 12;
+    }
+    let p_ore = compile_v2(
+        &format!(
+            "local c = game.cell({}, {})\n\
+             memory.stage = c.ore_stage\n\
+             game.set_ore({}, {}, c.ore_stage, c.ore_type)",
+            oc.x, oc.y, oc.x, oc.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_ore = Scripts::new(&[p_ore]).unwrap();
+    sc_ore.before_tick(&mut w_ore, 284);
+    assert_eq!(
+        sc_ore.faults().next(),
+        None,
+        "clamped ore_stage from game.cell must round-trip cleanly into game.set_ore"
+    );
+    assert_eq!(
+        sc_ore.states[0].memory.0.get("stage"),
+        Some(&MemValue::Int(12))
+    );
 }

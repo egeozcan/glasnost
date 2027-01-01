@@ -265,20 +265,30 @@ pub fn foundation_cells_of(p: &PlaceType, top_left: CellXY) -> Vec<CellXY> {
     cells_of(p, top_left)
 }
 
-/// Allocation and arithmetic safety cap for building foundations, preventing
-/// pathological mod dimensions from exhausting memory or overflowing `i32`
-/// coordinates in `cells_of` or `threat` border expansion, without imposing
-/// map-relative or coordinate-square containment on ordinary `PlaceAnywhere`
-/// placements.
+/// Maximum foundation dimension enforced under the v2 gameplay allocation budget.
+const MAX_SCRIPTED_FOUNDATION_DIM: i32 = 512; // nocite: design: allocation safety ceiling on foundation dimension in gameplay-scripted matches
+/// Maximum foundation area enforced under the v2 gameplay allocation budget.
+const MAX_SCRIPTED_FOUNDATION_CELLS: i64 = 16_384; // nocite: design: allocation safety ceiling on foundation cell count in gameplay-scripted matches
+
+fn foundation_within_scripted_budget(fw: i32, fh: i32) -> bool {
+    fw >= 0
+        && fh >= 0
+        && fw <= MAX_SCRIPTED_FOUNDATION_DIM
+        && fh <= MAX_SCRIPTED_FOUNDATION_DIM
+        && i64::from(fw) * i64::from(fh) <= MAX_SCRIPTED_FOUNDATION_CELLS
+}
+
+/// Arithmetic safety (always) and v2 allocation budget (when `w.object_cap_active()`
+/// is true) for building foundations. Unscripted and legacy v1 matches only check
+/// non-negative dimensions and checked `i32` arithmetic so valid legacy
+/// `PlaceAnywhere` foundations are preserved untouched.
 pub fn foundation_allocation_safe(w: &World, t: u32, top_left: CellXY) -> bool {
-    const MAX_DIM_CAP: i32 = 512; // nocite: design: allocation safety ceiling on foundation dimension
-    const MAX_CELLS: i64 = 16_384; // nocite: design: allocation safety ceiling on foundation cell count
     let p = place_type(w, t);
     let (fw, fh) = p.size;
-    if fw < 0 || fh < 0 || fw > MAX_DIM_CAP || fh > MAX_DIM_CAP {
+    if fw < 0 || fh < 0 {
         return false;
     }
-    if i64::from(fw) * i64::from(fh) > MAX_CELLS {
+    if w.object_cap_active() && !foundation_within_scripted_budget(fw, fh) {
         return false;
     }
     top_left.x.checked_sub(1).is_some()
@@ -296,11 +306,16 @@ pub fn foundation_allocation_safe(w: &World, t: u32, top_left: CellXY) -> bool {
 }
 
 /// Checks whether every foundation cell of building type `t` at `top_left`
-/// lies inside the map's usable area without allocating a cell vector.
+/// lies inside the map's usable area and within the gameplay allocation budget
+/// without allocating a cell vector.
 pub fn foundation_fits_usable(w: &World, t: u32, top_left: CellXY) -> bool {
     let p = place_type(w, t);
     let (fw, fh) = p.size;
-    if fw <= 0 || fh <= 0 || !foundation_allocation_safe(w, t, top_left) {
+    if fw <= 0
+        || fh <= 0
+        || !foundation_within_scripted_budget(fw, fh)
+        || !foundation_allocation_safe(w, t, top_left)
+    {
         return false;
     }
     for dy in 0..fh {

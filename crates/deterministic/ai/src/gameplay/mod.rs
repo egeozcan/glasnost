@@ -232,6 +232,22 @@ impl State {
     /// Only a successful invocation can commit memory or PRNG state. We cannot
     /// infer which sim events occurred, but we know when a batch was possible.
     // nocite: design: two 32-bit PRNG state lanes
+    fn could_commit_at(&self, p: &Program, ticks: i32) -> bool {
+        if ticks <= 0 {
+            return false;
+        }
+        let listens = !p.interests.is_empty();
+        let committed_through = match self.fault {
+            Some((0, _)) => return false,
+            Some((tick, _)) => tick - 1,
+            None => ticks,
+        };
+        p.start
+            || (listens && committed_through > 0)
+            || p.every.is_some_and(|n| n <= committed_through as u32)
+    }
+
+    // nocite: design: two 32-bit PRNG state lanes
     fn valid_at(&self, p: &Program, ticks: i32, prng: Option<[u32; 2]>) -> bool {
         if self.digest != p.digest || !memory::valid_memory(&self.memory) || ticks < 0 {
             return false;
@@ -248,20 +264,14 @@ impl State {
             return self.memory.is_empty() && self.fault.is_none() && prng.is_none();
         }
         let listens = !p.interests.is_empty();
-        let committed_through = match self.fault {
+        match self.fault {
             Some((0, _)) => return p.start && self.memory.is_empty() && prng.is_none(),
-            Some((tick, _)) => {
-                if !(1..=ticks).contains(&tick) || (!listens && !p.timer_due(tick)) {
-                    return false;
-                }
-                tick - 1
+            Some((tick, _)) if !(1..=ticks).contains(&tick) || (!listens && !p.timer_due(tick)) => {
+                return false;
             }
-            None => ticks,
-        };
-        let could_commit = p.start
-            || (listens && committed_through > 0)
-            || p.every.is_some_and(|n| n <= committed_through as u32);
-        (self.memory.is_empty() && prng.is_none()) || could_commit
+            Some(_) | None => {}
+        }
+        (self.memory.is_empty() && prng.is_none()) || self.could_commit_at(p, ticks)
     }
 }
 
@@ -327,6 +337,15 @@ impl Scripts {
     /// Whether any installed program overrides default victory/elimination checks.
     pub fn override_victory(&self) -> bool {
         self.programs.iter().any(Program::override_victory)
+    }
+
+    /// Whether any installed v2 program could have committed at least one
+    /// successful action batch by completed tick count `ticks`.
+    pub fn any_v2_could_commit(&self, ticks: i32) -> bool {
+        self.programs
+            .iter()
+            .zip(&self.states)
+            .any(|(p, st)| p.v2 && st.could_commit_at(p, ticks))
     }
 
     /// Whether any installed program uses gameplay API v2.

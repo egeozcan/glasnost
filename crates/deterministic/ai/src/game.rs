@@ -1174,7 +1174,7 @@ impl Game {
                         "gameplay victory override disagrees with saved world".into(),
                     ));
                 }
-                if s.replay.ticks == 0
+                if !scripts.any_v2_could_commit(s.replay.ticks)
                     && world.gameplay_ext.as_ref().is_some_and(|g| {
                         g.object_cap
                             || !g.power_offsets.is_empty()
@@ -1183,7 +1183,7 @@ impl Game {
                     })
                 {
                     return Err(SaveError::Format(
-                        "unexpected gameplay world state before tick zero".into(),
+                        "unexpected gameplay world state before any v2 script could commit".into(),
                     ));
                 }
             }

@@ -1425,7 +1425,8 @@ fn handle_query(
             t.raw_set(rt, "level", i32::from(cell.level))?;
             t.raw_set(rt, "has_overlay", cell.overlay != NO_OVERLAY)?;
             if let Some((tib, stage)) = resource::resource_at(w, c) {
-                t.raw_set(rt, "ore_stage", i32::from(stage) + 1)?;
+                // nocite: design: normalize ore_stage to documented 1..=12 range matching game.set_ore
+                t.raw_set(rt, "ore_stage", (i32::from(stage) + 1).clamp(1, 12))?;
                 t.raw_set(rt, "ore_type", tib as i32)?;
             } else {
                 t.raw_set(rt, "ore_stage", 0)?;
