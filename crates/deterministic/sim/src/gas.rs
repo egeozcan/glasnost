@@ -910,6 +910,19 @@ pub struct VirusAnim {
     pub updated: bool,
 }
 
+/// Non-serialized derived live particle count cache; ignored by `PartialEq`
+/// so save/load round-trip equality reflects authoritative simulation state.
+#[derive(Clone, Debug, Default)]
+struct ParticleCountCache(Option<usize>);
+
+impl PartialEq for ParticleCountCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ParticleCountCache {}
+
 /// Gas state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GasWorld {
@@ -922,7 +935,7 @@ pub struct GasWorld {
     /// Lazily initialized cached total live particle count across all systems
     /// for O(1) capped admission checks without traversing every system.
     #[serde(skip)]
-    live_particles: Option<usize>,
+    live_particles: ParticleCountCache,
 }
 
 impl GasWorld {
@@ -930,17 +943,18 @@ impl GasWorld {
     pub(crate) fn live_particle_count(&mut self) -> usize {
         *self
             .live_particles
+            .0
             .get_or_insert_with(|| self.systems.values().map(|s| s.particles.len()).sum())
     }
 
     pub(crate) fn note_particle_added(&mut self) {
-        if let Some(n) = self.live_particles.as_mut() {
+        if let Some(n) = self.live_particles.0.as_mut() {
             *n = n.saturating_add(1);
         }
     }
 
     pub(crate) fn note_particles_removed(&mut self, removed: usize) {
-        if let Some(n) = self.live_particles.as_mut() {
+        if let Some(n) = self.live_particles.0.as_mut() {
             *n = n.saturating_sub(removed);
         }
     }

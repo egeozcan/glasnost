@@ -66,10 +66,12 @@ impl AnimWorld {
     }
 }
 
-/// Whether the shared live animation ceiling (ordinary animations + infantry-making
-/// animations) is reached in a capped gameplay-scripted match.
+/// Ordinary animations, infantry makers and burning walkers share one live ceiling.
 pub(crate) fn live_cap_reached(w: &World) -> bool {
-    w.anims.live_count().saturating_add(w.mutation.live_count())
+    w.anims
+        .live_count()
+        .saturating_add(w.mutation.live_count())
+        .saturating_add(w.walkers.len())
         >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
 }
 

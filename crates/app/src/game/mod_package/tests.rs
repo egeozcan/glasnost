@@ -656,7 +656,8 @@ fn documented_gameplay_patterns_parse_via_production_manifest_validator() {
     let schema_val: serde_json::Value =
         serde_json::from_str(include_str!("../../../../../data/schema/mod.schema.json"))
             .expect("data/schema/mod.schema.json must be valid JSON");
-    let script_props = schema_val["properties"]["scripts"]["items"]["properties"]
+    let item = &schema_val["properties"]["scripts"]["items"];
+    let script_props = item["properties"]
         .as_object()
         .expect("mod.schema.json must define scripts.items.properties");
     for prop in [
@@ -704,6 +705,35 @@ fn documented_gameplay_patterns_parse_via_production_manifest_validator() {
             "mod.schema.json missing gameplay event {ev}"
         );
     }
+    // The guard must require an explicit version. Omission permits v2 inference.
+    assert_eq!(
+        item["if"],
+        json!({"required":["api_version"],"properties":{"api_version":{"const":1}}})
+    );
+    let v1 = &item["then"]["properties"];
+    let legacy = ["start", "entered", "captured", "damaged", "destroyed"];
+    assert_eq!(v1["events"]["items"]["enum"], json!(legacy));
+    let parse = |entry: serde_json::Value| {
+        let manifest = json!({"schema":1,"name":"Profiles","scripts":[entry]});
+        ModPackage::parse(&zip(&[
+            ("mod.json", manifest.to_string().as_bytes()),
+            ("profile.lua", b"memory.ready = true"),
+        ]))
+    };
+    for &event in &schema_events {
+        let entry = json!({"file":"profile.lua","api_version":1,"events":[event]});
+        assert_eq!(parse(entry).is_ok(), legacy.contains(&event), "{event}");
+    }
+    for flag in ["buildings", "houses", "override_victory"] {
+        assert_eq!(v1[flag]["const"], json!(false), "{flag}");
+        let mut entry = json!({"file":"profile.lua","events":["start"],(flag):true});
+        assert_eq!(parse(entry.clone()).unwrap().scripts[0].api_version(), 2);
+        entry["api_version"] = json!(1);
+        assert!(parse(entry.clone()).unwrap_err().contains("api_version 1"));
+        entry[flag] = json!(false);
+        assert_eq!(parse(entry).unwrap().scripts[0].api_version(), 1);
+    }
+
     let mut parsed = 0usize;
     let mut in_lua = false;
     let mut buf = String::new();

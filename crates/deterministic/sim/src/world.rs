@@ -670,6 +670,10 @@ pub struct World {
     /// in `save` so standard matches keep their exact bytes.
     #[serde(skip)]
     pub gameplay_ext: Option<Box<crate::gameplay::GameplayExt>>,
+    /// Derived from the installed programs, including before the first v2
+    /// mutation. Reserve the last ID without enabling other gameplay limits.
+    #[serde(skip)]
+    pub v2_id_reserve: bool,
     /// Transient object-cap reservation active while applying gameplay actions
     /// so synchronous secondary object creation (e.g. building survivors, crew,
     /// mutation, free units, production restarts) obeys `gameplay::MAX_WORLD_OBJECTS`.
@@ -760,13 +764,16 @@ impl World {
         id
     }
 
-    /// Allocates a fresh object ID. In capped gameplay matches, keeps `next_id`
-    /// strictly below `u32::MAX` (preserving the capped save invariant); in
-    /// uncapped/legacy matches, permits the final representable allocation
-    /// (`u32::MAX - 1` -> `u32::MAX`) while still preventing actual `u32` overflow.
+    /// A v2 save requires a spare ID even before a script mutates the world.
+    pub(crate) fn reserves_max_id(&self) -> bool {
+        self.v2_id_reserve || self.object_cap_active()
+    }
+
+    /// Allocate without overflowing or invalidating the match's next save.
+    /// Legacy matches can advance all the way to `u32::MAX`.
     pub(crate) fn try_new_id(&mut self) -> Option<ObjectId> {
         let next = self.next_id.checked_add(1)?;
-        if self.object_cap_active() && next == u32::MAX {
+        if self.reserves_max_id() && next == u32::MAX {
             return None;
         }
         let id = ObjectId(self.next_id);
@@ -795,10 +802,10 @@ impl World {
 
     /// Whether allocating `count` IDs (while reserving `reserve` additional IDs)
     /// fits within the remaining non-overflowing ID space (`< u32::MAX` in
-    /// capped gameplay worlds, `<= u32::MAX` in legacy uncapped worlds).
+    /// v2 or capped worlds, `<= u32::MAX` in legacy worlds).
     pub(crate) fn has_id_headroom(&self, count: usize, reserve: usize) -> bool {
         let need = count.saturating_add(reserve);
-        let limit = if self.object_cap_active() {
+        let limit = if self.reserves_max_id() {
             u32::MAX - 1
         } else {
             u32::MAX
@@ -887,8 +894,14 @@ impl World {
         self.prune_gameplay_tags(id);
     }
 
+    /// Maximum retained diagnostic messages in a capped gameplay match.
+    pub const MAX_SCRIPTED_NOTES: usize = 256; // nocite: design: bound storage and duplicate scans
+
     /// Records a note (a provisional rule met or a request that applies).
     pub fn note(&mut self, text: impl Into<String>) {
+        if self.notes.len() >= Self::MAX_SCRIPTED_NOTES && self.object_cap_active() {
+            return;
+        }
         let t = text.into();
         if !self.notes.contains(&t) {
             self.notes.push(t);

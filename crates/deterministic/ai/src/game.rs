@@ -159,7 +159,8 @@ impl Game {
     /// Attach the same seats and replay as [`Game::new`] to the fresh
     /// world returned by [`new_game`] for this map and setup. The client
     /// already has that world for the initial drawing (design: #557).
-    pub fn from_start(world: World, map: &Map, map_name: &str, setup: GameSetup) -> Self {
+    pub fn from_start(mut world: World, map: &Map, map_name: &str, setup: GameSetup) -> Self {
+        world.v2_id_reserve = false;
         let seats = active_ai_seats(&world, &setup)
             .map(|(h, choice)| Seat::start(choice, &world, map, h))
             .collect();
@@ -374,12 +375,7 @@ impl Game {
         }
         self.apply_strategies(ai, named_ais)?;
         if !programs.is_empty() {
-            let scripts = Box::new(Scripts::new(programs)?);
-            let override_v = scripts.override_victory();
-            self.gameplay = Some(scripts);
-            if override_v {
-                self.world.gameplay_ext_mut().override_victory = true;
-            }
+            self.bind_gameplay_scripts(programs)?;
         }
         self.record_lua_inputs();
         Ok(())
@@ -405,7 +401,14 @@ impl Game {
                 "gameplay scripts changed after game start".into(),
             ));
         }
+        self.bind_gameplay_scripts(programs)?;
+        self.record_lua_inputs();
+        Ok(())
+    }
+
+    fn bind_gameplay_scripts(&mut self, programs: &[gameplay::Program]) -> Result<(), SaveError> {
         let scripts = Box::new(Scripts::new(programs)?);
+        Self::reserve_gameplay_ids(&mut self.world, &scripts)?;
         let override_v = scripts.override_victory();
         self.gameplay = Some(scripts);
         if override_v {
@@ -414,7 +417,19 @@ impl Game {
             ext.override_victory = false;
             self.world.prune_gameplay_ext();
         }
-        self.record_lua_inputs();
+        Ok(())
+    }
+
+    // The reservation follows the approved programs, including on restore.
+    // Only the first successful v2 mutation enables the other simulation limits.
+    fn reserve_gameplay_ids(world: &mut World, scripts: &Scripts) -> Result<(), SaveError> {
+        let reserve = scripts.has_v2();
+        if reserve && world.next_id == u32::MAX {
+            return Err(SaveError::Format(
+                "v2 gameplay requires next_id below u32::MAX".into(),
+            ));
+        }
+        world.v2_id_reserve = reserve;
         Ok(())
     }
 
@@ -1162,8 +1177,8 @@ impl Game {
                 )));
             }
         };
-        let world = save::load(&s.world, rules, catalogue)?;
-        // Validate world gameplay extension consistency without mutating the loaded world.
+        let mut world = save::load(&s.world, rules, catalogue)?;
+        // Validate the saved extension and restore the program-derived ID reservation.
         match &gameplay {
             None => {
                 if world.gameplay_ext.as_ref().is_some_and(|g| !g.is_empty()) {
@@ -1178,11 +1193,7 @@ impl Game {
                         "unexpected gameplay extension in v1-only scripted save".into(),
                     ));
                 }
-                if scripts.has_v2() && world.next_id == u32::MAX {
-                    return Err(SaveError::Format(
-                        "next_id does not exceed every object id in the save".into(),
-                    ));
-                }
+                Self::reserve_gameplay_ids(&mut world, scripts)?;
                 if world.override_victory() != scripts.override_victory() {
                     return Err(SaveError::Format(
                         "gameplay victory override disagrees with saved world".into(),

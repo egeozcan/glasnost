@@ -57,6 +57,80 @@ fn hit(w: &mut World, id: ObjectId, attacker: Option<ObjectId>, amount: i32) {
     );
 }
 
+// Use the published subscriptions and timer for mode-specific regressions too.
+fn documented_program(filename: &str) -> Program {
+    let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
+    for block in guide.split("```lua\n").skip(1) {
+        let Some((source, _)) = block.split_once("```") else {
+            continue;
+        };
+        if let Some(first) = source.lines().next()
+            && let Some(manifest) = first.strip_prefix("-- manifest:")
+            && manifest.contains(filename)
+        {
+            return compile_documented_program(source, manifest);
+        }
+    }
+    panic!("doc pattern {filename} not found");
+}
+
+fn compile_documented_program(buf: &str, manifest: &str) -> Program {
+    let mut events: Vec<&str> = Vec::new();
+    if let Some((_, after)) = manifest.split_once("\"events\"")
+        && let Some((_, in_br)) = after.split_once('[')
+        && let Some((ev_list, _)) = in_br.split_once(']')
+    {
+        for part in ev_list.split(',') {
+            let trimmed = part.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                events.push(trimmed);
+            }
+        }
+    }
+    let every: Option<u32> = manifest.split_once("\"every\"").and_then(|(_, after)| {
+        after
+            .split_once(':')?
+            .1
+            .trim_start()
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    });
+    let api_version: Option<i32> = manifest
+        .split_once("\"api_version\"")
+        .and_then(|(_, after)| {
+            after
+                .split_once(':')?
+                .1
+                .trim_start()
+                .split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        });
+    let units = manifest.contains("\"units\": true");
+    let buildings = manifest.contains("\"buildings\": true");
+    let houses = manifest.contains("\"houses\": true");
+    let override_victory = manifest.contains("\"override_victory\": true");
+    let adapted = buf
+        .replace("\"MTNK\"", "\"CART\"")
+        .replace("\"GAPILL\"", "\"TOWER\"");
+    Program::compile_with(
+        &adapted,
+        &events,
+        every,
+        units,
+        ProgramOptions {
+            api_version,
+            buildings,
+            houses,
+            override_victory,
+        },
+    )
+    .unwrap_or_else(|e| panic!("doc manifest script failed to compile: {e}\n{manifest}"))
+}
+
 fn extended_rules() -> Arc<SimRules> {
     let mut r = fixture::ruleset();
     // Add a wall overlay, a terrain tree, a ChronoWarp superweapon, a paradrop
@@ -1353,6 +1427,7 @@ fn world_save_flag_combos_reconnect_and_tamper_rejection() {
         .unwrap();
         g.install_room_scripts_with_named(None, &[], std::slice::from_ref(&prog))
             .unwrap();
+        assert!(g.world.v2_id_reserve);
         g
     };
     let mut host = make_net();
@@ -1366,6 +1441,7 @@ fn world_save_flag_combos_reconnect_and_tamper_rejection() {
         .restore_room(&snap, fixture::catalogue())
         .unwrap();
     assert_eq!(rejoined.state_hash(), host.state_hash());
+    assert!(rejoined.world.v2_id_reserve);
     assert!(rejoined.world.override_victory());
     host.step();
     rejoined.step();
@@ -6809,61 +6885,7 @@ fn r14_bounce_spawns_steering_overflow_legacy_vertical_makers_clouds_debris_and_
             let Some(manifest) = first.strip_prefix("-- manifest:") else {
                 continue;
             };
-            let mut events: Vec<&str> = Vec::new();
-            if let Some((_, after)) = manifest.split_once("\"events\"")
-                && let Some((_, in_br)) = after.split_once('[')
-                && let Some((ev_list, _)) = in_br.split_once(']')
-            {
-                for part in ev_list.split(',') {
-                    let trimmed = part.trim().trim_matches('"');
-                    if !trimmed.is_empty() {
-                        events.push(trimmed);
-                    }
-                }
-            }
-            let every: Option<u32> = manifest.split_once("\"every\"").and_then(|(_, after)| {
-                after
-                    .split_once(':')?
-                    .1
-                    .trim_start()
-                    .split(|c: char| !c.is_ascii_digit())
-                    .next()?
-                    .parse()
-                    .ok()
-            });
-            let api_version: Option<i32> =
-                manifest
-                    .split_once("\"api_version\"")
-                    .and_then(|(_, after)| {
-                        after
-                            .split_once(':')?
-                            .1
-                            .trim_start()
-                            .split(|c: char| !c.is_ascii_digit())
-                            .next()?
-                            .parse()
-                            .ok()
-                    });
-            let units = manifest.contains("\"units\": true");
-            let buildings = manifest.contains("\"buildings\": true");
-            let houses = manifest.contains("\"houses\": true");
-            let override_victory = manifest.contains("\"override_victory\": true");
-            let adapted = buf
-                .replace("\"MTNK\"", "\"CART\"")
-                .replace("\"GAPILL\"", "\"TOWER\"");
-            let prog = Program::compile_with(
-                &adapted,
-                &events,
-                every,
-                units,
-                ProgramOptions {
-                    api_version,
-                    buildings,
-                    houses,
-                    override_victory,
-                },
-            )
-            .unwrap_or_else(|e| panic!("doc manifest script failed to compile: {e}\n{first}"));
+            let prog = compile_documented_program(&buf, manifest);
             assert_eq!(
                 prog.api_version(),
                 2,
@@ -7373,43 +7395,8 @@ fn r15_force_shield_legacy_air_railgun_cap_projectile_arith_cloud_rng_barrel_sto
 
     // 6. P2-1 & P2-2: Occupied-start Regicide & Direct Strike actually spawn kings /
     //    lane squads without premature draw, and Control Points / CTF progress properly.
-    let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
-    let extract_doc = |filename: &str| -> String {
-        let mut in_lua = false;
-        let mut buf = String::new();
-        for line in guide.lines() {
-            if !in_lua && line.trim() == "```lua" {
-                in_lua = true;
-                buf.clear();
-            } else if in_lua && line.trim() == "```" {
-                in_lua = false;
-                if buf.lines().next().is_some_and(|l| l.contains(filename)) {
-                    return buf
-                        .replace("\"MTNK\"", "\"CART\"")
-                        .replace("\"GAPILL\"", "\"TOWER\"");
-                }
-            } else if in_lua {
-                buf.push_str(line);
-                buf.push('\n');
-            }
-        }
-        panic!("doc pattern {filename} not found");
-    };
     // Regicide with occupied start cells (simulating MCVs sitting on both start cells):
-    let reg_src = extract_doc("regicide.lua");
-    let reg_prog = Program::compile_with(
-        &reg_src,
-        &["start", "destroyed"],
-        Some(15),
-        false,
-        ProgramOptions {
-            api_version: None,
-            buildings: false,
-            houses: true,
-            override_victory: true,
-        },
-    )
-    .unwrap();
+    let reg_prog = documented_program("regicide.lua");
     let mut g_reg = skirmish_game(340);
     for h in 0..2 {
         if let Some(st) = g_reg.world.houses[h].base.start {
@@ -7432,20 +7419,7 @@ fn r15_force_shield_legacy_air_railgun_cap_projectile_arith_cloud_rng_barrel_sto
     assert_eq!(tagged_kings, 2, "both players must have live tagged kings");
 
     // Direct Strike with occupied start cells spawns units for both sides at tick 45:
-    let ds_src = extract_doc("tug_of_war.lua");
-    let ds_prog = Program::compile_with(
-        &ds_src,
-        &["start"],
-        Some(45),
-        false,
-        ProgramOptions {
-            api_version: Some(2),
-            buildings: false,
-            houses: false,
-            override_victory: false,
-        },
-    )
-    .unwrap();
+    let ds_prog = documented_program("tug_of_war.lua");
     let mut g_ds = skirmish_game(341);
     for h in 0..2 {
         if let Some(st) = g_ds.world.houses[h].base.start {
@@ -7475,20 +7449,7 @@ fn r15_force_shield_legacy_air_railgun_cap_projectile_arith_cloud_rng_barrel_sto
     );
 
     // Control Points: destroying the CP building triggers deterministic fallback (no deadlock):
-    let cp_src = extract_doc("control_points.lua");
-    let cp_prog = Program::compile_with(
-        &cp_src,
-        &["start"],
-        Some(15),
-        false,
-        ProgramOptions {
-            api_version: None,
-            buildings: false,
-            houses: false,
-            override_victory: true,
-        },
-    )
-    .unwrap();
+    let cp_prog = documented_program("control_points.lua");
     let mut g_cp = skirmish_game(342);
     g_cp.set_gameplay_scripts(&[cp_prog]).unwrap();
     g_cp.step(); // spawns CP
@@ -7893,44 +7854,8 @@ fn r16_fire_particle_reload_targetless_steer_legacy_turn_air_transition_legacy_n
     //    - Regicide avoids corner units at (sx-2, sy-2) via `units_in_rect`.
     //    - CTF tolerates temporary carrier absence (e.g. inside transport) and recovers
     //      flag after 300 ticks if carrier is destroyed off-map, clearing stale tags.
-    let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
-    let extract_doc = |filename: &str| -> String {
-        let mut in_lua = false;
-        let mut buf = String::new();
-        for line in guide.lines() {
-            if !in_lua && line.trim() == "```lua" {
-                in_lua = true;
-                buf.clear();
-            } else if in_lua && line.trim() == "```" {
-                in_lua = false;
-                if buf.lines().next().is_some_and(|l| l.contains(filename)) {
-                    return buf
-                        .replace("\"MTNK\"", "\"CART\"")
-                        .replace("\"GAPILL\"", "\"TOWER\"");
-                }
-            } else if in_lua {
-                buf.push_str(line);
-                buf.push('\n');
-            }
-        }
-        panic!("doc pattern {filename} not found");
-    };
-
     // 5a. Regicide early king kill before tick 15 + occupied (-2, -2) corner:
-    let reg_src = extract_doc("regicide.lua");
-    let reg_prog = Program::compile_with(
-        &reg_src,
-        &["start", "destroyed"],
-        Some(15),
-        false,
-        ProgramOptions {
-            api_version: None,
-            buildings: false,
-            houses: true,
-            override_victory: true,
-        },
-    )
-    .unwrap();
+    let reg_prog = documented_program("regicide.lua");
     let mut g_reg = skirmish_game(355);
     for h in 0..2 {
         if let Some(st) = g_reg.world.houses[h].base.start {
@@ -7960,7 +7885,7 @@ fn r16_fire_particle_reload_targetless_steer_legacy_turn_air_transition_legacy_n
         })
         .expect("House 1 king must spawn");
     // Destroy House 1's king via an in-tick lethal projectile BEFORE tick 15 (at tick 2)
-    // so the real `destroyed` gameplay event fires before `memory.ready` is initialized.
+    // so the real `destroyed` event must match the ID discovered on tick 1.
     g_reg.step();
     let king_pos = g_reg.world.obj(h1_king).unwrap().pos;
     let missile_w = g_reg.world.rules().combat.weapon_index["Missile"];
@@ -7998,20 +7923,7 @@ fn r16_fire_particle_reload_targetless_steer_legacy_turn_air_transition_legacy_n
     );
 
     // 5b. CTF carrier temporarily off-map (retained) vs absent >= 300 ticks (recovered):
-    let ctf_src = extract_doc("ctf.lua");
-    let ctf_prog = Program::compile_with(
-        &ctf_src,
-        &["start", "destroyed"],
-        Some(10),
-        false,
-        ProgramOptions {
-            api_version: None,
-            buildings: false,
-            houses: false,
-            override_victory: true,
-        },
-    )
-    .unwrap();
+    let ctf_prog = documented_program("ctf.lua");
     let mut g_ctf = skirmish_game(356);
     let h1_start = g_ctf.world.houses[1].base.start.unwrap();
     let carrier = testkit::spawn(&mut g_ctf.world, Kind::Vehicle, "CART", 0, h1_start, 0);
@@ -8532,44 +8444,8 @@ fn r17_disc_burst_bounce_spread_armed_air_shot_speed_legacy_steer_firing_spot_an
 
     // 7. P2-2 & P2-3: CTF resolves exact carrier ID & clears stale tags; Regicide
     //    tolerates temporary off-map king absence (< 300 ticks) without instant defeat.
-    let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
-    let extract_doc = |filename: &str| -> String {
-        let mut in_lua = false;
-        let mut buf = String::new();
-        for line in guide.lines() {
-            if !in_lua && line.trim() == "```lua" {
-                in_lua = true;
-                buf.clear();
-            } else if in_lua && line.trim() == "```" {
-                in_lua = false;
-                if buf.lines().next().is_some_and(|l| l.contains(filename)) {
-                    return buf
-                        .replace("\"MTNK\"", "\"CART\"")
-                        .replace("\"GAPILL\"", "\"TOWER\"");
-                }
-            } else if in_lua {
-                buf.push_str(line);
-                buf.push('\n');
-            }
-        }
-        panic!("doc pattern {filename} not found");
-    };
-
     // 7a. P2-2: CTF stale carrier tag is cleared when another unit holds the flag.
-    let ctf_src = extract_doc("ctf.lua");
-    let ctf_prog = Program::compile_with(
-        &ctf_src,
-        &["start", "destroyed"],
-        Some(10),
-        false,
-        ProgramOptions {
-            api_version: None,
-            buildings: false,
-            houses: false,
-            override_victory: true,
-        },
-    )
-    .unwrap();
+    let ctf_prog = documented_program("ctf.lua");
     let mut g_ctf = skirmish_game(368);
     let h0_start = g_ctf.world.houses[0].base.start.unwrap();
     let h1_start = g_ctf.world.houses[1].base.start.unwrap();
@@ -8610,20 +8486,7 @@ fn r17_disc_burst_bounce_spread_armed_air_shot_speed_legacy_steer_firing_spot_an
 
     // 7b. P2-3: Regicide does NOT immediately defeat a house when its king goes off-map
     //     temporarily without a `destroyed` event (e.g. inside a transport).
-    let reg_src = extract_doc("regicide.lua");
-    let reg_prog = Program::compile_with(
-        &reg_src,
-        &["start", "destroyed"],
-        Some(15),
-        false,
-        ProgramOptions {
-            api_version: None,
-            buildings: false,
-            houses: true,
-            override_victory: true,
-        },
-    )
-    .unwrap();
+    let reg_prog = documented_program("regicide.lua");
     let mut g_reg = skirmish_game(369);
     g_reg.set_gameplay_scripts(&[reg_prog]).unwrap();
     for _ in 0..16 {
@@ -8666,4 +8529,458 @@ fn r17_disc_burst_bounce_spread_armed_air_shot_speed_legacy_steer_firing_spot_an
         g_reg.outcome().is_some(),
         "Regicide must conclude after 300 ticks of permanent off-map king absence"
     );
+}
+
+#[test]
+fn r18_burning_infantry_share_live_and_per_tick_animation_limits() {
+    use glasnost_rules::sim::AnimationType;
+    use glasnost_sim::{anims, walker};
+
+    // spec: S-0615 claims 2 and 11, S-0205 claim 1
+    let mut r = testkit::combat_ruleset();
+    r.registries
+        .insert("animations".into(), vec!["BURN".into()]);
+    r.sim.animations.insert(
+        "BURN".into(),
+        AnimationType {
+            is_flaming_guy: Some(true),
+            running_frames: Some(268_435_456),
+            frame_count: Some(80),
+            random_rate: Some([450, 225]),
+            ..Default::default()
+        },
+    );
+    r.sim.infantry.get_mut("WALKER").unwrap().death_anims = Some(vec!["BURN".into()]);
+    r.sim.weapons.get_mut("Rifle").unwrap().damage = Some(50_000);
+    let mut w = testkit::game_with(&r, 20, 370);
+    let cell = testkit::mid(20, 0, 0);
+    let pos = glasnost_sim::world::Pos::centre(cell, 0);
+    let burn = w.rules().anim_index(b"BURN").unwrap();
+    // A walker created and expired before the first mutation still wraps.
+    let before = w.rng.taken();
+    walker::create(&mut w, burn, pos);
+    assert!(w.rng.taken() > before, "the fixture needs a creation draw");
+    let old = *w.walkers.keys().next().unwrap();
+    let wk = w.walkers.get_mut(&old).unwrap();
+    wk.dest = Some(pos);
+    wk.retries = 7;
+    walker::turn(&mut w, old);
+    assert_eq!(w.walkers[&old].stage, -2_147_483_647);
+    let prog = compile_v2(
+        &format!(
+            "for i in range(1, 8) do
+                local u = game.spawn_unit('WALKER', 0, {}, {})
+                game.trigger_weapon_on('Rifle', u, 1)
+            end",
+            cell.x, cell.y
+        ),
+        &[],
+        Some(1),
+        false,
+    )
+    .unwrap();
+    let mut scripts = Scripts::new(&[prog]).unwrap();
+    w.tick = 1;
+    scripts.after_tick(&mut w, 370);
+    assert_eq!(scripts.faults().next(), None);
+    walker::turn(&mut w, old);
+    assert!(!w.walkers.contains_key(&old));
+    assert_eq!(w.walkers.len(), 8);
+    assert!(w.scripted_secondary_ops >= 8);
+
+    // Refuse before the random delay draw and ID allocation.
+    let refused = |w: &mut World| {
+        let before = (w.rng.taken(), w.next_id, w.walkers.len());
+        walker::create(w, burn, pos);
+        assert_eq!((w.rng.taken(), w.next_id, w.walkers.len()), before);
+    };
+    w.scripted_secondary_ops = 2_048;
+    refused(&mut w);
+
+    // Keep an ordinary animation alive and fill all but twelve of the other
+    // slots. Repeated Lua batches of lethal hits must stop at the shared limit.
+    w.reset_scripted_secondary();
+    assert!(
+        anims::spawn(&mut w, "BURN", Some(pos), anims::Spawn::default())
+            .id
+            .is_some()
+    );
+    for i in w.walkers.len()..(4_096 - 1 - 12) {
+        if i == 2_048 {
+            w.reset_scripted_secondary();
+        }
+        walker::create(&mut w, burn, pos);
+    }
+    for (tick, expected) in [(2, 4_091), (3, 4_095), (4, 4_095)] {
+        w.tick = tick;
+        w.reset_scripted_secondary();
+        scripts.after_tick(&mut w, 370);
+        assert_eq!(scripts.faults().next(), None);
+        assert_eq!(w.walkers.len(), expected);
+    }
+    refused(&mut w);
+    assert!(
+        anims::spawn(&mut w, "BURN", Some(pos), anims::Spawn::default())
+            .id
+            .is_none()
+    );
+
+    // Arrival at the retry limit starts expiry. Overflow must not leave the
+    // walker counting up from a negative stage for billions of turns.
+    let (&id, wk) = w.walkers.first_key_value().unwrap();
+    let at = wk.pos;
+    let wk = w.walkers.get_mut(&id).unwrap();
+    wk.dest = Some(at);
+    wk.retries = 7;
+    walker::turn(&mut w, id);
+    assert!(w.walkers[&id].expiring);
+    assert_eq!(w.walkers[&id].stage, i32::MAX);
+    walker::turn(&mut w, id);
+    assert!(!w.walkers.contains_key(&id));
+}
+
+#[test]
+fn r18_off_map_warp_diagnostics_are_bounded_and_unhashed() {
+    use glasnost_sim::{objects, save, superweapons::warp};
+
+    // spec: S-0513 claims 49 and 50
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 20, 371);
+        if capped {
+            w.gameplay_ext_mut().object_cap = true;
+        }
+        w.notes.clear();
+        let source = testkit::mid(20, 0, 0);
+        let attempts = World::MAX_SCRIPTED_NOTES + 16;
+        for _ in 0..attempts {
+            let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, source, 0);
+            warp::launch(&mut w, HouseId(0), source, CellXY::new(-10, -10));
+            assert!(warp::is_member(&w, id));
+            objects::remove(&mut w, id);
+        }
+        let limit = if capped {
+            World::MAX_SCRIPTED_NOTES
+        } else {
+            attempts
+        };
+        assert_eq!(w.notes.len(), limit);
+        assert!(
+            w.notes
+                .iter()
+                .all(|note| note.contains("falls back to cell"))
+        );
+        let hash = save::state_hash(&w);
+        w.notes.clear();
+        assert_eq!(save::state_hash(&w), hash);
+    }
+}
+
+#[test]
+fn r18_first_vehicle_shot_handles_maximum_firing_frames() {
+    use glasnost_sim::{combat::fire, world::Target};
+
+    // spec: S-0301 claim 13, S-0205 claim 1
+    let mut r = testkit::combat_ruleset();
+    let vehicle = r.sim.vehicles.get_mut("CART").unwrap();
+    vehicle.primary = Some("Rifle".into());
+    vehicle.firing_frames = Some(i32::MAX);
+    vehicle.firing_sync_frames = Some([-1, -1]);
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, 20, 372);
+        if capped {
+            w.gameplay_ext_mut().object_cap = true;
+        }
+        let firer = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, testkit::mid(20, 0, 0), 0);
+        let target = Target::Cell(testkit::mid(20, 2, 0));
+        w.obj_mut(firer).unwrap().target = Some(target);
+        assert!(fire::shot(&mut w, firer, 0, target));
+        assert_eq!(w.projectiles.len(), 1);
+        let counter = if capped { i32::MAX } else { -3 };
+        assert_eq!(w.obj(firer).unwrap().combat.firing_frame, Some(counter));
+        fire::firing_frame_turn(&mut w, firer);
+        assert_eq!(
+            w.obj(firer).unwrap().combat.firing_frame,
+            capped.then_some(i32::MAX - 1)
+        );
+    }
+}
+
+#[test]
+fn r18_invisible_flak_scatter_extreme_endpoint_and_draw_order() {
+    use glasnost_sim::{combat::projectile, world::Target};
+
+    // spec: S-0306 claim 9 and F5, S-0202 claims 4 and 5
+    let mut r = testkit::combat_ruleset();
+    r.sim.general.ballistic_scatter = Some(Decimal("4194304".into()));
+    let bullet = r.sim.projectiles.get_mut("Bullet").unwrap();
+    bullet.inviso = Some(true);
+    bullet.flak_scatter = Some(true);
+    bullet.arcing = Some(false);
+    bullet.subject_to_walls = Some(true);
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, 20, 373);
+        if capped {
+            w.gameplay_ext_mut().object_cap = true;
+        }
+        let firer = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, testkit::mid(20, 0, 0), 0);
+        let weapon = w.rules().combat.weapon_index["Rifle"];
+        let target = Target::Cell(testkit::mid(20, 4, 0));
+        let fp = w.obj(firer).unwrap().pos;
+        let half = w.rules().quirks.ranged_draw_half_span;
+        assert_eq!(w.rules().combat.general.ballistic_scatter, 1_073_741_824);
+        let mut rng = w.rng.clone();
+        let end = if capped { i32::MAX } else { i32::MIN };
+        rng.ranged(0, end, half);
+        rng.ranged(0, i32::MAX - 1, half);
+        let id = projectile::launch(&mut w, firer, weapon, target, fp, 10).unwrap();
+        assert_eq!(w.rng, rng);
+        let shot = &w.projectiles[&id];
+        assert_eq!(shot.pos, shot.stored);
+        assert_eq!(shot.vel, [glasnost_num::F64::ZERO; 3]);
+    }
+}
+
+#[test]
+fn r18_steering_closing_crosses_signed_distance_boundary() {
+    use glasnost_num::F64;
+    use glasnost_sim::{combat::projectile, save, world::Target};
+
+    // spec: S-0306 T1, S-0205 claim 1. The two exact roots straddle 2^31.
+    let mut r = testkit::combat_ruleset();
+    r.globals.quirks.table_root_distance = false;
+    r.sim
+        .buildings
+        .get_mut("TOWER")
+        .unwrap()
+        .target_coord_offset = Some([-i32::MAX, 65_536, 520]);
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, 20, 374);
+        if capped {
+            w.gameplay_ext_mut().object_cap = true;
+        }
+        let cell = testkit::mid(20, 0, 0);
+        let target = testkit::spawn(&mut w, Kind::Building, "TOWER", 1, cell, 0);
+        let firer = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, testkit::mid(20, 2, 0), 0);
+        let weapon = w.rules().combat.weapon_index["Cannon"];
+        let start = glasnost_sim::world::Pos::centre(cell, 520);
+        let id =
+            projectile::launch(&mut w, firer, weapon, Target::Object(target), start, 10).unwrap();
+        let mode = w.rules().mode;
+        let shot = w.projectiles.get_mut(&id).unwrap();
+        shot.locked = false;
+        shot.arm = 10;
+        shot.top_speed = 10;
+        shot.vel = [F64::from_i64(-10, mode), F64::ZERO, F64::ZERO];
+        projectile::turn(&mut w, id);
+        let expected = F64::from_i64(if capped { 9 } else { 10 }, mode);
+        assert_eq!(w.projectiles[&id].pos.x, start.x - 10);
+        assert_eq!(w.projectiles[&id].closing, expected);
+        let bytes = save::save(&w);
+        let restored = save::load(&bytes, w.rules_arc(), testkit::catalogue()).unwrap();
+        assert_eq!(restored.projectiles[&id].closing, expected);
+        assert_eq!(save::save(&restored), bytes);
+        assert_eq!(save::state_hash(&restored), save::state_hash(&w));
+    }
+}
+
+#[test]
+fn r18_v2_reserves_the_last_id_before_mutation_and_after_restore() {
+    use glasnost_sim::{combat::projectile, save, world::Target};
+
+    let programs = [compile_v2(
+        "if game.tick == 2 then house.add_credits(0, 1) end",
+        &["start"],
+        Some(1),
+        false,
+    )
+    .unwrap()];
+    let mut game = skirmish_game(375);
+    let firer = testkit::spawn(
+        &mut game.world,
+        Kind::Vehicle,
+        "CART",
+        0,
+        fixture::at(0, 0),
+        0,
+    );
+    game.world.next_id = u32::MAX - 1;
+    let world_bytes = save::save(&game.world);
+    game.set_gameplay_scripts(&programs).unwrap();
+    assert_eq!(save::save(&game.world), world_bytes);
+    // Reserving one ID must not activate unrelated simulation limits.
+    game.world.notes.clear();
+    for i in 0..=World::MAX_SCRIPTED_NOTES {
+        game.world.note(i.to_string());
+    }
+    assert_eq!(game.world.notes.len(), World::MAX_SCRIPTED_NOTES + 1);
+    game.world.notes.clear();
+    game.step();
+    assert_eq!(game.gameplay_faults().next(), None);
+    let launch = |w: &mut World, firer| {
+        let weapon = w.rules().combat.weapon_index["Missile"];
+        let target = Target::Cell(fixture::at(1, 0));
+        let fp = w.obj(firer).unwrap().pos;
+        projectile::launch(w, firer, weapon, target, fp, 10)
+    };
+    for _ in 0..2 {
+        assert!(game.world.v2_id_reserve);
+        assert!(game.world.gameplay_ext.is_none());
+        assert_eq!(launch(&mut game.world, firer), None);
+        assert_eq!(game.world.next_id, u32::MAX - 1);
+        let (bytes, hash) = game.save_and_state_hash();
+        game = load_skirmish(&bytes, &programs).unwrap();
+        assert_eq!(game.state_hash(), hash);
+        assert_eq!(game.save(), bytes);
+    }
+    game.step();
+    assert_eq!(game.gameplay_faults().next(), None);
+    assert!(game.world.gameplay_ext.as_ref().unwrap().object_cap);
+    assert_eq!(game.world.next_id, u32::MAX - 1);
+    let (bytes, hash) = game.save_and_state_hash();
+    let restored = load_skirmish(&bytes, &programs).unwrap();
+    assert_eq!(restored.state_hash(), hash);
+    assert_eq!(restored.save(), bytes);
+
+    // Replacing v2 before start releases the reservation. An exhausted
+    // legacy world can still be saved, but cannot accept a v2 installation.
+    let mut legacy = skirmish_game(376);
+    let firer2 = testkit::spawn(
+        &mut legacy.world,
+        Kind::Vehicle,
+        "CART",
+        0,
+        fixture::at(0, 0),
+        0,
+    );
+    let v1 = [Program::compile("memory.ready = true", &["start"], None, false).unwrap()];
+    legacy.set_gameplay_scripts(&programs).unwrap();
+    legacy.set_gameplay_scripts(&v1).unwrap();
+    assert!(!legacy.world.v2_id_reserve);
+    legacy.world.next_id = u32::MAX - 1;
+    assert_eq!(
+        launch(&mut legacy.world, firer2),
+        Some(ObjectId(u32::MAX - 1))
+    );
+    assert_eq!(legacy.world.next_id, u32::MAX);
+    assert!(legacy.set_gameplay_scripts(&programs).is_err());
+    assert!(!legacy.world.v2_id_reserve);
+    let bytes = legacy.save();
+    assert_eq!(load_skirmish(&bytes, &v1).unwrap().save(), bytes);
+}
+
+#[test]
+fn r18_ctf_transferred_carrier_cannot_score_for_its_previous_owner() {
+    use glasnost_sim::{mind, objects, world::Pos};
+
+    let prog = documented_program("ctf.lua");
+    for owner in [Some(HouseId(1)), None] {
+        let mut w = skirmish_game(377).world;
+        let mut scripts = Scripts::new(std::slice::from_ref(&prog)).unwrap();
+        let home = w.houses[0].base.start.unwrap();
+        let base = w.houses[1].base.start.unwrap();
+        let carrier = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, base, 0);
+        scripts.before_tick(&mut w, 377);
+        w.tick = 10;
+        scripts.after_tick(&mut w, 377);
+        assert_eq!(scripts.faults().next(), None);
+        assert_eq!(
+            w.gameplay_ext.as_ref().unwrap().tags[&carrier]["flag"],
+            TagValue::Int(1)
+        );
+        // Change ownership within scoring range of the previous owner's base.
+        objects::take_inside(&mut w, carrier);
+        objects::place(&mut w, carrier, Pos::centre(home, 0), 0);
+        mind::set_owner(&mut w, carrier, owner);
+        scripts.before_tick(&mut w, 377);
+        w.tick = 20;
+        scripts.after_tick(&mut w, 377);
+        assert_eq!(scripts.faults().next(), None);
+        let memory = &scripts.states[0].memory.0;
+        let MemValue::Table(captures) = &memory["captures"] else {
+            panic!("missing CTF scores");
+        };
+        assert_eq!(captures[&MemKey::Int(0)], MemValue::Int(0));
+        let MemValue::Table(flags) = &memory["flags"] else {
+            panic!("missing CTF flags");
+        };
+        let MemValue::Table(other_flag) = &flags[&MemKey::Int(0)] else {
+            panic!("missing house 0 flag");
+        };
+        assert!(!other_flag.contains_key(&MemKey::Text("carrier".into())));
+        let MemValue::Table(flag) = &flags[&MemKey::Int(1)] else {
+            panic!("missing house 1 flag");
+        };
+        assert!(!flag.contains_key(&MemKey::Text("carrier".into())));
+        let expected = if owner.is_some() { base } else { home };
+        for (axis, coord) in [("x", expected.x), ("y", expected.y)] {
+            assert_eq!(
+                flag[&MemKey::Text(axis.into())],
+                MemValue::Int(i64::from(coord))
+            );
+        }
+        assert!(
+            !w.gameplay_ext
+                .as_ref()
+                .unwrap()
+                .tags
+                .get(&carrier)
+                .is_some_and(|tags| tags.contains_key("flag"))
+        );
+    }
+}
+
+#[test]
+fn r18_regicide_hidden_before_discovery_ignores_unrelated_destruction() {
+    use glasnost_sim::objects;
+
+    let prog = documented_program("regicide.lua");
+    for reappears in [true, false] {
+        let mut w = skirmish_game(378).world;
+        w.gameplay_ext_mut().override_victory = true;
+        let mut scripts = Scripts::new(std::slice::from_ref(&prog)).unwrap();
+        scripts.before_tick(&mut w, 378);
+        assert_eq!(scripts.faults().next(), None);
+        let king = w
+            .gameplay_ext
+            .as_ref()
+            .unwrap()
+            .tags
+            .iter()
+            .find_map(|(&id, tags)| (tags.get("king") == Some(&TagValue::Int(1))).then_some(id))
+            .unwrap();
+        let pos = w.obj(king).unwrap().pos;
+        objects::take_inside(&mut w, king);
+        let other = testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, fixture::at(0, 0), 0);
+        hit(&mut w, other, None, 50_000);
+        w.tick = 1;
+        scripts.after_tick(&mut w, 378);
+        assert_eq!(scripts.faults().next(), None);
+        assert!(!victory::ended(&w));
+        let MemValue::Table(ids) = &scripts.states[0].memory.0["king_ids"] else {
+            panic!("missing Regicide discovery table");
+        };
+        assert!(!ids.contains_key(&MemKey::Int(1)));
+        assert!(ids.contains_key(&MemKey::Int(0)));
+
+        scripts.before_tick(&mut w, 378);
+        if reappears {
+            objects::place(&mut w, king, pos, 0);
+        }
+        w.tick = 300;
+        scripts.after_tick(&mut w, 378);
+        assert_eq!(scripts.faults().next(), None);
+        assert!(!victory::ended(&w));
+        scripts.before_tick(&mut w, 378);
+        if reappears {
+            hit(&mut w, king, None, 50_000);
+        }
+        w.tick = 301;
+        scripts.after_tick(&mut w, 378);
+        assert_eq!(scripts.faults().next(), None);
+        assert_eq!(w.houses[0].econ.result.verdict, Some(victory::Verdict::Win));
+        assert_eq!(
+            w.houses[1].econ.result.verdict,
+            Some(victory::Verdict::Loss)
+        );
+    }
 }

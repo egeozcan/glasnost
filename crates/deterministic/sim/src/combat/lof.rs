@@ -85,13 +85,23 @@ pub fn walk(
         return None;
     }
     // spec: S-0306 claim 22 (each component of (X₂ − X₁) / n truncated toward zero)
-    let step = ((b.x - a.x) / n, (b.y - a.y) / n, (b.z - a.z) / n);
+    let step_x = super::projectile::difference(w, b.x, a.x) / i64::from(n);
+    let step_y = super::projectile::difference(w, b.y, a.y) / i64::from(n);
+    let side = i32::from(w.cells.footprint().coordinate_side());
+    let past = |c: i32, step: i64| (c < 0 && step <= 0) || (c >= side && step >= 0);
     let mut prev = ca;
-    for i in 0..n {
-        let s = Pos::new(a.x + i * step.0, a.y + i * step.1, a.z + i * step.2);
-        let c = s.cell();
+    for i in 0..i64::from(n) {
+        // Only x and y determine the cell. The final casts preserve legacy wrapping.
+        let x = (i64::from(a.x) + i * step_x) as i32;
+        let y = (i64::from(a.y) + i * step_y) as i32;
+        let c = Pos::new(x, y, 0).cell();
         if sample_blocks(w, p, house, c, prev, ca, cb) {
             return Some(c);
+        }
+        // A scattered shot can end millions of cells away. Once past the
+        // map and moving outwards, all further samples are empty and level.
+        if w.object_cap_active() && (past(c.x, step_x) || past(c.y, step_y)) {
+            break;
         }
         prev = c;
     }

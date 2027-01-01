@@ -77,21 +77,20 @@ fn root_n(w: &World, n: i128) -> i32 {
     }
 }
 
+/// Widen before subtraction in capped worlds. Legacy differences wrap first.
+pub(super) fn difference(w: &World, a: i32, b: i32) -> i64 {
+    if w.object_cap_active() {
+        i64::from(a) - i64::from(b)
+    } else {
+        i64::from(a.wrapping_sub(b)) // spec: S-0205 claim 1
+    }
+}
+
 /// d₃ between two points (S-0306 Terms).
 pub fn d3(w: &World, a: Pos, b: Pos) -> i32 {
-    let (dx, dy, dz) = if w.object_cap_active() {
-        (
-            i128::from(a.x) - i128::from(b.x),
-            i128::from(a.y) - i128::from(b.y),
-            i128::from(a.z) - i128::from(b.z),
-        )
-    } else {
-        (
-            i128::from(a.x.wrapping_sub(b.x)),
-            i128::from(a.y.wrapping_sub(b.y)),
-            i128::from(a.z.wrapping_sub(b.z)),
-        )
-    };
+    let dx = i128::from(difference(w, a.x, b.x));
+    let dy = i128::from(difference(w, a.y, b.y));
+    let dz = i128::from(difference(w, a.z, b.z));
     root_n(w, dx * dx + dy * dy + dz * dz)
 }
 
@@ -119,17 +118,8 @@ pub fn flak_distance(w: &World, x: Pos, y: Pos) -> i32 {
 
 /// d₂ between two points (S-0306 Terms).
 pub fn d2(w: &World, a: Pos, b: Pos) -> i32 {
-    let (dx, dy) = if w.object_cap_active() {
-        (
-            i128::from(a.x) - i128::from(b.x),
-            i128::from(a.y) - i128::from(b.y),
-        )
-    } else {
-        (
-            i128::from(a.x.wrapping_sub(b.x)),
-            i128::from(a.y.wrapping_sub(b.y)),
-        )
-    };
+    let dx = i128::from(difference(w, a.x, b.x));
+    let dy = i128::from(difference(w, a.y, b.y));
     root_n(w, dx * dx + dy * dy)
 }
 
@@ -300,7 +290,12 @@ fn arc_pitch(w: &World, s: i32, dist: i32, dz: i32, lob: bool, g: F64) -> Option
         th
     } else {
         // spec: S-0306 F4 (the flatter shot compares with the solve for d + 1: −θ when θ′ < θ; a failed d + 1 solve launches at θ, a departure)
-        match solve(dist + 1, false) {
+        let next = if w.object_cap_active() {
+            dist.saturating_add(1)
+        } else {
+            dist.wrapping_add(1)
+        };
+        match solve(next, false) {
             Some(tp) if tp.lt(th) => th.negated(),
             _ => th,
         }
@@ -312,26 +307,50 @@ fn arc_pitch(w: &World, s: i32, dist: i32, dz: i32, lob: bool, g: F64) -> Option
 fn straight_pitch(w: &World, fire: Pos, q: Pos, target_building: bool, hb: i32) -> i32 {
     let r = w.rules();
     let mode = r.mode;
-    let dz = q.z - fire.z;
+    let dz = difference(w, q.z, fire.z);
+    let magnitude = |z: i64| {
+        if w.object_cap_active() {
+            z.abs()
+        } else {
+            i64::from((z as i32).wrapping_abs())
+        }
+    };
     // spec: S-0306 F13 (16383 when |Δz| ≤ 200)
-    if dz.abs() <= 200 {
+    if magnitude(dz) <= 200 {
         return 16383;
     }
     let dprime = d2(w, fire, q);
     // spec: S-0306 F13 (Z = Δz and τ = 20; a building: Z = 200 H_b − world height of F, τ = 20 when |Z| ≥ 20 else 0; quirks.building_pitch_term)
     let (z, tau) = if target_building && r.quirks.building_pitch_term {
-        let z = 200 * hb - fire.z;
-        (z, if z.abs() >= 20 { 20 } else { 0 })
+        let z = if w.object_cap_active() {
+            200 * i64::from(hb) - i64::from(fire.z) // spec: S-0306 F13
+        } else {
+            i64::from(hb.wrapping_mul(200).wrapping_sub(fire.z)) // spec: S-0306 F13
+        };
+        (z, if magnitude(z) >= 20 { 20 } else { 0 }) // spec: S-0306 F13
     } else {
         (dz, 20)
     };
     let x = f(i64::from(dprime), mode).max(crate::consts::TWENTIETH);
-    let y = f(i64::from(z.abs() - tau), mode);
+    let y = f(magnitude(z) - tau, mode);
     let (a, i) = table_angle_real(x, y, mode);
     // spec: S-0306 F13 (θ_c = sgn(Z) × A(|Z| − τ, max(d′, 0.05)))
     let tc = if z < 0 { a.negated() } else { a };
     // spec: S-0204 claim 12 and F6 (the exceptions of F3 apply to the straight launch pitch, by the sign of θ_c after its negation)
     i32::from(glasnost_num::geom::pitch_of_angle(tc, i, mode) as i16)
+}
+
+/// Scale a flak scatter draw by distance and range (S-0306 claims 4 and 9).
+fn flak_radius(w: &World, draw: i32, distance: i32, range: i32) -> i32 {
+    if range == 0 {
+        return 0;
+    }
+    if w.object_cap_active() {
+        let radius = i64::from(draw) * i64::from(distance) / i64::from(range);
+        radius.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    } else {
+        draw.wrapping_mul(distance).wrapping_div(range) // spec: S-0205 claim 1
+    }
 }
 
 /// The scatter of S-0306 F5: displacement `p` moved by radius `sigma` in the
@@ -489,7 +508,10 @@ pub fn launch(
     let mut impact = aim;
     let b = rules.combat.general.ballistic_scatter;
     if p.arcing && p.inaccurate {
-        let disp = (aim.x - fire_point.x, aim.y - fire_point.y);
+        let disp = (
+            aim.x.wrapping_sub(fire_point.x),
+            aim.y.wrapping_sub(fire_point.y),
+        );
         let sigma = if !p.flak_scatter || p.inviso {
             // spec: S-0306 claim 4 (σ = R(trunc(B / 2), B))
             w.rng.ranged(b / 2, b, half)
@@ -503,12 +525,16 @@ pub fn launch(
                 .unwrap_or(0);
             let rw = crate::combat::range::firer_weapon_range(w, firer, slot);
             // spec: S-0306 Edge cases (a flak range of 0 gives a radius of 0, a departure)
-            if rw == 0 { 0 } else { rr.wrapping_mul(dd) / rw }
+            flak_radius(w, rr, dd, rw)
         };
         // spec: S-0306 F5 (direction draw R(0, 2147483646))
         let xi = w.rng.ranged(0, 2147483646, half);
         let (qx, qy) = scatter(w, disp, sigma, xi);
-        impact = Pos::new(fire_point.x + qx, fire_point.y + qy, aim.z);
+        impact = Pos::new(
+            fire_point.x.wrapping_add(qx),
+            fire_point.y.wrapping_add(qy),
+            aim.z,
+        );
     }
     // spec: S-0306 claim 2 (capped at half the spatial distance to the impact point)
     let capped = s1.min(d3(w, fire_point, impact) / 2);
@@ -522,12 +548,13 @@ pub fn launch(
         };
     // spec: S-0306 claim 5 (ρ = 0 and not dropping: the direction towards the impact point; else the aiming facing)
     let mut yaw = if p.rot == 0 && !p.dropping {
-        let (dx, dy) = (impact.x - fire_point.x, impact.y - fire_point.y);
+        let dx = difference(w, impact.x, fire_point.x);
+        let dy = difference(w, impact.y, fire_point.y);
         if dx == 0 && dy == 0 && !q.table_direction {
             // spec: S-0306 Formulas (revision 90: the direction of a zero displacement, claim 5 at a planar distance of 0, is 16384, map east on the exact scale, with quirks.table_direction off)
             16384
         } else {
-            i32::from(direction(i64::from(dx), i64::from(dy), q.table_direction))
+            i32::from(direction(dx, dy, q.table_direction))
         }
     } else {
         i32::from(aiming(w, firer))
@@ -541,12 +568,12 @@ pub fn launch(
     // spec: S-0306 claim 6 (the pitch: (a) arcing flag, (b) voxel image, (c) otherwise)
     let target_building = matches!(firer_target, Some(Target::Object(t)) if w.obj(t).is_some_and(|x| x.kind == Kind::Building));
     let pitch = if p.arcing {
-        let dz = impact.z - fire_point.z;
+        let dz = impact.z.wrapping_sub(fire_point.z);
         let dist = d2(w, fire_point, impact);
         let tgt_ref = unaimed_ref;
         let horizontal = d2(w, o_pos, tgt_ref);
         // spec: S-0306 claim 6 a (a lob: the lobber flag, or the target higher above than it is far)
-        let lob = wr.lobber || (tgt_ref.z - o_pos.z) > horizontal;
+        let lob = wr.lobber || difference(w, tgt_ref.z, o_pos.z) > i64::from(horizontal);
         arc_pitch(w, start, dist, dz, lob, g)?
     } else if p.voxel {
         let tgt_z = unaimed_ref.z;
@@ -584,11 +611,15 @@ pub fn launch(
     if p.inviso {
         if p.flak_scatter {
             // spec: S-0306 claim 9 (an invisible flak projectile: K scattered by trunc(R(0, 2B) × D / R₀), D the flak distance D_f of F17 from the fire point to the unscattered point; Q-3129)
-            let rr = w.rng.ranged(0, 2 * b, half);
+            let end = if w.object_cap_active() {
+                b.saturating_mul(2) // spec: S-0306 claim 9
+            } else {
+                b.wrapping_mul(2) // spec: S-0205 claim 1
+            };
+            let rr = w.rng.ranged(0, end, half);
             let dd = flak_distance(w, fire_point, stored);
-            let r0 = wr.range;
-            let sigma = if r0 == 0 { 0 } else { rr.wrapping_mul(dd) / r0 };
-            let xi = w.rng.ranged(0, 2147483646, half);
+            let sigma = flak_radius(w, rr, dd, wr.range);
+            let xi = w.rng.ranged(0, 2147483646, half); // spec: S-0306 F5
             let (qx, qy) = scatter(w, (stored.x, stored.y), sigma, xi);
             stored = Pos::new(qx, qy, stored.z);
         }
@@ -977,19 +1008,9 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
             mode,
         ));
         let capped = w.object_cap_active();
-        let (dx_i, dy_i, dz_i) = if capped {
-            (
-                i64::from(tp.x) - i64::from(pprime.x),
-                i64::from(tp.y) - i64::from(pprime.y),
-                i64::from(tp.z) - i64::from(pprime.z),
-            )
-        } else {
-            (
-                i64::from(tp.x.wrapping_sub(pprime.x)),
-                i64::from(tp.y.wrapping_sub(pprime.y)),
-                i64::from(tp.z.wrapping_sub(pprime.z)),
-            )
-        };
+        let dx_i = difference(w, tp.x, pprime.x);
+        let dy_i = difference(w, tp.y, pprime.y);
+        let dz_i = difference(w, tp.z, pprime.z);
         let wdx = f(dx_i, mode);
         let wdy = f(dy_i, mode);
         let yg = i32::from(glasnost_num::geom::direction_real_b(
@@ -1357,19 +1378,9 @@ pub fn turn(w: &mut World, id: ObjectId) {
         let sd = if has_target {
             let tp = target_pt.unwrap_or_default();
             // spec: S-0306 claim 15 (the steering distance is measured at P′ before the cruise lift)
-            let (dx, dy, dz) = if w.object_cap_active() {
-                (
-                    i128::from(tp.x) - i128::from(unlifted.x),
-                    i128::from(tp.y) - i128::from(unlifted.y),
-                    i128::from(tp.z) - i128::from(unlifted.z),
-                )
-            } else {
-                (
-                    i128::from(tp.x.wrapping_sub(unlifted.x)),
-                    i128::from(tp.y.wrapping_sub(unlifted.y)),
-                    i128::from(tp.z.wrapping_sub(unlifted.z)),
-                )
-            };
+            let dx = i128::from(difference(w, tp.x, unlifted.x));
+            let dy = i128::from(difference(w, tp.y, unlifted.y));
+            let dz = i128::from(difference(w, tp.z, unlifted.z));
             // spec: S-0306 Terms (steering distance: ζ = trunc(Δz / 4), 0 for airburst)
             let zeta = if p.airburst { 0 } else { dz / 4 };
             root_n(w, dx * dx + dy * dy + zeta * zeta)
@@ -1385,7 +1396,7 @@ pub fn turn(w: &mut World, id: ObjectId) {
             pr.unlocked += 1;
             let reference = target_pt.unwrap_or_default();
             // spec: S-0306 T1 (closing step c_k = d₃(P, target point) − d₃(P′, target point))
-            let ck = i64::from(d3(w, start, reference)) - i64::from(d3(w, newpos, reference));
+            let ck = difference(w, d3(w, start, reference), d3(w, newpos, reference));
             let ckd = f(ck, mode);
             pr.closing = if pr.unlocked <= 60 {
                 pr.closing.add(ckd, mode)
@@ -1684,11 +1695,15 @@ fn burst_point(
     let snap = if arrival {
         true
     } else if reached {
-        let zeta = (i64::from(f9_point.z) + i64::from(pt.z)) / 2 - i64::from(f9_point.z); // spec: S-0306 F9 (ζ = trunc((P_R.z + P.z) / 2) − P_R.z)
-        let (dx, dy) = (
-            i128::from(pt.x) - i128::from(f9_point.x),
-            i128::from(pt.y) - i128::from(f9_point.y),
-        );
+        // spec: S-0306 F9 (ζ = trunc((P_R.z + P.z) / 2) − P_R.z)
+        let zeta = if w.object_cap_active() {
+            (i64::from(f9_point.z) + i64::from(pt.z)) / 2 - i64::from(f9_point.z) // spec: S-0306 F9
+        } else {
+            let mid = f9_point.z.wrapping_add(pt.z) / 2; // spec: S-0306 F9
+            i64::from(mid.wrapping_sub(f9_point.z))
+        };
+        let dx = i128::from(difference(w, pt.x, f9_point.x));
+        let dy = i128::from(difference(w, pt.y, f9_point.y));
         let nu = root_n(w, dx * dx + dy * dy + i128::from(zeta) * i128::from(zeta));
         let nup = nu / 3; // spec: S-0306 F9 (ν′ = trunc(ν / 3))
         let thr = speed_start.mul(f(2, mode), mode).max(f(128, mode));

@@ -244,7 +244,8 @@ Each batch gets a fresh VM with the shared integer Lua profile. Use local functi
   * **32** terrain/ore/overlay mutations
 * A runtime error, exhausted VM/per-batch limit, invalid query, invalid command or invalid memory discards the **entire batch**, including commands, notice, memory edits and PRNG advances. Earlier batches remain committed. That script stops for the match and reports its one-based position, batch tick and reason while other scripts keep running.
 * Dynamic apply-time refusals—such as the 4,096-object global world cap, a blocked spawn cell, or an unsafe `transform`—safely no-op that individual action (and any same-batch follow-up commands on its pending token) without faulting the script or rolling back unrelated commands. A blocked ground-unit `spawn_unit` leaves no unit on the map while deterministically retaining any simulation RNG draws and object IDs consumed during placement creation.
-* **Persistent simulation-side caps in v2 matches:** Once any v2 gameplay script commits actions, the match persistently enforces simulation-side resource ceilings so mod rules cannot exhaust host memory or CPU outside Lua budgets: **4,096** live world objects, **4,096** live projectiles, **4,096** combined live animations and infantry-making animations, **512** live lightning-storm clouds, **4,096** live voxel debris pieces, **1,024** live particle systems, **4,096** live particles across all systems, **16,384** foundation cells per placement/deploy, **32** cluster detonations per projectile, **256** debris, bouncing-spawn, meteor-offspring, or middle-event particle requests per event, and a shared **2,048/step** cumulative allowance across secondary operations (extra cluster iterations, shrapnel fragments, airburst children, debris animations/pieces, bouncing-debris spawns, barrel/storm debris, middle-event particles, particle systems, storm clouds, missile-maker replacements, and destructible-terrain chain blasts). Each ordinary projectile's primary detonation is always preserved even when the secondary allowance is exhausted. Unscripted and legacy v1 matches never activate these caps.
+* **Persistent simulation-side caps in v2 matches:** Once any v2 gameplay script commits actions, the match persistently enforces simulation-side resource ceilings so mod rules cannot exhaust host memory or CPU outside Lua budgets: **4,096** live world objects, **4,096** live projectiles, **4,096** live animations shared by ordinary animations, infantry makers and burning walkers, **512** live lightning-storm clouds, **4,096** live voxel debris pieces, **1,024** live particle systems, **4,096** live particles across all systems, **16,384** foundation cells per placement/deploy, **32** cluster detonations per projectile, **256** debris, bouncing-spawn, meteor-offspring, or middle-event particle requests per event, and a shared **2,048/step** cumulative allowance across secondary operations (extra cluster iterations, shrapnel fragments, airburst children, burning walkers, debris animations/pieces, bouncing-debris spawns, barrel/storm debris, middle-event particles, particle systems, storm clouds, missile-maker replacements, and destructible-terrain chain blasts). Each ordinary projectile's primary detonation is always preserved even when the secondary allowance is exhausted. The engine also stops collecting diagnostic notes once it has **256**. These notes stay out of saves and state hashes. Unscripted and legacy v1 matches never activate these persistent caps.
+* A match with v2 scripts reserves the last object ID from setup, including before the first action. This keeps read-only matches and later mutations saveable.
 
 ## Custom game-mode patterns
 
@@ -411,7 +412,17 @@ for side in range(0, 1) do
                 unit.set_tag(u, "flag", nil)
             end
         end
-        if c then
+        if c and c.owner ~= enemy then
+            -- A transferred carrier can no longer score for the old owner.
+            unit.set_tag(c, "flag", nil)
+            f.carrier = nil
+            f.missing_since = nil
+            if c.owner == side then
+                f.x, f.y = base.x, base.y
+            else
+                f.x, f.y = c.x, c.y
+            end
+        elseif c then
             f.missing_since = nil
             f.x = c.x
             f.y = c.y
@@ -445,9 +456,11 @@ for side in range(0, 1) do
             f.y = base.y
         else
             local nearby = game.units_in_radius(f.x, f.y, 2, { owner = enemy, limit = 1 })
-            if #nearby > 0 then
-                unit.set_tag(nearby[1], "flag", side)
-                f.carrier = nearby[1].id
+            local u = nearby[1]
+            -- A transferred carrier may still have the other flag until this batch ends.
+            if u and not (u.tags and u.tags.flag ~= nil) then
+                unit.set_tag(u, "flag", side)
+                f.carrier = u.id
                 f.missing_since = nil
             end
         end
@@ -499,7 +512,7 @@ end
 ### Regicide — tracked king destruction
 
 ```lua
--- manifest: { "file": "regicide.lua", "events": ["start", "destroyed"], "every": 15, "houses": true, "override_victory": true }
+-- manifest: { "file": "regicide.lua", "events": ["start", "destroyed"], "every": 1, "houses": true, "override_victory": true }
 local function find_open_cell(sx, sy, budget)
     local occ = {}
     for _, u in ipairs(game.units_in_rect(sx - 2, sy - 2, sx + 2, sy + 2)) do
@@ -529,9 +542,8 @@ local function find_open_cell(sx, sy, budget)
     return nil, nil
 end
 if game.tick == 0 then
-    memory.ready = false
-    memory.spawned = {}
     memory.kings = {}
+    local count = 0
     memory.king_ids = {}
     memory.missing_since = {}
     local players = {}
@@ -552,63 +564,42 @@ if game.tick == 0 then
             local k = game.spawn_unit("MTNK", h.id, kx, ky)
             unit.set_tag(k, "king", h.id)
             unit.set_armour(k, 50)
-            memory.spawned[h.id] = true
+            memory.kings[h.id] = true
+            count = count + 1
         end
     end
+    if count < 2 then game.declare_draw() end
     return
 end
 local destroyed_ids = {}
-local destroyed_owner = {}
 for _, e in ipairs(game.events) do
-    if e.kind == "destroyed" then
-        destroyed_ids[e.id] = true
-        if e.owner ~= nil then
-            destroyed_owner[e.owner] = true
-        end
-    end
-end
-if not memory.ready then
-    local count = 0
-    for _, h in ipairs(game.houses) do
-        if memory.spawned[h.id] then
-            local ks = game.units_with_tag("king", h.id)
-            if #ks > 0 then
-                memory.kings[h.id] = true
-                memory.king_ids[h.id] = ks[1].id
-                count = count + 1
-            elseif destroyed_owner[h.id] then
-                memory.kings[h.id] = true
-                count = count + 1
-            end
-        end
-    end
-    memory.ready = true
-    if count < 2 then
-        game.declare_draw()
-        return
-    end
+    if e.kind == "destroyed" then destroyed_ids[e.id] = true end
 end
 local lost = {}
 for _, h in ipairs(game.houses) do
     if memory.kings[h.id] and not h.defeated then
-        local ks = game.units_with_tag("king", h.id)
-        if #ks > 0 then
-            memory.king_ids[h.id] = ks[1].id
-            memory.missing_since[h.id] = nil
-        else
-            local kid = memory.king_ids[h.id]
-            local king_died = (kid and destroyed_ids[kid]) or (not kid and destroyed_owner[h.id])
-            if king_died then
-                game.defeat_house(h.id, true)
-                lost[h.id] = true
-            elseif not memory.missing_since[h.id] then
-                -- Tolerate temporary off-map absence (e.g. boarding a transport);
-                -- defeat after 300 ticks if the king never re-emerges.
-                memory.missing_since[h.id] = game.tick
-            elseif game.tick - memory.missing_since[h.id] >= 300 then
-                game.defeat_house(h.id, true)
-                lost[h.id] = true
+        -- Spawn tokens have no ID. Discover each king from tick 1 onwards.
+        local kid = memory.king_ids[h.id]
+        if not kid then
+            local ks = game.units_with_tag("king", h.id)
+            if #ks > 0 then
+                kid = ks[1].id
+                memory.king_ids[h.id] = kid
             end
+        end
+        -- A destroyed event has no tags. Only a known ID proves a king died.
+        -- Allow 300 ticks off-map, including before the first sighting.
+        local since = memory.missing_since[h.id]
+        if kid and destroyed_ids[kid] then
+            game.defeat_house(h.id, true)
+            lost[h.id] = true
+        elseif kid and game.unit_by_id(kid) then
+            memory.missing_since[h.id] = nil
+        elseif not since then
+            memory.missing_since[h.id] = game.tick
+        elseif game.tick - since >= 300 then
+            game.defeat_house(h.id, true)
+            lost[h.id] = true
         end
     end
 end

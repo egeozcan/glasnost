@@ -134,6 +134,20 @@
             "type": "boolean", "default": false
           }
         },
+        "if": {
+          "required": ["api_version"],
+          "properties": { "api_version": { "const": 1 } }
+        },
+        "then": {
+          "properties": {
+            "events": {
+              "items": { "enum": ["start", "entered", "captured", "damaged", "destroyed"] }
+            },
+            "buildings": { "const": false },
+            "houses": { "const": false },
+            "override_victory": { "const": false }
+          }
+        },
         "anyOf": [
           { "required": ["events"], "properties": { "events": { "minItems": 1 } } },
           { "required": ["every"] }

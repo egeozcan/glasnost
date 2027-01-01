@@ -305,13 +305,19 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
             });
         }
     }
-    let sync_frames = kind == Kind::Vehicle
-        && rules
-            .unit(kind, type_index)
-            .is_some_and(|u| u.vehicle.firing_frames > 0);
-    let firing_frames = rules
+    // spec: S-0301 claim 13 (a non-sync vehicle shot starts the counter at 2F − 1)
+    let firing_frame = rules
         .unit(kind, type_index)
-        .map_or(0, |u| u.vehicle.firing_frames);
+        .map(|u| u.vehicle.firing_frames)
+        .filter(|&frames| kind == Kind::Vehicle && !was_sync && frames > 0)
+        .map(|frames| {
+            if w.object_cap_active() {
+                // nocite: design: keep the counter representable for extreme modded frame counts
+                (2 * i64::from(frames) - 1).clamp(0, i64::from(i32::MAX)) as i32
+            } else {
+                frames.wrapping_mul(2).wrapping_sub(1) // spec: S-0205 claim 1
+            }
+        });
     let expected = match target {
         Target::Object(x)
             if !rules
@@ -353,9 +359,8 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
     {
         ob.combat.reload_left = Some(reload_delay(tc, ob.combat.ammo));
     }
-    // spec: S-0301 claim 13 (a shot that is not a sync shot runs the firing-frame counter at 2F − 1)
-    if sync_frames && !was_sync {
-        ob.combat.firing_frame = Some(2 * firing_frames - 1);
+    if let Some(frame) = firing_frame {
+        ob.combat.firing_frame = Some(frame);
     }
     let _ = mode;
     // spec: S-0615 claim 12 (a disc laser shot plays no report at the shot; claim 16: the report comes with the damage)
