@@ -38,28 +38,25 @@ pub fn plant_output(w: &World, house: HouseId) -> i32 {
 /// included. A zero on the meter does not tell us how much offset remains.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PlantPower {
-    output: i64,
+    output: i32,
     // Without offsets the AI uses the house's last measured drain as usual.
-    drain: Option<i64>,
+    drain: i32,
+    offsets: Option<(i32, i32)>,
 }
 
 impl PlantPower {
     pub(crate) fn new(w: &World, house: HouseId) -> Self {
-        match w
-            .gameplay_ext
-            .as_ref()
-            .and_then(|ext| ext.power_offsets.get(&house))
-        {
-            Some(&(output, drain)) => Self {
-                output: i64::from(output),
-                drain: Some(i64::from(drain)),
-            },
-            None => Self::default(),
+        Self {
+            offsets: w
+                .gameplay_ext
+                .as_ref()
+                .and_then(|ext| ext.power_offsets.get(&house).copied()),
+            ..Self::default()
         }
     }
 
     pub(crate) fn count(&mut self, w: &World, building: &glasnost_sim::world::Object) {
-        if let Some(drain) = &mut self.drain {
+        if self.offsets.is_some() {
             // spec: S-0405 claim 3 (upgrades count through the host building)
             if w.rules()
                 .econ
@@ -70,11 +67,16 @@ impl PlantPower {
             {
                 return;
             }
-            *drain += i64::from(power::building_drain(w, building.id));
-            self.output += i64::from(power::building_output(w, building.id));
+            // spec: S-0405 claim 7 and S-0205 claim 1 (wrap each building sum)
+            self.drain = self
+                .drain
+                .wrapping_add(power::building_drain(w, building.id));
+            self.output = self
+                .output
+                .wrapping_add(power::building_output(w, building.id));
         } else {
             let added = power::building_output(w, building.id);
-            self.output = i64::from((self.output as i32).saturating_add(added));
+            self.output = self.output.saturating_add(added);
         }
     }
 
@@ -90,11 +92,9 @@ impl PlantPower {
     }
 
     pub(crate) fn output(self) -> i32 {
-        if self.drain.is_some() {
-            self.output.clamp(0, i64::from(i32::MAX)) as i32
-        } else {
-            self.output as i32
-        }
+        self.offsets.map_or(self.output, |offsets| {
+            power::with_offsets(self.output, self.drain, offsets).0
+        })
     }
 }
 
@@ -130,7 +130,7 @@ pub fn type_output(w: &World, t: TypeRef) -> i32 {
 /// will actually supply. Clamp only the public reading.
 pub fn coming_drain(w: &World, house: HouseId) -> i32 {
     let mut plants = PlantPower::new(w, house);
-    if plants.drain.is_some() {
+    if plants.offsets.is_some() {
         plants = PlantPower::scan(w, house);
     }
     projected_drain(w, house, plants, None).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
@@ -160,9 +160,16 @@ fn projected_drain(
         extra_output += i64::from(type_output(w, t));
         extra_drain += i64::from(type_drain(w, t));
     }
-    if let Some(drain) = plants.drain {
-        let gain = (plants.output + extra_output).max(0) - plants.output.max(0);
-        return (drain + extra_drain).max(0) - gain;
+    if let Some(offsets) = plants.offsets {
+        // spec: S-0405 claim 7 and S-0205 claim 1. Include future buildings
+        // in each wrapping sum before applying the meter's offsets.
+        let (output, drain) = power::with_offsets(
+            plants.output.wrapping_add(extra_output as i32),
+            plants.drain.wrapping_add(extra_drain as i32),
+            offsets,
+        );
+        let gain = i64::from(output) - i64::from(plants.output());
+        return i64::from(drain) - gain;
     }
     let current = w.houses[usize::from(house.0)].econ.power.drain;
     let projected = i64::from(current) + extra_drain - extra_output;

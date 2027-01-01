@@ -10896,6 +10896,89 @@ fn ai_applies_negative_offsets_after_pending_and_prospective_buildings() {
 }
 
 #[test]
+fn ai_projects_wrapped_building_sums_before_saturating_script_offsets() {
+    use crate::{power, scripted::Script};
+    use glasnost_sim::econ::{TypeRef, power as sim_power};
+
+    // spec: S-0405 claim 7, S-0205 claim 1. Exercise overflow in standing
+    // buildings, on a production line, and only with the proposed foundry.
+    let house = HouseId(0);
+    for (yard, plant, refinery, foundry, output, drain) in [
+        (-1_100_000_000, -1_100_000_000, -40, -30, 1, 0),
+        (1_100_000_000, 1_100_000_000, -40, -30, 1, 0),
+        (-1_100_000_000, 100, -1_100_000_000, -30, 1, 0),
+        (1_100_000_000, -100, 1_100_000_000, -30, 1, 0),
+        (-1_100_000_000, 100, -40, -1_100_000_000, 1, 0),
+        (-i32::MAX, i32::MAX - 50, 20, -1, 100, 100),
+    ] {
+        let mut r = fixture::ruleset();
+        for (name, value) in [
+            ("YARD", yard),
+            ("POWERPLANT", plant),
+            ("REFINERY", refinery),
+            ("FOUNDRY", foundry),
+        ] {
+            r.sim.buildings.get_mut(name).unwrap().econ.power = Some(value);
+        }
+        let mut w = testkit::game_with(&r, fixture::SIZE, 426);
+        let place = |w: &mut World, name: &str, x| {
+            testkit::spawn(w, Kind::Building, name, 0, fixture::at(x, 0), 0);
+        };
+        place(&mut w, "YARD", -6);
+        place(&mut w, "POWERPLANT", 0);
+        let p = compile_v2(
+            &format!("house.set_power_offset(0, {output}, {drain})"),
+            &["start"],
+            None,
+            false,
+        )
+        .unwrap();
+        let mut scripts = Scripts::new(&[p]).unwrap();
+        scripts.before_tick(&mut w, 426);
+        assert_eq!(scripts.faults().next(), None);
+        let short = |w: &World| {
+            let meter = &w.houses[0].econ.power;
+            meter.output <= meter.drain
+        };
+        let plan = Script::new(house, fixture::plan());
+        assert_eq!(
+            power::plant_output(&w, house),
+            w.houses[0].econ.power.output
+        );
+        assert_eq!(power::coming_drain(&w, house), w.houses[0].econ.power.drain);
+        assert_eq!(power::short(&w, house), short(&w));
+        assert_eq!(plan.power_short(&w), short(&w));
+
+        let building = |name| TypeRef {
+            kind: Kind::Building,
+            index: w.rules().index_of(Kind::Building, name).unwrap(),
+        };
+        let queued = building("REFINERY");
+        let candidate = building("FOUNDRY");
+        production::build(&mut w, house, queued);
+        assert_eq!(
+            production::line_of(&w, house, queued)
+                .unwrap()
+                .item
+                .as_ref()
+                .unwrap()
+                .t,
+            queued
+        );
+        let pending = power::short(&w, house);
+        let after = power::short_after(&w, house, candidate);
+        assert_eq!(plan.power_short(&w), pending);
+        assert_eq!(plan.power_short_after(&w, candidate), after);
+        place(&mut w, "REFINERY", 5);
+        sim_power::recalc(&mut w, house);
+        assert_eq!(pending, short(&w));
+        place(&mut w, "FOUNDRY", 10);
+        sim_power::recalc(&mut w, house);
+        assert_eq!(after, short(&w));
+    }
+}
+
+#[test]
 fn r23_ai_projects_scripted_power_at_the_limit_with_and_without_a_running_item() {
     use crate::{brain::Brain, power, scripted::Script};
     use glasnost_sim::econ::{TypeRef, power as sim_power};
