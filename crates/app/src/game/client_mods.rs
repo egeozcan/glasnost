@@ -7,7 +7,11 @@ use crate::game::recording::SavedRoom;
 use bytes::Bytes;
 use glasnost_net::lobby::content::Offer;
 
-use super::{Client, Done, Install, Job, Screen, Vfs, install, mod_package, mod_store};
+use super::{
+    Client, Done, Install, Job, Screen, Vfs, catalog::PersistNotice, install, mod_package,
+    mod_store,
+};
+use glasnost_ui::mods::Tab;
 use glasnost_ui::widget::Focus;
 use mod_package::{ModLibrary, ModPackage, ModSet, Work};
 
@@ -343,6 +347,7 @@ pub(super) struct Editor {
     pub(super) preview: Result<Option<Arc<ModSet>>, String>,
     pub(super) error: Option<String>,
     pub(super) reveal: bool,
+    pub(super) tab: Tab,
 }
 
 impl Editor {
@@ -353,6 +358,7 @@ impl Editor {
             draft,
             error: None,
             reveal: false,
+            tab: Tab::Installed,
         }
     }
 }
@@ -368,35 +374,85 @@ impl Client {
 
     /// Receive asynchronously hydrated browser mod library data from IndexedDB.
     #[cfg(any(target_arch = "wasm32", test))]
-    pub(in crate::game) fn web_mod_store_loaded(&mut self, hydrated: Option<mod_store::Hydrated>) {
-        if self.install.is_none() {
-            if !self.mod_store_restored {
-                if hydrated.is_some() {
-                    self.pending_web_hydrated = hydrated;
-                } else {
-                    self.mod_store_restored = true;
-                }
-            }
+    pub(in crate::game) fn web_mod_store_loaded(&mut self, outcome: mod_store::HydrateOutcome) {
+        if self.mod_store_restored {
             return;
         }
-        let was_restored = std::mem::replace(&mut self.mod_store_restored, true);
-        let Some(hydrated) = hydrated else {
+        if self.install.is_none() || !self.idle_menu() {
+            self.pending_web_hydrated = Some(outcome);
             return;
-        };
-        if !was_restored
-            && self.startup_mod.is_none()
-            && self.offer_mod()
-            && self.idle_menu()
-            && self.library.entries.is_empty()
-            && self.library.profiles.is_empty()
-        {
-            self.apply_restored_library(hydrated);
+        }
+        self.settle_web_hydration(outcome);
+        self.dispatch_pending_startup();
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn settle_web_hydration(&mut self, outcome: mod_store::HydrateOutcome) {
+        self.mod_store_restored = true;
+        match outcome {
+            mod_store::HydrateOutcome::Empty => {
+                self.mod_store_read_only = false;
+                if matches!(self.mod_persist_notice, Some(PersistNotice::ReadOnly(_))) {
+                    self.mod_persist_notice = None;
+                }
+                if self.status == "Loading saved mod library..."
+                    && let Some(i) = &self.install
+                {
+                    self.status = ready(i, self.active_mod());
+                }
+                self.preserve_pending_mount_error();
+                self.surface_persist_notice_on_status();
+            }
+            mod_store::HydrateOutcome::Failed(why) => {
+                self.mod_store_read_only = true;
+                self.mod_persist_notice = Some(PersistNotice::ReadOnly(format!(
+                    "Saved mods could not be read ({why}). Changes apply for this session only."
+                )));
+                if self.status == "Loading saved mod library..."
+                    && let Some(i) = &self.install
+                {
+                    self.status = ready(i, self.active_mod());
+                }
+                self.preserve_pending_mount_error();
+                self.surface_persist_notice_on_status();
+            }
+            mod_store::HydrateOutcome::Loaded(hydrated) => {
+                if hydrated.had_io_error {
+                    self.mod_store_read_only = true;
+                    self.mod_persist_notice = Some(PersistNotice::ReadOnly(
+                        "Some saved mods could not be read; changes are kept for this session only so saved archives are not overwritten."
+                            .into(),
+                    ));
+                } else {
+                    self.mod_store_read_only = false;
+                    if matches!(self.mod_persist_notice, Some(PersistNotice::ReadOnly(_))) {
+                        self.mod_persist_notice = None;
+                    }
+                }
+                if self.startup_mod.is_none()
+                    && self.offer_mod()
+                    && self.library.entries.is_empty()
+                    && self.library.profiles.is_empty()
+                {
+                    self.apply_restored_library(hydrated);
+                }
+                if self.pending_restore_library.is_none() {
+                    if self.status == "Loading saved mod library..."
+                        && let Some(i) = &self.install
+                    {
+                        self.status = ready(i, self.active_mod());
+                    }
+                    self.preserve_pending_mount_error();
+                    self.surface_persist_notice_on_status();
+                }
+            }
         }
     }
 
     /// Re-arm web mod store hydration after mounting a different install folder.
     /// Returns `true` when the web shell should re-load IndexedDB state.
-    #[cfg(any(target_arch = "wasm32", test))]
+    /// Retains `mod_store_read_only` until the replacement load succeeds cleanly.
+    #[cfg(test)]
     pub(in crate::game) fn reset_web_mod_store_for_remount(&mut self) -> bool {
         if !self.offer_mod() || self.startup_mod.is_some() {
             return false;
@@ -413,30 +469,65 @@ impl Client {
     }
 
     pub(super) fn persist_library(&mut self) {
-        self.mod_store_restored = true;
-        #[cfg(any(target_arch = "wasm32", test))]
-        {
-            self.pending_web_hydrated = None;
+        if !self.mod_store_restored || self.mod_store_read_only {
+            if self.mod_persist_notice.is_none() {
+                self.mod_persist_notice = Some(PersistNotice::NoStore(
+                    "Session-only: changes are not saved to local storage.".into(),
+                ));
+            }
+            return;
+        }
+        if !self.has_persistent_mod_store() {
+            if self.mod_persist_notice.is_none() {
+                self.mod_persist_notice = Some(PersistNotice::NoStore(
+                    "Session-only: changes are not saved to local storage.".into(),
+                ));
+            }
+            return;
         }
         let state = mod_store::PersistedState::from_library(&self.library);
         let zips = mod_store::collect_library_zips(&self.library);
-        if let Some(store) = self.mod_store.as_ref()
-            && let Err(e) = store.save(&state, &zips)
-        {
-            log::warn!("mod library not persisted: {e}");
+        if let Some(store) = self.mod_store.as_ref() {
+            match store.save(&state, &zips) {
+                Ok(()) => self.mod_persist_succeeded(),
+                Err(e) => {
+                    log::warn!("mod library not persisted: {e}");
+                    self.mod_persist_failed(e);
+                }
+            }
         }
         #[cfg(target_arch = "wasm32")]
-        if let Ok(state_json) = state.to_json() {
-            let keep = state.referenced_digests().into_iter().collect();
-            self.pending_mod_save = Some(mod_store::PendingSave {
-                state_json,
-                zips,
-                keep,
-            });
+        if self.web_mod_store_attached {
+            match state.to_json() {
+                Ok(state_json) => {
+                    let keep = state.referenced_digests().into_iter().collect();
+                    self.pending_mod_save = Some(mod_store::PendingSave {
+                        state_json,
+                        zips,
+                        keep,
+                    });
+                }
+                Err(e) => {
+                    log::warn!("mod library not serialized: {e}");
+                    self.mod_persist_failed(e);
+                }
+            }
         }
     }
 
     fn apply_restored_library(&mut self, hydrated: mod_store::Hydrated) {
+        if hydrated.had_io_error {
+            self.mod_store_read_only = true;
+            self.mod_persist_notice = Some(PersistNotice::ReadOnly(
+                "Some saved mods could not be read; changes are kept for this session only so saved archives are not overwritten."
+                    .into(),
+            ));
+        } else {
+            self.mod_store_read_only = false;
+            if matches!(self.mod_persist_notice, Some(PersistNotice::ReadOnly(_))) {
+                self.mod_persist_notice = None;
+            }
+        }
         if hydrated.library.entries.is_empty() && hydrated.library.profiles.is_empty() {
             if !hydrated.warnings.is_empty() {
                 self.status = mod_package::diagnostic(&format!(
@@ -444,6 +535,8 @@ impl Client {
                     hydrated.warnings.join(" ")
                 ));
             }
+            self.preserve_pending_mount_error();
+            self.surface_persist_notice_on_status();
             return;
         }
         let pack = self.active_pack();
@@ -463,6 +556,8 @@ impl Client {
                         hydrated.warnings.join(" ")
                     ));
                 }
+                self.preserve_pending_mount_error();
+                self.surface_persist_notice_on_status();
             }
             Err(why) => {
                 self.library = hydrated.library;
@@ -474,6 +569,8 @@ impl Client {
                 self.status = mod_package::diagnostic(&format!(
                     "Saved mods not applied: {why} Open Mods to adjust.{suffix}"
                 ));
+                self.preserve_pending_mount_error();
+                self.surface_persist_notice_on_status();
             }
         }
     }
@@ -550,18 +647,22 @@ impl Client {
         self.package.as_deref()
     }
 
-    pub(super) fn offer_mod(&self) -> bool {
-        self.install.is_some()
-            && self.vfs.is_some()
-            && !self.benchmark
+    pub(super) fn allows_mod_store(&self) -> bool {
+        !self.benchmark
             && self.lua_map.is_none()
             && self.lua_ai.is_none()
             && (self.rule_files.is_empty() || self.active_mod().is_some())
     }
 
+    pub(super) fn offer_mod(&self) -> bool {
+        self.install.is_some() && self.vfs.is_some() && self.allows_mod_store()
+    }
+
     pub(in crate::game) fn idle_menu(&self) -> bool {
         self.shell.screen == Screen::Menu
             && self.editor.is_none()
+            && self.remote_review.is_none()
+            && !self.files.modal()
             && self.net.is_none()
             && self.session.is_none()
             && !self.busy
@@ -711,24 +812,44 @@ impl Client {
         self.palettes = None;
         if let Some(library) = self.startup_mod.take() {
             self.mod_store_restored = true;
+            #[cfg(any(target_arch = "wasm32", test))]
+            {
+                self.pending_web_hydrated = None;
+            }
             self.open_mod_manager(library);
             self.apply_mods_internal(false);
         } else if is_base_mount && self.offer_mod() && !self.mod_store_restored {
             #[cfg(any(target_arch = "wasm32", test))]
-            if let Some(hydrated) = self.pending_web_hydrated.take() {
-                self.mod_store_restored = true;
-                self.apply_restored_library(hydrated);
+            if let Some(outcome) = self.pending_web_hydrated.take() {
+                self.settle_web_hydration(outcome);
             }
             #[cfg(not(target_arch = "wasm32"))]
             if !self.mod_store_restored
                 && let Some(store) = self.mod_store.as_deref()
             {
                 self.mod_store_restored = true;
-                if let Some(hydrated) = mod_store::hydrate_from_store(store) {
-                    self.apply_restored_library(hydrated);
+                match mod_store::hydrate_from_store(store) {
+                    mod_store::HydrateOutcome::Empty => {
+                        self.mod_store_read_only = false;
+                        if matches!(self.mod_persist_notice, Some(PersistNotice::ReadOnly(_))) {
+                            self.mod_persist_notice = None;
+                        }
+                    }
+                    mod_store::HydrateOutcome::Loaded(hydrated) => {
+                        self.apply_restored_library(hydrated);
+                    }
+                    mod_store::HydrateOutcome::Failed(why) => {
+                        self.mod_store_read_only = true;
+                        self.mod_persist_notice = Some(PersistNotice::ReadOnly(format!(
+                            "Saved mods could not be read ({why}). Changes apply for this session only."
+                        )));
+                    }
                 }
             }
         }
+        self.preserve_pending_mount_error();
+        self.surface_persist_notice_on_status();
+        self.dispatch_pending_startup();
     }
 
     pub(super) fn skirmish_defaults(&mut self) {

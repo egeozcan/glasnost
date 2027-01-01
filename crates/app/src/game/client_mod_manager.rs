@@ -2,10 +2,11 @@
 //! The live installation participates only in Apply, via a separate job.
 
 use glasnost_net::lobby::content::MAX_MODS;
-use glasnost_ui::mods::{Action, Item, Manager};
+use glasnost_ui::mods::{Action, Item, Manager, Tab};
 
 use super::{
     Client, DrawList, Focus, MenuHit, ModChoice, ModLibrary, Nav, Point,
+    catalog::CatalogFocus,
     mod_package::{self, LOCAL_MAX_MODS, MAX_PROFILES},
     packages,
 };
@@ -33,11 +34,6 @@ impl Client {
     }
 
     pub(super) fn open_mod_manager(&mut self, draft: ModLibrary) {
-        self.mod_store_restored = true;
-        #[cfg(any(target_arch = "wasm32", test))]
-        {
-            self.pending_web_hydrated = None;
-        }
         self.reset_mod_controls();
         let pack = self.active_pack();
         self.editor = Some(packages::Editor::new(draft, pack));
@@ -47,6 +43,10 @@ impl Client {
         if self.editor.take().is_none() {
             return;
         }
+        self.cancel_catalog_fetch();
+        self.catalog.focus = None;
+        self.catalog.adding_feed = false;
+        self.catalog.feed_input_error = None;
         // A running import or apply owns a private snapshot. Invalidate its
         // reply even if the player immediately opens a second manager.
         if self.mod_ticket.take().is_some() {
@@ -55,6 +55,8 @@ impl Client {
         }
         self.persist_on_mod_commit = false;
         self.reset_mod_controls();
+        self.surface_persist_notice_on_status();
+        self.dispatch_pending_startup();
     }
 
     pub(super) fn mod_error(&mut self, message: String) {
@@ -77,10 +79,14 @@ impl Client {
         };
         if editor.draft.matches_set(self.package.as_deref()) {
             self.library = self.editor.take().unwrap().draft;
+            self.cancel_catalog_fetch();
+            self.catalog.focus = None;
             self.reset_mod_controls();
             if persist {
                 self.persist_library();
             }
+            self.surface_persist_notice_on_status();
+            self.dispatch_pending_startup();
             return;
         }
         let choice = resolved
@@ -127,7 +133,30 @@ impl Client {
             return self.cancel_mods();
         }
         if self.busy {
+            if action == Action::Tab(Tab::Installed)
+                && self.editor.as_ref().is_some_and(|e| e.tab == Tab::Catalog)
+            {
+                self.switch_to_installed_tab();
+            }
             return;
+        }
+        if matches!(
+            action,
+            Action::Tab(_)
+                | Action::OpenCatalog
+                | Action::CatalogSearchField
+                | Action::CatalogClearSearch
+                | Action::CatalogCompatibleOnly
+                | Action::CatalogRefresh
+                | Action::CatalogRetry
+                | Action::CatalogNextFeed
+                | Action::CatalogToggleAddFeed
+                | Action::CatalogFeedUrlField
+                | Action::CatalogAddFeed
+                | Action::CatalogRemoveFeed
+                | Action::CatalogDownload(_)
+        ) {
+            return self.catalog_action(action);
         }
         let Some(editor) = &mut self.editor else {
             return;
@@ -259,6 +288,15 @@ impl Client {
         let hit = self.menu_focus.nav(&self.menu_targets, nav);
         if let Some(editor) = &mut self.editor {
             editor.reveal = matches!(self.menu_focus.at, Some(MenuHit::Manage(a)) if a.in_list());
+            if editor.tab == Tab::Catalog {
+                self.catalog.focus = match self.menu_focus.at {
+                    Some(MenuHit::Manage(Action::CatalogSearchField)) => Some(CatalogFocus::Search),
+                    Some(MenuHit::Manage(Action::CatalogFeedUrlField)) => {
+                        Some(CatalogFocus::FeedUrl)
+                    }
+                    _ => None,
+                };
+            }
         }
         if let Some(hit) = hit
             && self.menu_targets.rect_of(&hit).is_some()
@@ -268,8 +306,15 @@ impl Client {
     }
 
     pub(super) fn mod_manager_frame(&mut self, hover: Option<Point>) -> DrawList {
+        if self.editor.as_ref().is_some_and(|e| e.tab == Tab::Catalog) {
+            return self.catalog_frame(hover);
+        }
         let size = self.ui_size();
         let safe = self.effective_safe();
+        let notice = self
+            .mod_persist_notice
+            .as_ref()
+            .map(|n| n.message().to_owned());
         let editor = self.editor.as_mut().expect("open manager");
         let reveal = match (std::mem::take(&mut editor.reveal), self.menu_focus.at) {
             (true, Some(MenuHit::Manage(action))) => Some(action),
@@ -324,6 +369,7 @@ impl Client {
             reset: !matches_live,
             preview,
             error: editor.error.as_deref(),
+            notice: notice.as_deref(),
             busy: self.busy,
             can_sort,
         }
@@ -344,10 +390,25 @@ impl Client {
     /// Opt-in browser test observation. No paths, labels or order.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(in crate::game) fn mods_probe(&self) -> String {
+        use super::catalog::{CatalogLoadState, RemoteReview};
+        if let Some(review) = &self.remote_review {
+            return match review {
+                RemoteReview::Downloading { .. } => "review:downloading".into(),
+                RemoteReview::Review(_) => "review:ready".into(),
+                RemoteReview::Error { .. } => "review:error".into(),
+            };
+        }
         let active = self.package.as_ref().map_or(0, |set| set.packages.len());
         let Some(editor) = &self.editor else {
             return format!("closed/{active}");
         };
+        if editor.tab == Tab::Catalog {
+            return match &self.catalog.load {
+                CatalogLoadState::Idle | CatalogLoadState::Loading => "catalog:loading".into(),
+                CatalogLoadState::Ready(_) => "catalog:ready".into(),
+                CatalogLoadState::Error(_) => "catalog:error".into(),
+            };
+        }
         let state = if self.busy {
             "busy"
         } else if let Some(why) = &editor.error {

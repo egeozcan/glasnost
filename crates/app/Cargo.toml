@@ -63,6 +63,8 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 # (glasnost-platform-web).
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# System root certificates for direct HTTPS mod catalog and archive downloads.
+rustls-native-certs = "0.8"
 # The native client's direct links to the other peers (M9 N7): WebRTC data
 # channels through webrtc-rs. The browser uses its own
 # RTCPeerConnection (glasnost-platform-web).

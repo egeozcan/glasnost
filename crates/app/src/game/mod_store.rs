@@ -206,13 +206,36 @@ impl PersistedState {
     }
 }
 
+/// Outcome of loading one cached mod ZIP from persistent storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZipLoad {
+    /// Verified archive bytes loaded cleanly.
+    Present(Bytes),
+    /// Archive file is absent.
+    Missing,
+    /// Stored entry failed integrity, file-type, or size checks.
+    Corrupt(String),
+    /// Transient filesystem or storage I/O failure.
+    IoError(String),
+}
+
+/// Outcome of hydrating a persisted mod library at startup.
+pub(in crate::game) enum HydrateOutcome {
+    /// No saved mod library exists yet.
+    Empty,
+    /// Saved mod library loaded (possibly with warnings or transient archive I/O errors).
+    Loaded(Hydrated),
+    /// Saved metadata could not be read or parsed; storage must stay read-only.
+    Failed(String),
+}
+
 /// Persistent storage backend for the local mod library and load-order profiles.
 pub trait ModStore {
     /// Reads the persisted metadata, or `Ok(None)` when nothing has been saved yet.
     fn load_state(&self) -> Result<Option<PersistedState>, String>;
 
     /// Reads and checksum-verifies the raw ZIP bytes for a validated SHA-256 digest.
-    fn load_zip(&self, sha256: &str) -> Result<Option<Bytes>, String>;
+    fn load_zip(&self, sha256: &str) -> ZipLoad;
 
     /// Persists the library metadata and any new archives, garbage-collecting
     /// unreferenced archives.
@@ -223,6 +246,7 @@ pub trait ModStore {
 pub(in crate::game) struct Hydrated {
     pub library: ModLibrary,
     pub warnings: Vec<String>,
+    pub had_io_error: bool,
 }
 
 /// Async hydration shared by desktop and web: validates each archive's SHA-256
@@ -232,21 +256,27 @@ pub(in crate::game) struct Hydrated {
 /// each archive's SHA-256 digest against `entry.sha256`.
 pub(in crate::game) async fn hydrate_library(
     state: PersistedState,
-    zips: BTreeMap<String, Result<Option<Bytes>, String>>,
+    zips: BTreeMap<String, ZipLoad>,
     preverified: bool,
     work: &mut Work,
 ) -> Hydrated {
     let mut library = ModLibrary::default();
     let mut warnings = Vec::new();
+    let mut had_io_error = false;
     for entry in &state.entries {
         let bytes = match zips.get(&entry.sha256) {
-            Some(Ok(Some(bytes))) => bytes.clone(),
-            Some(Ok(None)) | None => {
+            Some(ZipLoad::Present(bytes)) => bytes.clone(),
+            Some(ZipLoad::Missing) | None => {
                 warnings.push(format!("Skipped missing mod '{}'.", entry.name));
                 continue;
             }
-            Some(Err(why)) => {
+            Some(ZipLoad::Corrupt(why)) => {
                 warnings.push(format!("Skipped corrupt mod '{}': {why}.", entry.name));
+                continue;
+            }
+            Some(ZipLoad::IoError(why)) => {
+                had_io_error = true;
+                warnings.push(format!("Could not read mod '{}': {why}.", entry.name));
                 continue;
             }
         };
@@ -290,21 +320,22 @@ pub(in crate::game) async fn hydrate_library(
     }
     library.profiles = state.profiles;
     library.active_profile = state.active_profile;
-    Hydrated { library, warnings }
+    Hydrated {
+        library,
+        warnings,
+        had_io_error,
+    }
 }
 
 /// Synchronously load and hydrate a [`ModLibrary`] from a [`ModStore`] (desktop & tests).
 #[cfg(not(target_arch = "wasm32"))]
-pub(in crate::game) fn hydrate_from_store(store: &dyn ModStore) -> Option<Hydrated> {
+pub(in crate::game) fn hydrate_from_store(store: &dyn ModStore) -> HydrateOutcome {
     let state = match store.load_state() {
         Ok(Some(state)) => state,
-        Ok(None) => return None,
+        Ok(None) => return HydrateOutcome::Empty,
         Err(why) => {
             log::warn!("could not read persisted mod state: {why}");
-            return Some(Hydrated {
-                library: ModLibrary::default(),
-                warnings: vec![format!("Could not read saved mod list: {why}")],
-            });
+            return HydrateOutcome::Failed(why);
         }
     };
     let mut zips = BTreeMap::new();
@@ -313,7 +344,7 @@ pub(in crate::game) fn hydrate_from_store(store: &dyn ModStore) -> Option<Hydrat
             zips.insert(entry.sha256.clone(), store.load_zip(&entry.sha256));
         }
     }
-    Some(pollster::block_on(Box::pin(hydrate_library(
+    HydrateOutcome::Loaded(pollster::block_on(Box::pin(hydrate_library(
         state,
         zips,
         true,
@@ -334,25 +365,95 @@ pub(in crate::game) fn collect_library_zips(library: &ModLibrary) -> Vec<(String
     zips
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct StoreLock(std::fs::File);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Desktop filesystem implementation backed by `<dir>/mods.json` and `<dir>/mods/<sha256>.zip`.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct FileModStore {
     dir: std::path::PathBuf,
+    base_state: Mutex<Option<Option<String>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FileModStore {
     /// Creates a store rooted at `dir` (typically `<config>/glasnost`).
     pub fn new(dir: std::path::PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            base_state: Mutex::new(None),
+        }
     }
 
     fn state_path(&self) -> std::path::PathBuf {
         self.dir.join("mods.json")
     }
 
+    fn lock_path(&self) -> std::path::PathBuf {
+        self.dir.join("mods.lock")
+    }
+
     fn zips_dir(&self) -> std::path::PathBuf {
         self.dir.join("mods")
+    }
+
+    fn acquire_lock(&self) -> Result<StoreLock, String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.lock_path())
+            .map_err(|e| e.to_string())?;
+        file.lock().map_err(|e| e.to_string())?;
+        Ok(StoreLock(file))
+    }
+
+    fn read_raw_state(&self) -> Result<Option<String>, String> {
+        use std::io::Read;
+
+        let path = self.state_path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        if !meta.file_type().is_file() {
+            return Err("stored mod state is not a regular file".into());
+        }
+        if meta.len() > MAX_STATE_BYTES as u64 {
+            return Err("persisted mod metadata exceeds size limit".into());
+        }
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let file_meta = file.metadata().map_err(|e| e.to_string())?;
+        if !file_meta.is_file() {
+            return Err("stored mod state is not a regular file".into());
+        }
+        if file_meta.len() > MAX_STATE_BYTES as u64 {
+            return Err("persisted mod metadata exceeds size limit".into());
+        }
+        let mut bytes = Vec::with_capacity(file_meta.len() as usize);
+        file.take(MAX_STATE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err("persisted mod metadata exceeds size limit".into());
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| "persisted mod metadata is not valid UTF-8".to_owned())?;
+        Ok(Some(text))
     }
 
     fn zip_path(&self, sha256: &str) -> Result<std::path::PathBuf, String> {
@@ -441,86 +542,84 @@ impl FileModStore {
 #[cfg(not(target_arch = "wasm32"))]
 impl ModStore for FileModStore {
     fn load_state(&self) -> Result<Option<PersistedState>, String> {
-        use std::io::Read;
-
-        let path = self.state_path();
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.to_string()),
-        };
-        if !meta.file_type().is_file() {
-            return Err("stored mod state is not a regular file".into());
+        let _lock = self.acquire_lock()?;
+        match self.read_raw_state()? {
+            None => {
+                *self.base_state.lock().expect("file mod store lock") = Some(None);
+                Ok(None)
+            }
+            Some(text) => {
+                let parsed = PersistedState::parse_json(&text)?;
+                *self.base_state.lock().expect("file mod store lock") = Some(Some(text));
+                Ok(Some(parsed))
+            }
         }
-        if meta.len() > MAX_STATE_BYTES as u64 {
-            return Err("persisted mod metadata exceeds size limit".into());
-        }
-        let file = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.to_string()),
-        };
-        let file_meta = file.metadata().map_err(|e| e.to_string())?;
-        if !file_meta.is_file() {
-            return Err("stored mod state is not a regular file".into());
-        }
-        if file_meta.len() > MAX_STATE_BYTES as u64 {
-            return Err("persisted mod metadata exceeds size limit".into());
-        }
-        let mut bytes = Vec::with_capacity(file_meta.len() as usize);
-        file.take(MAX_STATE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_STATE_BYTES {
-            return Err("persisted mod metadata exceeds size limit".into());
-        }
-        let text = String::from_utf8(bytes)
-            .map_err(|_| "persisted mod metadata is not valid UTF-8".to_owned())?;
-        PersistedState::parse_json(&text).map(Some)
     }
 
-    fn load_zip(&self, sha256: &str) -> Result<Option<Bytes>, String> {
+    fn load_zip(&self, sha256: &str) -> ZipLoad {
         use std::io::Read;
 
-        let path = self.zip_path(sha256)?;
+        let path = match self.zip_path(sha256) {
+            Ok(p) => p,
+            Err(why) => return ZipLoad::Corrupt(why),
+        };
         let link_meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ZipLoad::Missing,
+            Err(e) => return ZipLoad::IoError(e.to_string()),
         };
         if !link_meta.file_type().is_file() {
-            return Err("stored mod entry is not a regular file".into());
+            return ZipLoad::Corrupt("stored mod entry is not a regular file".into());
         }
         if link_meta.len() > MAX_BYTES as u64 {
-            return Err("stored mod ZIP exceeds 64 MiB limit".into());
+            return ZipLoad::Corrupt("stored mod ZIP exceeds 64 MiB limit".into());
         }
         let file = match std::fs::File::open(&path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ZipLoad::Missing,
+            Err(e) => return ZipLoad::IoError(e.to_string()),
         };
-        let meta = file.metadata().map_err(|e| e.to_string())?;
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => return ZipLoad::IoError(e.to_string()),
+        };
         if !meta.is_file() {
-            return Err("stored mod entry is not a regular file".into());
+            return ZipLoad::Corrupt("stored mod entry is not a regular file".into());
         }
         if meta.len() > MAX_BYTES as u64 {
-            return Err("stored mod ZIP exceeds 64 MiB limit".into());
+            return ZipLoad::Corrupt("stored mod ZIP exceeds 64 MiB limit".into());
         }
         let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(MAX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes) {
+            return ZipLoad::IoError(e.to_string());
+        }
         if bytes.len() > MAX_BYTES {
-            return Err("stored mod ZIP exceeds 64 MiB limit".into());
+            return ZipLoad::Corrupt("stored mod ZIP exceeds 64 MiB limit".into());
         }
         if sha256_hex(&bytes) != sha256 {
-            return Err("stored mod ZIP checksum mismatch".into());
+            return ZipLoad::Corrupt("stored mod ZIP checksum mismatch".into());
         }
-        Ok(Some(Bytes::from(bytes)))
+        ZipLoad::Present(Bytes::from(bytes))
     }
 
     fn save(&self, state: &PersistedState, zips: &[(String, Bytes)]) -> Result<(), String> {
         let json = state.to_json()?;
+        let _lock = self.acquire_lock()?;
+        let expected_raw = self
+            .base_state
+            .lock()
+            .expect("file mod store lock")
+            .clone()
+            .ok_or_else(|| {
+                "Saved mod list changed in another session. Restart to sync before saving."
+                    .to_owned()
+            })?;
+        let current_raw = self.read_raw_state()?;
+        if current_raw != expected_raw {
+            return Err(
+                "Saved mod list changed in another session. Restart to sync before saving.".into(),
+            );
+        }
         // Write any missing or corrupted archives before atomically updating mods.json.
         for (sha, bytes) in zips {
             let path = self.zip_path(sha)?;
@@ -548,6 +647,7 @@ impl ModStore for FileModStore {
                 }
             }
         }
+        *self.base_state.lock().expect("file mod store lock") = Some(Some(json));
         Ok(())
     }
 }
@@ -563,6 +663,9 @@ pub fn platform_mod_store() -> Option<Box<dyn ModStore>> {
 struct MemoryInner {
     state: Option<String>,
     zips: BTreeMap<String, Bytes>,
+    load_state_error: Option<String>,
+    zip_io_errors: BTreeMap<String, String>,
+    save_error: Option<String>,
 }
 
 /// In-memory [`ModStore`] for unit and integration tests (never touches disk).
@@ -603,29 +706,60 @@ impl MemoryModStore {
         let mut guard = self.inner.lock().expect("memory mod store lock");
         guard.zips.remove(sha256);
     }
+
+    /// Forces `load_state` to return `Err(err)` when `Some` (for read-only guard tests).
+    pub fn set_load_state_error(&self, err: Option<String>) {
+        let mut guard = self.inner.lock().expect("memory mod store lock");
+        guard.load_state_error = err;
+    }
+
+    /// Forces `load_zip(sha256)` to return [`ZipLoad::IoError`] when `Some` (for transient I/O tests).
+    pub fn set_zip_io_error(&self, sha256: &str, err: Option<String>) {
+        let mut guard = self.inner.lock().expect("memory mod store lock");
+        match err {
+            Some(why) => {
+                guard.zip_io_errors.insert(sha256.to_owned(), why);
+            }
+            None => {
+                guard.zip_io_errors.remove(sha256);
+            }
+        }
+    }
+
+    /// Forces `save` to return `Err(err)` when `Some` (for write-failure notice tests).
+    pub fn set_save_error(&self, err: Option<String>) {
+        let mut guard = self.inner.lock().expect("memory mod store lock");
+        guard.save_error = err;
+    }
 }
 
 impl ModStore for MemoryModStore {
     fn load_state(&self) -> Result<Option<PersistedState>, String> {
         let guard = self.inner.lock().expect("memory mod store lock");
+        if let Some(err) = &guard.load_state_error {
+            return Err(err.clone());
+        }
         match &guard.state {
             Some(text) => PersistedState::parse_json(text).map(Some),
             None => Ok(None),
         }
     }
 
-    fn load_zip(&self, sha256: &str) -> Result<Option<Bytes>, String> {
+    fn load_zip(&self, sha256: &str) -> ZipLoad {
         if !valid_sha256(sha256) {
-            return Err("invalid sha256 digest".into());
+            return ZipLoad::Corrupt("invalid sha256 digest".into());
         }
         let guard = self.inner.lock().expect("memory mod store lock");
+        if let Some(err) = guard.zip_io_errors.get(sha256) {
+            return ZipLoad::IoError(err.clone());
+        }
         let Some(bytes) = guard.zips.get(sha256).cloned() else {
-            return Ok(None);
+            return ZipLoad::Missing;
         };
         if sha256_hex(&bytes) != sha256 {
-            return Err("stored mod ZIP checksum mismatch".into());
+            return ZipLoad::Corrupt("stored mod ZIP checksum mismatch".into());
         }
-        Ok(Some(bytes))
+        ZipLoad::Present(bytes)
     }
 
     fn save(&self, state: &PersistedState, zips: &[(String, Bytes)]) -> Result<(), String> {
@@ -636,6 +770,9 @@ impl ModStore for MemoryModStore {
             }
         }
         let mut guard = self.inner.lock().expect("memory mod store lock");
+        if let Some(err) = &guard.save_error {
+            return Err(err.clone());
+        }
         for (sha, bytes) in zips {
             guard.zips.insert(sha.clone(), bytes.clone());
         }
@@ -712,29 +849,26 @@ impl std::fmt::Debug for WebModStore {
 pub(in crate::game) async fn hydrate_raw(
     raw: Result<Option<RawPersisted>, String>,
     work: &mut Work,
-) -> Option<Hydrated> {
+) -> HydrateOutcome {
     let raw = match raw {
         Ok(Some(raw)) => raw,
-        Ok(None) => return None,
+        Ok(None) => return HydrateOutcome::Empty,
         Err(why) => {
             log::warn!("web mod store load failed: {why}");
-            return None;
+            return HydrateOutcome::Failed(why);
         }
     };
     let state = match PersistedState::parse_json(&raw.state_json) {
         Ok(s) => s,
         Err(why) => {
             log::warn!("invalid web persisted mod state: {why}");
-            return Some(Hydrated {
-                library: ModLibrary::default(),
-                warnings: vec![format!("Could not read saved mod list: {why}")],
-            });
+            return HydrateOutcome::Failed(why);
         }
     };
     let mut map = BTreeMap::new();
     for (sha, bytes) in raw.zips {
         if valid_sha256(&sha) {
-            map.insert(sha, Ok(Some(bytes)));
+            map.insert(sha, ZipLoad::Present(bytes));
         }
     }
     let hydrated = hydrate_library(state, map, false, work).await;
@@ -747,7 +881,7 @@ pub(in crate::game) async fn hydrate_raw(
             .collect();
         on_verified(&verified);
     }
-    Some(hydrated)
+    HydrateOutcome::Loaded(hydrated)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -981,8 +1115,11 @@ mod tests {
 
         // Full hydration round-trip with both Alpha and Beta present.
         store.save(&state, &zips).unwrap();
-        let hydrated = hydrate_from_store(&store).unwrap();
+        let HydrateOutcome::Loaded(hydrated) = hydrate_from_store(&store) else {
+            panic!("expected hydrated library");
+        };
         assert!(hydrated.warnings.is_empty(), "{:?}", hydrated.warnings);
+        assert!(!hydrated.had_io_error);
         assert_eq!(hydrated.library.entries.len(), 2);
         assert_eq!(hydrated.library.entries[0].package.name(), "Alpha");
         assert!(hydrated.library.entries[0].enabled);
@@ -998,10 +1135,13 @@ mod tests {
         )
         .unwrap();
         std::fs::remove_file(dir.path().join("mods").join(format!("{sha_a}.zip"))).unwrap();
-        assert!(store.load_zip(&sha_a).unwrap().is_none());
-        assert!(store.load_zip(&sha_b).is_err());
+        assert_eq!(store.load_zip(&sha_a), ZipLoad::Missing);
+        assert!(matches!(store.load_zip(&sha_b), ZipLoad::Corrupt(_)));
 
-        let degraded = hydrate_from_store(&store).unwrap();
+        let HydrateOutcome::Loaded(degraded) = hydrate_from_store(&store) else {
+            panic!("expected degraded hydrated library");
+        };
+        assert!(!degraded.had_io_error);
         assert!(degraded.library.entries.is_empty());
         assert_eq!(degraded.warnings.len(), 2);
         assert!(degraded.warnings[0].contains("Alpha"));
@@ -1015,19 +1155,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FileModStore::new(dir.path().to_path_buf());
 
-        // Oversized mods.json (> MAX_STATE_BYTES) is rejected before full allocation.
+        // Oversized mods.json (> MAX_STATE_BYTES) is rejected before full allocation,
+        // and save refuses to overwrite after the failed metadata read.
         let oversized = vec![b' '; MAX_STATE_BYTES + 1];
         std::fs::write(dir.path().join("mods.json"), &oversized).unwrap();
         let err = store.load_state().unwrap_err();
         assert!(err.contains("size limit"), "{err}");
 
-        // Save a valid library with Alpha.
         let (zip_a, sha_a) = sample_zip("Alpha", 12000);
         let mut lib = ModLibrary::default();
         lib.add(Arc::new(ModPackage::parse(&zip_a).unwrap()))
             .unwrap();
         let state = PersistedState::from_library(&lib);
         let zips = collect_library_zips(&lib);
+        assert!(store.save(&state, &zips).is_err());
+
+        // Reset to a clean directory, establish empty baseline with load_state(), then save.
+        std::fs::remove_file(dir.path().join("mods.json")).unwrap();
+        assert!(store.load_state().unwrap().is_none());
         store.save(&state, &zips).unwrap();
 
         // Corrupt Alpha's cached ZIP in place with the EXACT SAME byte length.
@@ -1036,12 +1181,11 @@ mod tests {
         corrupted[0] ^= 0xFF;
         assert_eq!(corrupted.len(), zip_a.len());
         std::fs::write(&zip_path, &corrupted).unwrap();
-        assert!(store.load_zip(&sha_a).is_err());
+        assert!(matches!(store.load_zip(&sha_a), ZipLoad::Corrupt(_)));
 
         // Saving again detects the streaming SHA-256 mismatch and repairs the cached ZIP.
         store.save(&state, &zips).unwrap();
-        let repaired = store.load_zip(&sha_a).unwrap().unwrap();
-        assert_eq!(repaired, zip_a);
+        assert_eq!(store.load_zip(&sha_a), ZipLoad::Present(zip_a.clone()));
 
         // No stray `.tmp.*` files remain in either directory.
         for folder in [dir.path().to_path_buf(), dir.path().join("mods")] {
@@ -1051,8 +1195,8 @@ mod tests {
             }
         }
 
-        // Symlinks for mods.json or cached ZIPs are rejected by load_state/load_zip,
-        // and save replaces a symlinked ZIP with a regular file atomically.
+        // Symlinks for mods.json are rejected on both load_state() and save();
+        // symlinked cached ZIPs are rejected by load_zip() and repaired by save().
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
@@ -1067,26 +1211,112 @@ mod tests {
             std::fs::remove_file(&state_path).unwrap();
             symlink(&decoy_state, &state_path).unwrap();
             assert!(store.load_state().is_err());
-
-            std::fs::remove_file(&zip_path).unwrap();
-            symlink(&decoy, &zip_path).unwrap();
-            assert!(store.load_zip(&sha_a).is_err());
-
-            // Saving replaces both symlinks with regular files cleanly.
-            store.save(&state, &zips).unwrap();
+            assert!(store.save(&state, &zips).is_err());
             assert!(
                 std::fs::symlink_metadata(&state_path)
                     .unwrap()
                     .file_type()
-                    .is_file()
+                    .is_symlink()
             );
+
+            // Restore regular mods.json, then verify symlinked ZIP is rejected and repaired.
+            std::fs::remove_file(&state_path).unwrap();
+            std::fs::write(&state_path, &real_state).unwrap();
+            std::fs::remove_file(&zip_path).unwrap();
+            symlink(&decoy, &zip_path).unwrap();
+            assert!(matches!(store.load_zip(&sha_a), ZipLoad::Corrupt(_)));
+
+            store.save(&state, &zips).unwrap();
             assert!(
                 std::fs::symlink_metadata(&zip_path)
                     .unwrap()
                     .file_type()
                     .is_file()
             );
-            assert_eq!(store.load_zip(&sha_a).unwrap().unwrap(), zip_a);
+            assert_eq!(store.load_zip(&sha_a), ZipLoad::Present(zip_a));
         }
+    }
+
+    #[test]
+    fn file_mod_store_detects_concurrent_session_conflict_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_a = FileModStore::new(dir.path().to_path_buf());
+        let store_b = FileModStore::new(dir.path().to_path_buf());
+
+        assert!(store_a.load_state().unwrap().is_none());
+        assert!(store_b.load_state().unwrap().is_none());
+
+        let (zip_a, sha_a) = sample_zip("Alpha", 12000);
+        let (zip_b, sha_b) = sample_zip("Beta", 15000);
+
+        let mut lib_a = ModLibrary::default();
+        lib_a
+            .add(Arc::new(ModPackage::parse(&zip_a).unwrap()))
+            .unwrap();
+        let state_a = PersistedState::from_library(&lib_a);
+        let zips_a = collect_library_zips(&lib_a);
+        store_a.save(&state_a, &zips_a).unwrap();
+
+        let mut lib_b = ModLibrary::default();
+        lib_b
+            .add(Arc::new(ModPackage::parse(&zip_b).unwrap()))
+            .unwrap();
+        let state_b = PersistedState::from_library(&lib_b);
+        let zips_b = collect_library_zips(&lib_b);
+
+        // Store B's baseline is now stale -> save must fail without writing Beta or GC'ing Alpha.
+        let err = store_b.save(&state_b, &zips_b).unwrap_err();
+        assert!(err.contains("another session"), "{err}");
+
+        assert!(
+            dir.path()
+                .join("mods")
+                .join(format!("{sha_a}.zip"))
+                .exists()
+        );
+        assert!(
+            !dir.path()
+                .join("mods")
+                .join(format!("{sha_b}.zip"))
+                .exists()
+        );
+        let persisted = store_a.load_state().unwrap().unwrap();
+        assert_eq!(persisted.entries.len(), 1);
+        assert_eq!(persisted.entries[0].sha256, sha_a);
+    }
+
+    #[test]
+    fn hydrate_distinguishes_empty_failed_and_zip_io_errors() {
+        let store = MemoryModStore::new();
+        assert!(matches!(hydrate_from_store(&store), HydrateOutcome::Empty));
+
+        let (zip_a, sha_a) = sample_zip("Alpha", 12000);
+        let mut lib = ModLibrary::default();
+        lib.add(Arc::new(ModPackage::parse(&zip_a).unwrap()))
+            .unwrap();
+        store
+            .save(
+                &PersistedState::from_library(&lib),
+                &collect_library_zips(&lib),
+            )
+            .unwrap();
+
+        // Metadata read failure surfaces as HydrateOutcome::Failed.
+        store.set_load_state_error(Some("disk offline".into()));
+        assert!(matches!(
+            hydrate_from_store(&store),
+            HydrateOutcome::Failed(why) if why.contains("disk offline")
+        ));
+        store.set_load_state_error(None);
+
+        // Transient ZIP I/O failure marks had_io_error = true so caller stays read-only.
+        store.set_zip_io_error(&sha_a, Some("permission denied".into()));
+        let HydrateOutcome::Loaded(hydrated) = hydrate_from_store(&store) else {
+            panic!("expected Loaded with had_io_error");
+        };
+        assert!(hydrated.had_io_error);
+        assert!(hydrated.library.entries.is_empty());
+        assert_eq!(hydrated.warnings.len(), 1);
+        assert!(hydrated.warnings[0].contains("Alpha"));
     }
 }

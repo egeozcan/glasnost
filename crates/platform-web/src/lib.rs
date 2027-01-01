@@ -28,6 +28,8 @@ pub mod described;
 #[cfg(target_arch = "wasm32")]
 pub mod download;
 #[cfg(all(target_arch = "wasm32", feature = "start"))]
+mod mod_fetch;
+#[cfg(all(target_arch = "wasm32", feature = "start"))]
 mod mod_store;
 pub mod queue;
 #[cfg(target_arch = "wasm32")]
@@ -73,9 +75,10 @@ mod web {
         console_error_panic_hook::set_once();
         let _ = console_log::init_with_level(log::Level::Info);
 
-        let params = web_sys::window()
+        let search = web_sys::window()
             .and_then(|w| w.location().search().ok())
-            .and_then(|q| web_sys::UrlSearchParams::new_with_str(&q).ok());
+            .unwrap_or_default();
+        let params = web_sys::UrlSearchParams::new_with_str(&search).ok();
         let param = |name: &str| {
             params
                 .as_ref()
@@ -90,14 +93,37 @@ mod web {
                 return;
             }
         };
-        let mode = param("mode");
+        let has_remote_mod = params
+            .as_ref()
+            .is_some_and(|p| p.has("mod") || p.has("sha256") || p.has("catalog"));
+        let raw_mode = param("mode");
+        let raw_bench = param("bench");
+        let rules = param("rules");
+        if has_remote_mod
+            && (raw_mode == "viewer"
+                || raw_mode == "probe"
+                || !raw_bench.is_empty()
+                || !rules.is_empty())
+        {
+            Status::Error(
+                "Remote mod/catalog parameters require game mode without ?bench= or ?rules=pick."
+                    .into(),
+            )
+            .publish();
+            return;
+        }
+        let mode = if raw_mode.is_empty() && has_remote_mod {
+            "game".to_owned()
+        } else {
+            raw_mode
+        };
         // The browser lane's page for `rtc::rtc_probe`: nothing runs.
         if mode == "probe" {
             return;
         }
         // `?bench=SPEC` runs the performance benchmark (M8 step C4) once
         // the game folder is picked.
-        let bench = match Some(param("bench")).filter(|b| !b.is_empty()) {
+        let bench = match Some(raw_bench).filter(|b| !b.is_empty()) {
             Some(spec) => match glasnost_app::game::bench::BenchOptions::parse(&spec) {
                 Ok(b) => Some(b),
                 Err(e) => {
@@ -107,7 +133,6 @@ mod web {
             },
             None => None,
         };
-        let rules = param("rules");
         if !rules.is_empty() && (rules != "pick" || mode != "game" || bench.is_some()) {
             Status::Error("Use ?rules=pick in game mode without a benchmark.".into()).publish();
             return;
@@ -115,6 +140,25 @@ mod web {
         let result = if mode == "game" {
             let web_mod_store =
                 (rules.is_empty() && bench.is_none()).then_some(crate::mod_store::store());
+            let page_origin_path = web_sys::window().and_then(|w| {
+                let loc = w.location();
+                let origin = loc.origin().ok()?;
+                let path = loc.pathname().ok()?;
+                Some(format!("{origin}{path}"))
+            });
+            let startup_remote = if has_remote_mod {
+                glasnost_app::game::mod_url::parse_startup_params(
+                    &search,
+                    page_origin_path.as_deref(),
+                )
+            } else {
+                Default::default()
+            };
+            let default_catalog_url = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.body())
+                .and_then(|b| b.get_attribute("data-glasnost-catalog"))
+                .filter(|s| !s.trim().is_empty());
             let options = GameOptions {
                 backend,
                 game_dir: None,
@@ -146,7 +190,11 @@ mod web {
                 lua_ai: None,
                 lua_map: None,
                 mod_package: None,
+                default_catalog_url,
+                startup_mod_link: startup_remote.mod_link,
+                startup_catalog_url: startup_remote.catalog_url,
                 web_mod_store,
+                web_mod_fetch: Some(crate::mod_fetch::fetcher()),
             };
             if rules == "pick" {
                 wasm_bindgen_futures::spawn_local(crate::rules::launch(options));
