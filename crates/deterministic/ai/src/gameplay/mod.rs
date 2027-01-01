@@ -160,6 +160,8 @@ pub(crate) struct Scripts {
     // Local diagnostics only. A reload starts counting successful batches afresh.
     activations: [u64; MAX_SCRIPTS],
     pub notices: Vec<String>,
+    /// Transient developer logs `(1-based script index, message)`, never serialized or hashed.
+    pub logs: Vec<(usize, String)>,
 }
 
 impl Scripts {
@@ -182,6 +184,7 @@ impl Scripts {
             buffer: None,
             activations: [0; MAX_SCRIPTS],
             notices: Vec::new(),
+            logs: Vec::new(),
         })
     }
 
@@ -293,6 +296,10 @@ impl Scripts {
                     self.activations[index] += 1;
                     if let Some(text) = out.notice {
                         self.notices.push(text);
+                    }
+                    let room = crate::lua_host::RETAINED_LOG_LIMIT.saturating_sub(self.logs.len());
+                    for line in out.logs.into_iter().take(room) {
+                        self.logs.push((index + 1, line));
                     }
                 }
                 Err(fault) => state.fault = Some((tick, fault)),

@@ -197,6 +197,63 @@ pub enum Locomotor {
     Rocket,
 }
 
+/// Optional AI role hint for modded unit and building types.
+// nocite: design: own AI, modder-supplied role hint
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    serde::Serialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AiRole {
+    /// A mobile construction vehicle (deploys into a construction yard).
+    Mcv,
+    /// A construction yard (factory of buildings).
+    Yard,
+    /// A power plant.
+    Power,
+    /// A resource refinery.
+    Refinery,
+    /// An infantry factory (barracks).
+    Barracks,
+    /// A vehicle factory (war factory).
+    Factory,
+    /// A resource harvester.
+    Harvester,
+    /// A combat army unit.
+    Army,
+    /// Explicit opt-out: do not classify as any standard AI role.
+    Other,
+}
+
+impl AiRole {
+    /// Whether this role hint is valid on a building type.
+    pub const fn valid_for_building(self) -> bool {
+        matches!(
+            self,
+            Self::Yard
+                | Self::Power
+                | Self::Refinery
+                | Self::Barracks
+                | Self::Factory
+                | Self::Other
+        )
+    }
+
+    /// Whether this role hint is valid on a unit type (infantry, vehicle or aircraft).
+    pub const fn valid_for_unit(self) -> bool {
+        matches!(self, Self::Mcv | Self::Harvester | Self::Army | Self::Other)
+    }
+}
+
 /// Every simulation field of the ruleset.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -2266,6 +2323,11 @@ pub struct UnitType {
     /// `ReselectIfLimboed`, the re-select flag (S-0614 claim 19); absent: no.
     #[serde(default)]
     pub reselect_if_limboed: Option<bool>,
+    /// Optional AI role hint for modded unit types (overrides heuristic AI
+    /// classification).
+    // nocite: design: own AI, modder-supplied role hint
+    #[serde(default)]
+    pub ai_role: Option<AiRole>,
 }
 
 /// Combat fields that infantry, vehicle, aircraft and building types share
@@ -2882,6 +2944,11 @@ pub struct BuildingType {
     /// Art `DelayedFireDelay`, ticks (S-0301 claim 14).
     #[serde(default)]
     pub delayed_fire_delay: Option<i32>,
+    /// Optional AI role hint for modded building types (overrides heuristic AI
+    /// classification).
+    // nocite: design: own AI, modder-supplied role hint
+    #[serde(default)]
+    pub ai_role: Option<AiRole>,
 }
 
 /// An overlay type's simulation fields.

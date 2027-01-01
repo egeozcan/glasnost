@@ -383,6 +383,11 @@ impl Audio {
         self.speech = speech;
     }
 
+    /// The announcement data.
+    pub fn speech(&self) -> &SpeechCatalog {
+        &self.speech
+    }
+
     /// Sets the rules data's sound names (from
     /// [`SoundNames::from_ruleset`]).
     pub fn set_names(&mut self, names: SoundNames) {

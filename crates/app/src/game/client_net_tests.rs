@@ -102,6 +102,8 @@ fn install() -> Install {
             // claim 17 and Formulas F5, index 0).
             game_speed: 0,
             countries: vec!["Alphaland".into(), "Betaland".into()],
+            country_names: Vec::new(),
+            mod_ais: Vec::new(),
             colours: vec![[200, 0, 0, 255]; 8],
         },
         maps: vec![(

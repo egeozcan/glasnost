@@ -46,6 +46,7 @@ use glasnost_ai::fixture;
 use glasnost_ai::game::Game;
 use glasnost_ai::lua::{self, Program};
 use glasnost_ai::scripts;
+use glasnost_app::game::mod_package::{ModInput, ModSet, load_mod_set};
 use glasnost_map::Map;
 use glasnost_map::terrain::TileCatalogue;
 use glasnost_sim::econ::setup::{self, Player, Settings};
@@ -54,14 +55,13 @@ use glasnost_sim::rules::{Kind, SimRules};
 use glasnost_sim::world::{AiDifficulty, AiSeat, HouseId, World};
 
 /// The usage line.
-pub const USAGE: &str = "ai-tournament [game=fixture|install] [entrants=default:easy,default:normal,default:hard] [lua=FILE] [seeds=1-2] [maps=0] [sides=A,B] [units=0] [ticks=27000] [threads=2] [out=DIR]";
+pub const USAGE: &str = "ai-tournament [game=fixture|install] [entrants=default:easy,default:normal,default:hard] [lua=FILE] [mod=ZIP | --mod ZIP | --mod-dir DIR]... [seeds=1-2] [maps=0|NAME] [sides=A,B] [units=0] [ticks=27000] [threads=2] [out=DIR]";
 
 /// The command that plays a tournament replay again ([`replay`]).
 pub const REPLAY_COMMAND: &str = "glasnost-headless ai-replay";
 
 /// The replay command's usage line.
-pub const REPLAY_USAGE: &str =
-    "ai-replay FILE [lua=FILE] (a tournament replay; GLASNOST_GAME_DIR set for an install ground)";
+pub const REPLAY_USAGE: &str = "ai-replay FILE [lua=FILE] [mod=ZIP | --mod ZIP | --mod-dir DIR]... (a tournament replay; GLASNOST_GAME_DIR set for an install ground)";
 
 /// The rating every entrant starts at.
 // nocite: our own tooling (the usual Elo start)
@@ -84,11 +84,16 @@ pub struct Options {
     pub entrants: Vec<AiSeat>,
     /// Optional local program compiled once, shared by every Lua entrant.
     pub lua: Option<Program>,
+    /// Optional composed mod set loaded from `mod=`, `--mod`, or `--mod-dir`.
+    pub mods: Option<Arc<ModSet>>,
     /// The seeds.
     pub seeds: Vec<u32>,
     /// The grounds: indices of the fixture maps ([`fixture_grounds`]) or of
     /// the install's maps.
     pub maps: Vec<usize>,
+    /// Optional packaged mod maps selected by name (matched case-insensitively
+    /// against `ModSet::maps()`).
+    pub mod_maps: Vec<String>,
     /// The install's pair of sides (their first open countries); none: the
     /// first two sides.
     pub sides: Option<(i32, i32)>,
@@ -107,6 +112,7 @@ impl Default for Options {
         Self {
             game: "fixture".into(),
             lua: None,
+            mods: None,
             entrants: AiDifficulty::ALL
                 .into_iter()
                 .map(|difficulty| AiSeat {
@@ -116,6 +122,7 @@ impl Default for Options {
                 .collect(),
             seeds: vec![1],
             maps: vec![0],
+            mod_maps: Vec::new(),
             sides: None,
             units: 0,
             // nocite: our own tooling (a cap long enough for most AI duels to end)
@@ -128,20 +135,56 @@ impl Default for Options {
 
 /// An entrant's name: `key:difficulty`.
 pub fn entrant_name(s: AiSeat) -> String {
-    let key = scripts::entry(s.script).map_or("?", |e| e.key);
-    format!("{key}:{}", s.difficulty.name().to_ascii_lowercase())
+    let diff = s.difficulty.name().to_ascii_lowercase();
+    if let Some(e) = scripts::entry(s.script) {
+        format!("{}:{diff}", e.key)
+    } else if let Some(idx) = scripts::mod_ai_index(s.script) {
+        format!("mod{}:{diff}", idx + 1)
+    } else {
+        format!("?:{diff}")
+    }
 }
 
 /// Parses an entrant: `key:difficulty`, or `key` for normal.
 pub fn parse_entrant(w: &str) -> Result<AiSeat, String> {
+    parse_entrant_with_mods(w, None)
+}
+
+/// Parses an entrant, also accepting `mod1`..`mod16` or a named mod AI from `mods`.
+pub fn parse_entrant_with_mods(w: &str, mods: Option<&ModSet>) -> Result<AiSeat, String> {
     let (key, level) = w.split_once(':').unwrap_or((w, "normal"));
-    let e = scripts::by_key(key).ok_or_else(|| format!("unknown script {key}"))?;
     let difficulty =
         AiDifficulty::parse(level).ok_or_else(|| format!("unknown difficulty {level}"))?;
-    Ok(AiSeat {
-        script: e.id,
-        difficulty,
-    })
+    if let Some(e) = scripts::by_key(key) {
+        return Ok(AiSeat {
+            script: e.id,
+            difficulty,
+        });
+    }
+    if let Some(mods) = mods
+        && let Some(idx) = mods
+            .ais()
+            .iter()
+            .position(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
+        return Ok(AiSeat {
+            script: scripts::MOD_ID_BASE + idx as u8,
+            difficulty,
+        });
+    }
+    if let Some((_, rest)) = key
+        .get(..3)
+        .zip(key.get(3..))
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("mod"))
+        && let Ok(n) = rest.parse::<usize>()
+        && (1..=scripts::MAX_MOD_AIS).contains(&n)
+    {
+        return Ok(AiSeat {
+            script: scripts::MOD_ID_BASE + (n - 1) as u8,
+            difficulty,
+        });
+    }
+    Err(format!("unknown script {key}"))
 }
 
 fn parse_list<T: std::str::FromStr>(v: &str) -> Result<Vec<T>, String> {
@@ -151,10 +194,23 @@ fn parse_list<T: std::str::FromStr>(v: &str) -> Result<Vec<T>, String> {
 }
 
 impl Options {
-    /// Parses `key=value` words.
+    /// Parses `key=value` words and `--mod` / `--mod-dir` flags.
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut o = Self::default();
-        for a in args {
+        let mut mod_inputs: Vec<ModInput> = Vec::new();
+        let mut raw_entrants: Option<String> = None;
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            if a == "--mod" {
+                let path = it.next().ok_or("--mod needs a value")?;
+                mod_inputs.push(ModInput::Zip(path.into()));
+                continue;
+            }
+            if a == "--mod-dir" {
+                let path = it.next().ok_or("--mod-dir needs a value")?;
+                mod_inputs.push(ModInput::Dir(path.into()));
+                continue;
+            }
             let Some((k, v)) = a.split_once('=') else {
                 return Err(format!("not key=value: {a}"));
             };
@@ -162,9 +218,9 @@ impl Options {
             match k {
                 "game" => o.game = v.into(),
                 "lua" => o.lua = Some(glasnost_app::game::load_lua_ai(v)?),
-                "entrants" => {
-                    o.entrants = v.split(',').map(parse_entrant).collect::<Result<_, _>>()?;
-                }
+                "mod" => mod_inputs.push(ModInput::Zip(v.into())),
+                "mod-dir" => mod_inputs.push(ModInput::Dir(v.into())),
+                "entrants" => raw_entrants = Some(v.to_owned()),
                 "seeds" => {
                     o.seeds = match v.split_once('-') {
                         Some((a, b)) => {
@@ -175,7 +231,17 @@ impl Options {
                         None => parse_list(v)?,
                     };
                 }
-                "maps" => o.maps = parse_list(v)?,
+                "maps" => {
+                    o.maps.clear();
+                    o.mod_maps.clear();
+                    for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Ok(idx) = item.parse::<usize>() {
+                            o.maps.push(idx);
+                        } else {
+                            o.mod_maps.push(item.to_owned());
+                        }
+                    }
+                }
                 "sides" => {
                     let s: Vec<i32> = parse_list(v)?;
                     let [a, b] = s[..] else {
@@ -190,17 +256,92 @@ impl Options {
                 _ => return Err(format!("unknown option {k}")),
             }
         }
+        if !mod_inputs.is_empty() {
+            o.mods = Some(load_mod_set(&mod_inputs)?);
+        }
+        if let Some(raw) = raw_entrants {
+            o.entrants = raw
+                .split(',')
+                .map(|w| parse_entrant_with_mods(w, o.mods.as_deref()))
+                .collect::<Result<_, _>>()?;
+        }
         if o.entrants.len() < 2 {
             return Err("a tournament needs two entrants".into());
         }
         if o.lua.is_some() && !o.entrants.iter().any(|e| e.script == lua::ID) {
             return Err("lua=FILE requires a Lua entrant, e.g. entrants=lua:hard,default".into());
         }
-        if o.seeds.is_empty() || o.maps.is_empty() {
+        let mod_ai_count = o.mods.as_deref().map_or(0, |m| m.ais().len());
+        for seat in &o.entrants {
+            if let Some(idx) = scripts::mod_ai_index(seat.script)
+                && idx >= mod_ai_count
+            {
+                return Err(format!(
+                    "named mod AI mod{} requested, but active mods define only {mod_ai_count}",
+                    idx + 1
+                ));
+            }
+        }
+        if o.seeds.is_empty() || (o.maps.is_empty() && o.mod_maps.is_empty()) {
             return Err("no seed or no map".into());
         }
         Ok(o)
     }
+}
+
+/// Parsed arguments for `glasnost-headless ai-replay`.
+#[derive(Clone, Debug)]
+pub struct ReplayOptions {
+    /// Replay file path.
+    pub file: String,
+    /// Optional explicit Lua strategy (`lua=FILE`).
+    pub lua: Option<Program>,
+    /// Optional composed mod set (`mod=ZIP`, `--mod ZIP`, `--mod-dir DIR`).
+    pub mods: Option<Arc<ModSet>>,
+}
+
+/// Parse arguments after `ai-replay`.
+pub fn parse_replay_args(args: &[String]) -> Result<ReplayOptions, String> {
+    let mut file: Option<String> = None;
+    let mut lua: Option<Program> = None;
+    let mut mod_inputs: Vec<ModInput> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--mod" => {
+                let path = it.next().ok_or("--mod needs a value")?;
+                mod_inputs.push(ModInput::Zip(path.into()));
+            }
+            "--mod-dir" => {
+                let path = it.next().ok_or("--mod-dir needs a value")?;
+                mod_inputs.push(ModInput::Dir(path.into()));
+            }
+            "--lua-ai" => {
+                let path = it.next().ok_or("--lua-ai needs a value")?;
+                lua = Some(glasnost_app::game::load_lua_ai(path)?);
+            }
+            s if s.starts_with("lua=") => {
+                lua = Some(glasnost_app::game::load_lua_ai(&s[4..])?);
+            }
+            s if s.starts_with("mod=") => {
+                mod_inputs.push(ModInput::Zip(s[4..].into()));
+            }
+            s if s.starts_with("mod-dir=") => {
+                mod_inputs.push(ModInput::Dir(s[8..].into()));
+            }
+            s if !s.starts_with("--") && file.is_none() => {
+                file = Some(s.to_owned());
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let file = file.ok_or_else(|| format!("usage: glasnost-headless {REPLAY_USAGE}"))?;
+    let mods = if mod_inputs.is_empty() {
+        None
+    } else {
+        Some(load_mod_set(&mod_inputs)?)
+    };
+    Ok(ReplayOptions { file, lua, mods })
 }
 
 /// One ground: the rules, the map and the two countries.
@@ -380,8 +521,36 @@ pub fn play(o: &Options, g: &Ground, job: Job) -> Result<Played, String> {
     s.ai = vec![o.entrants[job.a], o.entrants[job.b]];
     let mut game = Game::new(g.rules.clone(), &g.map, &g.name, g.tiles.clone(), s)
         .map_err(|e| format!("{e:?}"))?;
-    if let Some(program) = &o.lua {
-        game.set_lua_program(program).map_err(|e| e.to_string())?;
+    let default_ai = o
+        .lua
+        .as_ref()
+        .or_else(|| o.mods.as_deref().and_then(ModSet::ai));
+    let has_default_lua = game.seats().iter().any(|s| s.choice().script == lua::ID);
+    let has_named_lua = game
+        .seats()
+        .iter()
+        .any(|s| scripts::mod_ai_index(s.choice().script).is_some());
+    let named = if has_named_lua {
+        o.mods
+            .as_deref()
+            .map(ModSet::ai_programs)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let bind_default = default_ai.filter(|_| has_default_lua);
+    if bind_default.is_some() || has_named_lua {
+        game.set_lua_programs(bind_default, &named)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(scripts) = o
+        .mods
+        .as_deref()
+        .map(ModSet::scripts)
+        .filter(|s| !s.is_empty())
+    {
+        game.set_gameplay_scripts(scripts)
+            .map_err(|e| e.to_string())?;
     }
     while glasnost_sim::tick::ticks_run(&game.world) < o.ticks && game.outcome().is_none() {
         game.step();
@@ -446,6 +615,40 @@ fn end_of(game: &Game) -> End {
 /// fixture ground by its name ([`fixture_grounds`]), or `install map N`,
 /// the install's map of listing index N (`dir`, the game dir, needed).
 pub fn replay_ground(map: &str, dir: Option<&str>) -> Result<Ground, String> {
+    replay_ground_with_mods(map, dir, None)
+}
+
+/// Like [`replay_ground`], applying `mods`' rules and searching packaged mod
+/// maps by label or content hash.
+pub fn replay_ground_with_mods(
+    map: &str,
+    dir: Option<&str>,
+    mods: Option<&ModSet>,
+) -> Result<Ground, String> {
+    let load_mod_map = |mod_map_name: &str| -> Result<Ground, String> {
+        let dir = dir.ok_or_else(|| {
+            format!(
+                "the replay was played on mod map {map:?}: set GLASNOST_GAME_DIR to the install"
+            )
+        })?;
+        install_grounds_with_mods(
+            std::path::Path::new(dir),
+            &[],
+            &[mod_map_name.to_owned()],
+            None,
+            mods,
+        )?
+        .pop()
+        .ok_or_else(|| format!("no mod map {map:?}"))
+    };
+    if let Some(mods) = mods
+        && let Some(mod_map) = mods
+            .maps()
+            .into_iter()
+            .find(|m| m.name().eq_ignore_ascii_case(map) || m.hash() == map)
+    {
+        return load_mod_map(mod_map.name());
+    }
     if let Some(m) = map.strip_prefix("install map ") {
         let m: usize = m
             .parse()
@@ -453,14 +656,23 @@ pub fn replay_ground(map: &str, dir: Option<&str>) -> Result<Ground, String> {
         let dir = dir.ok_or_else(|| {
             format!("the replay was played on {map:?}: set GLASNOST_GAME_DIR to the install")
         })?;
-        return install_grounds(std::path::Path::new(dir), &[m], None)?
+        return install_grounds_with_mods(std::path::Path::new(dir), &[m], &[], None, mods)?
             .pop()
             .ok_or_else(|| format!("no map {m}"));
     }
-    fixture_grounds()
-        .into_iter()
-        .find(|g| g.name == map)
-        .ok_or_else(|| format!("not a tournament ground: {map:?}"))
+    if let Some(g) = fixture_grounds().into_iter().find(|g| g.name == map) {
+        return Ok(g);
+    }
+    if let Some(mods) = mods
+        && let Some(mod_map) = mods.maps().into_iter().find(|m| {
+            m.name()
+                .strip_prefix("Mod ")
+                .is_some_and(|n| n.eq_ignore_ascii_case(map))
+        })
+    {
+        return load_mod_map(mod_map.name());
+    }
+    Err(format!("not a tournament ground: {map:?}"))
 }
 
 /// Plays a tournament replay (its bytes) again (#466): the ground from its
@@ -468,7 +680,7 @@ pub fn replay_ground(map: &str, dir: Option<&str>) -> Result<Ground, String> {
 /// `Game::run_replay`. Returns a line in the report's form, ending on the
 /// first 16 digits of the state hash, and the full hash on a second line.
 pub fn replay(bytes: &[u8], dir: Option<&str>) -> Result<String, String> {
-    replay_with_lua(bytes, dir, None)
+    replay_with_mods(bytes, dir, None, None)
 }
 
 // The script saw the tick that just ran. The world counter has already
@@ -481,6 +693,11 @@ fn check_lua_after_tick(game: &Game) -> Result<(), String> {
             glasnost_sim::tick::ticks_run(&game.world) - 1
         ));
     }
+    if let Some((index, at, fault)) = game.gameplay_faults().next() {
+        return Err(format!(
+            "Gameplay script {index} stopped at tick {at}: {fault}"
+        ));
+    }
     Ok(())
 }
 
@@ -490,12 +707,52 @@ pub fn replay_with_lua(
     dir: Option<&str>,
     program: Option<&Program>,
 ) -> Result<String, String> {
+    replay_with_mods(bytes, dir, program, None)
+}
+
+/// Play a local tournament replay with an optional explicit Lua strategy and/or
+/// a composed [`ModSet`] (rules, default/named mod AIs, gameplay scripts, and
+/// packaged mod maps).
+pub fn replay_with_mods(
+    bytes: &[u8],
+    dir: Option<&str>,
+    program: Option<&Program>,
+    mods: Option<&ModSet>,
+) -> Result<String, String> {
     let rep = glasnost_sim::save::Replay::from_bytes(bytes).map_err(|e| e.to_string())?;
-    crate::headless::check_replay_scripts(&rep)?;
+    let mod_scripts = mods.map(ModSet::scripts).unwrap_or(&[]);
+    if glasnost_ai::gameplay::required_by(&rep) && mod_scripts.is_empty() {
+        crate::headless::check_replay_scripts(&rep)?;
+    }
     if !rep.setup.houses.iter().any(|h| h.ai) {
         return Err("the replay has no AI house: play it with glasnost-headless replay".into());
     }
-    let g = replay_ground(&rep.map, dir)?;
+    let g = replay_ground_with_mods(&rep.map, dir, mods)?;
+    let has_default_lua = rep
+        .setup
+        .houses
+        .iter()
+        .enumerate()
+        .any(|(i, h)| h.ai && rep.setup.ai_seat(i).script == lua::ID);
+    let has_named_lua = rep
+        .setup
+        .houses
+        .iter()
+        .enumerate()
+        .any(|(i, h)| h.ai && scripts::mod_ai_index(rep.setup.ai_seat(i).script).is_some());
+    let default_ai = program
+        .or_else(|| mods.and_then(ModSet::ai))
+        .filter(|_| has_default_lua);
+    let named_ais = if has_named_lua {
+        mods.map(ModSet::ai_programs).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let scripts = if glasnost_ai::gameplay::required_by(&rep) {
+        mod_scripts
+    } else {
+        &[]
+    };
     // A replay can continue long after a seat stopped. Retain the
     // first fault with its original decision tick.
     let mut lua_result = Ok(());
@@ -504,13 +761,22 @@ pub fn replay_with_lua(
             lua_result = check_lua_after_tick(game);
         }
     };
-    let game = Game::run_replay_with_lua(&rep, g.rules, &g.map, g.tiles, program, observe)
-        .map_err(|e| match e {
-            glasnost_sim::save::SaveError::RulesMismatch { .. } if dir.is_some() => format!(
-                "{e} (an install ground's rules depend on GLASNOST_PLAY_FIXES: set it as the tournament had it)"
-            ),
-            e => e.to_string(),
-        })?;
+    let game = Game::run_replay_with_all_scripts(
+        &rep,
+        g.rules,
+        &g.map,
+        g.tiles,
+        default_ai,
+        &named_ais,
+        scripts,
+        observe,
+    )
+    .map_err(|e| match e {
+        glasnost_sim::save::SaveError::RulesMismatch { .. } if dir.is_some() => format!(
+            "{e} (an install ground's rules depend on GLASNOST_PLAY_FIXES: set it as the tournament had it)"
+        ),
+        e => e.to_string(),
+    })?;
     lua_result?;
     let end = end_of(&game);
     let res = match end.result {
@@ -746,7 +1012,12 @@ pub fn report(o: &Options, grounds: &[Ground], results: &[Result<Played, String>
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let strategy = if o.lua.is_some() { " lua=FILE" } else { "" };
+    let strategy = match (o.lua.is_some(), o.mods.is_some()) {
+        (true, true) => " lua=FILE --mod MOD",
+        (true, false) => " lua=FILE",
+        (false, true) => " --mod MOD",
+        (false, false) => "",
+    };
     let _ = writeln!(
         s,
         "\nreplays: replays/game-NNN.replay for each game below that did not fail; play one again with `{REPLAY_COMMAND} FILE{strategy}` (with GLASNOST_GAME_DIR set for an install ground)"
@@ -850,9 +1121,9 @@ pub fn run_on(o: &Options, grounds: &[Ground]) -> Result<String, String> {
         }
     }
     std::fs::write(report_file, &text).map_err(|e| e.to_string())?;
-    if o.entrants.iter().any(|e| e.script == lua::ID)
-        && let Some(e) = results.iter().find_map(|r| r.as_ref().err())
-    {
+    let has_scripts = o.entrants.iter().any(|e| scripts::is_lua_script(e.script))
+        || o.mods.as_deref().is_some_and(|m| !m.scripts().is_empty());
+    if has_scripts && let Some(e) = results.iter().find_map(|r| r.as_ref().err()) {
         return Err(e.clone());
     }
     Ok(text)
@@ -863,6 +1134,12 @@ pub fn run_on(o: &Options, grounds: &[Ground]) -> Result<String, String> {
 pub fn run(o: &Options, dir: Option<&str>) -> Result<String, String> {
     let grounds = match o.game.as_str() {
         "fixture" => {
+            if o.mods.as_deref().is_some_and(|m| !m.rules().is_empty()) {
+                return Err("mod rules require game=install and GLASNOST_GAME_DIR".into());
+            }
+            if !o.mod_maps.is_empty() {
+                return Err("mod map selection requires game=install and GLASNOST_GAME_DIR".into());
+            }
             let all = fixture_grounds();
             let mut picked = Vec::new();
             let mut all: Vec<Option<Ground>> = all.into_iter().map(Some).collect();
@@ -877,19 +1154,28 @@ pub fn run(o: &Options, dir: Option<&str>) -> Result<String, String> {
         }
         "install" => {
             let dir = dir.ok_or("game=install needs GLASNOST_GAME_DIR")?;
-            install_grounds(std::path::Path::new(dir), &o.maps, o.sides)?
+            install_grounds_with_mods(
+                std::path::Path::new(dir),
+                &o.maps,
+                &o.mod_maps,
+                o.sides,
+                o.mods.as_deref(),
+            )?
         }
         g => return Err(format!("unknown game {g}")),
     };
     run_on(o, &grounds)
 }
 
-/// The install's grounds: its maps of the given listing indices, with the
-/// first open country of each of the two sides.
-fn install_grounds(
+/// The install's grounds: its maps of the given listing indices and any named
+/// mod maps, with the first open country of each of the two sides and optional
+/// mod rules applied.
+fn install_grounds_with_mods(
     dir: &std::path::Path,
     maps: &[usize],
+    mod_maps: &[String],
     sides: Option<(i32, i32)>,
+    mods: Option<&ModSet>,
 ) -> Result<Vec<Ground>, String> {
     pollster::block_on(async {
         let mut vfs = crate::local_lane::mount(dir)
@@ -898,18 +1184,39 @@ fn install_grounds(
         let layers = glasnost_rules::layers::Layers::from_flag(
             std::env::var("GLASNOST_PLAY_FIXES").ok().as_deref(),
         );
+        if let Some(mods) = mods {
+            // Check target_game against the unmodified base install countries,
+            // matching Client::reset_generator so a rules patch cannot spoof it.
+            let base = glasnost_convert::import(
+                &mut vfs,
+                &glasnost_convert::ImportOptions {
+                    diagnostics: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let base_resolved = glasnost_app::game::RuleFiles::default()
+                .resolve_menu(
+                    (base.tree, base.provenance),
+                    glasnost_rules::layers::Layers::REFERENCE,
+                    glasnost_rules::ResolveOptions {
+                        render_rules_hash: false,
+                    },
+                )
+                .map_err(|e| format!("the base rules did not resolve: {e}"))?;
+            let base_sim = SimRules::new(&base_resolved.ruleset, &base_resolved.sim_rules_hash);
+            let countries =
+                glasnost_app::game::install::offered_countries(&base_resolved.ruleset, &base_sim);
+            let pack = glasnost_mapgen::Pack::from_countries(&countries);
+            mods.check_target(pack)?;
+        }
+        let default_rules = glasnost_app::game::RuleFiles::default();
+        let rule_files = mods.map_or(&default_rules, ModSet::rules);
         let listings = glasnost_convert::find::find_maps(&vfs).await;
         let mut out = Vec::new();
-        for &m in maps {
-            let listing = listings.get(m).ok_or_else(|| format!("no map {m}"))?;
-            let bytes = vfs
-                .read(&listing.file)
-                .await
-                .map_err(|_| format!("map {m} unreadable"))?;
-            let inputs =
-                glasnost_convert::game::load(&mut vfs, bytes, "install".into(), layers).await;
+        let mut push_ground = |name: String, inputs: glasnost_convert::game::GameInputs| {
             let (Ok(resolved), Some(tiles)) = (inputs.resolved, inputs.tiles) else {
-                return Err(format!("map {m} did not load"));
+                return Err(format!("{name} did not load"));
             };
             let rules = Arc::new(SimRules::new(&resolved.ruleset, &resolved.sim_rules_hash));
             let by_side = crate::skirmish_lane::side_countries(&rules);
@@ -930,13 +1237,211 @@ fn install_grounds(
                     .ok_or_else(|| format!("no open country of side {s}"))
             };
             out.push(Ground {
-                name: format!("install map {m}"),
+                name,
                 rules: rules.clone(),
                 map: inputs.map,
                 tiles: Arc::new(tiles),
                 countries: [country(a)?, country(b)?],
             });
+            Ok(())
+        };
+        for &m in maps {
+            let listing = listings.get(m).ok_or_else(|| format!("no map {m}"))?;
+            let bytes = vfs
+                .read(&listing.file)
+                .await
+                .map_err(|_| format!("map {m} unreadable"))?;
+            let loaded = glasnost_convert::game::load_with_rules(
+                &mut vfs,
+                bytes,
+                "install".into(),
+                layers,
+                glasnost_convert::game::LoadOptions::default(),
+                rule_files,
+            )
+            .await;
+            push_ground(format!("install map {m}"), loaded.inputs)?;
+        }
+        if !mod_maps.is_empty() {
+            let available = mods.map(ModSet::maps).unwrap_or_default();
+            for query in mod_maps {
+                let found = available
+                    .iter()
+                    .find(|m| {
+                        m.name().eq_ignore_ascii_case(query)
+                            || m.name()
+                                .strip_prefix("Mod ")
+                                .is_some_and(|n| n.eq_ignore_ascii_case(query))
+                    })
+                    .ok_or_else(|| format!("no mod map matching {query:?}"))?;
+                let loaded = glasnost_convert::game::load_with_rules(
+                    &mut vfs,
+                    found.bytes().to_vec(),
+                    found.name().to_owned(),
+                    layers,
+                    glasnost_convert::game::LoadOptions::default(),
+                    rule_files,
+                )
+                .await;
+                push_ground(found.name().to_owned(), loaded.inputs)?;
+            }
         }
         Ok(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_mod(
+        tag: &str,
+        manifest: &str,
+        extra: &[(&str, &str)],
+    ) -> (std::path::PathBuf, Arc<ModSet>) {
+        let dir =
+            std::env::temp_dir().join(format!("glasnost-ai-tourney-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mod.json"), manifest).unwrap();
+        for (name, body) in extra {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        let mods = load_mod_set(&[ModInput::Dir(dir.clone())]).unwrap();
+        (dir, mods)
+    }
+
+    #[test]
+    fn fixture_rejects_mod_rules() {
+        let (dir, mods) = temp_mod(
+            "rules",
+            r#"{"schema":1,"name":"RulesMod","rules":["patch.jsonc"]}"#,
+            &[("patch.jsonc", r#"{"schema":1,"mode":"patch"}"#)],
+        );
+        let o = Options {
+            mods: Some(mods),
+            ..Default::default()
+        };
+        let err = run(&o, None).unwrap_err();
+        assert_eq!(err, "mod rules require game=install and GLASNOST_GAME_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn target_game_is_enforced_by_check_target() {
+        let (free_dir, free_mod) = temp_mod(
+            "free",
+            r#"{"schema":1,"name":"FreeOnly","target_game":"free","ai":"bot.lua"}"#,
+            &[("bot.lua", "memory.x = 1")],
+        );
+        let (yr_dir, yr_mod) = temp_mod(
+            "yr",
+            r#"{"schema":1,"name":"YrOnly","target_game":"yr","ai":"bot.lua"}"#,
+            &[("bot.lua", "memory.x = 1")],
+        );
+        let free_pack = glasnost_mapgen::Pack::from_countries(&[
+            "Averne".into(),
+            "Dravik".into(),
+            "Lithe".into(),
+        ]);
+        let yr_pack = glasnost_mapgen::Pack::from_countries(&["America".into(), "Russia".into()]);
+
+        assert!(free_mod.check_target(free_pack).is_ok());
+        assert!(
+            free_mod
+                .check_target(yr_pack)
+                .unwrap_err()
+                .contains("FreeOnly targets Free Pack, not Yuri's Revenge.")
+        );
+        assert!(yr_mod.check_target(yr_pack).is_ok());
+        assert!(
+            yr_mod
+                .check_target(free_pack)
+                .unwrap_err()
+                .contains("YrOnly targets Yuri's Revenge, not Free Pack.")
+        );
+        let _ = std::fs::remove_dir_all(&free_dir);
+        let _ = std::fs::remove_dir_all(&yr_dir);
+    }
+
+    #[test]
+    fn replay_ground_prefers_fixture_over_mod_prefix_fallback() {
+        use glasnost_convert::map::synth::{MapText, Record, record_bytes};
+        use glasnost_map::Footprint;
+
+        let cells = Footprint::new(12, 12, [0, 0, 12, 12]).visiting_order(false);
+        let records: Vec<_> = cells
+            .iter()
+            .map(|p| Record {
+                x: p.x as u16,
+                y: p.y as u16,
+                tile: 0,
+                sub_tile: 0,
+                level: 0,
+                ice: 0,
+            })
+            .collect();
+        let map_text = MapText {
+            ini: "[Basic]\nNewINIFormat=4\n[Map]\nSize=0,0,12,12\nLocalSize=0,0,12,12\nTheater=TEMPERATE\n[Waypoints]\n0=9010\n1=14015\n\
+                [Header]\nNumberStartingPoints=2\nStartX=0\nStartY=0\nWidth=24\nHeight=24\nWaypoint1=13,7\nWaypoint2=13,17\n\
+                [Preview]\nSize=0,0,2,2\n"
+                .into(),
+            terrain: Some(record_bytes(&records)),
+            preview: Some(vec![111; 12]),
+            ..Default::default()
+        }
+        .text();
+
+        let dir =
+            std::env::temp_dir().join(format!("glasnost-ai-tourney-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("mod.json"),
+            r#"{"schema":1,"name":"MapShadow","maps":[{"name":"Synthetic","file":"s.map"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("s.map"), map_text.as_bytes()).unwrap();
+        let mods = load_mod_set(&[ModInput::Dir(dir.clone())]).unwrap();
+
+        // Fixture replay "synthetic" must resolve to the fixture ground without GLASNOST_GAME_DIR.
+        let g = replay_ground_with_mods("synthetic", None, Some(&mods)).unwrap();
+        assert_eq!(g.name, "synthetic");
+
+        // Exact "Mod Synthetic" or content hash still selects the mod map (and asks for GLASNOST_GAME_DIR).
+        let mod_map = &mods.maps()[0];
+        let err_exact = replay_ground_with_mods(mod_map.name(), None, Some(&mods))
+            .err()
+            .unwrap();
+        assert!(err_exact.contains("GLASNOST_GAME_DIR"), "{err_exact}");
+        let err_hash = replay_ground_with_mods(mod_map.hash(), None, Some(&mods))
+            .err()
+            .unwrap();
+        assert!(err_hash.contains("GLASNOST_GAME_DIR"), "{err_hash}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_entrant_checks_named_ais_before_case_insensitive_mod_prefix() {
+        let (dir, mods) = temp_mod(
+            "entrant",
+            r#"{"schema":1,"name":"EntrantMod","ais":[{"name":"mod2","file":"a.lua"},{"name":"Other","file":"b.lua"}]}"#,
+            &[("a.lua", "memory.a = 1"), ("b.lua", "memory.b = 1")],
+        );
+        // Exact case-insensitive named AI "mod2" takes precedence over positional slot mod2 (#1).
+        let named = parse_entrant_with_mods("MOD2:hard", Some(&mods)).unwrap();
+        assert_eq!(named.script, scripts::MOD_ID_BASE);
+        assert_eq!(named.difficulty, AiDifficulty::Hard);
+
+        // Positional fallback accepts any casing of "mod<1..=16>".
+        let slot1 = parse_entrant_with_mods("Mod1:easy", Some(&mods)).unwrap();
+        assert_eq!(slot1.script, scripts::MOD_ID_BASE);
+        let slot3 = parse_entrant_with_mods("mOd3:normal", Some(&mods)).unwrap();
+        assert_eq!(slot3.script, scripts::MOD_ID_BASE + 2);
+        // Non-ASCII prefix must not panic.
+        assert!(parse_entrant_with_mods("é1:normal", Some(&mods)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

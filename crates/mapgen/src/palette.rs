@@ -1,8 +1,12 @@
 //! Resolve materials once per installed theater, using the same import and
 //! registration order as a fresh game. Never bake pack indices into a script.
 
+use std::collections::BTreeMap;
+
 use glasnost_convert::{
+    art::TypeArt,
     game::{LoadOptions, load_with},
+    kinds::Kind as ConvertKind,
     map::to_vfs_theater,
     theater::Catalogue,
 };
@@ -11,12 +15,18 @@ use glasnost_map::{
     terrain::{Roles, TileCatalogue, land, land_of_code},
 };
 use glasnost_rules::{layers::Layers, sim::LocomotionClass};
-use glasnost_sim::{consts::LOW_MULTIPLIER, rules::SimRules};
+use glasnost_sim::{
+    consts::LOW_MULTIPLIER,
+    load::{NEUTRAL, SPECIAL},
+    rules::{BuildingRules, SimRules},
+    superweapons::SwKind,
+};
 use glasnost_vfs::Vfs;
 
 use crate::field::Material;
 
-/// Authored tile indices (before S-0009 claim 8) and verified flat overlays.
+/// Authored tile indices (before S-0009 claim 8), verified flat overlays,
+/// and pack-independent v2 decorative/tactical assets.
 /// Cache only for the lifetime of the install from which this was read.
 #[derive(Clone, Debug)]
 pub struct Palette {
@@ -27,8 +37,23 @@ pub struct Palette {
     pub(super) sand: i32,
     pub(super) green: i32,
     pub(super) pave: i32,
+    pub(super) ramps: [Option<i32>; 16],
     pub(super) ore: Vec<u8>,
     pub(super) gems: Vec<u8>,
+    pub(super) trees: Vec<String>,
+    pub(super) neutral_house: Option<String>,
+    pub(super) oil_derrick: Option<String>,
+    pub(super) tech_buildings: Vec<(String, String)>,
+    pub(super) structure_foundations: BTreeMap<String, (i32, i32)>,
+}
+
+fn is_ascii_id(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && !bytes.eq_ignore_ascii_case(b"none")
 }
 
 // A set can have grown since the maps that target it were authored.
@@ -45,6 +70,22 @@ fn authored(catalogue: &Catalogue, tile: i32) -> Option<i32> {
     (raw != NO_TILE && catalogue.translate(raw) == tile).then_some(raw)
 }
 
+fn in_ground_smoothing(r: Roles, tile: i32, family: Option<(i32, i32)>) -> bool {
+    let within = |start: i32, count| start >= 0 && tile >= start && tile - start < count;
+    let pairs = [
+        (r.rough_ground, r.rough_transition),
+        (r.sand_ground, r.sand_transition),
+        (r.green_ground, r.green_transition),
+        (r.pave_ground, r.pave_transition),
+    ];
+    pairs.into_iter().enumerate().any(|(i, (base, edge))| {
+        // Only rough smoothing is active with an unset transition role.
+        !((i != 0 && edge < 0)
+            || family == Some((base, edge))
+            || (tile != base && !within(edge, 16)))
+    })
+}
+
 // spec: S-0010 claims 10–11. The loader smooths fixed ranges, even when
 // a bad tileset count makes them spill into the next set. Clear and water
 // must stay put. A decorative tile may only change within its own family.
@@ -53,16 +94,7 @@ fn unambiguous(r: Roles, tile: i32, family: Option<(i32, i32)>) -> bool {
     if within(r.ramp, 20) || within(r.smooth_ramp, 12) {
         return false;
     }
-    let pairs = [
-        (r.rough_ground, r.rough_transition),
-        (r.sand_ground, r.sand_transition),
-        (r.green_ground, r.green_transition),
-        (r.pave_ground, r.pave_transition),
-    ];
-    pairs.into_iter().enumerate().all(|(i, (base, edge))| {
-        // Only rough smoothing is active with an unset transition role.
-        (i != 0 && edge < 0) || family == Some((base, edge)) || (tile != base && !within(edge, 16))
-    })
+    !in_ground_smoothing(r, tile, family)
 }
 
 // spec: S-0211 claims 11–12. Normal routes require open ground in
@@ -137,14 +169,31 @@ impl Palette {
             .resolved
             .map_err(|_| "Cannot load terrain rules for this install")?;
         let rules = SimRules::new(&resolved.ruleset, &resolved.sim_rules_hash);
-        Self::resolve(theater, &inputs.catalogue, &tiles, &rules)
+        Self::resolve_with(
+            theater,
+            &inputs.catalogue,
+            &tiles,
+            &rules,
+            Some(&inputs.import.arts),
+        )
     }
 
+    #[cfg(test)]
     fn resolve(
         theater: Theater,
         cat: &Catalogue,
         tiles: &TileCatalogue,
         rules: &SimRules,
+    ) -> Result<Self, String> {
+        Self::resolve_with(theater, cat, tiles, rules, None)
+    }
+
+    fn resolve_with(
+        theater: Theater,
+        cat: &Catalogue,
+        tiles: &TileCatalogue,
+        rules: &SimRules,
+        arts: Option<&BTreeMap<(ConvertKind, usize), TypeArt>>,
     ) -> Result<Self, String> {
         let roles = cat.roles;
         let flat = |tile| {
@@ -186,6 +235,77 @@ impl Palette {
                 .filter(|_| usable(base).is_some() && complete)
                 .unwrap_or(clear)
         };
+
+        // spec: S-0010 claim 11, S-0106 (slope shapes 1..=16 in roles.ramp).
+        // Ramp smoothing rewrites shapes 1..=4 into roles.smooth_ramp + 3*(s-1) + m - 1;
+        // require a complete walkable smooth_ramp range for shapes 1..=4 so terrain
+        // recalculation never corrupts ramps into unrelated tiles.
+        let mut ramps = [None; 16];
+        if roles.ramp >= 0 {
+            for s in 1u8..=16 {
+                let Some(tile) = roles.ramp.checked_add(i32::from(s - 1)) else {
+                    continue;
+                };
+                let smooth_ok = s > 4
+                    || (roles.smooth_ramp >= 0
+                        && (1i32..=3).all(|m| {
+                            roles
+                                .smooth_ramp
+                                .checked_add(3 * i32::from(s - 1) + m - 1)
+                                .is_some_and(|st| {
+                                    !in_ground_smoothing(roles, st, None)
+                                        && tiles.tile_cell(st, 0).is_some_and(|cell| {
+                                            cell.shape() == s
+                                                && walkable(rules, land_of_code(cell.terrain_code))
+                                        })
+                                })
+                        }));
+                let base_ok = !in_ground_smoothing(roles, tile, None)
+                    && tiles.tile_cell(tile, 0).is_some_and(|cell| {
+                        cell.shape() == s && walkable(rules, land_of_code(cell.terrain_code))
+                    });
+                if base_ok && smooth_ok {
+                    ramps[usize::from(s - 1)] = authored(cat, tile);
+                }
+            }
+        }
+
+        let trees: Vec<String> = rules
+            .terrain
+            .iter()
+            .enumerate()
+            .filter(|(idx, t)| {
+                !t.spawns_resources
+                    && !t.animated
+                    && !t.immune
+                    && t.strength > 0
+                    && t.image_frames > 0
+                    && is_ascii_id(&t.name)
+                    && arts.is_none_or(|a| {
+                        a.get(&(ConvertKind::TerrainObjects, *idx))
+                            .is_some_and(|art| art.sprite.is_some())
+                    })
+            })
+            .map(|(_, t)| t.name.clone())
+            .collect();
+
+        let find_country = |name: &str| rules.country_names.iter().position(|c| c == name);
+        let neutral_house = [NEUTRAL, SPECIAL]
+            .into_iter()
+            .find(|name| {
+                find_country(name)
+                    .and_then(|idx| rules.countries.get(idx))
+                    .is_some_and(|c| c.passive)
+            })
+            .or_else(|| {
+                [NEUTRAL, SPECIAL]
+                    .into_iter()
+                    .find(|name| find_country(name).is_some())
+            })
+            .map(str::to_owned);
+
+        let structures = resolve_structures(rules, arts);
+
         Ok(Self {
             theater,
             clear,
@@ -194,8 +314,14 @@ impl Palette {
             sand: ground(roles.sand_ground, roles.sand_transition),
             green: ground(roles.green_ground, roles.green_transition),
             pave: ground(roles.pave_ground, roles.pave_transition),
+            ramps,
             ore: resource(rules, 0).ok_or("This pack has no usable ore")?,
             gems: resource(rules, 1).ok_or("This pack has no usable gems")?,
+            trees,
+            neutral_house,
+            oil_derrick: structures.oil_derrick,
+            tech_buildings: structures.tech_buildings,
+            structure_foundations: structures.foundations,
         })
     }
 
@@ -208,6 +334,200 @@ impl Palette {
             Material::Pave => self.pave,
             Material::Water => self.water,
         }
+    }
+
+    /// Valid terrain object IDs usable as trees for this theater.
+    pub fn trees(&self) -> &[String] {
+        &self.trees
+    }
+
+    /// Neutral house name used when placing neutral map structures, if present.
+    pub fn neutral_house(&self) -> Option<&str> {
+        self.neutral_house.as_deref()
+    }
+
+    /// Capturable cash-producing neutral tech building ID, if present.
+    pub fn oil_derrick(&self) -> Option<&str> {
+        self.oil_derrick.as_deref()
+    }
+
+    /// Resolved `(role, building_id)` pairs for neutral map structures.
+    pub fn tech_buildings(&self) -> &[(String, String)] {
+        &self.tech_buildings
+    }
+
+    /// Building ID resolved for a v2 structure `role`, if available with a neutral house.
+    pub fn structure_id(&self, role: &str) -> Option<&str> {
+        self.neutral_house.as_deref()?;
+        self.tech_buildings
+            .iter()
+            .find(|(r, _)| r == role)
+            .map(|(_, id)| id.as_str())
+    }
+
+    /// Foundation `(width, height)` in cells for a resolved v2 structure `role`.
+    pub fn structure_foundation(&self, role: &str) -> Option<(i32, i32)> {
+        self.neutral_house.as_deref()?;
+        self.structure_foundations.get(role).copied()
+    }
+
+    pub(super) fn structure_asset(&self, role: &str) -> Option<(String, (i32, i32))> {
+        let id = self.structure_id(role)?.to_owned();
+        let foundation = self.structure_foundation(role)?;
+        Some((id, foundation))
+    }
+
+    /// Whether all four cardinal slope tiles (shapes 1..=4) are resolved.
+    pub fn has_ramps(&self) -> bool {
+        self.ramps[..4].iter().all(Option::is_some)
+    }
+
+    pub(super) fn ramp(&self, shape: u8) -> Option<i32> {
+        (1..=16)
+            .contains(&shape)
+            .then(|| self.ramps[usize::from(shape - 1)])
+            .flatten()
+    }
+
+    pub(super) fn ramp_mask(&self) -> u16 {
+        self.ramps.iter().enumerate().fold(0u16, |mask, (i, tile)| {
+            if tile.is_some() {
+                mask | (1u16 << i)
+            } else {
+                mask
+            }
+        })
+    }
+}
+
+fn is_neutral_building(
+    idx: usize,
+    b: &BuildingRules,
+    arts: Option<&BTreeMap<(ConvertKind, usize), TypeArt>>,
+) -> bool {
+    is_ascii_id(&b.name)
+        && b.strength > 0
+        && !b.invisible
+        && !b.gate
+        && !b.naval
+        && !b.raw.econ.wall.unwrap_or(false)
+        && !b.raw.econ.water_bound.unwrap_or(false)
+        && !b.raw.bridge_repair_hut.unwrap_or(false)
+        && !b.raw.construction_yard.unwrap_or(false)
+        && b.raw.owner.as_ref().is_none_or(Vec::is_empty)
+        && (1..=6).contains(&b.foundation.0)
+        && (1..=6).contains(&b.foundation.1)
+        && arts.is_none_or(|a| {
+            a.get(&(ConvertKind::Buildings, idx))
+                .is_some_and(|art| art.sprite.is_some())
+        })
+}
+
+struct ResolvedStructures {
+    oil_derrick: Option<String>,
+    tech_buildings: Vec<(String, String)>,
+    foundations: BTreeMap<String, (i32, i32)>,
+}
+
+fn resolve_structures(
+    rules: &SimRules,
+    arts: Option<&BTreeMap<(ConvertKind, usize), TypeArt>>,
+) -> ResolvedStructures {
+    let neutral: Vec<(usize, &BuildingRules)> = rules
+        .buildings
+        .iter()
+        .enumerate()
+        .filter(|&(idx, b)| is_neutral_building(idx, b, arts))
+        .collect();
+    let grants_paradrop = |idx: usize| {
+        rules
+            .superweapons
+            .building_sw
+            .get(idx)
+            .is_some_and(|slots| {
+                slots.iter().flatten().any(|&sw| {
+                    rules.superweapons.types.get(sw as usize).is_some_and(|t| {
+                        matches!(t.kind, Some(SwKind::Paradrop | SwKind::AmerParadrop))
+                    })
+                })
+            })
+    };
+
+    let oil = neutral
+        .iter()
+        .find(|(_, b)| b.building.capturable && b.raw.produce_cash_amount.unwrap_or(0) > 0)
+        .copied();
+    let hospital = neutral
+        .iter()
+        .find(|(_, b)| {
+            b.building.capturable
+                && (b.raw.hospital == Some(true) || b.building.infantry_self_heal > 0)
+        })
+        .copied();
+    let airport = neutral
+        .iter()
+        .find(|(idx, b)| b.building.capturable && grants_paradrop(*idx))
+        .copied();
+    let bunker = neutral
+        .iter()
+        .find(|(_, b)| {
+            !b.building.capturable
+                && b.building.can_be_occupied
+                && b.building.can_occupy_fire
+                && b.building.max_occupants > 0
+                && b.foundation.0 <= 3
+                && b.foundation.1 <= 3
+        })
+        .or_else(|| {
+            neutral.iter().find(|(_, b)| {
+                !b.building.capturable
+                    && b.building.can_be_occupied
+                    && b.building.can_occupy_fire
+                    && b.building.max_occupants > 0
+            })
+        })
+        .copied();
+    let oil_idx = oil.map(|(i, _)| i);
+    let tech = neutral
+        .iter()
+        .find(|(_, b)| b.building.capturable && b.building.units_self_heal > 0)
+        .or_else(|| {
+            neutral
+                .iter()
+                .find(|(_, b)| b.building.capturable && b.raw.econ.secret_lab == Some(true))
+        })
+        .or_else(|| {
+            neutral
+                .iter()
+                .find(|(_, b)| b.building.capturable && b.raw.econ.factory_plant == Some(true))
+        })
+        .or_else(|| {
+            neutral
+                .iter()
+                .find(|(idx, b)| b.building.capturable && Some(*idx) != oil_idx)
+        })
+        .or(oil.as_ref())
+        .copied();
+
+    let mut tech_buildings = Vec::new();
+    let mut foundations = BTreeMap::new();
+    for (role, chosen) in [
+        ("oil", oil),
+        ("hospital", hospital),
+        ("airport", airport),
+        ("bunker", bunker),
+        ("tech", tech),
+    ] {
+        if let Some((_, b)) = chosen {
+            tech_buildings.push((role.to_owned(), b.name.clone()));
+            foundations.insert(role.to_owned(), b.foundation);
+        }
+    }
+    let oil_derrick = oil.map(|(_, b)| b.name.clone());
+    ResolvedStructures {
+        oil_derrick,
+        tech_buildings,
+        foundations,
     }
 }
 
@@ -354,5 +674,373 @@ mod tests {
         tiles.roles = cat.roles;
         let p = Palette::resolve(Theater::Snow, &cat, &tiles, &rules).unwrap();
         assert_eq!(p.rough, p.clear);
+    }
+
+    #[test]
+    fn resolves_v2_ramps_trees_neutral_house_and_tech_structures_dynamically() {
+        use glasnost_rules::sim::{BuildingType, TerrainObjectType};
+        use glasnost_rules::sim_econ::SuperweaponType;
+        let doc = Document::parse(
+            b"[General]\nClearTile=0\nWaterSet=1\nRampBase=2\nRampSmooth=3\n\
+            [TileSet0000]\nTilesInSet=1\n[TileSet0001]\nTilesInSet=1\n\
+            [TileSet0002]\nTilesInSet=20\n[TileSet0003]\nTilesInSet=12\n",
+            Default::default(),
+            &mut Vec::new(),
+        );
+        let cat = Catalogue::read(&doc, to_vfs_theater(Theater::Temperate));
+        let mut tiles = TileCatalogue {
+            tiles: Vec::new(),
+            roles: cat.roles,
+            ..Default::default()
+        };
+        tiles.tiles.push(tile(0)); // clear
+        tiles.tiles.push(tile(9)); // water
+        for s in 1u8..=20 {
+            tiles.tiles.push(TileInfo {
+                width: 1,
+                height: 1,
+                has_image: true,
+                cells: vec![Some(TileCell {
+                    terrain_code: 0,
+                    slope: s,
+                })],
+                ..Default::default()
+            });
+        }
+        for s in 1u8..=4 {
+            for _ in 0..3 {
+                tiles.tiles.push(TileInfo {
+                    width: 1,
+                    height: 1,
+                    has_image: true,
+                    cells: vec![Some(TileCell {
+                        terrain_code: 0,
+                        slope: s,
+                    })],
+                    ..Default::default()
+                });
+            }
+        }
+
+        let mut ruleset = glasnost_rules::schema::Ruleset::default();
+        ruleset
+            .registries
+            .insert("countries".into(), vec!["Alpha".into(), "Neutral".into()]);
+        ruleset
+            .registries
+            .insert("superweapons".into(), vec!["DropPodSw".into()]);
+        ruleset.sim.superweapons.insert(
+            "DropPodSw".into(),
+            SuperweaponType {
+                kind: Some("ParaDrop".into()),
+                ..Default::default()
+            },
+        );
+        ruleset.registries.insert(
+            "terrain_objects".into(),
+            vec![
+                "SYN_TREE_A".into(),
+                "SYN_ROCK".into(),
+                "SYN_MINE".into(),
+                "SYN_TREE_NOART".into(),
+                "SYN_TREE_B".into(),
+            ],
+        );
+        ruleset.sim.terrain_objects.insert(
+            "SYN_TREE_A".into(),
+            TerrainObjectType {
+                strength: Some(200),
+                image_frames: Some(2),
+                ..Default::default()
+            },
+        );
+        ruleset.sim.terrain_objects.insert(
+            "SYN_ROCK".into(),
+            TerrainObjectType {
+                strength: Some(200),
+                immune: Some(true),
+                image_frames: Some(1),
+                ..Default::default()
+            },
+        );
+        ruleset.sim.terrain_objects.insert(
+            "SYN_MINE".into(),
+            TerrainObjectType {
+                strength: Some(200),
+                spawns_tiberium: Some(true),
+                image_frames: Some(4),
+                ..Default::default()
+            },
+        );
+        ruleset.sim.terrain_objects.insert(
+            "SYN_TREE_NOART".into(),
+            TerrainObjectType {
+                strength: Some(200),
+                image_frames: None,
+                ..Default::default()
+            },
+        );
+        ruleset.sim.terrain_objects.insert(
+            "SYN_TREE_B".into(),
+            TerrainObjectType {
+                strength: Some(180),
+                image_frames: Some(1),
+                ..Default::default()
+            },
+        );
+        ruleset.registries.insert(
+            "buildings".into(),
+            vec![
+                "SYN_PLAYER_BARR".into(),
+                "SYN_PUMP".into(),
+                "SYN_CLINIC".into(),
+                "SYN_AIRFIELD".into(),
+                "SYN_GARRISON".into(),
+                "SYN_WORKSHOP".into(),
+            ],
+        );
+        ruleset.sim.buildings.insert(
+            "SYN_PLAYER_BARR".into(),
+            BuildingType {
+                strength: Some(500),
+                foundation: Some([2, 2]),
+                owner: Some(vec!["Alpha".into()]),
+                capturable: Some(true),
+                produce_cash_amount: Some(50),
+                ..Default::default()
+            },
+        );
+        ruleset.sim.buildings.insert(
+            "SYN_PUMP".into(),
+            BuildingType {
+                strength: Some(600),
+                foundation: Some([2, 2]),
+                capturable: Some(true),
+                produce_cash_amount: Some(25),
+                ..Default::default()
+            },
+        );
+        ruleset.sim.buildings.insert(
+            "SYN_CLINIC".into(),
+            BuildingType {
+                strength: Some(500),
+                foundation: Some([3, 2]),
+                capturable: Some(true),
+                infantry_gain_self_heal: Some(1),
+                ..Default::default()
+            },
+        );
+        ruleset.sim.buildings.insert(
+            "SYN_AIRFIELD".into(),
+            BuildingType {
+                strength: Some(650),
+                foundation: Some([3, 3]),
+                capturable: Some(true),
+                econ: glasnost_rules::sim_econ::EconFields {
+                    super_weapon: Some("DropPodSw".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        ruleset.sim.buildings.insert(
+            "SYN_GARRISON".into(),
+            BuildingType {
+                strength: Some(400),
+                foundation: Some([2, 2]),
+                can_be_occupied: Some(true),
+                can_occupy_fire: Some(true),
+                max_number_occupants: Some(6),
+                ..Default::default()
+            },
+        );
+        ruleset.sim.buildings.insert(
+            "SYN_WORKSHOP".into(),
+            BuildingType {
+                strength: Some(600),
+                foundation: Some([2, 3]),
+                capturable: Some(true),
+                units_gain_self_heal: Some(1),
+                ..Default::default()
+            },
+        );
+
+        let mut rules = SimRules::new(&ruleset, "synthetic-v2");
+        for row in &mut rules.land {
+            row.buildable = true;
+            row.multiplier.fill(glasnost_num::F32(0x3f800000));
+        }
+        rules.econ.resource.tiberiums = [45, 16]
+            .map(|start| Tiberium {
+                value: 10,
+                run: Some([start, 2, 4]),
+                ..Default::default()
+            })
+            .to_vec();
+        rules.overlays = vec![
+            OverlayRules {
+                has_art: true,
+                tiberium: true,
+                ..Default::default()
+            };
+            55
+        ];
+
+        let p = Palette::resolve(Theater::Temperate, &cat, &tiles, &rules).unwrap();
+        assert!(p.has_ramps());
+        assert_eq!(p.ramp(1), Some(2));
+        assert_eq!(p.ramp(16), Some(17));
+        assert_eq!(p.trees(), &["SYN_TREE_A", "SYN_TREE_B"]);
+        assert_eq!(p.neutral_house(), Some("Neutral"));
+        assert_eq!(p.oil_derrick(), Some("SYN_PUMP"));
+        assert_eq!(p.structure_id("oil"), Some("SYN_PUMP"));
+        assert_eq!(p.structure_foundation("oil"), Some((2, 2)));
+        assert_eq!(p.structure_id("hospital"), Some("SYN_CLINIC"));
+        assert_eq!(p.structure_foundation("hospital"), Some((3, 2)));
+        assert_eq!(p.structure_id("airport"), Some("SYN_AIRFIELD"));
+        assert_eq!(p.structure_foundation("airport"), Some((3, 3)));
+        assert_eq!(p.structure_id("bunker"), Some("SYN_GARRISON"));
+        assert_eq!(p.structure_id("tech"), Some("SYN_WORKSHOP"));
+        assert_eq!(p.structure_foundation("tech"), Some((2, 3)));
+        assert_eq!(p.tech_buildings().len(), 5);
+
+        // Minimal pack without neutral house, trees, structures or ramps still resolves cleanly.
+        let minimal_rules = super::tests::rules();
+        let minimal_doc = Document::parse(
+            b"[General]\nClearTile=0\nWaterSet=1\n[TileSet0000]\nTilesInSet=1\n[TileSet0001]\nTilesInSet=1\n",
+            Default::default(),
+            &mut Vec::new(),
+        );
+        let minimal_cat = Catalogue::read(&minimal_doc, to_vfs_theater(Theater::Temperate));
+        let minimal_tiles = TileCatalogue {
+            tiles: vec![tile(0), tile(9)],
+            roles: minimal_cat.roles,
+            ..Default::default()
+        };
+        let minimal = Palette::resolve(
+            Theater::Temperate,
+            &minimal_cat,
+            &minimal_tiles,
+            &minimal_rules,
+        )
+        .unwrap();
+        assert!(!minimal.has_ramps());
+        assert!(minimal.trees().is_empty());
+        assert_eq!(minimal.neutral_house(), None);
+        assert_eq!(minimal.oil_derrick(), None);
+        assert!(minimal.tech_buildings().is_empty());
+        assert_eq!(minimal.structure_id("oil"), None);
+    }
+
+    #[test]
+    fn ramp_resolution_checks_overflow_and_ground_smoothing_overlap() {
+        let doc = Document::parse(
+            b"[General]\nClearTile=0\nWaterSet=1\nRampBase=2\nRampSmooth=3\n\
+            RoughGround=4\nSandGround=5\nSandTransition=6\n\
+            [TileSet0000]\nTilesInSet=1\n[TileSet0001]\nTilesInSet=1\n\
+            [TileSet0002]\nTilesInSet=20\n[TileSet0003]\nTilesInSet=12\n\
+            [TileSet0004]\nTilesInSet=1\n[TileSet0005]\nTilesInSet=1\n[TileSet0006]\nTilesInSet=16\n",
+            Default::default(),
+            &mut Vec::new(),
+        );
+        let mut cat = Catalogue::read(&doc, to_vfs_theater(Theater::Temperate));
+        let mut tiles = TileCatalogue {
+            tiles: vec![tile(0), tile(9)],
+            roles: cat.roles,
+            ..Default::default()
+        };
+        for s in 1u8..=20 {
+            tiles.tiles.push(TileInfo {
+                width: 1,
+                height: 1,
+                has_image: true,
+                cells: vec![Some(TileCell {
+                    terrain_code: 0,
+                    slope: s,
+                })],
+                ..Default::default()
+            });
+        }
+        for s in 1u8..=4 {
+            for _ in 0..3 {
+                tiles.tiles.push(TileInfo {
+                    width: 1,
+                    height: 1,
+                    has_image: true,
+                    cells: vec![Some(TileCell {
+                        terrain_code: 0,
+                        slope: s,
+                    })],
+                    ..Default::default()
+                });
+            }
+        }
+        let rules = super::tests::rules();
+
+        // Overflowing ramp / smooth_ramp indices do not panic and yield no ramps.
+        let mut overflow_cat = cat.clone();
+        overflow_cat.roles.ramp = i32::MAX;
+        overflow_cat.roles.smooth_ramp = i32::MAX;
+        let p = Palette::resolve(Theater::Temperate, &overflow_cat, &tiles, &rules).unwrap();
+        assert!(!p.has_ramps());
+
+        // A ramp base tile overlapping active rough_ground (tile 2 = shape 1) is rejected.
+        cat.roles.rough_ground = 2;
+        cat.roles.sand_transition = -1;
+        tiles.roles = cat.roles;
+        let p = Palette::resolve(Theater::Temperate, &cat, &tiles, &rules).unwrap();
+        assert_eq!(p.ramp(1), None);
+        assert_eq!(p.ramp(2), Some(3));
+
+        // A smooth ramp tile overlapping active sand_transition rejects shapes 1..=4.
+        cat.roles.rough_ground = -1;
+        cat.roles.sand_transition = 22; // covers 22..38, overlapping smooth_ramp 22..34
+        tiles.roles = cat.roles;
+        let p = Palette::resolve(Theater::Temperate, &cat, &tiles, &rules).unwrap();
+        for s in 1..=4 {
+            assert_eq!(p.ramp(s), None, "shape {s}");
+        }
+        assert_eq!(p.ramp(5), Some(6));
+    }
+
+    #[test]
+    fn neutral_house_prefers_passive_country() {
+        let doc = Document::parse(
+            b"[General]\nClearTile=0\nWaterSet=1\n[TileSet0000]\nTilesInSet=1\n[TileSet0001]\nTilesInSet=1\n",
+            Default::default(),
+            &mut Vec::new(),
+        );
+        let cat = Catalogue::read(&doc, to_vfs_theater(Theater::Temperate));
+        let tiles = TileCatalogue {
+            tiles: vec![tile(0), tile(9)],
+            roles: cat.roles,
+            ..Default::default()
+        };
+        let mut ruleset = glasnost_rules::schema::Ruleset::default();
+        ruleset
+            .registries
+            .insert("countries".into(), vec!["Neutral".into(), "Special".into()]);
+        ruleset.sim.countries.insert(
+            "Special".into(),
+            glasnost_rules::sim::Country {
+                multiplay_passive: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut rules = SimRules::new(&ruleset, "synthetic-passive");
+        let base = super::tests::rules();
+        rules.land = base.land;
+        rules.econ.resource.tiberiums = base.econ.resource.tiberiums;
+        rules.overlays = base.overlays;
+        let p = Palette::resolve(Theater::Temperate, &cat, &tiles, &rules).unwrap();
+        assert_eq!(p.neutral_house(), Some("Special"));
+
+        // Falls back to non-passive Neutral when neither is marked passive.
+        let mut non_passive = rules.clone();
+        for c in &mut non_passive.countries {
+            c.passive = false;
+        }
+        let p = Palette::resolve(Theater::Temperate, &cat, &tiles, &non_passive).unwrap();
+        assert_eq!(p.neutral_house(), Some("Neutral"));
     }
 }

@@ -158,14 +158,14 @@ fn retry_a_bundled_zip_after_skipping_an_oversized_alternative() {
     let library = ModLibrary::default();
     let mut d = Dependencies::new(&file, &library, None);
     d.accept(&file, repair_zip("First", 255), false).unwrap();
-    let result = pollster::block_on(d.prepare(&file, true, &mut Work::default()));
+    let result = pollster::block_on(d.prepare(&file, true, None, &mut Work::default()));
     assert!(matches!(result, Err(InputError::Included(1, _))));
     d.skip_included(&file, &library, 1);
     assert!(d.retryable(&file, 1));
     d.toggle(&file, 0).unwrap();
     d.retry_included(&file).unwrap();
     assert!(!d.retryable(&file, 1));
-    let result = pollster::block_on(d.prepare(&file, true, &mut Work::default())).unwrap();
+    let result = pollster::block_on(d.prepare(&file, true, None, &mut Work::default())).unwrap();
     assert_eq!(result.mods(), [bundled.info()]);
     assert!(d.has_skipped_picks());
 }
@@ -186,7 +186,7 @@ fn skipped_library_files_leave_room_for_manual_repairs() {
     d.accept(&f, needed.clone(), false).unwrap();
     assert!(d.toggle(&f, 0).is_err());
     assert!(!d.rows[0].alternative().unwrap().1);
-    let result = pollster::block_on(d.prepare(&f, true, &mut Work::default())).unwrap();
+    let result = pollster::block_on(d.prepare(&f, true, None, &mut Work::default())).unwrap();
     assert_eq!(result.mods(), [needed.info()]);
     assert!(!local.entries[0].enabled);
 }
@@ -218,7 +218,7 @@ fn missing_references_leave_slots_for_renamed_mods() {
         .is_err()
     );
     assert!(d.accept(&f, repair_zip("Extra", 0), true).is_err());
-    let result = pollster::block_on(d.prepare(&f, true, &mut Work::default())).unwrap();
+    let result = pollster::block_on(d.prepare(&f, true, None, &mut Work::default())).unwrap();
     let mods = result.mods();
     assert_eq!(mods.len(), MAX_MODS);
     assert_eq!(mods.last().unwrap(), &renamed.info());
@@ -241,7 +241,7 @@ fn a_renamed_dependency_can_go_before_the_original_overrides() {
     local.add(repair_zip("Last", 2)).unwrap();
     let mut d = Dependencies::new(&f, &local, None);
     let selected = |d: &Dependencies| {
-        pollster::block_on(d.prepare(&f, true, &mut Work::default()))
+        pollster::block_on(d.prepare(&f, true, None, &mut Work::default()))
             .unwrap()
             .mods()
     };
@@ -521,7 +521,7 @@ fn repair_in_file_order_without_enabling_or_installing_mods_globally() {
     let references = MatchFile::decode(f.encode(false, false).unwrap().into()).unwrap();
     let empty = ModLibrary::default();
     let using = |d: &Dependencies, f: &MatchFile, trial| {
-        pollster::block_on(d.prepare(f, trial, &mut Work::default())).map(|i| i.mods())
+        pollster::block_on(d.prepare(f, trial, None, &mut Work::default())).map(|i| i.mods())
     };
     for (file, library) in [
         (&included, &empty),
@@ -895,4 +895,37 @@ fn unreadable_optional_view_does_not_discard_required_data_or_good_bookmarks() {
     assert!(read(&m).is_err());
     m["min_reader"] = serde_json::json!(4);
     assert!(read(&m).unwrap_err().contains("reader 4"));
+}
+
+#[test]
+fn prepare_enforces_target_game_compatibility() {
+    use crate::game::mod_package::{ModLibrary, ModPackage, Work, tests::zip};
+    use glasnost_mapgen::Pack;
+
+    let free_zip = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Free Only","target_game":"free","ai":"bot.lua"}"#,
+        ),
+        ("bot.lua", b"memory.n = 1"),
+    ]);
+    let pkg = ModPackage::parse(&free_zip).unwrap();
+    let g = opening();
+    let mut file = capture(&g, &capture::Ring::new(&g), Kind::Save);
+    file.core.mods = vec![pkg.info()];
+    file.zips = vec![Some(pkg.archive.clone())];
+    let deps = Dependencies::new(&file, &ModLibrary::default(), None);
+
+    assert!(
+        pollster::block_on(deps.prepare(&file, false, Some(Pack::Free), &mut Work::default()))
+            .is_ok()
+    );
+    let err =
+        pollster::block_on(deps.prepare(&file, false, Some(Pack::Yuri), &mut Work::default()))
+            .err()
+            .expect("mismatched pack must be rejected");
+    assert!(
+        matches!(err, InputError::Other(ref why) if why.contains("Free Only targets Free Pack, not Yuri's Revenge")),
+        "{err:?}"
+    );
 }

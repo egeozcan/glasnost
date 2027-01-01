@@ -30,6 +30,16 @@ impl EffectGrid {
     pub(crate) const MAX_BYTES: usize = 4 * 1024 * 1024;
     pub(crate) const HD_MAX_BYTES: usize = 16 * 1024 * 1024;
 
+    pub(crate) fn new(file: String, columns: u32, rows: u32, offset: [i32; 2], scale: u8) -> Self {
+        Self {
+            file,
+            columns,
+            rows,
+            offset,
+            scale,
+        }
+    }
+
     pub(crate) fn max_bytes(&self) -> Result<usize> {
         match self.scale {
             1 => Ok(Self::MAX_BYTES),
@@ -38,28 +48,33 @@ impl EffectGrid {
         }
     }
 
-    pub(crate) fn decode(self, bytes: &[u8]) -> Result<Sheet> {
+    fn validate_meta(&self, byte_len: usize) -> Result<usize> {
         let count = u64::from(self.columns) * u64::from(self.rows);
         if !(1..=64).contains(&count) || self.offset.iter().any(|v| v.unsigned_abs() > 512) {
             return Err("use 1-64 effect frames and offsets within 512 pixels");
         }
         let max_bytes = self.max_bytes()?;
-        if bytes.len() > max_bytes {
+        if byte_len > max_bytes {
             return Err(if self.scale == 1 {
                 "effect PNG exceeds 4 MiB"
             } else {
                 "HD effect PNG exceeds 16 MiB"
             });
         }
-        let image = Resources::effect_png(bytes, self.scale)?;
+        Ok(count as usize)
+    }
+
+    fn build_sheet(self, image: Arc<RgbaImage>, count: usize) -> Result<Sheet> {
         let (physical_size, logical_size) =
             frame_size(&image, self.columns, self.rows, self.scale)?;
         Ok(Sheet {
             id: 0, // A separate frame cache for this one effect.
+            layer: None,
+            entry: 1,
             image,
             columns: self.columns,
             start: 0,
-            end: count as usize,
+            end: count,
             repeat: false,
             physical_size,
             logical_size,
@@ -67,6 +82,39 @@ impl EffectGrid {
             offset: (self.offset[0], self.offset[1]),
             team: None,
         })
+    }
+
+    pub(crate) fn decode(self, bytes: &[u8]) -> Result<Sheet> {
+        let count = self.validate_meta(bytes.len())?;
+        let image = Resources::effect_png(bytes, self.scale)?;
+        self.build_sheet(image, count)
+    }
+
+    /// Decode an effect PNG while enforcing `remaining_pixels` from the
+    /// aggregate effect pixel budget before allocating decoded pixels.
+    pub(crate) fn decode_within(self, bytes: &[u8], remaining_pixels: u64) -> Result<Sheet> {
+        let count = self.validate_meta(bytes.len())?;
+        let image = Resources::effect_png_within(bytes, self.scale, remaining_pixels).map_err(
+            |e| match e {
+                "pack pixel limit exceeded" => "combined effect sheets exceed 16M pixel budget",
+                other => other,
+            },
+        )?;
+        self.build_sheet(image, count)
+    }
+
+    /// Reuse an already-decoded `Arc<RgbaImage>` from the same archive entry,
+    /// still enforcing this entry's byte cap, per-scale pixel cap, and grid
+    /// divisibility.
+    pub(crate) fn with_decoded(self, image: Arc<RgbaImage>, byte_len: usize) -> Result<Sheet> {
+        let count = self.validate_meta(byte_len)?;
+        let (w, h) = image.dimensions();
+        let pixels = u64::from(w) * u64::from(h);
+        if !(1..=Resources::effect_max_pixels(self.scale)).contains(&pixels) || w > 4096 || h > 4096
+        {
+            return Err("image exceeds the pixel limit");
+        }
+        self.build_sheet(image, count)
     }
 }
 
@@ -162,6 +210,10 @@ impl Grid {
 #[derive(Clone, Debug)]
 pub(crate) struct Sheet {
     pub(crate) id: usize,
+    /// Optional layer name for multi-layer runtime diagnostics (`None` for single/loose pack).
+    pub(crate) layer: Option<Arc<str>>,
+    /// 1-based entry index within this layer's `pack.json` for diagnostics.
+    pub(crate) entry: usize,
     image: Arc<RgbaImage>,
     columns: u32,
     start: usize,
@@ -178,8 +230,11 @@ pub(crate) struct Sheet {
 }
 
 impl Sheet {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         id: usize,
+        layer: Option<Arc<str>>,
+        entry: usize,
         image: Arc<RgbaImage>,
         frames: usize,
         grid: Grid,
@@ -200,6 +255,8 @@ impl Sheet {
             .ok_or("sheet pixel limit exceeded")?;
         Ok(Self {
             id,
+            layer,
+            entry,
             image,
             columns,
             start,
@@ -213,8 +270,39 @@ impl Sheet {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn for_test(id: usize, layer: Option<&str>, entry: usize) -> Self {
+        Self {
+            id,
+            layer: layer.map(Arc::<str>::from),
+            entry,
+            image: Arc::new(RgbaImage::new(1, 1)),
+            columns: 1,
+            start: 0,
+            end: 1,
+            repeat: true,
+            physical_size: (1, 1),
+            logical_size: (1, 1),
+            scale: 1,
+            offset: (0, 0),
+            team: None,
+        }
+    }
+
+    pub(crate) fn set_id(&mut self, id: usize) {
+        self.id = id;
+    }
+
     pub(crate) fn is_hd(&self) -> bool {
         self.scale > 1
+    }
+
+    pub(crate) fn image(&self) -> &Arc<RgbaImage> {
+        &self.image
+    }
+
+    pub(crate) fn image_ptr(&self) -> usize {
+        Arc::as_ptr(&self.image) as usize
     }
 
     pub(crate) fn image_pixels(&self) -> u64 {

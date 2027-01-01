@@ -409,7 +409,11 @@ impl Client {
                     p.line("Continuing loads the selected ZIPs in order for this match only. Allow scripts only from sources you trust.");
                 } else if c.formats.is_none() || c.loose_ai || c.loose_rules || f.error {
                     p.line("No mod list. If the original game used mods, add them in order.");
-                    if self.library.active().next().is_some() {
+                    if self
+                        .package
+                        .as_ref()
+                        .is_some_and(|p| !p.packages.is_empty())
+                    {
                         p.button(Hit::Enabled, "Use enabled mods");
                     }
                 } else {

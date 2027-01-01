@@ -517,3 +517,306 @@ fn hd_vehicle_destroyed_rejects_bad_cells_and_scales() {
         dir.rejects("scale must be between 1 and 4");
     }
 }
+
+#[test]
+fn articulated_model_pack_follows_turret_and_barrel_sidecars() {
+    let dir = Folder::new();
+    dir.art(json!([{
+        "model": "Tank",
+        "file": "hull.obj",
+        "turret_file": "turret.obj",
+        "barrel_file": "barrel.obj",
+        "turret_offset": [0.0, 0.5, 0.0],
+        "barrel_offset": [0.0, 0.1, 0.4]
+    }]));
+    dir.put(
+        "glasnost-art/hull.obj",
+        "v -1 0 -1\nv 1 0 -1\nv 0 1 1\nf 1 2 3\n",
+    );
+    dir.put(
+        "glasnost-art/turret.obj",
+        "mtllib turret.mtl\nv -0.5 0 -0.5\nv 0.5 0 -0.5\nv 0 0.5 0.5\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl paint\nf 1/1 2/2 3/3\n",
+    );
+    dir.put(
+        "glasnost-art/turret.mtl",
+        "newmtl paint\nmap_Kd turret_tex.png\n",
+    );
+    dir.put("glasnost-art/turret_tex.png", png(2, 2, [50, 200, 50, 255]));
+    dir.put(
+        "glasnost-art/barrel.obj",
+        "v -0.1 0 0\nv 0.1 0 0\nv 0 0.1 1\nf 1 2 3\n",
+    );
+    assert_eq!(
+        dir.build("articulated.zip"),
+        json!([
+            "mod.json",
+            "glasnost-art/pack.json",
+            "glasnost-art/hull.obj",
+            "glasnost-art/turret.obj",
+            "glasnost-art/turret.mtl",
+            "glasnost-art/turret_tex.png",
+            "glasnost-art/barrel.obj"
+        ])
+    );
+
+    // Explicit null or out-of-range offsets must be rejected.
+    dir.art(json!([{
+        "model": "Tank",
+        "file": "hull.obj",
+        "turret_file": null
+    }]));
+    dir.rejects("invalid art entry");
+    dir.art(json!([{
+        "model": "Tank",
+        "file": "hull.obj",
+        "turret_offset": [2000.0, 0.0, 0.0]
+    }]));
+    dir.rejects("offset out of range");
+}
+
+#[test]
+fn effects_pack_supports_destroyed_and_anim_hooks_and_shared_pngs() {
+    let dir = Folder::new();
+    dir.put("boom.png", png(8, 4, [255, 80, 10, 255]));
+    dir.put("flash.png", png(16, 8, [40, 180, 255, 255]));
+    dir.manifest(json!({
+        "effects": [
+            {"on": "destroyed", "target": "MESKIFF", "file": "boom.png", "columns": 2, "rows": 1},
+            {"on": "destroyed", "target": "CARX", "file": "boom.png", "columns": 2, "rows": 1, "offset": [0, -8]},
+            {"on": "anim", "target": "ART-EXP1", "file": "flash.png", "columns": 2, "rows": 1, "scale": 2}
+        ]
+    }));
+    // `boom.png` is referenced twice but packed once in deterministic order.
+    assert_eq!(
+        dir.build("effects.zip"),
+        json!(["mod.json", "boom.png", "flash.png"])
+    );
+
+    // Missing target on `anim` effect is rejected.
+    dir.manifest(json!({
+        "effects": [
+            {"on": "anim", "file": "boom.png", "columns": 2, "rows": 1}
+        ]
+    }));
+    dir.rejects("requires a target");
+}
+
+#[test]
+fn pack_surfaces_optional_manifest_metadata_when_present() {
+    let dir = Folder::new();
+    dir.put("bot.lua", "return");
+    dir.manifest(json!({
+        "id": "gate-ai",
+        "version": "1.0.0",
+        "author": "Test Author",
+        "description": "Custom AI opponent.",
+        "target_game": "free",
+        "requires": ["core-rules"],
+        "conflicts": ["old-ai"],
+        "load_after": ["base-ai"],
+        "ai": "bot.lua"
+    }));
+    let out = dir.0.path().join("meta.zip");
+    let report = pack(&dir.source(), &out).unwrap();
+    assert_eq!(report["ok"], json!(true));
+    assert_eq!(report["name"], json!("Gate"));
+    assert_eq!(report["id"], json!("gate-ai"));
+    assert_eq!(report["version"], json!("1.0.0"));
+    assert_eq!(report["author"], json!("Test Author"));
+    assert_eq!(report["description"], json!("Custom AI opponent."));
+    assert_eq!(report["target_game"], json!("free"));
+    assert_eq!(report["requires"], json!(["core-rules"]));
+    assert_eq!(report["conflicts"], json!(["old-ai"]));
+    assert_eq!(report["load_after"], json!(["base-ai"]));
+}
+
+#[test]
+fn pack_includes_strings_json_and_rejects_invalid() {
+    let dir = Folder::new();
+    dir.put(
+        "strings.json",
+        json!({
+            "schema": 1,
+            "labels": {"NAME:E1": "Rifle Trooper"},
+            "units": {"LANTERN": "Relay Rover"},
+            "countries": {"Frost": "Northern Frost"}
+        })
+        .to_string(),
+    );
+    dir.manifest(json!({"strings": "strings.json"}));
+    assert_eq!(
+        dir.build("strings.zip"),
+        json!(["mod.json", "strings.json"])
+    );
+
+    dir.put(
+        "strings.json",
+        r#"{"schema":1,"labels":{"A":"line1\nline2"}}"#,
+    );
+    assert_eq!(
+        dir.build("multiline_label.zip"),
+        json!(["mod.json", "strings.json"])
+    );
+
+    dir.put("strings.json", r#"{"schema":1,"labels":{"A":"bad\rline"}}"#);
+    dir.rejects("control characters");
+    dir.put("strings.json", r#"{"schema":1,"units":{"A":"bad\nline"}}"#);
+    dir.rejects("control characters");
+}
+
+#[test]
+fn pack_stages_audio_manifest_and_referenced_files_deterministically() {
+    use glasnost_fmt::aud::{AudCompression, AudWriter};
+    use glasnost_fmt::pcm::Pcm;
+
+    let pcm = Pcm::synthetic_tone(11025, 1, 256, 40, 6000, 7);
+    let wav = pcm.to_wav();
+    let aud = AudWriter {
+        compression: AudCompression::Ima,
+        pcm,
+        chunk_frames: 128,
+    }
+    .write();
+
+    let dir = Folder::new();
+    dir.manifest(json!({"audio": "audio/audio.json"}));
+    dir.put(
+        "audio/audio.json",
+        json!({
+            "schema": 1,
+            "sounds": {
+                "Zeta": {"files": ["audio/z.aud"]},
+                "Alpha": {"files": ["audio/shared.wav", "audio/z.aud"]}
+            },
+            "speech": {
+                "EVA_Ping": {"file": "audio/shared.wav", "sides": ["allied"]}
+            },
+            "music": [
+                {"id": "MOD_THEME", "name": "Test Theme", "file": "audio/theme.wav"}
+            ]
+        })
+        .to_string(),
+    );
+    dir.put("audio/shared.wav", &wav);
+    dir.put("audio/z.aud", &aud);
+    dir.put("audio/theme.wav", &wav);
+    dir.put("audio/unused.wav", &wav);
+
+    let files = dir.build("audio1.zip");
+    assert_eq!(
+        files,
+        json!([
+            "mod.json",
+            "audio/audio.json",
+            "audio/shared.wav",
+            "audio/z.aud",
+            "audio/theme.wav"
+        ])
+    );
+    // Deterministic byte-for-byte repack.
+    assert_eq!(dir.build("audio2.zip"), files);
+    assert_eq!(
+        fs::read(dir.0.path().join("audio1.zip")).unwrap(),
+        fs::read(dir.0.path().join("audio2.zip")).unwrap()
+    );
+
+    // Corrupt WAV is rejected before publishing the ZIP.
+    dir.put("audio/theme.wav", b"not a wav");
+    dir.rejects("WAV");
+}
+
+#[test]
+fn pack_stages_named_ais_deterministically_and_rejects_overlap() {
+    let dir = Folder::new();
+    dir.manifest(json!({
+        "ai": "ai/legacy.lua",
+        "ais": [
+            {"name": "Rusher", "file": "ai/rusher.lua"},
+            {"name": "Turtle", "file": "ai/turtle.lua"}
+        ]
+    }));
+    dir.put("ai/legacy.lua", "return");
+    dir.put("ai/rusher.lua", "memory.mode = 'rush'");
+    dir.put("ai/turtle.lua", "memory.mode = 'turtle'");
+    dir.put("ai/unused.lua", "private");
+
+    let files = dir.build("ais1.zip");
+    assert_eq!(
+        files,
+        json!([
+            "mod.json",
+            "ai/legacy.lua",
+            "ai/rusher.lua",
+            "ai/turtle.lua"
+        ])
+    );
+    assert_eq!(dir.build("ais2.zip"), files);
+    assert_eq!(
+        fs::read(dir.0.path().join("ais1.zip")).unwrap(),
+        fs::read(dir.0.path().join("ais2.zip")).unwrap()
+    );
+
+    // Same file referenced by `ai` and `ais` is rejected before writing.
+    dir.manifest(json!({
+        "ai": "ai/rusher.lua",
+        "ais": [{"name": "Rusher", "file": "AI/RUSHER.LUA"}]
+    }));
+    dir.rejects("Already declared");
+}
+
+#[test]
+fn pack_bytes_and_read_inputs_preserve_mixed_zip_and_dir_order() {
+    use crate::game::mod_package::{ModInput, ModLibrary, load_mod_set};
+
+    let dir_a = Folder::new();
+    dir_a.put("a.lua", "memory.a = 1");
+    dir_a.put(
+        "mod.json",
+        json!({"schema": 1, "name": "DirAlpha", "ai": "a.lua"}).to_string(),
+    );
+
+    let dir_b = Folder::new();
+    dir_b.put("b.lua", "memory.b = 2");
+    dir_b.put(
+        "mod.json",
+        json!({"schema": 1, "name": "ZipBeta", "ai": "b.lua"}).to_string(),
+    );
+    let zip_b = dir_b.0.path().join("beta.zip");
+    pack(&dir_b.source(), &zip_b).unwrap();
+
+    // `pack_bytes` produces the exact same bytes as `pack` on disk, with zero temp files.
+    let (in_mem, names) = pack_bytes(&dir_b.source()).unwrap();
+    assert_eq!(names, ["mod.json", "b.lua"]);
+    assert_eq!(in_mem.as_ref(), fs::read(&zip_b).unwrap().as_slice());
+
+    let dir_c = Folder::new();
+    dir_c.put("c.lua", "memory.c = 3");
+    dir_c.put(
+        "mod.json",
+        json!({"schema": 1, "name": "DirGamma", "scripts": [{"file": "c.lua", "events": ["start"]}]}).to_string(),
+    );
+
+    let inputs = [
+        ModInput::Dir(dir_a.source()),
+        ModInput::Zip(zip_b),
+        ModInput::Dir(dir_c.source()),
+    ];
+    let library = ModLibrary::read_inputs(&inputs).unwrap();
+    assert_eq!(library.entries.len(), 3);
+    assert_eq!(library.entries[0].package.name(), "DirAlpha");
+    assert_eq!(
+        library.entries[0].source_dir.as_deref(),
+        Some(dir_a.source().as_path())
+    );
+    assert_eq!(library.entries[1].package.name(), "ZipBeta");
+    assert!(library.entries[1].source_dir.is_none());
+    assert_eq!(library.entries[2].package.name(), "DirGamma");
+    assert_eq!(
+        library.entries[2].source_dir.as_deref(),
+        Some(dir_c.source().as_path())
+    );
+
+    let set = load_mod_set(&inputs).unwrap();
+    assert_eq!(set.scripts().len(), 1);
+    assert!(set.ai().is_some());
+}

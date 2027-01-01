@@ -323,7 +323,11 @@ impl Client {
             loose_ai: begin.is_none()
                 && self.lua_ai.is_some()
                 && package.as_ref().is_none_or(|p| p.ai.is_none())
-                && s.play.game.replay().rules_hash.contains(":lua:"),
+                && s.play
+                    .game
+                    .seats()
+                    .iter()
+                    .any(|seat| seat.choice().script == glasnost_ai::lua::ID),
             package,
             origin: Origin::Exact,
         })
@@ -769,10 +773,11 @@ impl Client {
                 if let Some(r) = self.files.review.as_mut()
                     && r.file.core.mods.is_empty()
                     && r.deps.extra.is_empty()
+                    && let Some(mounted) = self.package.as_ref()
                 {
                     r.deps
                         .extra
-                        .extend(self.library.active().cloned().map(Into::into));
+                        .extend(mounted.packages.iter().cloned().map(Into::into));
                     self.files.reset_controls();
                     self.files
                         .note("Review the enabled mods before continuing.");

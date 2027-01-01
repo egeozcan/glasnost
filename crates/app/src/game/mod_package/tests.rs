@@ -83,7 +83,7 @@ fn last_vehicle_effect_wins_independently_of_the_art_pack() {
             set.overrides,
             [format!("{name} replaces the vehicle destruction effect.")]
         );
-        let sheet = set.vehicle_destroyed.as_ref().unwrap();
+        let sheet = set.effects.vehicle_destroyed.as_ref().unwrap();
         assert_eq!((sheet.offset, sheet.logical_size), ((0, y), (2, 1)));
         assert_eq!((sheet.cell(3), sheet.cell(4)), (Some(3), None));
         list.entries.reverse();
@@ -703,8 +703,9 @@ fn same_paths_stay_private_and_each_last_provider_wins_in_its_own_category() {
             winner.ai.as_ref().unwrap().digest()
         );
         assert_eq!(set.art_provider(), Some(winner.name()));
+        assert_eq!(set.art.len(), 3);
         assert!(Arc::ptr_eq(
-            set.art.as_ref().unwrap(),
+            &set.art.last().unwrap().1,
             winner.art.as_ref().unwrap()
         ));
         assert_eq!(set.maps.len(), 2);
@@ -744,17 +745,39 @@ fn same_paths_stay_private_and_each_last_provider_wins_in_its_own_category() {
 #[test]
 fn hard_library_limits_include_disabled_entries_and_active_limits_can_be_edited() {
     let mut list = ModLibrary::default();
-    for i in 0..8 {
+    for i in 0..LOCAL_MAX_MODS {
         list.add(packed(&format!("Set {i}"), "Dawn", SIMPLE))
             .unwrap();
     }
-    assert!(list.resolve().is_err());
+    assert_eq!(list.entries.len(), LOCAL_MAX_MODS);
+    // 32 installed mods exceed the 8-enabled-mod active cap.
+    assert!(list.resolve().err().unwrap().contains("at most 8"));
+    // Enabling 9 mods still fails active cap (using script-free packages so the 8-mod cap fires).
+    let mut active_cap = ModLibrary::default();
+    for i in 0..10 {
+        let m = json!({"schema": 1, "name": format!("Rule {i}"), "rules": ["r.jsonc"]});
+        let p = Arc::new(
+            ModPackage::parse(&zip(&[
+                ("mod.json", m.to_string().as_bytes()),
+                ("r.jsonc", RULE),
+            ]))
+            .unwrap(),
+        );
+        active_cap.add(p).unwrap();
+    }
+    assert!(active_cap.resolve().err().unwrap().contains("at most 8"));
+    active_cap.entries[8].enabled = false;
+    active_cap.entries[9].enabled = false;
+    assert_eq!(active_cap.resolve().unwrap().unwrap().packages.len(), 8);
+
+    // Disabling down to 4 script mods satisfies both 8-mod and 4-script active caps.
     for row in &mut list.entries[4..] {
         row.enabled = false;
     }
     assert_eq!(list.resolve().unwrap().unwrap().scripts.len(), 4);
-    assert!(list.remaining().unwrap_err().contains("8 mods"));
-    list.entries.remove(7);
+    // Local library is full at 32 mods even when 28 are disabled.
+    assert!(list.remaining().unwrap_err().contains("32 mods"));
+    list.entries.remove(LOCAL_MAX_MODS - 1);
     assert!(
         list.add(packed("sEt 6", "Dusk", SIMPLE))
             .unwrap_err()
@@ -767,6 +790,67 @@ fn hard_library_limits_include_disabled_entries_and_active_limits_can_be_edited(
 }
 
 #[test]
+fn active_compose_enforces_64_mib_expanded_cap_while_local_library_holds_more() {
+    // Three 24 MiB expanded ZIPs (72 MiB combined > 64 MiB active cap) fit in
+    // the 256 MiB local library so profiles can switch between them, while
+    // enabling all three at once fails ModSet::compose with the 64 MiB cap.
+    let pad = vec![b'z'; 12 * 1024 * 1024];
+    let make_padded = |name: &str| {
+        let manifest = json!({"schema": 1, "name": name, "rules": ["r.jsonc"]}).to_string();
+        Arc::new(
+            ModPackage::parse(&zip(&[
+                ("mod.json", manifest.as_bytes()),
+                ("r.jsonc", RULE),
+                ("pad1.bin", &pad),
+                ("pad2.bin", &pad),
+            ]))
+            .unwrap(),
+        )
+    };
+    let mut lib = ModLibrary::default();
+    lib.add(make_padded("Heavy A")).unwrap();
+    lib.add(make_padded("Heavy B")).unwrap();
+    lib.add(make_padded("Heavy C")).unwrap();
+    let err = lib.resolve().err().unwrap();
+    assert!(err.contains("64 MiB"), "{err}");
+    lib.entries[2].enabled = false;
+    assert_eq!(lib.resolve().unwrap().unwrap().packages.len(), 2);
+
+    // Save/apply/delete profiles and ignore removed entries cleanly.
+    let p1 = lib.save_profile(None).unwrap();
+    assert_eq!(p1, "Profile 1");
+    lib.entries.reverse();
+    lib.entries[0].enabled = true;
+    lib.entries[1].enabled = false;
+    lib.entries[2].enabled = false;
+    let p2 = lib.save_profile(Some("Solo C")).unwrap();
+    assert_eq!(p2, "Solo C");
+    assert_eq!(lib.profiles().len(), 2);
+
+    // Switch back to Profile 1 -> restores order [Heavy A (on), Heavy B (on), Heavy C (off)].
+    lib.apply_profile(0).unwrap();
+    assert_eq!(lib.active_profile(), Some("Profile 1"));
+    assert_eq!(lib.entries[0].package.name(), "Heavy A");
+    assert!(lib.entries[0].enabled);
+    assert_eq!(lib.entries[1].package.name(), "Heavy B");
+    assert!(lib.entries[1].enabled);
+    assert!(!lib.entries[2].enabled);
+
+    // Removing Heavy A and re-applying Profile 1 ignores the missing mod gracefully.
+    lib.entries.remove(0);
+    lib.apply_profile(0).unwrap();
+    assert_eq!(lib.entries.len(), 2);
+    assert_eq!(lib.entries[0].package.name(), "Heavy B");
+    assert!(lib.entries[0].enabled);
+    assert!(!lib.entries[1].enabled);
+
+    // Deleting the active profile clears active_profile.
+    assert_eq!(lib.delete_profile(0).unwrap(), "Profile 1");
+    assert!(lib.active_profile().is_none());
+    assert_eq!(lib.profiles().len(), 1);
+}
+
+#[test]
 fn actual_import_charges_every_extra_entry_before_inflating_the_next_archive() {
     let make = |name: &str, extra: usize| {
         let manifest = json!({"schema":1,"name":name,"ai":"bot.lua"}).to_string();
@@ -775,19 +859,65 @@ fn actual_import_charges_every_extra_entry_before_inflating_the_next_archive() {
         files.extend(names.iter().map(|n| (n.as_str(), &b""[..])));
         zip(&files)
     };
-    let mut list = ModLibrary::default();
-    let mut add = |name, count| {
-        pollster::block_on(Box::pin(list.import(
-            make(name, count).into(),
-            None,
+    // Active / verified room import enforces the strict 512-entry cap before inflating.
+    let mut room = ModLibrary::default();
+    let import_verified = |lib: &mut ModLibrary, name: &str, count: usize| {
+        let bytes = make(name, count);
+        let info = ModInfo {
+            name: name.into(),
+            zip: FileInfo::of(&bytes),
+            scripts: Scripts {
+                ai: true,
+                gameplay: 0,
+                generators: false,
+            },
+        };
+        pollster::block_on(Box::pin(lib.import(
+            bytes.into(),
+            Some(&info),
             &mut Work::default(),
         )))
     };
-    add("A", 254).unwrap();
-    assert!(add("B", 255).unwrap_err().contains("512"));
-    add("B", 254).unwrap();
-    assert!(add("C", 0).unwrap_err().contains("512"));
-    assert_eq!(list.entries.len(), 2);
+    import_verified(&mut room, "A", 254).unwrap();
+    assert!(
+        import_verified(&mut room, "B", 255)
+            .unwrap_err()
+            .contains("512")
+    );
+    import_verified(&mut room, "B", 254).unwrap();
+    assert!(
+        import_verified(&mut room, "C", 0)
+            .unwrap_err()
+            .contains("512")
+    );
+    assert_eq!(room.entries.len(), 2);
+
+    // Local library allows up to 2048 entries across installed mods, while
+    // ModSet::compose still caps enabled mods at 512 entries.
+    let mut local = ModLibrary::default();
+    for (i, name) in ["L1", "L2", "L3", "L4"].into_iter().enumerate() {
+        let extra = if i < 4 { 510 } else { 0 };
+        pollster::block_on(Box::pin(local.import(
+            make(name, extra).into(),
+            None,
+            &mut Work::default(),
+        )))
+        .unwrap();
+    }
+    assert!(
+        pollster::block_on(Box::pin(local.import(
+            make("L5", 0).into(),
+            None,
+            &mut Work::default(),
+        )))
+        .unwrap_err()
+        .contains("2048")
+    );
+    assert!(local.resolve().err().unwrap().contains("512"));
+    for e in &mut local.entries[1..] {
+        e.enabled = false;
+    }
+    assert!(local.resolve().is_ok());
 }
 
 #[test]
@@ -806,7 +936,7 @@ fn rule_read_failures_identify_the_package_and_layer_without_a_directory() {
 }
 
 #[test]
-fn the_aggregate_rules_budget_is_checked_during_import_even_for_disabled_mods() {
+fn the_aggregate_rules_budget_is_enforced_for_active_mods_and_rooms() {
     let make = |name: &str, n: usize| {
         let paths = (0..n).map(|i| format!("p{i}.jsonc")).collect::<Vec<_>>();
         let manifest = json!({"schema":1,"name":name,"rules":paths}).to_string();
@@ -814,24 +944,36 @@ fn the_aggregate_rules_budget_is_checked_during_import_even_for_disabled_mods() 
         files.extend(paths.iter().map(|p| (p.as_str(), RULE)));
         zip(&files)
     };
+    // Verified room import rejects > 32 combined rules up front.
+    let mut room = ModLibrary::single(Arc::new(ModPackage::parse(&make("A", 20)).unwrap()));
+    let b13 = make("B", 13);
+    let info13 = ModInfo {
+        name: "B".into(),
+        zip: FileInfo::of(&b13),
+        scripts: Scripts::default(),
+    };
+    let why = pollster::block_on(Box::pin(room.import(
+        b13.clone().into(),
+        Some(&info13),
+        &mut Work::default(),
+    )))
+    .unwrap_err();
+    assert!(why.contains("B - Rules 13 p12.jsonc"), "{why}");
+    assert!(why.contains("32 rules"), "{why}");
+
+    // Local library can hold disabled + enabled mods exceeding 32 rules combined,
+    // while enabling > 32 rules fails ModSet::compose.
     let mut list = ModLibrary::single(Arc::new(ModPackage::parse(&make("A", 20)).unwrap()));
     list.entries[0].enabled = false;
-    for n in [13, 12] {
-        let result = pollster::block_on(Box::pin(list.import(
-            make("B", n).into(),
-            None,
-            &mut Work::default(),
-        )));
-        if n == 13 {
-            let why = result.unwrap_err();
-            assert!(why.contains("B - Rules 13 p12.jsonc"), "{why}");
-            assert!(why.contains("32 rules"), "{why}");
-        } else {
-            result.unwrap();
-        }
-    }
-    list.entries[0].enabled = true;
+    pollster::block_on(Box::pin(list.import(
+        b13.into(),
+        None,
+        &mut Work::default(),
+    )))
+    .unwrap();
     assert!(list.resolve().is_ok());
+    list.entries[0].enabled = true;
+    assert!(list.resolve().err().unwrap().contains("32 rules"));
 }
 
 #[test]
@@ -956,32 +1098,63 @@ fn hd_vehicle_destroyed_scale_divisibility_and_aggregate_budget() {
         &mut Work::default(),
     )))
     .unwrap();
-    let third = pollster::block_on(Box::pin(lib.import(
+    // Third 8M-pixel sheet can be installed locally (within 64M local budget),
+    // but enabling all three together exceeds the 16M active pixel budget.
+    pollster::block_on(Box::pin(lib.import(
         make_big("BigC").into(),
         None,
+        &mut Work::default(),
+    )))
+    .unwrap();
+    assert!(
+        lib.resolve().err().unwrap().contains("16M pixel budget"),
+        "three enabled 8M-pixel HD effect sheets must hit the 16M active cap"
+    );
+    lib.entries[2].enabled = false;
+    assert!(lib.resolve().is_ok());
+
+    // Verified room import rejects a third 8M-pixel sheet immediately against 16M.
+    let mut room = ModLibrary::default();
+    for name in ["RoomA", "RoomB"] {
+        let bytes = make_big(name);
+        let info = ModInfo {
+            name: name.into(),
+            zip: FileInfo::of(&bytes),
+            scripts: Scripts::default(),
+        };
+        pollster::block_on(Box::pin(room.import(
+            bytes.into(),
+            Some(&info),
+            &mut Work::default(),
+        )))
+        .unwrap();
+    }
+    let third_bytes = make_big("RoomC");
+    let third_info = ModInfo {
+        name: "RoomC".into(),
+        zip: FileInfo::of(&third_bytes),
+        scripts: Scripts::default(),
+    };
+    let third = pollster::block_on(Box::pin(room.import(
+        third_bytes.into(),
+        Some(&third_info),
         &mut Work::default(),
     )));
     assert!(
         third.unwrap_err().contains("16M pixel budget"),
-        "third 8M-pixel HD effect sheet must hit the 16M aggregate cap"
+        "third 8M-pixel HD effect sheet in a room must hit the 16M cap"
     );
 
-    // ModLibrary::add must also enforce the 16M aggregate HD effect pixel cap
-    // for pre-parsed Arc<ModPackage> instances.
+    // Combined 16M active pixel cap covers 1x effect sheets as well: when 16M is
+    // already active, enabling another 1x effect sheet fails resolve(); when
+    // headroom remains, it resolves cleanly.
     let mut add_lib = ModLibrary::default();
-    let pkg_a = Arc::new(ModPackage::parse(&make_big("PreA")).unwrap());
-    let pkg_b = Arc::new(ModPackage::parse(&make_big("PreB")).unwrap());
-    let pkg_c = Arc::new(ModPackage::parse(&make_big("PreC")).unwrap());
-    add_lib.add(pkg_a).unwrap();
-    add_lib.add(pkg_b).unwrap();
-    let rejected = add_lib.add(pkg_c);
-    assert!(
-        rejected.unwrap_err().contains("16M pixel budget"),
-        "ModLibrary::add must reject pre-parsed HD effect sheets exceeding 16M pixels"
-    );
-    assert_eq!(add_lib.entries.len(), 2);
-
-    // Legacy 1x effect sheets are not charged against the HD cap and can still be added.
+    add_lib
+        .add(Arc::new(ModPackage::parse(&make_big("PreA")).unwrap()))
+        .unwrap();
+    add_lib
+        .add(Arc::new(ModPackage::parse(&make_big("PreB")).unwrap()))
+        .unwrap();
     let legacy_png = make_fx_png(16, 16);
     let legacy_zip = zip(&[
         (
@@ -990,8 +1163,1947 @@ fn hd_vehicle_destroyed_scale_divisibility_and_aggregate_budget() {
         ),
         ("fx.png", &legacy_png),
     ]);
-    add_lib
-        .add(Arc::new(ModPackage::parse(&legacy_zip).unwrap()))
+    let legacy_pkg = Arc::new(ModPackage::parse(&legacy_zip).unwrap());
+    add_lib.add(legacy_pkg.clone()).unwrap();
+    assert!(
+        add_lib
+            .resolve()
+            .err()
+            .unwrap()
+            .contains("16M pixel budget"),
+        "1x effect sheet must be charged against the combined 16M active pixel budget"
+    );
+    add_lib.entries[2].enabled = false;
+    assert!(add_lib.resolve().is_ok());
+
+    let mut mixed_lib = ModLibrary::single(Arc::new(ModPackage::parse(&make_big("PreD")).unwrap()));
+    mixed_lib.add(legacy_pkg).unwrap();
+    assert!(mixed_lib.resolve().is_ok());
+    assert_eq!(mixed_lib.entries.len(), 2);
+}
+
+#[test]
+fn manifest_metadata_compatibility_and_relations_validation() {
+    let parse_manifest = |mut m: serde_json::Value| {
+        m["schema"] = json!(1);
+        m["rules"] = json!(["r.jsonc"]);
+        ModPackage::parse(&zip(&[
+            ("mod.json", m.to_string().as_bytes()),
+            ("r.jsonc", RULE),
+        ]))
+    };
+
+    // Valid full metadata manifest.
+    let full = parse_manifest(json!({
+        "name": "Signal Pack",
+        "id": "signal.pack_1-beta",
+        "version": "1.2.0-beta.1+42",
+        "author": "Jane Doe",
+        "description": "Balances scouts and adds new opening funds.",
+        "target_game": "free",
+        "requires": ["core-lib", "shared.rules"],
+        "conflicts": ["old-mod"],
+        "load_after": ["base-tune", "core-lib"]
+    }))
+    .unwrap();
+    assert_eq!(full.id(), Some("signal.pack_1-beta"));
+    assert_eq!(full.effective_id(), "signal.pack_1-beta");
+    assert_eq!(full.version(), Some("1.2.0-beta.1+42"));
+    assert_eq!(full.author(), Some("Jane Doe"));
+    assert_eq!(
+        full.description(),
+        Some("Balances scouts and adds new opening funds.")
+    );
+    assert_eq!(full.target_game(), TargetGame::Free);
+    assert_eq!(full.requires(), ["core-lib", "shared.rules"]);
+    assert_eq!(full.conflicts(), ["old-mod"]);
+    assert_eq!(full.load_after(), ["base-tune", "core-lib"]);
+    assert!(!full.metadata().is_empty());
+
+    // Omitted metadata defaults cleanly and derives fallback ID from name.
+    let minimal = parse_manifest(json!({"name": "Frost's Ember (v2.0)"})).unwrap();
+    assert_eq!(minimal.id(), None);
+    assert_eq!(minimal.effective_id(), "frost-s-ember-v2-0");
+    assert_eq!(minimal.version(), None);
+    assert_eq!(minimal.author(), None);
+    assert_eq!(minimal.description(), None);
+    assert_eq!(minimal.target_game(), TargetGame::Any);
+    assert!(minimal.requires().is_empty());
+    assert!(minimal.conflicts().is_empty());
+    assert!(minimal.load_after().is_empty());
+    assert!(minimal.metadata().is_empty());
+
+    // Explicit target_game values.
+    assert_eq!(
+        parse_manifest(json!({"name": "AnyMod", "target_game": "any"}))
+            .unwrap()
+            .target_game(),
+        TargetGame::Any
+    );
+    assert_eq!(
+        parse_manifest(json!({"name": "YrMod", "target_game": "yr"}))
+            .unwrap()
+            .target_game(),
+        TargetGame::Yr
+    );
+
+    // Explicit null rejection for every optional field.
+    for field in [
+        "id",
+        "version",
+        "author",
+        "description",
+        "target_game",
+        "requires",
+        "conflicts",
+        "load_after",
+    ] {
+        let mut m = json!({"name": "NullTest"});
+        m[field] = json!(null);
+        assert!(parse_manifest(m).is_err(), "{field}: null must be rejected");
+    }
+
+    // Invalid `id` values.
+    for bad_id in [
+        "",
+        "-leading",
+        ".leading",
+        "_leading",
+        "Upper",
+        "has space",
+        "bad/slash",
+        &"a".repeat(49),
+    ] {
+        assert!(
+            parse_manifest(json!({"name": "BadId", "id": bad_id})).is_err(),
+            "id={bad_id:?}"
+        );
+    }
+
+    // Invalid `version` values.
+    for bad_ver in [
+        "",
+        ".1.0",
+        "-1.0",
+        "1.0 beta",
+        "1.0\n",
+        "1.0 ",
+        " 1.0",
+        &"1".repeat(33),
+    ] {
+        assert!(
+            parse_manifest(json!({"name": "BadVer", "version": bad_ver})).is_err(),
+            "version={bad_ver:?}"
+        );
+    }
+
+    // Invalid `author` and `description` values (empty, untrimmed, control chars, non-ASCII, too long).
+    for bad_author in [
+        "",
+        " ",
+        " Alice",
+        "Alice ",
+        "A\nb",
+        "A\tb",
+        "Élan",
+        &"a".repeat(49),
+    ] {
+        assert!(
+            parse_manifest(json!({"name": "BadAuthor", "author": bad_author})).is_err(),
+            "author={bad_author:?}"
+        );
+    }
+    for bad_desc in [
+        "",
+        "  ",
+        " Leading",
+        "Trailing ",
+        "Line 1\nLine 2",
+        "Non-ASCII — dash",
+        &"d".repeat(161),
+    ] {
+        assert!(
+            parse_manifest(json!({"name": "BadDesc", "description": bad_desc})).is_err(),
+            "description={bad_desc:?}"
+        );
+    }
+
+    // Invalid `target_game`.
+    assert!(parse_manifest(json!({"name": "BadTarget", "target_game": "ra2"})).is_err());
+
+    // Self-reference rejection (both explicit id and derived fallback id).
+    for field in ["requires", "conflicts", "load_after"] {
+        assert!(
+            parse_manifest(json!({"name": "My Mod", field: ["my-mod"]}))
+                .unwrap_err()
+                .contains("reference itself"),
+            "fallback self-ref in {field}"
+        );
+        assert!(
+            parse_manifest(json!({"name": "Other Name", "id": "custom-id", field: ["custom-id"]}))
+                .unwrap_err()
+                .contains("reference itself"),
+            "explicit self-ref in {field}"
+        );
+    }
+
+    // Duplicate entries and >8 relation limit.
+    let nine: Vec<String> = (0..9).map(|i| format!("dep-{i}")).collect();
+    for field in ["requires", "conflicts", "load_after"] {
+        assert!(
+            parse_manifest(json!({"name": "Dup", field: ["dep-a", "dep-a"]}))
+                .unwrap_err()
+                .contains("duplicate"),
+            "duplicate in {field}"
+        );
+        assert!(
+            parse_manifest(json!({"name": "TooMany", field: nine}))
+                .unwrap_err()
+                .contains("at most 8"),
+            "budget in {field}"
+        );
+        assert!(
+            parse_manifest(json!({"name": "BadSlug", field: ["NotValid"]})).is_err(),
+            "invalid slug in {field}"
+        );
+    }
+
+    // Overlap between `conflicts` and `requires` or `load_after`.
+    assert!(
+        parse_manifest(json!({"name": "Overlap1", "requires": ["a"], "conflicts": ["a"]}))
+            .unwrap_err()
+            .contains("cannot also be in requires")
+    );
+    assert!(
+        parse_manifest(json!({"name": "Overlap2", "load_after": ["a"], "conflicts": ["a"]}))
+            .unwrap_err()
+            .contains("cannot also be in load_after")
+    );
+}
+
+#[test]
+fn library_dependencies_conflicts_ordering_targets_and_stable_sort() {
+    let make = |mut m: serde_json::Value| -> Arc<ModPackage> {
+        m["schema"] = json!(1);
+        m["rules"] = json!(["r.jsonc"]);
+        Arc::new(
+            ModPackage::parse(&zip(&[
+                ("mod.json", m.to_string().as_bytes()),
+                ("r.jsonc", RULE),
+            ]))
+            .unwrap(),
+        )
+    };
+
+    // Duplicate explicit `id` is rejected in ModLibrary::add even if names differ.
+    let mut dup_lib = ModLibrary::default();
+    dup_lib
+        .add(make(json!({"name": "Core One", "id": "core"})))
         .unwrap();
-    assert_eq!(add_lib.entries.len(), 3);
+    assert!(
+        dup_lib
+            .add(make(json!({"name": "Core Two", "id": "core"})))
+            .unwrap_err()
+            .contains("Mod id 'core' is already in the list")
+    );
+
+    // `requires`: missing, disabled, out-of-order, satisfied (via explicit id and fallback id).
+    let core = make(json!({"name": "Core Base"})); // fallback id: "core-base"
+    let addon = make(json!({"name": "Addon", "requires": ["core-base"]}));
+
+    let mut lib = ModLibrary::single(addon.clone());
+    assert!(
+        lib.resolve()
+            .err()
+            .unwrap()
+            .contains("requires 'core-base'")
+    );
+
+    lib.add(core.clone()).unwrap();
+    // Currently [Addon, Core Base] -> out of order.
+    assert_eq!(
+        lib.resolve().err().unwrap(),
+        "Addon must load after 'Core Base' (core-base)."
+    );
+
+    // Disabled dependency reports clearly.
+    lib.entries[1].enabled = false;
+    let disabled_err = lib.resolve().err().unwrap();
+    assert!(
+        disabled_err.contains("Addon requires 'core-base'") && disabled_err.contains("off"),
+        "{disabled_err}"
+    );
+    lib.entries[1].enabled = true;
+
+    // Auto-sort fixes order cleanly and returns true, then false when already sorted.
+    assert!(lib.sort_by_dependencies().unwrap());
+    assert_eq!(
+        lib.entries
+            .iter()
+            .map(|e| e.package.name())
+            .collect::<Vec<_>>(),
+        ["Core Base", "Addon"]
+    );
+    assert!(!lib.sort_by_dependencies().unwrap());
+    assert!(lib.resolve().unwrap().is_some());
+
+    // `conflicts` detected in both directions.
+    let alpha = make(json!({"name": "Alpha", "id": "alpha"}));
+    let beta = make(json!({"name": "Beta", "conflicts": ["alpha"]}));
+    for pair in [[alpha.clone(), beta.clone()], [beta.clone(), alpha.clone()]] {
+        let mut c_lib = ModLibrary::default();
+        for p in pair {
+            c_lib.add(p).unwrap();
+        }
+        let err = c_lib.resolve().err().unwrap();
+        assert!(err.contains("Beta conflicts with 'Alpha'"), "{err}");
+    }
+
+    // `load_after`: satisfied, violated, and ignored when target is disabled/absent.
+    let early = make(json!({"name": "Early", "id": "early"}));
+    let late = make(json!({"name": "Late", "load_after": ["early"]}));
+    let mut order_lib = ModLibrary::single(late.clone());
+    assert!(order_lib.resolve().unwrap().is_some()); // ignored when absent
+    order_lib.add(early.clone()).unwrap();
+    assert_eq!(
+        order_lib.resolve().err().unwrap(),
+        "Late must load after 'Early'."
+    );
+    order_lib.entries[1].enabled = false;
+    assert!(order_lib.resolve().unwrap().is_some()); // ignored when disabled
+    order_lib.entries[1].enabled = true;
+    assert!(order_lib.sort_by_dependencies().unwrap());
+    assert!(order_lib.resolve().unwrap().is_some());
+
+    // Stable topological sort preserves relative order of unrelated mods and keeps disabled rows in place.
+    let u1 = make(json!({"name": "Unrelated 1"}));
+    let u2 = make(json!({"name": "Unrelated 2"}));
+    let off = make(json!({"name": "Disabled Mid"}));
+    let a = make(json!({"name": "A", "id": "a"}));
+    let b = make(json!({"name": "B", "id": "b", "requires": ["a"]}));
+    let c = make(json!({"name": "C", "id": "c", "load_after": ["b"]}));
+    let mut stable = ModLibrary::default();
+    for p in [c, u1, off, b, u2, a] {
+        stable.add(p).unwrap();
+    }
+    stable.entries[2].enabled = false;
+    assert!(stable.sort_by_dependencies().unwrap());
+    assert_eq!(
+        stable
+            .entries
+            .iter()
+            .map(|e| (e.package.name(), e.enabled))
+            .collect::<Vec<_>>(),
+        [
+            ("Unrelated 1", true),
+            ("Unrelated 2", true),
+            ("Disabled Mid", false),
+            ("A", true),
+            ("B", true),
+            ("C", true),
+        ]
+    );
+    assert!(stable.resolve().unwrap().is_some());
+
+    // Cycle detection in both `resolve()` and `sort_by_dependencies()`.
+    // Downstream dependents of a cycle and upstream prerequisites are excluded
+    // from the reported cycle members.
+    let upstream = make(json!({"name": "Upstream", "id": "upstream"}));
+    let cyc_a = make(json!({"name": "Cycle A", "id": "cyc-a", "requires": ["upstream", "cyc-b"]}));
+    let cyc_b = make(json!({"name": "Cycle B", "id": "cyc-b", "load_after": ["cyc-a"]}));
+    let downstream_1 = make(json!({"name": "Downstream 1", "id": "down-1", "requires": ["cyc-a"]}));
+    let downstream_2 =
+        make(json!({"name": "Downstream 2", "id": "down-2", "load_after": ["down-1"]}));
+    let mut cyc = ModLibrary::default();
+    for p in [upstream, cyc_a, cyc_b, downstream_1, downstream_2] {
+        cyc.add(p).unwrap();
+    }
+    let cyc_err = cyc.resolve().err().unwrap();
+    assert_eq!(cyc_err, "Circular dependency between: Cycle A, Cycle B.");
+    assert_eq!(cyc.sort_by_dependencies().unwrap_err(), cyc_err);
+    assert!(!cyc.can_sort_by_dependencies());
+
+    // Explicit `id` vs derived fallback `id` collisions are rejected in both insertion orders.
+    let fallback_foo = make(json!({"name": "Foo Bar"})); // fallback id: "foo-bar"
+    let explicit_foo = make(json!({"name": "Custom Name", "id": "foo-bar"}));
+    for pair in [
+        [fallback_foo.clone(), explicit_foo.clone()],
+        [explicit_foo.clone(), fallback_foo.clone()],
+    ] {
+        let mut coll = ModLibrary::default();
+        coll.add(pair[0].clone()).unwrap();
+        let err = coll.add(pair[1].clone()).unwrap_err();
+        assert!(
+            err.contains("Mod id 'foo-bar' is already in the list"),
+            "{err}"
+        );
+    }
+
+    // Multiple mods with colliding derived fallback IDs ("Foo Bar" and "Foo-Bar")
+    // are both checked by `requires`, `load_after`, and `conflicts`.
+    let foo_space = make(json!({"name": "Foo Bar"})); // fallback id: "foo-bar"
+    let foo_dash = make(json!({"name": "Foo-Bar"})); // fallback id: "foo-bar"
+
+    // `load_after` must load after BOTH matching fallback providers.
+    let after_foo = make(json!({"name": "After Foo", "load_after": ["foo-bar"]}));
+    let mut dup_fb = ModLibrary::default();
+    dup_fb.add(foo_space.clone()).unwrap();
+    dup_fb.add(after_foo).unwrap();
+    dup_fb.add(foo_dash.clone()).unwrap();
+    assert_eq!(
+        dup_fb.resolve().err().unwrap(),
+        "After Foo must load after 'Foo-Bar'."
+    );
+    assert!(dup_fb.sort_by_dependencies().unwrap());
+    assert_eq!(
+        dup_fb
+            .entries
+            .iter()
+            .map(|e| e.package.name())
+            .collect::<Vec<_>>(),
+        ["Foo Bar", "Foo-Bar", "After Foo"]
+    );
+    assert!(dup_fb.resolve().unwrap().is_some());
+
+    // `requires` must also load after BOTH matching fallback providers.
+    let req_foo = make(json!({"name": "Req Foo", "requires": ["foo-bar"]}));
+    let mut dup_req = ModLibrary::default();
+    dup_req.add(foo_space.clone()).unwrap();
+    dup_req.add(req_foo).unwrap();
+    dup_req.add(foo_dash.clone()).unwrap();
+    assert_eq!(
+        dup_req.resolve().err().unwrap(),
+        "Req Foo must load after 'Foo-Bar'."
+    );
+    assert!(dup_req.sort_by_dependencies().unwrap());
+    assert_eq!(
+        dup_req
+            .entries
+            .iter()
+            .map(|e| e.package.name())
+            .collect::<Vec<_>>(),
+        ["Foo Bar", "Foo-Bar", "Req Foo"]
+    );
+    assert!(dup_req.resolve().unwrap().is_some());
+
+    // `conflicts` matches every enabled fallback provider even if the first is disabled.
+    let conf_foo = make(json!({"name": "Conf Foo", "conflicts": ["foo-bar"]}));
+    let mut dup_conf = ModLibrary::default();
+    dup_conf.add(foo_space).unwrap();
+    dup_conf.add(foo_dash).unwrap();
+    dup_conf.add(conf_foo).unwrap();
+    assert_eq!(
+        dup_conf.resolve().err().unwrap(),
+        "Conf Foo conflicts with 'Foo Bar'."
+    );
+    dup_conf.entries[0].enabled = false;
+    assert_eq!(
+        dup_conf.resolve().err().unwrap(),
+        "Conf Foo conflicts with 'Foo-Bar'."
+    );
+    dup_conf.entries[1].enabled = false;
+    assert!(dup_conf.resolve().unwrap().is_some());
+
+    // Out-of-order diagnostic includes display name and slug when they differ.
+    let custom_core = make(json!({"name": "My Core Pack", "id": "core-id"}));
+    let custom_addon = make(json!({"name": "My Addon", "requires": ["core-id"]}));
+    let mut custom_order = ModLibrary::single(custom_addon);
+    custom_order.add(custom_core).unwrap();
+    assert_eq!(
+        custom_order.resolve().err().unwrap(),
+        "My Addon must load after 'My Core Pack' (core-id)."
+    );
+
+    // `target_game` compatibility checks: Free Pack vs Yuri's Revenge vs Any.
+    let free_mod = make(json!({"name": "Free Mod", "target_game": "free"}));
+    let yr_mod = make(json!({"name": "YR Mod", "target_game": "yr"}));
+    let any_mod = make(json!({"name": "Any Mod", "target_game": "any"}));
+
+    let free_lib = ModLibrary::single(free_mod);
+    assert!(free_lib.resolve_for(Some(Pack::Free)).unwrap().is_some());
+    assert!(
+        free_lib
+            .resolve_for(Some(Pack::Yuri))
+            .err()
+            .unwrap()
+            .contains("Free Mod targets Free Pack, not Yuri's Revenge")
+    );
+
+    let yr_lib = ModLibrary::single(yr_mod);
+    assert!(yr_lib.resolve_for(Some(Pack::Yuri)).unwrap().is_some());
+    assert!(
+        yr_lib
+            .resolve_for(Some(Pack::Free))
+            .err()
+            .unwrap()
+            .contains("YR Mod targets Yuri's Revenge, not Free Pack")
+    );
+
+    let any_lib = ModLibrary::single(any_mod);
+    assert!(any_lib.resolve_for(Some(Pack::Free)).unwrap().is_some());
+    assert!(any_lib.resolve_for(Some(Pack::Yuri)).unwrap().is_some());
+}
+
+#[test]
+fn layered_art_packs_record_layering_override_and_provider_summary() {
+    let a = packed("Alpha", "Dawn", SIMPLE);
+    let b = packed("Beta", "Dusk", SIMPLE);
+    let mut lib = ModLibrary::single(a.clone());
+    lib.add(b.clone()).unwrap();
+    let set = lib.resolve().unwrap().unwrap();
+    assert_eq!(set.art.len(), 2);
+    assert_eq!(set.art_provider(), Some("Beta"));
+    assert_eq!(set.art_provider_summary().as_deref(), Some("Alpha, Beta"));
+    assert!(
+        set.overrides
+            .iter()
+            .any(|line| line == "Beta layers art over earlier mods."),
+        "{:?}",
+        set.overrides
+    );
+}
+
+#[test]
+fn effects_validation_layering_cap_and_hd_budget() {
+    let png_a = art::tests::png(8, 4, [255, 0, 0, 255]);
+    let png_b = art::tests::png(16, 8, [0, 255, 0, 255]);
+    let png_c = art::tests::png(8, 4, [0, 0, 255, 255]);
+
+    // Reject unknown `on`, missing `anim` target, duplicate trigger within one mod,
+    // and declaring both `vehicle_destroyed` and default `on: destroyed`.
+    for bad in [
+        json!({"schema":1,"name":"Bad","effects":[{"on":"spawned","target":"X","file":"a.png","columns":1,"rows":1}]}),
+        json!({"schema":1,"name":"Bad","effects":[{"on":"anim","file":"a.png","columns":1,"rows":1}]}),
+        json!({"schema":1,"name":"Bad","effects":[
+            {"on":"anim","target":"EXP1","file":"a.png","columns":1,"rows":1},
+            {"on":"anim","target":"exp1","file":"a.png","columns":1,"rows":1}
+        ]}),
+        json!({"schema":1,"name":"Bad",
+            "vehicle_destroyed":{"file":"a.png","columns":1,"rows":1},
+            "effects":[{"on":"destroyed","file":"a.png","columns":1,"rows":1}]
+        }),
+    ] {
+        assert!(
+            ModPackage::parse(&zip(&[
+                ("mod.json", bad.to_string().as_bytes()),
+                ("a.png", &png_a),
+            ]))
+            .is_err(),
+            "should reject {bad}"
+        );
+    }
+
+    // Mod A declares MESKIFF destroyed + ART-EXP1 anim + default destroyed.
+    // Mod B overrides ART-EXP1 anim (HD scale 2) + adds CARX destroyed.
+    let mod_a = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "FxA",
+                    "effects": [
+                        {"on": "destroyed", "file": "a.png", "columns": 2, "rows": 1},
+                        {"on": "destroyed", "target": "meskiff", "file": "a.png", "columns": 2, "rows": 1, "offset": [0, -4]},
+                        {"on": "anim", "target": "art-exp1", "file": "a.png", "columns": 2, "rows": 1}
+                    ]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("a.png", &png_a),
+        ]))
+        .unwrap(),
+    );
+    let mod_b = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "FxB",
+                    "effects": [
+                        {"on": "destroyed", "target": "CARX", "file": "c.png", "columns": 2, "rows": 1},
+                        {"on": "anim", "target": "ART-EXP1", "file": "b.png", "columns": 2, "rows": 1, "scale": 2}
+                    ]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("b.png", &png_b),
+            ("c.png", &png_c),
+        ]))
+        .unwrap(),
+    );
+    let mut lib = ModLibrary::single(mod_a);
+    lib.add(mod_b).unwrap();
+    let set = lib.resolve().unwrap().unwrap();
+    assert!(set.effects.vehicle_destroyed.is_some());
+    assert!(set.effects.destroyed_by_type.contains_key("MESKIFF"));
+    assert!(set.effects.destroyed_by_type.contains_key("CARX"));
+    assert_eq!(set.effects.anims["ART-EXP1"].scale, 2);
+    assert!(
+        set.overrides
+            .iter()
+            .any(|o| o == "FxB replaces animation effect ART-EXP1."),
+        "{:?}",
+        set.overrides
+    );
+    // Every resolved sheet has a unique Sheet.id so Frames never collide.
+    let ids: std::collections::BTreeSet<usize> = set
+        .effects
+        .vehicle_destroyed
+        .iter()
+        .chain(set.effects.destroyed_by_type.values())
+        .chain(set.effects.anims.values())
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(ids.len(), 4);
+
+    // Aggregate 32-effect cap across enabled mods.
+    let make_many = |name: &str, count: usize| {
+        let entries: Vec<_> = (0..count)
+            .map(|i| {
+                json!({
+                    "on": "anim",
+                    "target": format!("{name}_A{i}"),
+                    "file": "a.png",
+                    "columns": 2,
+                    "rows": 1
+                })
+            })
+            .collect();
+        Arc::new(
+            ModPackage::parse(&zip(&[
+                (
+                    "mod.json",
+                    json!({"schema": 1, "name": name, "effects": entries})
+                        .to_string()
+                        .as_bytes(),
+                ),
+                ("a.png", &png_a),
+            ]))
+            .unwrap(),
+        )
+    };
+    let mut cap_lib = ModLibrary::single(make_many("ManyA", 20));
+    cap_lib.add(make_many("ManyB", 13)).unwrap();
+    assert!(
+        cap_lib
+            .resolve()
+            .err()
+            .unwrap()
+            .contains("above 32 mod effects")
+    );
+
+    // Aggregate 16M HD pixel budget applies across `effects` sheets as well.
+    let big_png = art::tests::png(4096, 2048, [255, 80, 20, 255]);
+    let make_big_fx = |name: &str| {
+        zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": name,
+                    "effects": [{
+                        "on": "anim",
+                        "target": "BIG_BOOM",
+                        "file": "fx.png",
+                        "columns": 4,
+                        "rows": 2,
+                        "scale": 4
+                    }]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("fx.png", &big_png),
+        ])
+    };
+    let mut hd_lib = ModLibrary::default();
+    hd_lib
+        .add(Arc::new(ModPackage::parse(&make_big_fx("BigFx1")).unwrap()))
+        .unwrap();
+    hd_lib
+        .add(Arc::new(ModPackage::parse(&make_big_fx("BigFx2")).unwrap()))
+        .unwrap();
+    hd_lib
+        .add(Arc::new(ModPackage::parse(&make_big_fx("BigFx3")).unwrap()))
+        .unwrap();
+    assert!(hd_lib.resolve().err().unwrap().contains("16M pixel budget"));
+    hd_lib.entries[2].enabled = false;
+    assert!(hd_lib.resolve().is_ok());
+}
+
+#[test]
+fn effect_image_deduplication_mixed_scale_and_1x_aggregate_budget() {
+    let png_1m = art::tests::png(1024, 1024, [200, 100, 50, 255]);
+
+    // (a) 32 `effects` entries sharing one 1M-pixel PNG decode once, share `Arc::ptr_eq`,
+    // and count its pixels only once against the 16M budget.
+    let shared_entries: Vec<_> = (0..32)
+        .map(|i| {
+            json!({
+                "on": "anim",
+                "target": format!("SHARED_{i}"),
+                "file": "shared.png",
+                "columns": 2,
+                "rows": 2
+            })
+        })
+        .collect();
+    let shared_pkg = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({"schema": 1, "name": "Shared32", "effects": shared_entries})
+                    .to_string()
+                    .as_bytes(),
+            ),
+            ("shared.png", &png_1m),
+        ]))
+        .unwrap(),
+    );
+    assert_eq!(shared_pkg.effects.len(), 32);
+    assert_eq!(shared_pkg.unique_effect_pixels(), 1024 * 1024);
+    let first_img = shared_pkg.effects[0].1.image();
+    assert!(
+        shared_pkg
+            .effects
+            .iter()
+            .all(|(_, sheet)| Arc::ptr_eq(first_img, sheet.image())),
+        "all 32 effect entries referencing one PNG must share the decoded Arc<RgbaImage>"
+    );
+
+    // Mixed scale on the same PNG validates per-entry dimensions and per-scale pixel caps.
+    let png_8x8 = art::tests::png(8, 8, [10, 20, 30, 255]);
+    let mixed_ok = ModPackage::parse(&zip(&[
+        (
+            "mod.json",
+            json!({
+                "schema": 1,
+                "name": "MixedOk",
+                "effects": [
+                    {"on": "anim", "target": "A1", "file": "fx.png", "columns": 2, "rows": 1, "scale": 1},
+                    {"on": "anim", "target": "A2", "file": "fx.png", "columns": 2, "rows": 1, "scale": 2}
+                ]
+            })
+            .to_string()
+            .as_bytes(),
+        ),
+        ("fx.png", &png_8x8),
+    ]))
+    .unwrap();
+    assert!(Arc::ptr_eq(
+        mixed_ok.effects[0].1.image(),
+        mixed_ok.effects[1].1.image()
+    ));
+
+    // Scale 2 on a shared 6x4 (2-col => 3x4 cell) PNG must be rejected even after scale 1 succeeds.
+    let png_6x4 = art::tests::png(6, 4, [10, 20, 30, 255]);
+    assert!(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "MixedBadDiv",
+                    "effects": [
+                        {"on": "anim", "target": "A1", "file": "fx.png", "columns": 2, "rows": 1, "scale": 1},
+                        {"on": "anim", "target": "A2", "file": "fx.png", "columns": 2, "rows": 1, "scale": 2}
+                    ]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("fx.png", &png_6x4),
+        ]))
+        .is_err()
+    );
+
+    // Scale 1 on a shared 2048x1024 (2M px) PNG must be rejected even after scale 2 succeeds.
+    let png_2m = art::tests::png(2048, 1024, [10, 20, 30, 255]);
+    assert!(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "MixedBadCap",
+                    "effects": [
+                        {"on": "anim", "target": "A1", "file": "fx.png", "columns": 4, "rows": 2, "scale": 2},
+                        {"on": "anim", "target": "A2", "file": "fx.png", "columns": 4, "rows": 2, "scale": 1}
+                    ]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("fx.png", &png_2m),
+        ]))
+        .is_err()
+    );
+
+    // (b) Distinct 1x PNGs exceeding the 16M aggregate pixel cap are rejected in ModPackage::load,
+    // ModLibrary::add, and ModLibrary::import.
+    let build_distinct_1x = |name: &str, count: usize| {
+        let entries: Vec<_> = (0..count)
+            .map(|i| {
+                json!({
+                    "on": "anim",
+                    "target": format!("{name}_FX{i}"),
+                    "file": format!("fx{i}.png"),
+                    "columns": 2,
+                    "rows": 2
+                })
+            })
+            .collect();
+        let manifest = json!({"schema": 1, "name": name, "effects": entries}).to_string();
+        let names: Vec<String> = (0..count).map(|i| format!("fx{i}.png")).collect();
+        let mut files: Vec<(&str, &[u8])> = Vec::with_capacity(count + 1);
+        files.push(("mod.json", manifest.as_bytes()));
+        for file_name in &names {
+            files.push((file_name.as_str(), &png_1m));
+        }
+        zip(&files)
+    };
+
+    // 16 distinct 1M-px 1x PNGs fit cleanly; 17 exceed the 16M cap in ModPackage::load.
+    let ok_16 = ModPackage::parse(&build_distinct_1x("Exact16", 16)).unwrap();
+    assert_eq!(ok_16.unique_effect_pixels(), 16 * 1024 * 1024);
+    assert!(
+        ModPackage::parse(&build_distinct_1x("Over17", 17))
+            .unwrap_err()
+            .contains("16M pixel budget")
+    );
+
+    // Two mods of 9 distinct 1M-px 1x PNGs each (18M > 16M) can both be
+    // installed locally, but enabling both fails resolve() against the 16M cap.
+    let zip_9a = build_distinct_1x("NineA", 9);
+    let zip_9b = build_distinct_1x("NineB", 9);
+    let mut add_lib = ModLibrary::default();
+    add_lib
+        .add(Arc::new(ModPackage::parse(&zip_9a).unwrap()))
+        .unwrap();
+    add_lib
+        .add(Arc::new(ModPackage::parse(&zip_9b).unwrap()))
+        .unwrap();
+    assert!(
+        add_lib
+            .resolve()
+            .err()
+            .unwrap()
+            .contains("16M pixel budget")
+    );
+    add_lib.entries[1].enabled = false;
+    assert!(add_lib.resolve().is_ok());
+
+    // In a verified room import, the second package is rejected before accepting.
+    let mut import_lib = ModLibrary::default();
+    let info_a = ModInfo {
+        name: "NineA".into(),
+        zip: FileInfo::of(&zip_9a),
+        scripts: Scripts::default(),
+    };
+    let info_b = ModInfo {
+        name: "NineB".into(),
+        zip: FileInfo::of(&zip_9b),
+        scripts: Scripts::default(),
+    };
+    pollster::block_on(Box::pin(import_lib.import(
+        zip_9a.into(),
+        Some(&info_a),
+        &mut Work::default(),
+    )))
+    .unwrap();
+    assert!(
+        pollster::block_on(Box::pin(import_lib.import(
+            zip_9b.into(),
+            Some(&info_b),
+            &mut Work::default(),
+        )))
+        .unwrap_err()
+        .contains("16M pixel budget")
+    );
+}
+
+#[test]
+fn strings_manifest_and_json_validation() {
+    let valid = json!({
+        "schema": 1,
+        "labels": {"NAME:E1": "Rifle Trooper"},
+        "units": {"LANTERN": "Relay Rover", "vehicle:DUAL": "Dual Tank"},
+        "countries": {"Frost": "Northern Frost"}
+    })
+    .to_string();
+    let pkg = ModPackage::parse(&zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Labels","strings":"strings.json"}"#,
+        ),
+        ("strings.json", valid.as_bytes()),
+    ]))
+    .unwrap();
+    let contents = pkg.contents();
+    assert!(contents.strings);
+    assert_eq!(contents.summary(None), "Strings");
+    assert!(pkg.strings.is_some());
+
+    // Explicit null on strings must be rejected.
+    assert!(
+        error(&[(
+            "mod.json",
+            br#"{"schema":1,"name":"NullStrings","strings":null}"#,
+        )])
+        .contains("wrong field type")
+    );
+    // Missing declared file and non-.json extension must be rejected.
+    assert!(
+        error(&[(
+            "mod.json",
+            br#"{"schema":1,"name":"MissingStrings","strings":"strings.json"}"#,
+        )])
+        .contains("Strings")
+    );
+    assert!(
+        error(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"WrongExt","strings":"strings.txt"}"#,
+            ),
+            ("strings.txt", valid.as_bytes()),
+        ])
+        .contains(".json")
+    );
+    // Invalid strings.json content is rejected with a Strings diagnostic.
+    assert!(
+        error(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"BadStrings","strings":"strings.json"}"#,
+            ),
+            (
+                "strings.json",
+                br#"{"schema":1,"labels":{"Name:A":"1","name:a":"2"}}"#,
+            ),
+        ])
+        .contains("duplicate key")
+    );
+}
+
+#[test]
+fn strings_layer_in_load_order_and_enforce_combined_cap() {
+    let make = |name: &str, data: serde_json::Value| {
+        Arc::new(
+            ModPackage::parse(&zip(&[
+                (
+                    "mod.json",
+                    json!({"schema": 1, "name": name, "strings": "strings.json"})
+                        .to_string()
+                        .as_bytes(),
+                ),
+                ("strings.json", data.to_string().as_bytes()),
+            ]))
+            .unwrap(),
+        )
+    };
+    let a = make(
+        "First",
+        json!({
+            "schema": 1,
+            "labels": {"NAME:E1": "First Trooper", "ONLY_A": "From A"},
+            "units": {"vehicle:DUAL": "First Dual"},
+            "countries": {"Frost": "First Frost"}
+        }),
+    );
+    let b = make(
+        "Second",
+        json!({
+            "schema": 1,
+            "labels": {"NAME:E1": "Second Trooper"},
+            "units": {"VEHICLE:DUAL": "Second Dual"},
+            "countries": {"frost": "Second Frost", "Ember": "Southern Ember"}
+        }),
+    );
+    let mut lib = ModLibrary::single(a.clone());
+    lib.add(b.clone()).unwrap();
+    let set = lib.resolve().unwrap().unwrap();
+    let s = set.strings.as_ref().unwrap();
+    let u = |t: &str| t.encode_utf16().collect::<Vec<u16>>();
+    assert_eq!(s.labels.get(&b"name:e1"[..]), Some(&u("Second Trooper")));
+    assert_eq!(s.labels.get(&b"only_a"[..]), Some(&u("From A")));
+    assert_eq!(
+        s.qualified_units.get(&("vehicle", b"dual".to_vec())),
+        Some(&u("Second Dual"))
+    );
+    assert_eq!(s.find_country("Frost"), Some("Second Frost"));
+    assert_eq!(s.find_country("Ember"), Some("Southern Ember"));
+    assert!(
+        set.overrides
+            .iter()
+            .any(|msg| msg == "Second layers custom strings over earlier mods."),
+        "{:?}",
+        set.overrides
+    );
+
+    // Reordering flips the winner cleanly.
+    let mut rev = ModLibrary::single(b);
+    rev.add(a).unwrap();
+    let set_rev = rev.resolve().unwrap().unwrap();
+    let sr = set_rev.strings.as_ref().unwrap();
+    assert_eq!(sr.labels.get(&b"name:e1"[..]), Some(&u("First Trooper")));
+    assert_eq!(sr.find_country("Frost"), Some("First Frost"));
+
+    // Combined entries > MAX_COMBINED_ENTRIES (4,096) are rejected.
+    let bulk = |prefix: &str, count: usize| {
+        let mut map = serde_json::Map::new();
+        for i in 0..count {
+            map.insert(format!("{prefix}{i}"), json!("v"));
+        }
+        json!({"schema": 1, "labels": map})
+    };
+    let mut cap_lib = ModLibrary::single(make("CapA", bulk("A", 2048)));
+    cap_lib.add(make("CapB", bulk("B", 2048))).unwrap();
+    assert!(cap_lib.resolve().is_ok());
+    cap_lib.add(make("CapC", bulk("C", 1))).unwrap();
+    assert!(
+        cap_lib
+            .resolve()
+            .expect_err("should exceed combined custom string cap")
+            .contains("4096 custom strings")
+    );
+}
+
+#[test]
+fn audio_manifest_validates_formats_deduplicates_and_rejects_invalid() {
+    use glasnost_fmt::adpcm::IMA_MAX_INDEX;
+    use glasnost_fmt::aud::{AudCompression, AudWriter};
+    use glasnost_fmt::pcm::Pcm;
+    use glasnost_fmt::wav::{WavInfo, ima_wav};
+
+    let pcm1 = Pcm::synthetic_tone(22050, 1, 400, 40, 6000, 1);
+    let pcm2 = Pcm::synthetic_tone(11025, 1, 300, 50, 5000, 2);
+    let wav1 = pcm1.to_wav();
+    let (ima_wav_bytes, _) = ima_wav(&pcm1, 256);
+    let aud_ima = AudWriter {
+        compression: AudCompression::Ima,
+        pcm: pcm2.clone(),
+        chunk_frames: 256,
+    }
+    .write();
+    let aud_ww = AudWriter {
+        compression: AudCompression::Westwood,
+        pcm: pcm2,
+        chunk_frames: 256,
+    }
+    .write();
+
+    let audio_json = json!({
+        "schema": 1,
+        "sounds": {
+            "ZapFire": {
+                "files": ["audio/zap1.wav", "audio/zap2.aud"],
+                "volume": 85,
+                "min_volume": 15,
+                "priority": "high",
+                "range": 12,
+                "limit": 4,
+                "loop": false,
+                "random": true,
+                "local": true,
+                "global": false,
+                "shroud": true
+            },
+            "SharedCue": {
+                "files": ["AUDIO/ZAP1.WAV", "audio/ww.aud"]
+            }
+        },
+        "speech": {
+            "EVA_TestReady": {
+                "file": "audio/ima.wav",
+                "sides": ["allied", "soviet"],
+                "priority": "important"
+            }
+        },
+        "music": [
+            {
+                "id": "MOD_THEME_1",
+                "name": "Iron Horizon",
+                "file": "audio/zap1.wav",
+                "normal": true,
+                "repeat": false,
+                "side": "allied"
+            },
+            {
+                "id": "MOD_THEME_2",
+                "file": "audio/ima.wav",
+                "side": 1
+            }
+        ]
+    });
+    let mod_json = json!({
+        "schema": 1,
+        "name": "Sound Pack",
+        "audio": "audio/audio.json"
+    });
+    let pkg = ModPackage::parse(&zip(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        ("audio/audio.json", audio_json.to_string().as_bytes()),
+        ("audio/zap1.wav", &wav1),
+        ("audio/zap2.aud", &aud_ima),
+        ("audio/ww.aud", &aud_ww),
+        ("audio/ima.wav", &ima_wav_bytes),
+    ]))
+    .unwrap();
+    assert_eq!(pkg.contents().summary(None), "Audio");
+    let audio = pkg.audio.as_ref().unwrap();
+    assert_eq!(audio.sounds.len(), 2);
+    assert_eq!(audio.speech.len(), 1);
+    assert_eq!(audio.music.len(), 2);
+
+    // Identical path across sounds and music is deduplicated to one Arc<Vec<u8>>.
+    let zap_blob = &audio.sounds["ZAPFIRE"].files[0];
+    let shared_blob = &audio.sounds["SHAREDCUE"].files[0];
+    let music_blob = &audio.music[0].bytes;
+    assert!(Arc::ptr_eq(zap_blob, shared_blob));
+    assert!(Arc::ptr_eq(zap_blob, music_blob));
+    assert_eq!(
+        audio.unique_bytes(),
+        wav1.len() + aud_ima.len() + aud_ww.len() + ima_wav_bytes.len()
+    );
+
+    // Explicit `null` in mod.json is rejected.
+    assert!(
+        error(&[("mod.json", br#"{"schema":1,"name":"Bad","audio":null}"#)]).contains("mod.json")
+    );
+
+    // Reject invalid audio.json payloads (nulls, duplicates, unknown fields, bad ranges).
+    let bad_manifest = |raw: &str| {
+        error(&[
+            ("mod.json", mod_json.to_string().as_bytes()),
+            ("audio/audio.json", raw.as_bytes()),
+            ("audio/zap1.wav", &wav1),
+            ("audio/zap2.aud", &aud_ima),
+        ])
+    };
+    for raw in [
+        r#"[]"#,
+        r#"{"schema":2,"sounds":{"A":{"files":["audio/zap1.wav"]}}}"#,
+        r#"{"schema":1}"#,
+        r#"{"schema":1,"extra":true,"sounds":{"A":{"files":["audio/zap1.wav"]}}}"#,
+        r#"{"schema":1,"sounds":null}"#,
+        r#"{"schema":1,"speech":null}"#,
+        r#"{"schema":1,"music":null}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":["audio/zap1.wav"],"volume":null}}}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":["audio/zap1.wav"]},"a":{"files":["audio/zap1.wav"]}}}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":["audio/zap1.wav"]}},"sounds":{"B":{"files":["audio/zap1.wav"]}}}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":[]}}}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":["audio/zap1.wav"],"volume":101}}}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":["audio/zap1.wav"],"priority":"urgent"}}}"#,
+        r#"{"schema":1,"sounds":{"A":["audio/zap1.wav"]}}"#,
+        r#"{"schema":1,"speech":{"S":{"file":"audio/zap1.wav","sides":[]}}}"#,
+        r#"{"schema":1,"speech":{"S":{"file":"audio/zap1.wav","sides":["allied","allied"]}}}"#,
+        r#"{"schema":1,"speech":{"S":{"file":"audio/zap1.wav","sides":null}}}"#,
+        r#"{"schema":1,"speech":{"S":{"file":"audio/zap1.wav"},"s":{"file":"audio/zap1.wav"}}}"#,
+        r#"{"schema":1,"music":[{"id":"T1","file":"audio/zap1.wav","side":null}]}"#,
+        r#"{"schema":1,"music":[{"id":"T1","file":"audio/zap1.wav"},{"id":"t1","file":"audio/zap1.wav"}]}"#,
+        r#"{"schema":1,"music":[{"id":"T1","file":"audio/zap2.aud"}]}"#,
+        r#"{"schema":1,"music":[{"id":"T1","file":"audio/zap1.wav","side":"mars"}]}"#,
+    ] {
+        let why = bad_manifest(raw);
+        assert!(
+            why.contains("Audio:"),
+            "expected Audio error for {raw}: {why}"
+        );
+    }
+
+    // Reject corrupt WAV, empty WAV, corrupt IMA block step index, and corrupt AUD.
+    let empty_wav = Pcm {
+        sample_rate: 22050,
+        channels: 1,
+        samples: Vec::new(),
+    }
+    .to_wav();
+    let info = WavInfo::parse(&ima_wav_bytes).unwrap();
+    let mut bad_ima = ima_wav_bytes.clone();
+    bad_ima[info.data_offset + 2] = IMA_MAX_INDEX + 1;
+    let one_sfx = json!({"schema": 1, "sounds": {"S": {"files": ["audio/bad.wav"]}}});
+    for bad_bytes in [b"not a wav".as_slice(), &empty_wav, &bad_ima] {
+        let why = error(&[
+            ("mod.json", mod_json.to_string().as_bytes()),
+            ("audio/audio.json", one_sfx.to_string().as_bytes()),
+            ("audio/bad.wav", bad_bytes),
+        ]);
+        assert!(why.contains("invalid or unsupported WAV"), "{why}");
+    }
+    let one_aud = json!({"schema": 1, "sounds": {"S": {"files": ["audio/bad.aud"]}}});
+    let why = error(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        ("audio/audio.json", one_aud.to_string().as_bytes()),
+        ("audio/bad.aud", b"corrupt aud bytes"),
+    ]);
+    assert!(why.contains("invalid or unsupported AUD"), "{why}");
+
+    // Reject per-mod sound cap (> 128).
+    let mut too_many = serde_json::Map::new();
+    for i in 0..129 {
+        too_many.insert(format!("S{i}"), json!({"files": ["audio/zap1.wav"]}));
+    }
+    let why = error(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        (
+            "audio/audio.json",
+            json!({"schema": 1, "sounds": too_many})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("audio/zap1.wav", &wav1),
+    ]);
+    assert!(why.contains("128"), "{why}");
+}
+
+#[test]
+fn audio_layers_in_load_order_and_enforces_combined_caps() {
+    use glasnost_audio::speech::LinePriority;
+    use glasnost_fmt::pcm::Pcm;
+
+    let wav_a = Pcm::synthetic_tone(11025, 1, 200, 40, 5000, 11).to_wav();
+    let wav_b = Pcm::synthetic_tone(11025, 1, 200, 40, 5000, 22).to_wav();
+
+    let make = |name: &str, audio_json: serde_json::Value, wav: &[u8]| {
+        Arc::new(
+            ModPackage::parse(&zip(&[
+                (
+                    "mod.json",
+                    json!({"schema": 1, "name": name, "audio": "audio.json"})
+                        .to_string()
+                        .as_bytes(),
+                ),
+                ("audio.json", audio_json.to_string().as_bytes()),
+                ("s.wav", wav),
+            ]))
+            .unwrap(),
+        )
+    };
+
+    let mod_a = make(
+        "First",
+        json!({
+            "schema": 1,
+            "sounds": {
+                "SharedSfx": {"files": ["s.wav"], "volume": 70},
+                "OnlyA": {"files": ["s.wav"]}
+            },
+            "speech": {
+                "EVA_Ready": {"file": "s.wav", "priority": "normal"}
+            },
+            "music": [
+                {"id": "LOADING", "file": "s.wav", "normal": false},
+                {"id": "TRACK_A", "file": "s.wav"}
+            ]
+        }),
+        &wav_a,
+    );
+    let mod_b = make(
+        "Second",
+        json!({
+            "schema": 1,
+            "sounds": {
+                "sharedsfx": {"files": ["s.wav"], "volume": 95}
+            },
+            "speech": {
+                "eva_ready": {"file": "s.wav", "sides": ["allied"], "priority": "critical"}
+            },
+            "music": [
+                {"id": "loading", "file": "s.wav", "normal": false, "repeat": true},
+                {"id": "TRACK_B", "file": "s.wav"}
+            ]
+        }),
+        &wav_b,
+    );
+
+    let mut lib = ModLibrary::single(mod_a.clone());
+    lib.add(mod_b.clone()).unwrap();
+    let set = lib.resolve().unwrap().unwrap();
+    assert!(
+        set.overrides
+            .iter()
+            .any(|m| m == "Second layers custom audio over earlier mods."),
+        "{:?}",
+        set.overrides
+    );
+    let audio = set.audio.as_ref().unwrap();
+    assert_eq!(audio.sounds["SHAREDSFX"].volume, 95);
+    assert_eq!(*audio.sounds["SHAREDSFX"].files[0], wav_b);
+    assert!(audio.sounds.contains_key("ONLYA"));
+    // Partial-side speech layering: Allied came from B, Soviet & Yuri stayed from A.
+    let eva = &audio.speech["EVA_READY"];
+    assert_eq!(*eva.samples[0].as_ref().unwrap().as_slice(), wav_b);
+    assert_eq!(*eva.samples[1].as_ref().unwrap().as_slice(), wav_a);
+    assert_eq!(*eva.samples[2].as_ref().unwrap().as_slice(), wav_a);
+    assert_eq!(eva.priority, Some(LinePriority::Critical));
+    // Music: LOADING overridden in place (index 0), TRACK_A kept (1), TRACK_B appended (2).
+    assert_eq!(audio.music.len(), 3);
+    assert!(audio.music[0].id.eq_ignore_ascii_case("LOADING"));
+    assert_eq!(*audio.music[0].bytes, wav_b);
+    assert!(audio.music[0].repeat);
+    assert_eq!(audio.music[1].id, "TRACK_A");
+    assert_eq!(audio.music[2].id, "TRACK_B");
+
+    // Combined sound cap (> 256) is rejected cleanly.
+    let bulk_sounds = |prefix: &str, count: usize| {
+        let mut map = serde_json::Map::new();
+        for i in 0..count {
+            map.insert(format!("{prefix}{i}"), json!({"files": ["s.wav"]}));
+        }
+        json!({"schema": 1, "sounds": map})
+    };
+    let mut cap_lib = ModLibrary::single(make("CapA", bulk_sounds("A", 128), &wav_a));
+    cap_lib
+        .add(make("CapB", bulk_sounds("B", 128), &wav_a))
+        .unwrap();
+    assert!(cap_lib.resolve().is_ok());
+    cap_lib
+        .add(make("CapC", bulk_sounds("C", 1), &wav_a))
+        .unwrap();
+    assert!(
+        cap_lib
+            .resolve()
+            .expect_err("should exceed combined custom sound cap")
+            .contains("256 custom sounds")
+    );
+}
+
+#[test]
+fn audio_clip_rejects_westwood_and_ima_decompression_bombs_and_cleans_manifest_errors() {
+    use glasnost_fmt::aud::{AudCompression, CHUNK_ID};
+    use glasnost_fmt::pcm::Pcm;
+    use glasnost_fmt::wav::WavInfo;
+
+    // Tiny Westwood AUD (~141 KiB raw) claiming 17_920_000 bytes (> 16 MiB) of
+    // decoded 16-bit PCM: must be rejected cleanly before decoding.
+    let chunk_out: u16 = 64_000;
+    let chunk_in: u16 = 1_000;
+    let chunks: u32 = 140;
+    let output_size = u32::from(chunk_out) * chunks;
+    let compressed_size = (8 + u32::from(chunk_in)) * chunks;
+    let mut ww_bomb = Vec::with_capacity(12 + compressed_size as usize);
+    ww_bomb.extend_from_slice(&22050u16.to_le_bytes());
+    ww_bomb.extend_from_slice(&compressed_size.to_le_bytes());
+    ww_bomb.extend_from_slice(&output_size.to_le_bytes());
+    ww_bomb.push(0); // mono 8-bit
+    ww_bomb.push(AudCompression::Westwood.code());
+    for _ in 0..chunks {
+        ww_bomb.extend_from_slice(&chunk_in.to_le_bytes());
+        ww_bomb.extend_from_slice(&chunk_out.to_le_bytes());
+        ww_bomb.extend_from_slice(&CHUNK_ID.to_le_bytes());
+        ww_bomb.resize(ww_bomb.len() + usize::from(chunk_in), 0x00);
+    }
+    assert!(ww_bomb.len() < 200 * 1024);
+
+    let mod_json = json!({"schema": 1, "name": "Bomb Mod", "audio": "audio.json"});
+    let why = error(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        (
+            "audio.json",
+            json!({"schema": 1, "sounds": {"Boom": {"files": ["bomb.aud"]}}})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("bomb.aud", &ww_bomb),
+    ]);
+    assert!(why.contains("invalid or unsupported AUD"), "{why}");
+
+    // Valid mono IMA WAV (~4.35 MiB raw, <= 8 MiB) whose decoded 16-bit PCM is
+    // ~17.3 MiB (> 16 MiB clip cap): rejected for sounds/speech or shared
+    // music+sounds, but accepted for streamed music-only tracks.
+    let block_align: usize = 512;
+    let block_frames: usize = (block_align - 4) * 2 + 1; // 1017 frames/block
+    let num_blocks: usize = 8_500;
+    let total_frames = (block_frames * num_blocks) as u32;
+    let data_len = (block_align * num_blocks) as u32;
+    assert!((data_len as usize) < mod_audio::MAX_FILE_BYTES);
+    assert!((total_frames as usize) * 2 > mod_audio::MAX_DECODED_CLIP_BYTES);
+    let mut big_ima = Vec::with_capacity(60 + data_len as usize);
+    let riff_size = 4 + (8 + 20) + (8 + 4) + (8 + data_len);
+    big_ima.extend_from_slice(b"RIFF");
+    big_ima.extend_from_slice(&riff_size.to_le_bytes());
+    big_ima.extend_from_slice(b"WAVE");
+    big_ima.extend_from_slice(b"fmt ");
+    big_ima.extend_from_slice(&20u32.to_le_bytes());
+    big_ima.extend_from_slice(&0x11u16.to_le_bytes()); // IMA ADPCM
+    big_ima.extend_from_slice(&1u16.to_le_bytes()); // mono
+    big_ima.extend_from_slice(&22050u32.to_le_bytes());
+    big_ima.extend_from_slice(&11100u32.to_le_bytes()); // avg bytes/sec
+    big_ima.extend_from_slice(&(block_align as u16).to_le_bytes());
+    big_ima.extend_from_slice(&4u16.to_le_bytes()); // bits/sample
+    big_ima.extend_from_slice(&2u16.to_le_bytes()); // cbSize
+    big_ima.extend_from_slice(&(block_frames as u16).to_le_bytes());
+    big_ima.extend_from_slice(b"fact");
+    big_ima.extend_from_slice(&4u32.to_le_bytes());
+    big_ima.extend_from_slice(&total_frames.to_le_bytes());
+    big_ima.extend_from_slice(b"data");
+    big_ima.extend_from_slice(&data_len.to_le_bytes());
+    big_ima.resize(big_ima.len() + data_len as usize, 0);
+    assert_eq!(
+        WavInfo::parse(&big_ima).unwrap().frames(big_ima.len()),
+        u64::from(total_frames)
+    );
+
+    // Rejected as SFX clip.
+    let why_sfx = error(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        (
+            "audio.json",
+            json!({"schema": 1, "sounds": {"Big": {"files": ["big.wav"]}}})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("big.wav", &big_ima),
+    ]);
+    assert!(why_sfx.contains("invalid or unsupported WAV"), "{why_sfx}");
+
+    // Rejected when shared by both music and sounds.
+    let why_shared = error(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        (
+            "audio.json",
+            json!({
+                "schema": 1,
+                "sounds": {"Big": {"files": ["big.wav"]}},
+                "music": [{"id": "THEME_BIG", "file": "big.wav"}]
+            })
+            .to_string()
+            .as_bytes(),
+        ),
+        ("big.wav", &big_ima),
+    ]);
+    assert!(
+        why_shared.contains("invalid or unsupported WAV"),
+        "{why_shared}"
+    );
+
+    // Accepted when streamed as music only.
+    let music_pkg = ModPackage::parse(&zip(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        (
+            "audio.json",
+            json!({"schema": 1, "music": [{"id": "THEME_BIG", "file": "big.wav"}]})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("big.wav", &big_ima),
+    ]))
+    .expect("streamed IMA WAV music > 16 MiB PCM remains valid under 8 MiB raw cap");
+    assert_eq!(music_pkg.audio.as_ref().unwrap().music.len(), 1);
+
+    // Clean manifest JSON error classification: never echoes untrusted JSON
+    // fragments or duplicates serde's `at line X column Y`.
+    let tiny_wav = Pcm::synthetic_tone(11025, 1, 200, 40, 5000, 3).to_wav();
+    for raw in [
+        r#"{"schema":"untrusted_secret_token","sounds":{"A":{"files":["s.wav"]}}}"#,
+        r#"{"schema":1,"sounds":"untrusted_secret_token"}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":["s.wav"]}}} untrusted_secret_token"#,
+    ] {
+        let why = error(&[
+            ("mod.json", mod_json.to_string().as_bytes()),
+            ("audio.json", raw.as_bytes()),
+            ("s.wav", &tiny_wav),
+        ]);
+        assert!(why.contains("Audio: line "), "{why}");
+        assert!(
+            !why.contains("untrusted_secret_token"),
+            "must not echo untrusted JSON: {why}"
+        );
+        assert!(
+            !why.contains("at line "),
+            "must not duplicate serde line/column: {why}"
+        );
+    }
+}
+
+#[test]
+fn mod_library_enforces_cross_mod_32_mib_audio_budget() {
+    use glasnost_fmt::pcm::Pcm;
+
+    // 6 MiB plain 16-bit PCM WAV (3M silent samples -> compresses to a few KiB in ZIP).
+    let wav_6m = Pcm {
+        sample_rate: 22050,
+        channels: 1,
+        samples: vec![0; 3 * 1024 * 1024],
+    }
+    .to_wav();
+    assert!(wav_6m.len() > 6 * 1024 * 1024);
+    assert!(wav_6m.len() < mod_audio::MAX_FILE_BYTES);
+
+    let make_zip = |name: &str, prefix: &str| {
+        let f0 = format!("{prefix}0.wav");
+        let f1 = format!("{prefix}1.wav");
+        let f2 = format!("{prefix}2.wav");
+        let mod_json = json!({"schema": 1, "name": name, "audio": "audio.json"});
+        let audio_json = json!({
+            "schema": 1,
+            "sounds": {
+                "S0": {"files": [f0]},
+                "S1": {"files": [f1]},
+                "S2": {"files": [f2]}
+            }
+        });
+        zip(&[
+            ("mod.json", mod_json.to_string().as_bytes()),
+            ("audio.json", audio_json.to_string().as_bytes()),
+            (&format!("{prefix}0.wav"), &wav_6m),
+            (&format!("{prefix}1.wav"), &wav_6m),
+            (&format!("{prefix}2.wav"), &wav_6m),
+        ])
+    };
+
+    // Each mod carries ~18 MiB of unique audio (valid standalone); combined
+    // ~36 MiB exceeds the 32 MiB cross-mod audio budget while staying under the
+    // 64 MiB combined ZIP expansion cap.
+    let zip_a = make_zip("AudioHeavyA", "a");
+    let zip_b = make_zip("AudioHeavyB", "b");
+    let pkg_a = Arc::new(ModPackage::parse(&zip_a).unwrap());
+    let pkg_b = Arc::new(ModPackage::parse(&zip_b).unwrap());
+    assert!(pkg_a.unique_audio_bytes() > 18 * 1024 * 1024);
+    assert!(pkg_b.unique_audio_bytes() > 18 * 1024 * 1024);
+
+    // Both audio packs can live in the local library so profiles can switch
+    // between them, while enabling both at once fails ModSet::compose against
+    // the 32 MiB active audio cap.
+    let mut lib = ModLibrary::single(pkg_a);
+    lib.add(pkg_b).unwrap();
+    let err_resolve = lib.resolve().err().unwrap();
+    assert!(err_resolve.contains("32 MiB"), "{err_resolve}");
+    lib.entries[1].enabled = false;
+    assert!(lib.resolve().is_ok());
+
+    // Verified room import rejects the second package up front against 32 MiB.
+    let mut room = ModLibrary::default();
+    let info_a = ModInfo {
+        name: "AudioHeavyA".into(),
+        zip: FileInfo::of(&zip_a),
+        scripts: Scripts::default(),
+    };
+    let info_b = ModInfo {
+        name: "AudioHeavyB".into(),
+        zip: FileInfo::of(&zip_b),
+        scripts: Scripts::default(),
+    };
+    pollster::block_on(room.import(
+        bytes::Bytes::from(zip_a),
+        Some(&info_a),
+        &mut Work::default(),
+    ))
+    .unwrap();
+    let err_import = pollster::block_on(room.import(
+        bytes::Bytes::from(zip_b),
+        Some(&info_b),
+        &mut Work::default(),
+    ))
+    .unwrap_err();
+    assert!(err_import.contains("32 MiB"), "{err_import}");
+    assert_eq!(room.entries.len(), 1);
+}
+
+#[test]
+fn named_ais_parse_validate_reject_duplicates_layer_and_cap_at_sixteen() {
+    // 1. Valid manifest with multiple named `ais` (and no legacy `ai`).
+    let pkg = ModPackage::parse(&zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Strategists","ais":[
+                {"name":"Rusher","file":"rusher.lua"},
+                {"name":"Turtle","file":"turtle.lua"}
+            ]}"#,
+        ),
+        ("rusher.lua", b"memory.style = 'rush'"),
+        ("turtle.lua", b"memory.style = 'turtle'"),
+    ]))
+    .unwrap();
+    assert!(pkg.ai.is_none());
+    assert_eq!(pkg.ais.len(), 2);
+    assert_eq!(pkg.ais[0].name, "Rusher");
+    assert_eq!(pkg.ais[1].name, "Turtle");
+    assert!(pkg.contents().ai);
+    assert!(pkg.info().scripts.ai);
+
+    // Verified offer matches `scripts.ai = true` and rejects `scripts.ai = false`.
+    let info = pkg.info();
+    let mut bad_info = info.clone();
+    bad_info.scripts.ai = false;
+    let mut lib = ModLibrary::default();
+    assert!(
+        pollster::block_on(lib.import(pkg.archive.clone(), Some(&bad_info), &mut Work::default()))
+            .is_err()
+    );
+    pollster::block_on(lib.import(pkg.archive.clone(), Some(&info), &mut Work::default())).unwrap();
+
+    // 2. Empty `ais` alone is rejected by manifest emptiness check.
+    let why = error(&[("mod.json", br#"{"schema":1,"name":"Empty","ais":[]}"#)]);
+    assert!(why.contains("declare"), "{why}");
+
+    // 3. Duplicate case-folded AI names inside one manifest are rejected.
+    let why = error(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"DupName","ais":[
+                {"name":"Rusher","file":"a.lua"},
+                {"name":"rusher","file":"b.lua"}
+            ]}"#,
+        ),
+        ("a.lua", b"return"),
+        ("b.lua", b"return"),
+    ]);
+    assert!(why.contains("Duplicate ai name"), "{why}");
+
+    // 4. Duplicate file use: same file in `ai` and `ais`, within `ais`, or in `ais` and `scripts`.
+    for (manifest, files) in [
+        (
+            br#"{"schema":1,"name":"OverlapAi","ai":"bot.lua","ais":[{"name":"A","file":"BOT.LUA"}]}"#.as_slice(),
+            vec![("bot.lua", b"return".as_slice())],
+        ),
+        (
+            br#"{"schema":1,"name":"OverlapAis","ais":[{"name":"A","file":"a.lua"},{"name":"B","file":"a.lua"}]}"#.as_slice(),
+            vec![("a.lua", b"return".as_slice())],
+        ),
+        (
+            br#"{"schema":1,"name":"OverlapScript","ais":[{"name":"A","file":"a.lua"}],"scripts":[{"file":"a.lua","every":1}]}"#.as_slice(),
+            vec![("a.lua", b"return".as_slice())],
+        ),
+    ] {
+        let mut entries = vec![("mod.json", manifest)];
+        entries.extend(files);
+        let why = error(&entries);
+        assert!(why.contains("Missing or already used"), "{why}");
+    }
+
+    // 5. Invalid Lua syntax in a named AI is rejected.
+    let why = error(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Broken","ais":[{"name":"Bad","file":"bad.lua"}]}"#,
+        ),
+        ("bad.lua", b"if then"),
+    ]);
+    assert!(why.contains("AI Bad:"), "{why}");
+
+    // 6. Multi-mod layering: distinct names coexist; same case-folded name overrides earlier.
+    let mod_a = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Mod A","ai":"legacy.lua","ais":[
+                    {"name":"Rusher","file":"r1.lua"},
+                    {"name":"Boomer","file":"b1.lua"}
+                ]}"#,
+            ),
+            ("legacy.lua", b"memory.v = 0"),
+            ("r1.lua", b"memory.v = 1"),
+            ("b1.lua", b"memory.v = 2"),
+        ]))
+        .unwrap(),
+    );
+    let mod_b = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Mod B","ais":[
+                    {"name":"rusher","file":"r2.lua"},
+                    {"name":"Turtle","file":"t2.lua"}
+                ]}"#,
+            ),
+            ("r2.lua", b"memory.v = 10"),
+            ("t2.lua", b"memory.v = 20"),
+        ]))
+        .unwrap(),
+    );
+    let mut lib = ModLibrary::single(mod_a);
+    lib.add(mod_b).unwrap();
+    let set = lib.resolve().unwrap().unwrap();
+    assert!(set.ai.is_some());
+    assert_eq!(set.ai_names(), vec!["Boomer", "rusher", "Turtle"]);
+    assert!(
+        set.overrides
+            .iter()
+            .any(|o| o.contains("Mod B replaces AI rusher")),
+        "{:?}",
+        set.overrides
+    );
+    assert_eq!(
+        set.ais[1].program.digest(),
+        glasnost_ai::lua::Program::compile("memory.v = 10")
+            .unwrap()
+            .digest()
+    );
+
+    // 7. 16-AI cap: 17 in a single mod rejected; 16 across two mods accepted; 17 across two mods rejected.
+    let make_many = |mod_name: &str, prefix: &str, count: usize| {
+        let mut entries = Vec::new();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..count {
+            let file = format!("{prefix}{i}.lua");
+            entries.push(json!({"name": format!("{prefix}{i}"), "file": file}));
+            files.push((file, format!("memory.i = {i}").into_bytes()));
+        }
+        let manifest = json!({"schema": 1, "name": mod_name, "ais": entries}).to_string();
+        let mut zip_entries: Vec<(&str, &[u8])> = vec![("mod.json", manifest.as_bytes())];
+        for (f, b) in &files {
+            zip_entries.push((f.as_str(), b.as_slice()));
+        }
+        zip(&zip_entries)
+    };
+    let why = ModPackage::parse(&make_many("TooMany", "Bot", 17)).unwrap_err();
+    assert!(why.contains("16 ais"), "{why}");
+
+    let eight_a = Arc::new(ModPackage::parse(&make_many("PackA", "Alpha", 8)).unwrap());
+    let eight_b = Arc::new(ModPackage::parse(&make_many("PackB", "Beta", 8)).unwrap());
+    let nine_c = Arc::new(ModPackage::parse(&make_many("PackC", "Gamma", 9)).unwrap());
+    let mut lib16 = ModLibrary::single(eight_a.clone());
+    lib16.add(eight_b).unwrap();
+    let set16 = lib16.resolve().unwrap().unwrap();
+    assert_eq!(set16.ais.len(), 16);
+
+    let mut lib17 = ModLibrary::single(eight_a);
+    lib17.add(nine_c).unwrap();
+    let why = lib17.resolve().expect_err("17 AIs must be rejected");
+    assert!(why.contains("above 16 AIs"), "{why}");
+}
+
+#[test]
+fn richer_map_layouts_validate_objects_tags_caps_and_elevated_starts() {
+    let check = |m: &MapText| layout::Budget::default().map("Rich", m.text().into_bytes());
+    let with_extra = |extra: &str| {
+        let mut m = tiny();
+        m.ini.push_str(extra);
+        m
+    };
+
+    // Valid [Terrain], [Structures], [Units], [Infantry] (both minimal and full forms).
+    let full = with_extra(
+        "[Terrain]\n\
+         11011=TREE01\n\
+         12012=ROCK-2\n\
+         [Structures]\n\
+         0=Neutral,CVPUMP,256,11,11,64,None,0,0,1,0,0,None,None,None,0,0\n\
+         1=Neutral,CVINFI,128,12,11,0\n\
+         2=Neutral,CVWORX,256,13,11,128,\n\
+         [Units]\n\
+         0=Neutral,CVCAR,256,11,12,64,Sleep,None,0,-1,0,-1,0,0\n\
+         1=Neutral,CVLORRY,200,12,12,0,Area Guard\n\
+         2=Neutral,CVCAR,256,13,12,192,Guard,\n\
+         [Infantry]\n\
+         0=Neutral,CVMAN,256,11,13,2,Sleep,64,None,0,-1,0,0,0\n\
+         1=Neutral,CVWOMAN,128,12,13,0,Guard,32\n\
+         2=Neutral,CVWORK,256,13,13,4,Hunt,255,\n",
+    );
+    if let Err(e) = check(&full) {
+        panic!("valid rich layout failed: {e}");
+    }
+
+    // Reject trigger/tag smuggling, empty-field collapse tricks, bad values, and out-of-bounds cells.
+    for (label, extra) in [
+        ("terrain <none>", "[Terrain]\n11011=<none>\n"),
+        ("terrain none", "[Terrain]\n11011=None\n"),
+        ("terrain oob", "[Terrain]\n1001=TREE01\n"),
+        ("terrain bad key", "[Terrain]\n011011=TREE01\n"),
+        (
+            "terrain long type",
+            "[Terrain]\n11011=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
+        ),
+        (
+            "structure tag",
+            "[Structures]\n0=Neutral,CVPUMP,256,11,11,64,MYTAG\n",
+        ),
+        (
+            "structure collapsed tag",
+            "[Structures]\n0=Neutral,CVPUMP,256,11,11,64,,0,0,1\n",
+        ),
+        (
+            "structure oob",
+            "[Structures]\n0=Neutral,CVPUMP,256,1,1,64\n",
+        ),
+        (
+            "structure health 0",
+            "[Structures]\n0=Neutral,CVPUMP,0,11,11,64\n",
+        ),
+        (
+            "structure health 257",
+            "[Structures]\n0=Neutral,CVPUMP,257,11,11,64\n",
+        ),
+        (
+            "structure facing 256",
+            "[Structures]\n0=Neutral,CVPUMP,256,11,11,256\n",
+        ),
+        (
+            "structure bad bool",
+            "[Structures]\n0=Neutral,CVPUMP,256,11,11,64,None,2\n",
+        ),
+        (
+            "structure upgrades 4",
+            "[Structures]\n0=Neutral,CVPUMP,256,11,11,64,None,0,0,1,4\n",
+        ),
+        (
+            "unit tag",
+            "[Units]\n0=Neutral,CVCAR,256,11,12,64,Guard,TAG1\n",
+        ),
+        (
+            "unit collapsed tag",
+            "[Units]\n0=Neutral,CVCAR,256,11,12,64,Guard,,0\n",
+        ),
+        (
+            "unit bad behaviour",
+            "[Units]\n0=Neutral,CVCAR,256,11,12,64,Dance\n",
+        ),
+        (
+            "unit bad bridge",
+            "[Units]\n0=Neutral,CVCAR,256,11,12,64,Guard,None,0,-1,2\n",
+        ),
+        ("unit oob", "[Units]\n0=Neutral,CVCAR,256,0,0,64,Guard\n"),
+        (
+            "infantry tag",
+            "[Infantry]\n0=Neutral,CVMAN,256,11,13,2,Sleep,64,EVIL\n",
+        ),
+        (
+            "infantry collapsed tag",
+            "[Infantry]\n0=Neutral,CVMAN,256,11,13,2,Sleep,64,,0\n",
+        ),
+        (
+            "infantry subcell 5",
+            "[Infantry]\n0=Neutral,CVMAN,256,11,13,5,Sleep,64\n",
+        ),
+        (
+            "infantry bad behaviour",
+            "[Infantry]\n0=Neutral,CVMAN,256,11,13,2,Bogus,64\n",
+        ),
+        (
+            "infantry bad bridge",
+            "[Infantry]\n0=Neutral,CVMAN,256,11,13,2,Sleep,64,None,0,-1,9\n",
+        ),
+        (
+            "infantry oob",
+            "[Infantry]\n0=Neutral,CVMAN,256,0,0,2,Sleep,64\n",
+        ),
+    ] {
+        assert!(check(&with_extra(extra)).is_err(), "{label} should fail");
+    }
+
+    // Reject object entries longer than 127 chars.
+    let pad = "A".repeat(120);
+    for (label, extra) in [
+        (
+            "structure > 127 chars",
+            format!("[Structures]\n0=Neutral,CVPUMP,256,11,11,64,None,0,0,1,0,0,{pad}\n"),
+        ),
+        (
+            "unit > 127 chars",
+            format!("[Units]\n0=Neutral,CVCAR,256,11,12,64,Guard,None,{pad}\n"),
+        ),
+        (
+            "infantry > 127 chars",
+            format!("[Infantry]\n0=Neutral,CVMAN,256,11,13,2,Sleep,64,None,{pad}\n"),
+        ),
+    ] {
+        assert!(check(&with_extra(&extra)).is_err(), "{label} should fail");
+    }
+
+    // Object sections require NewINIFormat >= 4.
+    for section in [
+        "[Terrain]\n11011=TREE01\n",
+        "[Structures]\n0=Neutral,CVPUMP,256,11,11,64\n",
+        "[Units]\n0=Neutral,CVCAR,256,11,12,64,Guard\n",
+        "[Infantry]\n0=Neutral,CVMAN,256,11,13,2,Sleep,64\n",
+    ] {
+        let mut legacy = with_extra(section);
+        legacy.ini = legacy.ini.replacen("NewINIFormat=4", "NewINIFormat=2", 1);
+        assert!(
+            check(&legacy).is_err(),
+            "{section} should need NewINIFormat=4"
+        );
+    }
+
+    // Cap enforcement for [Structures], [Units], [Infantry] (256) and [Terrain] (1024).
+    let mut s256 = String::from("[Structures]\n");
+    for i in 0..256 {
+        s256.push_str(&format!("{i}=Neutral,CVPUMP,256,11,11,64,None\n"));
+    }
+    assert!(check(&with_extra(&s256)).is_ok());
+    s256.push_str("256=Neutral,CVPUMP,256,11,11,64,None\n");
+    assert!(check(&with_extra(&s256)).is_err());
+
+    let mut u256 = String::from("[Units]\n");
+    for i in 0..256 {
+        u256.push_str(&format!("{i}=Neutral,CVCAR,256,11,12,64,Guard,None\n"));
+    }
+    assert!(check(&with_extra(&u256)).is_ok());
+    u256.push_str("256=Neutral,CVCAR,256,11,12,64,Guard,None\n");
+    assert!(check(&with_extra(&u256)).is_err());
+
+    let mut inf256 = String::from("[Infantry]\n");
+    for i in 0..256 {
+        inf256.push_str(&format!("{i}=Neutral,CVMAN,256,11,13,0,Guard,64,None\n"));
+    }
+    assert!(check(&with_extra(&inf256)).is_ok());
+    inf256.push_str("256=Neutral,CVMAN,256,11,13,0,Guard,64,None\n");
+    assert!(check(&with_extra(&inf256)).is_err());
+
+    // Terrain cap: 1024 legal cells on a 32x32 map ok, 1025 rejected.
+    let fp32 = Footprint::new(32, 32, [0, 0, 32, 32]);
+    let cells32 = fp32.visiting_order(false);
+    let recs32: Vec<Record> = cells32
+        .iter()
+        .map(|p| Record {
+            x: p.x as u16,
+            y: p.y as u16,
+            tile: 0,
+            sub_tile: 0,
+            level: 0,
+            ice: 0,
+        })
+        .collect();
+    let mut base32 = MapText {
+        ini: "[Basic]\nNewINIFormat=4\n[Map]\nSize=0,0,32,32\nLocalSize=0,0,32,32\nTheater=TEMPERATE\n[Waypoints]\n0=20020\n1=40040\n".into(),
+        terrain: Some(record_bytes(&recs32)),
+        ..Default::default()
+    };
+    let mut t_ini = String::from("[Terrain]\n");
+    for c in cells32.iter().take(1024) {
+        t_ini.push_str(&format!("{}=TREE01\n", c.x + 1000 * c.y));
+    }
+    base32.ini.push_str(&t_ini);
+    assert!(check(&base32).is_ok());
+    let extra_cell = cells32[1024];
+    base32
+        .ini
+        .push_str(&format!("{}=TREE01\n", extra_cell.x + 1000 * extra_cell.y));
+    assert!(check(&base32).is_err());
+
+    // Elevation-aware start waypoint validation:
+    // On 12x12 with LocalSize=1,1,10,8: cell (17,16) is legal, unusable at level 0, usable at level 2.
+    let mut elevated = tiny();
+    elevated.ini = elevated
+        .ini
+        .replacen("LocalSize=0,0,12,12", "LocalSize=1,1,10,8", 1)
+        .replacen("1=14015", "1=16017", 1);
+    assert!(check(&elevated).is_err(), "unusable at level 0 must fail");
+    {
+        let start = elevated
+            .terrain
+            .as_mut()
+            .unwrap()
+            .as_chunks_mut::<ISO_TILE_LEN>()
+            .0
+            .iter_mut()
+            .find(|r| r[..4] == [17, 0, 16, 0])
+            .unwrap();
+        start[9] = 2;
+    }
+    if let Err(e) = check(&elevated) {
+        panic!("legal start usable at elevation 2 must pass: {e}");
+    }
+    // Out-of-range elevation (15 or negative -1 == 255) rejected.
+    for bad_level in [15u8, 255u8] {
+        let mut bad = elevated.clone();
+        bad.terrain.as_mut().unwrap()[9] = bad_level;
+        assert!(check(&bad).is_err(), "level {bad_level} should fail");
+    }
 }

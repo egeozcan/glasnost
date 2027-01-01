@@ -276,6 +276,8 @@ pub struct Play {
     pending_sources: std::collections::VecDeque<Vec<u16>>,
     // Keep a stream of mod notices from pushing a fault off the screen.
     gameplay_quiet_until: Option<i64>,
+    /// Optional bounded capture of developer script logs (`game.log`) for authoring tools.
+    script_logs: Option<(usize, Vec<String>)>,
     /// The cheer command's rate limit (S-0213 claim 19).
     pub cheer: CheerMemory,
     /// The last tick's presentation events, for sound.
@@ -381,6 +383,7 @@ impl Play {
             reported_lua: Vec::new(),
             reported_gameplay: [false; glasnost_ai::gameplay::MAX_SCRIPTS],
             gameplay_quiet_until: None,
+            script_logs: None,
             script_sources: Vec::new(),
             pending_sources: Default::default(),
             cheer,
@@ -577,6 +580,20 @@ impl Play {
         });
     }
 
+    /// Enable bounded capture of developer `game.log(...)` messages for authoring tools.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn capture_script_logs(&mut self, cap: usize) {
+        self.script_logs = Some((cap, Vec::new()));
+    }
+
+    /// Take any developer `game.log(...)` messages captured since [`Self::capture_script_logs`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn take_captured_script_logs(&mut self) -> Vec<String> {
+        self.script_logs
+            .as_mut()
+            .map_or_else(Vec::new, |(_, buf)| std::mem::take(buf))
+    }
+
     /// Runs `tick` on the game, which steps it at most once and says
     /// whether it did (in a network game the lockstep session applies the
     /// tick's orders and steps); when it did, the interface follows the new
@@ -595,6 +612,7 @@ impl Play {
             Ok(true) => {}
         }
         self.effects = std::mem::take(&mut self.game.world.effects);
+        self.drain_script_logs();
         let fault = self
             .game
             .lua_faults()
@@ -623,6 +641,29 @@ impl Play {
         }
         self.follow_world();
         true
+    }
+
+    fn drain_script_logs(&mut self) {
+        let gp_logs = self.game.take_gameplay_logs();
+        let ai_logs = self.game.take_ai_logs();
+        for (index, msg) in gp_logs {
+            let line = format!("gameplay #{index}: {msg}");
+            log::info!("[mod-script] {line}");
+            if let Some((cap, buf)) = &mut self.script_logs
+                && buf.len() < *cap
+            {
+                buf.push(line);
+            }
+        }
+        for (house, msg) in ai_logs {
+            let line = format!("ai house {}: {msg}", house.0);
+            log::info!("[mod-script] {line}");
+            if let Some((cap, buf)) = &mut self.script_logs
+                && buf.len() < *cap
+            {
+                buf.push(line);
+            }
+        }
     }
 
     fn gameplay_messages(&mut self, ai_fault: bool) {

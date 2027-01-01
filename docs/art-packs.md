@@ -1,6 +1,6 @@
 # Optional art packs
 
-To share the same art in a ZIP or play it with the hosted Free Pack, put `glasnost-art` beside `mod.json` in a [mod package](game/mod-packages.md). Choose **Mods → Add ZIP → Apply** in the game. The last enabled mod that declares art supplies the entire art directory. Bundle each model and its sidecars in that ZIP. Art can target a unit introduced by another mod in the [same list](game/mod-packages.md#combine-mods).
+To share the same art in a ZIP or play it with the hosted Free Pack, put `glasnost-art` beside `mod.json` in a [mod package](game/mod-packages.md). Choose **Mods → Add ZIP → Apply** in the game. Enabled mod art packs **layer per target** in load order, keeping each ZIP’s file namespace isolated while sharing pixel and triangle budgets: later layers override matching targets while earlier non-overlapping targets stay active. Bundle each model and its sidecars in the same ZIP that declares it. Art can target a unit introduced by another mod in the [same list](game/mod-packages.md#combine-mods).
 
 Add a folder named `glasnost-art` beside the game's `.mix` archives. Put a `pack.json` manifest and any replacement files inside it. Use the same game folder on desktop and in the browser. The browser's **Game folder** picker needs the **parent** folder with the archives.
 
@@ -39,7 +39,7 @@ Use exactly one target per entry and only the fields listed here. Target and fil
 
 | Target | How to identify it | Optional fields |
 | --- | --- | --- |
-| `model` | Vehicle or aircraft type ID in the rules | `kind`, `size`, `yaw`, `scale` (`version: 2`) |
+| `model` | Vehicle or aircraft type ID in the rules | `kind`, `size`, `yaw`, `scale` (`version: 2`), `turret_file`, `barrel_file`, `turret_offset`, `barrel_offset` |
 | `sprite` | Resolved SHP filename including its extension, as used by the map renderer | `columns`, `rows`, `first`, `offset`, `team_color`, `scale` (`version: 2`) |
 | `icon` | Building, vehicle, infantry or aircraft type ID in the rules | `kind`, `scale` (`version: 2`) |
 
@@ -70,7 +70,7 @@ The cell's centre lands at the original draw point. Use `offset` in map pixels, 
 
 Export a static, triangulated model with **+Y up and +Z forward**. The centre of its bounding box footprint sits on the unit's ground point. `size` sets the 3D bounding box diagonal in map pixels, default 64, range 4–128. Positive `yaw` rotates clockwise in degrees, from −360 to 360. Use a material named `team` for shaded house colours.
 
-A model replaces the entire body. It turns as one piece through the game's 32 headings. Modelled turrets do not aim independently. Aircraft use their flight heading when flying and draw at the unit's altitude. The renderer uses flat directional lighting, a depth buffer within the model and the usual unit depth test against the map. Shadows follow the ground. It caches the result per entry and heading.
+A model replaces the entire body. Without turret/barrel files it turns as one piece through the game's 32 headings and modelled turrets do not aim independently. For articulated vehicles, supply optional `turret_file` and/or `barrel_file` (OBJ, glTF or GLB directly inside `glasnost-art`) with optional `turret_offset` and `barrel_offset` (`[x, y, z]` finite float offsets within `±1000.0`, default `[0, 0, 0]`). Aircraft use their flight heading when flying and draw at the unit's altitude. The renderer uses flat directional lighting, a depth buffer within the model and the usual unit depth test against the map. Shadows follow the ground. It caches the result per entry and heading.
 
 - **[glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html)** supports binary `.glb`, JSON `.gltf` with local `.bin` files or embedded base64, the selected scene or first scene, node transforms, multiple triangle primitives, float positions, optional unsigned 8/16/32-bit indices, vertex colours, base colour factors and textures on `TEXCOORD_0`. Use PNG or JPEG textures as siblings, data URIs or embedded buffer views. Texture sampling is nearest-neighbour. Export without required extensions, compression, sparse accessors, skinning or morph targets.
 - **OBJ** supports positions, texture coordinates, normals in face references, positive and negative indices, triangles and convex polygons. Use a local `.mtl` for named materials with `Kd`, `map_Kd`, `d` or `Tr`. Keep texture filenames literal, without map options. Triangulate concave faces before exporting.

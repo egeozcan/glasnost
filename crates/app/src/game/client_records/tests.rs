@@ -2036,3 +2036,197 @@ fn legacy_lua_uses_a_matching_local_strategy_only_when_needed() {
         }
     });
 }
+
+#[test]
+fn opening_a_recording_enforces_target_game_compatibility() {
+    use crate::game::mod_package::{ModPackage, tests::zip};
+    on_stack(|| {
+        let mut source = player(false);
+        start(&mut source, 20);
+        panel(&mut source);
+        let raw = export(&mut source, Hit::Save);
+        drop(source);
+
+        let free_zip = zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Free Save Mod","target_game":"free","ai":"bot.lua"}"#,
+            ),
+            ("bot.lua", b"memory.n = 1"),
+        ]);
+        let pkg = ModPackage::parse(&free_zip).unwrap();
+        let mut file = MatchFile::decode(raw).unwrap();
+        file.core.mods = vec![pkg.info()];
+        file.zips = vec![Some(free_zip.into())];
+        let encoded: Bytes = file.encode(true, false).unwrap().into();
+
+        // Synthetic `player(false)` is classified as Yuri's Revenge, so opening a save
+        // whose mod targets Free Pack must fail cleanly through `Open::new` -> `Dependencies::prepare`.
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, encoded);
+        assert!(c.files.page == Some(Page::Review), "{}", c.files.note);
+        hit(&mut c, Hit::Load);
+        assert!(
+            c.files.error
+                && c.files
+                    .note
+                    .contains("Free Save Mod targets Free Pack, not Yuri's Revenge."),
+            "{}",
+            c.files.note
+        );
+        assert!(c.session.is_none());
+    });
+}
+
+#[test]
+fn combined_loose_lua_ai_and_named_mod_ai_preserves_loose_ai_and_reopens() {
+    use crate::game::mod_package::{ModPackage, tests::zip};
+    use glasnost_ai::{
+        lua::{ID as LUA_ID, Program},
+        scripts::MOD_ID_BASE,
+    };
+    use glasnost_ui::setup::SlotKind;
+
+    on_stack(|| {
+        let custom = Program::compile("memory.custom = (memory.custom or 0) + 1").unwrap();
+        let mod_zip = zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"NamedBot","ais":[{"name":"Rusher","file":"rusher.lua"}]}"#,
+            ),
+            ("rusher.lua", b"memory.rusher = (memory.rusher or 0) + 1"),
+        ]);
+        let pkg = Arc::new(ModPackage::parse(&mod_zip).unwrap());
+
+        for supplied in [false, true] {
+            let mut source = player(false);
+            source.select_mod(crate::game::client::ModChoice::Apply(
+                crate::game::mod_package::ModLibrary::single(pkg.clone())
+                    .resolve()
+                    .unwrap()
+                    .unwrap(),
+            ));
+            settle(&mut source);
+            source.lua_ai = supplied.then(|| custom.clone());
+            source.menu_press(MenuHit::Skirmish);
+            source.update(0);
+            {
+                let setup = source.shell.setup.as_mut().unwrap();
+                setup.slots[0].kind = SlotKind::Ai;
+                setup.slots[0].ai.script = LUA_ID;
+                setup.slots[1].kind = SlotKind::Ai;
+                setup.slots[1].ai.script = MOD_ID_BASE;
+            }
+            source.setup_press(SetupHit::Start_);
+            settle(&mut source);
+            let session = source.session.as_mut().unwrap();
+            assert!(
+                session.play.game.replay().rules_hash.contains(":luas:"),
+                "{}",
+                session.play.game.replay().rules_hash
+            );
+            for _ in 0..45 {
+                session.step();
+            }
+            let wanted = session.play.game.state_hash();
+            let raw_replay = session.play.game.replay().to_bytes();
+
+            // 1. Exported MatchFile must detect `loose_ai == supplied` even on `:luas:`.
+            panel(&mut source);
+            hit(&mut source, Hit::Include);
+            let saved = export(&mut source, Hit::Save);
+            let decoded = MatchFile::decode(saved.clone()).unwrap();
+            assert_eq!(decoded.core.loose_ai, supplied);
+            drop(source);
+
+            // Reopen the MatchFile: requires `--lua-ai` iff `supplied`.
+            let mut c = player(false);
+            panel(&mut c);
+            read(&mut c, saved.clone());
+            if supplied {
+                hit(&mut c, Hit::Load);
+                assert!(
+                    c.files.error && c.files.note.contains("--lua-ai"),
+                    "{}",
+                    c.files.note
+                );
+                assert!(c.session.is_none());
+            }
+            c.lua_ai = Some(custom.clone());
+            hit(&mut c, Hit::Load);
+            assert!(c.session.is_some(), "{}", c.files.note);
+            assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), wanted);
+            drop(c);
+
+            // 2. Reopen the raw headless `:luas:` replay with the mod ZIP and `--lua-ai`:
+            //    `legacy_lua()` must not override a bundled `lua::ID` seat, and must
+            //    apply `--lua-ai` when the original match used it.
+            let mut c = player(false);
+            c.lua_ai = Some(custom.clone());
+            panel(&mut c);
+            read(&mut c, raw_replay.into());
+            // Attach the mod ZIP needed for the named mod AI.
+            hit(&mut c, Hit::Add);
+            let ticket = c.take_file_request().unwrap().ticket;
+            c.file_answer(ticket, Ok(Answer::Read(mod_zip.clone().into())));
+            settle(&mut c);
+            hit(&mut c, Hit::Watch);
+            assert!(c.files.viewer.is_some(), "{}", c.files.note);
+            key(&mut c, Key::PageDown);
+            settle(&mut c);
+            assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), wanted);
+        }
+    });
+}
+
+#[test]
+fn opening_network_recording_with_named_mod_ai_and_no_shared_scripts_fails_closed() {
+    use crate::game::recording::Roster;
+    use glasnost_ai::scripts::MOD_ID_BASE;
+
+    on_stack(|| {
+        let mut source = player(false);
+        start(&mut source, 15);
+        panel(&mut source);
+        let raw = export(&mut source, Hit::Save);
+        drop(source);
+
+        // Craft a network recording whose setup has a named mod AI seat while
+        // `roster.shared_scripts` is false.
+        let mut file = MatchFile::decode(raw).unwrap();
+        file.core.journal.setup.skirmish.network = true;
+        file.core
+            .journal
+            .setup
+            .ai
+            .resize(2, glasnost_sim::world::AiSeat::DEFAULT);
+        file.core.journal.setup.ai[1].script = MOD_ID_BASE;
+        let mut roster_setup =
+            glasnost_ui::setup::Setup::new(&player(false).install.unwrap().setup);
+        roster_setup.fixes = file.core.layers.play_fixes;
+        roster_setup.slots[1].ai.script = MOD_ID_BASE;
+        roster_setup.resolve_colours(file.core.journal.setup.seed);
+        file.core.roster = Some(Roster {
+            setup: roster_setup,
+            names: vec!["A".into(), "B".into()],
+            shared_scripts: false,
+        });
+        let encoded: Bytes = file.encode(false, false).unwrap().into();
+
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, encoded);
+        assert!(c.files.page == Some(Page::Review), "{}", c.files.note);
+        hit(&mut c, Hit::Watch);
+        assert!(
+            c.files.error
+                && c.files
+                    .note
+                    .contains("Named mod AI requires shared mod scripts."),
+            "{}",
+            c.files.note
+        );
+        assert!(c.session.is_none());
+    });
+}

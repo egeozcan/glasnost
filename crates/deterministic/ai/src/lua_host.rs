@@ -8,10 +8,36 @@ use moonseed::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::LazyLock;
 
 const FUEL: u64 = 200_000; // nocite: design: shared Lua host, work per invocation
 const FIELDS: usize = 64; // nocite: design: shared Lua host, persistent state bound
 const TEXT: usize = 128; // nocite: design: shared Lua host, byte limit per key or value
+/// Maximum developer log entries captured per Lua invocation.
+pub(crate) const MAX_LOGS: usize = 32; // nocite: design: shared Lua host, per-invocation log cap
+/// Maximum printable ASCII bytes retained per developer log entry.
+pub(crate) const MAX_LOG_BYTES: usize = 160; // nocite: design: shared Lua host, per-entry log byte cap
+/// Maximum retained developer log entries buffered before draining.
+pub(crate) const RETAINED_LOG_LIMIT: usize = 256; // nocite: design: shared Lua host, undrained buffer cap
+
+// nocite: design: shared Lua host, dev log helper installed separately from api.lua so Program::digest stays unchanged
+const LOG_API: &str = r#"
+local q = _logs
+_logs = nil
+game.log = function(v)
+    if #q < 32 then
+        if v == nil then
+            q[#q + 1] = "nil"
+        else
+            q[#q + 1] = v
+        end
+    end
+end
+"#;
+
+// nocite: design: shared Lua host, cached immutable dev log helper bytecode
+static LOG_PRELUDE: LazyLock<CompiledChunk> =
+    LazyLock::new(|| glasnost_lua::compile(LOG_API, b"=log").expect("checked log API"));
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Scalar {
@@ -65,6 +91,7 @@ pub(crate) struct Invocation {
     pub rt: Runtime,
     pub queue: Table,
     state: Table,
+    logs: Option<Table>,
 }
 
 impl Invocation {
@@ -74,8 +101,10 @@ impl Invocation {
         memory: &Memory,
     ) -> Result<Self, VmFault> {
         // nocite: design: Lua host, independent VM quotas per invocation, no libraries or host callbacks
+        // Leave cumulative `config.fuel_limit` unset so each `run()` call enforces
+        // the full `FUEL` budget for its chunk without preludes stealing user fuel.
         let mut config = Config::default();
-        config.fuel_limit = Some(FUEL);
+        config.fuel_limit = None;
         config.max_objects = 32_768; // nocite: design: Lua host, per-call Lua budget
         config.max_stack_slots = 4096; // nocite: design: Lua host, per-call Lua budget
         config.max_logical_heap = 8 * 1024 * 1024; // nocite: design: Lua host, per-call Lua budget
@@ -98,7 +127,33 @@ impl Invocation {
             }
         }
         globals.raw_set(&mut rt, "memory", state.clone())?;
-        Ok(Self { rt, queue, state })
+        Ok(Self {
+            rt,
+            queue,
+            state,
+            logs: None,
+        })
+    }
+
+    /// Install `game.log(v)` backed by a private queue after `game` has been
+    /// placed in globals. Kept outside `api.lua` so `Program::digest()` and
+    /// simulation hashes remain unaffected.
+    pub fn install_game_log(&mut self) -> Result<(), VmFault> {
+        let logs = self.rt.create_table()?;
+        self.rt
+            .globals()
+            .raw_set(&mut self.rt, "_logs", logs.clone())?;
+        run(&mut self.rt, &LOG_PRELUDE, "log:")?;
+        self.logs = Some(logs);
+        Ok(())
+    }
+
+    /// Read bounded, sanitized developer log lines captured during execution.
+    pub fn take_logs(&mut self) -> Vec<String> {
+        let Some(logs) = self.logs.take() else {
+            return Vec::new();
+        };
+        read_logs(&mut self.rt, &logs)
     }
 
     pub fn execute(&mut self, chunk: &CompiledChunk, label: &str) -> Result<(), VmFault> {
@@ -167,4 +222,73 @@ fn read_memory(rt: &mut Runtime, state: &Table) -> Result<Memory, VmFault> {
         prev = Some(key);
     }
     Ok(memory)
+}
+
+fn read_logs(rt: &mut Runtime, logs: &Table) -> Vec<String> {
+    let mut out = Vec::new();
+    for i in 1..=MAX_LOGS {
+        let Ok(value) = logs.raw_get::<_, Value>(rt, i as i64) else {
+            break;
+        };
+        if matches!(value, Value::Nil) {
+            break;
+        }
+        let line = match value {
+            Value::String(s) => match s.to_str(rt) {
+                Ok(text) => sanitize_log(text),
+                Err(_) => "<non-utf8>".to_owned(),
+            },
+            Value::Integer(n) => n.to_string(),
+            Value::Boolean(b) => if b { "true" } else { "false" }.to_owned(),
+            Value::Table(_) => "<table>".to_owned(),
+            _ => "<value>".to_owned(),
+        };
+        out.push(line);
+    }
+    out
+}
+
+fn sanitize_log(text: &str) -> String {
+    text.bytes()
+        .filter(|b| b.is_ascii_graphic() || *b == b' ')
+        .take(MAX_LOG_BYTES)
+        .map(char::from)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preludes_and_game_log_do_not_steal_user_fuel_budget() {
+        let prelude = glasnost_lua::compile("game = {}", b"=api").unwrap();
+        let run_loop = |n: u64, with_log: bool| {
+            let mut inv = Invocation::new(&prelude, "_q", &Memory::new()).unwrap();
+            if with_log {
+                inv.install_game_log().unwrap();
+            }
+            let src = format!("local i = {n}; while i > 0 do i = i - 1 end");
+            let chunk = glasnost_lua::compile(&src, b"=user").unwrap();
+            inv.execute(&chunk, "user:")
+        };
+
+        // Find the largest loop count that fits within the exact FUEL budget without game.log.
+        let mut lo = 1u64;
+        let mut hi = FUEL;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if run_loop(mid, false).is_ok() {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        assert!(lo > 1);
+        assert_eq!(run_loop(lo, false), Ok(()));
+        assert_eq!(run_loop(lo + 1, false), Err(VmFault::Fuel));
+        // Installing LOG_PRELUDE must not steal a single instruction from the user script.
+        assert_eq!(run_loop(lo, true), Ok(()));
+        assert_eq!(run_loop(lo + 1, true), Err(VmFault::Fuel));
+    }
 }

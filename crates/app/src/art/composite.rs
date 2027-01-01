@@ -10,6 +10,8 @@ use glasnost_render::{
 };
 use image::{Rgba, RgbaImage};
 
+use super::Sheet;
+
 type Part = (u32, [i32; 2]);
 type Key = (usize, u64, Vec<(u32, u64, [i32; 2])>, u8);
 
@@ -37,12 +39,18 @@ pub(crate) struct Composites {
 }
 
 impl Composites {
-    fn fallback(&mut self, entry: usize, reason: &str) -> Composite {
-        if self.warned.insert(entry) {
-            let warning = format!(
-                "glasnost-art entry {} could not combine turret sprites ({reason}), keeping original art",
-                entry + 1
-            );
+    fn fallback(&mut self, sheet: &Sheet, reason: &str) -> Composite {
+        if self.warned.insert(sheet.id) {
+            let warning = match &sheet.layer {
+                Some(name) => format!(
+                    "{name}: glasnost-art entry {} could not combine turret sprites ({reason}), keeping original art",
+                    sheet.entry
+                ),
+                None => format!(
+                    "glasnost-art entry {} could not combine turret sprites ({reason}), keeping original art",
+                    sheet.entry
+                ),
+            };
             log::warn!("{warning}");
             self.warning.get_or_insert(warning);
         }
@@ -55,7 +63,7 @@ impl Composites {
         parts: &[Part],
         row: Shade,
         now: u64,
-        entry: usize,
+        sheet: &Sheet,
         visible: bool,
     ) -> Composite {
         use Composite::{Culled, Draw, Fallback};
@@ -134,7 +142,7 @@ impl Composites {
             None
         };
         if let Some(reason) = limit {
-            return self.fallback(entry, reason);
+            return self.fallback(sheet, reason);
         }
         // Check the limits before culling. An oversized composition can
         // fall back to an original body that extends into the view.
@@ -142,7 +150,7 @@ impl Composites {
             return Culled;
         }
         let Some(palette) = scene.rows.get(neutral) else {
-            return self.fallback(entry, "missing palette row");
+            return self.fallback(sheet, "missing palette row");
         };
         let mut pixels = RgbaImage::new(w, h);
         let mut indices = vec![0; (w * h) as usize];
@@ -218,7 +226,7 @@ impl Composites {
         let Some(id) =
             scene.put_rgba_scaled(reuse, w, h, out_scale, pixels.into_raw(), Some(&indices))
         else {
-            return self.fallback(entry, "could not store the image");
+            return self.fallback(sheet, "could not store the image");
         };
         if reuse.is_some() {
             self.free.pop();
@@ -259,19 +267,47 @@ mod tests {
         let parts = [(id, [0, 0]), (id, [512, 0])];
         let mut cache = Composites::default();
         let row = Shade::new(0, 1, 1000);
+        let single = Sheet::for_test(2, None, 3);
         for frame in 0..2 {
             assert_eq!(
-                cache.get(&mut scene, &parts, row, frame, 2, true),
+                cache.get(&mut scene, &parts, row, frame, &single, true),
                 Composite::Fallback
             );
             assert_eq!(
                 cache
                     .warning
                     .take()
-                    .is_some_and(|s| s.contains("entry 3") && s.contains("512")),
+                    .is_some_and(|s| s.starts_with("glasnost-art entry 3") && s.contains("512")),
                 frame == 0
             );
         }
+        // Layered sheet uses its layer prefix and local 1-based entry while deduplicating by sheet.id.
+        let layered_a = Sheet::for_test(5, Some("LayerA"), 1);
+        let layered_b = Sheet::for_test(6, Some("LayerB"), 1);
+        assert_eq!(
+            cache.get(&mut scene, &parts, row, 2, &layered_a, true),
+            Composite::Fallback
+        );
+        let warn_a = cache.warning.take().expect("LayerA warning");
+        assert!(
+            warn_a.starts_with("LayerA: glasnost-art entry 1 could not combine turret sprites"),
+            "{warn_a}"
+        );
+        assert_eq!(
+            cache.get(&mut scene, &parts, row, 3, &layered_a, true),
+            Composite::Fallback
+        );
+        assert!(cache.warning.is_none());
+        // Distinct sheet.id with the same local entry 1 emits its own warning once.
+        assert_eq!(
+            cache.get(&mut scene, &parts, row, 4, &layered_b, true),
+            Composite::Fallback
+        );
+        let warn_b = cache.warning.take().expect("LayerB warning");
+        assert!(
+            warn_b.starts_with("LayerB: glasnost-art entry 1 could not combine turret sprites"),
+            "{warn_b}"
+        );
     }
 
     /// spec: S-0104 claim 15. Even palette entry 1 must take the same
@@ -298,8 +334,9 @@ mod tests {
             .unwrap();
         let turret = scene.add_image(IndexedImage::new(1, 1, vec![1]).unwrap());
         let parts = [(body, [0, 0]), (turret, [0, 0])];
+        let sheet = Sheet::for_test(0, None, 1);
         let Composite::Draw((mixed, _)) =
-            Composites::default().get(&mut scene, &parts, shade, 0, 0, true)
+            Composites::default().get(&mut scene, &parts, shade, 0, &sheet, true)
         else {
             panic!("expected a visible composite");
         };
@@ -347,8 +384,9 @@ mod tests {
             .unwrap();
         let parts = [(body, [0, -1]), (turret, [-1, -1])];
         let row = Shade::new(base, 1, 1000);
+        let sheet = Sheet::for_test(0, None, 1);
         let mut cache = Composites::default();
-        let Composite::Draw(part) = cache.get(&mut scene, &parts, row, 0, 0, true) else {
+        let Composite::Draw(part) = cache.get(&mut scene, &parts, row, 0, &sheet, true) else {
             panic!("expected a visible composite");
         };
         assert_eq!(part.1, [-1, -1]);
@@ -358,15 +396,15 @@ mod tests {
         assert_eq!(colours[1], [127, 0, 128, 0]);
         assert_eq!(colours[3][3], 23);
         assert_eq!(
-            cache.get(&mut scene, &parts, row, 1, 0, true),
+            cache.get(&mut scene, &parts, row, 1, &sheet, true),
             Composite::Draw(part)
         );
         assert_eq!(
-            cache.get(&mut scene, &parts, row, 2, 0, false),
+            cache.get(&mut scene, &parts, row, 2, &sheet, false),
             Composite::Culled
         );
         assert!(scene.replace_rows(base, &[[0x07e0; 256]]));
-        let Composite::Draw(updated) = cache.get(&mut scene, &parts, row, 2, 0, true) else {
+        let Composite::Draw(updated) = cache.get(&mut scene, &parts, row, 2, &sheet, true) else {
             panic!("expected a relit composite");
         };
         assert_eq!(scene.rgb_indices(updated.0).unwrap()[1], [0, 127, 128, 0]);
@@ -386,9 +424,10 @@ mod tests {
             .unwrap();
         let turret = scene.add_image(IndexedImage::new(2, 2, vec![5; 4]).unwrap());
         let row = Shade::new(base, 1, 1000);
+        let sheet = Sheet::for_test(0, None, 1);
         let mut cache = Composites::default();
         let parts = [(body, [0, 0]), (turret, [1, 0])];
-        let Composite::Draw((mixed, offset)) = cache.get(&mut scene, &parts, row, 0, 0, true)
+        let Composite::Draw((mixed, offset)) = cache.get(&mut scene, &parts, row, 0, &sheet, true)
         else {
             panic!("expected a 2x composite");
         };
@@ -403,7 +442,8 @@ mod tests {
             .add_rgba_scaled(3, 3, 3, [10, 20, 240, 255].repeat(9), None)
             .unwrap();
         let parts23 = [(body, [0, 0]), (turret3, [0, 0])];
-        let Composite::Draw((mixed3, _)) = cache.get(&mut scene, &parts23, row, 1, 0, true) else {
+        let Composite::Draw((mixed3, _)) = cache.get(&mut scene, &parts23, row, 1, &sheet, true)
+        else {
             panic!("expected a 3x non-integral composite");
         };
         assert_eq!(scene.image_scale(mixed3), 3);
@@ -415,7 +455,7 @@ mod tests {
         scene
             .put_rgba_scaled(Some(body), 4, 4, 2, [10, 220, 30, 255].repeat(16), None)
             .unwrap();
-        let Composite::Draw((mixed_after, _)) = cache.get(&mut scene, &parts, row, 2, 0, true)
+        let Composite::Draw((mixed_after, _)) = cache.get(&mut scene, &parts, row, 2, &sheet, true)
         else {
             panic!("expected recomposed 2x image after generation bump");
         };
@@ -432,10 +472,11 @@ mod tests {
             .unwrap();
         let turret = scene.add_image(IndexedImage::new(2, 2, vec![5; 4]).unwrap());
         let row = Shade::new(base, 1, 1000);
+        let sheet = Sheet::for_test(0, None, 1);
         let parts = [(body, [0, 0]), (turret, [0, 0])];
         let mut cache = Composites::default();
 
-        let Composite::Draw(first) = cache.get(&mut scene, &parts, row, 0, 0, true) else {
+        let Composite::Draw(first) = cache.get(&mut scene, &parts, row, 0, &sheet, true) else {
             panic!("expected initial 2x composite");
         };
         assert_eq!(scene.image_scale(first.0), 2);
@@ -444,7 +485,7 @@ mod tests {
         // At full budget, probing must reuse the cached 2x entry without falling back or duplicating.
         cache.pixels = MAX_COMPOSITE_PIXELS;
         assert_eq!(
-            cache.get(&mut scene, &parts, row, 5, 0, true),
+            cache.get(&mut scene, &parts, row, 5, &sheet, true),
             Composite::Draw(first)
         );
         assert_eq!(cache.cache.len(), 1);
@@ -454,7 +495,7 @@ mod tests {
         // With room only for 1x (4 px) and not 2x (16 px), probing must still hit the cached 2x entry.
         cache.pixels = MAX_COMPOSITE_PIXELS - 4;
         assert_eq!(
-            cache.get(&mut scene, &parts, row, 9, 0, true),
+            cache.get(&mut scene, &parts, row, 9, &sheet, true),
             Composite::Draw(first)
         );
         assert_eq!(cache.cache.len(), 1);
@@ -466,6 +507,7 @@ mod tests {
         let mut scene = Scene::default();
         let base = scene.add_row([0x07e0; 256]);
         let row = Shade::new(base, 1, 1000);
+        let sheet = Sheet::for_test(0, None, 1);
         let body1 = scene
             .add_rgba(2, 2, [100, 120, 140, 255].repeat(4), None)
             .unwrap();
@@ -478,7 +520,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            legacy_cache.get(&mut scene, &parts1, row, 0, 0, true),
+            legacy_cache.get(&mut scene, &parts1, row, 0, &sheet, true),
             Composite::Fallback
         );
 
@@ -491,7 +533,8 @@ mod tests {
             pixels: LEGACY_COMPOSITE_PIXELS + 1024,
             ..Default::default()
         };
-        let Composite::Draw((mixed, _)) = mixed_cache.get(&mut scene, &parts1, row, 1, 0, true)
+        let Composite::Draw((mixed, _)) =
+            mixed_cache.get(&mut scene, &parts1, row, 1, &sheet, true)
         else {
             panic!("expected 1x composite to succeed under 16M mixed HD budget");
         };

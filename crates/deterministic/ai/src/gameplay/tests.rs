@@ -885,3 +885,91 @@ fn only_local_regular_matches_can_install_and_restore_gameplay_scripts() {
         assert_eq!(g.gameplay_script_count(), 0);
     }
 }
+
+#[test]
+fn gameplay_log_is_bounded_sanitized_non_hashed_and_preserves_command_budget() {
+    // 1. Logging 40 entries + 128 gameplay commands does not trip Fault::TooMany.
+    let loud = Program::compile(
+        r#"
+        game.log("gp\r\n\x07ok")
+        game.log(99)
+        game.log(true)
+        game.log(false)
+        game.log(nil)
+        local long = "0123456789"
+        for i in range(1, 5) do long = long .. long end
+        game.log(long)
+        for i in range(1, 40) do
+            game.log("extra-" .. i)
+        end
+        for i in range(1, 128) do
+            unit.set_health(game.units[1], 10)
+        end
+        "#,
+        &["start"],
+        None,
+        true,
+    )
+    .unwrap();
+    let silent = Program::compile(
+        r#"
+        for i in range(1, 128) do
+            unit.set_health(game.units[1], 10)
+        end
+        "#,
+        &["start"],
+        None,
+        true,
+    )
+    .unwrap();
+
+    let mut a = game();
+    a.set_gameplay_scripts(std::slice::from_ref(&loud)).unwrap();
+    let mut b = game();
+    b.set_gameplay_scripts(std::slice::from_ref(&silent))
+        .unwrap();
+    let mut c = game();
+    c.set_gameplay_scripts(std::slice::from_ref(&loud)).unwrap();
+
+    for _ in 0..5 {
+        a.step();
+        b.step();
+        c.step();
+    }
+    assert_eq!(a.gameplay_faults().next(), None);
+    let logs = a.take_gameplay_logs();
+    assert_eq!(logs.len(), crate::lua_host::MAX_LOGS);
+    assert_eq!(logs[0], (1, "gpok".into()));
+    assert_eq!(logs[1], (1, "99".into()));
+    assert_eq!(logs[2], (1, "true".into()));
+    assert_eq!(logs[3], (1, "false".into()));
+    assert_eq!(logs[4], (1, "nil".into()));
+    assert_eq!(logs[5].1.len(), crate::lua_host::MAX_LOG_BYTES);
+    assert!(
+        logs.iter()
+            .all(|(idx, s)| *idx == 1 && s.bytes().all(|b| (0x20..=0x7E).contains(&b)))
+    );
+    assert!(a.take_gameplay_logs().is_empty());
+
+    // World state hash matches silent script bit-for-bit.
+    assert_eq!(
+        glasnost_sim::save::state_hash(&a.world),
+        glasnost_sim::save::state_hash(&b.world)
+    );
+    // Drained vs undrained Game::state_hash and save bytes are bit-identical.
+    assert_eq!(a.state_hash(), c.state_hash());
+    assert_eq!(a.save(), c.save());
+
+    // Replay with the loud script produces the exact same Game::state_hash.
+    let rerun = Game::run_replay_with_scripts(
+        a.replay(),
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        None,
+        std::slice::from_ref(&loud),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(a.state_hash(), rerun.state_hash());
+}

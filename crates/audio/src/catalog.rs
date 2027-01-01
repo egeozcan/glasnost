@@ -197,6 +197,16 @@ pub fn min_level(v: Binary) -> f32 {
     f32::from_bits(b.bits as u32)
 }
 
+/// The entry level of F1 for an integer volume percentage `0..=100`.
+pub fn level_from_percent(v: u8, full_volume_16383: bool) -> i32 {
+    entry_level(percent(i64::from(v)), full_volume_16383)
+}
+
+/// The minimum level of F1 for an integer percentage `0..=100`.
+pub fn min_level_from_percent(v: u8) -> f32 {
+    min_level(percent(i64::from(v)))
+}
+
 /// A decimal value through S-0003's floating-point import; `None` keeps the
 /// value in force (S-0003 claim 8).
 fn decimal(stored: &[u8]) -> Option<Binary> {
@@ -411,6 +421,12 @@ impl SoundCatalog {
 
     /// Adds or replaces an entry (tests and tools).
     pub fn insert(&mut self, entry: SoundEntry) -> EntryId {
+        self.override_entry(entry)
+    }
+
+    /// Adds a new entry or replaces an existing entry with the same
+    /// case-folded name in place, preserving its [`EntryId`].
+    pub fn override_entry(&mut self, entry: SoundEntry) -> EntryId {
         let key = entry.name.to_ascii_uppercase();
         if let Some(&id) = self.by_name.get(&key) {
             self.entries[id.0 as usize] = Arc::new(entry);
@@ -701,5 +717,28 @@ mod tests {
         let c = cat("[SoundList]\n0=A\n\n[A]\nDelay=40 x 80\nFShift=-50,-50\n");
         let a = c.entry(c.resolve("A").unwrap());
         assert_eq!((a.delay, a.fshift), ((40, 0), (-50, -50)));
+    }
+
+    #[test]
+    fn override_entry_replaces_in_place_and_appends_new() {
+        let mut c = cat("[SoundList]\n0=ZapFire\n1=HumLoop\n\n\
+             [ZapFire]\nSounds=base_zap\nVolume=60\n\n\
+             [HumLoop]\nSounds=base_hum\n");
+        let zap_id = c.resolve("ZAPFIRE").unwrap();
+        assert_eq!(c.len(), 2);
+
+        let mut replacement = SoundEntry::new("zapfire", &["mod_zap1", "mod_zap2"]);
+        replacement.priority = Priority::High;
+        let replaced_id = c.override_entry(replacement);
+        assert_eq!(replaced_id, zap_id, "existing EntryId is preserved");
+        assert_eq!(c.len(), 2, "no duplicate entry appended");
+        let e = c.entry(zap_id);
+        assert_eq!(e.samples, ["mod_zap1", "mod_zap2"]);
+        assert_eq!(e.priority, Priority::High);
+
+        let added_id = c.override_entry(SoundEntry::new("CustomBoom", &["mod_boom"]));
+        assert_eq!(added_id, EntryId(2));
+        assert_eq!(c.len(), 3);
+        assert_eq!(c.resolve("customboom"), Some(added_id));
     }
 }

@@ -6,7 +6,10 @@ use super::{
     Client, GenHit, Job, MenuHit, ModChoice, ModLibrary, ModSet, Session, SessionEvent, SetupHit,
     run_job,
 };
-use crate::game::{mod_package::ModPackage, session::content_hash};
+use crate::game::{
+    mod_package::{Metadata, ModInput, ModPackage},
+    session::content_hash,
+};
 use glasnost_sim::{
     econ::{production::available_credits, setup::credits_setting},
     rules::Kind,
@@ -19,6 +22,16 @@ use std::sync::Arc;
 #[path = "client_mod_explain.rs"]
 mod explain;
 pub use explain::Explanation;
+
+/// Manifest name and optional metadata for one package in a selection.
+#[derive(Debug, Serialize)]
+pub struct PackageReport {
+    /// Display name from the manifest.
+    pub name: String,
+    /// Optional metadata, compatibility, and dependency declarations.
+    #[serde(flatten)]
+    pub metadata: Metadata,
+}
 
 /// The same ordered, validated ZIPs, budgets and winner selection used by the manager.
 pub struct Selection(Arc<ModSet>);
@@ -51,6 +64,12 @@ impl Selection {
         Self::resolve(&ModLibrary::read_files(paths)?)
     }
 
+    /// Parse mixed `.zip` archives and unpacked mod folders in exact argument order
+    /// without mounting a game.
+    pub fn read_inputs(inputs: &[ModInput]) -> Result<Self, String> {
+        Self::resolve(&ModLibrary::read_inputs(inputs)?)
+    }
+
     fn resolve(library: &ModLibrary) -> Result<Self, String> {
         library
             .resolve()?
@@ -73,6 +92,24 @@ impl Selection {
         &self.0.overrides
     }
 
+    /// Optional per-package metadata in load order, present when any selected mod declares
+    /// optional metadata, compatibility, or dependency fields.
+    pub fn metadata(&self) -> Option<Vec<PackageReport>> {
+        if self.0.packages.iter().all(|p| p.metadata().is_empty()) {
+            return None;
+        }
+        Some(
+            self.0
+                .packages
+                .iter()
+                .map(|p| PackageReport {
+                    name: p.name().to_owned(),
+                    metadata: p.metadata().clone(),
+                })
+                .collect(),
+        )
+    }
+
     /// Start one game per effective layout, including each design's preview.
     pub fn check(&self, folder: PathBuf, options: Options<'_>) -> Result<Vec<Sample>, String> {
         self.run(&mut mount(folder)?, options)
@@ -86,12 +123,16 @@ impl Selection {
     }
 }
 
+const MAX_SAMPLE_LOGS: usize = 64;
+
 /// A selected layout's content ID and position in the effective list.
 #[derive(Debug, Serialize)]
 struct Target {
     source: &'static str,
     index: usize,
     map: String,
+    #[serde(skip)]
+    preview_logs: Vec<String>,
 }
 
 /// One sampled skirmish. Keep installed names, paths and data out of reports.
@@ -102,6 +143,8 @@ pub struct Sample {
     rules_hash: String,
     seed: u32,
     lua: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    named_ais: Vec<String>,
     scripts: usize,
     script_activations: Vec<u64>,
     credits_setting: i32,
@@ -111,6 +154,8 @@ pub struct Sample {
     start: String,
     ticks: i32,
     state: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    logs: Vec<String>,
 }
 
 fn finish(c: &mut Client) {
@@ -156,6 +201,9 @@ impl Selection {
         mut sample: impl FnMut(&mut Client, Target) -> Result<T, String>,
     ) -> Result<Vec<T>, String> {
         let package = &self.0;
+        if let Some(pack) = c.active_pack() {
+            package.check_target(pack)?;
+        }
         c.select_mod(ModChoice::Apply(package.clone()));
         finish(c);
         if c.active_mod().is_none() {
@@ -189,6 +237,7 @@ impl Selection {
                         source,
                         index: i + 1,
                         map: id,
+                        preview_logs: Vec::new(),
                     },
                 )
                 .map_err(|why| format!("{source} {}: {why}", i + 1))?,
@@ -208,6 +257,12 @@ impl Selection {
                 )
             })?;
             let id = content_hash(&draft.map.bytes);
+            let preview_logs: Vec<String> = draft
+                .logs
+                .iter()
+                .take(MAX_SAMPLE_LOGS)
+                .map(|line| format!("mapgen: {line}"))
+                .collect();
             c.generate_press(GenHit::Use);
             samples.push(
                 sample(
@@ -216,6 +271,7 @@ impl Selection {
                         source: "generators",
                         index: i + 1,
                         map: id,
+                        preview_logs,
                     },
                 )
                 .map_err(|why| format!("{}: {why}", design.name))?,
@@ -230,7 +286,7 @@ impl Selection {
     }
 }
 
-fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, String> {
+fn play(c: &mut Client, mut target: Target, options: Options<'_>) -> Result<Sample, String> {
     let install = c.install.as_ref().ok_or("Missing base game")?;
     let mut seats = [None; 2];
     if let Some(names) = options.countries {
@@ -241,15 +297,29 @@ fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, 
         }
     }
 
+    let package = c.active_mod().ok_or("Mod lost during start")?;
+    let has_legacy_ai = package.ai.is_some();
+    let named_ais = package.ai_names();
+    let primary_script = if has_legacy_ai {
+        glasnost_ai::lua::ID
+    } else if !named_ais.is_empty() {
+        glasnost_ai::scripts::MOD_ID_BASE
+    } else {
+        glasnost_sim::world::AiSeat::DEFAULT_SCRIPT
+    };
     let setup = c.shell.setup.as_mut().ok_or("Cannot open setup")?;
     for (slot, country) in setup.slots.iter_mut().zip(seats) {
         slot.country = country;
     }
+    setup.slots[1].ai.script = primary_script;
     c.next_seed = options.seed;
     c.setup_press(SetupHit::Start_);
     finish(c);
     let package = c.active_mod().ok_or("Mod lost during start")?;
-    let (lua, art) = (package.ai.is_some(), package.art.is_some());
+    let (lua, art) = (
+        package.ai.is_some() || !package.ais.is_empty(),
+        !package.art.is_empty(),
+    );
     let scripts = package.scripts.len();
     let session = c.session.as_mut().ok_or_else(|| c.status.clone())?;
     if session.map_id != target.map {
@@ -263,7 +333,7 @@ fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, 
         && !game
             .seats()
             .iter()
-            .any(|s| s.choice().script == glasnost_ai::lua::ID)
+            .any(|s| glasnost_ai::scripts::is_lua_script(s.choice().script))
     {
         return Err("No Lua seat in the skirmish".into());
     }
@@ -296,16 +366,23 @@ fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, 
             ));
         }
     }
+    let mut logs = std::mem::take(&mut target.preview_logs);
+    logs.truncate(MAX_SAMPLE_LOGS);
+    session
+        .play
+        .capture_script_logs(MAX_SAMPLE_LOGS.saturating_sub(logs.len()));
     sample_ticks(session, options.ticks)?;
+    logs.extend(session.play.take_captured_script_logs());
     if art && let Some(why) = session.art_warning() {
         return Err(why.to_owned());
     }
     let game = &session.play.game;
-    let sample = Sample {
+    let mut sample = Sample {
         target,
         rules_hash: game.world.rules().hash.clone(),
         seed: game.replay().setup.seed,
         lua,
+        named_ais: named_ais.clone(),
         scripts,
         script_activations: game.gameplay_activations().to_vec(),
         credits_setting,
@@ -315,8 +392,41 @@ fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, 
         start,
         ticks: game.replay().ticks,
         state: game.state_hash(),
+        logs,
     };
     c.session_event(SessionEvent::Leave);
+    let extra_start = usize::from(!has_legacy_ai);
+    for (idx, name) in named_ais.iter().enumerate().skip(extra_start) {
+        let script_id = glasnost_ai::scripts::MOD_ID_BASE + idx as u8;
+        c.menu_press(MenuHit::Skirmish);
+        let setup = c.shell.setup.as_mut().ok_or("Cannot open setup")?;
+        setup.slots[1].ai.script = script_id;
+        c.next_seed = options.seed;
+        c.setup_press(SetupHit::Start_);
+        finish(c);
+        let session = c.session.as_mut().ok_or_else(|| c.status.clone())?;
+        if session.map_id != sample.target.map {
+            c.session_event(SessionEvent::Leave);
+            return Err("The selected layout did not reach the match".into());
+        }
+        if !session
+            .play
+            .game
+            .seats()
+            .iter()
+            .any(|s| s.choice().script == script_id)
+        {
+            c.session_event(SessionEvent::Leave);
+            return Err(format!("Named AI {name} did not reach the skirmish"));
+        }
+        session
+            .play
+            .capture_script_logs(MAX_SAMPLE_LOGS.saturating_sub(sample.logs.len()));
+        let res = sample_ticks(session, options.ticks);
+        sample.logs.extend(session.play.take_captured_script_logs());
+        c.session_event(SessionEvent::Leave);
+        res.map_err(|why| format!("Named AI {name}: {why}"))?;
+    }
     Ok(sample)
 }
 
@@ -716,5 +826,184 @@ mod tests {
             .unwrap_err();
             assert!(why.contains(expected), "{why}");
         }
+    }
+
+    #[test]
+    fn check_rejects_mismatched_target_game_and_exposes_metadata() {
+        let free_only = zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Free Pack Mod","id":"fp-mod","version":"1.0.0","target_game":"free","rules":["p.jsonc"]}"#,
+            ),
+            (
+                "p.jsonc",
+                br#"{"schema":1,"mode":"patch","sim":{"vehicles":{"Cart":{"sight":8}}}}"#,
+            ),
+        ]);
+        let pkg = Arc::new(ModPackage::parse(&free_only).unwrap());
+        let selection = Selection::resolve(&ModLibrary::single(pkg)).unwrap();
+        let meta = selection.metadata().unwrap();
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].name, "Free Pack Mod");
+        assert_eq!(meta[0].metadata.id.as_deref(), Some("fp-mod"));
+        assert_eq!(meta[0].metadata.version.as_deref(), Some("1.0.0"));
+        assert_eq!(
+            meta[0].metadata.target_game,
+            crate::game::mod_package::TargetGame::Free
+        );
+
+        // Synthetic client() install is Yuri's Revenge, so a Free Pack mod is refused.
+        let mut c = client();
+        let err = selection.run(&mut c, Options::default()).unwrap_err();
+        assert!(
+            err.contains("Free Pack Mod targets Free Pack, not Yuri's Revenge."),
+            "{err}"
+        );
+        assert!(c.idle_menu() && c.active_mod().is_none());
+
+        // A legacy mod with no metadata returns None from Selection::metadata().
+        let legacy = Selection::resolve(&ModLibrary::single(patch(
+            "Plain",
+            json!({"vehicles":{"Cart":{"sight":8}}}),
+        )))
+        .unwrap();
+        assert!(legacy.metadata().is_none());
+    }
+
+    #[test]
+    fn check_exercises_every_declared_named_ai_and_preserves_legacy_json() {
+        // Legacy mod without `ais` omits `named_ais` from JSON output.
+        let legacy = sample(&[
+            ("mod.json", br#"{"schema":1,"name":"Legacy","ai":"a.lua"}"#),
+            ("a.lua", b"memory.n = (memory.n or 0) + 1"),
+        ])
+        .unwrap();
+        assert!(legacy[0].lua);
+        assert!(legacy[0].named_ais.is_empty());
+        assert!(json!(legacy[0]).get("named_ais").is_none());
+
+        // Multiple named AIs (with a generator as well): all pass and are listed.
+        let multi = sample(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Duo","ais":[{"name":"Alpha","file":"a.lua"},{"name":"Beta","file":"b.lua"}],"generators":[{"name":"Bay","file":"g.lua"}]}"#,
+            ),
+            ("a.lua", b"memory.tag = 'a'"),
+            ("b.lua", b"memory.tag = 'b'"),
+            (
+                "g.lua",
+                b"map.require_version(1) for _, p in ipairs(map.ring(55)) do map.start(p.x,p.y) end",
+            ),
+        ])
+        .unwrap();
+        assert_eq!(multi.len(), 2);
+        assert!(
+            multi
+                .iter()
+                .all(|s| s.lua && s.named_ais == ["Alpha", "Beta"])
+        );
+
+        // Runtime fault in `ais[1]` (second named AI) is caught by `mod_tool check`.
+        let err_second = sample(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"SecondFault","ais":[{"name":"Good","file":"ok.lua"},{"name":"Broken","file":"bad.lua"}]}"#,
+            ),
+            ("ok.lua", b"memory.ok = 1"),
+            ("bad.lua", b"memory.bad = {}"),
+        ])
+        .unwrap_err();
+        assert!(
+            err_second.contains("Broken") && err_second.contains("Lua AI"),
+            "{err_second}"
+        );
+
+        // Runtime fault in `ais[0]` is ALSO caught when legacy `ai` is present alongside `ais`.
+        let err_alongside = sample(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Both","ai":"legacy.lua","ais":[{"name":"Sidekick","file":"bad.lua"}]}"#,
+            ),
+            ("legacy.lua", b"memory.ok = 1"),
+            ("bad.lua", b"missing()"),
+        ])
+        .unwrap_err();
+        assert!(
+            err_alongside.contains("Sidekick") && err_alongside.contains("Lua AI"),
+            "{err_alongside}"
+        );
+    }
+
+    #[test]
+    fn check_surfaces_logs_only_when_non_empty_and_accepts_unpacked_mod_dir() {
+        // Silent mod omits `logs` from serialized JSON.
+        let silent = sample(&[
+            ("mod.json", br#"{"schema":1,"name":"Quiet","ai":"a.lua"}"#),
+            ("a.lua", b"memory.n = (memory.n or 0) + 1"),
+        ])
+        .unwrap();
+        assert!(silent[0].logs.is_empty());
+        assert!(json!(silent[0]).get("logs").is_none());
+
+        // Loud unpacked mod folder (`ModInput::Dir`) emits gameplay, AI, and mapgen logs.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("loud_mod");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("mod.json"),
+            json!({
+                "schema": 1,
+                "name": "LoudDir",
+                "ai": "ai.lua",
+                "scripts": [{"file": "gp.lua", "events": ["start"]}],
+                "generators": [{"name": "Bay", "file": "gen.lua"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("ai.lua"),
+            "if not memory.seen then memory.seen = true game.log('ai-ready') end",
+        )
+        .unwrap();
+        std::fs::write(dir.join("gp.lua"), "game.log('gp-start')").unwrap();
+        std::fs::write(
+            dir.join("gen.lua"),
+            "map.require_version(1) map.log('gen-ring') for _, p in ipairs(map.ring(55)) do map.start(p.x,p.y) end",
+        )
+        .unwrap();
+
+        let selection = Selection::read_inputs(&[ModInput::Dir(dir)]).unwrap();
+        let samples = selection
+            .run(
+                &mut client(),
+                Options {
+                    countries: Some(["West", "East"]),
+                    ticks: 20,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(samples.len(), 2);
+        // Sample 0: installed map with gameplay + AI logs.
+        let s0 = json!(samples[0]);
+        let logs0: Vec<&str> = s0["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(logs0.iter().any(|l| l.contains("gp-start")), "{logs0:?}");
+        assert!(logs0.iter().any(|l| l.contains("ai-ready")), "{logs0:?}");
+        // Sample 1: generator preview includes mapgen log + gameplay + AI logs.
+        let s1 = json!(samples[1]);
+        let logs1: Vec<&str> = s1["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(logs1.iter().any(|l| l.contains("gen-ring")), "{logs1:?}");
+        assert!(logs1.iter().any(|l| l.contains("gp-start")), "{logs1:?}");
     }
 }

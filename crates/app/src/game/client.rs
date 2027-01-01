@@ -47,7 +47,8 @@ use super::install::{self, Install};
 use super::link::{BrowserConnect, Connect, DEFAULT_RELAY, platform_connect};
 #[cfg(test)]
 use super::mod_package::ModPackage;
-use super::mod_package::{self, ModLibrary, ModSet, PackageArt};
+use super::mod_package::{self, ArtLayers, ModLibrary, ModSet};
+use super::mod_store::{self, ModStore};
 use super::paint::Painter;
 use super::play::Button;
 use super::report::{SaveReport, platform_save};
@@ -80,6 +81,8 @@ pub enum Job {
         choice: ModChoice,
         /// Private search order with the same install files.
         vfs: Vfs,
+        /// Base installation pack for target compatibility checks.
+        pack: Option<glasnost_mapgen::Pack>,
         /// Identifies this request if a later job supersedes it.
         ticket: Arc<()>,
         /// A menu draft or room can close while the worker is queued.
@@ -99,7 +102,7 @@ pub enum Job {
         /// The same local files used to prepare the menu.
         rule_files: super::RuleFiles,
         /// Optional local renderer inputs, separate from gameplay lookup.
-        package_art: Option<Arc<PackageArt>>,
+        package_art: ArtLayers,
         /// The map file.
         file: MapSource,
         /// The setup screen's choices.
@@ -118,7 +121,7 @@ pub enum Job {
         cursor: super::session::CursorPaletteKeep,
         /// The session's palette state after its previous game, `None` for
         /// its first (S-0103 claims 2 and 3; [`Client::palettes`]).
-        palettes: Option<glasnost_render::palette::PaletteState>,
+        palettes: Option<Box<glasnost_render::palette::PaletteState>>,
         /// The player houses show our colour-blind colours (the person's
         /// setting; presentation only).
         colour_blind: bool,
@@ -168,25 +171,26 @@ pub async fn run_job(job: Job) -> Done {
     match job {
         #[cfg(not(target_arch = "wasm32"))]
         Job::Folder(dir) => match crate::files::native_files(&dir) {
-            Ok(files) => mount(files).await,
+            Ok(files) => Box::pin(mount(files)).await,
             Err(e) => Done::Mounted(Err(e)),
         },
-        Job::Mount(files) => mount(files).await,
+        Job::Mount(files) => Box::pin(mount(files)).await,
         Job::Match(vfs, job) => Done::Match(Box::pin(job.run(vfs)).await),
         Job::Import(request) => Done::Imported(Box::pin(request.run()).await),
         Job::Mod {
             choice,
             vfs,
+            pack,
             ticket,
             lifetime,
-        } => Box::pin(choice.run(vfs, ticket, lifetime)).await,
+        } => Box::pin(choice.run(vfs, pack, ticket, lifetime)).await,
         Job::Prepare(mut vfs, rule_files) => {
-            let r = install::prepare_with_rules(&mut vfs, &rule_files)
+            let r = Box::pin(install::prepare_with_rules(&mut vfs, &rule_files))
                 .await
                 .map(Box::new);
             Done::Prepared(vfs, r)
         }
-        Job::Generate { request, vfs } => Done::Generated(request.run(vfs).await),
+        Job::Generate { request, vfs } => Done::Generated(Box::pin(request.run(vfs)).await),
         Job::Start {
             mut vfs,
             rule_files,
@@ -208,33 +212,67 @@ pub async fn run_job(job: Job) -> Done {
                 // takes it too (S-0412 claims 6 and 7)
                 ui_setup::game_setup(&lobby, rules, &offered, seed, seed).map_err(|e| e.to_string())
             };
-            // The import holds large temporary maps across await points.
-            // Keep its future off callers' stacks, including on the web.
-            let r = Box::pin(Session::start_with_content(
+            // Keep `Session::start_with_content`'s future and its unboxed
+            // `Result<Session, String>` off `run_job`'s stack frame and state
+            // machine before awaiting `load_voices` (native debug stacks and
+            // the 1 MiB web stack).
+            let r = Box::pin(start_session(
                 &mut vfs,
                 file,
                 &make,
                 local,
                 &cursor,
-                palettes,
+                palettes.map(|p| *p),
                 colour_blind,
                 xbrz_upscale,
                 watch,
                 lobby.layers,
                 mod_package::Content {
                     rules: &rule_files,
-                    art: package_art.as_deref(),
+                    art: package_art.as_slice(),
                     bind_base_sounds: false,
                 },
             ))
             .await;
-            let voices = match &r {
-                Ok(s) => load_voices(&mut vfs, &speech, s).await,
+            let voices = match &*r {
+                Ok(s) => Box::pin(load_voices(&mut vfs, &speech, s)).await,
                 Err(_) => SoundBank::new(),
             };
-            Done::Started(vfs, Box::new(r), voices)
+            Done::Started(vfs, r, voices)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_session(
+    vfs: &mut Vfs,
+    file: MapSource,
+    make: crate::mapview::live::MakeSetup<'_>,
+    local: Option<HouseId>,
+    cursor: &super::session::CursorPaletteKeep,
+    palettes: Option<glasnost_render::palette::PaletteState>,
+    colour_blind: bool,
+    xbrz_upscale: bool,
+    watch: bool,
+    layers: glasnost_rules::layers::Layers,
+    content: mod_package::Content<'_>,
+) -> Box<Result<Session, String>> {
+    Box::new(
+        Box::pin(Session::start_with_content(
+            vfs,
+            file,
+            make,
+            local,
+            cursor,
+            palettes,
+            colour_blind,
+            xbrz_upscale,
+            watch,
+            layers,
+            content,
+        ))
+        .await,
+    )
 }
 
 async fn load_voices(vfs: &mut Vfs, speech: &SpeechCatalog, s: &Session) -> SoundBank {
@@ -390,7 +428,7 @@ pub struct Client {
     /// The session's palette state as its last started game left it,
     /// handed to the next game (S-0103 claims 2 and 3); `None` before the
     /// first game of an install.
-    pub palettes: Option<glasnost_render::palette::PaletteState>,
+    pub palettes: Option<Box<glasnost_render::palette::PaletteState>>,
     /// The mounted file system, while no job holds it.
     pub vfs: Option<Vfs>,
     /// The running game.
@@ -402,6 +440,15 @@ pub struct Client {
     pub(super) startup_mod: Option<ModLibrary>,
     library: ModLibrary,
     editor: Option<packages::Editor>,
+    mod_store: Option<Box<dyn ModStore>>,
+    mod_store_restored: bool,
+    pending_restore_library: Option<ModLibrary>,
+    pending_restore_warnings: Vec<String>,
+    persist_on_mod_commit: bool,
+    #[cfg(any(target_arch = "wasm32", test))]
+    pending_web_hydrated: Option<mod_store::Hydrated>,
+    #[cfg(target_arch = "wasm32")]
+    pending_mod_save: Option<mod_store::PendingSave>,
     pub(super) benchmark: bool,
     mod_ticket: Option<Arc<()>>,
     mod_picker: packages::Picker,
@@ -520,7 +567,7 @@ pub struct Client {
     /// The settings screen was opened from the game's options menu.
     settings_from_game: bool,
     store: Option<Box<dyn Store>>,
-    net: Option<net::Net>,
+    net: Option<Box<net::Net>>,
     /// Pending explicit decision to share the selected ZIP or generated map.
     share_host: Option<net::Intent>,
     /// One verified snapshot retained only for an interrupted relay game.
@@ -637,6 +684,15 @@ impl Client {
             startup_mod: None,
             library: ModLibrary::default(),
             editor: None,
+            mod_store: None,
+            mod_store_restored: false,
+            pending_restore_library: None,
+            pending_restore_warnings: Vec::new(),
+            persist_on_mod_commit: false,
+            #[cfg(any(target_arch = "wasm32", test))]
+            pending_web_hydrated: None,
+            #[cfg(target_arch = "wasm32")]
+            pending_mod_save: None,
             benchmark: false,
             mod_ticket: None,
             mod_picker: Default::default(),
@@ -1331,8 +1387,21 @@ impl Client {
                     self.reset_mod_controls();
                     self.installed(vfs, *i, package)
                 }
-                Err(e) if self.editor.is_some() => self.mod_error(e),
+                Err(e) if self.editor.is_some() => {
+                    self.persist_on_mod_commit = false;
+                    self.mod_error(e);
+                }
+                Err(e) if self.pending_restore_library.is_some() => {
+                    let restored = self.pending_restore_library.take().unwrap();
+                    self.pending_restore_warnings.clear();
+                    self.persist_on_mod_commit = false;
+                    self.library = restored;
+                    self.status = mod_package::diagnostic(&format!(
+                        "Saved mods not applied: {e} Open Mods to adjust."
+                    ));
+                }
                 Err(e) => {
+                    self.persist_on_mod_commit = false;
                     let action = if self.active_mod().is_some() {
                         "remove"
                     } else {
@@ -1359,6 +1428,12 @@ impl Client {
             }
             Done::Prepared(vfs, Ok(i)) => {
                 self.editor = None;
+                self.pending_restore_library = None;
+                self.pending_restore_warnings.clear();
+                self.persist_on_mod_commit = false;
+                if self.mod_store.is_some() {
+                    self.mod_store_restored = false;
+                }
                 self.installed(vfs, *i, None)
             }
             Done::Prepared(vfs, Err(e)) => {
@@ -1439,8 +1514,16 @@ impl Client {
                 .collect();
         }
         // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)
-        if s.strings.is_none() {
-            s.set_strings(self.install.as_ref().and_then(|i| i.strings.clone()));
+        let base_strings = self.install.as_ref().and_then(|i| i.strings.as_ref());
+        let mod_strings = self.match_package().and_then(|m| m.strings.as_ref());
+        let resolved_strings = match (base_strings, mod_strings) {
+            (Some(base), Some(ov)) => Some(base.with_overrides(ov)),
+            (None, Some(ov)) => Some(super::strings::StringTable::from_overrides(ov)),
+            (Some(base), None) if s.strings.is_none() => Some(base.clone()),
+            _ => None,
+        };
+        if let Some(table) = resolved_strings {
+            s.set_strings(Some(table));
         }
         if !private && self.rule_files.is_empty() && self.active_mod().is_none() {
             for p in &s.problems {
@@ -1450,7 +1533,7 @@ impl Client {
             self.status = packages::ready(i, self.active_mod());
         }
         // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
-        self.palettes = Some(s.loaded.palettes.clone());
+        self.palettes = Some(Box::new(s.loaded.palettes.clone()));
         s.resize(self.size, self.ui_scale());
         // spec: S-0214 claim 35 (e), S-0111 claim 20.
         // Restore the pointer on the current tooltip clock.
@@ -1462,16 +1545,14 @@ impl Client {
         self.captions.clear();
         // A fresh atlas per game: the icons of the last one go.
         self.painter = Painter::with_side(self.atlas_side);
-        s.art_mod = self
+        s.art_mod = self.match_package().and_then(ModSet::art_provider_summary);
+        if let Some(effects) = self
             .match_package()
-            .and_then(ModSet::art_provider)
-            .map(str::to_owned);
-        if let Some(sheet) = self
-            .match_package()
-            .and_then(|m| m.vehicle_destroyed.as_ref())
+            .map(|m| &m.effects)
+            .filter(|e| !e.is_empty())
             && let Some(live) = &mut s.loaded.live
         {
-            live.set_vehicle_effect(sheet.clone());
+            live.set_mod_effects(effects.clone());
         }
         s.register_art(&mut self.painter);
         // spec: S-0202 claim 8 (the unsynchronised stream takes the game's seed)
@@ -1492,7 +1573,7 @@ impl Client {
         }
     }
 
-    fn start_audio(&mut self, voices: SoundBank) {
+    fn start_audio(&mut self, mut voices: SoundBank) {
         let Some(install) = self.install.as_ref() else {
             return;
         };
@@ -1501,37 +1582,57 @@ impl Client {
         };
         let w = &s.play.game.world;
         let q = w.rules().quirks;
+        let mod_audio = self.match_package().and_then(|m| m.audio.as_ref()).cloned();
         let audio = self.audio.get_or_insert_with(Audio::platform);
         audio.set_quirks(q);
-        let sounds = install.sounds.as_ref().map(|d| {
-            SoundCatalog::from_ini(d, q.default_sound_priority_ignored, q.full_volume_16383)
-        });
-        audio.set_catalog(sounds.unwrap_or_default());
-        let speech = install.speech.as_ref().map(SpeechCatalog::from_ini);
-        audio.set_speech(speech.unwrap_or_default());
-        audio.set_bank(install.bank.clone());
+        let mut sounds = install
+            .sounds
+            .as_ref()
+            .map(|d| {
+                SoundCatalog::from_ini(d, q.default_sound_priority_ignored, q.full_volume_16383)
+            })
+            .unwrap_or_default();
+        let mut speech = install
+            .speech
+            .as_ref()
+            .map(SpeechCatalog::from_ini)
+            .unwrap_or_default();
+        let mut bank = install.bank.clone();
+        if let Some(ma) = mod_audio.as_ref() {
+            ma.apply_sounds(&mut sounds, &mut bank, q.full_volume_16383);
+            ma.apply_speech(&mut speech, &mut voices);
+        }
+        audio.set_catalog(sounds);
+        audio.set_speech(speech);
+        audio.set_bank(bank);
         audio.set_voices(voices);
         audio.set_names(
             s.loaded
                 .rule_sounds
                 .as_deref()
-                .or_else(|| self.net.as_ref().and_then(net::Net::room_sound_names))
+                .or_else(|| self.net.as_deref().and_then(net::Net::room_sound_names))
                 .unwrap_or(&install.names)
                 .clone(),
         );
         // spec: S-0703 claim 2 (the side restriction is matched against the sides as built for this game, S-0004 claim 1)
-        let sides = s.loaded.import.outcome.sides.iter();
-        audio.set_sides(
-            sides
-                .map(|r| r.name.iter().map(|&b| char::from(b)).collect())
-                .collect(),
-        );
-        audio.set_music(
+        let sides: Vec<String> = s
+            .loaded
+            .import
+            .outcome
+            .sides
+            .iter()
+            .map(|r| r.name.iter().map(|&b| char::from(b)).collect())
+            .collect();
+        audio.set_music(super::mod_audio::build_music_player(
+            install.music.as_ref(),
             install
                 .music
                 .as_ref()
-                .map(|m| m.player_with(super::music_share::track_source(&m.files))),
-        );
+                .map(|m| super::music_share::track_source(&m.files)),
+            mod_audio.as_ref(),
+            &sides,
+        ));
+        audio.set_sides(sides);
         // spec: S-0703 claim 11 (the map theme names the first track)
         audio.set_theme(s.loaded.theme.clone());
         audio.start(w, s.play.local);
@@ -1545,11 +1646,14 @@ impl Client {
     /// menus stops at once and the loading track, if any, starts.
     pub(super) fn loading_music(&mut self) {
         let music = self.install.as_ref().and_then(|i| i.music.as_ref());
+        let mod_audio = self.match_package().and_then(|m| m.audio.as_ref()).cloned();
         #[cfg(not(target_arch = "wasm32"))]
-        let player = music.map(super::native_jobs::loading_player);
+        let base_source = music.map(|m| super::native_jobs::loading_source(&m.files));
         #[cfg(target_arch = "wasm32")]
-        let player = music.map(|m| m.player_with(super::music_share::track_source(&m.files)));
-        let Some(player) = player else {
+        let base_source = music.map(|m| super::music_share::track_source(&m.files));
+        let Some(player) =
+            super::mod_audio::build_music_player(music, base_source, mod_audio.as_ref(), &[])
+        else {
             if let Some(a) = self.audio.as_mut() {
                 a.stop_music();
             }
@@ -1559,6 +1663,39 @@ impl Client {
         audio.set_music(Some(player));
         audio.loading_music();
         self.apply_settings();
+    }
+
+    /// Returning to the main menu from a game or end screen (S-0703 claims 12
+    /// and 13): drop any match-scoped (foreign room or recording) audio buffers
+    /// and rebuild the menu music player against only the base install and the
+    /// local active mod, then start the menu track if any.
+    fn main_menu_music(&mut self) {
+        if self.audio.is_none() {
+            return;
+        }
+        let bank = self
+            .install
+            .as_ref()
+            .map(|i| i.bank.clone())
+            .unwrap_or_default();
+        let music = self.install.as_ref().and_then(|i| i.music.as_ref());
+        let base_source = music.map(|m| super::music_share::track_source(&m.files));
+        let mod_audio = self.active_mod().and_then(|m| m.audio.as_ref());
+        let player = super::mod_audio::build_music_player(music, base_source, mod_audio, &[]);
+        if let Some(a) = self.audio.as_mut() {
+            a.set_bank(bank);
+            a.set_voices(SoundBank::default());
+            match player {
+                Some(player) => {
+                    a.set_music(Some(player));
+                    a.main_menu_music();
+                }
+                None => {
+                    a.stop_music();
+                    a.set_music(None);
+                }
+            }
+        }
     }
 
     /// The music for the screen shown, off the game's own frames (S-0703
@@ -1656,7 +1793,7 @@ impl Client {
         self.job = Some(Job::Start {
             vfs,
             rule_files: self.rule_files.clone(),
-            package_art: self.active_mod().and_then(|m| m.art.clone()),
+            package_art: self.active_mod().map(|m| m.art.clone()).unwrap_or_default(),
             file,
             lobby,
             offered: install.setup.countries.clone(),
@@ -2712,7 +2849,11 @@ impl Client {
             && let Some(name) = &s.art_mod
             && let Some(warning) = s.art_warning()
         {
-            self.status = mod_package::diagnostic(&format!("{name}: {warning}"));
+            self.status = mod_package::diagnostic(&if warning.starts_with(crate::art::DIRECTORY) {
+                format!("{name}: {warning}")
+            } else {
+                warning.to_owned()
+            });
         }
         self.captions.clear();
     }
@@ -2735,10 +2876,8 @@ impl Client {
                 }
                 self.net_leave();
                 self.shell.leave_game();
-                if let Some(a) = self.audio.as_mut() {
-                    // spec: S-0703 claim 13 (our engine: leaving through the options menu stops the track at once, with no music update or pick; the main menu starts the menu track)
-                    a.main_menu_music();
-                }
+                // spec: S-0703 claim 13 (our engine: leaving through the options menu stops the track at once, with no music update or pick; the main menu starts the menu track)
+                self.main_menu_music();
             }
             SessionEvent::Settings => self.open_settings(true),
             SessionEvent::None => {}
@@ -2808,10 +2947,8 @@ impl Client {
         self.close_session();
         self.net_leave();
         self.shell.end_done();
-        if let Some(a) = self.audio.as_mut() {
-            // spec: S-0703 claim 12 (leaving the end screen for the main menu stops the score track at once; the menu track, if any, starts)
-            a.main_menu_music();
-        }
+        // spec: S-0703 claim 12 (leaving the end screen for the main menu stops the score track at once; the menu track, if any, starts)
+        self.main_menu_music();
     }
 
     /// A key went down or up.
@@ -4594,6 +4731,8 @@ pub(super) mod idle_loop_tests {
                 flags: [false, true, true, true, true],
                 game_speed: 3,
                 countries: vec!["Alphaland".into(), "Betaland".into()],
+                country_names: Vec::new(),
+                mod_ais: Vec::new(),
                 colours: vec![[200, 0, 0, 255]; 8],
             },
             maps: vec![(

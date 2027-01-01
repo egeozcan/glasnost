@@ -361,7 +361,9 @@ impl Dependencies {
         if count + active.entries.len() > MAX_MODS {
             return Err(format!("Choose at most {MAX_MODS} mods for this match."));
         }
-        if included != 0 && included > active.remaining()? {
+        picked.check_active_budget()?;
+        let remaining = active.check_active_budget()?;
+        if included != 0 && included > remaining {
             return Err("Use at most 64 MiB of ZIPs including the bundled mods.".into());
         }
         Ok(())
@@ -407,6 +409,7 @@ impl Dependencies {
         &self,
         file: &MatchFile,
         try_available: bool,
+        pack: Option<glasnost_mapgen::Pack>,
         work: &mut Work,
     ) -> Result<Inputs, InputError> {
         if !self.exact() && !try_available {
@@ -455,7 +458,7 @@ impl Dependencies {
             .transpose()?;
         Ok(Inputs {
             map: file.core.map.clone(),
-            package: library.resolve()?,
+            package: library.resolve_for(pack)?,
             layout,
             roster: file.core.roster.clone(),
             loose_rules: file.core.loose_rules,

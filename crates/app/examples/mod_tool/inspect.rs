@@ -1,17 +1,19 @@
-//! Shared parsing for the ordered ZIP selection used by check and explain.
+//! Shared parsing for the ordered mod selection used by check and explain.
 use super::native::USAGE;
 use glasnost_app::game::client::mod_check::{Options, Selection};
+use glasnost_app::game::mod_package::ModInput;
 use serde_json::{Value, json};
+use std::path::PathBuf;
 
 #[derive(Debug)]
 struct Inputs<'a> {
-    zips: Vec<String>,
+    mods: Vec<ModInput>,
     base: Option<&'a str>,
     options: Options<'a>,
 }
 
 fn parse(args: &[String], explain: bool) -> Result<Inputs<'_>, String> {
-    let mut zips = Vec::new();
+    let mut mods = Vec::new();
     let mut base = None;
     let mut positional = Vec::new();
     let mut seed = None;
@@ -26,7 +28,8 @@ fn parse(args: &[String], explain: bool) -> Result<Inputs<'_>, String> {
         };
         match arg {
             "--" if flags => flags = false,
-            "--mod" if flags => zips.push(value()?.to_owned()),
+            "--mod" if flags => mods.push(ModInput::Zip(PathBuf::from(value()?))),
+            "--mod-dir" if flags => mods.push(ModInput::Dir(PathBuf::from(value()?))),
             "--game-dir" if flags && base.is_none() => base = Some(value()?),
             "--seed" if flags && !explain && seed.is_none() => {
                 seed = Some(
@@ -45,11 +48,11 @@ fn parse(args: &[String], explain: bool) -> Result<Inputs<'_>, String> {
                 );
             }
             _ if flags && arg.starts_with("--") => return Err(USAGE.into()),
-            _ if zips.is_empty() => zips.push(arg.to_owned()),
+            _ if mods.is_empty() => mods.push(ModInput::Zip(PathBuf::from(arg))),
             _ => positional.push(arg),
         }
     }
-    if zips.is_empty() {
+    if mods.is_empty() {
         return Err(USAGE.into());
     }
     let mut positional = positional.into_iter();
@@ -69,7 +72,7 @@ fn parse(args: &[String], explain: bool) -> Result<Inputs<'_>, String> {
         ticks: ticks.unwrap_or(defaults.ticks),
     };
     Ok(Inputs {
-        zips,
+        mods,
         base,
         options,
     })
@@ -77,13 +80,16 @@ fn parse(args: &[String], explain: bool) -> Result<Inputs<'_>, String> {
 
 pub fn run(args: &[String], query: Option<&str>) -> Result<Value, String> {
     let input = parse(args, query.is_some())?;
-    let selection = Selection::read(&input.zips)?;
+    let selection = Selection::read_inputs(&input.mods)?;
     let mut report = json!({
         "ok": true,
         "name": selection.name(),
         "mods": selection.names(),
         "notices": selection.notices(),
     });
+    if let Some(metadata) = selection.metadata() {
+        report["metadata"] = json!(metadata);
+    }
     let (scope, matches) = match (input.base, query) {
         (Some(base), Some(query)) => {
             report["query"] = json!(query);
@@ -117,12 +123,36 @@ mod tests {
         ] {
             let args = words(args);
             let input = parse(&args, false).unwrap();
-            assert_eq!(input.zips, ["a.zip", "b.zip", "c.zip"]);
+            assert_eq!(
+                input.mods,
+                [
+                    ModInput::Zip("a.zip".into()),
+                    ModInput::Zip("b.zip".into()),
+                    ModInput::Zip("c.zip".into()),
+                ]
+            );
             assert_eq!(input.base, Some("dir"));
             assert_eq!(input.options.countries, Some(["West", "East"]));
             assert_eq!(input.options.ticks, 91);
             assert_eq!(input.options.seed, 0);
         }
+        let mixed = words("--mod-dir mod_a --mod b.zip --mod-dir mod_c dir West East");
+        let input = parse(&mixed, false).unwrap();
+        assert_eq!(
+            input.mods,
+            [
+                ModInput::Dir("mod_a".into()),
+                ModInput::Zip("b.zip".into()),
+                ModInput::Dir("mod_c".into()),
+            ]
+        );
+        assert_eq!(input.base, Some("dir"));
+        assert_eq!(input.options.countries, Some(["West", "East"]));
+
+        let explain_dir = words("--mod-dir mod_a --game-dir dir");
+        let input = parse(&explain_dir, true).unwrap();
+        assert_eq!(input.mods, [ModInput::Dir("mod_a".into())]);
+        assert_eq!(input.base, Some("dir"));
         let args = words("a.zip dir");
         let input = parse(&args, false).unwrap();
         assert_eq!((input.options.ticks, input.options.seed), (90, 193));
@@ -139,7 +169,9 @@ mod tests {
         for args in [
             "",
             "--mod",
+            "--mod-dir",
             "a.zip --mod --seed 10",
+            "a.zip --mod-dir --seed 10",
             "a.zip dir West",
             "a.zip dir --oops",
             "a.zip --ticks 1",

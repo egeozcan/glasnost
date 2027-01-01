@@ -1,14 +1,20 @@
 //! One local, explicit content selection. Only declared members reach their
 //! respective hosts. The install's search path never sees the ZIP.
 
-mod archive;
+pub(in crate::game) mod archive;
 mod layout;
 mod library;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pack;
 use library::Budget;
-pub use library::{ModLibrary, ModSet};
+pub use library::{
+    LOCAL_MAX_BYTES, LOCAL_MAX_MODS, MAX_PROFILES, ModLibrary, ModMap, ModProfile, ModSet,
+    ProfileEntry,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use library::{ModInput, load_mod_set};
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
@@ -17,24 +23,185 @@ use glasnost_ui::mods::Contents;
 use sha2::{Digest, Sha256};
 
 use glasnost_ai::{gameplay, lua::Program};
-use serde::{Deserialize, de::DeserializeOwned};
+use glasnost_mapgen::Pack;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
-use super::{RuleFiles, install::LocalMap};
+use super::{RuleFiles, install::LocalMap, mod_audio, strings};
 use crate::art;
-pub use crate::art::Bundle as PackageArt;
+pub use crate::art::{ArtLayers, Bundle as PackageArt};
 use archive::Files;
 pub use archive::MAX_BYTES;
+
+/// Maximum number of entries allowed in each dependency relation list.
+pub const MAX_RELATIONS: usize = 8;
+
+/// Maximum total declared mod effect entries across all enabled mods.
+pub(super) const MAX_EFFECTS: usize = 32;
+
+/// Trigger hook for a presentation-only mod effect sheet.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum EffectTrigger {
+    /// Default vehicle destruction effect (same slot as legacy `vehicle_destroyed`).
+    VehicleDestroyed,
+    /// Per-unit-type or building-type destruction effect (uppercase type ID).
+    UnitDestroyed(String),
+    /// Named animation / shot animation effect (uppercase anim name).
+    Anim(String),
+}
+
+/// Resolved presentation-only mod effect sheets layered across enabled mods.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModEffects {
+    /// Default vehicle destruction effect (`vehicle_destroyed` or `"on": "destroyed"` without `target`).
+    pub(crate) vehicle_destroyed: Option<art::Sheet>,
+    /// Per-unit-type destruction effects, keyed by uppercase type ID.
+    pub(crate) destroyed_by_type: BTreeMap<String, art::Sheet>,
+    /// Named animation / shot animation effects, keyed by uppercase anim name.
+    pub(crate) anims: BTreeMap<String, art::Sheet>,
+}
+
+impl ModEffects {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.vehicle_destroyed.is_none()
+            && self.destroyed_by_type.is_empty()
+            && self.anims.is_empty()
+    }
+
+    pub(crate) fn assign_ids(&mut self) {
+        let mut next = 0usize;
+        if let Some(sheet) = &mut self.vehicle_destroyed {
+            sheet.set_id(next);
+            next += 1;
+        }
+        for sheet in self.destroyed_by_type.values_mut() {
+            sheet.set_id(next);
+            next += 1;
+        }
+        for sheet in self.anims.values_mut() {
+            sheet.set_id(next);
+            next += 1;
+        }
+    }
+}
+
+/// Base installation targeted by a mod package.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetGame {
+    /// Compatible with any supported base installation.
+    #[default]
+    Any,
+    /// Targets the Glasnost Free Pack.
+    Free,
+    /// Targets an installed copy of Yuri's Revenge.
+    Yr,
+}
+
+impl TargetGame {
+    /// Whether this mod declares no base-game restriction.
+    pub fn is_any(&self) -> bool {
+        *self == Self::Any
+    }
+
+    /// Lowercase manifest value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Free => "free",
+            Self::Yr => "yr",
+        }
+    }
+
+    /// Human-readable target label for UI and diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any",
+            Self::Free => "Free Pack",
+            Self::Yr => "Yuri's Revenge",
+        }
+    }
+
+    /// Whether this target matches the mounted base installation pack.
+    pub fn matches(self, pack: Pack) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Free => pack == Pack::Free,
+            Self::Yr => pack == Pack::Yuri,
+        }
+    }
+}
+
+/// Optional manifest metadata, compatibility, and dependency declarations.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Metadata {
+    /// Optional stable lowercase slug for dependency matching.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Optional ASCII version string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional author string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Optional short single-line summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Base installation targeted by this mod.
+    #[serde(skip_serializing_if = "TargetGame::is_any")]
+    pub target_game: TargetGame,
+    /// Mod IDs that must be enabled and loaded before this mod.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// Mod IDs that cannot be enabled together with this mod.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+    /// Mod IDs that, if also enabled, must load before this mod.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub load_after: Vec<String>,
+}
+
+impl Metadata {
+    /// Whether no optional metadata, compatibility, or dependency field was declared.
+    pub fn is_empty(&self) -> bool {
+        self.id.is_none()
+            && self.version.is_none()
+            && self.author.is_none()
+            && self.description.is_none()
+            && self.target_game.is_any()
+            && self.requires.is_empty()
+            && self.conflicts.is_empty()
+            && self.load_after.is_empty()
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     schema: u32,
     name: String,
+    #[serde(default, deserialize_with = "present")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    version: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    author: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    target_game: Option<TargetGame>,
+    #[serde(default)]
+    requires: Vec<String>,
+    #[serde(default)]
+    conflicts: Vec<String>,
+    #[serde(default)]
+    load_after: Vec<String>,
     #[serde(default)]
     rules: Vec<String>,
     #[serde(default, deserialize_with = "present")]
     ai: Option<String>,
+    #[serde(default)]
+    ais: Vec<Box<RawValue>>,
     #[serde(default)]
     scripts: Vec<Box<RawValue>>,
     #[serde(default)]
@@ -44,7 +211,13 @@ struct Manifest {
     #[serde(default, deserialize_with = "present")]
     art: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    strings: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    audio: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     vehicle_destroyed: Option<Box<RawValue>>,
+    #[serde(default)]
+    effects: Vec<Box<RawValue>>,
 }
 
 impl Manifest {
@@ -54,11 +227,60 @@ impl Manifest {
             return Err("mod.json: expected schema 1".into());
         }
         label(&m.name, 32).map_err(|why| format!("mod.json: {why}"))?;
+        if let Some(id) = &m.id
+            && !valid_slug(id)
+        {
+            return Err(
+                "mod.json id: use 1-48 lowercase letters, digits, dots, underscores or hyphens starting with a letter or digit"
+                    .into(),
+            );
+        }
+        if let Some(version) = &m.version
+            && !valid_version(version)
+        {
+            return Err(
+                "mod.json version: use 1-32 ASCII version characters starting with a letter or digit"
+                    .into(),
+            );
+        }
+        if let Some(author) = &m.author
+            && !valid_metadata_text(author, 48)
+        {
+            return Err(
+                "mod.json author: use 1-48 printable ASCII characters without leading or trailing spaces"
+                    .into(),
+            );
+        }
+        if let Some(description) = &m.description
+            && !valid_metadata_text(description, 160)
+        {
+            return Err(
+                "mod.json description: use 1-160 printable ASCII characters without leading or trailing spaces"
+                    .into(),
+            );
+        }
+        let fallback = fallback_id(&m.name);
+        let self_id = m.id.as_deref().unwrap_or(&fallback);
+        validate_relations("requires", &m.requires, self_id)?;
+        validate_relations("conflicts", &m.conflicts, self_id)?;
+        validate_relations("load_after", &m.load_after, self_id)?;
+        for conflict in &m.conflicts {
+            if m.requires.iter().any(|r| r == conflict) {
+                return Err(format!(
+                    "mod.json conflicts: '{conflict}' cannot also be in requires"
+                ));
+            }
+            if m.load_after.iter().any(|l| l == conflict) {
+                return Err(format!(
+                    "mod.json conflicts: '{conflict}' cannot also be in load_after"
+                ));
+            }
+        }
         // A validated offer bounds the combined script count. Compare
         // declarations before parsing rules, compiling code or decoding maps.
         if verified.is_some_and(|info| {
             m.name != info.name
-                || m.ai.is_some() != info.scripts.ai
+                || (m.ai.is_some() || !m.ais.is_empty()) != info.scripts.ai
                 || m.scripts.len() != usize::from(info.scripts.gameplay)
                 || m.generators.is_empty() == info.scripts.generators
         }) {
@@ -70,16 +292,23 @@ impl Manifest {
                 gameplay::MAX_SCRIPTS
             ));
         }
+        if m.effects.len() + usize::from(m.vehicle_destroyed.is_some()) > MAX_EFFECTS {
+            return Err(format!("Use at most {MAX_EFFECTS} mod effects"));
+        }
         if m.rules.is_empty()
             && m.ai.is_none()
+            && m.ais.is_empty()
             && m.scripts.is_empty()
             && m.generators.is_empty()
             && m.maps.is_empty()
             && m.art.is_none()
+            && m.strings.is_none()
+            && m.audio.is_none()
             && m.vehicle_destroyed.is_none()
+            && m.effects.is_empty()
         {
             return Err(
-                "mod.json: declare rules, ai, scripts, generators, maps, art or vehicle_destroyed"
+                "mod.json: declare rules, ai, ais, scripts, generators, maps, art, strings, audio, vehicle_destroyed or effects"
                     .into(),
             );
         }
@@ -89,6 +318,84 @@ impl Manifest {
 
 fn effect_grid(raw: &RawValue) -> Result<art::EffectGrid, String> {
     object(raw.get().as_bytes()).map_err(|why| format!("mod.json vehicle_destroyed: {why}"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModEffectSpec {
+    on: String,
+    #[serde(default, deserialize_with = "present")]
+    target: Option<String>,
+    file: String,
+    columns: u32,
+    rows: u32,
+    #[serde(default)]
+    offset: [i32; 2],
+    #[serde(default, deserialize_with = "present")]
+    scale: Option<u8>,
+}
+
+fn valid_effect_target(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0] != b' '
+        && bytes[bytes.len() - 1] != b' '
+        && bytes.iter().all(|b| (0x20..=0x7E).contains(b))
+}
+
+fn parse_effect_specs(
+    raw: &[Box<RawValue>],
+    has_vehicle_destroyed: bool,
+) -> Result<Vec<(EffectTrigger, art::EffectGrid)>, String> {
+    let mut parsed = Vec::with_capacity(raw.len());
+    let mut seen = std::collections::BTreeSet::new();
+    if has_vehicle_destroyed {
+        seen.insert(EffectTrigger::VehicleDestroyed);
+    }
+    for (i, value) in raw.iter().enumerate() {
+        let n = i + 1;
+        let spec: ModEffectSpec =
+            object(value.get().as_bytes()).map_err(|why| format!("mod.json effects {n}: {why}"))?;
+        let trigger = match spec.on.as_str() {
+            "destroyed" => match spec.target {
+                None => EffectTrigger::VehicleDestroyed,
+                Some(target) => {
+                    if !valid_effect_target(&target) {
+                        return Err(format!("mod.json effects {n}: invalid effect target"));
+                    }
+                    EffectTrigger::UnitDestroyed(target.to_ascii_uppercase())
+                }
+            },
+            "anim" => {
+                let Some(target) = spec.target else {
+                    return Err(format!(
+                        "mod.json effects {n}: 'anim' effect requires a target"
+                    ));
+                };
+                if !valid_effect_target(&target) {
+                    return Err(format!("mod.json effects {n}: invalid effect target"));
+                }
+                EffectTrigger::Anim(target.to_ascii_uppercase())
+            }
+            _ => {
+                return Err(format!(
+                    "mod.json effects {n}: 'on' must be 'destroyed' or 'anim'"
+                ));
+            }
+        };
+        if !seen.insert(trigger.clone()) {
+            return Err(format!("mod.json effects {n}: duplicate effect trigger"));
+        }
+        let grid = art::EffectGrid::new(
+            spec.file,
+            spec.columns,
+            spec.rows,
+            spec.offset,
+            spec.scale.unwrap_or(1),
+        );
+        parsed.push((trigger, grid));
+    }
+    Ok(parsed)
 }
 
 // Optional fields can be omitted. An explicit null is never valid.
@@ -117,6 +424,11 @@ struct Named {
     file: String,
 }
 
+pub(super) struct NamedAi {
+    pub name: String,
+    pub program: Program,
+}
+
 pub(super) struct Design {
     pub name: String,
     pub source: String,
@@ -125,7 +437,7 @@ pub(super) struct Design {
 /// The match loader receives just the shared rules and renderer inputs.
 pub(crate) struct Content<'a> {
     pub rules: &'a RuleFiles,
-    pub art: Option<&'a PackageArt>,
+    pub art: &'a [(String, Arc<PackageArt>)],
     /// A separately opened file need not use the installed menu's rules.
     pub bind_base_sounds: bool,
 }
@@ -138,13 +450,19 @@ pub struct ModPackage {
     usage: archive::Usage,
     layouts: layout::Budget,
     name: String,
+    fallback_id: String,
+    metadata: Metadata,
     pub(super) rules: RuleFiles,
     pub(super) ai: Option<Program>,
+    pub(super) ais: Vec<Arc<NamedAi>>,
     pub(super) scripts: Vec<gameplay::Program>,
     pub(super) generators: Vec<Arc<Design>>,
     pub(super) maps: Vec<Arc<LocalMap>>,
     pub(super) art: Option<Arc<art::Bundle>>,
+    pub(super) strings: Option<strings::ModStrings>,
+    pub(super) audio: Option<mod_audio::ModAudio>,
     pub(super) vehicle_destroyed: Option<art::Sheet>,
+    pub(super) effects: Vec<(EffectTrigger, art::Sheet)>,
 }
 
 impl std::fmt::Debug for ModPackage {
@@ -160,6 +478,69 @@ fn label(name: &str, max: usize) -> Result<(), String> {
         return Err(format!(
             "Use a name of 1-{max} letters, digits, spaces or simple punctuation"
         ));
+    }
+    Ok(())
+}
+
+fn valid_slug(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..=48).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..].iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+fn valid_version(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'-'))
+}
+
+fn valid_metadata_text(s: &str, max: usize) -> bool {
+    let bytes = s.as_bytes();
+    (1..=max).contains(&bytes.len())
+        && bytes[0] != b' '
+        && bytes[bytes.len() - 1] != b' '
+        && bytes.iter().all(|b| (0x20..=0x7E).contains(b))
+}
+
+fn fallback_id(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut dash = false;
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() {
+            if dash && !out.is_empty() {
+                out.push('-');
+            }
+            out.push(b.to_ascii_lowercase() as char);
+            dash = false;
+        } else {
+            dash = true;
+        }
+    }
+    out
+}
+
+fn validate_relations(field: &str, items: &[String], self_id: &str) -> Result<(), String> {
+    if items.len() > MAX_RELATIONS {
+        return Err(format!(
+            "mod.json {field}: use at most {MAX_RELATIONS} entries"
+        ));
+    }
+    for (i, item) in items.iter().enumerate() {
+        if !valid_slug(item) {
+            return Err(format!("mod.json {field}: invalid mod id"));
+        }
+        if !self_id.is_empty() && item == self_id {
+            return Err(format!("mod.json {field}: a mod cannot reference itself"));
+        }
+        if items[..i].iter().any(|prev| prev == item) {
+            return Err(format!("mod.json {field}: duplicate mod id '{item}'"));
+        }
     }
     Ok(())
 }
@@ -189,6 +570,7 @@ fn object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
 }
 
 const MAX_NAMED: usize = 16;
+const _: () = assert!(MAX_NAMED == glasnost_ai::scripts::MAX_MOD_AIS);
 
 fn parse_named_entries(
     raw: Vec<Box<RawValue>>,
@@ -324,7 +706,7 @@ impl Work {
     }
 
     /// Return whether this call reached a yield point.
-    async fn checkpoint(&mut self, bytes: usize) -> Result<bool, String> {
+    pub(in crate::game) async fn checkpoint(&mut self, bytes: usize) -> Result<bool, String> {
         self.processed += bytes;
         if self.processed >= 2 * 1024 * 1024 {
             self.pause().await?;
@@ -358,14 +740,96 @@ impl ModPackage {
         &self.name
     }
 
+    /// Lowercase 64-character hex SHA-256 of the validated ZIP archive bytes.
+    pub fn sha256_hex(&self) -> String {
+        glasnost_net::sim::hex(&self.file.digest)
+    }
+
+    /// Explicit stable slug from the validated manifest, if declared.
+    pub fn id(&self) -> Option<&str> {
+        self.metadata.id.as_deref()
+    }
+
+    /// Explicit `id` if present, otherwise the normalized fallback slug derived from `name`.
+    pub fn effective_id(&self) -> &str {
+        self.metadata.id.as_deref().unwrap_or(&self.fallback_id)
+    }
+
+    /// Optional version string from the validated manifest.
+    pub fn version(&self) -> Option<&str> {
+        self.metadata.version.as_deref()
+    }
+
+    /// Optional author string from the validated manifest.
+    pub fn author(&self) -> Option<&str> {
+        self.metadata.author.as_deref()
+    }
+
+    /// Optional short single-line summary from the validated manifest.
+    pub fn description(&self) -> Option<&str> {
+        self.metadata.description.as_deref()
+    }
+
+    /// Target base installation declared by the manifest (defaults to [`TargetGame::Any`]).
+    pub fn target_game(&self) -> TargetGame {
+        self.metadata.target_game
+    }
+
+    /// Declared required mod IDs.
+    pub fn requires(&self) -> &[String] {
+        &self.metadata.requires
+    }
+
+    /// Declared conflicting mod IDs.
+    pub fn conflicts(&self) -> &[String] {
+        &self.metadata.conflicts
+    }
+
+    /// Declared load-order dependencies.
+    pub fn load_after(&self) -> &[String] {
+        &self.metadata.load_after
+    }
+
+    /// Optional metadata, compatibility, and dependency declarations.
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    pub(super) fn effect_sheets(&self) -> impl Iterator<Item = &art::Sheet> {
+        self.vehicle_destroyed
+            .iter()
+            .chain(self.effects.iter().map(|(_, s)| s))
+    }
+
+    /// Total decoded pixels retained across unique effect sheet images in this package.
+    pub(super) fn unique_effect_pixels(&self) -> u64 {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut total = 0u64;
+        for sheet in self.effect_sheets() {
+            if seen.insert(sheet.image_ptr()) {
+                total = total.saturating_add(sheet.image_pixels());
+            }
+        }
+        total
+    }
+
+    /// Total raw bytes retained across unique audio files in this package.
+    pub(super) fn unique_audio_bytes(&self) -> usize {
+        self.audio
+            .as_ref()
+            .map_or(0, mod_audio::ModAudio::unique_bytes)
+    }
+
     pub(super) fn contents(&self) -> Contents {
         Contents {
             rules: !self.rules.is_empty(),
             gameplay: self.scripts.len(),
-            ai: self.ai.is_some(),
+            ai: self.ai.is_some() || !self.ais.is_empty(),
             maps: !self.maps.is_empty(),
             generators: !self.generators.is_empty(),
-            art: self.art.is_some() || self.vehicle_destroyed.is_some(),
+            art: self.art.is_some() || self.vehicle_destroyed.is_some() || !self.effects.is_empty(),
+            strings: self.strings.is_some(),
+            audio: self.audio.is_some(),
         }
     }
 
@@ -374,7 +838,7 @@ impl ModPackage {
             name: self.name.clone(),
             zip: self.file,
             scripts: Scripts {
-                ai: self.ai.is_some(),
+                ai: self.ai.is_some() || !self.ais.is_empty(),
                 gameplay: self.scripts.len() as u8,
                 generators: !self.generators.is_empty(),
             },
@@ -384,11 +848,28 @@ impl ModPackage {
     /// Read one standalone ZIP for the authoring tools.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(path: &std::path::Path) -> Result<Self, String> {
-        Self::standalone(Self::read_file(path, MAX_BYTES)?)
+        Self::standalone(Self::read_file(path, MAX_BYTES, MAX_BYTES)?)
+    }
+
+    pub(super) fn check_file_size(len: u64, limit: usize, cap_bytes: usize) -> Result<(), String> {
+        if len > MAX_BYTES as u64 {
+            return Err("Choose a ZIP no larger than 64 MiB".into());
+        }
+        if len > limit as u64 {
+            let mib = cap_bytes / (1024 * 1024);
+            return Err(format!(
+                "Use at most {mib} MiB of ZIPs. Remove an unused mod."
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn read_file(path: &std::path::Path, limit: usize) -> Result<Bytes, String> {
+    pub(super) fn read_file(
+        path: &std::path::Path,
+        limit: usize,
+        cap_bytes: usize,
+    ) -> Result<Bytes, String> {
         use std::{fs, io::Read};
 
         let io = |_| "Cannot read the selected mod ZIP";
@@ -396,15 +877,14 @@ impl ModPackage {
         if !info.is_file() {
             return Err("Choose a regular ZIP file".into());
         }
-        if info.len() > limit as u64 {
-            return Err("Use at most 64 MiB of ZIPs. Remove an unused mod.".into());
-        }
+        Self::check_file_size(info.len(), limit, cap_bytes)?;
         let mut bytes = Vec::with_capacity(info.len() as usize);
         fs::File::open(path)
             .map_err(io)?
             .take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(io)?;
+        Self::check_file_size(bytes.len() as u64, limit, cap_bytes)?;
         Ok(bytes.into())
     }
 
@@ -423,31 +903,42 @@ impl ModPackage {
             bytes,
             &Budget::default(),
             None,
+            None,
             &mut Work::default(),
         )))
     }
 
     /// Local inputs are hashed once here. A room has already checked each
-    /// digest incrementally as the transfer arrived.
+    /// digest incrementally as the transfer arrived, and hydration passes
+    /// a verified `prehashed` digest so each archive is hashed only once.
     async fn parse_buffer(
         bytes: Bytes,
         prior: &Budget,
         verified: Option<&ModInfo>,
+        prehashed: Option<FileInfo>,
         work: &mut Work,
     ) -> Result<Self, String> {
         work.check()?;
+        if bytes.len() > MAX_BYTES {
+            return Err("Choose a ZIP no larger than 64 MiB".into());
+        }
         if bytes.len() > prior.remaining() {
-            return Err("Use at most 64 MiB of ZIPs. Remove an unused mod.".into());
+            return Err(format!(
+                "Use at most {} MiB of ZIPs. Remove an unused mod.",
+                prior.limit_mib()
+            ));
         }
         let file = if let Some(info) = verified {
             info.zip
+        } else if let Some(info) = prehashed {
+            info
         } else {
             work.file_info(&bytes).await?
         };
-        let (files, usage) = Files::read(&bytes, prior.zip, work)
+        let (files, usage) = Box::pin(Files::read(&bytes, prior.zip, prior.archive_limits, work))
             .await
             .map_err(|e| diagnostic(&e))?;
-        Self::load(files, bytes, file, usage, prior, verified, work)
+        Box::pin(Self::load(files, bytes, file, usage, prior, verified, work))
             .await
             .map_err(|e| diagnostic(&e))
     }
@@ -486,6 +977,14 @@ impl ModPackage {
                 Program::compile(&source).map_err(|why| format!("AI: {why}"))
             })
             .transpose()?;
+        let mut ais = Vec::new();
+        for Named { name, file } in parse_named_entries(m.ais, "ai", prior.ais)? {
+            let source =
+                text(&mut files, &file, ".lua").map_err(|why| format!("AI {name}: {why}"))?;
+            work.checkpoint(source.len().max(64 * 1024)).await?;
+            let program = Program::compile(&source).map_err(|why| format!("AI {name}: {why}"))?;
+            ais.push(Arc::new(NamedAi { name, program }));
+        }
         let mut scripts = Vec::new();
         for (i, value) in m.scripts.iter().enumerate() {
             work.checkpoint(64 * 1024).await?;
@@ -523,23 +1022,77 @@ impl ModPackage {
                     .map_err(|why| format!("{name}: {why}"))?,
             ));
         }
+        let mut decoded_effects: BTreeMap<String, (usize, Arc<image::RgbaImage>)> = BTreeMap::new();
+        let mut pkg_effect_pixels = 0u64;
+        let mut effect_pixels = prior.effect_pixels;
         let vehicle_destroyed = if let Some(raw) = m.vehicle_destroyed {
             let grid = effect_grid(&raw)?;
+            let key = archive::key(&grid.file)?;
             let data = files.take(&grid.file, ".png")?;
             work.checkpoint(data.len()).await?;
+            let remaining = library::MAX_EFFECT_PIXELS
+                .saturating_sub(pkg_effect_pixels)
+                .min(prior.effect_pixel_limit.saturating_sub(effect_pixels));
             let sheet = grid
-                .decode(&data)
+                .decode_within(&data, remaining)
                 .map_err(|why| format!("vehicle_destroyed: {why}"))?;
-            if sheet.scale > 1 {
-                let pixels = sheet.image_pixels();
-                if prior.hd_effect_pixels.saturating_add(pixels) > library::MAX_HD_EFFECT_PIXELS {
-                    return Err(
-                        "vehicle_destroyed: combined HD effect sheets exceed 16M pixel budget"
-                            .into(),
-                    );
-                }
-            }
+            pkg_effect_pixels = pkg_effect_pixels.saturating_add(sheet.image_pixels());
+            effect_pixels = effect_pixels.saturating_add(sheet.image_pixels());
+            decoded_effects.insert(key, (data.len(), sheet.image().clone()));
             Some(sheet)
+        } else {
+            None
+        };
+        let mut effects = Vec::new();
+        for (i, (trigger, grid)) in parse_effect_specs(&m.effects, vehicle_destroyed.is_some())?
+            .into_iter()
+            .enumerate()
+        {
+            let key = archive::key(&grid.file)?;
+            let sheet = if let Some((byte_len, image)) = decoded_effects.get(&key) {
+                grid.with_decoded(image.clone(), *byte_len)
+                    .map_err(|why| format!("effects {}: {why}", i + 1))?
+            } else {
+                let data = files.take(&grid.file, ".png")?;
+                work.checkpoint(data.len()).await?;
+                let remaining = library::MAX_EFFECT_PIXELS
+                    .saturating_sub(pkg_effect_pixels)
+                    .min(prior.effect_pixel_limit.saturating_sub(effect_pixels));
+                let sheet = grid
+                    .decode_within(&data, remaining)
+                    .map_err(|why| format!("effects {}: {why}", i + 1))?;
+                pkg_effect_pixels = pkg_effect_pixels.saturating_add(sheet.image_pixels());
+                effect_pixels = effect_pixels.saturating_add(sheet.image_pixels());
+                decoded_effects.insert(key, (data.len(), sheet.image().clone()));
+                sheet
+            };
+            effects.push((trigger, sheet));
+        }
+        let mod_strings = if let Some(path) = m.strings {
+            let data = files
+                .take(&path, ".json")
+                .map_err(|why| format!("Strings: {why}"))?;
+            work.checkpoint(data.len()).await?;
+            Some(strings::ModStrings::parse(&data).map_err(|why| format!("Strings: {why}"))?)
+        } else {
+            None
+        };
+        let audio = if let Some(path) = m.audio {
+            let data = files
+                .take(&path, ".json")
+                .map_err(|why| format!("Audio: {why}"))?;
+            work.checkpoint(data.len()).await?;
+            Some(
+                Box::pin(mod_audio::load_from_archive(
+                    &data,
+                    &mut files,
+                    prior.audio_bytes,
+                    prior.audio_byte_limit,
+                    work,
+                ))
+                .await
+                .map_err(|why| format!("Audio: {why}"))?,
+            )
         } else {
             None
         };
@@ -551,19 +1104,36 @@ impl ModPackage {
         } else {
             None
         };
+        let fallback_id = fallback_id(&m.name);
+        let metadata = Metadata {
+            id: m.id,
+            version: m.version,
+            author: m.author,
+            description: m.description,
+            target_game: m.target_game.unwrap_or_default(),
+            requires: m.requires,
+            conflicts: m.conflicts,
+            load_after: m.load_after,
+        };
         Ok(Self {
             archive: bytes,
             file,
             usage,
             layouts: budget.since(prior.layouts),
             name: m.name,
+            fallback_id,
+            metadata,
             rules,
             ai,
+            ais,
             scripts,
             generators,
             maps,
             art,
+            strings: mod_strings,
+            audio,
             vehicle_destroyed,
+            effects,
         })
     }
 }

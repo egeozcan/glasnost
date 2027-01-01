@@ -77,6 +77,7 @@ pub(super) struct Output {
     pub memory: Memory,
     pub changes: Vec<(ObjectId, Change)>,
     pub notice: Option<String>,
+    pub logs: Vec<String>,
 }
 
 #[derive(Default)]
@@ -270,11 +271,13 @@ pub(super) fn run(
 ) -> Result<Output, Fault> {
     let mut vm = Invocation::new(&PRELUDE, "_changes", memory)?;
     let handles = install(&mut vm.rt, w, program, batch)?;
+    vm.install_game_log()?;
     vm.execute(&program.chunk, "gameplay:")?;
     let mut out = Output {
         memory: vm.memory()?,
         changes: Vec::new(),
         notice: None,
+        logs: Vec::new(),
     };
     let mut prev = None;
     let rt = &mut vm.rt;
@@ -292,6 +295,7 @@ pub(super) fn run(
         decode(rt, w, &handles, &t, &mut out)?;
         prev = Some(key);
     }
+    out.logs = vm.take_logs();
     Ok(out)
 }
 

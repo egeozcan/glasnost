@@ -115,9 +115,9 @@ pub struct Painter {
     pub dirty: bool,
     /// Flat O(1) ASCII glyph lookup table; index 128 holds the `'?'` fallback
     /// for non-ASCII characters, matching `font::ADVANCES`.
-    glyphs: [Option<[i32; 4]>; 129],
+    glyphs: Box<[Option<[i32; 4]>; 129]>,
     /// Flat O(1) ASCII medium-glyph lookup table; index 128 holds the `'?'` fallback.
-    med_glyphs: [Option<[i32; 4]>; 129],
+    med_glyphs: Box<[Option<[i32; 4]>; 129]>,
     /// Full-size atlas regions paired with their hand-drawn 150% masks.
     /// A glyph cropped by a clip no longer has a matching region.
     scaled_glyphs: BTreeMap<[i32; 4], [i32; 4]>,
@@ -212,7 +212,7 @@ impl Painter {
     /// GPU atlas's side (design: render (#103)).
     pub fn with_side(side: u32) -> Self {
         let mut atlas = Atlas::new(side);
-        let mut glyphs = [None; 129];
+        let mut glyphs = Box::new([None; 129]);
         for g in font::glyphs() {
             if g.width == 0 {
                 continue;
@@ -224,7 +224,7 @@ impl Painter {
                 glyphs[g.ch as usize] = Some(r);
             }
         }
-        let mut med_glyphs = [None; 129];
+        let mut med_glyphs = Box::new([None; 129]);
         let mut scaled_glyphs = BTreeMap::new();
         for g in font::med_glyphs() {
             if g.width == 0 {

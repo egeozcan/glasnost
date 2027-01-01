@@ -7,7 +7,7 @@ use crate::game::recording::SavedRoom;
 use bytes::Bytes;
 use glasnost_net::lobby::content::Offer;
 
-use super::{Client, Done, Install, Job, Screen, Vfs, install, mod_package};
+use super::{Client, Done, Install, Job, Screen, Vfs, install, mod_package, mod_store};
 use glasnost_ui::widget::Focus;
 use mod_package::{ModLibrary, ModPackage, ModSet, Work};
 
@@ -27,6 +27,9 @@ pub enum ModChoice {
     /// A native file chosen in the open dialog.
     #[cfg(not(target_arch = "wasm32"))]
     File(std::path::PathBuf),
+    /// An unpacked native mod directory to pack in memory and load or reload.
+    #[cfg(not(target_arch = "wasm32"))]
+    Dir(std::path::PathBuf),
     /// A browser file chosen on this device.
     #[cfg(target_arch = "wasm32")]
     File(web_sys::File),
@@ -114,21 +117,23 @@ impl Import {
                 // charging the new archive against slot and byte budgets.
                 // The live draft survives a failed read or cancellation.
                 let old = replace.map(|i| (i, draft.entries.remove(i).enabled));
-                choice.add_to(&mut draft, &mut work).await.map(|()| {
-                    if let Some((i, enabled)) = old {
-                        draft.entries[i..].rotate_right(1);
-                        draft.entries[i].enabled = enabled;
-                        replaced = Some(i);
-                    }
-                    draft.reuse(&committed);
-                    FilesRead {
-                        library: draft,
-                        layout: None,
-                        saved: None,
-                    }
-                })
+                Box::pin(choice.add_to(&mut draft, &mut work))
+                    .await
+                    .map(|()| {
+                        if let Some((i, enabled)) = old {
+                            draft.entries[i..].rotate_right(1);
+                            draft.entries[i].enabled = enabled;
+                            replaced = Some(i);
+                        }
+                        draft.reuse(&committed);
+                        FilesRead {
+                            library: draft,
+                            layout: None,
+                            saved: None,
+                        }
+                    })
             }
-            Source::Room(offer, bytes, work) => Self::receive(offer, bytes, work).await,
+            Source::Room(offer, bytes, work) => Box::pin(Self::receive(offer, bytes, work)).await,
         };
         Imported {
             ticket: self.ticket,
@@ -151,8 +156,7 @@ impl Import {
                 work.pause().await?;
             }
             let end = at + info.zip.len as usize;
-            library
-                .import(bytes.slice(at..end), Some(info), &mut work)
+            Box::pin(library.import(bytes.slice(at..end), Some(info), &mut work))
                 .await
                 .map_err(|why| format!("ZIP {} / {} / {why}", i + 1, info.name))?;
             at = end;
@@ -170,7 +174,7 @@ impl Import {
         work.check()?;
         let saved = if offer.resume.is_some() {
             work.pause().await?;
-            Some(SavedRoom::receive(bytes.slice(at..), &offer, &mut work).await?)
+            Some(Box::pin(SavedRoom::receive(bytes.slice(at..), &offer, &mut work)).await?)
         } else {
             None
         };
@@ -191,17 +195,44 @@ impl ModChoice {
             Self::Loaded(m) => return library.add(m),
             Self::Apply(_) | Self::Remove => return Err("Choose a mod ZIP.".into()),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::File(path) => ModPackage::read_file(&path, limit)?,
+            Self::File(path) => ModPackage::read_file(&path, limit, mod_package::LOCAL_MAX_BYTES)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Dir(dir) => {
+                let (bytes, _) = mod_package::pack::pack_bytes(&dir)?;
+                ModPackage::check_file_size(
+                    bytes.len() as u64,
+                    limit,
+                    mod_package::LOCAL_MAX_BYTES,
+                )?;
+                library.import(bytes, None, work).await?;
+                if let Some(entry) = library.entries.last_mut() {
+                    entry.source_dir = Some(dir);
+                }
+                return Ok(());
+            }
             #[cfg(target_arch = "wasm32")]
             Self::File(file) => {
-                if file.size() > limit as f64 {
-                    return Err("Use at most 64 MiB of ZIPs. Remove an unused mod.".into());
+                let size = file.size();
+                if size > mod_package::MAX_BYTES as f64 {
+                    return Err("Choose a ZIP no larger than 64 MiB".into());
+                }
+                if size > limit as f64 {
+                    return Err(format!(
+                        "Use at most {} MiB of ZIPs. Remove an unused mod.",
+                        mod_package::LOCAL_MAX_BYTES / (1024 * 1024)
+                    ));
                 }
                 let data = wasm_bindgen_futures::JsFuture::from(file.array_buffer())
                     .await
                     .map_err(|_| "Cannot read the selected mod ZIP")?;
                 work.check()?;
-                Bytes::from(js_sys::Uint8Array::new(&data).to_vec())
+                let bytes = Bytes::from(js_sys::Uint8Array::new(&data).to_vec());
+                ModPackage::check_file_size(
+                    bytes.len() as u64,
+                    limit,
+                    mod_package::LOCAL_MAX_BYTES,
+                )?;
+                bytes
             }
         };
         library.import(bytes, None, work).await
@@ -223,11 +254,12 @@ impl ModChoice {
     pub(super) async fn run(
         self,
         mut vfs: Vfs,
+        pack: Option<glasnost_mapgen::Pack>,
         ticket: Arc<()>,
         lifetime: Option<Weak<()>>,
     ) -> Done {
         let mut work = lifetime.map(Work::until_cancelled).unwrap_or_default();
-        let package = match self.read(&mut work).await {
+        let package = match Box::pin(self.read(&mut work)).await {
             Ok(m) => m,
             Err(e) => {
                 return Done::Mod {
@@ -238,6 +270,17 @@ impl ModChoice {
                 };
             }
         };
+        if let Some(p) = &package
+            && let Some(pack) = pack
+            && let Err(why) = p.check_target(pack)
+        {
+            return Done::Mod {
+                vfs,
+                ticket,
+                package,
+                menu: Err(why),
+            };
+        }
         // A previous game may have left a theater or a side mounted.
         let options = *vfs.game_options();
         vfs.mount_startup(options).await;
@@ -246,7 +289,7 @@ impl ModChoice {
             .map(|p| p.rules.clone())
             .unwrap_or_default();
         let menu = match work.check() {
-            Ok(()) => install::prepare_with_rules(&mut vfs, &rules)
+            Ok(()) => Box::pin(install::prepare_with_rules(&mut vfs, &rules))
                 .await
                 .map(Box::new),
             Err(why) => Err(why),
@@ -276,8 +319,12 @@ pub(super) fn ready(install: &Install, package: Option<&ModSet>) -> String {
             "Gameplay Lua runs automatically in shared rooms and in Skirmish with Deathmatch off.",
         )
     };
-    if m.ai.is_some() {
+    if m.ai.is_some() && !m.ais.is_empty() {
+        hint.push_str(" Choose Lua or a mod AI opponent.");
+    } else if m.ai.is_some() {
         hint.push_str(" Choose Lua for the mod opponent.");
+    } else if !m.ais.is_empty() {
+        hint.push_str(" Choose a mod AI in Skirmish Setup.");
     }
     if !m.maps.is_empty() {
         hint.push_str(" Extra maps start with Mod.");
@@ -299,10 +346,10 @@ pub(super) struct Editor {
 }
 
 impl Editor {
-    pub(super) fn new(draft: ModLibrary) -> Self {
+    pub(super) fn new(draft: ModLibrary, pack: Option<glasnost_mapgen::Pack>) -> Self {
         Self {
             lifetime: Arc::new(()),
-            preview: draft.resolve(),
+            preview: draft.resolve_for(pack),
             draft,
             error: None,
             reveal: false,
@@ -311,6 +358,126 @@ impl Editor {
 }
 
 impl Client {
+    /// Attach a persistent mod store (desktop file store or test memory store).
+    /// Persisted mods are hydrated once an install is mounted unless CLI `--mod`
+    /// overrides startup.
+    pub fn attach_mod_store(&mut self, store: Box<dyn mod_store::ModStore>) {
+        self.mod_store = Some(store);
+        self.mod_store_restored = false;
+    }
+
+    /// Receive asynchronously hydrated browser mod library data from IndexedDB.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(in crate::game) fn web_mod_store_loaded(&mut self, hydrated: Option<mod_store::Hydrated>) {
+        if self.install.is_none() {
+            if !self.mod_store_restored {
+                if hydrated.is_some() {
+                    self.pending_web_hydrated = hydrated;
+                } else {
+                    self.mod_store_restored = true;
+                }
+            }
+            return;
+        }
+        let was_restored = std::mem::replace(&mut self.mod_store_restored, true);
+        let Some(hydrated) = hydrated else {
+            return;
+        };
+        if !was_restored
+            && self.startup_mod.is_none()
+            && self.offer_mod()
+            && self.idle_menu()
+            && self.library.entries.is_empty()
+            && self.library.profiles.is_empty()
+        {
+            self.apply_restored_library(hydrated);
+        }
+    }
+
+    /// Re-arm web mod store hydration after mounting a different install folder.
+    /// Returns `true` when the web shell should re-load IndexedDB state.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(in crate::game) fn reset_web_mod_store_for_remount(&mut self) -> bool {
+        if !self.offer_mod() || self.startup_mod.is_some() {
+            return false;
+        }
+        self.mod_store_restored = false;
+        self.pending_web_hydrated = None;
+        true
+    }
+
+    /// Take the latest queued browser IndexedDB persistence payload, if any.
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::game) fn take_pending_mod_save(&mut self) -> Option<mod_store::PendingSave> {
+        self.pending_mod_save.take()
+    }
+
+    pub(super) fn persist_library(&mut self) {
+        self.mod_store_restored = true;
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            self.pending_web_hydrated = None;
+        }
+        let state = mod_store::PersistedState::from_library(&self.library);
+        let zips = mod_store::collect_library_zips(&self.library);
+        if let Some(store) = self.mod_store.as_ref()
+            && let Err(e) = store.save(&state, &zips)
+        {
+            log::warn!("mod library not persisted: {e}");
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Ok(state_json) = state.to_json() {
+            let keep = state.referenced_digests().into_iter().collect();
+            self.pending_mod_save = Some(mod_store::PendingSave {
+                state_json,
+                zips,
+                keep,
+            });
+        }
+    }
+
+    fn apply_restored_library(&mut self, hydrated: mod_store::Hydrated) {
+        if hydrated.library.entries.is_empty() && hydrated.library.profiles.is_empty() {
+            if !hydrated.warnings.is_empty() {
+                self.status = mod_package::diagnostic(&format!(
+                    "Saved mods could not be loaded: {}",
+                    hydrated.warnings.join(" ")
+                ));
+            }
+            return;
+        }
+        let pack = self.active_pack();
+        match hydrated.library.resolve_for(pack) {
+            Ok(Some(set)) => {
+                self.pending_restore_library = Some(hydrated.library);
+                self.pending_restore_warnings = hydrated.warnings;
+                self.persist_on_mod_commit = false;
+                self.apply_selection(ModChoice::Apply(set));
+            }
+            Ok(None) => {
+                self.library = hydrated.library;
+                if !hydrated.warnings.is_empty() {
+                    self.status = mod_package::diagnostic(&format!(
+                        "{} ({})",
+                        self.status,
+                        hydrated.warnings.join(" ")
+                    ));
+                }
+            }
+            Err(why) => {
+                self.library = hydrated.library;
+                let suffix = if hydrated.warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", hydrated.warnings.join(" "))
+                };
+                self.status = mod_package::diagnostic(&format!(
+                    "Saved mods not applied: {why} Open Mods to adjust.{suffix}"
+                ));
+            }
+        }
+    }
+
     pub(super) fn imported(&mut self, done: Imported) {
         if self.preparing_content() {
             return self.imported_room(done.ticket, done.result);
@@ -319,9 +486,10 @@ impl Client {
             return;
         };
         match done.result {
-            Ok(FilesRead { library: draft, .. }) => {
-                let row = done.replaced.unwrap_or(draft.entries.len() - 1);
-                editor.draft = draft;
+            Ok(FilesRead { mut library, .. }) => {
+                let row = done.replaced.unwrap_or(library.entries.len() - 1);
+                library.active_profile = None;
+                editor.draft = library;
                 self.edited_mods(Some(row));
             }
             Err(why) => self.mod_error(why),
@@ -346,21 +514,35 @@ impl Client {
         if game.replay().setup.sandbox || glasnost_sim::deathmatch::active(&game.world) {
             return Ok(());
         }
-        let ai = package.and_then(|m| m.ai.as_ref()).or(loose).filter(|_| {
+        let default_ai = package.and_then(|m| m.ai.as_ref()).or(loose).filter(|_| {
             game.seats()
                 .iter()
                 .any(|s| s.choice().script == glasnost_ai::lua::ID)
         });
-        if let Some(program) = ai {
-            game.set_lua_program(program)?;
+        let has_named_seat = game
+            .seats()
+            .iter()
+            .any(|s| glasnost_ai::scripts::mod_ai_index(s.choice().script).is_some());
+        let named = if has_named_seat {
+            package.map(ModSet::ai_programs).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if default_ai.is_some() || has_named_seat {
+            game.set_lua_programs(default_ai, &named)?;
         }
         if let Some(m) = package.filter(|m| !m.scripts.is_empty()) {
             game.set_gameplay_scripts(&m.scripts)?;
         }
-        if ai.is_some() || game.gameplay_script_count() != 0 {
+        if default_ai.is_some() || has_named_seat || game.gameplay_script_count() != 0 {
             session.play.capture.refresh_start(game);
         }
         Ok(())
+    }
+
+    /// The base installation pack of the currently mounted install, if any.
+    pub(super) fn active_pack(&self) -> Option<glasnost_mapgen::Pack> {
+        self.install.as_ref().map(|_| self.generation.pack)
     }
 
     /// The current local selection, including while a removal is in flight.
@@ -433,6 +615,12 @@ impl Client {
         {
             return;
         }
+        self.mod_store_restored = true;
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            self.pending_web_hydrated = None;
+        }
+        self.persist_on_mod_commit = true;
         self.apply_selection(choice);
     }
 
@@ -449,6 +637,7 @@ impl Client {
         self.begin_job(Job::Mod {
             choice,
             vfs,
+            pack: self.active_pack(),
             ticket: Arc::new(()),
             lifetime: self.editor.as_ref().map(|e| Arc::downgrade(&e.lifetime)),
         });
@@ -461,6 +650,7 @@ impl Client {
             .editor
             .take()
             .map(|e| e.draft)
+            .or_else(|| self.pending_restore_library.take())
             .unwrap_or_else(|| ModLibrary::from_active(package.as_deref()));
         if self.package.is_none() && package.is_none() {
             return; // Keep standalone overrides and ordinary remounts intact.
@@ -481,13 +671,35 @@ impl Client {
         self.captions.clear();
     }
 
-    pub(super) fn installed(&mut self, vfs: Vfs, i: Install, package: Option<Arc<ModSet>>) {
+    pub(super) fn installed(&mut self, vfs: Vfs, mut i: Install, package: Option<Arc<ModSet>>) {
         crate::status::publish_mount(Some(vfs.archives().len()));
         self.vfs = Some(vfs);
         self.rules_error = None;
         self.status = ready(&i, package.as_deref());
+        let restore_warnings = std::mem::take(&mut self.pending_restore_warnings);
+        let is_base_mount =
+            package.is_none() && self.editor.is_none() && self.pending_restore_library.is_none();
         self.replace_package(package);
+        if !restore_warnings.is_empty() {
+            self.status = mod_package::diagnostic(&format!(
+                "{} ({})",
+                self.status,
+                restore_warnings.join(" ")
+            ));
+        }
+        if std::mem::take(&mut self.persist_on_mod_commit) {
+            self.persist_library();
+        }
         self.reset_generator(&i);
+        crate::game::strings::apply_country_names(
+            &mut i.setup,
+            self.package.as_deref().and_then(|p| p.strings.as_ref()),
+        );
+        i.setup.mod_ais = self
+            .package
+            .as_deref()
+            .map(ModSet::ai_names)
+            .unwrap_or_default();
         let mut blind = i.setup.clone();
         blind.colours = install::colour_blind_swatches();
         self.blind_rules = Some(blind);
@@ -498,8 +710,24 @@ impl Client {
         self.previews = Default::default();
         self.palettes = None;
         if let Some(library) = self.startup_mod.take() {
+            self.mod_store_restored = true;
             self.open_mod_manager(library);
-            self.apply_mods();
+            self.apply_mods_internal(false);
+        } else if is_base_mount && self.offer_mod() && !self.mod_store_restored {
+            #[cfg(any(target_arch = "wasm32", test))]
+            if let Some(hydrated) = self.pending_web_hydrated.take() {
+                self.mod_store_restored = true;
+                self.apply_restored_library(hydrated);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.mod_store_restored
+                && let Some(store) = self.mod_store.as_deref()
+            {
+                self.mod_store_restored = true;
+                if let Some(hydrated) = mod_store::hydrate_from_store(store) {
+                    self.apply_restored_library(hydrated);
+                }
+            }
         }
     }
 
@@ -510,6 +738,8 @@ impl Client {
         };
         if m.ai.is_some() {
             s.slots[1].ai.script = glasnost_ai::lua::ID;
+        } else if !m.ais.is_empty() {
+            s.slots[1].ai.script = glasnost_ai::scripts::MOD_ID_BASE;
         }
         if !m.maps.is_empty() {
             let at = i.maps.len();

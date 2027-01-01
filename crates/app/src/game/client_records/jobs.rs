@@ -59,9 +59,10 @@ pub(super) struct Staged {
 pub(super) struct Open {
     review: Review,
     opening: OpenAs,
+    pack: Option<glasnost_mapgen::Pack>,
     installed: Option<FileRef>,
     cursor: CursorPaletteKeep,
-    palettes: Option<glasnost_render::palette::PaletteState>,
+    palettes: Option<Box<glasnost_render::palette::PaletteState>>,
     blind: bool,
     xbrz_upscale: bool,
     speech: SpeechCatalog,
@@ -87,6 +88,7 @@ impl Open {
         });
         let explicit = client.package.is_none() && c.loose_rules;
         Self {
+            pack: client.active_pack(),
             installed,
             cursor: i.cursor_palette.clone(),
             palettes: client.palettes.clone(),
@@ -116,7 +118,12 @@ impl Open {
     async fn stage(self, mut vfs: Vfs, work: &mut Work) -> Result<Finished, String> {
         let file = &self.review.file;
         let core = &file.core;
-        let mut inputs = match self.review.deps.prepare(file, self.trial, work).await {
+        let mut inputs = match self
+            .review
+            .deps
+            .prepare(file, self.trial, self.pack, work)
+            .await
+        {
             Ok(inputs) => inputs,
             Err(InputError::Included(i, why)) => return Ok(Finished::SkipIncluded(i, why)),
             Err(InputError::Other(why)) => return Err(why),
@@ -158,9 +165,21 @@ impl Open {
         };
         let mut room = None;
         let host_rules = if self.opening == OpenAs::Host {
-            let menu = Box::pin(crate::game::install::prepare_with_rules(&mut vfs, rules)).await?;
-            work.pause().await?;
+            let mut menu =
+                Box::pin(crate::game::install::prepare_with_rules(&mut vfs, rules)).await?;
+            crate::game::strings::apply_country_names(
+                &mut menu.setup,
+                package.and_then(|p| p.strings.as_ref()),
+            );
             let roster = core.roster.as_ref().ok_or("Missing saved players.")?;
+            menu.setup.mod_ais = if roster.shared_scripts {
+                package
+                    .map(crate::game::mod_package::ModSet::ai_names)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            work.pause().await?;
             let lobby =
                 crate::game::client::net::room_lobby(&roster.setup, &menu.setup, &core.map)?;
             room = Some((lobby, menu.setup.countries.clone()));
@@ -200,14 +219,14 @@ impl Open {
                     make,
                     None,
                     cursor,
-                    palettes,
+                    palettes.map(|p| *p),
                     self.blind,
                     self.xbrz_upscale,
                     false,
                     layers,
                     Content {
                         rules,
-                        art: package.and_then(|m| m.art.as_deref()),
+                        art: package.map_or(&[], |m| m.art.as_slice()),
                         bind_base_sounds: true,
                     },
                 ))
@@ -231,31 +250,62 @@ impl Open {
             };
             (session, mount) = Box::pin(start(vfs, source()?, other)).await?;
         }
+        if let Some(p) = package
+            && !p.effects.is_empty()
+            && let Some(live) = &mut session.loaded.live
+        {
+            live.set_mod_effects(p.effects.clone());
+        }
         work.check()?;
         if core.journal.setup.skirmish.network {
             if core.roster.as_ref().is_some_and(|r| r.shared_scripts)
                 && let Some(p) = package
             {
+                let named = p.ai_programs();
                 session
                     .play
                     .game
-                    .install_room_scripts(p.ai.as_ref(), &p.scripts)
+                    .install_room_scripts_with_named(p.ai.as_ref(), &named, &p.scripts)
                     .map_err(|why| why.to_string())?;
                 session.play.capture.refresh_start(&session.play.game);
+            } else if session.play.game.has_unbound_named_ai() {
+                return Err("Named mod AI requires shared mod scripts.".into());
             }
         } else {
             // A legacy Lua seat may already match the built-in strategy.
             // Only try the explicitly supplied program if it does not.
-            // Gameplay script identities can follow the Lua identifier.
-            let builtin = core.legacy_lua()
-                && core
+            // Bind any mod scripts first so `:luas:` hashes include named
+            // mod AIs before checking whether the `lua::ID` seat used the
+            // bundled strategy.
+            let mut strategy = self.strategy.as_ref();
+            if core.legacy_lua() && strategy.is_some() {
+                Client::bind_local_scripts(&mut session, package, None)
+                    .map_err(|why| why.to_string())?;
+                if core
                     .journal
                     .rules_hash
-                    .starts_with(&session.play.game.replay().rules_hash);
-            let strategy = self.strategy.as_ref().filter(|_| !builtin);
-            Client::bind_local_scripts(&mut session, package, strategy)
-                .map_err(|why| why.to_string())?;
-            inputs.loose_ai = strategy.is_some() && package.is_none_or(|p| p.ai.is_none());
+                    .starts_with(&session.play.game.replay().rules_hash)
+                {
+                    strategy = None;
+                } else {
+                    Client::bind_local_scripts(&mut session, package, strategy)
+                        .map_err(|why| why.to_string())?;
+                }
+            } else {
+                Client::bind_local_scripts(&mut session, package, strategy)
+                    .map_err(|why| why.to_string())?;
+            }
+            if session.play.game.has_unbound_named_ai() {
+                return Err("Named mod AI requires a regular skirmish.".into());
+            }
+            inputs.loose_ai = strategy.is_some()
+                && package.is_none_or(|p| p.ai.is_none())
+                && session
+                    .play
+                    .game
+                    .seats()
+                    .iter()
+                    .any(|seat| seat.choice().script == glasnost_ai::lua::ID);
         }
         core.check_start(&session.play.game)?;
         // An explicitly picked ZIP can provide an identical copy of

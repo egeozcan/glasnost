@@ -155,6 +155,92 @@ fn a_gameplay_report_explains_the_missing_programs_before_map_lookup() {
 }
 
 #[test]
+fn path_report_mod_and_mod_dir_replay_gameplay_and_named_ai_snapshots() {
+    use glasnost_ai::scripts::MOD_ID_BASE;
+    use glasnost_sim::world::AiSeat;
+
+    let dir = std::env::temp_dir().join(format!("glasnost-path-mod-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mod_dir = dir.join("unpacked");
+    std::fs::create_dir_all(&mod_dir).unwrap();
+    std::fs::write(
+        mod_dir.join("mod.json"),
+        r#"{
+            "schema": 1,
+            "name": "PathMod",
+            "ais": [{"name": "Scout", "file": "scout.lua"}],
+            "scripts": [{"file": "gp.lua", "events": ["start"]}]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mod_dir.join("scout.lua"),
+        "memory.step = (memory.step or 0) + 1",
+    )
+    .unwrap();
+    std::fs::write(mod_dir.join("gp.lua"), "memory.ok = true").unwrap();
+
+    let mod_zip = dir.join("pathmod.zip");
+    glasnost_app::game::mod_package::pack::pack(&mod_dir, &mod_zip).unwrap();
+    let mod_set = glasnost_app::game::mod_package::load_mod_set(&[
+        glasnost_app::game::mod_package::ModInput::Dir(mod_dir.clone()),
+    ])
+    .unwrap();
+
+    let mut setup = fixture::setup(7);
+    setup.ai = vec![
+        AiSeat {
+            script: MOD_ID_BASE,
+            ..AiSeat::DEFAULT
+        },
+        AiSeat::DEFAULT,
+    ];
+    let mut game = Game::new(
+        fixture::rules(),
+        &fixture::map(),
+        "synthetic",
+        fixture::catalogue(),
+        setup,
+    )
+    .unwrap();
+    game.set_lua_programs(None, &mod_set.ai_programs()).unwrap();
+    game.set_gameplay_scripts(mod_set.scripts()).unwrap();
+    let mut p = Play::new(game, None);
+    step(&mut p, 60);
+    let b = p.capture.bundle(&p.game, false, Look::default()).unwrap();
+    let bundle_path = dir.join("modded.gpath");
+    std::fs::write(&bundle_path, b.to_bytes()).unwrap();
+
+    // Without `--mod` / `--mod-dir`, `inputs_for` refuses because gameplay scripts are required.
+    assert!(path_report::inputs_for(&b, None).is_err());
+
+    // With `--mod ZIP` and `--mod-dir DIR`, `path_report::parse` and `run` reproduce the hash.
+    for (flag, target, out_name) in [
+        ("--mod", mod_zip.to_string_lossy().into_owned(), "out-zip"),
+        (
+            "--mod-dir",
+            mod_dir.to_string_lossy().into_owned(),
+            "out-dir",
+        ),
+    ] {
+        let out_dir = dir.join(out_name);
+        let opts = path_report::parse(&[
+            bundle_path.to_string_lossy().into_owned(),
+            "--out".into(),
+            out_dir.to_string_lossy().into_owned(),
+            flag.into(),
+            target,
+        ])
+        .unwrap();
+        assert_eq!(opts.mods.len(), 1);
+        let (analysis, _) = path_report::run(&opts, None).unwrap();
+        assert!(analysis.reproduced, "{flag}: {}", analysis.text);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn local_lua_path_report_requires_the_explicit_matching_file() {
     use glasnost_ai::lua::{self, Program};
     use glasnost_sim::world::AiSeat;

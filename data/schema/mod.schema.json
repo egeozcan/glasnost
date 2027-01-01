@@ -8,6 +8,52 @@
   "properties": {
     "schema": { "type": "integer", "const": 1 },
     "name": { "$ref": "#/$defs/label", "maxLength": 32 },
+    "id": {
+      "description": "Optional stable lowercase identifier for dependency matching.",
+      "$ref": "#/$defs/slug"
+    },
+    "version": {
+      "description": "Optional ASCII version string.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9.+_-]{0,31}$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "author": {
+      "description": "Optional author name.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48,
+      "pattern": "^[!-~]([ -~]{0,46}[!-~])?$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "description": {
+      "description": "Optional short single-line summary.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "pattern": "^[!-~]([ -~]{0,158}[!-~])?$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "target_game": {
+      "description": "Base installation targeted by this mod.",
+      "type": "string",
+      "enum": ["any", "free", "yr"],
+      "default": "any"
+    },
+    "requires": {
+      "description": "Mod IDs that must be enabled and loaded before this mod.",
+      "$ref": "#/$defs/relations"
+    },
+    "conflicts": {
+      "description": "Mod IDs that cannot be enabled together with this mod.",
+      "$ref": "#/$defs/relations"
+    },
+    "load_after": {
+      "description": "Mod IDs that, if also enabled, must load before this mod.",
+      "$ref": "#/$defs/relations"
+    },
     "rules": {
       "description": "Apply these rules files in order.",
       "type": "array",
@@ -16,6 +62,16 @@
       "items": { "$ref": "#/$defs/path", "pattern": "\\.[jJ][sS][oO][nN][cC]$" }
     },
     "ai": { "$ref": "#/$defs/lua" },
+    "ais": {
+      "description": "Named Lua AI opponents selectable per computer seat, up to 16 across enabled mods.",
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/named",
+        "properties": { "file": { "$ref": "#/$defs/lua" } }
+      }
+    },
     "scripts": {
       "description": "Gameplay Lua programs for local skirmishes, in execution order.",
       "type": "array",
@@ -70,6 +126,16 @@
       "pattern": "^[gG][lL][aA][sS][nN][oO][sS][tT]-[aA][rR][tT]/[pP][aA][cC][kK]\\.[jJ][sS][oO][nN]$",
       "examples": ["glasnost-art/pack.json"]
     },
+    "strings": {
+      "description": "Optional UTF-8 JSON file with custom labels, unit display names, and country display names (max 256 KiB).",
+      "$ref": "#/$defs/path",
+      "pattern": "\\.[jJ][sS][oO][nN]$"
+    },
+    "audio": {
+      "description": "Optional UTF-8 JSON file with custom sound effects, unit voices, EVA speech, and music tracks (max 128 KiB).",
+      "$ref": "#/$defs/path",
+      "pattern": "\\.[jJ][sS][oO][nN]$"
+    },
     "vehicle_destroyed": {
       "description": "Play this PNG grid once at each visible vehicle loss. Up to 64 frames in row-major order, 48 ms per frame.",
       "type": "object",
@@ -88,16 +154,73 @@
           "type": "integer", "minimum": 1, "maximum": 4, "default": 1
         }
       }
+    },
+    "effects": {
+      "description": "Presentation-only PNG sprite-sheet VFX hooks triggered by unit/building destruction or named animations. Up to 32 combined effects across enabled mods.",
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["on", "file", "columns", "rows"],
+        "properties": {
+          "on": {
+            "description": "Trigger hook: 'destroyed' (optional target unit/building ID, or omit for default vehicle destruction) or 'anim' (required animation/shot-animation name).",
+            "type": "string",
+            "enum": ["destroyed", "anim"]
+          },
+          "target": {
+            "description": "Case-insensitive unit/building type ID (for 'destroyed') or animation name (required for 'anim').",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[!-~]([ -~]{0,62}[!-~])?$",
+            "not": { "pattern": "[\\r\\n]" }
+          },
+          "file": { "$ref": "#/$defs/path", "pattern": "\\.[pP][nN][gG]$" },
+          "columns": { "type": "integer", "minimum": 1, "maximum": 64 },
+          "rows": { "type": "integer", "minimum": 1, "maximum": 64 },
+          "offset": {
+            "type": "array", "minItems": 2, "maxItems": 2, "default": [0, 0],
+            "items": { "type": "integer", "minimum": -512, "maximum": 512 }
+          },
+          "scale": {
+            "description": "Integer texel density relative to 1x logical map pixels.",
+            "type": "integer", "minimum": 1, "maximum": 4, "default": 1
+          }
+        },
+        "if": {
+          "properties": { "on": { "const": "anim" } },
+          "required": ["on"]
+        },
+        "then": {
+          "required": ["target"]
+        }
+      }
+    }
+  },
+  "if": {
+    "required": ["vehicle_destroyed"]
+  },
+  "then": {
+    "properties": {
+      "effects": {
+        "maxItems": 31
+      }
     }
   },
   "anyOf": [
     { "required": ["rules"], "properties": { "rules": { "minItems": 1 } } },
     { "required": ["ai"] },
+    { "required": ["ais"], "properties": { "ais": { "minItems": 1 } } },
     { "required": ["scripts"], "properties": { "scripts": { "minItems": 1 } } },
     { "required": ["generators"], "properties": { "generators": { "minItems": 1 } } },
     { "required": ["maps"], "properties": { "maps": { "minItems": 1 } } },
     { "required": ["art"] },
-    { "required": ["vehicle_destroyed"] }
+    { "required": ["strings"] },
+    { "required": ["audio"] },
+    { "required": ["vehicle_destroyed"] },
+    { "required": ["effects"], "properties": { "effects": { "minItems": 1 } } }
   ],
   "$defs": {
     "label": {
@@ -122,6 +245,19 @@
         "name": { "$ref": "#/$defs/label", "maxLength": 24 },
         "file": { "type": "string" }
       }
+    },
+    "slug": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48,
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,47}$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "relations": {
+      "type": "array",
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/slug" }
     }
   }
 }

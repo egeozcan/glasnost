@@ -72,17 +72,30 @@ pub(super) enum Intent {
     PlaceNear(usize, usize),
 }
 
+#[cfg(test)]
 pub(super) fn decide(
     program: &Program,
     map: &Summary,
     snapshot: &Snapshot,
     memory: &Memory,
 ) -> Result<(Vec<Intent>, Memory), Fault> {
+    decide_with_logs(program, map, snapshot, memory).map(|(intents, memory, _)| (intents, memory))
+}
+
+pub(super) fn decide_with_logs(
+    program: &Program,
+    map: &Summary,
+    snapshot: &Snapshot,
+    memory: &Memory,
+) -> Result<(Vec<Intent>, Memory, Vec<String>), Fault> {
     let mut vm = Invocation::new(&PRELUDE, "_orders", memory)?;
     let handles = install(&mut vm.rt, map, snapshot)?;
+    vm.install_game_log()?;
     vm.execute(&program.chunk, "strategy:")?;
     let intents = read_queue(&mut vm.rt, &vm.queue, &handles)?;
-    Ok((intents, vm.memory()?))
+    let memory = vm.memory()?;
+    let logs = vm.take_logs();
+    Ok((intents, memory, logs))
 }
 
 impl From<VmFault> for Fault {

@@ -220,7 +220,7 @@ impl std::ops::DerefMut for Session {
 /// A game on a loaded map. Borrow its [`SessionResources`] through the
 /// session or take ownership with [`Session::into_resources`].
 pub struct Session {
-    resources: SessionResources,
+    resources: Box<SessionResources>,
     /// The scene (the live objects redrawn into it after every tick),
     /// read through [`Session::scene`] and changed only through
     /// [`Session::scene_mut`] and [`Session::with_live`].
@@ -242,7 +242,7 @@ pub struct Session {
     radar_changes: u64,
     /// The replay of a rejoined game's history beside it, for the radar's
     /// arrivals (design: render (#482)).
-    shadow: Option<Shadow>,
+    shadow: Option<Box<Shadow>>,
     /// The map's content hash.
     pub map_id: String,
     /// Which ZIP supplied this game's graphics. The room can already have
@@ -310,10 +310,10 @@ pub struct Session {
     /// Sprite ids of the registered alternate icons.
     alt_icon_ids: BTreeMap<TypeRef, u32>,
     /// The icon palette's RGBA (S-0103 claim 13).
-    icon_palette: Option<[u8; 1024]>,
+    icon_palette: Option<Box<[u8; 1024]>>,
     /// The install's sidebar button images and palette, read at the game's
     /// start (S-0411 claim 19); `None` without the palette.
-    sidebar_art: Option<SidebarArt>,
+    sidebar_art: Option<Box<SidebarArt>>,
     /// Configured skirmish and network command bars, in that order.
     command_lists: [Option<std::sync::Arc<[hud::Command]>>; 2],
     /// The button images the sidebar draws and lays out (S-0411 claim 19).
@@ -392,7 +392,7 @@ pub struct Session {
     /// when the last scroll cycle made no drag update.
     drag_refused: Option<[bool; 4]>,
     /// The imported cursor image (S-0214 claim 22), when the install has it.
-    cursor_art: Option<CursorArt>,
+    cursor_art: Option<Box<CursorArt>>,
     /// The cursor palette's painter row, once registered.
     cursor_row: Option<u32>,
     /// The status glyphs' painter row (index 1 the foreground), once
@@ -626,7 +626,10 @@ impl NameCache {
                 // spec: S-0004 claim 17 (a type that never had a label has an empty display name)
                 None => (None, false, false, false, false),
             };
-        let display_u16 = strings::resolve(strings, ui_label, &raw);
+        let display_u16 = match strings.and_then(|t| t.find_unit(kind, &raw)) {
+            Some(text) => text.to_vec(),
+            None => strings::resolve(strings, ui_label, &raw),
+        };
         let display_utf8 = String::from_utf16_lossy(&display_u16);
         CachedType {
             raw,
@@ -746,6 +749,7 @@ struct HudCacheKey {
     tick: i32,
     world_rev: u64,
     art_rev: u64,
+    strings_rev: u64,
     local: Option<HouseId>,
     tab: usize,
     scroll: usize,
@@ -927,7 +931,7 @@ impl Session {
             layers,
             crate::game::mod_package::Content {
                 rules: rule_files,
-                art: None,
+                art: &[],
                 bind_base_sounds: false,
             },
         )
@@ -961,19 +965,21 @@ impl Session {
             }),
             ..Options::default()
         };
-        let mut loaded = load::load_with_content(
-            vfs,
-            bytes,
-            map_id.clone(),
-            &options,
-            true,
-            glasnost_render::voxel::VoxelCanvas::new(),
-            palettes,
-            Some(make),
-            layers,
-            content,
-        )
-        .await;
+        let mut loaded = Box::new(
+            Box::pin(load::load_with_content(
+                vfs,
+                bytes,
+                map_id.clone(),
+                &options,
+                true,
+                glasnost_render::voxel::VoxelCanvas::new(),
+                palettes,
+                Some(make),
+                layers,
+                content,
+            ))
+            .await,
+        );
         // spec: S-0111 claim 19a (one cursor palette for the cursor images, the wrench and the bomb icon: the session's kept copy with quirks.art_cache_never_invalidated on, this game's read with it off)
         let palette = cursor.for_game(vfs).await;
         loaded.assets.set(CURSOR_PALETTE, palette.clone());
@@ -982,10 +988,10 @@ impl Session {
         }
         let (icons, alt_icons) = read_icons(vfs, &loaded).await;
         let hd_base_icons = read_hd_base_icons(vfs, &loaded).await;
-        let cursor_art = read_cursor(vfs, palette.as_deref()).await;
+        let cursor_art = read_cursor(vfs, palette.as_deref()).await.map(Box::new);
         let status_font = status_font::read(vfs).await;
         let mut s = Self::assemble(
-            loaded,
+            *loaded,
             map_id,
             (icons, alt_icons, cursor_art),
             status_font,
@@ -1035,7 +1041,7 @@ impl Session {
             .as_ref()
             .map(|a| sidebar_art::button_art(a, |_, _| true))
             .unwrap_or_default();
-        self.sidebar_art = art;
+        self.sidebar_art = art.map(Box::new);
     }
 
     /// A game on `loaded`, a map loaded without art (the synthetic
@@ -1069,9 +1075,11 @@ impl Session {
             .get(glasnost_render::palette::ICON_PALETTE_FILE)
             .and_then(|b| glasnost_fmt::pal::Palette6::parse(b).ok());
         let icon_missing = icon_file.is_none();
-        let icon_palette = Some(icon_rgba(&glasnost_render::palette::icon_palette_565(
-            icon_file.as_ref(),
-            &glasnost_render::palette::PaletteQuirks::default(),
+        let icon_palette = Some(Box::new(icon_rgba(
+            &glasnost_render::palette::icon_palette_565(
+                icon_file.as_ref(),
+                &glasnost_render::palette::PaletteQuirks::default(),
+            ),
         )));
         let scene = std::mem::take(&mut loaded.built.scene);
         let mut problems = std::mem::take(&mut loaded.problems);
@@ -1151,11 +1159,11 @@ impl Session {
         let radar_seen = (glasnost_sim::tick::ticks_run(&game.world) == 0).then_some(0);
         let mut s = Self {
             // spec: S-0015 (install::prepare reads the table once, the client attaches it at start)
-            resources: SessionResources {
+            resources: Box::new(SessionResources {
                 loaded,
                 strings: None,
                 house_colours,
-            },
+            }),
             scene,
             scene_stamp: next_stamp(),
             play: Play::new(game, local),
@@ -1291,7 +1299,7 @@ impl Session {
     /// moves out the loaded map as held by the session. The canonical
     /// world and scene belong to the game and session and are dropped.
     pub fn into_resources(self) -> SessionResources {
-        self.resources
+        *self.resources
     }
 
     /// The scene the battlefield is drawn from.
@@ -1448,7 +1456,7 @@ impl Session {
         // design: render (#482): when the game put in place carries on the history of the one it replaces (a rejoin into a fresh game of the same setup), that history is replayed beside it, so that the radar's arrivals become the ones a peer that saw every tick keeps
         self.shadow = match (arrivals, self.play.local) {
             (Some(arrivals), Some(house)) if whole => {
-                Shadow::new(old, &self.play.game, arrivals, house)
+                Shadow::new(old, &self.play.game, arrivals, house).map(Box::new)
             }
             _ => None,
         };
@@ -3026,12 +3034,19 @@ impl Session {
         drop(slot);
 
         let colours = &self.house_colours;
-        let (houses, units) = watch::roster(
+        let (mut houses, units) = watch::roster(
             w,
             key.house,
             |h| colours.get(usize::from(h.0)).copied().unwrap_or([255; 3]),
             |h| self.observer.activity.current(h).map(|c| c.label),
         );
+        if let Some(strings) = self.strings.as_ref() {
+            for row in &mut houses {
+                if let Some(display) = strings.find_country(&row.country) {
+                    row.country = display.to_owned();
+                }
+            }
+        }
         let model = watch::WatchModel {
             zoom,
             // spec: S-0201 F1 (900 ticks per game minute, at any speed)
@@ -3120,8 +3135,8 @@ impl Session {
             }
             self.buttons = sidebar_art::button_art(art, |k, i| ok.contains(&(k, i)));
         }
-        if let Some(pal) = self.icon_palette {
-            let row = painter.add_palette(pal);
+        if let Some(pal) = self.icon_palette.as_deref() {
+            let row = painter.add_palette(*pal);
             for (next, (t, img)) in (ICON_SPRITES..).zip(&self.icons) {
                 if painter.add_sprite(next, 0, img, row) {
                     self.icon_ids
@@ -3203,12 +3218,27 @@ impl Session {
     /// Art can fall back at import, during icon registration or on a live
     /// draw. Keep the menu message independent of the number of frames.
     pub(super) fn art_warning(&self) -> Option<&str> {
-        self.loaded
+        let mut selected: Option<&str> = None;
+        let mut selected_layer: Option<&str> = None;
+        for w in self
+            .loaded
             .map_warnings
             .iter()
             .chain(self.loaded.live.iter().flat_map(|live| &live.notes))
-            .find(|w| w.starts_with(crate::art::DIRECTORY))
-            .map(String::as_str)
+        {
+            if !crate::art::is_warning(w) {
+                continue;
+            }
+            if w.starts_with(crate::art::DIRECTORY) {
+                return Some(w.as_str());
+            }
+            let layer = w.split_once(": ").map(|(prefix, _)| prefix);
+            if selected.is_none() || selected_layer != layer {
+                selected = Some(w.as_str());
+                selected_layer = layer;
+            }
+        }
+        selected
     }
 
     fn world_point(&self, p: Point) -> (i32, i32) {
@@ -5602,12 +5632,16 @@ impl Session {
     /// (S-0411 Import mapping): its text, the placeholder when it is
     /// missing, our `stand_in` without a table.
     fn entry(&self, label: &str, stand_in: &str) -> Looked {
-        match self.strings.as_ref().map(|t| t.find(label.as_bytes())) {
-            Some(strings::Found::Text(t)) => Looked::Text(t),
-            // spec: S-0411 Import mapping (a missing money-format or power entry shows S-0004 claim 17's placeholder alone)
-            Some(strings::Found::Missing) => {
-                Looked::Missing(strings::placeholder(label.as_bytes()))
-            }
+        match self.strings.as_ref() {
+            Some(t) => match t.find(label.as_bytes()) {
+                strings::Found::Text(text) => Looked::Text(text),
+                // spec: S-0411 Import mapping (a missing money-format or power entry shows S-0004 claim 17's placeholder alone)
+                strings::Found::Missing if t.has_base() => {
+                    Looked::Missing(strings::placeholder(label.as_bytes()))
+                }
+                // design: S-0015 claim 1 (without a base table, show our stand-in even when mod overrides exist)
+                strings::Found::Missing => Looked::Text(stand_in.encode_utf16().collect()),
+            },
             // design: S-0015 claim 1 (only a game built without an install has no table: our stand-in)
             None => Looked::Text(stand_in.encode_utf16().collect()),
         }
@@ -5816,11 +5850,12 @@ impl Session {
         })
     }
 
-    fn hud_cache_key(&self) -> HudCacheKey {
+    fn hud_cache_key(&self, strings_rev: u64) -> HudCacheKey {
         HudCacheKey {
             tick: self.play.world().tick,
             world_rev: self.play.game.revision(),
             art_rev: self.art_rev,
+            strings_rev,
             local: self.play.local,
             tab: self.play.tab,
             scroll: self.play.scroll,
@@ -6308,7 +6343,8 @@ impl Session {
             self.watch_scroll_metrics = glasnost_ui::widget::ScrollMetrics::default();
             let (populated_groups, active_group) = self.play.quick_groups();
             let commands = self.command_bar();
-            let hud_key = self.hud_cache_key();
+            let strings_rev = *ensured_names.get_or_insert_with(|| self.ensure_name_cache());
+            let hud_key = self.hud_cache_key(strings_rev);
             let buttons = self.buttons;
             let scroll_pressed = self.scroll_pressed();
             let view_box = self.radar_view_box();
@@ -6326,12 +6362,18 @@ impl Session {
             let mut slot = self.hud_cache.borrow_mut();
             let need_rebuild = slot.as_ref().is_none_or(|c| c.key != hud_key);
             if need_rebuild {
-                ensured_names.get_or_insert_with(|| self.ensure_name_cache());
                 let cache = self.name_cache.borrow();
+                let display_or_raw = |e: &CachedType| {
+                    if e.display_utf8.is_empty() {
+                        e.raw.clone()
+                    } else {
+                        e.display_utf8.clone()
+                    }
+                };
                 let name = |t: TypeRef| {
                     cache
                         .sim_entry(t.kind, t.index)
-                        .map(|e| e.raw.clone())
+                        .map(display_or_raw)
                         .unwrap_or_default()
                 };
                 let ids = &self.icon_ids;
@@ -6349,7 +6391,14 @@ impl Session {
                     let &(id, w, h) = ids.get(&t)?;
                     Some((id, 0, w, h))
                 };
-                let model = self.play.hud_model(&name, &art);
+                let mut model = self.play.hud_model(&name, &art);
+                for c in &mut model.cameos {
+                    if let hud::Entry::Superweapon(k) = c.entry
+                        && let Some(e) = cache.superweapons.get(k as usize)
+                    {
+                        c.name = display_or_raw(e);
+                    }
+                }
                 *slot = Some(HudModelCache {
                     key: hud_key,
                     model,
@@ -6770,7 +6819,7 @@ fn brackets(d: &mut DrawList, cx: i32, cy: i32, hw: i32, hh: i32) {
 type Art = (
     BTreeMap<hud::Entry, IndexedImage>,
     BTreeMap<TypeRef, IndexedImage>,
-    Option<CursorArt>,
+    Option<Box<CursorArt>>,
 );
 
 /// The imported cursor image and palette (S-0214 claim 22, Import
@@ -6813,11 +6862,11 @@ impl Session {
                 .collect(),
         }
         .write();
-        self.cursor_art = Some(CursorArt {
+        self.cursor_art = Some(Box::new(CursorArt {
             bytes,
             size: (i32::from(w), i32::from(h)),
             palette: [0; 1024],
-        });
+        }));
     }
 
     /// The battlefield cursor frame drawn this frame, if any (tests only).
@@ -7516,7 +7565,7 @@ mod aim_tests {
 
         // Warm the actual session's HUD cache and leave its inputs alone.
         black_box(s.draw(DrawList::new()));
-        let hud_key = s.hud_cache_key();
+        let hud_key = s.hud_cache_key(s.ensure_name_cache());
         let t0 = Instant::now();
         for _ in 0..n {
             black_box(s.draw(DrawList::new()));
@@ -7956,6 +8005,199 @@ pub(super) mod cache_and_deadline_tests {
             s.name_tip_text(at, Some(enemy)),
             "Updated".encode_utf16().collect::<Vec<u16>>()
         );
+    }
+
+    #[test]
+    fn mod_string_overrides_apply_to_units_superweapons_and_labels() {
+        let mut rs = fixture::ruleset();
+        for t in rs.sim.superweapons.values_mut() {
+            t.show_timer = Some(true);
+        }
+        let rules = Arc::new(SimRules::new(&rs, "synthetic-mod-strings"));
+        let mut s = bare_session(rules, false);
+        let me = s.play.me();
+        let at = fixture::at(0, 0);
+        glasnost_sim::econ::shroud::area_reveal(
+            &mut s.play.game.world,
+            me,
+            glasnost_sim::world::Pos::centre(at, 0),
+            6,
+        );
+        // Empty import simulates a newly added JSONC type (import_idx == None).
+        let unit = testkit::spawn(&mut s.play.game.world, SKind::Vehicle, "GUNNER", 1, at, 0);
+        glasnost_sim::superweapons::charge::permanent_grant(&mut s.play.game.world, me, 0);
+
+        let base = strings::StringTable::new(vec![(
+            b"TXT_SHADOW".to_vec(),
+            "Shroud".encode_utf16().collect(),
+        )]);
+        let ov = strings::ModStrings::parse(
+            serde_json::json!({
+                "schema": 1,
+                "labels": {"TXT_SHADOW": "Uncharted"},
+                "units": {
+                    "vehicle:GUNNER": "Relay Rover",
+                    "building:GUNNER": "Relay Depot",
+                    "superweapon:MEGATON": "Orbital Pulse"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        s.set_strings(Some(base.with_overrides(&ov)));
+        assert_eq!(
+            s.name_tip_text(at, Some(unit)),
+            "Relay Rover".encode_utf16().collect::<Vec<u16>>()
+        );
+        assert_eq!(s.countdown_rows()[0].name, "Orbital Pulse");
+        assert_eq!(
+            s.strings.as_ref().unwrap().find(b"TXT_SHADOW"),
+            strings::Found::Text("Uncharted".encode_utf16().collect())
+        );
+
+        // Removing overrides (turning mods off) restores the untouched base table.
+        s.set_strings(Some(base));
+        assert_eq!(s.countdown_rows()[0].name, "");
+        assert_eq!(
+            s.strings.as_ref().unwrap().find(b"TXT_SHADOW"),
+            strings::Found::Text("Shroud".encode_utf16().collect())
+        );
+
+        // Override-only table (no base .csf) falls back to stand_in in Session::entry.
+        s.set_strings(Some(strings::StringTable::from_overrides(&ov)));
+        assert_eq!(
+            s.entry("TXT_SHADOW", "StandIn"),
+            Looked::Text("Uncharted".encode_utf16().collect())
+        );
+        assert_eq!(
+            s.entry("UNMAPPED_ENTRY", "StandIn"),
+            Looked::Text("StandIn".encode_utf16().collect())
+        );
+    }
+
+    #[test]
+    fn watch_model_uses_mod_country_display_names() {
+        let mut s = bare_session(fixture::rules(), true);
+        let raw_country = s.play.game.world.rules().country_names
+            [s.play.game.world.houses[0].country as usize]
+            .clone();
+        let ov = strings::ModStrings::parse(
+            serde_json::json!({
+                "schema": 1,
+                "countries": {
+                    raw_country.clone(): "Display Realm"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        s.set_strings(Some(strings::StringTable::from_overrides(&ov)));
+        assert_eq!(s.watch_model().houses[0].country, "Display Realm");
+
+        s.set_strings(None);
+        assert_eq!(s.watch_model().houses[0].country, raw_country);
+    }
+
+    #[test]
+    fn cameo_names_use_mod_strings_and_track_strings_rev() {
+        let rs = fixture::ruleset();
+        let sw_name = rs.sim.superweapons.keys().next().unwrap().clone();
+        let rules = Arc::new(SimRules::new(&rs, "synthetic-cameo-strings"));
+        let mut s = bare_session(rules, false);
+        let me = s.play.me();
+        let gunner = TypeRef {
+            kind: SKind::Vehicle,
+            index: s
+                .play
+                .game
+                .world
+                .rules()
+                .index_of(SKind::Vehicle, "GUNNER")
+                .unwrap(),
+        };
+        let icons = &mut s.play.game.world.houses[usize::from(me.0)].econ.tech.icons[0];
+        icons.clear();
+        icons.push(Icon {
+            t: gunner,
+            cost: 700,
+        });
+        glasnost_sim::superweapons::charge::permanent_grant(&mut s.play.game.world, me, 0);
+
+        let ov = strings::ModStrings::parse(
+            serde_json::json!({
+                "schema": 1,
+                "units": {
+                    "vehicle:GUNNER": "Mod Rover",
+                    format!("superweapon:{sw_name}"): "Mod Strike"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        s.set_strings(Some(strings::StringTable::from_overrides(&ov)));
+
+        // Vehicle cameo on tab 0.
+        s.play.tab = 0;
+        let _ = s.draw(DrawList::new());
+        let unit_cameo_mod = s
+            .hud_cache
+            .borrow()
+            .as_ref()
+            .expect("hud cache")
+            .model
+            .cameos
+            .iter()
+            .find(|c| matches!(c.entry, hud::Entry::Type(t) if t == gunner))
+            .map(|c| c.name.clone());
+        assert_eq!(unit_cameo_mod.as_deref(), Some("Mod Rover"));
+
+        // Superweapon cameo on tab 1.
+        s.play.tab = 1;
+        let _ = s.draw(DrawList::new());
+        let sw_cameo_mod = s
+            .hud_cache
+            .borrow()
+            .as_ref()
+            .expect("hud cache")
+            .model
+            .cameos
+            .iter()
+            .find(|c| matches!(c.entry, hud::Entry::Superweapon(0)))
+            .map(|c| c.name.clone());
+        assert_eq!(sw_cameo_mod.as_deref(), Some("Mod Strike"));
+
+        // Clearing overrides on the same tick invalidates HudCacheKey via strings_rev.
+        s.set_strings(None);
+        let _ = s.draw(DrawList::new());
+        let sw_cameo_raw = s
+            .hud_cache
+            .borrow()
+            .as_ref()
+            .expect("hud cache")
+            .model
+            .cameos
+            .iter()
+            .find(|c| matches!(c.entry, hud::Entry::Superweapon(0)))
+            .map(|c| c.name.clone());
+        assert_eq!(sw_cameo_raw.as_deref(), Some(sw_name.as_str()));
+
+        s.play.tab = 0;
+        let _ = s.draw(DrawList::new());
+        let unit_cameo_raw = s
+            .hud_cache
+            .borrow()
+            .as_ref()
+            .expect("hud cache")
+            .model
+            .cameos
+            .iter()
+            .find(|c| matches!(c.entry, hud::Entry::Type(t) if t == gunner))
+            .map(|c| c.name.clone());
+        assert_eq!(unit_cameo_raw.as_deref(), Some("GUNNER"));
     }
 
     // spec: S-0512 claim 18. Shared with the client's snapshot tests.

@@ -787,7 +787,7 @@ impl Client {
         } else {
             "Waiting for a browser connection..."
         };
-        self.net = Some(net);
+        self.net = Some(Box::new(net));
         self.netform.focus = None;
         self.net_status = (status.into(), false);
     }
@@ -1188,7 +1188,7 @@ impl Client {
                         && (v.build != self.build
                             || self.install.as_ref().is_none_or(|i| {
                                 net.sharing.hash(i) != v.rules_hash
-                                    || Offered::from(net.sharing.rules(i)) != v.offered
+                                    || Offered::from(net.sharing.rules(i).as_ref()) != v.offered
                             })))
                 {
                     return self
@@ -1380,7 +1380,7 @@ impl Client {
         let Some(file) = sharing.source(install, index) else {
             return fail(self, "The room's map is not available.".into());
         };
-        let lobby = match room_lobby(&b.local_setup(0), rules, &map) {
+        let lobby = match room_lobby(&b.local_setup(0), rules.as_ref(), &map) {
             Ok(lobby) => lobby,
             Err(why) => return fail(self, why),
         };
@@ -1392,7 +1392,10 @@ impl Client {
             return fail(self, "The room gave this client no human slot.".into());
         };
         let rule_files = self.match_rules();
-        let package_art = self.match_package().and_then(|m| m.art.clone());
+        let package_art = self
+            .match_package()
+            .map(|m| m.art.clone())
+            .unwrap_or_default();
         let vfs = if sharing.active.is_some() {
             // A room load must never take the player's mounted install with it.
             self.room_start = Some(Arc::downgrade(&net.lifetime));
@@ -2000,7 +2003,7 @@ impl Client {
             | SetupHit::Script(i, _)
             | SetupHit::Difficulty(i, _) => {
                 // design: net (#508): the colour and start the other rows hold, which the relay refuses, are stepped over
-                setup.apply_free(&hit, net.sharing.rules(install), &maps);
+                setup.apply_free(&hit, net.sharing.rules(install).as_ref(), &maps);
                 let s = setup.slots[i];
                 ToRelay::Edit(Edit::Choices {
                     row: i as u8,
@@ -2016,7 +2019,7 @@ impl Client {
             | SetupHit::Toggle(_)
             | SetupHit::Fixes
             | SetupHit::Speed(_) => {
-                setup.apply(&hit, net.sharing.rules(install), &maps);
+                setup.apply(&hit, net.sharing.rules(install).as_ref(), &maps);
                 ToRelay::Edit(Edit::Game {
                     credits: setup.credits,
                     units: setup.units,
@@ -2168,7 +2171,7 @@ impl Client {
                 }
                 .view(size, safe, hover, scroll)
             };
-            let (mut d, t, metrics, chat) = make(rules, self.screen_scroll);
+            let (mut d, t, metrics, chat) = make(rules.as_ref(), self.screen_scroll);
             self.setup_targets = t;
             self.chat_field = chat;
             self.update_scroll_metrics(metrics);
@@ -2180,7 +2183,7 @@ impl Client {
         let (mut d, t, metrics, inline_chat) = setup.view_framed_safe(
             size,
             safe,
-            rules,
+            rules.as_ref(),
             &maps,
             hover,
             Some(&frame),
@@ -2218,7 +2221,7 @@ impl Client {
             let (d2, t2, m2, c2) = setup.view_framed_safe(
                 size,
                 safe,
-                rules,
+                rules.as_ref(),
                 &maps,
                 hover,
                 Some(&frame),
@@ -2318,7 +2321,7 @@ impl Client {
         let busy = self.net.as_ref().is_some_and(|n| n.room.is_none());
         let (status, bad) = if busy && self.net.as_ref().is_some_and(|n| n.relay.is_none()) {
             ("Waiting for a browser connection...".to_owned(), false)
-        } else if busy && self.net.as_ref().is_some_and(Net::connecting) {
+        } else if busy && self.net.as_deref().is_some_and(Net::connecting) {
             ("Connecting to the relay...".to_owned(), false)
         } else if busy {
             ("Waiting for the relay...".to_owned(), false)
@@ -2463,7 +2466,7 @@ impl Client {
 
     /// The chat log and notices, oldest first.
     pub fn chat_lines(&self) -> Vec<Line> {
-        self.net.as_ref().map(Net::lines).unwrap_or_default()
+        self.net.as_deref().map(Net::lines).unwrap_or_default()
     }
 
     /// The network game's banner: why it cannot start, or whom it waits for.

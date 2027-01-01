@@ -204,6 +204,9 @@ pub enum Effect {
         /// Its kind on the first kill while on the map. A later hit on
         /// a sinking wreck or a loss inside a carrier has no live body.
         live_kind: Option<crate::rules::Kind>,
+        /// Its type index on the first kill while on the map (presentation
+        /// only; never hashed or serialized).
+        type_index: Option<u32>,
         /// Houses for which the body was hidden or disguised at the kill.
         /// The drawing checks terrain visibility separately.
         hidden_from: Vec<HouseId>,

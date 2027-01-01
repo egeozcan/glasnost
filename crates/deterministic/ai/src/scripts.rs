@@ -202,6 +202,27 @@ pub const REGISTRY: &[Entry] = &[
     },
 ];
 
+/// Base script ID reserved for named mod Lua AIs (`MOD_ID_BASE .. MOD_ID_BASE + MAX_MOD_AIS`).
+// nocite: design: own AI, named mod AI script IDs
+pub const MOD_ID_BASE: u8 = 128;
+
+/// Maximum number of distinct named mod Lua AIs across enabled mods.
+// nocite: design: own AI, named mod AI cap
+pub const MAX_MOD_AIS: usize = 16;
+
+/// Whether script id `id` is a Lua script (either built-in/legacy [`lua::ID`]
+/// or a named mod AI in `MOD_ID_BASE .. MOD_ID_BASE + MAX_MOD_AIS`).
+pub fn is_lua_script(id: u8) -> bool {
+    id == lua::ID || mod_ai_index(id).is_some()
+}
+
+/// Zero-based index into the active mod set's named `ais` list, if `id`
+/// lies in the reserved mod AI range `MOD_ID_BASE .. MOD_ID_BASE + MAX_MOD_AIS`.
+pub fn mod_ai_index(id: u8) -> Option<usize> {
+    let idx = usize::from(id.checked_sub(MOD_ID_BASE)?);
+    (idx < MAX_MOD_AIS).then_some(idx)
+}
+
 /// The registry entry of id `id`.
 pub fn entry(id: u8) -> Option<&'static Entry> {
     REGISTRY.iter().find(|e| e.id == id)
@@ -212,13 +233,30 @@ pub fn by_key(key: &str) -> Option<&'static Entry> {
     REGISTRY.iter().find(|e| e.key.eq_ignore_ascii_case(key))
 }
 
-/// `seat` with a script id the build knows: an unknown id is the default
-/// script's (see the module's registry note).
+/// `seat` with a script id the build knows: built-in registry entries and
+/// reserved named mod AI slots (`MOD_ID_BASE .. MOD_ID_BASE + MAX_MOD_AIS`);
+/// an unknown id is the default script's (see the module's registry note).
 pub fn known(seat: AiSeat) -> AiSeat {
-    AiSeat {
-        script: entry(seat.script).map_or(AiSeat::DEFAULT_SCRIPT, |e| e.id),
-        ..seat
-    }
+    let script = if entry(seat.script).is_some() || mod_ai_index(seat.script).is_some() {
+        seat.script
+    } else {
+        AiSeat::DEFAULT_SCRIPT
+    };
+    AiSeat { script, ..seat }
+}
+
+/// `seat` validated against `mod_ai_count` active named mod AIs: built-in
+/// registry entries and named mod AI indices below `mod_ai_count` stay as-is;
+/// any unknown or unavailable id falls back to the default script.
+pub fn known_with_mods(seat: AiSeat, mod_ai_count: usize) -> AiSeat {
+    let capped = mod_ai_count.min(MAX_MOD_AIS);
+    let script =
+        if entry(seat.script).is_some() || mod_ai_index(seat.script).is_some_and(|i| i < capped) {
+            seat.script
+        } else {
+            AiSeat::DEFAULT_SCRIPT
+        };
+    AiSeat { script, ..seat }
 }
 
 /// A script's state, by registry entry (the enum dispatch of [`AiScript`]).
@@ -245,14 +283,15 @@ impl ScriptState {
     pub fn start(seat: AiSeat, w: &World, map: &Map, house: HouseId) -> Self {
         // A new script adds its id's arm here; every id the build does not
         // know, and the default's, is the default script.
-        debug_assert!(entry(known(seat).script).is_some());
-        match known(seat).script {
+        let id = known(seat).script;
+        debug_assert!(entry(id).is_some() || mod_ai_index(id).is_some());
+        match id {
             siege::ID => Self::Siege(Box::new(Siege::start(w, map, house, seat.difficulty))),
             vanguard::ID => {
                 Self::Vanguard(Box::new(Vanguard::start(w, map, house, seat.difficulty)))
             }
             raptor::ID => Self::Raptor(Box::new(Raptor::start(w, map, house))),
-            lua::ID => Self::Lua(Box::new(Lua::start(map, house))),
+            id if is_lua_script(id) => Self::Lua(Box::new(Lua::start(map, house))),
             _ => Self::Default(Brain::with_plan(
                 w,
                 map,
@@ -270,6 +309,14 @@ impl ScriptState {
             Self::Vanguard(_) => vanguard::ID,
             Self::Raptor(_) => raptor::ID,
             Self::Lua(_) => lua::ID,
+        }
+    }
+
+    /// Whether this state matches the declared seat script id `script`.
+    pub fn matches_id(&self, script: u8) -> bool {
+        match self {
+            Self::Lua(_) => is_lua_script(script),
+            _ => self.id() == script,
         }
     }
 
@@ -361,6 +408,10 @@ impl AiScript for ScriptState {
 pub struct Seat {
     choice: AiSeat,
     script: ScriptState,
+    /// True while a named mod AI seat (`MOD_ID_BASE + i`) has not yet had its
+    /// mod program explicitly bound; never serialized or hashed.
+    #[serde(skip)]
+    unbound_named: bool,
 }
 
 impl Seat {
@@ -371,7 +422,22 @@ impl Seat {
         Self {
             choice,
             script: ScriptState::start(choice, w, map, house),
+            unbound_named: mod_ai_index(choice.script).is_some(),
         }
+    }
+
+    /// Whether this seat selects a named mod AI (`MOD_ID_BASE + i`) that has
+    /// not yet been explicitly bound to a mod program.
+    pub fn is_unbound_named(&self) -> bool {
+        self.unbound_named
+    }
+
+    pub(crate) fn mark_named_bound(&mut self) {
+        self.unbound_named = false;
+    }
+
+    pub(crate) fn reset_unbound_named(&mut self) {
+        self.unbound_named = mod_ai_index(self.choice.script).is_some();
     }
 
     /// The house.
@@ -480,6 +546,41 @@ mod tests {
             AiSeat {
                 script: AiSeat::DEFAULT_SCRIPT,
                 difficulty: AiDifficulty::Hard
+            }
+        );
+        // Reserved named mod AI slots 128..144.
+        assert!(is_lua_script(lua::ID));
+        assert!(!is_lua_script(AiSeat::DEFAULT_SCRIPT));
+        assert!(!is_lua_script(MOD_ID_BASE - 1));
+        for i in 0..MAX_MOD_AIS {
+            let id = MOD_ID_BASE + i as u8;
+            assert!(is_lua_script(id));
+            assert_eq!(mod_ai_index(id), Some(i));
+            let seat = AiSeat {
+                script: id,
+                difficulty: AiDifficulty::Normal,
+            };
+            assert_eq!(known(seat), seat);
+            assert_eq!(known_with_mods(seat, i + 1), seat);
+            assert_eq!(
+                known_with_mods(seat, i),
+                AiSeat {
+                    script: AiSeat::DEFAULT_SCRIPT,
+                    difficulty: AiDifficulty::Normal,
+                }
+            );
+        }
+        let past = MOD_ID_BASE + MAX_MOD_AIS as u8;
+        assert!(!is_lua_script(past));
+        assert_eq!(mod_ai_index(past), None);
+        assert_eq!(
+            known(AiSeat {
+                script: past,
+                difficulty: AiDifficulty::Easy,
+            }),
+            AiSeat {
+                script: AiSeat::DEFAULT_SCRIPT,
+                difficulty: AiDifficulty::Easy,
             }
         );
     }

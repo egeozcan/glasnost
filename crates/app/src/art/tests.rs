@@ -134,9 +134,9 @@ fn sheet_and_triangle_limits_preserve_previous_entries() {
     let mut remaining = 5;
     let small = Arc::new(RgbaImage::new(1, 1));
     let large = Arc::new(RgbaImage::new(2, 2));
-    let first = Sheet::new(0, large.clone(), 1, grid(), 1, &mut remaining).unwrap();
-    assert!(Sheet::new(1, large, 1, grid(), 1, &mut remaining).is_err());
-    assert!(Sheet::new(2, small, 1, grid(), 1, &mut remaining).is_ok());
+    let first = Sheet::new(0, None, 1, large.clone(), 1, grid(), 1, &mut remaining).unwrap();
+    assert!(Sheet::new(1, None, 2, large, 1, grid(), 1, &mut remaining).is_err());
+    assert!(Sheet::new(2, None, 3, small, 1, grid(), 1, &mut remaining).is_ok());
     assert_eq!(first.cell(0), Some(0));
     assert_eq!(remaining, 0);
 
@@ -187,7 +187,13 @@ fn native_picks_are_lazy_flat_and_shareable() {
 fn model(mesh: Arc<mesh::Mesh>) -> Model {
     Model {
         id: 0,
+        layer: None,
+        entry: 1,
         mesh,
+        turret: None,
+        barrel: None,
+        turret_offset: [0.0; 3],
+        barrel_offset: [0.0; 3],
         size: 45,
         yaw: 0.0,
         shadow: true,
@@ -553,9 +559,9 @@ fn v2_manifest_scale_admission_per_cell_divisibility_and_v1_rejection() {
     let img4 = Arc::new(RgbaImage::new(4, 4));
     let mut rem = 100_000;
     // v1 must reject scale > 1.
-    assert!(Sheet::new(0, img4.clone(), 1, grid_s2(), 1, &mut rem).is_err());
+    assert!(Sheet::new(0, None, 1, img4.clone(), 1, grid_s2(), 1, &mut rem).is_err());
     // v2 accepts scale 2 with divisible cell size.
-    let hd = Sheet::new(0, img4.clone(), 1, grid_s2(), 2, &mut rem).unwrap();
+    let hd = Sheet::new(0, None, 1, img4.clone(), 1, grid_s2(), 2, &mut rem).unwrap();
     assert_eq!(hd.scale, 2);
     assert_eq!(hd.physical_size, (4, 4));
     assert_eq!(hd.logical_size, (2, 2));
@@ -567,7 +573,7 @@ fn v2_manifest_scale_admission_per_cell_divisibility_and_v1_rejection() {
     )
     .unwrap();
     let img6x2 = Arc::new(RgbaImage::new(6, 2));
-    assert!(Sheet::new(1, img6x2, 2, bad_cell_grid, 2, &mut rem).is_err());
+    assert!(Sheet::new(1, None, 2, img6x2, 2, bad_cell_grid, 2, &mut rem).is_err());
 
     // Logical 512px cap: 1024x1024 single-cell sheet at scale 2 (logical 512x512) succeeds on v2,
     // while 1026x1026 at scale 2 (logical 513x513) is rejected.
@@ -577,6 +583,8 @@ fn v2_manifest_scale_admission_per_cell_divisibility_and_v1_rejection() {
     };
     let ok_sheet = Sheet::new(
         2,
+        None,
+        3,
         Arc::new(RgbaImage::new(1024, 1024)),
         1,
         ok_grid(),
@@ -589,6 +597,8 @@ fn v2_manifest_scale_admission_per_cell_divisibility_and_v1_rejection() {
     assert!(
         Sheet::new(
             3,
+            None,
+            4,
             Arc::new(RgbaImage::new(1026, 1026)),
             1,
             ok_grid(),

@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::{Cursor, Write};
 use std::path::Path;
 
+use bytes::Bytes;
 use glasnost_convert::user_rules;
 use serde_json::{Value, json};
 use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
@@ -93,6 +94,9 @@ impl Builder {
         if let Some(path) = m.ai {
             self.input(&path, ".lua", lua)?;
         }
+        for ai in parse_named_entries(m.ais, "ai", 0)? {
+            self.input(&ai.file, ".lua", lua)?;
+        }
         for design in parse_named_entries(m.generators, "generator", 0)? {
             self.input(&design.file, ".lua", lua)?;
         }
@@ -105,23 +109,77 @@ impl Builder {
                 .map_err(|why| format!("mod.json script {}: {why}", i + 1))?;
             self.input(&script.file, ".lua", lua)?;
         }
+        let mut packed_effects: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let has_vehicle_destroyed = m.vehicle_destroyed.is_some();
         if let Some(raw) = m.vehicle_destroyed {
             let grid = super::effect_grid(&raw)?;
             let max_bytes = grid
                 .max_bytes()
                 .map_err(|why| format!("vehicle_destroyed: {why}"))?;
-            self.input(&grid.file, ".png", max_bytes)?;
+            let key = archive::key(&grid.file)?;
+            let len = self.input(&grid.file, ".png", max_bytes)?;
+            packed_effects.insert(key, len);
+        }
+        for (i, (_, grid)) in super::parse_effect_specs(&m.effects, has_vehicle_destroyed)?
+            .into_iter()
+            .enumerate()
+        {
+            let max_bytes = grid
+                .max_bytes()
+                .map_err(|why| format!("effects {}: {why}", i + 1))?;
+            let key = archive::key(&grid.file)?;
+            if let Some(&len) = packed_effects.get(&key) {
+                if len > max_bytes {
+                    return Err(format!(
+                        "effects {}: {} exceeds {max_bytes} bytes",
+                        i + 1,
+                        grid.file
+                    ));
+                }
+            } else {
+                let len = self.input(&grid.file, ".png", max_bytes)?;
+                packed_effects.insert(key, len);
+            }
         }
         if let Some(path) = m.art {
             self.art(&path)?;
+        }
+        if let Some(path) = m.strings {
+            self.input(&path, ".json", super::strings::MAX_BYTES)?;
+        }
+        if let Some(path) = m.audio {
+            if !path.to_ascii_lowercase().ends_with(".json") {
+                return Err("Expected a .json file".into());
+            }
+            let manifest_bytes = self.add(&path, super::mod_audio::MAX_MANIFEST_BYTES as u64)?;
+            let refs = super::mod_audio::referenced_files(&manifest_bytes)
+                .map_err(|why| format!("Audio: {why}"))?;
+            let mut audio_budget = super::mod_audio::MAX_AUDIO_BYTES;
+            for (file_path, requires_wav) in refs {
+                let lower = file_path.to_ascii_lowercase();
+                if requires_wav {
+                    if !lower.ends_with(".wav") {
+                        return Err(format!("Audio: expected a .wav file: {file_path}"));
+                    }
+                } else if !lower.ends_with(".wav") && !lower.ends_with(".aud") {
+                    return Err(format!("Audio: expected a .wav or .aud file: {file_path}"));
+                }
+                let limit = super::mod_audio::MAX_FILE_BYTES.min(audio_budget);
+                let data = self.add(&file_path, limit as u64)?;
+                audio_budget -= data.len();
+            }
         }
         Ok(())
     }
 }
 
-/// Build a new ZIP and report its ordered list of members. A successful
-/// package still needs a skirmish check against the author's intended base.
-pub fn pack(dir: &Path, output: &Path) -> Result<Value, String> {
+/// Pack a mod directory into deterministic ZIP bytes in memory, returning the
+/// archive bytes and the ordered list of archived member names.
+///
+/// Reuses the same symlink, traversal, extension, and size budget checks as
+/// [`pack`] without touching temporary files on disk.
+pub fn pack_bytes(dir: &Path) -> Result<(Bytes, Vec<String>), String> {
     let mut builder = Builder {
         source: Source::new(dir)?,
         zip: ZipWriter::new(Cursor::new(Vec::new())),
@@ -134,15 +192,31 @@ pub fn pack(dir: &Path, output: &Path) -> Result<Value, String> {
         .finish()
         .map_err(|_| "Cannot finish ZIP")?
         .into_inner();
-    let package = ModPackage::standalone(bytes.into())?;
+    Ok((Bytes::from(bytes), builder.names))
+}
+
+/// Build a new ZIP and report its ordered list of members. A successful
+/// package still needs a skirmish check against the author's intended base.
+pub fn pack(dir: &Path, output: &Path) -> Result<Value, String> {
+    let (bytes, names) = pack_bytes(dir)?;
+    let package = ModPackage::standalone(bytes)?;
     publish_new(output, |file| file.write_all(&package.archive))?;
-    Ok(json!({
+    let mut report = json!({
         "ok": true,
         "scope": "pack",
         "name": package.name(),
-        "files": builder.names,
+        "files": names,
         "bytes": package.archive.len()
-    }))
+    });
+    if !package.metadata().is_empty()
+        && let (Some(dst), Ok(Value::Object(meta))) = (
+            report.as_object_mut(),
+            serde_json::to_value(package.metadata()),
+        )
+    {
+        dst.extend(meta);
+    }
+    Ok(report)
 }
 
 // A full disk or interrupted write must not leave a partial ZIP under the

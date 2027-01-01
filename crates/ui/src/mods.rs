@@ -16,6 +16,8 @@ pub enum Action {
     AddBundled,
     /// Keep all the ZIPs, use the base game.
     AllOff,
+    /// Reorder enabled mods to satisfy declared dependencies.
+    Sort,
     /// Enable or disable a row.
     Toggle(usize),
     /// Load this row earlier.
@@ -24,8 +26,16 @@ pub enum Action {
     Down(usize),
     /// Pick a new ZIP for this row, keeping its position and on/off state.
     Replace(usize),
+    /// Re-pack and reload an unpacked mod folder in place, keeping its position and on/off state.
+    Reload(usize),
     /// Forget the in-memory copy.
     Remove(usize),
+    /// Save the current mod order and enabled states as a named profile.
+    SaveProfile,
+    /// Switch to the next saved load-order profile.
+    NextProfile,
+    /// Delete the currently active load-order profile.
+    DeleteProfile,
     /// Commit the current list.
     Apply,
     /// Abandon changes.
@@ -35,14 +45,32 @@ pub enum Action {
 impl Action {
     /// Whether this action scrolls with the mod list.
     pub fn in_list(self) -> bool {
-        self.row().is_some() || self == Self::AddBundled
+        self.row().is_some()
+            || matches!(
+                self,
+                Self::AddBundled
+                    | Self::Sort
+                    | Self::SaveProfile
+                    | Self::NextProfile
+                    | Self::DeleteProfile
+            )
+    }
+
+    fn is_profile(self) -> bool {
+        matches!(
+            self,
+            Self::SaveProfile | Self::NextProfile | Self::DeleteProfile
+        )
     }
 
     fn row(self) -> Option<usize> {
         match self {
-            Self::Toggle(i) | Self::Up(i) | Self::Down(i) | Self::Replace(i) | Self::Remove(i) => {
-                Some(i)
-            }
+            Self::Toggle(i)
+            | Self::Up(i)
+            | Self::Down(i)
+            | Self::Replace(i)
+            | Self::Reload(i)
+            | Self::Remove(i) => Some(i),
             _ => None,
         }
     }
@@ -63,6 +91,10 @@ pub struct Contents {
     pub generators: bool,
     /// An art pack.
     pub art: bool,
+    /// Custom strings, display names or tooltip overrides.
+    pub strings: bool,
+    /// Custom sound effects, voices, announcements or music.
+    pub audio: bool,
 }
 
 impl Contents {
@@ -74,6 +106,8 @@ impl Contents {
         self.maps |= row.maps;
         self.generators |= row.generators;
         self.art |= row.art;
+        self.strings |= row.strings;
+        self.audio |= row.audio;
     }
 
     /// Only enabled rows get global gameplay script numbers.
@@ -91,6 +125,8 @@ impl Contents {
             ("Maps", self.maps),
             ("Generators", self.generators),
             ("Art", self.art),
+            ("Strings", self.strings),
+            ("Audio", self.audio),
         ]
         .into_iter()
         .filter_map(|(label, has)| has.then_some(label))
@@ -103,12 +139,22 @@ impl Contents {
 pub struct Item<'a> {
     /// Full manifest label.
     pub name: &'a str,
+    /// Optional version string from the manifest.
+    pub version: Option<&'a str>,
+    /// Optional author name from the manifest.
+    pub author: Option<&'a str>,
+    /// Optional short single-line summary from the manifest.
+    pub description: Option<&'a str>,
+    /// Optional base-game target label (omitted when compatible with any base game).
+    pub target: Option<&'a str>,
     /// Original byte length.
     pub bytes: u32,
     /// Content types present in the archive.
     pub contents: Contents,
     /// Whether it participates in play and sharing.
     pub enabled: bool,
+    /// Whether this row came from a local unpacked folder and can be reloaded in place.
+    pub reloadable: bool,
 }
 
 /// The view of an uncommitted local selection.
@@ -119,6 +165,14 @@ pub struct Manager<'a> {
     pub bundled: Option<(&'a str, &'a str)>,
     /// Maximum number of ZIPs retained.
     pub capacity: usize,
+    /// Maximum number of mods enabled simultaneously for play and sharing.
+    pub max_active: usize,
+    /// Names of saved load-order profiles.
+    pub profiles: Vec<&'a str>,
+    /// Index of the currently active profile in `profiles`, if any.
+    pub active_profile: Option<usize>,
+    /// Maximum number of saved profiles allowed.
+    pub profile_capacity: usize,
     /// Does Apply change the list?
     pub pending: bool,
     /// Does Apply change the game?
@@ -129,6 +183,8 @@ pub struct Manager<'a> {
     pub error: Option<&'a str>,
     /// A ZIP is being read or an install is being prepared.
     pub busy: bool,
+    /// Whether auto-sorting enabled mods by declared dependencies would fix load order.
+    pub can_sort: bool,
 }
 
 pub(crate) fn file_size(bytes: u32) -> String {
@@ -193,7 +249,7 @@ impl Controls {
                 };
                 widget::button_primary(draw, rect, label, hot, enabled && visible, scale);
             }
-            Action::Cancel | Action::Remove(_) | Action::AllOff => {
+            Action::Cancel | Action::Remove(_) | Action::AllOff | Action::DeleteProfile => {
                 widget::button_quiet(draw, rect, label, hot, enabled && visible)
             }
             _ => widget::button(draw, rect, label, hot, enabled && visible),
@@ -237,14 +293,24 @@ impl Layout {
 
 struct Row {
     name: String,
+    summary: Option<String>,
     description: String,
     height: i32,
 }
 
 impl Row {
-    fn new(name: String, description: String, text_width: i32, layout: Layout) -> Self {
+    fn new(
+        name: String,
+        summary: Option<String>,
+        description: String,
+        text_width: i32,
+        layout: Layout,
+    ) -> Self {
         let text_h = LINE
             * (font::lines_med(&name, text_width).len()
+                + summary
+                    .as_deref()
+                    .map_or(0, |s| font::lines_med(s, text_width).len())
                 + font::lines_med(&description, text_width).len()) as i32;
         let height = 2 * GAP
             + match layout {
@@ -254,6 +320,7 @@ impl Row {
             };
         Self {
             name,
+            summary,
             description,
             height,
         }
@@ -265,7 +332,7 @@ impl Row {
             Layout::Split
                 if !matches!(
                     action,
-                    Action::Replace(_) | Action::Remove(_) | Action::AddBundled
+                    Action::Replace(_) | Action::Reload(_) | Action::Remove(_) | Action::AddBundled
                 ) =>
             {
                 self.height - 2 * (GAP + BUTTON)
@@ -312,7 +379,7 @@ impl Manager<'_> {
                 colour::TEXT,
             ));
             intro.push((
-                "Your list lasts until you change game folders or close the game.",
+                "Your mod library and profiles are saved when you apply.",
                 colour::DIM,
             ));
         } else {
@@ -355,18 +422,33 @@ impl Manager<'_> {
             .iter()
             .enumerate()
             .map(|(i, m)| {
-                let name = format!("{}. {}", i + 1, m.name);
+                let name = match m.version {
+                    Some(v) if v.starts_with(['v', 'V']) => format!("{}. {}  {v}", i + 1, m.name),
+                    Some(v) => format!("{}. {}  v{v}", i + 1, m.name),
+                    None => format!("{}. {}", i + 1, m.name),
+                };
+                let summary = m.description.map(str::to_owned);
                 let kinds = m.contents.summary(m.enabled.then_some(next));
-                let description = format!("{}   /   {kinds}", file_size(m.bytes));
+                let mut meta = Vec::with_capacity(4);
+                if let Some(author) = m.author {
+                    meta.push(format!("by {author}"));
+                }
+                if let Some(target) = m.target {
+                    meta.push(target.to_owned());
+                }
+                meta.push(file_size(m.bytes));
+                meta.push(kinds);
+                let description = meta.join("   /   ");
                 if m.enabled {
                     next += m.contents.gameplay;
                 }
-                Row::new(name, description, text_width, layout)
+                Row::new(name, summary, description, text_width, layout)
             })
             .collect();
         if let Some((name, description)) = self.bundled {
             rows.push(Row::new(
                 format!("{name}   /   Built in   /   Off"),
+                None,
                 description.into(),
                 text_width,
                 if layout == Layout::Split {
@@ -517,10 +599,16 @@ impl Manager<'_> {
             active > 0,
         );
         if layout == Layout::Inline && !compact {
+            let max_active = self.max_active.max(1);
+            let ink = if active > max_active {
+                colour::BAD
+            } else {
+                colour::TEXT
+            };
             d.text_centred_med(
                 Rect::new(x + half, top + GAP, inner - 2 * half, BUTTON),
-                &format!("{active} enabled"),
-                colour::TEXT,
+                &format!("{active}/{max_active} enabled"),
+                ink,
             );
         }
 
@@ -533,18 +621,83 @@ impl Manager<'_> {
                     .map(move |line| (line, ink))
             })
             .collect();
-        let intro_h = lines.len() as i32 * LINE + GAP * 3;
+        let intro_text_h = lines.len() as i32 * LINE;
+        let sort_y = GAP + intro_text_h + GAP;
+        let intro_h = if self.can_sort {
+            sort_y + BUTTON + 2 * GAP
+        } else {
+            intro_text_h + GAP * 3
+        };
         let rows = self.rows(text_width, layout);
+        let rows_h: i32 = rows.iter().map(|r| r.height + GAP).sum();
+        let show_profiles = !self.items.is_empty() || !self.profiles.is_empty();
+        let profile_label =
+            if let Some(i) = self.active_profile.filter(|&i| i < self.profiles.len()) {
+                if self.profiles.len() > 1 {
+                    format!(
+                        "Profile: {}  ({}/{})",
+                        self.profiles[i],
+                        i + 1,
+                        self.profiles.len()
+                    )
+                } else {
+                    format!("Profile: {}", self.profiles[i])
+                }
+            } else if !self.profiles.is_empty() {
+                format!("Profile: Custom  ({} saved)", self.profiles.len())
+            } else {
+                "Profile: Custom".to_owned()
+            };
+        let profile_text_lines = font::lines_med(&profile_label, text_width);
+        let profile_text_h = LINE * (1 + profile_text_lines.len() as i32);
+        let profile_h = 2 * GAP
+            + if layout == Layout::Inline {
+                profile_text_h.max(BUTTON)
+            } else {
+                profile_text_h + GAP + BUTTON
+            };
+        let profile_btn_y = if layout == Layout::Inline {
+            (profile_h - BUTTON) / 2
+        } else {
+            profile_h - GAP - BUTTON
+        };
+        let profile_y = intro_h + rows_h;
+        let profiles_total_h = if show_profiles { profile_h + GAP } else { 0 };
         let metrics = ScrollMetrics {
             viewport,
-            content_h: intro_h + rows.iter().map(|r| r.height + GAP).sum::<i32>(),
+            content_h: intro_h + rows_h + profiles_total_h,
         };
         let mut scroll = metrics.clamp(scroll);
         if let Some(action) = reveal.filter(|a| a.in_list()) {
-            let i = action.row().unwrap_or(count);
-            if let Some(row) = rows.get(i) {
-                let y = intro_h + rows[..i].iter().map(|r| r.height + GAP).sum::<i32>();
-                scroll = metrics.clamp(row.reveal(y, layout, action, viewport.h, scroll));
+            if action == Action::Sort {
+                if self.can_sort {
+                    let margin = GAP.min((viewport.h - BUTTON).max(0) / 2);
+                    if sort_y < scroll {
+                        scroll = metrics.clamp(sort_y - margin);
+                    } else if sort_y + BUTTON > scroll + viewport.h {
+                        scroll = metrics.clamp(sort_y + BUTTON + margin - viewport.h);
+                    }
+                }
+            } else if action.is_profile() {
+                if show_profiles {
+                    let (p_top, p_h) = if profile_h <= viewport.h {
+                        (profile_y, profile_h)
+                    } else {
+                        (profile_y + profile_btn_y, BUTTON)
+                    };
+                    let margin = GAP.min((viewport.h - p_h).max(0) / 2);
+                    if p_top < scroll {
+                        scroll = metrics.clamp(p_top - margin);
+                    } else if p_top + p_h > scroll + viewport.h {
+                        scroll = metrics.clamp(p_top + p_h + margin - viewport.h);
+                    }
+                }
+            } else {
+                let i = action.row().unwrap_or(count);
+                if let Some(row) = rows.get(i) {
+                    let y = intro_h + rows[..i].iter().map(|r| r.height + GAP).sum::<i32>();
+                    scroll = metrics.clamp(row.reveal(y, layout, action, viewport.h, scroll));
+                }
             }
         }
         let mut body = DrawList::new();
@@ -553,7 +706,25 @@ impl Manager<'_> {
             body.text_left_med(Rect::new(x, y, inner - 6, LINE), line, ink);
             y += LINE;
         }
-        y += 2 * GAP;
+        if self.can_sort {
+            y += GAP;
+            let sort_label = if inner >= font::text_width_med("Auto-sort load order") + 24 {
+                "Auto-sort load order"
+            } else {
+                "Auto-sort"
+            };
+            let sort_w = inner.min(220);
+            c.button(
+                &mut body,
+                Rect::new(x, y, sort_w, BUTTON),
+                Action::Sort,
+                sort_label,
+                true,
+            );
+            y += BUTTON + 2 * GAP;
+        } else {
+            y += 2 * GAP;
+        }
         for (i, row) in rows.into_iter().enumerate() {
             let height = row.height;
             let on = self.items.get(i).is_some_and(|item| item.enabled);
@@ -561,11 +732,31 @@ impl Manager<'_> {
             body.fill(Rect::new(x, y, inner, height), colour::BACKDROP);
             body.fill(Rect::new(x, y, 3, height), ink);
             let mut line_y = y + GAP;
-            for (text, colour) in [(&row.name, colour::TEXT), (&row.description, colour::DIM)] {
-                for line in font::lines_med(text, text_width) {
-                    body.text_left_med(Rect::new(x + 6, line_y, text_width, LINE), line, colour);
+            for line in font::lines_med(&row.name, text_width) {
+                body.text_left_med(
+                    Rect::new(x + 6, line_y, text_width, LINE),
+                    line,
+                    colour::TEXT,
+                );
+                line_y += LINE;
+            }
+            if let Some(summary) = &row.summary {
+                for line in font::lines_med(summary, text_width) {
+                    body.text_left_med(
+                        Rect::new(x + 6, line_y, text_width, LINE),
+                        line,
+                        colour::DIM,
+                    );
                     line_y += LINE;
                 }
+            }
+            for line in font::lines_med(&row.description, text_width) {
+                body.text_left_med(
+                    Rect::new(x + 6, line_y, text_width, LINE),
+                    line,
+                    colour::DIM,
+                );
+                line_y += LINE;
             }
             let left = x + inner - actions_width - 5;
             if i == count {
@@ -582,23 +773,32 @@ impl Manager<'_> {
                     "Enable",
                     count < self.capacity,
                 );
+                y += height + GAP;
                 break;
             }
             let mut ax = left;
-            let replace = if widths[3] >= font::text_width_med("Replace ZIP") + 4 {
-                "Replace ZIP"
+            let reloadable = self.items.get(i).is_some_and(|item| item.reloadable);
+            let (slot4_action, slot4_label) = if reloadable {
+                (Action::Reload(i), "Reload")
             } else {
-                "Replace"
+                let replace = if widths[3] >= font::text_width_med("Replace ZIP") + 4 {
+                    "Replace ZIP"
+                } else {
+                    "Replace"
+                };
+                (Action::Replace(i), replace)
             };
             let buttons = [
                 (Action::Toggle(i), if on { "On" } else { "Off" }, true),
                 (Action::Up(i), "Up", i > 0),
                 (Action::Down(i), "Down", i + 1 < count),
-                (Action::Replace(i), replace, true),
+                (slot4_action, slot4_label, true),
                 (Action::Remove(i), "Remove", true),
             ];
             for ((action, label, enabled), bw) in buttons.into_iter().zip(widths) {
-                if layout == Layout::Split && action == Action::Replace(i) {
+                if layout == Layout::Split
+                    && matches!(action, Action::Replace(_) | Action::Reload(_))
+                {
                     ax = left;
                 }
                 let ay = y + row.button_y(layout, action);
@@ -615,6 +815,58 @@ impl Manager<'_> {
                 ax += bw + GAP;
             }
             y += height + GAP;
+        }
+        if show_profiles {
+            body.fill(Rect::new(x, y, inner, profile_h), colour::BACKDROP);
+            body.fill(
+                Rect::new(x, y, 3, profile_h),
+                if self.active_profile.is_some() {
+                    colour::ACCENT
+                } else {
+                    colour::DIM
+                },
+            );
+            let mut line_y = y + GAP;
+            body.text_left_med(
+                Rect::new(x + 6, line_y, text_width, LINE),
+                "PROFILES",
+                colour::ACCENT,
+            );
+            line_y += LINE;
+            for line in profile_text_lines {
+                body.text_left_med(
+                    Rect::new(x + 6, line_y, text_width, LINE),
+                    line,
+                    colour::TEXT,
+                );
+                line_y += LINE;
+            }
+            let left = x + inner - actions_width - 5;
+            let third = ((actions_width - 2 * GAP) / 3).max(1);
+            let p_widths = [third, third, (actions_width - 2 * (third + GAP)).max(1)];
+            let can_switch = !self.profiles.is_empty();
+            let can_save =
+                !self.items.is_empty() && self.profiles.len() < self.profile_capacity.max(1);
+            let can_delete = self.active_profile.is_some_and(|i| i < self.profiles.len());
+            let mut ax = left;
+            let ay = y + profile_btn_y;
+            for ((action, label, enabled), bw) in [
+                (Action::NextProfile, "Switch", can_switch),
+                (Action::SaveProfile, "Save", can_save),
+                (Action::DeleteProfile, "Delete", can_delete),
+            ]
+            .into_iter()
+            .zip(p_widths)
+            {
+                c.button(
+                    &mut body,
+                    Rect::new(ax, ay, bw, BUTTON),
+                    action,
+                    label,
+                    enabled,
+                );
+                ax += bw + GAP;
+            }
         }
         d.clipped(viewport, body);
         widget::scroll_fades(&mut d, metrics, scroll);
@@ -665,6 +917,10 @@ mod tests {
                 .enumerate()
                 .map(|(i, name)| Item {
                     name,
+                    version: None,
+                    author: None,
+                    description: None,
+                    target: None,
                     contents: Contents {
                         rules: true,
                         gameplay: 1,
@@ -672,17 +928,25 @@ mod tests {
                         maps: true,
                         generators: true,
                         art: true,
+                        strings: true,
+                        audio: true,
                     },
                     bytes: 42,
                     enabled: i % 2 == 0,
+                    reloadable: false,
                 })
                 .collect(),
             capacity: 8,
+            max_active: 8,
+            profiles: Vec::new(),
+            active_profile: None,
+            profile_capacity: 16,
             pending: true,
             reset: true,
             preview: Ok(&[]),
             error: None,
             busy: false,
+            can_sort: false,
         }
     }
 
@@ -935,6 +1199,193 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn metadata_and_auto_sort_render_cleanly_on_phone_and_desktop() {
+        let mut m = Manager {
+            bundled: None,
+            items: vec![
+                Item {
+                    name: "Alpha Overhaul",
+                    version: Some("1.2.0"),
+                    author: Some("Jane Doe"),
+                    description: Some("Rebalances naval units and opening credits."),
+                    target: Some("Free Pack"),
+                    contents: Contents {
+                        rules: true,
+                        ..Contents::default()
+                    },
+                    bytes: 2048,
+                    enabled: true,
+                    reloadable: false,
+                },
+                Item {
+                    name: "Legacy Patch",
+                    version: None,
+                    author: None,
+                    description: None,
+                    target: None,
+                    contents: Contents {
+                        ai: true,
+                        ..Contents::default()
+                    },
+                    bytes: 512,
+                    enabled: true,
+                    reloadable: false,
+                },
+            ],
+            capacity: 8,
+            max_active: 8,
+            profiles: Vec::new(),
+            active_profile: None,
+            profile_capacity: 16,
+            pending: true,
+            reset: true,
+            preview: Err("Alpha Overhaul must load after 'legacy-patch'."),
+            error: None,
+            busy: false,
+            can_sort: true,
+        };
+        for size in [(264, 195), (320, 480), (960, 600)] {
+            for initial_scroll in [0, i32::MAX] {
+                let (draw, targets, metrics, _) =
+                    m.view(size, inset(), None, initial_scroll, Some(Action::Sort));
+                let text = draw.texts().concat();
+                assert!(text.contains("Alpha Overhaul  v1.2.0"), "{text}");
+                assert!(text.contains("by Jane Doe"), "{text}");
+                assert!(text.contains("Free Pack"), "{text}");
+                assert!(
+                    text.contains("Rebalances naval units and opening credits."),
+                    "{text}"
+                );
+                assert!(text.contains("Legacy Patch"), "{text}");
+                assert!(targets.rect_of(&MenuHit::Manage(Action::Apply)).is_none());
+                let sort = targets.rect_of(&MenuHit::Manage(Action::Sort)).unwrap();
+                assert_eq!(sort.h, BUTTON);
+                assert_eq!(sort.intersect(&metrics.viewport), sort);
+                assert_eq!(
+                    targets.hit(sort.centre()),
+                    Some(MenuHit::Manage(Action::Sort))
+                );
+            }
+        }
+        // Very narrow viewport (inner < BUTTON) must not overflow or panic.
+        let (_, _, narrow_metrics, _) =
+            m.view((60, 240), SafeArea::default(), None, 0, Some(Action::Sort));
+        assert!(narrow_metrics.viewport.w > 0);
+        // When `can_sort` is false, revealing `Action::Sort` must not fall through
+        // to the bundled mod row at `rows[count]`.
+        m.can_sort = false;
+        m.bundled = Some(("Comic Boom", "Adds a BOOM! when a vehicle is destroyed."));
+        let (_, targets, _, scroll) = m.view((264, 195), inset(), None, 0, Some(Action::Sort));
+        assert_eq!(scroll, 0);
+        assert!(targets.rect_of(&MenuHit::Manage(Action::Sort)).is_none());
+    }
+
+    #[test]
+    fn profile_bar_renders_and_remains_reachable_across_desktop_phone_and_short_landscape() {
+        let names = vec!["Alpha".into(), "Beta".into(), "Gamma".into()];
+        let mut m = manager(&names);
+        m.capacity = 32;
+        m.max_active = 8;
+        m.profiles = vec!["Skirmish", "Heavy"];
+        m.active_profile = Some(0);
+        m.profile_capacity = 16;
+
+        for size in [(960, 600), (320, 480), (264, 195)] {
+            for action in [
+                Action::NextProfile,
+                Action::SaveProfile,
+                Action::DeleteProfile,
+            ] {
+                let (draw, targets, metrics, _) = m.view(size, inset(), None, 0, Some(action));
+                let text = draw.texts().concat();
+                assert!(text.contains("PROFILES"), "{size:?} {text}");
+                assert!(text.contains("Profile: Skirmish  (1/2)"), "{size:?} {text}");
+                let rect = targets
+                    .rect_of(&MenuHit::Manage(action))
+                    .unwrap_or_else(|| panic!("missing {action:?} at {size:?}"));
+                assert_eq!(rect.h, BUTTON, "{size:?} {action:?}");
+                assert!(rect.w >= BUTTON, "{size:?} {action:?} {rect:?}");
+                assert_eq!(
+                    rect.intersect(&metrics.viewport),
+                    rect,
+                    "{size:?} {action:?} outside viewport"
+                );
+                assert_eq!(
+                    targets.hit(rect.centre()),
+                    Some(MenuHit::Manage(action)),
+                    "{size:?} {action:?}"
+                );
+            }
+        }
+
+        // With no active profile, Delete is disabled while Switch and Save stay enabled.
+        m.active_profile = None;
+        let (draw, targets, ..) = m.view((960, 600), inset(), None, 0, Some(Action::SaveProfile));
+        assert!(draw.texts().concat().contains("Profile: Custom  (2 saved)"));
+        assert!(
+            targets
+                .rect_of(&MenuHit::Manage(Action::NextProfile))
+                .is_some()
+        );
+        assert!(
+            targets
+                .rect_of(&MenuHit::Manage(Action::SaveProfile))
+                .is_some()
+        );
+        assert!(
+            targets
+                .rect_of(&MenuHit::Manage(Action::DeleteProfile))
+                .is_none()
+        );
+
+        // With empty list and no profiles, the profile bar is hidden cleanly.
+        let mut empty = manager(&[]);
+        empty.profiles.clear();
+        let (draw, targets, ..) =
+            empty.view((960, 600), inset(), None, 0, Some(Action::SaveProfile));
+        assert!(!draw.texts().concat().contains("PROFILES"));
+        assert!(
+            targets
+                .rect_of(&MenuHit::Manage(Action::SaveProfile))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reloadable_rows_render_reload_action_across_desktop_phone_and_split_layouts() {
+        let names = vec!["FromDir".into(), "FromZip".into()];
+        let mut m = manager(&names);
+        m.items[0].reloadable = true;
+        m.items[1].reloadable = false;
+        for size in [(960, 600), (360, 480), (264, 195)] {
+            let (draw, targets, metrics, _) =
+                m.view(size, inset(), None, 0, Some(Action::Reload(0)));
+            let text = draw.texts().concat();
+            assert!(text.contains("Reload"), "{size:?} {text}");
+            let r = targets
+                .rect_of(&MenuHit::Manage(Action::Reload(0)))
+                .unwrap_or_else(|| panic!("missing Reload(0) at {size:?}"));
+            assert_eq!(r.h, BUTTON);
+            assert!(r.w >= BUTTON);
+            assert_eq!(r.intersect(&metrics.viewport), r);
+            assert_eq!(
+                targets.hit(r.centre()),
+                Some(MenuHit::Manage(Action::Reload(0)))
+            );
+            assert!(
+                targets
+                    .rect_of(&MenuHit::Manage(Action::Replace(0)))
+                    .is_none()
+            );
+            assert!(
+                targets
+                    .rect_of(&MenuHit::Manage(Action::Reload(1)))
+                    .is_none()
+            );
         }
     }
 }

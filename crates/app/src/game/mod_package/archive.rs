@@ -15,11 +15,36 @@ pub(super) const MAX_ENTRIES: usize = 512;
 pub(super) const MAX_MANIFEST: u64 = 64 * 1024;
 const BAD_ZIP: &str = "Invalid ZIP. Check the headers and try zipping the files again.";
 
-pub(super) fn key(name: &str) -> Result<String, String> {
+pub(in crate::game) fn key(name: &str) -> Result<String, String> {
     if name.len() > 192 || name.split('/').count() > 8 || !name.split('/').all(valid_name) {
         return Err("Use plain relative ZIP names with / between folders".into());
     }
     Ok(name.to_ascii_lowercase())
+}
+
+/// Aggregate archive limits: narrower for an active match / shared room,
+/// wider for the local installed library.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    pub compressed: usize,
+    pub expanded: u64,
+    pub entries: usize,
+}
+
+impl Limits {
+    /// Active match / multiplayer room archive limits (64 MiB / 512 entries).
+    pub(super) const ACTIVE: Self = Self {
+        compressed: MAX_BYTES,
+        expanded: MAX_BYTES as u64,
+        entries: MAX_ENTRIES,
+    };
+
+    /// Local installed library archive limits (256 MiB / 2048 entries).
+    pub(super) const LOCAL: Self = Self {
+        compressed: super::library::LOCAL_MAX_BYTES,
+        expanded: super::library::LOCAL_MAX_BYTES as u64,
+        entries: MAX_ENTRIES * 4,
+    };
 }
 
 /// Retain the cost of unused entries too. Parsing a later ZIP only gets
@@ -32,16 +57,46 @@ pub(super) struct Usage {
 }
 
 impl Usage {
+    #[cfg(test)]
     pub fn add(&mut self, other: Self) -> Result<(), String> {
+        self.add_within(other, Limits::ACTIVE)
+    }
+
+    pub fn add_within(&mut self, other: Self, limits: Limits) -> Result<(), String> {
+        let mib = limits.compressed / (1024 * 1024);
+        if other.compressed > limits.compressed - self.compressed {
+            return Err(format!(
+                "Use at most {mib} MiB of ZIPs. Remove an unused mod."
+            ));
+        }
+        if other.expanded > limits.expanded - self.expanded {
+            return Err(format!(
+                "The combined ZIPs expand beyond {mib} MiB. Remove an unused mod."
+            ));
+        }
+        if other.entries > limits.entries - self.entries {
+            return Err(format!(
+                "Use at most {} ZIP entries across all mods.",
+                limits.entries
+            ));
+        }
+        self.compressed += other.compressed;
+        self.expanded += other.expanded;
+        self.entries += other.entries;
+        Ok(())
+    }
+
+    /// Enforce active-set archive caps across enabled mods when composing a [`super::ModSet`].
+    pub fn add_active(&mut self, other: Self) -> Result<(), String> {
         if other.compressed > MAX_BYTES - self.compressed {
-            return Err("Use at most 64 MiB of ZIPs. Remove an unused mod.".into());
+            return Err("Enabled mods exceed 64 MiB of ZIPs. Disable a mod.".into());
         }
         if other.expanded > MAX_BYTES as u64 - self.expanded {
-            return Err("The combined ZIPs expand beyond 64 MiB. Remove an unused mod.".into());
+            return Err("Enabled mods expand beyond 64 MiB. Disable a mod.".into());
         }
         if other.entries > MAX_ENTRIES - self.entries {
             return Err(format!(
-                "Use at most {MAX_ENTRIES} ZIP entries across all mods."
+                "Enabled mods exceed {MAX_ENTRIES} ZIP entries. Disable a mod."
             ));
         }
         self.compressed += other.compressed;
@@ -100,12 +155,13 @@ fn each_library_limit_is_inclusive_and_failed_charges_leave_the_rest_available()
 }
 
 #[derive(Default)]
-pub(super) struct Files(BTreeMap<String, Vec<u8>>);
+pub(in crate::game) struct Files(BTreeMap<String, Vec<u8>>);
 
 impl Files {
     pub(super) async fn read(
         bytes: &[u8],
         used: Usage,
+        limits: Limits,
         work: &mut super::Work,
     ) -> Result<(Self, Usage), String> {
         if bytes.len() > MAX_BYTES {
@@ -114,13 +170,16 @@ impl Files {
         let mut zip = ZipIterable::try_new(Cursor::new(bytes), Default::default())
             .map_err(|_| BAD_ZIP)?
             .enforce_header_consistency(true);
+        if zip.len() > MAX_ENTRIES {
+            return Err(format!("Use at most {MAX_ENTRIES} ZIP entries in one mod."));
+        }
         let mut usage = Usage {
             compressed: bytes.len(),
             entries: zip.len(),
             expanded: 0,
         };
         let mut total = used;
-        total.add(usage)?;
+        total.add_within(usage, limits)?;
         let mut files = Self::default();
         let mut dirs = BTreeSet::new();
         let mut names = BTreeSet::new();
@@ -175,8 +234,14 @@ impl Files {
                 return Err("mod.json exceeds 64 KiB".into());
             }
             usage.expanded += size;
-            if used.expanded + usage.expanded > MAX_BYTES as u64 {
-                return Err(at("ZIPs expand beyond 64 MiB. Remove an unused mod."));
+            if usage.expanded > MAX_BYTES as u64 {
+                return Err(at("ZIP expands beyond 64 MiB."));
+            }
+            if used.expanded + usage.expanded > limits.expanded {
+                let mib = limits.expanded / (1024 * 1024);
+                return Err(at(&format!(
+                    "ZIPs expand beyond {mib} MiB. Remove an unused mod."
+                )));
             }
             // The archive offset and each range come from the same verified
             // headers as the reader. Include the local header in the range.
@@ -233,7 +298,7 @@ impl Files {
         Ok((files, usage))
     }
 
-    pub(super) fn take(&mut self, name: &str, extension: &str) -> Result<Vec<u8>, String> {
+    pub(in crate::game) fn take(&mut self, name: &str, extension: &str) -> Result<Vec<u8>, String> {
         let path = key(name)?;
         self.take_key(&path, extension)
             .map_err(|why| format!("{why}: {path}"))

@@ -22,7 +22,7 @@ pub(super) struct Vertex {
     pub colour: Vec4,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Triangle {
     pub vertices: [Vertex; 3],
     pub material: usize,
@@ -132,24 +132,59 @@ impl Mesh {
         Ok(())
     }
 
-    fn normalize(&mut self) -> Result<()> {
+    fn bounds(&self) -> Result<(Vec3, Vec3, f32, f32)> {
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = -min;
+        let mut max_radius_sq = 0.0f32;
+        let mut visible = false;
         for t in &self.triangles {
             for v in &t.vertices {
                 min = min.min(v.position);
                 max = max.max(v.position);
+                max_radius_sq = max_radius_sq.max(v.position.length_squared());
             }
+            let [a, b, c] = t.vertices.map(|v| v.position);
+            visible |= (b - a).cross(c - a).length_squared() > 0.0;
         }
         let span = (max - min).length();
-        if !span.is_finite() || span <= 0.0 {
+        let max_radius = max_radius_sq.sqrt();
+        if !span.is_finite() || span <= 0.0 || !max_radius.is_finite() {
             return Err("empty geometry");
         }
-        let centre = min + (max - min) * Vec3::new(0.5, 0.0, 0.5);
+        if !visible {
+            return Err("no usable triangles");
+        }
+        Ok((min, max, span, max_radius))
+    }
+}
+
+/// Validated, unnormalized mesh with its raw bounding extents.
+#[derive(Debug)]
+pub(super) struct RawMesh {
+    mesh: Mesh,
+    pub min: Vec3,
+    pub max: Vec3,
+    pub span: f32,
+    pub max_radius: f32,
+}
+
+impl RawMesh {
+    /// Centre the footprint on `(0, 0)` with feet at `Y = 0` and scale by `inv_span`.
+    pub(super) fn normalize_body(&self, centre: Vec3, inv_span: f32) -> Result<Arc<Mesh>> {
+        self.transform(|p| (p - centre) * inv_span)
+    }
+
+    /// Scale a turret/barrel part around its own local pivot `(0, 0, 0)` by `inv_span`.
+    pub(super) fn scale_part(&self, inv_span: f32) -> Result<Arc<Mesh>> {
+        self.transform(|p| p * inv_span)
+    }
+
+    fn transform(&self, map: impl Fn(Vec3) -> Vec3) -> Result<Arc<Mesh>> {
+        let mut triangles = self.mesh.triangles.clone();
         let mut visible = false;
-        for t in &mut self.triangles {
+        for t in &mut triangles {
             for v in &mut t.vertices {
-                v.position = (v.position - centre) / span;
+                v.position = map(v.position);
             }
             let [a, b, c] = t.vertices.map(|v| v.position);
             visible |= (b - a).cross(c - a).length_squared() > 0.0;
@@ -157,7 +192,10 @@ impl Mesh {
         if !visible {
             return Err("no usable triangles");
         }
-        Ok(())
+        Ok(Arc::new(Mesh {
+            triangles,
+            materials: self.mesh.materials.clone(),
+        }))
     }
 }
 
@@ -169,14 +207,27 @@ pub(super) fn model_extension(name: &str) -> Result<String> {
     Ok(ext)
 }
 
-pub(super) async fn load(files: &mut Resources<'_>, name: &str) -> Result<Arc<Mesh>> {
+pub(super) async fn load_raw(files: &mut Resources<'_>, name: &str) -> Result<Arc<RawMesh>> {
     let ext = model_extension(name)?;
     let bytes = files.read(name).await?;
-    let mut mesh = if ext == "obj" {
+    let mesh = if ext == "obj" {
         obj::load(files, &bytes).await?
     } else {
         gltf::load(files, &bytes, ext == "glb").await?
     };
-    mesh.normalize()?;
-    Ok(Arc::new(mesh))
+    let (min, max, span, max_radius) = mesh.bounds()?;
+    Ok(Arc::new(RawMesh {
+        mesh,
+        min,
+        max,
+        span,
+        max_radius,
+    }))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) async fn load(files: &mut Resources<'_>, name: &str) -> Result<Arc<Mesh>> {
+    let raw = load_raw(files, name).await?;
+    let centre = raw.min + (raw.max - raw.min) * Vec3::new(0.5, 0.0, 0.5);
+    raw.normalize_body(centre, 1.0 / raw.span)
 }

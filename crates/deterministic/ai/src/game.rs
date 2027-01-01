@@ -116,6 +116,29 @@ fn active_ai_seats<'a>(
         .map(|(i, _)| (HouseId(i as u8), setup.ai_seat(i)))
 }
 
+/// How Lua programs are supplied when loading a saved game.
+enum LuaSupply<'a> {
+    /// Explicit default (`lua::ID`) and indexed named (`MOD_ID_BASE + i`)
+    /// programs supplied by the caller.
+    Explicit {
+        default: Option<&'a Program>,
+        named: &'a [Program],
+    },
+    /// Programs already verified and bound on each seat of an opening game.
+    FromSeats(&'a [Seat]),
+}
+
+impl LuaSupply<'_> {
+    fn has_custom(&self) -> bool {
+        match self {
+            Self::Explicit { default, named } => default.is_some() || !named.is_empty(),
+            Self::FromSeats(seats) => seats
+                .iter()
+                .any(|s| matches!(s.script(), ScriptState::Lua(_))),
+        }
+    }
+}
+
 impl Game {
     /// Starts a game: the world from the setup, a seat for every AI house
     /// with the script and difficulty the setup gives it
@@ -149,15 +172,40 @@ impl Game {
         game
     }
 
-    fn lua_inputs(&self) -> impl Iterator<Item = String> + '_ {
-        self.seats.iter().filter_map(|seat| match seat.script() {
-            ScriptState::Lua(l) => Some(format!(
+    fn lua_ai_tag(&self) -> Option<String> {
+        let lua_seats: Vec<_> = self
+            .seats
+            .iter()
+            .filter_map(|seat| match seat.script() {
+                ScriptState::Lua(l) => Some((seat.house(), seat.choice().script, l.replay_id())),
+                _ => None,
+            })
+            .collect();
+        if lua_seats.is_empty() {
+            return None;
+        }
+        let first_id = lua_seats[0].2;
+        let single_legacy = lua_seats
+            .iter()
+            .all(|&(_, script, rid)| script == crate::lua::ID && rid == first_id);
+        if single_legacy {
+            Some(format!(
                 "{}:lua:{}",
                 self.world.rules().hash,
-                hex(&l.replay_id())
-            )),
-            _ => None,
-        })
+                hex(&first_id)
+            ))
+        } else {
+            let mut h = Sha256::new();
+            for &(house, script, rid) in &lua_seats {
+                h.update([house.0, script]);
+                h.update(rid);
+            }
+            Some(format!(
+                "{}:luas:{}",
+                self.world.rules().hash,
+                hex(&h.finalize())
+            ))
+        }
     }
 
     // Keep the existing AI tag and bind any gameplay programs independently.
@@ -171,20 +219,24 @@ impl Game {
     }
 
     fn record_lua_inputs(&mut self) {
-        // All seats start with the same map summary and program. On load,
-        // check every saved seat against this single identifier.
-        let id = self.lua_inputs().next();
+        let id = self.lua_ai_tag();
         if id.is_some() || self.gameplay.is_some() {
             self.replay.rules_hash = self.replay_identity(id);
         }
     }
 
+    /// Whether any AI seat selects a named mod AI (`MOD_ID_BASE + i`) whose
+    /// program has not yet been explicitly bound.
+    pub fn has_unbound_named_ai(&self) -> bool {
+        self.seats.iter().any(Seat::is_unbound_named)
+    }
+
     fn lua_inputs_match(&self) -> bool {
-        let mut inputs = self.lua_inputs();
-        let id = inputs.next();
-        if inputs.any(|other| Some(&other) != id.as_ref())
-            || self.replay_identity(id) != self.replay.rules_hash
-        {
+        if self.has_unbound_named_ai() {
+            return false;
+        }
+        let id = self.lua_ai_tag();
+        if self.replay_identity(id) != self.replay.rules_hash {
             return false;
         }
         // Gameplay programs run with any opponent. The entire roster must
@@ -211,7 +263,7 @@ impl Game {
             .map(|(house, choice)| (house, crate::scripts::known(choice)));
         let saved = self.seats.iter().map(|s| (s.house(), s.choice()));
         let relevant = |(_, choice): &(HouseId, AiSeat)| {
-            self.gameplay.is_some() || choice.script == crate::lua::ID
+            self.gameplay.is_some() || crate::scripts::is_lua_script(choice.script)
         };
         expected.filter(relevant).eq(saved.filter(relevant))
     }
@@ -240,21 +292,59 @@ impl Game {
     /// Choose an explicitly supplied strategy for all Lua seats before
     /// the first step of a local regular skirmish. Each keeps its own memory.
     pub fn set_lua_program(&mut self, program: &Program) -> Result<(), SaveError> {
+        self.set_lua_programs(Some(program), &[])
+    }
+
+    /// Choose explicitly supplied Lua strategies before the first step of a
+    /// local regular skirmish: `default_program` for [`crate::lua::ID`] seats
+    /// (keeping the bundled Tide strategy when `None`), and `named[i]` for
+    /// each named mod AI seat (`MOD_ID_BASE + i`). Each seat keeps its own
+    /// memory.
+    pub fn set_lua_programs(
+        &mut self,
+        default_program: Option<&Program>,
+        named: &[Program],
+    ) -> Result<(), SaveError> {
         self.check_regular(false)?;
         if tick::ticks_run(&self.world) != 0 {
             return Err(SaveError::Format(
                 "Lua strategy changed after game start".into(),
             ));
         }
-        self.apply_strategy(program);
+        self.apply_strategies(default_program, named)?;
         self.record_lua_inputs();
         Ok(())
     }
 
-    fn apply_strategy(&mut self, program: &Program) {
-        for lua in self.seats.iter_mut().filter_map(Seat::lua_mut) {
-            lua.set_program(program);
+    fn apply_strategies(
+        &mut self,
+        default_program: Option<&Program>,
+        named: &[Program],
+    ) -> Result<(), SaveError> {
+        for seat in &self.seats {
+            if let Some(idx) = crate::scripts::mod_ai_index(seat.choice().script)
+                && idx >= named.len()
+            {
+                return Err(SaveError::Format(format!(
+                    "missing named Lua AI #{}",
+                    idx + 1
+                )));
+            }
         }
+        for seat in &mut self.seats {
+            let script = seat.choice().script;
+            if let Some(idx) = crate::scripts::mod_ai_index(script) {
+                if let Some(lua) = seat.lua_mut() {
+                    lua.set_program(&named[idx]);
+                }
+                seat.mark_named_bound();
+            } else if let Some(program) = default_program
+                && let Some(lua) = seat.lua_mut()
+            {
+                lua.set_program(program);
+            }
+        }
+        Ok(())
     }
 
     /// Bind the explicitly accepted room programs before lockstep starts.
@@ -265,15 +355,24 @@ impl Game {
         ai: Option<&Program>,
         programs: &[gameplay::Program],
     ) -> Result<(), SaveError> {
+        self.install_room_scripts_with_named(ai, &[], programs)
+    }
+
+    /// Like [`Game::install_room_scripts`], also binding indexed named mod AI
+    /// strategies (`MOD_ID_BASE + i`) to their seats before lockstep starts.
+    pub fn install_room_scripts_with_named(
+        &mut self,
+        ai: Option<&Program>,
+        named_ais: &[Program],
+        programs: &[gameplay::Program],
+    ) -> Result<(), SaveError> {
         self.check_regular(true)?;
         if tick::ticks_run(&self.world) != 0 || self.gameplay.is_some() {
             return Err(SaveError::Format("room scripts changed after setup".into()));
         }
+        self.apply_strategies(ai, named_ais)?;
         if !programs.is_empty() {
             self.gameplay = Some(Box::new(Scripts::new(programs)?));
-        }
-        if let Some(program) = ai {
-            self.apply_strategy(program);
         }
         self.record_lua_inputs();
         Ok(())
@@ -326,6 +425,29 @@ impl Game {
         self.gameplay
             .as_ref()
             .map_or(&[], |scripts| scripts.notices.as_slice())
+    }
+
+    /// Drain developer log lines emitted by gameplay scripts via `game.log(...)`.
+    /// Each entry is `(1-based script index, message)`. Never serialized or hashed.
+    pub fn take_gameplay_logs(&mut self) -> Vec<(usize, String)> {
+        self.gameplay
+            .as_mut()
+            .map_or_else(Vec::new, |scripts| std::mem::take(&mut scripts.logs))
+    }
+
+    /// Drain developer log lines emitted by Lua AI seats via `game.log(...)`.
+    /// Each entry is `(house, message)`. Never serialized or hashed.
+    pub fn take_ai_logs(&mut self) -> Vec<(HouseId, String)> {
+        let mut out = Vec::new();
+        for seat in &mut self.seats {
+            let house = seat.house();
+            if let Some(lua) = seat.lua_mut() {
+                for line in lua.take_logs() {
+                    out.push((house, line));
+                }
+            }
+        }
+        out
     }
 
     /// Issues a person's order in the current tick; it is recorded in the
@@ -798,6 +920,22 @@ impl Game {
         postcard::take_from_bytes::<u32>(bytes).is_ok_and(|(version, _)| version == SCRIPTED_FORMAT)
     }
 
+    /// Inspect a saved game's seats without reconstructing the world, returning
+    /// `(has_default_lua_seat, has_named_lua_seat)`.
+    pub fn save_lua_seat_usage(bytes: &[u8]) -> Result<(bool, bool), SaveError> {
+        let (s, _): (SavedGame, _) =
+            postcard::take_from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
+        let has_default = s
+            .seats
+            .iter()
+            .any(|seat| seat.choice().script == crate::lua::ID);
+        let has_named = s
+            .seats
+            .iter()
+            .any(|seat| crate::scripts::mod_ai_index(seat.choice().script).is_some());
+        Ok((has_default, has_named))
+    }
+
     /// Loads a game saved by [`Game::save`] under the same rules.
     pub fn load(
         bytes: &[u8],
@@ -827,7 +965,48 @@ impl Game {
         program: Option<&Program>,
         scripts: &[gameplay::Program],
     ) -> Result<Self, SaveError> {
-        Self::load_selected(bytes, rules, catalogue, program, scripts, false)
+        Self::load_with_all_scripts(bytes, rules, catalogue, program, &[], scripts)
+    }
+
+    /// Restore a local game with the exact selected default AI strategy,
+    /// indexed named mod AI strategies (`MOD_ID_BASE + i`), and ordered
+    /// gameplay programs. A save supplies neither code nor filenames.
+    pub fn load_with_all_scripts(
+        bytes: &[u8],
+        rules: Arc<SimRules>,
+        catalogue: Arc<TileCatalogue>,
+        program: Option<&Program>,
+        named_ais: &[Program],
+        scripts: &[gameplay::Program],
+    ) -> Result<Self, SaveError> {
+        Self::load_with_all_scripts_for_mode(
+            bytes, rules, catalogue, program, named_ais, scripts, false,
+        )
+    }
+
+    /// Restore a game for either a local skirmish (`network = false`) or a
+    /// network skirmish (`network = true`) with explicitly supplied default AI,
+    /// named mod AI strategies (`MOD_ID_BASE + i`), and gameplay programs.
+    pub fn load_with_all_scripts_for_mode(
+        bytes: &[u8],
+        rules: Arc<SimRules>,
+        catalogue: Arc<TileCatalogue>,
+        program: Option<&Program>,
+        named_ais: &[Program],
+        scripts: &[gameplay::Program],
+        network: bool,
+    ) -> Result<Self, SaveError> {
+        Self::load_selected(
+            bytes,
+            rules,
+            catalogue,
+            LuaSupply::Explicit {
+                default: program,
+                named: named_ais,
+            },
+            scripts,
+            network,
+        )
     }
 
     /// Restore a peer's snapshot against this client's verified opening game.
@@ -889,16 +1068,17 @@ impl Game {
         catalogue: Arc<TileCatalogue>,
         network: bool,
     ) -> Result<Self, SaveError> {
-        let program = self.seats.iter().find_map(|seat| match seat.script() {
-            ScriptState::Lua(lua) => Some(lua.program()),
-            _ => None,
-        });
+        if self.has_unbound_named_ai() {
+            return Err(SaveError::Format(
+                "named mod AI seat has no program bound".into(),
+            ));
+        }
         let scripts = self.gameplay.as_ref().map_or(&[][..], |s| s.programs());
         let game = Self::load_selected(
             bytes,
             self.world.rules_arc(),
             catalogue,
-            program,
+            LuaSupply::FromSeats(&self.seats),
             scripts,
             network,
         )?;
@@ -923,7 +1103,7 @@ impl Game {
         bytes: &[u8],
         rules: Arc<SimRules>,
         catalogue: Arc<TileCatalogue>,
-        program: Option<&Program>,
+        lua_supply: LuaSupply<'_>,
         scripts: &[gameplay::Program],
         network: bool,
     ) -> Result<Self, SaveError> {
@@ -957,7 +1137,7 @@ impl Game {
         for seat in &s.seats {
             // ai_state_bytes uses the declared choice to preserve the
             // original default-only hash. It must match what will run.
-            if seat.choice().script != seat.script().id() {
+            if !seat.script().matches_id(seat.choice().script) {
                 return Err(SaveError::Format(
                     "AI seat choice and script state disagree".into(),
                 ));
@@ -975,12 +1155,52 @@ impl Game {
             replay: s.replay,
             gameplay,
         };
-        if network || program.is_some() || game.gameplay.is_some() {
+        for seat in &mut game.seats {
+            seat.reset_unbound_named();
+        }
+        let has_mod_ai = game.has_unbound_named_ai();
+        if network || lua_supply.has_custom() || has_mod_ai || game.gameplay.is_some() {
             game.check_regular(network)?;
         }
-        for l in game.seats.iter_mut().filter_map(Seat::lua_mut) {
+        for seat in &mut game.seats {
+            let house = seat.house();
+            let script = seat.choice().script;
+            let is_named = crate::scripts::mod_ai_index(script).is_some();
+            let Some(l) = seat.lua_mut() else {
+                continue;
+            };
+            let program = match lua_supply {
+                LuaSupply::Explicit { default, named } => {
+                    if let Some(idx) = crate::scripts::mod_ai_index(script) {
+                        let p = named.get(idx).ok_or_else(|| {
+                            SaveError::Format(format!("missing named Lua AI #{}", idx + 1))
+                        })?;
+                        Some(p)
+                    } else {
+                        default
+                    }
+                }
+                LuaSupply::FromSeats(seats) => {
+                    let matched = seats
+                        .iter()
+                        .find(|s| {
+                            s.house() == house
+                                && s.choice().script == script
+                                && !s.is_unbound_named()
+                        })
+                        .and_then(|s| match s.script() {
+                            ScriptState::Lua(lua) => Some(lua.program()),
+                            _ => None,
+                        })
+                        .ok_or_else(|| SaveError::Format("room snapshot inputs differ".into()))?;
+                    Some(matched)
+                }
+            };
             l.restore(program, &game.world)
                 .map_err(|e| SaveError::Format(e.to_string()))?;
+            if is_named {
+                seat.mark_named_bound();
+            }
         }
         if !game.lua_inputs_match() {
             return Err(SaveError::Format("saved Lua inputs do not match".into()));
@@ -1027,18 +1247,47 @@ impl Game {
         catalogue: Arc<TileCatalogue>,
         program: Option<&Program>,
         scripts: &[gameplay::Program],
+        each: impl FnMut(&Game),
+    ) -> Result<Self, SaveError> {
+        Self::run_replay_with_all_scripts(
+            replay,
+            rules,
+            map,
+            catalogue,
+            program,
+            &[],
+            scripts,
+            each,
+        )
+    }
+
+    /// Replay with the same locally supplied default AI strategy, indexed
+    /// named mod AI strategies (`MOD_ID_BASE + i`), and gameplay programs,
+    /// verifying identity before running the first tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_replay_with_all_scripts(
+        replay: &Replay,
+        rules: Arc<SimRules>,
+        map: &Map,
+        catalogue: Arc<TileCatalogue>,
+        program: Option<&Program>,
+        named_ais: &[Program],
+        scripts: &[gameplay::Program],
         mut each: impl FnMut(&Game),
     ) -> Result<Self, SaveError> {
         let base = replay
             .rules_hash
             .rsplit_once(gameplay::REPLAY_TAG)
             .map_or(replay.rules_hash.as_str(), |(id, _)| id);
-        if replay.rules_hash != rules.hash
-            && base != rules.hash
-            && !base
+        let base_matches = replay.rules_hash == rules.hash
+            || base == rules.hash
+            || base
                 .rsplit_once(":lua:")
                 .is_some_and(|(base, _)| base == rules.hash)
-        {
+            || base
+                .rsplit_once(":luas:")
+                .is_some_and(|(base, _)| base == rules.hash);
+        if !base_matches {
             return Err(SaveError::RulesMismatch {
                 saved: replay.rules_hash.clone(),
                 given: rules.hash.clone(),
@@ -1046,8 +1295,12 @@ impl Game {
         }
         let mut g = Self::new(rules, map, &replay.map, catalogue, replay.setup.clone())
             .map_err(SaveError::Load)?;
-        if let Some(program) = program {
-            g.set_lua_program(program)?;
+        let has_named_seat = g
+            .seats
+            .iter()
+            .any(|s| crate::scripts::mod_ai_index(s.choice().script).is_some());
+        if program.is_some() || !named_ais.is_empty() || has_named_seat {
+            g.set_lua_programs(program, named_ais)?;
         }
         if !scripts.is_empty() {
             g.set_gameplay_scripts(scripts)?;

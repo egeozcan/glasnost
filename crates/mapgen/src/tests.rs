@@ -14,6 +14,10 @@ fn recipe() -> Recipe {
 }
 
 fn palette(theater: Theater) -> Palette {
+    let mut ramps = [None; 16];
+    for (i, slot) in ramps.iter_mut().enumerate() {
+        *slot = Some(100 + i as i32);
+    }
     Palette {
         theater,
         clear: 3,
@@ -22,8 +26,26 @@ fn palette(theater: Theater) -> Palette {
         sand: 62,
         green: 95,
         pave: 96,
+        ramps,
         ore: vec![37, 39, 40],
         gems: vec![11, 13],
+        trees: vec!["TREE01".into(), "TREE02".into()],
+        neutral_house: Some("Neutral".into()),
+        oil_derrick: Some("SYN_OIL".into()),
+        tech_buildings: vec![
+            ("oil".into(), "SYN_OIL".into()),
+            ("hospital".into(), "SYN_HOSP".into()),
+            ("airport".into(), "SYN_AIR".into()),
+            ("bunker".into(), "SYN_BUNK".into()),
+            ("tech".into(), "SYN_TECH".into()),
+        ],
+        structure_foundations: std::collections::BTreeMap::from([
+            ("oil".into(), (2, 2)),
+            ("hospital".into(), (3, 3)),
+            ("airport".into(), (3, 3)),
+            ("bunker".into(), (2, 2)),
+            ("tech".into(), (2, 2)),
+        ]),
     }
 }
 
@@ -286,8 +308,25 @@ fn invalid_inputs_are_atomic() {
     let r = recipe();
     for (code, why) in [
         ("map.start(-20,0)", "require_version"),
-        ("map.require_version(2)", "unsupported API"),
+        ("map.require_version(0)", "unsupported API"),
+        ("map.require_version(3)", "unsupported API"),
         ("map.require_version(1) map.require_version(1)", "only once"),
+        (
+            "map.require_version(1) map.elevate(999,999,5,1)",
+            "elevate requires map.require_version(2)",
+        ),
+        (
+            "map.require_version(1) map.elevate_rect(999,999,2,2,1)",
+            "elevate_rect requires map.require_version(2)",
+        ),
+        (
+            "map.require_version(1) map.tree('x','y',1)",
+            "tree requires map.require_version(2)",
+        ),
+        (
+            "map.require_version(1) map.structure(999,999,'oil')",
+            "structure requires map.require_version(2)",
+        ),
         ("local n = 1 / 2", "integer"),
         ("map.require_version(1)\nunknown()", "line 2"),
         ("map.require_version(1) map.rand(0,-1)", "interval"),
@@ -513,4 +552,397 @@ fn the_script_sees_the_promised_recipe_and_cannot_change_host_limits() {
         ..r
     };
     assert_eq!(lua::draw(r, &yr).unwrap().recipe, r);
+}
+
+#[test]
+fn v1_bundled_outputs_omit_v2_sections_and_stay_flat() {
+    use glasnost_convert::map::decode;
+    use glasnost_ini::Document;
+    let p = palette(Theater::Temperate);
+    for g in generators(Pack::Yuri) {
+        let r = Recipe {
+            seed: 42,
+            ..recipe()
+        };
+        let bytes = generate(r, g.source, &p).unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(!text.contains("[Terrain]"), "{} emitted [Terrain]", g.name);
+        assert!(
+            !text.contains("[Structures]"),
+            "{} emitted [Structures]",
+            g.name
+        );
+        let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
+        let map = decode(&doc, &Default::default()).map;
+        assert!(map.objects.terrain.is_empty());
+        assert!(map.objects.structures.is_empty());
+        assert!(map.cells.iter().all(|(_, c)| c.level == 0));
+    }
+}
+
+#[test]
+fn v2_elevation_trees_structures_and_capability_queries_round_trip() {
+    use glasnost_convert::map::decode;
+    use glasnost_ini::Document;
+
+    let r = Recipe {
+        seed: 77,
+        ..recipe()
+    };
+    let p = palette(r.theater);
+    let source = r#"
+        map.require_version(2)
+        if map.version ~= 2 or map.max_version ~= 2 then return end
+        if not map.has_trees() or not map.has_structure("oil") or not map.has_structure("bunker") then
+            return
+        end
+        -- Stepped two-tier plateau in the centre, reachable from both starts via ramps.
+        map.elevate_rect(-22, -22, 22, 22, 1)
+        map.elevate(0, 0, 14, 2)
+        -- Start 1 on low ground, start 2 on tier 1 plateau (flat 11x11 clearing).
+        map.start(-35, 0)
+        map.start(15, 0)
+        -- Flatten start 2's 11x11 clearing to level 1 (avoid overlapping tier 2 disc).
+        map.elevate_rect(9, -6, 21, 6, 1)
+        -- Trees with default, explicit, and wrapped variants.
+        map.tree(-18, -18)
+        map.tree(-16, -18, 2)
+        map.tree(-14, -18, 3)
+        -- Neutral structures on flat dry ground outside start clearings.
+        map.structure(-2, -2, "oil")
+        map.structure(-30, -20, "hospital")
+        map.structure(24, -20, "airport")
+        map.structure(-30, 20, "bunker")
+        map.structure(24, 20, "tech")
+    "#;
+    let bytes = generate(r, source, &p).unwrap();
+    let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
+    let decoded = decode(&doc, &Default::default());
+    let map = decoded.map;
+
+    // Elevation and auto-assigned ramp tiles.
+    let at = |x: i32, y: i32| map.cells.get(CellXY::new(r.size + x, r.size + y)).unwrap();
+    assert_eq!(at(-35, 0).level, 0);
+    assert_eq!(at(15, 0).level, 1);
+    assert_eq!(at(0, 0).level, 2);
+    // West edge immediately outside the level-1 rect gets ramp shape 1 (tile 100).
+    assert_eq!(at(-23, 0).level, 0);
+    assert_eq!(at(-23, 0).tile, p.ramp(1).unwrap());
+    // Start 2's 11x11 clearing is flat at level 1 with clear tile (no ramp).
+    for dy in -5..=5 {
+        for dx in -5..=5 {
+            let c = at(15 + dx, dy);
+            assert_eq!(c.level, 1);
+            assert_eq!(c.tile, p.clear);
+        }
+    }
+
+    // Trees with variant wrapping (1 -> TREE01, 2 -> TREE02, 3 -> TREE01).
+    assert_eq!(map.objects.terrain.len(), 3);
+    let tree_at = |x: i32, y: i32| {
+        map.objects
+            .terrain
+            .iter()
+            .find(|t| t.cell == CellXY::new(r.size + x, r.size + y))
+            .map(|t| std::str::from_utf8(&t.type_name).unwrap())
+    };
+    assert_eq!(tree_at(-18, -18), Some("TREE01"));
+    assert_eq!(tree_at(-16, -18), Some("TREE02"));
+    assert_eq!(tree_at(-14, -18), Some("TREE01"));
+
+    // Structures owned by Neutral with None tag.
+    assert_eq!(map.objects.structures.len(), 5);
+    let names: Vec<&str> = map
+        .objects
+        .structures
+        .iter()
+        .map(|s| std::str::from_utf8(&s.placed.type_name).unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["SYN_OIL", "SYN_HOSP", "SYN_AIR", "SYN_BUNK", "SYN_TECH"]
+    );
+    for (i, s) in map.objects.structures.iter().enumerate() {
+        assert_eq!(s.placed.owner, b"Neutral");
+        assert_eq!(s.placed.health, 256);
+        assert_eq!(
+            map.objects.structure_fields[i].tag.as_deref(),
+            Some(b"None".as_slice())
+        );
+    }
+}
+
+#[test]
+fn v2_validation_enforces_elevation_ramps_trees_and_structure_invariants() {
+    let r = recipe();
+    let p = palette(r.theater);
+    for (code, why) in [
+        // Elevation out of bounds.
+        (
+            "map.require_version(2) map.elevate(0,0,5,9) map.start(-20,0) map.start(20,0)",
+            "elevation must be 0 to 8",
+        ),
+        (
+            "map.require_version(2) map.elevate_rect(-5,-5,5,5,-1) map.start(-20,0) map.start(20,0)",
+            "elevation must be 0 to 8",
+        ),
+        // Uneven start clearing.
+        (
+            "map.require_version(2) map.elevate_rect(-22,-2,2,2,1) map.start(-20,0) map.start(20,0)",
+            "flat 11 x 11",
+        ),
+        // Sheer level-2 cliff separating starts with no level-1 step -> disconnected.
+        (
+            "map.require_version(2) map.elevate_rect(-40,-20,-10,20,2) map.start(-25,0) map.start(25,0)",
+            "Connect",
+        ),
+        // Tree errors.
+        (
+            "map.require_version(2) map.tree(0,0,0) map.start(-20,0) map.start(20,0)",
+            "at least 1",
+        ),
+        (
+            "map.require_version(2) map.cell(0,0,'water') map.tree(0,0,1) map.start(-20,0) map.start(20,0)",
+            "dry land",
+        ),
+        (
+            "map.require_version(2) map.cell(0,0,'ore') map.tree(0,0,1) map.start(-20,0) map.start(20,0)",
+            "ore or gems",
+        ),
+        (
+            "map.require_version(2) map.tree(-20,0,1) map.start(-20,0) map.start(20,0)",
+            "start clearing",
+        ),
+        // Structure errors.
+        (
+            "map.require_version(2) map.structure(0,0,'unknown') map.start(-20,0) map.start(20,0)",
+            "unknown structure role",
+        ),
+        (
+            "map.require_version(2) map.cell(1,1,'water') map.structure(0,0,'oil') map.start(-20,0) map.start(20,0)",
+            "needs dry ground without ore or gems",
+        ),
+        (
+            "map.require_version(2) map.cell(1,0,'gems') map.structure(0,0,'oil') map.start(-20,0) map.start(20,0)",
+            "needs dry ground without ore or gems",
+        ),
+        (
+            "map.require_version(2) map.elevate_rect(1,-5,5,5,1) map.structure(0,0,'oil') map.start(-20,0) map.start(20,0)",
+            "flat ground",
+        ),
+        (
+            "map.require_version(2) map.structure(-16,0,'oil') map.start(-20,0) map.start(20,0)",
+            "start clearing",
+        ),
+        (
+            "map.require_version(2) map.structure(0,0,'oil') map.structure(1,1,'oil') map.start(-20,0) map.start(20,0)",
+            "overlap",
+        ),
+        (
+            "map.require_version(2) map.structure(0,0,'oil') map.tree(1,1,1) map.start(-20,0) map.start(20,0)",
+            "overlap",
+        ),
+        (
+            "map.require_version(2) map.structure(68,0,'oil') map.start(-20,0) map.start(20,0)",
+            "outside usable area",
+        ),
+    ] {
+        let err = generate(r, code, &p).expect_err(code);
+        assert!(err.contains(why), "{code} -> {err}");
+    }
+}
+
+#[test]
+fn v2_gracefully_skips_missing_trees_and_structures_on_minimal_palette() {
+    use glasnost_convert::map::decode;
+    use glasnost_ini::Document;
+    let r = recipe();
+    let mut minimal = palette(r.theater);
+    minimal.trees.clear();
+    minimal.neutral_house = None;
+    minimal.oil_derrick = None;
+    minimal.tech_buildings.clear();
+    minimal.structure_foundations.clear();
+
+    let source = r#"
+        map.require_version(2)
+        if map.has_trees() or map.has_structure("oil") then return end
+        map.tree(0, 0, 1)
+        map.structure(4, 4, "oil")
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    let bytes = generate(r, source, &minimal).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(!text.contains("[Terrain]"));
+    assert!(!text.contains("[Structures]"));
+    let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
+    let map = decode(&doc, &Default::default()).map;
+    assert!(map.objects.terrain.is_empty());
+    assert!(map.objects.structures.is_empty());
+}
+
+#[test]
+fn northern_edge_sloped_cell_is_not_passable_in_validate() {
+    use crate::field::Brush;
+    let r = recipe();
+    let mut field = Field::new(r, 0xffff);
+    field.api_version = 2;
+    let s1 = CellXY::new(-20, -20);
+    let s2 = CellXY::new(20, -20);
+    field.start(s1).unwrap();
+    field.start(s2).unwrap();
+
+    // Flood the map with water, then carve two level-4 clearings joined only
+    // by a 1-cell-wide corridor passing through northern-edge cell `choke`.
+    let rad = r.radius();
+    field
+        .paint(
+            CellXY::new(-rad, -rad),
+            Brush::Rect(CellXY::new(rad, rad)),
+            Material::Water,
+        )
+        .unwrap();
+    field
+        .elevate(
+            CellXY::new(-rad, -rad),
+            Brush::Rect(CellXY::new(rad, rad)),
+            4,
+        )
+        .unwrap();
+    let clear_rect = |f: &mut Field, x0: i32, y0: i32, x1: i32, y1: i32| {
+        f.paint(
+            CellXY::new(x0, y0),
+            Brush::Rect(CellXY::new(x1, y1)),
+            Material::Clear,
+        )
+        .unwrap();
+    };
+    // 11x11 clearings around both starts.
+    clear_rect(&mut field, -25, -25, -15, -15);
+    clear_rect(&mut field, 15, -25, 25, -15);
+    // Corridor from s1 (-20,-20) west to x=-30, north to (-30,-36).
+    clear_rect(&mut field, -30, -20, -25, -20);
+    clear_rect(&mut field, -30, -36, -30, -20);
+    // Corridor from s2 (20,-20) north to y=-37, west to (-29,-37).
+    clear_rect(&mut field, 20, -37, 20, -25);
+    clear_rect(&mut field, -29, -37, 20, -37);
+    // Sole bridge cell on the x + y = -67 diagonal (s = 93 at level 4).
+    let choke = CellXY::new(-30, -37);
+    clear_rect(&mut field, choke.x, choke.y, choke.x, choke.y);
+    // While flat, the bridge is usable and connects both starts.
+    let fp = field.footprint();
+    assert_eq!(field.ramp_shape(choke), 0);
+    assert!(fp.is_usable(field.map_cell(choke), 4, false));
+    assert!(field.validate().is_ok());
+
+    // Place a level-5 dry cell directly north of `choke` so `choke` becomes sloped
+    // (shape 4). Now is_usable_with(..., 4) is still true, but slope-aware
+    // is_usable(..., 4, true) is false.
+    let north = CellXY::new(choke.x, choke.y - 1);
+    clear_rect(&mut field, north.x, north.y, north.x, north.y);
+    field.elevate(north, Brush::Rect(north), 5).unwrap();
+    assert_ne!(field.ramp_shape(choke), 0);
+    assert!(fp.is_usable_with(field.map_cell(choke), 4));
+    assert!(!fp.is_usable(field.map_cell(choke), 4, true));
+    let err = field.validate().unwrap_err();
+    assert!(err.contains("Connect"), "unexpected error: {err}");
+}
+
+#[test]
+fn elevated_starts_fail_connectivity_without_ramps() {
+    let r = recipe();
+    let mut no_ramps = palette(r.theater);
+    no_ramps.ramps = [None; 16];
+    let source = r#"
+        map.require_version(2)
+        -- Split the map with a level-1 plateau: only 1-level step, needs ramps to cross.
+        map.elevate_rect(0, -68, 68, 68, 1)
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    let err = generate(r, source, &no_ramps).unwrap_err();
+    assert!(err.contains("Connect"), "unexpected error: {err}");
+    // With ramps available, the same map connects cleanly.
+    assert!(generate(r, source, &palette(r.theater)).is_ok());
+}
+
+#[test]
+fn tree_and_structure_block_sole_choke_point() {
+    let r = recipe();
+    let p = palette(r.theater);
+    let corridor = r#"
+        map.require_version(2)
+        map.rect(-68, -68, 68, 68, "water")
+        map.rect(-26, -6, -14, 6, "clear")
+        map.rect(14, -6, 26, 6, "clear")
+        map.rect(-14, 0, 14, 0, "clear")
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    assert!(generate(r, corridor, &p).is_ok());
+
+    let blocked_by_tree = format!("{corridor}\nmap.tree(0, 0, 1)\n");
+    let err = generate(r, &blocked_by_tree, &p).unwrap_err();
+    assert!(err.contains("Connect"), "tree choke error: {err}");
+
+    // Widen the corridor by one row south (y = 0..=1) so a 2x2 oil derrick fits
+    // on dry ground and spans both rows to block the entire choke.
+    let two_wide = r#"
+        map.require_version(2)
+        map.rect(-68, -68, 68, 68, "water")
+        map.rect(-26, -6, -14, 6, "clear")
+        map.rect(14, -6, 26, 6, "clear")
+        map.rect(-14, 0, 14, 1, "clear")
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    assert!(generate(r, two_wide, &p).is_ok());
+    let blocked_by_structure = format!("{two_wide}\nmap.structure(0, 0, \"oil\")\n");
+    let err = generate(r, &blocked_by_structure, &p).unwrap_err();
+    assert!(err.contains("Connect"), "structure choke error: {err}");
+}
+
+#[test]
+fn map_log_is_bounded_sanitized_and_never_changes_map_bytes_or_op_budget() {
+    let r = recipe();
+    let p = palette(r.theater);
+    let silent = r#"
+        map.require_version(1)
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    let loud = r#"
+        map.log("before\x1b[31m\nversion")
+        map.require_version(1)
+        map.log(123)
+        map.log(true)
+        map.log(false)
+        map.log(nil)
+        local long = "abcdefghij"
+        for i in range(1, 5) do long = long .. long end
+        map.log(long)
+        for i in range(1, 50) do
+            map.log("extra-" .. i)
+        end
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    let silent_bytes = generate(r, silent, &p).unwrap();
+    let (loud_bytes, logs) = generate_with_logs(r, loud, &p).unwrap();
+    assert_eq!(
+        silent_bytes, loud_bytes,
+        "map.log must never alter output bytes"
+    );
+    assert_eq!(logs.len(), 32);
+    assert_eq!(logs[0], "before[31mversion");
+    assert_eq!(logs[1], "123");
+    assert_eq!(logs[2], "true");
+    assert_eq!(logs[3], "false");
+    assert_eq!(logs[4], "nil");
+    assert_eq!(logs[5].len(), 160);
+    assert!(
+        logs.iter()
+            .all(|l| l.bytes().all(|b| (0x20..=0x7E).contains(&b)))
+    );
 }

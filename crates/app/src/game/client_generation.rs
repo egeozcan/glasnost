@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use glasnost_ini::Document;
-use glasnost_mapgen::{Pack, Palette, Recipe, SIZES, STARTS, THEATERS, generate, generators};
+use glasnost_mapgen::{
+    Pack, Palette, Recipe, SIZES, STARTS, THEATERS, generate_with_logs, generators,
+};
 use glasnost_net::lobby::content::FileInfo;
 use glasnost_ui::mapgen::{GenHit, GeneratorView};
 use glasnost_ui::mappick::{MapList, MapQuery, Shown};
@@ -39,6 +41,8 @@ pub struct Generated {
 pub(super) struct Preview {
     pub(super) map: Arc<LocalMap>,
     pub(super) sharing: Result<FileInfo, String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) logs: Vec<String>,
 }
 
 impl Generation {
@@ -60,7 +64,10 @@ impl Generation {
         let Some(palette) = &self.palette else {
             return self.failed("Load a game folder first".into());
         };
-        let result = generate(self.recipe, &self.source, palette).map(|bytes| {
+        let result = generate_with_logs(self.recipe, &self.source, palette).map(|(bytes, logs)| {
+            for line in &logs {
+                log::info!("[mod-mapgen] {}: {line}", self.name);
+            }
             let (info, starts, sharing) = match super::mod_package::check_layout(&bytes) {
                 Ok((info, starts)) => (info, starts, Ok(FileInfo::of(&bytes))),
                 Err(why) => {
@@ -77,7 +84,12 @@ impl Generation {
                 },
                 bytes,
             });
-            Preview { map, sharing }
+            Preview {
+                map,
+                sharing,
+                #[cfg(not(target_arch = "wasm32"))]
+                logs,
+            }
         });
         Generated {
             ticket: self.ticket,
@@ -92,7 +104,7 @@ pub(super) struct State {
     designs: Arc<[Arc<Design>]>,
     pub(super) open: bool,
     picker_size: (i32, i32),
-    pack: Pack,
+    pub(super) pack: Pack,
     design: usize,
     players: u8,
     size: usize,

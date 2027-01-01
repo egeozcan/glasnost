@@ -611,7 +611,7 @@ impl Bench {
         ))));
         c.session = None;
         let job = Job::Start {
-            package_art: None,
+            package_art: crate::art::ArtLayers::default(),
             rule_files: Default::default(),
             vfs,
             file: install.maps[self.opts.map].0.file.into(),
