@@ -663,3 +663,64 @@ fn pack_includes_strings_json_and_rejects_invalid() {
     dir.put("strings.json", r#"{"schema":1,"units":{"A":"bad\nline"}}"#);
     dir.rejects("control characters");
 }
+
+#[test]
+fn pack_stages_audio_manifest_and_referenced_files_deterministically() {
+    use glasnost_fmt::aud::{AudCompression, AudWriter};
+    use glasnost_fmt::pcm::Pcm;
+
+    let pcm = Pcm::synthetic_tone(11025, 1, 256, 40, 6000, 7);
+    let wav = pcm.to_wav();
+    let aud = AudWriter {
+        compression: AudCompression::Ima,
+        pcm,
+        chunk_frames: 128,
+    }
+    .write();
+
+    let dir = Folder::new();
+    dir.manifest(json!({"audio": "audio/audio.json"}));
+    dir.put(
+        "audio/audio.json",
+        json!({
+            "schema": 1,
+            "sounds": {
+                "Zeta": {"files": ["audio/z.aud"]},
+                "Alpha": {"files": ["audio/shared.wav", "audio/z.aud"]}
+            },
+            "speech": {
+                "EVA_Ping": {"file": "audio/shared.wav", "sides": ["allied"]}
+            },
+            "music": [
+                {"id": "MOD_THEME", "name": "Test Theme", "file": "audio/theme.wav"}
+            ]
+        })
+        .to_string(),
+    );
+    dir.put("audio/shared.wav", &wav);
+    dir.put("audio/z.aud", &aud);
+    dir.put("audio/theme.wav", &wav);
+    dir.put("audio/unused.wav", &wav);
+
+    let files = dir.build("audio1.zip");
+    assert_eq!(
+        files,
+        json!([
+            "mod.json",
+            "audio/audio.json",
+            "audio/shared.wav",
+            "audio/z.aud",
+            "audio/theme.wav"
+        ])
+    );
+    // Deterministic byte-for-byte repack.
+    assert_eq!(dir.build("audio2.zip"), files);
+    assert_eq!(
+        fs::read(dir.0.path().join("audio1.zip")).unwrap(),
+        fs::read(dir.0.path().join("audio2.zip")).unwrap()
+    );
+
+    // Corrupt WAV is rejected before publishing the ZIP.
+    dir.put("audio/theme.wav", b"not a wav");
+    dir.rejects("WAV");
+}

@@ -67,6 +67,8 @@ pub struct Contents {
     pub art: bool,
     /// Custom strings, display names or tooltip overrides.
     pub strings: bool,
+    /// Custom sound effects, voices, announcements or music.
+    pub audio: bool,
 }
 
 impl Contents {
@@ -79,6 +81,7 @@ impl Contents {
         self.generators |= row.generators;
         self.art |= row.art;
         self.strings |= row.strings;
+        self.audio |= row.audio;
     }
 
     /// Only enabled rows get global gameplay script numbers.
@@ -97,6 +100,7 @@ impl Contents {
             ("Generators", self.generators),
             ("Art", self.art),
             ("Strings", self.strings),
+            ("Audio", self.audio),
         ]
         .into_iter()
         .filter_map(|(label, has)| has.then_some(label))
@@ -774,6 +778,7 @@ mod tests {
                         generators: true,
                         art: true,
                         strings: true,
+                        audio: true,
                     },
                     bytes: 42,
                     enabled: i % 2 == 0,

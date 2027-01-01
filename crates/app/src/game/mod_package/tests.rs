@@ -1981,3 +1981,510 @@ fn strings_layer_in_load_order_and_enforce_combined_cap() {
             .contains("4096 custom strings")
     );
 }
+
+#[test]
+fn audio_manifest_validates_formats_deduplicates_and_rejects_invalid() {
+    use glasnost_fmt::adpcm::IMA_MAX_INDEX;
+    use glasnost_fmt::aud::{AudCompression, AudWriter};
+    use glasnost_fmt::pcm::Pcm;
+    use glasnost_fmt::wav::{WavInfo, ima_wav};
+
+    let pcm1 = Pcm::synthetic_tone(22050, 1, 400, 40, 6000, 1);
+    let pcm2 = Pcm::synthetic_tone(11025, 1, 300, 50, 5000, 2);
+    let wav1 = pcm1.to_wav();
+    let (ima_wav_bytes, _) = ima_wav(&pcm1, 256);
+    let aud_ima = AudWriter {
+        compression: AudCompression::Ima,
+        pcm: pcm2.clone(),
+        chunk_frames: 256,
+    }
+    .write();
+    let aud_ww = AudWriter {
+        compression: AudCompression::Westwood,
+        pcm: pcm2,
+        chunk_frames: 256,
+    }
+    .write();
+
+    let audio_json = json!({
+        "schema": 1,
+        "sounds": {
+            "ZapFire": {
+                "files": ["audio/zap1.wav", "audio/zap2.aud"],
+                "volume": 85,
+                "min_volume": 15,
+                "priority": "high",
+                "range": 12,
+                "limit": 4,
+                "loop": false,
+                "random": true,
+                "local": true,
+                "global": false,
+                "shroud": true
+            },
+            "SharedCue": {
+                "files": ["AUDIO/ZAP1.WAV", "audio/ww.aud"]
+            }
+        },
+        "speech": {
+            "EVA_TestReady": {
+                "file": "audio/ima.wav",
+                "sides": ["allied", "soviet"],
+                "priority": "important"
+            }
+        },
+        "music": [
+            {
+                "id": "MOD_THEME_1",
+                "name": "Iron Horizon",
+                "file": "audio/zap1.wav",
+                "normal": true,
+                "repeat": false,
+                "side": "allied"
+            },
+            {
+                "id": "MOD_THEME_2",
+                "file": "audio/ima.wav",
+                "side": 1
+            }
+        ]
+    });
+    let mod_json = json!({
+        "schema": 1,
+        "name": "Sound Pack",
+        "audio": "audio/audio.json"
+    });
+    let pkg = ModPackage::parse(&zip(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        ("audio/audio.json", audio_json.to_string().as_bytes()),
+        ("audio/zap1.wav", &wav1),
+        ("audio/zap2.aud", &aud_ima),
+        ("audio/ww.aud", &aud_ww),
+        ("audio/ima.wav", &ima_wav_bytes),
+    ]))
+    .unwrap();
+    assert_eq!(pkg.contents().summary(None), "Audio");
+    let audio = pkg.audio.as_ref().unwrap();
+    assert_eq!(audio.sounds.len(), 2);
+    assert_eq!(audio.speech.len(), 1);
+    assert_eq!(audio.music.len(), 2);
+
+    // Identical path across sounds and music is deduplicated to one Arc<Vec<u8>>.
+    let zap_blob = &audio.sounds["ZAPFIRE"].files[0];
+    let shared_blob = &audio.sounds["SHAREDCUE"].files[0];
+    let music_blob = &audio.music[0].bytes;
+    assert!(Arc::ptr_eq(zap_blob, shared_blob));
+    assert!(Arc::ptr_eq(zap_blob, music_blob));
+    assert_eq!(
+        audio.unique_bytes(),
+        wav1.len() + aud_ima.len() + aud_ww.len() + ima_wav_bytes.len()
+    );
+
+    // Explicit `null` in mod.json is rejected.
+    assert!(
+        error(&[("mod.json", br#"{"schema":1,"name":"Bad","audio":null}"#)]).contains("mod.json")
+    );
+
+    // Reject invalid audio.json payloads (nulls, duplicates, unknown fields, bad ranges).
+    let bad_manifest = |raw: &str| {
+        error(&[
+            ("mod.json", mod_json.to_string().as_bytes()),
+            ("audio/audio.json", raw.as_bytes()),
+            ("audio/zap1.wav", &wav1),
+            ("audio/zap2.aud", &aud_ima),
+        ])
+    };
+    for raw in [
+        r#"[]"#,
+        r#"{"schema":2,"sounds":{"A":{"files":["audio/zap1.wav"]}}}"#,
+        r#"{"schema":1}"#,
+        r#"{"schema":1,"extra":true,"sounds":{"A":{"files":["audio/zap1.wav"]}}}"#,
+        r#"{"schema":1,"sounds":null}"#,
+        r#"{"schema":1,"speech":null}"#,
+        r#"{"schema":1,"music":null}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":["audio/zap1.wav"],"volume":null}}}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":["audio/zap1.wav"]},"a":{"files":["audio/zap1.wav"]}}}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":["audio/zap1.wav"]}},"sounds":{"B":{"files":["audio/zap1.wav"]}}}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":[]}}}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":["audio/zap1.wav"],"volume":101}}}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":["audio/zap1.wav"],"priority":"urgent"}}}"#,
+        r#"{"schema":1,"sounds":{"A":["audio/zap1.wav"]}}"#,
+        r#"{"schema":1,"speech":{"S":{"file":"audio/zap1.wav","sides":[]}}}"#,
+        r#"{"schema":1,"speech":{"S":{"file":"audio/zap1.wav","sides":["allied","allied"]}}}"#,
+        r#"{"schema":1,"speech":{"S":{"file":"audio/zap1.wav","sides":null}}}"#,
+        r#"{"schema":1,"speech":{"S":{"file":"audio/zap1.wav"},"s":{"file":"audio/zap1.wav"}}}"#,
+        r#"{"schema":1,"music":[{"id":"T1","file":"audio/zap1.wav","side":null}]}"#,
+        r#"{"schema":1,"music":[{"id":"T1","file":"audio/zap1.wav"},{"id":"t1","file":"audio/zap1.wav"}]}"#,
+        r#"{"schema":1,"music":[{"id":"T1","file":"audio/zap2.aud"}]}"#,
+        r#"{"schema":1,"music":[{"id":"T1","file":"audio/zap1.wav","side":"mars"}]}"#,
+    ] {
+        let why = bad_manifest(raw);
+        assert!(
+            why.contains("Audio:"),
+            "expected Audio error for {raw}: {why}"
+        );
+    }
+
+    // Reject corrupt WAV, empty WAV, corrupt IMA block step index, and corrupt AUD.
+    let empty_wav = Pcm {
+        sample_rate: 22050,
+        channels: 1,
+        samples: Vec::new(),
+    }
+    .to_wav();
+    let info = WavInfo::parse(&ima_wav_bytes).unwrap();
+    let mut bad_ima = ima_wav_bytes.clone();
+    bad_ima[info.data_offset + 2] = IMA_MAX_INDEX + 1;
+    let one_sfx = json!({"schema": 1, "sounds": {"S": {"files": ["audio/bad.wav"]}}});
+    for bad_bytes in [b"not a wav".as_slice(), &empty_wav, &bad_ima] {
+        let why = error(&[
+            ("mod.json", mod_json.to_string().as_bytes()),
+            ("audio/audio.json", one_sfx.to_string().as_bytes()),
+            ("audio/bad.wav", bad_bytes),
+        ]);
+        assert!(why.contains("invalid or unsupported WAV"), "{why}");
+    }
+    let one_aud = json!({"schema": 1, "sounds": {"S": {"files": ["audio/bad.aud"]}}});
+    let why = error(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        ("audio/audio.json", one_aud.to_string().as_bytes()),
+        ("audio/bad.aud", b"corrupt aud bytes"),
+    ]);
+    assert!(why.contains("invalid or unsupported AUD"), "{why}");
+
+    // Reject per-mod sound cap (> 128).
+    let mut too_many = serde_json::Map::new();
+    for i in 0..129 {
+        too_many.insert(format!("S{i}"), json!({"files": ["audio/zap1.wav"]}));
+    }
+    let why = error(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        (
+            "audio/audio.json",
+            json!({"schema": 1, "sounds": too_many})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("audio/zap1.wav", &wav1),
+    ]);
+    assert!(why.contains("128"), "{why}");
+}
+
+#[test]
+fn audio_layers_in_load_order_and_enforces_combined_caps() {
+    use glasnost_audio::speech::LinePriority;
+    use glasnost_fmt::pcm::Pcm;
+
+    let wav_a = Pcm::synthetic_tone(11025, 1, 200, 40, 5000, 11).to_wav();
+    let wav_b = Pcm::synthetic_tone(11025, 1, 200, 40, 5000, 22).to_wav();
+
+    let make = |name: &str, audio_json: serde_json::Value, wav: &[u8]| {
+        Arc::new(
+            ModPackage::parse(&zip(&[
+                (
+                    "mod.json",
+                    json!({"schema": 1, "name": name, "audio": "audio.json"})
+                        .to_string()
+                        .as_bytes(),
+                ),
+                ("audio.json", audio_json.to_string().as_bytes()),
+                ("s.wav", wav),
+            ]))
+            .unwrap(),
+        )
+    };
+
+    let mod_a = make(
+        "First",
+        json!({
+            "schema": 1,
+            "sounds": {
+                "SharedSfx": {"files": ["s.wav"], "volume": 70},
+                "OnlyA": {"files": ["s.wav"]}
+            },
+            "speech": {
+                "EVA_Ready": {"file": "s.wav", "priority": "normal"}
+            },
+            "music": [
+                {"id": "LOADING", "file": "s.wav", "normal": false},
+                {"id": "TRACK_A", "file": "s.wav"}
+            ]
+        }),
+        &wav_a,
+    );
+    let mod_b = make(
+        "Second",
+        json!({
+            "schema": 1,
+            "sounds": {
+                "sharedsfx": {"files": ["s.wav"], "volume": 95}
+            },
+            "speech": {
+                "eva_ready": {"file": "s.wav", "sides": ["allied"], "priority": "critical"}
+            },
+            "music": [
+                {"id": "loading", "file": "s.wav", "normal": false, "repeat": true},
+                {"id": "TRACK_B", "file": "s.wav"}
+            ]
+        }),
+        &wav_b,
+    );
+
+    let mut lib = ModLibrary::single(mod_a.clone());
+    lib.add(mod_b.clone()).unwrap();
+    let set = lib.resolve().unwrap().unwrap();
+    assert!(
+        set.overrides
+            .iter()
+            .any(|m| m == "Second layers custom audio over earlier mods."),
+        "{:?}",
+        set.overrides
+    );
+    let audio = set.audio.as_ref().unwrap();
+    assert_eq!(audio.sounds["SHAREDSFX"].volume, 95);
+    assert_eq!(*audio.sounds["SHAREDSFX"].files[0], wav_b);
+    assert!(audio.sounds.contains_key("ONLYA"));
+    // Partial-side speech layering: Allied came from B, Soviet & Yuri stayed from A.
+    let eva = &audio.speech["EVA_READY"];
+    assert_eq!(*eva.samples[0].as_ref().unwrap().as_slice(), wav_b);
+    assert_eq!(*eva.samples[1].as_ref().unwrap().as_slice(), wav_a);
+    assert_eq!(*eva.samples[2].as_ref().unwrap().as_slice(), wav_a);
+    assert_eq!(eva.priority, Some(LinePriority::Critical));
+    // Music: LOADING overridden in place (index 0), TRACK_A kept (1), TRACK_B appended (2).
+    assert_eq!(audio.music.len(), 3);
+    assert!(audio.music[0].id.eq_ignore_ascii_case("LOADING"));
+    assert_eq!(*audio.music[0].bytes, wav_b);
+    assert!(audio.music[0].repeat);
+    assert_eq!(audio.music[1].id, "TRACK_A");
+    assert_eq!(audio.music[2].id, "TRACK_B");
+
+    // Combined sound cap (> 256) is rejected cleanly.
+    let bulk_sounds = |prefix: &str, count: usize| {
+        let mut map = serde_json::Map::new();
+        for i in 0..count {
+            map.insert(format!("{prefix}{i}"), json!({"files": ["s.wav"]}));
+        }
+        json!({"schema": 1, "sounds": map})
+    };
+    let mut cap_lib = ModLibrary::single(make("CapA", bulk_sounds("A", 128), &wav_a));
+    cap_lib
+        .add(make("CapB", bulk_sounds("B", 128), &wav_a))
+        .unwrap();
+    assert!(cap_lib.resolve().is_ok());
+    cap_lib
+        .add(make("CapC", bulk_sounds("C", 1), &wav_a))
+        .unwrap();
+    assert!(
+        cap_lib
+            .resolve()
+            .err()
+            .expect("should exceed combined custom sound cap")
+            .contains("256 custom sounds")
+    );
+}
+
+#[test]
+fn audio_clip_rejects_westwood_and_ima_decompression_bombs_and_cleans_manifest_errors() {
+    use glasnost_fmt::aud::{AudCompression, CHUNK_ID};
+    use glasnost_fmt::pcm::Pcm;
+    use glasnost_fmt::wav::WavInfo;
+
+    // Tiny Westwood AUD (~141 KiB raw) claiming 17_920_000 bytes (> 16 MiB) of
+    // decoded 16-bit PCM: must be rejected cleanly before decoding.
+    let chunk_out: u16 = 64_000;
+    let chunk_in: u16 = 1_000;
+    let chunks: u32 = 140;
+    let output_size = u32::from(chunk_out) * chunks;
+    let compressed_size = (8 + u32::from(chunk_in)) * chunks;
+    let mut ww_bomb = Vec::with_capacity(12 + compressed_size as usize);
+    ww_bomb.extend_from_slice(&22050u16.to_le_bytes());
+    ww_bomb.extend_from_slice(&compressed_size.to_le_bytes());
+    ww_bomb.extend_from_slice(&output_size.to_le_bytes());
+    ww_bomb.push(0); // mono 8-bit
+    ww_bomb.push(AudCompression::Westwood.code());
+    for _ in 0..chunks {
+        ww_bomb.extend_from_slice(&chunk_in.to_le_bytes());
+        ww_bomb.extend_from_slice(&chunk_out.to_le_bytes());
+        ww_bomb.extend_from_slice(&CHUNK_ID.to_le_bytes());
+        ww_bomb.resize(ww_bomb.len() + usize::from(chunk_in), 0x00);
+    }
+    assert!(ww_bomb.len() < 200 * 1024);
+
+    let mod_json = json!({"schema": 1, "name": "Bomb Mod", "audio": "audio.json"});
+    let why = error(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        (
+            "audio.json",
+            json!({"schema": 1, "sounds": {"Boom": {"files": ["bomb.aud"]}}})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("bomb.aud", &ww_bomb),
+    ]);
+    assert!(why.contains("invalid or unsupported AUD"), "{why}");
+
+    // Valid mono IMA WAV (~4.35 MiB raw, <= 8 MiB) whose decoded 16-bit PCM is
+    // ~17.3 MiB (> 16 MiB clip cap): rejected for sounds/speech or shared
+    // music+sounds, but accepted for streamed music-only tracks.
+    let block_align: usize = 512;
+    let block_frames: usize = (block_align - 4) * 2 + 1; // 1017 frames/block
+    let num_blocks: usize = 8_500;
+    let total_frames = (block_frames * num_blocks) as u32;
+    let data_len = (block_align * num_blocks) as u32;
+    assert!((data_len as usize) < mod_audio::MAX_FILE_BYTES);
+    assert!((total_frames as usize) * 2 > mod_audio::MAX_DECODED_CLIP_BYTES);
+    let mut big_ima = Vec::with_capacity(60 + data_len as usize);
+    let riff_size = 4 + (8 + 20) + (8 + 4) + (8 + data_len);
+    big_ima.extend_from_slice(b"RIFF");
+    big_ima.extend_from_slice(&riff_size.to_le_bytes());
+    big_ima.extend_from_slice(b"WAVE");
+    big_ima.extend_from_slice(b"fmt ");
+    big_ima.extend_from_slice(&20u32.to_le_bytes());
+    big_ima.extend_from_slice(&0x11u16.to_le_bytes()); // IMA ADPCM
+    big_ima.extend_from_slice(&1u16.to_le_bytes()); // mono
+    big_ima.extend_from_slice(&22050u32.to_le_bytes());
+    big_ima.extend_from_slice(&11100u32.to_le_bytes()); // avg bytes/sec
+    big_ima.extend_from_slice(&(block_align as u16).to_le_bytes());
+    big_ima.extend_from_slice(&4u16.to_le_bytes()); // bits/sample
+    big_ima.extend_from_slice(&2u16.to_le_bytes()); // cbSize
+    big_ima.extend_from_slice(&(block_frames as u16).to_le_bytes());
+    big_ima.extend_from_slice(b"fact");
+    big_ima.extend_from_slice(&4u32.to_le_bytes());
+    big_ima.extend_from_slice(&total_frames.to_le_bytes());
+    big_ima.extend_from_slice(b"data");
+    big_ima.extend_from_slice(&data_len.to_le_bytes());
+    big_ima.resize(big_ima.len() + data_len as usize, 0);
+    assert_eq!(
+        WavInfo::parse(&big_ima).unwrap().frames(big_ima.len()),
+        u64::from(total_frames)
+    );
+
+    // Rejected as SFX clip.
+    let why_sfx = error(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        (
+            "audio.json",
+            json!({"schema": 1, "sounds": {"Big": {"files": ["big.wav"]}}})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("big.wav", &big_ima),
+    ]);
+    assert!(why_sfx.contains("invalid or unsupported WAV"), "{why_sfx}");
+
+    // Rejected when shared by both music and sounds.
+    let why_shared = error(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        (
+            "audio.json",
+            json!({
+                "schema": 1,
+                "sounds": {"Big": {"files": ["big.wav"]}},
+                "music": [{"id": "THEME_BIG", "file": "big.wav"}]
+            })
+            .to_string()
+            .as_bytes(),
+        ),
+        ("big.wav", &big_ima),
+    ]);
+    assert!(
+        why_shared.contains("invalid or unsupported WAV"),
+        "{why_shared}"
+    );
+
+    // Accepted when streamed as music only.
+    let music_pkg = ModPackage::parse(&zip(&[
+        ("mod.json", mod_json.to_string().as_bytes()),
+        (
+            "audio.json",
+            json!({"schema": 1, "music": [{"id": "THEME_BIG", "file": "big.wav"}]})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("big.wav", &big_ima),
+    ]))
+    .expect("streamed IMA WAV music > 16 MiB PCM remains valid under 8 MiB raw cap");
+    assert_eq!(music_pkg.audio.as_ref().unwrap().music.len(), 1);
+
+    // Clean manifest JSON error classification: never echoes untrusted JSON
+    // fragments or duplicates serde's `at line X column Y`.
+    let tiny_wav = Pcm::synthetic_tone(11025, 1, 200, 40, 5000, 3).to_wav();
+    for raw in [
+        r#"{"schema":"untrusted_secret_token","sounds":{"A":{"files":["s.wav"]}}}"#,
+        r#"{"schema":1,"sounds":"untrusted_secret_token"}"#,
+        r#"{"schema":1,"sounds":{"A":{"files":["s.wav"]}}} untrusted_secret_token"#,
+    ] {
+        let why = error(&[
+            ("mod.json", mod_json.to_string().as_bytes()),
+            ("audio.json", raw.as_bytes()),
+            ("s.wav", &tiny_wav),
+        ]);
+        assert!(why.contains("Audio: line "), "{why}");
+        assert!(
+            !why.contains("untrusted_secret_token"),
+            "must not echo untrusted JSON: {why}"
+        );
+        assert!(
+            !why.contains("at line "),
+            "must not duplicate serde line/column: {why}"
+        );
+    }
+}
+
+#[test]
+fn mod_library_enforces_cross_mod_32_mib_audio_budget() {
+    use glasnost_fmt::pcm::Pcm;
+
+    // 6 MiB plain 16-bit PCM WAV (3M silent samples -> compresses to a few KiB in ZIP).
+    let wav_6m = Pcm {
+        sample_rate: 22050,
+        channels: 1,
+        samples: vec![0; 3 * 1024 * 1024],
+    }
+    .to_wav();
+    assert!(wav_6m.len() > 6 * 1024 * 1024);
+    assert!(wav_6m.len() < mod_audio::MAX_FILE_BYTES);
+
+    let make_zip = |name: &str, prefix: &str| {
+        let f0 = format!("{prefix}0.wav");
+        let f1 = format!("{prefix}1.wav");
+        let f2 = format!("{prefix}2.wav");
+        let mod_json = json!({"schema": 1, "name": name, "audio": "audio.json"});
+        let audio_json = json!({
+            "schema": 1,
+            "sounds": {
+                "S0": {"files": [f0]},
+                "S1": {"files": [f1]},
+                "S2": {"files": [f2]}
+            }
+        });
+        zip(&[
+            ("mod.json", mod_json.to_string().as_bytes()),
+            ("audio.json", audio_json.to_string().as_bytes()),
+            (&format!("{prefix}0.wav"), &wav_6m),
+            (&format!("{prefix}1.wav"), &wav_6m),
+            (&format!("{prefix}2.wav"), &wav_6m),
+        ])
+    };
+
+    // Each mod carries ~18 MiB of unique audio (valid standalone); combined
+    // ~36 MiB exceeds the 32 MiB cross-mod audio budget while staying under the
+    // 64 MiB combined ZIP expansion cap.
+    let zip_a = make_zip("AudioHeavyA", "a");
+    let zip_b = make_zip("AudioHeavyB", "b");
+    let pkg_a = Arc::new(ModPackage::parse(&zip_a).unwrap());
+    let pkg_b = Arc::new(ModPackage::parse(&zip_b).unwrap());
+    assert!(pkg_a.unique_audio_bytes() > 18 * 1024 * 1024);
+    assert!(pkg_b.unique_audio_bytes() > 18 * 1024 * 1024);
+
+    let mut lib = ModLibrary::single(pkg_a);
+    let err_add = lib.add(pkg_b).unwrap_err();
+    assert!(err_add.contains("32 MiB"), "{err_add}");
+    assert_eq!(lib.entries.len(), 1);
+
+    let err_import =
+        pollster::block_on(lib.import(bytes::Bytes::from(zip_b), None, &mut Work::default()))
+            .unwrap_err();
+    assert!(err_import.contains("32 MiB"), "{err_import}");
+    assert_eq!(lib.entries.len(), 1);
+}

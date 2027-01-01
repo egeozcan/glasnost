@@ -158,9 +158,54 @@ impl SpeechCatalog {
 
     /// Adds an announcement (tests and tools).
     pub fn insert(&mut self, line: Line) -> LineId {
+        let key = line.name.to_ascii_uppercase();
+        if let Some(&id) = self.by_name.get(&key) {
+            self.lines[id.0 as usize] = line;
+            return id;
+        }
         let id = LineId(self.lines.len() as u32);
-        self.by_name.insert(line.name.to_ascii_uppercase(), id);
+        self.by_name.insert(key, id);
         self.lines.push(line);
+        id
+    }
+
+    /// Adds a new announcement line or updates an existing line with the same
+    /// case-folded name in place, preserving its [`LineId`].
+    ///
+    /// For each voice set `0..3` where `samples[i]` is `Some(stem)`, that
+    /// set's sample is replaced with `stem` (and other sets are preserved on
+    /// an existing line). When updating an existing line, `None` for
+    /// `priority` keeps the existing priority; for a new line it defaults to
+    /// [`LinePriority::Normal`].
+    pub fn override_line(
+        &mut self,
+        name: &str,
+        samples: [Option<&str>; 3],
+        priority: Option<LinePriority>,
+    ) -> LineId {
+        let key = name.to_ascii_uppercase();
+        if let Some(&id) = self.by_name.get(&key) {
+            let line = &mut self.lines[id.0 as usize];
+            for (dst, src) in line.samples.iter_mut().zip(samples) {
+                if let Some(stem) = src {
+                    *dst = stem.to_owned();
+                }
+            }
+            if let Some(p) = priority {
+                line.priority = p;
+            }
+            return id;
+        }
+        let id = LineId(self.lines.len() as u32);
+        self.by_name.insert(key, id);
+        self.lines.push(Line {
+            name: name.to_owned(),
+            kind: LineKind::Standard,
+            priority: priority.unwrap_or_default(),
+            samples: samples.map(|s| s.unwrap_or_default().to_owned()),
+            volume: None,
+            text: None,
+        });
         id
     }
 
@@ -450,5 +495,44 @@ mod tests {
         a.muted = true;
         a.request(&c, id("Std"), false);
         assert_eq!(a.next(2400, false), None, "muted requests are ignored");
+    }
+
+    #[test]
+    fn override_line_replaces_in_place_without_duplicates_and_appends_new() {
+        let mut c = cat();
+        let orig_len = c.lines().len();
+        let std_id = c.resolve("std").unwrap();
+        let que_id = c.resolve("que").unwrap();
+
+        // Partial-side override updates only side 0 and preserves sides 1..=2 and kind/priority.
+        let id = c.override_line("STD", [Some("__mod_a"), None, None], None);
+        assert_eq!(id, std_id);
+        assert_eq!(c.lines().len(), orig_len);
+        assert_eq!(c.line(std_id).samples, ["__mod_a", "sov", "yur"]);
+        assert_eq!(c.line(std_id).priority, LinePriority::Normal);
+
+        // Updating priority on an existing line preserves its kind.
+        let id = c.override_line(
+            "QUE",
+            [Some("__mod_q"), Some("__mod_q"), Some("__mod_q")],
+            Some(LinePriority::Important),
+        );
+        assert_eq!(id, que_id);
+        assert_eq!(c.lines().len(), orig_len);
+        assert_eq!(c.line(que_id).kind, LineKind::Queued);
+        assert_eq!(c.line(que_id).priority, LinePriority::Important);
+        assert_eq!(c.line(que_id).samples, ["__mod_q", "__mod_q", "__mod_q"]);
+
+        // Brand-new line appends cleanly.
+        let new_id = c.override_line(
+            "EVA_CustomEvent",
+            [Some("__mod_new"), Some("__mod_new"), None],
+            Some(LinePriority::Critical),
+        );
+        assert_eq!(new_id, LineId(orig_len as u32));
+        assert_eq!(c.lines().len(), orig_len + 1);
+        assert_eq!(c.resolve("eva_customevent"), Some(new_id));
+        assert_eq!(c.line(new_id).samples, ["__mod_new", "__mod_new", ""]);
+        assert_eq!(c.line(new_id).priority, LinePriority::Critical);
     }
 }

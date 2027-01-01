@@ -144,6 +144,28 @@ impl Builder {
         if let Some(path) = m.strings {
             self.input(&path, ".json", super::strings::MAX_BYTES)?;
         }
+        if let Some(path) = m.audio {
+            if !path.to_ascii_lowercase().ends_with(".json") {
+                return Err("Expected a .json file".into());
+            }
+            let manifest_bytes = self.add(&path, super::mod_audio::MAX_MANIFEST_BYTES as u64)?;
+            let refs = super::mod_audio::referenced_files(&manifest_bytes)
+                .map_err(|why| format!("Audio: {why}"))?;
+            let mut audio_budget = super::mod_audio::MAX_AUDIO_BYTES;
+            for (file_path, requires_wav) in refs {
+                let lower = file_path.to_ascii_lowercase();
+                if requires_wav {
+                    if !lower.ends_with(".wav") {
+                        return Err(format!("Audio: expected a .wav file: {file_path}"));
+                    }
+                } else if !lower.ends_with(".wav") && !lower.ends_with(".aud") {
+                    return Err(format!("Audio: expected a .wav or .aud file: {file_path}"));
+                }
+                let limit = super::mod_audio::MAX_FILE_BYTES.min(audio_budget);
+                let data = self.add(&file_path, limit as u64)?;
+                audio_budget -= data.len();
+            }
+        }
         Ok(())
     }
 }

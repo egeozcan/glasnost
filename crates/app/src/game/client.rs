@@ -1501,7 +1501,7 @@ impl Client {
         }
     }
 
-    fn start_audio(&mut self, voices: SoundBank) {
+    fn start_audio(&mut self, mut voices: SoundBank) {
         let Some(install) = self.install.as_ref() else {
             return;
         };
@@ -1510,15 +1510,29 @@ impl Client {
         };
         let w = &s.play.game.world;
         let q = w.rules().quirks;
+        let mod_audio = self.match_package().and_then(|m| m.audio.as_ref()).cloned();
         let audio = self.audio.get_or_insert_with(Audio::platform);
         audio.set_quirks(q);
-        let sounds = install.sounds.as_ref().map(|d| {
-            SoundCatalog::from_ini(d, q.default_sound_priority_ignored, q.full_volume_16383)
-        });
-        audio.set_catalog(sounds.unwrap_or_default());
-        let speech = install.speech.as_ref().map(SpeechCatalog::from_ini);
-        audio.set_speech(speech.unwrap_or_default());
-        audio.set_bank(install.bank.clone());
+        let mut sounds = install
+            .sounds
+            .as_ref()
+            .map(|d| {
+                SoundCatalog::from_ini(d, q.default_sound_priority_ignored, q.full_volume_16383)
+            })
+            .unwrap_or_default();
+        let mut speech = install
+            .speech
+            .as_ref()
+            .map(SpeechCatalog::from_ini)
+            .unwrap_or_default();
+        let mut bank = install.bank.clone();
+        if let Some(ma) = mod_audio.as_ref() {
+            ma.apply_sounds(&mut sounds, &mut bank, q.full_volume_16383);
+            ma.apply_speech(&mut speech, &mut voices);
+        }
+        audio.set_catalog(sounds);
+        audio.set_speech(speech);
+        audio.set_bank(bank);
         audio.set_voices(voices);
         audio.set_names(
             s.loaded
@@ -1529,18 +1543,24 @@ impl Client {
                 .clone(),
         );
         // spec: S-0703 claim 2 (the side restriction is matched against the sides as built for this game, S-0004 claim 1)
-        let sides = s.loaded.import.outcome.sides.iter();
-        audio.set_sides(
-            sides
-                .map(|r| r.name.iter().map(|&b| char::from(b)).collect())
-                .collect(),
-        );
-        audio.set_music(
+        let sides: Vec<String> = s
+            .loaded
+            .import
+            .outcome
+            .sides
+            .iter()
+            .map(|r| r.name.iter().map(|&b| char::from(b)).collect())
+            .collect();
+        audio.set_music(super::mod_audio::build_music_player(
+            install.music.as_ref(),
             install
                 .music
                 .as_ref()
-                .map(|m| m.player_with(super::music_share::track_source(&m.files))),
-        );
+                .map(|m| super::music_share::track_source(&m.files)),
+            mod_audio.as_ref(),
+            &sides,
+        ));
+        audio.set_sides(sides);
         // spec: S-0703 claim 11 (the map theme names the first track)
         audio.set_theme(s.loaded.theme.clone());
         audio.start(w, s.play.local);
@@ -1554,11 +1574,14 @@ impl Client {
     /// menus stops at once and the loading track, if any, starts.
     pub(super) fn loading_music(&mut self) {
         let music = self.install.as_ref().and_then(|i| i.music.as_ref());
+        let mod_audio = self.match_package().and_then(|m| m.audio.as_ref()).cloned();
         #[cfg(not(target_arch = "wasm32"))]
-        let player = music.map(super::native_jobs::loading_player);
+        let base_source = music.map(|m| super::native_jobs::loading_source(&m.files));
         #[cfg(target_arch = "wasm32")]
-        let player = music.map(|m| m.player_with(super::music_share::track_source(&m.files)));
-        let Some(player) = player else {
+        let base_source = music.map(|m| super::music_share::track_source(&m.files));
+        let Some(player) =
+            super::mod_audio::build_music_player(music, base_source, mod_audio.as_ref(), &[])
+        else {
             if let Some(a) = self.audio.as_mut() {
                 a.stop_music();
             }
@@ -1568,6 +1591,39 @@ impl Client {
         audio.set_music(Some(player));
         audio.loading_music();
         self.apply_settings();
+    }
+
+    /// Returning to the main menu from a game or end screen (S-0703 claims 12
+    /// and 13): drop any match-scoped (foreign room or recording) audio buffers
+    /// and rebuild the menu music player against only the base install and the
+    /// local active mod, then start the menu track if any.
+    fn main_menu_music(&mut self) {
+        if self.audio.is_none() {
+            return;
+        }
+        let bank = self
+            .install
+            .as_ref()
+            .map(|i| i.bank.clone())
+            .unwrap_or_default();
+        let music = self.install.as_ref().and_then(|i| i.music.as_ref());
+        let base_source = music.map(|m| super::music_share::track_source(&m.files));
+        let mod_audio = self.active_mod().and_then(|m| m.audio.as_ref());
+        let player = super::mod_audio::build_music_player(music, base_source, mod_audio, &[]);
+        if let Some(a) = self.audio.as_mut() {
+            a.set_bank(bank);
+            a.set_voices(SoundBank::default());
+            match player {
+                Some(player) => {
+                    a.set_music(Some(player));
+                    a.main_menu_music();
+                }
+                None => {
+                    a.stop_music();
+                    a.set_music(None);
+                }
+            }
+        }
     }
 
     /// The music for the screen shown, off the game's own frames (S-0703
@@ -2748,10 +2804,8 @@ impl Client {
                 }
                 self.net_leave();
                 self.shell.leave_game();
-                if let Some(a) = self.audio.as_mut() {
-                    // spec: S-0703 claim 13 (our engine: leaving through the options menu stops the track at once, with no music update or pick; the main menu starts the menu track)
-                    a.main_menu_music();
-                }
+                // spec: S-0703 claim 13 (our engine: leaving through the options menu stops the track at once, with no music update or pick; the main menu starts the menu track)
+                self.main_menu_music();
             }
             SessionEvent::Settings => self.open_settings(true),
             SessionEvent::None => {}
@@ -2821,10 +2875,8 @@ impl Client {
         self.close_session();
         self.net_leave();
         self.shell.end_done();
-        if let Some(a) = self.audio.as_mut() {
-            // spec: S-0703 claim 12 (leaving the end screen for the main menu stops the score track at once; the menu track, if any, starts)
-            a.main_menu_music();
-        }
+        // spec: S-0703 claim 12 (leaving the end screen for the main menu stops the score track at once; the menu track, if any, starts)
+        self.main_menu_music();
     }
 
     /// A key went down or up.

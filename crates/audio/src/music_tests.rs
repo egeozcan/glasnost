@@ -1825,3 +1825,85 @@ fn music_voice_mix_matches_reference_across_rates_channels_and_zero_gain() {
         }
     }
 }
+
+#[test]
+fn layered_tracks_serves_mod_overrides_appends_and_falls_back_to_base() {
+    let mut base_db =
+        db("[Themes]\n0=T0\n1=LOADING\n[T0]\nSound=t0\n[LOADING]\nSound=load\nNormal=no\n");
+    let mut base_tracks = MemoryTracks::new();
+    let t0_bytes = tone(400, 1);
+    let base_load_bytes = tone(400, 2);
+    let mod_load_bytes = Arc::new(tone(600, 3));
+    let mod_theme_bytes = Arc::new(tone(500, 4));
+    base_tracks.insert(0, t0_bytes.clone());
+    base_tracks.insert(1, base_load_bytes);
+
+    let mut present = base_tracks.present(base_db.len());
+    // Override LOADING in place (case-insensitive) and append MOD_THEME_1.
+    let load_idx = base_db.override_entry(TrackEntry {
+        id: "loading".into(),
+        file: Some("audio/loading.wav".into()),
+        normal: false,
+        repeat: false,
+        side: None,
+    });
+    assert_eq!(load_idx, 1);
+    let new_idx = base_db.override_entry(TrackEntry {
+        id: "MOD_THEME_1".into(),
+        file: Some("audio/theme1.wav".into()),
+        normal: true,
+        repeat: false,
+        side: None,
+    });
+    assert_eq!(new_idx, 2);
+    present.resize(base_db.len(), false);
+    present[load_idx] = true;
+    present[new_idx] = true;
+
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(load_idx, mod_load_bytes.clone());
+    overrides.insert(new_idx, mod_theme_bytes.clone());
+    let mut layered = LayeredTracks::new(overrides, Some(Box::new(base_tracks)));
+
+    // Index 0 falls back to base MemoryTracks.
+    assert!(matches!(layered.open(0), Load::Ready(b) if *b == t0_bytes));
+    // Index 1 serves the mod override instead of base.
+    assert!(matches!(layered.open(1), Load::Ready(b) if Arc::ptr_eq(&b, &mod_load_bytes)));
+    // Index 2 serves the appended mod track.
+    assert!(matches!(layered.open(2), Load::Ready(b) if Arc::ptr_eq(&b, &mod_theme_bytes)));
+    // Unknown index fails cleanly.
+    assert!(matches!(layered.open(9), Load::Failed));
+
+    // Pending base read is cancelled cleanly if an override opens next.
+    struct PendingBase(bool);
+    impl TrackSource for PendingBase {
+        fn open(&mut self, _: usize) -> Load {
+            self.0 = true;
+            Load::Pending
+        }
+        fn poll(&mut self) -> Load {
+            if self.0 {
+                self.0 = false;
+                Load::Ready(Arc::new(tone(200, 9)))
+            } else {
+                Load::Pending
+            }
+        }
+    }
+    let mut ov = std::collections::BTreeMap::new();
+    ov.insert(1, mod_load_bytes.clone());
+    let mut with_pending = LayeredTracks::new(ov, Some(Box::new(PendingBase(false))));
+    assert!(matches!(with_pending.open(0), Load::Pending));
+    assert!(matches!(with_pending.open(1), Load::Ready(b) if Arc::ptr_eq(&b, &mod_load_bytes)));
+    assert!(
+        matches!(with_pending.poll(), Load::Pending),
+        "stale pending base read must not surface after an override open"
+    );
+
+    // Mod-only LayeredTracks without a base TrackSource works identically.
+    let mut mod_only_ov = std::collections::BTreeMap::new();
+    mod_only_ov.insert(0, mod_theme_bytes.clone());
+    let mut mod_only = LayeredTracks::new(mod_only_ov, None);
+    assert!(matches!(mod_only.open(0), Load::Ready(b) if Arc::ptr_eq(&b, &mod_theme_bytes)));
+    assert!(matches!(mod_only.open(1), Load::Failed));
+}

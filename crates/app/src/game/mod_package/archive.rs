@@ -15,7 +15,7 @@ pub(super) const MAX_ENTRIES: usize = 512;
 pub(super) const MAX_MANIFEST: u64 = 64 * 1024;
 const BAD_ZIP: &str = "Invalid ZIP. Check the headers and try zipping the files again.";
 
-pub(super) fn key(name: &str) -> Result<String, String> {
+pub(in crate::game) fn key(name: &str) -> Result<String, String> {
     if name.len() > 192 || name.split('/').count() > 8 || !name.split('/').all(valid_name) {
         return Err("Use plain relative ZIP names with / between folders".into());
     }
@@ -100,7 +100,7 @@ fn each_library_limit_is_inclusive_and_failed_charges_leave_the_rest_available()
 }
 
 #[derive(Default)]
-pub(super) struct Files(BTreeMap<String, Vec<u8>>);
+pub(in crate::game) struct Files(BTreeMap<String, Vec<u8>>);
 
 impl Files {
     pub(super) async fn read(
@@ -233,7 +233,7 @@ impl Files {
         Ok((files, usage))
     }
 
-    pub(super) fn take(&mut self, name: &str, extension: &str) -> Result<Vec<u8>, String> {
+    pub(in crate::game) fn take(&mut self, name: &str, extension: &str) -> Result<Vec<u8>, String> {
         let path = key(name)?;
         self.take_key(&path, extension)
             .map_err(|why| format!("{why}: {path}"))

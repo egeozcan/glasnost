@@ -37,6 +37,7 @@ pub mod direct;
 pub mod display;
 pub mod install;
 pub mod link;
+pub mod mod_audio;
 pub mod mod_package;
 pub mod music_share;
 pub mod name_tip;

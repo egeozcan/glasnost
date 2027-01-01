@@ -1,7 +1,7 @@
 //! One local, explicit content selection. Only declared members reach their
 //! respective hosts. The install's search path never sees the ZIP.
 
-mod archive;
+pub(in crate::game) mod archive;
 mod layout;
 mod library;
 #[cfg(not(target_arch = "wasm32"))]
@@ -22,7 +22,7 @@ use glasnost_mapgen::Pack;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
-use super::{RuleFiles, install::LocalMap, strings};
+use super::{RuleFiles, install::LocalMap, mod_audio, strings};
 use crate::art;
 pub use crate::art::{ArtLayers, Bundle as PackageArt};
 use archive::Files;
@@ -206,6 +206,8 @@ struct Manifest {
     #[serde(default, deserialize_with = "present")]
     strings: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    audio: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     vehicle_destroyed: Option<Box<RawValue>>,
     #[serde(default)]
     effects: Vec<Box<RawValue>>,
@@ -293,11 +295,12 @@ impl Manifest {
             && m.maps.is_empty()
             && m.art.is_none()
             && m.strings.is_none()
+            && m.audio.is_none()
             && m.vehicle_destroyed.is_none()
             && m.effects.is_empty()
         {
             return Err(
-                "mod.json: declare rules, ai, scripts, generators, maps, art, strings, vehicle_destroyed or effects"
+                "mod.json: declare rules, ai, scripts, generators, maps, art, strings, audio, vehicle_destroyed or effects"
                     .into(),
             );
         }
@@ -443,6 +446,7 @@ pub struct ModPackage {
     pub(super) maps: Vec<Arc<LocalMap>>,
     pub(super) art: Option<Arc<art::Bundle>>,
     pub(super) strings: Option<strings::ModStrings>,
+    pub(super) audio: Option<mod_audio::ModAudio>,
     pub(super) vehicle_destroyed: Option<art::Sheet>,
     pub(super) effects: Vec<(EffectTrigger, art::Sheet)>,
 }
@@ -687,7 +691,7 @@ impl Work {
     }
 
     /// Return whether this call reached a yield point.
-    async fn checkpoint(&mut self, bytes: usize) -> Result<bool, String> {
+    pub(in crate::game) async fn checkpoint(&mut self, bytes: usize) -> Result<bool, String> {
         self.processed += bytes;
         if self.processed >= 2 * 1024 * 1024 {
             self.pause().await?;
@@ -789,6 +793,13 @@ impl ModPackage {
         total
     }
 
+    /// Total raw bytes retained across unique audio files in this package.
+    pub(super) fn unique_audio_bytes(&self) -> usize {
+        self.audio
+            .as_ref()
+            .map_or(0, mod_audio::ModAudio::unique_bytes)
+    }
+
     pub(super) fn contents(&self) -> Contents {
         Contents {
             rules: !self.rules.is_empty(),
@@ -798,6 +809,7 @@ impl ModPackage {
             generators: !self.generators.is_empty(),
             art: self.art.is_some() || self.vehicle_destroyed.is_some() || !self.effects.is_empty(),
             strings: self.strings.is_some(),
+            audio: self.audio.is_some(),
         }
     }
 
@@ -1003,6 +1015,19 @@ impl ModPackage {
         } else {
             None
         };
+        let audio = if let Some(path) = m.audio {
+            let data = files
+                .take(&path, ".json")
+                .map_err(|why| format!("Audio: {why}"))?;
+            work.checkpoint(data.len()).await?;
+            Some(
+                mod_audio::load_from_archive(&data, &mut files, prior.audio_bytes, work)
+                    .await
+                    .map_err(|why| format!("Audio: {why}"))?,
+            )
+        } else {
+            None
+        };
         let art = if let Some(path) = m.art {
             if !path.eq_ignore_ascii_case("glasnost-art/pack.json") {
                 return Err("Set art to glasnost-art/pack.json".into());
@@ -1037,6 +1062,7 @@ impl ModPackage {
             maps,
             art,
             strings: mod_strings,
+            audio,
             vehicle_destroyed,
             effects,
         })

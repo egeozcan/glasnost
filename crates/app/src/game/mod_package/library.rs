@@ -13,7 +13,7 @@ use glasnost_net::lobby::content::{MAX_MODS, ModInfo};
 
 use super::{
     ArtLayers, Contents, Design, EffectTrigger, LocalMap, MAX_EFFECTS, ModEffects, ModPackage,
-    RuleFiles, Work, archive, layout, strings,
+    RuleFiles, Work, archive, layout, mod_audio, strings,
 };
 
 /// Aggregate retained pixel cap across all mod effect sheets (1x and HD)
@@ -31,6 +31,7 @@ pub(super) struct Budget {
     pub(super) maps: usize,
     pub(super) designs: usize,
     pub(super) effect_pixels: u64,
+    pub(super) audio_bytes: usize,
 }
 
 impl Budget {
@@ -43,6 +44,13 @@ impl Budget {
             return Err("combined effect sheets exceed 16M pixel budget".into());
         }
         self.effect_pixels = total;
+        let total_audio = self
+            .audio_bytes
+            .saturating_add(package.unique_audio_bytes());
+        if total_audio > mod_audio::MAX_AUDIO_BYTES {
+            return Err("combined mod audio exceeds 32 MiB budget".into());
+        }
+        self.audio_bytes = total_audio;
         self.rules.append(&package.rules)
     }
 
@@ -400,6 +408,7 @@ pub struct ModSet {
     pub(in crate::game) maps: Arc<[Arc<LocalMap>]>,
     pub(in crate::game) art: ArtLayers,
     pub(in crate::game) strings: Option<strings::ModStrings>,
+    pub(in crate::game) audio: Option<mod_audio::ModAudio>,
     pub(in crate::game) effects: ModEffects,
 }
 
@@ -546,6 +555,7 @@ impl ModSet {
         let mut ai = None;
         let mut art_layers = Vec::new();
         let mut mod_strings: Option<strings::ModStrings> = None;
+        let mut composed_audio: Option<mod_audio::ModAudio> = None;
         let mut effects = ModEffects::default();
         let mut effect_count = 0usize;
         let mut contents = Contents::default();
@@ -611,6 +621,20 @@ impl ModSet {
                         package.name,
                         strings::MAX_COMBINED_ENTRIES
                     ));
+                }
+            }
+            if let Some(a) = &package.audio {
+                if let Some(existing) = &mut composed_audio {
+                    overrides.push(format!(
+                        "{} layers custom audio over earlier mods.",
+                        package.name
+                    ));
+                    existing.merge_from(a);
+                } else {
+                    composed_audio = Some(a.clone());
+                }
+                if let Some(combined) = &composed_audio {
+                    combined.check_combined_limits(&package.name)?;
                 }
             }
             if let Some(sheet) = &package.vehicle_destroyed {
@@ -706,6 +730,7 @@ impl ModSet {
             maps,
             art,
             strings: mod_strings,
+            audio: composed_audio,
             effects,
         })
     }

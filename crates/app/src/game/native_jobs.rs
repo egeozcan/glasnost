@@ -7,7 +7,9 @@ use std::rc::Rc;
 use std::sync::{Arc, Weak, mpsc};
 
 use glasnost_audio::bank::SoundBank;
-use glasnost_audio::music::{Load, Music, TrackSource};
+#[cfg(test)]
+use glasnost_audio::music::Music;
+use glasnost_audio::music::{Load, TrackSource};
 use glasnost_audio::music_files::{InstallMusic, VfsTracks, serve_loading_track};
 use glasnost_vfs::{PickedFile, SharedVfs, Vfs};
 
@@ -18,11 +20,17 @@ use super::install::Install;
 /// match job (S-0703 claim 11). Read it independently so neither a slow
 /// track nor a slow map prevents the other from starting. The game gets
 /// its own player, so a late read cannot interrupt in-game music.
+#[cfg(test)]
 pub(super) fn loading_player(music: &InstallMusic) -> Music {
-    music.player_with(Box::new(LoadingTrack {
-        files: music.files.clone(),
+    music.player_with(loading_source(&music.files))
+}
+
+/// The background [`TrackSource`] used by [`loading_player`].
+pub(super) fn loading_source(files: &VfsTracks) -> Box<dyn TrackSource> {
+    Box::new(LoadingTrack {
+        files: files.clone(),
         pending: None,
-    }))
+    })
 }
 
 struct LoadingTrack {

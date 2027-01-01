@@ -121,6 +121,11 @@
       "$ref": "#/$defs/path",
       "pattern": "\\.[jJ][sS][oO][nN]$"
     },
+    "audio": {
+      "description": "Optional UTF-8 JSON file with custom sound effects, unit voices, EVA speech, and music tracks (max 128 KiB).",
+      "$ref": "#/$defs/path",
+      "pattern": "\\.[jJ][sS][oO][nN]$"
+    },
     "vehicle_destroyed": {
       "description": "Play this PNG grid once at each visible vehicle loss. Up to 64 frames in row-major order, 48 ms per frame.",
       "type": "object",
@@ -202,6 +207,7 @@
     { "required": ["maps"], "properties": { "maps": { "minItems": 1 } } },
     { "required": ["art"] },
     { "required": ["strings"] },
+    { "required": ["audio"] },
     { "required": ["vehicle_destroyed"] },
     { "required": ["effects"], "properties": { "effects": { "minItems": 1 } } }
   ],

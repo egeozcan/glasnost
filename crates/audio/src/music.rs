@@ -183,6 +183,19 @@ impl MusicDatabase {
             .position(|t| t.id.as_bytes().eq_ignore_ascii_case(id))
     }
 
+    /// Adds a track entry or replaces an existing entry with the same
+    /// case-folded identifier in place, returning its position in
+    /// [`Self::entries`].
+    pub fn override_entry(&mut self, entry: TrackEntry) -> usize {
+        if let Some(idx) = self.find(entry.id.as_bytes()) {
+            self.entries[idx] = entry;
+            return idx;
+        }
+        let idx = self.entries.len();
+        self.entries.push(entry);
+        idx
+    }
+
     /// The loading track (S-0703 Terms, claim 11), if the list has one.
     pub fn loading(&self) -> Option<usize> {
         self.find(LOADING_TRACK.as_bytes())
@@ -446,6 +459,62 @@ impl TrackSource for MemoryTracks {
 
     fn poll(&mut self) -> Load {
         Load::Pending
+    }
+}
+
+/// A [`TrackSource`] that serves in-memory override tracks (such as
+/// mod-supplied WAVE files) ahead of an optional base [`TrackSource`].
+///
+/// Works identically on native and `wasm32`: override entries resolve
+/// immediately with [`Load::Ready`] while other entries delegate to `base`.
+pub struct LayeredTracks {
+    overrides: std::collections::BTreeMap<usize, Arc<Vec<u8>>>,
+    base: Option<Box<dyn TrackSource>>,
+    pending_base: bool,
+}
+
+impl LayeredTracks {
+    /// Creates a layered source serving `overrides` ahead of `base`.
+    pub fn new(
+        overrides: std::collections::BTreeMap<usize, Arc<Vec<u8>>>,
+        base: Option<Box<dyn TrackSource>>,
+    ) -> Self {
+        Self {
+            overrides,
+            base,
+            pending_base: false,
+        }
+    }
+}
+
+impl TrackSource for LayeredTracks {
+    fn open(&mut self, k: usize) -> Load {
+        if let Some(bytes) = self.overrides.get(&k) {
+            self.pending_base = false;
+            return Load::Ready(bytes.clone());
+        }
+        let Some(base) = self.base.as_mut() else {
+            self.pending_base = false;
+            return Load::Failed;
+        };
+        let load = base.open(k);
+        self.pending_base = matches!(load, Load::Pending);
+        load
+    }
+
+    fn poll(&mut self) -> Load {
+        if !self.pending_base {
+            return Load::Pending;
+        }
+        let Some(base) = self.base.as_mut() else {
+            self.pending_base = false;
+            return Load::Pending;
+        };
+        let load = base.poll();
+        if !matches!(load, Load::Pending) {
+            self.pending_base = false;
+        }
+        load
     }
 }
 

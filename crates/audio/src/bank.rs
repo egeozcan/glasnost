@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use glasnost_fmt::adpcm::IMA_MAX_INDEX;
-use glasnost_fmt::aud::Aud;
+use glasnost_fmt::aud::{Aud, AudCompression, AudHeader};
 use glasnost_fmt::idx::{Idx, IdxEntry};
 use glasnost_fmt::limits::MAX_DECOMPRESSED;
 use glasnost_fmt::pcm::Pcm;
@@ -34,9 +34,9 @@ enum Source {
     /// An entry of an indexed bank, with the bank's data file.
     Idx { entry: IdxEntry, bag: Arc<Vec<u8>> },
     /// An AUD file, decoded on first play.
-    Aud(Arc<[u8]>),
+    Aud(Arc<Vec<u8>>),
     /// A validated RIFF/WAVE file, decoded on first play.
-    Wav { info: WavInfo, bytes: Arc<[u8]> },
+    Wav { info: WavInfo, bytes: Arc<Vec<u8>> },
     /// Already decoded (never evicted by the LRU cache).
     Clip(Arc<Clip>),
 }
@@ -93,16 +93,19 @@ fn clip_bytes(clip: &Option<Arc<Clip>>) -> usize {
         .map_or(0, |c| c.samples.len() * std::mem::size_of::<i16>())
 }
 
-/// Validates a WAVE file without decoding its sample data, matching the exact
-/// acceptance rules of `Pcm::from_wav(bytes).ok().and_then(Clip::from_pcm)`.
-fn validate_wav(bytes: &[u8]) -> Option<WavInfo> {
+/// Validates a WAVE file without decoding its sample data, requiring its
+/// decoded 16-bit PCM size to fit within `max_pcm_bytes` (capped at
+/// [`MAX_DECOMPRESSED`]). Matches the acceptance rules of
+/// `Pcm::from_wav(bytes).ok().and_then(Clip::from_pcm)`.
+pub fn validate_wav_within(bytes: &[u8], max_pcm_bytes: usize) -> Option<WavInfo> {
+    let limit = max_pcm_bytes.min(MAX_DECOMPRESSED) as u64;
     let info = WavInfo::parse(bytes).ok()?;
     let frames = info.frames(bytes.len());
     if frames == 0 {
         return None;
     }
     let samples = frames.saturating_mul(u64::from(info.channels));
-    if samples.saturating_mul(2) > MAX_DECOMPRESSED as u64 {
+    if samples.saturating_mul(2) > limit {
         return None;
     }
     if let WavCoding::Ima { block_align } = info.coding {
@@ -123,6 +126,41 @@ fn validate_wav(bytes: &[u8]) -> Option<WavInfo> {
         }
     }
     Some(info)
+}
+
+/// Validates a WAVE file without decoding its sample data, matching the exact
+/// acceptance rules of `Pcm::from_wav(bytes).ok().and_then(Clip::from_pcm)`.
+pub fn validate_wav(bytes: &[u8]) -> Option<WavInfo> {
+    validate_wav_within(bytes, MAX_DECOMPRESSED)
+}
+
+/// Validates an AUD file's header, chunk structure, and decoded 16-bit PCM size
+/// against `max_pcm_bytes` (capped at [`MAX_DECOMPRESSED`]) without keeping the
+/// decoded samples.
+pub fn validate_aud_within(bytes: &[u8], max_pcm_bytes: usize) -> bool {
+    let limit = max_pcm_bytes.min(MAX_DECOMPRESSED) as u64;
+    let Ok(header) = AudHeader::parse(bytes) else {
+        return false;
+    };
+    let out = u64::from(header.output_size);
+    let channels = u64::from(header.channels());
+    let samples = if header.sixteen_bit() { out / 2 } else { out };
+    if samples < channels || out > MAX_DECOMPRESSED as u64 || samples.saturating_mul(2) > limit {
+        return false;
+    }
+    let Ok(aud) = Aud::parse(bytes) else {
+        return false;
+    };
+    if aud.header.compression == AudCompression::Westwood {
+        return aud.decode().ok().and_then(Clip::from_pcm).is_some();
+    }
+    true
+}
+
+/// Validates an AUD file's header, chunk structure, and decoded PCM size
+/// without keeping the decoded samples.
+pub fn validate_aud(bytes: &[u8]) -> bool {
+    validate_aud_within(bytes, MAX_DECOMPRESSED)
 }
 
 impl SoundBank {
@@ -239,6 +277,22 @@ impl SoundBank {
         }
     }
 
+    fn evict_cached(&mut self, key: &str) {
+        let Some(idx) = self.cache_index.remove(key) else {
+            return;
+        };
+        let bytes = self.cache_entries[idx].bytes;
+        if bytes > 0 {
+            self.lru_detach(idx);
+            self.cache_bytes = self.cache_bytes.saturating_sub(bytes);
+        }
+        let entry = &mut self.cache_entries[idx];
+        entry.key.clear();
+        entry.clip = None;
+        entry.bytes = 0;
+        self.free_slots.push(idx);
+    }
+
     /// Adds every sample of an indexed bank; `bag` is its data file. A
     /// name the bank already holds keeps its first copy (Q-0263 interim).
     /// Returns how many samples were added.
@@ -282,16 +336,40 @@ impl SoundBank {
             match validate_wav(bytes) {
                 Some(info) => Source::Wav {
                     info,
-                    bytes: Arc::from(bytes),
+                    bytes: Arc::new(bytes.to_vec()),
                 },
                 None => return false,
             }
         } else if Aud::parse(bytes).is_ok() {
-            Source::Aud(Arc::from(bytes))
+            Source::Aud(Arc::new(bytes.to_vec()))
         } else {
             return false;
         };
         self.sources.insert(key(name), source);
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    /// Adds or replaces a sound file by name: an AUD file, or a plain PCM/IMA
+    /// WAVE file. Unlike [`Self::add_file_bytes`], an existing source under
+    /// `stem` is replaced, any cached decode is evicted from the LRU cache,
+    /// and the bank's generation is incremented. Returns whether the bytes
+    /// were recognised and stored.
+    pub fn override_file_bytes(&mut self, stem: &str, bytes: Arc<Vec<u8>>) -> bool {
+        let source = if bytes.starts_with(b"RIFF") {
+            match validate_wav(&bytes) {
+                Some(info) => Source::Wav { info, bytes },
+                None if validate_aud(&bytes) => Source::Aud(bytes),
+                None => return false,
+            }
+        } else if validate_aud(&bytes) {
+            Source::Aud(bytes)
+        } else {
+            return false;
+        };
+        let k = key(stem);
+        self.evict_cached(&k);
+        self.sources.insert(k, source);
         self.generation = self.generation.wrapping_add(1);
         true
     }
@@ -691,5 +769,121 @@ mod tests {
         // Oversized clip still decodes and returns without caching.
         assert_eq!(b.clip("a").unwrap().samples, a.samples);
         assert_eq!(b.cache_bytes(), 0);
+    }
+
+    #[test]
+    fn override_file_bytes_evicts_lru_updates_generation_and_decodes_replacement() {
+        let base_pcm = tone(22050, 1, 10);
+        let mod_pcm = tone(22050, 1, 42);
+        let other_pcm = tone(22050, 1, 77);
+        let aud = AudWriter {
+            compression: AudCompression::Ima,
+            pcm: tone(11025, 1, 99),
+            chunk_frames: 256,
+        }
+        .write();
+
+        let mut b = SoundBank::new();
+        assert!(b.add_file_bytes("sfx01", &base_pcm.to_wav()));
+        assert!(b.add_file_bytes("keep", &other_pcm.to_wav()));
+
+        // Decode both into the LRU cache.
+        let c_base = b.clip("SFX01").unwrap();
+        let c_keep = b.clip("KEEP").unwrap();
+        assert_eq!(c_base.samples, base_pcm.samples);
+        let expected_bytes = (c_base.samples.len() + c_keep.samples.len()) * 2;
+        assert_eq!(b.cache_bytes(), expected_bytes);
+
+        // Invalid replacement is rejected without touching the existing source or generation.
+        let gen_before = b.generation();
+        assert!(!b.override_file_bytes("sfx01", Arc::new(b"not audio".to_vec())));
+        assert_eq!(b.generation(), gen_before);
+        assert_eq!(b.cache_bytes(), expected_bytes);
+        assert!(Arc::ptr_eq(&c_base, &b.clip("sfx01").unwrap()));
+
+        // Valid WAV replacement evicts only `sfx01`, subtracts its cached bytes,
+        // bumps generation, and decodes the replacement on next lookup.
+        assert!(b.override_file_bytes("SfX01", Arc::new(mod_pcm.to_wav())));
+        assert_ne!(b.generation(), gen_before);
+        assert_eq!(b.cache_bytes(), c_keep.samples.len() * 2);
+        assert!(Arc::ptr_eq(&c_keep, &b.clip("keep").unwrap()));
+        let c_mod = b.clip("sfx01").unwrap();
+        assert_eq!(c_mod.samples, mod_pcm.samples);
+        assert_eq!(
+            b.cache_bytes(),
+            (c_mod.samples.len() + c_keep.samples.len()) * 2
+        );
+
+        // Valid AUD replacement also works and adds new stems cleanly.
+        let gen_aud = b.generation();
+        assert!(b.override_file_bytes("brand_new", Arc::new(aud)));
+        assert_ne!(b.generation(), gen_aud);
+        assert!(b.clip("BRAND_NEW").unwrap().frames() >= 600);
+    }
+
+    #[test]
+    fn validate_within_caps_decoded_pcm_for_wav_and_westwood_aud() {
+        // WAV: 600 mono 16-bit samples = 1200 decoded PCM bytes.
+        let pcm = tone(22050, 1, 5);
+        let (ima, _) = glasnost_fmt::wav::ima_wav(&pcm, 256);
+        let decoded_wav_bytes = WavInfo::parse(&ima).unwrap().frames(ima.len()) as usize * 2;
+        assert!(validate_wav_within(&ima, decoded_wav_bytes).is_some());
+        assert!(validate_wav_within(&ima, decoded_wav_bytes - 1).is_none());
+
+        // Small valid Westwood AUD: 600 mono 8-bit samples = 1200 decoded 16-bit PCM bytes.
+        let ww = AudWriter {
+            compression: AudCompression::Westwood,
+            pcm: pcm.clone(),
+            chunk_frames: 256,
+        }
+        .write();
+        assert!(validate_aud_within(&ww, 1200));
+        assert!(!validate_aud_within(&ww, 1199));
+
+        // Tiny Westwood AUD decompression bomb claiming >16 MiB decoded 16-bit PCM
+        // (140 chunks * 64_000 8-bit samples = 8_960_000 samples = 17_920_000 PCM bytes).
+        let chunk_out: u16 = 64_000;
+        let chunk_in: u16 = 1_000;
+        let chunks: u32 = 140;
+        let output_size = u32::from(chunk_out) * chunks;
+        let compressed_size = (8 + u32::from(chunk_in)) * chunks;
+        let mut bomb = Vec::with_capacity(12 + compressed_size as usize);
+        bomb.extend_from_slice(&22050u16.to_le_bytes());
+        bomb.extend_from_slice(&compressed_size.to_le_bytes());
+        bomb.extend_from_slice(&output_size.to_le_bytes());
+        bomb.push(0); // mono 8-bit
+        bomb.push(AudCompression::Westwood.code());
+        for _ in 0..chunks {
+            bomb.extend_from_slice(&chunk_in.to_le_bytes());
+            bomb.extend_from_slice(&chunk_out.to_le_bytes());
+            bomb.extend_from_slice(&glasnost_fmt::aud::CHUNK_ID.to_le_bytes());
+            bomb.resize(bomb.len() + usize::from(chunk_in), 0x00);
+        }
+        assert!(bomb.len() < 200 * 1024);
+        assert!(Aud::parse(&bomb).is_ok(), "structurally valid AUD header");
+        assert!(!validate_aud_within(&bomb, 16 * 1024 * 1024));
+    }
+
+    #[test]
+    fn override_file_bytes_accepts_aud_starting_with_riff_bytes() {
+        // AUD header bytes 0..2 are u16 sample_rate (`RI` = 18770 Hz) and bytes
+        // 2..6 are u32 compressed_size (`FF\0\0` = 0x00004646 = 17990 bytes).
+        // Two IMA chunks of 18000 and 17948 mono samples yield:
+        // (8 + 9000) + (8 + 8974) = 17990 compressed bytes.
+        let sample_rate = u32::from(u16::from_le_bytes(*b"RI"));
+        let pcm = Pcm::synthetic_tone(sample_rate, 1, 18_000 + 17_948, 40, 5000, 7);
+        let aud = AudWriter {
+            compression: AudCompression::Ima,
+            pcm,
+            chunk_frames: 18_000,
+        }
+        .write();
+        assert!(aud.starts_with(b"RIFF"), "AUD starts with RIFF magic");
+        assert!(validate_wav(&aud).is_none());
+        assert!(validate_aud(&aud));
+
+        let mut bank = SoundBank::new();
+        assert!(bank.override_file_bytes("riff_aud", Arc::new(aud)));
+        assert_eq!(bank.clip("RIFF_AUD").unwrap().frames(), 18_000 + 17_948);
     }
 }
