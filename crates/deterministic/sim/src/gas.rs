@@ -1705,6 +1705,7 @@ fn second_pass(w: &mut World, sys: ObjectId) {
     let rules = w.rules_arc();
     // The list is taken out while its particles move and put back after:
     // a move reads no system's particles.
+    let _ = w.gas.live_particle_count();
     let Some(mut list) = w
         .gas
         .systems

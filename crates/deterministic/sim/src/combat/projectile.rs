@@ -813,10 +813,15 @@ fn turn_step(w: &World, pr: &Projectile, rot: i32, near: bool) -> i32 {
 }
 
 /// Turns facing `cur` towards `goal` by step `t` (S-0306 F7).
-fn turn_towards(cur: i32, goal: i32, t: i32) -> i32 {
+fn turn_towards(cur: i32, goal: i32, t: i32, capped: bool) -> i32 {
     let d = delta(cur as u16, goal as u16);
     // spec: S-0306 F7 (|t| ≥ |δ|: the goal; else f + t for δ ≥ 0, f − t for δ < 0, 16-bit)
-    if t.unsigned_abs() >= d.unsigned_abs() {
+    let reaches = if capped {
+        t.unsigned_abs() >= d.unsigned_abs()
+    } else {
+        t.wrapping_abs() >= d.wrapping_abs()
+    };
+    if reaches {
         goal
     } else if d >= 0 {
         i32::from(cur.wrapping_add(t) as u16)
@@ -932,7 +937,7 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
             q.table_direction,
             mode,
         ));
-        let yn = turn_towards(yc, yg, t);
+        let yn = turn_towards(yc, yg, t, w.object_cap_active());
         let zero = F64::ZERO;
         // spec: S-0306 F11 (H = r(RZ₅₃(Vₓ² + V_y²)), r(10000) when both are 0)
         let h = if v[0].eq_num(zero) && v[1].eq_num(zero) {
@@ -1010,16 +1015,22 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
         };
         let pc = pitch_of(w, v);
         let m = speed(w, v);
+        let capped = w.object_cap_active();
         let pn = if level_keep {
             pc
         } else {
             let d = i32::from((goal - pc) as i16);
-            if step.abs() >= d.abs() {
+            let reaches = if capped {
+                step.unsigned_abs() >= d.unsigned_abs()
+            } else {
+                step.wrapping_abs() >= d.wrapping_abs()
+            };
+            if reaches {
                 goal
             } else if d >= 0 {
-                pc + step
+                pc.wrapping_add(step)
             } else {
-                pc - step
+                pc.wrapping_sub(step)
             }
         };
         v = rebuild(w, v, pc, pn, m);
@@ -1029,12 +1040,17 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
         let pc = pitch_of(w, v);
         let m = speed(w, v);
         let d = i32::from((8192 - pc) as i16);
-        let pn = if t.abs() >= d.abs() {
+        let reaches = if w.object_cap_active() {
+            t.unsigned_abs() >= d.unsigned_abs()
+        } else {
+            t.wrapping_abs() >= d.wrapping_abs()
+        };
+        let pn = if reaches {
             8192
         } else if d >= 0 {
-            pc + t
+            pc.wrapping_add(t)
         } else {
-            pc - t
+            pc.wrapping_sub(t)
         };
         v = rebuild(w, v, pc, pn, m);
         (v, v, 0)

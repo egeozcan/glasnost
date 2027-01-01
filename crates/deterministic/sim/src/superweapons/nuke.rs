@@ -211,16 +211,19 @@ pub fn one_time(w: &mut World, h: Option<HouseId>, i: u32, cell: CellXY) {
     };
     let mut p = super::cell_point(w, cell, true);
     // spec: S-0513 F2 (z₀ = h(c) + b + 20 000 leptons)
-    let Some(z) = p.z.checked_add(ONE_TIME_HEIGHT) else {
-        return;
-    };
-    if w.object_cap_active()
-        && (!(0..=crate::air::MAX_SAFE_ALTITUDE).contains(&z)
-            || w.projectiles.len() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES)
-    {
-        return;
+    if w.object_cap_active() {
+        let Some(z) = p.z.checked_add(ONE_TIME_HEIGHT) else {
+            return;
+        };
+        if !(0..=crate::air::MAX_SAFE_ALTITUDE).contains(&z)
+            || w.projectiles.len() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+        {
+            return;
+        }
+        p.z = z;
+    } else {
+        p.z = p.z.wrapping_add(ONE_TIME_HEIGHT);
     }
-    p.z = z;
     let mode = w.rules().mode;
     let speed = w.rules().combat.weapon(payload).speed;
     // spec: S-0513 claim 10 and F2 (straight down at 100 leptons per tick; no owner, the payload weapon's damage, warhead and speed)
@@ -360,13 +363,17 @@ pub fn burst(w: &mut World, up: &Projectile) {
     });
     let mut p = super::cell_point(w, cell, false);
     // spec: S-0513 F8 (z₀ = h(c) + A_up, the upward projectile type's detonation altitude, no bridge lift)
-    let Some(z) = p.z.checked_add(alt) else {
-        return;
-    };
-    if w.object_cap_active() && !(0..=crate::air::MAX_SAFE_ALTITUDE).contains(&z) {
-        return;
+    if w.object_cap_active() {
+        let Some(z) = p.z.checked_add(alt) else {
+            return;
+        };
+        if !(0..=crate::air::MAX_SAFE_ALTITUDE).contains(&z) {
+            return;
+        }
+        p.z = z;
+    } else {
+        p.z = p.z.wrapping_add(alt);
     }
-    p.z = z;
     // spec: S-0513 claim 9 (owned by the upward missile's owner: the silo, or no object if it left play; its current house is credited, claim 13)
     let owner = up.attacker.filter(|&s| w.obj(s).is_some());
     let house = owner.and_then(|s| w.obj(s)).and_then(|o| o.owner);
@@ -386,16 +393,19 @@ pub fn waypoint(w: &mut World, cell: CellXY) {
     };
     let mut p = super::cell_point(w, cell, true);
     // spec: S-0524 claim 3 and Formulas (start = surface-centre point + bridge lift + (0, 0, 20 000))
-    let Some(z) = p.z.checked_add(ONE_TIME_HEIGHT) else {
-        return;
-    };
-    if w.object_cap_active()
-        && (!(0..=crate::air::MAX_SAFE_ALTITUDE).contains(&z)
-            || w.projectiles.len() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES)
-    {
-        return;
+    if w.object_cap_active() {
+        let Some(z) = p.z.checked_add(ONE_TIME_HEIGHT) else {
+            return;
+        };
+        if !(0..=crate::air::MAX_SAFE_ALTITUDE).contains(&z)
+            || w.projectiles.len() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+        {
+            return;
+        }
+        p.z = z;
+    } else {
+        p.z = p.z.wrapping_add(ONE_TIME_HEIGHT);
     }
-    p.z = z;
     let mode = w.rules().mode;
     // spec: S-0524 Formulas (p = 1.5707483884323126 radians, table sine and cosine of S-0105 F1)
     let angle = crate::rules::nearest_double("1.5707483884323126");

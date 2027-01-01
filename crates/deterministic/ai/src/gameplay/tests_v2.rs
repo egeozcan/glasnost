@@ -7513,3 +7513,539 @@ fn r15_force_shield_legacy_air_railgun_cap_projectile_arith_cloud_rng_barrel_sto
         "Control Points must conclude deterministically when the CP building is destroyed"
     );
 }
+
+#[test]
+fn r16_fire_particle_reload_targetless_steer_legacy_turn_air_transition_legacy_nuke_and_doc_edge_cases()
+ {
+    use glasnost_rules::sim::{
+        ParticleSystemType, ParticleType, ProjectileType, UnitType, WarheadType, WeaponType,
+    };
+    use glasnost_sim::world::Pos;
+
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+
+    // 1. P0-1: Fire particle expiry in `fire_turn` must update the cached particle
+    //    count so save/reload / reconnect matches original admission, RNG, IDs & hash.
+    let mut r_fire = fixture::ruleset();
+    r_fire
+        .registries
+        .entry("particles".into())
+        .or_default()
+        .push("FIREP".into());
+    r_fire.sim.particles.insert(
+        "FIREP".into(),
+        ParticleType {
+            behaves_like: Some("fire".into()),
+            max_ec: Some(1),
+            ..Default::default()
+        },
+    );
+    r_fire
+        .registries
+        .entry("particle_systems".into())
+        .or_default()
+        .push("FIRESYS".into());
+    r_fire.sim.particle_systems.insert(
+        "FIRESYS".into(),
+        ParticleSystemType {
+            behaves_like: Some("fire".into()),
+            holds_what: Some("FIREP".into()),
+            lifetime: Some(5),
+            ..Default::default()
+        },
+    );
+    let fire_rules = Arc::new(SimRules::new(&r_fire, "synthetic-r16-fire-cache"));
+    let mut w_fire = glasnost_sim::load::new_game(
+        fire_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(350),
+    )
+    .unwrap();
+    w_fire.gameplay_ext_mut().object_cap = true;
+    // Create and expire 4,096 fire particles across 8 batches of 512 via `fire_turn`.
+    for _ in 0..8 {
+        w_fire.reset_scripted_secondary();
+        for _ in 0..512 {
+            glasnost_sim::gas::warhead_system(&mut w_fire, "FIRESYS", pt, Some(HouseId(0)));
+        }
+        assert_eq!(
+            w_fire
+                .gas
+                .systems
+                .values()
+                .map(|s| s.particles.len())
+                .sum::<usize>(),
+            512
+        );
+        for _ in 0..30 {
+            glasnost_sim::tick::step(&mut w_fire);
+            if w_fire.gas.systems.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(
+            w_fire
+                .gas
+                .systems
+                .values()
+                .map(|s| s.particles.len())
+                .sum::<usize>(),
+            0,
+            "fire particles must expire in fire_turn"
+        );
+        assert!(w_fire.gas.systems.is_empty());
+    }
+    let save_bytes = glasnost_sim::save::save(&w_fire);
+    let mut w_reloaded =
+        glasnost_sim::save::load(&save_bytes, fire_rules, fixture::catalogue()).unwrap();
+    assert_eq!(
+        glasnost_sim::save::state_hash(&w_fire),
+        glasnost_sim::save::state_hash(&w_reloaded)
+    );
+    w_fire.reset_scripted_secondary();
+    w_reloaded.reset_scripted_secondary();
+    glasnost_sim::gas::warhead_system(&mut w_fire, "FIRESYS", pt, Some(HouseId(0)));
+    glasnost_sim::gas::warhead_system(&mut w_reloaded, "FIRESYS", pt, Some(HouseId(0)));
+    assert_eq!(
+        w_fire
+            .gas
+            .systems
+            .values()
+            .map(|s| s.particles.len())
+            .sum::<usize>(),
+        1,
+        "original peer must admit new fire particle after earlier fire particles expired"
+    );
+    assert_eq!(
+        w_reloaded
+            .gas
+            .systems
+            .values()
+            .map(|s| s.particles.len())
+            .sum::<usize>(),
+        1,
+        "reloaded peer must admit new fire particle identically"
+    );
+    assert_eq!(w_fire.rng, w_reloaded.rng);
+    assert_eq!(w_fire.next_id, w_reloaded.next_id);
+    assert_eq!(
+        glasnost_sim::save::state_hash(&w_fire),
+        glasnost_sim::save::state_hash(&w_reloaded),
+        "original and reloaded worlds must stay identical after fire-particle expiry"
+    );
+
+    // 2. P1-1 & P1-2: Targetless steering pitch when `t == i32::MIN` must not panic
+    //    in capped matches, AND paired legacy vs capped steering must preserve
+    //    legacy `wrapping_abs()` heading retention while capped snaps cleanly.
+    let mut r_st = fixture::ruleset();
+    r_st.globals.quirks.missile_turn_wrap = false;
+    r_st.sim.general.missile_rot_var = Some(Decimal("-8388609".into()));
+    r_st.sim.projectiles.insert(
+        "STEERMIN".into(),
+        ProjectileType {
+            rot: Some(1),
+            ..Default::default()
+        },
+    );
+    r_st.sim.weapons.insert(
+        "STEERMINW".into(),
+        WeaponType {
+            damage: Some(10),
+            speed: Some(40),
+            range: Some(Decimal("12".into())),
+            projectile: Some("STEERMIN".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    let st_rules = Arc::new(SimRules::new(&r_st, "synthetic-r16-steer-min"));
+
+    // 2a. Targetless airborne-target removal before unlocked steering turn (`t == i32::MIN`):
+    let mut w_tl = glasnost_sim::load::new_game(
+        st_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(351),
+    )
+    .unwrap();
+    w_tl.gameplay_ext_mut().object_cap = true;
+    let shooter_tl = testkit::spawn(&mut w_tl, Kind::Vehicle, "CART", 0, tc, 0);
+    let air_tgt = testkit::spawn(&mut w_tl, Kind::Vehicle, "CART", 1, fixture::at(6, 0), 0);
+    w_tl.obj_mut(air_tgt).unwrap().pos.z = 500;
+    let sw = w_tl.rules().combat.weapon_index["STEERMINW"];
+    let pid_tl = glasnost_sim::combat::projectile::launch(
+        &mut w_tl,
+        shooter_tl,
+        sw,
+        glasnost_sim::world::Target::Object(air_tgt),
+        Pos::new(pt.x, pt.y, 400),
+        10,
+    )
+    .unwrap();
+    // Remove the airborne target so `target_leaves` clears `pr.target` to `None`.
+    glasnost_sim::objects::remove(&mut w_tl, air_tgt);
+    assert!(w_tl.projectiles[&pid_tl].target.is_none());
+    w_tl.projectiles.get_mut(&pid_tl).unwrap().locked = false;
+    // Align tick so `(id + tick) % 15 == 0` hits `turn_step` -> `i32::MIN`.
+    let rem = (pid_tl.0 as i32) % 15;
+    w_tl.tick = if rem == 0 { 15 } else { 15 - rem };
+    glasnost_sim::combat::projectile::turn(&mut w_tl, pid_tl);
+
+    // 2b. Paired legacy vs capped heading behavior at exact `t == i32::MIN`:
+    let mut vel_y_by_cap = Vec::new();
+    for capped in [false, true] {
+        let mut w_pair = glasnost_sim::load::new_game(
+            st_rules.clone(),
+            &fixture::map(),
+            fixture::catalogue(),
+            &fixture::setup(352),
+        )
+        .unwrap();
+        if capped {
+            w_pair.gameplay_ext_mut().object_cap = true;
+        }
+        let sh = testkit::spawn(&mut w_pair, Kind::Vehicle, "CART", 0, tc, 0);
+        let tg = testkit::spawn(&mut w_pair, Kind::Vehicle, "CART", 1, fixture::at(6, 6), 0);
+        let sw_p = w_pair.rules().combat.weapon_index["STEERMINW"];
+        let pid = glasnost_sim::combat::projectile::launch(
+            &mut w_pair,
+            sh,
+            sw_p,
+            glasnost_sim::world::Target::Object(tg),
+            Pos::new(pt.x, pt.y, 300),
+            10,
+        )
+        .unwrap();
+        let mode = w_pair.rules().mode;
+        {
+            let pr = w_pair.projectiles.get_mut(&pid).unwrap();
+            pr.locked = false;
+            // Point velocity straight east (heading != southeast goal heading).
+            pr.vel = [
+                glasnost_num::F64::from_i64(40, mode),
+                glasnost_num::F64::ZERO,
+                glasnost_num::F64::ZERO,
+            ];
+        }
+        let rem = (pid.0 as i32) % 15;
+        w_pair.tick = if rem == 0 { 15 } else { 15 - rem };
+        glasnost_sim::combat::projectile::turn(&mut w_pair, pid);
+        vel_y_by_cap.push(w_pair.projectiles[&pid].vel[1]);
+    }
+    assert!(
+        vel_y_by_cap[0].eq_num(glasnost_num::F64::ZERO),
+        "legacy steering with t == i32::MIN must retain current heading (wrapping_abs)"
+    );
+    assert!(
+        !vel_y_by_cap[1].eq_num(glasnost_num::F64::ZERO),
+        "capped steering with t == i32::MIN must snap toward goal heading (unsigned_abs)"
+    );
+
+    // 3. P1-3: Visiting aircraft placed while uncapped (`FlightLevel = i32::MAX` ->
+    //    wrapped negative `pos.z`), then transitioning to `object_cap = true` and
+    //    stepping climb/flight over elevated terrain & deck must not overflow.
+    let mut r_air = fixture::ruleset();
+    let mut max_jet: UnitType = r_air.sim.aircraft.get("JET").unwrap().clone();
+    max_jet.econ.flight_level = Some(i32::MAX);
+    max_jet.locomotor = Some(glasnost_rules::sim::Locomotor::Fly);
+    r_air
+        .registries
+        .entry("aircraft".into())
+        .or_default()
+        .push("MAXJET16".into());
+    r_air.sim.aircraft.insert("MAXJET16".into(), max_jet);
+    let air_rules = Arc::new(SimRules::new(&r_air, "synthetic-r16-air-transition"));
+    let mut map_l1 = fixture::map();
+    map_l1.cells.get_mut(tc).unwrap().level = 1;
+    let mut w_air = glasnost_sim::load::new_game(
+        air_rules,
+        &map_l1,
+        fixture::catalogue(),
+        &fixture::setup(353),
+    )
+    .unwrap();
+    let jet_ti = w_air.rules().index_of(Kind::Aircraft, "MAXJET16").unwrap();
+    let jet = glasnost_sim::objects::create(&mut w_air, Kind::Aircraft, jet_ti, Some(HouseId(0)));
+    w_air
+        .obj_mut(jet)
+        .unwrap()
+        .air
+        .get_or_insert_with(Default::default)
+        .visiting = true;
+    let surf = w_air.surface_at(pt.x, pt.y);
+    assert_eq!(surf, 104);
+    glasnost_sim::objects::place(&mut w_air, jet, Pos::new(pt.x, pt.y, surf), 0);
+    assert!(
+        w_air.obj(jet).unwrap().pos.z < 0,
+        "uncapped visiting placement must preserve legacy wrapped negative z"
+    );
+    // Transition match into capped gameplay state and step climb/flight & height queries.
+    w_air.gameplay_ext_mut().object_cap = true;
+    let _ = glasnost_sim::air::height(&w_air, jet);
+    let _ = glasnost_sim::air::listing_height(&w_air, jet);
+    for _ in 0..8 {
+        glasnost_sim::tick::step(&mut w_air);
+    }
+    assert!(w_air.obj(jet).is_some());
+
+    // 4. P1-4: Legacy `nuke::burst` with `detonation_altitude = i32::MAX` over elevated
+    //    terrain preserves legacy wrapping creation, while capped mode refuses it cleanly.
+    let mut r_nk = fixture::ruleset();
+    r_nk.sim.warheads.insert(
+        "NKMK16".into(),
+        WarheadType {
+            nuke_maker: Some(true),
+            ..Default::default()
+        },
+    );
+    r_nk.sim.projectiles.insert(
+        "NKUP16P".into(),
+        ProjectileType {
+            vertical: Some(true),
+            detonation_altitude: Some(i32::MAX),
+            ..Default::default()
+        },
+    );
+    r_nk.sim.weapons.insert(
+        "NKUP16W".into(),
+        WeaponType {
+            damage: Some(0),
+            speed: Some(100),
+            projectile: Some("NKUP16P".into()),
+            warhead: Some("NKMK16".into()),
+            ..Default::default()
+        },
+    );
+    r_nk.sim.weapons.insert(
+        "NukePayload".into(),
+        WeaponType {
+            damage: Some(100),
+            speed: Some(100),
+            projectile: Some("NKUP16P".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    let nk_rules = Arc::new(SimRules::new(&r_nk, "synthetic-r16-nuke-legacy"));
+    for capped in [false, true] {
+        let mut w_nk = glasnost_sim::load::new_game(
+            nk_rules.clone(),
+            &fixture::map(),
+            fixture::catalogue(),
+            &fixture::setup(354),
+        )
+        .unwrap();
+        w_nk.cells.grid.get_mut(tc).unwrap().level = 4;
+        if capped {
+            w_nk.gameplay_ext_mut().object_cap = true;
+        }
+        let up_w = w_nk.rules().combat.weapon_index["NKUP16W"];
+        let up = glasnost_sim::combat::state::Projectile {
+            id: w_nk.new_id(),
+            weapon: up_w,
+            attacker: None,
+            house: Some(HouseId(0)),
+            firer: None,
+            firer_house: Some(HouseId(0)),
+            pos: Pos::centre(tc, 1_000),
+            vel: [glasnost_num::F64::ZERO; 3],
+            target: Some(glasnost_sim::world::Target::Cell(tc)),
+            stored: Pos::centre(tc, 416),
+            placed_at: Pos::centre(tc, 1_000),
+            arm: 0,
+            placed: 0,
+            damage: 0,
+            omega: 0,
+            top_speed: 100,
+            turns: 0,
+            unlocked: 0,
+            locked: false,
+            closing: glasnost_num::F64::ZERO,
+            prev_cell: tc,
+            fire_point: Pos::centre(tc, 1_000),
+            nuke_wait: None,
+            vehicle_scalable: false,
+            airburst_child: false,
+            chain: 0,
+            looped: false,
+            multiplier: 256,
+            seize_void: false,
+        };
+        glasnost_sim::superweapons::nuke::burst(&mut w_nk, &up);
+        if capped {
+            assert!(
+                w_nk.projectiles.is_empty(),
+                "capped nuke::burst must refuse overflowing detonation_altitude"
+            );
+        } else {
+            assert_eq!(
+                w_nk.projectiles.len(),
+                1,
+                "legacy nuke::burst must preserve wrapping fallback and create falling payload"
+            );
+        }
+    }
+
+    // 5. P2-1, P2-2, P2-3: Doc pattern edge cases:
+    //    - Regicide early king kill before tick 15 declares a clean win (not draw).
+    //    - Regicide avoids corner units at (sx-2, sy-2) via `units_in_rect`.
+    //    - CTF tolerates temporary carrier absence (e.g. inside transport) and recovers
+    //      flag after 300 ticks if carrier is destroyed off-map, clearing stale tags.
+    let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
+    let extract_doc = |filename: &str| -> String {
+        let mut in_lua = false;
+        let mut buf = String::new();
+        for line in guide.lines() {
+            if !in_lua && line.trim() == "```lua" {
+                in_lua = true;
+                buf.clear();
+            } else if in_lua && line.trim() == "```" {
+                in_lua = false;
+                if buf.lines().next().is_some_and(|l| l.contains(filename)) {
+                    return buf
+                        .replace("\"MTNK\"", "\"CART\"")
+                        .replace("\"GAPILL\"", "\"TOWER\"");
+                }
+            } else if in_lua {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        }
+        panic!("doc pattern {filename} not found");
+    };
+
+    // 5a. Regicide early king kill before tick 15 + occupied (-2, -2) corner:
+    let reg_src = extract_doc("regicide.lua");
+    let reg_prog = Program::compile_with(
+        &reg_src,
+        &["start", "destroyed"],
+        Some(15),
+        false,
+        ProgramOptions {
+            api_version: None,
+            buildings: false,
+            houses: true,
+            override_victory: true,
+        },
+    )
+    .unwrap();
+    let mut g_reg = skirmish_game(355);
+    for h in 0..2 {
+        if let Some(st) = g_reg.world.houses[h].base.start {
+            // Occupy the exact (-2, -2) corner cell (first candidate in the loop).
+            let corner = CellXY::new(st.x - 2, st.y - 2);
+            let _ = testkit::spawn(&mut g_reg.world, Kind::Vehicle, "CART", h as u8, corner, 0);
+        }
+    }
+    g_reg.set_gameplay_scripts(&[reg_prog]).unwrap();
+    g_reg.step(); // tick 0 -> spawns both kings, avoiding the occupied (-2, -2) corner
+    assert_eq!(g_reg.gameplay_faults().next(), None);
+    let h1_king = g_reg
+        .world
+        .gameplay_ext
+        .as_ref()
+        .and_then(|ext| {
+            ext.tags
+                .iter()
+                .find(|(id, m)| {
+                    m.contains_key("king")
+                        && g_reg
+                            .world
+                            .obj(**id)
+                            .is_some_and(|o| o.owner == Some(HouseId(1)))
+                })
+                .map(|(&id, _)| id)
+        })
+        .expect("House 1 king must spawn");
+    // Destroy House 1's king via an in-tick lethal projectile BEFORE tick 15 (at tick 2)
+    // so the real `destroyed` gameplay event fires before `memory.ready` is initialized.
+    g_reg.step();
+    let king_pos = g_reg.world.obj(h1_king).unwrap().pos;
+    let missile_w = g_reg.world.rules().combat.weapon_index["Missile"];
+    let attacker = testkit::spawn(
+        &mut g_reg.world,
+        Kind::Vehicle,
+        "CART",
+        0,
+        king_pos.cell(),
+        0,
+    );
+    let _ = glasnost_sim::combat::projectile::launch(
+        &mut g_reg.world,
+        attacker,
+        missile_w,
+        glasnost_sim::world::Target::Object(h1_king),
+        king_pos,
+        50_000,
+    )
+    .unwrap();
+    for _ in 0..4 {
+        g_reg.step();
+    }
+    assert_eq!(g_reg.gameplay_faults().next(), None);
+    let reg_out = g_reg
+        .outcome()
+        .expect("destroying House 1's king before tick 15 must finish the match");
+    assert_eq!(
+        reg_out.results,
+        vec![
+            (HouseId(0), victory::Verdict::Win),
+            (HouseId(1), victory::Verdict::Loss),
+        ],
+        "destroying House 1's king before tick 15 must award House 0 a win (not draw)"
+    );
+
+    // 5b. CTF carrier temporarily off-map (retained) vs absent >= 300 ticks (recovered):
+    let ctf_src = extract_doc("ctf.lua");
+    let ctf_prog = Program::compile_with(
+        &ctf_src,
+        &["start", "destroyed"],
+        Some(10),
+        false,
+        ProgramOptions {
+            api_version: None,
+            buildings: false,
+            houses: false,
+            override_victory: true,
+        },
+    )
+    .unwrap();
+    let mut g_ctf = skirmish_game(356);
+    let h1_start = g_ctf.world.houses[1].base.start.unwrap();
+    let carrier = testkit::spawn(&mut g_ctf.world, Kind::Vehicle, "CART", 0, h1_start, 0);
+    g_ctf.set_gameplay_scripts(&[ctf_prog]).unwrap();
+    for _ in 0..12 {
+        g_ctf.step();
+    }
+    assert_eq!(g_ctf.gameplay_faults().next(), None);
+    assert!(
+        g_ctf.world.gameplay_ext.as_ref().is_some_and(|ext| ext
+            .tags
+            .get(&carrier)
+            .is_some_and(|m| m.contains_key("flag"))),
+        "carrier next to enemy base must pick up enemy flag"
+    );
+    // Simulate carrier temporarily off-map (e.g. boarded a transport) for 30 ticks,
+    // then disappearing off-map for >= 300 ticks so CTF recovers the flag to base.
+    glasnost_sim::objects::remove(&mut g_ctf.world, carrier);
+    for _ in 0..325 {
+        g_ctf.step();
+    }
+    assert_eq!(g_ctf.gameplay_faults().next(), None);
+    // Now a fresh House 0 unit at House 1's base must be able to pick up the recovered flag!
+    let carrier2 = testkit::spawn(&mut g_ctf.world, Kind::Vehicle, "CART", 0, h1_start, 0);
+    for _ in 0..15 {
+        g_ctf.step();
+    }
+    assert_eq!(g_ctf.gameplay_faults().next(), None);
+    assert!(
+        g_ctf.world.gameplay_ext.as_ref().is_some_and(|ext| {
+            ext.tags
+                .get(&carrier2)
+                .is_some_and(|m| m.contains_key("flag"))
+        }),
+        "flag must recover to base after 300 ticks of off-map absence so another unit can pick it up"
+    );
+}

@@ -374,6 +374,15 @@ pub fn deck_marked(w: &World, id: ObjectId) -> bool {
         .is_some_and(|a| a.deck)
 }
 
+#[inline]
+fn rel_surface(w: &World, z: i32, surface: i32) -> i32 {
+    if w.object_cap_active() {
+        z.saturating_sub(surface)
+    } else {
+        z.wrapping_sub(surface)
+    }
+}
+
 /// Whether altitude calculations use the bridge deck as the reference:
 /// the aircraft is marked, or it is unmarked, over a high-bridge cell and at
 /// least 416 leptons above the terrain (S-0501 Terms, *height*).
@@ -382,8 +391,9 @@ fn deck_reference(w: &World, id: ObjectId) -> bool {
     if o.air.as_ref().is_some_and(|a| a.deck) {
         return true;
     }
+    let surf = w.surface_at(o.pos.x, o.pos.y);
     // spec: S-0501 Terms (height: an unmarked aircraft at least 416 leptons above terrain on a high-bridge cell also uses the deck as its reference; claim 43 distinguishes this temporary reference from the mark)
-    w.high_bridge(o.pos.cell()) && o.pos.z - w.surface_at(o.pos.x, o.pos.y) >= DECK_ALLOWANCE
+    w.high_bridge(o.pos.cell()) && rel_surface(w, o.pos.z, surf) >= DECK_ALLOWANCE
 }
 
 /// The world height that *h* = 0 stands for (S-0501 Terms): the terrain
@@ -801,7 +811,8 @@ pub fn placed(w: &mut World, id: ObjectId) {
     }
     a.entered = usable;
     // spec: S-0513 r115 claim 36 (a member that does not move from one bridge deck to another appears on the deck when it lands on a high-bridge cell from the ground; on a high-bridge cell the bridge lift is added) and S-0501 claim 43 (the deck mark is the aircraft's own standing-on-deck state)
-    let on_deck = warped && w.high_bridge(cell) && o.pos.z - surface >= DECK_ALLOWANCE;
+    let on_deck =
+        warped && w.high_bridge(cell) && rel_surface(w, o.pos.z, surface) >= DECK_ALLOWANCE;
     // spec: S-0501 claim 43 (ordinary fresh ground placement replaces the requested height with the terrain height; a placement is no way to require a deck landing: the mark is clear)
     a.deck = on_deck;
     let z = if ground {
@@ -993,7 +1004,8 @@ fn mark_layer(w: &World, id: ObjectId) -> Layer {
     let Some(o) = w.obj(id) else {
         return Layer::Ground;
     };
-    if w.high_bridge(o.pos.cell()) && o.pos.z - w.surface_at(o.pos.x, o.pos.y) >= DECK_ALLOWANCE {
+    let surf = w.surface_at(o.pos.x, o.pos.y);
+    if w.high_bridge(o.pos.cell()) && rel_surface(w, o.pos.z, surf) >= DECK_ALLOWANCE {
         Layer::Deck
     } else {
         Layer::Ground
@@ -1334,7 +1346,16 @@ fn stop_start(w: &World, id: ObjectId, a: &AirState, here: CellXY) -> CellXY {
 pub fn climb(h: i32, held: i32, passengers: bool) -> i32 {
     // spec: S-0501 F1 (c = 10 with passengers, else 20)
     let c = if passengers { 10 } else { 20 };
-    h + (held - h).min(c)
+    h.wrapping_add(held.wrapping_sub(h).min(c))
+}
+
+/// Overflow-safe [`climb`] used in capped gameplay-scripted matches.
+fn climb_capped(h: i32, held: i32, passengers: bool) -> i32 {
+    // spec: S-0501 F1 (c = 10 with passengers, else 20)
+    let c = if passengers { 10 } else { 20 };
+    let step = (i64::from(held) - i64::from(h)).min(i64::from(c));
+    let sum = i64::from(h) + step;
+    i32::try_from(sum).unwrap_or(if sum < 0 { i32::MIN } else { i32::MAX })
 }
 
 /// F2: the descent step (claim 3), with the dead-aircraft floor.
@@ -2138,8 +2159,8 @@ fn touchdown(w: &mut World, id: ObjectId, forget_dest: bool) {
     let Some(o) = w.obj(id).cloned() else { return };
     let surface = w.surface_at(o.pos.x, o.pos.y);
     // spec: S-0501 claim 43 (landing finishes on a high-bridge cell while the world height is at least the terrain surface height plus 416 leptons: the deck mark is set before settling at landing height; an already marked aircraft keeps it)
-    let marked =
-        deck_marked(w, id) || (w.high_bridge(o.pos.cell()) && o.pos.z - surface >= DECK_ALLOWANCE);
+    let marked = deck_marked(w, id)
+        || (w.high_bridge(o.pos.cell()) && rel_surface(w, o.pos.z, surface) >= DECK_ALLOWANCE);
     if let Some(ob) = w.obj_mut(id) {
         ob.pos.z = surface + if marked { DECK_ALLOWANCE } else { 0 };
     }
@@ -2183,8 +2204,8 @@ fn untested_kept(w: &mut World, id: ObjectId) {
     let Some(o) = w.obj(id).cloned() else { return };
     let surface = w.surface_at(o.pos.x, o.pos.y);
     // spec: S-0501 claim 43 (landing finishes on a high-bridge cell while the world height is at least the terrain surface height plus 416 leptons: the deck mark is set; an already marked aircraft keeps it)
-    let marked =
-        deck_marked(w, id) || (w.high_bridge(o.pos.cell()) && o.pos.z - surface >= DECK_ALLOWANCE);
+    let marked = deck_marked(w, id)
+        || (w.high_bridge(o.pos.cell()) && rel_surface(w, o.pos.z, surface) >= DECK_ALLOWANCE);
     if let Some(ob) = w.obj_mut(id) {
         ob.pos.z = surface + if marked { DECK_ALLOWANCE } else { 0 };
     }
@@ -2958,7 +2979,11 @@ fn tick_flight(w: &mut World, id: ObjectId, started_landing: bool) -> bool {
         let climbing = h < a.held && alive;
         let capped = w.object_cap_active();
         let nh = if climbing {
-            climb(h, a.held, passengers(w, id) > 0)
+            if capped {
+                climb_capped(h, a.held, passengers(w, id) > 0)
+            } else {
+                climb(h, a.held, passengers(w, id) > 0)
+            }
         } else if h > a.held {
             if capped {
                 descend_capped(h, a.held, dead)
@@ -3322,8 +3347,8 @@ fn refusal_touchdown_kept(w: &mut World, id: ObjectId) {
     let Some(o) = w.obj(id).cloned() else { return };
     let surface = w.surface_at(o.pos.x, o.pos.y);
     // spec: S-0501 claim 43 (landing finishes on a high-bridge cell while the world height is at least the terrain surface height plus 416 leptons: the deck mark is set; an already marked aircraft keeps it)
-    let marked =
-        deck_marked(w, id) || (w.high_bridge(o.pos.cell()) && o.pos.z - surface >= DECK_ALLOWANCE);
+    let marked = deck_marked(w, id)
+        || (w.high_bridge(o.pos.cell()) && rel_surface(w, o.pos.z, surface) >= DECK_ALLOWANCE);
     if let Some(ob) = w.obj_mut(id) {
         ob.pos.z = surface + if marked { DECK_ALLOWANCE } else { 0 };
     }

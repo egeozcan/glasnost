@@ -373,7 +373,10 @@ if game.tick == 0 then
         return
     end
     memory.bases = { [0] = { x = h0.start_x, y = h0.start_y }, [1] = { x = h1.start_x, y = h1.start_y } }
-    memory.flags = { [0] = { x = h0.start_x, y = h0.start_y, carrier = nil }, [1] = { x = h1.start_x, y = h1.start_y, carrier = nil } }
+    memory.flags = {
+        [0] = { x = h0.start_x, y = h0.start_y, carrier = nil, missing_since = nil },
+        [1] = { x = h1.start_x, y = h1.start_y, carrier = nil, missing_since = nil },
+    }
     memory.captures = { [0] = 0, [1] = 0 }
     return
 end
@@ -383,6 +386,7 @@ for _, e in ipairs(game.events) do
             if memory.flags[side].carrier == e.id then
                 -- Drop flag at carrier destruction cell so either team can recover or return it.
                 memory.flags[side].carrier = nil
+                memory.flags[side].missing_since = nil
                 memory.flags[side].x = e.x
                 memory.flags[side].y = e.y
             end
@@ -393,12 +397,16 @@ for side in range(0, 1) do
     local f = memory.flags[side]
     local enemy = 1 - side
     local base = memory.bases[side]
+    local carriers = game.units_with_tag("flag", side)
     if f.carrier then
-        -- Keep f.carrier assigned while temporarily off-map (e.g. inside a transport);
-        -- only score once the live on-map carrier reaches its home base.
-        local carriers = game.units_with_tag("flag", side)
+        -- Keep f.carrier assigned while temporarily off-map (e.g. inside a transport).
+        -- If absent for 300 ticks (e.g. destroyed inside a transport), return the flag to base;
+        -- any later re-emerging unit has its stale tag cleared below.
         if #carriers > 0 then
             local c = carriers[1]
+            f.missing_since = nil
+            f.x = c.x
+            f.y = c.y
             local home = memory.bases[enemy]
             if (c.x - home.x) * (c.x - home.x) + (c.y - home.y) * (c.y - home.y) <= 9 then
                 unit.set_tag(c, "flag", nil)
@@ -410,8 +418,18 @@ for side in range(0, 1) do
                     game.declare_winner(enemy)
                 end
             end
+        elseif not f.missing_since then
+            f.missing_since = game.tick
+        elseif game.tick - f.missing_since >= 300 then
+            f.carrier = nil
+            f.missing_since = nil
+            f.x = base.x
+            f.y = base.y
         end
     else
+        for _, stale in ipairs(carriers) do
+            unit.set_tag(stale, "flag", nil)
+        end
         local dropped = f.x ~= base.x or f.y ~= base.y
         if dropped and #game.units_in_radius(f.x, f.y, 2, { owner = side, limit = 1 }) > 0 then
             -- Friendly touch returns a dropped flag to its home base.
@@ -422,6 +440,7 @@ for side in range(0, 1) do
             if #nearby > 0 then
                 unit.set_tag(nearby[1], "flag", side)
                 f.carrier = nearby[1].id
+                f.missing_since = nil
             end
         end
     end
@@ -473,24 +492,29 @@ end
 
 ```lua
 -- manifest: { "file": "regicide.lua", "events": ["start", "destroyed"], "every": 15, "houses": true, "override_victory": true }
-local function find_open_cell(sx, sy)
+local function find_open_cell(sx, sy, budget)
     local occ = {}
-    for _, u in ipairs(game.units_in_radius(sx, sy, 2)) do
+    for _, u in ipairs(game.units_in_rect(sx - 2, sy - 2, sx + 2, sy + 2)) do
         occ[u.x * 1024 + u.y] = true
     end
-    for _, b in ipairs(game.buildings_in_radius(sx, sy, 2)) do
+    for _, b in ipairs(game.buildings_in_rect(sx - 2, sy - 2, sx + 2, sy + 2)) do
         for by in range(0, b.height - 1) do
             for bx in range(0, b.width - 1) do
                 occ[(b.x + bx) * 1024 + (b.y + by)] = true
             end
         end
     end
+    local checked = 0
     for dy in range(-2, 2) do
         for dx in range(-2, 2) do
+            if checked >= budget then return nil, nil end
             local cx = sx + dx
             local cy = sy + dy
-            if not occ[cx * 1024 + cy] and game.cell(cx, cy).usable then
-                return cx, cy
+            if not occ[cx * 1024 + cy] then
+                checked = checked + 1
+                if game.cell(cx, cy).usable then
+                    return cx, cy
+                end
             end
         end
     end
@@ -498,25 +522,45 @@ local function find_open_cell(sx, sy)
 end
 if game.tick == 0 then
     memory.ready = false
+    memory.spawned = {}
     memory.kings = {}
+    local players = {}
     for _, h in ipairs(game.houses) do
         if h.role == "player" and not h.removed and not h.observer and h.start_x then
-            local kx, ky = find_open_cell(h.start_x, h.start_y)
-            if kx then
-                local k = game.spawn_unit("MTNK", h.id, kx, ky)
-                unit.set_tag(k, "king", h.id)
-                unit.set_armour(k, 50)
-            end
+            players[#players + 1] = h
+        end
+    end
+    -- Keep total host queries (2 rect queries + cell checks per player) within 32.
+    local cell_budget = 1
+    if #players > 0 then
+        local rem = 32 - (#players * 2)
+        if rem > #players then cell_budget = rem // #players end
+    end
+    for _, h in ipairs(players) do
+        local kx, ky = find_open_cell(h.start_x, h.start_y, cell_budget)
+        if kx then
+            local k = game.spawn_unit("MTNK", h.id, kx, ky)
+            unit.set_tag(k, "king", h.id)
+            unit.set_armour(k, 50)
+            memory.spawned[h.id] = true
         end
     end
     return
 end
 if not memory.ready then
+    local destroyed_owner = {}
+    for _, e in ipairs(game.events) do
+        if e.kind == "destroyed" and e.owner ~= nil then
+            destroyed_owner[e.owner] = true
+        end
+    end
     local count = 0
     for _, h in ipairs(game.houses) do
-        if h.role == "player" and not h.removed and not h.observer and #game.units_with_tag("king", h.id) > 0 then
-            memory.kings[h.id] = true
-            count = count + 1
+        if memory.spawned[h.id] then
+            if #game.units_with_tag("king", h.id) > 0 or destroyed_owner[h.id] then
+                memory.kings[h.id] = true
+                count = count + 1
+            end
         end
     end
     memory.ready = true
@@ -525,14 +569,16 @@ if not memory.ready then
         return
     end
 end
+local lost = {}
 for _, h in ipairs(game.houses) do
     if memory.kings[h.id] and not h.defeated and #game.units_with_tag("king", h.id) == 0 then
         game.defeat_house(h.id, true)
+        lost[h.id] = true
     end
 end
 local alive = {}
 for _, h in ipairs(game.houses) do
-    if memory.kings[h.id] and not h.defeated then alive[#alive + 1] = h.id end
+    if memory.kings[h.id] and not h.defeated and not lost[h.id] then alive[#alive + 1] = h.id end
 end
 if #alive == 1 then
     game.declare_winner(alive[1])
@@ -558,10 +604,10 @@ for side in range(0, 1) do
     local src = memory.lanes[side]
     local dst = memory.lanes[enemy]
     local occ = {}
-    for _, u in ipairs(game.units_in_radius(src.x, src.y, 2)) do
+    for _, u in ipairs(game.units_in_rect(src.x - 2, src.y - 2, src.x + 2, src.y + 2)) do
         occ[u.x * 1024 + u.y] = true
     end
-    for _, b in ipairs(game.buildings_in_radius(src.x, src.y, 2)) do
+    for _, b in ipairs(game.buildings_in_rect(src.x - 2, src.y - 2, src.x + 2, src.y + 2)) do
         for by in range(0, b.height - 1) do
             for bx in range(0, b.width - 1) do
                 occ[(b.x + bx) * 1024 + (b.y + by)] = true
@@ -569,14 +615,18 @@ for side in range(0, 1) do
         end
     end
     local squad = {}
+    local checked = 0
     for dy in range(-2, 2) do
         for dx in range(-2, 2) do
-            if #squad < 2 then
+            if #squad < 2 and checked < 12 then
                 local sx = src.x + dx
                 local sy = src.y + dy
-                if not occ[sx * 1024 + sy] and game.cell(sx, sy).usable then
-                    squad[#squad + 1] = game.spawn_unit("MTNK", side, sx, sy)
-                    occ[sx * 1024 + sy] = true
+                if not occ[sx * 1024 + sy] then
+                    checked = checked + 1
+                    if game.cell(sx, sy).usable then
+                        squad[#squad + 1] = game.spawn_unit("MTNK", side, sx, sy)
+                        occ[sx * 1024 + sy] = true
+                    end
                 end
             end
         end

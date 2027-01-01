@@ -372,6 +372,7 @@ pub fn smoke_turn(w: &mut World, sys: ObjectId) {
     // spec: S-0616 claims 5 and 7 (then each particle without the dead mark moves)
     // The list is taken out while its particles move and put back after:
     // a move reads no system's particles.
+    let _ = w.gas.live_particle_count();
     let Some(mut list) = w
         .gas
         .systems
@@ -667,6 +668,7 @@ pub fn fire_turn(w: &mut World, sys: ObjectId) {
     }
     // The list is taken out while its particles move and put back after:
     // a move reads no system's particles.
+    let _ = w.gas.live_particle_count();
     let Some(mut list) = w
         .gas
         .systems
@@ -679,12 +681,15 @@ pub fn fire_turn(w: &mut World, sys: ObjectId) {
         // spec: S-0616 claim 10 (a particle marked dead in its update still moves in that turn)
         move_one(w, p);
     }
+    let before = list.len();
     // spec: S-0616 claim 10 (particles with the dead mark are removed in a second pass, before the emission; no successors)
     list.retain(|p| !p.dead);
+    let removed = before - list.len();
     let owner = w.gas.systems.get(&sys).and_then(|s| s.owner_object);
     if let Some(s) = w.gas.systems.get_mut(&sys) {
         s.particles = list;
     }
+    w.gas.note_particles_removed(removed);
     // spec: S-0616 claim 10 (no owner object, one that is not an infantry, vehicle, aircraft or building object, or one no longer alive: marked)
     let alive = owner.and_then(|o| w.obj(o)).is_some_and(|o| {
         matches!(
