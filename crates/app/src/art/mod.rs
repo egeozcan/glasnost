@@ -303,7 +303,7 @@ fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     T::deserialize(d).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(untagged)]
 enum ClipRef {
     Name(String),
@@ -644,8 +644,10 @@ const ICON_KINDS: &[(&str, Kind)] = &[
     ("aircraft", Kind::Aircraft),
 ];
 
+const DEFAULT_MODEL_SIZE: u32 = 64;
+
 fn model_size(size: Option<u32>, yaw: f32) -> Result<u32> {
-    let size = size.unwrap_or(64);
+    let size = size.unwrap_or(DEFAULT_MODEL_SIZE);
     if !(4..=128).contains(&size) || !yaw.is_finite() || yaw.abs() > 360.0 {
         return Err("model size or yaw out of range");
     }
@@ -720,6 +722,50 @@ pub(crate) fn fit_icon(image: &Arc<RgbaImage>, bounds: (i32, i32)) -> Arc<RgbaIm
     Arc::new(resized)
 }
 
+/// Parameters that affect model admission in a single layer. Animation playback
+/// settings do not affect the load-time sweep, only the clips and step counts do.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ModelValidationKey {
+    target: String,
+    kind: Option<String>,
+    file: String,
+    turret: Option<String>,
+    barrel: Option<String>,
+    turret_offset: [u32; 3],
+    barrel_offset: [u32; 3],
+    size: u32,
+    yaw: u32,
+    scale: Option<u8>,
+    sweep: Option<Vec<(ClipRef, u8)>>,
+}
+
+impl ModelValidationKey {
+    fn new(model: &ModelEntry, animations: Option<&[(AnimState, ValidatedAnimSpec)]>) -> Self {
+        let obj = resources::extension(&model.file) == "obj";
+        Self {
+            target: model.model.to_ascii_lowercase(),
+            kind: model.kind.as_deref().map(str::to_ascii_lowercase),
+            file: model.file.to_ascii_lowercase(),
+            turret: model.turret_file.as_deref().map(str::to_ascii_lowercase),
+            barrel: model.barrel_file.as_deref().map(str::to_ascii_lowercase),
+            turret_offset: model.turret_offset.unwrap_or_default().map(f32::to_bits),
+            barrel_offset: model.barrel_offset.unwrap_or_default().map(f32::to_bits),
+            size: model.size.unwrap_or(DEFAULT_MODEL_SIZE),
+            yaw: model.yaw.to_bits(),
+            scale: model.scale,
+            sweep: animations.map(|specs| {
+                if obj {
+                    return Vec::new();
+                }
+                specs
+                    .iter()
+                    .map(|(_, spec)| (spec.clip.clone(), spec.steps))
+                    .collect()
+            }),
+        }
+    }
+}
+
 struct LayerLoader<'a, 'b> {
     files: Resources<'a>,
     provider: Option<&'a str>,
@@ -739,6 +785,7 @@ struct LayerLoader<'a, 'b> {
     /// Body-only OBJ fallbacks share a normalized mesh, possibly with an
     /// earlier static entry that did not reserve animated storage.
     charged_bodies: BTreeSet<String>,
+    rejected_models: BTreeMap<ModelValidationKey, &'static str>,
     seen_models: BTreeSet<(ArtKind, usize)>,
     seen_sprites: BTreeSet<Vec<u8>>,
     seen_icons: BTreeSet<TypeRef>,
@@ -811,7 +858,11 @@ impl LayerLoader<'_, '_> {
             return result.clone();
         }
         let result = mesh::load_raw(&mut self.files, file).await;
-        self.raw_meshes.insert(key, result.clone());
+        // An earlier part of this mapping can temporarily occupy the storage
+        // a later part needs. Such a failure belongs to the whole mapping.
+        if !matches!(result, Err(mesh::TRIANGLE_LIMIT)) {
+            self.raw_meshes.insert(key, result.clone());
+        }
         result
     }
 
@@ -862,7 +913,10 @@ impl LayerLoader<'_, '_> {
                 && !self.charged_bodies.contains(&file.to_ascii_lowercase())
             {
                 let raw = self.load_raw_mesh(file).await?;
-                self.rig_budget.reserve_rest(policy, [raw.rest_size()])?;
+                let triangles = self.rig_budget.reserve_rest(policy, [raw.rest_size()])?;
+                if !self.meshes.contains_key(&file.to_ascii_lowercase()) {
+                    self.files.model_work.charge_rig(triangles, 0)?;
+                }
             }
             let mesh = self.load_static_mesh(file).await?;
             return Ok((mesh, None, None, [0.0; 3], [0.0; 3]));
@@ -876,7 +930,7 @@ impl LayerLoader<'_, '_> {
             Some(bf) => Some(self.load_raw_mesh(bf).await?),
             None => None,
         };
-        self.rig_budget.reserve_rest(
+        let triangles = self.rig_budget.reserve_rest(
             policy,
             std::iter::once(&body_raw)
                 .chain(&turret_raw)
@@ -897,6 +951,7 @@ impl LayerLoader<'_, '_> {
             return Err("empty geometry");
         }
         let inv_span = 1.0 / norm_span;
+        self.files.model_work.charge_rig(triangles, 0)?;
         let body_mesh = body_raw.normalize_body(centre, inv_span)?;
         let turret_mesh = turret_raw
             .as_ref()
@@ -917,12 +972,21 @@ impl LayerLoader<'_, '_> {
 
     async fn install(&mut self, id: usize, entry_num: usize, entry: Entry) -> Result<()> {
         let Entry::Model(model) = &entry else {
-            return self.install_entry(id, entry_num, entry).await;
+            return self.install_entry(id, entry_num, entry, None).await;
         };
 
-        // A later failure (including rest-pose rasterization) must drop any
-        // new cached geometry and restore its storage allowance. Sweep work
-        // stays charged across entries and layers once evaluation starts.
+        let animations = model
+            .animations
+            .as_ref()
+            .map(RawAnimations::validate_all)
+            .transpose()?;
+        let key = ModelValidationKey::new(model, animations.as_deref());
+        if let Some(&reason) = self.rejected_models.get(&key) {
+            return Err(reason);
+        }
+
+        // Reclaim only storage on failure. Decode, expansion, sweep and
+        // canonical raster work stay charged across entries and layers.
         let body = model.file.to_ascii_lowercase();
         let new_rig = !self.raw_rigs.contains_key(&body);
         let new_mesh = !self.meshes.contains_key(&body);
@@ -933,25 +997,34 @@ impl LayerLoader<'_, '_> {
             .filter(|key| !self.raw_meshes.contains_key(key))
             .collect();
         let retained_before = (*self.rig_budget, self.files.triangles);
-        let result = self.install_entry(id, entry_num, entry).await;
-        if result.is_err() {
+        let result = self.install_entry(id, entry_num, entry, animations).await;
+        if let Err(reason) = result {
+            self.rejected_models.insert(key, reason);
             (*self.rig_budget, self.files.triangles) = retained_before;
-            // Rig decoding always comes first, so its failures remain valid
-            // as the pack allowance shrinks. Keep those negative cache hits.
+            // Files are immutable within the layer. Keep failed source
+            // decodes cached, but release all newly decoded payloads.
             if new_rig && self.raw_rigs.get(&body).is_some_and(|rig| rig.is_ok()) {
                 self.raw_rigs.remove(&body);
             }
-            if new_mesh {
+            if new_mesh && self.meshes.get(&body).is_some_and(|mesh| mesh.is_ok()) {
                 self.meshes.remove(&body);
             }
             for key in new_sources {
-                self.raw_meshes.remove(&key);
+                if self.raw_meshes.get(&key).is_some_and(|mesh| mesh.is_ok()) {
+                    self.raw_meshes.remove(&key);
+                }
             }
         }
         result
     }
 
-    async fn install_entry(&mut self, id: usize, entry_num: usize, entry: Entry) -> Result<()> {
+    async fn install_entry(
+        &mut self,
+        id: usize,
+        entry_num: usize,
+        entry: Entry,
+        validated_anims: Option<Vec<(AnimState, ValidatedAnimSpec)>>,
+    ) -> Result<()> {
         match entry {
             Entry::Model(m) => {
                 let policy = m.rest_policy();
@@ -966,15 +1039,11 @@ impl LayerLoader<'_, '_> {
                     barrel_file,
                     turret_offset,
                     barrel_offset,
-                    animations,
+                    animations: _,
                 } = *m;
                 let max_scale = entry_scale(self.version, scale)?;
                 let turret_offset = validate_offset(turret_offset)?;
                 let barrel_offset = validate_offset(barrel_offset)?;
-                let validated_anims = animations
-                    .as_ref()
-                    .map(RawAnimations::validate_all)
-                    .transpose()?;
                 let kinds = if kind.is_some() {
                     EXPLICIT_MODEL_KINDS
                 } else {
@@ -1015,7 +1084,7 @@ impl LayerLoader<'_, '_> {
                             Some(bf) => Some(self.load_raw_mesh(bf).await?),
                             None => None,
                         };
-                        self.rig_budget.reserve_rest(
+                        let triangles = self.rig_budget.reserve_rest(
                             policy,
                             std::iter::once(rig.rest_size()).chain(
                                 turret_raw
@@ -1128,6 +1197,7 @@ impl LayerLoader<'_, '_> {
                             size, yaw, shadow, swept_min, swept_max,
                         )?;
 
+                        self.files.model_work.charge_rig(triangles, 0)?;
                         let body_mesh = rig.evaluate_rest(centre, inv_span)?;
                         let turret_mesh = turret_raw
                             .as_ref()
@@ -1251,7 +1321,10 @@ impl LayerLoader<'_, '_> {
                 // the canonical 1× rest pose at load time before registering in `Pack::models`
                 // (preserving existing static vehicle/aircraft runtime fallback semantics).
                 if has_anim_decl || matches!(kind, ArtKind::Buildings | ArtKind::Infantry) {
-                    raster::validate_rest_pose(&candidate)?;
+                    raster::validate_rest_pose(
+                        &candidate,
+                        &mut self.files.model_work.rest_samples,
+                    )?;
                 }
                 if has_anim_decl && candidate.rig.is_none() && !candidate.is_articulated() {
                     // Commit only after validation, alongside the budget and mesh.
@@ -1500,6 +1573,7 @@ struct LoadBudgets {
     v1_decode_pixels: u64,
     v2_decode_upgraded: bool,
     triangles: usize,
+    model_work: resources::ModelWork,
     rig_budget: RigDecodeBudget,
     rig_sweep_tris: u64,
     next_id: usize,
@@ -1516,6 +1590,7 @@ impl Default for LoadBudgets {
             v1_decode_pixels: resources::PACK_PIXELS,
             v2_decode_upgraded: false,
             triangles: resources::PACK_TRIANGLES,
+            model_work: resources::ModelWork::default(),
             rig_budget: RigDecodeBudget::default(),
             rig_sweep_tris: MAX_SWEEP_TRIS_PACK,
             next_id: 0,
@@ -1574,6 +1649,7 @@ async fn load_layer<'a>(
         files = files.with_budgets(decode, budgets.triangles);
         (decode, sheet)
     };
+    files.model_work = budgets.model_work;
     let mut layer_sheet = start_sheet;
     let mut loader = LayerLoader {
         files,
@@ -1588,6 +1664,7 @@ async fn load_layer<'a>(
         raw_rigs: BTreeMap::new(),
         meshes: BTreeMap::new(),
         charged_bodies: BTreeSet::new(),
+        rejected_models: BTreeMap::new(),
         seen_models: BTreeSet::new(),
         seen_sprites: BTreeSet::new(),
         seen_icons: BTreeSet::new(),
@@ -1628,6 +1705,7 @@ async fn load_layer<'a>(
     }
     let (decode_pixels, triangles) = loader.files.remaining_budgets();
     budgets.triangles = triangles;
+    budgets.model_work = loader.files.model_work;
     if version >= 2 {
         budgets.decode_pixels = decode_pixels;
         budgets.sheet_pixels = layer_sheet;

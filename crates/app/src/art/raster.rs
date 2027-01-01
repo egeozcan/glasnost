@@ -553,8 +553,9 @@ impl Poses {
             if self.articulated_failed.contains(&key) {
                 return None;
             }
+            let mut budget = MAX_POSE_RASTER_AREA as usize;
             let (body_img, shadow_img, rect) =
-                match draw_articulated_base_images(model, body, turret, key.3) {
+                match draw_base_images(model, body, turret, key.3, &mut budget) {
                     Ok(imgs) => imgs,
                     Err(e) => {
                         self.articulated_failed.insert(key);
@@ -748,7 +749,8 @@ impl Poses {
         if self.pinned_rest_failed.contains(&model.id) {
             return None;
         }
-        match draw_rest_images(model) {
+        let mut budget = MAX_POSE_RASTER_AREA as usize;
+        match draw_base_images(model, 0, 0, 0, &mut budget) {
             Ok((body_img, shadow_img, rect)) => {
                 let Some(body_id) = scene.put_rgba_scaled_owned(
                     None,
@@ -1260,15 +1262,18 @@ impl Poses {
             let frame_area_before = frame_area_rem;
             work_units_rem -= 1;
             tris_rem = tris_rem.saturating_sub(mandatory_tris);
-            match raster_animated_base_metered(req, &mut frame_area_rem, self.max_pose_raster_area)
-            {
+            match raster_animated_base_metered(
+                req,
+                &mut frame_area_rem,
+                self.max_pose_raster_area,
+                &mut output_px_rem,
+            ) {
                 RasterOutcome::Ok((body_img, shadow_img, rect)) => {
                     let body_px = (body_img.w as usize).saturating_mul(body_img.h as usize);
                     let shadow_px = shadow_img
                         .as_ref()
                         .map_or(0, |s| (s.w as usize).saturating_mul(s.h as usize));
                     let actual_base_px = body_px.saturating_add(shadow_px);
-                    output_px_rem = output_px_rem.saturating_sub(actual_base_px);
                     let _ = self.release_reservation(&key);
                     // Strict J03 pre-insertion guard.
                     if self
@@ -1494,11 +1499,11 @@ impl Poses {
                             entry.base.rect,
                             &mut frame_area_rem,
                             self.max_pose_raster_area,
+                            &mut output_px_rem,
                         ) {
                             RasterOutcome::Ok(hd_img) => {
                                 let actual_hd_px =
                                     (hd_img.w as usize).saturating_mul(hd_img.h as usize);
-                                output_px_rem = output_px_rem.saturating_sub(actual_hd_px);
                                 // Exact incremental L04 guard (never double-counting 1× base).
                                 if self
                                     .retained_px
@@ -1808,6 +1813,11 @@ struct Image {
     indices: Vec<u8>,
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static HD_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Raster {
     #[cfg(test)]
     fn new(model: &Model, shadow: bool) -> Self {
@@ -2098,6 +2108,15 @@ impl Raster {
     }
 
     fn finish_with_rect(self, canonical: Option<CanonicalRect>) -> Option<(Image, CanonicalRect)> {
+        let mut unlimited = usize::MAX;
+        self.finish_metered(canonical, &mut unlimited)
+    }
+
+    fn finish_metered(
+        self,
+        canonical: Option<CanonicalRect>,
+        output_remaining: &mut usize,
+    ) -> Option<(Image, CanonicalRect)> {
         let rect = match canonical {
             Some(r) => r,
             None => {
@@ -2131,6 +2150,13 @@ impl Raster {
             return None;
         }
         let (w, h) = (ox1 - ox0, oy1 - oy0);
+        // The entire rectangle is written even when every HD tap misses.
+        // Debit on resolve, independently of admission into the pose cache.
+        *output_remaining = output_remaining.checked_sub(w * h)?;
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        if self.density > 1 {
+            HD_RESOLVES.set(HD_RESOLVES.get() + 1);
+        }
         let mut rgba = Vec::with_capacity(w * h * 4);
         let mut indices = Vec::with_capacity(w * h);
         let n = (self.aa * self.aa) as u32;
@@ -2303,16 +2329,23 @@ fn rasterize_articulated_parts(
     Ok(())
 }
 
-fn draw_articulated_base_images(
+fn draw_base_images(
     model: &Model,
     body: u16,
     turret: u16,
     elev_step: u8,
+    budget: &mut usize,
 ) -> Result<(Image, Option<Image>, CanonicalRect)> {
-    let mut budget = 8_000_000;
     let mut pass = |shadow| {
         let mut raster = Raster::with_density(model, shadow, 1)?;
-        rasterize_articulated_parts(&mut raster, model, body, turret, elev_step, &mut budget)?;
+        if model.is_articulated() {
+            rasterize_articulated_parts(&mut raster, model, body, turret, elev_step, budget)?;
+        } else {
+            let projection = projection(body, model);
+            for t in &model.mesh.triangles {
+                raster.triangle(t, &model.mesh.materials[t.material], projection, budget)?;
+            }
+        }
         Ok::<_, &'static str>(raster.finish_with_rect(None))
     };
     let (body_img, rect) = pass(false)?.ok_or("no visible model pixels")?;
@@ -2324,38 +2357,27 @@ fn draw_articulated_base_images(
     Ok((body_img, shadow_img, rect))
 }
 
-fn draw_rest_images(model: &Model) -> Result<(Image, Option<Image>, CanonicalRect)> {
-    if model.is_articulated() {
-        return draw_articulated_base_images(model, 0, 0, 0);
+/// Canonical validation also pays for initializing and scanning the scratch
+/// grids, even for an edge-on or fully transparent model.
+pub(super) fn validate_rest_pose(model: &Model, remaining: &mut usize) -> Result<()> {
+    let origin = model.raster_origin.max(model.size as i32 + 1);
+    if !Raster::scratch_fits(origin, false, 1) {
+        return Err("model raster scratch limit exceeded");
     }
-    let projection = projection(0, model);
-    let mut budget = 8_000_000;
-    let mut pass = |shadow| {
-        let mut raster = Raster::with_density(model, shadow, 1)?;
-        for t in &model.mesh.triangles {
-            raster.triangle(
-                t,
-                &model.mesh.materials[t.material],
-                projection,
-                &mut budget,
-            )?;
-        }
-        Ok::<_, &'static str>(raster.finish_with_rect(None))
-    };
-    let (body, rect) = pass(false)?.ok_or("no visible model pixels")?;
-    let shadow = if model.shadow {
-        pass(true)?.map(|(img, _)| img)
-    } else {
-        None
-    };
-    Ok((body, shadow, rect))
-}
-
-/// Validates at load time that a model's canonical 1× default-heading rest pose
-/// rasterizes cleanly within single-pose work and scratch budgets.
-pub(super) fn validate_rest_pose(model: &Model) -> Result<()> {
-    let _ = draw_rest_images(model)?;
-    Ok(())
+    let grid = (2 * origin as usize).pow(2);
+    // The body uses 2×2 subsamples, the optional shadow uses one.
+    let setup = grid * (4 + usize::from(model.shadow))
+        + model.assembled_triangles() * (1 + usize::from(model.shadow));
+    *remaining = remaining
+        .checked_sub(setup)
+        .ok_or("rest validation work budget exceeded")?;
+    // Commit the actual bounding-box work before propagating even a late
+    // shadow or visibility failure. Smaller poses can still use the remainder.
+    let start = (*remaining).min(MAX_POSE_RASTER_AREA as usize);
+    let mut budget = start;
+    let result = draw_base_images(model, 0, 0, 0, &mut budget);
+    *remaining -= start - budget;
+    result.map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2468,6 +2490,7 @@ fn raster_animated_base_metered(
     req: &AnimatedPoseRequest<'_>,
     frame_area_remaining: &mut u64,
     max_pose_area: u64,
+    output_remaining: &mut usize,
 ) -> RasterOutcome<(Image, Option<Image>, CanonicalRect)> {
     let (deformed, mats) = match evaluate_request_body(req) {
         Ok(v) => v,
@@ -2495,7 +2518,7 @@ fn raster_animated_base_metered(
         RasterOutcome::FrameBudgetExhausted => return RasterOutcome::FrameBudgetExhausted,
         RasterOutcome::IntrinsicFailure(e) => return RasterOutcome::IntrinsicFailure(e),
     }
-    let Some((body_img, rect)) = body_raster.finish_with_rect(None) else {
+    let Some((body_img, rect)) = body_raster.finish_metered(None, output_remaining) else {
         return RasterOutcome::IntrinsicFailure("no visible model pixels");
     };
 
@@ -2519,7 +2542,9 @@ fn raster_animated_base_metered(
             RasterOutcome::FrameBudgetExhausted => return RasterOutcome::FrameBudgetExhausted,
             RasterOutcome::IntrinsicFailure(e) => return RasterOutcome::IntrinsicFailure(e),
         }
-        shadow_raster.finish_with_rect(None).map(|(img, _)| img)
+        shadow_raster
+            .finish_metered(None, output_remaining)
+            .map(|(img, _)| img)
     } else {
         None
     };
@@ -2533,6 +2558,7 @@ fn raster_animated_hd_metered(
     rect: CanonicalRect,
     frame_area_remaining: &mut u64,
     max_pose_area: u64,
+    output_remaining: &mut usize,
 ) -> RasterOutcome<Image> {
     let (deformed, mats) = match evaluate_request_body(req) {
         Ok(v) => v,
@@ -2559,7 +2585,7 @@ fn raster_animated_hd_metered(
         RasterOutcome::FrameBudgetExhausted => return RasterOutcome::FrameBudgetExhausted,
         RasterOutcome::IntrinsicFailure(e) => return RasterOutcome::IntrinsicFailure(e),
     }
-    match raster.finish_with_rect(Some(rect)) {
+    match raster.finish_metered(Some(rect), output_remaining) {
         Some((img, _)) => RasterOutcome::Ok(img),
         None => RasterOutcome::IntrinsicFailure("no visible model pixels"),
     }
@@ -3067,6 +3093,43 @@ mod tests {
         assert!(scene.images[rest.body.0 as usize].width() > 0);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn empty_hd_resolve_spends_output_allowance_without_retaining_pixels() {
+        let pack = crate::art::tests::thin_endpoint_pack();
+        let first = crate::art::tests::thin_endpoint_request(&pack);
+        // Turret facing distinguishes the keys but leaves this body unchanged.
+        let mut second = first;
+        second.turret = 16384;
+        second.key.turret_dir32 = voxel::facing32(second.turret);
+        assert_ne!(first.key, second.key);
+        let requests = [first, second];
+        let mut scene = Scene::default();
+        let mut poses = Poses::default();
+        poses.service_animated_frame(&mut scene, &requests, 1, 1, 1);
+        let rect = poses.animated_cache[&first.key].base.rect;
+        assert_eq!(rect, poses.animated_cache[&second.key].base.rect);
+        let retained = poses.retained_animated_px();
+        poses.max_new_raster_px_per_redraw = (rect.x1 - rect.x0) * (rect.y1 - rect.y0) * 16;
+        HD_RESOLVES.set(0);
+        poses.service_animated_frame(&mut scene, &requests, 1, 4, 2);
+        assert_eq!(HD_RESOLVES.get(), 1);
+        assert_eq!(poses.retained_animated_px(), retained);
+        assert!(poses.animated_hd_settled(first.key));
+        assert!(!poses.animated_hd_settled(second.key));
+        assert_eq!(poses.hd_queue, VecDeque::from([second.key]));
+        assert!(poses.has_pending_redraw());
+
+        poses.service_animated_frame(&mut scene, &requests, 1, 4, 3);
+        assert_eq!(HD_RESOLVES.get(), 2);
+        assert_eq!(poses.retained_animated_px(), retained);
+        assert!(!poses.has_pending_redraw());
+        for request in requests {
+            assert!(poses.animated_hd_settled(request.key));
+            assert_eq!(poses.animated_density(request.key), Some(1));
+        }
+    }
+
     #[test]
     fn k04_dual_counter_area_exhaustion_defers_pending_without_poisoning_negative_cache() {
         let model = unit_tri_model(2, 32, false, 2, 4);
@@ -3094,8 +3157,14 @@ mod tests {
         ];
         // Measure exact single-pose area by probing one pose.
         let mut probe_area = MAX_ANIM_RASTER_AREA_PER_REDRAW;
+        let mut probe_output = MAX_NEW_ANIM_RASTER_PIXELS_PER_REDRAW;
         assert!(matches!(
-            raster_animated_base_metered(&reqs[0], &mut probe_area, MAX_POSE_RASTER_AREA),
+            raster_animated_base_metered(
+                &reqs[0],
+                &mut probe_area,
+                MAX_POSE_RASTER_AREA,
+                &mut probe_output
+            ),
             RasterOutcome::Ok(_)
         ));
         let one_pose_area = MAX_ANIM_RASTER_AREA_PER_REDRAW - probe_area;

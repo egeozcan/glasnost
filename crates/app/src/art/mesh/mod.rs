@@ -17,9 +17,10 @@ use super::{
 };
 
 const TRIANGLES: usize = 65_536;
+pub(super) const TRIANGLE_LIMIT: &str = "model or pack triangle limit exceeded";
 const MATERIALS: usize = 256;
 
-/// Remaining pack allowance, shared by raw rigs and retained rest meshes.
+/// Remaining storage allowance, shared by raw rigs and retained rest meshes.
 /// A decoder or entry works on a copy until it has passed all validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RigDecodeBudget {
@@ -66,13 +67,14 @@ impl RigDecodeBudget {
 
     /// Each body, turret and barrel produces its own Arc<Mesh> and two vectors.
     /// The textures themselves remain shared under the image pixel budget.
+    /// Return the triangle count to debit when expansion actually starts.
     pub(super) fn reserve_rest(
         &mut self,
         policy: RestPolicy,
         parts: impl IntoIterator<Item = RestMeshSize>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         if policy == RestPolicy::Uncharged {
-            return Ok(());
+            return Ok(0);
         }
         let mut next = *self;
         let mut assembled = 0;
@@ -87,7 +89,7 @@ impl RigDecodeBudget {
             next.reserve_array::<Material>(part.materials)?;
         }
         *self = next;
-        Ok(())
+        Ok(assembled)
     }
 }
 
@@ -206,8 +208,13 @@ impl Mesh {
         material: usize,
     ) -> Result<()> {
         if self.triangles.len() >= TRIANGLES || files.triangles == 0 {
-            return Err("model or pack triangle limit exceeded");
+            return Err(TRIANGLE_LIMIT);
         }
+        files.model_work.static_triangles = files
+            .model_work
+            .static_triangles
+            .checked_sub(1)
+            .ok_or("static triangle work budget exceeded")?;
         files.triangles -= 1;
         if vertices.iter().any(|v| {
             !v.position.is_finite()
@@ -309,6 +316,7 @@ pub(super) fn model_extension(name: &str) -> Result<String> {
 pub(super) async fn load_raw(files: &mut Resources<'_>, name: &str) -> Result<Arc<RawMesh>> {
     let ext = model_extension(name)?;
     let bytes = files.read(name).await?;
+    files.model_work.charge_source(bytes.len())?;
     let mesh = if ext == "obj" {
         obj::load(files, &bytes).await?
     } else {
@@ -334,6 +342,7 @@ pub(super) async fn load_rig(
         return Err("expected a glTF or GLB animated rig");
     }
     let bytes = files.read(name).await?;
+    files.model_work.charge_source(bytes.len())?;
     let rig = gltf::rig::load(files, &bytes, ext == "glb", *budget).await?;
     // These are the exact deltas from the decoder's private allowance.
     budget.triangles -= rig.total_triangles;

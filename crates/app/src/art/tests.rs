@@ -1166,8 +1166,7 @@ fn activate_rig_layer(bundle: &Bundle, budgets: &mut LoadBudgets, pack: &mut Pac
     warnings
 }
 
-#[test]
-fn empty_animated_hd_upgrade_keeps_visible_base_and_settles() {
+pub(super) fn thin_endpoint_pack() -> Pack {
     let (mut doc, mut bin) = synthetic_skinned_source();
     // Scale both joints about the root. At size 24 and the unrotated facing
     // (spec: S-0105 claims 1–3), one raw X unit spans ~12 pixels. The rest
@@ -1189,6 +1188,10 @@ fn empty_animated_hd_upgrade_keeps_visible_base_and_settles() {
     let mut pack = Pack::default();
     let warnings = activate_rig_layer(&bundle, &mut LoadBudgets::default(), &mut pack);
     assert!(warnings.is_empty(), "{warnings:?}");
+    pack
+}
+
+pub(super) fn thin_endpoint_request(pack: &Pack) -> AnimatedPoseRequest<'_> {
     let model = &pack.models[&(ArtKind::Vehicles, 0)];
     let Some(ClipBinding::Resolved(clip)) = model.animations.idle else {
         panic!("expected resolved idle clip");
@@ -1203,13 +1206,20 @@ fn empty_animated_hd_upgrade_keeps_visible_base_and_settles() {
         0,
         glasnost_render::voxel::ELEVATION_LEVEL,
     );
-    let request = AnimatedPoseRequest {
+    AnimatedPoseRequest {
         key,
         model,
         body,
         turret: 0,
         duration_sec: clip.duration_sec,
-    };
+    }
+}
+
+#[test]
+fn empty_animated_hd_upgrade_keeps_visible_base_and_settles() {
+    let pack = thin_endpoint_pack();
+    let request = thin_endpoint_request(&pack);
+    let AnimatedPoseRequest { key, model, .. } = request;
     let mut scene = Scene::default();
     let mut poses = Poses::default();
     poses.service_animated_frame(&mut scene, &[request], 1, 4, 1);
@@ -1414,6 +1424,12 @@ fn failed_final_sample_keeps_sweep_charge_across_entries_and_layers() {
     let mut budgets = LoadBudgets {
         rig_sweep_tris: 2 * 12,
         triangles: 1,
+        model_work: resources::ModelWork {
+            static_triangles: 3,
+            rig_triangles: 6,
+            key_values: 30,
+            ..Default::default()
+        },
         ..LoadBudgets::default()
     };
     let storage = budgets.rig_budget;
@@ -1429,12 +1445,19 @@ fn failed_final_sample_keeps_sweep_charge_across_entries_and_layers() {
     assert_eq!(budgets.rig_budget, storage);
     assert_eq!(budgets.triangles, 1);
 
+    // Both attempts decoded the rig and part. Neither reached rest expansion.
+    assert_eq!(budgets.model_work.static_triangles, 1);
+    assert_eq!(budgets.model_work.rig_triangles, 2);
+    assert_eq!(budgets.model_work.key_values, 10);
     let warnings = activate_rig_layer(&next, &mut budgets, &mut pack);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("entry 1 skipped (animated rig sweep budget exceeded)"));
     assert_eq!(EVALUATED_SWEEP_TRIS.get(), 2 * 12);
     assert_eq!(budgets.rig_budget, storage);
     assert_eq!(budgets.triangles, 1);
+    assert_eq!(budgets.model_work.static_triangles, 0);
+    assert_eq!(budgets.model_work.rig_triangles, 0);
+    assert_eq!(budgets.model_work.key_values, 0);
     assert!(pack.models.is_empty());
 }
 
@@ -1564,6 +1587,206 @@ fn obj_bundle(entries: Value, part_triangles: usize) -> Bundle {
 fn animated_obj(name: &str) -> Value {
     json!({"model":name,"file":"body.obj","turret_file":"part.obj","size":4,
         "animations":{"idle":"missing"}})
+}
+
+#[test]
+fn rejected_obj_rest_charges_work_once_per_variant_and_releases_storage_across_layers() {
+    // The 2×2 body grid at size 64 has enough budget for setup and part of
+    // the four overlapping faces (spec: S-0105 claims 1–3).
+    let large = json!({"model":"PINE","file":"part.obj","size":64,"animations":{"idle":"missing"}});
+    let mut turned = large.clone();
+    turned["yaw"] = json!(15);
+    let mut resized = large.clone();
+    resized["size"] = json!(63);
+    let first = rig_bundle(json!([large, large, turned, resized]), 4);
+    let next = obj_bundle(
+        json!([
+            large,
+            {"model":"CEDAR","file":"body.obj","size":4,"animations":{"idle":"missing"}}
+        ]),
+        1,
+    );
+    let mut budgets = LoadBudgets {
+        triangles: 4,
+        rig_budget: RigDecodeBudget {
+            triangles: 4,
+            ..Default::default()
+        },
+        model_work: resources::ModelWork {
+            static_triangles: 14,
+            rig_triangles: 14,
+            rest_samples: 20 * 65 * 65 + 8 + 5700,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let storage = budgets.rig_budget;
+    let mut pack = Pack::default();
+    let warnings = activate_rig_layer(&first, &mut budgets, &mut pack);
+    for entry in [1, 2] {
+        assert!(
+            warnings.iter().any(|w| w.contains(&format!(
+                "entry {entry} skipped (model raster work limit exceeded)"
+            ))),
+            "{warnings:?}"
+        );
+    }
+    for entry in [3, 4] {
+        assert!(
+            warnings.iter().any(|w| w.contains(&format!(
+                "entry {entry} skipped (rest validation work budget exceeded)"
+            ))),
+            "{warnings:?}"
+        );
+    }
+    assert!(pack.models.is_empty());
+    assert_eq!(budgets.rig_budget, storage);
+    assert_eq!(budgets.triangles, 4);
+    // The identical retry reuses its rejection. Both changed projections
+    // consume decode and normalization work even though setup no longer fits.
+    assert_eq!(budgets.model_work.static_triangles, 2);
+    assert_eq!(budgets.model_work.rig_triangles, 2);
+    let remaining = budgets.model_work.rest_samples;
+    assert!((1000..5700).contains(&remaining), "{remaining}");
+
+    let warnings = activate_rig_layer(&next, &mut budgets, &mut pack);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("entry 1 skipped (rest validation work budget exceeded)")),
+        "{warnings:?}"
+    );
+    assert_eq!(pack.models.len(), 1);
+    assert_eq!(pack.models[&(ArtKind::Vehicles, 1)].entry, 2);
+    assert_eq!(budgets.triangles, 3);
+    assert_eq!(budgets.rig_budget.triangles, 3);
+    assert_eq!(budgets.model_work.static_triangles, 0);
+    assert_eq!(budgets.model_work.rig_triangles, 0);
+    assert!(budgets.model_work.rest_samples < remaining);
+}
+
+#[test]
+fn rejected_assembly_does_not_poison_a_part_that_fits_alone() {
+    let bundle = obj_bundle(
+        json!([
+            animated_obj("PINE"),
+            {"model":"CEDAR","file":"part.obj"}
+        ]),
+        1,
+    );
+    let mut budgets = LoadBudgets {
+        triangles: 1,
+        model_work: resources::ModelWork {
+            static_triangles: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pack = Pack::default();
+    let warnings = activate_rig_layer(&bundle, &mut budgets, &mut pack);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("entry 1 skipped (model or pack triangle limit exceeded)"));
+    assert_eq!(pack.models[&(ArtKind::Vehicles, 1)].entry, 2);
+    assert_eq!(budgets.triangles, 0);
+    assert_eq!(budgets.model_work.static_triangles, 0);
+}
+
+#[test]
+fn failed_source_decode_spends_work_but_keeps_room_for_a_smaller_mesh() {
+    let bad = b"v 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\nf 1 2 3\nf 1 2 9\n";
+    let entries = json!([
+        {"model":"PINE","file":"bad.obj"},
+        {"model":"CEDAR","file":"BAD.OBJ","yaw":10}
+    ]);
+    let first = Bundle::new(
+        [
+            (
+                MANIFEST.into(),
+                json!({"version":2,"entries":entries})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            ("bad.obj".into(), bad.to_vec()),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    let small = obj_bundle(json!([{"model":"CEDAR","file":"body.obj"}]), 1);
+    let mut budgets = LoadBudgets {
+        triangles: 2,
+        model_work: resources::ModelWork {
+            source_bytes: (bad.len() + small.get("body.obj").unwrap().len()) as u64,
+            static_triangles: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pack = Pack::default();
+    let warnings = activate_rig_layer(&first, &mut budgets, &mut pack);
+    assert_eq!(warnings.len(), 2);
+    assert!(
+        warnings
+            .iter()
+            .all(|w| w.contains("OBJ index outside array")),
+        "{warnings:?}"
+    );
+    assert_eq!(budgets.triangles, 2);
+    assert_eq!(budgets.model_work.static_triangles, 1);
+    assert!(activate_rig_layer(&small, &mut budgets, &mut pack).is_empty());
+    assert_eq!(budgets.triangles, 1);
+    assert_eq!(budgets.model_work.static_triangles, 0);
+    assert_eq!(budgets.model_work.source_bytes, 0);
+    assert_eq!(pack.models.len(), 1);
+}
+
+#[test]
+fn failed_rig_sampler_spends_expansion_work_across_layers() {
+    let (doc, mut bin) = synthetic_skinned_source();
+    write_view_floats(&doc, &mut bin, 4, &[0., 0.]);
+    let first = rig_bundle_with_body(
+        json!([
+            {"model":"PINE","file":"one.glb","animations":{"idle":"move"}},
+            {"model":"CEDAR","file":"ONE.GLB","animations":{"idle":"spin"}}
+        ]),
+        1,
+        glb(doc, bin),
+    );
+    let next = rig_bundle(
+        json!([
+            {"model":"PINE","file":"one.glb","animations":{"idle":"move"}},
+            {"model":"CEDAR","file":"two.glb","animations":{"idle":"move"}}
+        ]),
+        1,
+    );
+    let mut budgets = LoadBudgets {
+        model_work: resources::ModelWork {
+            rig_triangles: 4,
+            key_values: 20,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let storage = budgets.rig_budget;
+    let mut pack = Pack::default();
+    let warnings = activate_rig_layer(&first, &mut budgets, &mut pack);
+    assert_eq!(warnings.len(), 2);
+    assert!(
+        warnings
+            .iter()
+            .all(|w| w.contains("animation timestamps must be strictly increasing")),
+        "{warnings:?}"
+    );
+    assert_eq!(budgets.rig_budget, storage);
+    assert_eq!(budgets.model_work.rig_triangles, 3);
+    assert_eq!(budgets.model_work.key_values, 10);
+    let warnings = activate_rig_layer(&next, &mut budgets, &mut pack);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("entry 2 skipped (rig keyframe work budget exceeded)"));
+    assert_eq!(pack.models.len(), 1);
+    assert_eq!(pack.models[&(ArtKind::Vehicles, 0)].entry, 1);
+    assert_eq!(budgets.rig_budget.triangles, storage.triangles - 2);
+    assert_eq!(budgets.model_work.rig_triangles, 1);
+    assert_eq!(budgets.model_work.key_values, 0);
 }
 
 #[test]

@@ -175,6 +175,54 @@ pub(super) enum ImageKey {
 #[cfg(not(target_arch = "wasm32"))]
 type StagingRead<'a> = dyn FnMut(&str, u64) -> Result<Vec<u8>> + 'a;
 
+/// Work already started is never refunded when an entry drops its geometry.
+/// Each layer receives the remainder from all previous layers.
+#[derive(Clone, Copy)]
+pub(super) struct ModelWork {
+    pub source_bytes: u64,
+    pub static_triangles: usize,
+    pub rig_triangles: usize,
+    pub key_values: usize,
+    pub rest_samples: usize,
+}
+
+impl Default for ModelWork {
+    fn default() -> Self {
+        Self {
+            // A primary file may need both the static and animated decoders.
+            source_bytes: 2 * INPUT_BYTES,
+            static_triangles: PACK_TRIANGLES,
+            rig_triangles: super::MAX_RIG_EXPANDED_TRIS,
+            key_values: super::MAX_EXPANDED_KEY_VALUES_PACK,
+            rest_samples: 64_000_000,
+        }
+    }
+}
+
+impl ModelWork {
+    pub(super) fn charge_source(&mut self, bytes: usize) -> Result<()> {
+        self.source_bytes = self
+            .source_bytes
+            .checked_sub(bytes as u64)
+            .ok_or("model decode byte budget exceeded")?;
+        Ok(())
+    }
+
+    pub(super) fn charge_rig(&mut self, triangles: usize, key_values: usize) -> Result<()> {
+        let remaining_triangles = self
+            .rig_triangles
+            .checked_sub(triangles)
+            .ok_or("rig triangle work budget exceeded")?;
+        let remaining_keys = self
+            .key_values
+            .checked_sub(key_values)
+            .ok_or("rig keyframe work budget exceeded")?;
+        self.rig_triangles = remaining_triangles;
+        self.key_values = remaining_keys;
+        Ok(())
+    }
+}
+
 pub(super) struct Resources<'a> {
     folder: Option<(&'a Vfs, BTreeMap<String, Option<Resolved>>)>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -186,6 +234,7 @@ pub(super) struct Resources<'a> {
     pixels: u64,
     max_image_pixels: u64,
     pub(super) triangles: usize,
+    pub(super) model_work: ModelWork,
 }
 
 impl<'a> Resources<'a> {
@@ -315,6 +364,7 @@ impl<'a> Resources<'a> {
             pixels: PACK_PIXELS,
             max_image_pixels: IMAGE_PIXELS,
             triangles: PACK_TRIANGLES,
+            model_work: ModelWork::default(),
         }
     }
 

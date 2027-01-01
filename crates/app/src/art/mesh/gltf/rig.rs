@@ -801,6 +801,12 @@ pub(in crate::art::mesh) async fn load(
         });
     }
 
+    // Planning alone does not spend expansion work. Once decoding starts,
+    // a bad primitive, sampler or rest bound cannot refund the planned work.
+    files.model_work.charge_rig(
+        allowance.triangles - budget.triangles,
+        allowance.key_values - budget.key_values,
+    )?;
     // The full expansion fits. Every retained vector uses its reserved capacity.
     let mut geometries = Vec::with_capacity(geometry.primitives.len());
     let mut geom_max_joint = Vec::with_capacity(geometry.primitives.len());
