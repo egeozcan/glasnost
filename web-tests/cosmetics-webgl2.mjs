@@ -266,6 +266,10 @@ export async function checkCosmetics(browser, {
     await wait("glasnostMod", "base");
     assert.match(await page.getAttribute("body", "data-glasnost-mount"), /^mounted:/);
     const base = await match(false);
+    // Enable interception before entering Mods. Starting it on the Add ZIP
+    // click can race Chromium on busy runners, as in browser-rooms.mjs.
+    let choosers = 0;
+    page.on("filechooser", () => choosers++);
     await click(480, 400);
     await wait("glasnostMods", "draft/0/0/0");
     const [chooser] = await Promise.all([page.waitForEvent("filechooser"), click(175, 60)]);
@@ -286,6 +290,7 @@ export async function checkCosmetics(browser, {
     await click(780, 570);
     await wait("glasnostMods", "closed/0");
     await wait("glasnostMod", "base");
+    assert.equal(choosers, 1, "one picker for Add ZIP");
     assert.deepEqual(errors, []);
     console.log(`WebGL2 cosmetics passed on ${base.identity.map}, matching state and replay hashes`);
   } catch (error) {
