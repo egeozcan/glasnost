@@ -114,7 +114,7 @@ pub struct SlaveState {
     pub recalled: bool,
 }
 
-fn group_type(w: &World, id: ObjectId) -> Option<harvest::GroupType> {
+pub(crate) fn group_type(w: &World, id: ObjectId) -> Option<harvest::GroupType> {
     let o = w.obj(id)?;
     w.rules().econ.harvest.group_of(o.kind, o.type_index)
 }
@@ -225,47 +225,7 @@ pub fn created(w: &mut World, id: ObjectId) {
     let Some(t) = w.obj(id).map(|o| (o.kind, o.type_index)) else {
         return;
     };
-    created_in(w, id, &mut crate::objects::Chain::rooted(t));
-}
-
-/// [`created`] inside a creation set whose enclosing creations, the new
-/// master's own type last, are `chain` (S-0611 claim 14 and F5).
-pub(crate) fn created_in(w: &mut World, id: ObjectId, chain: &mut crate::objects::Chain) {
-    let Some(g) = group_type(w, id) else { return };
-    // spec: S-0402 claim 19 (owned by the miner's house)
-    let owner = w.obj(id).and_then(|o| o.owner);
-    let t = w.tick;
-    let mut members = Vec::new();
-    // spec: S-0402 claim 19 (a positive count N creates N infantry of the named type; 0 or less creates none)
-    // design: #344 (a slave count above our engine's limit creates the limit's number of slaves)
-    for _ in 0..g.count.clamp(0, crate::spawn::MAX_CREATED_COUNT) {
-        if chain.full() {
-            // design: #344 (once the creation set is full, the master keeps only the slaves it has made)
-            break;
-        }
-        // spec: S-0402 claim 19 and S-0611 F5 (in place order, each slave's own creation set before the next slave)
-        let s = new_slave(w, id, g.slave, owner, chain);
-        // spec: S-0402 claim 19 (they start ready, inside and off the map)
-        members.push(Member {
-            id: Some(s),
-            inside: true,
-            ready: true,
-            since: t,
-        });
-    }
-    if let Some(o) = w.obj_mut(id) {
-        o.econ.group = Some(SlaveGroup {
-            slave_type: g.slave,
-            regen: g.regen,
-            reload: g.reload,
-            members,
-            // spec: S-0402 claim 21 (a new group is at rest, with last-rest tick 0)
-            state: GroupState::AtRest,
-            last_rest: 0,
-            // spec: S-0402 claim 21 (its first group update becomes due 10 ticks after creation)
-            next_update: t.wrapping_add(PERIOD),
-        });
-    }
+    crate::objects::fill_slaves(w, id, &mut crate::objects::Chain::rooted(t));
 }
 
 /// A conversion hands the group of `from` to `to` (S-0415 claims 6 and

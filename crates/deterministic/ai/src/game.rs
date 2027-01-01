@@ -1176,6 +1176,8 @@ impl Game {
                             || !g.tags.is_empty()
                             || !g.scripted_free_units.is_empty()
                             || !g.defeated_locked.is_empty()
+                            || !g.scripted_makers.is_empty()
+                            || !g.scripted_deploys.is_empty()
                     })
                 {
                     return Err(SaveError::Format(

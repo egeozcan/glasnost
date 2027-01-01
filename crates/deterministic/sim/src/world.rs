@@ -753,6 +753,18 @@ impl World {
         id
     }
 
+    /// Allocates a fresh object ID if doing so keeps `next_id` strictly below
+    /// `u32::MAX` (preserving non-wrapping IDs and the `save::load` invariant).
+    pub(crate) fn try_new_id(&mut self) -> Option<ObjectId> {
+        let next = self.next_id.checked_add(1)?;
+        if next == u32::MAX {
+            return None;
+        }
+        let id = ObjectId(self.next_id);
+        self.next_id = next;
+        Some(id)
+    }
+
     /// Whether a gameplay script overrides default elimination checks.
     pub fn override_victory(&self) -> bool {
         self.gameplay_ext
@@ -772,12 +784,13 @@ impl World {
         }
     }
 
-    /// Whether creating `count` objects (while reserving `reserve` additional IDs)
-    /// fits within the remaining non-wrapping `u32` object ID space (`next_id..u32::MAX`).
+    /// Whether allocating `count` IDs (while reserving `reserve` additional IDs)
+    /// keeps `next_id` strictly below `u32::MAX`, preserving non-wrapping IDs
+    /// and the `save::load` invariant (`next_id < u32::MAX`).
     pub(crate) fn has_id_headroom(&self, count: usize, reserve: usize) -> bool {
         let need = count.saturating_add(reserve);
         let remaining =
-            usize::try_from(u32::MAX.saturating_sub(self.next_id)).unwrap_or(usize::MAX);
+            usize::try_from((u32::MAX - 1).saturating_sub(self.next_id)).unwrap_or(usize::MAX);
         need <= remaining
     }
 
@@ -836,13 +849,63 @@ impl World {
         }
     }
 
-    /// Remove all gameplay per-object metadata (tags and deferred free-unit
-    /// tracking) when `id` leaves the world and drop empty extension state.
+    /// Marks an infantry-making animation `id` as originating from a capped
+    /// gameplay action so its delayed unit creation enforces `MAX_WORLD_OBJECTS`.
+    pub(crate) fn track_scripted_maker(&mut self, id: ObjectId) {
+        self.gameplay_ext_mut().scripted_makers.insert(id);
+    }
+
+    /// Whether infantry-making animation `id` is subject to the gameplay object cap.
+    pub(crate) fn is_scripted_maker(&self, id: ObjectId) -> bool {
+        self.gameplay_ext
+            .as_ref()
+            .is_some_and(|ext| ext.scripted_makers.contains(&id))
+    }
+
+    /// Removes `id` from `gameplay_ext.scripted_makers` and prunes empty state.
+    pub(crate) fn remove_scripted_maker(&mut self, id: ObjectId) {
+        if self
+            .gameplay_ext
+            .as_deref_mut()
+            .is_some_and(|ext| ext.scripted_makers.remove(&id))
+        {
+            self.prune_gameplay_ext();
+        }
+    }
+
+    /// Marks vehicle `id` as executing a scripted deploy order so its deferred
+    /// building conversion propagates `scripted_free_units` tracking.
+    pub(crate) fn track_scripted_deploy(&mut self, id: ObjectId) {
+        self.gameplay_ext_mut().scripted_deploys.insert(id);
+    }
+
+    /// Removes `id` from `gameplay_ext.scripted_deploys`, prunes empty state,
+    /// and returns whether `id` was tracked.
+    pub(crate) fn take_scripted_deploy(&mut self, id: ObjectId) -> bool {
+        let removed = self
+            .gameplay_ext
+            .as_deref_mut()
+            .is_some_and(|ext| ext.scripted_deploys.remove(&id));
+        if removed {
+            self.prune_gameplay_ext();
+        }
+        removed
+    }
+
+    /// Removes `id` from `gameplay_ext.scripted_deploys` and prunes empty state.
+    pub(crate) fn remove_scripted_deploy(&mut self, id: ObjectId) {
+        let _ = self.take_scripted_deploy(id);
+    }
+
+    /// Remove all gameplay per-object metadata (tags, deferred free-unit
+    /// tracking, and scripted deploy tracking) when `id` leaves the world and
+    /// drop empty extension state.
     pub fn prune_gameplay_object(&mut self, id: ObjectId) {
         if let Some(ext) = self.gameplay_ext.as_deref_mut() {
             let removed_tag = ext.tags.remove(&id).is_some();
             let removed_free = ext.scripted_free_units.remove(&id);
-            if removed_tag || removed_free {
+            let removed_deploy = ext.scripted_deploys.remove(&id);
+            if removed_tag || removed_free || removed_deploy {
                 self.prune_gameplay_ext();
             }
         }

@@ -511,51 +511,6 @@ pub(crate) fn count_limits(
     out
 }
 
-/// Gives a newly created object its spawn controller (S-0506 claim 1):
-/// N slots, each with a new docked slot object of the spawned type, owned
-/// by the spawner's house and off the map; the first pass 20 ticks later
-/// (claim 2). `chain` holds the creations in progress, the new spawner's
-/// own type last (S-0611 claim 14 and F5).
-pub(crate) fn created_in(w: &mut World, id: ObjectId, chain: &mut crate::objects::Chain) {
-    let Some(r) = spawn_rules(w, id) else { return };
-    let t = w.tick;
-    let mut c = SpawnController {
-        // design: #344 (a spawn count above our engine's limit creates the limit's number of slots)
-        slots: vec![Slot::default(); r.count.min(MAX_CREATED_COUNT) as usize],
-        // spec: S-0506 claim 2 (the first pass 20 ticks after the controller is created)
-        next_pass: t.wrapping_add(20),
-        ..Default::default()
-    };
-    if let Some(o) = w.obj_mut(id) {
-        o.spawn = Some(c.clone());
-    }
-    // A spawn controller now exists (#402, `crate::census`).
-    crate::census::forget(w);
-    let owner = w.obj(id).and_then(|o| o.owner);
-    for i in 0..c.slots.len() {
-        if chain.full() {
-            // design: #344 (once the creation set is full, the spawner keeps only the slots it has filled)
-            if let Some(sc) = w.obj_mut(id).and_then(|o| o.spawn.as_mut()) {
-                sc.slots.truncate(i);
-            }
-            break;
-        }
-        // spec: S-0506 claim 1 (each slot at once receives a new docked slot object; no regeneration time on the first fill)
-        // spec: S-0506 claim 1 and S-0611 F5 (in increasing slot index, each slot object's own creation set before the next slot object)
-        let x = new_slot_object(w, id, r.spawned, owner, chain);
-        c.slots[i] = Slot {
-            state: SlotState::Docked,
-            object: Some(x),
-            until: t,
-        };
-        if let Some(o) = w.obj_mut(id)
-            && let Some(sc) = o.spawn.as_mut()
-        {
-            sc.slots[i] = c.slots[i].clone();
-        }
-    }
-}
-
 /// A new slot object of the spawned type, off the map (S-0506 claims 1
 /// and 9).
 fn new_slot_object(

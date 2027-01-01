@@ -158,7 +158,7 @@ pub fn fits(w: &World, id: ObjectId, b: u32, at: CellXY) -> bool {
         ignore: Some(id),
     };
     let p = super::placement::place_type(w, b);
-    if !super::placement::foundation_dimensions_safe(w, b, at) {
+    if !super::placement::foundation_allocation_safe(w, b, at) {
         return false;
     }
     if crate::deathmatch::active(w) && !crate::deathmatch::staging_site(w, house, at, p.size) {
@@ -295,6 +295,7 @@ pub(crate) fn attempt(w: &mut World, id: ObjectId, b: u32) -> Attempt {
     let st = o.econ.deploy.clone();
     let tick = w.tick;
     if st.abandoned {
+        w.remove_scripted_deploy(id);
         // spec: S-0415 claim 5 (after an abandoned turn: no attempt; the queued behaviour becomes current, else unload stays)
         if let Some(ob) = w.obj_mut(id) {
             ob.beh.start_next(tick, stale);
@@ -305,6 +306,7 @@ pub(crate) fn attempt(w: &mut World, id: ObjectId, b: u32) -> Attempt {
     if st.turning {
         // spec: S-0415 claim 5 (a destination abandons the turn, with no announcement)
         if has_dest {
+            w.remove_scripted_deploy(id);
             set(w, id, |s| {
                 s.turning = false;
                 s.abandoned = true;
@@ -323,16 +325,18 @@ pub(crate) fn attempt(w: &mut World, id: ObjectId, b: u32) -> Attempt {
             crate::occupancy::in_progress(w, id)
         };
         if moving {
-            if o.beh.queued.is_some_and(|q| q != Behaviour::Unload)
-                && let Some(ob) = w.obj_mut(id)
-            {
-                ob.beh.start_next(tick, stale);
+            if o.beh.queued.is_some_and(|q| q != Behaviour::Unload) {
+                w.remove_scripted_deploy(id);
+                if let Some(ob) = w.obj_mut(id) {
+                    ob.beh.start_next(tick, stale);
+                }
             }
             return Attempt::NoAttempt;
         }
         set(w, id, |s| s.attempted = true);
         // spec: S-0415 claim 2 (without deploy readiness or with a destination the first attempt fails: guard queued)
         if !deploy_ready(w, id) || has_dest {
+            w.remove_scripted_deploy(id);
             queue_guard(w, id);
             return Attempt::Failed;
         }
@@ -343,6 +347,7 @@ pub(crate) fn attempt(w: &mut World, id: ObjectId, b: u32) -> Attempt {
         return Attempt::NoAttempt;
     }
     if !fits(w, id, b, at) {
+        w.remove_scripted_deploy(id);
         refuse(w, id);
         return Attempt::Failed;
     }
@@ -365,6 +370,7 @@ pub(crate) fn attempt(w: &mut World, id: ObjectId, b: u32) -> Attempt {
     match complete(w, id, b, at) {
         Some(bid) => Attempt::Deployed(bid),
         None if !st.turning => {
+            w.remove_scripted_deploy(id);
             // spec: S-0415 claims 2 and 6 (a building that cannot be put on the map in a first attempt: guard queued, no announcement)
             queue_guard(w, id);
             Attempt::Failed
@@ -426,11 +432,19 @@ fn complete(w: &mut World, id: ObjectId, b: u32, at: CellXY) -> Option<ObjectId>
         anywhere: true,
         ignore: Some(id),
     };
-    if !crate::econ::placement::foundation_dimensions_safe(w, b, at)
+    if !crate::econ::placement::foundation_allocation_safe(w, b, at)
         || !crate::econ::placement::cell_test(w, b, at, &test)
     {
         return None;
     }
+    let from_script = w
+        .gameplay_ext
+        .as_ref()
+        .is_some_and(|g| g.scripted_deploys.contains(&id));
+    if from_script && !w.has_id_headroom(1, 0) {
+        return None;
+    }
+    let _ = w.take_scripted_deploy(id);
     let strength = w.rules().buildings[b as usize].strength;
     let health = handed_health(w, id, strength);
     // spec: S-0402 claim 19 and S-0415 claim 6 (conversion keeps the working slave group: the building creates no group of its own, it takes the vehicle's slaves)
@@ -455,6 +469,13 @@ fn complete(w: &mut World, id: ObjectId, b: u32, at: CellXY) -> Option<ObjectId>
     crate::objects::remove(w, id);
     // spec: S-0415 claim 6 and Constants (the centre of the anchor at the surface height, inserted facing 0, not the vehicle's facing or D × 256; construction begins; not a place order, S-0415 claim 7)
     crate::econ::placement::put_on_map_facing(w, bid, at, false, INSERTION_FACING);
+    if from_script
+        && crate::econ::production::free_unit(w, b).is_some()
+        && w.obj(bid)
+            .is_some_and(|o| o.econ.construction.building_up && !o.econ.construction.opened)
+    {
+        w.gameplay_ext_mut().scripted_free_units.insert(bid);
+    }
     // spec: S-0415 claim 6 (the vehicle type's deploy sound at its position)
     w.effects.push(Effect::Sound {
         sound: Sound::Deploy,

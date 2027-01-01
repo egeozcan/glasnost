@@ -3764,8 +3764,10 @@ fn r5_asymmetric_deploy_v1_isolation_deferred_free_unit_and_deep_creation_chain(
         );
     }
 
-    // 6. P1-5: Deep acyclic chain of 120 distinct spawned aircraft types stays strictly
-    //    bounded (iterative creation_set_size + MAX_CREATION_DEPTH) without stack overflow.
+    // 6. Deep acyclic chain of 120 distinct spawned aircraft types stays strictly
+    //    stack-safe (iterative `objects::fill` + `creation_set_size`) while
+    //    preserving exact legacy creation semantics (all 120 objects created, no
+    //    artificial depth truncation).
     let mut r_deep = fixture::ruleset();
     let base_plane: UnitType = r_deep.sim.aircraft.get("JET").unwrap().clone();
     let depth = 120usize;
@@ -3807,11 +3809,10 @@ fn r5_asymmetric_deploy_v1_isolation_deferred_free_unit_and_deep_creation_chain(
     assert_eq!(sc_deep.faults().next(), None);
     let created = w_deep.objects.len() - before_deep;
     assert_eq!(
-        created,
-        glasnost_sim::objects::MAX_CREATION_DEPTH,
-        "deep spawner chain must create exact MAX_CREATION_DEPTH objects matching preflight"
+        created, depth,
+        "deep spawner chain must create all {depth} objects iteratively without depth truncation"
     );
-    // Also verify preflight agrees exactly at the boundary (4096 - MAX_CREATION_DEPTH existing objects).
+    // Also verify preflight agrees exactly at the boundary (4096 - depth existing objects).
     let mut w_deep_cap = glasnost_sim::load::new_game(
         Arc::new(SimRules::new(&r_deep, "synthetic-deep-chain-cap")),
         &fixture::map(),
@@ -3819,7 +3820,7 @@ fn r5_asymmetric_deploy_v1_isolation_deferred_free_unit_and_deep_creation_chain(
         &fixture::setup(227),
     )
     .unwrap();
-    while w_deep_cap.objects.len() < MAX_WORLD_OBJECTS - glasnost_sim::objects::MAX_CREATION_DEPTH {
+    while w_deep_cap.objects.len() < MAX_WORLD_OBJECTS - depth {
         glasnost_sim::objects::create(&mut w_deep_cap, Kind::Vehicle, 0, Some(HouseId(0)));
     }
     let p_deep_cap = compile_v2(
@@ -4105,9 +4106,25 @@ fn r7_id_headroom_post_vs_gate_s0406_legacy_defeat_orders_and_depth_warning() {
         glasnost_sim::save::load(&exhausted_save, fixture::rules(), fixture::catalogue()).is_err(),
         "save::load must reject exhausted next_id == u32::MAX"
     );
-    // With headroom = 1 (`next_id == u32::MAX - 1`), a 2-object creation set (LOBBER) refuses
-    // while a 1-object spawn (CART) succeeds without overflowing `next_id`.
+    // With `next_id == u32::MAX - 1`, 0 saveable IDs remain: even a 1-object spawn refuses
+    // so the world never transitions into an unloadable `next_id == u32::MAX` state.
     w_id.next_id = u32::MAX - 1;
+    let p_id_zero = compile_v2(
+        &format!("game.spawn_unit('CART', 0, {}, {})", c_id.x, c_id.y),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_id_zero = Scripts::new(&[p_id_zero]).unwrap();
+    sc_id_zero.before_tick(&mut w_id, 240);
+    assert_eq!(sc_id_zero.faults().next(), None);
+    assert_eq!(w_id.objects.len(), before_count);
+    assert_eq!(w_id.next_id, u32::MAX - 1);
+
+    // With headroom = 1 (`next_id == u32::MAX - 2`), a 2-object creation set (LOBBER) refuses
+    // while a 1-object spawn (CART) succeeds, reaches `u32::MAX - 1`, and round-trips save/load!
+    w_id.next_id = u32::MAX - 2;
     let p_id_one = compile_v2(
         &format!(
             "game.spawn_unit('LOBBER', 0, {x}, {y})\n\
@@ -4124,7 +4141,12 @@ fn r7_id_headroom_post_vs_gate_s0406_legacy_defeat_orders_and_depth_warning() {
     sc_id_one.before_tick(&mut w_id, 240);
     assert_eq!(sc_id_one.faults().next(), None);
     assert_eq!(w_id.objects.len(), before_count + 1);
-    assert_eq!(w_id.next_id, u32::MAX);
+    assert_eq!(w_id.next_id, u32::MAX - 1);
+    let boundary_save = glasnost_sim::save::save(&w_id);
+    assert!(
+        glasnost_sim::save::load(&boundary_save, fixture::rules(), fixture::catalogue()).is_ok(),
+        "permitted boundary spawn must remain save/load round-trippable"
+    );
 
     // 2. P1-1: S-0406 claim 3b & claim 9 — gate removes own laser fence underneath,
     //    whereas a laser-fence post does NOT remove an existing laser fence.
@@ -4244,15 +4266,16 @@ fn r7_id_headroom_post_vs_gate_s0406_legacy_defeat_orders_and_depth_warning() {
         "S-0213 claim 15: ordinary non-scripted defeat after ownership change must preserve admitted skirmish order"
     );
 
-    // 4. P2-1: Importer reports a distinct warning when a creation chain exceeds MAX_CREATION_DEPTH.
+    // 4. P1-4: A creation chain exceeding MAX_CREATION_SET triggers the existing #344
+    //    importer warning and caps iteratively at MAX_CREATION_SET without stack overflow.
     let mut r_warn = fixture::ruleset();
     let base_plane: UnitType = r_warn.sim.aircraft.get("JET").unwrap().clone();
-    let n = glasnost_sim::objects::MAX_CREATION_DEPTH + 2;
+    let n = glasnost_sim::objects::MAX_CREATION_SET + 5;
     for i in 0..n {
-        let name = format!("WARN_{i:03}");
+        let name = format!("WARN_{i:04}");
         let mut p = base_plane.clone();
         if i + 1 < n {
-            p.combat.spawns = Some(format!("WARN_{:03}", i + 1));
+            p.combat.spawns = Some(format!("WARN_{:04}", i + 1));
             p.combat.spawns_number = Some(1);
         }
         r_warn.sim.aircraft.insert(name.clone(), p);
@@ -4262,14 +4285,440 @@ fn r7_id_headroom_post_vs_gate_s0406_legacy_defeat_orders_and_depth_warning() {
             .or_default()
             .push(name);
     }
-    let warn_rules = SimRules::new(&r_warn, "synthetic-depth-warn");
+    let warn_rules = Arc::new(SimRules::new(&r_warn, "synthetic-over-1000-chain"));
     assert!(
         warn_rules
             .missiles
             .warnings
             .iter()
-            .any(|msg| msg.contains("creation chain deeper than")),
-        "SimRules::new must warn when a creation chain exceeds MAX_CREATION_DEPTH: {:?}",
+            .any(|msg| msg.contains("creation set of more than")),
+        "SimRules::new must warn when a creation chain exceeds MAX_CREATION_SET: {:?}",
         warn_rules.missiles.warnings
+    );
+    let mut w_1000 = glasnost_sim::load::new_game(
+        warn_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(243),
+    )
+    .unwrap();
+    let before_1000 = w_1000.objects.len();
+    let root_ty = w_1000
+        .rules()
+        .index_of(Kind::Aircraft, "WARN_0000")
+        .unwrap();
+    glasnost_sim::objects::create(&mut w_1000, Kind::Aircraft, root_ty, Some(HouseId(0)));
+    assert_eq!(
+        w_1000.objects.len() - before_1000,
+        glasnost_sim::objects::MAX_CREATION_SET,
+        "1005-deep iterative creation chain must cap cleanly at MAX_CREATION_SET without stack overflow"
+    );
+}
+
+#[test]
+fn r8_nuke_id_headroom_delayed_mutation_scripted_deploy_and_place_anywhere() {
+    use glasnost_rules::sim::{AnimationType, BuildingType, ProjectileType, UnitType, WarheadType};
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+
+    // 1. P0-1 & P1-1: Scripted nuclear strike accounts for marker + missile IDs before
+    //    dispatch, refuses when < 2 saveable IDs remain, and produces a loadable save at boundary.
+    let mut r_nuke = fixture::ruleset();
+    r_nuke.sim.animations.insert(
+        "PSIWARN".into(),
+        AnimationType {
+            rate: Some(900),
+            frame_count: Some(4),
+            ..Default::default()
+        },
+    );
+    r_nuke
+        .registries
+        .entry("animations".into())
+        .or_default()
+        .push("PSIWARN".into());
+    r_nuke.sim.projectiles.insert(
+        "NUKEP".into(),
+        ProjectileType {
+            inviso: Some(false),
+            ..Default::default()
+        },
+    );
+    r_nuke.sim.weapons.insert(
+        "NukePayload".into(),
+        WeaponType {
+            damage: Some(100),
+            speed: Some(100),
+            projectile: Some("NUKEP".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    r_nuke.sim.superweapons.insert(
+        "NUKESW".into(),
+        SuperweaponType {
+            kind: Some("MultiMissile".into()),
+            recharge_time: Some(Decimal("1".into())),
+            ..Default::default()
+        },
+    );
+    r_nuke
+        .registries
+        .entry("superweapons".into())
+        .or_default()
+        .push("NUKESW".into());
+    let nuke_rules = Arc::new(SimRules::new(&r_nuke, "synthetic-nuke-id"));
+    let mut w_nuke = glasnost_sim::load::new_game(
+        nuke_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(250),
+    )
+    .unwrap();
+    let tc = fixture::at(0, 0);
+    // Only 1 saveable ID left (`u32::MAX - 2`): nuclear strike needs 2 IDs, must refuse cleanly.
+    w_nuke.next_id = u32::MAX - 2;
+    let p_nuke_refuse = compile_v2(
+        &format!("game.trigger_superweapon('NUKESW', 0, {}, {})", tc.x, tc.y),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_nr = Scripts::new(&[p_nuke_refuse]).unwrap();
+    sc_nr.before_tick(&mut w_nuke, 250);
+    assert_eq!(sc_nr.faults().next(), None);
+    assert!(w_nuke.projectiles.is_empty());
+    assert_eq!(w_nuke.next_id, u32::MAX - 2);
+    // With 2 saveable IDs left (`u32::MAX - 3`): nuclear strike succeeds, stays < u32::MAX, saves/loads cleanly!
+    w_nuke.next_id = u32::MAX - 3;
+    let p_nuke_ok = compile_v2(
+        &format!("game.trigger_superweapon('NUKESW', 0, {}, {})", tc.x, tc.y),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_nok = Scripts::new(&[p_nuke_ok]).unwrap();
+    sc_nok.before_tick(&mut w_nuke, 250);
+    assert_eq!(sc_nok.faults().next(), None);
+    assert_eq!(w_nuke.projectiles.len(), 1);
+    assert!(w_nuke.next_id < u32::MAX);
+    let nuke_save = glasnost_sim::save::save(&w_nuke);
+    assert!(
+        glasnost_sim::save::load(&nuke_save, nuke_rules, fixture::catalogue()).is_ok(),
+        "boundary nuclear launch must remain save/load round-trippable"
+    );
+
+    // 2. P1-2: Delayed genetic mutation tracks its maker in `scripted_makers`, survives
+    //    save/load, stays capped at MAX_WORLD_OBJECTS through retries, and creates the unit
+    //    once space opens up.
+    let mut r_mut = fixture::ruleset();
+    r_mut.sim.warheads.insert(
+        "MUTWH".into(),
+        WarheadType {
+            verses: Some(vec![Decimal("100%".into()); 11]),
+            inf_death: Some(9),
+            cell_spread: Some(Decimal("2".into())),
+            ..Default::default()
+        },
+    );
+    r_mut
+        .registries
+        .entry("warheads".into())
+        .or_default()
+        .push("MUTWH".into());
+    r_mut.sim.animations.insert(
+        "MUTANIM".into(),
+        AnimationType {
+            make_infantry: Some(0),
+            rate: Some(900),
+            frame_count: Some(2),
+            ..Default::default()
+        },
+    );
+    r_mut
+        .registries
+        .entry("animations".into())
+        .or_default()
+        .push("MUTANIM".into());
+    r_mut.sim.general.superweapons.mutate_explosion = Some(true);
+    r_mut.sim.general.superweapons.mutate_explosion_warhead = Some("MUTWH".into());
+    r_mut.sim.general.superweapons.infantry_mutate = Some("MUTANIM".into());
+    r_mut.sim.general.superweapons.anim_to_infantry = Some(vec!["WALKER".into()]);
+    r_mut.sim.superweapons.insert(
+        "GENETIC".into(),
+        SuperweaponType {
+            kind: Some("GeneticConverter".into()),
+            recharge_time: Some(Decimal("1".into())),
+            ..Default::default()
+        },
+    );
+    r_mut
+        .registries
+        .entry("superweapons".into())
+        .or_default()
+        .push("GENETIC".into());
+    let mut_rules = Arc::new(SimRules::new(&r_mut, "synthetic-mut-cap"));
+    let mut w_mut = glasnost_sim::load::new_game(
+        mut_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(251),
+    )
+    .unwrap();
+    let mcell = fixture::at(0, 0);
+    let victim = testkit::spawn(&mut w_mut, Kind::Infantry, "WALKER", 1, mcell, 0);
+    let filler_cell = fixture::at(6, 0);
+    let mut fillers = Vec::new();
+    while w_mut.objects.len() < MAX_WORLD_OBJECTS {
+        fillers.push(glasnost_sim::objects::create(
+            &mut w_mut,
+            Kind::Vehicle,
+            0,
+            Some(HouseId(0)),
+        ));
+    }
+    assert_eq!(w_mut.objects.len(), MAX_WORLD_OBJECTS);
+    let p_mut = compile_v2(
+        &format!(
+            "game.trigger_superweapon('GENETIC', 0, {}, {})\n\
+             game.spawn_unit('CART', 0, {}, {})",
+            mcell.x, mcell.y, filler_cell.x, filler_cell.y,
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_mut = Scripts::new(&[p_mut]).unwrap();
+    sc_mut.before_tick(&mut w_mut, 251);
+    assert_eq!(sc_mut.faults().next(), None);
+    assert!(w_mut.obj(victim).is_none(), "victim converted into maker");
+    assert_eq!(
+        w_mut.objects.len(),
+        MAX_WORLD_OBJECTS,
+        "released slot immediately filled back to MAX_WORLD_OBJECTS"
+    );
+    assert!(
+        w_mut
+            .gameplay_ext
+            .as_ref()
+            .is_some_and(|g| !g.scripted_makers.is_empty()),
+        "mutation maker must be tracked in scripted_makers"
+    );
+    // Round-trip save/load while maker is pending.
+    let mut_bytes = glasnost_sim::save::save(&w_mut);
+    let mut w_mut = glasnost_sim::save::load(&mut_bytes, mut_rules.clone(), fixture::catalogue())
+        .expect("pending scripted_makers save must load cleanly");
+    for _ in 0..10 {
+        glasnost_sim::tick::step(&mut w_mut);
+        assert!(
+            w_mut.objects.len() <= MAX_WORLD_OBJECTS,
+            "delayed scripted mutation must never exceed MAX_WORLD_OBJECTS"
+        );
+    }
+    // Still refused at cap -> maker remains tracked for retries.
+    assert!(
+        w_mut
+            .gameplay_ext
+            .as_ref()
+            .is_some_and(|g| !g.scripted_makers.is_empty()),
+        "refused scripted maker must remain tracked across retries"
+    );
+    // Free one slot and verify the maker completes cleanly and clears `scripted_makers`.
+    glasnost_sim::objects::remove(&mut w_mut, fillers.pop().unwrap());
+    for _ in 0..10 {
+        glasnost_sim::tick::step(&mut w_mut);
+        assert!(w_mut.objects.len() <= MAX_WORLD_OBJECTS);
+    }
+    assert!(
+        w_mut
+            .gameplay_ext
+            .as_ref()
+            .is_none_or(|g| g.scripted_makers.is_empty()),
+        "completed scripted maker must clear scripted_makers"
+    );
+    // Tampered `scripted_makers` pointing at a non-existent animation fails `save::load`.
+    let mut w_bad_maker = glasnost_sim::load::new_game(
+        mut_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(252),
+    )
+    .unwrap();
+    w_bad_maker
+        .gameplay_ext_mut()
+        .scripted_makers
+        .insert(ObjectId(999_999));
+    let bad_maker_bytes = glasnost_sim::save::save(&w_bad_maker);
+    assert!(
+        glasnost_sim::save::load(&bad_maker_bytes, mut_rules, fixture::catalogue()).is_err(),
+        "save::load must reject scripted_makers referencing missing animation"
+    );
+
+    // 3. P1-3: Scripted vehicle deployment (`unit.order_deploy`) propagates scripted origin
+    //    into `scripted_deploys` -> `scripted_free_units` and enforces MAX_WORLD_OBJECTS at
+    //    grand opening across save/load.
+    let mut r_dep = fixture::ruleset();
+    let mut ref_bldg = BuildingType {
+        strength: Some(500),
+        foundation: Some([2, 2]),
+        cost: Some(500),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    ref_bldg.econ.free_unit = Some("CART".into());
+    ref_bldg.econ.buildup = Some(true);
+    r_dep.sim.buildings.insert("DEPREF".into(), ref_bldg);
+    r_dep
+        .registries
+        .entry("buildings".into())
+        .or_default()
+        .push("DEPREF".into());
+    let mut dep_veh: UnitType = r_dep.sim.vehicles.get("CART").unwrap().clone();
+    dep_veh.deploys_into = Some("DEPREF".into());
+    r_dep.sim.vehicles.insert("REFCV".into(), dep_veh);
+    r_dep
+        .registries
+        .entry("vehicles".into())
+        .or_default()
+        .push("REFCV".into());
+    let dep_rules = Arc::new(SimRules::new(&r_dep, "synthetic-deploy-cap"));
+    let mut w_dep = glasnost_sim::load::new_game(
+        dep_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(253),
+    )
+    .unwrap();
+    let dcell = fixture::at(0, 0);
+    let refcv = testkit::spawn(&mut w_dep, Kind::Vehicle, "REFCV", 0, dcell, 0);
+    // Align body facing to deploy facing so deployment completes promptly.
+    while w_dep.objects.len() < MAX_WORLD_OBJECTS {
+        glasnost_sim::objects::create(&mut w_dep, Kind::Vehicle, 0, Some(HouseId(0)));
+    }
+    assert_eq!(w_dep.objects.len(), MAX_WORLD_OBJECTS);
+    let p_dep = compile_v2(
+        &format!("unit.order_deploy(game.unit_by_id({}))", refcv.0),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_dep = Scripts::new(&[p_dep]).unwrap();
+    sc_dep.before_tick(&mut w_dep, 253);
+    assert_eq!(sc_dep.faults().next(), None);
+    assert!(
+        w_dep
+            .gameplay_ext
+            .as_ref()
+            .is_some_and(|g| g.scripted_deploys.contains(&refcv)),
+        "unit.order_deploy on deployable vehicle must record scripted_deploys"
+    );
+    // Save/load while vehicle deploy is pending.
+    let dep_bytes = glasnost_sim::save::save(&w_dep);
+    let mut w_dep = glasnost_sim::save::load(&dep_bytes, dep_rules.clone(), fixture::catalogue())
+        .expect("pending scripted_deploys save must load cleanly");
+    let mut saw_building = false;
+    for _ in 0..80 {
+        glasnost_sim::tick::step(&mut w_dep);
+        assert!(
+            w_dep.objects.len() <= MAX_WORLD_OBJECTS,
+            "scripted vehicle deploy grand_opening must never exceed MAX_WORLD_OBJECTS"
+        );
+        if w_dep.objects.values().any(|o| {
+            o.kind == Kind::Building
+                && w_dep.rules().buildings[o.type_index as usize].name == "DEPREF"
+        }) {
+            saw_building = true;
+        }
+    }
+    assert!(saw_building, "REFCV must complete deployment into DEPREF");
+    // Tampered `scripted_deploys` referencing a non-deployable unit fails `save::load`.
+    let mut w_bad_dep = glasnost_sim::load::new_game(
+        dep_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(254),
+    )
+    .unwrap();
+    let non_dep = testkit::spawn(
+        &mut w_bad_dep,
+        Kind::Vehicle,
+        "CART",
+        0,
+        fixture::at(0, 0),
+        0,
+    );
+    w_bad_dep
+        .gameplay_ext_mut()
+        .scripted_deploys
+        .insert(non_dep);
+    let bad_dep_bytes = glasnost_sim::save::save(&w_bad_dep);
+    assert!(
+        glasnost_sim::save::load(&bad_dep_bytes, dep_rules, fixture::catalogue()).is_err(),
+        "save::load must reject scripted_deploys referencing non-deployable vehicle"
+    );
+
+    // 4. P1-5: Ordinary `PlaceAnywhere` placement and deploy preserve legacy behavior when
+    //    a 2x1 foundation at the coordinate-square edge extends 1 cell past `coordinate_side`,
+    //    while pathological dimensions ([32768, 32768], [1000000, 0]) are still rejected.
+    let mut r_pa = fixture::ruleset();
+    let mut pa = BuildingType {
+        strength: Some(300),
+        foundation: Some([2, 1]),
+        cost: Some(100),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    pa.econ.place_anywhere = Some(true);
+    let mut huge = BuildingType {
+        strength: Some(300),
+        foundation: Some([32_768, 32_768]),
+        cost: Some(100),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    huge.econ.place_anywhere = Some(true);
+    let mut asym = BuildingType {
+        strength: Some(300),
+        foundation: Some([1_000_000, 0]),
+        cost: Some(100),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    asym.econ.place_anywhere = Some(true);
+    r_pa.sim.buildings.insert("PA2X1".into(), pa);
+    r_pa.sim.buildings.insert("HUGE32K".into(), huge);
+    r_pa.sim.buildings.insert("ASYM1M".into(), asym);
+    let breg = r_pa.registries.entry("buildings".into()).or_default();
+    breg.push("PA2X1".into());
+    breg.push("HUGE32K".into());
+    breg.push("ASYM1M".into());
+    let pa_rules = Arc::new(SimRules::new(&r_pa, "synthetic-pa-edge"));
+    let mut w_pa = glasnost_sim::load::new_game(
+        pa_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(255),
+    )
+    .unwrap();
+    let side = i32::from(w_pa.cells.footprint().coordinate_side());
+    let edge_cell = CellXY::new(side - 1, side / 2);
+    let pa_idx = w_pa.rules().index_of(Kind::Building, "PA2X1").unwrap();
+    let huge_idx = w_pa.rules().index_of(Kind::Building, "HUGE32K").unwrap();
+    let asym_idx = w_pa.rules().index_of(Kind::Building, "ASYM1M").unwrap();
+    let dummy_veh = testkit::spawn(&mut w_pa, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+    assert!(
+        glasnost_sim::econ::deploy::fits(&w_pa, dummy_veh, pa_idx, edge_cell),
+        "legacy 2x1 PlaceAnywhere at coordinate-square edge must still pass deploy::fits"
+    );
+    assert!(
+        !glasnost_sim::econ::deploy::fits(&w_pa, dummy_veh, huge_idx, fixture::at(0, 0)),
+        "pathological 32768x32768 foundation must be rejected"
+    );
+    assert!(
+        !glasnost_sim::econ::deploy::fits(&w_pa, dummy_veh, asym_idx, fixture::at(0, 0)),
+        "pathological 1000000x0 foundation must be rejected"
     );
 }

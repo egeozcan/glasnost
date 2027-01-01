@@ -932,7 +932,9 @@ pub fn create_shared(w: &mut World) {
     };
     let rules = w.rules_arc();
     let t = &rules.gas.systems[ti as usize];
-    let id = w.new_id();
+    let Some(id) = w.try_new_id() else {
+        return;
+    };
     // spec: S-0613 claim 1 (no owner house, no target, the system lifetime of its type; it starts empty) and S-0616 claim 1 and Constants (its position, an engine constant: (2688, 2688, 0) leptons, the hypothesis P1 decides)
     let pos = Pos::new(2688, 2688, 0); // spec: S-0616 Constants (shared gas system position (2688, 2688, 0) leptons)
     w.gas
@@ -962,7 +964,7 @@ pub(crate) fn add_particle(
     let t = rules.gas.particles.get(ti as usize)?;
     let (life, smoke, colour) = creation_draws(w, t.draw);
     let h = w.surface_at(at.x, at.y);
-    let id = w.new_id();
+    let id = w.try_new_id()?;
     let mode = rules.mode;
     // spec: S-0616 Terms (S starts at the type's speed field plus the smoke variation of S-0202 claim 15, formed in double precision and held in single)
     let speed = t
@@ -1069,7 +1071,9 @@ pub fn warhead_system(w: &mut World, name: &str, p: Pos, house: Option<HouseId>)
         return;
     };
     let t = &rules.gas.systems[ti as usize];
-    let id = w.new_id();
+    let Some(id) = w.try_new_id() else {
+        return;
+    };
     // spec: S-0303 claim 20, S-0613 claim 4 and S-0616 claim 1 (created at P, owned by the source house, no owner object, target point the detonation point, with its type's lifetime; every system, whatever its kind, takes a turn each tick)
     let mut sys = ParticleSystem::new(ti, t, p, house, rules.mode);
     sys.target = p;
@@ -1143,7 +1147,9 @@ pub fn virus_death(w: &mut World, pos: Pos, owner: Option<HouseId>, extra: bool)
     }
     let t = w.tick;
     let d = crate::superweapons::storm::stage_delay(w, a, delay);
-    let id = w.new_id();
+    let Some(id) = w.try_new_id() else {
+        return;
+    };
     w.gas.anims.insert(
         id,
         VirusAnim {

@@ -265,29 +265,36 @@ pub fn foundation_cells_of(p: &PlaceType, top_left: CellXY) -> Vec<CellXY> {
     cells_of(p, top_left)
 }
 
-/// Checks whether building type `t`'s foundation dimensions fit within the
-/// map's coordinate square without integer overflow or allocating a cell vector.
-pub fn foundation_dimensions_safe(w: &World, t: u32, top_left: CellXY) -> bool {
+/// Allocation and arithmetic safety cap for building foundations, preventing
+/// pathological mod dimensions from exhausting memory or overflowing `i32`
+/// coordinates in `cells_of` or `threat` border expansion, without imposing
+/// coordinate-square containment on ordinary `PlaceAnywhere` placements.
+pub fn foundation_allocation_safe(w: &World, t: u32, top_left: CellXY) -> bool {
+    const MIN_DIM_CAP: i32 = 32; // nocite: design: allocation safety floor on foundation dimension cap
+    const MAX_DIM_CAP: i32 = 512; // nocite: design: allocation safety ceiling on foundation dimension cap
+    const MAX_CELLS: i64 = 16_384; // nocite: design: allocation safety ceiling on foundation cell count
     let p = place_type(w, t);
     let (fw, fh) = p.size;
     let side = i32::from(w.cells.footprint().coordinate_side());
-    if fw < 0 || fh < 0 || fw > side || fh > side {
+    let max_dim = side.clamp(MIN_DIM_CAP, MAX_DIM_CAP);
+    if fw < 0 || fh < 0 || fw > max_dim || fh > max_dim {
         return false;
     }
-    if fw == 0 || fh == 0 {
-        if top_left.x < 0 || top_left.y < 0 || top_left.x >= side || top_left.y >= side {
-            return false;
-        }
-        return top_left.x.checked_add(fw).is_some_and(|x| x <= side)
-            && top_left.y.checked_add(fh).is_some_and(|y| y <= side);
+    if i64::from(fw) * i64::from(fh) > MAX_CELLS {
+        return false;
     }
-    let Some(max_x) = top_left.x.checked_add(fw - 1) else {
-        return false;
-    };
-    let Some(max_y) = top_left.y.checked_add(fh - 1) else {
-        return false;
-    };
-    top_left.x >= 0 && top_left.y >= 0 && max_x < side && max_y < side
+    top_left.x.checked_sub(1).is_some()
+        && top_left.y.checked_sub(1).is_some()
+        && top_left
+            .x
+            .checked_add(fw)
+            .and_then(|x| x.checked_add(1))
+            .is_some()
+        && top_left
+            .y
+            .checked_add(fh)
+            .and_then(|y| y.checked_add(1))
+            .is_some()
 }
 
 /// Checks whether every foundation cell of building type `t` at `top_left`
@@ -295,7 +302,7 @@ pub fn foundation_dimensions_safe(w: &World, t: u32, top_left: CellXY) -> bool {
 pub fn foundation_fits_usable(w: &World, t: u32, top_left: CellXY) -> bool {
     let p = place_type(w, t);
     let (fw, fh) = p.size;
-    if fw <= 0 || fh <= 0 || !foundation_dimensions_safe(w, t, top_left) {
+    if fw <= 0 || fh <= 0 || !foundation_allocation_safe(w, t, top_left) {
         return false;
     }
     for dy in 0..fh {
@@ -1038,7 +1045,7 @@ pub fn place_building(w: &mut World, house: HouseId, t: TypeRef, cell: CellXY) -
         add_upgrade(w, target, t.index);
         return true;
     }
-    if !foundation_dimensions_safe(w, t.index, cell)
+    if !foundation_allocation_safe(w, t.index, cell)
         || !cell_test(w, t.index, cell, &Test::order(house))
     {
         refused_cue(w, house, t);

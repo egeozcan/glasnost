@@ -483,7 +483,7 @@ fn occupants(w: &World, cells: &[CellXY]) -> Vec<Displaced> {
 /// and 13).
 fn replace(w: &mut World, b: &StartingBuilding) {
     if !w.gameplay_can_create(Kind::Building, b.type_index)
-        || !crate::econ::placement::foundation_dimensions_safe(w, b.type_index, b.cell)
+        || !crate::econ::placement::foundation_allocation_safe(w, b.type_index, b.cell)
     {
         return;
     }

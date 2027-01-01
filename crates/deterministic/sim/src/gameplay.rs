@@ -789,6 +789,9 @@ impl<'de> Deserialize<'de> for TagValue {
     }
 }
 
+/// Maximum tracked scripted infantry-making animations serialized in `GameplayExt`.
+const MAX_SCRIPTED_MAKERS: usize = 16_384; // nocite: design: bounded count of tracked scripted infantry-making animations
+
 /// Optional gameplay-mod state stored on `World` and persisted in the
 /// `GAMEPLAY_EXT_BIT` save extension.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -805,6 +808,13 @@ pub struct GameplayExt {
     /// Houses defeated via gameplay script `defeat_house` whose external unit/building
     /// commands are blocked (preserving surviving armies under `defeat_house(h, false)`).
     pub defeated_locked: BTreeSet<HouseId>,
+    /// Infantry-making animations (`mutation::Maker` or bouncing/attached `anims::Anim`)
+    /// spawned under a capped gameplay action whose deferred unit creation must obey
+    /// `MAX_WORLD_OBJECTS` across retries and save/load.
+    pub scripted_makers: BTreeSet<ObjectId>,
+    /// Vehicles ordered to deploy via gameplay script whose deferred building
+    /// conversion must propagate `scripted_free_units` tracking.
+    pub scripted_deploys: BTreeSet<ObjectId>,
 }
 
 struct BoundedPowerOffsets(BTreeMap<HouseId, (i32, i32)>);
@@ -973,6 +983,68 @@ impl<'de> Deserialize<'de> for BoundedDefeatedLocked {
     }
 }
 
+struct BoundedScriptedMakers(BTreeSet<ObjectId>);
+
+impl<'de> Deserialize<'de> for BoundedScriptedMakers {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = BoundedScriptedMakers;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded scripted maker animation set")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let mut out = BTreeSet::new();
+                while let Some(id) = seq.next_element::<ObjectId>()? {
+                    if out.len() >= MAX_SCRIPTED_MAKERS {
+                        return Err(A::Error::custom("too many scripted maker animations"));
+                    }
+                    if !out.insert(id) {
+                        return Err(A::Error::custom("duplicate scripted maker animation"));
+                    }
+                }
+                Ok(BoundedScriptedMakers(out))
+            }
+        }
+        deserializer.deserialize_seq(V)
+    }
+}
+
+struct BoundedScriptedDeploys(BTreeSet<ObjectId>);
+
+impl<'de> Deserialize<'de> for BoundedScriptedDeploys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = BoundedScriptedDeploys;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded scripted deploy vehicle set")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let mut out = BTreeSet::new();
+                while let Some(id) = seq.next_element::<ObjectId>()? {
+                    if out.len() >= MAX_WORLD_OBJECTS {
+                        return Err(A::Error::custom("too many scripted deploy vehicles"));
+                    }
+                    if !out.insert(id) {
+                        return Err(A::Error::custom("duplicate scripted deploy vehicle"));
+                    }
+                }
+                Ok(BoundedScriptedDeploys(out))
+            }
+        }
+        deserializer.deserialize_seq(V)
+    }
+}
+
 impl<'de> Deserialize<'de> for GameplayExt {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct V;
@@ -1006,12 +1078,24 @@ impl<'de> Deserialize<'de> for GameplayExt {
                         // nocite: design: 5th field index (4) of GameplayExt struct
                         A::Error::invalid_length(4, &self)
                     })?;
+                let scripted_makers: BoundedScriptedMakers =
+                    seq.next_element()?.ok_or_else(|| {
+                        // nocite: design: 6th field index (5) of GameplayExt struct
+                        A::Error::invalid_length(5, &self)
+                    })?;
+                let scripted_deploys: BoundedScriptedDeploys =
+                    seq.next_element()?.ok_or_else(|| {
+                        // nocite: design: 7th field index (6) of GameplayExt struct
+                        A::Error::invalid_length(6, &self)
+                    })?;
                 Ok(GameplayExt {
                     override_victory,
                     power_offsets: power_offsets.0,
                     tags: tags.0,
                     scripted_free_units: scripted_free_units.0,
                     defeated_locked: defeated_locked.0,
+                    scripted_makers: scripted_makers.0,
+                    scripted_deploys: scripted_deploys.0,
                 })
             }
         }
@@ -1023,6 +1107,8 @@ impl<'de> Deserialize<'de> for GameplayExt {
                 "tags",
                 "scripted_free_units",
                 "defeated_locked",
+                "scripted_makers",
+                "scripted_deploys",
             ],
             V,
         )
@@ -1037,6 +1123,8 @@ impl GameplayExt {
             && self.tags.is_empty()
             && self.scripted_free_units.is_empty()
             && self.defeated_locked.is_empty()
+            && self.scripted_makers.is_empty()
+            && self.scripted_deploys.is_empty()
     }
 }
 
@@ -1110,6 +1198,31 @@ pub(crate) fn validate_ext(w: &World) -> Result<(), String> {
         };
         if house.removed || !crate::econ::victory::defeated(w, h) {
             return Err("defeated-locked entry references non-defeated or removed house".into());
+        }
+    }
+    if ext.scripted_makers.len() > MAX_SCRIPTED_MAKERS {
+        return Err("too many scripted maker animations".into());
+    }
+    for &id in &ext.scripted_makers {
+        let is_maker = w.mutation.makers.contains_key(&id)
+            || w.anims.anims.get(&id).is_some_and(|a| a.making.is_some());
+        if !is_maker {
+            return Err(
+                "scripted maker tracking references missing or non-making animation".into(),
+            );
+        }
+    }
+    if ext.scripted_deploys.len() > MAX_WORLD_OBJECTS {
+        return Err("too many scripted deploy vehicles".into());
+    }
+    for &id in &ext.scripted_deploys {
+        let Some(o) = w.obj(id) else {
+            return Err("scripted deploy tracking references missing vehicle".into());
+        };
+        if o.kind != Kind::Vehicle
+            || crate::econ::deploy::deploys_into(w, o.kind, o.type_index).is_none()
+        {
+            return Err("scripted deploy tracking references non-deployable object".into());
         }
     }
     Ok(())
@@ -1876,7 +1989,20 @@ impl Action {
                     },
                     ScriptOrder::Scatter => Order::Scatter { actor },
                 };
+                let is_deploy = matches!(order, ScriptOrder::Deploy);
                 crate::orders::apply_scripted(w, owner, sim_order);
+                if is_deploy {
+                    let queued_deploy = w.obj(actor).is_some_and(|o| {
+                        o.kind == Kind::Vehicle
+                            && o.beh.queued == Some(Behaviour::Unload)
+                            && crate::econ::deploy::deploys_into(w, o.kind, o.type_index).is_some()
+                    });
+                    if queued_deploy {
+                        w.track_scripted_deploy(actor);
+                    }
+                } else {
+                    w.remove_scripted_deploy(actor);
+                }
             }
             Self::Credits { house, amount, set } => {
                 if !valid_house(w, house) {
@@ -1979,25 +2105,35 @@ impl Action {
                     .types
                     .get(sw as usize)
                     .and_then(|t| t.kind);
-                let (cost, altitude_ok) = match kind {
-                    Some(SwKind::Paradrop) => (
-                        crate::superweapons::planes::paradrop_creation_cost(w, house, false),
-                        crate::superweapons::planes::paradrop_altitude_safe(w),
-                    ),
-                    Some(SwKind::AmerParadrop) => (
-                        crate::superweapons::planes::paradrop_creation_cost(w, house, true),
-                        crate::superweapons::planes::paradrop_altitude_safe(w),
-                    ),
-                    Some(SwKind::SpyPlane) => (
-                        crate::superweapons::planes::spy_plane_creation_cost(w),
-                        crate::superweapons::planes::spy_plane_altitude_safe(w),
-                    ),
-                    _ => (0, true),
+                let (obj_cost, id_cost, altitude_ok) = match kind {
+                    Some(SwKind::Paradrop) => {
+                        let c =
+                            crate::superweapons::planes::paradrop_creation_cost(w, house, false);
+                        (c, c, crate::superweapons::planes::paradrop_altitude_safe(w))
+                    }
+                    Some(SwKind::AmerParadrop) => {
+                        let c = crate::superweapons::planes::paradrop_creation_cost(w, house, true);
+                        (c, c, crate::superweapons::planes::paradrop_altitude_safe(w))
+                    }
+                    Some(SwKind::SpyPlane) => {
+                        let c = crate::superweapons::planes::spy_plane_creation_cost(w);
+                        (
+                            c,
+                            c,
+                            crate::superweapons::planes::spy_plane_altitude_safe(w),
+                        )
+                    }
+                    // nocite: design: one-time nuclear launch allocates warning marker + falling missile (2 IDs)
+                    Some(SwKind::Missile) => (0, 2, true),
+                    Some(
+                        SwKind::Dominator | SwKind::Genetic | SwKind::Chrono | SwKind::ChronoWarp,
+                    ) => (0, 1, true),
+                    _ => (0, 0, true),
                 };
                 if !altitude_ok
-                    || (cost > 0
-                        && (!w.has_id_headroom(cost, 0)
-                            || w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS))
+                    || (id_cost > 0 && !w.has_id_headroom(id_cost, 0))
+                    || (obj_cost > 0
+                        && w.objects.len().saturating_add(obj_cost) > MAX_WORLD_OBJECTS)
                 {
                     return;
                 }

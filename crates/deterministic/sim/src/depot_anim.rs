@@ -118,7 +118,7 @@ fn create(
     // spec: S-0109 claim 29 and S-0202 claim 10 (an animation's creation and start-event draws at the creation, on the scenario stream, claim 28)
     let drawn = crate::load::anim_created(w, &a.name, Some((pos.x, pos.y, pos.z)), true);
     let play = crate::mutation::playback(w, a);
-    let id = w.new_id();
+    let id = w.try_new_id()?;
     let aq = AnimQuirks::from(&w.rules().quirks);
     let t = w.tick;
     let anim = u32::try_from(index).ok();

@@ -236,7 +236,12 @@ pub fn spawn_index(w: &mut World, index: Option<u32>, at: Option<Pos>, s: Spawn)
     } else {
         F64::ZERO
     };
-    let id = w.new_id();
+    let Some(id) = w.try_new_id() else {
+        return Spawned {
+            id: None,
+            delay: drawn,
+        };
+    };
     // spec: S-0319 claim 11 and Edge cases (a bouncing animation whose placement point is exactly (0, 0, 0) is not placed: its creation draws are taken, but it never takes a turn, never moves, lands or ends by itself and is never drawn; design rule, no switch)
     // design: as for a debris piece at that point (`pieces::create`), its start event is still made at its creation when it has no loop delay (a deferred one never comes: it takes no turn) and its number is still its own; no record of it is kept, as nothing reads it again.
     if flight.is_some() && at == Some(Pos::new(0, 0, 0)) {
@@ -249,6 +254,7 @@ pub fn spawn_index(w: &mut World, index: Option<u32>, at: Option<Pos>, s: Spawn)
     // spec: S-0611 claim 15 (an animation that moves, bouncing or attached to an owner, is one too; claim 9: no owner from its creator)
     let making = (at.is_some() && crate::mutation::makes_infantry(w, index))
         .then(crate::mutation::Making::default);
+    let track_maker = making.is_some() && w.gameplay_object_cap.is_some();
     w.anims.anims.insert(
         id,
         Anim {
@@ -266,6 +272,9 @@ pub fn spawn_index(w: &mut World, index: Option<u32>, at: Option<Pos>, s: Spawn)
     );
     // spec: S-0109 claim 29 and S-0203 claims 3 and 4 (appended; eligible for its first update later in the same pass)
     w.update.enter_new(id);
+    if track_maker {
+        w.track_scripted_maker(id);
+    }
     Spawned {
         id: Some(id),
         delay: drawn,
@@ -301,6 +310,7 @@ pub fn remove(w: &mut World, id: ObjectId) {
         // spec: S-0611 claim 15 (a removal by another rule makes no infantry; what it frees follows quirks.infantry_animation_stale_marks)
         crate::mutation::release(w, id, &m);
     }
+    w.remove_scripted_maker(id);
     // spec: S-0109 claim 22 and S-0614 claim 25 (one that ended with its owner, not yet deleted: another rule's removal still takes it out of the update order at once; its end's effects were taken at the event)
     let ended = w.anims.ended.remove(&id).is_some();
     let current = match &mut w.anims.current {
@@ -414,6 +424,7 @@ fn finish(w: &mut World, id: ObjectId, a: &Anim) {
         // spec: S-0611 claim 15 (Removal by another rule: the end of an attachment at an event of S-0109 claim 22's End with the owner list makes no infantry; what it frees follows quirks.infantry_animation_stale_marks)
         crate::mutation::release(w, id, m);
     }
+    w.remove_scripted_maker(id);
     ended(w, id, a);
 }
 
@@ -742,6 +753,7 @@ pub fn turn(w: &mut World, id: ObjectId) {
             // spec: S-0611 claim 15 (a removal by another rule makes no infantry; what it frees follows quirks.infantry_animation_stale_marks)
             crate::mutation::release(w, id, m);
         }
+        w.remove_scripted_maker(id);
         ended(w, id, &a);
         return;
     }
@@ -753,13 +765,25 @@ pub fn turn(w: &mut World, id: ObjectId) {
         // spec: S-0611 claims 8 and 15 (each end attempt frees before its placement; a bouncing animation's at its point after this update's motion step)
         let pos = a.pos.unwrap_or_default();
         crate::mutation::free_for_attempt(w, id, &mut m, pos);
-        let made = crate::mutation::try_make(w, a.anim, pos, &mut m.owner, &mut |_, _| {});
+        let capped = w.is_scripted_maker(id);
+        let made = if capped {
+            let prev = w.gameplay_object_cap;
+            w.gameplay_object_cap = Some(0);
+            let r = crate::mutation::try_make(w, a.anim, pos, &mut m.owner, &mut |_, _| {});
+            w.gameplay_object_cap = prev;
+            r
+        } else {
+            crate::mutation::try_make(w, a.anim, pos, &mut m.owner, &mut |_, _| {})
+        };
         a.making = Some(m);
         if matches!(made, crate::mutation::Attempt::Refused) {
             // spec: S-0611 claim 11 (the placement refused: the animation stays, steps back one frame and tries again when that frame is next due)
             a.player.step_back();
             w.anims.anims.insert(id, a);
             return;
+        }
+        if capped {
+            w.remove_scripted_maker(id);
         }
     }
     ended(w, id, &a);

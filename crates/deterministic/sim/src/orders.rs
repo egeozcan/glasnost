@@ -550,6 +550,11 @@ pub fn apply_pending(w: &mut World) {
                 crate::infantry::watch_test(w, a);
             }
             apply_other(w, house, &unrouted(o));
+            if let Some(a) = actor
+                && matches!(unrouted(o), Order::Stop { .. } | Order::Scatter { .. })
+            {
+                w.remove_scripted_deploy(a);
+            }
             if let Some(a) = actor {
                 // spec: S-0215 r118 claim 11 (Other endings: a change of an infantry unit's target by an order ends its attack state when the order takes effect, so no start after it sees the state) and S-0107 r46 claim 11, Changes of target (an order when it takes effect; the change asks for deployed, prone or stand)
                 crate::infantry::watch_test(w, a);
@@ -583,6 +588,9 @@ pub fn apply_pending(w: &mut World) {
                     || matches!(*dest, Target::Cell(c) if crate::deathmatch::staging_cell(w, house, c))
             });
             apply_behaviour(w, o, d);
+            if let Some(a) = actor {
+                w.remove_scripted_deploy(a);
+            }
             if let Some(a) = actor {
                 // spec: S-0215 r118 claim 11 (Other endings: a change of target by an order, at once) and S-0107 r46 claim 11, Changes of target (its request)
                 crate::infantry::watch_test(w, a);

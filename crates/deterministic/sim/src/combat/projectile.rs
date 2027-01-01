@@ -514,7 +514,7 @@ pub fn launch(
     let mut vel = initial_velocity(w, yaw, pitch, start);
     // spec: S-0306 claim 5 (only a dropping projectile starts from the firer's own position)
     let start_pos = if p.dropping { o_pos } else { fire_point };
-    let id = w.new_id();
+    let id = w.try_new_id()?;
     // spec: S-0306 claim 9 (the stored target point K; the arm time: 0 against an aircraft)
     let mut stored = shot_tp;
     let arm = if matches!(shot_target, Target::Object(t) if w.obj(t).is_some_and(|x| x.kind == Kind::Aircraft))
@@ -1778,7 +1778,9 @@ fn airburst_children(w: &mut World, pr: &Projectile, aw: WeaponId) {
         let stored = cell_target_point(w, Target::Cell(cell));
         // spec: S-0306 T1 (Ω at placement is the full spatial distance from the placed position to K, for every placed projectile; claim 21: the children are placed as claim 8 gives)
         let omega = d3(w, at, stored);
-        let id = w.new_id();
+        let Some(id) = w.try_new_id() else {
+            continue;
+        };
         let child = Projectile {
             id,
             weapon: aw,

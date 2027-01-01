@@ -492,7 +492,7 @@ pub fn start(
     // spec: S-0109 claim 29 and S-0202 claim 10 (the creation and start-event draws at the creation)
     let drawn = crate::load::anim_created(w, &a.name, Some((pos.x, pos.y, pos.z)), true);
     let play = playback(w, a);
-    let id = w.new_id();
+    let id = w.try_new_id()?;
     let aq = AnimQuirks::from(&w.rules().quirks);
     let t = w.tick;
     let mut env = SimEnv {
@@ -514,6 +514,9 @@ pub fn start(
             conversion,
         },
     );
+    if w.gameplay_object_cap.is_some() {
+        w.track_scripted_maker(id);
+    }
     w.effects.push(Effect::Maker {
         id,
         name: a.name.clone(),
@@ -938,9 +941,29 @@ pub fn turn(w: &mut World, id: ObjectId) {
     }
     // spec: S-0611 claim 8 (at its end the position is shown free again)
     free_spot(w, id, &m);
-    let unit = match attempt(w, id, &mut m) {
-        Attempt::Made(u) => Some(u),
-        Attempt::Nothing => None,
+    let capped = w.is_scripted_maker(id);
+    let outcome = if capped {
+        let prev = w.gameplay_object_cap;
+        w.gameplay_object_cap = Some(0);
+        let r = attempt(w, id, &mut m);
+        w.gameplay_object_cap = prev;
+        r
+    } else {
+        attempt(w, id, &mut m)
+    };
+    let unit = match outcome {
+        Attempt::Made(u) => {
+            if capped {
+                w.remove_scripted_maker(id);
+            }
+            Some(u)
+        }
+        Attempt::Nothing => {
+            if capped {
+                w.remove_scripted_maker(id);
+            }
+            None
+        }
         Attempt::Refused => {
             // spec: S-0611 claim 11 (the animation stays: it steps back one frame and tries again when that frame is next due)
             m.player.step_back();

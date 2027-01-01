@@ -65,11 +65,6 @@ pub fn create(w: &mut World, kind: Kind, type_index: u32, owner: Option<HouseId>
 // nocite: our own input validation (#344): far above any creation set game data makes; it keeps nested spawn and slave counts from multiplying without bound
 pub const MAX_CREATION_SET: usize = 1000;
 
-/// Maximum nesting depth of recursive spawn/slave creation sets so adversarial
-/// mod type chains cannot overflow the native or WASM call stack.
-// nocite: design: bounded creation-set recursion depth for safe native/WASM stack
-pub const MAX_CREATION_DEPTH: usize = 32;
-
 /// One creation set in progress: the types whose creation is in progress,
 /// outermost first (S-0611 F5's chain of spawned and slave types), and the
 /// number of members made so far, the root included (#344).
@@ -88,23 +83,24 @@ impl Chain {
         }
     }
 
-    /// Whether the set holds [`MAX_CREATION_SET`] members (#344) or reached
-    /// [`MAX_CREATION_DEPTH`].
+    /// Whether the set holds [`MAX_CREATION_SET`] members (#344).
     pub(crate) fn full(&self) -> bool {
         // design: #344 (a creation set holds at most MAX_CREATION_SET members)
-        self.made >= MAX_CREATION_SET || self.types.len() >= MAX_CREATION_DEPTH
+        self.made >= MAX_CREATION_SET
     }
 }
 
-/// Iterative, work- and depth-bounded creation-set size computation.
-/// Returns `(size, depth_truncated)`.
+/// Iterative, work-bounded creation-set size computation, capped at `limit`.
+/// Because every productive step adds at least 1 to `total`, the loop executes
+/// at most `limit` productive steps without call-stack recursion while
+/// preserving exact legacy semantics up to [`MAX_CREATION_SET`].
 fn creation_set_size_bounded(
     missiles: &crate::spawn::MissileRules,
     harvest: &crate::econ::harvest::Rules,
     kind: Kind,
     type_index: u32,
     limit: usize,
-) -> (usize, bool) {
+) -> usize {
     type Ty = (Kind, u32);
     enum Step {
         Enter(Ty, usize),
@@ -112,7 +108,6 @@ fn creation_set_size_bounded(
     }
     let cap = |n: i32| n.clamp(0, crate::spawn::MAX_CREATED_COUNT) as usize;
     let mut total: usize = 0;
-    let mut truncated = false;
     let mut path: Vec<Ty> = Vec::new();
     let mut stack: Vec<Step> = vec![Step::Enter((kind, type_index), 1)];
     while let Some(step) = stack.pop() {
@@ -126,16 +121,6 @@ fn creation_set_size_bounded(
                 }
                 total = total.saturating_add(mult).min(limit);
                 if total >= limit || path.contains(&t) {
-                    continue;
-                }
-                let has_children = harvest
-                    .group_of(t.0, t.1)
-                    .is_some_and(|g| g.count >= 1 && cap(g.count) > 0)
-                    || missiles.spawners.get(&t).is_some_and(|s| cap(s.count) > 0);
-                if path.len() + 1 >= MAX_CREATION_DEPTH {
-                    if has_children {
-                        truncated = true;
-                    }
                     continue;
                 }
                 path.push(t);
@@ -163,7 +148,7 @@ fn creation_set_size_bounded(
             }
         }
     }
-    (total, truncated)
+    total
 }
 
 /// The total number of objects [`create`] allocates for `(kind, type_index)`,
@@ -177,7 +162,6 @@ pub(crate) fn creation_set_size(w: &World, kind: Kind, type_index: u32) -> usize
         type_index,
         MAX_CREATION_SET,
     )
-    .0
 }
 
 /// [`create`] inside a creation set whose enclosing creations are `chain`.
@@ -212,23 +196,226 @@ pub fn discard_unplaced(w: &mut World, unit: ObjectId) {
     // spec: S-0611 claim 14 (one creation number reserved per member of the creation set, a refused attempt included, without reuse: the counter is not rolled back)
 }
 
+/// Stack frame for iterative, stack-safe creation-set construction.
+enum FillFrame {
+    Enter(ObjectId),
+    SpawnLoop {
+        spawner: ObjectId,
+        spawned_type: u32,
+        owner: Option<HouseId>,
+        next_slot: usize,
+        total_slots: usize,
+    },
+    FinishSlot {
+        spawner: ObjectId,
+        slot_idx: usize,
+        child: ObjectId,
+    },
+    StartSlaves(ObjectId),
+    SlaveLoop {
+        master: ObjectId,
+        slave_type: u32,
+        regen: i32,
+        reload: i32,
+        owner: Option<HouseId>,
+        remaining: usize,
+        members: Vec<crate::econ::slaves::Member>,
+    },
+    FinishSlave {
+        master: ObjectId,
+        slave: ObjectId,
+    },
+    Exit,
+}
+
+/// Runs an iterative creation-set fill from `initial` frames without Rust
+/// call-stack recursion, preserving exact depth-first creation order, RNG
+/// draws, IDs, cycle-closing semantics, and [`MAX_CREATION_SET`] bounds.
+fn fill_iter(w: &mut World, mut stack: Vec<FillFrame>, chain: &mut Chain) {
+    while let Some(frame) = stack.pop() {
+        match frame {
+            FillFrame::Enter(id) => {
+                let Some(t) = w.obj(id).map(|o| (o.kind, o.type_index)) else {
+                    continue;
+                };
+                if chain.types.contains(&t) {
+                    // spec: S-0611 claim 14 and F5, S-0402 claim 19 (revision 4 and 34, Q-1530 answered: the object that closes a cycle of spawned and slave types within its own chain keeps its creation draw and number but gets neither a spawn controller nor a slave group, so no slots or places to fill later; only that object, not every object of its type; the importer warns)
+                    continue;
+                }
+                chain.types.push(t);
+                stack.push(FillFrame::Exit);
+                // spec: S-0611 claim 14 and F5, S-0402 claim 19 (the group is created as part of the object's own creation; its slaves' draws and numbers follow the master's and those of all initial slot objects and their descendants, in place order)
+                stack.push(FillFrame::StartSlaves(id));
+                // spec: S-0611 claim 14 and F5, S-0506 claim 1 (a spawner gets its spawn controller and its full slots when it is created; the slot objects' draws and numbers come after the spawner's own, in increasing slot index)
+                if let Some(r) = crate::spawn::spawn_rules(w, id) {
+                    let tick = w.tick;
+                    let total_slots = r.count.min(crate::spawn::MAX_CREATED_COUNT) as usize;
+                    let c = crate::spawn::SpawnController {
+                        // design: #344 (a spawn count above our engine's limit creates the limit's number of slots)
+                        slots: vec![crate::spawn::Slot::default(); total_slots],
+                        // spec: S-0506 claim 2 (the first pass 20 ticks after the controller is created)
+                        next_pass: tick.wrapping_add(20),
+                        ..Default::default()
+                    };
+                    if let Some(o) = w.obj_mut(id) {
+                        o.spawn = Some(c);
+                    }
+                    // A spawn controller now exists (#402, `crate::census`).
+                    crate::census::forget(w);
+                    let owner = w.obj(id).and_then(|o| o.owner);
+                    stack.push(FillFrame::SpawnLoop {
+                        spawner: id,
+                        spawned_type: r.spawned,
+                        owner,
+                        next_slot: 0,
+                        total_slots,
+                    });
+                }
+            }
+            FillFrame::SpawnLoop {
+                spawner,
+                spawned_type,
+                owner,
+                next_slot,
+                total_slots,
+            } => {
+                if next_slot >= total_slots {
+                    continue;
+                }
+                if chain.full() {
+                    // design: #344 (once the creation set is full, the spawner keeps only the slots it has filled)
+                    if let Some(sc) = w.obj_mut(spawner).and_then(|o| o.spawn.as_mut()) {
+                        sc.slots.truncate(next_slot);
+                    }
+                    continue;
+                }
+                // spec: S-0506 claim 1 and S-0611 F5 (in increasing slot index, each slot object's own creation set before the next slot object)
+                let child = create_converted(w, Kind::Aircraft, spawned_type, owner);
+                chain.made += 1;
+                stack.push(FillFrame::SpawnLoop {
+                    spawner,
+                    spawned_type,
+                    owner,
+                    next_slot: next_slot + 1,
+                    total_slots,
+                });
+                stack.push(FillFrame::FinishSlot {
+                    spawner,
+                    slot_idx: next_slot,
+                    child,
+                });
+                stack.push(FillFrame::Enter(child));
+            }
+            FillFrame::FinishSlot {
+                spawner,
+                slot_idx,
+                child,
+            } => {
+                w.spawned.launcher.insert(child, spawner);
+                let tick = w.tick;
+                if let Some(sc) = w.obj_mut(spawner).and_then(|o| o.spawn.as_mut())
+                    && slot_idx < sc.slots.len()
+                {
+                    sc.slots[slot_idx] = crate::spawn::Slot {
+                        state: crate::spawn::SlotState::Docked,
+                        object: Some(child),
+                        until: tick,
+                    };
+                }
+            }
+            FillFrame::StartSlaves(master) => {
+                if let Some(g) = crate::econ::slaves::group_type(w, master) {
+                    let owner = w.obj(master).and_then(|o| o.owner);
+                    // spec: S-0402 claim 19 (a positive count N creates N infantry of the named type; 0 or less creates none)
+                    // design: #344 (a slave count above our engine's limit creates the limit's number of slaves)
+                    let remaining = g.count.clamp(0, crate::spawn::MAX_CREATED_COUNT) as usize;
+                    stack.push(FillFrame::SlaveLoop {
+                        master,
+                        slave_type: g.slave,
+                        regen: g.regen,
+                        reload: g.reload,
+                        owner,
+                        remaining,
+                        members: Vec::new(),
+                    });
+                }
+            }
+            FillFrame::SlaveLoop {
+                master,
+                slave_type,
+                regen,
+                reload,
+                owner,
+                remaining,
+                mut members,
+            } => {
+                let tick = w.tick;
+                if remaining == 0 || chain.full() {
+                    if let Some(o) = w.obj_mut(master) {
+                        o.econ.group = Some(crate::econ::slaves::SlaveGroup {
+                            slave_type,
+                            regen,
+                            reload,
+                            members,
+                            // spec: S-0402 claim 21 (a new group is at rest, with last-rest tick 0)
+                            state: crate::econ::slaves::GroupState::AtRest,
+                            last_rest: 0,
+                            // spec: S-0402 claim 21 (its first group update becomes due 10 ticks after creation)
+                            next_update: tick.wrapping_add(crate::econ::slaves::PERIOD),
+                        });
+                    }
+                    continue;
+                }
+                // spec: S-0402 claim 19 and S-0611 F5 (in place order, each slave's own creation set before the next slave)
+                let slave = create_converted(w, Kind::Infantry, slave_type, owner);
+                chain.made += 1;
+                // spec: S-0402 claim 19 (they start ready, inside and off the map)
+                members.push(crate::econ::slaves::Member {
+                    id: Some(slave),
+                    inside: true,
+                    ready: true,
+                    since: tick,
+                });
+                stack.push(FillFrame::SlaveLoop {
+                    master,
+                    slave_type,
+                    regen,
+                    reload,
+                    owner,
+                    remaining: remaining - 1,
+                    members,
+                });
+                stack.push(FillFrame::FinishSlave { master, slave });
+                stack.push(FillFrame::Enter(slave));
+            }
+            FillFrame::FinishSlave { master, slave } => {
+                let n = w.rules().econ.resource.tiberiums.len();
+                if let Some(o) = w.obj_mut(slave) {
+                    o.econ.slave = Some(crate::econ::slaves::SlaveState {
+                        master: Some(master),
+                        load: vec![0; n],
+                        ..crate::econ::slaves::SlaveState::default()
+                    });
+                }
+            }
+            FillFrame::Exit => {
+                chain.types.pop();
+            }
+        }
+    }
+}
+
 /// The initial fill of a new object `id` (S-0611 claim 14 and F5): its
 /// slot objects in slot order, then its slaves in place order, each with
 /// its own creation set before the next.
 pub(crate) fn fill(w: &mut World, id: ObjectId, chain: &mut Chain) {
-    let Some(t) = w.obj(id).map(|o| (o.kind, o.type_index)) else {
-        return;
-    };
-    if chain.types.contains(&t) || chain.types.len() >= MAX_CREATION_DEPTH {
-        // spec: S-0611 claim 14 and F5, S-0402 claim 19 (revision 4 and 34, Q-1530 answered: the object that closes a cycle of spawned and slave types within its own chain keeps its creation draw and number but gets neither a spawn controller nor a slave group, so no slots or places to fill later; only that object, not every object of its type; the importer warns)
-        return;
-    }
-    chain.types.push(t);
-    // spec: S-0611 claim 14 and F5, S-0506 claim 1 (a spawner gets its spawn controller and its full slots when it is created; the slot objects' draws and numbers come after the spawner's own, in increasing slot index)
-    crate::spawn::created_in(w, id, chain);
-    // spec: S-0611 claim 14 and F5, S-0402 claim 19 (the group is created as part of the object's own creation; its slaves' draws and numbers follow the master's and those of all initial slot objects and their descendants, in place order)
-    crate::econ::slaves::created_in(w, id, chain);
-    chain.types.pop();
+    fill_iter(w, vec![FillFrame::Enter(id)], chain);
+}
+
+/// Iterative initial slave-group fill for an existing master `id` (e.g.
+/// pack-up return vehicle, S-0402 claim 19a).
+pub(crate) fn fill_slaves(w: &mut World, id: ObjectId, chain: &mut Chain) {
+    fill_iter(w, vec![FillFrame::StartSlaves(id)], chain);
 }
 
 /// The warnings of #344: each spawner or slave master type whose full
@@ -247,14 +434,9 @@ pub(crate) fn creation_set_limits(
     roots.dedup();
     let mut warnings = Vec::new();
     for (kind, i) in roots {
-        let (size, depth_hit) = creation_set_size_bounded(missiles, harvest, kind, i, over);
-        if size > MAX_CREATION_SET {
+        if creation_set_size_bounded(missiles, harvest, kind, i, over) > MAX_CREATION_SET {
             warnings.push(format!(
                 "the {kind:?} type at index {i} has a creation set of more than {MAX_CREATION_SET} objects; our engine creates at most {MAX_CREATION_SET} (#344)"
-            ));
-        } else if depth_hit {
-            warnings.push(format!(
-                "the {kind:?} type at index {i} has a creation chain deeper than {MAX_CREATION_DEPTH}; our engine stops expanding at depth {MAX_CREATION_DEPTH}"
             ));
         }
     }

@@ -333,7 +333,7 @@ fn create_marked(
     let a3 = w.rng.ranged(-65535, 65535, half); // spec: S-0317 F5 and Constants (R(−65535, 65535))
     // spec: S-0317 F5 (spin rate = (|u| rem S_a) + A_min, kept in double precision)
     let spin = d(mag_rem(u, t.sa, ov)).add(t.amin, mode);
-    let id = w.new_id();
+    let id = w.try_new_id()?;
     // spec: S-0317 claim 21 and Constants (a piece whose placement point is exactly (0, 0, 0) is not placed: it never enters the update order, never takes a turn and is never drawn; its system and start sound are still made)
     // Our engine keeps no record of a piece that is not placed (design):
     // nothing reads it again, its system keeps it as an owner that never

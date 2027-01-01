@@ -208,7 +208,9 @@ fn fragment(
         // spec: S-0318 claim 6 and S-0306 claim 9 (moved at once: no velocity in any of the three axes)
         vel = [F64::ZERO; 3];
     }
-    let id = w.new_id();
+    let Some(id) = w.try_new_id() else {
+        return;
+    };
     let frag = Projectile {
         id,
         weapon: fw,

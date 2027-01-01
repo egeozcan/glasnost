@@ -207,7 +207,7 @@ pub fn own_advance(w: &World, t: &ParticleType, at: Pos, target: Pos, u: [F32; 3
 pub(crate) fn create(w: &mut World, ti: u32, pos: Pos, house: Option<HouseId>) -> Option<ObjectId> {
     let rules = w.rules_arc();
     let t = rules.gas.systems.get(ti as usize)?;
-    let id = w.new_id();
+    let id = w.try_new_id()?;
     w.gas
         .systems
         .insert(id, ParticleSystem::new(ti, t, pos, house, rules.mode));

@@ -79,7 +79,9 @@ pub fn create(w: &mut World, anim: u32, pos: Pos) {
     } else {
         F64::ZERO
     };
-    let id = w.new_id();
+    let Some(id) = w.try_new_id() else {
+        return;
+    };
     w.walkers.insert(
         id,
         Walker {
