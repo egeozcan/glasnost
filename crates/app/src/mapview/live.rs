@@ -1738,36 +1738,38 @@ impl Live {
                 found
             });
         }
-        // A vehicle can deploy during a deferred frame. Bind the available
-        // vehicle artwork before the first snapshot, including alternates that
-        // have no object of their own (spec: S-0517 claim 12).
+        // Network ticks can skip both draw paths (spec: S-0201 claim 16).
+        // Bind animated types before their first object can appear so clocks
+        // and snapshots have the same art identity before and after a redraw.
         if !inputs.assets.modern.models.is_empty() {
-            // A newly produced mobile can die before learn_types runs on
-            // the next redraw. Include its fire angle in the initial cache.
-            // A deploy binding likewise has to qualify before that redraw.
             for (&(kind, idx), model) in &inputs.assets.modern.models {
-                if model.animations.death.is_none()
-                    && (kind != Kind::Vehicles || model.animations.deploy.is_none())
-                {
+                if !model.is_animated() {
                     continue;
                 }
                 let sim = match kind {
                     Kind::Vehicles => SimKind::Vehicle,
                     Kind::Aircraft => SimKind::Aircraft,
                     Kind::Infantry => SimKind::Infantry,
+                    Kind::Buildings => SimKind::Building,
                     _ => continue,
                 };
-                if let Some(entry) = inputs
+                let Some(entry) = inputs
                     .import
                     .outcome
                     .registries
                     .get(&kind)
                     .and_then(|r| r.get(idx))
-                    && let Some(index) = glasnost_sim::objects::type_index(&rules, sim, &entry.name)
+                else {
+                    continue;
+                };
+                let name = glasnost_convert::names::encode(&entry.name);
+                if let Some(index) = glasnost_sim::objects::type_index(&rules, sim, name.as_bytes())
                 {
                     types.entry((sim, index)).or_insert(Some(idx));
                 }
             }
+            // spec: S-0517 claim 12. Even a stock alternate with no object of
+            // its own can become the displayed form during a skipped frame.
             for name in rules
                 .vehicles
                 .iter()

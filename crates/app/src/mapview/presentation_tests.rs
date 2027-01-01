@@ -609,6 +609,103 @@ fn overlay_only_style_gates_protection_mask_at_zero_light() {
     );
 }
 
+/// spec: S-0201 claims 16 and 17. An unfocused network client runs ticks
+/// without either draw path. Compare first production with already known types.
+#[test]
+fn first_vehicle_and_building_keep_idle_and_attack_across_skipped_draws() {
+    use crate::art::{ClipBinding, Model, ResolvedClip};
+
+    let edit = |_: &mut glasnost_convert::Import, assets: &mut build::Assets| {
+        let clip = |clip_idx, looping| {
+            ClipBinding::Resolved(ResolvedClip {
+                clip_idx,
+                duration_sec: 0.8,
+                duration_ms: 800.0,
+                steps: 16,
+                speed: 1.0,
+                scale_with_speed: false,
+                reference_speed: 1.0,
+                looping,
+            })
+        };
+        for (kind, id) in [(Kind::Vehicles, 1), (Kind::Buildings, 2)] {
+            let mut model = Model::test_triangle(id);
+            model.animations.idle = Some(clip(0, true));
+            model.animations.attack = Some(clip(1, false));
+            assets.modern.models.insert((kind, 0), model);
+        }
+    };
+    let viewer = HouseId(0);
+    let cases = [
+        (SimKind::Vehicle, "CART", -2),
+        (SimKind::Building, "TOWER", 2),
+    ];
+    for prebound in [true, false] {
+        let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+        if prebound {
+            // Unplaced objects populate the initial type table without drawing.
+            for (kind, name, _) in cases {
+                let index = world.rules().index_of(kind, name).unwrap();
+                glasnost_sim::objects::create(&mut world, kind, index, Some(viewer));
+            }
+        }
+        shroud::area_reveal(&mut world, viewer, Pos::centre(cell(0, 0), 0), 6);
+        with_scene(
+            &testkit::empty_map(SIDE),
+            world,
+            None,
+            edit,
+            |live, inputs, scene| {
+                live.setup.skirmish.network = true;
+                live.world.game_speed = 3; // spec: S-0201 claim 17 (50 ms per tick)
+                live.set_local_viewer(viewer);
+                live.consume_policy_reset();
+                // One idle and one firing instance of each newly produced type.
+                let firers = cases.map(|(kind, name, x)| {
+                    testkit::spawn(&mut live.world, kind, name, 0, cell(x, -2), 0);
+                    testkit::spawn(&mut live.world, kind, name, 0, cell(x, 2), 0)
+                });
+                let shot_tick = 3u8;
+                for elapsed in 0..=shot_tick + 2 {
+                    if elapsed == shot_tick {
+                        for firer in firers {
+                            let from = live.world.obj(firer).unwrap().pos;
+                            live.world.effects.push(Effect::Shot {
+                                firer,
+                                from,
+                                weapon: 0,
+                                report: 0,
+                                gattling: false,
+                                target: Target::Cell(cell(0, 0)),
+                            });
+                        }
+                    }
+                    live.world.tick += 1;
+                    live.after_tick();
+                    // Regain focus before the next tick, then advance without firing.
+                    if elapsed <= shot_tick {
+                        continue;
+                    }
+                    live.redraw(inputs, scene);
+                    let idle = elapsed;
+                    let attack = elapsed - shot_tick;
+                    let mut poses: Vec<_> = live
+                        .last_anim_sig
+                        .iter()
+                        .map(|k| (k.model_id, k.clip_idx, k.frame_step))
+                        .collect();
+                    poses.sort_unstable();
+                    assert_eq!(
+                        poses,
+                        [(1, 0, idle), (1, 1, attack), (2, 0, idle), (2, 1, attack)],
+                        "prebound={prebound}"
+                    );
+                }
+            },
+        );
+    }
+}
+
 #[test]
 fn bounded_admission_tracks_visible_poses_and_skips_hidden_ghosts() {
     use crate::art::{ClipBinding, Model, ResolvedClip};
