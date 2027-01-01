@@ -419,6 +419,25 @@ fn overlay_only_rookie_and_building_ignore_selection_and_hover() {
                     expected
                 );
             }
+            // spec: S-0110 claim 5, S-0111 claim 2. Like pips, custom badges
+            // keep their colors across the shroud edge of an eligible body.
+            let badge_image = overlays(live, scene)[0].1;
+            let badge = scene.items[live.effects_end..]
+                .iter()
+                .find(|i| i.image == badge_image)
+                .unwrap();
+            let frame = scene.compose_lit(
+                &View {
+                    origin: (badge.x, badge.y),
+                    size: (2, 1),
+                    reference: 0,
+                },
+                &Filter::default(),
+                &Default::default(),
+                Some(vec![0, 127]),
+            );
+            let color = glasnost_render::compose::pack565(Rgb8::new(200, 80, 90));
+            assert_eq!(frame.color, [color, color]);
             live.world.obj_mut(unit).unwrap().cloak.disguise = Some(Disguise {
                 what: Some(DisguiseAs::Vehicle(0)),
                 house: Some(HouseId(0)),
