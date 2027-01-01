@@ -777,13 +777,12 @@ impl World {
     /// Allocate without overflowing or invalidating the match's next save.
     /// Legacy matches can advance all the way to `u32::MAX`.
     pub(crate) fn try_new_id(&mut self) -> Option<ObjectId> {
-        let next = self.next_id.checked_add(1)?;
-        if self.reserves_max_id() && next == u32::MAX {
+        // A transform can release aircraft and trigger explosions while
+        // removing its source. Leave room for the entire replacement set.
+        if !self.has_id_headroom(1, self.gameplay_object_cap.unwrap_or(0)) {
             return None;
         }
-        let id = ObjectId(self.next_id);
-        self.next_id = next;
-        Some(id)
+        Some(self.new_id())
     }
 
     /// Whether a gameplay script overrides default elimination checks.

@@ -12448,3 +12448,108 @@ fn v2_memory_weight_limit_applies_to_invocation_and_restore_without_shrinking_v1
         }
     }
 }
+
+#[test]
+fn carrier_transform_reserves_replacement_ids_before_explosions() {
+    use glasnost_rules::sim::AnimationType;
+    use glasnost_sim::{air, save, spawn, world::Target};
+
+    // spec: S-0506 claims 6–8 and 13, S-0312 claim 16. The launch offset
+    // cancels the 10-lepton rise. Each released aircraft dies on the ground.
+    let mut r = fixture::ruleset();
+    let mut wing = r.sim.aircraft["JET"].clone();
+    wing.spawned = Some(true);
+    wing.combat.explosion = Some(vec!["BURST".into()]);
+    r.sim.aircraft.insert("WING".into(), wing);
+    r.registries
+        .get_mut("aircraft")
+        .unwrap()
+        .push("WING".into());
+    r.registries
+        .entry("animations".into())
+        .or_default()
+        .push("BURST".into());
+    r.sim.animations.insert(
+        "BURST".into(),
+        AnimationType {
+            frame_count: Some(5),
+            ..Default::default()
+        },
+    );
+    let carrier = r.sim.vehicles.get_mut("LOBBER").unwrap();
+    carrier.missile_spawn = Some(false);
+    carrier.combat.spawns = Some("WING".into());
+    carrier.combat.spawns_number = Some(2);
+    carrier.combat.primary_fire_flh = Some([0, 0, -10]);
+
+    let mut replacement = r.sim.aircraft["JET"].clone();
+    replacement.combat.spawns = Some("WING".into());
+    replacement.combat.spawns_number = Some(2);
+    r.sim.aircraft.insert("FORMATION".into(), replacement);
+    r.registries
+        .get_mut("aircraft")
+        .unwrap()
+        .push("FORMATION".into());
+    let mut launched = testkit::game_with(&r, 32, 412);
+    launched.activate_object_cap();
+    let id = testkit::spawn(
+        &mut launched,
+        Kind::Vehicle,
+        "LOBBER",
+        0,
+        testkit::mid(32, 0, 0),
+        0,
+    );
+    spawn::shot(&mut launched, id, Target::Cell(testkit::mid(32, 8, 0)));
+    for _ in 0..3 {
+        spawn::pass(&mut launched, id);
+        launched.tick += 20;
+    }
+    let slots = &launched.obj(id).unwrap().spawn.as_ref().unwrap().slots;
+    assert_eq!(slots.len(), 2);
+    for slot in slots {
+        assert_eq!(slot.state, spawn::SlotState::Attacking);
+        assert_eq!(air::height(&launched, slot.object.unwrap()), 0);
+    }
+
+    // One ID short, exact headroom, then room for one or both animations.
+    for (name, cost) in [("JET", 1u32), ("FORMATION", 3)] {
+        for available in cost - 1..=cost + 2 {
+            let mut w = launched.clone();
+            w.next_id = u32::MAX - 1 - available;
+            let before = save::state_hash(&w);
+            let original =
+                save::load(&save::save(&w), w.rules_arc(), testkit::catalogue()).unwrap();
+            assert_eq!(save::state_hash(&original), before);
+            let first = w.next_id;
+            let animations = w.anims.anims.len();
+            r24_after_launch(
+                &mut w,
+                &format!("unit.transform(game.unit_by_id({}), '{name}')", id.0),
+            );
+            let loaded = save::load(&save::save(&w), w.rules_arc(), testkit::catalogue()).unwrap();
+            assert_eq!(save::state_hash(&loaded), save::state_hash(&w));
+            if available < cost {
+                assert_eq!(save::state_hash(&w), before);
+                assert_eq!(w.scripted_creations, 0);
+                continue;
+            }
+            assert!(w.obj(id).is_none());
+            assert_eq!(w.next_id, u32::MAX - 1);
+            assert_eq!(w.scripted_creations, cost as usize);
+            assert_eq!(
+                w.anims.anims.len() - animations,
+                (available - cost) as usize
+            );
+            for effect in first..w.next_id - cost {
+                assert!(w.anims.anims.contains_key(&ObjectId(effect)));
+            }
+            let jet = live_unit(&w, ObjectId(w.next_id - cost)).unwrap();
+            assert_eq!(jet.kind, Kind::Aircraft);
+            assert_eq!(
+                Some(jet.type_index),
+                w.rules().index_of(Kind::Aircraft, name)
+            );
+        }
+    }
+}
