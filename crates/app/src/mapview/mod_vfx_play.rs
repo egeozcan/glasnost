@@ -368,6 +368,7 @@ impl ActiveParticle {
 #[derive(Clone, Copy, Debug)]
 enum EffectEndpoint {
     Fixed(Pos),
+    Muzzle { firer: ObjectId, displacement: Pos },
     LiveObject { id: ObjectId },
     AuthorizedKill { pos: Pos },
 }
@@ -376,6 +377,15 @@ impl EffectEndpoint {
     fn visible_pos(self, w: &World, mode: ViewMode, sight: Option<&WatchSight>) -> Option<Pos> {
         let p = match self {
             Self::Fixed(pos) | Self::AuthorizedKill { pos } => pos,
+            Self::Muzzle {
+                firer,
+                displacement,
+            } => {
+                if !TickEffectIndex::live_body_authorized(w, mode, sight, firer) {
+                    return None;
+                }
+                offset_pos(w.obj(firer)?.pos, displacement)
+            }
             Self::LiveObject { id } => {
                 if !TickEffectIndex::live_body_authorized(w, mode, sight, id) {
                     return None;
@@ -1266,12 +1276,20 @@ impl ModVfxPlayer {
                         }
                     };
 
-                    // Beams require BOTH muzzle and target anchor authorized & visible.
-                    let from_ep = EffectEndpoint::LiveObject { id: *firer };
+                    // Both endpoints passed authorization above. Keep the shot's fire
+                    // point relative to the moving firer (spec: S-0313 claims 1–8).
                     if !hook.beams.is_empty()
                         && let Some((_, to_ep, _)) = resolved_target.as_ref()
-                        && from_ep.visible_pos(w, view_mode, sight).is_some()
+                        && let Some(host) = w.obj(*firer)
                     {
+                        let from_ep = EffectEndpoint::Muzzle {
+                            firer: *firer,
+                            displacement: Pos::new(
+                                from.x.saturating_sub(host.pos.x),
+                                from.y.saturating_sub(host.pos.y),
+                                from.z.saturating_sub(host.pos.z),
+                            ),
+                        };
                         for &bid in &hook.beams {
                             self.spawn_beam(bid, from_ep, *to_ep);
                         }
@@ -2172,34 +2190,30 @@ impl ModVfxPlayer {
                 pts.push((px, py));
             }
             pts.push((x1, y1));
+            // Rounded or jittered vertices can coincide. Keep one degenerate
+            // segment when the entire beam projects to a single point.
+            pts.dedup();
+            if pts.len() == 1 {
+                pts.push((x1, y1));
+            }
 
             let outer_kind = beam_spot_kind(spec.blend, spec.color, fade_mult);
             let core_kind = spec
                 .core_color
                 .and_then(|c| beam_spot_kind(spec.blend, c, fade_mult));
 
-            for pair in pts.windows(2) {
-                if let Some(kind) = outer_kind {
+            for (i, pair) in pts.windows(2).enumerate() {
+                for (kind, width, bias) in
+                    [(outer_kind, spec.width, bias), (core_kind, 1, bias - 1)]
+                {
+                    let Some(kind) = kind else { continue };
                     raster_line_spots(
                         pair[0],
                         pair[1],
-                        spec.width,
+                        i == 0,
+                        width,
                         bias,
                         kind,
-                        drawn_view,
-                        &mut spots,
-                        &mut tested,
-                        caps.spots_acc,
-                        caps.spots_test,
-                    );
-                }
-                if let Some(ckind) = core_kind {
-                    raster_line_spots(
-                        pair[0],
-                        pair[1],
-                        1,
-                        bias - 1,
-                        ckind,
                         drawn_view,
                         &mut spots,
                         &mut tested,
@@ -2643,6 +2657,7 @@ fn clip_beam_axis(
 fn raster_line_spots(
     a: (i32, i32),
     b: (i32, i32),
+    include_start: bool,
     width: u8,
     bias: i32,
     kind: SpotKind,
@@ -2659,7 +2674,9 @@ fn raster_line_spots(
     let width = i32::from(width);
     let half = width / 2;
     let offsets = -half..width - half;
-    let mut range = 0..steps + 1;
+    // The incoming segment owns each joint. Exclude only the original
+    // start, never the first pixel that survives viewport clipping.
+    let mut range = i64::from(!include_start)..steps + 1;
     if let Some([left, top, right, bottom]) = view {
         if left >= right || top >= bottom {
             return;
@@ -2830,6 +2847,90 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn draw_test_beam(
+        player: &mut ModVfxPlayer,
+        w: &World,
+        a: Pos,
+        b: Pos,
+        segments: u8,
+    ) -> Vec<Spot> {
+        player.beams.clear();
+        Arc::make_mut(player.vfx.as_mut().unwrap()).beams[0].arc_segments = segments;
+        player.spawn_beam(
+            BeamId(0),
+            EffectEndpoint::Fixed(a),
+            EffectEndpoint::Fixed(b),
+        );
+        draw_pixels(player, w, None)
+    }
+
+    /// spec: S-0101 F1. Subdivision must not brighten a translucent stroke.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn beam_joints_blend_once_per_stroke_before_clipping() {
+        let w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let start = Pos::default();
+        let end = Pos::new(256, -256, 0);
+        for core in [false, true] {
+            let mut player = low_vfx(Some(1), core);
+            let beam = &mut Arc::make_mut(player.vfx.as_mut().unwrap()).beams[0];
+            beam.color = [255, 0, 0, 128];
+            beam.blend = BeamBlend::Alpha;
+            beam.fade = false;
+            for (a, b) in [(start, end), (end, start)] {
+                let reference = draw_test_beam(&mut player, &w, a, b, 1);
+                let pixels = draw_test_beam(&mut player, &w, a, b, 2);
+                let layers = 1 + usize::from(core);
+                assert_eq!(pixels.len(), 61 * layers);
+                if !core {
+                    assert_eq!(pixels, reference);
+                }
+                // Include the first surviving step past the joint in either direction.
+                for x in 29..=31 {
+                    let view = [x, 0, x + 1, 1];
+                    let expected: Vec<_> = reference
+                        .iter()
+                        .filter(|s| i64::from(s.x) == x)
+                        .copied()
+                        .collect();
+                    assert_eq!(expected.len(), layers);
+                    assert_eq!(draw_pixels(&mut player, &w, Some(view)), expected);
+                }
+                player.spawn_beam(
+                    BeamId(0),
+                    EffectEndpoint::Fixed(a),
+                    EffectEndpoint::Fixed(b),
+                );
+                assert_eq!(
+                    draw_pixels(&mut player, &w, Some([30, 0, 31, 1])).len(),
+                    2 * layers
+                );
+            }
+        }
+    }
+
+    /// spec: S-0101 F1. Many more subdivisions than pixels repeat the
+    /// first, intermediate and last vertices of this short vertical beam.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn repeated_beam_vertices_preserve_stroke_width_and_zero_length_pixel() {
+        let w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let origin = Pos::default();
+        let end = Pos::new(18, 18, 0); // (0, 2)
+        for (a, b, width, count) in [
+            (origin, end, 3, 9),
+            (end, origin, 3, 9),
+            (origin, origin, 1, 1),
+        ] {
+            let mut player = low_vfx(Some(width), false);
+            let reference = draw_test_beam(&mut player, &w, a, b, 1);
+            assert_eq!(reference.len(), count);
+            assert_eq!(draw_test_beam(&mut player, &w, a, b, 16), reference);
+            assert_eq!(draw_pixels(&mut player, &w, Some([0, 0, 1, 1])).len(), 1);
+        }
+    }
+
     /// spec: S-0101 F1. The first beam spans -1100..=60 in logical pixels.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -2883,6 +2984,7 @@ mod tests {
                 raster_line_spots(
                     a,
                     b,
+                    true,
                     3,
                     0,
                     kind,
@@ -2896,6 +2998,7 @@ mod tests {
                 raster_line_spots(
                     a,
                     b,
+                    true,
                     3,
                     0,
                     kind,
@@ -3832,11 +3935,130 @@ mod tests {
         }
     }
 
+    fn add_burst_beam(vfx: &mut ModVfx, width: u8) {
+        vfx.beams.push(crate::game::mod_vfx::BeamSpec {
+            id: "beam".into(),
+            duration_ms: 500,
+            width,
+            color: [255; 4],
+            core_color: None,
+            blend: BeamBlend::Additive,
+            arc_segments: 1,
+            arc_jitter: 0,
+            fade: false,
+            provider: ProviderId::Loose,
+        });
+    }
+
+    /// spec: S-0313 claims 1–8, S-0101 F1, S-0409 claims 2 and 8.
+    #[test]
+    fn weapon_beam_tracks_the_shot_muzzle_and_rechecks_sight_on_tick_and_redraw() {
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let house = HouseId(0);
+        let mode = ViewMode::WatchedHouse { house, fog: true };
+        let pos = Pos::centre(testkit::mid(40, 0, 0), 0);
+        let from = offset_pos(pos, Pos::new(256, 0, 0));
+        let end = offset_pos(pos, Pos::new(3 * 256, 0, 0));
+        let firer = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, pos.cell(), 0);
+        let target = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, end.cell(), 0);
+        shroud::area_reveal(&mut w, house, pos, 5);
+        w.obj_mut(target).unwrap().econ.sight.sight = None;
+        let full = watch_cells(&mut w, firer, &[pos, from, end]);
+        let hidden = watch_cells(&mut w, firer, &[pos, end]);
+        for id in [firer, target] {
+            assert!(TickEffectIndex::live_body_authorized(
+                &w,
+                mode,
+                Some(&hidden),
+                id
+            ));
+        }
+        assert!(!point_visible(&w, Some(house), Some(&hidden), from));
+
+        let mut vfx = burst_vfx(&w);
+        add_burst_beam(&mut vfx, 1);
+        vfx.hooks[0].beams.push(BeamId(0));
+        vfx.hooks[0].anchor = HookAnchor::Muzzle;
+        vfx.hooks[0].particles = vec![ParticleId(1)];
+        vfx.particles[1].size = 1;
+        let vfx = Arc::new(vfx);
+        let shot = [Effect::Shot {
+            firer,
+            weapon: 0,
+            from,
+            report: 0,
+            gattling: false,
+            target: Target::Object(target),
+        }];
+        let fire = |w: &World| {
+            let mut player = ModVfxPlayer::new(Some(vfx.clone()), VfxQuality::Low, Some(w.rules()));
+            player.take_effects(
+                w,
+                &shot,
+                &TickEffectIndex::build(&shot),
+                &[DeployAnimSource::Unrelated],
+                50.0,
+                mode,
+                Some(&full),
+            );
+            player
+        };
+        let draw = |player: &mut ModVfxPlayer, w: &World, sight: &WatchSight| {
+            let mut scene = Scene::default();
+            player.draw_spots(w, &mut scene, mode, Some(sight), None);
+            scene
+                .spots
+                .iter()
+                .flat_map(|group| group.spots.iter())
+                .map(|s| (s.x, s.y))
+                .collect::<Vec<_>>()
+        };
+        let (x, y) = project_lifted(pos.x, pos.y, pos.z);
+        for on_tick in [false, true] {
+            let mut player = fire(&w);
+            let pixels = draw(&mut player, &w, &full);
+            assert_eq!(pixels.len(), 62); // 61 beam samples and one stationary burst
+            assert_eq!(pixels[0], (x + 30, y + 15));
+            assert_eq!(pixels[60], (x + 90, y + 45));
+            assert_eq!(pixels[61], pixels[0]);
+            if on_tick {
+                player.take_effects(
+                    &w,
+                    &[],
+                    &TickEffectIndex::build(&[]),
+                    &[],
+                    50.0,
+                    mode,
+                    Some(&hidden),
+                );
+            } else {
+                assert!(draw(&mut player, &w, &hidden).is_empty());
+            }
+            assert!(player.beams.is_empty());
+            assert!(draw(&mut player, &w, &full).is_empty());
+        }
+
+        let mut player = fire(&w);
+        let step = Pos::new(0, 256, 0);
+        let moved = offset_pos(pos, step);
+        let muzzle = offset_pos(from, step);
+        w.obj_mut(firer).unwrap().pos = moved;
+        // The owned body is still authorized without sight of its reference
+        // cell. The beam must query sight at the displaced muzzle instead.
+        let sight = watch_cells(&mut w, firer, &[muzzle, from, end]);
+        assert!(!point_visible(&w, Some(house), Some(&sight), moved));
+        let pixels = draw(&mut player, &w, &sight);
+        assert_eq!(pixels[0], (x, y + 30));
+        assert_eq!(pixels.last(), Some(&(x + 30, y + 15)));
+        w.obj_mut(firer).unwrap().combat.killed = true;
+        assert_eq!(draw(&mut player, &w, &sight), [(x + 30, y + 15)]);
+        assert!(player.beams.is_empty());
+    }
+
     /// spec: S-0409 claims 2 and 8, S-0516 claim 28. An authorized host
     /// does not grant sight of a displaced anchor or another object's aim point.
     #[test]
     fn hidden_anchors_discard_attached_effects_and_beams_on_tick_or_budget_exhausted_redraw() {
-        use crate::game::mod_vfx::BeamSpec;
         let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
         let house = HouseId(0);
         let mode = ViewMode::WatchedHouse { house, fog: true };
@@ -3860,18 +4082,7 @@ mod tests {
         assert!(!point_visible(&w, Some(house), Some(&partial), anchor));
         let mut vfx = burst_vfx(&w);
         add_burst_decal(&mut vfx);
-        vfx.beams.push(BeamSpec {
-            id: "beam".into(),
-            duration_ms: 500,
-            width: 5,
-            color: [255; 4],
-            core_color: None,
-            blend: BeamBlend::Additive,
-            arc_segments: 1,
-            arc_jitter: 0,
-            fade: false,
-            provider: ProviderId::Loose,
-        });
+        add_burst_beam(&mut vfx, 5);
         let vfx = Arc::new(vfx);
         for on_tick in [false, true] {
             let mut player = ModVfxPlayer::new(Some(vfx.clone()), VfxQuality::Low, Some(w.rules()));
@@ -3894,7 +4105,10 @@ mod tests {
             );
             player.spawn_beam(
                 BeamId(0),
-                EffectEndpoint::LiveObject { id: host },
+                EffectEndpoint::Muzzle {
+                    firer: host,
+                    displacement: Pos::default(),
+                },
                 EffectEndpoint::LiveObject { id: target },
             );
             let mut scene = Scene::default();
