@@ -621,7 +621,7 @@ fn drop_orphans(w: &mut World) {
 
 /// Ends the object's route (S-0213 claims 16f and 17): a holder stops
 /// holding and lowers its house's count at once. The record stays.
-fn end(w: &mut World, id: ObjectId) {
+pub(crate) fn end(w: &mut World, id: ObjectId) {
     let Some(r) = w.routes.routes.get_mut(&id) else {
         return;
     };

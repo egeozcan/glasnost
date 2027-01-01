@@ -12075,3 +12075,101 @@ fn r29_deferred_makers_share_creation_allowance_across_retries_and_reload() {
     }
     assert_eq!(save::state_hash(&w), save::state_hash(&restored));
 }
+
+#[test]
+fn scripted_transfer_ends_committed_and_uncommitted_routes_before_reset() {
+    use glasnost_sim::{orders, routes, rules::Behaviour, world::Target};
+    for committed in [false, true] {
+        let mut game = skirmish_game(432);
+        let w = &mut game.world;
+        w.econ.settings.network = true;
+        let actor = testkit::spawn(w, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+        // spec: S-0213 claims 16b–16d (a non-continual behaviour leaves
+        // a committed point waiting until fall-back).
+        w.obj_mut(actor).unwrap().beh.current = Some(Behaviour::Move);
+        let dest = Some(Target::Cell(fixture::at(4, 0)));
+        routes::apply_point(
+            w,
+            HouseId(0),
+            actor,
+            routes::Step {
+                point: 0,
+                behaviour: Behaviour::Move,
+                attack_move: false,
+                target: None,
+                dest,
+                committed: false,
+                since: 0,
+            },
+            dest,
+        );
+        if committed {
+            routes::apply_commit(w, HouseId(0));
+        }
+        assert!(routes::holds(w, actor));
+        assert_eq!(routes::follows(w, actor), committed);
+        let program = compile_v2(
+            &format!("unit.set_owner(game.unit_by_id({}), 1)", actor.0),
+            &["start"],
+            None,
+            false,
+        )
+        .unwrap();
+        let mut scripts = Scripts::new(&[program]).unwrap();
+        scripts.before_tick(w, 432);
+        assert_eq!(scripts.faults().next(), None);
+        assert_eq!(w.obj(actor).unwrap().owner, Some(HouseId(1)));
+        assert_eq!(routes::count(w, HouseId(0)), 0);
+        assert!(!routes::holds(w, actor));
+        routes::apply_commit(w, HouseId(0));
+        assert!(
+            w.houses[1]
+                .pending
+                .iter()
+                .all(|order| order.actor() != Some(actor))
+        );
+        orders::apply_pending(w);
+        assert_eq!(w.obj(actor).unwrap().dest, None);
+    }
+}
+
+#[test]
+fn transform_static_vehicle_discounts_only_its_own_claim() {
+    let mut r = fixture::ruleset();
+    r.sim.vehicles.get_mut("CART").unwrap().locomotor = Some(glasnost_rules::sim::Locomotor::Mech);
+    let mut w = glasnost_sim::load::new_game(
+        Arc::new(SimRules::new(&r, "synthetic-static-vehicle")),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(433),
+    )
+    .unwrap();
+    let cell = fixture::at(0, 0);
+    let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, cell, 0);
+    assert!(w.obj(id).unwrap().drive.is_none());
+    assert_eq!(w.cells.occ(cell, Layer::Ground).unwrap().vehicles, 1);
+    let program = compile_v2(
+        &format!("unit.transform(game.unit_by_id({}), 'WALKER')", id.0),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    // spec: S-0209 claim 1 (another vehicle may already be claiming this cell).
+    w.cells.claim_vehicle(cell, Layer::Ground, true);
+    for blocked in [true, false] {
+        if !blocked {
+            w.cells.claim_vehicle(cell, Layer::Ground, false);
+        }
+        let mut scripts = Scripts::new(std::slice::from_ref(&program)).unwrap();
+        scripts.before_tick(&mut w, 433);
+        assert_eq!(scripts.faults().next(), None);
+        assert_eq!(w.obj(id).is_some(), blocked);
+    }
+    assert_eq!(w.cells.occ(cell, Layer::Ground).unwrap().vehicles, 0);
+    assert!(
+        w.objects
+            .values()
+            .any(|o| o.kind == Kind::Infantry && o.pos.cell() == cell)
+    );
+}

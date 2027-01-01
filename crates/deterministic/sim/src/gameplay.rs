@@ -1768,6 +1768,8 @@ impl Action {
                     crate::mind::detach_victim_silently(w, id);
                     return;
                 }
+                // End the old house's route before the order reset can issue a point.
+                crate::routes::end(w, id);
                 crate::mind::trigger_owner_change(w, id);
                 crate::mind::detach_victim_silently(w, id);
                 crate::structures::ownership::change(
@@ -2324,36 +2326,18 @@ fn own_ground_claims(w: &World, id: ObjectId, o: &Object, cell: CellXY) -> (u8, 
         }
     }
     if o.kind == Kind::Vehicle {
-        if let Some(d) = o.drive.as_ref() {
-            vehicles = vehicles.saturating_add(
-                d.claims
-                    .iter()
-                    .filter(|&&(c, l)| c == cell && l == Layer::Ground)
-                    .count() as u8,
-            );
-        }
-        if let Some(h) = o.hover.as_ref() {
-            vehicles = vehicles.saturating_add(
-                h.claims
-                    .iter()
-                    .filter(|&&(c, l)| c == cell && l == Layer::Ground)
-                    .count() as u8,
-            );
-        }
-        if let Some(j) = o.jump.as_ref() {
-            for m in [j.mark, j.reservation].into_iter().flatten() {
-                if m.cell == cell && m.layer == Layer::Ground && m.position.is_none() {
-                    vehicles = vehicles.saturating_add(1);
-                }
-            }
-        }
-        if o.drive.is_none() && crate::teleport::is_teleporter(w, id) {
-            vehicles = vehicles.saturating_add(
-                crate::teleport::removal_marks(w, id)
-                    .into_iter()
-                    .filter(|&(c, l)| c == cell && l == Layer::Ground)
-                    .count() as u8,
-            );
+        // spec: S-0209 claim 1 and S-0502 claim 4 (removal releases the
+        // vehicle's claims, including its stationary mark without a drive)
+        vehicles = crate::drive::held_claims(w, id)
+            .into_iter()
+            .filter(|&(c, l)| c == cell && l == Layer::Ground)
+            .count() as u8;
+        if let Some(m) = o.jump.as_ref().and_then(|j| j.reservation)
+            && m.cell == cell
+            && m.layer == Layer::Ground
+            && m.position.is_none()
+        {
+            vehicles = vehicles.saturating_add(1);
         }
     }
     if o.kind == Kind::Aircraft && o.air.as_ref().is_some_and(|a| a.mark == Some(cell)) {
@@ -2611,6 +2595,8 @@ fn set_unit_owner_in_world(w: &mut World, id: ObjectId, new: HouseId) {
         w.spawned.launcher.remove(&id);
         crate::spawn::regenerate_slot(w, launcher, id);
     }
+    // End the old house's route before the order reset can issue a point.
+    crate::routes::end(w, id);
     crate::mind::trigger_owner_change(w, id);
     crate::mind::detach_victim_silently(w, id);
     if let Some(ob) = w.obj_mut(id) {

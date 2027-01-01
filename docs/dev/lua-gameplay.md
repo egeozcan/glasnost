@@ -171,7 +171,7 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 | `unit.set_speed(u, pct)` | Speed multiplier (`25..=300`) for drive, ship, walk or hover units. |
 | `unit.despawn(u)` | Cleanly removes `u` from play and prunes its tags. |
 | `unit.transform(u, new_type)` | Replaces `u` with mobile type `new_type`, preserving owner, scaled HP (`>= 1`), facing and tags; returns a unit token. Safely no-ops without deleting `u` if terrain/occupancy is incompatible, `u` carries passengers or an attached parasite, or `u` is falling/gripped/bunkered/warping. |
-| `unit.set_owner(u, house_id)` | Transfers `u` to non-removed `house_id`, detaching mind control and resetting orders. A transferred aircraft leaves its carrier and the carrier regenerates its slot. Launched carrier missiles keep their original owner and flight orders. |
+| `unit.set_owner(u, house_id)` | Transfers `u` to non-removed `house_id`, detaching mind control and resetting orders and planned routes. A transferred aircraft leaves its carrier and the carrier regenerates its slot. Launched carrier missiles keep their original owner and flight orders. |
 | `unit.order_move(u, x, y)` | Direct move order to cell `(x, y)`. |
 | `unit.order_attack_move(u, x, y)` | Direct attack-move order to cell `(x, y)`. |
 | `unit.order_attack(u, target)` | Direct attack order against a live unit or building handle/token. |
@@ -188,7 +188,7 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 | `building.set_health(b, hp)` / `building.repair(b, amount)` | Nonlethal HP setter (`1..=max_health`) and repair (`> 0`). |
 | `building.despawn(b)` | Cleanly removes `b` and prunes its tags. |
 | `building.transform(b, new_type)` | Replaces `b` at its top-left cell with non-wall/non-upgrade `new_type`, preserving owner, scaled HP and tags; returns a building token. Safely no-ops if `b` is selling, holds garrisoned/absorbed/bunkered occupants, or the new foundation does not fit. |
-| `building.set_owner(b, house_id)` | Transfers `b` to `house_id` (detaching mind control cleanly). |
+| `building.set_owner(b, house_id)` | Transfers `b` to `house_id` (detaching mind control and ending the previous owner’s planned route). |
 | `building.set_tag(b, key, value)` / `clear_tags(b)` / `get_tag(b, key)` | Per-building lifetime tags (same bounds and snapshot-read semantics as `unit.*`). |
 
 ### House commands (`house.*`)
