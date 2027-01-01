@@ -863,6 +863,7 @@ pub(in crate::art::mesh) async fn load(
         rest_max: Vec3::ZERO,
         rest_span: 0.0,
     };
+    rig.charge_evaluations(&mut files.model_work.rig_evaluations, None, 1)?;
     let (rest_min, rest_max, rest_span) = rig.evaluate_raw_rest_bounds()?;
     rig.rest_min = rest_min;
     rig.rest_max = rest_max;

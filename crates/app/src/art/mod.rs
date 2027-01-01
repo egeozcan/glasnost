@@ -226,6 +226,8 @@ pub(crate) struct Model {
     /// 1-based entry index within this layer's `pack.json` for diagnostics.
     entry: usize,
     mesh: Arc<mesh::Mesh>,
+    /// Validated once per mapping, shared across scene and pack clones.
+    prepared_rest: Option<Arc<raster::BaseImages>>,
     turret: Option<Arc<mesh::Mesh>>,
     barrel: Option<Arc<mesh::Mesh>>,
     turret_offset: [f32; 3],
@@ -766,6 +768,16 @@ impl ModelValidationKey {
     }
 }
 
+/// Immutable source names identify rigs only within one layer. Keep just
+/// raw extrema (or a failure), even if the mapping releases its geometry.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct SweepKey {
+    file: String,
+    centre: [u32; 3],
+    clip: u8,
+    steps: u8,
+}
+
 struct LayerLoader<'a, 'b> {
     files: Resources<'a>,
     provider: Option<&'a str>,
@@ -781,6 +793,8 @@ struct LayerLoader<'a, 'b> {
     /// load in `AnimatedRig` without poisoning `Static` and vice versa.
     raw_meshes: BTreeMap<String, Result<Arc<mesh::RawMesh>>>,
     raw_rigs: BTreeMap<String, Result<Arc<mesh::rig::RawRig>>>,
+    // At most MAX_ENTRIES × seven declared states, discarded after this layer.
+    sweeps: BTreeMap<SweepKey, Result<(Vec3, Vec3)>>,
     meshes: BTreeMap<String, Result<Arc<mesh::Mesh>>>,
     /// Body-only OBJ fallbacks share a normalized mesh, possibly with an
     /// earlier static entry that did not reserve animated storage.
@@ -864,6 +878,50 @@ impl LayerLoader<'_, '_> {
             self.raw_meshes.insert(key, result.clone());
         }
         result
+    }
+
+    fn sweep_bounds(
+        &mut self,
+        file: &str,
+        rig: &mesh::rig::RawRig,
+        centre: Vec3,
+        clip: u8,
+        steps: u8,
+    ) -> Result<(Vec3, Vec3)> {
+        let key = SweepKey {
+            file: file.to_ascii_lowercase(),
+            centre: centre.to_array().map(f32::to_bits),
+            clip,
+            steps,
+        };
+        *self.sweeps.entry(key).or_insert_with(|| {
+            // Reserve both allowances atomically before allocating transforms.
+            // A failed sample still spends the full grid.
+            let triangles = (rig.total_triangles as u64)
+                .checked_mul(u64::from(steps))
+                .and_then(|cost| self.rig_sweep_tris.checked_sub(cost))
+                .ok_or("animated rig sweep budget exceeded")?;
+            let index = usize::from(clip);
+            rig.charge_evaluations(
+                &mut self.files.model_work.rig_evaluations,
+                Some(index),
+                steps,
+            )?;
+            *self.rig_sweep_tris = triangles;
+            let duration = rig.clip_duration(index).ok_or("unknown animation clip")?;
+            let mut min = rig.rest_min;
+            let mut max = rig.rest_max;
+            for step in 0..steps {
+                let t = sample_time(step, steps, duration);
+                let (lo, hi, radius) = rig.evaluate_raw_bounds(index, t, centre)?;
+                if !radius.is_finite() || radius > rig.rest_span * 2.5 {
+                    return Err("animated clip excursion exceeds limit");
+                }
+                min = min.min(lo);
+                max = max.max(hi);
+            }
+            Ok((min, max))
+        })
     }
 
     async fn load_raw_rig(&mut self, file: &str) -> Result<Arc<mesh::rig::RawRig>> {
@@ -1073,7 +1131,7 @@ impl LayerLoader<'_, '_> {
                 let has_anim_decl = validated_anims.is_some();
                 let ext = mesh::model_extension(&file)?;
 
-                let candidate = if let Some(anim_specs) = validated_anims {
+                let mut candidate = if let Some(anim_specs) = validated_anims {
                     if matches!(ext.as_str(), "gltf" | "glb") {
                         let rig = self.load_raw_rig(&file).await?;
                         let turret_raw = match turret_file.as_deref() {
@@ -1142,31 +1200,14 @@ impl LayerLoader<'_, '_> {
                             }
                         }
 
-                        // Charge discrete excursion sweep budget before evaluating steps.
-                        let total_steps: u64 = sweep_pairs.iter().map(|&(_, s)| u64::from(s)).sum();
-                        let sweep_cost = (rig.total_triangles as u64)
-                            .checked_mul(total_steps)
-                            .ok_or("animated rig sweep budget exceeded")?;
-                        if sweep_cost > *self.rig_sweep_tris {
-                            return Err("animated rig sweep budget exceeded");
-                        }
-                        *self.rig_sweep_tris -= sweep_cost;
-
-                        // Load-time discrete sweep across all quantized steps via `sample_time`.
+                        // Only the raw body excursion is shared. Normalization,
+                        // articulation and projection remain mapping-specific.
                         let mut swept_min = (rig.rest_min - centre) * inv_span;
                         let mut swept_max = (rig.rest_max - centre) * inv_span;
-                        for &(clip_idx, steps) in &sweep_pairs {
-                            let duration = rig.clip_duration(usize::from(clip_idx)).unwrap_or(0.0);
-                            for step in 0..steps {
-                                let t = sample_time(step, steps, duration);
-                                let (bmin, bmax, r_raw) =
-                                    rig.evaluate_raw_bounds(usize::from(clip_idx), t, centre)?;
-                                if !r_raw.is_finite() || r_raw > rig.rest_span * 2.5 {
-                                    return Err("animated clip excursion exceeds limit");
-                                }
-                                swept_min = swept_min.min((bmin - centre) * inv_span);
-                                swept_max = swept_max.max((bmax - centre) * inv_span);
-                            }
+                        for (clip, steps) in sweep_pairs {
+                            let (min, max) = self.sweep_bounds(&file, &rig, centre, clip, steps)?;
+                            swept_min = swept_min.min((min - centre) * inv_span);
+                            swept_max = swept_max.max((max - centre) * inv_span);
                         }
 
                         // Fold articulated turret & barrel worst-case reach into swept bounds.
@@ -1197,7 +1238,10 @@ impl LayerLoader<'_, '_> {
                             size, yaw, shadow, swept_min, swept_max,
                         )?;
 
-                        self.files.model_work.charge_rig(triangles, 0)?;
+                        let mut work = self.files.model_work;
+                        work.charge_rig(triangles, 0)?;
+                        rig.charge_evaluations(&mut work.rig_evaluations, None, 1)?;
+                        self.files.model_work = work;
                         let body_mesh = rig.evaluate_rest(centre, inv_span)?;
                         let turret_mesh = turret_raw
                             .as_ref()
@@ -1216,6 +1260,7 @@ impl LayerLoader<'_, '_> {
                             id,
                             layer: self.layer.clone(),
                             entry: entry_num,
+                            prepared_rest: None,
                             mesh: body_mesh,
                             turret: turret_mesh,
                             barrel: barrel_mesh,
@@ -1258,6 +1303,7 @@ impl LayerLoader<'_, '_> {
                             id,
                             layer: self.layer.clone(),
                             entry: entry_num,
+                            prepared_rest: None,
                             mesh,
                             turret,
                             barrel,
@@ -1295,6 +1341,7 @@ impl LayerLoader<'_, '_> {
                         id,
                         layer: self.layer.clone(),
                         entry: entry_num,
+                        prepared_rest: None,
                         mesh,
                         turret,
                         barrel,
@@ -1321,10 +1368,16 @@ impl LayerLoader<'_, '_> {
                 // the canonical 1× rest pose at load time before registering in `Pack::models`
                 // (preserving existing static vehicle/aircraft runtime fallback semantics).
                 if has_anim_decl || matches!(kind, ArtKind::Buildings | ArtKind::Infantry) {
-                    raster::validate_rest_pose(
+                    let rest = raster::prepare_rest_pose(
                         &candidate,
                         &mut self.files.model_work.rest_samples,
                     )?;
+                    // The same pack reservation bounds retained copies and
+                    // the total pixels installed when opening each scene.
+                    if rest.pixels() > cost {
+                        return Err("model pixel limit exceeded");
+                    }
+                    candidate.prepared_rest = Some(Arc::new(rest));
                 }
                 if has_anim_decl && candidate.rig.is_none() && !candidate.is_articulated() {
                     // Commit only after validation, alongside the budget and mesh.
@@ -1662,6 +1715,7 @@ async fn load_layer<'a>(
         fitted: BTreeMap::new(),
         raw_meshes: BTreeMap::new(),
         raw_rigs: BTreeMap::new(),
+        sweeps: BTreeMap::new(),
         meshes: BTreeMap::new(),
         charged_bodies: BTreeSet::new(),
         rejected_models: BTreeMap::new(),

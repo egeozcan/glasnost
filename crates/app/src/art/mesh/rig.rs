@@ -25,6 +25,8 @@ pub(super) const QUAT_NORM_TOL: f32 = 0.001;
 
 #[cfg(test)]
 thread_local! {
+    pub(in crate::art) static EVALUATED_NODES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     pub(in crate::art) static EVALUATED_SWEEP_TRIS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
@@ -277,6 +279,40 @@ fn matrix_in_range(matrix: &Mat4) -> bool {
 }
 
 impl RawRig {
+    /// Prepay complete grids, including work on nodes with no geometry and
+    /// on skins outside the animated channels. Geometry is compacted, but
+    /// each instance deforms its own copy of every vertex.
+    pub(in crate::art) fn charge_evaluations(
+        &self,
+        remaining: &mut usize,
+        clip: Option<usize>,
+        steps: u8,
+    ) -> Result<()> {
+        let channels = match clip {
+            Some(i) => self
+                .clips
+                .get(i)
+                .ok_or("unknown animation clip")?
+                .channels
+                .len(),
+            None => 0,
+        };
+        let joints = self.skins.iter().map(|s| s.joints.len()).sum::<usize>();
+        let vertices = self
+            .instances
+            .iter()
+            .map(|inst| self.geometries[inst.geom_idx].vertices.len())
+            .sum::<usize>();
+        // Per-pose sums are bounded by the decoder's node, skin, channel
+        // and expanded triangle limits on both native and wasm32.
+        let per_pose = self.nodes.len() + joints + channels + vertices;
+        *remaining = per_pose
+            .checked_mul(usize::from(steps))
+            .and_then(|cost| remaining.checked_sub(cost))
+            .ok_or("rig evaluation work budget exceeded")?;
+        Ok(())
+    }
+
     /// Evaluates world matrices for all scene nodes and skin matrices for all skins.
     /// `skin_mat[j] = world[joint[j]] * inv_bind[j]` (never multiplying by `world[mesh_node]`).
     fn evaluate_transforms(
@@ -314,6 +350,8 @@ impl RawRig {
             if !matrix_in_range(&w) {
                 return Err("node world matrix out of range");
             }
+            #[cfg(test)]
+            EVALUATED_NODES.set(EVALUATED_NODES.get() + 1);
             world.push(w);
         }
         let mut skin_mats = Vec::with_capacity(self.skins.len());

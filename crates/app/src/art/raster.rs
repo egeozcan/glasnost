@@ -194,6 +194,8 @@ pub(crate) struct Poses {
     /// charged to load-time `model_pixels` and never evicted by LRU or tier changes.
     pinned_rest: BTreeMap<usize, BasePose>,
     pinned_rest_failed: BTreeSet<usize>,
+    /// Legacy static fallback attempts share one allowance for the entire scene.
+    legacy_rest_samples: usize,
     /// Pinned 1× poses for static models (reserved at load time across 32
     /// headings; `None` caches deterministic failures).
     cache: BTreeMap<(usize, u8), Option<BasePose>>,
@@ -254,6 +256,7 @@ impl Default for Poses {
         Self {
             pinned_rest: BTreeMap::new(),
             pinned_rest_failed: BTreeSet::new(),
+            legacy_rest_samples: 16_000_000,
             cache: BTreeMap::new(),
             hd_cache: BTreeMap::new(),
             hd_failed: BTreeSet::new(),
@@ -554,7 +557,7 @@ impl Poses {
                 return None;
             }
             let mut budget = MAX_POSE_RASTER_AREA as usize;
-            let (body_img, shadow_img, rect) =
+            let BaseImages(body_img, shadow_img, rect) =
                 match draw_base_images(model, body, turret, key.3, &mut budget) {
                     Ok(imgs) => imgs,
                     Err(e) => {
@@ -739,42 +742,35 @@ impl Poses {
         }
     }
 
-    /// Eagerly rasterizes and pins the canonical `1×` default-heading rest pose
-    /// (`body = 0`, `turret = 0`, `elev_step = 0`) for `model`, returning the
-    /// pinned `Pose`. Charged to load-time `model_pixels` and never evicted.
+    /// Install a validated pose, or try a legacy vehicle/aircraft fallback
+    /// on demand. A failure never consumes a second allowance in this scene.
     pub(crate) fn ensure_pinned_rest(&mut self, scene: &mut Scene, model: &Model) -> Option<Pose> {
         if let Some(base) = self.pinned_rest.get(&model.id) {
             return Some(base.pose);
         }
-        if self.pinned_rest_failed.contains(&model.id) {
+        // The ordinary static cache already pins both successes and failures.
+        // Articulated entries can be evicted, so never borrow their image IDs.
+        if !model.is_articulated()
+            && let Some(cached) = self.cache.get(&(model.id, 0))
+        {
+            return cached.map(|base| base.pose);
+        }
+        if self.pinned_rest_failed.contains(&model.id)
+            || (model.prepared_rest.is_none()
+                && self.articulated_failed.contains(&(model.id, 0, 0, 0)))
+        {
             return None;
         }
-        let mut budget = MAX_POSE_RASTER_AREA as usize;
-        match draw_base_images(model, 0, 0, 0, &mut budget) {
-            Ok((body_img, shadow_img, rect)) => {
-                let Some(body_id) = scene.put_rgba_scaled_owned(
-                    None,
-                    body_img.w,
-                    body_img.h,
-                    1,
-                    body_img.rgba,
-                    Some(body_img.indices),
-                ) else {
-                    self.pinned_rest_failed.insert(model.id);
-                    return None;
-                };
-                let shadow = shadow_img.map(|s| {
-                    let image = IndexedImage::new(s.w, s.h, s.indices).expect("raster dimensions");
-                    (scene.add_image(image), s.offset)
-                });
-                let base = BasePose {
-                    pose: Pose {
-                        body: (body_id, body_img.offset),
-                        shadow,
-                    },
-                    rect,
-                };
+        let images = match model.prepared_rest.as_deref() {
+            Some(prepared) => Ok(prepared.clone()),
+            None => prepare_rest_pose(model, &mut self.legacy_rest_samples),
+        };
+        match images.and_then(|images| images.install(scene)) {
+            Ok(base) => {
                 self.pinned_rest.insert(model.id, base);
+                if !model.is_articulated() {
+                    self.cache.insert((model.id, 0), Some(base));
+                }
                 Some(base.pose)
             }
             Err(e) => {
@@ -789,9 +785,10 @@ impl Poses {
         }
     }
 
-    /// Eagerly rasterizes and pins canonical `1×` rest poses for all models in `pack`.
+    /// Only copy already validated pixels into the scene. Unused legacy
+    /// mappings must never start raster work when a live session opens.
     pub(crate) fn pin_all_rest_poses(&mut self, scene: &mut Scene, pack: &Pack) {
-        for model in pack.models.values() {
+        for model in pack.models.values().filter(|m| m.prepared_rest.is_some()) {
             let _ = self.ensure_pinned_rest(scene, model);
         }
     }
@@ -1805,6 +1802,7 @@ struct Raster {
     shadow: bool,
 }
 
+#[derive(Clone, Debug)]
 struct Image {
     w: u32,
     h: u32,
@@ -2157,7 +2155,11 @@ impl Raster {
         if self.density > 1 {
             HD_RESOLVES.set(HD_RESOLVES.get() + 1);
         }
-        let mut rgba = Vec::with_capacity(w * h * 4);
+        let mut rgba = if self.shadow {
+            Vec::new()
+        } else {
+            Vec::with_capacity(w * h * 4)
+        };
         let mut indices = Vec::with_capacity(w * h);
         let n = (self.aa * self.aa) as u32;
         let mut covered = false;
@@ -2215,40 +2217,35 @@ impl Raster {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct BaseImages(Image, Option<Image>, CanonicalRect);
+
+impl BaseImages {
+    pub(super) fn pixels(&self) -> u64 {
+        self.0.indices.len() as u64 + self.1.as_ref().map_or(0, |s| s.indices.len() as u64)
+    }
+
+    fn install(self, scene: &mut Scene) -> Result<BasePose> {
+        let Self(body, shadow, rect) = self;
+        let id = scene
+            .put_rgba_scaled_owned(None, body.w, body.h, 1, body.rgba, Some(body.indices))
+            .ok_or("invalid model frame")?;
+        Ok(BasePose {
+            pose: Pose {
+                body: (id, body.offset),
+                shadow: shadow.map(|s| {
+                    let image = IndexedImage::new(s.w, s.h, s.indices).expect("raster dimensions");
+                    (scene.add_image(image), s.offset)
+                }),
+            },
+            rect,
+        })
+    }
+}
+
 fn draw_base(scene: &mut Scene, model: &Model, heading: u16) -> Result<BasePose> {
-    let projection = projection(heading, model);
-    let mut budget = 8_000_000;
-    let mut pass = |shadow| {
-        let mut raster = Raster::with_density(model, shadow, 1)?;
-        for t in &model.mesh.triangles {
-            raster.triangle(
-                t,
-                &model.mesh.materials[t.material],
-                projection,
-                &mut budget,
-            )?;
-        }
-        Ok::<_, &'static str>(raster.finish_with_rect(None))
-    };
-    let (body, rect) = pass(false)?.ok_or("no visible model pixels")?;
-    let shadow = if model.shadow {
-        pass(true)?.map(|(img, _)| img)
-    } else {
-        None
-    };
-    let id = scene
-        .add_rgba(body.w, body.h, body.rgba, Some(&body.indices))
-        .ok_or("invalid model frame")?;
-    Ok(BasePose {
-        pose: Pose {
-            body: (id, body.offset),
-            shadow: shadow.map(|s| {
-                let image = IndexedImage::new(s.w, s.h, s.indices).expect("raster dimensions");
-                (scene.add_image(image), s.offset)
-            }),
-        },
-        rect,
-    })
+    let mut budget = MAX_POSE_RASTER_AREA as usize;
+    draw_base_images(model, heading, 0, 0, &mut budget)?.install(scene)
 }
 
 fn draw_hd_body(
@@ -2335,7 +2332,15 @@ fn draw_base_images(
     turret: u16,
     elev_step: u8,
     budget: &mut usize,
-) -> Result<(Image, Option<Image>, CanonicalRect)> {
+) -> Result<BaseImages> {
+    let canonical = voxel::facing32(body) == 0 && voxel::facing32(turret) == 0 && elev_step == 0;
+    if canonical && let Some(rest) = model.prepared_rest.as_deref() {
+        return Ok(rest.clone());
+    }
+    #[cfg(test)]
+    if canonical {
+        REST_RASTERS.set(REST_RASTERS.get() + 1);
+    }
     let mut pass = |shadow| {
         let mut raster = Raster::with_density(model, shadow, 1)?;
         if model.is_articulated() {
@@ -2354,12 +2359,17 @@ fn draw_base_images(
     } else {
         None
     };
-    Ok((body_img, shadow_img, rect))
+    Ok(BaseImages(body_img, shadow_img, rect))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static REST_RASTERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Canonical validation also pays for initializing and scanning the scratch
 /// grids, even for an edge-on or fully transparent model.
-pub(super) fn validate_rest_pose(model: &Model, remaining: &mut usize) -> Result<()> {
+pub(super) fn prepare_rest_pose(model: &Model, remaining: &mut usize) -> Result<BaseImages> {
     let origin = model.raster_origin.max(model.size as i32 + 1);
     if !Raster::scratch_fits(origin, false, 1) {
         return Err("model raster scratch limit exceeded");
@@ -2377,7 +2387,7 @@ pub(super) fn validate_rest_pose(model: &Model, remaining: &mut usize) -> Result
     let mut budget = start;
     let result = draw_base_images(model, 0, 0, 0, &mut budget);
     *remaining -= start - budget;
-    result.map(|_| ())
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2633,6 +2643,7 @@ mod tests {
             layer: None,
             entry,
             mesh,
+            prepared_rest: None,
             turret: None,
             barrel: None,
             turret_offset: [0.0; 3],
@@ -3063,6 +3074,46 @@ mod tests {
             self.max_animated_poses = slots;
             self.max_work_units_per_redraw = work;
         }
+    }
+
+    #[test]
+    fn lazy_legacy_rest_shares_setup_and_failed_raster_work_across_ids() {
+        let first = unit_tri_model(1, 16, true, 1, 2);
+        let second = Model {
+            id: 2,
+            ..first.clone()
+        };
+        let third = Model {
+            id: 3,
+            ..first.clone()
+        };
+        let mut probe = 100_000;
+        prepare_rest_pose(&first, &mut probe).unwrap();
+        let cost = 100_000 - probe;
+        // One complete pose and all but the last shadow triangle of another.
+        let mut poses = Poses {
+            legacy_rest_samples: 2 * cost - 1,
+            ..Poses::default()
+        };
+        let mut scene = Scene::default();
+        REST_RASTERS.set(0);
+        let ready = poses.ensure_pinned_rest(&mut scene, &first).unwrap();
+        assert_eq!(poses.legacy_rest_samples, cost - 1);
+        assert!(poses.ensure_pinned_rest(&mut scene, &second).is_none());
+        let left = poses.legacy_rest_samples;
+        assert!(left < cost - 1 - (20 * 17 * 17 + 4));
+        assert!(poses.ensure_pinned_rest(&mut scene, &second).is_none());
+        assert!(poses.ensure_pinned_rest(&mut scene, &third).is_none());
+        assert_eq!(poses.legacy_rest_samples, left);
+        assert_eq!(poses.get(&mut scene, &first, 0).unwrap().body, ready.body);
+        assert_eq!(REST_RASTERS.get(), 2);
+
+        // A validated fallback is independent of the exhausted legacy pool.
+        let mut required = Model { id: 4, ..first };
+        required.prepared_rest = Some(Arc::new(prepare_rest_pose(&required, &mut probe).unwrap()));
+        assert!(poses.ensure_pinned_rest(&mut scene, &required).is_some());
+        assert_eq!(poses.legacy_rest_samples, left);
+        assert_eq!(REST_RASTERS.get(), 3);
     }
 
     #[test]

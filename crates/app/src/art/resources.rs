@@ -184,6 +184,8 @@ pub(super) struct ModelWork {
     pub rig_triangles: usize,
     pub key_values: usize,
     pub rest_samples: usize,
+    /// Load-time rest and sweep evaluations, independent of geometry storage.
+    pub rig_evaluations: usize,
 }
 
 impl Default for ModelWork {
@@ -195,6 +197,7 @@ impl Default for ModelWork {
             rig_triangles: super::MAX_RIG_EXPANDED_TRIS,
             key_values: super::MAX_EXPANDED_KEY_VALUES_PACK,
             rest_samples: 64_000_000,
+            rig_evaluations: 8_000_000,
         }
     }
 }

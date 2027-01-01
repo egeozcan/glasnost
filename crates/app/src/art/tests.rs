@@ -5,7 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use glasnost_render::scene::Scene;
 use glasnost_vfs::{MemSource, PickedFile};
 use image::ImageFormat;
-use mesh::rig::EVALUATED_SWEEP_TRIS;
+use mesh::rig::{EVALUATED_NODES, EVALUATED_SWEEP_TRIS};
 use pollster::block_on;
 use serde_json::{Value, json};
 use std::rc::Rc;
@@ -193,6 +193,7 @@ fn model(mesh: Arc<mesh::Mesh>) -> Model {
         layer: None,
         entry: 1,
         mesh,
+        prepared_rest: None,
         turret: None,
         barrel: None,
         turret_offset: [0.0; 3],
@@ -1403,6 +1404,137 @@ fn activation_rolls_back_rejected_rig_and_part_before_retry_across_layers() {
 }
 
 #[test]
+fn shared_raw_sweeps_charge_each_grid_and_each_rest_evaluation_once() {
+    // Most active nodes have no mesh. Two instances share one geometry,
+    // and two channels share a sampler but both are sampled at each step.
+    let (mut doc, bin) = synthetic_skinned_source();
+    for i in 3..32 {
+        doc["nodes"].as_array_mut().unwrap().push(json!({}));
+        doc["nodes"][0]["children"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(i));
+    }
+    doc["nodes"][4] = json!({"mesh":0,"skin":0});
+    doc["animations"][0]["channels"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"sampler":0,"target":{"node":3,"path":"translation"}}));
+    let bundle = rig_bundle_with_body(
+        json!([
+            {"model":"PINE","file":"one.glb","animations":{"idle":{"clip":"move","steps":2}}},
+            {"model":"CEDAR","file":"ONE.GLB","size":32,"turret_file":"part.obj",
+                "turret_offset":[0,4,0],"animations":{"move":{"clip":0,"steps":2,"speed":2}}},
+            {"model":"ASPEN","file":"one.glb","animations":{"idle":{"clip":"move","steps":3}}},
+            {"model":"ALDER","file":"one.glb","animations":{"idle":{"clip":"spin","steps":2}}},
+            {"model":"ASH","file":"one.glb","animations":{"idle":{"clip":"move","steps":4}}}
+        ]),
+        1,
+        glb(doc, bin),
+    );
+    // One raw rest, four normalized rests, five move and two spin samples.
+    let rest = 32 + 2 + 2 * 3;
+    let mut budgets = LoadBudgets {
+        model_work: resources::ModelWork {
+            rig_evaluations: 5 * rest + 5 * (rest + 2) + 2 * (rest + 1),
+            ..Default::default()
+        },
+        ..LoadBudgets::default()
+    };
+    let mut pack = Pack::default();
+    EVALUATED_NODES.set(0);
+    EVALUATED_SWEEP_TRIS.set(0);
+    let warnings = activate_rig_layer(&bundle, &mut budgets, &mut pack);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("entry 5 skipped (rig evaluation work budget exceeded)"));
+    assert_eq!(pack.models.len(), 4);
+    let first = &pack.models[&(ArtKind::Vehicles, 0)];
+    let second = &pack.models[&(ArtKind::Vehicles, 1)];
+    assert_ne!(first.rig_inv_span, second.rig_inv_span);
+    assert_eq!(EVALUATED_NODES.get(), 32 * (5 + 7));
+    assert_eq!(EVALUATED_SWEEP_TRIS.get(), 2 * 7);
+    assert_eq!(budgets.rig_sweep_tris, MAX_SWEEP_TRIS_PACK - 2 * 7);
+    assert_eq!(budgets.model_work.rig_evaluations, 0);
+}
+
+#[test]
+fn unresolved_clips_still_pay_for_rest_transforms_before_expansion() {
+    let bundle = rig_bundle(
+        json!([
+            {"model":"PINE","file":"one.glb","animations":{"idle":"missing"}},
+            {"model":"CEDAR","file":"one.glb","animations":{"idle":"missing"}}
+        ]),
+        1,
+    );
+    let mut budgets = LoadBudgets {
+        model_work: resources::ModelWork {
+            rig_evaluations: 2 * 8,
+            rig_triangles: 3,
+            ..Default::default()
+        },
+        ..LoadBudgets::default()
+    };
+    let mut pack = Pack::default();
+    EVALUATED_NODES.set(0);
+    let warnings = activate_rig_layer(&bundle, &mut budgets, &mut pack);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("entry 2 skipped (rig evaluation work budget exceeded)")),
+        "{warnings:?}"
+    );
+    assert_eq!(pack.models.len(), 1);
+    assert_eq!(EVALUATED_NODES.get(), 2 * 3);
+    assert_eq!(budgets.rig_sweep_tris, MAX_SWEEP_TRIS_PACK);
+    assert_eq!(budgets.model_work.rig_evaluations, 0);
+    assert_eq!(budgets.model_work.rig_triangles, 1);
+}
+
+#[test]
+fn failed_grid_keeps_compute_charge_and_only_reuses_error_within_layer() {
+    let (doc, mut bin) = synthetic_skinned_source();
+    // Reject the first sample. All four steps must stay charged.
+    write_view_floats(&doc, &mut bin, 5, &[2.0, 20.0, 0.0, 2.0, 0.0, 0.0]);
+    let first =
+        json!({"model":"PINE","file":"one.glb","animations":{"idle":{"clip":"move","steps":4}}});
+    let alias =
+        json!({"model":"CEDAR","file":"ONE.GLB","animations":{"attack":{"clip":0,"steps":4}}});
+    let failed = rig_bundle_with_body(json!([first, alias]), 1, glb(doc, bin));
+    let next = rig_bundle(json!([first]), 1);
+    // Three raw rest passes. The second layer has one unit too little
+    // left to run its own grid, even though its geometry fits.
+    let mut budgets = LoadBudgets {
+        model_work: resources::ModelWork {
+            rig_evaluations: 3 * 8 + 2 * 4 * 9 - 1,
+            ..Default::default()
+        },
+        ..LoadBudgets::default()
+    };
+    let retained = budgets.rig_budget;
+    let mut pack = Pack::default();
+    EVALUATED_NODES.set(0);
+    EVALUATED_SWEEP_TRIS.set(0);
+    let warnings = activate_rig_layer(&failed, &mut budgets, &mut pack);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .all(|w| w.contains("animated clip excursion exceeds limit"))
+    );
+    assert_eq!(budgets.rig_budget, retained);
+    assert_eq!(EVALUATED_NODES.get(), 3 * (2 + 1));
+    let warnings = activate_rig_layer(&next, &mut budgets, &mut pack);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("rig evaluation work budget exceeded"));
+    assert!(pack.models.is_empty());
+    assert_eq!(EVALUATED_NODES.get(), 3 * (3 + 1));
+    assert_eq!(EVALUATED_SWEEP_TRIS.get(), 1);
+    assert_eq!(budgets.rig_sweep_tris, MAX_SWEEP_TRIS_PACK - 4);
+    assert_eq!(budgets.model_work.rig_evaluations, 4 * 9 - 1);
+    assert_eq!(budgets.rig_budget, retained);
+}
+
+#[test]
 fn failed_final_sample_keeps_sweep_charge_across_entries_and_layers() {
     // Two triangles per sample. Only the exact endpoint exceeds the excursion limit.
     let (mut doc, mut bin) = synthetic_skinned_source();
@@ -1587,6 +1719,58 @@ fn obj_bundle(entries: Value, part_triangles: usize) -> Bundle {
 fn animated_obj(name: &str) -> Value {
     json!({"model":name,"file":"body.obj","turret_file":"part.obj","size":4,
         "animations":{"idle":"missing"}})
+}
+
+#[test]
+fn session_pinning_reuses_validated_images_and_skips_legacy_models() {
+    let bundle = rig_bundle(
+        json!([
+            {"model":"PINE","file":"part.obj","size":16},
+            {"model":"CEDAR","file":"PART.OBJ","size":16},
+            {"model":"ASPEN","file":"part.obj","size":16,"turret_file":"part.obj"},
+            {"model":"SHED","kind":"building","file":"part.obj","size":16},
+            {"model":"SCOUT","kind":"infantry","file":"part.obj","size":16,"turret_file":"part.obj"},
+            {"model":"ALDER","file":"part.obj","size":16,"animations":{"attack":"missing"}},
+            {"model":"ASH","file":"one.glb","size":16,"animations":{"idle":"move"}}
+        ]),
+        4,
+    );
+    let mut budgets = LoadBudgets {
+        model_work: resources::ModelWork {
+            rest_samples: 100_000,
+            ..Default::default()
+        },
+        ..LoadBudgets::default()
+    };
+    let mut pack = Pack::default();
+    raster::REST_RASTERS.set(0);
+    let warnings = activate_rig_layer(&bundle, &mut budgets, &mut pack);
+    assert_eq!(pack.models.len(), 7, "{warnings:?}");
+    assert!(Arc::ptr_eq(
+        &pack.models[&(ArtKind::Vehicles, 0)].mesh,
+        &pack.models[&(ArtKind::Vehicles, 1)].mesh
+    ));
+    assert_eq!(raster::REST_RASTERS.get(), 4);
+    assert!(budgets.model_work.rest_samples < 100_000);
+    for pack in [&pack, &pack.clone()] {
+        let mut scene = Scene::default();
+        let mut poses = Poses::default();
+        poses.pin_all_rest_poses(&mut scene, pack);
+        let installed = scene.images.len();
+        for key in [
+            (ArtKind::Buildings, 0),
+            (ArtKind::Infantry, 0),
+            (ArtKind::Vehicles, 3),
+            (ArtKind::Vehicles, 4),
+        ] {
+            let pose = poses
+                .ensure_pinned_rest(&mut scene, &pack.models[&key])
+                .unwrap();
+            assert!(scene.images[pose.body.0 as usize].width() > 0);
+        }
+        assert_eq!(scene.images.len(), installed);
+        assert_eq!(raster::REST_RASTERS.get(), 4);
+    }
 }
 
 #[test]
