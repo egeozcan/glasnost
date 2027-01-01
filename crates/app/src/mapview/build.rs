@@ -2291,7 +2291,15 @@ pub(super) struct BodyPlacement {
 
 impl BodyPlacement {
     pub(super) fn visible(self, scene: &Scene, view: Option<[i64; 4]>) -> bool {
-        view.is_none_or(|v| frame_visible(v, self.point, [0, 0], scene.logical_size(self.image)))
+        // spec: S-0104 claim 6. The primary plane holds palette indices
+        // or replacement alpha. A blank frame still owns its placement.
+        scene
+            .images
+            .get(self.image as usize)
+            .is_some_and(IndexedImage::has_nonzero)
+            && view.is_none_or(|v| {
+                frame_visible(v, self.point, [0, 0], scene.logical_size(self.image))
+            })
     }
 }
 

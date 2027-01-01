@@ -510,6 +510,68 @@ fn mobile_shadow_or_target_line_cannot_admit_a_status_overlay() {
     }
 }
 
+/// spec: S-0102 claims 21 and 22, S-0104 claim 6. The shadow has ink
+/// even when the admitted body is blank. A transparent replacement must
+/// still take precedence over the nonempty indexed body.
+#[test]
+fn mobile_status_requires_body_coverage_on_full_and_status_redraws() {
+    use glasnost_fmt::shp::{ShpWriter, WriteFrame};
+    for (replacement, covered) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+        let id = testkit::spawn(&mut world, SimKind::Vehicle, "CART", 0, cell(0, 0), 0);
+        with_scene(
+            &testkit::empty_map(SIDE),
+            world,
+            None,
+            |_, assets| {
+                let frame = |pixels| WriteFrame {
+                    x: 0,
+                    y: 0,
+                    image: IndexedImage::new(2, 2, pixels).unwrap(),
+                    compression: 1,
+                };
+                let body = if replacement {
+                    let mut pixels = RgbaImage::from_pixel(2, 2, Rgba([11, 22, 33, 0]));
+                    if covered {
+                        pixels.put_pixel(1, 1, Rgba([11, 22, 33, 128]));
+                    }
+                    let sheet = crate::art::EffectGrid::new("car.png".into(), 1, 1, [0; 2], 1)
+                        .with_decoded(Arc::new(pixels), 1)
+                        .unwrap();
+                    assets.modern.sprites.insert(b"CARX.SHP".to_vec(), sheet);
+                    vec![1; 4]
+                } else {
+                    vec![0, 0, 0, u8::from(covered)]
+                };
+                assets.insert(
+                    b"carx.shp",
+                    ShpWriter {
+                        width: 2,
+                        height: 2,
+                        frames: vec![frame(body), frame(vec![1; 4])],
+                    }
+                    .write(),
+                );
+            },
+            |live, inputs, scene| {
+                install_overlay(live);
+                let pos = live.world.reference_point(id);
+                let (x, y) = project_lifted(pos.x, pos.y, pos.z);
+                live.battlefield = Some(((x - 16, y - 16), (32, 32)));
+                live.redraw(inputs, scene);
+                let objects = &scene.items[scene.cell_pass_len..live.objects_end];
+                let body = objects.iter().find(|i| i.group == Group::Vehicles).unwrap();
+                assert_eq!(scene.is_rgba(body.image), replacement);
+                assert!(objects.iter().any(|i| i.group == Group::Shadows));
+                assert_eq!(live.drawn_body_ids.contains(&id), covered);
+                assert_eq!(overlays(live, scene).len(), usize::from(covered));
+                live.redraw_status(inputs, scene);
+                assert_eq!(overlays(live, scene).len(), usize::from(covered));
+            },
+        );
+    }
+}
+
 /// spec: S-0111 claims 1 and 18, S-0516 claims 28 and 37.
 #[test]
 fn overlay_only_rookie_and_building_ignore_selection_and_hover() {
