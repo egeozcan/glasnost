@@ -91,15 +91,16 @@ fn sheet() -> VfxSpriteSheet {
 }
 
 fn install_overlay(live: &mut Live) {
+    install_overlay_sheet(live, sheet());
+}
+
+fn install_overlay_sheet(live: &mut Live, sheet: VfxSpriteSheet) {
     let mut vfx = ModVfx::default();
     vfx.statuses.push(StatusStyleSpec {
         priority: 1,
         tint: None,
         translucency: None,
-        overlay: Some(StatusOverlaySpec {
-            sheet: sheet(),
-            fps: 1.0,
-        }),
+        overlay: Some(StatusOverlaySpec { sheet, fps: 1.0 }),
     });
     vfx.tag_rules.push(CompiledTagRule {
         status: StatusId(0),
@@ -471,6 +472,65 @@ fn paused_status_redraws_share_one_fresh_low_quality_allowance_per_pass() {
             }
             live.redraw(inputs, scene);
             assert_eq!(overlays(live, scene), expected);
+        },
+    );
+}
+
+/// spec: S-0101 F1, S-0111 claims 1 and 17. All bodies qualify, but only
+/// the last overlay intersects the padded battlefield before the pan.
+#[test]
+fn offset_overlays_leave_low_budget_for_visible_body_on_full_and_status_redraws() {
+    let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+    let cap = VfxTierCaps::of(VfxQuality::Low).sprite_draws;
+    assert_eq!(cap, 24);
+    for i in 0..24 {
+        let y = 2 + i / 3;
+        let at = cell(y - 13 + i % 3, y); // screen x = 20, 50 or 80
+        testkit::spawn(&mut world, SimKind::Vehicle, "CART", 0, at, 0);
+    }
+    let last = testkit::spawn(&mut world, SimKind::Vehicle, "CART", 0, cell(12, -1), 0);
+    with_scene(
+        &testkit::empty_map(SIDE),
+        world,
+        None,
+        |_, _| {},
+        |live, inputs, scene| {
+            install_overlay_sheet(
+                live,
+                VfxSpriteSheet {
+                    image: Arc::new(RgbaImage::from_pixel(16, 16, Rgba([255; 4]))),
+                    physical_size: (16, 16),
+                    logical_size: (16, 16),
+                    offset: [-512, 0],
+                    ..sheet()
+                },
+            );
+            let view = Some(((-410, 200), (1024, 1024)));
+            let check = |live: &Live, scene: &Scene| {
+                let drawn = overlays(live, scene);
+                assert_eq!(drawn.len(), 1);
+                assert_eq!(drawn[0].0, sim_code(last));
+                let item = scene.items[live.effects_end..]
+                    .iter()
+                    .find(|i| i.image == drawn[0].1)
+                    .unwrap();
+                assert_eq!(item.x + 410 + 8, 288);
+            };
+            live.battlefield = view;
+            live.redraw(inputs, scene);
+            assert_eq!(live.drawn_body_ids.len(), cap + 1);
+            check(live, scene);
+            // Pan within the cached object pass. The first 24 overlays now
+            // intersect the scroll margin and exhaust the allowance.
+            live.battlefield = Some(((-610, 200), (1024, 1024)));
+            assert!(!live.objects_view_stale());
+            live.redraw_status(inputs, scene);
+            let drawn = overlays(live, scene);
+            assert_eq!(drawn.len(), cap);
+            assert!(drawn.iter().all(|&(id, _)| id != sim_code(last)));
+            live.battlefield = view;
+            live.redraw_status(inputs, scene);
+            check(live, scene);
         },
     );
 }

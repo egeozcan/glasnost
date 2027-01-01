@@ -194,6 +194,23 @@ impl SpriteDrawBudget {
         }
     }
 
+    /// Check affordability before cropping, but only spend the budget when
+    /// the frame is available for emission. A full cache still permits hits.
+    fn try_frame(
+        &mut self,
+        frames: &mut Frames,
+        scene: &mut Scene,
+        sheet: &Sheet,
+        frame: u32,
+        max_density: u8,
+    ) -> Option<u32> {
+        let mut trial = *self;
+        let density = trial.try_charge(sheet, max_density)?;
+        let image = frames.try_get_scaled(scene, sheet, frame, density)?;
+        *self = trial;
+        Some(image)
+    }
+
     /// Selects the highest affordable sheet density `d ∈ 1..=max_density` and
     /// charges draw, sampled pixel, and screen pixel counters atomically.
     pub(crate) fn try_charge(&mut self, sheet: &Sheet, max_density: u8) -> Option<u8> {
@@ -1040,15 +1057,17 @@ impl ModVfxPlayer {
             } else {
                 true
             };
-            if !ready {
-                still_pending_start.push_back(ps);
-                continue;
-            }
+            // Lost authorization cancels an event even between redraws,
+            // throughout both the simulation and the hook delay.
             let Some(anchor) =
                 self.resolve_execution_anchor(w, view_mode, sight, &ps.exec, &mut sensors)
             else {
                 continue;
             };
+            if !ready {
+                still_pending_start.push_back(ps);
+                continue;
+            }
             let delay_ms = vfx.hooks.get(ps.exec.hook_idx).map_or(0, |h| h.delay_ms);
             if delay_ms > 0 {
                 if self.delayed.len() >= caps.delayed {
@@ -1067,13 +1086,14 @@ impl ModVfxPlayer {
         // 6. Release ready delayed hooks (`delay_ms`).
         let mut still_delayed = VecDeque::new();
         while let Some(dh) = self.delayed.pop_front() {
+            let Some(anchor) =
+                self.resolve_execution_anchor(w, view_mode, sight, &dh.exec, &mut sensors)
+            else {
+                continue;
+            };
             if self.clock_ms < dh.fire_at_ms {
                 still_delayed.push_back(dh);
-                continue;
-            }
-            if let Some(anchor) =
-                self.resolve_execution_anchor(w, view_mode, sight, &dh.exec, &mut sensors)
-            {
+            } else {
                 self.fire_anim_hook(dh.exec.hook_idx, anchor, &dh.exec, &mut spawns_left);
             }
         }
@@ -1868,9 +1888,6 @@ impl ModVfxPlayer {
                 }
             };
 
-            let Some(density) = budget.try_charge(sheet, max_scale) else {
-                return true;
-            };
             let count = spec.sheet.frame_count().max(1) as u32;
             let frame = match spec.frame_select {
                 DecalFrameSelect::Random => d.frame_seed % count,
@@ -1882,7 +1899,8 @@ impl ModVfxPlayer {
                     }
                 }
             };
-            let Some(image) = self.frames.try_get_scaled(scene, sheet, frame, density) else {
+            let Some(image) = budget.try_frame(&mut self.frames, scene, sheet, frame, max_scale)
+            else {
                 return true;
             };
             self.active_decal_image_ids.insert(image);
@@ -1998,9 +2016,6 @@ impl ModVfxPlayer {
                     Paint::Additive(shade, opacity)
                 }
             };
-            let Some(density) = budget.try_charge(sheet, max_scale) else {
-                return true;
-            };
             let count = sp.sheet.frame_count().max(1) as u32;
             let raw = ((p.age_ms / 1000.0) * sp.fps).floor().max(0.0) as u32;
             let frame = if sp.loop_frames {
@@ -2008,7 +2023,8 @@ impl ModVfxPlayer {
             } else {
                 raw.min(count - 1)
             };
-            let Some(image) = self.frames.try_get_scaled(scene, sheet, frame, density) else {
+            let Some(image) = budget.try_frame(&mut self.frames, scene, sheet, frame, max_scale)
+            else {
                 return true;
             };
             let lz = height_lift(pos.z);
@@ -2453,6 +2469,7 @@ impl ModVfxPlayer {
         &mut self,
         scene: &mut Scene,
         anchor: (i32, i32),
+        view: Option<[i64; 4]>,
         object_code: u32,
         style: &ResolvedStatusStyle,
         budget: &mut SpriteDrawBudget,
@@ -2467,13 +2484,16 @@ impl ModVfxPlayer {
         let Some(sheet) = self.sheets.get(&sheet_id) else {
             return;
         };
-        let Some(density) = budget.try_charge(sheet, self.gpu_tier.max_scale()) else {
+        let Some((x, y)) = visible_sprite_at(sheet, anchor, view) else {
             return;
         };
-        let Some(image) = self
-            .frames
-            .try_get_scaled(scene, sheet, style.overlay_frame, density)
-        else {
+        let Some(image) = budget.try_frame(
+            &mut self.frames,
+            scene,
+            sheet,
+            style.overlay_frame,
+            self.gpu_tier.max_scale(),
+        ) else {
             return;
         };
         if scene.rows.is_empty() {
@@ -2481,8 +2501,8 @@ impl ModVfxPlayer {
         }
         out.push(Item {
             image,
-            x: anchor.0 + sheet.offset.0 - sheet.logical_size.0 / 2,
-            y: anchor.1 + sheet.offset.1 - sheet.logical_size.1 / 2,
+            x,
+            y,
             test: DepthTest::Ignore,
             depth: flat(),
             paint: Paint::Row(0),
@@ -2494,14 +2514,21 @@ impl ModVfxPlayer {
     }
 }
 
-/// Logical placement and half-open viewport intersection shared by decals
-/// and textured particles. No shade, image slot or budget is needed to cull.
 fn visible_sprite_origin(
     sheet: &Sheet,
     pos: Pos,
     drawn_view: Option<[i64; 4]>,
 ) -> Option<(i32, i32)> {
-    let (px, py) = project_lifted(pos.x, pos.y, pos.z);
+    visible_sprite_at(sheet, project_lifted(pos.x, pos.y, pos.z), drawn_view)
+}
+
+/// Half-open rectangle check for decals, particles and status overlays.
+/// No shade, image slot or budget is needed to cull.
+fn visible_sprite_at(
+    sheet: &Sheet,
+    (px, py): (i32, i32),
+    drawn_view: Option<[i64; 4]>,
+) -> Option<(i32, i32)> {
     let (width, height) = sheet.logical_size;
     let x = px + sheet.offset.0 - width / 2;
     let y = py + sheet.offset.1 - height / 2;
@@ -2653,6 +2680,7 @@ fn raster_line_spots(
 
 #[cfg(test)]
 mod tests {
+    use super::super::vehicle_effects::VehicleEffects;
     use super::*;
     use crate::game::mod_package::ProviderId;
     use crate::game::mod_vfx::{
@@ -3079,6 +3107,133 @@ mod tests {
         vfx
     }
 
+    fn add_burst_decal(vfx: &mut ModVfx) {
+        let sheet = vfx.particles[0].sprite.as_ref().unwrap().sheet.clone();
+        vfx.decals.push(DecalSpec {
+            id: "mark".into(),
+            sheet,
+            frame_select: DecalFrameSelect::Random,
+            fps: 1.0,
+            end_mode: DecalEndMode::Hold,
+            lifetime_ms: 0,
+            fade_ms: 0,
+            blend: BlendMode::Alpha,
+            provider: ProviderId::Loose,
+        });
+    }
+
+    #[test]
+    fn failed_sprite_lookups_preserve_low_budget_for_cached_frames() {
+        let w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let pos = Pos::centre(testkit::mid(40, 0, 0), 0);
+        let mut vfx = burst_vfx(&w);
+        let sprite = vfx.particles[0].sprite.as_mut().unwrap();
+        sprite.fps = 2.0;
+        sprite.sheet.image = Arc::new(RgbaImage::from_pixel(1024, 512, Rgba([255; 4])));
+        sprite.sheet.columns = 2;
+        sprite.sheet.logical_size = (512, 512);
+        sprite.sheet.physical_size = (512, 512);
+        add_burst_decal(&mut vfx);
+        vfx.decals[0].frame_select = DecalFrameSelect::Sequence;
+        let mut player = ModVfxPlayer::new(Some(Arc::new(vfx)), VfxQuality::Low, Some(w.rules()));
+        let mut scene = Scene::default();
+        const PIXELS: usize = 512 * 512;
+        player.frames = Frames::with_cap(5 * PIXELS);
+        let initial = SpriteDrawBudget::for_quality(VfxQuality::Low, 1);
+        let mut overlays = Vec::new();
+        let style = |overlay_frame| ResolvedStatusStyle {
+            tint: None,
+            translucency: None,
+            overlay_sheet_id: Some(0),
+            overlay_frame,
+        };
+        // A culled frame (touching the left edge) or an unaffordable frame
+        // must not take the only cache slot.
+        for (view, draws) in [
+            (Some([256, 0, 512, 512]), initial.remaining_draws),
+            (None, 0),
+        ] {
+            let mut budget = SpriteDrawBudget {
+                remaining_draws: draws,
+                ..initial
+            };
+            player.draw_status_overlay_for(
+                &mut scene,
+                (0, 0),
+                view,
+                1,
+                &style(0),
+                &mut budget,
+                &mut overlays,
+            );
+            assert_eq!(budget.remaining_draws, draws);
+            assert!(overlays.is_empty());
+            assert_eq!(player.frames.len(), 0);
+        }
+        let hot = player
+            .frames
+            .try_get(&mut scene, &player.sheets[&0], 1)
+            .unwrap();
+        let check = |items: &[Item], remaining: SpriteDrawBudget| {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].image, hot);
+            assert_eq!(remaining.remaining_draws, initial.remaining_draws - 1);
+            assert_eq!(
+                remaining.remaining_sampled_px,
+                initial.remaining_sampled_px - PIXELS
+            );
+            assert_eq!(
+                remaining.remaining_screen_px,
+                initial.remaining_screen_px - PIXELS
+            );
+        };
+        let mode = ViewMode::Overview;
+        let mut left = 2;
+        for _ in 0..2 {
+            player.spawn_particles_from_spec(
+                ParticleId(0),
+                pos,
+                ParticleProvenance::Free,
+                &mut left,
+            );
+        }
+        player.particles[1].age_ms = 500.0; // cell 0 is cold, cell 1 is cached
+        player.draw_textured_particles(&w, &mut scene, mode, None, None, initial);
+        check(&scene.items, player.status_budget(1));
+
+        scene.items.clear();
+        player.particles.pop_front();
+        player.spawn_decal(
+            DecalId(0),
+            DecalAnchor::Ground {
+                pos,
+                kill_hidden_from: None,
+            },
+        );
+        let mut budget = initial;
+        let (decals, _, _) =
+            player.collect_visible_decals(&w, &mut scene, mode, None, None, &mut budget, |_, _| {
+                Shade::new(0, 1, 1000)
+            });
+        assert!(decals.is_empty());
+        player.draw_textured_particles(&w, &mut scene, mode, None, None, budget);
+        check(&scene.items, player.status_budget(1));
+
+        let mut budget = initial;
+        for frame in [0, 1] {
+            player.draw_status_overlay_for(
+                &mut scene,
+                (0, 0),
+                None,
+                1,
+                &style(frame),
+                &mut budget,
+                &mut overlays,
+            );
+        }
+        check(&overlays, budget);
+    }
+
     fn watch_cells(w: &mut World, host: ObjectId, points: &[Pos]) -> WatchSight {
         let house = HouseId(0);
         let cells = points
@@ -3093,9 +3248,7 @@ mod tests {
         WatchSight::new(w, house, true)
     }
 
-    /// spec: S-0409 claims 2 and 8. Only the original event cell loses sight.
-    #[test]
-    fn immediate_and_delayed_maker_and_anim_particles_require_the_deploy_cell() {
+    fn deploy_events(w: &mut World, pos: Pos, loop_delay: i32) -> [Effect; 2] {
         use glasnost_sim::anim_clock::{AnimQuirks, Env, Playback, Player};
         struct Fixed;
         impl Env for Fixed {
@@ -3112,25 +3265,20 @@ mod tests {
                 false
             }
         }
-        let house = HouseId(0);
-        let mode = ViewMode::WatchedHouse { house, fog: true };
-        let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
-        let pos = Pos::centre(testkit::mid(40, 0, 0), 0);
-        let next = offset_pos(pos, Pos::new(256, 0, 0));
-        let vehicle = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, pos.cell(), 0);
-        shroud::area_reveal(&mut w, house, pos, 4);
-        let full = watch_cells(&mut w, vehicle, &[pos, next]);
-        let partial = watch_cells(&mut w, vehicle, &[next]);
         let id = ObjectId(9001);
         w.mutation.makers.insert(
             id,
             glasnost_sim::mutation::Maker {
                 anim: None,
-                player: Player::new(
+                player: Player::create(
                     b"BURST",
                     Playback::missing(),
                     w.tick,
                     None,
+                    glasnost_sim::anim_clock::Creation {
+                        loop_delay,
+                        ..Default::default()
+                    },
                     &mut Fixed,
                     &AnimQuirks::default(),
                 ),
@@ -3141,7 +3289,7 @@ mod tests {
                 conversion: false,
             },
         );
-        let events = [
+        [
             Effect::Maker {
                 id,
                 name: "BURST".into(),
@@ -3158,7 +3306,22 @@ mod tests {
                 z_adjust: None,
                 id: None,
             },
-        ];
+        ]
+    }
+
+    /// spec: S-0409 claims 2 and 8. Only the original event cell loses sight.
+    #[test]
+    fn immediate_and_delayed_maker_and_anim_particles_require_the_deploy_cell() {
+        let house = HouseId(0);
+        let mode = ViewMode::WatchedHouse { house, fog: true };
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let pos = Pos::centre(testkit::mid(40, 0, 0), 0);
+        let next = offset_pos(pos, Pos::new(256, 0, 0));
+        let vehicle = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, pos.cell(), 0);
+        shroud::area_reveal(&mut w, house, pos, 4);
+        let full = watch_cells(&mut w, vehicle, &[pos, next]);
+        let partial = watch_cells(&mut w, vehicle, &[next]);
+        let events = deploy_events(&mut w, pos, 0);
         for event in &events {
             for delay in [0, 50] {
                 w.obj_mut(vehicle).unwrap().pos = pos;
@@ -3234,6 +3397,171 @@ mod tests {
         }
     }
 
+    struct BurstPlayers {
+        vfx: ModVfxPlayer,
+        legacy: VehicleEffects,
+        mode: ViewMode,
+    }
+
+    impl BurstPlayers {
+        fn new(w: &World, mode: ViewMode) -> Self {
+            let mut vfx = burst_vfx(w);
+            add_burst_decal(&mut vfx);
+            vfx.hooks[1].delay_ms = 150;
+            vfx.hooks[1].decals.push(DecalId(0));
+            let sheet = crate::art::EffectGrid::new("burst.png".into(), 8, 1, [0; 2], 1)
+                .with_decoded(Arc::new(RgbaImage::from_pixel(16, 2, Rgba([255; 4]))), 0)
+                .unwrap();
+            let effects = crate::game::mod_package::ModEffects {
+                anims: BTreeMap::from([("BURST".into(), sheet)]),
+                ..Default::default()
+            };
+            Self {
+                vfx: ModVfxPlayer::new(Some(Arc::new(vfx)), VfxQuality::Low, Some(w.rules())),
+                legacy: VehicleEffects::from_mod_effects(effects, false),
+                mode,
+            }
+        }
+
+        fn tick(&mut self, w: &World, sight: Option<&WatchSight>, sources: &[DeployAnimSource]) {
+            let index = TickEffectIndex::build(&w.effects);
+            self.vfx
+                .take_effects(w, &w.effects, &index, sources, 50.0, self.mode, sight);
+            self.legacy
+                .tick_with_context(w, self.mode, sight, &index, sources);
+        }
+
+        fn check(&mut self, w: &World, sight: Option<&WatchSight>, bursts: usize) {
+            assert!(self.vfx.pending_start.is_empty());
+            assert!(self.vfx.delayed.is_empty());
+            assert_eq!(self.vfx.particles.len(), 2 * bursts);
+            assert_eq!(self.vfx.decals.len(), bursts);
+            let mut scene = Scene::default();
+            self.legacy.draw_with_mode(&mut scene, w, self.mode, sight);
+            assert_eq!(scene.items.len(), bursts);
+        }
+    }
+
+    /// spec: S-0409 claims 2 and 8, S-0109 claim 11. Lose the original cell
+    /// for one tick during both a maker loop delay and an animation hook delay.
+    #[test]
+    fn temporary_deploy_cell_loss_cancels_both_waiting_queues_and_legacy_maker() {
+        let house = HouseId(0);
+        let mode = ViewMode::WatchedHouse { house, fog: true };
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        w.game_speed = 3;
+        let pos = Pos::centre(testkit::mid(40, 0, 0), 0);
+        let next = offset_pos(pos, Pos::new(256, 0, 0));
+        let vehicle = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, pos.cell(), 0);
+        shroud::area_reveal(&mut w, house, pos, 4);
+        let full = watch_cells(&mut w, vehicle, &[pos, next]);
+        let partial = watch_cells(&mut w, vehicle, &[next]);
+        let mut players = BurstPlayers::new(&w, mode);
+        let sources = [DeployAnimSource::Owned(vehicle); 2];
+        w.effects = deploy_events(&mut w, pos, 3).into();
+        players.tick(&w, Some(&full), &sources);
+        assert_eq!(players.vfx.pending_start.len(), 1);
+        assert_eq!(players.vfx.delayed.len(), 1);
+        w.effects.clear();
+        w.obj_mut(vehicle).unwrap().pos = next;
+        players.tick(&w, Some(&partial), &[]);
+        assert!(players.vfx.pending_start.is_empty());
+        assert!(players.vfx.delayed.is_empty());
+        // Restore the ready maker and full sight without sending another event.
+        let fresh = deploy_events(&mut w, pos, 0);
+        for _ in 0..3 {
+            players.tick(&w, Some(&full), &[]);
+        }
+        players.check(&w, Some(&full), 0);
+        w.effects = fresh.into();
+        players.tick(&w, Some(&full), &sources);
+        w.effects.clear();
+        for _ in 0..3 {
+            players.tick(&w, Some(&full), &[]);
+        }
+        players.check(&w, Some(&full), 2);
+    }
+
+    /// spec: S-0513 claim 11, S-0610 claims 9 and 10. Recovery before the
+    /// next redraw must not resurrect a waiting or playing warning.
+    #[test]
+    fn one_tick_without_sensor_cancels_delayed_and_playing_warnings() {
+        use glasnost_sim::anims::{Spawn, WarningMarker};
+        let mut rules = testkit::combat_ruleset();
+        rules
+            .sim
+            .buildings
+            .get_mut("TOWER")
+            .unwrap()
+            .econ
+            .psychic_detection_radius = Some(4);
+        rules
+            .registries
+            .entry("animations".into())
+            .or_default()
+            .push("BURST".into());
+        rules.sim.animations.insert(
+            "BURST".into(),
+            glasnost_rules::sim::AnimationType {
+                frame_count: Some(8),
+                ..Default::default()
+            },
+        );
+        let mut w = testkit::game_with(&rules, 40, 3);
+        w.game_speed = 3;
+        let sensor = testkit::spawn(
+            &mut w,
+            SimKind::Building,
+            "TOWER",
+            0,
+            testkit::mid(40, 1, 0),
+            0,
+        );
+        let pos = Pos::centre(testkit::mid(40, 0, 0), 0);
+        shroud::area_reveal(&mut w, HouseId(0), pos, 4);
+        let mut players = BurstPlayers::new(&w, ViewMode::LocalPlayer(HouseId(0)));
+        for lose_while_waiting in [true, false] {
+            let id = glasnost_sim::anims::spawn(
+                &mut w,
+                "BURST",
+                Some(pos),
+                Spawn {
+                    warning: Some(WarningMarker {
+                        missile: ObjectId(9002),
+                        house: Some(HouseId(1)),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .id
+            .unwrap();
+            w.effects = vec![Effect::Anim {
+                name: "BURST".into(),
+                pos,
+                delay: Some(3),
+                reverse: false,
+                z_adjust: None,
+                id: Some(id),
+            }];
+            players.tick(&w, None, &[]);
+            assert_eq!(players.vfx.delayed.len(), 1);
+            w.effects.clear();
+            if !lose_while_waiting {
+                for _ in 0..3 {
+                    players.tick(&w, None, &[]);
+                }
+                players.check(&w, None, 1);
+            }
+            w.obj_mut(sensor).unwrap().econ.building.switched_off = true;
+            players.tick(&w, None, &[]);
+            w.obj_mut(sensor).unwrap().econ.building.switched_off = false;
+            for _ in 0..2 {
+                players.tick(&w, None, &[]);
+            }
+            players.check(&w, None, 0);
+        }
+    }
+
     /// spec: S-0409 claims 2 and 8, S-0516 claim 28. An authorized host
     /// does not grant sight of a displaced anchor or another object's aim point.
     #[test]
@@ -3261,18 +3589,7 @@ mod tests {
         ));
         assert!(!point_visible(&w, Some(house), Some(&partial), anchor));
         let mut vfx = burst_vfx(&w);
-        let sheet = vfx.particles[0].sprite.as_ref().unwrap().sheet.clone();
-        vfx.decals.push(DecalSpec {
-            id: "mark".into(),
-            sheet,
-            frame_select: DecalFrameSelect::Random,
-            fps: 1.0,
-            end_mode: DecalEndMode::Hold,
-            lifetime_ms: 0,
-            fade_ms: 0,
-            blend: BlendMode::Alpha,
-            provider: ProviderId::Loose,
-        });
+        add_burst_decal(&mut vfx);
         vfx.beams.push(BeamSpec {
             id: "beam".into(),
             duration_ms: 500,

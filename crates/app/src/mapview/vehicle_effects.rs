@@ -32,6 +32,12 @@ struct PlayingEffect {
     is_warning: bool,
 }
 
+impl PlayingEffect {
+    fn is_bound(&self) -> bool {
+        self.attached.is_some() || self.source_vehicle.is_some() || self.is_warning
+    }
+}
+
 /// Optional mod effect sheets per match. Instances carry their own sheet index,
 /// clock and world position, sharing scene images per `(sheet.id, cell)`.
 pub(super) struct VehicleEffects {
@@ -250,28 +256,23 @@ impl VehicleEffects {
         self.playing.retain_mut(|entry| {
             let was_delayed = entry.start_age < 0;
             entry.start_age += elapsed;
-            if entry.start_age < 0 {
-                // While delayed, drop early if a referenced sim maker/anim left the world.
-                if let Some(mid) = entry.maker_id
-                    && !w.mutation.makers.contains_key(&mid)
-                {
-                    return false;
-                }
-                if entry.is_warning
-                    && let Some(aid) = entry.sim_anim_id
-                    && !w.anims.anims.contains_key(&aid)
-                {
-                    return false;
-                }
-                return true;
+            if entry.start_age < 0
+                && let Some(mid) = entry.maker_id
+                && !w.mutation.makers.contains_key(&mid)
+            {
+                return false;
             }
-            // Start-time / delayed release gate (Section 0.4 M07/N01):
-            // re-verify authorization & visibility when transitioning < 0 -> >= 0.
-            if was_delayed
+            // Bound entries lose authorization permanently, even while
+            // waiting or between draws. Plain ground effects gate on release.
+            let releasing = was_delayed && entry.start_age >= 0;
+            if (entry.is_bound() || releasing)
                 && Self::playing_entry_authorized(w, view_mode, sight, entry, &mut sensors)
                     .is_none()
             {
                 return false;
+            }
+            if entry.start_age < 0 {
+                return true;
             }
             self.sheets[entry.sheet_idx]
                 .cell((entry.start_age / FRAME_MS) as usize)
@@ -630,7 +631,7 @@ impl VehicleEffects {
                 // Attached, warning, or source-vehicle-bound effects fail closed
                 // and are discarded immediately when their authorization lapses;
                 // plain world-anchored effects simply skip drawing while hidden.
-                if entry.attached.is_some() || entry.source_vehicle.is_some() || entry.is_warning {
+                if entry.is_bound() {
                     self.playing.remove(i);
                 } else {
                     i += 1;

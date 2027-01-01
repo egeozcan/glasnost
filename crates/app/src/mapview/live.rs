@@ -5746,14 +5746,7 @@ impl Live {
         // design: render (#139) (the redraw finds the status order afresh)
         self.kept_status_order = None;
         self.drawn_body_ids.clear();
-        self.drawn_view = self.battlefield.map(|((ox, oy), (vw, vh))| {
-            [
-                i64::from(ox) - OBJECT_SCROLL_MARGIN,
-                i64::from(oy) - OBJECT_SCROLL_MARGIN,
-                i64::from(ox) + i64::from(vw) + OBJECT_SCROLL_MARGIN,
-                i64::from(oy) + i64::from(vh) + OBJECT_SCROLL_MARGIN,
-            ]
-        });
+        self.drawn_view = self.padded_battlefield();
         self.learn_types(inputs);
         // design: render (#146) (the mobile objects the tick's sync placed are not evaluated again for the game at that tick: objects enter and leave the map only in a tick, and orders wait for the next)
         if self.synced.take() == Some(self.world.tick) {
@@ -7648,6 +7641,17 @@ impl Live {
         self.status_view != self.battlefield
     }
 
+    fn padded_battlefield(&self) -> Option<[i64; 4]> {
+        self.battlefield.map(|((ox, oy), (vw, vh))| {
+            [
+                i64::from(ox) - OBJECT_SCROLL_MARGIN,
+                i64::from(oy) - OBJECT_SCROLL_MARGIN,
+                i64::from(ox) + i64::from(vw) + OBJECT_SCROLL_MARGIN,
+                i64::from(oy) + i64::from(vh) + OBJECT_SCROLL_MARGIN,
+            ]
+        })
+    }
+
     /// Whether the battlefield extends outside the region the last
     /// redraw covered, requiring another object pass before it is shown.
     pub fn objects_view_stale(&self) -> bool {
@@ -7675,6 +7679,8 @@ impl Live {
         scene.items.truncate(self.effects_end);
         let mut overlay_budget = self.mod_vfx.status_budget(self.painter.render_scale);
         self.status_view = self.battlefield;
+        // Status-only pans can move within the previous object pass.
+        let overlay_view = self.padded_battlefield();
         let r = self.rules.clone();
         let ratios = Ratios {
             yellow: r.general.condition_yellow,
@@ -7916,6 +7922,7 @@ impl Live {
                 self.mod_vfx.draw_status_overlay_for(
                     scene,
                     anchor,
+                    overlay_view,
                     sim_code(o.id),
                     &style,
                     &mut overlay_budget,
