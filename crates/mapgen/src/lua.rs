@@ -9,8 +9,8 @@ use moonseed::{
     TerminationReason, Value,
 };
 
-use crate::field::{Brush, Field, Material};
-use crate::{Recipe, VERSION};
+use crate::field::{Brush, Field, Material, StructureRole};
+use crate::{MAX_VERSION, Palette, Recipe, VERSION};
 
 const FUEL: u64 = 8_000_000;
 const OPERATIONS: i64 = 32_768;
@@ -42,9 +42,10 @@ fn run(rt: &mut Runtime, chunk: &CompiledChunk) -> Result<(), String> {
     }
 }
 
-fn install(rt: &mut Runtime, recipe: Recipe) -> moonseed::Result<Table> {
+fn install(rt: &mut Runtime, recipe: Recipe, palette: Option<&Palette>) -> moonseed::Result<Table> {
     let map = rt.create_table()?;
     map.raw_set(rt, "version", VERSION)?;
+    map.raw_set(rt, "max_version", MAX_VERSION)?;
     map.raw_set(rt, "pack", recipe.pack.id())?;
     map.raw_set(rt, "seed", i64::from(recipe.seed))?;
     map.raw_set(rt, "players", recipe.players)?;
@@ -52,9 +53,21 @@ fn install(rt: &mut Runtime, recipe: Recipe) -> moonseed::Result<Table> {
     map.raw_set(rt, "radius", recipe.radius())?;
     let theater = glasnost_convert::map::to_vfs_theater(recipe.theater);
     map.raw_set(rt, "theater", theater.identifier().to_ascii_lowercase())?;
+    let caps = rt.create_table()?;
+    let structures = rt.create_table()?;
+    if let Some(p) = palette {
+        caps.raw_set(rt, "trees", !p.trees.is_empty())?;
+        for role in ["oil", "hospital", "airport", "bunker", "tech"] {
+            structures.raw_set(rt, role, p.structure_id(role).is_some())?;
+        }
+    } else {
+        caps.raw_set(rt, "trees", false)?;
+    }
+    caps.raw_set(rt, "structures", structures)?;
     let queue = rt.create_table()?;
     rt.globals().raw_set(rt, "map", map)?;
     rt.globals().raw_set(rt, "_drawing", queue.clone())?;
+    rt.globals().raw_set(rt, "_caps", caps)?;
     Ok(queue)
 }
 
@@ -72,7 +85,16 @@ pub fn check_script(source: &str) -> Result<(), String> {
     script(source).map(drop)
 }
 
+#[cfg(test)]
 pub(super) fn draw(recipe: Recipe, source: &str) -> Result<Field, String> {
+    draw_inner(recipe, source, None)
+}
+
+pub(super) fn draw_with(recipe: Recipe, source: &str, palette: &Palette) -> Result<Field, String> {
+    draw_inner(recipe, source, Some(palette))
+}
+
+fn draw_inner(recipe: Recipe, source: &str, palette: Option<&Palette>) -> Result<Field, String> {
     let chunk = script(source)?;
     let mut config = Config::default();
     config.fuel_limit = Some(FUEL);
@@ -85,7 +107,7 @@ pub(super) fn draw(recipe: Recipe, source: &str) -> Result<Field, String> {
         .memory_error_policy(MemoryErrorPolicy::Terminal)
         .build()
         .map_err(|_| MEMORY)?;
-    let queue = install(&mut rt, recipe).map_err(|_| MEMORY)?;
+    let queue = install(&mut rt, recipe, palette).map_err(|_| MEMORY)?;
     run(&mut rt, &API)?;
     run(&mut rt, &chunk)?;
 
@@ -94,13 +116,14 @@ pub(super) fn draw(recipe: Recipe, source: &str) -> Result<Field, String> {
     if count > OPERATIONS {
         return Err(format!("More than {OPERATIONS} map operations"));
     }
-    let mut field = Field::new(recipe);
+    let ramp_mask = palette.map_or(u16::MAX, Palette::ramp_mask);
+    let mut field = Field::new(recipe, ramp_mask);
     if count == 0 {
-        return Err("Begin with map.require_version(1)".into());
+        return Err("Begin with map.require_version(1) or map.require_version(2)".into());
     }
     for i in 1..=count {
         let op: Table = queue.raw_get(&mut rt, i).map_err(|_| MEMORY)?;
-        apply(&mut rt, &mut field, op, i == 1)
+        apply(&mut rt, &mut field, palette, op, i == 1)
             .map_err(|why| format!("Map operation {i}: {why}"))?;
     }
     field.validate()?;
@@ -114,7 +137,13 @@ fn integer(value: Value) -> Result<i32, String> {
     }
 }
 
-fn apply(rt: &mut Runtime, field: &mut Field, op: Table, first: bool) -> Result<(), String> {
+fn apply(
+    rt: &mut Runtime,
+    field: &mut Field,
+    palette: Option<&Palette>,
+    op: Table,
+    first: bool,
+) -> Result<(), String> {
     let mut arg = |i: i32| op.raw_get::<_, Value>(rt, i).map_err(|_| MEMORY);
     let Value::String(kind) = arg(1)? else {
         return Err("invalid operation".into());
@@ -131,17 +160,24 @@ fn apply(rt: &mut Runtime, field: &mut Field, op: Table, first: bool) -> Result<
     let kind = kind.to_str(rt).map_err(|_| MEMORY)?;
     if first {
         if kind != "version" {
-            return Err("begin with map.require_version(1)".into());
+            return Err("begin with map.require_version(1) or map.require_version(2)".into());
         }
-        if integer(x)? != VERSION {
-            return Err(format!("unsupported API, use version {VERSION}"));
+        let version = integer(x)?;
+        if !(VERSION..=MAX_VERSION).contains(&version) {
+            return Err(format!(
+                "unsupported API, use version {VERSION} or {MAX_VERSION}"
+            ));
         }
+        field.api_version = version;
         return Ok(());
     }
     match kind {
         "version" => return Err("declare the API version only once".into()),
         "bad_range" => return Err("invalid map.rand interval".into()),
         _ => {}
+    }
+    if matches!(kind, "elevate" | "elevate_rect" | "tree" | "structure") && field.api_version < 2 {
+        return Err(format!("{kind} requires map.require_version(2)"));
     }
     let radius = field.recipe.radius();
     let point = |x, y| {
@@ -152,8 +188,34 @@ fn apply(rt: &mut Runtime, field: &mut Field, op: Table, first: bool) -> Result<
         Ok(p)
     };
     let a = point(x, y)?;
-    let brush = match kind {
+    match kind {
         "start" => return field.start(a),
+        "elevate" => {
+            return field.elevate(a, Brush::Disc(integer(width)?), integer(material)?);
+        }
+        "elevate_rect" => {
+            return field.elevate(a, Brush::Rect(point(x2, y2)?), integer(material)?);
+        }
+        "tree" => {
+            let variant = match material {
+                Value::Nil => 1,
+                v => integer(v)?,
+            };
+            let available = palette.is_none_or(|p| !p.trees.is_empty());
+            return field.tree(a, variant, available);
+        }
+        "structure" => {
+            let Value::String(role) = material else {
+                return Err("expected a structure role name".into());
+            };
+            let role_str = role.to_str(rt).map_err(|_| "invalid structure role")?;
+            let role = StructureRole::parse(role_str)?;
+            let asset = palette.and_then(|p| p.structure_asset(role.as_str()));
+            return field.structure(a, role, asset);
+        }
+        _ => {}
+    }
+    let brush = match kind {
         "cell" => Brush::Cell,
         "disc" => Brush::Disc(integer(width)?),
         "rect" => Brush::Rect(point(x2, y2)?),

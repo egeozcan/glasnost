@@ -78,13 +78,21 @@ pub(super) fn encode(field: &Field, palette: &Palette) -> Vec<u8> {
     for cell in fp.visiting_order(false) {
         let p = CellXY::new(cell.x - n, cell.y - n);
         let material = field.get(p);
-        let tile = palette.tile(material);
+        let level = field.level(p);
+        let shape = field.ramp_shape(p);
+        let tile = if shape != 0 {
+            palette
+                .ramp(shape)
+                .unwrap_or_else(|| palette.tile(material))
+        } else {
+            palette.tile(material)
+        };
         records.push(Record {
             x: cell.x as u16,
             y: cell.y as u16,
             tile,
             sub_tile: 0,
-            level: 0,
+            level,
             ice: 0,
         });
         let shown = match material {
@@ -106,7 +114,15 @@ pub(super) fn encode(field: &Field, palette: &Palette) -> Vec<u8> {
         // A projected cell covers a 4x2 diamond. Blend its two edges at
         // actual pixel coverage to avoid sawtooth canals at picker scale.
         let (px, py) = (2 * (n + p.x - p.y), n + p.x + p.y);
-        let rgb = colour(field, p, shown);
+        let mut rgb = colour(field, p, shown);
+        if field.is_structure_cell(p) {
+            rgb = [214, 198, 128];
+        } else if !palette.trees.is_empty() && field.trees.contains_key(&p) {
+            rgb = rgb.map(|c| ((u16::from(c) * 3) / 5) as u8);
+        } else if level > 0 && shown != Material::Water {
+            let boost = level.saturating_mul(7);
+            rgb = rgb.map(|c| c.saturating_add(boost));
+        }
         for y in py - 1..(py + 1).min(ph) {
             for (dx, weight) in [(-2, 1), (-1, 3), (0, 3), (1, 1)] {
                 let i = (3 * (y * pw + px + dx)) as usize;
@@ -146,6 +162,28 @@ pub(super) fn encode(field: &Field, palette: &Palette) -> Vec<u8> {
     );
     for (i, p) in field.starts.iter().enumerate() {
         let _ = writeln!(ini, "Waypoint{}={},{}", i + 1, n + p.x - p.y, n + p.x + p.y);
+    }
+    if !field.trees.is_empty() && !palette.trees.is_empty() {
+        ini += "[Terrain]\n";
+        for (&p, &variant) in &field.trees {
+            let idx = (variant - 1) as usize % palette.trees.len();
+            let id = &palette.trees[idx];
+            let _ = writeln!(ini, "{}={id}", (n + p.x) + 1000 * (n + p.y));
+        }
+    }
+    if !field.structures.is_empty()
+        && let Some(owner) = palette.neutral_house.as_deref()
+    {
+        ini += "[Structures]\n";
+        for (i, s) in field.structures.iter().enumerate() {
+            let _ = writeln!(
+                ini,
+                "{i}={owner},{},256,{},{},64,None,0,0,1,0,0,None,None,None,0,0",
+                s.id,
+                n + s.pos.x,
+                n + s.pos.y
+            );
+        }
     }
     let _ = writeln!(ini, "[Preview]\nSize=0,0,{pw},{ph}");
     MapText {

@@ -2652,3 +2652,242 @@ fn named_ais_parse_validate_reject_duplicates_layer_and_cap_at_sixteen() {
     let why = lib17.resolve().err().expect("17 AIs must be rejected");
     assert!(why.contains("above 16 AIs"), "{why}");
 }
+
+#[test]
+fn richer_map_layouts_validate_objects_tags_caps_and_elevated_starts() {
+    let check = |m: &MapText| layout::Budget::default().map("Rich", m.text().into_bytes());
+    let with_extra = |extra: &str| {
+        let mut m = tiny();
+        m.ini.push_str(extra);
+        m
+    };
+
+    // Valid [Terrain], [Structures], [Units], [Infantry] (both minimal and full forms).
+    let full = with_extra(
+        "[Terrain]\n\
+         11011=TREE01\n\
+         12012=ROCK-2\n\
+         [Structures]\n\
+         0=Neutral,CVPUMP,256,11,11,64,None,0,0,1,0,0,None,None,None,0,0\n\
+         1=Neutral,CVINFI,128,12,11,0\n\
+         2=Neutral,CVWORX,256,13,11,128,\n\
+         [Units]\n\
+         0=Neutral,CVCAR,256,11,12,64,Sleep,None,0,-1,0,-1,0,0\n\
+         1=Neutral,CVLORRY,200,12,12,0,Area Guard\n\
+         2=Neutral,CVCAR,256,13,12,192,Guard,\n\
+         [Infantry]\n\
+         0=Neutral,CVMAN,256,11,13,2,Sleep,64,None,0,-1,0,0,0\n\
+         1=Neutral,CVWOMAN,128,12,13,0,Guard,32\n\
+         2=Neutral,CVWORK,256,13,13,4,Hunt,255,\n",
+    );
+    if let Err(e) = check(&full) {
+        panic!("valid rich layout failed: {e}");
+    }
+
+    // Reject trigger/tag smuggling, empty-field collapse tricks, bad values, and out-of-bounds cells.
+    for (label, extra) in [
+        ("terrain <none>", "[Terrain]\n11011=<none>\n"),
+        ("terrain none", "[Terrain]\n11011=None\n"),
+        ("terrain oob", "[Terrain]\n1001=TREE01\n"),
+        ("terrain bad key", "[Terrain]\n011011=TREE01\n"),
+        (
+            "terrain long type",
+            "[Terrain]\n11011=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
+        ),
+        (
+            "structure tag",
+            "[Structures]\n0=Neutral,CVPUMP,256,11,11,64,MYTAG\n",
+        ),
+        (
+            "structure collapsed tag",
+            "[Structures]\n0=Neutral,CVPUMP,256,11,11,64,,0,0,1\n",
+        ),
+        (
+            "structure oob",
+            "[Structures]\n0=Neutral,CVPUMP,256,1,1,64\n",
+        ),
+        (
+            "structure health 0",
+            "[Structures]\n0=Neutral,CVPUMP,0,11,11,64\n",
+        ),
+        (
+            "structure health 257",
+            "[Structures]\n0=Neutral,CVPUMP,257,11,11,64\n",
+        ),
+        (
+            "structure facing 256",
+            "[Structures]\n0=Neutral,CVPUMP,256,11,11,256\n",
+        ),
+        (
+            "structure bad bool",
+            "[Structures]\n0=Neutral,CVPUMP,256,11,11,64,None,2\n",
+        ),
+        (
+            "structure upgrades 4",
+            "[Structures]\n0=Neutral,CVPUMP,256,11,11,64,None,0,0,1,4\n",
+        ),
+        (
+            "unit tag",
+            "[Units]\n0=Neutral,CVCAR,256,11,12,64,Guard,TAG1\n",
+        ),
+        (
+            "unit collapsed tag",
+            "[Units]\n0=Neutral,CVCAR,256,11,12,64,Guard,,0\n",
+        ),
+        (
+            "unit bad behaviour",
+            "[Units]\n0=Neutral,CVCAR,256,11,12,64,Dance\n",
+        ),
+        (
+            "unit bad bridge",
+            "[Units]\n0=Neutral,CVCAR,256,11,12,64,Guard,None,0,-1,2\n",
+        ),
+        ("unit oob", "[Units]\n0=Neutral,CVCAR,256,0,0,64,Guard\n"),
+        (
+            "infantry tag",
+            "[Infantry]\n0=Neutral,CVMAN,256,11,13,2,Sleep,64,EVIL\n",
+        ),
+        (
+            "infantry collapsed tag",
+            "[Infantry]\n0=Neutral,CVMAN,256,11,13,2,Sleep,64,,0\n",
+        ),
+        (
+            "infantry subcell 5",
+            "[Infantry]\n0=Neutral,CVMAN,256,11,13,5,Sleep,64\n",
+        ),
+        (
+            "infantry bad behaviour",
+            "[Infantry]\n0=Neutral,CVMAN,256,11,13,2,Bogus,64\n",
+        ),
+        (
+            "infantry bad bridge",
+            "[Infantry]\n0=Neutral,CVMAN,256,11,13,2,Sleep,64,None,0,-1,9\n",
+        ),
+        (
+            "infantry oob",
+            "[Infantry]\n0=Neutral,CVMAN,256,0,0,2,Sleep,64\n",
+        ),
+    ] {
+        assert!(check(&with_extra(extra)).is_err(), "{label} should fail");
+    }
+
+    // Reject object entries longer than 127 chars.
+    let pad = "A".repeat(120);
+    for (label, extra) in [
+        (
+            "structure > 127 chars",
+            format!("[Structures]\n0=Neutral,CVPUMP,256,11,11,64,None,0,0,1,0,0,{pad}\n"),
+        ),
+        (
+            "unit > 127 chars",
+            format!("[Units]\n0=Neutral,CVCAR,256,11,12,64,Guard,None,{pad}\n"),
+        ),
+        (
+            "infantry > 127 chars",
+            format!("[Infantry]\n0=Neutral,CVMAN,256,11,13,2,Sleep,64,None,{pad}\n"),
+        ),
+    ] {
+        assert!(check(&with_extra(&extra)).is_err(), "{label} should fail");
+    }
+
+    // Object sections require NewINIFormat >= 4.
+    for section in [
+        "[Terrain]\n11011=TREE01\n",
+        "[Structures]\n0=Neutral,CVPUMP,256,11,11,64\n",
+        "[Units]\n0=Neutral,CVCAR,256,11,12,64,Guard\n",
+        "[Infantry]\n0=Neutral,CVMAN,256,11,13,2,Sleep,64\n",
+    ] {
+        let mut legacy = with_extra(section);
+        legacy.ini = legacy.ini.replacen("NewINIFormat=4", "NewINIFormat=2", 1);
+        assert!(
+            check(&legacy).is_err(),
+            "{section} should need NewINIFormat=4"
+        );
+    }
+
+    // Cap enforcement for [Structures], [Units], [Infantry] (256) and [Terrain] (1024).
+    let mut s256 = String::from("[Structures]\n");
+    for i in 0..256 {
+        s256.push_str(&format!("{i}=Neutral,CVPUMP,256,11,11,64,None\n"));
+    }
+    assert!(check(&with_extra(&s256)).is_ok());
+    s256.push_str("256=Neutral,CVPUMP,256,11,11,64,None\n");
+    assert!(check(&with_extra(&s256)).is_err());
+
+    let mut u256 = String::from("[Units]\n");
+    for i in 0..256 {
+        u256.push_str(&format!("{i}=Neutral,CVCAR,256,11,12,64,Guard,None\n"));
+    }
+    assert!(check(&with_extra(&u256)).is_ok());
+    u256.push_str("256=Neutral,CVCAR,256,11,12,64,Guard,None\n");
+    assert!(check(&with_extra(&u256)).is_err());
+
+    let mut inf256 = String::from("[Infantry]\n");
+    for i in 0..256 {
+        inf256.push_str(&format!("{i}=Neutral,CVMAN,256,11,13,0,Guard,64,None\n"));
+    }
+    assert!(check(&with_extra(&inf256)).is_ok());
+    inf256.push_str("256=Neutral,CVMAN,256,11,13,0,Guard,64,None\n");
+    assert!(check(&with_extra(&inf256)).is_err());
+
+    // Terrain cap: 1024 legal cells on a 32x32 map ok, 1025 rejected.
+    let fp32 = Footprint::new(32, 32, [0, 0, 32, 32]);
+    let cells32 = fp32.visiting_order(false);
+    let recs32: Vec<Record> = cells32
+        .iter()
+        .map(|p| Record {
+            x: p.x as u16,
+            y: p.y as u16,
+            tile: 0,
+            sub_tile: 0,
+            level: 0,
+            ice: 0,
+        })
+        .collect();
+    let mut base32 = MapText {
+        ini: "[Basic]\nNewINIFormat=4\n[Map]\nSize=0,0,32,32\nLocalSize=0,0,32,32\nTheater=TEMPERATE\n[Waypoints]\n0=20020\n1=40040\n".into(),
+        terrain: Some(record_bytes(&recs32)),
+        ..Default::default()
+    };
+    let mut t_ini = String::from("[Terrain]\n");
+    for c in cells32.iter().take(1024) {
+        t_ini.push_str(&format!("{}=TREE01\n", c.x + 1000 * c.y));
+    }
+    base32.ini.push_str(&t_ini);
+    assert!(check(&base32).is_ok());
+    let extra_cell = cells32[1024];
+    base32
+        .ini
+        .push_str(&format!("{}=TREE01\n", extra_cell.x + 1000 * extra_cell.y));
+    assert!(check(&base32).is_err());
+
+    // Elevation-aware start waypoint validation:
+    // On 12x12 with LocalSize=1,1,10,8: cell (17,16) is legal, unusable at level 0, usable at level 2.
+    let mut elevated = tiny();
+    elevated.ini = elevated
+        .ini
+        .replacen("LocalSize=0,0,12,12", "LocalSize=1,1,10,8", 1)
+        .replacen("1=14015", "1=16017", 1);
+    assert!(check(&elevated).is_err(), "unusable at level 0 must fail");
+    {
+        let start = elevated
+            .terrain
+            .as_mut()
+            .unwrap()
+            .as_chunks_mut::<ISO_TILE_LEN>()
+            .0
+            .iter_mut()
+            .find(|r| r[..4] == [17, 0, 16, 0])
+            .unwrap();
+        start[9] = 2;
+    }
+    if let Err(e) = check(&elevated) {
+        panic!("legal start usable at elevation 2 must pass: {e}");
+    }
+    // Out-of-range elevation (15 or negative -1 == 255) rejected.
+    for bad_level in [15u8, 255u8] {
+        let mut bad = elevated.clone();
+        bad.terrain.as_mut().unwrap()[9] = bad_level;
+        assert!(check(&bad).is_err(), "level {bad_level} should fail");
+    }
+}

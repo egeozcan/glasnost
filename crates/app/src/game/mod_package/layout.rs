@@ -11,6 +11,7 @@ use glasnost_map::{
     CellXY, Footprint,
     geometry::{CELL_NUMBER_BASE, decode_cell_number},
 };
+use glasnost_sim::objects::behaviour_by_name;
 use glasnost_ui::setup::MapEntry;
 use glasnost_vfs::theater::Theater;
 
@@ -20,6 +21,12 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 pub(super) const MAP_BUDGET: usize = 32 * 1024 * 1024;
 pub(super) const MAX_MAP: usize = 4 * 1024 * 1024;
+const MAX_ELEVATION: i8 = 14;
+const MAX_TERRAIN: usize = 1024;
+const MAX_STRUCTURES: usize = 256;
+const MAX_UNITS: usize = 256;
+const MAX_INFANTRY: usize = 256;
+const MAX_OBJECT_ENTRY_LEN: usize = 127;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Budget {
@@ -103,6 +110,18 @@ impl Budget {
             self.unpack(&doc, b"PreviewPack", PackCodec::Lzo, (w * h * 3) as usize)
                 .map_err(|e| format!("PreviewPack: {e}"))?;
         }
+        let has_objects = [b"Terrain".as_slice(), b"Structures", b"Units", b"Infantry"]
+            .into_iter()
+            .any(|s| doc.section(s).is_some());
+        if has_objects
+            && !matches!(numbers(doc.value(b"Basic", b"NewINIFormat")), Ok([version]) if version >= 4)
+        {
+            return Err("Object sections need NewINIFormat=4 or later in [Basic]".into());
+        }
+        terrain_objects(&doc, &fp).map_err(|e| format!("[Terrain] {e}"))?;
+        structures(&doc, &fp).map_err(|e| format!("[Structures] {e}"))?;
+        units(&doc, &fp).map_err(|e| format!("[Units] {e}"))?;
+        infantry(&doc, &fp).map_err(|e| format!("[Infantry] {e}"))?;
         Ok((map_info_of(&doc), starts))
     }
 
@@ -159,9 +178,13 @@ impl Budget {
             if !fp.is_legal(cell) || !seen.insert(cell) {
                 return Err("Terrain needs one record per legal cell");
             }
+            let level = tile.level as i8;
+            if !(0..=MAX_ELEVATION).contains(&level) {
+                return Err("Use terrain height levels from 0 to 14");
+            }
             // spec: S-0009 claims 4 and 7. A legal start can project above
             // the playable area at the signed level stored in its record.
-            if homes.contains(&cell) && !fp.is_usable_with(cell, i32::from(tile.level as i8)) {
+            if homes.contains(&cell) && !fp.is_usable_with(cell, i32::from(level)) {
                 return Err("Check terrain height at the start positions");
             }
         }
@@ -220,8 +243,9 @@ fn layout(bytes: &[u8]) -> Result<Document> {
                         b"NumberStartingPoints" | b"StartX" | b"StartY" | b"Width" | b"Height"
                     ) || matches!(key.strip_prefix(b"Waypoint"), Some([b'1'..=b'8']))
                 }
-                // Fully checked by unpack.
-                b"IsoMapPack5" | b"PreviewPack" | b"OverlayPack" | b"OverlayDataPack" => true,
+                // Fully checked by unpack and object section validators.
+                b"IsoMapPack5" | b"PreviewPack" | b"OverlayPack" | b"OverlayDataPack"
+                | b"Terrain" | b"Structures" | b"Units" | b"Infantry" => true,
                 _ => false,
             };
             if !allowed {
@@ -294,7 +318,9 @@ fn waypoints(doc: &Document, fp: &Footprint) -> Result<BTreeSet<CellXY>> {
         let [n] = numbers(doc.value(b"Waypoints", i.to_string().as_bytes()))?;
         let (x, y) = decode_cell_number(n, CELL_NUMBER_BASE);
         let cell = CellXY::new(x, y);
-        if !fp.is_usable_with(cell, 0) || !seen.insert(cell) {
+        // Usability depends on the cell's elevation in [IsoMapPack5]
+        // (checked in `terrain`); require legality and distinctness here.
+        if !fp.is_legal(cell) || !seen.insert(cell) {
             return Err("Use distinct starts inside the playable area");
         }
     }
@@ -326,6 +352,246 @@ fn markers(doc: &Document, starts: u32) -> Result<()> {
         }
         if !seen.insert((px, py)) {
             return Err("Use distinct start markers in [Header]");
+        }
+    }
+    Ok(())
+}
+
+fn plain_int(raw: &[u8], min: i32, max: i32) -> Result<i32> {
+    if raw.is_empty() || raw.len() > 11 {
+        return Err("Invalid integer field");
+    }
+    let (neg, digits) = match raw.strip_prefix(b"-") {
+        Some(rest) if min < 0 => (true, rest),
+        Some(_) => return Err("Integer out of range"),
+        None => (false, raw),
+    };
+    if digits.is_empty()
+        || !digits.iter().all(u8::is_ascii_digit)
+        || (digits.len() > 1 && digits[0] == b'0')
+        || (neg && digits == b"0")
+    {
+        return Err("Use plain decimal integers");
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| "Invalid integer field")?;
+    let val = text.parse::<i32>().map_err(|_| "Integer out of range")?;
+    if !(min..=max).contains(&val) {
+        return Err("Integer out of range");
+    }
+    Ok(val)
+}
+
+fn plain_bool(raw: &[u8]) -> Result<()> {
+    match raw {
+        b"0" | b"1" => Ok(()),
+        _ => Err("Use 0 or 1 for boolean flags"),
+    }
+}
+
+fn is_ascii_id(raw: &[u8]) -> bool {
+    (1..=32).contains(&raw.len())
+        && raw
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn is_type_id(raw: &[u8]) -> bool {
+    is_ascii_id(raw) && !raw.eq_ignore_ascii_case(b"none")
+}
+
+/// Tags on pre-placed objects must never reference triggers or scripts.
+/// Because `split_entry` collapses empty fields under
+/// `quirks.object_empty_fields_collapse`, an empty tag is accepted only as the
+/// final field; otherwise it must be literally `"None"`.
+fn check_tag(raw: &[u8], is_last: bool) -> Result<()> {
+    if raw.eq_ignore_ascii_case(b"none") || (is_last && raw.is_empty()) {
+        Ok(())
+    } else {
+        Err("Object tags are not allowed in skirmish layouts")
+    }
+}
+
+fn check_legal_cell(fp: &Footprint, x: &[u8], y: &[u8]) -> Result<CellXY> {
+    let cell = CellXY::new(plain_int(x, 0, 511)?, plain_int(y, 0, 511)?);
+    if !fp.is_legal(cell) {
+        return Err("Object cell outside the map footprint");
+    }
+    Ok(cell)
+}
+
+fn terrain_objects(doc: &Document, fp: &Footprint) -> Result<()> {
+    let Some(section) = doc.section(b"Terrain") else {
+        return Ok(());
+    };
+    if section.entries().len() > MAX_TERRAIN {
+        return Err("Use at most 1024 terrain objects");
+    }
+    let mut seen = BTreeSet::new();
+    for entry in section.entries() {
+        let n = plain_int(&entry.key, 0, 511_999)?;
+        let (x, y) = decode_cell_number(n, CELL_NUMBER_BASE);
+        let cell = CellXY::new(x, y);
+        if !fp.is_legal(cell) || !seen.insert(cell) {
+            return Err("Terrain object cell outside the map footprint");
+        }
+        if !is_type_id(&entry.value) {
+            return Err("Invalid terrain object type");
+        }
+    }
+    Ok(())
+}
+
+fn structures(doc: &Document, fp: &Footprint) -> Result<()> {
+    let Some(section) = doc.section(b"Structures") else {
+        return Ok(());
+    };
+    if section.entries().len() > MAX_STRUCTURES {
+        return Err("Use at most 256 structures");
+    }
+    for entry in section.entries() {
+        plain_int(&entry.key, 0, 65_535)?;
+        if entry.value.len() > MAX_OBJECT_ENTRY_LEN {
+            return Err("Object entry exceeds 127 characters");
+        }
+        let f: Vec<&[u8]> = entry.value.split(|&b| b == b',').collect();
+        if !(6..=17).contains(&f.len()) {
+            return Err("Use 6 to 17 fields per structure");
+        }
+        if !is_ascii_id(f[0]) || !is_type_id(f[1]) {
+            return Err("Invalid structure owner or type");
+        }
+        plain_int(f[2], 1, 256)?;
+        check_legal_cell(fp, f[3], f[4])?;
+        plain_int(f[5], 0, 255)?;
+        if let Some(&tag) = f.get(6) {
+            check_tag(tag, f.len() == 7)?;
+        }
+        if let Some(&v) = f.get(7) {
+            plain_bool(v)?;
+        }
+        if let Some(&v) = f.get(8) {
+            plain_bool(v)?;
+        }
+        if let Some(&v) = f.get(9) {
+            plain_bool(v)?;
+        }
+        if let Some(&v) = f.get(10) {
+            plain_int(v, 0, 3)?;
+        }
+        if let Some(&v) = f.get(11) {
+            plain_int(v, 0, 255)?;
+        }
+        for idx in 12..=14 {
+            if let Some(&u) = f.get(idx)
+                && !u.eq_ignore_ascii_case(b"none")
+                && !is_type_id(u)
+            {
+                return Err("Invalid structure upgrade type");
+            }
+        }
+        if let Some(&v) = f.get(15) {
+            plain_bool(v)?;
+        }
+        if let Some(&v) = f.get(16) {
+            plain_bool(v)?;
+        }
+    }
+    Ok(())
+}
+
+fn units(doc: &Document, fp: &Footprint) -> Result<()> {
+    let Some(section) = doc.section(b"Units") else {
+        return Ok(());
+    };
+    if section.entries().len() > MAX_UNITS {
+        return Err("Use at most 256 units");
+    }
+    for entry in section.entries() {
+        plain_int(&entry.key, 0, 65_535)?;
+        if entry.value.len() > MAX_OBJECT_ENTRY_LEN {
+            return Err("Object entry exceeds 127 characters");
+        }
+        let f: Vec<&[u8]> = entry.value.split(|&b| b == b',').collect();
+        if !(7..=14).contains(&f.len()) {
+            return Err("Use 7 to 14 fields per unit");
+        }
+        if !is_ascii_id(f[0]) || !is_type_id(f[1]) {
+            return Err("Invalid unit owner or type");
+        }
+        plain_int(f[2], 1, 256)?;
+        check_legal_cell(fp, f[3], f[4])?;
+        plain_int(f[5], 0, 255)?;
+        if behaviour_by_name(f[6]).is_none() {
+            return Err("Invalid unit behaviour");
+        }
+        if let Some(&tag) = f.get(7) {
+            check_tag(tag, f.len() == 8)?;
+        }
+        if let Some(&v) = f.get(8) {
+            plain_int(v, 0, 256)?;
+        }
+        if let Some(&v) = f.get(9) {
+            plain_int(v, -1, 255)?;
+        }
+        if let Some(&v) = f.get(10) {
+            plain_bool(v)?;
+        }
+        if let Some(&v) = f.get(11) {
+            plain_int(v, -1, 255)?;
+        }
+        if let Some(&v) = f.get(12) {
+            plain_bool(v)?;
+        }
+        if let Some(&v) = f.get(13) {
+            plain_bool(v)?;
+        }
+    }
+    Ok(())
+}
+
+fn infantry(doc: &Document, fp: &Footprint) -> Result<()> {
+    let Some(section) = doc.section(b"Infantry") else {
+        return Ok(());
+    };
+    if section.entries().len() > MAX_INFANTRY {
+        return Err("Use at most 256 infantry");
+    }
+    for entry in section.entries() {
+        plain_int(&entry.key, 0, 65_535)?;
+        if entry.value.len() > MAX_OBJECT_ENTRY_LEN {
+            return Err("Object entry exceeds 127 characters");
+        }
+        let f: Vec<&[u8]> = entry.value.split(|&b| b == b',').collect();
+        if !(8..=14).contains(&f.len()) {
+            return Err("Use 8 to 14 fields per infantry");
+        }
+        if !is_ascii_id(f[0]) || !is_type_id(f[1]) {
+            return Err("Invalid infantry owner or type");
+        }
+        plain_int(f[2], 1, 256)?;
+        check_legal_cell(fp, f[3], f[4])?;
+        plain_int(f[5], 0, 4)?;
+        if behaviour_by_name(f[6]).is_none() {
+            return Err("Invalid infantry behaviour");
+        }
+        plain_int(f[7], 0, 255)?;
+        if let Some(&tag) = f.get(8) {
+            check_tag(tag, f.len() == 9)?;
+        }
+        if let Some(&v) = f.get(9) {
+            plain_int(v, 0, 256)?;
+        }
+        if let Some(&v) = f.get(10) {
+            plain_int(v, -1, 255)?;
+        }
+        if let Some(&v) = f.get(11) {
+            plain_bool(v)?;
+        }
+        if let Some(&v) = f.get(12) {
+            plain_bool(v)?;
+        }
+        if let Some(&v) = f.get(13) {
+            plain_bool(v)?;
         }
     }
     Ok(())

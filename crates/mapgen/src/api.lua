@@ -1,12 +1,17 @@
--- Map API v1. The host keeps this table and reads it only after the script
+-- Map API v1 / v2. The host keeps this table and reads it only after the script
 -- exits. Never expose a way to emit anything other than a drawing operation.
-local queue, radius, seed = _drawing, map.radius, map.seed
-_drawing = nil
+local queue, radius, seed, caps = _drawing, map.radius, map.seed, _caps
+_drawing, _caps = nil, nil
 local function emit(kind, x, y, material, stage, x2, y2, width)
     queue[#queue + 1] = {kind, x, y, material, stage, x2, y2, width}
 end
 
-function map.require_version(version) emit("version", version) end
+function map.require_version(version)
+    if version == 1 or version == 2 then
+        map.version = version
+    end
+    emit("version", version)
+end
 function map.start(x, y) emit("start", x, y) end
 function map.cell(x, y, material, stage) emit("cell", x, y, material, stage) end
 function map.disc(x, y, r, material, stage)
@@ -17,6 +22,26 @@ function map.rect(x, y, x2, y2, material, stage)
 end
 function map.line(x, y, x2, y2, r, material, stage)
     emit("line", x, y, material, stage, x2, y2, r)
+end
+
+-- API v2 operations (rejected by the host unless map.require_version(2) is declared).
+function map.elevate(x, y, r, level)
+    emit("elevate", x, y, level, nil, nil, nil, r)
+end
+function map.elevate_rect(x, y, x2, y2, level)
+    emit("elevate_rect", x, y, level, nil, x2, y2)
+end
+function map.tree(x, y, variant)
+    emit("tree", x, y, variant)
+end
+function map.structure(x, y, role)
+    emit("structure", x, y, role)
+end
+function map.has_trees()
+    return caps ~= nil and caps.trees == true
+end
+function map.has_structure(role)
+    return caps ~= nil and caps.structures ~= nil and caps.structures[role] == true
 end
 
 function range(first, last)

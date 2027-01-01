@@ -402,3 +402,383 @@ fn check_opening(s: &mut Session, players: u8, name: &str) {
         .collect();
     assert_eq!(yards.len(), usize::from(players), "{name} deployed bases");
 }
+
+#[test]
+fn v2_generated_map_loads_through_layout_convert_and_sim() {
+    use std::io::{Cursor, Write as _};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use glasnost_app::game::mod_package::ModPackage;
+    use glasnost_convert::game::{LoadOptions, load_with};
+    use glasnost_fmt::image::IndexedImage;
+    use glasnost_fmt::shp::{ShpWriter, WriteFrame};
+    use glasnost_fmt::tmp::{TmpTile, TmpWriter, WriteTile};
+    use glasnost_map::Theater;
+    use glasnost_mapgen::{Palette, generate};
+    use glasnost_rules::layers::Layers;
+    use glasnost_sim::{
+        econ::setup::{self, Player, Settings},
+        load::new_game,
+        rules::{Kind, SimRules},
+    };
+    use glasnost_vfs::{GameOptions, PickedFile, Vfs, source::MemSource};
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    let tmp_tile = |terrain_code: u8, slope: u8| -> Vec<u8> {
+        TmpWriter {
+            cells_x: 1,
+            cells_y: 1,
+            tile_width: 4,
+            tile_height: 2,
+            tiles: vec![Some(WriteTile {
+                header: TmpTile {
+                    offset: 0,
+                    x: 0,
+                    y: 0,
+                    extra_offset: 0,
+                    depth_offset: 0,
+                    extra_depth_offset: 0,
+                    extra_x: 0,
+                    extra_y: 0,
+                    extra_width: 0,
+                    extra_height: 0,
+                    flags: 0,
+                    height: 0,
+                    terrain_type: terrain_code,
+                    ramp_type: slope,
+                    radar_left: [0; 3],
+                    radar_right: [0; 3],
+                },
+                diamond: vec![1; 4],
+                depth: None,
+                extra: None,
+            })],
+        }
+        .write()
+    };
+    let shp_sprite = || -> Vec<u8> {
+        ShpWriter {
+            width: 8,
+            height: 8,
+            frames: vec![WriteFrame {
+                x: 0,
+                y: 0,
+                image: IndexedImage::empty(),
+                compression: 0,
+            }],
+        }
+        .write()
+    };
+
+    let mut files = Vec::new();
+    let mut put = |name: &str, bytes: Vec<u8>| {
+        files.push(PickedFile {
+            path: name.to_owned(),
+            source: Rc::new(MemSource(bytes)),
+        });
+    };
+
+    let theater_ini = "[General]\nClearTile=0\nWaterSet=1\nRampBase=2\nRampSmooth=3\n\
+        [TileSet0000]\nFileName=clr\nTilesInSet=1\n\
+        [TileSet0001]\nFileName=wat\nTilesInSet=1\n\
+        [TileSet0002]\nFileName=rmp\nTilesInSet=20\n\
+        [TileSet0003]\nFileName=rms\nTilesInSet=12\n";
+    put("TEMPERATMD.INI", theater_ini.as_bytes().to_vec());
+    put("clr01.TEM", tmp_tile(0, 0));
+    put("wat01.TEM", tmp_tile(9, 0));
+    for s in 1u8..=20 {
+        put(&format!("rmp{s:02}.TEM"), tmp_tile(0, s));
+    }
+    for s in 1u8..=4 {
+        for m in 0u8..3 {
+            let idx = 3 * (s - 1) + m + 1;
+            put(&format!("rms{idx:02}.TEM"), tmp_tile(0, s));
+        }
+    }
+
+    let mut rules_ini = String::from(
+        "\
+[Countries]
+0=Alpha
+1=Beta
+2=Neutral
+[Sides]
+SideA=Alpha,Beta
+Civilian=Neutral
+[Alpha]
+Multiplay=yes
+MultiplayPassive=no
+Side=SideA
+[Beta]
+Multiplay=yes
+MultiplayPassive=no
+Side=SideA
+[Neutral]
+Multiplay=no
+MultiplayPassive=yes
+Side=Civilian
+[BuildingTypes]
+0=SYNOIL
+1=SYNBUNK
+[VehicleTypes]
+0=SYNTANK
+[InfantryTypes]
+0=SYNINF
+[Tiberiums]
+0=ORE
+1=GEMS
+[OverlayTypes]
+",
+    );
+    for i in 0..=110 {
+        let name = match i {
+            27 => "GEM01",
+            102 => "ORE01",
+            _ => "BLANK",
+        };
+        if name == "BLANK" {
+            rules_ini.push_str(&format!("{i}=BLANK{i:03}\n"));
+        } else {
+            rules_ini.push_str(&format!("{i}={name}\n"));
+        }
+    }
+    rules_ini.push_str(
+        "\
+[TerrainTypes]
+0=SYNTREE
+[General]
+BaseUnit=SYNTANK
+CliffBackImpassability=2
+[Clear]
+Buildable=yes
+Foot=100%
+Track=100%
+Wheel=100%
+[Tiberium]
+Buildable=yes
+Foot=100%
+Track=100%
+Wheel=100%
+[Water]
+Buildable=no
+Foot=0%
+Track=0%
+Wheel=0%
+[ORE]
+Value=25
+Image=1
+[GEMS]
+Value=50
+Image=2
+[ORE01]
+Tiberium=yes
+Land=Tiberium
+[GEM01]
+Tiberium=yes
+Land=Tiberium
+[SYNTREE]
+Strength=200
+Armor=wood
+TemperateOccupationBits=7
+SnowOccupationBits=7
+[SYNOIL]
+Strength=600
+Armor=steel
+Capturable=yes
+NeedsEngineer=yes
+ProduceCashStartup=500
+ProduceCashAmount=25
+ProduceCashDelay=100
+[SYNBUNK]
+Strength=500
+Armor=concrete
+CanBeOccupied=yes
+CanOccupyFire=yes
+MaxNumberOccupants=6
+[SYNTANK]
+Strength=400
+Speed=6
+Armor=heavy
+Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}
+SpeedType=Track
+MovementZone=Normal
+[SYNINF]
+Strength=100
+Speed=4
+Armor=none
+Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}
+SpeedType=Foot
+MovementZone=Infantry
+",
+    );
+    let art_ini = "\
+[ORE01]
+Image=ORE01
+[GEM01]
+Image=GEM01
+[SYNTREE]
+Image=SYNTREE
+Theater=yes
+[SYNOIL]
+Image=SYNOIL
+Foundation=2x2
+[SYNBUNK]
+Image=SYNBUNK
+Foundation=2x2
+";
+    put("RULESMD.INI", rules_ini.as_bytes().to_vec());
+    put("ARTMD.INI", art_ini.as_bytes().to_vec());
+    put("ORE01.SHP", shp_sprite());
+    put("GEM01.SHP", shp_sprite());
+    put("SYNTREE.TEM", shp_sprite());
+    put("SYNOIL.SHP", shp_sprite());
+    put("SYNBUNK.SHP", shp_sprite());
+
+    let mut vfs = Vfs::default();
+    pollster::block_on(vfs.mount_install(files));
+    pollster::block_on(vfs.mount_startup(GameOptions {
+        mod_layer: true,
+        ..Default::default()
+    }));
+
+    let palette = pollster::block_on(Palette::load(&mut vfs.clone(), Theater::Temperate))
+        .expect("synthetic palette should load");
+    assert!(palette.has_ramps());
+    assert_eq!(palette.trees(), &["SYNTREE"]);
+    assert_eq!(palette.neutral_house(), Some("Neutral"));
+    assert_eq!(palette.oil_derrick(), Some("SYNOIL"));
+    assert_eq!(palette.structure_id("bunker"), Some("SYNBUNK"));
+
+    let recipe = Recipe {
+        pack: Pack::Free,
+        seed: 1234,
+        players: 2,
+        size: 80,
+        theater: Theater::Temperate,
+    };
+    let script = r#"
+        map.require_version(2)
+        map.elevate_rect(-18, -18, 18, 18, 1)
+        map.start(-32, 0)
+        map.start(0, 0)
+        map.tree(-12, -12, 1)
+        map.tree(12, 12, 1)
+        map.structure(-24, -14, "oil")
+        map.structure(24, 14, "bunker")
+    "#;
+    let map_bytes = generate(recipe, script, &palette).expect("v2 generate should succeed");
+
+    // 1. Validate through mod_package::layout (packaging a mod ZIP with the generated map).
+    let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let manifest = br#"{"schema":1,"name":"V2 Test","maps":[{"name":"Ridge","file":"ridge.map"}]}"#;
+    zw.start_file("mod.json", opts).unwrap();
+    zw.write_all(manifest).unwrap();
+    zw.start_file("ridge.map", opts).unwrap();
+    zw.write_all(&map_bytes).unwrap();
+    let zip_bytes = zw.finish().unwrap().into_inner();
+    let pkg =
+        ModPackage::parse(&zip_bytes).expect("v2 generated map must pass mod layout validation");
+    assert_eq!(pkg.name(), "V2 Test");
+
+    // 2. Load through glasnost_convert + glasnost_sim and verify in-game world state.
+    let loaded = pollster::block_on(load_with(
+        &mut vfs.clone(),
+        map_bytes,
+        "v2-test.map".into(),
+        Layers::PLAY_FIXES,
+        LoadOptions {
+            diagnostics: false,
+            retain_tile_files: false,
+        },
+    ));
+    let resolved = loaded.inputs.resolved.expect("rules resolve");
+    let tiles = Arc::new(loaded.inputs.tiles.expect("tiles loaded"));
+    let rules = Arc::new(SimRules::new(&resolved.ruleset, &resolved.sim_rules_hash));
+    let game_setup = setup::skirmish(
+        &rules,
+        &[
+            Player {
+                name: "P1".into(),
+                country: "Alpha".into(),
+                start: Some(0),
+                ai: false,
+                values: Default::default(),
+            },
+            Player {
+                name: "P2".into(),
+                country: "Beta".into(),
+                start: Some(1),
+                ai: false,
+                values: Default::default(),
+            },
+        ],
+        Settings::default(),
+        0,
+        7,
+    );
+    let mut world = new_game(rules, &loaded.inputs.map, tiles, &game_setup)
+        .expect("v2 generated map should start in glasnost_sim");
+
+    // Verify placed terrain objects (2 trees) and neutral buildings (SYNOIL + SYNBUNK).
+    let terrain_count = world
+        .objects
+        .values()
+        .filter(|o| o.on_map && o.kind == Kind::Terrain)
+        .count();
+    assert_eq!(terrain_count, 2);
+
+    let neutral_idx = world
+        .houses
+        .iter()
+        .position(|h| h.name == "Neutral")
+        .expect("Neutral house exists") as u8;
+    let neutral_buildings: Vec<&str> = world
+        .objects
+        .values()
+        .filter(|o| {
+            o.on_map
+                && o.kind == Kind::Building
+                && o.owner == Some(glasnost_sim::world::HouseId(neutral_idx))
+        })
+        .map(|o| world.rules().buildings[o.type_index as usize].name.as_str())
+        .collect();
+    assert_eq!(neutral_buildings, vec!["SYNOIL", "SYNBUNK"]);
+
+    // Verify elevated cells, ramp slope tile, and full MovementZone::Normal connectivity.
+    let s0 = CellXY::new(80 - 32, 80);
+    let s1 = CellXY::new(80, 80);
+    let ramp = CellXY::new(80 - 19, 80);
+    assert_eq!(world.cells.cell(s0).unwrap().level, 0);
+    assert_eq!(world.cells.cell(s1).unwrap().level, 1);
+    assert_eq!(world.cells.cell(ramp).unwrap().level, 0);
+    assert_eq!(world.cells.cell(ramp).unwrap().slope, 1);
+    assert_eq!(world.cells.cell(ramp).unwrap().land, land::CLEAR);
+    assert!(regions::same_region_read(
+        &world,
+        MovementZone::Normal,
+        s0,
+        false,
+        s1,
+        false
+    ));
+
+    // Verify a tank can actually step from level-0 ramp onto level-1 plateau and tick cleanly.
+    let tank = glasnost_sim::objects::create(
+        &mut world,
+        Kind::Vehicle,
+        0,
+        Some(glasnost_sim::world::HouseId(0)),
+    );
+    assert!(glasnost_sim::objects::place_in_play(
+        &mut world, tank, ramp, 0
+    ));
+    let up =
+        glasnost_sim::path::step_outcome(&world, tank, ramp, CellXY::new(ramp.x + 1, ramp.y), 0);
+    assert_eq!(up, glasnost_sim::occupancy::Outcome::Clear);
+    for _ in 0..5 {
+        glasnost_sim::tick::step(&mut world);
+    }
+    assert_eq!(world.tick, 5);
+}
