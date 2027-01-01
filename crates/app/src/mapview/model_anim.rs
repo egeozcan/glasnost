@@ -459,6 +459,17 @@ pub(crate) struct ActiveDeployLink {
     pub provenance: DeployProvenance,
 }
 
+impl ActiveDeployLink {
+    /// Competition after creation matches the route and original name only.
+    /// Reverse playback is a creation-time attribution constraint.
+    pub(super) fn competition_key(&self) -> (Vec<u8>, bool) {
+        (
+            self.orig_anim_bytes.to_ascii_uppercase(),
+            self.uses_maker_route,
+        )
+    }
+}
+
 /// Viewer-independent classification of each `Effect::Anim` / forward `Effect::Maker` event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeployAnimSource {

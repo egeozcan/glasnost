@@ -2744,6 +2744,165 @@ fn anim_context() -> (
     ctx
 }
 
+/// Synthetic custom deployers and ordinary playbacks, all mutually in range.
+/// The colour frame is shifted well away from its independent shadow.
+pub(super) fn with_resumed_deployers(
+    count: i32,
+    check: impl FnOnce(&mut Live, &Inputs<'_>, &mut Scene, &[ObjectId]),
+) {
+    use crate::art::{ClipBinding, Model};
+    use glasnost_sim::anims::{Spawn, spawn};
+    use glasnost_sim::econ::inplace::Form;
+    use glasnost_sim::rules::{AnimRules, Kind as SimKind};
+    use glasnost_sim::world::Pos;
+    use std::sync::Arc;
+
+    let text = RULES.replace("CARX", "CART") + "[Animations]\n0=FOLDX\n";
+    let art = format!(
+        "{}[FOLDX]\nShadow=yes\nYDrawOffset=-900\n",
+        super::tests::ART
+    );
+    let (mut import, catalogue, mut assets) = super::tests::context_full(&text, &art);
+    import.arts.insert(
+        (Kind::Animations, 0),
+        super::tests::art_of("FOLDX", "foldx.shp"),
+    );
+    assets.insert(b"foldx.shp", shp((10, 10), 4, (2, 2), (4, 4)));
+    let mut model = Model::test_triangle(1);
+    model.animations.deploy = Some(ClipBinding::Missing);
+    assets.modern.models.insert((Kind::Vehicles, 0), model);
+
+    let map = testkit::empty_map(32);
+    let mut rules = (*testkit::rules()).clone();
+    rules.vehicles[0].deploying_anim = Some("foldx".into());
+    rules.vehicles[0].speed = 32;
+    rules.animations.push(AnimRules {
+        name: "FOLDX".into(),
+        frames: Some(4),
+        shadow: true,
+        ..Default::default()
+    });
+    let rules = Arc::new(rules);
+    let setup = testkit::setup(5);
+    let mut world =
+        glasnost_sim::load::new_game(rules.clone(), &map, testkit::catalogue(), &setup).unwrap();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &PaletteState::at_program_start(None, None, PaletteQuirks::default()),
+        assets: &assets,
+        options: &Options::default(),
+        rules: None,
+        cells: None,
+    };
+    let (mut built, painter) = build_parts(&inputs, true);
+    let mut vehicles = Vec::new();
+    for i in 0..count {
+        let cell = testkit::mid(32, i % 16 - 8, i / 16 - 8);
+        let id = testkit::spawn(&mut world, SimKind::Vehicle, "CART", 0, cell, 0);
+        vehicles.push(id);
+    }
+    let mut live = Live::new(
+        &inputs,
+        &mut built,
+        painter,
+        (world, rules, setup, Vec::new()),
+    );
+    live.world.tick = 513;
+    let pos = Pos::centre(testkit::mid(32, 20, 0), 0);
+    for &id in &vehicles {
+        live.world.obj_mut(id).unwrap().econ.deploy.form = Form::Deploying { since: 0 };
+        spawn(&mut live.world, "FOLDX", Some(pos), Spawn::default())
+            .id
+            .unwrap();
+    }
+    live.resume();
+    check(&mut live, &inputs, &mut built.scene, &vehicles);
+}
+
+/// Design #635 R6-03. spec: S-0109 claims 10 and 26–29, S-0517 claims 4 and 6.
+/// Count operations on the actual redraw, including a miss for every playback.
+#[test]
+fn resumed_deploy_competition_indexes_once_and_memoizes_per_redraw() {
+    with_resumed_deployers(256, |live, inputs, scene, vehicles| {
+        let n = vehicles.len();
+        let hash = save::state_hash(&live.world);
+        let pos = live.anim_positions()[0];
+        let (x, y) = project_lifted(pos.x, pos.y, pos.z);
+        let shadow_only = Some(((x - 10, y - 10), (20, 20)));
+        live.battlefield = shadow_only;
+        live.redraw(inputs, scene);
+        assert_eq!(live.deploy_work.links, n);
+        assert_eq!(live.deploy_work.playbacks, n);
+        assert_eq!(live.deploy_work.distance_checks, n, "first shadow wins");
+        assert_eq!(live.deploy_work.emission_checks, 1);
+        assert_eq!(live.counts.anims_drawn, n, "resume never claims a playback");
+
+        live.battlefield = Some(((x + 2000, y), (20, 20)));
+        live.redraw(inputs, scene);
+        assert_eq!(live.deploy_work.links, n);
+        assert_eq!(live.deploy_work.playbacks, n);
+        assert_eq!(live.deploy_work.distance_checks, n);
+        assert_eq!(
+            live.deploy_work.emission_checks, n,
+            "cache negative answers too"
+        );
+
+        live.battlefield = None;
+        live.redraw(inputs, scene);
+        assert_eq!(live.deploy_work.emission_checks, 1);
+        assert!(
+            !scene
+                .items
+                .iter()
+                .any(|i| i.object == Some(sim_code(vehicles[0])))
+        );
+
+        // spec: S-0409 claims 2 and 8. This watcher owns the vehicles but
+        // has no active sight at the distant playback point.
+        live.set_watch_sight(Some(super::watch::Sight::new(
+            &live.world,
+            HouseId(0),
+            true,
+        )));
+        live.redraw(inputs, scene);
+        assert_eq!(live.deploy_work.emission_checks, 0);
+        assert_eq!(live.counts.anims_drawn, 0);
+        assert!(
+            scene
+                .items
+                .iter()
+                .any(|i| i.object == Some(sim_code(vehicles[0])))
+        );
+        assert_eq!(save::state_hash(&live.world), hash);
+    });
+}
+
+/// Design #635 R6-03. A visible playback still has to be in range of
+/// each individual transition, whichever vehicle is drawn first.
+#[test]
+fn resumed_deploy_competition_keeps_each_vehicles_travel_bound() {
+    use glasnost_sim::econ::inplace::Form;
+
+    with_resumed_deployers(2, |live, inputs, scene, vehicles| {
+        for &recent in vehicles {
+            for &id in vehicles {
+                let since = if id == recent { live.world.tick - 1 } else { 0 };
+                live.world.obj_mut(id).unwrap().econ.deploy.form = Form::Deploying { since };
+            }
+            live.resume();
+            live.redraw(inputs, scene);
+            assert_eq!(live.deploy_work.distance_checks, 3);
+            assert_eq!(live.deploy_work.emission_checks, 1);
+            for &id in vehicles {
+                let drawn = scene.items.iter().any(|i| i.object == Some(sim_code(id)));
+                assert_eq!(drawn, id == recent);
+            }
+        }
+    });
+}
+
 /// The effects in the scene that are (`true`) or are not (`false`) our
 /// provisional markers.
 fn effect_items(scene: &Scene, provisional: bool) -> usize {
