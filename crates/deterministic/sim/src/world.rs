@@ -905,7 +905,7 @@ impl World {
     /// deferred effects such as infantry makers can discard it on every retry.
     pub(crate) fn gameplay_can_create(&mut self, kind: Kind, type_index: u32) -> bool {
         let capped = self.object_cap_active();
-        // Every set has a root. Skip the nested walk once no root can fit.
+        // Every set has a root. Skip the lookups once no root can fit.
         if capped && !self.creation_budget_fits(1) {
             return false;
         }

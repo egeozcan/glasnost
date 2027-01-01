@@ -125,26 +125,22 @@ fn flight_cost(
     plane: u32,
     planes: usize,
     payload: &[(u32, i32)],
-    mut set_size: impl FnMut(Kind, u32, usize) -> usize,
+    mut set_size: impl FnMut(Kind, u32) -> usize,
 ) -> Option<usize> {
     let mut remaining = capacity;
-    let mut costs = std::collections::BTreeMap::new();
     let mut charge = |kind, ty, count: usize| {
         if count == 0 {
             return Some(());
         }
         // Every creation has a root. In particular, reject an oversized
-        // plane list before visiting any payload entry or creation tree.
+        // plane list before visiting any payload entry or looking up costs.
         if count > remaining {
             return None;
         }
-        let limit = remaining / count;
-        // One member beyond the per-root limit proves refusal. Every
-        // result reused on a later entry is therefore an exact cost.
-        let size = *costs
-            .entry((kind, ty))
-            .or_insert_with(|| set_size(kind, ty, limit.saturating_add(1)));
-        if size > limit {
+        // The rules already hold exact capped costs. Divide first so
+        // even a hostile passenger count cannot overflow the product.
+        let size = set_size(kind, ty);
+        if size > remaining / count {
             return None;
         }
         remaining -= count * size;
@@ -166,13 +162,9 @@ pub(crate) fn paradrop_creation_cost(w: &World, h: HouseId, american: bool) -> O
     let Some(list) = w.rules().superweapons.payloads[g].as_ref() else {
         return Some(0);
     };
-    flight_cost(
-        w.flight_capacity(),
-        plane,
-        list.len(),
-        list,
-        |k, t, limit| crate::objects::creation_set_size_up_to(w, k, t, limit),
-    )
+    flight_cost(w.flight_capacity(), plane, list.len(), list, |k, t| {
+        crate::objects::creation_set_size(w, k, t)
+    })
 }
 
 pub(crate) fn spy_plane_creation_cost(w: &World) -> Option<usize> {
@@ -184,7 +176,7 @@ pub(crate) fn spy_plane_creation_cost(w: &World) -> Option<usize> {
         plane,
         spy_plane_count(w),
         &[],
-        |k, t, limit| crate::objects::creation_set_size_up_to(w, k, t, limit),
+        |k, t| crate::objects::creation_set_size(w, k, t),
     )
 }
 
@@ -283,37 +275,41 @@ pub fn spy_plane(w: &mut World, h: HouseId, cell: CellXY) -> Vec<ObjectId> {
 #[test]
 fn r30_flight_preflight_bounds_tree_walks() {
     // spec: S-0522 claims 2–3 and S-0611 F5 (one plane per entry,
-    // each passenger has its own creation set). Count walks, not time.
+    // each passenger has its own creation set). Each nonempty entry
+    // needs just one lookup in the precomputed table.
     let oversized = vec![(1, 0); 20_000];
     for (capacity, list) in [(4_096, &oversized[..]), (0, &oversized[..1])] {
-        let cost = flight_cost(capacity, 0, list.len(), list, |_, _, _| {
+        let cost = flight_cost(capacity, 0, list.len(), list, |_, _| {
             panic!("plane count alone exceeds capacity")
         });
         assert_eq!(cost, None);
     }
 
     let list = [(1, 0), (2, -1), (3, 1), (3, 2)];
-    let mut walks = Vec::new();
-    let cost = flight_cost(4 + 3 * 257, 0, list.len(), &list, |kind, ty, limit| {
-        walks.push((kind, ty));
-        if kind == Kind::Aircraft {
-            1
-        } else {
-            257.min(limit)
-        }
+    let mut lookups = Vec::new();
+    let cost = flight_cost(4 + 3 * 257, 0, list.len(), &list, |kind, ty| {
+        lookups.push((kind, ty));
+        if kind == Kind::Aircraft { 1 } else { 257 }
     });
     assert_eq!(cost, Some(4 + 3 * 257));
-    assert_eq!(walks, [(Kind::Aircraft, 0), (Kind::Infantry, 3)]);
+    assert_eq!(
+        lookups,
+        [
+            (Kind::Aircraft, 0),
+            (Kind::Infantry, 3),
+            (Kind::Infantry, 3)
+        ]
+    );
 
-    // Only six slots remain after the two planes. For two passengers,
-    // seeing the fourth member of the first set proves refusal.
+    // Only six slots remain after the two planes. The first pair
+    // cannot fit, so the second entry must never be looked up.
     let list = [(3, 2), (4, 1)];
-    let cost = flight_cost(8, 0, list.len(), &list, |kind, ty, limit| {
+    let cost = flight_cost(8, 0, list.len(), &list, |kind, ty| {
         if kind == Kind::Aircraft {
             return 1;
         }
-        assert_eq!((ty, limit), (3, 4));
-        limit
+        assert_eq!(ty, 3);
+        4
     });
     assert_eq!(cost, None);
 }

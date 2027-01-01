@@ -90,9 +90,12 @@ impl Chain {
     }
 }
 
-enum RootFill {
-    Full,
-    SlavesOnly,
+/// Only spawners and slave masters can create more than the root.
+pub(crate) type CreationSetSizes = std::collections::BTreeMap<(Kind, u32), usize>;
+
+#[cfg(test)]
+std::thread_local! {
+    static CREATION_SET_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Iterative, work-bounded creation-set size computation, capped at `limit`.
@@ -105,8 +108,10 @@ fn creation_set_size_bounded(
     kind: Kind,
     type_index: u32,
     limit: usize,
-    root_fill: RootFill,
 ) -> usize {
+    #[cfg(test)]
+    CREATION_SET_WALKS.set(CREATION_SET_WALKS.get() + 1);
+
     type Ty = (Kind, u32);
     enum Step {
         Enter(Ty, usize),
@@ -143,9 +148,7 @@ fn creation_set_size_bounded(
                         ));
                     }
                 }
-                if (path.len() > 1 || matches!(root_fill, RootFill::Full))
-                    && let Some(s) = missiles.spawners.get(&t)
-                {
+                if let Some(s) = missiles.spawners.get(&t) {
                     let c = cap(s.count);
                     if c > 0 {
                         stack.push(Step::Enter(
@@ -163,40 +166,26 @@ fn creation_set_size_bounded(
 /// The total number of objects [`create`] allocates for `(kind, type_index)`,
 /// including recursive initial spawn slots and slaves, capped at [`MAX_CREATION_SET`].
 pub(crate) fn creation_set_size(w: &World, kind: Kind, type_index: u32) -> usize {
-    creation_set_size_up_to(w, kind, type_index, MAX_CREATION_SET)
-}
-
-/// Count at most `limit` members of the set that would actually be created.
-pub(crate) fn creation_set_size_up_to(
-    w: &World,
-    kind: Kind,
-    type_index: u32,
-    limit: usize,
-) -> usize {
-    let r = w.rules();
-    creation_set_size_bounded(
-        &r.missiles,
-        &r.econ.harvest,
-        kind,
-        type_index,
-        limit.min(MAX_CREATION_SET),
-        RootFill::Full,
-    )
+    // spec: S-0611 F5 (a type without initial slots or slaves creates only itself)
+    w.rules()
+        .creation_set_sizes
+        .get(&(kind, type_index))
+        .copied()
+        .unwrap_or(1)
 }
 
 /// A converted vehicle fills only its slave group. Each worker still
 /// creates its complete set, including any aircraft it carries.
 pub(crate) fn pack_up_creation_size(w: &World, vehicle: u32) -> usize {
-    // spec: S-0415 claims 10–11, S-0402 claim 19a and S-0611 claim 14 (temporary slave sets)
-    let r = w.rules();
-    creation_set_size_bounded(
-        &r.missiles,
-        &r.econ.harvest,
-        Kind::Vehicle,
-        vehicle,
-        MAX_CREATION_SET,
-        RootFill::SlavesOnly,
-    )
+    // spec: S-0415 claims 10–11, S-0402 claim 19a and S-0611 F5 (temporary slave sets)
+    // Only aircraft and infantry can be descendants. The vehicle can
+    // never close a cycle, so each worker costs the same as a fresh root.
+    let Some(g) = w.rules().econ.harvest.group_of(Kind::Vehicle, vehicle) else {
+        return 1;
+    };
+    let count = g.count.clamp(0, crate::spawn::MAX_CREATED_COUNT) as usize;
+    let worker = creation_set_size(w, Kind::Infantry, g.slave);
+    (1 + count * worker).min(MAX_CREATION_SET)
 }
 
 /// [`create`] inside a creation set whose enclosing creations are `chain`.
@@ -453,31 +442,31 @@ pub(crate) fn fill_slaves(w: &mut World, id: ObjectId, chain: &mut Chain) {
     fill_iter(w, vec![FillFrame::StartSlaves(id)], chain);
 }
 
-/// The warnings of #344: each spawner or slave master type whose full
-/// creation set, by the counts it names (each capped at
-/// [`crate::spawn::MAX_CREATED_COUNT`]), is above [`MAX_CREATION_SET`]. A
-/// type that closes a cycle within its chain counts as one member, as
-/// [`fill`] makes it.
+/// Retain the cost of each spawner and slave master while checking #344.
+/// Count one past the cap to distinguish a warning from an exact fit.
+/// Each walk starts with an empty path because a cycle can close on a
+/// different type depending on the root (S-0611 F5).
 pub(crate) fn creation_set_limits(
     missiles: &crate::spawn::MissileRules,
     harvest: &crate::econ::harvest::Rules,
-) -> Vec<String> {
+) -> (CreationSetSizes, Vec<String>) {
     let over = MAX_CREATION_SET + 1;
+    let mut sizes = CreationSetSizes::new();
     let mut roots: Vec<(Kind, u32)> = missiles.spawners.keys().copied().collect();
     roots.extend(harvest.masters());
     roots.sort();
     roots.dedup();
     let mut warnings = Vec::new();
     for (kind, i) in roots {
-        if creation_set_size_bounded(missiles, harvest, kind, i, over, RootFill::Full)
-            > MAX_CREATION_SET
-        {
+        let size = creation_set_size_bounded(missiles, harvest, kind, i, over);
+        sizes.insert((kind, i), size.min(MAX_CREATION_SET));
+        if size > MAX_CREATION_SET {
             warnings.push(format!(
                 "the {kind:?} type at index {i} has a creation set of more than {MAX_CREATION_SET} objects; our engine creates at most {MAX_CREATION_SET} (#344)"
             ));
         }
     }
-    warnings
+    (sizes, warnings)
 }
 
 /// The warnings of S-0611 F5: each spawned or slave type that closes a
@@ -1761,4 +1750,85 @@ pub fn place_map_objects(w: &mut World, map: &Map, sandbox: bool) {
     if bad_sub {
         w.note("S-0208 claim 5: an infantry sub-cell value outside 0 … 4 was placed at the centre");
     }
+}
+
+#[test]
+fn r32_repeated_creation_refusals_do_not_walk_sets() {
+    use crate::superweapons::{PARA_PLANE, planes::paradrop_creation_cost};
+
+    // spec: S-0611 F5, S-0506 claim 1, S-0402 claim 19. Each of 27 slots
+    // creates 36 aircraft plus the one closing the last type's self-cycle.
+    // WALKER fits exactly (1 + 27 × 37). CART's extra root exceeds #344.
+    let mut r = crate::testkit::ruleset();
+    let mut child = "WING0".to_owned();
+    for i in 0..36 {
+        let name = format!("WING{i}");
+        let mut wing = glasnost_rules::sim::UnitType::default();
+        wing.combat.spawns = Some(child);
+        wing.combat.spawns_number = Some(1);
+        r.sim.aircraft.insert(name.clone(), wing);
+        r.registries
+            .entry("aircraft".into())
+            .or_default()
+            .push(name.clone());
+        child = name;
+    }
+    let walker = &mut r.sim.infantry.get_mut("WALKER").unwrap().combat;
+    walker.spawns = Some(child);
+    walker.spawns_number = Some(27);
+    let cart = &mut r.sim.vehicles.get_mut("CART").unwrap().econ;
+    cart.enslaves = Some("WALKER".into());
+    cart.slaves_number = Some(1);
+    // spec: S-0522 claims 2–3 (two planes carrying one WALKER each)
+    r.registries
+        .get_mut("aircraft")
+        .unwrap()
+        .push(PARA_PLANE.into());
+    r.sim.aircraft.insert(PARA_PLANE.into(), Default::default());
+    let sw = &mut r.sim.general.superweapons;
+    sw.amer_para_drop_inf = Some(vec!["WALKER".into(); 2]);
+    sw.amer_para_drop_num = Some(vec![1; 2]);
+
+    CREATION_SET_WALKS.set(0);
+    let mut w = crate::testkit::game_with(&r, 30, 7);
+    w.activate_object_cap();
+    let walks = CREATION_SET_WALKS.get();
+    assert_eq!(walks, 36 + 2, "one import walk per root");
+    let warnings = &w.rules().missiles.warnings;
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].contains("closes a cycle"));
+    assert!(warnings[1].contains("Vehicle type at index 0 has a creation set"));
+    assert_eq!(creation_set_size(&w, Kind::Vehicle, 0), MAX_CREATION_SET);
+    assert_eq!(pack_up_creation_size(&w, 0), MAX_CREATION_SET);
+    assert_eq!(creation_set_size(&w, Kind::Vehicle, 1), 1);
+    assert_eq!(
+        paradrop_creation_cost(&w, HouseId(0), true),
+        Some(2 * (1 + MAX_CREATION_SET))
+    );
+
+    // Every limit independently leaves room for 999 objects. Repeated
+    // deferred makers must neither recompute the cost nor consume capacity.
+    let short = MAX_CREATION_SET - 1;
+    let first = w.next_id;
+    let live = crate::gameplay::MAX_WORLD_OBJECTS - w.objects.len();
+    let ids = u32::MAX - 1 - short as u32;
+    for (used, reserve, next) in [
+        (4_096 - short, None, first),
+        (0, Some(live - short), first),
+        (0, None, ids),
+    ] {
+        w.scripted_creations = used;
+        w.gameplay_object_cap = reserve;
+        w.next_id = next;
+        for _ in 0..256 {
+            assert!(!w.gameplay_can_create(Kind::Infantry, 0));
+            assert_eq!(paradrop_creation_cost(&w, HouseId(0), true), None);
+        }
+        assert_eq!((w.scripted_creations, w.next_id), (used, next));
+    }
+    w.next_id = first;
+    w.scripted_creations = 4_096 - MAX_CREATION_SET;
+    assert!(w.gameplay_can_create(Kind::Infantry, 0));
+    assert_eq!(w.scripted_creations, 4_096);
+    assert_eq!(CREATION_SET_WALKS.get(), walks);
 }
