@@ -36,8 +36,9 @@ use glasnost_sim::world::{GameSetup, HouseId, Layer, Object, ObjectId, World};
 use super::anims::{self, AnimQuirks, Playback, Player};
 use super::beams;
 use super::build::{
-    AnimDraw, Attitude, Buildup, Built, GameMode, GroundEntry, InfantryFrame, Inputs, LiveBuilding,
-    LiveDrawn, Mobile, Options, Painter, ShadowAnchor, enhanced_pose_budget, find_type, rule_int,
+    AnimDraw, Attitude, BodyItems, Buildup, Built, GameMode, GroundEntry, InfantryFrame, Inputs,
+    LiveBuilding, LiveDrawn, Mobile, Options, Painter, ShadowAnchor, enhanced_pose_budget,
+    find_type, rule_int,
 };
 use super::combat::{self, Cache, Counts, Marker, Ratios, Transient, TransientKind};
 use super::pip_scale;
@@ -6076,7 +6077,7 @@ impl Live {
             .map(|(id, m)| (m, view.filter(|_| !self.target_lines.contains_key(id))));
         let (entries, notes) = self.painter.mobiles_in_view(inputs, scene, drawings);
         self.notes.extend(notes);
-        let mut by_code: super::FastHashMap<u32, GroundEntry> =
+        let mut by_code: super::FastHashMap<u32, BodyItems> =
             super::FastHashMap::with_capacity_and_hasher(mobiles.len(), Default::default());
         for ((id, m), mut e) in mobiles.iter().zip(entries) {
             if !e.items.is_empty() {
@@ -6090,8 +6091,12 @@ impl Live {
         if view.is_some() {
             by_code.retain(|_, entry| self.meets_drawn_view(scene, &entry.items));
         }
-        for &code in by_code.keys() {
-            if let Some(id) = self.object_of_code(code) {
+        // A hidden cloak clears the entry. Otherwise it can strip shadows,
+        // and a line piercing the view can retain an entirely offscreen firer.
+        for (&code, entry) in &by_code {
+            if entry.body.is_some_and(|body| body.visible(scene, view))
+                && let Some(id) = self.object_of_code(code)
+            {
                 self.drawn_body_ids.insert(id);
             }
         }
@@ -6173,10 +6178,9 @@ impl Live {
                 gone.insert(code);
             }
             if !is_protected && !is_changed {
+                // A winning style always routes through live composition.
+                // A frozen map registration alone proves nothing about its body.
                 kept_map.insert(id);
-                if !removed_or_hidden {
-                    self.drawn_body_ids.insert(id);
-                }
             }
         }
         self.laps.buildings += self.lap_end(&mut lap);
@@ -6478,8 +6482,9 @@ impl Live {
                             )
                             .is_some()
                     });
+                let body_visible = d.body.is_some_and(|body| body.visible(scene, view));
                 if !needs_post {
-                    if !d.items.is_empty() || !d.ground.is_empty() || !d.layered.is_empty() {
+                    if body_visible {
                         self.drawn_body_ids.insert(id);
                     }
                     scene.items.extend_from_slice(&d.items);
@@ -6492,22 +6497,19 @@ impl Live {
                 } else {
                     let mut items = d.items.clone();
                     self.apply_cloak_and_style(id, &mut items);
-                    let mut any_drawn = !items.is_empty();
+                    if body_visible && !items.is_empty() {
+                        self.drawn_body_ids.insert(id);
+                    }
                     scene.items.extend(items);
                     for g in &d.ground {
                         let mut items = g.items.clone();
                         self.apply_cloak_and_style(id, &mut items);
-                        any_drawn |= !items.is_empty();
                         own_ground.push((g.key, OwnItems::Owned(items)));
                     }
                     for (layer, g) in &d.layered {
                         let mut items = g.items.clone();
                         self.apply_cloak_and_style(id, &mut items);
-                        any_drawn |= !items.is_empty();
                         own_layered.push((*layer, OwnItems::Owned(items)));
-                    }
-                    if any_drawn {
-                        self.drawn_body_ids.insert(id);
                     }
                 }
             }
@@ -7059,7 +7061,7 @@ impl Live {
         &mut self,
         inputs: &Inputs,
         scene: &mut Scene,
-        by_code: &mut super::FastHashMap<u32, GroundEntry>,
+        by_code: &mut super::FastHashMap<u32, BodyItems>,
     ) {
         let t = self.shown_tick();
         let world = &self.world;
@@ -7163,7 +7165,7 @@ impl Live {
         scene: &mut Scene,
         anims: &super::FastHashMap<u32, (super::slots::Layer, Vec<Item>)>,
         particles: &BTreeMap<ObjectId, Vec<Item>>,
-        mobiles: &mut super::FastHashMap<u32, GroundEntry>,
+        mobiles: &mut super::FastHashMap<u32, BodyItems>,
         waves: &mut [(u32, Vec<Spot>)],
         own: &[(super::slots::Layer, OwnItems)],
         which: impl Fn(super::slots::Layer) -> bool,

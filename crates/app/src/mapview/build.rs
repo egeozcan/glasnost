@@ -2281,6 +2281,53 @@ pub struct GroundEntry {
     pub object: Option<u32>,
 }
 
+/// Placement of the body alone, before any cloak filtering or target lines.
+/// A turret composite can reach the view even when its body does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BodyPlacement {
+    image: u32,
+    point: (i32, i32),
+}
+
+impl BodyPlacement {
+    pub(super) fn visible(self, scene: &Scene, view: Option<[i64; 4]>) -> bool {
+        view.is_none_or(|v| frame_visible(v, self.point, [0, 0], scene.logical_size(self.image)))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct BodyItems {
+    pub(super) items: Vec<Item>,
+    pub(super) body: Option<BodyPlacement>,
+}
+
+impl BodyItems {
+    fn push_body(&mut self, item: Item) {
+        self.body = Some(BodyPlacement {
+            image: item.image,
+            point: (item.x, item.y),
+        });
+        self.items.push(item);
+    }
+
+    fn push_composite(&mut self, item: Item, point: (i32, i32), body: Option<PlacedPart>) {
+        self.body = body.map(|(image, [x, y])| BodyPlacement {
+            image,
+            point: (point.0 + x, point.1 + y),
+        });
+        self.items.push(item);
+    }
+
+    fn into_ground_entry(self, m: &Mobile) -> GroundEntry {
+        GroundEntry {
+            // spec: S-0102 claim 5 (sort key X + Y of the position; height plays no part)
+            key: i64::from(m.pos.0) + i64::from(m.pos.1),
+            items: self.items,
+            object: Some(m.object),
+        }
+    }
+}
+
 /// Builds the scene of `map`.
 pub fn build(
     map: &Map,
@@ -4173,7 +4220,7 @@ impl<'a> Builder<'a> {
             // spec: S-0009 claim 39 (a building's turret starts at 256 × (v mod 256))
             let facing = facing_from_value(p.facing);
             // A map-placed building is not unloading when the scene is built.
-            let items = self.building_items(
+            let draw = self.building_items(
                 // spec: S-0105 claim 16 and S-0609 claim 14 (a map-placed building has not spun: counter 0)
                 i,
                 art,
@@ -4194,7 +4241,7 @@ impl<'a> Builder<'a> {
                 None,
                 ground,
             );
-            self.built.scene.items.extend(items);
+            self.built.scene.items.extend(draw.items);
         }
     }
 
@@ -4227,8 +4274,8 @@ impl<'a> Builder<'a> {
         allow_custom_model: bool,
         anim_pose: Option<super::model_anim::AnimPoseDraw>,
         ground: &mut Vec<GroundEntry>,
-    ) -> Vec<Item> {
-        let mut items = Vec::new();
+    ) -> BodyItems {
+        let mut draw = BodyItems::default();
         let gate = rule_bool(self.import, Kind::Buildings, i, b"Gate", false);
         // spec: S-0108 Import mapping (GateStages, an art key: integer, absent 9)
         let gate_stages = self
@@ -4326,7 +4373,7 @@ impl<'a> Builder<'a> {
             }
         }
         let Some(art) = art else {
-            return items;
+            return draw;
         };
         // spec: S-0513 claim 29b (the bib, under-door and under-roof-door images, the image drawn
         // in place of the body and the door image take the body's envelope and mask: the
@@ -4353,7 +4400,7 @@ impl<'a> Builder<'a> {
                 .unwrap_or_default(),
             None => {
                 let Some(s) = art.sprite.clone() else {
-                    return items;
+                    return draw;
                 };
                 s
             }
@@ -4452,7 +4499,7 @@ impl<'a> Builder<'a> {
                 Some(object),
             )
         {
-            items.push(item);
+            draw.push_body(item);
         }
         // spec: S-0108 claim 9 (shadow frame F + ⌊N/2⌋ unless the type suppresses shadows; none past the sprite)
         let shadow = frame_of(body_frame.saturating_add(n_i / 2));
@@ -4475,7 +4522,7 @@ impl<'a> Builder<'a> {
                 Some(object),
             )
         {
-            items.push(item);
+            draw.items.push(item);
         }
         // spec: S-0108 claim 7 (bib: same frame f, no clamp, outside the construction state)
         // spec: S-0108 claim 3 (a negative bib index draws nothing; one past the bib sprite neither)
@@ -4502,7 +4549,7 @@ impl<'a> Builder<'a> {
                 Some(object),
             )
         {
-            items.push(item);
+            draw.items.push(item);
         }
         // spec: S-0108 claim 22 (the under-door sprite: image frame 1 when damaged, 0 otherwise;
         // none past the sprite, S-0108 claim 3), drawn after the bib (S-0102 claim 16). Its anchor
@@ -4528,7 +4575,7 @@ impl<'a> Builder<'a> {
                     Some(object),
                 )
             {
-                items.push(item);
+                draw.items.push(item);
             }
         }
         // spec: S-0102 claim 34 (a building slot animation drawn with its building's palette and
@@ -4605,7 +4652,7 @@ impl<'a> Builder<'a> {
                 object: Some(object),
             });
         }
-        items
+        draw
     }
 
     /// A building's slot animations (S-0108 claims 10 and 11), each drawn
@@ -5928,7 +5975,7 @@ impl<'a> Builder<'a> {
             allow_custom_model: true,
             anim_pose: None,
         };
-        Some(self.mobile(&m))
+        Some(self.mobile(&m).into_ground_entry(&m))
     }
 
     /// The terrain surface height at a position, from the cells after
@@ -6089,8 +6136,8 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// A mobile object's ground-layer entry: its items and sort key.
-    fn mobile(&mut self, m: &Mobile) -> GroundEntry {
+    /// A mobile object's drawing, including any harvesting image.
+    fn mobile(&mut self, m: &Mobile) -> BodyItems {
         let (x, y, z) = m.pos;
         let point = project_lifted(x, y, z);
         let cell = CellXY::new(x / 256, y / 256); // spec: S-0204 claim 2 (the cell holding a position)
@@ -6133,7 +6180,7 @@ impl<'a> Builder<'a> {
             extra,
             &LightQuirks::default(),
         );
-        let items = if m.kind == Kind::Infantry {
+        if m.kind == Kind::Infantry {
             // spec: S-0610 claim 7 (a berserk infantry sprite body takes the berserk mask, unless the
             // centre of its cell is shrouded for the viewer; S-0102 F9's union after the shade row)
             let mask = self.protection_masks().berserk_of(
@@ -6179,21 +6226,15 @@ impl<'a> Builder<'a> {
                 _ => named,
             };
             let row = self.house_row(Remap { hsv, named }, b).with_mask(mask);
-            let body = self.vehicle_items(m, point, u, row);
+            let mut draw = self.vehicle_items(m, point, u, row);
             // spec: S-0402 claim 5a (composited before both the vehicle's shadow and its body)
-            let mut items: Vec<Item> = m
+            if let Some(item) = m
                 .harvesting
                 .and_then(|h| self.harvesting_item(m, h, u, lit))
-                .into_iter()
-                .collect();
-            items.extend(body);
-            items
-        };
-        GroundEntry {
-            // spec: S-0102 claim 5 (sort key X + Y of the position; height plays no part)
-            key: i64::from(x) + i64::from(y),
-            items,
-            object: Some(m.object),
+            {
+                draw.items.insert(0, item);
+            }
+            draw
         }
     }
 
@@ -6253,11 +6294,11 @@ impl<'a> Builder<'a> {
         elevation: u16,
         allow_shadow: bool,
         anim_pose: Option<super::model_anim::AnimPoseDraw>,
-    ) -> Option<Vec<Item>> {
+    ) -> Option<BodyItems> {
         let model = self.assets.modern.models.get(&(kind, idx))?;
         let shadow = model.shadow && allow_shadow;
         if !model_visible(self.p.object_view, point, shadow.then_some(ground), model) {
-            return Some(Vec::new());
+            return Some(BodyItems::default());
         }
         let pose = if let Some(ap) = anim_pose {
             match ap {
@@ -6307,9 +6348,12 @@ impl<'a> Builder<'a> {
                 })
         };
         let pose = pose?;
-        let mut items = Vec::with_capacity(2);
+        let mut draw = BodyItems {
+            items: Vec::with_capacity(2),
+            body: None,
+        };
         if shadow && let Some(part) = pose.shadow {
-            items.push(Self::part_item(
+            draw.items.push(Self::part_item(
                 part,
                 ground,
                 bias,
@@ -6318,7 +6362,7 @@ impl<'a> Builder<'a> {
                 object,
             ));
         }
-        items.push(Self::part_item(
+        draw.push_body(Self::part_item(
             pose.body,
             point,
             bias,
@@ -6326,14 +6370,14 @@ impl<'a> Builder<'a> {
             group,
             object,
         ));
-        Some(items)
+        Some(draw)
     }
 
     /// An infantry unit's body and own shadow (S-0107 claims 2, 3, 19;
     /// S-0102 claims 13, 20 and 28): the shadow right after the body, both
     /// centred on the draw point. Units in the viewer stand on the ground
     /// (height above the surface 0).
-    fn infantry_items(&mut self, m: &Mobile, point: (i32, i32), u: i32, row: Shade) -> Vec<Item> {
+    fn infantry_items(&mut self, m: &Mobile, point: (i32, i32), u: i32, row: Shade) -> BodyItems {
         let lz = height_lift(m.pos.2);
         if m.allow_custom_model && self.assets.modern.models.contains_key(&(m.kind, m.idx)) {
             let bias = if m.above == 0 { u - 12 } else { -lz - 12 };
@@ -6362,7 +6406,7 @@ impl<'a> Builder<'a> {
             .get(&(m.kind, m.idx))
             .and_then(|a| a.sprite.clone())
         else {
-            return Vec::new();
+            return BodyItems::default();
         };
         let n = self.sprite_frames(&sprite).unwrap_or(0);
         let f = m.infantry.unwrap_or_default();
@@ -6370,9 +6414,9 @@ impl<'a> Builder<'a> {
             .rules
             .is_none_or(|r| r.quirks.infantry_facing_sector_skew);
         let Ok(frame) = usize::try_from(f.frame(m.body, skew)) else {
-            return Vec::new();
+            return BodyItems::default();
         };
-        let mut items = Vec::new();
+        let mut draw = BodyItems::default();
         // spec: S-0107 claim 19 (c, d) and S-0102 claim 20 (the generic shadow when h is not 0 and
         // hₛ > 0: image frame 1 of the fixed generic infantry-shadow sprite, a darkening, centred
         // L(hₛ) rows below the draw point, right before the body; a file that cannot be found or
@@ -6398,7 +6442,7 @@ impl<'a> Builder<'a> {
                 Some(m.object),
             )
         {
-            items.push(item);
+            draw.items.push(item);
         }
         // spec: S-0102 claims 13 and 14 (infantry body, h = 0: U − 12; h not 0: −L(z) − 12, U does not apply; upright, reader)
         let bias = if m.above == 0 { u - 12 } else { -lz - 12 };
@@ -6417,7 +6461,7 @@ impl<'a> Builder<'a> {
             false,
             Some(m.object),
         ) {
-            items.push(item);
+            draw.push_body(item);
         }
         // spec: S-0107 claim 19 (height above the surface 0: shadow frame + ⌊L/2⌋ at the same position, unless
         // suppressed; any other height: no body-sprite shadow, the generic shadow above instead);
@@ -6441,9 +6485,9 @@ impl<'a> Builder<'a> {
                 Some(m.object),
             )
         {
-            items.push(item);
+            draw.items.push(item);
         }
-        items
+        draw
     }
 
     fn shadow_point(&self, m: &Mobile, point: (i32, i32), ground: bool) -> (i32, i32) {
@@ -6464,7 +6508,7 @@ impl<'a> Builder<'a> {
     /// A whole replacement if available. The original drawing is voxel
     /// parts (S-0105), or for a vehicle a sprite (S-0102 claims 21 and 22).
     /// Aircraft without a model show no body (claim 21).
-    fn vehicle_items(&mut self, m: &Mobile, point: (i32, i32), u: i32, row: Shade) -> Vec<Item> {
+    fn vehicle_items(&mut self, m: &Mobile, point: (i32, i32), u: i32, row: Shade) -> BodyItems {
         let group = if m.kind == Kind::Aircraft {
             Group::Aircraft
         } else {
@@ -6487,13 +6531,13 @@ impl<'a> Builder<'a> {
                     || model.is_animated()
                     || self.p.poses.drawn(model, heading, turret, elevation)
                 {
-                    return Vec::new();
+                    return BodyItems::default();
                 }
                 // A failed pose can reveal a wider or displaced fallback.
                 // Resolve an unseen heading only if that fallback intersects
                 // the view. A valid model still takes priority offscreen.
                 let fallback = self.vehicle_fallback(m, point, u, row, group, false);
-                if !fallback.iter().any(|item| {
+                if !fallback.items.iter().any(|item| {
                     let size = self.built.scene.logical_size(item.image);
                     frame_visible(view, (item.x, item.y), [0, 0], size)
                 }) || self
@@ -6510,7 +6554,7 @@ impl<'a> Builder<'a> {
                     )
                     .is_some()
                 {
-                    return Vec::new();
+                    return BodyItems::default();
                 }
                 return fallback;
             }
@@ -6544,9 +6588,9 @@ impl<'a> Builder<'a> {
         row: Shade,
         group: Group,
         in_fallback: bool,
-    ) -> Vec<Item> {
+    ) -> BodyItems {
         let Some(art) = self.type_art((m.kind, m.idx)) else {
-            return Vec::new();
+            return BodyItems::default();
         };
         if art.voxels.contains_key("body") {
             self.vehicle_voxels(m, art, point, u, row, group)
@@ -6556,7 +6600,7 @@ impl<'a> Builder<'a> {
             self.sprite_vehicle(m, &sprite, point, u, row, in_fallback)
         } else {
             // spec: S-0102 claim 21 (an aircraft is never drawn as a sprite)
-            Vec::new()
+            BodyItems::default()
         }
     }
 
@@ -6569,7 +6613,7 @@ impl<'a> Builder<'a> {
         u: i32,
         row: Shade,
         in_fallback: bool,
-    ) -> Vec<Item> {
+    ) -> BodyItems {
         let (k, i) = (m.kind, m.idx);
         let n = self.sprite_frames(sprite).unwrap_or(0);
         let meta = self.mobile_meta(k, i);
@@ -6607,7 +6651,7 @@ impl<'a> Builder<'a> {
             idle_rate,
         );
         let Ok(frame) = usize::try_from(frame) else {
-            return Vec::new();
+            return BodyItems::default();
         };
         let lz = height_lift(m.pos.2);
         // spec: S-0102 claim 21 (no own shadow with the no-shadow flag or either visceroid flag)
@@ -6654,21 +6698,21 @@ impl<'a> Builder<'a> {
                 Some(m.object),
             )
         };
-        let mut items = Vec::new();
+        let mut draw = BodyItems::default();
         if turret {
             // spec: S-0102 claim 22 (a turret vehicle: its shadow, U − 2, lies under the combined
             // image and never darkens it, so it goes first); S-0105 claim 12 (One image: the
             // vehicle's own shadow is drawn before the composed image and keeps its own row)
             // spec: S-0102 claim 22 (in our engine under claim 21's three conditions: only while the height above the surface is 0, at U − 2 there, never with the no-shadow or either visceroid flag)
             if m.above == 0 {
-                items.extend(shadow_item(self, u - 2));
+                draw.items.extend(shadow_item(self, u - 2));
             }
             // A sprite frame as a part placed relative to the draw point (S-0102 F6).
             let sprite_part = |b: &mut Self, f: usize, pass| {
                 b.sprite_frame(sprite, f, None, pass, Paint::Lit(row))
                     .map(|(id, (fx, fy), (cw, ch))| (id, [-cw / 2 + fx, -ch / 2 + fy]))
             };
-            let body_part = sprite_part(self, frame, SpritePass::Colour);
+            let mut body_part = sprite_part(self, frame, SpritePass::Colour);
             let barrel = self.sprite_body_barrel(m);
             // spec: S-0102 claim 22 (turret frame ((t₃₂ + 4) mod 32) + 8·F_w)
             let t = (n_step(m.turret, 32) as i32 + 4) % 32 + 8 * walk_frames;
@@ -6716,7 +6760,7 @@ impl<'a> Builder<'a> {
                         )
                         .is_some()
                 {
-                    return Vec::new();
+                    return BodyItems::default();
                 }
                 match self.p.mixed.get_with_tier(
                     &mut self.built.scene,
@@ -6728,39 +6772,48 @@ impl<'a> Builder<'a> {
                     self.p.gpu_tier.max_scale(),
                 ) {
                     Composite::Draw(part) => {
-                        items.push(Self::part_item(
-                            part,
+                        draw.push_composite(
+                            Self::part_item(
+                                part,
+                                point,
+                                u,
+                                Paint::Lit(row),
+                                Group::Vehicles,
+                                m.object,
+                            ),
                             point,
-                            u,
-                            Paint::Lit(row),
-                            Group::Vehicles,
-                            m.object,
-                        ));
-                        return items;
+                            body_part,
+                        );
+                        return draw;
                     }
-                    Composite::Culled => return items,
+                    Composite::Culled => return draw,
                     Composite::Fallback => {
+                        body_part = sprite_part(self, frame, SpritePass::Original);
                         parts = sprite_turret_parts(
-                            sprite_part(self, frame, SpritePass::Original),
+                            body_part,
                             barrel,
                             turret_frame.and_then(|t| sprite_part(self, t, SpritePass::Original)),
                             m.turret,
                         );
                         if !visible(&self.built.scene, &parts) {
-                            return items;
+                            return draw;
                         }
                     }
                 }
             }
-            items.extend(self.composed_item(&parts, point, u, row, m.object));
+            if let Some(item) = self.composed_item(&parts, point, u, row, m.object) {
+                draw.push_composite(item, point, body_part);
+            }
         } else {
-            items.extend(body(self, frame));
+            if let Some(item) = body(self, frame) {
+                draw.push_body(item);
+            }
             // spec: S-0102 claims 21 and 28 (the own shadow right after the body: −L(z) − 4, flat); claim 13 (only while h = 0)
             if m.above == 0 {
-                items.extend(shadow_item(self, -lz - 4));
+                draw.items.extend(shadow_item(self, -lz - 4));
             }
         }
-        items
+        draw
     }
 
     /// The single voxel barrel of a sprite-body vehicle with the turret
@@ -7350,12 +7403,12 @@ impl<'a> Builder<'a> {
         u: i32,
         row: Shade,
         group: Group,
-    ) -> Vec<Item> {
+    ) -> BodyItems {
         let q = VoxelQuirks::default();
         let (kind, idx) = (m.kind, m.idx);
         // design: render (#133) (the type's fields, read once)
         let Some(t) = self.voxel_type(kind, idx, art) else {
-            return Vec::new();
+            return BodyItems::default();
         };
         let t = &*t;
         let main_file = &t.main_file;
@@ -7429,7 +7482,7 @@ impl<'a> Builder<'a> {
         };
         let object = m.object;
         let shadow_point = self.shadow_point(m, point, kind == Kind::Aircraft || t.hunter_seeker);
-        let mut items = Vec::new();
+        let mut draw = BodyItems::default();
         // spec: S-0105 claims 29 to 31 (the main body's shadow section in frame 0; skipped with the no-shadow option); S-0504 claim 16 (none while sinking)
         let shadow = t.shadow.filter(|_| !sinking);
         // spec: S-0105 claim 16 (f_b = ν mod F_body, ν the walk-animation counter: the view's walk
@@ -7468,7 +7521,7 @@ impl<'a> Builder<'a> {
                 }
             })
         {
-            return items;
+            return draw;
         }
         if list.is_some() {
             // design: render (#104): the pose's images are used in this redraw
@@ -7523,7 +7576,7 @@ impl<'a> Builder<'a> {
         {
             // spec: S-0102 claim 18 (the voxel shadow: bias U, upright, a reader, in the object's
             // own drawing; it never paints over its own aircraft)
-            items.push(Self::part_item(
+            draw.items.push(Self::part_item(
                 part,
                 shadow_point,
                 u,
@@ -7583,7 +7636,7 @@ impl<'a> Builder<'a> {
         }) {
             placed.push(part);
             // spec: S-0102 claim 13 (a voxel vehicle: bias U, upright, a reader)
-            items.push(Self::part_item(
+            draw.push_body(Self::part_item(
                 part,
                 point,
                 u,
@@ -7684,7 +7737,7 @@ impl<'a> Builder<'a> {
                         .map(|p| (p, s))
                 }) {
                     placed.push(part);
-                    items.push(Self::part_item(
+                    draw.items.push(Self::part_item(
                         part,
                         point,
                         u,
@@ -7741,7 +7794,7 @@ impl<'a> Builder<'a> {
             };
             if let Some(part) = part {
                 // spec: S-0102 claim 18 (the voxel shadow: bias U, upright, a reader, in the object's own drawing)
-                items.push(Self::part_item(
+                draw.items.push(Self::part_item(
                     part,
                     shadow_point,
                     u,
@@ -7752,7 +7805,7 @@ impl<'a> Builder<'a> {
                 self.note(notes::VOXEL_SHADOW_LIFTED);
             }
         }
-        items
+        draw
     }
 }
 
@@ -9738,17 +9791,23 @@ impl Painter {
         mobiles: &[Mobile],
     ) -> (Vec<GroundEntry>, BTreeSet<String>) {
         let view = self.object_view;
-        self.mobiles_in_view(inputs, scene, mobiles.iter().map(|m| (m, view)))
+        let (drawn, notes) = self.mobiles_in_view(inputs, scene, mobiles.iter().map(|m| (m, view)));
+        let entries = drawn
+            .into_iter()
+            .zip(mobiles)
+            .map(|(d, m)| d.into_ground_entry(m))
+            .collect();
+        (entries, notes)
     }
 
-    /// Like [`Painter::mobiles`], with individual bounds so a line
-    /// crossing the view can keep its own firer's drawing (S-0301 claim 24).
+    /// Like [`Painter::mobiles`], retaining the body placement and using individual
+    /// bounds so a line crossing the view can keep its firer's drawing (S-0301 claim 24).
     pub(super) fn mobiles_in_view<'a>(
         &mut self,
         inputs: &Inputs,
         scene: &mut Scene,
         mobiles: impl Iterator<Item = (&'a Mobile, Option<[i64; 4]>)>,
-    ) -> (Vec<GroundEntry>, BTreeSet<String>) {
+    ) -> (Vec<BodyItems>, BTreeSet<String>) {
         let mut b = Builder {
             map: inputs.map,
             rules: inputs.rules,
@@ -10367,7 +10426,7 @@ impl Painter {
             let mut ground = Vec::new();
             // Lend `d.slots` to `Builder` without cloning the `Vec<LiveSlot>`.
             b.live_slots = Some(std::mem::take(&mut d.slots));
-            let items = b.building_items(
+            let draw = b.building_items(
                 d.idx,
                 art,
                 d.cell,
@@ -10392,7 +10451,8 @@ impl Painter {
             d.slots = b.live_slots.take().unwrap_or_default();
             // spec: S-0102 claims 5, 6 and 17 (the parts and slot animations keep their own sort keys and layers)
             let drawn = Arc::new(LiveDrawn {
-                items,
+                items: draw.items,
+                body: draw.body,
                 ground,
                 layered: std::mem::take(&mut b.built.layered),
             });
@@ -11198,6 +11258,8 @@ pub struct Buildup {
 /// object pass (S-0102 claims 5, 6 and 17).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveDrawn {
+    /// Only the admitted body, excluding the bib, shadow and other accessories.
+    pub(super) body: Option<BodyPlacement>,
     /// The body, shadow and bib items.
     pub items: Vec<Item>,
     /// The ground-layer entries, each with its sort key: the object-pass

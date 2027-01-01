@@ -38,6 +38,17 @@ fn with_scene(
     edit: impl FnOnce(&mut glasnost_convert::Import, &mut build::Assets),
     check: impl FnOnce(&mut Live, &Inputs<'_>, &mut Scene),
 ) {
+    with_scene_art(map, world, biome, "", edit, check);
+}
+
+fn with_scene_art(
+    map: &glasnost_map::Map,
+    world: World,
+    biome: Option<Biome>,
+    art: &str,
+    edit: impl FnOnce(&mut glasnost_convert::Import, &mut build::Assets),
+    check: impl FnOnce(&mut Live, &Inputs<'_>, &mut Scene),
+) {
     let rules_text = tests::RULES
         .replace("CARX", "CART")
         .replace("HUTX", "TOWER")
@@ -65,7 +76,11 @@ fn with_scene(
         &inputs,
         true,
         voxel::VoxelCanvas::new(),
-        Arc::new(Document::empty(Default::default())),
+        Arc::new(Document::parse(
+            art.as_bytes(),
+            Default::default(),
+            &mut Vec::new(),
+        )),
         biome.map(Arc::new),
     );
     let mut live = Live::new(
@@ -386,6 +401,115 @@ fn watch_switch_and_seek_replace_the_committed_decal_prefix() {
     );
 }
 
+/// spec: S-0108 claims 2, 3, 7 and 9. The negative idle index still
+/// admits shadow frame 1. Damage advances the body to frame 0.
+#[test]
+fn building_status_requires_a_body_on_full_and_status_redraws() {
+    for bib_only in [false, true] {
+        let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+        let id = testkit::spawn(&mut world, SimKind::Building, "TOWER", 0, cell(0, 0), 0);
+        let art = tests::ART.replace("AnimIdle=1,1,0", "AnimIdle=-1,1,0");
+        with_scene_art(
+            &testkit::empty_map(SIDE),
+            world,
+            None,
+            &art,
+            |_, assets| {
+                if bib_only {
+                    assets.set(b"hutx.shp", None);
+                }
+            },
+            |live, inputs, scene| {
+                install_overlay(live);
+                let check = |live: &mut Live, scene: &mut Scene, expected: &[Group]| {
+                    live.redraw(inputs, scene);
+                    let groups: Vec<_> = scene.items[..live.objects_end]
+                        .iter()
+                        .filter(|item| item.object == Some(sim_code(id)))
+                        .map(|item| item.group)
+                        .collect();
+                    assert_eq!(groups, expected);
+                    let body = expected.contains(&Group::Buildings);
+                    assert_eq!(live.drawn_body_ids.contains(&id), body);
+                    assert_eq!(overlays(live, scene).len(), usize::from(body));
+                    live.redraw_status(inputs, scene);
+                    assert_eq!(overlays(live, scene).len(), usize::from(body));
+                };
+                if !bib_only {
+                    check(live, scene, &[Group::Shadows]);
+                }
+                live.world.obj_mut(id).unwrap().health = 128;
+                if bib_only {
+                    check(live, scene, &[Group::Bibs]);
+                } else {
+                    check(
+                        live,
+                        scene,
+                        &[Group::Buildings, Group::Shadows, Group::Bibs],
+                    );
+                }
+            },
+        );
+    }
+}
+
+/// spec: S-0102 claims 21 and 22, S-0301 claim 24. A displaced body
+/// misses the padded view while its shadow or a target line still intersects it.
+#[test]
+fn mobile_shadow_or_target_line_cannot_admit_a_status_overlay() {
+    use glasnost_fmt::shp::{ShpWriter, WriteFrame};
+    for line in [false, true] {
+        let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+        let id = testkit::spawn(&mut world, SimKind::Vehicle, "CART", 0, cell(0, 0), 0);
+        world.obj_mut(id).unwrap().target = Some(Target::Cell(cell(2, 0)));
+        with_scene(
+            &testkit::empty_map(SIDE),
+            world,
+            None,
+            |_, assets| {
+                let frame = |x| WriteFrame {
+                    x,
+                    y: 0,
+                    image: IndexedImage::new(2, 2, vec![1; 4]).unwrap(),
+                    compression: 1,
+                };
+                assets.insert(
+                    b"carx.shp",
+                    ShpWriter {
+                        width: 1024,
+                        height: 2,
+                        frames: vec![frame(0), frame(if line { 0 } else { 512 })],
+                    }
+                    .write(),
+                );
+                assets.insert(combat::OVERLAY_PALETTE, vec![1; 768]);
+            },
+            |live, inputs, scene| {
+                install_overlay(live);
+                if line {
+                    live.target_lines
+                        .insert(id, (live.shown_tick(), Some(HouseId(0))));
+                }
+                let pos = live.world.reference_point(id);
+                let (x, y) = project_lifted(pos.x, pos.y, pos.z);
+                live.battlefield = Some(((x - 16, y - 16), (32, 32)));
+                live.redraw(inputs, scene);
+                let visible_group = if line { Group::Effects } else { Group::Shadows };
+                let objects = &scene.items[scene.cell_pass_len..live.objects_end];
+                assert!(objects.iter().any(|i| i.group == visible_group
+                    && live.meets_drawn_view(scene, std::slice::from_ref(i))));
+                assert!(!live.drawn_body_ids.contains(&id));
+                assert!(overlays(live, scene).is_empty());
+                live.redraw_status(inputs, scene);
+                assert!(overlays(live, scene).is_empty());
+                live.battlefield = None;
+                live.redraw(inputs, scene);
+                assert_eq!(overlays(live, scene).len(), 1);
+            },
+        );
+    }
+}
+
 /// spec: S-0111 claims 1 and 18, S-0516 claims 28 and 37.
 #[test]
 fn overlay_only_rookie_and_building_ignore_selection_and_hover() {
@@ -451,6 +575,10 @@ fn overlay_only_rookie_and_building_ignore_selection_and_hover() {
             live.world.obj_mut(unit).unwrap().cloak.state =
                 glasnost_sim::cloak::CloakState::Cloaked;
             live.redraw(inputs, scene);
+            assert!(!live.drawn_body_ids.contains(&unit));
+            assert_eq!(overlays(live, scene).len(), 1);
+            live.redraw_status(inputs, scene);
+            assert_eq!(overlays(live, scene)[0].0, sim_code(building));
             assert_eq!(overlays(live, scene).len(), 1);
             live.battlefield = Some(((3000, 3000), (64, 64)));
             live.redraw(inputs, scene);
