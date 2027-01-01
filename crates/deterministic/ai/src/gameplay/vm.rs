@@ -97,7 +97,7 @@ impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Vm(VmFault::State) => {
-                f.write_str("invalid memory (depth <= 4, <= 256 keys, <= 18 KiB)")
+                f.write_str("invalid memory (exceeds key, depth, type, or size limits)")
             }
             Self::Vm(e) => e.fmt(f),
             Self::Target => f.write_str("expected a current live unit or building handle"),
@@ -286,6 +286,9 @@ impl Handles {
         w: &World,
         id: ObjectId,
     ) -> moonseed::Result<Option<Table>> {
+        if !self.v2 {
+            return Ok(None);
+        }
         if let Some(t) = self.building_tables.get(&id) {
             return Ok(Some(t.clone()));
         }
@@ -388,10 +391,13 @@ impl Handles {
                         self.set(rt, &t, "before", before)?;
                         if let Some(id) = attacker {
                             self.set(rt, &t, "attacker_id", i64::from(id.0))?;
-                            // Keep `attacker` strictly unit-only for v1 compatibility.
+                            // Keep `attacker` strictly unit-only for v1 compatibility;
+                            // `attacker_building` is exposed only in v2.
                             if let Some(attacker_u) = self.unit(rt, w, id)? {
                                 self.set(rt, &t, "attacker", attacker_u)?;
-                            } else if let Some(attacker_b) = self.building(rt, w, id)? {
+                            } else if self.v2
+                                && let Some(attacker_b) = self.building(rt, w, id)?
+                            {
                                 self.set(rt, &t, "attacker_building", attacker_b)?;
                             }
                         }
@@ -899,9 +905,6 @@ pub(super) fn run(
         None
     };
 
-    // Decode and validate all queued commands against the snapshot first so
-    // pending spawn/transform tokens are registered in `handles.pending` before
-    // we check that no host handle or token was stored in `memory`.
     let mut out = Output {
         memory: GameplayMemory::new(),
         actions: Vec::new(),
@@ -909,6 +912,40 @@ pub(super) fn run(
         logs: Vec::new(),
         prng: next_prng,
     };
+
+    // Preserve exact legacy v1 fault precedence: validate `memory` BEFORE
+    // decoding commands for v1 programs. For v2 programs, decode commands
+    // first so pending spawn/transform tokens are registered in
+    // `handles.pending` before checking that no host handle or token was
+    // stored in `memory`.
+    let read_saved_memory =
+        |rt: &mut Runtime, handles: &Handles| -> Result<GameplayMemory, Fault> {
+            let saved: Table = rt
+                .globals()
+                .raw_get(rt, "memory")
+                .map_err(|_| Fault::Vm(VmFault::State))?;
+            if saved.id() != state_tbl.id() {
+                return Err(Fault::Vm(VmFault::State));
+            }
+            let mut forbidden: BTreeSet<moonseed::ObjectId> = handles
+                .unit_ids
+                .keys()
+                .chain(handles.building_ids.keys())
+                .chain(handles.pending.keys())
+                .copied()
+                .collect();
+            forbidden.insert(queue.id());
+            if let Some(ref prng_tbl) = prng_tbl {
+                forbidden.insert(prng_tbl.id());
+            }
+            forbidden.insert(logs_tbl.id());
+            Ok(read_memory(rt, &state_tbl, &forbidden, program.v2)?)
+        };
+
+    if !program.v2 {
+        out.memory = read_saved_memory(&mut rt, &handles)?;
+    }
+
     let mut budgets = BatchBudgets::default();
     let mut tag_sim = TagSim::new(w);
     let mut prev = None;
@@ -935,28 +972,9 @@ pub(super) fn run(
         prev = Some(key);
     }
 
-    // Verify `memory` global was not replaced and read bounded memory,
-    // rejecting any host handle (unit, building, or pending token) stored inside.
-    let saved: Table = rt
-        .globals()
-        .raw_get(&mut rt, "memory")
-        .map_err(|_| Fault::Vm(VmFault::State))?;
-    if saved.id() != state_tbl.id() {
-        return Err(Fault::Vm(VmFault::State));
+    if program.v2 {
+        out.memory = read_saved_memory(&mut rt, &handles)?;
     }
-    let mut forbidden: BTreeSet<moonseed::ObjectId> = handles
-        .unit_ids
-        .keys()
-        .chain(handles.building_ids.keys())
-        .chain(handles.pending.keys())
-        .copied()
-        .collect();
-    forbidden.insert(queue.id());
-    if let Some(ref prng_tbl) = prng_tbl {
-        forbidden.insert(prng_tbl.id());
-    }
-    forbidden.insert(logs_tbl.id());
-    out.memory = read_memory(&mut rt, &state_tbl, &forbidden, program.v2)?;
     out.logs = read_logs(&mut rt, &logs_tbl);
     Ok(out)
 }

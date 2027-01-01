@@ -1160,16 +1160,22 @@ impl Game {
                 }
             }
             Some(scripts) => {
+                if !scripts.has_v2() && world.gameplay_ext.as_ref().is_some_and(|g| !g.is_empty()) {
+                    return Err(SaveError::Format(
+                        "unexpected gameplay extension in v1-only scripted save".into(),
+                    ));
+                }
                 if world.override_victory() != scripts.override_victory() {
                     return Err(SaveError::Format(
                         "gameplay victory override disagrees with saved world".into(),
                     ));
                 }
                 if s.replay.ticks == 0
-                    && world
-                        .gameplay_ext
-                        .as_ref()
-                        .is_some_and(|g| !g.power_offsets.is_empty() || !g.tags.is_empty())
+                    && world.gameplay_ext.as_ref().is_some_and(|g| {
+                        !g.power_offsets.is_empty()
+                            || !g.tags.is_empty()
+                            || !g.scripted_free_units.is_empty()
+                    })
                 {
                     return Err(SaveError::Format(
                         "unexpected gameplay world state before tick zero".into(),

@@ -3337,7 +3337,7 @@ if not h0_alive then
         end
     end
 end
-if not h0_alive then
+if not h0_alive and not game.buildings_truncated and not game.units_truncated then
     game.notify("Defenders wiped out!")
     game.declare_winner(1)
     return
@@ -3349,11 +3349,11 @@ if memory.wave >= 5 then
     end
     return
 end
-memory.wave = memory.wave + 1
 local mid = game.map.coordinate_side // 2
 local sx = mid + game.rand_int(-2, 2)
 local sy = mid + game.rand_int(-2, 2)
 if game.cell(sx, sy).usable then
+    memory.wave = memory.wave + 1
     local u = game.spawn_unit("MTNK", 1, sx, sy)
     unit.set_tag(u, "wave", memory.wave)
     local h0 = game.house(0)
@@ -3501,5 +3501,295 @@ end"#;
     assert!(
         glasnost_sim::save::load(&terr_save, terr_rules, fixture::catalogue()).is_err(),
         "save::load must reject gameplay tags referencing terrain objects"
+    );
+}
+
+#[test]
+fn r5_asymmetric_deploy_v1_isolation_deferred_free_unit_and_deep_creation_chain() {
+    use glasnost_rules::sim::{BuildingType, UnitType};
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+
+    // 1. P0-1: Asymmetric zero-height foundation [32_768, 0] must be rejected on deploy
+    //    without expanding a giant threat rectangle.
+    let mut r_asym = fixture::ruleset();
+    let mut wide_zero = BuildingType {
+        strength: Some(500),
+        foundation: Some([32_768, 0]),
+        cost: Some(100),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    wide_zero.econ.place_anywhere = Some(true);
+    r_asym.sim.buildings.insert("WIDEZERO".into(), wide_zero);
+    r_asym
+        .registries
+        .entry("buildings".into())
+        .or_default()
+        .push("WIDEZERO".into());
+    r_asym.sim.vehicles.get_mut("MASON").unwrap().deploys_into = Some("WIDEZERO".into());
+    let asym_rules = Arc::new(SimRules::new(&r_asym, "synthetic-asym-dep"));
+    let mut w_asym = glasnost_sim::load::new_game(
+        asym_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(220),
+    )
+    .unwrap();
+    let mcv = testkit::spawn(&mut w_asym, Kind::Vehicle, "MASON", 0, fixture::at(0, 0), 0);
+    let p_asym = compile_v2(
+        &format!("unit.order_deploy(game.unit_by_id({}))", mcv.0),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_asym = Scripts::new(&[p_asym]).unwrap();
+    sc_asym.before_tick(&mut w_asym, 220);
+    assert_eq!(sc_asym.faults().next(), None);
+    for _ in 0..8 {
+        glasnost_sim::tick::step(&mut w_asym);
+    }
+    assert!(
+        w_asym.obj(mcv).is_some(),
+        "asymmetric [32_768, 0] deploy must be rejected cleanly"
+    );
+
+    // 2. P1-1: Legacy v1 scripts must NOT receive `e.attacker_building` when a live
+    //    building attacks a unit.
+    let mut w_v1_ev = glasnost_sim::load::new_game(
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(221),
+    )
+    .unwrap();
+    let attacker_bldg = testkit::spawn(
+        &mut w_v1_ev,
+        Kind::Building,
+        "POWERPLANT",
+        1,
+        fixture::at(-4, 0),
+        0,
+    );
+    let victim_u = testkit::spawn(&mut w_v1_ev, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+    let p_v1_atk = Program::compile(
+        "for _, e in ipairs(game.events) do if e.attacker_building then memory.leaked = true end if e.attacker_id then memory.saw_id = e.attacker_id end end",
+        &["damaged"],
+        None,
+        false,
+    )
+    .unwrap();
+    let p_v2_atk = compile_v2(
+        "for _, e in ipairs(game.events) do if e.attacker_building then memory.saw_bldg = e.attacker_building.id end end",
+        &["damaged"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_ev = Scripts::new(&[p_v1_atk, p_v2_atk]).unwrap();
+    sc_ev.before_tick(&mut w_v1_ev, 221);
+    hit(&mut w_v1_ev, victim_u, Some(attacker_bldg), 10);
+    w_v1_ev.tick = 1;
+    sc_ev.after_tick(&mut w_v1_ev, 221);
+    assert_eq!(sc_ev.faults().next(), None);
+    assert!(
+        !sc_ev.states[0].memory.0.contains_key("leaked"),
+        "v1 script must not observe attacker_building"
+    );
+    assert_eq!(
+        sc_ev.states[0].memory.0["saw_id"],
+        MemValue::Int(i64::from(attacker_bldg.0))
+    );
+    assert_eq!(
+        sc_ev.states[1].memory.0["saw_bldg"],
+        MemValue::Int(i64::from(attacker_bldg.0))
+    );
+
+    // 3. P1-2: Legacy v1 fault precedence preserves `VmFault::State` before command decode.
+    let p_prec =
+        Program::compile("memory.bad = {}; game.notify('')", &["start"], None, false).unwrap();
+    let mut sc_prec = Scripts::new(&[p_prec]).unwrap();
+    let mut w_prec = glasnost_sim::load::new_game(
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(222),
+    )
+    .unwrap();
+    sc_prec.before_tick(&mut w_prec, 222);
+    assert_eq!(
+        sc_prec.faults().next(),
+        Some((1, 0, Fault::Vm(VmFault::State))),
+        "legacy v1 script must report VmFault::State before Fault::Message"
+    );
+
+    // 4. P1-3: V1-only saves must reject non-empty GameplayExt after tick 0 and
+    //    reject v2-only fault variants (`Fault::Budget` / `Fault::Query`).
+    let p_v1_only = Program::compile("memory.k = 1", &["start"], None, false).unwrap();
+    let mut g_v1 = skirmish_game(223);
+    g_v1.set_gameplay_scripts(std::slice::from_ref(&p_v1_only))
+        .unwrap();
+    g_v1.step();
+    g_v1.step();
+    // Inject a valid-looking power offset into the v1-only world after tick 0 and verify load fails.
+    g_v1.world
+        .gameplay_ext_mut()
+        .power_offsets
+        .insert(HouseId(0), (25, 0));
+    let tampered_v1_save = g_v1.save_and_state_hash().0;
+    assert!(
+        load_skirmish(&tampered_v1_save, std::slice::from_ref(&p_v1_only)).is_err(),
+        "v1-only scripted save must reject non-empty GameplayExt even after tick 0"
+    );
+    let mut bad_v1_fault = Scripts::new(std::slice::from_ref(&p_v1_only)).unwrap();
+    bad_v1_fault.states[0].fault = Some((1, Fault::Budget));
+    assert!(
+        Scripts::restore(
+            std::slice::from_ref(&p_v1_only),
+            &bad_v1_fault.encode(Vec::new()),
+            1,
+            false
+        )
+        .is_err(),
+        "v1 script state must reject v2-only Fault::Budget"
+    );
+    bad_v1_fault.states[0].fault = Some((1, Fault::Query));
+    assert!(
+        Scripts::restore(
+            std::slice::from_ref(&p_v1_only),
+            &bad_v1_fault.encode(Vec::new()),
+            1,
+            false
+        )
+        .is_err(),
+        "v1 script state must reject v2-only Fault::Query"
+    );
+
+    // 5. P1-4: Deferred `free_unit` on non-instant scripted building (REFINERY -> MINER)
+    //    must never exceed `MAX_WORLD_OBJECTS` either at 4,095 objects or across ticks
+    //    when another object fills the 4,096th slot during buildup before grand_opening.
+    let mut r_ref = fixture::ruleset();
+    r_ref
+        .sim
+        .buildings
+        .get_mut("REFINERY")
+        .unwrap()
+        .econ
+        .free_unit = Some("MINER".into());
+    let ref_rules = Arc::new(SimRules::new(&r_ref, "synthetic-deferred-free"));
+    let ref_cell = fixture::at(0, 0);
+    // 5a. At 4,095 objects, spawning a non-instant REFINERY (cost 1 + 1 free = 2) is refused.
+    let mut w_ref1 = glasnost_sim::load::new_game(
+        ref_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(224),
+    )
+    .unwrap();
+    while w_ref1.objects.len() < MAX_WORLD_OBJECTS - 1 {
+        glasnost_sim::objects::create(&mut w_ref1, Kind::Vehicle, 0, Some(HouseId(0)));
+    }
+    let p_ref1 = compile_v2(
+        &format!(
+            "game.spawn_building('REFINERY', 0, {}, {}, false)",
+            ref_cell.x, ref_cell.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_ref1 = Scripts::new(&[p_ref1]).unwrap();
+    sc_ref1.before_tick(&mut w_ref1, 224);
+    assert_eq!(sc_ref1.faults().next(), None);
+    assert_eq!(
+        w_ref1.objects.len(),
+        MAX_WORLD_OBJECTS - 1,
+        "non-instant REFINERY at MAX_WORLD_OBJECTS - 1 must be refused upfront (needs free_unit room)"
+    );
+
+    // 5b. At 4,094 objects, REFINERY spawns (4,095), then another object fills 4,096 before
+    //     grand_opening completes -> grand_opening must skip free MINER and stay <= 4,096.
+    let mut w_ref2 = glasnost_sim::load::new_game(
+        ref_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(225),
+    )
+    .unwrap();
+    while w_ref2.objects.len() < MAX_WORLD_OBJECTS - 2 {
+        glasnost_sim::objects::create(&mut w_ref2, Kind::Vehicle, 0, Some(HouseId(0)));
+    }
+    let p_ref2 = compile_v2(
+        &format!(
+            "game.spawn_building('REFINERY', 0, {}, {}, false)",
+            ref_cell.x, ref_cell.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_ref2 = Scripts::new(&[p_ref2]).unwrap();
+    sc_ref2.before_tick(&mut w_ref2, 225);
+    assert_eq!(sc_ref2.faults().next(), None);
+    assert_eq!(w_ref2.objects.len(), MAX_WORLD_OBJECTS - 1);
+    // Fill the last slot before grand_opening runs on subsequent ticks.
+    glasnost_sim::objects::create(&mut w_ref2, Kind::Vehicle, 0, Some(HouseId(0)));
+    assert_eq!(w_ref2.objects.len(), MAX_WORLD_OBJECTS);
+    for _ in 0..40 {
+        glasnost_sim::tick::step(&mut w_ref2);
+        assert!(
+            w_ref2.objects.len() <= MAX_WORLD_OBJECTS,
+            "deferred grand_opening free_unit must never exceed MAX_WORLD_OBJECTS: {}",
+            w_ref2.objects.len()
+        );
+    }
+
+    // 6. P1-5: Deep acyclic chain of 120 distinct spawned aircraft types stays strictly
+    //    bounded (iterative creation_set_size + MAX_CREATION_DEPTH) without stack overflow.
+    let mut r_deep = fixture::ruleset();
+    let base_plane: UnitType = r_deep.sim.aircraft.get("JET").unwrap().clone();
+    let depth = 120usize;
+    for i in 0..depth {
+        let name = format!("CHAIN_{i:03}");
+        let mut p = base_plane.clone();
+        if i + 1 < depth {
+            p.combat.spawns = Some(format!("CHAIN_{:03}", i + 1));
+            p.combat.spawns_number = Some(1);
+        }
+        r_deep.sim.aircraft.insert(name.clone(), p);
+        r_deep
+            .registries
+            .entry("aircraft".into())
+            .or_default()
+            .push(name);
+    }
+    let deep_rules = Arc::new(SimRules::new(&r_deep, "synthetic-deep-chain"));
+    let mut w_deep = glasnost_sim::load::new_game(
+        deep_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(226),
+    )
+    .unwrap();
+    let before_deep = w_deep.objects.len();
+    let p_deep = compile_v2(
+        &format!(
+            "game.spawn_unit('CHAIN_000', 0, {}, {})",
+            ref_cell.x, ref_cell.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_deep = Scripts::new(&[p_deep]).unwrap();
+    sc_deep.before_tick(&mut w_deep, 226);
+    assert_eq!(sc_deep.faults().next(), None);
+    let created = w_deep.objects.len() - before_deep;
+    assert!(
+        created <= glasnost_sim::objects::MAX_CREATION_DEPTH + 1,
+        "deep spawner chain must be bounded by MAX_CREATION_DEPTH: created {created}"
     );
 }

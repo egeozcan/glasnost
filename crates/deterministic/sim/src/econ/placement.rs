@@ -270,15 +270,16 @@ pub fn foundation_cells_of(p: &PlaceType, top_left: CellXY) -> Vec<CellXY> {
 pub fn foundation_dimensions_safe(w: &World, t: u32, top_left: CellXY) -> bool {
     let p = place_type(w, t);
     let (fw, fh) = p.size;
-    if fw < 0 || fh < 0 {
+    let side = i32::from(w.cells.footprint().coordinate_side());
+    if fw < 0 || fh < 0 || fw > side || fh > side {
         return false;
     }
     if fw == 0 || fh == 0 {
-        return true;
-    }
-    let side = i32::from(w.cells.footprint().coordinate_side());
-    if fw > side || fh > side {
-        return false;
+        if top_left.x < 0 || top_left.y < 0 || top_left.x >= side || top_left.y >= side {
+            return false;
+        }
+        return top_left.x.checked_add(fw).is_some_and(|x| x <= side)
+            && top_left.y.checked_add(fh).is_some_and(|y| y <= side);
     }
     let Some(max_x) = top_left.x.checked_add(fw - 1) else {
         return false;

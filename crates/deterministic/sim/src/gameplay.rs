@@ -3,7 +3,7 @@
 //! and applies validated changes between ticks. Presentation effects are
 //! independent.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glasnost_map::objects::facing_from_value;
 use glasnost_map::{CellXY, NO_OVERLAY};
@@ -799,6 +799,9 @@ pub struct GameplayExt {
     pub power_offsets: BTreeMap<HouseId, (i32, i32)>,
     /// Bounded per-object lifetime metadata tags, pruned on object removal.
     pub tags: BTreeMap<ObjectId, BTreeMap<String, TagValue>>,
+    /// Non-instant gameplay-spawned buildings awaiting `grand_opening` whose
+    /// deferred `free_unit` creation must still obey `MAX_WORLD_OBJECTS`.
+    pub scripted_free_units: BTreeSet<ObjectId>,
 }
 
 struct BoundedPowerOffsets(BTreeMap<HouseId, (i32, i32)>);
@@ -905,6 +908,37 @@ impl<'de> Deserialize<'de> for BoundedTagsMap {
     }
 }
 
+struct BoundedScriptedFreeUnits(BTreeSet<ObjectId>);
+
+impl<'de> Deserialize<'de> for BoundedScriptedFreeUnits {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = BoundedScriptedFreeUnits;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded scripted free-unit building set")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let mut out = BTreeSet::new();
+                while let Some(id) = seq.next_element::<ObjectId>()? {
+                    if out.len() >= MAX_WORLD_OBJECTS {
+                        return Err(A::Error::custom("too many scripted free-unit buildings"));
+                    }
+                    if !out.insert(id) {
+                        return Err(A::Error::custom("duplicate scripted free-unit building"));
+                    }
+                }
+                Ok(BoundedScriptedFreeUnits(out))
+            }
+        }
+        deserializer.deserialize_seq(V)
+    }
+}
+
 impl<'de> Deserialize<'de> for GameplayExt {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct V;
@@ -928,16 +962,27 @@ impl<'de> Deserialize<'de> for GameplayExt {
                     // nocite: design: 3rd field index (2) of GameplayExt struct
                     A::Error::invalid_length(2, &self)
                 })?;
+                let scripted_free_units: BoundedScriptedFreeUnits =
+                    seq.next_element()?.ok_or_else(|| {
+                        // nocite: design: 4th field index (3) of GameplayExt struct
+                        A::Error::invalid_length(3, &self)
+                    })?;
                 Ok(GameplayExt {
                     override_victory,
                     power_offsets: power_offsets.0,
                     tags: tags.0,
+                    scripted_free_units: scripted_free_units.0,
                 })
             }
         }
         deserializer.deserialize_struct(
             "GameplayExt",
-            &["override_victory", "power_offsets", "tags"],
+            &[
+                "override_victory",
+                "power_offsets",
+                "tags",
+                "scripted_free_units",
+            ],
             V,
         )
     }
@@ -946,7 +991,10 @@ impl<'de> Deserialize<'de> for GameplayExt {
 impl GameplayExt {
     /// Whether no extension state is active.
     pub fn is_empty(&self) -> bool {
-        !self.override_victory && self.power_offsets.is_empty() && self.tags.is_empty()
+        !self.override_victory
+            && self.power_offsets.is_empty()
+            && self.tags.is_empty()
+            && self.scripted_free_units.is_empty()
     }
 }
 
@@ -994,6 +1042,17 @@ pub(crate) fn validate_ext(w: &World) -> Result<(), String> {
             {
                 return Err("invalid gameplay tag value length".into());
             }
+        }
+    }
+    if ext.scripted_free_units.len() > MAX_WORLD_OBJECTS {
+        return Err("too many scripted free-unit buildings".into());
+    }
+    for &id in &ext.scripted_free_units {
+        let Some(o) = w.obj(id) else {
+            return Err("scripted free-unit tracking references missing building".into());
+        };
+        if o.kind != Kind::Building {
+            return Err("scripted free-unit tracking references non-building object".into());
         }
     }
     Ok(())
@@ -2084,6 +2143,13 @@ fn spawn_unit_in_world(
     }
 }
 
+fn building_creation_cost(w: &World, type_index: u32) -> usize {
+    let base = crate::objects::creation_set_size(w, Kind::Building, type_index);
+    let free = crate::econ::production::free_unit(w, type_index)
+        .map_or(0, |f| crate::objects::creation_set_size(w, f.kind, f.index));
+    base.saturating_add(free)
+}
+
 fn spawn_building_in_world(
     w: &mut World,
     type_index: u32,
@@ -2097,7 +2163,7 @@ fn spawn_building_in_world(
     {
         return None;
     }
-    let cost = crate::objects::creation_set_size(w, Kind::Building, type_index);
+    let cost = building_creation_cost(w, type_index);
     if w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
         return None;
     }
@@ -2110,10 +2176,14 @@ fn spawn_building_in_world(
     if !crate::econ::placement::cell_test(w, type_index, cell, &test) {
         return None;
     }
+    let has_free = crate::econ::production::free_unit(w, type_index).is_some();
     let id = crate::objects::create(w, Kind::Building, type_index, Some(owner));
     if instant {
         crate::econ::placement::put_instant(w, id, cell);
     } else {
+        if has_free {
+            w.gameplay_ext_mut().scripted_free_units.insert(id);
+        }
         crate::econ::placement::put_on_map(w, id, cell, false);
     }
     Some(id)
@@ -2338,7 +2408,7 @@ fn transform_building_in_world(w: &mut World, old_id: ObjectId, new_type: u32) -
     if !is_spawnable_building(w, new_type) {
         return None;
     }
-    let cost = crate::objects::creation_set_size(w, Kind::Building, new_type);
+    let cost = building_creation_cost(w, new_type);
     if w.objects.len().saturating_sub(1).saturating_add(cost) > MAX_WORLD_OBJECTS {
         return None;
     }

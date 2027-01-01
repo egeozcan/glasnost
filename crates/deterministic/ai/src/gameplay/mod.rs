@@ -236,7 +236,11 @@ impl State {
         if self.digest != p.digest || !memory::valid_memory(&self.memory) || ticks < 0 {
             return false;
         }
-        if !p.v2 && (!memory::valid_v1_memory(&self.memory) || prng.is_some()) {
+        if !p.v2
+            && (!memory::valid_v1_memory(&self.memory)
+                || prng.is_some()
+                || matches!(self.fault, Some((_, Fault::Budget | Fault::Query))))
+        {
             return false;
         }
         if ticks == 0 {
@@ -323,6 +327,11 @@ impl Scripts {
     /// Whether any installed program overrides default victory/elimination checks.
     pub fn override_victory(&self) -> bool {
         self.programs.iter().any(Program::override_victory)
+    }
+
+    /// Whether any installed program uses gameplay API v2.
+    pub fn has_v2(&self) -> bool {
+        self.programs.iter().any(|p| p.v2)
     }
 
     /// Whether any script has touched extended state requiring `SCRIPTED_EXT_FORMAT`.

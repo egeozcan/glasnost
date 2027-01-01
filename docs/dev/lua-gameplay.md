@@ -91,7 +91,7 @@ The main menu warns when two enabled scripts have identical source text, event s
 
 ## Read the batch
 
-* `game.version` is `1` (retained for v1 compatibility). `game.api_version` is `2`. `game.tick` counts completed ticks.
+* `game.version` is `1` (retained for v1 compatibility). In v2 scripts, `game.api_version` is `2` (legacy v1 scripts omit `game.api_version`, `game.map`, `u.tags`, and `e.attacker_building`). `game.tick` counts completed ticks.
 * `game.map` exposes `{ width, height, coordinate_side, playable_x, playable_y, playable_width, playable_height }`. Note that Glasnost uses an isometric diamond coordinate grid: legal cell coordinates `(x, y)` lie within `0 .. coordinate_side - 1`, while `playable_*` gives the local playable rectangle. Use `game.cell(x, y)` to check `legal` and `usable` for any coordinate.
 * `game.events` is a one-based array in simulation order. Each script receives up to 128 events matching **its** subscriptions (`EVENT_LIMIT = 128` per kind per tick, and 128 delivered events per script per batch). `game.dropped` counts additional matches for this script in this batch. The timer still arrives last.
 * Unit events carry `id`, `name`, `unit_kind`, `owner` when known, cell `x` and `y`, and `health`. Names are rules IDs (up to 96 UTF-8 bytes). Owners are zero-based house indices.
@@ -226,7 +226,7 @@ Each batch gets a fresh VM with the shared integer Lua profile. Use local functi
 
 ### Persistent `memory` and lifetime tags
 
-* `memory` persists across batches and saves. Top-level keys must be UTF-8 strings (`<= 128` bytes). Values may be integers, booleans, UTF-8 strings (`<= 128` bytes), or nested tables (with integer or string keys) up to **depth 4**, **256 total keys**, and **18 KiB weighted size**. Cyclic tables, aliased shared table references, functions, host handles/tokens, or replacing the `memory` global itself stop the script with `VmFault::State`.
+* `memory` persists across batches and saves. Top-level keys must be UTF-8 strings (`<= 128` bytes). In **v1** scripts (`api_version` 1), `memory` holds up to **64** flat scalar entries (integers, booleans, or UTF-8 strings `<= 128` bytes). In **v2** scripts (`api_version` 2), values may also be nested tables (with integer or string keys) up to **depth 4**, **256 total keys**, and **18 KiB weighted size**. Cyclic tables, aliased shared table references, functions, host handles/tokens, or replacing the `memory` global itself stop the script with `VmFault::State`.
 * Per-entity tags (`unit.set_tag` / `building.set_tag`) are capped at **512 tagged objects** globally, **8 tags per object**, **32-byte keys**, and **64-byte string values**. Tags are automatically pruned whenever an object is destroyed, sold or despawned, and migrated across `transform`. Decode-time capacity accounting is conservative for `despawn`: when operating at the 512-object cap and freeing a slot for a newly tagged object in the same batch, call `clear_tags` before `despawn`.
 
 ### Hard budgets and failure isolation
@@ -302,7 +302,7 @@ if not h0_alive then
         end
     end
 end
-if not h0_alive then
+if not h0_alive and not game.buildings_truncated and not game.units_truncated then
     game.notify("Defenders wiped out!")
     game.declare_winner(1)
     return
@@ -314,11 +314,11 @@ if memory.wave >= 5 then
     end
     return
 end
-memory.wave = memory.wave + 1
 local mid = game.map.coordinate_side // 2
 local sx = mid + game.rand_int(-2, 2)
 local sy = mid + game.rand_int(-2, 2)
 if game.cell(sx, sy).usable then
+    memory.wave = memory.wave + 1
     local u = game.spawn_unit("MTNK", 1, sx, sy)
     unit.set_tag(u, "wave", memory.wave)
     local h0 = game.house(0)

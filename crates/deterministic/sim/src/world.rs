@@ -797,6 +797,18 @@ impl World {
         }
     }
 
+    /// Remove all gameplay per-object metadata (tags and deferred free-unit
+    /// tracking) when `id` leaves the world and drop empty extension state.
+    pub fn prune_gameplay_object(&mut self, id: ObjectId) {
+        if let Some(ext) = self.gameplay_ext.as_deref_mut() {
+            let removed_tag = ext.tags.remove(&id).is_some();
+            let removed_free = ext.scripted_free_units.remove(&id);
+            if removed_tag || removed_free {
+                self.prune_gameplay_ext();
+            }
+        }
+    }
+
     /// Records a note (a provisional rule met or a request that applies).
     pub fn note(&mut self, text: impl Into<String>) {
         let t = text.into();

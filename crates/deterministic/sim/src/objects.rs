@@ -65,6 +65,11 @@ pub fn create(w: &mut World, kind: Kind, type_index: u32, owner: Option<HouseId>
 // nocite: our own input validation (#344): far above any creation set game data makes; it keeps nested spawn and slave counts from multiplying without bound
 pub const MAX_CREATION_SET: usize = 1000;
 
+/// Maximum nesting depth of recursive spawn/slave creation sets so adversarial
+/// mod type chains cannot overflow the native or WASM call stack.
+// nocite: design: bounded creation-set recursion depth for safe native/WASM stack
+pub const MAX_CREATION_DEPTH: usize = 32;
+
 /// One creation set in progress: the types whose creation is in progress,
 /// outermost first (S-0611 F5's chain of spawned and slave types), and the
 /// number of members made so far, the root included (#344).
@@ -83,52 +88,83 @@ impl Chain {
         }
     }
 
-    /// Whether the set holds [`MAX_CREATION_SET`] members (#344).
+    /// Whether the set holds [`MAX_CREATION_SET`] members (#344) or reached
+    /// [`MAX_CREATION_DEPTH`].
     pub(crate) fn full(&self) -> bool {
         // design: #344 (a creation set holds at most MAX_CREATION_SET members)
-        self.made >= MAX_CREATION_SET
+        self.made >= MAX_CREATION_SET || self.types.len() >= MAX_CREATION_DEPTH
     }
+}
+
+/// Iterative, work- and depth-bounded creation-set size computation.
+fn creation_set_size_bounded(
+    missiles: &crate::spawn::MissileRules,
+    harvest: &crate::econ::harvest::Rules,
+    kind: Kind,
+    type_index: u32,
+    limit: usize,
+) -> usize {
+    type Ty = (Kind, u32);
+    enum Step {
+        Enter(Ty, usize),
+        Exit,
+    }
+    let cap = |n: i32| n.clamp(0, crate::spawn::MAX_CREATED_COUNT) as usize;
+    let mut total: usize = 0;
+    let mut path: Vec<Ty> = Vec::new();
+    let mut stack: Vec<Step> = vec![Step::Enter((kind, type_index), 1)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Exit => {
+                path.pop();
+            }
+            Step::Enter(t, mult) => {
+                if mult == 0 || total >= limit {
+                    continue;
+                }
+                total = total.saturating_add(mult).min(limit);
+                if total >= limit || path.contains(&t) || path.len() >= MAX_CREATION_DEPTH {
+                    continue;
+                }
+                path.push(t);
+                stack.push(Step::Exit);
+                if let Some(g) = harvest.group_of(t.0, t.1)
+                    && g.count >= 1
+                {
+                    let c = cap(g.count);
+                    if c > 0 {
+                        stack.push(Step::Enter(
+                            (Kind::Infantry, g.slave),
+                            mult.saturating_mul(c).min(limit),
+                        ));
+                    }
+                }
+                if let Some(s) = missiles.spawners.get(&t) {
+                    let c = cap(s.count);
+                    if c > 0 {
+                        stack.push(Step::Enter(
+                            (Kind::Aircraft, s.spawned),
+                            mult.saturating_mul(c).min(limit),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    total
 }
 
 /// The total number of objects [`create`] allocates for `(kind, type_index)`,
 /// including recursive initial spawn slots and slaves, capped at [`MAX_CREATION_SET`].
 pub(crate) fn creation_set_size(w: &World, kind: Kind, type_index: u32) -> usize {
-    type Ty = (Kind, u32);
     let r = w.rules();
-    let cap = |n: i32| n.clamp(0, crate::spawn::MAX_CREATED_COUNT) as usize;
-    fn visit(
-        r: &crate::rules::SimRules,
-        t: Ty,
-        path: &mut Vec<Ty>,
-        cap: &dyn Fn(i32) -> usize,
-    ) -> usize {
-        if path.contains(&t) {
-            return 1;
-        }
-        path.push(t);
-        let mut n: usize = 1;
-        if let Some(s) = r.missiles.spawners.get(&t) {
-            let count = cap(s.count);
-            if count > 0 && n < MAX_CREATION_SET {
-                let each = visit(r, (Kind::Aircraft, s.spawned), path, cap);
-                n = n
-                    .saturating_add(each.saturating_mul(count))
-                    .min(MAX_CREATION_SET);
-            }
-        }
-        if let Some(g) = r.econ.harvest.group_of(t.0, t.1)
-            && g.count >= 1
-            && n < MAX_CREATION_SET
-        {
-            let each = visit(r, (Kind::Infantry, g.slave), path, cap);
-            n = n
-                .saturating_add(each.saturating_mul(cap(g.count)))
-                .min(MAX_CREATION_SET);
-        }
-        path.pop();
-        n
-    }
-    visit(r, (kind, type_index), &mut Vec::new(), &cap)
+    creation_set_size_bounded(
+        &r.missiles,
+        &r.econ.harvest,
+        kind,
+        type_index,
+        MAX_CREATION_SET,
+    )
 }
 
 /// [`create`] inside a creation set whose enclosing creations are `chain`.
@@ -170,7 +206,7 @@ pub(crate) fn fill(w: &mut World, id: ObjectId, chain: &mut Chain) {
     let Some(t) = w.obj(id).map(|o| (o.kind, o.type_index)) else {
         return;
     };
-    if chain.types.contains(&t) {
+    if chain.types.contains(&t) || chain.types.len() >= MAX_CREATION_DEPTH {
         // spec: S-0611 claim 14 and F5, S-0402 claim 19 (revision 4 and 34, Q-1530 answered: the object that closes a cycle of spawned and slave types within its own chain keeps its creation draw and number but gets neither a spawn controller nor a slave group, so no slots or places to fill later; only that object, not every object of its type; the importer warns)
         return;
     }
@@ -191,48 +227,14 @@ pub(crate) fn creation_set_limits(
     missiles: &crate::spawn::MissileRules,
     harvest: &crate::econ::harvest::Rules,
 ) -> Vec<String> {
-    // A type, and the types it creates with their (capped) counts.
-    type Ty = (Kind, u32);
-    type Children<'a> = dyn Fn(Ty) -> Vec<(Ty, usize)> + 'a;
-    let cap = |n: i32| n.clamp(0, crate::spawn::MAX_CREATED_COUNT) as usize;
-    let children = |t: Ty| -> Vec<(Ty, usize)> {
-        let mut v = Vec::new();
-        if let Some(s) = missiles.spawners.get(&t) {
-            v.push(((Kind::Aircraft, s.spawned), cap(s.count)));
-        }
-        if let Some(g) = harvest.group_of(t.0, t.1)
-            && g.count >= 1
-        {
-            v.push(((Kind::Infantry, g.slave), cap(g.count)));
-        }
-        v
-    };
-    // The members of a creation set rooted at `t` inside the chain `path`,
-    // saturating just above the limit (so the search stays small).
-    fn size(t: Ty, path: &mut Vec<Ty>, children: &Children<'_>) -> usize {
-        let over = MAX_CREATION_SET + 1;
-        if path.contains(&t) {
-            return 1;
-        }
-        path.push(t);
-        let mut n: usize = 1;
-        for (k, count) in children(t) {
-            if n >= over {
-                break;
-            }
-            let each = size(k, path, children);
-            n = n.saturating_add(each.saturating_mul(count)).min(over);
-        }
-        path.pop();
-        n
-    }
+    let over = MAX_CREATION_SET + 1;
     let mut roots: Vec<(Kind, u32)> = missiles.spawners.keys().copied().collect();
     roots.extend(harvest.masters());
     roots.sort();
     roots.dedup();
     roots
         .into_iter()
-        .filter(|&r| size(r, &mut Vec::new(), &children) > MAX_CREATION_SET)
+        .filter(|&(kind, i)| creation_set_size_bounded(missiles, harvest, kind, i, over) > MAX_CREATION_SET)
         .map(|(kind, i)| {
             format!("the {kind:?} type at index {i} has a creation set of more than {MAX_CREATION_SET} objects; our engine creates at most {MAX_CREATION_SET} (#344)")
         })
@@ -818,7 +820,7 @@ fn remove_with(w: &mut World, id: ObjectId, recalc: bool) {
     let Some(o) = w.obj(id).map(Removed::of) else {
         return;
     };
-    w.prune_gameplay_tags(id);
+    w.prune_gameplay_object(id);
     if !o.on_map && o.kind == Kind::Infantry && crate::superweapons::warp::departed(w, id) {
         // spec: S-0208 Open questions (a warp member of claim 19 removed before it appears: our engine releases the standing position it reserved while its warp was pending, a provisional rule) and claim 19 (Appearance of a teleporting infantry warp member: the entries it holds off the map are the ones its appearance would free, #363)
         crate::teleport::warp_appear_free(w, id);
