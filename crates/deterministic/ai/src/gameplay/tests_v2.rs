@@ -3632,11 +3632,8 @@ end"#;
 }
 
 #[test]
-fn r5_asymmetric_deploy_v1_isolation_deferred_free_unit_and_deep_creation_chain() {
-    use glasnost_rules::sim::{BuildingType, UnitType};
-    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
-
-    // 1. P0-1: Asymmetric zero-height foundation [32_768, 0] must be rejected on deploy
+fn r5_deploy_rejects_zero_height() {
+    // Asymmetric zero-height foundation [32_768, 0] must be rejected on deploy
     //    without expanding a giant threat rectangle.
     let mut r_asym = fixture::ruleset();
     let mut wide_zero = BuildingType {
@@ -3680,8 +3677,11 @@ fn r5_asymmetric_deploy_v1_isolation_deferred_free_unit_and_deep_creation_chain(
         w_asym.obj(mcv).is_some(),
         "asymmetric [32_768, 0] deploy must be rejected cleanly"
     );
+}
 
-    // 2. P1-1: Legacy v1 scripts must NOT receive `e.attacker_building` when a live
+#[test]
+fn r5_v1_hides_attacker_building() {
+    // Legacy v1 scripts must NOT receive `e.attacker_building` when a live
     //    building attacks a unit.
     let mut w_v1_ev = glasnost_sim::load::new_game(
         fixture::rules(),
@@ -3731,8 +3731,11 @@ fn r5_asymmetric_deploy_v1_isolation_deferred_free_unit_and_deep_creation_chain(
         sc_ev.states[1].memory.0["saw_bldg"],
         MemValue::Int(i64::from(attacker_bldg.0))
     );
+}
 
-    // 3. P1-2: Legacy v1 fault precedence preserves `VmFault::State` before command decode.
+#[test]
+fn r5_v1_state_fault_precedes_command_fault() {
+    // Legacy v1 fault precedence preserves `VmFault::State` before command decode.
     let p_prec =
         Program::compile("memory.bad = {}; game.notify('')", &["start"], None, false).unwrap();
     let mut sc_prec = Scripts::new(&[p_prec]).unwrap();
@@ -3749,8 +3752,11 @@ fn r5_asymmetric_deploy_v1_isolation_deferred_free_unit_and_deep_creation_chain(
         Some((1, 0, Fault::Vm(VmFault::State))),
         "legacy v1 script must report VmFault::State before Fault::Message"
     );
+}
 
-    // 4. P1-3: V1-only saves must reject non-empty GameplayExt after tick 0 and
+#[test]
+fn r5_v1_rejects_extended_saves() {
+    // V1-only saves must reject non-empty GameplayExt after tick 0 and
     //    reject v2-only fault variants (`Fault::Budget` / `Fault::Query`).
     let p_v1_only = Program::compile("memory.k = 1", &["start"], None, false).unwrap();
     let mut g_v1 = skirmish_game(223);
@@ -3791,8 +3797,12 @@ fn r5_asymmetric_deploy_v1_isolation_deferred_free_unit_and_deep_creation_chain(
         .is_err(),
         "v1 script state must reject v2-only Fault::Query"
     );
+}
 
-    // 5. P1-4: Deferred `free_unit` on non-instant scripted building (REFINERY -> MINER)
+#[test]
+fn r5_deferred_refinery_unit_respects_live_cap() {
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+    // Deferred `free_unit` on non-instant scripted building (REFINERY -> MINER)
     //    must never exceed `MAX_WORLD_OBJECTS` either at 4,095 objects or across ticks
     //    when another object fills the 4,096th slot during buildup before grand_opening.
     let mut r_ref = fixture::ruleset();
@@ -3916,8 +3926,14 @@ fn r5_asymmetric_deploy_v1_isolation_deferred_free_unit_and_deep_creation_chain(
             w_ref2.objects.len()
         );
     }
+}
 
-    // 6. Deep acyclic chain of 120 distinct spawned aircraft types stays strictly
+#[test]
+fn r5_deep_aircraft_chain_fits_exactly() {
+    use glasnost_rules::sim::UnitType;
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+    let ref_cell = fixture::at(0, 0);
+    // Deep acyclic chain of 120 distinct spawned aircraft types stays strictly
     //    stack-safe (iterative `objects::fill` + `creation_set_size`) while
     //    preserving exact legacy creation semantics (all 120 objects created, no
     //    artificial depth truncation).
@@ -3996,19 +4012,7 @@ fn r5_asymmetric_deploy_v1_isolation_deferred_free_unit_and_deep_creation_chain(
     );
 }
 
-#[test]
-fn r6_trigger_restore_free_unit_cap_defeated_planter_detonate_and_ownership_prune() {
-    use glasnost_map::triggers::{
-        Action as TrigAction, Event as TrigEvent, Owner as TrigOwner, TagDef, TriggerDef,
-    };
-    use glasnost_rules::sim::{Decimal, WeaponType};
-    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
-    use glasnost_sim::orders::Order;
-    use glasnost_sim::world::Target;
-
-    // 1. P1-1: Trigger action 130 restoring a missing REFINERY (with free_unit = MINER)
-    //    during a scripted detonation must track deferred free_unit across ticks AND
-    //    across save/load, never exceeding MAX_WORLD_OBJECTS.
+fn trigger_refinery_rules() -> Arc<SimRules> {
     let mut r_tr = fixture::ruleset();
     r_tr.sim
         .buildings
@@ -4019,16 +4023,28 @@ fn r6_trigger_restore_free_unit_cap_defeated_planter_detonate_and_ownership_prun
     r_tr.sim.weapons.insert(
         "KILLER".into(),
         WeaponType {
-            damage: Some(10_000),
-            rof: Some(10),
+            damage: Some(10_000), // nocite: synthetic test fixture
+            rof: Some(10),        // nocite: synthetic test fixture
             range: Some(Decimal("5".into())),
-            speed: Some(100),
+            speed: Some(100), // nocite: synthetic test fixture
             projectile: Some("Bullet".into()),
             warhead: Some("HE".into()),
             ..Default::default()
         },
     );
-    let tr_rules = Arc::new(SimRules::new(&r_tr, "synthetic-trig-refinery"));
+    Arc::new(SimRules::new(&r_tr, "synthetic-trig-refinery"))
+}
+
+#[test]
+fn r6_triggered_refinery_reserves_free_unit_across_reload() {
+    use glasnost_map::triggers::{
+        Action as TrigAction, Event as TrigEvent, Owner as TrigOwner, TagDef, TriggerDef,
+    };
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+    let tr_rules = trigger_refinery_rules();
+    // Trigger action 130 restoring a missing REFINERY (with free_unit = MINER)
+    //    during a scripted detonation must track deferred free_unit across ticks AND
+    //    across save/load, never exceeding MAX_WORLD_OBJECTS.
     let mut map_tr = fixture::map();
     let trig_def = TriggerDef {
         owner: TrigOwner::None,
@@ -4109,8 +4125,13 @@ fn r6_trigger_restore_free_unit_cap_defeated_planter_detonate_and_ownership_prun
             w_tr_loaded.objects.len()
         );
     }
+}
 
-    // 2. P1-2: Surviving carrier owner's `Order::Detonate` resolves even when the
+#[test]
+fn r6_surviving_carrier_can_detonate_after_planter_defeat() {
+    use glasnost_sim::orders::Order;
+    use glasnost_sim::world::Target;
+    // Surviving carrier owner's `Order::Detonate` resolves even when the
     //    bomb planter's house is defeated (both before issuance and between admission
     //    and application, under both `detonate_in_planter_name` quirk settings).
     for quirk in [true, false] {
@@ -4159,8 +4180,12 @@ fn r6_trigger_restore_free_unit_cap_defeated_planter_detonate_and_ownership_prun
             );
         }
     }
+}
 
-    // 3. Ownership change during buildup keeps persistent `object_cap` valid across save/load,
+#[test]
+fn r6_transfer_during_construction_round_trips() {
+    let tr_rules = trigger_refinery_rules();
+    // Ownership change during buildup keeps persistent `object_cap` valid across save/load,
     //    and a v1-only save with `object_cap` set is rejected.
     let mut w_own = glasnost_sim::load::new_game(
         tr_rules.clone(),
@@ -4191,13 +4216,8 @@ fn r6_trigger_restore_free_unit_cap_defeated_planter_detonate_and_ownership_prun
 }
 
 #[test]
-fn r7_id_headroom_post_vs_gate_s0406_legacy_defeat_orders_and_depth_warning() {
-    use glasnost_rules::sim::{BuildingType, UnitType};
-    use glasnost_sim::orders::Order;
-    use glasnost_sim::rules::Behaviour;
-    use glasnost_sim::world::Target;
-
-    // 1. P0-1: Exhausted u32 `next_id` headroom must refuse scripted spawn, transform,
+fn r7_id_headroom_precedes_scripted_changes() {
+    // Exhausted u32 `next_id` headroom must refuse scripted spawn, transform,
     //    and secondary creation cleanly without overflow or wraparound, and `save::load`
     //    must reject `next_id == u32::MAX`.
     let mut w_id = glasnost_sim::load::new_game(
@@ -4281,8 +4301,11 @@ fn r7_id_headroom_post_vs_gate_s0406_legacy_defeat_orders_and_depth_warning() {
         glasnost_sim::save::load(&boundary_save, fixture::rules(), fixture::catalogue()).is_ok(),
         "permitted boundary spawn must remain save/load round-trippable"
     );
+}
 
-    // 2. P1-1: S-0406 claim 3b & claim 9 — gate removes own laser fence underneath,
+#[test]
+fn r7_gate_replaces_own_laser_fence() {
+    // S-0406 claim 3b & claim 9 — gate removes own laser fence underneath,
     //    whereas a laser-fence post does NOT remove an existing laser fence.
     let mut r_lf = fixture::ruleset();
     let mut fence = BuildingType {
@@ -4350,8 +4373,14 @@ fn r7_id_headroom_post_vs_gate_s0406_legacy_defeat_orders_and_depth_warning() {
         w_lf.obj(f_post).is_some(),
         "S-0406 claim 3b: post placement must NOT remove owned laser fence underneath"
     );
+}
 
-    // 3. P1-2: Legacy/ordinary non-scripted defeat after ownership transfer in the same
+#[test]
+fn r7_legacy_defeat_after_ownership_transfer() {
+    use glasnost_sim::orders::Order;
+    use glasnost_sim::rules::Behaviour;
+    use glasnost_sim::world::Target;
+    // Legacy/ordinary non-scripted defeat after ownership transfer in the same
     //    tick preserves previously admitted skirmish orders (S-0213 claim 15), while
     //    scripted `defeat_house(h, false)` locks external control via `defeated_locked`.
     let mut w_leg = glasnost_sim::load::new_game(
@@ -4399,8 +4428,12 @@ fn r7_id_headroom_post_vs_gate_s0406_legacy_defeat_orders_and_depth_warning() {
         Some(Target::Cell(dest)),
         "S-0213 claim 15: ordinary non-scripted defeat after ownership change must preserve admitted skirmish order"
     );
+}
 
-    // 4. P1-4: A creation chain exceeding MAX_CREATION_SET triggers the existing #344
+#[test]
+fn r7_deep_creation_set_warns() {
+    use glasnost_rules::sim::UnitType;
+    // A creation chain exceeding MAX_CREATION_SET triggers the existing #344
     //    importer warning and caps iteratively at MAX_CREATION_SET without stack overflow.
     let mut r_warn = fixture::ruleset();
     let base_plane: UnitType = r_warn.sim.aircraft.get("JET").unwrap().clone();
@@ -4450,11 +4483,9 @@ fn r7_id_headroom_post_vs_gate_s0406_legacy_defeat_orders_and_depth_warning() {
 }
 
 #[test]
-fn r8_nuke_id_headroom_delayed_mutation_scripted_deploy_and_place_anywhere() {
-    use glasnost_rules::sim::{AnimationType, BuildingType, ProjectileType, UnitType, WarheadType};
-    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
-
-    // 1. P0-1 & P1-1: Scripted nuclear strike accounts for marker + missile IDs before
+fn r8_nuclear_launch_reserves_both_ids() {
+    use glasnost_rules::sim::{AnimationType, ProjectileType};
+    // Scripted nuclear strike accounts for marker + missile IDs before
     //    dispatch, refuses when < 2 saveable IDs remain, and produces a loadable save at boundary.
     let mut r_nuke = fixture::ruleset();
     r_nuke.sim.animations.insert(
@@ -4542,8 +4573,13 @@ fn r8_nuke_id_headroom_delayed_mutation_scripted_deploy_and_place_anywhere() {
         glasnost_sim::save::load(&nuke_save, nuke_rules, fixture::catalogue()).is_ok(),
         "boundary nuclear launch must remain save/load round-trippable"
     );
+}
 
-    // 2. P1-2: Delayed genetic mutation tracks its maker in `scripted_makers`, survives
+#[test]
+fn r8_delayed_mutation_rechecks_capacity_after_reload() {
+    use glasnost_rules::sim::{AnimationType, WarheadType};
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+    // Delayed genetic mutation tracks its maker in `scripted_makers`, survives
     //    save/load, stays capped at MAX_WORLD_OBJECTS through retries, and creates the unit
     //    once space opens up.
     let mut r_mut = fixture::ruleset();
@@ -4662,8 +4698,13 @@ fn r8_nuke_id_headroom_delayed_mutation_scripted_deploy_and_place_anywhere() {
         w_mut.mutation.makers.is_empty(),
         "mutation maker completes once space opens"
     );
+}
 
-    // 3. P1-3: Scripted vehicle deployment (`unit.order_deploy`) enforces MAX_WORLD_OBJECTS at
+#[test]
+fn r8_scripted_deploy_respects_live_cap() {
+    use glasnost_rules::sim::UnitType;
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+    // Scripted vehicle deployment (`unit.order_deploy`) enforces MAX_WORLD_OBJECTS at
     //    grand opening across save/load, even if a refused scatter order arrives mid-deploy.
     let mut r_dep = fixture::ruleset();
     let mut ref_bldg = BuildingType {
@@ -4739,8 +4780,11 @@ fn r8_nuke_id_headroom_delayed_mutation_scripted_deploy_and_place_anywhere() {
         }
     }
     assert!(saw_building, "REFCV must complete deployment into DEPREF");
+}
 
-    // 4. P1-5: Ordinary `PlaceAnywhere` placement and deploy preserve legacy behavior when
+#[test]
+fn r8_legacy_place_anywhere_and_deploy() {
+    // Ordinary `PlaceAnywhere` placement and deploy preserve legacy behavior when
     //    a 2x1 foundation at the coordinate-square edge extends 1 cell past `coordinate_side`,
     //    while pathological dimensions ([32768, 32768], [1000000, 0]) are still rejected.
     let mut r_pa = fixture::ruleset();
@@ -4805,11 +4849,9 @@ fn r8_nuke_id_headroom_delayed_mutation_scripted_deploy_and_place_anywhere() {
 }
 
 #[test]
-fn r9_deep_iterative_removal_regen_headroom_bouncing_maker_exploding_survivors_and_nuke_impact() {
-    use glasnost_rules::sim::{AnimationType, BuildingType, ProjectileType, UnitType, WarheadType};
-    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
-
-    // 1. P0-1: Spawning a 1000-member docked spawner chain through Lua and immediately
+fn r9_removing_deep_docked_chain_is_iterative() {
+    use glasnost_rules::sim::UnitType;
+    // Spawning a 1000-member docked spawner chain through Lua and immediately
     //    calling `unit.despawn` on the returned token must remove all 1000 objects
     //    iteratively without overflowing the stack.
     let mut r_deep = fixture::ruleset();
@@ -4857,8 +4899,12 @@ fn r9_deep_iterative_removal_regen_headroom_bouncing_maker_exploding_survivors_a
         before,
         "iterative removal of 1000-deep spawner chain must remove root and all 999 descendants"
     );
+}
 
-    // 2. P0-2: Scripted `unit.set_owner` clears a 2-slot spawner's slots; at `next_id == u32::MAX - 1`,
+#[test]
+fn r9_carrier_transfer_preserves_regeneration_headroom() {
+    use glasnost_rules::sim::UnitType;
+    // Scripted `unit.set_owner` clears a 2-slot spawner's slots; at `next_id == u32::MAX - 1`,
     //    deferred slot regeneration refuses cleanly without panicking, wrapping, or breaking save/load.
     let mut r_sp = fixture::ruleset();
     let mut carrier: UnitType = r_sp.sim.vehicles.get("CART").unwrap().clone();
@@ -4903,8 +4949,12 @@ fn r9_deep_iterative_removal_regen_headroom_bouncing_maker_exploding_survivors_a
         glasnost_sim::save::load(&sp_save, sp_rules, fixture::catalogue()).is_ok(),
         "world after refused deferred slot regeneration must remain save/load valid"
     );
+}
 
-    // 3. P1-1: Bouncing infantry-making animation spawned by scripted mutation leaves
+#[test]
+fn r9_bouncing_maker_retries() {
+    use glasnost_rules::sim::{AnimationType, WarheadType};
+    // Bouncing infantry-making animation spawned by scripted mutation leaves
     //    valid save state after landing before playback finishes.
     let mut r_bounce = fixture::ruleset();
     r_bounce.sim.warheads.insert(
@@ -4984,8 +5034,13 @@ fn r9_deep_iterative_removal_regen_headroom_bouncing_maker_exploding_survivors_a
             "save/load must stay valid through bouncing maker flight and landing"
         );
     }
+}
 
-    // 4. P1-4 & P1-5: Both exploding crewed building 2nd survivor round AND delayed
+#[test]
+fn r9_exploding_building_survivors_and_nuclear_impact() {
+    use glasnost_rules::sim::ProjectileType;
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+    // Both exploding crewed building 2nd survivor round AND delayed
     //    scripted nuclear missile impact enforce MAX_WORLD_OBJECTS across save/load.
     let mut r_nk = fixture::ruleset();
     r_nk.sides = vec![glasnost_rules::schema::Side {
@@ -5091,12 +5146,11 @@ fn r9_deep_iterative_removal_regen_headroom_bouncing_maker_exploding_survivors_a
 }
 
 #[test]
-fn r10_idle_production_debris_cap_inconsistent_ext_wide_place_anywhere_and_seed_hash() {
-    use glasnost_rules::sim::{BuildingType, UnitType};
+fn r10_idle_production_checks_headroom() {
+    use glasnost_rules::sim::UnitType;
     use glasnost_sim::econ::TypeRef;
     use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
-
-    // 1. P0-1: Idle production `build()` enforces both MAX_WORLD_OBJECTS (when capped)
+    // Idle production `build()` enforces both MAX_WORLD_OBJECTS (when capped)
     //    and `next_id < u32::MAX` headroom, including for types with spawned children.
     let mut r_prod = fixture::ruleset();
     let mut carrier: UnitType = r_prod.sim.vehicles.get("CART").unwrap().clone();
@@ -5173,8 +5227,12 @@ fn r10_idle_production_debris_cap_inconsistent_ext_wide_place_anywhere_and_seed_
         glasnost_sim::save::load(&pid_save, prod_rules, fixture::catalogue()).is_ok(),
         "world after refused idle production at next_id boundary must remain save/load valid"
     );
+}
 
-    // 2. P0-2: Scripted `game.defeat_house(h, true)` bounds pathological mod debris counts
+#[test]
+fn r10_defeat_bounds_destruction_debris() {
+    use glasnost_rules::sim::UnitType;
+    // Scripted `game.defeat_house(h, true)` bounds pathological mod debris counts
     //    (500M debris anims) cleanly instead of exhausting host memory/CPU.
     let mut r_deb = fixture::ruleset();
     let mut big_deb: UnitType = r_deb.sim.vehicles.get("CART").unwrap().clone();
@@ -5212,8 +5270,11 @@ fn r10_idle_production_debris_cap_inconsistent_ext_wide_place_anywhere_and_seed_
         "scripted destruction debris must stay bounded, got {} effects",
         w_deb.effects.len()
     );
+}
 
-    // 3. P1-3: `GameplayExt` with `object_cap == false` alongside tags, power offsets,
+#[test]
+fn r10_reject_inconsistent_extension() {
+    // `GameplayExt` with `object_cap == false` alongside tags, power offsets,
     //    or defeated_locked is rejected on save load, while `override_victory == true` alone is allowed.
     let mut w_inc = glasnost_sim::load::new_game(
         fixture::rules(),
@@ -5237,8 +5298,11 @@ fn r10_idle_production_debris_cap_inconsistent_ext_wide_place_anywhere_and_seed_
         glasnost_sim::save::load(&bad_inc, fixture::rules(), fixture::catalogue()).is_err(),
         "power_offsets with object_cap == false must be rejected by save::load"
     );
+}
 
-    // 4. P1-4: A safe 33x1 non-naval `PlaceAnywhere` foundation passes `deploy::fits`
+#[test]
+fn r10_wide_foundation_place_anywhere() {
+    // A safe 33x1 non-naval `PlaceAnywhere` foundation passes `deploy::fits`
     //    even on a map whose coordinate_side is <= 32, while 513x1 is rejected.
     let mut r_wide = fixture::ruleset();
     let mut w33 = BuildingType {
@@ -5282,8 +5346,11 @@ fn r10_idle_production_debris_cap_inconsistent_ext_wide_place_anywhere_and_seed_
         !glasnost_sim::econ::deploy::fits(&w_wide, dummy_v, idx513, fixture::at(0, 0)),
         "oversized 513x1 foundation must be rejected under v2 allocation cap"
     );
+}
 
-    // 5. P1-5: Local v2 saves with delayed first PRNG draw bind `replay.setup.seed` into
+#[test]
+fn r10_state_hash_binds_seed_before_first_draw() {
+    // Local v2 saves with delayed first PRNG draw bind `replay.setup.seed` into
     //    `Game::state_hash()` even before the first random draw, while v1 hashes stay unchanged.
     let v2_delayed = compile_v2(
         "if game.tick >= 10 then memory.r = game.rand_int(1, 1000) end",
@@ -5315,17 +5382,19 @@ fn r10_idle_production_debris_cap_inconsistent_ext_wide_place_anywhere_and_seed_
         g_seed_b.state_hash(),
         "v2 state_hash must distinguish different replay.setup.seed even before first PRNG draw"
     );
+}
 
-    // 6. P2-1: Budget diagnostic includes terrain and shroud categories.
+#[test]
+fn r10_budget_diagnostic_lists_terrain_and_shroud() {
+    // Budget diagnostic includes terrain and shroud categories.
     let budget_msg = Fault::Budget.to_string();
     assert!(budget_msg.contains("terrain") && budget_msg.contains("shroud"));
 }
 
 #[test]
-fn r11_cluster_shrapnel_cap_uninvoked_v2_ext_legacy_129x128_and_ore_stage_clamp() {
-    use glasnost_rules::sim::{BuildingType, ProjectileType};
-
-    // 1. P0-1: Scripted nuclear missile with extreme cluster count (with and without shrapnel)
+fn r11_nuclear_cluster_bounds_shrapnel() {
+    use glasnost_rules::sim::ProjectileType;
+    // Scripted nuclear missile with extreme cluster count (with and without shrapnel)
     //    stays bounded in cluster iterations, effects, and live projectiles.
     for with_shrapnel in [false, true] {
         let mut r_cl = fixture::ruleset();
@@ -5415,8 +5484,11 @@ fn r11_cluster_shrapnel_cap_uninvoked_v2_ext_legacy_129x128_and_ore_stage_clamp(
             "bounded cluster must not explode per-tick effects (with_shrapnel={with_shrapnel}, got {max_effects})"
         );
     }
+}
 
-    // 2. P1-1: Save validation rejects committed GameplayExt before any v2 script could
+#[test]
+fn r11_reject_extension_before_first_invocation() {
+    // Save validation rejects committed GameplayExt before any v2 script could
     //    have committed (uninvoked timer script at tick 1, or start-faulted v2 script),
     //    while preserving setup-only `override_victory = true`.
     let timer_only = Program::compile_with(
@@ -5471,8 +5543,11 @@ fn r11_cluster_shrapnel_cap_uninvoked_v2_ext_legacy_129x128_and_ore_stage_clamp(
         load_skirmish(&g_fs.save(), &[fault_start]).is_err(),
         "committed world extension after start-faulted sole v2 script must be rejected"
     );
+}
 
-    // 3. P1-2: Legacy unscripted deployment accepts a safely representable 129x128
+#[test]
+fn r11_legacy_deploy_allows_large_foundation() {
+    // Legacy unscripted deployment accepts a safely representable 129x128
     //    non-naval `PlaceAnywhere` foundation (16,512 cells > v2's 16,384 cap), while
     //    v2-scripted matches enforce the 16,384-cell budget.
     let mut r_leg = fixture::ruleset();
@@ -5509,8 +5584,11 @@ fn r11_cluster_shrapnel_cap_uninvoked_v2_ext_legacy_129x128_and_ore_stage_clamp(
         !glasnost_sim::econ::deploy::fits(&w_leg, v_leg, idx129, fixture::at(0, 0)),
         "v2-capped deploy::fits must enforce the 16,384-cell allocation budget on 129x128"
     );
+}
 
-    // 4. P2-1: `game.cell().ore_stage` clamps raw stage 12 to documented `12` (not `13`)
+#[test]
+fn r11_ore_stage_clamps_at_twelve() {
+    // `game.cell().ore_stage` clamps raw stage 12 to documented `12` (not `13`)
     //    so it round-trips cleanly into `game.set_ore`.
     let mut w_ore = glasnost_sim::load::new_game(
         fixture::rules(),
@@ -5551,11 +5629,9 @@ fn r11_cluster_shrapnel_cap_uninvoked_v2_ext_legacy_129x128_and_ore_stage_clamp(
 }
 
 #[test]
-fn r12_cumulative_secondary_budget_nuke_maker_cycle_alt_jumpjet_spatial_and_disarm_weapon() {
+fn r12_shrapnel_cluster_and_debris_share_budget() {
     use glasnost_rules::sim::{ProjectileType, WarheadType};
-    use glasnost_sim::world::Pos;
-
-    // 1. P0-1: Combined shrapnel (invisible, 0 damage) x cluster x metallic debris
+    // Combined shrapnel (invisible, 0 damage) x cluster x metallic debris
     //    must obey the cumulative per-tick secondary budget instead of multiplying
     //    across independent stage caps (4095 * 32 * 256).
     let mut r_comb = fixture::ruleset();
@@ -5655,8 +5731,13 @@ fn r12_cumulative_secondary_budget_nuke_maker_cycle_alt_jumpjet_spatial_and_disa
         peak_tick_effects <= 8_192,
         "cumulative secondary budget must cap per-tick effects (got {peak_tick_effects})"
     );
+}
 
-    // 2. P0-2: Self-referential NukePayload with NukeMaker warhead and
+#[test]
+fn r12_cyclic_nuclear_payload_stops() {
+    use glasnost_rules::sim::{ProjectileType, WarheadType};
+    let tc = fixture::at(0, 0);
+    // Self-referential NukePayload with NukeMaker warhead and
     //    `update_order_removal_skip = false` must not loop infinitely or exhaust IDs.
     let mut r_cyc = fixture::ruleset();
     r_cyc.globals.quirks.update_order_removal_skip = false;
@@ -5725,8 +5806,13 @@ fn r12_cumulative_secondary_budget_nuke_maker_cycle_alt_jumpjet_spatial_and_disa
         "self-referential NukeMaker payload must break immediately without consuming IDs"
     );
     assert!(w_cyc.projectiles.is_empty());
+}
 
-    // 3. P0-3: NukeMaker detonation with `detonation_altitude = i32::MAX` over
+#[test]
+fn r12_nuclear_detonation_above_elevated_terrain() {
+    use glasnost_rules::sim::{ProjectileType, WarheadType};
+    use glasnost_sim::world::Pos;
+    // NukeMaker detonation with `detonation_altitude = i32::MAX` over
     //    positive terrain elevation must refuse cleanly without overflow panic.
     let mut r_alt = fixture::ruleset();
     r_alt.sim.warheads.insert(
@@ -5823,8 +5909,12 @@ fn r12_cumulative_secondary_budget_nuke_maker_cycle_alt_jumpjet_spatial_and_disa
         w_alt.projectiles.is_empty(),
         "overflowing detonation_altitude in nuke::burst must refuse cleanly"
     );
+}
 
-    // 4. P1-1: Cruising jumpjet whose ground-layer listing remains in its old cell
+#[test]
+fn r12_cruising_jumpjet_uses_current_position() {
+    use glasnost_sim::world::Pos;
+    // Cruising jumpjet whose ground-layer listing remains in its old cell
     //    must NOT be returned by spatial queries at its old cell, and MUST be returned
     //    at its true position cell.
     let mut w_jj = glasnost_sim::load::new_game(
@@ -5870,8 +5960,13 @@ fn r12_cumulative_secondary_budget_nuke_maker_cycle_alt_jumpjet_spatial_and_disa
         Some(&MemValue::Int(1)),
         "cruising jumpjet must match its actual cell once"
     );
+}
 
-    // 5. P1-2: `trigger_weapon_on` with a `bomb_disarm` weapon disarms a planted bomb
+#[test]
+fn r12_targeted_weapon_disarms_bomb() {
+    use glasnost_rules::sim::WarheadType;
+    let tc = fixture::at(0, 0);
+    // `trigger_weapon_on` with a `bomb_disarm` weapon disarms a planted bomb
     //    without dealing ordinary damage; firer-dependent special weapons fault with
     //    `Fault::Value` on both `trigger_weapon` and `trigger_weapon_on`.
     let mut r_sp = fixture::ruleset();
@@ -5966,16 +6061,45 @@ fn r12_cumulative_secondary_budget_nuke_maker_cycle_alt_jumpjet_spatial_and_disa
     }
 }
 
-#[test]
-fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live_caps_mind_detach_and_docs()
- {
-    use glasnost_rules::sim::{
-        AnimationType, ParticleSystemType, ParticleType, ProjectileType, TerrainObjectType,
-        WarheadType,
-    };
-    use glasnost_sim::world::Pos;
+fn persistent_particle_rules() -> Arc<SimRules> {
+    use glasnost_rules::sim::{ParticleSystemType, WarheadType};
+    let mut r_ps = fixture::ruleset();
+    r_ps.registries
+        .entry("particle_systems".into())
+        .or_default()
+        .push("FOREVERPS".into());
+    r_ps.sim.particle_systems.insert(
+        "FOREVERPS".into(),
+        ParticleSystemType {
+            lifetime: Some(-1),
+            ..Default::default()
+        },
+    );
+    r_ps.sim.warheads.insert(
+        "PSWH".into(),
+        WarheadType {
+            particle: Some("FOREVERPS".into()),
+            verses: Some(vec![Decimal("100%".into()); 11]), // nocite: synthetic test fixture
+            ..Default::default()
+        },
+    );
+    r_ps.sim.weapons.insert(
+        "PSW".into(),
+        WeaponType {
+            damage: Some(10), // nocite: synthetic test fixture
+            projectile: Some("Bullet".into()),
+            warhead: Some("PSWH".into()),
+            ..Default::default()
+        },
+    );
+    Arc::new(SimRules::new(&r_ps, "synthetic-r13-persistent-ps"))
+}
 
-    // 1. P0-1: Animation particle counts (`num_particles = i32::MAX`) — immediate,
+#[test]
+fn r13_animation_particles_obey_event_and_live_caps() {
+    use glasnost_rules::sim::{AnimationType, ParticleSystemType, ParticleType};
+    use glasnost_sim::world::Pos;
+    // Animation particle counts (`num_particles = i32::MAX`) — immediate,
     //    delayed, and draw-only (no shared gas system) — stay bounded by both the
     //    cumulative secondary budget and the live particle cap, and animation cap
     //    is checked before `start_event`.
@@ -6087,8 +6211,13 @@ fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live
         "draw-only particle loop must still be bounded and charged (ops={})",
         w_part.scripted_secondary_ops
     );
+}
 
-    // 2. P0-2: Long connected chain of nonimmune `spawns_tiberium = true` terrain
+#[test]
+fn r13_terrain_chain_detonates_iteratively() {
+    use glasnost_rules::sim::WarheadType;
+    use glasnost_sim::world::Pos;
+    // Long connected chain of nonimmune `spawns_tiberium = true` terrain
     //    objects destroyed by wood-damaging C4 detonation runs iteratively via
     //    `DeathChain` without native stack overflow and respects secondary budget.
     let mut r_ter = fixture::ruleset();
@@ -6164,8 +6293,13 @@ fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live
         "iterative terrain chain detonation must destroy connected trees without stack overflow"
     );
     assert!(w_ter.scripted_secondary_ops <= 2_048);
+}
 
-    // 3. P0-3: Vertical `NukePayload` with `acceleration = i32::MAX` succeeds cleanly
+#[test]
+fn r13_vertical_payload_handles_maximum_acceleration() {
+    use glasnost_rules::sim::ProjectileType;
+    let tc = fixture::at(0, 0);
+    // Vertical `NukePayload` with `acceleration = i32::MAX` succeeds cleanly
     //    on its first movement turn under BOTH `vertical_speed_uncapped` settings.
     for uncapped in [false, true] {
         let mut r_va = fixture::ruleset();
@@ -6224,39 +6358,16 @@ fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live
             glasnost_sim::tick::step(&mut w_va);
         }
     }
+}
 
-    // 4. One secondary operation per detonation, in all three phases of
+#[test]
+fn r13_detonations_share_budget_across_game_step() {
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+    let ps_rules = persistent_particle_rules();
+    // One secondary operation per detonation, in all three phases of
     // Game::step. The warhead creates a persistent system (S-0303 claim 20).
-    let mut r_ps = fixture::ruleset();
-    r_ps.registries
-        .entry("particle_systems".into())
-        .or_default()
-        .push("FOREVERPS".into());
-    r_ps.sim.particle_systems.insert(
-        "FOREVERPS".into(),
-        ParticleSystemType {
-            lifetime: Some(-1),
-            ..Default::default()
-        },
-    );
-    r_ps.sim.warheads.insert(
-        "PSWH".into(),
-        WarheadType {
-            particle: Some("FOREVERPS".into()),
-            verses: Some(vec![Decimal("100%".into()); 11]),
-            ..Default::default()
-        },
-    );
-    r_ps.sim.weapons.insert(
-        "PSW".into(),
-        WeaponType {
-            damage: Some(10),
-            projectile: Some("Bullet".into()),
-            warhead: Some("PSWH".into()),
-            ..Default::default()
-        },
-    );
-    let ps_rules = Arc::new(SimRules::new(&r_ps, "synthetic-r13-persistent-ps"));
     let scripts = [compile_v2(
         &format!("game.trigger_weapon('PSW', {}, {}, 0)", tc.x, tc.y),
         &["start"],
@@ -6315,8 +6426,15 @@ fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live
         assert_eq!(next.world.scripted_secondary_ops, 1, "only the next timer");
     }
     assert_eq!(game.state_hash(), restored.state_hash());
+}
 
-    // 5. Persistent warhead particle systems are capped across repeated hits.
+#[test]
+fn r13_persistent_warhead_systems_obey_live_cap() {
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+    let ps_rules = persistent_particle_rules();
+    // Persistent warhead particle systems are capped across repeated hits.
     let mut w_ps = glasnost_sim::load::new_game(
         ps_rules,
         &fixture::map(),
@@ -6346,8 +6464,12 @@ fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live
         "persistent warhead particle systems must be bounded <= 1024 (got {})",
         w_ps.gas.systems.len()
     );
+}
 
-    // 6. P1-3: Exhausting the secondary debris budget must NOT cancel an ordinary
+#[test]
+fn r13_exhausted_debris_budget_keeps_primary_damage() {
+    let tc = fixture::at(0, 0);
+    // Exhausting the secondary debris budget must NOT cancel an ordinary
     //    projectile's primary detonation damage (`cluster == 1`).
     let mut w_pri = glasnost_sim::load::new_game(
         fixture::rules(),
@@ -6400,8 +6522,15 @@ fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live
         w_pri.obj(vic_pri).is_none_or(|o| o.health < hp_pri_before),
         "ordinary projectile primary detonation must still apply damage after secondary budget exhaustion"
     );
+}
 
-    // 7. P1-4: Exact live-cap enforcement (4,096 animations including in-turn trailer
+#[test]
+fn r13_animation_trailers_and_projectiles_respect_live_caps() {
+    use glasnost_rules::sim::AnimationType;
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+    // Exact live-cap enforcement (4,096 animations including in-turn trailer
     //    creation, and 4,096 projectiles blocking normal weapon launch & missile).
     let mut r_cap = fixture::ruleset();
     r_cap
@@ -6510,8 +6639,11 @@ fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live
         fired.is_none() && w_cap.projectiles.len() == 4_096,
         "normal weapon launch must obey the 4096 live projectile cap"
     );
+}
 
-    // 8. P1-5: Same-house `unit.set_owner` and `building.set_owner` detach active
+#[test]
+fn r13_same_house_transfer_detaches_mind_control() {
+    // Same-house `unit.set_owner` and `building.set_owner` detach active
     //    mind-control victim links so subsequent controller release does NOT revert
     //    ownership back to the original owner.
     let mut w_mc = glasnost_sim::load::new_game(
@@ -6582,8 +6714,12 @@ fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live
         Some(HouseId(0)),
         "same-house building.set_owner must detach mind control so release keeps House 0"
     );
+}
 
-    // 9. P2-1 & P2-2: Distinct budget-category fault details and every fenced Lua
+#[test]
+fn r13_fault_details_distinguish_spawn_and_query_limits() {
+    let tc = fixture::at(0, 0);
+    // Distinct budget-category fault details and every fenced Lua
     //    pattern in `docs/dev/lua-gameplay.md` compiles cleanly under v2 profile.
     let p_spawn_ov = compile_v2(
         &format!(
@@ -6623,7 +6759,10 @@ fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live
         "33rd query must report query budget detail (got {:?})",
         g_q.gameplay_fault_detail(1)
     );
+}
 
+#[test]
+fn r13_documented_lua_blocks_compile() {
     let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
     let mut compiled_blocks = 0usize;
     let mut in_lua = false;
@@ -6651,14 +6790,12 @@ fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live
 }
 
 #[test]
-fn r14_bounce_spawns_steering_overflow_legacy_vertical_makers_clouds_debris_and_doc_execution() {
-    use glasnost_rules::sim::{AnimationType, ProjectileType, VoxelAnimationType};
+fn r14_bouncing_debris_limits_offspring() {
+    use glasnost_rules::sim::AnimationType;
     use glasnost_sim::world::Pos;
-
     let tc = fixture::at(0, 0);
     let pt = Pos::centre(tc, 0);
-
-    // 1. P0-1: Bouncing debris with `spawn_count = 1_000_000_000` is bounded to <= 256
+    // Bouncing debris with `spawn_count = 1_000_000_000` is bounded to <= 256
     //    children per landing, charges secondary ops, and suppresses Effect::Anim
     //    allocations once the live animation cap (4,096) is reached.
     let mut r_bnc = fixture::ruleset();
@@ -6720,8 +6857,13 @@ fn r14_bounce_spawns_steering_overflow_legacy_vertical_makers_clouds_debris_and_
         w_bnc.effects.is_empty(),
         "cap-refused animation in scripted match must not append Effect::Anim"
     );
+}
 
-    // 2. P0-2: Steering nuclear payload with `rot = 1`, `speed = 100`,
+#[test]
+fn r14_steering_nuclear_payload_handles_extreme_speed() {
+    use glasnost_rules::sim::ProjectileType;
+    let tc = fixture::at(0, 0);
+    // Steering nuclear payload with `rot = 1`, `speed = 100`,
     //    `acceleration = -2_147_463_700` over elevated terrain (level 1 -> height 104)
     //    completes flight updates cleanly without overflow panic.
     let mut r_st = fixture::ruleset();
@@ -6780,8 +6922,13 @@ fn r14_bounce_spawns_steering_overflow_legacy_vertical_makers_clouds_debris_and_
     for _ in 0..10 {
         glasnost_sim::tick::step(&mut w_st);
     }
+}
 
-    // 3. P1-1: Legacy unscripted vertical payload preserves wrapping acceleration
+#[test]
+fn r14_legacy_vertical_acceleration_wraps() {
+    use glasnost_rules::sim::ProjectileType;
+    let tc = fixture::at(0, 0);
+    // Legacy unscripted vertical payload preserves wrapping acceleration
     //    semantics (no overflow panic, wrapping `sp + i32::MAX` goes negative and
     //    triggers deep-fall detonation), while capped scripted mode widens and clamps.
     let mut r_legv = fixture::ruleset();
@@ -6836,8 +6983,15 @@ fn r14_bounce_spawns_steering_overflow_legacy_vertical_makers_clouds_debris_and_
         1,
         "capped v2 vertical payload must widen/clamp safely and stay in flight"
     );
+}
 
-    // 4. P1-2: Infantry-making animations share the 4,096 live ceiling, and
+#[test]
+fn r14_infantry_makers_share_animation_cap() {
+    use glasnost_rules::sim::AnimationType;
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+    // Infantry-making animations share the 4,096 live ceiling, and
     //    lightning storm clouds are capped at <= 512.
     let mut r_sp = fixture::ruleset();
     r_sp.registries
@@ -6896,8 +7050,14 @@ fn r14_bounce_spawns_steering_overflow_legacy_vertical_makers_clouds_debris_and_
         "lightning storm clouds must obey the 512 live cap (got {})",
         w_sp.sw.clouds.len()
     );
+}
 
-    // 5. P1-3: Meteor offspring obey the 256 per-event ceiling and secondary budget,
+#[test]
+fn r14_meteor_offspring_respect_limits() {
+    use glasnost_rules::sim::{AnimationType, VoxelAnimationType};
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    // Meteor offspring obey the 256 per-event ceiling and secondary budget,
     //    and exhausted secondary allowance suppresses barrel & storm metallic debris.
     let mut r_met = fixture::ruleset();
     r_met
@@ -6973,8 +7133,11 @@ fn r14_bounce_spawns_steering_overflow_legacy_vertical_makers_clouds_debris_and_
     assert_eq!(w_sd.sw.clouds.len(), 0);
     let _ = &mut target_b;
     assert_eq!(w_sd.anims.anims.len(), anims_before);
+}
 
-    // 6. P2-1: Parse the ACTUAL manifest JSON from EVERY documented game-mode pattern
+#[test]
+fn r14_documented_manifests_drive_scripts() {
+    // Parse the ACTUAL manifest JSON from EVERY documented game-mode pattern
     //    in `docs/dev/lua-gameplay.md`, compile with its own manifest options (without
     //    forcing api_version), and execute through start + timer + destroyed ticks!
     let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
@@ -7024,18 +7187,9 @@ fn r14_bounce_spawns_steering_overflow_legacy_vertical_makers_clouds_debris_and_
 }
 
 #[test]
-fn r15_force_shield_legacy_air_railgun_cap_projectile_arith_cloud_rng_barrel_storm_and_doc_progress()
- {
-    use glasnost_rules::sim::{
-        AnimationType, OverlayType, ParticleSystemType, ParticleType, ProjectileType, UnitType,
-        VoxelAnimationType, WarheadType,
-    };
-    use glasnost_sim::world::Pos;
-
+fn r15_force_shield_handles_maximum_duration() {
     let tc = fixture::at(0, 0);
-    let pt = Pos::centre(tc, 0);
-
-    // 1. P0-1: Scripted Force Shield with `duration = i32::MAX` and `fade = -1`
+    // Scripted Force Shield with `duration = i32::MAX` and `fade = -1`
     //    must not overflow/panic on `duration - fade` and must set capped fade wait.
     let mut r_fs = fixture::ruleset();
     r_fs.sim.general.superweapons.force_shield_duration = Some(i32::MAX);
@@ -7079,8 +7233,15 @@ fn r15_force_shield_legacy_air_railgun_cap_projectile_arith_cloud_rng_barrel_sto
             .is_some_and(|(wait, _, _)| wait == i32::MAX),
         "capped Force Shield fade lead must clamp to i32::MAX without panic"
     );
+}
 
-    // 2. P1-1: Legacy unscripted visiting aircraft with `FlightLevel = i32::MAX` over
+#[test]
+fn r15_legacy_visiting_aircraft_at_extreme_altitude() {
+    use glasnost_rules::sim::UnitType;
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+    // Legacy unscripted visiting aircraft with `FlightLevel = i32::MAX` over
     //    terrain height 104 preserves exact wrapping placement (`z = 104.wrapping_add(i32::MAX)`,
     //    `cur == 1.0`), whereas capped v2 saturates safely.
     let mut r_air = fixture::ruleset();
@@ -7158,8 +7319,15 @@ fn r15_force_shield_legacy_air_railgun_cap_projectile_arith_cloud_rng_barrel_sto
         .visiting = true;
     glasnost_sim::objects::place(&mut w_air_cap, j_cap, Pos::new(pt.x, pt.y, surf), 0);
     assert_eq!(w_air_cap.obj(j_cap).unwrap().pos.z, i32::MAX);
+}
 
-    // 3. P1-2: Railgun emitters stop early once the cumulative secondary budget or
+#[test]
+fn r15_railgun_emitters_stop_at_budget() {
+    use glasnost_rules::sim::{ParticleSystemType, ParticleType, WarheadType};
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+    // Railgun emitters stop early once the cumulative secondary budget or
     //    O(1) live particle cap is exhausted, completing quickly with bounded work.
     let mut r_rg = fixture::ruleset();
     r_rg.registries
@@ -7244,8 +7412,15 @@ fn r15_force_shield_legacy_air_railgun_cap_projectile_arith_cloud_rng_barrel_sto
         "capped railgun emission must stop cleanly within particle and secondary budgets (particles={total_rg}, ops={})",
         w_rg.scripted_secondary_ops
     );
+}
 
-    // 4. P1-3: 8 concurrent vehicle-fired scalable projectiles with `spawn_delay = i32::MAX`
+#[test]
+fn r15_scalable_projectile_delay_handles_extremes() {
+    use glasnost_rules::sim::ProjectileType;
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+    // 8 concurrent vehicle-fired scalable projectiles with `spawn_delay = i32::MAX`
     //    and `missile_turn_wrap = false` with extreme negative `MissileROTVar` do not panic.
     let mut r_pr = fixture::ruleset();
     r_pr.globals.quirks.missile_turn_wrap = false;
@@ -7304,8 +7479,15 @@ fn r15_force_shield_legacy_air_railgun_cap_projectile_arith_cloud_rng_barrel_sto
     for _ in 0..16 {
         glasnost_sim::tick::step(&mut w_pr);
     }
+}
 
-    // 5. P2-4 & P2-3: Refused storm cloud at 512 cap does NOT advance scenario RNG;
+#[test]
+fn r15_storm_cloud_refusal_and_debris_budget() {
+    use glasnost_rules::sim::{AnimationType, VoxelAnimationType};
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+    // Refused storm cloud at 512 cap does NOT advance scenario RNG;
     //    actual barrel overlay detonation and actual lightning storm strike create
     //    debris with positive budget and suppress debris with exhausted budget.
     let mut r_bs = fixture::ruleset();
@@ -7500,8 +7682,11 @@ fn r15_force_shield_legacy_air_railgun_cap_projectile_arith_cloud_rng_barrel_sto
             );
         }
     }
+}
 
-    // 6. P2-1 & P2-2: Occupied-start Regicide & Direct Strike actually spawn kings /
+#[test]
+fn r15_documented_modes_progress_with_occupied_start() {
+    // Occupied-start Regicide & Direct Strike actually spawn kings /
     //    lane squads without premature draw, and Control Points / CTF progress properly.
     // Regicide with occupied start cells (simulating MCVs sitting on both start cells):
     let reg_prog = documented_program("regicide.lua");
@@ -7584,17 +7769,12 @@ fn r15_force_shield_legacy_air_railgun_cap_projectile_arith_cloud_rng_barrel_sto
 }
 
 #[test]
-fn r16_fire_particle_reload_targetless_steer_legacy_turn_air_transition_legacy_nuke_and_doc_edge_cases()
- {
-    use glasnost_rules::sim::{
-        ParticleSystemType, ParticleType, ProjectileType, UnitType, WarheadType, WeaponType,
-    };
+fn r16_fire_particle_expiry_updates_count_across_reload() {
+    use glasnost_rules::sim::{ParticleSystemType, ParticleType};
     use glasnost_sim::world::Pos;
-
     let tc = fixture::at(0, 0);
     let pt = Pos::centre(tc, 0);
-
-    // 1. P0-1: Fire particle expiry in `fire_turn` must update the cached particle
+    // Fire particle expiry in `fire_turn` must update the cached particle
     //    count so save/reload / reconnect matches original admission, RNG, IDs & hash.
     let mut r_fire = fixture::ruleset();
     r_fire
@@ -7704,8 +7884,15 @@ fn r16_fire_particle_reload_targetless_steer_legacy_turn_air_transition_legacy_n
         glasnost_sim::save::state_hash(&w_reloaded),
         "original and reloaded worlds must stay identical after fire-particle expiry"
     );
+}
 
-    // 2. P1-1 & P1-2: Targetless steering pitch when `t == i32::MIN` must not panic
+#[test]
+fn r16_targetless_steering_handles_minimum_pitch() {
+    use glasnost_rules::sim::ProjectileType;
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+    // Targetless steering pitch when `t == i32::MIN` must not panic
     //    in capped matches, AND paired legacy vs capped steering must preserve
     //    legacy `wrapping_abs()` heading retention while capped snaps cleanly.
     let mut r_st = fixture::ruleset();
@@ -7811,8 +7998,15 @@ fn r16_fire_particle_reload_targetless_steer_legacy_turn_air_transition_legacy_n
         !vel_y_by_cap[1].eq_num(glasnost_num::F64::ZERO),
         "capped steering with t == i32::MIN must snap toward goal heading (unsigned_abs)"
     );
+}
 
-    // 3. P1-3: Visiting aircraft placed while uncapped (`FlightLevel = i32::MAX` ->
+#[test]
+fn r16_visiting_aircraft_survive_cap_activation() {
+    use glasnost_rules::sim::UnitType;
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+    // Visiting aircraft placed while uncapped (`FlightLevel = i32::MAX` ->
     //    wrapped negative `pos.z`), then transitioning to `object_cap = true` and
     //    stepping climb/flight over elevated terrain & deck must not overflow.
     let mut r_air = fixture::ruleset();
@@ -7858,8 +8052,14 @@ fn r16_fire_particle_reload_targetless_steer_legacy_turn_air_transition_legacy_n
         glasnost_sim::tick::step(&mut w_air);
     }
     assert!(w_air.obj(jet).is_some());
+}
 
-    // 4. P1-4: Legacy `nuke::burst` with `detonation_altitude = i32::MAX` over elevated
+#[test]
+fn r16_legacy_nuclear_burst_above_elevated_terrain() {
+    use glasnost_rules::sim::{ProjectileType, WarheadType};
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    // Legacy `nuke::burst` with `detonation_altitude = i32::MAX` over elevated
     //    terrain preserves legacy wrapping creation, while capped mode refuses it cleanly.
     let mut r_nk = fixture::ruleset();
     r_nk.sim.warheads.insert(
@@ -7956,8 +8156,11 @@ fn r16_fire_particle_reload_targetless_steer_legacy_turn_air_transition_legacy_n
             );
         }
     }
+}
 
-    // 5. P2-1, P2-2, P2-3: Doc pattern edge cases:
+#[test]
+fn r16_documented_modes_handle_edge_cases() {
+    // P2-1, P2-2, P2-3: Doc pattern edge cases:
     //    - Regicide early king kill before tick 15 declares a clean win (not draw).
     //    - Regicide avoids corner units at (sx-2, sy-2) via `units_in_rect`.
     //    - CTF tolerates temporary carrier absence (e.g. inside transport) and recovers
@@ -8071,17 +8274,10 @@ fn r16_fire_particle_reload_targetless_steer_legacy_turn_air_transition_legacy_n
 }
 
 #[test]
-fn r17_disc_burst_bounce_spread_armed_air_shot_speed_legacy_steer_firing_spot_and_legacy_ids() {
-    use glasnost_rules::sim::{
-        AnimationType, BuildingType, OverlayType, ProjectileType, TerrainObjectType, UnitType,
-        WeaponType,
-    };
-    use glasnost_sim::world::Pos;
-
+fn r17_aircraft_disc_burst_stops_at_cap() {
+    use glasnost_rules::sim::{ProjectileType, UnitType};
     let tc = fixture::at(0, 0);
-    let pt = Pos::centre(tc, 0);
-
-    // 1. P0-1: Aircraft disc-laser weapon with `burst = i32::MAX` in a capped match
+    // Aircraft disc-laser weapon with `burst = i32::MAX` in a capped match
     //    must stop within the disc cap & secondary work budget instead of OOMing.
     let mut r_disc = fixture::ruleset();
     r_disc.sim.projectiles.insert(
@@ -8153,8 +8349,14 @@ fn r17_disc_burst_bounce_spread_armed_air_shot_speed_legacy_steer_firing_spot_an
         );
     }
     let _ = (dj, tgt_d);
+}
 
-    // 2. P0-2: Bouncing resource animation with `tiberium_spread_radius = 1_000_000`
+#[test]
+fn r17_bouncing_resource_spread_is_bounded() {
+    use glasnost_rules::sim::AnimationType;
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    // Bouncing resource animation with `tiberium_spread_radius = 1_000_000`
     //    and a tree on an adjacent germinable cell finishes within the capped budget.
     let mut r_bnc = fixture::ruleset();
     r_bnc
@@ -8221,8 +8423,14 @@ fn r17_disc_burst_bounce_spread_armed_air_shot_speed_legacy_steer_firing_spot_an
         "bouncing resource spread must stay within capped secondary work budget (got {})",
         w_bnc.scripted_secondary_ops
     );
+}
 
-    // 3. P0-3: Landable armed strafer with `FlightLevel = i32::MAX` ordered via
+#[test]
+fn r17_landable_strafer_handles_extreme_altitude() {
+    use glasnost_rules::sim::UnitType;
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    // Landable armed strafer with `FlightLevel = i32::MAX` ordered via
     //    `unit.order_attack_cell` onto level-1 terrain must not overflow destination height.
     let mut r_str = fixture::ruleset();
     let mut strafer: UnitType = r_str.sim.aircraft.get("JET").unwrap().clone();
@@ -8269,8 +8477,14 @@ fn r17_disc_burst_bounce_spread_armed_air_shot_speed_legacy_steer_firing_spot_an
         glasnost_sim::tick::step(&mut w_str);
     }
     assert!(w_str.obj(st_id).is_some());
+}
 
-    // 4. P0-4 & P1-1: Building with extreme `target_coord_offset` (`i32::MIN` and `i32::MAX`)
+#[test]
+fn r17_extreme_building_target_offset_does_not_overflow() {
+    use glasnost_rules::sim::ProjectileType;
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    // Building with extreme `target_coord_offset` (`i32::MIN` and `i32::MAX`)
     //    must not overflow `shot_speed` or `aim_target_point`, AND legacy vs capped
     //    steering with `table_root_distance = false` must keep the projectile in flight
     //    rather than falsely casting `root_n > i32::MAX` negative.
@@ -8406,8 +8620,13 @@ fn r17_disc_burst_bounce_spread_armed_air_shot_speed_legacy_steer_firing_spot_an
             "steering projectile must remain in flight (not falsely detonate via negative root cast), capped={capped}"
         );
     }
+}
 
-    // 5. P1-2: Non-strafing aircraft with `ROT = 2` visible projectile and range
+#[test]
+fn r17_nonstrafing_aircraft_steers_safely() {
+    use glasnost_rules::sim::{ProjectileType, UnitType};
+    let tc = fixture::at(0, 0);
+    // Non-strafing aircraft with `ROT = 2` visible projectile and range
     //    `8388607` cells (`2147483392` leptons) must finish `firing_spot` rapidly
     //    in a capped match via geometric radius skipping + secondary budget.
     let mut r_rng = fixture::ruleset();
@@ -8469,8 +8688,15 @@ fn r17_disc_burst_bounce_spread_armed_air_shot_speed_legacy_steer_firing_spot_an
         w_rng.scripted_secondary_ops <= 2_048,
         "huge-range firing_spot search must complete within capped secondary budget"
     );
+}
 
-    // 6. P1-3: Legacy uncapped worlds preserve the final representable ID allocation
+#[test]
+fn r17_legacy_world_allows_last_id() {
+    use glasnost_rules::sim::AnimationType;
+    use glasnost_sim::world::Pos;
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+    // Legacy uncapped worlds preserve the final representable ID allocation
     //    (`u32::MAX - 1` -> `u32::MAX`) and `save::load` acceptance of `next_id == u32::MAX`,
     //    while refusing overflow past `u32::MAX` and keeping capped worlds `< u32::MAX`.
     let mut r_id = fixture::ruleset();
@@ -8549,8 +8775,11 @@ fn r17_disc_burst_bounce_spread_armed_air_shot_speed_legacy_steer_firing_spot_an
         glasnost_sim::save::load(&cap_save, id_rules, fixture::catalogue()).is_err(),
         "capped save with next_id == u32::MAX must be rejected"
     );
+}
 
-    // 7. P2-2 & P2-3: CTF resolves exact carrier ID & clears stale tags; Regicide
+#[test]
+fn r17_documented_modes_handle_lost_carriers_and_kings() {
+    // CTF resolves exact carrier ID & clears stale tags; Regicide
     //    tolerates temporary off-map king absence (< 300 ticks) without instant defeat.
     // 7a. P2-2: CTF stale carrier tag is cleared when another unit holds the flag.
     let ctf_prog = documented_program("ctf.lua");
