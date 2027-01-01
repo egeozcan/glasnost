@@ -24,7 +24,8 @@ use serde::Deserialize;
 
 use crate::mapview::build::{Assets, find_type, rule_bool};
 pub(crate) use composite::{Composite, Composites};
-pub(crate) use mesh::rig::{MAX_ANIMATED_TRIANGLES, sample_time};
+use mesh::RigDecodeBudget;
+pub(crate) use mesh::rig::sample_time;
 pub(crate) use raster::{AnimatedKey, AnimatedPoseRequest, Poses};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use resources::resource_name;
@@ -686,9 +687,7 @@ struct LayerLoader<'a, 'b> {
     seen_icons: BTreeSet<TypeRef>,
     model_pixels: &'b mut u64,
     sheet_pixels: &'b mut u64,
-    rig_bytes: &'b mut u64,
-    rig_expanded_tris: &'b mut usize,
-    rig_keyframes: &'b mut usize,
+    rig_budget: &'b mut RigDecodeBudget,
     rig_sweep_tris: &'b mut u64,
     pack: &'b mut Pack,
     warnings: &'b mut Vec<String>,
@@ -746,26 +745,7 @@ impl LayerLoader<'_, '_> {
         if let Some(result) = self.raw_rigs.get(&key) {
             return result.clone();
         }
-        let result = match mesh::load_rig(&mut self.files, file).await {
-            Ok(rig) => {
-                // Charge cross-layer rig budgets before admitting the rig.
-                let next_bytes = self.rig_bytes.checked_sub(rig.retained_bytes);
-                let next_tris = self.rig_expanded_tris.checked_sub(rig.total_triangles);
-                let next_keys = self.rig_keyframes.checked_sub(rig.expanded_key_values);
-                match (next_bytes, next_tris, next_keys) {
-                    (Some(b), Some(t), Some(k)) => {
-                        *self.rig_bytes = b;
-                        *self.rig_expanded_tris = t;
-                        *self.rig_keyframes = k;
-                        Ok(rig)
-                    }
-                    (None, _, _) => Err("rig retained byte budget exceeded"),
-                    (_, None, _) => Err("rig triangle budget exceeded"),
-                    (_, _, None) => Err("rig keyframe budget exceeded"),
-                }
-            }
-            Err(e) => Err(e),
-        };
+        let result = mesh::load_rig(&mut self.files, file, self.rig_budget).await;
         self.raw_rigs.insert(key, result.clone());
         result
     }
@@ -847,6 +827,42 @@ impl LayerLoader<'_, '_> {
     }
 
     async fn install(&mut self, id: usize, entry_num: usize, entry: Entry) -> Result<()> {
+        let Entry::Model(model) = &entry else {
+            return self.install_entry(id, entry_num, entry).await;
+        };
+
+        // A later failure (including rest-pose rasterization) must drop any
+        // new cached geometry along with its charges. Previously admitted
+        // files in either load mode must stay cached and charged.
+        let body = model.file.to_ascii_lowercase();
+        let new_rig = !self.raw_rigs.contains_key(&body);
+        let new_mesh = !self.meshes.contains_key(&body);
+        let new_sources: Vec<_> = std::iter::once(&model.file)
+            .chain(&model.turret_file)
+            .chain(&model.barrel_file)
+            .map(|name| name.to_ascii_lowercase())
+            .filter(|key| !self.raw_meshes.contains_key(key))
+            .collect();
+        let before = (*self.rig_budget, *self.rig_sweep_tris, self.files.triangles);
+        let result = self.install_entry(id, entry_num, entry).await;
+        if result.is_err() {
+            (*self.rig_budget, *self.rig_sweep_tris, self.files.triangles) = before;
+            // Rig decoding always comes first, so its failures remain valid
+            // as the pack allowance shrinks. Keep those negative cache hits.
+            if new_rig && self.raw_rigs.get(&body).is_some_and(|rig| rig.is_ok()) {
+                self.raw_rigs.remove(&body);
+            }
+            if new_mesh {
+                self.meshes.remove(&body);
+            }
+            for key in new_sources {
+                self.raw_meshes.remove(&key);
+            }
+        }
+        result
+    }
+
+    async fn install_entry(&mut self, id: usize, entry_num: usize, entry: Entry) -> Result<()> {
         match entry {
             Entry::Model(m) => {
                 let ModelEntry {
@@ -909,13 +925,14 @@ impl LayerLoader<'_, '_> {
                             Some(bf) => Some(self.load_raw_mesh(bf).await?),
                             None => None,
                         };
-                        let assembled_tris = rig
-                            .total_triangles
-                            .saturating_add(turret_raw.as_ref().map_or(0, |t| t.triangle_count()))
-                            .saturating_add(barrel_raw.as_ref().map_or(0, |b| b.triangle_count()));
-                        if assembled_tris > MAX_ANIMATED_TRIANGLES {
-                            return Err("animated model exceeds 16384 triangle limit");
-                        }
+                        self.rig_budget.reserve_rest(
+                            std::iter::once(rig.rest_size()).chain(
+                                turret_raw
+                                    .iter()
+                                    .chain(&barrel_raw)
+                                    .map(|part| part.rest_size()),
+                            ),
+                        )?;
                         let centre =
                             rig.rest_min + (rig.rest_max - rig.rest_min) * Vec3::new(0.5, 0.0, 0.5);
                         let t_off = Vec3::from(turret_offset);
@@ -1020,13 +1037,7 @@ impl LayerLoader<'_, '_> {
                             size, yaw, shadow, swept_min, swept_max,
                         )?;
 
-                        // Charge derived rest mesh triangles against cross-layer rig expanded tris.
-                        let next_tris = self
-                            .rig_expanded_tris
-                            .checked_sub(rig.total_triangles)
-                            .ok_or("rig triangle budget exceeded")?;
                         let body_mesh = rig.evaluate_rest(centre, inv_span)?;
-                        *self.rig_expanded_tris = next_tris;
                         let turret_mesh = turret_raw
                             .as_ref()
                             .map(|t| t.scale_part(inv_span))
@@ -1312,6 +1323,15 @@ impl Bundle {
 pub(crate) async fn stage_files(
     read: &mut impl FnMut(&str, u64) -> Result<Vec<u8>>,
 ) -> std::result::Result<(), String> {
+    stage_files_with_budget(read, &mut RigDecodeBudget::default()).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn stage_files_with_budget(
+    read: &mut impl FnMut(&str, u64) -> Result<Vec<u8>>,
+    pack_budget: &mut RigDecodeBudget,
+) -> std::result::Result<(), String> {
+    let mut budget = *pack_budget;
     let mut files = Resources::staging(read);
     let bytes = files.read(MANIFEST).await?;
     let (version, entries) = package_entries(&bytes)?;
@@ -1319,26 +1339,48 @@ pub(crate) async fn stage_files(
         let mut v2_upgraded = false;
         files.enable_v2_budgets(&mut v2_upgraded);
     }
-    let mut static_models = BTreeSet::new();
-    let mut animated_rigs = BTreeSet::new();
+    let mut static_models = BTreeMap::new();
+    let mut animated_rigs = BTreeMap::new();
     for (i, entry) in entries.iter().enumerate() {
         let names = declared_files(entry, version, i)?;
         match entry {
             Entry::Model(m) => {
+                let animated = m.animations.is_some()
+                    && matches!(resources::extension(&m.file).as_str(), "gltf" | "glb");
+                let mut parts = Vec::with_capacity(names.len());
                 for (pos, name) in names.into_iter().enumerate() {
                     let error =
                         |why: &'static str| format!("{DIRECTORY}/{name} (entry {}): {why}", i + 1);
-                    let is_rig_body = pos == 0
-                        && m.animations.is_some()
-                        && matches!(resources::extension(name).as_str(), "gltf" | "glb");
-                    let folded = name.to_ascii_lowercase();
-                    if is_rig_body {
-                        if animated_rigs.insert(folded) {
-                            mesh::load_rig(&mut files, name).await.map_err(error)?;
+                    let is_rig_body = animated && pos == 0;
+                    let cache = if is_rig_body {
+                        &mut animated_rigs
+                    } else {
+                        &mut static_models
+                    };
+                    let size = match cache.entry(name.to_ascii_lowercase()) {
+                        std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            let size = if is_rig_body {
+                                mesh::load_rig(&mut files, name, &mut budget)
+                                    .await
+                                    .map_err(error)?
+                                    .rest_size()
+                            } else {
+                                mesh::load_raw(&mut files, name)
+                                    .await
+                                    .map_err(error)?
+                                    .rest_size()
+                            };
+                            e.insert(size);
+                            size
                         }
-                    } else if static_models.insert(folded) {
-                        mesh::load_raw(&mut files, name).await.map_err(error)?;
-                    }
+                    };
+                    parts.push(size);
+                }
+                if animated {
+                    budget.reserve_rest(parts).map_err(|why| {
+                        format!("{DIRECTORY}/{} (entry {}): {why}", m.file, i + 1)
+                    })?;
                 }
             }
             Entry::Icon { .. } | Entry::Sprite(_) => {
@@ -1353,6 +1395,7 @@ pub(crate) async fn stage_files(
             }
         }
     }
+    *pack_budget = budget;
     Ok(())
 }
 
@@ -1372,9 +1415,7 @@ struct LoadBudgets {
     v1_decode_pixels: u64,
     v2_decode_upgraded: bool,
     triangles: usize,
-    rig_bytes: u64,
-    rig_expanded_tris: usize,
-    rig_keyframes: usize,
+    rig_budget: RigDecodeBudget,
     rig_sweep_tris: u64,
     next_id: usize,
 }
@@ -1390,9 +1431,7 @@ impl Default for LoadBudgets {
             v1_decode_pixels: resources::PACK_PIXELS,
             v2_decode_upgraded: false,
             triangles: resources::PACK_TRIANGLES,
-            rig_bytes: MAX_RIG_RETAINED_BYTES,
-            rig_expanded_tris: MAX_RIG_EXPANDED_TRIS,
-            rig_keyframes: MAX_EXPANDED_KEY_VALUES_PACK,
+            rig_budget: RigDecodeBudget::default(),
             rig_sweep_tris: MAX_SWEEP_TRIS_PACK,
             next_id: 0,
         }
@@ -1461,9 +1500,7 @@ async fn load_layer<'a>(
         seen_icons: BTreeSet::new(),
         model_pixels: &mut budgets.model_pixels,
         sheet_pixels: &mut layer_sheet,
-        rig_bytes: &mut budgets.rig_bytes,
-        rig_expanded_tris: &mut budgets.rig_expanded_tris,
-        rig_keyframes: &mut budgets.rig_keyframes,
+        rig_budget: &mut budgets.rig_budget,
         rig_sweep_tris: &mut budgets.rig_sweep_tris,
         pack,
         warnings,

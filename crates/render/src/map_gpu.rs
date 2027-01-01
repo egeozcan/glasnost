@@ -484,6 +484,24 @@ impl RetiredAtlasBytes {
         }
     }
 
+    /// Charge an allocation until its queue completes. Register the returned
+    /// one-shot callback with `Queue::on_submitted_work_done`.
+    #[must_use = "register the returned retirement callback with the queue"]
+    pub fn begin_retire(
+        self: &Arc<Self>,
+        rgba_bytes: u64,
+        indexed_bytes: u64,
+    ) -> impl FnOnce() + Send + Sync + 'static + use<> {
+        if rgba_bytes > 0 {
+            self.rgba.fetch_add(rgba_bytes, Ordering::Relaxed);
+        }
+        if indexed_bytes > 0 {
+            self.indexed.fetch_add(indexed_bytes, Ordering::Relaxed);
+        }
+        let counter = Arc::clone(self);
+        move || counter.finish_retire(rgba_bytes, indexed_bytes)
+    }
+
     fn finish_retire(&self, rgba_bytes: u64, indexed_bytes: u64) {
         if rgba_bytes > 0 {
             self.rgba.fetch_sub(rgba_bytes, Ordering::Relaxed);
@@ -2818,20 +2836,7 @@ impl MapRenderer {
         if rgba_bytes == 0 && indexed_bytes == 0 {
             return;
         }
-        if rgba_bytes > 0 {
-            self.retired_bytes
-                .rgba
-                .fetch_add(rgba_bytes, Ordering::Relaxed);
-        }
-        if indexed_bytes > 0 {
-            self.retired_bytes
-                .indexed
-                .fetch_add(indexed_bytes, Ordering::Relaxed);
-        }
-        let counter = Arc::clone(&self.retired_bytes);
-        queue.on_submitted_work_done(move || {
-            counter.finish_retire(rgba_bytes, indexed_bytes);
-        });
+        queue.on_submitted_work_done(self.retired_bytes.begin_retire(rgba_bytes, indexed_bytes));
     }
 
     fn retire_rgba_bytes(&self, queue: &wgpu::Queue, bytes: u64) {

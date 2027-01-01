@@ -3008,6 +3008,20 @@ mod tests {
         test_model(id, id + 1, mesh, size, shadow, max_scale)
     }
 
+    impl Model {
+        /// Small synthetic model for map-view admission tests.
+        pub(crate) fn test_triangle(id: usize) -> Self {
+            unit_tri_model(id, 32, true, 1, 1)
+        }
+    }
+
+    impl Poses {
+        pub(crate) fn limit_animated_for_test(&mut self, slots: usize, work: usize) {
+            self.max_animated_poses = slots;
+            self.max_work_units_per_redraw = work;
+        }
+    }
+
     #[test]
     fn pinned_rest_pose_survives_retire_clear_and_tier2_eviction() {
         let model = unit_tri_model(1, 32, true, 2, 1);

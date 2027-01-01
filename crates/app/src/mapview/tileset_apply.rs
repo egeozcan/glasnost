@@ -491,7 +491,9 @@ pub(crate) struct CliffFaceKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct PropCacheKey {
     pub image_ptr: usize,
-    pub frame: u32,
+    pub crop: [u32; 4],
+    pub logical_size: (i32, i32),
+    pub scale: u8,
     pub density: u8,
 }
 
@@ -883,10 +885,15 @@ impl TilesetCache {
         let cell = frame % count;
         let max_d = max_density.min(prop.scale).max(1);
         let ptr = std::sync::Arc::as_ptr(&prop.image) as usize;
+        let (pw, ph) = prop.physical_size;
+        let ox = (cell % prop.columns) * pw;
+        let oy = (cell / prop.columns) * ph;
         for d in (1..=max_d).rev() {
             let key = PropCacheKey {
                 image_ptr: ptr,
-                frame: cell,
+                crop: [ox, oy, pw, ph],
+                logical_size: prop.logical_size,
+                scale: prop.scale,
                 density: d,
             };
             if let Some(&id) = self.props.get(&key) {
@@ -899,9 +906,6 @@ impl TilesetCache {
             if self.cpu_bytes.saturating_add(need) > self.cpu_cap {
                 continue;
             }
-            let (pw, ph) = prop.physical_size;
-            let ox = (cell % prop.columns) * pw;
-            let oy = (cell / prop.columns) * ph;
             let mut rgba = Vec::with_capacity((tw * th * 4) as usize);
             for dy in 0..th {
                 let sy = if d == prop.scale {
@@ -1180,6 +1184,52 @@ mod tests {
         // 180 rows above foot r1=299 -> r=119: body_depth = 32427 < 32440 (visible!)
         assert_eq!(upright_body_depth(299, 119, 0, 0, 20), 32427);
         assert!(upright_body_depth(299, 119, 0, 0, 20) < td_cliff);
+    }
+
+    #[test]
+    fn shared_prop_sheet_respects_each_grid_and_density_in_both_orders() {
+        let image = std::sync::Arc::new(image::RgbaImage::from_fn(64, 32, |x, _| {
+            image::Rgba(if x < 32 {
+                [235, 0, 0, 255]
+            } else {
+                [0, 0, 170, 255]
+            })
+        }));
+        let prop = |columns| PropSpec {
+            image: image.clone(),
+            columns,
+            rows: 1,
+            scale: 2,
+            physical_size: (64 / columns, 32),
+            logical_size: (32 / columns as i32, 16),
+            offset: [0; 2],
+            shadow: false,
+        };
+        let ambiance = BiomeAmbiance::default();
+        for order in [[1, 2], [2, 1]] {
+            let mut cache = TilesetCache::default();
+            let mut scene = Scene::default();
+            for density in [2, 1] {
+                if density == 1 {
+                    cache.evict_for_tier(&mut scene, GpuDegradeTier::Tier1);
+                }
+                for columns in order {
+                    for frame in 0..columns {
+                        let id = cache
+                            .try_get_prop(&mut scene, &prop(columns), frame, density, &ambiance)
+                            .unwrap();
+                        let w = 32 / columns * u32::from(density);
+                        assert_eq!(scene.logical_size(id), (32 / columns, 16));
+                        assert_eq!(scene.image_scale(id), density);
+                        assert_eq!(scene.images[id as usize].width(), w);
+                        for (i, p) in scene.rgb_indices(id).unwrap().iter().enumerate() {
+                            let blue = frame == 1 || (columns == 1 && (i as u32 % w) >= w / 2);
+                            assert_eq!(*p, if blue { [0, 0, 170, 0] } else { [235, 0, 0, 0] });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

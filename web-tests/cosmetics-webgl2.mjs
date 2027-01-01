@@ -1,177 +1,293 @@
-// WebGL2 browser smoke test for Issue #635 client-only cosmetic shaders
-// (64-byte ViewUniform biome_fog, TerrainGrade, StatusTint + STYLED_FLAG,
-// Paint::Additive, and SpotKind::AlphaBlend).
-//
-// Run after `cargo xtask web --release` (with `--free-pack DIR`) or `cargo xtask site` (with `--site`):
-//   node web-tests/cosmetics-webgl2.mjs --free-pack free-pack [--browser chromium|firefox|webkit] [--out DIR] [--headed]
-//   node web-tests/cosmetics-webgl2.mjs --site [--browser chromium|firefox|webkit] [--out DIR] [--headed]
-//
-// Checks that enabling a purely synthetic client_only cosmetic ZIP:
-//   1. Compiles and runs all WebGL2 shaders cleanly without page or shader errors;
-//   2. Produces bit-for-bit identical start and tick-16 simulation hashes compared to stock;
-//   3. Visually changes rendered WebGL2 battlefield pixels (custom biome + biome_fog + StatusTint);
-//   4. Removes cleanly without leaving errors.
+// Issue #635. The WebGL2 smoke lane and standalone command both use the same
+// two synthetic skirmishes. A generated Free Pack or site can also exercise
+// the original import, comparison and removal flow on its own first map.
+// node web-tests/cosmetics-webgl2.mjs [--free-pack DIR | --site] [--browser chromium|firefox|webkit] [--out DIR] [--headed]
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium, firefox, webkit } from "playwright";
-import { cosmeticSuite } from "./mod-fixture.mjs";
+import { cosmeticInstall, cosmeticSuite } from "./mod-fixture.mjs";
 
-const { values } = parseArgs({
-  options: {
-    "free-pack": { type: "string" },
-    site: { type: "boolean" },
-    out: { type: "string" },
-    browser: { type: "string", default: "chromium" },
-    headed: { type: "boolean" },
-  },
-});
-
-if (!values.site && !values["free-pack"]) {
-  throw new Error("Pass --free-pack DIR or --site");
-}
-
-const root = fileURLToPath(new URL(values.site ? "../dist/site/" : "../dist/web/", import.meta.url));
-const engines = { chromium, firefox, webkit };
-assert.ok(Object.hasOwn(engines, values.browser), "Choose chromium, firefox or webkit");
-const options = {
-  chromium: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] },
-  firefox: { firefoxUserPrefs: { "webgl.force-enabled": true } },
-  webkit: {},
-};
-
-const browser = await engines[values.browser].launch({ headless: !values.headed, ...options[values.browser] });
-const page = await browser.newPage({ viewport: { width: 960, height: 600 }, hasTouch: true });
-const errors = [];
-const shaderErrors = [];
-page.on("pageerror", (e) => errors.push(e.message));
-page.on("console", (m) => {
-  const text = m.text();
-  if (/shader|wgsl|glsl|validation error|uniform|panic/i.test(text) && m.type() === "error") {
-    shaderErrors.push(text);
-  }
-});
-page.setDefaultTimeout(45_000);
-
-const frames = () =>
-  page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
-const click = async (x, y) => {
-  await page.mouse.click(x, y);
-  await frames();
-};
-async function shot(name) {
-  if (!values.out) return;
-  fs.mkdirSync(values.out, { recursive: true });
-  await page.screenshot({ path: path.join(values.out, `${name}.png`) });
-}
-async function waitMod(state) {
-  await page.waitForFunction((s) => document.body.dataset.glasnostMod === s, state);
-  await frames();
-}
-async function waitList(state) {
-  await page.waitForFunction((s) => document.body.dataset.glasnostMods === s, state);
-  await frames();
-}
-async function leave() {
-  await page.keyboard.press("Escape");
-  await frames();
-  await click(480, 345);
-  await page.waitForFunction(() => !document.body.dataset.glasnostView);
-  await frames();
-}
-async function playSkirmish(label) {
-  await click(480, 272);
-  await page.waitForFunction(() => document.body.dataset.glasnostMap === "setup");
-  await click(723, 500);
-  await page.waitForFunction(() => !!document.body.dataset.glasnostView && !!document.body.dataset.glasnostTick16);
-  await frames();
-  const { glasnostMap: map, glasnostStart: start, glasnostTick16: tick16, glasnostBackend: backend } =
-    await page.evaluate(() => ({ ...document.body.dataset }));
-  assert.equal(backend, "WebGL2", `expected WebGL2 backend, got ${backend}`);
-  assert.match(map, /^map-[0-9a-f]{16}$/);
-  assert.match(start, /^[0-9a-f]{64}$/);
-  assert.match(tick16, /^[0-9a-f]{64}$/);
-  const png = await page.locator("canvas").screenshot();
-  await shot(label);
-  await leave();
-  return { map, start, tick16, png };
-}
-
-try {
-  await page.route("**/*", async (route) => {
-    const url = new URL(route.request().url());
-    const rel = url.pathname.endsWith("/") ? url.pathname + "index.html" : url.pathname;
-    const file = path.resolve(root, "." + rel);
-    if (url.hostname !== "127.0.0.1" || !file.startsWith(root) || route.request().method() !== "GET") {
-      errors.push(`unexpected request: ${route.request().url()}`);
-      return route.abort();
+async function mountSynthetic(page) {
+  // Avoid the Firefox directory-upload protocol race. The game reads top-level
+  // File names when webkitRelativePath is empty (crates/app/src/files.rs).
+  const files = Object.entries(cosmeticInstall()).map(([name, bytes]) => [name, bytes.toString("base64")]);
+  await page.locator("#glasnost-folder").evaluate((input, files) => {
+    const data = new DataTransfer();
+    for (const [name, encoded] of files) {
+      data.items.add(new File([Uint8Array.from(atob(encoded), c => c.charCodeAt(0))], name));
     }
-    return fs.statSync(file, { throwIfNoEntry: false })?.isFile()
-      ? route.fulfill({ path: file })
-      : route.fulfill({ status: 404 });
+    input.files = data.files;
+    input.dispatchEvent(new Event("change"));
+  }, files);
+}
+
+// Run inside the test page. The skirmish pacer takes at most one tick per
+// update (S-0201 claim 17). Freeze its clock on the presented frame before
+// the next update, leaving browser compositing and Playwright timers live.
+function watchMatch({ synthetic, active }) {
+  const ticks = synthetic ? [2, 16] : [16];
+  const now = performance.now.bind(performance);
+  let held, offset = 0;
+  Object.defineProperty(performance, "now", { configurable: true, value: () => held ?? now() - offset });
+  const result = window.cosmetics = { captured: null, cpu: false, styled: false, terrain: false };
+  const observer = new MutationObserver(() => {
+    if (!document.body.dataset.glasnostBattlefield) return;
+    const frame = JSON.parse(document.body.dataset.glasnostBattlefield);
+    if (!frame.gpu) result.cpu = true;
+    if (result.captured === null && frame.tick >= ticks[0]) {
+      ticks.shift();
+      held = performance.now();
+      result.captured = frame;
+    }
   });
+  observer.observe(document.body, { attributes: true, attributeFilter: ["data-glasnost-battlefield"] });
 
-  // Fixed clock so both skirmishes receive the exact same host_seed (193).
-  await page.clock.setFixedTime(new Date(400 * 2 ** 32 + 193));
-  const pathName = values.site ? "/play/" : "/";
-  await page.goto(`http://127.0.0.1${pathName}?mode=game&backend=webgl2&probe=1`);
-  await page.waitForFunction(() => document.body.dataset.glasnostStatus === "presented");
-  if (!values.site) {
-    await page.locator("#glasnost-folder").setInputFiles(path.resolve(values["free-pack"]));
+  const gl = WebGL2RenderingContext.prototype;
+  const upload = gl.bufferSubData;
+  if (synthetic && active) {
+    document.body.dataset.glasnostProbeTier = "1";
+    // Inspect the actual 80-byte map_gpu::Instance uploads. The shader's
+    // styled bit only changes protected pixels under total shroud, so a
+    // brightly lit tint alone could never catch a dropped bit. Check the
+    // resident asset scale on the direct-colour terrain instances too.
+    gl.bufferSubData = function (target, dst, src, start = 0, count = 0) {
+      const unit = src.BYTES_PER_ELEMENT ?? 1;
+      const length = count ? count * unit : src.byteLength - start * unit;
+      if (length % 80 === 0 && ArrayBuffer.isView(src)) {
+        const words = new DataView(src.buffer, src.byteOffset + start * unit, length);
+        for (let at = 0; at < length; at += 80) {
+          const flags = words.getUint32(at + 44, true); // depth.w
+          const paint = words.getUint32(at + 52, true); // paint.y
+          const mode = (paint >>> 7) & 7;
+          if (mode === 1 && (flags >>> 8) === 0xc800f8 && (flags & 32)) result.styled = true;
+          const tile = (flags & 3) === 0;
+          const residentScale = 1 + ((flags >>> 3) & 3);
+          if (tile && mode === 7 && (paint & 32) && residentScale === 1) result.terrain = true;
+        }
+      }
+      return upload.apply(this, arguments);
+    };
   }
-  await waitMod("base");
-  if (values.site) await page.locator("#loader").waitFor({ state: "hidden" });
+  window.resumeMatch = () => {
+    offset = now() - held;
+    held = undefined;
+    result.captured = null;
+    if (!ticks.length) {
+      observer.disconnect();
+      Object.defineProperty(performance, "now", { configurable: true, value: now });
+      delete document.body.dataset.glasnostProbeTier;
+      gl.bufferSubData = upload;
+    }
+  };
+}
 
-  // 1. Baseline skirmish with stock presentation.
-  const base = await playSkirmish("cosmetics-base");
-  await waitMod("base");
+// Compare the interiors of the synthetic shapes, avoiding rasterisation
+// edges. Offsets from the first scout's anchor in the fixed camera (S-0101
+// F1). The second scout is 6 cells away, or (+180,+90) in map pixels.
+const targets = {
+  ground: [-180, -80], lit: [-30, 15], body: [0, -5], tipLow: [0, -22],
+  tipHigh: [0, -42], vane: [21, -21], overlay: [0, -72],
+  spark: [48, 0], decal: [-48, 0], beam: [90, 45],
+};
 
-  // 2. Load synthetic client-only cosmetic ZIP (vfx.json + tilesets.json).
-  await click(480, 400);
-  await waitList("draft/0/0/0");
-  const [chooser] = await Promise.all([page.waitForEvent("filechooser"), click(175, 60)]);
-  await chooser.setFiles(cosmeticSuite());
-  await waitList("draft/0/1/1");
-  await click(780, 570);
-  await waitList("closed/1");
-  await waitMod("active");
+async function battlefield(page, frame, output) {
+  const [x, y, width, height] = frame.rect;
+  const png = await page.screenshot({ clip: { x, y, width, height }, path: output });
+  return page.evaluate(async ({ image, targets }) => {
+    const bitmap = new Image();
+    bitmap.src = "data:image/png;base64," + image;
+    await bitmap.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(bitmap, 0, 0);
+    const x = Math.floor(bitmap.width / 2), y = Math.floor(bitmap.height / 2);
+    const samples = {};
+    for (const [name, [dx, dy]] of Object.entries(targets)) {
+      samples[name] = Array.from(ctx.getImageData(x + dx, y + dy, 1, 1).data.slice(0, 3));
+    }
+    return samples;
+  }, { image: png.toString("base64"), targets });
+}
 
-  // 3. Re-run the exact same skirmish with custom biome, biome_fog, StatusTint & VFX active.
-  await page.clock.setFixedTime(new Date(400 * 2 ** 32 + 193));
-  const cosmetic = await playSkirmish("cosmetics-active");
-  await waitMod("active");
+function checkPixels(stock, custom) {
+  const early = custom[2], late = custom[16];
+  // Fixed RGB565 references, independent of the app's compositor. The
+  // 160/128/96 tile has a 1/.75/.5 grade. The adjacent cell gains 240
+  // per mille after impact (S-0525 F1/F7, S-0104 claims 11 and 15).
+  const amber = [156, 89, 41], pink = [255, 0, 206];
+  function expect(actual, expected, what) {
+    assert.ok(actual.every((v, i) => Math.abs(v - expected[i]) <= 2),
+      `${what}: expected ${expected}, got ${actual}`);
+  }
+  expect(stock[2].lit, [82, 81, 82], "stock terrain before impact");
+  expect(stock[16].lit, [99, 101, 99], "stock terrain after impact");
+  expect(early.lit, amber, "graded terrain before impact");
+  expect(late.lit, [189, 113, 57], "relit graded terrain");
+  expect(late.ground, amber, "terrain outside the field");
+  expect(early.body, pink, "status tint");
+  expect(late.body, pink, "fixed root joint");
+  expect(early.tipLow, pink, "tip joint at tick 2");
+  expect(early.tipHigh, amber, "empty space above the tip at tick 2");
+  expect(late.tipHigh, pink, "raised tip joint at tick 16");
+  expect(late.tipLow, [181, 109, 49], "vacated tip position");
+  expect(early.vane, amber, "vane destination before translation");
+  expect(late.vane, pink, "translated unskinned node");
+  expect(late.overlay, [0, 255, 33], "status overlay");
+  expect(early.beam, [16, 207, 214], "two overlapping alpha beams");
+  expect(early.spark, [156, 89, 247], "additive sprite particle");
+  expect(early.decal, [156, 190, 41], "additive ground decal");
+  expect(late.decal, [181, 251, 49], "relit ground decal");
+}
 
-  // Assert strict determinism isolation (zero simulation impact) AND visual change on WebGL2 canvas.
-  assert.equal(cosmetic.map, base.map, "client-only cosmetic pack changed map id");
-  assert.equal(cosmetic.start, base.start, "client-only cosmetic pack changed start state hash");
-  assert.equal(cosmetic.tick16, base.tick16, "client-only cosmetic pack changed tick-16 state hash");
-  assert.notEqual(
-    Buffer.compare(base.png, cosmetic.png),
-    0,
-    "client-only cosmetic biome/VFX produced identical canvas pixels to stock",
-  );
+export async function checkCosmetics(browser, {
+  url, outDir, timeoutMs = 60_000, freePack, site = false, root,
+}) {
+  const synthetic = !freePack && !site;
+  const page = await browser.newPage({ viewport: { width: 960, height: 600 }, deviceScaleFactor: 1 });
+  page.setDefaultTimeout(timeoutMs);
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("console", m => {
+    if (/battlefield is drawn on the CPU/i.test(m.text()) ||
+        (m.type() === "error" && /shader|wgsl|glsl|validation error|uniform|panic/i.test(m.text()))) {
+      errors.push(m.text());
+    }
+  });
+  if (outDir) fs.mkdirSync(outDir, { recursive: true });
+  const file = name => outDir && path.join(outDir, `cosmetics-${name}.png`);
+  const frames = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const click = async (x, y) => {
+    await page.mouse.click(x, y);
+    await frames();
+  };
+  const wait = async (key, value) => {
+    await page.waitForFunction(([k, v]) => document.body.dataset[k] === v, [key, value]);
+    await frames();
+  };
+  async function match(active) {
+    const name = active ? "active" : "base";
+    await click(480, 272);
+    await wait("glasnostMap", "setup");
+    await page.evaluate(watchMatch, { synthetic, active });
+    await click(723, 500);
+    const pixels = {};
+    let last;
+    for (const tick of synthetic ? [2, 16] : [16]) {
+      await page.waitForFunction(() => window.cosmetics.captured !== null);
+      const { captured, cpu, styled, terrain } = await page.evaluate(() => window.cosmetics);
+      assert.equal(captured.tick, tick, "missed requested presentation tick");
+      assert.ok(captured.gpu && !cpu, "battlefield fell back to the CPU");
+      assert.equal(captured.quality, "low");
+      if (synthetic && active) {
+        assert.equal(captured.tier, 1, "expected reduced residency");
+        assert.ok(terrain, "missing 1x direct-colour terrain upload");
+        assert.ok(styled, "missing styled model upload");
+      }
+      pixels[tick] = await battlefield(page, captured, file(`${name}-${tick}`));
+      last = captured;
+      if (tick !== 16) await page.evaluate(() => window.resumeMatch());
+    }
+    const data = await page.evaluate(() => ({ ...document.body.dataset }));
+    await page.evaluate(() => window.resumeMatch());
+    assert.equal(data.glasnostBackend, "WebGL2");
+    assert.equal(data.glasnostRenderScale, "1");
+    assert.match(last.map, /^map-[0-9a-f]{16}$/);
+    const identity = { map: last.map, rect: last.rect, view: data.glasnostView };
+    for (const key of ["glasnostRules", "glasnostStart", "glasnostTick16", "glasnostReplay16"]) {
+      assert.match(data[key], /^[0-9a-f]{64}$/, key);
+      identity[key] = data[key];
+    }
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => JSON.parse(document.body.dataset.glasnostFiles).state === "options");
+    await click(480, 345);
+    await wait("glasnostView", "");
+    return { identity, pixels };
+  }
 
-  // 4. Clean removal.
-  await click(480, 400);
-  await waitList("draft/1/1/1");
-  await click(831, 170);
-  await waitList("draft/1/0/0");
-  await click(780, 570);
-  await waitList("closed/0");
-  await waitMod("base");
+  try {
+    if (root) {
+      await page.route("**/*", route => {
+        const request = new URL(route.request().url());
+        const rel = request.pathname.endsWith("/") ? request.pathname + "index.html" : request.pathname;
+        const local = path.resolve(root, "." + rel);
+        if (request.hostname !== "127.0.0.1" || !local.startsWith(root) || route.request().method() !== "GET") {
+          errors.push(`unexpected request: ${request}`);
+          return route.abort();
+        }
+        return fs.statSync(local, { throwIfNoEntry: false })?.isFile()
+          ? route.fulfill({ path: local }) : route.fulfill({ status: 404 });
+      });
+    }
+    // Date.now supplies host_seed. The paced tick clock is performance.now.
+    await page.clock.setFixedTime(new Date(400 * 2 ** 32 + 193));
+    await page.addInitScript(() => {
+      localStorage.setItem("glasnost.settings", "version=2\nscale=100\ndisplay=1\nvfx_quality=low\n");
+    });
+    await page.goto(url);
+    await wait("glasnostStatus", "presented");
+    if (synthetic) await mountSynthetic(page);
+    else if (freePack) await page.locator("#glasnost-folder").setInputFiles(path.resolve(freePack));
+    if (site) await page.locator("#loader").waitFor({ state: "hidden" });
+    await wait("glasnostMod", "base");
+    assert.match(await page.getAttribute("body", "data-glasnost-mount"), /^mounted:/);
+    const base = await match(false);
+    await click(480, 400);
+    await wait("glasnostMods", "draft/0/0/0");
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser"), click(175, 60)]);
+    assert.equal(await chooser.element().getAttribute("id"), "glasnost-mod");
+    await chooser.setFiles(cosmeticSuite(synthetic ? "SCOUT" : "MESKIFF"));
+    await wait("glasnostMods", "draft/0/1/1");
+    await click(780, 570);
+    await wait("glasnostMods", "closed/1");
+    await wait("glasnostMod", "active");
+    const custom = await match(true);
+    assert.deepEqual(custom.identity, base.identity, "cosmetics changed simulation, replay or viewport");
+    if (synthetic) checkPixels(base.pixels, custom.pixels);
+    else assert.notDeepEqual(custom.pixels[16], base.pixels[16], "unchanged battlefield");
+    await click(480, 400);
+    await wait("glasnostMods", "draft/1/1/1");
+    await click(831, 170);
+    await wait("glasnostMods", "draft/1/0/0");
+    await click(780, 570);
+    await wait("glasnostMods", "closed/0");
+    await wait("glasnostMod", "base");
+    assert.deepEqual(errors, []);
+    console.log(`WebGL2 cosmetics passed on ${base.identity.map}, matching state and replay hashes`);
+  } catch (error) {
+    if (outDir) await page.screenshot({ path: file("failure") }).catch(() => {});
+    console.error("Cosmetics state", await page.evaluate(() => ({ ...document.body.dataset })).catch(() => null), errors);
+    throw error;
+  } finally {
+    await page.close();
+  }
+}
 
-  assert.deepEqual(errors, [], `unexpected page errors: ${errors.join("; ")}`);
-  assert.deepEqual(shaderErrors, [], `unexpected WebGL2 shader errors: ${shaderErrors.join("; ")}`);
-  console.log(
-    `WebGL2 cosmetics smoke passed: map=${base.map}, start=${base.start.slice(0, 12)}, tick16=${base.tick16.slice(0, 12)} (hashes identical, pixels distinct).`,
-  );
-} catch (e) {
-  await shot("cosmetics-failure").catch(() => {});
-  console.error("Last state", await page.evaluate(() => ({ ...document.body.dataset })), errors, shaderErrors);
-  throw e;
-} finally {
-  await browser.close();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { values } = parseArgs({ options: {
+    "free-pack": { type: "string" }, site: { type: "boolean" }, out: { type: "string" },
+    browser: { type: "string", default: "chromium" }, headed: { type: "boolean" },
+  } });
+  const engines = { chromium, firefox, webkit };
+  assert.ok(Object.hasOwn(engines, values.browser), "Choose chromium, firefox or webkit");
+  const options = {
+    chromium: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] },
+    firefox: { firefoxUserPrefs: { "webgl.force-enabled": true } },
+    webkit: {},
+  };
+  const browser = await engines[values.browser].launch({ headless: !values.headed, ...options[values.browser] });
+  try {
+    await checkCosmetics(browser, {
+      url: `http://127.0.0.1${values.site ? "/play/" : "/"}?mode=game&backend=webgl2&probe=1`,
+      root: fileURLToPath(new URL(values.site ? "../dist/site/" : "../dist/web/", import.meta.url)),
+      site: values.site, freePack: values["free-pack"], outDir: values.out,
+    });
+  } finally {
+    await browser.close();
+  }
 }

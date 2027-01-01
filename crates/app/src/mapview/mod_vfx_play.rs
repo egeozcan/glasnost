@@ -264,6 +264,7 @@ struct ActiveDecal {
 #[derive(Clone, Debug)]
 enum ParticleProvenance {
     Free,
+    Target(EffectEndpoint),
     Attached { host: ObjectId, displacement: Pos },
     SourceVehicle(ObjectId),
     Warning(ObjectId),
@@ -283,19 +284,34 @@ struct ActiveParticle {
     provenance: ParticleProvenance,
 }
 
-/// Endpoint provenance for an active beam.
+/// Endpoint provenance shared by beams and weapon-target particles.
 #[derive(Clone, Copy, Debug)]
-enum BeamEndpoint {
+enum EffectEndpoint {
     Fixed(Pos),
     LiveObject { id: ObjectId },
     AuthorizedKill { pos: Pos },
 }
 
+impl EffectEndpoint {
+    fn visible_pos(self, w: &World, mode: ViewMode, sight: Option<&WatchSight>) -> Option<Pos> {
+        let p = match self {
+            Self::Fixed(pos) | Self::AuthorizedKill { pos } => pos,
+            Self::LiveObject { id } => {
+                if !TickEffectIndex::live_body_authorized(w, mode, sight, id) {
+                    return None;
+                }
+                glasnost_sim::combat::range::target_point(w, Target::Object(id))
+            }
+        };
+        point_visible(w, mode.house(), sight, p).then_some(p)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ActiveBeam {
     spec_id: BeamId,
-    from: BeamEndpoint,
-    to: BeamEndpoint,
+    from: EffectEndpoint,
+    to: EffectEndpoint,
     age_ms: f32,
     duration_ms: f32,
     /// Pre-generated spawn-time arc jitter offsets (NEVER call `self.rng` in `draw_*`).
@@ -507,8 +523,9 @@ impl ModVfxPlayer {
         self.delayed.clear();
         self.trail_accum.clear();
         self.unit_tags.clear();
-        self.last_decal_snapshot.clear();
-        self.last_decal_paints.clear();
+        // These describe the scene still on screen. Compare them with the
+        // replacement prefix even if the new viewer has no active decals.
+        self.carried_budget = None;
         self.active_decal_image_ids.clear();
         self.decal_paint_dirty = false;
         if let Some(r) = rules {
@@ -567,6 +584,13 @@ impl ModVfxPlayer {
         let report = self
             .frames
             .downgrade_in_place_for_tier(scene, max_scale, |id| sheets.get(&id));
+        if !report.duplicate_remap.is_empty() {
+            self.active_decal_image_ids = self
+                .active_decal_image_ids
+                .iter()
+                .map(|&id| report.duplicate_remap.get(&id).copied().unwrap_or(id))
+                .collect();
+        }
         if tier >= GpuDegradeTier::Tier2 {
             let mut keep = protected_ids.clone();
             keep.extend(self.active_decal_image_ids.iter().copied());
@@ -725,7 +749,7 @@ impl ModVfxPlayer {
         });
     }
 
-    fn spawn_beam(&mut self, spec_id: BeamId, from: BeamEndpoint, to: BeamEndpoint) {
+    fn spawn_beam(&mut self, spec_id: BeamId, from: EffectEndpoint, to: EffectEndpoint) {
         let Some(vfx) = self.vfx.as_ref().cloned() else {
             return;
         };
@@ -1092,13 +1116,14 @@ impl ModVfxPlayer {
                     };
 
                     // Resolve target anchor and target authorization (L08, F06).
-                    let resolved_target: Option<(Pos, BeamEndpoint, DecalAnchor)> = match *target {
+                    let resolved_target: Option<(Pos, EffectEndpoint, DecalAnchor)> = match *target
+                    {
                         Target::Cell(c) => {
                             let p = Pos::centre(c, 0);
                             let tp = Pos::new(p.x, p.y, w.surface_at(p.x, p.y));
                             point_visible(w, viewer, sight, tp).then_some((
                                 tp,
-                                BeamEndpoint::Fixed(tp),
+                                EffectEndpoint::Fixed(tp),
                                 DecalAnchor::Ground {
                                     pos: tp,
                                     kill_hidden_from: None,
@@ -1113,7 +1138,7 @@ impl ModVfxPlayer {
                                 );
                                 point_visible(w, viewer, sight, tp).then_some((
                                     tp,
-                                    BeamEndpoint::LiveObject { id: tid },
+                                    EffectEndpoint::LiveObject { id: tid },
                                     DecalAnchor::ObjectTarget { target: tid },
                                 ))
                             } else {
@@ -1124,7 +1149,7 @@ impl ModVfxPlayer {
                                     .map(|kill| {
                                         (
                                             kill.pos,
-                                            BeamEndpoint::AuthorizedKill { pos: kill.pos },
+                                            EffectEndpoint::AuthorizedKill { pos: kill.pos },
                                             DecalAnchor::Ground {
                                                 pos: kill.pos,
                                                 kill_hidden_from: Some(kill.hidden_from.clone()),
@@ -1138,7 +1163,7 @@ impl ModVfxPlayer {
                     // Beams require BOTH muzzle and target anchor authorized & visible.
                     if let Some((_, to_ep, _)) = resolved_target.as_ref() {
                         for &bid in &hook.beams {
-                            self.spawn_beam(bid, BeamEndpoint::LiveObject { id: *firer }, *to_ep);
+                            self.spawn_beam(bid, EffectEndpoint::LiveObject { id: *firer }, *to_ep);
                         }
                     }
 
@@ -1164,12 +1189,12 @@ impl ModVfxPlayer {
                             }
                         }
                         HookAnchor::Target => {
-                            if let Some((tp, _, decal_anchor)) = resolved_target {
+                            if let Some((tp, endpoint, decal_anchor)) = resolved_target {
                                 for &pid in &hook.particles {
                                     self.spawn_particles_from_spec(
                                         pid,
                                         tp,
-                                        ParticleProvenance::Free,
+                                        ParticleProvenance::Target(endpoint),
                                         &mut spawns_left,
                                     );
                                 }
@@ -1903,7 +1928,6 @@ impl ModVfxPlayer {
             self.carried_budget = Some(budget);
             return;
         }
-        let viewer = view_mode.house();
         let max_scale = self.gpu_tier.max_scale();
         let mut sensors: Option<Vec<ObjectId>> = None;
         if scene.rows.is_empty() {
@@ -1996,7 +2020,6 @@ impl ModVfxPlayer {
                 stack: None,
             });
         }
-        let _ = viewer;
         self.carried_budget = Some(budget);
     }
 
@@ -2011,6 +2034,10 @@ impl ModVfxPlayer {
         let viewer = view_mode.house();
         match prov {
             ParticleProvenance::Free => point_visible(w, viewer, sight, pos),
+            ParticleProvenance::Target(endpoint) => {
+                endpoint.visible_pos(w, view_mode, sight).is_some()
+                    && point_visible(w, viewer, sight, pos)
+            }
             ParticleProvenance::Attached { host, displacement } => {
                 if !TickEffectIndex::live_body_authorized(w, view_mode, sight, *host) {
                     return false;
@@ -2054,7 +2081,6 @@ impl ModVfxPlayer {
         let Some(vfx) = &self.vfx else {
             return;
         };
-        let viewer = view_mode.house();
         let caps = VfxTierCaps::of(self.quality);
         let mut spots: Vec<Spot> = Vec::new();
         let mut tested = 0usize;
@@ -2068,21 +2094,7 @@ impl ModVfxPlayer {
             let Some(spec) = vfx.beams.get(usize::from(b.spec_id.0)) else {
                 continue;
             };
-            let resolve_ep = |ep: BeamEndpoint| -> Option<Pos> {
-                match ep {
-                    BeamEndpoint::Fixed(p) => point_visible(w, viewer, sight, p).then_some(p),
-                    BeamEndpoint::LiveObject { id } => {
-                        if !TickEffectIndex::live_body_authorized(w, view_mode, sight, id) {
-                            return None;
-                        }
-                        let p = w.reference_point(id);
-                        point_visible(w, viewer, sight, p).then_some(p)
-                    }
-                    BeamEndpoint::AuthorizedKill { pos } => {
-                        point_visible(w, viewer, sight, pos).then_some(pos)
-                    }
-                }
-            };
+            let resolve_ep = |ep: EffectEndpoint| ep.visible_pos(w, view_mode, sight);
             let (Some(from_p), Some(to_p)) = (resolve_ep(b.from), resolve_ep(b.to)) else {
                 continue;
             };
@@ -2427,6 +2439,12 @@ impl ModVfxPlayer {
         })
     }
 
+    /// The effects prefix is immutable across any number of status-only redraws.
+    pub(crate) fn status_budget(&self, render_scale: u32) -> SpriteDrawBudget {
+        self.carried_budget
+            .unwrap_or_else(|| SpriteDrawBudget::for_quality(self.quality, render_scale))
+    }
+
     /// Emits custom status overlay sprites in `draw_status` for actually drawn bodies,
     /// enforcing `GpuDegradeTier` (`Tier2+` trims optional overlays) and carried `SpriteDrawBudget`.
     #[allow(clippy::too_many_arguments)]
@@ -2436,7 +2454,7 @@ impl ModVfxPlayer {
         anchor: (i32, i32),
         object_code: u32,
         style: &ResolvedStatusStyle,
-        render_scale: u32,
+        budget: &mut SpriteDrawBudget,
         out: &mut Vec<Item>,
     ) {
         if self.gpu_tier >= GpuDegradeTier::Tier2 {
@@ -2448,15 +2466,9 @@ impl ModVfxPlayer {
         let Some(sheet) = self.sheets.get(&sheet_id) else {
             return;
         };
-        let mut budget = self
-            .carried_budget
-            .unwrap_or_else(|| SpriteDrawBudget::for_quality(self.quality, render_scale));
-        let max_scale = self.gpu_tier.max_scale();
-        let Some(density) = budget.try_charge(sheet, max_scale) else {
-            self.carried_budget = Some(budget);
+        let Some(density) = budget.try_charge(sheet, self.gpu_tier.max_scale()) else {
             return;
         };
-        self.carried_budget = Some(budget);
         let Some(image) = self
             .frames
             .try_get_scaled(scene, sheet, style.overlay_frame, density)
@@ -2602,6 +2614,183 @@ mod tests {
         assert!(!remaining.contains(&StatusId(2))); // 1200
         assert!(!remaining.contains(&StatusId(5))); // 1500
         assert!(remaining.contains(&StatusId(6))); // 1600
+    }
+
+    /// spec: S-0516 claims 28, 29 and 37, S-0110 claim 8.
+    #[test]
+    fn lingering_target_bursts_recheck_body_reference_and_particle_sight() {
+        use crate::game::mod_vfx::{ParticleEmitterSpec, ParticleSpriteSpec};
+        use glasnost_sim::cloak::disguise::{Disguise, DisguiseAs};
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let house = HouseId(0);
+        let mode = ViewMode::LocalPlayer(house);
+        let c = testkit::mid(40, 0, 0);
+        let from = Pos::centre(c, 0);
+        let firer = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, c, 0);
+        let victim = testkit::spawn(
+            &mut w,
+            SimKind::Vehicle,
+            "CART",
+            1,
+            testkit::mid(40, 2, 0),
+            0,
+        );
+        shroud::area_reveal(&mut w, house, from, 5);
+        let weapon = w.rules().combat.weapons[0].name.to_ascii_uppercase();
+        let emitter = ParticleEmitterSpec {
+            count: 1,
+            lifetime_ms: [1000; 2],
+            speed: [0.0; 2],
+            spread_deg: 0.0,
+            gravity: 0.0,
+            drag: 0.0,
+            z_offset: 0,
+            size: 2,
+            color_start: [255; 4],
+            color_end: [255; 4],
+            blend: BlendMode::Alpha,
+            trail_interval_ms: 0,
+            sprite: None,
+        };
+        let sprite = ParticleSpriteSpec {
+            sheet: VfxSpriteSheet {
+                file: "burst.png".into(),
+                image: Arc::new(RgbaImage::from_pixel(2, 2, Rgba([255; 4]))),
+                sheet_id: 0,
+                columns: 1,
+                rows: 1,
+                scale: 1,
+                physical_size: (2, 2),
+                logical_size: (2, 2),
+                offset: [0; 2],
+            },
+            fps: 1.0,
+            loop_frames: false,
+        };
+        let mut vfx = ModVfx::default();
+        vfx.particles.push(ParticleEmitterSpec {
+            sprite: Some(sprite),
+            ..emitter.clone()
+        });
+        vfx.particles.push(emitter);
+        vfx.hooks.push(CompiledHook {
+            on: HookEvent::Weapon,
+            target: Some(weapon.clone()),
+            particles: vec![ParticleId(0), ParticleId(1)],
+            beams: vec![],
+            decals: vec![],
+            anchor: HookAnchor::Target,
+            apply_status: None,
+            health_below_pct: 50,
+            delay_ms: 0,
+            provider: ProviderId::Loose,
+        });
+        vfx.hook_index.insert((HookEvent::Weapon, Some(weapon)), 0);
+        // Delays are legal on animation hooks. An attached ShotAnim must
+        // recheck the same host both at release and on every later draw.
+        vfx.hooks.push(CompiledHook {
+            on: HookEvent::Anim,
+            target: Some("BURST".into()),
+            delay_ms: 50,
+            ..vfx.hooks[0].clone()
+        });
+        vfx.hook_index
+            .insert((HookEvent::Anim, Some("BURST".into())), 1);
+        let mut player = ModVfxPlayer::new(Some(Arc::new(vfx)), VfxQuality::High, Some(w.rules()));
+        let shot = |target| Effect::Shot {
+            firer,
+            weapon: 0,
+            from,
+            report: 0,
+            gattling: false,
+            target,
+        };
+        let dead = ObjectId(999);
+        let attached = Effect::ShotAnim {
+            name: "BURST".into(),
+            pos: w.obj(victim).unwrap().pos,
+            delay: None,
+            attached: Some((victim, Pos::default())),
+            z_adjust: None,
+            id: None,
+        };
+        let effects = [
+            attached,
+            shot(Target::Object(victim)),
+            shot(Target::Cell(c)),
+            shot(Target::Object(dead)),
+            Effect::Killed {
+                id: dead,
+                pos: from,
+                live_kind: Some(SimKind::Vehicle),
+                type_index: Some(0),
+                hidden_from: Vec::new(),
+            },
+        ];
+        player.take_effects(
+            &w,
+            &effects,
+            &TickEffectIndex::build(&effects),
+            &[DeployAnimSource::Unrelated; 5],
+            50.0,
+            mode,
+            None,
+        );
+        assert_eq!(player.delayed.len(), 1);
+        player.take_effects(&w, &[], &TickEffectIndex::build(&[]), &[], 50.0, mode, None);
+        assert!(player.delayed.is_empty());
+        let mut scene = Scene::default();
+        let mut check = |player: &mut ModVfxPlayer, w: &World, count: usize| {
+            scene.items.clear();
+            scene.spots.clear();
+            player.draw_textured_particles(
+                w,
+                &mut scene,
+                mode,
+                None,
+                None,
+                SpriteDrawBudget::for_quality(VfxQuality::High, 1),
+            );
+            player.draw_spots(w, &mut scene, mode, None, None);
+            assert_eq!(scene.items.len(), count);
+            assert_eq!(scene.spots[0].spots.len(), 4 * count);
+        };
+        check(&mut player, &w, 4);
+        w.obj_mut(victim).unwrap().cloak.disguise = Some(Disguise {
+            what: Some(DisguiseAs::Vehicle(0)),
+            house: Some(house),
+            since: 0,
+        });
+        check(&mut player, &w, 2);
+        w.obj_mut(victim).unwrap().cloak.disguise = None;
+        w.obj_mut(victim).unwrap().cloak.state = CloakState::Cloaked;
+        check(&mut player, &w, 2);
+        let target = w.obj_mut(victim).unwrap();
+        target.cloak.state = CloakState::Uncloaked;
+        target.owner = Some(house);
+        target.pos = Pos::centre(testkit::mid(40, 16, 0), 0);
+        assert!(TickEffectIndex::live_body_authorized(
+            &w, mode, None, victim
+        ));
+        assert!(!point_visible(
+            &w,
+            Some(house),
+            None,
+            w.reference_point(victim)
+        ));
+        check(&mut player, &w, 2);
+        w.obj_mut(victim).unwrap().pos = from;
+        check(&mut player, &w, 4);
+        for p in player.particles.iter_mut().filter(|p| {
+            matches!(
+                p.provenance,
+                ParticleProvenance::Attached { .. }
+                    | ParticleProvenance::Target(EffectEndpoint::LiveObject { .. })
+            )
+        }) {
+            p.x = Pos::centre(testkit::mid(40, 16, 0), 0).x as f32;
+        }
+        check(&mut player, &w, 2);
     }
 
     #[test]

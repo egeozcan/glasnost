@@ -3,7 +3,7 @@
 //! directly while keeping static `gltf::load` strictly isolated.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::mem::size_of;
+use std::ops::Range;
 
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use serde::Deserialize;
@@ -15,8 +15,8 @@ use super::super::rig::{
     MAX_KEYFRAMES_PER_SAMPLER, MAX_RIG_INSTANCES, MAX_SKINS, QUAT_NORM_TOL, RawRig, RigGeometry,
     RigInstance, RigNode, RigNodeTransform, RigSkin, RigVertex, SamplerData, SamplerValues,
 };
-use super::{Resources, Result, buffer, material};
-use buffer::{Arrays, Usage};
+use super::{Resources, Result, RigDecodeBudget, buffer, material};
+use buffer::{Arrays, Rows, Usage};
 
 #[derive(Deserialize)]
 struct Asset {
@@ -194,11 +194,143 @@ impl RigDocument {
     }
 }
 
+/// Only borrowed views go in the plan. No vertex or index arrays are expanded
+/// until all active mesh instances and animation samplers fit.
+struct PrimitivePlan<'a> {
+    prim: &'a Primitive,
+    positions: Rows<'a>,
+    indices: Option<Rows<'a>>,
+}
+
+impl PrimitivePlan<'_> {
+    fn count(&self) -> usize {
+        self.indices
+            .as_ref()
+            .map_or(self.positions.count, |v| v.count)
+    }
+
+    fn vertex_capacity(&self) -> usize {
+        // A sparse indexed primitive cannot reference more than one vertex per index.
+        self.count().min(self.positions.count)
+    }
+}
+
+struct GeometryPlan<'a> {
+    ranges: BTreeMap<usize, Range<usize>>,
+    primitives: Vec<PrimitivePlan<'a>>,
+    instance_count: usize,
+}
+
+fn plan_geometry<'a>(
+    doc: &'a RigDocument,
+    raw_order: &[(usize, Option<usize>)],
+    arrays: &'a Arrays<'_>,
+    budget: &mut RigDecodeBudget,
+) -> Result<GeometryPlan<'a>> {
+    // Count the entire active scene before constructing any primitive list.
+    let mut uses = BTreeMap::<usize, usize>::new();
+    let mut instance_count = 0;
+    for &(raw_id, _) in raw_order {
+        let node = &doc.nodes[raw_id];
+        if node.skin.is_some_and(|i| i >= doc.skins.len()) {
+            return Err("unknown skin");
+        }
+        let Some(mesh_idx) = node.mesh else { continue };
+        let mesh = doc.meshes.get(mesh_idx).ok_or("unknown mesh")?;
+        let n = mesh.primitives.len();
+        if n == 0 {
+            return Err("empty mesh");
+        }
+        if n > MAX_RIG_INSTANCES - instance_count {
+            return Err("too many rig instances");
+        }
+        instance_count += n;
+        *uses.entry(mesh_idx).or_default() += 1;
+    }
+    if instance_count == 0 {
+        return Err("empty geometry");
+    }
+    budget.reserve_array::<RigInstance>(instance_count)?;
+
+    let mut model_remaining = MAX_ANIMATED_TRIANGLES;
+    let mut ranges = BTreeMap::new();
+    let mut primitives = Vec::new();
+    for (mesh_idx, copies) in uses {
+        let start = primitives.len();
+        for prim in &doc.meshes[mesh_idx].primitives {
+            let positions = arrays.rows(prim.attributes.position, Usage::Position)?;
+            let indices = prim
+                .indices
+                .map(|id| arrays.rows(id, Usage::Indices))
+                .transpose()?;
+            let data = PrimitivePlan {
+                prim,
+                positions,
+                indices,
+            };
+            if !data.count().is_multiple_of(3) {
+                return Err("incomplete triangle");
+            }
+            // One raw allocation, but every instance expands in the pose.
+            let triangles = data.count() / 3;
+            let expanded = triangles
+                .checked_mul(copies)
+                .ok_or("rig triangle budget exceeded")?;
+            model_remaining = model_remaining
+                .checked_sub(expanded)
+                .ok_or("animated model exceeds 16384 triangle limit")?;
+            budget.reserve_triangles(expanded)?;
+            budget.reserve_array::<RigGeometry>(1)?;
+            budget.reserve_array::<[u32; 3]>(triangles)?;
+            budget.reserve_array::<RigVertex>(data.vertex_capacity())?;
+            if prim.attributes.joints_0.is_some() {
+                budget.reserve_array::<([u16; 4], [f32; 4])>(data.vertex_capacity())?;
+            }
+            primitives.push(data);
+        }
+        ranges.insert(mesh_idx, start..primitives.len());
+    }
+    Ok(GeometryPlan {
+        ranges,
+        primitives,
+        instance_count,
+    })
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct DecodeStats {
+    primitives: usize,
+    samplers: usize,
+    payload_bytes: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DECODE_STATS: std::cell::RefCell<DecodeStats> = std::cell::RefCell::default();
+}
+
+fn payload_vec<T>(count: usize) -> Vec<T> {
+    let values = Vec::with_capacity(count);
+    #[cfg(test)]
+    DECODE_STATS.with_borrow_mut(|stats| stats.payload_bytes += values.capacity() * size_of::<T>());
+    values
+}
+
 fn decode_primitive(
-    prim: &Primitive,
+    plan: PrimitivePlan<'_>,
     materials: &[super::Material],
     arrays: &Arrays<'_>,
 ) -> Result<(RigGeometry, Option<u16>)> {
+    #[cfg(test)]
+    DECODE_STATS.with_borrow_mut(|stats| stats.primitives += 1);
+    let count = plan.count();
+    let capacity = plan.vertex_capacity();
+    let PrimitivePlan {
+        prim,
+        positions,
+        indices: indices_rows,
+    } = plan;
     let attr = &prim.attributes;
     if prim.mode.unwrap_or(4) != 4 || prim.targets.is_some() {
         return Err("expected TRIANGLES without morph targets");
@@ -214,15 +346,10 @@ fn decode_primitive(
         Some(i) if i < materials.len() - 1 => i + 1,
         _ => return Err("unknown primitive material"),
     };
-    let positions = arrays.rows(attr.position, Usage::Position)?;
     let uv = attr.uv.map(|i| arrays.rows(i, Usage::Uv)).transpose()?;
     let colours = attr
         .colour
         .map(|i| arrays.rows(i, Usage::Colour))
-        .transpose()?;
-    let indices_rows = prim
-        .indices
-        .map(|i| arrays.rows(i, Usage::Indices))
         .transpose()?;
     let joints_rows = attr
         .joints_0
@@ -247,21 +374,12 @@ fn decode_primitive(
     {
         return Err("inconsistent attribute lengths");
     }
-    let count = indices_rows.as_ref().map_or(positions.count, |v| v.count);
-    if count == 0 || !count.is_multiple_of(3) {
-        return Err("incomplete triangle");
-    }
-    let tri_count = count / 3;
-    if tri_count > MAX_ANIMATED_TRIANGLES {
-        return Err("animated model exceeds 16384 triangle limit");
-    }
-
     // Compact referenced vertices only so sparse vertex buffers do not bloat storage.
     let mut remap: BTreeMap<usize, u32> = BTreeMap::new();
-    let mut vertices = Vec::new();
-    let mut skinning = joints_rows.as_ref().map(|_| Vec::new());
+    let mut vertices = payload_vec(capacity);
+    let mut skinning = joints_rows.as_ref().map(|_| payload_vec(capacity));
     let mut max_raw_joint: Option<u16> = None;
-    let mut indices = Vec::with_capacity(tri_count);
+    let mut indices = payload_vec(count / 3);
 
     for i in (0..count).step_by(3) {
         let mut tri = [0u32; 3];
@@ -342,11 +460,19 @@ fn decode_primitive(
     ))
 }
 
-fn decode_sampler(
+struct SamplerPlan<'a> {
+    interpolation: Interpolation,
+    path: AnimPath,
+    input: Rows<'a>,
+    output: Rows<'a>,
+}
+
+fn plan_sampler<'a>(
     sampler: &AnimSampler,
     path: AnimPath,
-    arrays: &Arrays<'_>,
-) -> Result<(SamplerData, f32, usize)> {
+    arrays: &'a Arrays<'_>,
+    budget: &mut RigDecodeBudget,
+) -> Result<SamplerPlan<'a>> {
     let interpolation = match sampler.interpolation.as_deref() {
         None | Some("LINEAR") => Interpolation::Linear,
         Some("STEP") => Interpolation::Step,
@@ -366,7 +492,49 @@ fn decode_sampler(
     if count < min_keys {
         return Err("insufficient animation keyframes");
     }
-    let mut times = Vec::with_capacity(count);
+    // The per-sampler key limit above also bounds this multiplication.
+    let values = if interpolation == Interpolation::CubicSpline {
+        count * 3
+    } else {
+        count
+    };
+    let usage = match path {
+        AnimPath::Translation | AnimPath::Scale => Usage::Vec3Float,
+        AnimPath::Rotation => Usage::Vec4Float,
+    };
+    let output = arrays.rows(sampler.output, usage)?;
+    if output.count != values {
+        return Err("animation output count mismatch");
+    }
+    budget.key_values = budget
+        .key_values
+        .checked_sub(values)
+        .ok_or("rig keyframe budget exceeded")?;
+    budget.reserve_array::<SamplerData>(1)?;
+    budget.reserve_array::<f32>(count)?;
+    match path {
+        AnimPath::Translation | AnimPath::Scale => budget.reserve_array::<Vec3>(values)?,
+        AnimPath::Rotation => budget.reserve_array::<Vec4>(values)?,
+    }
+    Ok(SamplerPlan {
+        interpolation,
+        path,
+        input,
+        output,
+    })
+}
+
+fn decode_sampler(plan: SamplerPlan<'_>) -> Result<SamplerData> {
+    #[cfg(test)]
+    DECODE_STATS.with_borrow_mut(|stats| stats.samplers += 1);
+    let SamplerPlan {
+        interpolation,
+        path,
+        input,
+        output: out,
+    } = plan;
+    let count = input.count;
+    let mut times = payload_vec(count);
     for i in 0..count {
         let t = input.scalar(i);
         if !t.is_finite() || !(0.0..=MAX_CLIP_DURATION_SEC).contains(&t) {
@@ -377,21 +545,10 @@ fn decode_sampler(
         }
         times.push(t);
     }
-    let duration = *times.last().unwrap();
-    let expected_out = if interpolation == Interpolation::CubicSpline {
-        count * 3
-    } else {
-        count
-    };
-
     let values = match path {
         AnimPath::Translation | AnimPath::Scale => {
-            let out = arrays.rows(sampler.output, Usage::Vec3Float)?;
-            if out.count != expected_out {
-                return Err("animation output count mismatch");
-            }
-            let mut vecs = Vec::with_capacity(expected_out);
-            for i in 0..expected_out {
+            let mut vecs = payload_vec(out.count);
+            for i in 0..out.count {
                 let v = out.vec3(i);
                 if !v.is_finite() || v.abs().max_element() > MAX_COORD_ABS {
                     return Err("invalid animation output value");
@@ -401,12 +558,8 @@ fn decode_sampler(
             SamplerValues::Vec3(vecs)
         }
         AnimPath::Rotation => {
-            let out = arrays.rows(sampler.output, Usage::Vec4Float)?;
-            if out.count != expected_out {
-                return Err("animation output count mismatch");
-            }
-            let mut vecs = Vec::with_capacity(expected_out);
-            for i in 0..expected_out {
+            let mut vecs = payload_vec(out.count);
+            for i in 0..out.count {
                 let v = out.vec4(i);
                 if !v.is_finite() || v.abs().max_element() > MAX_COORD_ABS {
                     return Err("invalid animation rotation value");
@@ -424,66 +577,20 @@ fn decode_sampler(
         }
     };
 
-    Ok((
-        SamplerData {
-            interpolation,
-            times,
-            values,
-        },
-        duration,
-        expected_out,
-    ))
-}
-
-fn estimate_rig_bytes(
-    nodes: &[RigNode],
-    geometries: &[RigGeometry],
-    instances: &[RigInstance],
-    skins: &[RigSkin],
-    samplers: &[SamplerData],
-    clips: &[AnimClip],
-) -> Result<u64> {
-    let mut total: u64 = 0;
-    let mut add = |bytes: usize| -> Result<()> {
-        total = total
-            .checked_add(bytes as u64)
-            .ok_or("rig retained byte size overflow")?;
-        Ok(())
-    };
-    add(nodes.len().saturating_mul(size_of::<RigNode>()))?;
-    add(instances.len().saturating_mul(size_of::<RigInstance>()))?;
-    for g in geometries {
-        add(g.vertices.len().saturating_mul(size_of::<RigVertex>()))?;
-        if let Some(s) = &g.skinning {
-            add(s.len().saturating_mul(size_of::<([u16; 4], [f32; 4])>()))?;
-        }
-        add(g.indices.len().saturating_mul(size_of::<[u32; 3]>()))?;
-    }
-    for s in skins {
-        add(s.joints.len().saturating_mul(size_of::<usize>()))?;
-        add(s.inv_bind.len().saturating_mul(size_of::<Mat4>()))?;
-    }
-    for s in samplers {
-        add(s.times.len().saturating_mul(size_of::<f32>()))?;
-        match &s.values {
-            SamplerValues::Vec3(v) => add(v.len().saturating_mul(size_of::<Vec3>()))?,
-            SamplerValues::Vec4(v) => add(v.len().saturating_mul(size_of::<Vec4>()))?,
-        }
-    }
-    for c in clips {
-        add(c.channels.len().saturating_mul(size_of::<AnimChannel>()))?;
-        if let Some(name) = &c.name {
-            add(name.len())?;
-        }
-    }
-    Ok(total)
+    Ok(SamplerData {
+        interpolation,
+        times,
+        values,
+    })
 }
 
 pub(in crate::art::mesh) async fn load(
     files: &mut Resources<'_>,
     bytes: &[u8],
     binary: bool,
+    allowance: RigDecodeBudget,
 ) -> Result<RawRig> {
+    let mut budget = allowance;
     let (json, bin) = if binary {
         buffer::glb(bytes)?
     } else {
@@ -523,7 +630,12 @@ pub(in crate::art::mesh) async fn load(
         embedded: Default::default(),
     };
 
-    let mut materials = Vec::new();
+    if doc.materials.len() >= super::MATERIALS {
+        return Err("too many materials");
+    }
+    budget.reserve_arc::<RawRig>()?;
+    budget.reserve_array::<super::Material>(doc.materials.len() + 1)?;
+    let mut materials = Vec::with_capacity(doc.materials.len() + 1);
     material::load_into(
         &mut materials,
         &doc.materials,
@@ -539,8 +651,7 @@ pub(in crate::art::mesh) async fn load(
     let mut stack = Vec::new();
     let mut visited = vec![false; doc.nodes.len()];
     let mut node_map: Vec<Option<usize>> = vec![None; doc.nodes.len()];
-    let mut rig_nodes: Vec<RigNode> = Vec::new();
-    let mut raw_order: Vec<usize> = Vec::new();
+    let mut raw_order = Vec::new();
 
     for root in doc.roots()?.into_iter().rev() {
         let seen = visited.get_mut(root).ok_or("unknown node")?;
@@ -556,14 +667,9 @@ pub(in crate::art::mesh) async fn load(
             return Err("excessive node depth");
         }
         let node = &doc.nodes[raw_id];
-        let transform = node.parse_transform()?;
-        let dense_id = rig_nodes.len();
+        let dense_id = raw_order.len();
         node_map[raw_id] = Some(dense_id);
-        rig_nodes.push(RigNode {
-            parent: parent_dense,
-            transform,
-        });
-        raw_order.push(raw_id);
+        raw_order.push((raw_id, parent_dense));
         for &child in node.children.iter().rev() {
             let seen = visited.get_mut(child).ok_or("unknown node")?;
             if *seen {
@@ -577,12 +683,25 @@ pub(in crate::art::mesh) async fn load(
         return Err("cyclic node graph");
     }
 
+    budget.reserve_array::<RigNode>(raw_order.len())?;
+    let geometry = plan_geometry(&doc, &raw_order, &arrays, &mut budget)?;
+    let mut rig_nodes = Vec::with_capacity(raw_order.len());
+    for &(raw_id, parent) in &raw_order {
+        rig_nodes.push(RigNode {
+            parent,
+            transform: doc.nodes[raw_id].parse_transform()?,
+        });
+    }
+
     // Validate skins (1..=64 unique valid scene joints, finite affine inverseBindMatrices).
+    budget.reserve_array::<RigSkin>(doc.skins.len())?;
     let mut skins = Vec::with_capacity(doc.skins.len());
     for skin in &doc.skins {
         if skin.joints.is_empty() || skin.joints.len() > MAX_JOINTS_PER_SKIN {
             return Err("invalid skin joint count");
         }
+        budget.reserve_array::<usize>(skin.joints.len())?;
+        budget.reserve_array::<Mat4>(skin.joints.len())?;
         let mut seen_joints = BTreeSet::new();
         let mut joints = Vec::with_capacity(skin.joints.len());
         for &raw_joint in &skin.joints {
@@ -619,87 +738,23 @@ pub(in crate::art::mesh) async fn load(
         skins.push(RigSkin { joints, inv_bind });
     }
 
-    // Decode primitives once per (mesh_idx, prim_idx) and instantiate across scene nodes.
-    let mut geometries: Vec<RigGeometry> = Vec::new();
-    let mut geom_max_joint: Vec<Option<u16>> = Vec::new();
-    let mut decoded_meshes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    let mut instances: Vec<RigInstance> = Vec::new();
-    let mut total_triangles: usize = 0;
-
-    for (dense_id, &raw_id) in raw_order.iter().enumerate() {
-        let node = &doc.nodes[raw_id];
-        if let Some(skin_idx) = node.skin
-            && skin_idx >= skins.len()
-        {
-            return Err("unknown skin");
-        }
-        let Some(mesh_idx) = node.mesh else {
-            continue;
-        };
-        let geom_indices = if let Some(existing) = decoded_meshes.get(&mesh_idx) {
-            existing.clone()
-        } else {
-            let mesh_def = doc.meshes.get(mesh_idx).ok_or("unknown mesh")?;
-            if mesh_def.primitives.is_empty() {
-                return Err("empty mesh");
-            }
-            let mut list = Vec::with_capacity(mesh_def.primitives.len());
-            for prim in &mesh_def.primitives {
-                let (geom, max_j) = decode_primitive(prim, &materials, &arrays)?;
-                let g_idx = geometries.len();
-                geometries.push(geom);
-                geom_max_joint.push(max_j);
-                list.push(g_idx);
-            }
-            decoded_meshes.insert(mesh_idx, list.clone());
-            list
-        };
-        if instances.len().saturating_add(geom_indices.len()) > MAX_RIG_INSTANCES {
-            return Err("too many rig instances");
-        }
-        for geom_idx in geom_indices {
-            if let Some(skin_idx) = node.skin {
-                if geometries[geom_idx].skinning.is_none() {
-                    return Err("skinned mesh missing JOINTS_0/WEIGHTS_0");
-                }
-                if let Some(max_j) = geom_max_joint[geom_idx]
-                    && usize::from(max_j) >= skins[skin_idx].joints.len()
-                {
-                    return Err("joint index out of skin bounds");
-                }
-            }
-            total_triangles = total_triangles
-                .checked_add(geometries[geom_idx].indices.len())
-                .ok_or("animated model exceeds 16384 triangle limit")?;
-            if total_triangles > MAX_ANIMATED_TRIANGLES {
-                return Err("animated model exceeds 16384 triangle limit");
-            }
-            instances.push(RigInstance {
-                node: dense_id,
-                skin: node.skin,
-                geom_idx,
-            });
-        }
-    }
-    if instances.is_empty() || total_triangles == 0 {
-        return Err("empty geometry");
-    }
-
-    // Decode animations, storing each sampler once in `samplers`.
-    let mut samplers: Vec<SamplerData> = Vec::new();
-    let mut clips: Vec<AnimClip> = Vec::with_capacity(doc.animations.len());
-    let mut expanded_key_values: usize = 0;
-
+    // A sampler shared by compatible channels is retained and charged only once.
+    budget.reserve_array::<AnimClip>(doc.animations.len())?;
+    let mut sampler_plans = Vec::new();
+    let mut clips = Vec::with_capacity(doc.animations.len());
     for anim in &doc.animations {
         if anim.channels.len() > MAX_CHANNELS_PER_ANIM
             || anim.samplers.len() > MAX_CHANNELS_PER_ANIM
         {
             return Err("too many animation channels");
         }
+        budget.reserve_array::<AnimChannel>(anim.channels.len())?;
+        if let Some(name) = &anim.name {
+            budget.reserve_array::<u8>(name.len())?;
+        }
         let mut seen_targets: BTreeSet<(usize, AnimPath)> = BTreeSet::new();
-        let mut local_sampler_map: BTreeMap<(usize, bool), (usize, f32)> = BTreeMap::new();
+        let mut local_sampler_map = BTreeMap::new();
         let mut channels = Vec::with_capacity(anim.channels.len());
-        let mut duration: f32 = 0.0;
 
         for ch in &anim.channels {
             let path = match ch.target.path.as_str() {
@@ -720,7 +775,7 @@ pub(in crate::art::mesh) async fn load(
                 return Err("duplicate animation channel target");
             }
             let is_quat = path == AnimPath::Rotation;
-            let (global_sampler, sampler_dur) =
+            let global_sampler =
                 if let Some(&cached) = local_sampler_map.get(&(ch.sampler, is_quat)) {
                     cached
                 } else {
@@ -728,16 +783,11 @@ pub(in crate::art::mesh) async fn load(
                         .samplers
                         .get(ch.sampler)
                         .ok_or("unknown animation sampler")?;
-                    let (data, dur, key_vals) = decode_sampler(raw_sampler, path, &arrays)?;
-                    expanded_key_values = expanded_key_values
-                        .checked_add(key_vals)
-                        .ok_or("animation keyframe budget overflow")?;
-                    let g_idx = samplers.len();
-                    samplers.push(data);
-                    local_sampler_map.insert((ch.sampler, is_quat), (g_idx, dur));
-                    (g_idx, dur)
+                    let g_idx = sampler_plans.len();
+                    sampler_plans.push(plan_sampler(raw_sampler, path, &arrays, &mut budget)?);
+                    local_sampler_map.insert((ch.sampler, is_quat), g_idx);
+                    g_idx
                 };
-            duration = duration.max(sampler_dur);
             channels.push(AnimChannel {
                 node: dense_node,
                 path,
@@ -746,19 +796,51 @@ pub(in crate::art::mesh) async fn load(
         }
         clips.push(AnimClip {
             name: anim.name.clone(),
-            duration,
+            duration: 0.0,
             channels,
         });
     }
 
-    let retained_bytes = estimate_rig_bytes(
-        &rig_nodes,
-        &geometries,
-        &instances,
-        &skins,
-        &samplers,
-        &clips,
-    )?;
+    // The full expansion fits. Every retained vector uses its reserved capacity.
+    let mut geometries = Vec::with_capacity(geometry.primitives.len());
+    let mut geom_max_joint = Vec::with_capacity(geometry.primitives.len());
+    for primitive in geometry.primitives {
+        let (geom, max_j) = decode_primitive(primitive, &materials, &arrays)?;
+        geometries.push(geom);
+        geom_max_joint.push(max_j);
+    }
+    let mut instances = Vec::with_capacity(geometry.instance_count);
+    for (dense_id, &(raw_id, _)) in raw_order.iter().enumerate() {
+        let node = &doc.nodes[raw_id];
+        let Some(mesh_idx) = node.mesh else { continue };
+        for geom_idx in geometry.ranges[&mesh_idx].clone() {
+            if let Some(skin_idx) = node.skin {
+                if geometries[geom_idx].skinning.is_none() {
+                    return Err("skinned mesh missing JOINTS_0/WEIGHTS_0");
+                }
+                if let Some(max_j) = geom_max_joint[geom_idx]
+                    && usize::from(max_j) >= skins[skin_idx].joints.len()
+                {
+                    return Err("joint index out of skin bounds");
+                }
+            }
+            instances.push(RigInstance {
+                node: dense_id,
+                skin: node.skin,
+                geom_idx,
+            });
+        }
+    }
+    let mut samplers = Vec::with_capacity(sampler_plans.len());
+    for plan in sampler_plans {
+        samplers.push(decode_sampler(plan)?);
+    }
+    for clip in &mut clips {
+        for channel in &clip.channels {
+            let times = &samplers[channel.sampler].times;
+            clip.duration = clip.duration.max(*times.last().unwrap());
+        }
+    }
 
     let mut rig = RawRig {
         materials,
@@ -768,9 +850,9 @@ pub(in crate::art::mesh) async fn load(
         skins,
         samplers,
         clips,
-        total_triangles,
-        retained_bytes,
-        expanded_key_values,
+        total_triangles: allowance.triangles - budget.triangles,
+        retained_bytes: allowance.bytes - budget.bytes,
+        expanded_key_values: allowance.key_values - budget.key_values,
         rest_min: Vec3::ZERO,
         rest_max: Vec3::ZERO,
         rest_span: 0.0,
@@ -780,4 +862,151 @@ pub(in crate::art::mesh) async fn load(
     rig.rest_max = rest_max;
     rig.rest_span = rest_span;
     Ok(rig)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::art::mesh;
+    use crate::art::tests::{glb, picked, synthetic_skinned_source, triangle};
+    use pollster::block_on;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    fn decode(bytes: Vec<u8>, budget: &mut RigDecodeBudget) -> Result<Arc<RawRig>> {
+        let vfs = picked(vec![("rig.glb", bytes)]);
+        DECODE_STATS.set(DecodeStats::default());
+        block_on(mesh::load_rig(
+            &mut Resources::picked(&vfs).unwrap(),
+            "rig.glb",
+            budget,
+        ))
+    }
+
+    fn assert_preflight_failure(bytes: Vec<u8>, mut budget: RigDecodeBudget, reason: &str) {
+        let before = budget;
+        assert_eq!(decode(bytes, &mut budget).unwrap_err(), reason);
+        assert_eq!(budget, before);
+        let stats = DECODE_STATS.take();
+        assert_eq!(stats.primitives, 0);
+        assert_eq!(stats.samplers, 0);
+        assert_eq!(stats.payload_bytes, 0);
+    }
+
+    #[test]
+    fn repeated_position_accessor_rejected_before_primitive_expansion() {
+        let (mut doc, bin) = triangle(2);
+        let primitive = json!({"attributes":{"POSITION":0}});
+        doc["meshes"][0]["primitives"] = json!([primitive, primitive]);
+        let budget = RigDecodeBudget {
+            triangles: 1,
+            bytes: 4096,
+            key_values: 0,
+        };
+        assert_preflight_failure(
+            glb(doc.clone(), bin.clone()),
+            budget,
+            "rig triangle budget exceeded",
+        );
+
+        doc["meshes"][0]["primitives"] = Value::Array(vec![primitive; MAX_RIG_INSTANCES + 1]);
+        assert_preflight_failure(glb(doc, bin), budget, "too many rig instances");
+    }
+
+    #[test]
+    fn shared_geometry_charges_each_instance_before_decoding_once() {
+        let (mut doc, bin) = triangle(2);
+        let single = decode(
+            glb(doc.clone(), bin.clone()),
+            &mut RigDecodeBudget::default(),
+        )
+        .unwrap();
+        // Both existing nodes now instantiate the same indexed primitive.
+        doc["nodes"][0]["mesh"] = json!(0);
+        let bytes = glb(doc, bin);
+        let mut budget = RigDecodeBudget {
+            triangles: 2,
+            bytes: single.retained_bytes + size_of::<RigInstance>() as u64,
+            key_values: 0,
+        };
+        assert_preflight_failure(
+            bytes.clone(),
+            RigDecodeBudget {
+                triangles: 1,
+                ..budget
+            },
+            "rig triangle budget exceeded",
+        );
+        assert_preflight_failure(
+            bytes.clone(),
+            RigDecodeBudget {
+                bytes: budget.bytes - 1,
+                ..budget
+            },
+            "rig retained byte budget exceeded",
+        );
+        let rig = decode(bytes, &mut budget).unwrap();
+        assert_eq!(rig.instances.len(), 2);
+        assert_eq!(rig.geometries.len(), 1);
+        assert_eq!(rig.total_triangles, 2);
+        assert_eq!((budget.triangles, budget.bytes), (0, 0));
+        let stats = DECODE_STATS.take();
+        assert_eq!(stats.primitives, 1);
+        assert_eq!(
+            stats.payload_bytes,
+            3 * size_of::<RigVertex>() + size_of::<[u32; 3]>()
+        );
+    }
+
+    #[test]
+    fn repeated_cubic_sampler_accessors_preflight_triples_and_bytes() {
+        let (mut doc, bin) = synthetic_skinned_source();
+        let mut clip = doc["animations"][2].clone();
+        // Within each clip the two targets share storage. Across clips the
+        // same two accessors expand into distinct time and quaternion arrays.
+        clip["channels"].as_array_mut().unwrap().push(json!({
+            "sampler":0, "target":{"node":0, "path":"rotation"}
+        }));
+        doc["animations"] = Value::Array(vec![clip; MAX_ANIMATIONS]);
+        let bytes = glb(doc, bin);
+        let key_values = MAX_ANIMATIONS * 2 * 3;
+        let mut budget = RigDecodeBudget {
+            key_values,
+            ..RigDecodeBudget::default()
+        };
+        let rig = decode(bytes.clone(), &mut budget).unwrap();
+        assert_eq!(budget.key_values, 0);
+        assert_eq!(rig.samplers.len(), MAX_ANIMATIONS);
+        let stats = DECODE_STATS.take();
+        assert_eq!(stats.samplers, MAX_ANIMATIONS);
+        assert!(
+            stats.payload_bytes >= MAX_ANIMATIONS * (2 * size_of::<f32>() + 6 * size_of::<Vec4>())
+        );
+        let outer_storage = size_of::<RawRig>()
+            + size_of::<RigGeometry>()
+            + size_of::<RigSkin>()
+            + MAX_ANIMATIONS * (size_of::<SamplerData>() + size_of::<AnimClip>());
+        assert!(rig.retained_bytes >= (outer_storage + stats.payload_bytes) as u64);
+        let exact = RigDecodeBudget {
+            triangles: 1,
+            key_values,
+            bytes: rig.retained_bytes,
+        };
+        assert_preflight_failure(
+            bytes.clone(),
+            RigDecodeBudget {
+                key_values: key_values - 1,
+                ..exact
+            },
+            "rig keyframe budget exceeded",
+        );
+        assert_preflight_failure(
+            bytes,
+            RigDecodeBudget {
+                bytes: exact.bytes - 1,
+                ..exact
+            },
+            "rig retained byte budget exceeded",
+        );
+    }
 }

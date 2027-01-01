@@ -33,161 +33,118 @@ export function resident() {
   };
 }
 
-// Synthetic client-only cosmetic package exercising vfx.json (Paint::Additive,
-// SpotKind::AlphaBlend, StatusTint + STYLED_FLAG) and tilesets.json (64-byte
-// ViewUniform biome_fog + TerrainGrade + seamless custom terrain). Purely
-// procedural RGBA PNGs; zero game data or external assets.
-export function cosmeticSuite() {
+// Two squares on the root and tip joints plus a separate unskinned vane.
+// The idle clip lifts only the tip and animates the vane independently.
+// The move clip translates the vane on a different axis.
+function scoutRig() {
+  const buffers = [], bufferViews = [], accessors = [];
+  let byteLength = 0;
+  function accessor(type, components, values, bounds = {}, bytes = false) {
+    const data = Buffer.alloc(values.length * (bytes ? 1 : 4));
+    values.forEach((v, i) => bytes ? data.writeUInt8(v, i) : data.writeFloatLE(v, 4 * i));
+    buffers.push(data);
+    bufferViews.push({ buffer: 0, byteOffset: byteLength, byteLength: data.length });
+    byteLength += data.length;
+    return accessors.push({
+      bufferView: bufferViews.length - 1, componentType: bytes ? 5121 : 5126,
+      count: values.length / components, type, ...bounds,
+    }) - 1;
+  }
+  const square = (r, height) => [
+    -r, height, -r, -r, height, r, r, height, r,
+    -r, height, -r, r, height, r, r, height, -r,
+  ];
+  const body = {
+    POSITION: accessor("VEC3", 3, [...square(1, 0), ...square(0.55, 1)], {
+      min: [-1, 0, -1], max: [1, 1, 1],
+    }),
+    JOINTS_0: accessor("VEC4", 4, Array.from({ length: 12 }, (_, i) => [i < 6 ? 0 : 1, 0, 0, 0]).flat(), {}, true),
+    WEIGHTS_0: accessor("VEC4", 4, Array(12).fill([1, 0, 0, 0]).flat()),
+  };
+  const vane = { POSITION: accessor("VEC3", 3, square(0.3, 0.6), {
+    min: [-0.3, 0.6, -0.3], max: [0.3, 0.6, 0.3],
+  }) };
+  const input = accessor("SCALAR", 1, [0, 0.6, 1.8, 2.4], { min: [0], max: [2.4] });
+  const channel = (node, sampler) => ({ sampler, target: { node, path: "translation" } });
+  const motion = (a, b) => ({
+    input, output: accessor("VEC3", 3, [...a, ...b, ...b, ...a]), interpolation: "LINEAR",
+  });
+  const animations = [
+    { name: "Lift", channels: [channel(2, 0), channel(3, 1)],
+      samplers: [motion([0, 0, 0], [0, 1, 0]), motion([-1, 0, 0], [1, 0, 0])] },
+    { name: "Travel", channels: [channel(3, 0)], samplers: [motion([0, 0, -1], [0, 0, 1])] },
+  ];
+  return JSON.stringify({
+    asset: { version: "2.0" }, scene: 0, scenes: [{ nodes: [0, 1, 3] }],
+    nodes: [{ mesh: 0, skin: 0 }, { children: [2] }, {}, { mesh: 1 }],
+    skins: [{ joints: [1, 2], skeleton: 1 }],
+    meshes: [body, vane].map(attributes => ({ primitives: [{ attributes, material: 0 }] })),
+    materials: [{ doubleSided: true, pbrMetallicRoughness: { baseColorFactor: [0.8, 0.1, 0.1, 1] } }],
+    animations, accessors, bufferViews,
+    buffers: [{ byteLength, uri: "data:application/octet-stream;base64," + Buffer.concat(buffers).toString("base64") }],
+  });
+}
+
+export function cosmeticSuite(model = "SCOUT") {
   const manifest = {
-    schema: 1,
-    name: "Amber Basin Visuals",
-    id: "amber-basin-visuals",
-    client_only: true,
-    vfx: "vfx.json",
-    tilesets: "tilesets.json",
+    schema: 1, name: "Amber Basin Visuals", id: "amber-basin-visuals", client_only: true,
+    art: "glasnost-art/pack.json", vfx: "vfx.json", tilesets: "tilesets.json",
+  };
+  const art = {
+    version: 2, entries: [{
+      model, kind: "vehicle", file: "scout.gltf", size: 72, scale: 2,
+      animations: { idle: "Lift", move: { clip: "Travel", scale_with_speed: false } },
+    }],
   };
   const vfx = {
     schema: 1,
     particles: {
       spark: {
-        count: 6,
-        lifetime_ms: [200, 450],
-        speed: [25, 65],
-        spread_deg: 360,
-        gravity: 120,
-        drag: 1.0,
-        size: 2,
-        color_start: [255, 220, 120, 255],
-        color_end: [255, 100, 40, 0],
+        count: 1, lifetime_ms: [3000, 3000], speed: [0, 0],
+        color_start: [255, 255, 255, 255], color_end: [255, 255, 255, 255],
         blend: "additive",
-        trail_interval_ms: 80,
-        sprite: {
-          file: "vfx/spark.png",
-          columns: 2,
-          rows: 1,
-          scale: 1,
-          fps: 12,
-          loop_frames: false,
-          offset: [0, 0],
-        },
-      },
-      dust: {
-        count: 4,
-        lifetime_ms: [250, 500],
-        speed: [10, 30],
-        spread_deg: 180,
-        size: 2,
-        color_start: [200, 180, 150, 200],
-        color_end: [200, 180, 150, 0],
-        blend: "alpha",
-        trail_interval_ms: 120,
+        sprite: { file: "vfx/spark.png", columns: 1, rows: 1, offset: [48, 0] },
       },
     },
     beams: {
-      soft_arc: {
-        duration_ms: 300,
-        width: 2,
-        color: [120, 220, 255, 192],
-        core_color: [255, 255, 255, 220],
-        blend: "alpha",
-        arc_segments: 3,
-        arc_jitter: 4,
-        fade: true,
-      },
+      soft_arc: { duration_ms: 3000, width: 3, color: [0, 224, 240, 160], blend: "alpha", fade: false },
     },
     decals: {
       scorch: {
-        file: "vfx/scorch.png",
-        columns: 1,
-        rows: 1,
-        scale: 1,
-        offset: [0, 0],
-        frame_select: "random",
-        lifetime_ms: 0,
-        fade_ms: 0,
-        blend: "additive",
+        file: "vfx/scorch.png", columns: 1, rows: 1, offset: [-48, 0],
+        lifetime_ms: 0, fade_ms: 0, blend: "additive",
       },
     },
     statuses: {
-      amber_rim: {
-        priority: 10,
-        tint: {
-          mode: "rim",
-          color: [255, 185, 80],
-          intensity: 0.65,
-          pulse_min: 0.35,
-          pulse_hz: 1.5,
-        },
+      amber: {
+        priority: 10, tint: { mode: "mix", color: [248, 0, 200], intensity: 1 },
+        overlay: { file: "vfx/status.png", columns: 1, rows: 1, offset: [0, -72] },
       },
     },
-    tag_rules: [
-      { tag: "amber_rim", when: { speed_below_pct: 199 } },
-    ],
-    hooks: [
-      { on: "move_trail", particles: ["spark", "dust"] },
-      { on: "destroyed", particles: ["spark"], decals: ["scorch"] },
-      { on: "detonation", particles: ["dust"], decals: ["scorch"] },
-      { on: "weapon", target: "SkiffBolt", beams: ["soft_arc"], particles: ["spark"], anchor: "muzzle" },
-    ],
+    tag_rules: [{ tag: "amber", when: { unit_types: [model] } }],
+    hooks: [{ on: "weapon", target: "SkiffBolt", beams: ["soft_arc"], particles: ["spark"], decals: ["scorch"] }],
   };
   const tilesets = {
     schema: 1,
-    biomes: [
-      {
-        id: "amber-basin",
-        name: "Amber Basin",
-        auto_apply_theaters: ["temperate", "snow"],
-        terrain: {
-          clear: {
-            file: "tiles/clear.png",
-            mode: "seamless",
-            tile_cells: 1,
-            scale: 1,
-            emissive: 0.12,
-            shore_blend: 0.4,
-          },
-          water: {
-            file: "tiles/water.png",
-            mode: "seamless",
-            tile_cells: 1,
-            scale: 1,
-          },
-        },
-        ambiance: {
-          ambient_tint: [1.12, 0.94, 0.82],
-          ambient_level: 1.0,
-          ground_tint: [1.15, 0.95, 0.82],
-          fog_color: [36, 52, 88],
-          fog_strength: 0.45,
-          palette_saturation: 1.1,
-          minimap_colors: {
-            clear: [168, 132, 82],
-            water: [42, 88, 128],
-          },
-        },
-      },
-    ],
+    biomes: [{
+      id: "amber-basin", name: "Amber Basin",
+      auto_apply_theaters: ["temperate", "snow", "urban", "desert", "newurban", "lunar"],
+      terrain: { clear: { file: "tiles/clear.png", mode: "seamless", tile_cells: 1, scale: 2 } },
+      ambiance: { ambient_tint: [1, 0.75, 0.5], ground_tint: [1, 1, 1], fog_color: [36, 52, 88], fog_strength: 0.45 },
+    }],
   };
-
-  const sparkPng = solidPng(16, 8, (x, y) => [255, 200 + ((x * 5) & 55), 80, (x % 8 > 1 && x % 8 < 6 && y > 1 && y < 6) ? 255 : 0]);
-  const scorchPng = solidPng(16, 16, (x, y) => {
-    const dx = x - 7.5, dy = y - 7.5;
-    return dx * dx + dy * dy <= 36 ? [220, 120, 40, 200] : [0, 0, 0, 0];
-  });
-  const clearPng = solidPng(60, 30, (x, y) => [176 + ((x + y) % 16), 132 + ((x * 3) % 12), 76, 255]);
-  const waterPng = solidPng(60, 30, (x, y) => [34, 86 + ((x + y) % 14), 132, 255]);
-
   return {
-    name: "amber-basin-visuals.zip",
-    mimeType: "application/zip",
+    name: "amber-basin-visuals.zip", mimeType: "application/zip",
     buffer: zip([
       ["mod.json", JSON.stringify(manifest)],
+      ["glasnost-art/pack.json", JSON.stringify(art)],
+      ["glasnost-art/scout.gltf", scoutRig()],
       ["vfx.json", JSON.stringify(vfx)],
       ["tilesets.json", JSON.stringify(tilesets)],
-      ["vfx/spark.png", sparkPng],
-      ["vfx/scorch.png", scorchPng],
-      ["tiles/clear.png", clearPng],
-      ["tiles/water.png", waterPng],
+      ["vfx/status.png", solidPng(10, 6, () => [0, 252, 32, 255])],
+      ["vfx/spark.png", solidPng(8, 8, () => [0, 0, 200, 255])],
+      ["vfx/scorch.png", solidPng(12, 12, () => [0, 140, 0, 255])],
+      ["tiles/clear.png", solidPng(120, 60, () => [160, 128, 96, 255])],
     ]),
   };
 }
@@ -241,4 +198,123 @@ function zip(members) {
   const directory = Buffer.concat(index);
   return Buffer.concat([...files, directory, long(0x06054b50), long(0), short(members.length), short(members.length),
     long(directory.length), long(offset), short(0)]);
+}
+
+// Tiny in-memory counterpart of crates/app/tests/modern_art.rs. The browser
+// CI artifact has no Free Pack. Two stationary scouts start in weapon range.
+// See crates/fmt/src/{mix,tmp,csf,lzo}.rs for the plain archive, tile,
+// string table and literal block formats. All values and art are invented.
+export function cosmeticInstall() {
+  const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
+  function mix(files) {
+    const index = [], body = [];
+    let offset = 0;
+    for (const [name, data] of Object.entries(files)) {
+      // crates/fmt::mix::id_hash (CRC padding adapted there from OpenRA).
+      const key = Buffer.from(name.toUpperCase());
+      const rem = key.length % 4;
+      const pad = rem ? Buffer.alloc(4 - rem, key[key.length - rem]) : Buffer.alloc(0);
+      if (rem) pad[0] = rem;
+      const id = zlib.crc32(Buffer.concat([key, pad]));
+      const bytes = Buffer.from(data);
+      index.push(Buffer.concat([u32(id), u32(offset), u32(bytes.length)]));
+      body.push(bytes);
+      offset += bytes.length;
+    }
+    index.sort((a, b) => a.readInt32LE() - b.readInt32LE());
+    return Buffer.concat([Buffer.alloc(4), Buffer.from([index.length, 0]), u32(offset), ...index, ...body]);
+  }
+  // S-0525 claims 1, 13 and 14. The first impacts light the ground
+  // before tick 16, with no decay or second shot during the sample.
+  const rules = `[General]
+BaseUnit=SCOUT
+NormalTargetingDelay=1
+GuardAreaTargetingDelay=1
+[MultiplayerDialogSettings]
+MinUnitCount=0
+UnitCount=0
+Bases=yes
+Crates=no
+GameSpeed=3
+[Countries]
+0=East
+1=West
+[East]
+Multiplay=yes
+[West]
+Multiplay=yes
+[Clear]
+Buildable=yes
+Foot=1
+Track=1
+Wheel=1
+[VehicleTypes]
+0=SCOUT
+[SCOUT]
+Image=SCOUT
+Strength=500
+Owner=East,West
+Cost=100
+Speed=6
+Points=10
+Sight=10
+SpeedType=Track
+Primary=SkiffBolt
+GuardRange=9
+ROT=100
+[SkiffBolt]
+Damage=3
+ROF=120
+Range=9
+Speed=210
+Projectile=Bolt
+Warhead=Flash
+RadLevel=400
+[Bolt]
+ROT=90
+Acceleration=210
+Shadow=no
+[Flash]
+CellSpread=2
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
+[Radiation]
+RadDurationMultiple=2
+RadApplicationDelay=90
+RadLevelMax=600
+RadLevelDelay=90
+RadLightDelay=90
+RadLevelFactor=0
+RadLightFactor=1
+RadTintFactor=0
+RadSiteWarhead=Flash
+`;
+  // One flat IsoMapPack5 record (S-0009 claim 7), the rest defaults to clear.
+  const terrain = Buffer.from([15, 0, 11, 0, 28, 28, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 17, 0, 0]);
+  const map = `[Basic]
+Name=North
+NewINIFormat=4
+[Map]
+Theater=TEMPERATE
+Size=0,0,40,40
+LocalSize=2,4,36,32
+[Waypoints]
+0=40040
+1=40046
+[IsoMapPack5]
+1=${terrain.toString("base64")}
+`;
+  const soil = Buffer.concat([u32(1), u32(1), u32(60), u32(30), u32(20), Buffer.alloc(52), Buffer.alloc(900, 1)]);
+  const table = Buffer.concat([
+    Buffer.from(" FSC"), u32(3), u32(1), u32(1), u32(0), u32(0),
+    Buffer.from(" LBL"), u32(1), u32(5), Buffer.from("North RTS"), u32(5),
+    Buffer.from("North", "utf16le").map(v => 255 - v),
+  ]);
+  return {
+    "langmd.mix": mix({ "ra2md.csf": table }),
+    "ra2md.mix": mix({
+      "rulesmd.ini": rules, "north.map": map, "soil01.tem": soil,
+      "temperatmd.ini": "[General]\nClearTile=0\n[TileSet0000]\nFileName=soil\nTilesInSet=1\n",
+      "isotem.pal": Buffer.alloc(768, 22),
+    }),
+  };
 }

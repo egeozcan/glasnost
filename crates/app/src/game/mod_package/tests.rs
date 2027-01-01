@@ -3346,3 +3346,91 @@ fn client_only_vfx_tileset_isolation_partition_and_trial_layering() {
     assert!(warns2[0].contains("Yuri's Revenge"), "{}", warns2[0]);
     assert!(warns2[1].contains("requires 'yr-cos'"), "{}", warns2[1]);
 }
+
+mod split_declarations {
+    use std::fs;
+
+    use super::{AI, SIMPLE, archive, json, pack_split::pack_split_cosmetics};
+
+    // Always include a valid discovery candidate. Silently ignoring an invalid
+    // declaration would otherwise appear to have packed a working sidecar.
+    fn source() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("AI")).unwrap();
+        fs::write(root.join("mod.json"), AI).unwrap();
+        fs::write(root.join("AI/first.lua"), SIMPLE).unwrap();
+        fs::create_dir(root.join("visuals")).unwrap();
+        fs::write(
+            root.join("visuals/vfx.json"),
+            br#"{"schema":1,"beams":{"ray":{"duration_ms":150,"color":[255,100,0,255]}}}"#,
+        )
+        .unwrap();
+        tmp
+    }
+
+    fn rejected(tmp: &tempfile::TempDir, name: &str, reason: &str) {
+        let root = tmp.path();
+        let out = root.join("base.zip");
+        let error = pack_split_cosmetics(root, &out).unwrap_err();
+        assert!(error.contains(&format!("visuals/{name}")), "{error}");
+        assert!(error.contains(reason), "{error}");
+        assert!(!out.exists());
+        assert!(!root.join("base-visuals.zip").exists());
+    }
+
+    #[test]
+    fn only_a_missing_manifest_enables_discovery() {
+        let tmp = source();
+        let root = tmp.path();
+        let auto = pack_split_cosmetics(root, &root.join("auto.zip")).unwrap();
+        assert_eq!(auto["visuals"]["files"], json!(["mod.json", "vfx.json"]));
+        fs::copy(root.join("visuals/vfx.json"), root.join("visuals/ray.json")).unwrap();
+        fs::write(root.join("visuals/Manifest.JSON"), br#"{"vfx":"ray.json"}"#).unwrap();
+        let explicit = pack_split_cosmetics(root, &root.join("explicit.zip")).unwrap();
+        assert_eq!(
+            explicit["visuals"]["files"],
+            json!(["mod.json", "ray.json"])
+        );
+    }
+
+    #[test]
+    fn conflicting_manifest_names_prevent_both_outputs() {
+        let tmp = source();
+        let dir = tmp.path().join("visuals");
+        fs::write(dir.join("manifest.json"), "{}").unwrap();
+        if dir.join("Manifest.JSON").exists() {
+            return; // A case-insensitive filesystem cannot represent this pair.
+        }
+        fs::write(dir.join("Manifest.JSON"), "{}").unwrap();
+        rejected(&tmp, "manifest.json", "Ambiguous");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_manifest_prevents_both_outputs() {
+        let tmp = source();
+        std::os::unix::fs::symlink("missing.json", tmp.path().join("visuals/manifest.json"))
+            .unwrap();
+        rejected(&tmp, "manifest.json", "regular");
+    }
+
+    #[test]
+    fn non_regular_declarations_prevent_both_outputs() {
+        for name in ["manifest.json", "tilesets.json", "glasnost-art/pack.json"] {
+            let tmp = source();
+            fs::create_dir_all(tmp.path().join("visuals").join(name)).unwrap();
+            rejected(&tmp, name, "regular");
+        }
+    }
+
+    #[test]
+    fn failed_manifest_read_prevents_both_outputs() {
+        let tmp = source();
+        fs::File::create(tmp.path().join("visuals/manifest.json"))
+            .unwrap()
+            .set_len(archive::MAX_MANIFEST + 1)
+            .unwrap();
+        rejected(&tmp, "manifest.json", "exceeds the remaining limit");
+    }
+}

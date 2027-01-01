@@ -688,7 +688,7 @@ fn decode_mod_image_checks_header_bounds_and_format() {
 /// Builds a synthetic 2-joint skinned GLB with non-identity `inverseBindMatrices`
 /// AND a translated mesh node (`translation: [100, 0, 0]`) so we prove vertex
 /// skinning computes `world[joint] * inv_bind` WITHOUT duplicating `world[mesh_node]`.
-fn synthetic_skinned_glb() -> Vec<u8> {
+pub(super) fn synthetic_skinned_source() -> (Value, Vec<u8>) {
     let mut bin = Vec::new();
     let push_f32s = |buf: &mut Vec<u8>, vals: &[f32]| -> (usize, usize) {
         while !buf.len().is_multiple_of(4) {
@@ -811,6 +811,11 @@ fn synthetic_skinned_glb() -> Vec<u8> {
             { "bufferView": 7, "componentType": 5126, "count": 6, "type": "VEC4" }
         ]
     });
+    (doc, bin)
+}
+
+fn synthetic_skinned_glb() -> Vec<u8> {
+    let (doc, bin) = synthetic_skinned_source();
     glb(doc, bin)
 }
 
@@ -822,7 +827,12 @@ fn gltf_skinned_rig_ignores_mesh_node_translation_and_evaluates_linear_and_cubic
 
     // Static loader MUST reject skinned GLB, while rig loader accepts it cleanly!
     assert!(block_on(mesh::load_raw(&mut files, "mech.glb")).is_err());
-    let rig = block_on(mesh::load_rig(&mut files, "mech.glb")).unwrap();
+    let rig = block_on(mesh::load_rig(
+        &mut files,
+        "mech.glb",
+        &mut RigDecodeBudget::default(),
+    ))
+    .unwrap();
     assert_eq!(rig.total_triangles, 1);
 
     // Rest pose: joint 1 is at [2,0,0] and inv_bind is translate(-2,0,0) -> skin_mat = I.
@@ -855,19 +865,15 @@ fn gltf_skinned_rig_ignores_mesh_node_translation_and_evaluates_linear_and_cubic
 
 #[test]
 fn gltf_rig_rejects_invalid_targets_weights_and_non_unit_rotations() {
-    let base_bytes = synthetic_skinned_glb();
-    // Extract JSON + BIN from synthetic_skinned_glb to mutate negative cases cleanly.
-    let json_len = u32::from_le_bytes(base_bytes[12..16].try_into().unwrap()) as usize;
-    let base_doc: Value = serde_json::from_slice(&base_bytes[20..20 + json_len]).unwrap();
-    let bin_start = 20 + json_len;
-    let bin_len =
-        u32::from_le_bytes(base_bytes[bin_start..bin_start + 4].try_into().unwrap()) as usize;
-    let base_bin = base_bytes[bin_start + 8..bin_start + 8 + bin_len].to_vec();
-
+    let (base_doc, base_bin) = synthetic_skinned_source();
     let try_rig = |doc: Value, bin: Vec<u8>| {
         let vfs = picked(vec![("bad.glb", glb(doc, bin))]);
         let mut files = Resources::picked(&vfs).unwrap();
-        block_on(mesh::load_rig(&mut files, "bad.glb"))
+        block_on(mesh::load_rig(
+            &mut files,
+            "bad.glb",
+            &mut RigDecodeBudget::default(),
+        ))
     };
 
     // 1. JOINTS_1 rejected.
@@ -1010,4 +1016,274 @@ fn bundle_check_zip_enforces_cosmetic_animations_gate_and_explicit_kinds() {
         _ => Err("missing"),
     }))
     .expect("stage_files must load skinned GLB in AnimatedRig mode");
+}
+
+fn rig_bundle(entries: Value, part_triangles: usize) -> Bundle {
+    let mut part = String::from("v 0 0 0\nv 0.1 0 0\nv 0 0 0.1\n");
+    part.push_str(&"f 1 2 3\n".repeat(part_triangles));
+    Bundle::new(
+        [
+            (
+                MANIFEST.into(),
+                json!({"version":2, "entries":entries})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            ("one.glb".into(), synthetic_skinned_glb()),
+            ("two.glb".into(), synthetic_skinned_glb()),
+            ("part.obj".into(), part.into_bytes()),
+        ]
+        .into_iter(),
+    )
+    .unwrap()
+}
+
+fn stage_rig_layer(
+    bundle: &Bundle,
+    budget: &mut RigDecodeBudget,
+) -> std::result::Result<(), String> {
+    block_on(stage_files_with_budget(
+        &mut |name, _| {
+            bundle
+                .get(name)
+                .map(|data| data.as_ref().clone())
+                .ok_or("missing")
+        },
+        budget,
+    ))
+}
+
+fn activate_rig_layer(bundle: &Bundle, budgets: &mut LoadBudgets, pack: &mut Pack) -> Vec<String> {
+    use glasnost_convert::inputs::{InputFile, Inputs};
+    use glasnost_convert::{ImportOptions, convert};
+
+    let rules = b"[VehicleTypes]\n0=PINE\n1=CEDAR\n2=ASPEN\n3=ALDER\n\
+                  [PINE]\n[CEDAR]\n[ASPEN]\n[ALDER]\n";
+    let import = convert(
+        &Inputs {
+            base: Some(InputFile {
+                name: "rules.ini".into(),
+                origin: "test".into(),
+                bytes: rules.to_vec(),
+            }),
+            ..Default::default()
+        },
+        &ImportOptions::default(),
+    );
+    let mut warnings = Vec::new();
+    block_on(load_layer(
+        Resources::bundled(bundle),
+        Some("fixture"),
+        false,
+        &import,
+        &Assets::default(),
+        None,
+        budgets,
+        pack,
+        &mut warnings,
+    ));
+    warnings
+}
+
+#[test]
+fn staging_shares_rig_limits_across_files_and_rolls_back_rejected_layers() {
+    let first = json!({"model":"PINE","file":"one.glb","animations":{"idle":"move"}});
+    let single = rig_bundle(json!([first]), 1);
+    let pair = rig_bundle(
+        json!([
+            first,
+            {"model":"CEDAR","file":"two.glb","animations":{"idle":"move"}}
+        ]),
+        1,
+    );
+    let mut measured = RigDecodeBudget::default();
+    stage_rig_layer(&single, &mut measured).unwrap();
+    let bytes = MAX_RIG_RETAINED_BYTES - measured.bytes;
+    assert_eq!(MAX_RIG_EXPANDED_TRIS - measured.triangles, 2);
+    assert_eq!(MAX_EXPANDED_KEY_VALUES_PACK - measured.key_values, 10);
+
+    // Enough for two files. After staging one, a two-file layer must fail
+    // on its second file and leave enough allowance for a replacement.
+    for (mut budget, reason) in [
+        (
+            RigDecodeBudget {
+                triangles: 4,
+                ..RigDecodeBudget::default()
+            },
+            "rig triangle budget exceeded",
+        ),
+        (
+            RigDecodeBudget {
+                key_values: 20,
+                ..RigDecodeBudget::default()
+            },
+            "rig keyframe budget exceeded",
+        ),
+        (
+            RigDecodeBudget {
+                bytes: 2 * bytes,
+                ..RigDecodeBudget::default()
+            },
+            "rig retained byte budget exceeded",
+        ),
+    ] {
+        stage_rig_layer(&single, &mut budget).unwrap();
+        let before = budget;
+        let error = stage_rig_layer(&pair, &mut budget).unwrap_err();
+        assert!(
+            error.contains("two.glb (entry 2)") && error.contains(reason),
+            "{error}"
+        );
+        assert_eq!(budget, before);
+        stage_rig_layer(&single, &mut budget).unwrap();
+    }
+}
+
+#[test]
+fn activation_rolls_back_rejected_rig_and_part_before_retry_across_layers() {
+    let first = rig_bundle(
+        json!([
+            {"model":"PINE","file":"one.glb","animations":{"idle":"move"}}
+        ]),
+        1,
+    );
+    let second = rig_bundle(
+        json!([
+            {"model":"CEDAR","file":"two.glb","animations":{"idle":"move"},"turret_file":"part.obj"},
+            {"model":"CEDAR","file":"two.glb","animations":{"idle":{"clip":"move","steps":24}}},
+            {"model":"CEDAR","file":"two.glb","animations":{"idle":"move"}},
+            {"model":"ASPEN","file":"one.glb","animations":{"idle":"move"}}
+        ]),
+        1,
+    );
+    let mut budgets = LoadBudgets {
+        rig_budget: RigDecodeBudget {
+            triangles: 4,
+            key_values: 20,
+            ..RigDecodeBudget::default()
+        },
+        triangles: 1,
+        // The second attempt fits the full rest geometry but fails the
+        // sweep check. The third must be able to reuse both allowances.
+        rig_sweep_tris: 24,
+        ..LoadBudgets::default()
+    };
+    let mut pack = Pack::default();
+    assert!(activate_rig_layer(&first, &mut budgets, &mut pack).is_empty());
+    let spent = MAX_RIG_RETAINED_BYTES - budgets.rig_budget.bytes;
+    let warnings = activate_rig_layer(&second, &mut budgets, &mut pack);
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    assert!(warnings[0].contains("entry 1 skipped (rig triangle budget exceeded)"));
+    assert!(warnings[1].contains("entry 2 skipped (animated rig sweep budget exceeded)"));
+    assert!(warnings[2].contains("entry 4 skipped (rig triangle budget exceeded)"));
+    assert_eq!(pack.models.len(), 2);
+    assert_eq!(pack.models[&(ArtKind::Vehicles, 1)].entry, 3);
+    assert_eq!(budgets.triangles, 1);
+    assert_eq!(budgets.rig_sweep_tris, 0);
+    assert_eq!(budgets.rig_budget.triangles, 0);
+    assert_eq!(budgets.rig_budget.key_values, 0);
+    assert_eq!(budgets.rig_budget.bytes, MAX_RIG_RETAINED_BYTES - 2 * spent);
+}
+
+#[test]
+fn animated_turret_and_barrel_rest_copies_hit_cross_layer_triangle_limit() {
+    let assembled = mesh::rig::MAX_ANIMATED_TRIANGLES;
+    for part in ["turret", "barrel"] {
+        let entry = |name: &str, scale: u8| {
+            let mut model = json!({
+                "model": name, "file":"one.glb", "animations":{"idle":"move"},
+                "size":24, "scale":scale, "yaw":17
+            });
+            model[format!("{part}_file")] = json!("part.obj");
+            // Change the actual normalization as well as the HD scale.
+            model[format!("{part}_offset")] = json!([0, 3 + scale, 0]);
+            model
+        };
+        let first = rig_bundle(json!([entry("PINE", 1), entry("CEDAR", 2)]), assembled - 1);
+        let last = rig_bundle(json!([entry("ASPEN", 3)]), assembled - 1);
+        let second = rig_bundle(json!([entry("ASPEN", 3), entry("ALDER", 4)]), assembled - 1);
+
+        // Two raw rigs (one per layer) plus three complete rest poses and
+        // just one spare triangle. A body-only charge would admit entry four.
+        let mut staged = RigDecodeBudget {
+            triangles: 2 + 3 * assembled + 1,
+            ..RigDecodeBudget::default()
+        };
+        let mut budgets = LoadBudgets {
+            rig_budget: staged,
+            ..LoadBudgets::default()
+        };
+        let mut pack = Pack::default();
+        stage_rig_layer(&first, &mut staged).unwrap();
+        let error = stage_rig_layer(&second, &mut staged).unwrap_err();
+        assert!(
+            error.contains("entry 2") && error.contains("rig triangle budget exceeded"),
+            "{error}"
+        );
+        stage_rig_layer(&last, &mut staged).unwrap();
+
+        let warnings = activate_rig_layer(&first, &mut budgets, &mut pack);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let a = &pack.models[&(ArtKind::Vehicles, 0)];
+        let b = &pack.models[&(ArtKind::Vehicles, 1)];
+        assert!(Arc::ptr_eq(
+            a.rig.as_ref().unwrap(),
+            b.rig.as_ref().unwrap()
+        ));
+        assert_ne!(a.rig_inv_span, b.rig_inv_span);
+        let warnings = activate_rig_layer(&second, &mut budgets, &mut pack);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("entry 2 skipped (rig triangle budget exceeded)"));
+        assert_eq!(pack.models.len(), 3);
+        assert!(!pack.models.contains_key(&(ArtKind::Vehicles, 3)));
+        let last_model = &pack.models[&(ArtKind::Vehicles, 2)];
+        assert_eq!(last_model.assembled_triangles(), assembled);
+        assert_eq!(last_model.turret.is_some(), part == "turret");
+        assert_eq!(last_model.barrel.is_some(), part == "barrel");
+        assert_eq!(budgets.rig_budget, staged);
+        assert_eq!(staged.triangles, 1);
+        assert!(
+            MAX_RIG_RETAINED_BYTES - staged.bytes
+                >= (3 * assembled * size_of::<mesh::Triangle>()) as u64
+        );
+    }
+}
+
+#[test]
+fn animated_rest_reserves_both_part_copies_before_the_byte_limit() {
+    let mut entry = json!({"model":"PINE","file":"one.glb","animations":{"idle":"move"}});
+    let body = rig_bundle(json!([entry]), 3);
+    entry["turret_file"] = json!("part.obj");
+    entry["barrel_file"] = json!("PART.OBJ");
+    let both = rig_bundle(json!([entry]), 3);
+    let mut body_only = RigDecodeBudget::default();
+    let mut complete = RigDecodeBudget::default();
+    stage_rig_layer(&body, &mut body_only).unwrap();
+    stage_rig_layer(&both, &mut complete).unwrap();
+    let minimum =
+        size_of::<mesh::Mesh>() + 3 * size_of::<mesh::Triangle>() + size_of::<mesh::Material>();
+    assert!(body_only.bytes - complete.bytes >= 2 * minimum as u64);
+    assert_eq!(body_only.triangles - complete.triangles, 6);
+
+    let limit = RigDecodeBudget {
+        bytes: MAX_RIG_RETAINED_BYTES - complete.bytes - 1,
+        ..RigDecodeBudget::default()
+    };
+    let mut budgets = LoadBudgets {
+        rig_budget: limit,
+        ..LoadBudgets::default()
+    };
+    let mut pack = Pack::default();
+    let error = stage_rig_layer(&both, &mut budgets.rig_budget).unwrap_err();
+    assert!(
+        error.contains("rig retained byte budget exceeded"),
+        "{error}"
+    );
+    assert_eq!(budgets.rig_budget, limit);
+    let warnings = activate_rig_layer(&both, &mut budgets, &mut pack);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("rig retained byte budget exceeded"));
+    assert!(pack.models.is_empty());
+    assert_eq!(budgets.rig_budget, limit);
+    assert_eq!(budgets.triangles, resources::PACK_TRIANGLES);
 }

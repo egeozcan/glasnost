@@ -1,0 +1,816 @@
+//! Synthetic live-scene regressions for presentation changes between ticks.
+use super::super::{
+    build,
+    mod_vfx_play::{ModVfxPlayer, VfxTierCaps},
+    model_anim, tests, watch,
+};
+use super::*;
+use crate::art::GpuDegradeTier;
+use crate::game::mod_package::ProviderId;
+use crate::game::mod_tileset::{Biome, PropSpec, TerrainLayer, TerrainMode, TerrainRole};
+use crate::game::mod_vfx::{
+    BlendMode, CompiledHook, CompiledTagRule, DecalEndMode, DecalFrameSelect, DecalId, DecalSpec,
+    HookAnchor, HookEvent, ModVfx, StatusId, StatusOverlaySpec, StatusStyleSpec, TagPredicate,
+    VfxSpriteSheet,
+};
+use crate::settings::VfxQuality;
+use glasnost_fmt::image::{IndexedImage, Rgb8};
+use glasnost_ini::Document;
+use glasnost_render::compose::{DepthTest, Paint, Shade};
+use glasnost_render::palette::{PaletteQuirks, PaletteState};
+use glasnost_render::scene::{Filter, Group, View};
+use glasnost_sim::econ::shroud;
+use glasnost_sim::testkit;
+use glasnost_sim::world::{Pos, Target};
+use image::{Rgba, RgbaImage};
+
+const SIDE: i32 = 24;
+
+fn cell(x: i32, y: i32) -> CellXY {
+    testkit::mid(SIDE, x, y)
+}
+
+fn with_scene(
+    map: &glasnost_map::Map,
+    world: World,
+    biome: Option<Biome>,
+    edit: impl FnOnce(&mut glasnost_convert::Import, &mut build::Assets),
+    check: impl FnOnce(&mut Live, &Inputs<'_>, &mut Scene),
+) {
+    let rules_text = tests::RULES
+        .replace("CARX", "CART")
+        .replace("HUTX", "TOWER")
+        .replace(
+            "1=MINEX",
+            "1=MINEX\n2=ONLYX\n[TREEX]\nIsAnimated=yes\n[ONLYX]\nIsAnimated=yes",
+        );
+    let (mut import, catalogue, mut assets) = tests::context_with(&rules_text);
+    edit(&mut import, &mut assets);
+    let mut palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    palettes.tile.colors[7] = Rgb8::new(101, 101, 101);
+    let rules = world.rules_arc();
+    let inputs = Inputs {
+        map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &Options::default(),
+        cells: Some(&map.cells),
+        rules: Some(&rules),
+    };
+    let (mut built, painter) = build::build_parts_with_biome(
+        &inputs,
+        true,
+        voxel::VoxelCanvas::new(),
+        Arc::new(Document::empty(Default::default())),
+        biome.map(Arc::new),
+    );
+    let mut live = Live::new(
+        &inputs,
+        &mut built,
+        painter,
+        (world, rules.clone(), testkit::setup(3), Vec::new()),
+    );
+    check(&mut live, &inputs, &mut built.scene);
+}
+
+fn sheet() -> VfxSpriteSheet {
+    VfxSpriteSheet {
+        file: "mark.png".into(),
+        image: Arc::new(RgbaImage::from_pixel(4, 4, Rgba([200, 80, 90, 255]))),
+        sheet_id: 0,
+        columns: 1,
+        rows: 1,
+        scale: 1,
+        physical_size: (4, 4),
+        logical_size: (4, 4),
+        offset: [0; 2],
+    }
+}
+
+fn install_overlay(live: &mut Live) {
+    let mut vfx = ModVfx::default();
+    vfx.statuses.push(StatusStyleSpec {
+        priority: 1,
+        tint: None,
+        translucency: None,
+        overlay: Some(StatusOverlaySpec {
+            sheet: sheet(),
+            fps: 1.0,
+        }),
+    });
+    vfx.tag_rules.push(CompiledTagRule {
+        status: StatusId(0),
+        when: TagPredicate {
+            unit_types: vec!["CART".into(), "TOWER".into()],
+            state: None,
+            health_below_pct: None,
+            speed_below_pct: None,
+            speed_above_pct: None,
+            firepower_above_pct: None,
+            armour_above_pct: None,
+        },
+    });
+    live.mod_vfx = ModVfxPlayer::new(Some(Arc::new(vfx)), VfxQuality::Low, Some(&live.rules));
+    live.set_requested_vfx_quality(VfxQuality::Low);
+}
+
+fn overlays(live: &Live, scene: &Scene) -> Vec<(u32, u32)> {
+    scene.items[live.effects_end..]
+        .iter()
+        .filter(|item| item.group == Group::Effects && scene.is_rgba(item.image))
+        .map(|item| (item.object.unwrap(), item.image))
+        .collect()
+}
+
+#[test]
+fn watch_switch_and_seek_replace_the_committed_decal_prefix() {
+    let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+    let firer = testkit::spawn(&mut world, SimKind::Vehicle, "CART", 1, cell(-8, 0), 0);
+    let house = HouseId(0);
+    let point = Pos::centre(cell(0, 0), 0);
+    shroud::area_reveal(&mut world, house, point, 4);
+    with_scene(
+        &testkit::empty_map(SIDE),
+        world,
+        None,
+        |_, _| {},
+        |live, inputs, scene| {
+            let mut vfx = ModVfx::default();
+            let name = live.rules.combat.weapons[0].name.to_ascii_uppercase();
+            vfx.decals.push(DecalSpec {
+                id: "mark".into(),
+                sheet: sheet(),
+                frame_select: DecalFrameSelect::Random,
+                fps: 1.0,
+                end_mode: DecalEndMode::Hold,
+                lifetime_ms: 0,
+                fade_ms: 0,
+                blend: BlendMode::Alpha,
+                provider: ProviderId::Loose,
+            });
+            vfx.hooks.push(CompiledHook {
+                on: HookEvent::Weapon,
+                target: Some(name.clone()),
+                particles: vec![],
+                beams: vec![],
+                decals: vec![DecalId(0)],
+                anchor: HookAnchor::Target,
+                apply_status: None,
+                health_below_pct: 50,
+                delay_ms: 0,
+                provider: ProviderId::Loose,
+            });
+            vfx.hook_index.insert((HookEvent::Weapon, Some(name)), 0);
+            live.mod_vfx =
+                ModVfxPlayer::new(Some(Arc::new(vfx)), VfxQuality::High, Some(&live.rules));
+            let base_len = scene.cell_pass_len;
+            assert!(base_len > 0);
+            let spawn = |live: &mut Live, scene: &mut Scene| {
+                let effects = [Effect::Shot {
+                    firer,
+                    weapon: 0,
+                    from: live.world.obj(firer).unwrap().pos,
+                    report: 0,
+                    gattling: false,
+                    target: Target::Cell(point.cell()),
+                }];
+                live.mod_vfx.take_effects(
+                    &live.world,
+                    &effects,
+                    &model_anim::TickEffectIndex::build(&effects),
+                    &[model_anim::DeployAnimSource::Unrelated],
+                    50.0,
+                    live.view_mode,
+                    None,
+                );
+                live.redraw(inputs, scene);
+                assert_eq!(scene.cell_pass_len, base_len + 1);
+                scene.items[live.decal_splice_at].image
+            };
+            let check = |live: &Live, scene: &Scene, previous, image| {
+                assert_ne!(scene.cell_pass_rev, previous);
+                assert_eq!(live.cell_pass_len, base_len);
+                assert_eq!(scene.cell_pass_len, base_len);
+                assert_eq!(live.decal_splice_len, 0);
+                assert!(
+                    !scene.items[..scene.cell_pass_len]
+                        .iter()
+                        .any(|item| item.image == image)
+                );
+            };
+            let image = spawn(live, scene);
+            let rev = scene.cell_pass_rev;
+            let sight = watch::Sight::new(&live.world, house, false);
+            assert!(sight.clear(&live.world, point.cell()));
+            assert!(!sight.visible(&live.world, firer));
+            live.set_watch_sight(Some(sight));
+            live.redraw(inputs, scene);
+            check(live, scene, rev, image);
+            live.set_watch_sight(None);
+            live.redraw(inputs, scene);
+            live.world.tick += 1;
+            let image = spawn(live, scene);
+            let rev = scene.cell_pass_rev;
+            live.world.tick -= 1;
+            live.resume();
+            live.redraw(inputs, scene);
+            check(live, scene, rev, image);
+
+            // A bad splice count alone must never keep the renderer's cached prefix.
+            let rev = scene.cell_pass_rev;
+            live.decal_splice_len = 1;
+            live.redraw(inputs, scene);
+            check(live, scene, rev, image);
+        },
+    );
+}
+
+/// spec: S-0111 claims 1 and 18, S-0516 claims 28 and 37.
+#[test]
+fn overlay_only_rookie_and_building_ignore_selection_and_hover() {
+    use glasnost_sim::cloak::disguise::{Disguise, DisguiseAs};
+    let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+    let unit = testkit::spawn(&mut world, SimKind::Vehicle, "CART", 1, cell(-2, 0), 0);
+    let building = testkit::spawn(&mut world, SimKind::Building, "TOWER", 0, cell(2, 0), 0);
+    shroud::area_reveal(&mut world, HouseId(0), Pos::centre(cell(0, 0), 0), 6);
+    with_scene(
+        &testkit::empty_map(SIDE),
+        world,
+        None,
+        |_, _| {},
+        |live, inputs, scene| {
+            install_overlay(live);
+            live.set_local_viewer(HouseId(0));
+            live.redraw(inputs, scene);
+            let expected = vec![sim_code(unit), sim_code(building)];
+            for (marks, hover) in [
+                (vec![], None),
+                (vec![unit], Some(building)),
+                (vec![building], Some(unit)),
+                (vec![], None),
+            ] {
+                live.set_marks(&marks, hover);
+                live.redraw_status(inputs, scene);
+                assert_eq!(
+                    overlays(live, scene)
+                        .iter()
+                        .map(|p| p.0)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+            live.world.obj_mut(unit).unwrap().cloak.disguise = Some(Disguise {
+                what: Some(DisguiseAs::Vehicle(0)),
+                house: Some(HouseId(0)),
+                since: 0,
+            });
+            live.redraw(inputs, scene);
+            assert_eq!(overlays(live, scene).len(), 1);
+            assert_eq!(overlays(live, scene)[0].0, sim_code(building));
+            live.world.obj_mut(unit).unwrap().cloak.disguise = None;
+            live.world.obj_mut(unit).unwrap().cloak.state =
+                glasnost_sim::cloak::CloakState::Cloaked;
+            live.redraw(inputs, scene);
+            assert_eq!(overlays(live, scene).len(), 1);
+            live.battlefield = Some(((3000, 3000), (64, 64)));
+            live.redraw(inputs, scene);
+            assert!(overlays(live, scene).is_empty());
+        },
+    );
+}
+
+#[test]
+fn paused_status_redraws_share_one_fresh_low_quality_allowance_per_pass() {
+    let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+    let cap = VfxTierCaps::of(VfxQuality::Low).sprite_draws;
+    let ids: Vec<_> = (0..cap + 3)
+        .map(|i| {
+            testkit::spawn(
+                &mut world,
+                SimKind::Vehicle,
+                "CART",
+                0,
+                cell((i % 6) as i32 - 3, (i / 6) as i32 - 2),
+                0,
+            )
+        })
+        .collect();
+    with_scene(
+        &testkit::empty_map(SIDE),
+        world,
+        None,
+        |_, _| {},
+        |live, inputs, scene| {
+            install_overlay(live);
+            live.set_marks(&ids, None);
+            live.redraw(inputs, scene);
+            let expected = overlays(live, scene);
+            assert_eq!(expected.len(), cap);
+            for _ in 0..=cap {
+                live.redraw_status(inputs, scene);
+                assert_eq!(overlays(live, scene), expected);
+            }
+            live.redraw(inputs, scene);
+            assert_eq!(overlays(live, scene), expected);
+        },
+    );
+}
+
+/// spec: S-0102 claim 34, S-0110 claim 5. The same styled flag is packed for GPU draws.
+#[test]
+fn overlay_only_style_gates_protection_mask_at_zero_light() {
+    let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+    let id = testkit::spawn(&mut world, SimKind::Vehicle, "CART", 0, cell(0, 0), 0);
+    with_scene(
+        &testkit::empty_map(SIDE),
+        world,
+        None,
+        |_, _| {},
+        |live, _, _| {
+            let mut scene = Scene::default();
+            let image = scene.add_image(IndexedImage::new(2, 1, vec![1, 1]).unwrap());
+            scene.add_row([0; 256]);
+            let item = Item {
+                image,
+                x: 0,
+                y: 0,
+                test: DepthTest::Ignore,
+                depth: combat::flat(),
+                paint: Paint::Lit(Shade::new(0, 1, 1000).with_mask(0xf800)),
+                group: Group::Vehicles,
+                provisional: false,
+                object: Some(sim_code(id)),
+                stack: None,
+            };
+            let view = View {
+                origin: (0, 0),
+                size: (2, 1),
+                reference: 0,
+            };
+            for styled in [false, true] {
+                if styled {
+                    install_overlay(live);
+                }
+                scene.items = vec![item];
+                live.apply_cloak_and_style(id, &mut scene.items);
+                let Paint::Lit(shade) = scene.items[0].paint else {
+                    panic!("expected lit body")
+                };
+                assert_eq!(shade.styled, styled);
+                assert_eq!(shade.mask, 0xf800);
+                let frame = scene.compose_lit(
+                    &view,
+                    &Filter::default(),
+                    &Default::default(),
+                    Some(vec![0, 127]),
+                );
+                assert_eq!(frame.color, [if styled { 0 } else { 0xf800 }, 0xf800]);
+            }
+        },
+    );
+}
+
+#[test]
+fn bounded_admission_tracks_visible_poses_and_skips_hidden_ghosts() {
+    use crate::art::{ClipBinding, Model, ResolvedClip};
+    let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+    let far = cell(-14, 4);
+    let near = cell(14, -4);
+    for (pos, heading) in [(far, 8192), (cell(-12, 4), 16384), (near, 32768)] {
+        testkit::spawn(&mut world, SimKind::Vehicle, "CART", 0, pos, heading);
+    }
+    testkit::spawn(&mut world, SimKind::Building, "TOWER", 0, cell(0, 0), 0);
+    let edit = |_: &mut glasnost_convert::Import, assets: &mut build::Assets| {
+        let mut model = Model::test_triangle(1);
+        let clip = |clip_idx| {
+            ClipBinding::Resolved(ResolvedClip {
+                clip_idx,
+                duration_sec: 0.4,
+                duration_ms: 400.0,
+                steps: 8,
+                speed: 1.0,
+                scale_with_speed: false,
+                reference_speed: 1.0,
+                looping: true,
+            })
+        };
+        model.animations.idle = Some(clip(0));
+        model.animations.death = Some(clip(1));
+        model.animations.r#move = Some(clip(2));
+        assets.modern.models.insert((Kind::Vehicles, 0), model);
+        let mut tower = Model::test_triangle(2);
+        tower.animations.idle = Some(clip(3));
+        assets.modern.models.insert((Kind::Buildings, 0), tower);
+    };
+    with_scene(
+        &testkit::empty_map(SIDE),
+        world,
+        None,
+        edit,
+        |live, inputs, scene| {
+            let pan = |c| {
+                let p = Pos::centre(c, 0);
+                let (x, y) = project_lifted(p.x, p.y, p.z);
+                Some(((x - 32, y - 32), (64, 64)))
+            };
+            live.set_local_viewer(HouseId(0));
+            live.consume_policy_reset();
+            live.battlefield = pan(near);
+            let ghost_pos = Pos::centre(cell(12, -3), 0);
+            let effects = [Effect::Killed {
+                id: ObjectId(999),
+                pos: ghost_pos,
+                live_kind: Some(SimKind::Vehicle),
+                type_index: Some(0),
+                hidden_from: Vec::new(),
+            }];
+            // Capture at an authorized instant. The kill point is now shrouded.
+            live.model_anim.capture_tick_events(
+                &live.world,
+                &effects,
+                &model_anim::TickEffectIndex::build(&effects),
+                model_anim::ViewMode::Overview,
+                None,
+            );
+            live.painter.poses_for_test().clear_animated(scene);
+            live.painter.poses_for_test().limit_animated_for_test(1, 1);
+            let movers: Vec<_> = live.mobile_order().take(2).collect();
+            assert_eq!(movers.len(), 2);
+            for tick in 1..=3 {
+                live.world.tick = tick + 1;
+                for &id in &movers {
+                    live.world.obj_mut(id).unwrap().pos.x += 8;
+                }
+                live.model_anim.advance_tick(
+                    &live.world,
+                    50.0,
+                    tick,
+                    live.view_mode,
+                    None,
+                    &live.types,
+                    &live.models,
+                );
+                live.redraw(inputs, scene);
+                assert_eq!(live.model_anim.death_ghosts().len(), 1);
+                assert_eq!(live.last_anim_sig.len(), 1);
+                let key = live.last_anim_sig[0];
+                assert_eq!((key.clip_idx, key.frame_step), (0, tick as u8));
+                assert_eq!(live.painter.poses_for_test().animated_density(key), Some(1));
+                assert!(!live.has_pending_redraw());
+            }
+            let stable = live.anim_view_gen;
+            live.redraw(inputs, scene);
+            assert_eq!(live.anim_view_gen, stable);
+            live.battlefield = pan(far);
+            live.redraw(inputs, scene);
+            assert_ne!(live.anim_view_gen, stable);
+            assert_eq!(live.last_anim_sig.len(), 2);
+            assert!(live.last_anim_sig.iter().all(|key| key.clip_idx == 2));
+            let slots = &live.painter.poses_for_test().admitted_frame().slots;
+            assert_eq!(slots.len(), 1);
+            assert_eq!(slots[0].0, live.last_anim_sig[0]);
+            live.battlefield = pan(cell(0, 0));
+            live.redraw(inputs, scene);
+            assert_eq!(live.last_anim_sig.len(), 1);
+            let tower = live.last_anim_sig[0];
+            assert_eq!(tower.clip_idx, 3);
+            assert_eq!(
+                live.painter.poses_for_test().animated_density(tower),
+                Some(1)
+            );
+            live.keep_all_objects = true;
+            live.redraw(inputs, scene);
+            assert_eq!(live.last_anim_sig.len(), 4);
+        },
+    );
+}
+
+pub(crate) fn biome(scale: u8) -> Biome {
+    let mut biome = Biome {
+        id: glasnost_mapgen::BiomeSlug::parse("test-biome").unwrap(),
+        name: "Test".into(),
+        base_theater: None,
+        auto_apply_theaters: Vec::new(),
+        terrain: Default::default(),
+        props: Default::default(),
+        ambiance: Default::default(),
+        provider: ProviderId::Loose,
+    };
+    let s = u32::from(scale);
+    let stripes = |w: u32, h: u32| {
+        Arc::new(RgbaImage::from_fn(w * s, h * s, |x, _| {
+            let v = if x % 2 == 0 { 101 } else { 145 };
+            Rgba([v, v, v, 255])
+        }))
+    };
+    biome.terrain.layers.insert(
+        TerrainRole::Clear,
+        TerrainLayer {
+            image: stripes(60, 30),
+            mode: TerrainMode::Sheet {
+                columns: 1,
+                rows: 1,
+            },
+            scale,
+            emissive: 0.0,
+            shore_blend: 0.0,
+            face_shade: 1.0,
+        },
+    );
+    biome.props.default_prop = Some(PropSpec {
+        image: stripes(4, 4),
+        columns: 1,
+        rows: 1,
+        physical_size: (4 * s, 4 * s),
+        logical_size: (4, 4),
+        offset: [0; 2],
+        shadow: false,
+        scale,
+    });
+    biome
+}
+
+pub(crate) fn assert_resident(scene: &Scene) {
+    for item in &scene.items {
+        assert!(
+            !scene.images[item.image as usize].pixels().is_empty(),
+            "{item:?}"
+        );
+        if let glasnost_render::scene::ItemDepth::Tile {
+            depth: Some(id), ..
+        } = item.depth
+        {
+            assert!(!scene.images[id as usize].pixels().is_empty(), "{item:?}");
+        }
+    }
+}
+
+/// spec: S-0102 claims 5, 6, 10 and 23. The building enters between
+/// two terrain objects. A third, custom-only entry has no Tier 3 art.
+#[test]
+fn tier_three_preserves_ground_order_picking_and_individual_prop_removal() {
+    let mut rules = testkit::combat_ruleset();
+    let names = ["TREEX", "MINEX", "ONLYX"];
+    rules
+        .registries
+        .insert("terrain_objects".into(), names.map(String::from).to_vec());
+    for name in names {
+        rules.sim.terrain_objects.insert(
+            name.into(),
+            glasnost_rules::sim::TerrainObjectType {
+                strength: Some(20),
+                is_animated: Some(name != "MINEX"),
+                ..Default::default()
+            },
+        );
+    }
+    let mut world = testkit::game_with(&rules, SIDE, 3);
+    let mut map = testkit::empty_map(SIDE);
+    let props = [(-6, "TREEX"), (-3, "ONLYX"), (5, "TREEX"), (8, "MINEX")];
+    let ids = props.map(|(dx, name)| {
+        let cell = cell(dx, 0);
+        map.objects
+            .terrain
+            .push(glasnost_map::objects::TerrainObject {
+                cell,
+                type_name: name.as_bytes().to_vec(),
+            });
+        testkit::spawn(&mut world, SimKind::Terrain, name, 0, cell, 0)
+    });
+    with_scene(
+        &map,
+        world,
+        Some(biome(2)),
+        |_, _| {},
+        |live, inputs, scene| {
+            // Insert an intervening static building like a frozen building slot.
+            let mut building = live.static_ground[0].items[0];
+            building.image = scene.add_image(IndexedImage::new(2, 2, vec![1; 4]).unwrap());
+            building.group = Group::Buildings;
+            building.object = Some(4);
+            let point = Pos::centre(cell(0, 0), 0);
+            (building.x, building.y) = project_lifted(point.x, point.y, point.z);
+            let key = i64::from(point.x) + i64::from(point.y);
+            live.ground
+                .enter(Entrant::Static(live.static_ground.len()), key);
+            live.static_ground.push(GroundEntry {
+                key,
+                items: vec![building],
+                object: building.object,
+            });
+            let keys = |live: &Live| {
+                live.static_ground
+                    .iter()
+                    .map(|g| (g.key, g.object))
+                    .collect::<Vec<_>>()
+            };
+            let before = keys(live);
+            let order = |scene: &Scene| {
+                scene
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i.group, Group::TerrainObjects | Group::Buildings))
+                    .filter_map(|i| i.object)
+                    .collect::<Vec<_>>()
+            };
+            let picks = |live: &Live, scene: &Scene| {
+                let filter = Filter {
+                    groups: vec![Group::TerrainObjects],
+                    provisional: true,
+                };
+                for i in scene
+                    .items
+                    .iter()
+                    .filter(|i| i.group == Group::TerrainObjects)
+                {
+                    let view = View {
+                        origin: (i.x, i.y),
+                        size: (1, 1),
+                        reference: glasnost_render::compose::DEPTH_REFERENCE,
+                    };
+                    let code = scene
+                        .object_at(i.x, i.y, &view, &filter, &Default::default())
+                        .unwrap();
+                    assert_eq!(Some(code), i.object);
+                    assert_eq!(live.object_of_code(code), Some(ids[code as usize]));
+                }
+            };
+            live.redraw(inputs, scene);
+            assert_eq!(order(scene), [3, 0, 1, 4, 2]);
+            picks(live, scene);
+            live.apply_gpu_degrade_tier(inputs, scene, GpuDegradeTier::Tier3);
+            live.redraw(inputs, scene);
+            assert_eq!(keys(live), before);
+            assert_eq!(order(scene), [3, 0, 4, 2]);
+            assert!(live.static_ground[1].items.is_empty());
+            assert_resident(scene);
+            picks(live, scene);
+            let mut expected = order(scene);
+            for code in [1, 2, 3, 0] {
+                live.world.obj_mut(ids[code]).unwrap().on_map = false;
+                live.redraw(inputs, scene);
+                expected.retain(|&c| c != code as u32);
+                assert_eq!(order(scene), expected);
+                picks(live, scene);
+            }
+        },
+    );
+}
+
+#[test]
+fn retained_tile_cliff_and_prop_keep_source_density_until_tier_one() {
+    for scale in [2, 4] {
+        let mut map = testkit::empty_map(SIDE);
+        map.cells.get_mut(cell(0, 0)).unwrap().level = 1;
+        map.objects
+            .terrain
+            .push(glasnost_map::objects::TerrainObject {
+                cell: cell(3, 0),
+                type_name: b"TREEX".to_vec(),
+            });
+        let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+        world.cells.grid.get_mut(cell(0, 0)).unwrap().level = 1;
+        with_scene(
+            &map,
+            world,
+            Some(biome(scale)),
+            |_, _| {},
+            |live, inputs, scene| {
+                let inspect = |scene: &Scene, density: u8| {
+                    assert_resident(scene);
+                    [
+                        (Group::Tiles, (60, 30)),
+                        (Group::Tiles, (60, 45)),
+                        (Group::TerrainObjects, (4, 4)),
+                    ]
+                    .map(|(group, size)| {
+                        let item = scene
+                            .items
+                            .iter()
+                            .find(|i| i.group == group && scene.logical_size(i.image) == size)
+                            .unwrap();
+                        assert_eq!(scene.image_scale(item.image), density);
+                        assert_eq!(
+                            scene.images[item.image as usize].width(),
+                            size.0 * u32::from(density)
+                        );
+                        if density > 1 {
+                            let pixels = scene.rgb_indices(item.image).unwrap();
+                            assert!(pixels.windows(2).any(|p| p[0][0] == 101 && p[1][0] == 145));
+                        }
+                        (item.x, item.y, item.object)
+                    })
+                };
+                live.redraw(inputs, scene);
+                let placement = inspect(scene, scale);
+                let old: BTreeSet<_> = scene
+                    .items
+                    .iter()
+                    .map(|i| i.image)
+                    .filter(|&id| scene.image_scale(id) > 1)
+                    .collect();
+                for zoom in [2, 4, 1] {
+                    live.set_requested_density(zoom);
+                    live.redraw(inputs, scene);
+                    assert_eq!(inspect(scene, scale), placement);
+                }
+                live.apply_gpu_degrade_tier(inputs, scene, GpuDegradeTier::Tier1);
+                live.redraw(inputs, scene);
+                assert_eq!(inspect(scene, 1), placement);
+                for id in old {
+                    assert!(scene.images[id as usize].pixels().is_empty());
+                    assert!(scene.images[id as usize + 1].pixels().is_empty());
+                }
+                assert!(scene.items.iter().all(|i| scene.image_scale(i.image) == 1));
+            },
+        );
+    }
+}
+
+/// spec: S-0104 claims 6, 8, 13 and 15. The synthetic channels deliberately
+/// avoid 565 boundaries where fixed-point and true-color rounding can differ.
+#[test]
+fn indexed_and_rgba_tiles_agree_on_ambient_tint_through_relight_and_tier_three() {
+    use glasnost_render::compose::{DEPTH_REFERENCE, pack565};
+    use glasnost_render::projection::cell_top;
+    let mut map = testkit::empty_map(SIDE);
+    map.lighting.normal.ground = 0;
+    map.lighting.normal.level = 0;
+    map.cells.get_mut(cell(0, 0)).unwrap().land = land::WATER;
+    for custom in [false, true] {
+        let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+        world.lighting = glasnost_sim::lighting::start(&map.lighting);
+        world.cells.grid.get_mut(cell(0, 0)).unwrap().land = land::WATER;
+        let bio = custom.then(|| {
+            let mut bio = biome(1);
+            bio.ambiance.ambient_tint = [0.5, 1.0, 1.5];
+            bio.terrain
+                .layers
+                .get_mut(&TerrainRole::Clear)
+                .unwrap()
+                .image = Arc::new(RgbaImage::from_pixel(60, 30, Rgba([101, 101, 101, 255])));
+            bio
+        });
+        with_scene(
+            &map,
+            world,
+            bio,
+            |_, _| {},
+            |live, inputs, scene| {
+                let check = |scene: &Scene, gain: i64, rgba: bool, source: i64| {
+                    let tint = if custom { [500, 1000, 1500] } else { [1000; 3] };
+                    let [r, g, b] = tint.map(|t: i64| {
+                        let m = 8192 * t / 125 - 1;
+                        (source * (gain * m / 16 * 16) / 65536).min(255) as u8
+                    });
+                    let expected = pack565(Rgb8::new(r, g, b));
+                    for dx in [0, 1] {
+                        let c = cell(dx, 0);
+                        let (x, y) = cell_top(c.x, c.y);
+                        let item = scene
+                            .items
+                            .iter()
+                            .find(|i| i.group == Group::Tiles && i.x == x - 30 && i.y == y)
+                            .unwrap();
+                        assert_eq!(scene.is_rgba(item.image), rgba && dx == 1);
+                        if let Paint::LitDiamond(shade) = item.paint
+                            && custom
+                        {
+                            assert_eq!(shade.tint.rgb, [128; 3]);
+                        }
+                        let view = View {
+                            origin: (x, y + 15),
+                            size: (1, 1),
+                            reference: DEPTH_REFERENCE,
+                        };
+                        let frame = scene.compose(&view, &Filter::default(), &Default::default());
+                        assert_eq!(
+                            frame.color[0], expected,
+                            "dx={dx}, gain={gain}, custom={custom}, rgba={rgba}"
+                        );
+                    }
+                };
+                live.redraw(inputs, scene);
+                check(scene, 1, custom, 101);
+                live.world.lighting.current = 200;
+                live.redraw(inputs, scene);
+                check(scene, 2, custom, 101);
+                live.apply_gpu_degrade_tier(inputs, scene, GpuDegradeTier::Tier3);
+                live.redraw(inputs, scene);
+                check(scene, 2, false, 101);
+                let mut changed = inputs.palettes.clone();
+                changed.tile.colors[7] = Rgb8::new(73, 73, 73);
+                live.redraw(
+                    &Inputs {
+                        palettes: &changed,
+                        ..*inputs
+                    },
+                    scene,
+                );
+                check(scene, 2, false, 73);
+            },
+        );
+    }
+}

@@ -1441,9 +1441,13 @@ impl Session {
     /// `Painter`, VFX/status caches, and retained map art (caller must ensure
     /// `!self.redraw_suppressed()`).
     pub(crate) fn apply_gpu_degrade_tier(&mut self, tier: crate::art::GpuDegradeTier) {
+        if self.redraw_suppressed() || tier <= self.gpu_degrade_tier {
+            return;
+        }
         self.gpu_degrade_tier = tier;
         self.with_live_redraw(|live, inputs, scene| {
             live.apply_gpu_degrade_tier(inputs, scene, tier);
+            live.redraw(inputs, scene);
         });
     }
 
@@ -8639,6 +8643,117 @@ pub(super) mod cache_and_deadline_tests {
         }
         .write();
         loaded.assets.insert(b"test.shp", sprite);
+    }
+
+    #[test]
+    fn paused_gpu_tiers_publish_complete_resident_frames_before_preflight() {
+        use crate::art::GpuDegradeTier::{Normal, Tier1, Tier2, Tier3};
+        use crate::game::mod_tileset::TerrainRole;
+        use crate::mapview::live::presentation_tests::{assert_resident, biome};
+
+        // An independent cold scene uses only the art available at that tier.
+        let make = |tier| {
+            let setup = fixture::setup(7);
+            let mut loaded = Loaded::bare(
+                fixture::map(),
+                fixture::rules(),
+                fixture::catalogue(),
+                &setup,
+            )
+            .unwrap();
+            loaded.import = make_import("[VehicleTypes]\n0=GUNNER\n[GUNNER]\n");
+            test_sprite(&mut loaded, Kind::Vehicles, b"GUNNER");
+            let mut old = loaded.live.take().unwrap();
+            let id = testkit::spawn(
+                &mut old.world,
+                SKind::Vehicle,
+                "GUNNER",
+                0,
+                fixture::at(0, 0),
+                0,
+            );
+            let pos = old.world.obj(id).unwrap().pos;
+            let scale = if tier == Normal { 2 } else { 1 };
+            let mut bio = biome(scale);
+            let color = [101, 145, 93];
+            bio.ambiance
+                .minimap_colors
+                .insert(TerrainRole::Clear, color);
+            if tier == Tier3 {
+                bio.terrain.layers.clear();
+            } else {
+                let s = u32::from(scale);
+                bio.terrain
+                    .layers
+                    .get_mut(&TerrainRole::Clear)
+                    .unwrap()
+                    .image = Arc::new(image::RgbaImage::from_pixel(
+                    60 * s,
+                    30 * s,
+                    image::Rgba([color[0], color[1], color[2], 255]),
+                ));
+            }
+            let (inputs, _) = loaded.split();
+            let (mut built, painter) = build::build_parts_with_biome(
+                &inputs,
+                true,
+                glasnost_render::voxel::VoxelCanvas::new(),
+                Arc::new(glasnost_ini::Document::empty(Default::default())),
+                Some(Arc::new(bio)),
+            );
+            loaded.live = Some(Live::new(
+                &inputs,
+                &mut built,
+                painter,
+                (old.world, old.rules, old.setup, old.substituted),
+            ));
+            loaded.built = built;
+            let mut session = Session::bare(loaded, "test".into(), None).unwrap();
+            session.set_centre(project_lifted(pos.x, pos.y, pos.z));
+            session.paused = true;
+            session.with_live_redraw(Live::redraw).unwrap();
+            (session, id)
+        };
+        let (mut session, id) = make(Normal);
+        assert!(
+            session
+                .scene()
+                .items
+                .iter()
+                .any(|i| i.group == Group::Tiles && session.scene().image_scale(i.image) == 2)
+        );
+        session.network = true;
+        session.apply_gpu_degrade_tier(Tier1);
+        assert_eq!(session.gpu_degrade_tier(), Normal);
+        session.network = false;
+        for tier in [Tier1, Tier2, Tier3] {
+            let (cold, _) = make(tier);
+            let pixels = cold.map_rgba();
+            assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[1] > 0));
+            let rev = session.scene().cell_pass_rev;
+            session.apply_gpu_degrade_tier(tier);
+            assert_eq!(session.gpu_degrade_tier(), tier);
+            assert_ne!(session.scene().cell_pass_rev, rev);
+            for pass in 0..3 {
+                if pass != 0 {
+                    session.with_live_redraw(Live::redraw).unwrap();
+                }
+                let scene = session.scene();
+                assert_resident(scene);
+                assert_eq!(scene.cell_pass_len, cold.scene().cell_pass_len);
+                assert_eq!(scene.items.len(), cold.scene().items.len());
+                assert!(
+                    scene.items[..scene.cell_pass_len]
+                        .iter()
+                        .any(|i| i.group == Group::Tiles)
+                );
+                assert!(scene.items[scene.cell_pass_len..].iter().any(|i| i.group == Group::Vehicles && i.object == Some(live::sim_code(id))));
+                assert!(
+                    session.map_rgba() == pixels,
+                    "CPU fallback differs at {tier:?}, pass {pass}"
+                );
+            }
+        }
     }
 
     /// spec: S-0513 claims 33 and 34. A redraw is still the launching

@@ -8,7 +8,7 @@
 
 use super::access_tests::{client, own, session, session_mut, start_by_keyboard};
 use super::*;
-use crate::game::window::GpuDraw;
+use crate::game::window::{AtlasRetired, GpuDraw, MAX_INFLIGHT_RETRIES};
 use glasnost_fmt::image::IndexedImage;
 use glasnost_render::compose::{DepthTest, Paint, Profile};
 use glasnost_render::offscreen::{OFFSCREEN_FORMAT, render_rgba};
@@ -1060,7 +1060,6 @@ fn the_settings_say_what_a_sprite_filter_waits_for() {
 fn suppressed_network_preflight_and_f05_late_retirement_recovery() {
     use crate::art::GpuDegradeTier;
     use crate::settings::VfxQuality;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let mut c = client((800, 600), 100);
     start_by_keyboard(&mut c);
@@ -1112,20 +1111,12 @@ fn suppressed_network_preflight_and_f05_late_retirement_recovery() {
     let Some((dev, queue)) = device() else {
         return;
     };
-    let mut draw = GpuDraw::new(&dev, OFFSCREEN_FORMAT);
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let wakes_cb = wakes.clone();
-    draw.set_retire_wake(Some(Arc::new(move || {
-        wakes_cb.fetch_add(1, Ordering::AcqRel);
-    })));
-    // Tight budget that fits the cold scene (zero retired bytes) but overflows
-    // when retired bytes are held in flight.
-    draw.set_test_atlas_budgets(Some((1024, 32 * 1024 * 1024, 32 * 1024 * 1024)));
+    let (mut draw, events) = retirement_draw(&dev);
+    let complete = draw
+        .retired_atlas_bytes()
+        .begin_retire(0, TEST_ATLAS_BUDGET);
 
-    // Suppressed network preflight failure must NOT advance gpu_degrade_tier or fail permanently.
-    draw.retired_atlas_bytes()
-        .indexed
-        .store(32 * 1024 * 1024, Ordering::Relaxed);
+    // Suppressed preflight failure must not degrade or permanently fall back.
     session_mut(&mut c).paused = true;
     let _ = frame(&dev, &queue, &mut draw, &mut c);
     assert!(
@@ -1136,39 +1127,138 @@ fn suppressed_network_preflight_and_f05_late_retirement_recovery() {
     assert!(session(&c).pending_gpu_recheck);
     assert!(!session(&c).needs_immediate_redraw());
 
-    // Unsuppress and hold retired bytes across >4 frames (F05): must NOT degrade Tier 0,
-    // and after retry 4 must stop active polling (`!needs_immediate_redraw`) while arming wake!
     session_mut(&mut c).paused = false;
-    for _ in 0..5 {
-        let _ = frame(&dev, &queue, &mut draw, &mut c);
-    }
-    assert!(
-        !c.cpu_map,
-        "cold-fitting scene must not permanently fallback"
-    );
-    assert_eq!(
-        session(&c).gpu_degrade_tier(),
-        GpuDegradeTier::Normal,
-        "F05: scene fitting cold must remain at Tier 0"
-    );
-    assert!(session(&c).pending_gpu_recheck);
-    assert!(session(&c).gpu_recheck_waiting_retire);
-    assert!(
-        !session(&c).needs_immediate_redraw(),
-        "F05: must stop busy-polling after MAX_INFLIGHT_RETRIES"
-    );
-
-    // Complete retirement without a new tick or input -> next frame recovers cleanly at Tier 0!
-    draw.retired_atlas_bytes()
-        .indexed
-        .store(0, Ordering::Relaxed);
-    draw.retired_atlas_bytes()
-        .completed_epoch
-        .fetch_add(1, Ordering::Release);
-    session_mut(&mut c).gpu_recheck_waiting_retire = false;
-    assert!(session(&c).needs_immediate_redraw());
-    let _ = frame(&dev, &queue, &mut draw, &mut c);
-    assert!(!c.cpu_map);
+    wait_for_retirement(&dev, &queue, &mut draw, &mut c);
+    assert!(events.try_recv().is_err());
+    let tick = session(&c).play.game.world.tick;
+    complete();
+    assert_eq!(draw.retired_atlas_bytes().total_bytes(), 0);
+    assert_eq!(draw.retired_atlas_bytes().completed_epoch(), 1);
+    deliver_one_redraw(&events, &mut c);
+    let (_, stats) = frame(&dev, &queue, &mut draw, &mut c);
+    assert!(stats.map.passes > 0, "the GPU drew the recovered frame");
+    assert_eq!(session(&c).play.game.world.tick, tick);
     assert_eq!(session(&c).gpu_degrade_tier(), GpuDegradeTier::Normal);
     assert!(!session(&c).pending_gpu_recheck);
+    assert!(!session(&c).needs_immediate_redraw());
+}
+
+const TEST_ATLAS_BUDGET: u64 = 32 * 1024 * 1024;
+
+fn retirement_draw(device: &wgpu::Device) -> (GpuDraw, std::sync::mpsc::Receiver<AtlasRetired>) {
+    let mut draw = GpuDraw::new(device, OFFSCREEN_FORMAT);
+    let (post, events) = std::sync::mpsc::channel();
+    draw.set_retire_wake(Some(Arc::new(move |event| post.send(event).unwrap())));
+    // The scene fits cold, but not with a full retired indexed atlas.
+    draw.set_test_atlas_budgets(Some((1024, TEST_ATLAS_BUDGET, TEST_ATLAS_BUDGET)));
+    (draw, events)
+}
+
+fn wait_for_retirement(
+    dev: &wgpu::Device,
+    queue: &wgpu::Queue,
+    draw: &mut GpuDraw,
+    c: &mut Client,
+) {
+    for _ in 0..MAX_INFLIGHT_RETRIES {
+        frame(dev, queue, draw, c);
+        assert!(session(c).needs_immediate_redraw());
+    }
+    frame(dev, queue, draw, c);
+    assert_eq!(
+        session(c).gpu_degrade_tier(),
+        crate::art::GpuDegradeTier::Normal
+    );
+    assert!(session(c).pending_gpu_recheck);
+    assert!(session(c).gpu_recheck_waiting_retire);
+    assert!(!session(c).needs_immediate_redraw(), "must stop polling");
+}
+
+fn deliver_one_redraw(events: &std::sync::mpsc::Receiver<AtlasRetired>, c: &mut Client) {
+    let event = events.try_recv().expect("completion posted a wake");
+    assert!(events.try_recv().is_err(), "only one wake per wait");
+    assert!(session(c).gpu_recheck_waiting_retire);
+    assert!(event.handle(c), "request a redraw without input");
+    assert!(!session(c).gpu_recheck_waiting_retire);
+    assert!(session(c).needs_immediate_redraw());
+    assert!(
+        !event.handle(c),
+        "a duplicate must not request another frame"
+    );
+}
+
+#[test]
+fn retirement_during_registration_and_later_completions_share_one_wake() {
+    let Some((dev, queue)) = device() else {
+        return;
+    };
+    let mut c = client((800, 600), 100);
+    start_by_keyboard(&mut c);
+    let (mut draw, events) = retirement_draw(&dev);
+    let first = draw.retired_atlas_bytes().begin_retire(64, 0);
+    let last = draw
+        .retired_atlas_bytes()
+        .begin_retire(0, TEST_ATLAS_BUDGET);
+    // Some bytes remain, so only the epoch guard can catch the missed callback.
+    draw.before_retire_arm = Some(Box::new(first));
+    wait_for_retirement(&dev, &queue, &mut draw, &mut c);
+    let event = events
+        .try_recv()
+        .expect("immediate wake during registration");
+    last();
+    assert!(events.try_recv().is_err());
+    assert!(event.handle(&mut c));
+    assert!(session(&c).needs_immediate_redraw());
+    let (_, stats) = frame(&dev, &queue, &mut draw, &mut c);
+    assert!(stats.map.passes > 0);
+    assert!(!session(&c).needs_immediate_redraw());
+}
+
+#[test]
+fn stale_retirement_cannot_consume_the_replacement_games_wait() {
+    let Some((dev, queue)) = device() else {
+        return;
+    };
+    let mut old = client((800, 600), 100);
+    start_by_keyboard(&mut old);
+    let (mut draw, events) = retirement_draw(&dev);
+    let finish_old = draw
+        .retired_atlas_bytes()
+        .begin_retire(0, TEST_ATLAS_BUDGET);
+    wait_for_retirement(&dev, &queue, &mut draw, &mut old);
+
+    let mut new = client((800, 600), 100);
+    new.game_serial = old.game_serial;
+    start_by_keyboard(&mut new);
+    assert_ne!(old.game_serial, new.game_serial);
+    finish_old();
+    let stale = events.try_recv().expect("old game's queued wake");
+    // Reuse the same drawer. The new game gets its own full retry window
+    // even though the old game never acquired a GPU map or icon pages.
+    let first = draw
+        .retired_atlas_bytes()
+        .begin_retire(0, TEST_ATLAS_BUDGET / 2);
+    let second = draw
+        .retired_atlas_bytes()
+        .begin_retire(0, TEST_ATLAS_BUDGET / 2);
+    let last = draw
+        .retired_atlas_bytes()
+        .begin_retire(0, TEST_ATLAS_BUDGET);
+    wait_for_retirement(&dev, &queue, &mut draw, &mut new);
+    assert!(!stale.handle(&mut new));
+    assert!(session(&new).gpu_recheck_waiting_retire);
+    assert!(!session(&new).needs_immediate_redraw());
+    first();
+    second();
+    deliver_one_redraw(&events, &mut new);
+    // One full atlas still remains. A single recheck must arm a fresh wait
+    // without restarting the active retry loop.
+    frame(&dev, &queue, &mut draw, &mut new);
+    assert!(session(&new).gpu_recheck_waiting_retire);
+    assert!(!session(&new).needs_immediate_redraw());
+    last();
+    deliver_one_redraw(&events, &mut new);
+    let (_, stats) = frame(&dev, &queue, &mut draw, &mut new);
+    assert!(stats.map.passes > 0);
+    assert!(!session(&new).pending_gpu_recheck);
 }

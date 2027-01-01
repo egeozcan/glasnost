@@ -180,29 +180,25 @@ fn find_visuals_dir(dir: &Path) -> Result<Option<PathBuf>, String> {
 
 fn load_visuals_declaration(visuals_dir: &Path) -> Result<Option<VisualsManifest>, String> {
     let src = Source::new(visuals_dir)?;
-    if src.exists_regular("manifest.json") {
+    if src.exists_regular("manifest.json")? {
         let (_, bytes) = src.read("manifest.json", archive::MAX_MANIFEST)?;
         let decl: VisualsManifest =
-            object(&bytes).map_err(|why| format!("visuals/manifest.json: {why}"))?;
+            object(&bytes).map_err(|why| format!("manifest.json: {why}"))?;
         if decl.is_empty() {
             return Ok(None);
         }
         return Ok(Some(decl));
     }
+    let discover = |name: &str| {
+        src.exists_regular(name)
+            .map(|exists| exists.then(|| name.to_owned()))
+    };
     let decl = VisualsManifest {
-        vfx: src.exists_regular("vfx.json").then(|| "vfx.json".into()),
-        tilesets: src
-            .exists_regular("tilesets.json")
-            .then(|| "tilesets.json".into()),
-        art: src
-            .exists_regular("glasnost-art/pack.json")
-            .then(|| "glasnost-art/pack.json".into()),
-        strings: src
-            .exists_regular("strings.json")
-            .then(|| "strings.json".into()),
-        audio: src
-            .exists_regular("audio.json")
-            .then(|| "audio.json".into()),
+        vfx: discover("vfx.json")?,
+        tilesets: discover("tilesets.json")?,
+        art: discover("glasnost-art/pack.json")?,
+        strings: discover("strings.json")?,
+        audio: discover("audio.json")?,
         vehicle_destroyed: None,
         effects: Vec::new(),
     };
@@ -388,11 +384,14 @@ pub fn pack_split_cosmetics(dir: &Path, base_zip_out: &Path) -> Result<Value, St
 
     // 2. Optionally build & validate client-only sidecar from `<dir>/visuals/`.
     let sidecar = if let Some(visuals_dir) = find_visuals_dir(dir)? {
-        if let Some(decl) = load_visuals_declaration(&visuals_dir)? {
+        if let Some(decl) =
+            load_visuals_declaration(&visuals_dir).map_err(|why| format!("visuals/{why}"))?
+        {
             let (_sidecar_name, sidecar_id, manifest_bytes) =
                 synthesize_sidecar_manifest(&base_pkg, &decl)?;
             let (sidecar_bytes, sidecar_names) =
-                pack_bytes_with_manifest(&visuals_dir, &manifest_bytes)?;
+                pack_bytes_with_manifest(&visuals_dir, &manifest_bytes)
+                    .map_err(|why| format!("visuals/{why}"))?;
             let sidecar_pkg = ModPackage::standalone(sidecar_bytes)?;
             if !sidecar_pkg.is_local_cosmetic_only() {
                 return Err("Sidecar package must be client-only cosmetic".into());

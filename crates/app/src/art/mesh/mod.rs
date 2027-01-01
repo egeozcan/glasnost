@@ -12,9 +12,94 @@ use glam::{Vec2, Vec3, Vec4};
 use image::RgbaImage;
 
 use super::resources::{Resources, Result, extension};
+use super::{MAX_EXPANDED_KEY_VALUES_PACK, MAX_RIG_EXPANDED_TRIS, MAX_RIG_RETAINED_BYTES};
 
 const TRIANGLES: usize = 65_536;
 const MATERIALS: usize = 256;
+
+/// Remaining pack allowance, shared by raw rigs and their derived rest meshes.
+/// A decoder or entry works on a copy until it has passed all validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RigDecodeBudget {
+    pub(super) triangles: usize,
+    pub(super) key_values: usize,
+    pub(super) bytes: u64,
+}
+
+impl Default for RigDecodeBudget {
+    fn default() -> Self {
+        Self {
+            triangles: MAX_RIG_EXPANDED_TRIS,
+            key_values: MAX_EXPANDED_KEY_VALUES_PACK,
+            bytes: MAX_RIG_RETAINED_BYTES,
+        }
+    }
+}
+
+impl RigDecodeBudget {
+    fn reserve_triangles(&mut self, count: usize) -> Result<()> {
+        self.triangles = self
+            .triangles
+            .checked_sub(count)
+            .ok_or("rig triangle budget exceeded")?;
+        Ok(())
+    }
+
+    fn reserve_array<T>(&mut self, count: usize) -> Result<()> {
+        let bytes = (count as u64)
+            .checked_mul(size_of::<T>() as u64)
+            .ok_or("rig retained byte size overflow")?;
+        self.bytes = self
+            .bytes
+            .checked_sub(bytes)
+            .ok_or("rig retained byte budget exceeded")?;
+        Ok(())
+    }
+
+    fn reserve_arc<T>(&mut self) -> Result<()> {
+        // Include both reference counts and alignment before the payload.
+        self.reserve_array::<u8>(size_of::<[usize; 2]>().next_multiple_of(align_of::<T>()))?;
+        self.reserve_array::<T>(1)
+    }
+
+    /// Each body, turret and barrel produces its own Arc<Mesh> and two vectors.
+    /// The textures themselves remain shared under the image pixel budget.
+    pub(super) fn reserve_rest(
+        &mut self,
+        parts: impl IntoIterator<Item = RestMeshSize>,
+    ) -> Result<()> {
+        let mut next = *self;
+        let mut assembled = 0;
+        for part in parts {
+            assembled += part.triangles;
+            if assembled > rig::MAX_ANIMATED_TRIANGLES {
+                return Err("animated model exceeds 16384 triangle limit");
+            }
+            next.reserve_triangles(part.triangles)?;
+            next.reserve_arc::<Mesh>()?;
+            next.reserve_array::<Triangle>(part.triangles)?;
+            next.reserve_array::<Material>(part.materials)?;
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
+/// Staging needs only these counts after validating a source file.
+#[derive(Clone, Copy)]
+pub(super) struct RestMeshSize {
+    triangles: usize,
+    materials: usize,
+}
+
+impl rig::RawRig {
+    pub(super) fn rest_size(&self) -> RestMeshSize {
+        RestMeshSize {
+            triangles: self.total_triangles,
+            materials: self.materials.len(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Vertex {
@@ -170,8 +255,11 @@ pub(super) struct RawMesh {
 }
 
 impl RawMesh {
-    pub(super) fn triangle_count(&self) -> usize {
-        self.mesh.triangles.len()
+    pub(super) fn rest_size(&self) -> RestMeshSize {
+        RestMeshSize {
+            triangles: self.mesh.triangles.len(),
+            materials: self.mesh.materials.len(),
+        }
     }
 
     /// Centre the footprint on `(0, 0)` with feet at `Y = 0` and scale by `inv_span`.
@@ -230,13 +318,21 @@ pub(super) async fn load_raw(files: &mut Resources<'_>, name: &str) -> Result<Ar
     }))
 }
 
-pub(super) async fn load_rig(files: &mut Resources<'_>, name: &str) -> Result<Arc<rig::RawRig>> {
+pub(super) async fn load_rig(
+    files: &mut Resources<'_>,
+    name: &str,
+    budget: &mut RigDecodeBudget,
+) -> Result<Arc<rig::RawRig>> {
     let ext = model_extension(name)?;
     if !matches!(ext.as_str(), "gltf" | "glb") {
         return Err("expected a glTF or GLB animated rig");
     }
     let bytes = files.read(name).await?;
-    let rig = gltf::rig::load(files, &bytes, ext == "glb").await?;
+    let rig = gltf::rig::load(files, &bytes, ext == "glb", *budget).await?;
+    // These are the exact deltas from the decoder's private allowance.
+    budget.triangles -= rig.total_triangles;
+    budget.key_values -= rig.expanded_key_values;
+    budget.bytes -= rig.retained_bytes;
     Ok(Arc::new(rig))
 }
 

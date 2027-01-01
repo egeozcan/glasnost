@@ -134,6 +134,36 @@ pub(crate) fn real_type_authorized(
     }
 }
 
+/// Draw, clock and snapshot identity for an already authorized object.
+/// spec: S-0517 claim 12 (the alternate changes appearance only). A stock
+/// alternate cannot displace an explicit held deploy pose on the base model.
+pub(super) fn authorized_art_index(
+    w: &World,
+    o: &Object,
+    types: &FastHashMap<(SimKind, u32), Option<usize>>,
+    models: &BTreeMap<(Kind, usize), Model>,
+) -> Option<usize> {
+    let lookup = |ty| types.get(&(o.kind, ty)).copied().flatten();
+    let base = lookup(o.type_index);
+    if o.kind != SimKind::Vehicle || o.econ.deploy.form != Form::Deployed {
+        return base;
+    }
+    let Some(alt) = glasnost_sim::econ::inplace::deployed_image(w, o.id) else {
+        return base;
+    };
+    let alternate = lookup(alt);
+    if alternate.is_some_and(|idx| models.contains_key(&(Kind::Vehicles, idx))) {
+        return alternate;
+    }
+    if base
+        .and_then(|idx| models.get(&(Kind::Vehicles, idx)))
+        .is_some_and(|model| model.animations.deploy.is_some())
+    {
+        return base;
+    }
+    alternate
+}
+
 /// Shared nuclear/psychic warning-marker authorization predicate (Section 0.4).
 ///
 /// `Overview` always returns `false`; `LocalPlayer`/`WatchedHouse` requires a
@@ -923,6 +953,7 @@ impl ModelAnimState {
         view_mode: ViewMode,
         watch_sight: Option<&WatchSight>,
         types: &FastHashMap<(SimKind, u32), Option<usize>>,
+        models: &BTreeMap<(Kind, usize), Model>,
         shown_tick: i32,
     ) {
         self.reset(Some(shown_tick));
@@ -944,7 +975,7 @@ impl ModelAnimState {
                 UnitSnapshot {
                     kind: o.kind,
                     type_index: o.type_index,
-                    art_idx: types.get(&(o.kind, o.type_index)).copied().flatten(),
+                    art_idx: authorized_art_index(w, o, types, models),
                     facing: o.body.value(w.tick),
                     turret: o.turret.value(w.tick),
                     elevation: voxel::ELEVATION_LEVEL,
@@ -1149,6 +1180,18 @@ impl ModelAnimState {
                     .insert(o.id, (cur_turret, shown_tick.saturating_sub(1)));
             }
 
+            let art_idx = authorized_art_index(w, o, types, models);
+            if self
+                .last_seen
+                .get(&o.id)
+                .is_some_and(|prev| prev.kind != o.kind || prev.art_idx != art_idx)
+            {
+                // Invalidate before processing this tick's shot: it may be the
+                // first shot of the new form and must start on its own binding.
+                self.clip_times.remove(&o.id);
+                self.attack_clocks.remove(&o.id);
+            }
+
             // Strict K01 attack start gate:
             let start_attack = if self.shot_authorized.contains(&o.id) {
                 true
@@ -1170,7 +1213,6 @@ impl ModelAnimState {
             }
 
             // Update `last_seen` snapshot for potential death ghosts.
-            let art_idx = types.get(&(o.kind, o.type_index)).copied().flatten();
             self.last_seen.insert(
                 o.id,
                 UnitSnapshot {
@@ -1657,7 +1699,7 @@ mod tests {
         let mut anim = ModelAnimState::default();
         let types = FastHashMap::default();
         let models = BTreeMap::new();
-        anim.reseed_from_world(&w, mode, None, &types, 0);
+        anim.reseed_from_world(&w, mode, None, &types, &models, 0);
         anim.attack_clocks.insert(enemy, OneShotClock::new());
         assert!(anim.prev_pos.contains_key(&enemy));
 
@@ -1673,5 +1715,129 @@ mod tests {
         anim.advance_tick(&w, 50.0, 1, mode, None, &types, &models);
         assert!(!anim.prev_pos.contains_key(&enemy));
         assert!(!anim.attack_clocks.contains_key(&enemy));
+    }
+}
+
+#[cfg(test)]
+mod alternate_model_tests {
+    use super::*;
+    use glasnost_sim::testkit;
+
+    fn animated(id: usize, speed: f32) -> Model {
+        let mut model = Model::test_triangle(id);
+        let clip = |clip_idx, looping| {
+            ClipBinding::Resolved(ResolvedClip {
+                clip_idx,
+                duration_ms: 400.0,
+                duration_sec: 0.4,
+                steps: 8,
+                speed,
+                looping,
+                reference_speed: 1.0,
+                scale_with_speed: false,
+            })
+        };
+        model.animations.idle = Some(clip(0, true));
+        model.animations.attack = Some(clip(1, false));
+        model
+    }
+
+    /// spec: S-0517 claim 12. The alternate has its own speed and attack expiry.
+    #[test]
+    fn deployed_alternate_rebinds_idle_attack_and_death_snapshot() {
+        let mut rules = testkit::combat_ruleset();
+        let cart = rules.sim.vehicles.get_mut("CART").unwrap();
+        cart.unloading_class = Some("BUGGY".into());
+        cart.is_simple_deployer = Some(true);
+        for animated_base in [false, true] {
+            let mut w = testkit::game_with(&rules, 24, 3);
+            let id = testkit::spawn(
+                &mut w,
+                SimKind::Vehicle,
+                "CART",
+                0,
+                testkit::mid(24, 0, 0),
+                0,
+            );
+            let base = w.obj(id).unwrap().type_index;
+            let alt = w.rules().index_of(SimKind::Vehicle, "BUGGY").unwrap();
+            let types = FastHashMap::from_iter([
+                ((SimKind::Vehicle, base), Some(0)),
+                ((SimKind::Vehicle, alt), Some(1)),
+            ]);
+            let mut models = BTreeMap::from([((Kind::Vehicles, 1), animated(1, 2.0))]);
+            if animated_base {
+                models.insert((Kind::Vehicles, 0), animated(0, 1.0));
+            }
+            let mut anim = ModelAnimState::default();
+            let mode = ViewMode::Overview;
+            anim.reseed_from_world(&w, mode, None, &types, &models, 0);
+            let advance = |anim: &mut ModelAnimState, w: &mut World, shot: bool| {
+                w.tick += 1;
+                let effects: Vec<_> = shot
+                    .then(|| Effect::Shot {
+                        firer: id,
+                        weapon: 0,
+                        from: w.obj(id).unwrap().pos,
+                        report: 0,
+                        gattling: false,
+                        target: glasnost_sim::world::Target::Cell(testkit::mid(24, 1, 0)),
+                    })
+                    .into_iter()
+                    .collect();
+                anim.capture_tick_events(
+                    w,
+                    &effects,
+                    &TickEffectIndex::build(&effects),
+                    mode,
+                    None,
+                );
+                anim.advance_tick(w, 50.0, w.tick, mode, None, &types, &models);
+                let idx = anim.last_seen[&id].art_idx.unwrap();
+                let model = models.get(&(Kind::Vehicles, idx))?;
+                let pose = anim.evaluate_object(w, w.obj(id).unwrap(), model, w.tick)?;
+                match pose {
+                    AnimPoseDraw::Clip {
+                        clip_idx,
+                        frame_step,
+                        ..
+                    } => Some((idx, clip_idx, frame_step)),
+                    AnimPoseDraw::PinnedRest => None,
+                }
+            };
+            let _ = advance(&mut anim, &mut w, true);
+            w.obj_mut(id).unwrap().econ.deploy.form = Form::Deployed;
+            for step in [2, 4, 6] {
+                assert_eq!(advance(&mut anim, &mut w, false), Some((1, 0, step)));
+            }
+            assert_eq!(anim.last_seen[&id].type_index, base);
+            assert_eq!(advance(&mut anim, &mut w, true), Some((1, 1, 0)));
+            for step in [2, 4, 5, 7] {
+                assert_eq!(advance(&mut anim, &mut w, false), Some((1, 1, step)));
+            }
+            assert_eq!(advance(&mut anim, &mut w, false), Some((1, 0, 2)));
+            assert!(!anim.attack_clocks.contains_key(&id));
+            let _ = advance(&mut anim, &mut w, true);
+            w.obj_mut(id).unwrap().econ.deploy.form = Form::Mobile;
+            for step in [1, 2] {
+                assert_eq!(
+                    advance(&mut anim, &mut w, false),
+                    animated_base.then_some((0, 0, step))
+                );
+            }
+            assert!(!anim.attack_clocks.contains_key(&id));
+            w.obj_mut(id).unwrap().econ.deploy.form = Form::Deployed;
+            anim.reseed_from_world(&w, mode, None, &types, &models, w.tick);
+            assert_eq!(anim.last_seen[&id].art_idx, Some(1));
+            let mut held = animated(0, 1.0);
+            held.animations.deploy = held.animations.idle;
+            let held_models = BTreeMap::from([((Kind::Vehicles, 0), held)]);
+            let obj = w.obj(id).unwrap();
+            assert_eq!(authorized_art_index(&w, obj, &types, &held_models), Some(0));
+            assert!(matches!(
+                anim.evaluate_object(&w, obj, &held_models[&(Kind::Vehicles, 0)], w.tick),
+                Some(AnimPoseDraw::Clip { frame_step: 7, .. })
+            ));
+        }
     }
 }
