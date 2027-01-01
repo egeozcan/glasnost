@@ -9449,3 +9449,425 @@ fn r19_capped_refinery_requires_room_for_both_objects() {
     );
     assert_eq!(w.objects.len(), MAX_WORLD_OBJECTS - 1);
 }
+
+#[test]
+fn r20_hover_lift_widens_before_doubling_the_configured_height() {
+    use glasnost_num::F64;
+    use glasnost_sim::{air::MAX_SAFE_ALTITUDE, econ::assign_destination, hover, world::Target};
+
+    let mut r = fixture::ruleset();
+    r.sim.general.hover_height = Some(i32::MAX);
+    r.sim.general.hover_bob = Some(Decimal("0".into()));
+    r.sim.general.hover_dampen = Some(Decimal("1".into()));
+    r.sim.general.gravity = Some(3);
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, fixture::SIZE, 390);
+        if capped {
+            w.activate_object_cap();
+        }
+        let start = fixture::at(0, 0);
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "HOVERCRAFT", 0, start, 0);
+        assert!(hover::powered(&w, id));
+        assert_eq!(hover::hover_height(&w, id), 0);
+        assert!(!hover::tick(&mut w, id));
+        let mode = w.rules().mode;
+        let f = |n| F64::from_i64(n, mode);
+        let numerator = if capped {
+            2 * i64::from(i32::MAX)
+        } else {
+            i64::from(2i32.wrapping_mul(i32::MAX))
+        };
+        let expected = f(numerator)
+            .div(f(i64::from(i32::MAX)), mode)
+            .mul(f(3), mode)
+            .add(f(1), mode)
+            .sub(f(3), mode);
+        assert_eq!(w.obj(id).unwrap().hover.as_ref().unwrap().v, expected);
+        assign_destination(&mut w, id, Some(Target::Cell(fixture::at(4, 0))));
+        for _ in 0..8 {
+            w.tick += 1;
+            hover::tick(&mut w, id);
+        }
+        assert_eq!(hover::hover_height(&w, id) > 0, capped);
+        if capped {
+            w.obj_mut(id).unwrap().hover.as_mut().unwrap().v = f(i64::from(i32::MAX));
+            hover::tick(&mut w, id);
+            assert_eq!(hover::hover_height(&w, id), MAX_SAFE_ALTITUDE);
+        }
+    }
+}
+
+/// A stationary, airborne attacker facing its target, just before choosing
+/// the firing spot. Advance only attack processing to isolate draws and delays.
+#[cfg(test)]
+fn r20_air_attack(capped: bool, range: &str, rot: i32) -> (World, ObjectId) {
+    use glasnost_sim::{air, rules::Behaviour, world::Target};
+
+    let mut r = fixture::ruleset();
+    r.globals.quirks.negative_range_fields = true;
+    let projectile = r.sim.projectiles.get_mut("Rocket").unwrap();
+    projectile.rot = Some(rot);
+    projectile.inviso = Some(false);
+    let missile = r.sim.weapons.get_mut("Missile").unwrap();
+    missile.range = Some(Decimal(range.into()));
+    missile.rof = Some(6);
+    r.sim.aircraft.get_mut("JET").unwrap().combat.ammo = Some(6);
+    r.sim.vehicles.get_mut("BUGGY").unwrap().strength = Some(5000);
+    let mut w = testkit::game_with(&r, fixture::SIZE, 391);
+    if capped {
+        w.activate_object_cap();
+    }
+    let jet = testkit::spawn(&mut w, Kind::Aircraft, "JET", 0, fixture::at(0, 0), 0);
+    let victim = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 1, fixture::at(0, -3), 0);
+    air::make_airborne(&mut w, jet, None);
+    assert!(air::in_the_air(&w, jet));
+    let stale = w.rules().quirks.stale_suspended_revert;
+    let tick = w.tick;
+    let o = w.obj_mut(jet).unwrap();
+    o.beh.force(Behaviour::Attack, tick, stale);
+    o.target = Some(Target::Object(victim));
+    air::behaviour_turn(&mut w, jet);
+    assert_eq!(
+        w.obj(jet).unwrap().air.as_ref().unwrap().stage,
+        air::Stage::Choosing
+    );
+    w.tick += 1;
+    (w, jet)
+}
+
+#[test]
+fn r20_fifth_strafing_pass_uses_the_converted_speed_and_signed_range() {
+    use glasnost_sim::{air, air::Stage, combat::range::firer_weapon_range};
+
+    for capped in [false, true] {
+        let (mut w, jet) = r20_air_attack(capped, "8388607", 1);
+        assert!(air::strafer(&w, jet));
+        let range = firer_weapon_range(&w, jet, 0);
+        assert_eq!(range, 2_147_483_392);
+        let ty = w.obj(jet).unwrap().type_index;
+        let speed = w.rules().unit(Kind::Aircraft, ty).unwrap().speed;
+        assert!(speed > 0);
+        let mut passes = Vec::new();
+        for _ in 0..256 {
+            air::behaviour_turn(&mut w, jet);
+            let o = w.obj(jet).unwrap();
+            let stage = o.air.as_ref().unwrap().stage;
+            if let Stage::Strafe(pass) = stage {
+                if passes.last() != Some(&pass) {
+                    passes.push(pass);
+                }
+            } else if stage == Stage::Approaching && passes.last() == Some(&5) {
+                break;
+            }
+            w.tick += 1;
+        }
+        assert_eq!(passes, [2, 3, 4, 5]);
+        assert_eq!(w.projectiles.len(), 5);
+        let o = w.obj(jet).unwrap();
+        assert_eq!(o.air.as_ref().unwrap().stage, Stage::Approaching);
+        let delay = if capped {
+            ((i64::from(range) + 1024) / i64::from(speed)) as i32
+        } else {
+            range.wrapping_add(1024) / speed
+        };
+        assert_eq!(o.beh.last, Some((w.tick, delay)));
+    }
+}
+
+#[test]
+fn r20_firing_spot_draws_only_when_a_candidate_exists() {
+    use glasnost_sim::{air, combat::range::firer_weapon_range, world::Target};
+
+    for (capped, range, leptons, found) in [
+        (true, "-8388608", i32::MIN, false),
+        (false, "6", 1536, true),
+        (true, "6", 1536, true),
+    ] {
+        let (mut w, jet) = r20_air_attack(capped, range, 2);
+        assert!(!air::strafer(&w, jet));
+        assert_eq!(firer_weapon_range(&w, jet, 0), leptons);
+        let half = w.rules().quirks.ranged_draw_half_span;
+        let mut expected = w.rng.clone();
+        if found {
+            expected.ranged(0, 99, half);
+        }
+        // Choosing always takes the standard processing delay after the search.
+        expected.ranged(0, 2, half);
+        air::behaviour_turn(&mut w, jet);
+        assert_eq!(w.rng, expected);
+        let o = w.obj(jet).unwrap();
+        if found {
+            assert!(matches!(o.dest, Some(Target::Cell(c)) if w.cells.usable(c)));
+            assert_eq!(o.air.as_ref().unwrap().stage, air::Stage::Approaching);
+        } else {
+            assert_eq!(o.dest, None);
+            assert_eq!(o.air.as_ref().unwrap().stage, air::Stage::Done);
+            assert_eq!(w.scripted_secondary_ops, 0);
+        }
+    }
+}
+
+#[test]
+fn r20_area_guard_caps_explicit_and_fallback_radii_before_search() {
+    use glasnost_sim::{orders, process, rules::Behaviour, world::Target};
+
+    // Beyond the ordinary weapon range the explicit area radius must still
+    // find a target. The weapon fallback must stop at sixteen cells.
+    for (guard, weapon, dx, capped_pick, legacy_pick) in [
+        ("4194304", "5", 8, true, false),
+        ("0", "4194304", 8, true, true),
+        ("0", "4194304", 17, false, true),
+    ] {
+        let mut r = fixture::ruleset();
+        let cart = r.sim.vehicles.get_mut("CART").unwrap();
+        cart.guard_range = Some(Decimal(guard.into()));
+        cart.primary = Some("Rifle".into());
+        r.sim.weapons.get_mut("Rifle").unwrap().range = Some(Decimal(weapon.into()));
+        for capped in [false, true] {
+            let mut w = testkit::game_with(&r, fixture::SIZE, 392);
+            if capped {
+                w.activate_object_cap();
+            }
+            let actor = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+            let enemy = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 1, fixture::at(dx, 0), 0);
+            assert!(orders::apply_scripted(
+                &mut w,
+                HouseId(0),
+                orders::Order::Behaviour {
+                    actor,
+                    behaviour: Behaviour::AreaGuard,
+                    attack_move: false,
+                    target: None,
+                    dest: None,
+                },
+            ));
+            w.obj_mut(actor).unwrap().targeting_timer = 0;
+            process::turn(&mut w, actor);
+            let o = w.obj(actor).unwrap();
+            assert_eq!(o.beh.current, Some(Behaviour::AreaGuard));
+            assert_eq!(o.guard_spot, Some(Target::Cell(fixture::at(0, 0))));
+            let picked = if capped { capped_pick } else { legacy_pick };
+            assert_eq!(
+                o.target,
+                picked.then_some(Target::Object(enemy)),
+                "guard={guard}, dx={dx}, capped={capped}"
+            );
+        }
+    }
+}
+
+#[test]
+fn r20_occupied_foundation_adds_to_the_weapon_range_before_conversion() {
+    use glasnost_sim::{
+        combat::{acquire, range, weapon},
+        structures::garrison,
+        world::Target,
+    };
+
+    let mut r = fixture::ruleset();
+    r.sim.general.occupy_weapon_range = Some(i32::MAX);
+    let mut hut = fixture::building(3, 2, 100, 0);
+    hut.can_be_occupied = Some(true);
+    hut.can_occupy_fire = Some(true);
+    hut.max_number_occupants = Some(1);
+    r.sim.buildings.insert("HUT".into(), hut);
+    r.registries
+        .get_mut("buildings")
+        .unwrap()
+        .push("HUT".into());
+    let walker = r.sim.infantry.get_mut("WALKER").unwrap();
+    walker.occupier = Some(true);
+    walker.occupy_weapon = Some("Rifle".into());
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, fixture::SIZE, 393);
+        if capped {
+            w.activate_object_cap();
+        }
+        let b = testkit::spawn(&mut w, Kind::Building, "HUT", 0, fixture::at(0, 0), 0);
+        let unit = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, fixture::at(-2, 0), 0);
+        assert!(garrison::attempt(&mut w, unit, b));
+        assert!(garrison::fires(&w, b));
+        let wp = weapon::slot_weapon(&w, b, 0).unwrap();
+        let enemy = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 1, fixture::at(4, 0), 0);
+        let target = Target::Object(enemy);
+        // In legacy matches (1 + MAX) wraps to MIN, then × 256 to zero.
+        assert_eq!(range::in_range(&w, b, Some(wp), Some(target), None), capped);
+        assert_eq!(
+            acquire::search(
+                &mut w,
+                b,
+                acquire::SearchKind::Range,
+                acquire::SearchContext::PerTick
+            ),
+            capped.then_some(enemy)
+        );
+        assert_eq!(w.obj(b).unwrap().target, capped.then_some(target));
+    }
+}
+
+#[test]
+fn r20_ground_approach_skips_distant_rings_and_budgets_both_passes() {
+    use glasnost_sim::{combat::range, process, regions, world::Target};
+
+    let mut r = fixture::ruleset();
+    let gun = r.sim.weapons.get_mut("Gun").unwrap();
+    gun.range = Some(Decimal("8388607".into()));
+    gun.minimum_range = Some(Decimal("10".into()));
+    gun.projectile = Some("Bullet".into());
+    let mut w = testkit::game_with(&r, fixture::SIZE, 394);
+    let program = compile_v2(
+        r#"
+            local u = game.spawn_unit("CART", 0, 40, 40)
+            unit.order_attack_cell(u, 43, 40)
+        "#,
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut scripts = Scripts::new(&[program]).unwrap();
+    scripts.before_tick(&mut w, 394);
+    assert_eq!(scripts.faults().next(), None);
+    let actor = w
+        .objects
+        .values()
+        .find(|o| o.kind == Kind::Vehicle)
+        .unwrap()
+        .id;
+    let target = Target::Cell(fixture::at(3, 0));
+    assert_eq!(w.obj(actor).unwrap().target, Some(target));
+    assert_eq!(range::firer_weapon_range(&w, actor, 0), 2_147_483_392);
+    assert!(!glasnost_sim::approach::in_range(&w, actor, target));
+    process::turn(&mut w, actor);
+    assert!((1..=2_048).contains(&w.scripted_secondary_ops));
+    let o = w.obj(actor).unwrap();
+    assert_eq!(o.target, Some(target));
+    assert!(matches!(o.dest, Some(Target::Cell(c)) if w.cells.usable(c)));
+
+    // A single short ring at the map edge cannot pass MinimumRange. After
+    // all 25 forward bearings the deferred off-map checks spend the rest.
+    w.obj_mut(actor).unwrap().target = Some(Target::Cell(CellXY::new(1, 40)));
+    regions::ensure(&mut w);
+    for remaining in [1, 26] {
+        w.scripted_secondary_ops = 2_048 - remaining;
+        assert_eq!(
+            range::approach_search(&mut w, actor, 400),
+            Some(range::Approach::Drop(None))
+        );
+        assert_eq!(w.scripted_secondary_ops, 2_048);
+    }
+}
+
+#[test]
+fn r20_wide_nuclear_fields_share_a_persistent_clipped_cell_budget() {
+    use glasnost_sim::{radiation, save, tick};
+
+    let mut r = fixture::ruleset();
+    r.sim.weapons.get_mut("NukePayload").unwrap().rad_level = Some(10);
+    r.sim.weapons.get_mut("Gun").unwrap().rad_level = Some(2);
+    r.sim.warheads.get_mut("ROCKETBLAST").unwrap().cell_spread = Some(Decimal("100".into()));
+    r.sim.general.rad_level_delay = Some(1);
+    r.sim.general.rad_duration_multiple = Some(100);
+    let mut w = testkit::game_with(&r, 48, 395);
+    // Each square includes all 4,560 legal cells of the diamond, including
+    // overlaps. Three fit, although four would be distinct centre cells.
+    let map_cells = w.cells.grid.iter().count();
+    let capacity = radiation::MAX_SCRIPTED_RAD_CELLS / map_cells;
+    assert_eq!(capacity, 3);
+    let check = |w: &World| {
+        let footprint: usize = w
+            .radiation
+            .fields
+            .iter()
+            .map(|f| {
+                w.cells
+                    .grid
+                    .iter()
+                    .filter(|(c, _)| {
+                        (c.x - f.centre.x).abs() <= f.spread && (c.y - f.centre.y).abs() <= f.spread
+                    })
+                    .count()
+            })
+            .sum();
+        assert_eq!(footprint, w.radiation.fields.len() * map_cells);
+        assert!(footprint <= radiation::MAX_SCRIPTED_RAD_CELLS);
+    };
+    let program = compile_v2(
+        r#"
+            if game.tick <= 1 then
+                for i in range(1, 4) do
+                    game.trigger_superweapon("MEGATON", 0, 43 + i + game.tick * 4, 48)
+                end
+            end
+        "#,
+        &["start"],
+        Some(1),
+        false,
+    )
+    .unwrap();
+    let mut scripts = Scripts::new(&[program]).unwrap();
+    scripts.before_tick(&mut w, 395);
+    assert_eq!(scripts.faults().next(), None);
+    assert_eq!(w.projectiles.len(), 4);
+    for _ in 0..260 {
+        tick::step(&mut w);
+        scripts.after_tick(&mut w, 395);
+        assert_eq!(scripts.faults().next(), None);
+        if w.tick == 1 {
+            assert_eq!(w.projectiles.len(), 8);
+        }
+        check(&w);
+        if w.projectiles.is_empty() {
+            break;
+        }
+    }
+    assert!(w.projectiles.is_empty());
+    assert_eq!(w.radiation.fields.len(), capacity);
+    let centre = w.radiation.fields[0].centre;
+    let payload = w.rules().combat.weapon_index["NukePayload"];
+    let small = w.rules().combat.weapon_index["Gun"];
+    let bytes = save::save(&w);
+    let mut restored = save::load(&bytes, w.rules_arc(), testkit::catalogue()).unwrap();
+    assert_eq!(save::save(&restored), bytes);
+    for world in [&mut w, &mut restored] {
+        let before = world.radiation.clone();
+        radiation::detonation(world, payload, CellXY::new(40, 48));
+        assert_eq!(
+            world.radiation, before,
+            "refusal leaves no cell contributions"
+        );
+        // Even a weapon with a smaller spread tops up the original square.
+        radiation::detonation(world, small, centre);
+        assert_eq!(world.radiation.fields[0].spread, 100);
+        assert!(world.radiation.fields[0].level > before.fields[0].level);
+        assert_eq!(world.radiation.fields.len(), capacity);
+        for _ in 0..3 {
+            tick::step(world);
+            check(world);
+        }
+        assert!(world.radiation.fields.iter().all(|f| f.steps_taken > 0));
+    }
+    assert_eq!(save::state_hash(&w), save::state_hash(&restored));
+
+    // Uncapped detonations may exceed the budget. The first scripted
+    // mutation must drop the newest field and its contribution, in full.
+    let mut legacy = testkit::game_with(&r, 48, 396);
+    for x in 44..47 {
+        radiation::detonation(&mut legacy, payload, CellXY::new(x, 48));
+    }
+    let retained = legacy.radiation.clone();
+    radiation::detonation(&mut legacy, payload, CellXY::new(47, 48));
+    assert!(legacy.radiation.fields.len() * map_cells > radiation::MAX_SCRIPTED_RAD_CELLS);
+    let program = compile_v2(
+        "game.spawn_unit('CART', 0, 48, 48)",
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut scripts = Scripts::new(&[program]).unwrap();
+    scripts.before_tick(&mut legacy, 396);
+    assert_eq!(scripts.faults().next(), None);
+    assert_eq!(legacy.radiation, retained);
+    check(&legacy);
+}

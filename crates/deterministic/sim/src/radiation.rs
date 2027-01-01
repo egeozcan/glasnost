@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use glasnost_map::{CellXY, Theater};
+use glasnost_map::{CellXY, Footprint, Theater};
 use glasnost_num::geom::root_floor;
 use glasnost_num::{F64, Rounding};
 use serde::{Deserialize, Serialize};
@@ -167,32 +167,93 @@ fn take_from(cells: &mut BTreeMap<CellXY, F64>, c: CellXY, amount: F64, mode: Ro
     store(cells, c, if v.lt(zero()) { zero() } else { v });
 }
 
-/// Whether a cell is a map cell (Edge cases of F1: other cells take and
-/// keep no radiation).
-fn map_cell(w: &World, c: CellXY) -> bool {
-    w.cells.idx(c).is_some()
+/// Maximum total square cells visited in one decay pass, counting overlaps.
+// nocite: design: bound radiation maintenance across all scripted fields
+pub const MAX_SCRIPTED_RAD_CELLS: usize = 16_384;
+
+/// Clip each column of the F1 square to the legal map diamond. Counting
+/// and visiting use the same intervals, in the original x-then-y order.
+fn columns(
+    fp: Footprint,
+    centre: CellXY,
+    spread: i32,
+) -> impl Iterator<Item = (i32, std::ops::RangeInclusive<i32>)> + Clone {
+    let (width, height) = (i64::from(fp.width), i64::from(fp.height));
+    let end = i64::from(fp.coordinate_side()) - 1;
+    let s = i64::from(spread);
+    let bounds = |v: i32| ((i64::from(v) - s).max(0), (i64::from(v) + s).min(end));
+    let (x0, x1) = bounds(centre.x);
+    let (y0, y1) = bounds(centre.y);
+    (x0..=x1).filter_map(move |x| {
+        // spec: S-0009 claim 1 (W < x + y ≤ W + 2H and −W < x − y < W)
+        let lo = y0.max(width + 1 - x).max(x - width + 1);
+        let hi = y1.min(width + 2 * height - x).min(x + width - 1); // spec: S-0009 claim 1
+        (lo <= hi).then_some((x as i32, lo as i32..=hi as i32))
+    })
 }
 
-/// The cells of a field's square (F1: |x − x₀| ≤ s and |y − y₀| ≤ s), kept
-/// to the cells the map has.
-fn square(w: &World, centre: CellXY, s: i32) -> Vec<CellXY> {
-    if s < 0 {
-        return Vec::new();
+fn square(w: &World, centre: CellXY, spread: i32) -> impl Iterator<Item = CellXY> + Clone + use<> {
+    columns(*w.cells.footprint(), centre, spread)
+        .flat_map(|(x, ys)| ys.map(move |y| CellXY::new(x, y)))
+}
+
+/// Charge even an empty or negative-spread field one slot for its timers.
+fn footprint_cost(fp: Footprint, centre: CellXY, spread: i32) -> usize {
+    columns(fp, centre, spread)
+        .map(|(_, ys)| (ys.end() - ys.start() + 1) as usize)
+        .sum::<usize>()
+        .max(1)
+}
+
+/// Reserve from serialized fields only. An existing centre keeps its
+/// original spread on top-up (claim 4), so only new fields need admission.
+fn fits(w: &World, centre: CellXY, spread: i32) -> bool {
+    let fp = *w.cells.footprint();
+    let Some(remaining) = MAX_SCRIPTED_RAD_CELLS.checked_sub(footprint_cost(fp, centre, spread))
+    else {
+        return false;
+    };
+    w.radiation
+        .fields
+        .iter()
+        .try_fold(remaining, |left, f| {
+            left.checked_sub(footprint_cost(fp, f.centre, f.spread))
+        })
+        .is_some()
+}
+
+/// At the first v2 mutation keep the oldest fields that fit. If any are
+/// refused, rebuild the running sum from the retained fields only: visiting
+/// every discarded square could itself take unbounded work.
+pub(crate) fn limit_running_fields(w: &mut World) {
+    let fp = *w.cells.footprint();
+    let mut remaining = MAX_SCRIPTED_RAD_CELLS;
+    let before = w.radiation.fields.len();
+    w.radiation.fields.retain(|f| {
+        let cost = footprint_cost(fp, f.centre, f.spread);
+        if cost > remaining {
+            return false;
+        }
+        remaining -= cost;
+        true
+    });
+    if before == w.radiation.fields.len() {
+        return;
     }
-    let fp = w.cells.footprint();
-    let lim = fp.width.saturating_add(fp.height).saturating_add(2); // spec: S-0525 F1 (distance in the plane: 256 leptons per cell)
-    let lo = |v: i32| v.saturating_sub(s).max(0);
-    let hi = |v: i32| v.saturating_add(s).min(lim);
-    let mut out = Vec::new();
-    for x in lo(centre.x)..=hi(centre.x) {
-        for y in lo(centre.y)..=hi(centre.y) {
-            let c = CellXY::new(x, y);
-            if map_cell(w, c) {
-                out.push(c);
+    let mode = w.rules().mode;
+    w.radiation.cells.clear();
+    for f in &w.radiation.fields {
+        for c in square(w, f.centre, f.spread) {
+            let mut amount = contribution(w, f.centre, f.reach, f.level, c);
+            if f.level_steps != 0 && f.steps_taken != 0 {
+                // spec: S-0525 F3 (each decay removed c / n_L)
+                let removed = step_amount(amount, f.level_steps, mode)
+                    .mul(big(i64::from(f.steps_taken), mode), mode);
+                amount = amount.sub(removed, mode).max(zero());
             }
+            add_to(&mut w.radiation.cells, c, amount, mode);
         }
     }
-    out
 }
 
 /// The ground height at the centre point of a cell (F1).
@@ -344,7 +405,7 @@ pub fn detonation(w: &mut World, weapon: WeaponId, cell: CellXY) {
     // spec: S-0525 claim 2 (a detonation on the centre cell of a live field adds to it, whatever spread it has; otherwise a new field)
     if let Some(i) = w.radiation.fields.iter().position(|f| f.centre == cell) {
         top_up(w, i, level);
-    } else {
+    } else if !w.object_cap_active() || fits(w, cell, spread) {
         make(w, cell, spread, level);
     }
 }
@@ -419,7 +480,7 @@ fn top_up(w: &mut World, i: usize, added: i32) {
             // spec: S-0525 F5 (the field's own remaining contribution, c × (1 − k / n_L); quirks.radiation_add_overdraw off)
             difference(capped, steps, f.steps_taken).max(0)
         };
-        for &c in &cells {
+        for c in cells.clone() {
             let amount = contribution(w, f.centre, f.reach, f.level, c);
             let r = step_amount(amount, steps, mode).mul(big(i64::from(times), mode), mode);
             take_from(&mut w.radiation.cells, c, r, mode);
@@ -440,7 +501,7 @@ fn top_up(w: &mut World, i: usize, added: i32) {
         ..f
     };
     // spec: S-0525 claim 4 (it then adds the contribution of L′ over its old reach)
-    for &c in &cells {
+    for c in cells {
         let amount = contribution(w, nf.centre, nf.reach, nf.level, c);
         add_to(&mut w.radiation.cells, c, amount, mode);
     }
@@ -598,4 +659,37 @@ pub fn lights(w: &World) -> Vec<LightSource> {
             tint: f.light.tint,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipped_columns_match_the_legal_cells_in_legacy_order() {
+        for (width, height) in [(1, 5), (10, 6), (6, 10)] {
+            let fp = Footprint::new(width, height, [0, 0, width, height]);
+            let side = i32::from(fp.coordinate_side());
+            for centre in [CellXY::new(1, width), fp.home_default(), CellXY::new(-1, 5)] {
+                for spread in [-1, 0, 1, 4, i32::MAX] {
+                    let mut expected = Vec::new();
+                    for x in 0..side {
+                        for y in 0..side {
+                            let cell = CellXY::new(x, y);
+                            if fp.is_legal(cell)
+                                && (x - centre.x).abs() <= spread
+                                && (y - centre.y).abs() <= spread
+                            {
+                                expected.push(cell);
+                            }
+                        }
+                    }
+                    let actual = columns(fp, centre, spread)
+                        .flat_map(|(x, ys)| ys.map(move |y| CellXY::new(x, y)));
+                    assert_eq!(footprint_cost(fp, centre, spread), expected.len().max(1));
+                    assert!(actual.eq(expected));
+                }
+            }
+        }
+    }
 }

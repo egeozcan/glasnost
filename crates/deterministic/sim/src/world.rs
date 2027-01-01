@@ -682,9 +682,8 @@ pub struct World {
     pub gameplay_object_cap: Option<usize>,
     /// Transient per-tick cumulative counter of secondary operations (cluster
     /// detonations, fragments, airburst children, debris animations/pieces,
-    /// missile-maker replacements) in capped gameplay-scripted matches. Reset at
-    /// the start of every tick and gameplay dispatch so saves between ticks stay
-    /// deterministic.
+    /// missile-maker replacements and search work) in capped gameplay-scripted
+    /// matches. Reset once per game step across all gameplay dispatches.
     #[serde(skip)]
     pub scripted_secondary_ops: u32,
 }
@@ -830,12 +829,13 @@ impl World {
             || self.gameplay_ext.as_ref().is_some_and(|g| g.object_cap)
     }
 
-    /// Commit the first v2 mutation. Fields already running when the cap
-    /// starts must leave room for their later alliance changes too.
+    /// Commit the first v2 mutation. Apply the persistent field budgets
+    /// to effects created before this action, in their original order.
     pub fn activate_object_cap(&mut self) {
         if !self.gameplay_ext.as_ref().is_some_and(|g| g.object_cap) {
             self.gameplay_ext_mut().object_cap = true;
             crate::econ::shroud::limit_running_gaps(self);
+            crate::radiation::limit_running_fields(self);
         }
     }
 
@@ -846,8 +846,9 @@ impl World {
 
     /// Consumes one unit of the per-tick cumulative secondary-effect budget
     /// (cluster detonations, fragments, airburst children, debris animations,
-    /// voxel pieces, missile-maker replacements) when `object_cap_active()` is
-    /// enabled. Always returns `true` for unscripted and legacy v1 matches.
+    /// voxel pieces, missile-maker replacements, firing and approach searches)
+    /// when `object_cap_active()` is enabled. Always returns `true` for
+    /// unscripted and legacy v1 matches.
     pub(crate) fn consume_scripted_secondary(&mut self) -> bool {
         // nocite: design: cumulative per-tick cap on secondary detonations, projectiles, debris and animations in gameplay-scripted matches
         const MAX_SCRIPTED_SECONDARY_PER_TICK: u32 = 2_048;

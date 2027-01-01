@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 use crate::combat::check::Answer;
+use crate::combat::range::{RING_STEP, first_reachable_radius};
 use crate::rules::{Behaviour, Kind};
 use crate::world::{HouseId, Layer, ObjectId, Pos, Target, World};
 
@@ -1985,6 +1986,16 @@ impl Reserved {
     }
 }
 
+/// The legacy subtraction wraps before widening, so even a negative range
+/// can enter the search and eventually take the selection draw.
+pub(crate) fn firing_spot_start_radius(rho: i32, capped: bool) -> i64 {
+    if capped {
+        i64::from(rho) - RING_STEP
+    } else {
+        i64::from(rho.wrapping_sub(RING_STEP as i32))
+    }
+}
+
 /// The firing spot of a non-strafer (claim 39) against target `tg`, with
 /// its selection draw; `None` when no circle has an eligible candidate.
 fn firing_spot(w: &mut World, id: ObjectId, tg: Target) -> Option<CellXY> {
@@ -2007,26 +2018,10 @@ fn firing_spot(w: &mut World, id: ObjectId, tg: Target) -> Option<CellXY> {
     }
     .unwrap_or(own_pos);
     // spec: S-0501 claim 39 (radii rho − 256, rho − 512, …, only those strictly above 256; the largest circle with any eligible candidate)
-    const RING_STEP: i64 = 256; // spec: S-0501 Constants (firing-spot radius interval 256)
     let capped = w.object_cap_active();
-    let mut radius: i64 = i64::from(rho) - RING_STEP;
+    let mut radius = firing_spot_start_radius(rho, capped);
     if capped && radius > RING_STEP {
-        // Skip radii geometrically incapable of intersecting the legal map square
-        // while preserving the exact `radius mod 256` residue and descending order.
-        let side_leptons = i64::from(w.cells.grid.footprint().coordinate_side()) * RING_STEP;
-        let max_dx = i64::from(tp.x)
-            .abs()
-            .max((side_leptons - i64::from(tp.x)).abs());
-        let max_dy = i64::from(tp.y)
-            .abs()
-            .max((side_leptons - i64::from(tp.y)).abs());
-        // nocite: design: triangle-inequality outer bound plus 2-cell trig margin
-        let max_reach = max_dx.saturating_add(max_dy).saturating_add(RING_STEP * 2);
-        if radius > max_reach {
-            let excess = radius - max_reach;
-            let steps = (excess + (RING_STEP - 1)) / RING_STEP;
-            radius -= steps * RING_STEP;
-        }
+        radius = first_reachable_radius(w, tp, radius);
     }
     // spec: S-0501 claim 39 (only radii strictly above 256)
     while radius > RING_STEP {
@@ -5303,7 +5298,16 @@ pub fn strafe_wait(range: i32, speed: i32) -> i32 {
         return 0;
     }
     // spec: S-0501 F6 (⌊(R + 1024) / Vₜ⌋, integer division toward zero)
-    (range + 1024) / speed
+    range.wrapping_add(1024) / speed
+}
+
+fn strafe_wait_capped(range: i32, speed: i32) -> i32 {
+    if speed <= 0 {
+        return 0;
+    }
+    // spec: S-0501 F6 (the offset is added before dividing by the converted speed)
+    let delay = (i64::from(range) + 1024) / i64::from(speed);
+    delay.clamp(0, i64::from(i32::MAX)) as i32
 }
 
 /// The processing of *attack* (table T1).
@@ -5607,7 +5611,11 @@ fn attack_stage(w: &mut World, id: ObjectId) -> Option<i32> {
                     set_stage(w, id, Stage::Approaching);
                     let range = primary(w, id).map_or(0, |wp| w.rules().combat.weapon(wp).range);
                     let vt = ty(w, id).map_or(0, |t| t.speed);
-                    Some(strafe_wait(range, vt))
+                    Some(if w.object_cap_active() {
+                        strafe_wait_capped(range, vt)
+                    } else {
+                        strafe_wait(range, vt)
+                    })
                 } else {
                     set_stage(w, id, Stage::Strafe(n + 1));
                     Some(bare_rof(w, id))
@@ -5853,6 +5861,15 @@ mod reserved_tests {
     use glasnost_rules::sim::UnitType;
 
     const SIZE: i32 = 30;
+
+    #[test]
+    fn extreme_firing_spot_radius_and_strafe_delay() {
+        assert_eq!(firing_spot_start_radius(i32::MIN, false), 2_147_483_392);
+        assert_eq!(firing_spot_start_radius(i32::MIN, true), -2_147_483_904);
+        assert_eq!(strafe_wait_capped(i32::MAX, 1), i32::MAX);
+        assert_eq!(strafe_wait_capped(i32::MIN, 1), 0);
+        assert_eq!(strafe_wait_capped(i32::MAX, 0), 0);
+    }
 
     /// The combat test rules with LIFT, an unarmed landable aircraft
     /// (invented values).

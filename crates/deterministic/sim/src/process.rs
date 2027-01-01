@@ -25,7 +25,6 @@
 //! M5a topics call [`crate::seams`].
 
 use glasnost_map::CellXY;
-use glasnost_num::geom::root_floor;
 
 use crate::behaviour::Door;
 use crate::infantry::{self, Seq};
@@ -189,14 +188,8 @@ fn close_range(w: &World, id: ObjectId) -> bool {
         return false;
     }
     let tp = target_pos(w, t);
-    let dx = i64::from(o.pos.x - tp.x);
-    let dy = i64::from(o.pos.y - tp.y);
     // spec: S-0215 F3 and F4 (282 ≤ ρ₂ ≤ 768, ρ₂ the table-root 2-D distance)
-    let rho = root_floor(
-        (dx * dx + dy * dy) as u64,
-        r.quirks.table_root_distance,
-        r.mode,
-    );
+    let rho = crate::combat::range::distance(w, o.pos, tp, false);
     (282..=768).contains(&rho) // spec: S-0215 F3 (282 ≤ ρ₂ ≤ 768)
 }
 
@@ -1824,20 +1817,19 @@ pub(crate) fn process_area_guard(w: &mut World, id: ObjectId) -> i32 {
             Target::Object(x) => w.reference_point(x),
             Target::Cell(_) => target_pos(w, gs),
         };
-        let dx = i64::from(pos.x - gp.x);
-        let dy = i64::from(pos.y - gp.y);
-        let dz = i64::from(pos.z - gp.z);
         // spec: S-0215 F4 (ρ₃ to the guard spot, minus 64 × (W + H) for a building, not below 0)
-        let mut dist = root_floor(
-            (dx * dx + dy * dy + dz * dz) as u64,
-            r.quirks.table_root_distance,
-            r.mode,
-        ) as i64;
+        let mut dist = crate::approach::rho3(w, pos, gp);
         if let Target::Object(x) = gs
             && let Some(g) = w.obj(x)
             && g.kind == Kind::Building
         {
-            dist = (dist - 64 * i64::from(g.foundation.0 + g.foundation.1)).max(0); // spec: S-0215 F4 (β = 64 × (W + H))
+            let (width, height) = g.foundation;
+            let size = if w.object_cap_active() {
+                i64::from(width) + i64::from(height)
+            } else {
+                i64::from(width.wrapping_add(height))
+            };
+            dist = (dist - 64 * size).max(0); // spec: S-0215 F4 (β = 64 × (W + H))
         }
         let mobile_spot =
             matches!(gs, Target::Object(x) if w.obj(x).is_some_and(|g| g.kind.is_mobile()));
