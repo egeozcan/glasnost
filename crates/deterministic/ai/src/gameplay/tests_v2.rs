@@ -2405,61 +2405,35 @@ fn house_classification_mind_control_transfer_out_of_order_winners_and_malformed
     sc_h.before_tick(&mut w, 193);
     assert_eq!(sc_h.faults().next(), None);
 
-    // 2. Bounded GameplayExt deserialization rejects oversized counts, oversized strings,
-    //    duplicate keys, and oversized tails BEFORE allocation!
-    // (a) Oversized power_offsets count (257 entries).
-    let mut bad_po = Vec::new();
-    bad_po.push(0); // override_victory = false
-    bad_po.extend_from_slice(&[0x81, 0x02]); // map len 257 (varint)
-    for i in 0..257u16 {
-        bad_po.push((i & 0xFF) as u8); // HouseId
-        bad_po.push(2); // zigzag 1
-        bad_po.push(0); // zigzag 0
-    }
-    bad_po.push(0); // tags len 0
-    assert!(postcard::from_bytes::<GameplayExt>(&bad_po).is_err());
-
-    // (b) Duplicate power_offsets house key.
-    let mut dup_po = Vec::new();
-    dup_po.push(0); // override_victory
-    dup_po.push(2); // map len 2
-    for _ in 0..2 {
-        dup_po.push(0); // HouseId(0)
-        dup_po.push(2); // output 1
-        dup_po.push(0); // drain 0
-    }
-    dup_po.push(0); // tags len 0
-    assert!(postcard::from_bytes::<GameplayExt>(&dup_po).is_err());
-
-    // (c) Duplicate tag key on an object.
-    let mut dup_tag = vec![
-        0, // override_victory
-        0, // power_offsets len 0
-        1, // tags len 1
-        1, // ObjectId(1)
-        2, // inner tag map len 2
+    // 2. Postcard maps encode like sequences of pairs. Use pairs so we can
+    // introduce duplicates that a BTreeMap would collapse before decoding.
+    let decode = |offsets: &[(HouseId, (i32, i32))], tags: &[(&str, TagValue)]| {
+        let tagged = [(ObjectId(1), tags)];
+        let bytes =
+            postcard::to_allocvec(&(false, true, offsets, &tagged[..], &[HouseId(0)][..])).unwrap();
+        postcard::from_bytes::<GameplayExt>(&bytes)
+    };
+    let mut offsets: Vec<_> = (0..=u8::MAX).map(|id| (HouseId(id), (1, 0))).collect();
+    let mut tags = [
+        ("a", TagValue::Int(1)),
+        ("b", TagValue::Text("x".repeat(64))),
     ];
-    for _ in 0..2 {
-        dup_tag.extend_from_slice(&[1, b'a', 0, 2]);
-    }
-    assert!(postcard::from_bytes::<GameplayExt>(&dup_tag).is_err());
+    let valid = decode(&offsets, &tags).unwrap();
+    assert!(valid.object_cap && valid.defeated_locked.contains(&HouseId(0)));
+    assert_eq!(valid.power_offsets.len(), 256);
+    assert_eq!(valid.tags[&ObjectId(1)]["b"], tags[1].1);
 
-    // (d) Oversized TagValue::Text (> 64 bytes).
-    let mut big_val = vec![
-        0,    // override_victory
-        0,    // power_offsets len 0
-        1,    // tags len 1
-        1,    // ObjectId(1)
-        1,    // inner map len 1
-        1,    // key len 1
-        b'k', // key
-        2,    // TagValue::Text
-        65,   // len 65 > MAX_TAG_VALUE_BYTES (64)
-    ];
-    big_val.extend(std::iter::repeat_n(b'x', 65));
-    assert!(postcard::from_bytes::<GameplayExt>(&big_val).is_err());
+    offsets.push(offsets[0]);
+    assert!(decode(&offsets, &tags).is_err());
+    offsets.truncate(2);
+    assert!(decode(&offsets, &tags).is_ok());
+    assert!(decode(&[offsets[0], offsets[0]], &tags).is_err());
+    tags[1].0 = "a";
+    assert!(decode(&offsets, &tags).is_err());
+    tags[1] = ("b", TagValue::Text("x".repeat(65)));
+    assert!(decode(&offsets, &tags).is_err());
 
-    // (e) Oversized extension tail rejected by `save::load`.
+    // Oversized extension tail rejected by `save::load`.
     let mut w_ext = testkit::combat_game(193);
     w_ext.gameplay_ext_mut().override_victory = true;
     let mut oversized_save = glasnost_sim::save::save(&w_ext);
@@ -6149,37 +6123,8 @@ fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live
         }
     }
 
-    // 4. P1-1: Single cumulative secondary budget reset per `Game::step` across
-    //    start + simulation + post-tick scripts, with save/resume determinism.
-    let p_step = compile_v2(
-        &format!("game.trigger_weapon('ZAP', {}, {}, 0)", tc.x, tc.y),
-        &["start"],
-        Some(1),
-        false,
-    )
-    .unwrap();
-    let mut g_step = skirmish_game(303);
-    g_step
-        .set_gameplay_scripts(std::slice::from_ref(&p_step))
-        .unwrap();
-    g_step.world.scripted_secondary_ops = 1_500;
-    g_step.step();
-    assert!(
-        g_step.world.scripted_secondary_ops < 1_500,
-        "Game::step must reset secondary ops once at step start"
-    );
-    let saved_step = g_step.save();
-    let mut g_reloaded = load_skirmish(&saved_step, std::slice::from_ref(&p_step)).unwrap();
-    g_step.step();
-    g_reloaded.step();
-    assert_eq!(
-        g_step.state_hash(),
-        g_reloaded.state_hash(),
-        "save/resume at Game::step boundary must produce identical hashes"
-    );
-
-    // 5. P1-2: Persistent `lifetime = -1` warhead particle systems are capped at
-    //    `<= 1024` across repeated empty-cell detonations.
+    // 4. One secondary operation per detonation, in all three phases of
+    // Game::step. The warhead creates a persistent system (S-0303 claim 20).
     let mut r_ps = fixture::ruleset();
     r_ps.registries
         .entry("particle_systems".into())
@@ -6204,11 +6149,72 @@ fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live
         "PSW".into(),
         WeaponType {
             damage: Some(10),
+            projectile: Some("Bullet".into()),
             warhead: Some("PSWH".into()),
             ..Default::default()
         },
     );
     let ps_rules = Arc::new(SimRules::new(&r_ps, "synthetic-r13-persistent-ps"));
+    let scripts = [compile_v2(
+        &format!("game.trigger_weapon('PSW', {}, {}, 0)", tc.x, tc.y),
+        &["start"],
+        Some(1),
+        false,
+    )
+    .unwrap()];
+    let mut game = Game::new(
+        ps_rules.clone(),
+        &fixture::map(),
+        "duel",
+        fixture::catalogue(),
+        fixture::setup(303),
+    )
+    .unwrap();
+    game.set_gameplay_scripts(&scripts).unwrap();
+    let w = &mut game.world;
+    let systems = w.gas.systems.len();
+    let firer = testkit::spawn(w, Kind::Vehicle, "CART", 0, fixture::at(-3, 0), 0);
+    let weapon = w.rules().combat.weapon_index["PSW"];
+    // spec: S-0306 claim 8 (the projectile takes its first turn in this tick)
+    let shot = glasnost_sim::combat::projectile::launch(
+        w,
+        firer,
+        weapon,
+        glasnost_sim::world::Target::Cell(tc),
+        pt,
+        10,
+    )
+    .unwrap();
+    w.scripted_secondary_ops = 1_500;
+    game.step_observing(|w| {
+        assert_eq!(w.scripted_secondary_ops, 1, "start batch after reset");
+        assert_eq!(w.gas.systems.len(), systems + 1);
+        assert!(w.projectiles.contains_key(&shot));
+    });
+    assert_eq!(game.gameplay_faults().next(), None);
+    assert_eq!(game.gameplay_activations(), &[2]);
+    assert!(!game.world.projectiles.contains_key(&shot));
+    assert_eq!(game.world.gas.systems.len(), systems + 3);
+    assert_eq!(
+        game.world.scripted_secondary_ops, 3,
+        "start + projectile + timer"
+    );
+    let mut restored = Game::load_with_scripts(
+        &game.save(),
+        ps_rules.clone(),
+        fixture::catalogue(),
+        None,
+        &scripts,
+    )
+    .unwrap();
+    for next in [&mut game, &mut restored] {
+        next.step();
+        assert_eq!(next.gameplay_faults().next(), None);
+        assert_eq!(next.world.scripted_secondary_ops, 1, "only the next timer");
+    }
+    assert_eq!(game.state_hash(), restored.state_hash());
+
+    // 5. Persistent warhead particle systems are capped across repeated hits.
     let mut w_ps = glasnost_sim::load::new_game(
         ps_rules,
         &fixture::map(),
