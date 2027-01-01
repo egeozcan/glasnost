@@ -36,6 +36,8 @@ pub struct Lua {
     digest: [u8; 32], // nocite: SHA-256
     #[serde(skip, default = "Program::bundled")]
     program: Program,
+    #[serde(skip, default)]
+    logs: Vec<String>,
 }
 
 impl Lua {
@@ -48,12 +50,18 @@ impl Lua {
             fault: None,
             digest: *program.digest(),
             program,
+            logs: Vec::new(),
         }
     }
 
     /// Why this seat stopped, if a decision failed.
     pub fn fault(&self) -> Option<Fault> {
         self.fault
+    }
+
+    /// Drain developer log lines emitted by this seat via `game.log(...)`.
+    pub(crate) fn take_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.logs)
     }
 
     pub(crate) fn program(&self) -> &Program {
@@ -117,9 +125,11 @@ impl AiScript for Lua {
             return Vec::new();
         }
         let (snapshot, handles) = observation::observe(view, level);
-        match vm::decide(&self.program, &self.map, &snapshot, &self.memory) {
-            Ok((intents, memory)) => {
+        match vm::decide_with_logs(&self.program, &self.map, &snapshot, &self.memory) {
+            Ok((intents, memory, logs)) => {
                 self.memory = memory;
+                let room = crate::lua_host::RETAINED_LOG_LIMIT.saturating_sub(self.logs.len());
+                self.logs.extend(logs.into_iter().take(room));
                 orders::translate(view.world(), self.house, &handles, &snapshot.ore, &intents)
             }
             Err(fault) => {

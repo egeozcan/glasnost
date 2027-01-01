@@ -1182,3 +1182,82 @@ fn profile_bar_focus_moves_off_save_when_reaching_max_profiles_and_size_errors_d
     .unwrap_err();
     assert!(library_err.contains("256 MiB"), "{library_err}");
 }
+
+#[test]
+fn mod_dir_reload_picks_up_edits_and_preserves_old_mod_on_invalid_edit() {
+    use mod_package::ModInput;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("dev_mod");
+    std::fs::create_dir(&dir).unwrap();
+    let write_mod = |credits: u32| {
+        std::fs::write(
+            dir.join("mod.json"),
+            json!({"schema": 1, "name": "DevFolder", "rules": ["setup.jsonc"]}).to_string(),
+        )
+        .unwrap();
+        let rule = json!({"schema": 1, "mode": "patch", "sim": {"general": {"economy": {
+            "min_money": 2000, "max_money": 26000, "money": credits, "money_increment": 500, "crates": false
+        }}}});
+        std::fs::write(dir.join("setup.jsonc"), rule.to_string()).unwrap();
+    };
+    write_mod(11500);
+
+    let mut c = base();
+    let startup = ModLibrary::read_inputs(&[ModInput::Dir(dir.clone())]).unwrap();
+    c.open_mod_manager(startup);
+    // Dir-backed row offers Reload (not Replace) and preserves source_dir across Apply.
+    let texts = c.frame().0.texts().join(" ");
+    assert!(texts.contains("Reload"), "{texts}");
+    assert!(
+        c.menu_targets
+            .rect_of(&MenuHit::Manage(Action::Reload(0)))
+            .is_some()
+    );
+    apply(&mut c);
+    assert_eq!(credits(&mut c), 11500);
+    assert_eq!(
+        c.library.entries[0].source_dir.as_deref(),
+        Some(dir.as_path())
+    );
+
+    // Edit files on disk, click Reload without restart, verify updated value after Apply.
+    write_mod(14500);
+    open_manager(&mut c);
+    // Toggle row off first, then reload — Reload must preserve disabled state and slot!
+    click(&mut c, Action::Toggle(0));
+    click(&mut c, Action::Reload(0));
+    finish(&mut c);
+    assert!(!c.editor.as_ref().unwrap().draft.entries[0].enabled);
+    assert_eq!(
+        c.editor.as_ref().unwrap().draft.entries[0]
+            .source_dir
+            .as_deref(),
+        Some(dir.as_path())
+    );
+    click(&mut c, Action::Toggle(0));
+    apply(&mut c);
+    assert_eq!(credits(&mut c), 14500);
+
+    // Break mod.json on disk, click Reload — old valid draft stays intact and diagnostic appears.
+    std::fs::write(dir.join("mod.json"), "{ invalid json").unwrap();
+    open_manager(&mut c);
+    let before_sha = c.editor.as_ref().unwrap().draft.entries[0]
+        .package
+        .sha256_hex();
+    click(&mut c, Action::Reload(0));
+    finish(&mut c);
+    assert!(problem(&c).contains("mod.json"), "{}", problem(&c));
+    assert_eq!(
+        c.editor.as_ref().unwrap().draft.entries[0]
+            .package
+            .sha256_hex(),
+        before_sha
+    );
+    assert_eq!(
+        c.editor.as_ref().unwrap().draft.entries[0]
+            .source_dir
+            .as_deref(),
+        Some(dir.as_path())
+    );
+}

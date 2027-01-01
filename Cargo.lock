@@ -1928,6 +1928,7 @@ dependencies = [
  "glasnost-fmt",
  "glasnost-ini",
  "glasnost-map",
+ "glasnost-mapgen",
  "glasnost-net",
  "glasnost-num",
  "glasnost-relay",

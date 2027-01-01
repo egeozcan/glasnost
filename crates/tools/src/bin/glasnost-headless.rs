@@ -89,13 +89,13 @@
 //!   `GLASNOST_GAME_DIR` set on the install's maps. Writes `report.txt` and
 //!   each game's replay to the git-ignored
 //!   `local-lane/ai-issues/b9/tournament/` (or `out=`).
-//! - `glasnost-headless ai-replay FILE [lua=FILE]`: one tournament replay played again
+//! - `glasnost-headless ai-replay FILE [lua=FILE] [mod=ZIP | --mod ZIP | --mod-dir DIR]...`: one tournament replay played again
 //!   (#466, `glasnost_tools::ai_tournament::replay`): the ground from the
-//!   replay's map name (a fixture ground, or `install map N` on the
+//!   replay's map name (a fixture ground, a packaged mod map, or `install map N` on the
 //!   install of `GLASNOST_GAME_DIR`), the saved AI seats rerun; prints the
 //!   game's line in the report's form, ending on its hash.
 //! - `glasnost-headless path-report FILE [--out DIR] [--unit ID]… [--tick
-//!   T] [--names] [--any-build] [--lua-ai FILE]`: a pathing report the client saved (M8
+//!   T] [--names] [--any-build] [--lua-ai FILE] [--mod ZIP]... [--mod-dir DIR]...`: a pathing report the client saved (M8
 //!   A4, `glasnost_tools::path_report`) replayed with the movement trace
 //!   on; writes `report.txt` and `paths.png` (and `state-T.txt` with
 //!   `--tick`) to `--out` or a folder named after the file next to it. On
@@ -486,30 +486,24 @@ fn main() -> ExitCode {
             }
         }
         Some("ai-replay") => {
-            let Some(path) = args.get(1) else {
-                eprintln!("usage: glasnost-headless {}", ai_tournament::REPLAY_USAGE);
-                return ExitCode::from(2);
-            };
-            let program = match &args[2..] {
-                [] => None,
-                [arg] if arg.starts_with("lua=") => {
-                    match glasnost_app::game::load_lua_ai(&arg[4..]) {
-                        Ok(program) => Some(program),
-                        Err(e) => {
-                            eprintln!("glasnost-headless ai-replay: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                }
-                _ => {
-                    eprintln!("usage: glasnost-headless {}", ai_tournament::REPLAY_USAGE);
+            let opts = match ai_tournament::parse_replay_args(&args[1..]) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("glasnost-headless ai-replay: {e}");
                     return ExitCode::from(2);
                 }
             };
             let dir = std::env::var_os(GAME_DIR_VAR).map(|d| d.to_string_lossy().into_owned());
-            let played = std::fs::read(path)
+            let played = std::fs::read(&opts.file)
                 .map_err(|e| e.to_string())
-                .and_then(|b| ai_tournament::replay_with_lua(&b, dir.as_deref(), program.as_ref()));
+                .and_then(|b| {
+                    ai_tournament::replay_with_mods(
+                        &b,
+                        dir.as_deref(),
+                        opts.lua.as_ref(),
+                        opts.mods.as_deref(),
+                    )
+                });
             match played {
                 Ok(end) => {
                     print!("{end}");

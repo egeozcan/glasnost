@@ -1602,3 +1602,118 @@ fn unbound_named_mod_ai_seats_fail_closed_across_restore_and_replay() {
         .unwrap();
     assert!(!net_restored.has_unbound_named_ai());
 }
+
+#[test]
+fn ai_game_log_is_bounded_sanitized_non_hashed_and_preserves_order_budget() {
+    use glasnost_sim::world::AiSeat;
+
+    // 1. Direct VM test: scalars, sanitization, length cap, entry cap, no order budget impact.
+    let g = game();
+    let (s, _) = observe(&View::new(&g.world, ME), AiDifficulty::Hard);
+    let src = r#"
+        game.log("hello\n\t\x1b[31mworld")
+        game.log(42)
+        game.log(true)
+        game.log(false)
+        game.log(nil)
+        game.log(string_missing)
+        local long = "abcdefghij"
+        for i in range(1, 5) do long = long .. long end
+        game.log(long)
+        for i in range(1, 50) do
+            game.log("extra-" .. i)
+        end
+        for i in range(1, 64) do
+            order.stop(game.own[1])
+        end
+    "#;
+    let (intents, _, logs) = super::vm::decide_with_logs(
+        &Program::compile(src).unwrap(),
+        &Summary::new(&fixture::map()),
+        &s,
+        &Memory::new(),
+    )
+    .unwrap();
+    assert_eq!(intents.len(), 64, "logging must not consume order budget");
+    assert_eq!(logs.len(), crate::lua_host::MAX_LOGS);
+    assert_eq!(logs[0], "hello[31mworld");
+    assert_eq!(logs[1], "42");
+    assert_eq!(logs[2], "true");
+    assert_eq!(logs[3], "false");
+    assert_eq!(logs[4], "nil");
+    assert_eq!(logs[5], "nil");
+    assert_eq!(logs[6].len(), crate::lua_host::MAX_LOG_BYTES);
+    assert!(
+        logs.iter()
+            .all(|l| l.bytes().all(|b| (0x20..=0x7E).contains(&b)))
+    );
+
+    // 2. Full Game run: logging never enters world state_hash, save, or Game::state_hash.
+    let mut setup = fixture::setup(7);
+    setup.ai = vec![
+        AiSeat {
+            script: ID,
+            ..AiSeat::DEFAULT
+        },
+        AiSeat::DEFAULT,
+    ];
+    let with_log = Program::compile(
+        "game.log('tick=' .. game.tick) if game.own[1] then order.stop(game.own[1]) end",
+    )
+    .unwrap();
+    let without_log = Program::compile("if game.own[1] then order.stop(game.own[1]) end").unwrap();
+
+    let mut a = Game::new(
+        fixture::rules(),
+        &fixture::map(),
+        "log-a",
+        fixture::catalogue(),
+        setup.clone(),
+    )
+    .unwrap();
+    a.set_lua_program(&with_log).unwrap();
+
+    let mut b = Game::new(
+        fixture::rules(),
+        &fixture::map(),
+        "log-b",
+        fixture::catalogue(),
+        setup.clone(),
+    )
+    .unwrap();
+    b.set_lua_program(&without_log).unwrap();
+
+    // Same script, drained vs undrained: identical Game::state_hash and save bytes.
+    let mut c = Game::new(
+        fixture::rules(),
+        &fixture::map(),
+        "log-a",
+        fixture::catalogue(),
+        setup,
+    )
+    .unwrap();
+    c.set_lua_program(&with_log).unwrap();
+
+    for _ in 0..30 {
+        a.step();
+        b.step();
+        c.step();
+    }
+    let drained = a.take_ai_logs();
+    assert!(!drained.is_empty(), "AI logs should be captured");
+    assert!(
+        drained
+            .iter()
+            .all(|(h, msg)| *h == ME && msg.starts_with("tick="))
+    );
+    assert!(a.take_ai_logs().is_empty(), "take_ai_logs drains buffer");
+
+    // World hash matches the silent script bit-for-bit.
+    assert_eq!(
+        glasnost_sim::save::state_hash(&a.world),
+        glasnost_sim::save::state_hash(&b.world)
+    );
+    // Drained vs undrained Game::state_hash and save bytes are bit-identical.
+    assert_eq!(a.state_hash(), c.state_hash());
+    assert_eq!(a.save(), c.save());
+}

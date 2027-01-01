@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::{Cursor, Write};
 use std::path::Path;
 
+use bytes::Bytes;
 use glasnost_convert::user_rules;
 use serde_json::{Value, json};
 use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
@@ -173,9 +174,12 @@ impl Builder {
     }
 }
 
-/// Build a new ZIP and report its ordered list of members. A successful
-/// package still needs a skirmish check against the author's intended base.
-pub fn pack(dir: &Path, output: &Path) -> Result<Value, String> {
+/// Pack a mod directory into deterministic ZIP bytes in memory, returning the
+/// archive bytes and the ordered list of archived member names.
+///
+/// Reuses the same symlink, traversal, extension, and size budget checks as
+/// [`pack`] without touching temporary files on disk.
+pub fn pack_bytes(dir: &Path) -> Result<(Bytes, Vec<String>), String> {
     let mut builder = Builder {
         source: Source::new(dir)?,
         zip: ZipWriter::new(Cursor::new(Vec::new())),
@@ -188,13 +192,20 @@ pub fn pack(dir: &Path, output: &Path) -> Result<Value, String> {
         .finish()
         .map_err(|_| "Cannot finish ZIP")?
         .into_inner();
-    let package = ModPackage::standalone(bytes.into())?;
+    Ok((Bytes::from(bytes), builder.names))
+}
+
+/// Build a new ZIP and report its ordered list of members. A successful
+/// package still needs a skirmish check against the author's intended base.
+pub fn pack(dir: &Path, output: &Path) -> Result<Value, String> {
+    let (bytes, names) = pack_bytes(dir)?;
+    let package = ModPackage::standalone(bytes)?;
     publish_new(output, |file| file.write_all(&package.archive))?;
     let mut report = json!({
         "ok": true,
         "scope": "pack",
         "name": package.name(),
-        "files": builder.names,
+        "files": names,
         "bytes": package.archive.len()
     });
     if !package.metadata().is_empty()

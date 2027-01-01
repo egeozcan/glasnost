@@ -46,16 +46,16 @@ mod native {
         session::content_hash,
     };
     use glasnost_map::Theater;
-    use glasnost_mapgen::{Pack, Palette, Recipe, generate};
+    use glasnost_mapgen::{Pack, Palette, Recipe, generate_with_logs};
     use serde_json::{Value, json};
     use std::fs::File;
     use std::io::Write;
     use std::path::Path;
 
     pub(super) const USAGE: &str = concat!(
-        "Use pack DIR NEW.zip, check MOD.zip [GAME_DIR [YOU CPU]] [--mod EXTRA.zip]... [--ticks N] [--seed N], ",
-        "explain FIELD MOD.zip GAME_DIR [--mod EXTRA.zip]... or map GAME_DIR SCRIPT.lua NEW.map PLAYERS SIZE temperate|snow SEED. ",
-        "For check and explain, the first ZIP can also use --mod and the folder can use --game-dir. ",
+        "Use pack DIR NEW.zip, check MOD.zip [GAME_DIR [YOU CPU]] [--mod EXTRA.zip]... [--mod-dir DIR]... [--ticks N] [--seed N], ",
+        "explain FIELD MOD.zip GAME_DIR [--mod EXTRA.zip]... [--mod-dir DIR]... or map GAME_DIR SCRIPT.lua NEW.map PLAYERS SIZE temperate|snow SEED. ",
+        "For check and explain, the first input can use --mod or --mod-dir and the folder can use --game-dir. ",
         "Skirmishes default to --ticks 90 --seed 193."
     );
 
@@ -88,14 +88,16 @@ mod native {
                         .map_err(|_| "Use a seed from 0 to 4294967295")?,
                 };
                 let palette = pollster::block_on(Palette::load(&mut vfs, recipe.theater))?;
-                let bytes = generate(recipe, &source, &palette)?;
+                let (bytes, logs) = generate_with_logs(recipe, &source, &palette)?;
                 File::create_new(out)
                     .map_err(|_| "Cannot create map. Choose a new filename in a writable folder.")?
                     .write_all(&bytes)
                     .map_err(|_| "Cannot write map. Check available disk space.")?;
-                Ok(
-                    json!({"ok":true, "scope":"map", "map":content_hash(&bytes), "bytes":bytes.len()}),
-                )
+                let mut report = json!({"ok":true, "scope":"map", "map":content_hash(&bytes), "bytes":bytes.len()});
+                if !logs.is_empty() {
+                    report["logs"] = json!(logs);
+                }
+                Ok(report)
             }
             _ => Err(USAGE.into()),
         }

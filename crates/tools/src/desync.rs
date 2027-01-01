@@ -80,10 +80,71 @@ impl Inputs {
     /// with our play-fixes layer (M8 step C7): the hash names which the game
     /// ran under, so no report needs to say it for the rules to be found.
     pub fn install(dir: &Path, map_hash: &str, rules_hash: &str) -> Result<Self, String> {
+        Self::install_with_rules(
+            dir,
+            map_hash,
+            rules_hash,
+            &glasnost_convert::user_rules::RuleFiles::default(),
+            &[],
+        )
+    }
+
+    /// Like [`Self::install`], also searching `extra_maps` (e.g. maps packaged
+    /// inside active mods) and applying `rule_files` on top of the install's
+    /// base rules and play-fixes layers.
+    pub fn install_with_rules(
+        dir: &Path,
+        map_hash: &str,
+        rules_hash: &str,
+        rule_files: &glasnost_convert::user_rules::RuleFiles,
+        extra_maps: &[(&str, &[u8])],
+    ) -> Result<Self, String> {
         pollster::block_on(async {
-            let mut vfs = crate::local_lane::mount(dir)
+            let vfs = crate::local_lane::mount(dir)
                 .await
                 .map_err(|e| format!("the install could not be read ({:?})", e.kind()))?;
+            let load_match = |bytes: Vec<u8>, origin: String| {
+                let mut vfs = vfs.clone();
+                async move {
+                    let mut hashes = Vec::new();
+                    for layers in [Layers::REFERENCE, Layers::PLAY_FIXES] {
+                        let loaded = glasnost_convert::game::load_with_rules(
+                            &mut vfs,
+                            bytes.clone(),
+                            origin.clone(),
+                            layers,
+                            glasnost_convert::game::LoadOptions::default(),
+                            rule_files,
+                        )
+                        .await;
+                        let inputs = loaded.inputs;
+                        let resolved = inputs
+                            .resolved
+                            .map_err(|e| format!("the map's rules could not be resolved: {e}"))?;
+                        let tiles = inputs
+                            .tiles
+                            .ok_or("the map's theater has no tile catalogue in the install")?;
+                        let rules = SimRules::new(&resolved.ruleset, &resolved.sim_rules_hash);
+                        if rules.hash == rules_hash {
+                            return Ok(Self {
+                                rules: Arc::new(rules),
+                                catalogue: Arc::new(tiles),
+                                layers,
+                            });
+                        }
+                        hashes.push(format!("{} ({})", rules.hash, layers.describe()));
+                    }
+                    Err(format!(
+                        "the install's rules for that map hash to {}, the report's to {rules_hash}",
+                        hashes.join(" or ")
+                    ))
+                }
+            };
+            for &(name, bytes) in extra_maps {
+                if content_hash(bytes) == map_hash {
+                    return load_match(bytes.to_vec(), name.to_owned()).await;
+                }
+            }
             for listing in glasnost_convert::find::find_maps(&vfs).await {
                 let Ok(bytes) = vfs.read(&listing.file).await else {
                     continue;
@@ -91,35 +152,7 @@ impl Inputs {
                 if content_hash(&bytes) != map_hash {
                     continue;
                 }
-                let mut hashes = Vec::new();
-                for layers in [Layers::REFERENCE, Layers::PLAY_FIXES] {
-                    let inputs = glasnost_convert::game::load(
-                        &mut vfs,
-                        bytes.clone(),
-                        "install".into(),
-                        layers,
-                    )
-                    .await;
-                    let resolved = inputs
-                        .resolved
-                        .map_err(|e| format!("the map's rules could not be resolved: {e}"))?;
-                    let tiles = inputs
-                        .tiles
-                        .ok_or("the map's theater has no tile catalogue in the install")?;
-                    let rules = SimRules::new(&resolved.ruleset, &resolved.sim_rules_hash);
-                    if rules.hash == rules_hash {
-                        return Ok(Self {
-                            rules: Arc::new(rules),
-                            catalogue: Arc::new(tiles),
-                            layers,
-                        });
-                    }
-                    hashes.push(format!("{} ({})", rules.hash, layers.describe()));
-                }
-                return Err(format!(
-                    "the install's rules for that map hash to {}, the report's to {rules_hash}",
-                    hashes.join(" or ")
-                ));
+                return load_match(bytes, "install".into()).await;
             }
             Err(format!(
                 "no map of the install has the report's map hash {map_hash}"

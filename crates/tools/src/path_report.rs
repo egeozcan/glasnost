@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 
 use glasnost_ai::game::Game;
 use glasnost_app::game::capture::{self, Bundle};
+use glasnost_app::game::mod_package::{ModInput, ModSet, load_mod_set};
 use glasnost_map::CellXY;
 use glasnost_sim::occupancy::Outcome;
 use glasnost_sim::orders::Order;
@@ -42,7 +43,7 @@ use crate::desync::Inputs;
 use crate::inspect;
 
 /// The command line.
-pub const USAGE: &str = "path-report FILE [--out DIR] [--unit ID]... [--tick T] [--names] [--any-build] [--lua-ai FILE]";
+pub const USAGE: &str = "path-report FILE [--out DIR] [--unit ID]... [--tick T] [--names] [--any-build] [--lua-ai FILE] [--mod ZIP]... [--mod-dir DIR]...";
 
 /// The most units of interest followed.
 // nocite: our own tool (a readable report)
@@ -69,6 +70,8 @@ pub struct Options {
     pub any_build: bool,
     /// A local Lua strategy supplied by the user, never by the report.
     pub lua_ai: Option<String>,
+    /// Ordered mod archives and/or unpacked mod folders (`--mod` / `--mod-dir`).
+    pub mods: Vec<ModInput>,
 }
 
 /// Reads the command line after `path-report`.
@@ -85,6 +88,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         match a.as_str() {
             "--out" => o.out = Some(PathBuf::from(value("--out")?)),
             "--lua-ai" => o.lua_ai = Some(value("--lua-ai")?),
+            "--mod" => o.mods.push(ModInput::Zip(PathBuf::from(value("--mod")?))),
+            "--mod-dir" => o
+                .mods
+                .push(ModInput::Dir(PathBuf::from(value("--mod-dir")?))),
             "--unit" => {
                 let v = value("--unit")?;
                 o.units.push(
@@ -159,9 +166,19 @@ pub struct Analysis {
 /// The inputs for a report: the synthetic fixture's when its rules are the
 /// report's, else the install's in `game_dir` (local only).
 pub fn inputs_for(b: &Bundle, game_dir: Option<&Path>) -> Result<Inputs, Refused> {
-    if Game::save_requires_gameplay(&b.snapshot) {
+    inputs_for_with_mods(b, game_dir, None)
+}
+
+/// Like [`inputs_for`], applying any active mod set's rules and searching its
+/// packaged maps when resolving the report's snapshot.
+pub fn inputs_for_with_mods(
+    b: &Bundle,
+    game_dir: Option<&Path>,
+    mods: Option<&ModSet>,
+) -> Result<Inputs, Refused> {
+    if Game::save_requires_gameplay(&b.snapshot) && mods.is_none_or(|m| m.scripts().is_empty()) {
         return Err(Refused(
-            "This report requires the original mod's gameplay scripts. The path-report command cannot load them."
+            "This report requires the original mod's gameplay scripts. Pass --mod ZIP or --mod-dir DIR."
                 .into(),
         ));
     }
@@ -169,7 +186,20 @@ pub fn inputs_for(b: &Bundle, game_dir: Option<&Path>) -> Result<Inputs, Refused
         return Ok(i);
     }
     match game_dir {
-        Some(dir) => Inputs::install(dir, &b.map_hash, &b.rules_hash).map_err(Refused),
+        Some(dir) => {
+            let default_rules = glasnost_app::game::RuleFiles::default();
+            let rules = mods.map_or(&default_rules, ModSet::rules);
+            let mod_maps: Vec<_> = mods
+                .map(|m| {
+                    m.maps()
+                        .into_iter()
+                        .map(|mp| (mp.name(), mp.bytes()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Inputs::install_with_rules(dir, &b.map_hash, &b.rules_hash, rules, &mod_maps)
+                .map_err(Refused)
+        }
         None => Err(Refused(format!(
             "the report's rules ({}) are not the synthetic fixture's: set {} to the install it was played with",
             b.rules_hash,
@@ -201,8 +231,13 @@ pub fn out_dir(o: &Options) -> PathBuf {
 /// reproduced.
 pub fn run(o: &Options, game_dir: Option<&Path>) -> Result<(Analysis, PathBuf), Refused> {
     let b = read(&o.file)?;
-    let inputs = inputs_for(&b, game_dir)?;
-    let a = analyse(&b, &inputs, o)?;
+    let mods = if o.mods.is_empty() {
+        None
+    } else {
+        Some(load_mod_set(&o.mods).map_err(Refused)?)
+    };
+    let inputs = inputs_for_with_mods(&b, game_dir, mods.as_deref())?;
+    let a = analyse_with_mods(&b, &inputs, o, mods.as_deref())?;
     let out = out_dir(o);
     std::fs::create_dir_all(&out)
         .map_err(|e| Refused(format!("cannot make {}: {e}", out.display())))?;
@@ -404,6 +439,22 @@ fn order_text(o: &Order) -> String {
 
 /// Replays `b` with the trace on and explains it.
 pub fn analyse(b: &Bundle, inputs: &Inputs, o: &Options) -> Result<Analysis, Refused> {
+    let mods = if o.mods.is_empty() {
+        None
+    } else {
+        Some(load_mod_set(&o.mods).map_err(Refused)?)
+    };
+    analyse_with_mods(b, inputs, o, mods.as_deref())
+}
+
+/// Like [`analyse`], using an already-loaded [`ModSet`] for AI programs and
+/// gameplay scripts.
+pub fn analyse_with_mods(
+    b: &Bundle,
+    inputs: &Inputs,
+    o: &Options,
+    mods: Option<&ModSet>,
+) -> Result<Analysis, Refused> {
     let this = capture::build_id();
     if b.build != this && !o.any_build {
         return Err(Refused(format!(
@@ -424,17 +475,35 @@ pub fn analyse(b: &Bundle, inputs: &Inputs, o: &Options) -> Result<Analysis, Ref
             inputs.rules.hash, b.rules_hash
         )));
     }
-    let program = o
+    let explicit_program = o
         .lua_ai
         .as_deref()
         .map(glasnost_app::game::load_lua_ai)
         .transpose()
         .map_err(Refused)?;
-    let mut g = Game::load_with_lua(
+    let (has_default_lua, has_named_lua) = Game::save_lua_seat_usage(&b.snapshot)
+        .map_err(|e| Refused(format!("the report's snapshot does not load: {e}")))?;
+    let default_ai = explicit_program
+        .as_ref()
+        .or_else(|| mods.and_then(ModSet::ai).filter(|_| has_default_lua));
+    let named_ais = if has_named_lua {
+        mods.map(ModSet::ai_programs).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let scripts = if Game::save_requires_gameplay(&b.snapshot) {
+        mods.map(ModSet::scripts).unwrap_or(&[])
+    } else {
+        &[]
+    };
+    let mut g = Game::load_with_all_scripts_for_mode(
         &b.snapshot,
         inputs.rules.clone(),
         inputs.catalogue.clone(),
-        program.as_ref(),
+        default_ai,
+        &named_ais,
+        scripts,
+        b.network,
     )
     .map_err(|e| Refused(format!("the report's snapshot does not load: {e}")))?;
     if g.replay().map != b.map_hash {
@@ -1750,5 +1819,200 @@ mod tests {
             )),
             "{t}"
         );
+    }
+
+    fn make_combined_mod(tag: &str) -> (PathBuf, std::sync::Arc<ModSet>) {
+        let dir =
+            std::env::temp_dir().join(format!("glasnost-path-mod-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("mod.json"),
+            r#"{
+                "schema": 1,
+                "name": "CombinedMod",
+                "rules": ["patch.jsonc"],
+                "ai": "default.lua",
+                "ais": [{"name": "Scout", "file": "scout.lua"}],
+                "scripts": [{"file": "gp.lua", "events": ["start"]}]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("patch.jsonc"), r#"{"schema":1,"mode":"patch"}"#).unwrap();
+        std::fs::write(
+            dir.join("default.lua"),
+            "memory.def = (memory.def or 0) + 1",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scout.lua"),
+            "memory.step = (memory.step or 0) + 1",
+        )
+        .unwrap();
+        std::fs::write(dir.join("gp.lua"), "memory.ok = true").unwrap();
+        let mods = load_mod_set(&[ModInput::Dir(dir.clone())]).unwrap();
+        (dir, mods)
+    }
+
+    #[test]
+    fn network_modded_path_report_reproduces_with_gameplay_and_named_ai() {
+        use glasnost_ai::fixture;
+        use glasnost_ai::scripts::MOD_ID_BASE;
+        use glasnost_app::game::capture::Look;
+        use glasnost_app::game::play::Play;
+        use glasnost_sim::econ::setup::{self, Player, Settings};
+        use glasnost_sim::world::AiSeat;
+
+        let (dir, mods) = make_combined_mod("net");
+        let rules = fixture::rules();
+        let players = [
+            Player {
+                name: "Host".into(),
+                country: "Alphaland".into(),
+                ..Default::default()
+            },
+            Player {
+                name: "Bot".into(),
+                country: "Betaland".into(),
+                ai: true,
+                ..Default::default()
+            },
+        ];
+        let mut s = setup::skirmish(
+            &rules,
+            &players,
+            Settings {
+                network: true,
+                ..Default::default()
+            },
+            0,
+            7,
+        );
+        s.ai = vec![AiSeat {
+            script: MOD_ID_BASE,
+            ..AiSeat::DEFAULT
+        }];
+        let mut game =
+            Game::new(rules, &fixture::map(), "synthetic", fixture::catalogue(), s).unwrap();
+        game.install_room_scripts_with_named(None, &mods.ai_programs(), mods.scripts())
+            .unwrap();
+        let mut p = Play::new(game, Some(glasnost_sim::world::HouseId(0)));
+        for _ in 0..60 {
+            assert!(p.step_by(|g| {
+                g.step();
+                true
+            }));
+        }
+        let b = p.capture.bundle(&p.game, true, Look::default()).unwrap();
+        assert!(b.network);
+        let inputs = Inputs::synthetic(&b.rules_hash).unwrap();
+        let a = analyse_with_mods(&b, &inputs, &Options::default(), Some(&mods)).unwrap();
+        assert!(a.reproduced, "{}", a.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deathmatch_and_human_only_reports_ignore_unused_mod_ais() {
+        use glasnost_ai::fixture;
+        use glasnost_app::game::capture::Look;
+        use glasnost_app::game::play::Play;
+        use glasnost_sim::deathmatch::Mode;
+        use glasnost_sim::econ::setup::{self, Player, Settings};
+
+        let (dir, mods) = make_combined_mod("nonlua");
+        let rules = fixture::rules();
+
+        // Deathmatch skirmish with default AI seat (no Lua AI seats).
+        let dm_players = [
+            Player {
+                name: "Person".into(),
+                country: "Alphaland".into(),
+                ..Default::default()
+            },
+            Player {
+                name: "Bot".into(),
+                country: "Betaland".into(),
+                ai: true,
+                ..Default::default()
+            },
+        ];
+        let dm_setup = setup::skirmish(
+            &rules,
+            &dm_players,
+            Settings {
+                mode: Mode::Deathmatch(Vec::new()),
+                ..Default::default()
+            },
+            0,
+            7,
+        );
+        let dm_game = Game::new(
+            rules.clone(),
+            &fixture::map(),
+            "synthetic",
+            fixture::catalogue(),
+            dm_setup,
+        )
+        .unwrap();
+        let mut dm_play = Play::new(dm_game, Some(glasnost_sim::world::HouseId(0)));
+        for _ in 0..60 {
+            assert!(dm_play.step_by(|g| {
+                g.step();
+                true
+            }));
+        }
+        let dm_bundle = dm_play
+            .capture
+            .bundle(&dm_play.game, false, Look::default())
+            .unwrap();
+        let dm_inputs = Inputs::synthetic(&dm_bundle.rules_hash).unwrap();
+        let dm_analysis =
+            analyse_with_mods(&dm_bundle, &dm_inputs, &Options::default(), Some(&mods)).unwrap();
+        assert!(dm_analysis.reproduced, "{}", dm_analysis.text);
+
+        // Human-only skirmish (no AI seats at all).
+        let human_players = [
+            Player {
+                name: "P1".into(),
+                country: "Alphaland".into(),
+                ..Default::default()
+            },
+            Player {
+                name: "P2".into(),
+                country: "Betaland".into(),
+                ..Default::default()
+            },
+        ];
+        let human_setup = setup::skirmish(&rules, &human_players, Settings::default(), 0, 7);
+        let human_game = Game::new(
+            rules,
+            &fixture::map(),
+            "synthetic",
+            fixture::catalogue(),
+            human_setup,
+        )
+        .unwrap();
+        let mut human_play = Play::new(human_game, Some(glasnost_sim::world::HouseId(0)));
+        for _ in 0..60 {
+            assert!(human_play.step_by(|g| {
+                g.step();
+                true
+            }));
+        }
+        let human_bundle = human_play
+            .capture
+            .bundle(&human_play.game, false, Look::default())
+            .unwrap();
+        let human_inputs = Inputs::synthetic(&human_bundle.rules_hash).unwrap();
+        let human_analysis = analyse_with_mods(
+            &human_bundle,
+            &human_inputs,
+            &Options::default(),
+            Some(&mods),
+        )
+        .unwrap();
+        assert!(human_analysis.reproduced, "{}", human_analysis.text);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

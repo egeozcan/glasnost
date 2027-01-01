@@ -14,6 +14,8 @@ use crate::{MAX_VERSION, Palette, Recipe, VERSION};
 
 const FUEL: u64 = 8_000_000;
 const OPERATIONS: i64 = 32_768;
+const MAX_LOGS: usize = 32;
+const MAX_LOG_BYTES: usize = 160;
 const MEMORY: &str = "Lua memory limit exceeded";
 static API: LazyLock<CompiledChunk> =
     LazyLock::new(|| compile(include_str!("api.lua"), b"=drawing").expect("checked map API"));
@@ -42,7 +44,11 @@ fn run(rt: &mut Runtime, chunk: &CompiledChunk) -> Result<(), String> {
     }
 }
 
-fn install(rt: &mut Runtime, recipe: Recipe, palette: Option<&Palette>) -> moonseed::Result<Table> {
+fn install(
+    rt: &mut Runtime,
+    recipe: Recipe,
+    palette: Option<&Palette>,
+) -> moonseed::Result<(Table, Table)> {
     let map = rt.create_table()?;
     map.raw_set(rt, "version", VERSION)?;
     map.raw_set(rt, "max_version", MAX_VERSION)?;
@@ -65,10 +71,12 @@ fn install(rt: &mut Runtime, recipe: Recipe, palette: Option<&Palette>) -> moons
     }
     caps.raw_set(rt, "structures", structures)?;
     let queue = rt.create_table()?;
+    let logs = rt.create_table()?;
     rt.globals().raw_set(rt, "map", map)?;
     rt.globals().raw_set(rt, "_drawing", queue.clone())?;
+    rt.globals().raw_set(rt, "_logs", logs.clone())?;
     rt.globals().raw_set(rt, "_caps", caps)?;
-    Ok(queue)
+    Ok((queue, logs))
 }
 
 fn script(source: &str) -> Result<CompiledChunk, String> {
@@ -87,14 +95,22 @@ pub fn check_script(source: &str) -> Result<(), String> {
 
 #[cfg(test)]
 pub(super) fn draw(recipe: Recipe, source: &str) -> Result<Field, String> {
-    draw_inner(recipe, source, None)
+    draw_inner(recipe, source, None).map(|(field, _)| field)
 }
 
-pub(super) fn draw_with(recipe: Recipe, source: &str, palette: &Palette) -> Result<Field, String> {
+pub(super) fn draw_with_logs(
+    recipe: Recipe,
+    source: &str,
+    palette: &Palette,
+) -> Result<(Field, Vec<String>), String> {
     draw_inner(recipe, source, Some(palette))
 }
 
-fn draw_inner(recipe: Recipe, source: &str, palette: Option<&Palette>) -> Result<Field, String> {
+fn draw_inner(
+    recipe: Recipe,
+    source: &str,
+    palette: Option<&Palette>,
+) -> Result<(Field, Vec<String>), String> {
     let chunk = script(source)?;
     let mut config = Config::default();
     config.fuel_limit = Some(FUEL);
@@ -107,7 +123,7 @@ fn draw_inner(recipe: Recipe, source: &str, palette: Option<&Palette>) -> Result
         .memory_error_policy(MemoryErrorPolicy::Terminal)
         .build()
         .map_err(|_| MEMORY)?;
-    let queue = install(&mut rt, recipe, palette).map_err(|_| MEMORY)?;
+    let (queue, logs_table) = install(&mut rt, recipe, palette).map_err(|_| MEMORY)?;
     run(&mut rt, &API)?;
     run(&mut rt, &chunk)?;
 
@@ -127,7 +143,37 @@ fn draw_inner(recipe: Recipe, source: &str, palette: Option<&Palette>) -> Result
             .map_err(|why| format!("Map operation {i}: {why}"))?;
     }
     field.validate()?;
-    Ok(field)
+    let logs = read_logs(&mut rt, &logs_table);
+    Ok((field, logs))
+}
+
+fn read_logs(rt: &mut Runtime, logs: &Table) -> Vec<String> {
+    let mut out = Vec::new();
+    for i in 1..=MAX_LOGS {
+        let Ok(value) = logs.raw_get::<_, Value>(rt, i as i64) else {
+            break;
+        };
+        if matches!(value, Value::Nil) {
+            break;
+        }
+        let line = match value {
+            Value::String(s) => match s.to_str(rt) {
+                Ok(text) => text
+                    .bytes()
+                    .filter(|b| (0x20..=0x7E).contains(b))
+                    .take(MAX_LOG_BYTES)
+                    .map(char::from)
+                    .collect(),
+                Err(_) => "<non-utf8>".to_owned(),
+            },
+            Value::Integer(n) => n.to_string(),
+            Value::Boolean(b) => if b { "true" } else { "false" }.to_owned(),
+            Value::Table(_) => "<table>".to_owned(),
+            _ => "<value>".to_owned(),
+        };
+        out.push(line);
+    }
+    out
 }
 
 fn integer(value: Value) -> Result<i32, String> {

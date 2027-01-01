@@ -200,6 +200,13 @@ impl Client {
                 self.mod_picker = packages::Picker::Requested(Some(i));
                 return;
             }
+            Action::Reload(i) if i < rows.len() => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(dir) = rows[i].source_dir.clone() {
+                    return self.import_mod(ModChoice::Dir(dir), Some(i));
+                }
+                return;
+            }
             Action::AllOff => {
                 for entry in rows {
                     entry.enabled = false;
@@ -272,16 +279,23 @@ impl Client {
             .draft
             .entries
             .iter()
-            .map(|e| Item {
-                name: e.package.name(),
-                version: e.package.version(),
-                author: e.package.author(),
-                description: e.package.description(),
-                target: (!e.package.target_game().is_any())
-                    .then(|| e.package.target_game().label()),
-                contents: e.package.contents(),
-                bytes: e.package.archive.len() as u32,
-                enabled: e.enabled,
+            .map(|e| {
+                #[cfg(not(target_arch = "wasm32"))]
+                let reloadable = e.source_dir.is_some();
+                #[cfg(target_arch = "wasm32")]
+                let reloadable = false;
+                Item {
+                    name: e.package.name(),
+                    version: e.package.version(),
+                    author: e.package.author(),
+                    description: e.package.description(),
+                    target: (!e.package.target_game().is_any())
+                        .then(|| e.package.target_game().label()),
+                    contents: e.package.contents(),
+                    bytes: e.package.archive.len() as u32,
+                    enabled: e.enabled,
+                    reloadable,
+                }
             })
             .collect();
         let profiles: Vec<&str> = editor

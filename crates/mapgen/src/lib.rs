@@ -131,12 +131,22 @@ impl Recipe {
 
 /// Generate a complete map file. A failure never produces a partial map.
 pub fn generate(recipe: Recipe, source: &str, palette: &Palette) -> Result<Vec<u8>, String> {
+    generate_with_logs(recipe, source, palette).map(|(bytes, _)| bytes)
+}
+
+/// Generate a complete map file along with bounded developer log lines emitted
+/// via `map.log(...)`. Logs never affect the generated map bytes.
+pub fn generate_with_logs(
+    recipe: Recipe,
+    source: &str,
+    palette: &Palette,
+) -> Result<(Vec<u8>, Vec<String>), String> {
     recipe.validate()?;
     if palette.theater != recipe.theater {
         return Err("The map needs a different theater".into());
     }
-    let field = lua::draw_with(recipe, source, palette)?;
-    Ok(writer::encode(&field, palette))
+    let (field, logs) = lua::draw_with_logs(recipe, source, palette)?;
+    Ok((writer::encode(&field, palette), logs))
 }
 
 #[cfg(test)]

@@ -27,6 +27,9 @@ pub enum ModChoice {
     /// A native file chosen in the open dialog.
     #[cfg(not(target_arch = "wasm32"))]
     File(std::path::PathBuf),
+    /// An unpacked native mod directory to pack in memory and load or reload.
+    #[cfg(not(target_arch = "wasm32"))]
+    Dir(std::path::PathBuf),
     /// A browser file chosen on this device.
     #[cfg(target_arch = "wasm32")]
     File(web_sys::File),
@@ -192,6 +195,20 @@ impl ModChoice {
             Self::Apply(_) | Self::Remove => return Err("Choose a mod ZIP.".into()),
             #[cfg(not(target_arch = "wasm32"))]
             Self::File(path) => ModPackage::read_file(&path, limit, mod_package::LOCAL_MAX_BYTES)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Dir(dir) => {
+                let (bytes, _) = mod_package::pack::pack_bytes(&dir)?;
+                ModPackage::check_file_size(
+                    bytes.len() as u64,
+                    limit,
+                    mod_package::LOCAL_MAX_BYTES,
+                )?;
+                library.import(bytes, None, work).await?;
+                if let Some(entry) = library.entries.last_mut() {
+                    entry.source_dir = Some(dir);
+                }
+                return Ok(());
+            }
             #[cfg(target_arch = "wasm32")]
             Self::File(file) => {
                 let size = file.size();

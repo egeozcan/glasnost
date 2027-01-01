@@ -25,6 +25,7 @@ fn options(threads: usize, out: &std::path::Path) -> Options {
         ticks: 600,
         threads,
         out: out.to_string_lossy().into_owned(),
+        ..Options::default()
     }
 }
 
@@ -519,4 +520,113 @@ fn edit_tide_and_rerun_with_the_same_executable() {
     assert!(Options::parse(&args).is_err());
     assert!(glasnost_app::game::load_lua_ai(dir.to_str().unwrap()).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn tournament_and_ai_replay_support_mod_and_mod_dir_with_gameplay_and_named_ais() {
+    let dir = std::env::temp_dir().join(format!("glasnost-ai-mod-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mod_dir = dir.join("unpacked");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&mod_dir).unwrap();
+    std::fs::write(
+        mod_dir.join("mod.json"),
+        r#"{
+            "schema": 1,
+            "name": "HeadlessMod",
+            "ais": [{"name": "Sleeper", "file": "sleeper.lua"}],
+            "scripts": [{"file": "boost.lua", "events": ["start"], "units": true}]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mod_dir.join("sleeper.lua"),
+        "memory.ticks = (memory.ticks or 0) + 1",
+    )
+    .unwrap();
+    std::fs::write(
+        mod_dir.join("boost.lua"),
+        "if game.units[1] then unit.set_health(game.units[1], 40) end memory.ran = true",
+    )
+    .unwrap();
+
+    // Pack the same folder to a ZIP so we test both `--mod-dir` and `mod=ZIP` / `--mod`.
+    let mod_zip = dir.join("headless.zip");
+    glasnost_app::game::mod_package::pack::pack(&mod_dir, &mod_zip).unwrap();
+
+    let args: Vec<String> = vec![
+        "--mod-dir".into(),
+        mod_dir.to_string_lossy().into_owned(),
+        "entrants=Sleeper:normal,default:normal".into(),
+        "seeds=1".into(),
+        "maps=0".into(),
+        "ticks=120".into(),
+        "threads=1".into(),
+        format!("out={}", out_dir.display()),
+    ];
+    let opts = Options::parse(&args).unwrap();
+    assert!(opts.mods.is_some());
+    assert_eq!(opts.entrants[0].script, glasnost_ai::scripts::MOD_ID_BASE);
+
+    let report = ai_tournament::run(&opts, None).unwrap();
+    let hashes = report_hashes(&report);
+    assert_eq!(hashes.len(), 4, "{report}");
+
+    // Replay game 0 with `--mod ZIP` and with `--mod-dir DIR` via `ai-replay`.
+    let replay_file = out_dir.join("replays").join("game-000.replay");
+    let replay_bytes = std::fs::read(&replay_file).unwrap();
+    // Without the mod, replay fails explaining the missing gameplay scripts.
+    assert!(ai_tournament::replay(&replay_bytes, None).is_err());
+
+    for flag in ["--mod", "--mod-dir"] {
+        let target = if flag == "--mod" {
+            mod_zip.to_string_lossy().into_owned()
+        } else {
+            mod_dir.to_string_lossy().into_owned()
+        };
+        let parsed = ai_tournament::parse_replay_args(&[
+            replay_file.to_string_lossy().into_owned(),
+            flag.into(),
+            target.clone(),
+        ])
+        .unwrap();
+        let line = ai_tournament::replay_with_mods(
+            &replay_bytes,
+            None,
+            parsed.lua.as_ref(),
+            parsed.mods.as_deref(),
+        )
+        .unwrap();
+        assert!(line.contains(&hashes[&0]), "{flag}: {line}");
+
+        let cli = std::process::Command::new(env!("CARGO_BIN_EXE_glasnost-headless"))
+            .args(["ai-replay", replay_file.to_str().unwrap(), flag, &target])
+            .env_remove("GLASNOST_GAME_DIR")
+            .output()
+            .expect("glasnost-headless runs");
+        assert!(
+            cli.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&cli.stdout);
+        assert!(stdout.contains(&hashes[&0]), "{flag} cli: {stdout}");
+    }
+
+    // Also verify `mod=ZIP` syntax in `Options::parse` and `parse_replay_args`.
+    let mod_eq = Options::parse(&[
+        format!("mod={}", mod_zip.display()),
+        "entrants=mod1:hard,default:normal".into(),
+        "ticks=30".into(),
+    ])
+    .unwrap();
+    assert_eq!(mod_eq.entrants[0].script, glasnost_ai::scripts::MOD_ID_BASE);
+    let rep_eq = ai_tournament::parse_replay_args(&[
+        replay_file.to_string_lossy().into_owned(),
+        format!("mod={}", mod_zip.display()),
+    ])
+    .unwrap();
+    assert!(rep_eq.mods.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

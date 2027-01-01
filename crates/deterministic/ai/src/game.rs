@@ -427,6 +427,29 @@ impl Game {
             .map_or(&[], |scripts| scripts.notices.as_slice())
     }
 
+    /// Drain developer log lines emitted by gameplay scripts via `game.log(...)`.
+    /// Each entry is `(1-based script index, message)`. Never serialized or hashed.
+    pub fn take_gameplay_logs(&mut self) -> Vec<(usize, String)> {
+        self.gameplay
+            .as_mut()
+            .map_or_else(Vec::new, |scripts| std::mem::take(&mut scripts.logs))
+    }
+
+    /// Drain developer log lines emitted by Lua AI seats via `game.log(...)`.
+    /// Each entry is `(house, message)`. Never serialized or hashed.
+    pub fn take_ai_logs(&mut self) -> Vec<(HouseId, String)> {
+        let mut out = Vec::new();
+        for seat in &mut self.seats {
+            let house = seat.house();
+            if let Some(lua) = seat.lua_mut() {
+                for line in lua.take_logs() {
+                    out.push((house, line));
+                }
+            }
+        }
+        out
+    }
+
     /// Issues a person's order in the current tick; it is recorded in the
     /// replay when the simulation takes it. A game that is over (S-0414)
     /// takes none.
@@ -897,6 +920,22 @@ impl Game {
         postcard::take_from_bytes::<u32>(bytes).is_ok_and(|(version, _)| version == SCRIPTED_FORMAT)
     }
 
+    /// Inspect a saved game's seats without reconstructing the world, returning
+    /// `(has_default_lua_seat, has_named_lua_seat)`.
+    pub fn save_lua_seat_usage(bytes: &[u8]) -> Result<(bool, bool), SaveError> {
+        let (s, _): (SavedGame, _) =
+            postcard::take_from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
+        let has_default = s
+            .seats
+            .iter()
+            .any(|seat| seat.choice().script == crate::lua::ID);
+        let has_named = s
+            .seats
+            .iter()
+            .any(|seat| crate::scripts::mod_ai_index(seat.choice().script).is_some());
+        Ok((has_default, has_named))
+    }
+
     /// Loads a game saved by [`Game::save`] under the same rules.
     pub fn load(
         bytes: &[u8],
@@ -940,6 +979,23 @@ impl Game {
         named_ais: &[Program],
         scripts: &[gameplay::Program],
     ) -> Result<Self, SaveError> {
+        Self::load_with_all_scripts_for_mode(
+            bytes, rules, catalogue, program, named_ais, scripts, false,
+        )
+    }
+
+    /// Restore a game for either a local skirmish (`network = false`) or a
+    /// network skirmish (`network = true`) with explicitly supplied default AI,
+    /// named mod AI strategies (`MOD_ID_BASE + i`), and gameplay programs.
+    pub fn load_with_all_scripts_for_mode(
+        bytes: &[u8],
+        rules: Arc<SimRules>,
+        catalogue: Arc<TileCatalogue>,
+        program: Option<&Program>,
+        named_ais: &[Program],
+        scripts: &[gameplay::Program],
+        network: bool,
+    ) -> Result<Self, SaveError> {
         Self::load_selected(
             bytes,
             rules,
@@ -949,7 +1005,7 @@ impl Game {
                 named: named_ais,
             },
             scripts,
-            false,
+            network,
         )
     }
 

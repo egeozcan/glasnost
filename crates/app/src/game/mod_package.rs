@@ -8,8 +8,11 @@ mod library;
 pub mod pack;
 use library::Budget;
 pub use library::{
-    LOCAL_MAX_BYTES, LOCAL_MAX_MODS, MAX_PROFILES, ModLibrary, ModProfile, ModSet, ProfileEntry,
+    LOCAL_MAX_BYTES, LOCAL_MAX_MODS, MAX_PROFILES, ModLibrary, ModMap, ModProfile, ModSet,
+    ProfileEntry,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use library::{ModInput, load_mod_set};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};

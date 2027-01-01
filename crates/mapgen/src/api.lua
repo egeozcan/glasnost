@@ -1,9 +1,19 @@
 -- Map API v1 / v2. The host keeps this table and reads it only after the script
 -- exits. Never expose a way to emit anything other than a drawing operation.
-local queue, radius, seed, caps = _drawing, map.radius, map.seed, _caps
-_drawing, _caps = nil, nil
+local queue, log_queue, radius, seed, caps = _drawing, _logs, map.radius, map.seed, _caps
+_drawing, _logs, _caps = nil, nil, nil
 local function emit(kind, x, y, material, stage, x2, y2, width)
     queue[#queue + 1] = {kind, x, y, material, stage, x2, y2, width}
+end
+
+function map.log(v)
+    if #log_queue < 32 then
+        if v == nil then
+            log_queue[#log_queue + 1] = "nil"
+        else
+            log_queue[#log_queue + 1] = v
+        end
+    end
 end
 
 function map.require_version(version)

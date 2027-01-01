@@ -26,6 +26,8 @@ pub enum Action {
     Down(usize),
     /// Pick a new ZIP for this row, keeping its position and on/off state.
     Replace(usize),
+    /// Re-pack and reload an unpacked mod folder in place, keeping its position and on/off state.
+    Reload(usize),
     /// Forget the in-memory copy.
     Remove(usize),
     /// Save the current mod order and enabled states as a named profile.
@@ -63,9 +65,12 @@ impl Action {
 
     fn row(self) -> Option<usize> {
         match self {
-            Self::Toggle(i) | Self::Up(i) | Self::Down(i) | Self::Replace(i) | Self::Remove(i) => {
-                Some(i)
-            }
+            Self::Toggle(i)
+            | Self::Up(i)
+            | Self::Down(i)
+            | Self::Replace(i)
+            | Self::Reload(i)
+            | Self::Remove(i) => Some(i),
             _ => None,
         }
     }
@@ -148,6 +153,8 @@ pub struct Item<'a> {
     pub contents: Contents,
     /// Whether it participates in play and sharing.
     pub enabled: bool,
+    /// Whether this row came from a local unpacked folder and can be reloaded in place.
+    pub reloadable: bool,
 }
 
 /// The view of an uncommitted local selection.
@@ -325,7 +332,7 @@ impl Row {
             Layout::Split
                 if !matches!(
                     action,
-                    Action::Replace(_) | Action::Remove(_) | Action::AddBundled
+                    Action::Replace(_) | Action::Reload(_) | Action::Remove(_) | Action::AddBundled
                 ) =>
             {
                 self.height - 2 * (GAP + BUTTON)
@@ -770,20 +777,28 @@ impl Manager<'_> {
                 break;
             }
             let mut ax = left;
-            let replace = if widths[3] >= font::text_width_med("Replace ZIP") + 4 {
-                "Replace ZIP"
+            let reloadable = self.items.get(i).is_some_and(|item| item.reloadable);
+            let (slot4_action, slot4_label) = if reloadable {
+                (Action::Reload(i), "Reload")
             } else {
-                "Replace"
+                let replace = if widths[3] >= font::text_width_med("Replace ZIP") + 4 {
+                    "Replace ZIP"
+                } else {
+                    "Replace"
+                };
+                (Action::Replace(i), replace)
             };
             let buttons = [
                 (Action::Toggle(i), if on { "On" } else { "Off" }, true),
                 (Action::Up(i), "Up", i > 0),
                 (Action::Down(i), "Down", i + 1 < count),
-                (Action::Replace(i), replace, true),
+                (slot4_action, slot4_label, true),
                 (Action::Remove(i), "Remove", true),
             ];
             for ((action, label, enabled), bw) in buttons.into_iter().zip(widths) {
-                if layout == Layout::Split && action == Action::Replace(i) {
+                if layout == Layout::Split
+                    && matches!(action, Action::Replace(_) | Action::Reload(_))
+                {
                     ax = left;
                 }
                 let ay = y + row.button_y(layout, action);
@@ -918,6 +933,7 @@ mod tests {
                     },
                     bytes: 42,
                     enabled: i % 2 == 0,
+                    reloadable: false,
                 })
                 .collect(),
             capacity: 8,
@@ -1203,6 +1219,7 @@ mod tests {
                     },
                     bytes: 2048,
                     enabled: true,
+                    reloadable: false,
                 },
                 Item {
                     name: "Legacy Patch",
@@ -1216,6 +1233,7 @@ mod tests {
                     },
                     bytes: 512,
                     enabled: true,
+                    reloadable: false,
                 },
             ],
             capacity: 8,
@@ -1335,5 +1353,39 @@ mod tests {
                 .rect_of(&MenuHit::Manage(Action::SaveProfile))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn reloadable_rows_render_reload_action_across_desktop_phone_and_split_layouts() {
+        let names = vec!["FromDir".into(), "FromZip".into()];
+        let mut m = manager(&names);
+        m.items[0].reloadable = true;
+        m.items[1].reloadable = false;
+        for size in [(960, 600), (360, 480), (264, 195)] {
+            let (draw, targets, metrics, _) =
+                m.view(size, inset(), None, 0, Some(Action::Reload(0)));
+            let text = draw.texts().concat();
+            assert!(text.contains("Reload"), "{size:?} {text}");
+            let r = targets
+                .rect_of(&MenuHit::Manage(Action::Reload(0)))
+                .unwrap_or_else(|| panic!("missing Reload(0) at {size:?}"));
+            assert_eq!(r.h, BUTTON);
+            assert!(r.w >= BUTTON);
+            assert_eq!(r.intersect(&metrics.viewport), r);
+            assert_eq!(
+                targets.hit(r.centre()),
+                Some(MenuHit::Manage(Action::Reload(0)))
+            );
+            assert!(
+                targets
+                    .rect_of(&MenuHit::Manage(Action::Replace(0)))
+                    .is_none()
+            );
+            assert!(
+                targets
+                    .rect_of(&MenuHit::Manage(Action::Reload(1)))
+                    .is_none()
+            );
+        }
     }
 }

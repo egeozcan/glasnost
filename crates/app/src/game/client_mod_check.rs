@@ -7,7 +7,7 @@ use super::{
     run_job,
 };
 use crate::game::{
-    mod_package::{Metadata, ModPackage},
+    mod_package::{Metadata, ModInput, ModPackage},
     session::content_hash,
 };
 use glasnost_sim::{
@@ -64,6 +64,12 @@ impl Selection {
         Self::resolve(&ModLibrary::read_files(paths)?)
     }
 
+    /// Parse mixed `.zip` archives and unpacked mod folders in exact argument order
+    /// without mounting a game.
+    pub fn read_inputs(inputs: &[ModInput]) -> Result<Self, String> {
+        Self::resolve(&ModLibrary::read_inputs(inputs)?)
+    }
+
     fn resolve(library: &ModLibrary) -> Result<Self, String> {
         library
             .resolve()?
@@ -117,12 +123,16 @@ impl Selection {
     }
 }
 
+const MAX_SAMPLE_LOGS: usize = 64;
+
 /// A selected layout's content ID and position in the effective list.
 #[derive(Debug, Serialize)]
 struct Target {
     source: &'static str,
     index: usize,
     map: String,
+    #[serde(skip)]
+    preview_logs: Vec<String>,
 }
 
 /// One sampled skirmish. Keep installed names, paths and data out of reports.
@@ -144,6 +154,8 @@ pub struct Sample {
     start: String,
     ticks: i32,
     state: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    logs: Vec<String>,
 }
 
 fn finish(c: &mut Client) {
@@ -225,6 +237,7 @@ impl Selection {
                         source,
                         index: i + 1,
                         map: id,
+                        preview_logs: Vec::new(),
                     },
                 )
                 .map_err(|why| format!("{source} {}: {why}", i + 1))?,
@@ -244,6 +257,12 @@ impl Selection {
                 )
             })?;
             let id = content_hash(&draft.map.bytes);
+            let preview_logs: Vec<String> = draft
+                .logs
+                .iter()
+                .take(MAX_SAMPLE_LOGS)
+                .map(|line| format!("mapgen: {line}"))
+                .collect();
             c.generate_press(GenHit::Use);
             samples.push(
                 sample(
@@ -252,6 +271,7 @@ impl Selection {
                         source: "generators",
                         index: i + 1,
                         map: id,
+                        preview_logs,
                     },
                 )
                 .map_err(|why| format!("{}: {why}", design.name))?,
@@ -266,7 +286,7 @@ impl Selection {
     }
 }
 
-fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, String> {
+fn play(c: &mut Client, mut target: Target, options: Options<'_>) -> Result<Sample, String> {
     let install = c.install.as_ref().ok_or("Missing base game")?;
     let mut seats = [None; 2];
     if let Some(names) = options.countries {
@@ -346,12 +366,18 @@ fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, 
             ));
         }
     }
+    let mut logs = std::mem::take(&mut target.preview_logs);
+    logs.truncate(MAX_SAMPLE_LOGS);
+    session
+        .play
+        .capture_script_logs(MAX_SAMPLE_LOGS.saturating_sub(logs.len()));
     sample_ticks(session, options.ticks)?;
+    logs.extend(session.play.take_captured_script_logs());
     if art && let Some(why) = session.art_warning() {
         return Err(why.to_owned());
     }
     let game = &session.play.game;
-    let sample = Sample {
+    let mut sample = Sample {
         target,
         rules_hash: game.world.rules().hash.clone(),
         seed: game.replay().setup.seed,
@@ -366,6 +392,7 @@ fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, 
         start,
         ticks: game.replay().ticks,
         state: game.state_hash(),
+        logs,
     };
     c.session_event(SessionEvent::Leave);
     let extra_start = usize::from(!has_legacy_ai);
@@ -392,7 +419,11 @@ fn play(c: &mut Client, target: Target, options: Options<'_>) -> Result<Sample, 
             c.session_event(SessionEvent::Leave);
             return Err(format!("Named AI {name} did not reach the skirmish"));
         }
+        session
+            .play
+            .capture_script_logs(MAX_SAMPLE_LOGS.saturating_sub(sample.logs.len()));
         let res = sample_ticks(session, options.ticks);
+        sample.logs.extend(session.play.take_captured_script_logs());
         c.session_event(SessionEvent::Leave);
         res.map_err(|why| format!("Named AI {name}: {why}"))?;
     }
@@ -901,5 +932,78 @@ mod tests {
             err_alongside.contains("Sidekick") && err_alongside.contains("Lua AI"),
             "{err_alongside}"
         );
+    }
+
+    #[test]
+    fn check_surfaces_logs_only_when_non_empty_and_accepts_unpacked_mod_dir() {
+        // Silent mod omits `logs` from serialized JSON.
+        let silent = sample(&[
+            ("mod.json", br#"{"schema":1,"name":"Quiet","ai":"a.lua"}"#),
+            ("a.lua", b"memory.n = (memory.n or 0) + 1"),
+        ])
+        .unwrap();
+        assert!(silent[0].logs.is_empty());
+        assert!(json!(silent[0]).get("logs").is_none());
+
+        // Loud unpacked mod folder (`ModInput::Dir`) emits gameplay, AI, and mapgen logs.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("loud_mod");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("mod.json"),
+            json!({
+                "schema": 1,
+                "name": "LoudDir",
+                "ai": "ai.lua",
+                "scripts": [{"file": "gp.lua", "events": ["start"]}],
+                "generators": [{"name": "Bay", "file": "gen.lua"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("ai.lua"),
+            "if not memory.seen then memory.seen = true game.log('ai-ready') end",
+        )
+        .unwrap();
+        std::fs::write(dir.join("gp.lua"), "game.log('gp-start')").unwrap();
+        std::fs::write(
+            dir.join("gen.lua"),
+            "map.require_version(1) map.log('gen-ring') for _, p in ipairs(map.ring(55)) do map.start(p.x,p.y) end",
+        )
+        .unwrap();
+
+        let selection = Selection::read_inputs(&[ModInput::Dir(dir)]).unwrap();
+        let samples = selection
+            .run(
+                &mut client(),
+                Options {
+                    countries: Some(["West", "East"]),
+                    ticks: 20,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(samples.len(), 2);
+        // Sample 0: installed map with gameplay + AI logs.
+        let s0 = json!(samples[0]);
+        let logs0: Vec<&str> = s0["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(logs0.iter().any(|l| l.contains("gp-start")), "{logs0:?}");
+        assert!(logs0.iter().any(|l| l.contains("ai-ready")), "{logs0:?}");
+        // Sample 1: generator preview includes mapgen log + gameplay + AI logs.
+        let s1 = json!(samples[1]);
+        let logs1: Vec<&str> = s1["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(logs1.iter().any(|l| l.contains("gen-ring")), "{logs1:?}");
+        assert!(logs1.iter().any(|l| l.contains("gp-start")), "{logs1:?}");
     }
 }

@@ -2168,8 +2168,7 @@ fn strings_layer_in_load_order_and_enforce_combined_cap() {
     assert!(
         cap_lib
             .resolve()
-            .err()
-            .expect("should exceed combined custom string cap")
+            .expect_err("should exceed combined custom string cap")
             .contains("4096 custom strings")
     );
 }
@@ -2469,8 +2468,7 @@ fn audio_layers_in_load_order_and_enforces_combined_caps() {
     assert!(
         cap_lib
             .resolve()
-            .err()
-            .expect("should exceed combined custom sound cap")
+            .expect_err("should exceed combined custom sound cap")
             .contains("256 custom sounds")
     );
 }
@@ -2867,7 +2865,7 @@ fn named_ais_parse_validate_reject_duplicates_layer_and_cap_at_sixteen() {
 
     let mut lib17 = ModLibrary::single(eight_a);
     lib17.add(nine_c).unwrap();
-    let why = lib17.resolve().err().expect("17 AIs must be rejected");
+    let why = lib17.resolve().expect_err("17 AIs must be rejected");
     assert!(why.contains("above 16 AIs"), "{why}");
 }
 

@@ -154,10 +154,64 @@ impl Budget {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
+
+/// One desktop command-line mod input: either a packaged `.zip` archive or an
+/// unpacked mod folder containing `mod.json`.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModInput {
+    /// A packaged `.zip` archive (`--mod FILE.zip`).
+    Zip(PathBuf),
+    /// An unpacked mod directory (`--mod-dir DIR`).
+    Dir(PathBuf),
+}
+
+/// Read-only view of one map packaged in a [`ModSet`].
+#[derive(Clone, Copy, Debug)]
+pub struct ModMap<'a> {
+    name: &'a str,
+    hash: &'a str,
+    bytes: &'a [u8],
+}
+
+impl<'a> ModMap<'a> {
+    /// Display label for the map (e.g. `"Mod Quartz"`).
+    pub fn name(&self) -> &'a str {
+        self.name
+    }
+
+    /// Content hash identifier of the map file bytes (`map-<16 hex>` FNV-1a).
+    pub fn hash(&self) -> &'a str {
+        self.hash
+    }
+
+    /// Raw validated `.map` file bytes.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+}
+
+/// Load and compose one or more desktop mod inputs (`.zip` files and/or
+/// unpacked directories) in argument order into an immutable [`ModSet`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_mod_set(inputs: &[ModInput]) -> Result<Arc<ModSet>, String> {
+    if inputs.is_empty() {
+        return Err("Specify at least one --mod or --mod-dir input".into());
+    }
+    let library = ModLibrary::read_inputs(inputs)?;
+    library
+        .resolve()?
+        .ok_or_else(|| "No enabled mods in input".into())
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::game) struct Entry {
     pub enabled: bool,
     pub package: Arc<ModPackage>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::game) source_dir: Option<PathBuf>,
 }
 
 /// In-memory local files, their proposed or committed order, and saved profiles.
@@ -173,17 +227,51 @@ impl ModLibrary {
     /// Resolving against the chosen installation is a separate, editable step.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read_files(paths: &[String]) -> Result<Self, String> {
+        let inputs: Vec<ModInput> = paths
+            .iter()
+            .map(|p| ModInput::Zip(PathBuf::from(p)))
+            .collect();
+        Self::read_inputs(&inputs)
+    }
+
+    /// Read mixed `.zip` archives and unpacked mod directories in exact argument
+    /// order before opening a window or running headless checks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_inputs(inputs: &[ModInput]) -> Result<Self, String> {
         let mut library = Self::default();
-        for (i, path) in paths.iter().enumerate() {
-            let mut read = || {
-                let bytes = ModPackage::read_file(
-                    std::path::Path::new(path),
-                    library.remaining()?,
-                    LOCAL_MAX_BYTES,
-                )?;
-                pollster::block_on(Box::pin(library.import(bytes, None, &mut Work::default())))
+        for (i, input) in inputs.iter().enumerate() {
+            let (label, res) = match input {
+                ModInput::Zip(path) => (
+                    "ZIP",
+                    (|| {
+                        let bytes =
+                            ModPackage::read_file(path, library.remaining()?, LOCAL_MAX_BYTES)?;
+                        pollster::block_on(Box::pin(library.import(
+                            bytes,
+                            None,
+                            &mut Work::default(),
+                        )))
+                    })(),
+                ),
+                ModInput::Dir(dir) => (
+                    "Dir",
+                    (|| {
+                        let limit = library.remaining()?;
+                        let (bytes, _) = super::pack::pack_bytes(dir)?;
+                        ModPackage::check_file_size(bytes.len() as u64, limit, LOCAL_MAX_BYTES)?;
+                        pollster::block_on(Box::pin(library.import(
+                            bytes,
+                            None,
+                            &mut Work::default(),
+                        )))?;
+                        if let Some(entry) = library.entries.last_mut() {
+                            entry.source_dir = Some(dir.clone());
+                        }
+                        Ok(())
+                    })(),
+                ),
             };
-            read().map_err(|why| format!("ZIP {}: {why}", i + 1))?;
+            res.map_err(|why| format!("{label} {}: {why}", i + 1))?;
         }
         Ok(library)
     }
@@ -194,6 +282,8 @@ impl ModLibrary {
             entries: vec![Entry {
                 package,
                 enabled: true,
+                #[cfg(not(target_arch = "wasm32"))]
+                source_dir: None,
             }],
             profiles: Vec::new(),
             active_profile: None,
@@ -208,6 +298,8 @@ impl ModLibrary {
                 .map(|p| Entry {
                     package: p.clone(),
                     enabled: true,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    source_dir: None,
                 })
                 .collect(),
             profiles: Vec::new(),
@@ -336,6 +428,8 @@ impl ModLibrary {
         self.entries.push(Entry {
             package,
             enabled: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            source_dir: None,
         });
         Ok(())
     }
@@ -749,10 +843,37 @@ fn resolve_named_overrides<T>(
     Ok(result.into())
 }
 
+impl std::fmt::Debug for ModSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModSet")
+            .field("title", &self.title)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ModSet {
     /// A single manifest name or the size of the active set.
     pub fn name(&self) -> &str {
         &self.title
+    }
+
+    /// Composed rules patch layers across all enabled mods in load order.
+    pub fn rules(&self) -> &RuleFiles {
+        &self.rules
+    }
+
+    /// Effective default Lua AI program (`ai` manifest field), if any.
+    pub fn ai(&self) -> Option<&Program> {
+        self.ai.as_ref()
+    }
+
+    /// Effective named mod AIs (`ais` manifest field) as `(name, program)` pairs
+    /// in load order.
+    pub fn ais(&self) -> Vec<(&str, &Program)> {
+        self.ais
+            .iter()
+            .map(|a| (a.name.as_str(), &a.program))
+            .collect()
     }
 
     /// Display names of active named mod AIs, in effective load order.
@@ -760,9 +881,26 @@ impl ModSet {
         self.ais.iter().map(|a| a.name.clone()).collect()
     }
 
-    /// Compiled Lua programs of active named mod AIs, parallel to [`Self::ai_names`].
-    pub(in crate::game) fn ai_programs(&self) -> Vec<Program> {
+    /// Compiled Lua programs of active named mod AIs, parallel to [`Self::ais`].
+    pub fn ai_programs(&self) -> Vec<Program> {
         self.ais.iter().map(|a| a.program.clone()).collect()
+    }
+
+    /// Ordered gameplay Lua scripts across all enabled mods.
+    pub fn scripts(&self) -> &[gameplay::Program] {
+        &self.scripts
+    }
+
+    /// Effective maps packaged across enabled mods.
+    pub fn maps(&self) -> Vec<ModMap<'_>> {
+        self.maps
+            .iter()
+            .map(|m| ModMap {
+                name: &m.entry.label,
+                hash: &m.hash,
+                bytes: &m.bytes,
+            })
+            .collect()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -775,7 +913,7 @@ impl ModSet {
     }
 
     /// Check that every enabled mod in this set targets the mounted base installation.
-    pub(in crate::game) fn check_target(&self, pack: Pack) -> Result<(), String> {
+    pub fn check_target(&self, pack: Pack) -> Result<(), String> {
         let active = match pack {
             Pack::Free => "Free Pack",
             Pack::Yuri => "Yuri's Revenge",

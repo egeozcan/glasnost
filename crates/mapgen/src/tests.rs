@@ -902,3 +902,47 @@ fn tree_and_structure_block_sole_choke_point() {
     let err = generate(r, &blocked_by_structure, &p).unwrap_err();
     assert!(err.contains("Connect"), "structure choke error: {err}");
 }
+
+#[test]
+fn map_log_is_bounded_sanitized_and_never_changes_map_bytes_or_op_budget() {
+    let r = recipe();
+    let p = palette(r.theater);
+    let silent = r#"
+        map.require_version(1)
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    let loud = r#"
+        map.log("before\x1b[31m\nversion")
+        map.require_version(1)
+        map.log(123)
+        map.log(true)
+        map.log(false)
+        map.log(nil)
+        local long = "abcdefghij"
+        for i in range(1, 5) do long = long .. long end
+        map.log(long)
+        for i in range(1, 50) do
+            map.log("extra-" .. i)
+        end
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    let silent_bytes = generate(r, silent, &p).unwrap();
+    let (loud_bytes, logs) = generate_with_logs(r, loud, &p).unwrap();
+    assert_eq!(
+        silent_bytes, loud_bytes,
+        "map.log must never alter output bytes"
+    );
+    assert_eq!(logs.len(), 32);
+    assert_eq!(logs[0], "before[31mversion");
+    assert_eq!(logs[1], "123");
+    assert_eq!(logs[2], "true");
+    assert_eq!(logs[3], "false");
+    assert_eq!(logs[4], "nil");
+    assert_eq!(logs[5].len(), 160);
+    assert!(
+        logs.iter()
+            .all(|l| l.bytes().all(|b| (0x20..=0x7E).contains(&b)))
+    );
+}

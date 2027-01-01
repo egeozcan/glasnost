@@ -763,3 +763,60 @@ fn pack_stages_named_ais_deterministically_and_rejects_overlap() {
     }));
     dir.rejects("Already declared");
 }
+
+#[test]
+fn pack_bytes_and_read_inputs_preserve_mixed_zip_and_dir_order() {
+    use crate::game::mod_package::{ModInput, ModLibrary, load_mod_set};
+
+    let dir_a = Folder::new();
+    dir_a.put("a.lua", "memory.a = 1");
+    dir_a.put(
+        "mod.json",
+        json!({"schema": 1, "name": "DirAlpha", "ai": "a.lua"}).to_string(),
+    );
+
+    let dir_b = Folder::new();
+    dir_b.put("b.lua", "memory.b = 2");
+    dir_b.put(
+        "mod.json",
+        json!({"schema": 1, "name": "ZipBeta", "ai": "b.lua"}).to_string(),
+    );
+    let zip_b = dir_b.0.path().join("beta.zip");
+    pack(&dir_b.source(), &zip_b).unwrap();
+
+    // `pack_bytes` produces the exact same bytes as `pack` on disk, with zero temp files.
+    let (in_mem, names) = pack_bytes(&dir_b.source()).unwrap();
+    assert_eq!(names, ["mod.json", "b.lua"]);
+    assert_eq!(in_mem.as_ref(), fs::read(&zip_b).unwrap().as_slice());
+
+    let dir_c = Folder::new();
+    dir_c.put("c.lua", "memory.c = 3");
+    dir_c.put(
+        "mod.json",
+        json!({"schema": 1, "name": "DirGamma", "scripts": [{"file": "c.lua", "events": ["start"]}]}).to_string(),
+    );
+
+    let inputs = [
+        ModInput::Dir(dir_a.source()),
+        ModInput::Zip(zip_b),
+        ModInput::Dir(dir_c.source()),
+    ];
+    let library = ModLibrary::read_inputs(&inputs).unwrap();
+    assert_eq!(library.entries.len(), 3);
+    assert_eq!(library.entries[0].package.name(), "DirAlpha");
+    assert_eq!(
+        library.entries[0].source_dir.as_deref(),
+        Some(dir_a.source().as_path())
+    );
+    assert_eq!(library.entries[1].package.name(), "ZipBeta");
+    assert!(library.entries[1].source_dir.is_none());
+    assert_eq!(library.entries[2].package.name(), "DirGamma");
+    assert_eq!(
+        library.entries[2].source_dir.as_deref(),
+        Some(dir_c.source().as_path())
+    );
+
+    let set = load_mod_set(&inputs).unwrap();
+    assert_eq!(set.scripts().len(), 1);
+    assert!(set.ai().is_some());
+}
