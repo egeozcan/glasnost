@@ -109,9 +109,9 @@ impl fmt::Display for Fault {
                 f,
                 "use one notice of 1-{MESSAGE_BYTES} printable ASCII characters"
             ),
-            Self::Budget => {
-                f.write_str("gameplay budget exceeded (spawns, transforms, weapons, queries or tags)")
-            }
+            Self::Budget => f.write_str(
+                "gameplay budget exceeded (spawns, transforms, weapons, superweapons, terrain, shroud, queries or tags)",
+            ),
             Self::Query => {
                 f.write_str("invalid gameplay query (check coords, radius <= 25, rect <= 2048, filter)")
             }

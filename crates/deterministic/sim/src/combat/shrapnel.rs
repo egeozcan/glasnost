@@ -113,7 +113,10 @@ pub fn burst(
     if burst_cell_stops(w, bc) {
         return;
     }
-    let n = count(w, pr, p.shrapnel_count, burst);
+    let mut n = count(w, pr, p.shrapnel_count, burst);
+    if w.object_cap_active() {
+        n = n.min(i64::from(crate::combat::death::MAX_SCRIPTED_DEBRIS));
+    }
     // spec: S-0318 claim 1 (c) (n ≤ 0: no burst, no draw)
     if n <= 0 {
         return;

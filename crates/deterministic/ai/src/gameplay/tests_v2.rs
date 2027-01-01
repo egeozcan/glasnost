@@ -1290,6 +1290,7 @@ fn world_save_flag_combos_reconnect_and_tamper_rejection() {
         assert_eq!(g_combo.world.upgrades.is_some(), with_upg);
         if with_ext {
             g_combo.world.gameplay_ext_mut().override_victory = true;
+            g_combo.world.gameplay_ext_mut().object_cap = true;
             g_combo
                 .world
                 .gameplay_ext_mut()
@@ -4934,4 +4935,234 @@ fn r9_deep_iterative_removal_regen_headroom_bouncing_maker_exploding_survivors_a
         w_nk.projectiles.is_empty(),
         "nuclear missile must have impacted during the simulation window"
     );
+}
+
+#[test]
+fn r10_idle_production_debris_cap_inconsistent_ext_wide_place_anywhere_and_seed_hash() {
+    use glasnost_rules::sim::{BuildingType, UnitType};
+    use glasnost_sim::econ::TypeRef;
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+
+    // 1. P0-1: Idle production `build()` enforces both MAX_WORLD_OBJECTS (when capped)
+    //    and `next_id < u32::MAX` headroom, including for types with spawned children.
+    let mut r_prod = fixture::ruleset();
+    let mut carrier: UnitType = r_prod.sim.vehicles.get("CART").unwrap().clone();
+    carrier.combat.spawns = Some("JET".into());
+    carrier.combat.spawns_number = Some(2);
+    carrier.cost = Some(100);
+    carrier.tech_level = Some(1);
+    carrier.owner = Some(vec!["Alphaland".into(), "Betaland".into()]);
+    r_prod.sim.vehicles.insert("PCARRIER".into(), carrier);
+    r_prod
+        .registries
+        .entry("vehicles".into())
+        .or_default()
+        .push("PCARRIER".into());
+    let prod_rules = Arc::new(SimRules::new(&r_prod, "synthetic-r10-idle-prod"));
+    let mut w_prod = glasnost_sim::load::new_game(
+        prod_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(270),
+    )
+    .unwrap();
+    let pc_idx = w_prod.rules().index_of(Kind::Vehicle, "PCARRIER").unwrap();
+    let pc_ref = TypeRef {
+        kind: Kind::Vehicle,
+        index: pc_idx,
+    };
+    let _fac = testkit::spawn(
+        &mut w_prod,
+        Kind::Building,
+        "FOUNDRY",
+        0,
+        fixture::at(0, 0),
+        0,
+    );
+    w_prod.gameplay_ext_mut().object_cap = true;
+    while w_prod.objects.len() < MAX_WORLD_OBJECTS {
+        glasnost_sim::objects::create(&mut w_prod, Kind::Vehicle, 0, Some(HouseId(0)));
+    }
+    assert!(w_prod.econ.lines.lines.is_empty());
+    glasnost_sim::econ::production::build(&mut w_prod, HouseId(0), pc_ref);
+    assert_eq!(
+        w_prod.objects.len(),
+        MAX_WORLD_OBJECTS,
+        "idle build order must not exceed MAX_WORLD_OBJECTS"
+    );
+    assert!(
+        w_prod.econ.lines.lines.is_empty(),
+        "refused idle build order must not leave an empty production line"
+    );
+    // Also check `next_id == u32::MAX - 1` headroom on idle build (even when below object cap).
+    let mut w_prod_id = glasnost_sim::load::new_game(
+        prod_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(271),
+    )
+    .unwrap();
+    let _fac2 = testkit::spawn(
+        &mut w_prod_id,
+        Kind::Building,
+        "FOUNDRY",
+        0,
+        fixture::at(0, 0),
+        0,
+    );
+    w_prod_id.next_id = u32::MAX - 1;
+    let before_id_objs = w_prod_id.objects.len();
+    glasnost_sim::econ::production::build(&mut w_prod_id, HouseId(0), pc_ref);
+    assert_eq!(w_prod_id.objects.len(), before_id_objs);
+    assert_eq!(w_prod_id.next_id, u32::MAX - 1);
+    let pid_save = glasnost_sim::save::save(&w_prod_id);
+    assert!(
+        glasnost_sim::save::load(&pid_save, prod_rules, fixture::catalogue()).is_ok(),
+        "world after refused idle production at next_id boundary must remain save/load valid"
+    );
+
+    // 2. P0-2: Scripted `game.defeat_house(h, true)` bounds pathological mod debris counts
+    //    (500M debris anims) cleanly instead of exhausting host memory/CPU.
+    let mut r_deb = fixture::ruleset();
+    let mut big_deb: UnitType = r_deb.sim.vehicles.get("CART").unwrap().clone();
+    big_deb.combat.min_debris = Some(500_000_000);
+    big_deb.combat.max_debris = Some(500_000_002);
+    big_deb.combat.debris_anims = Some(vec!["BOOM".into()]);
+    r_deb.sim.vehicles.insert("DEBCART".into(), big_deb);
+    r_deb
+        .registries
+        .entry("vehicles".into())
+        .or_default()
+        .push("DEBCART".into());
+    let deb_rules = Arc::new(SimRules::new(&r_deb, "synthetic-r10-debris-cap"));
+    let mut w_deb = glasnost_sim::load::new_game(
+        deb_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(272),
+    )
+    .unwrap();
+    let _dc = testkit::spawn(
+        &mut w_deb,
+        Kind::Vehicle,
+        "DEBCART",
+        1,
+        fixture::at(0, 0),
+        0,
+    );
+    let p_deb = compile_v2("game.defeat_house(1, true)", &["start"], None, false).unwrap();
+    let mut sc_deb = Scripts::new(&[p_deb]).unwrap();
+    sc_deb.before_tick(&mut w_deb, 272);
+    assert_eq!(sc_deb.faults().next(), None);
+    assert!(
+        w_deb.effects.len() <= 512,
+        "scripted destruction debris must stay bounded, got {} effects",
+        w_deb.effects.len()
+    );
+
+    // 3. P1-3: `GameplayExt` with `object_cap == false` alongside tags, power offsets,
+    //    or defeated_locked is rejected on save load, while `override_victory == true` alone is allowed.
+    let mut w_inc = glasnost_sim::load::new_game(
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(273),
+    )
+    .unwrap();
+    w_inc.gameplay_ext_mut().override_victory = true;
+    let ov_only = glasnost_sim::save::save(&w_inc);
+    assert!(
+        glasnost_sim::save::load(&ov_only, fixture::rules(), fixture::catalogue()).is_ok(),
+        "override_victory alone with object_cap == false must remain valid"
+    );
+    w_inc
+        .gameplay_ext_mut()
+        .power_offsets
+        .insert(HouseId(0), (10, 0));
+    let bad_inc = glasnost_sim::save::save(&w_inc);
+    assert!(
+        glasnost_sim::save::load(&bad_inc, fixture::rules(), fixture::catalogue()).is_err(),
+        "power_offsets with object_cap == false must be rejected by save::load"
+    );
+
+    // 4. P1-4: A safe 33x1 non-naval `PlaceAnywhere` foundation passes `deploy::fits`
+    //    even on a map whose coordinate_side is <= 32, while 513x1 is rejected.
+    let mut r_wide = fixture::ruleset();
+    let mut w33 = BuildingType {
+        strength: Some(300),
+        foundation: Some([33, 1]),
+        cost: Some(100),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    w33.econ.place_anywhere = Some(true);
+    let mut w513 = BuildingType {
+        strength: Some(300),
+        foundation: Some([513, 1]),
+        cost: Some(100),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    w513.econ.place_anywhere = Some(true);
+    r_wide.sim.buildings.insert("WIDE33".into(), w33);
+    r_wide.sim.buildings.insert("WIDE513".into(), w513);
+    let breg = r_wide.registries.entry("buildings".into()).or_default();
+    breg.push("WIDE33".into());
+    breg.push("WIDE513".into());
+    let wide_rules = Arc::new(SimRules::new(&r_wide, "synthetic-r10-wide-pa"));
+    let mut w_wide = glasnost_sim::load::new_game(
+        wide_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(274),
+    )
+    .unwrap();
+    let dummy_v = testkit::spawn(&mut w_wide, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+    let idx33 = w_wide.rules().index_of(Kind::Building, "WIDE33").unwrap();
+    let idx513 = w_wide.rules().index_of(Kind::Building, "WIDE513").unwrap();
+    assert!(
+        glasnost_sim::econ::deploy::fits(&w_wide, dummy_v, idx33, fixture::at(0, 0)),
+        "safe 33x1 PlaceAnywhere foundation must pass deploy::fits regardless of map coordinate_side"
+    );
+    assert!(
+        !glasnost_sim::econ::deploy::fits(&w_wide, dummy_v, idx513, fixture::at(0, 0)),
+        "oversized 513x1 foundation must be rejected by allocation cap"
+    );
+
+    // 5. P1-5: Local v2 saves with delayed first PRNG draw bind `replay.setup.seed` into
+    //    `Game::state_hash()` even before the first random draw, while v1 hashes stay unchanged.
+    let v2_delayed = compile_v2(
+        "if game.tick >= 10 then memory.r = game.rand_int(1, 1000) end",
+        &[],
+        Some(10),
+        false,
+    )
+    .unwrap();
+    let mut g_seed_a = skirmish_game(101);
+    g_seed_a
+        .set_gameplay_scripts(std::slice::from_ref(&v2_delayed))
+        .unwrap();
+    g_seed_a.step();
+    let mut g_seed_same = skirmish_game(101);
+    g_seed_same
+        .set_gameplay_scripts(std::slice::from_ref(&v2_delayed))
+        .unwrap();
+    g_seed_same.step();
+    assert_eq!(g_seed_a.state_hash(), g_seed_same.state_hash());
+    // Construct a second game with identical world and untouched script state, differing only in replay.setup.seed:
+    let mut g_seed_b = skirmish_game(202);
+    g_seed_b
+        .set_gameplay_scripts(std::slice::from_ref(&v2_delayed))
+        .unwrap();
+    g_seed_b.step();
+    g_seed_b.world = g_seed_a.world.clone();
+    assert_ne!(
+        g_seed_a.state_hash(),
+        g_seed_b.state_hash(),
+        "v2 state_hash must distinguish different replay.setup.seed even before first PRNG draw"
+    );
+
+    // 6. P2-1: Budget diagnostic includes terrain and shroud categories.
+    let budget_msg = Fault::Budget.to_string();
+    assert!(budget_msg.contains("terrain") && budget_msg.contains("shroud"));
 }

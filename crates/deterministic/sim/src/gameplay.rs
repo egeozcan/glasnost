@@ -1016,6 +1016,13 @@ pub(crate) fn validate_ext(w: &World) -> Result<(), String> {
     if ext.is_empty() {
         return Err("empty gameplay extension state".into());
     }
+    if !ext.object_cap
+        && (!ext.power_offsets.is_empty()
+            || !ext.tags.is_empty()
+            || !ext.defeated_locked.is_empty())
+    {
+        return Err("gameplay extension state requires object_cap to be enabled".into());
+    }
     for (&h, &(off_o, off_d)) in &ext.power_offsets {
         let Some(house) = w.houses.get(usize::from(h.0)) else {
             return Err("gameplay power offset references missing house".into());

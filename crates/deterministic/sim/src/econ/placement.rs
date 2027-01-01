@@ -268,16 +268,14 @@ pub fn foundation_cells_of(p: &PlaceType, top_left: CellXY) -> Vec<CellXY> {
 /// Allocation and arithmetic safety cap for building foundations, preventing
 /// pathological mod dimensions from exhausting memory or overflowing `i32`
 /// coordinates in `cells_of` or `threat` border expansion, without imposing
-/// coordinate-square containment on ordinary `PlaceAnywhere` placements.
+/// map-relative or coordinate-square containment on ordinary `PlaceAnywhere`
+/// placements.
 pub fn foundation_allocation_safe(w: &World, t: u32, top_left: CellXY) -> bool {
-    const MIN_DIM_CAP: i32 = 32; // nocite: design: allocation safety floor on foundation dimension cap
-    const MAX_DIM_CAP: i32 = 512; // nocite: design: allocation safety ceiling on foundation dimension cap
+    const MAX_DIM_CAP: i32 = 512; // nocite: design: allocation safety ceiling on foundation dimension
     const MAX_CELLS: i64 = 16_384; // nocite: design: allocation safety ceiling on foundation cell count
     let p = place_type(w, t);
     let (fw, fh) = p.size;
-    let side = i32::from(w.cells.footprint().coordinate_side());
-    let max_dim = side.clamp(MIN_DIM_CAP, MAX_DIM_CAP);
-    if fw < 0 || fh < 0 || fw > max_dim || fh > max_dim {
+    if fw < 0 || fh < 0 || fw > MAX_DIM_CAP || fh > MAX_DIM_CAP {
         return false;
     }
     if i64::from(fw) * i64::from(fh) > MAX_CELLS {

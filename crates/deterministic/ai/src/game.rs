@@ -714,6 +714,10 @@ impl Game {
         if let Some(scripts) = &self.gameplay {
             h.update(b"\0gameplay\0");
             h.update(scripts.encode(Vec::new()));
+            if scripts.has_v2() {
+                h.update(b"\0seed\0");
+                h.update(self.replay.setup.seed.to_le_bytes());
+            }
         }
         hex(&h.finalize())
     }

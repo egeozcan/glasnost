@@ -1085,6 +1085,9 @@ pub fn build(w: &mut World, house: HouseId, t: TypeRef) {
         return;
     }
     let Some(li) = find_line(w, house, lk) else {
+        if !w.gameplay_can_create(t.kind, t.index) {
+            return;
+        }
         // spec: S-0404 claim 3 (idle line: the item starts at once) and claim 1 (a line created again counts as new)
         w.econ.lines.lines.push(Line {
             house,

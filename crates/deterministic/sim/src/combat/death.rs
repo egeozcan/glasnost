@@ -74,12 +74,20 @@ fn debris(w: &mut World, id: ObjectId) {
     }
 }
 
+/// Maximum debris items created per destruction or detonation in a capped
+/// gameplay-scripted match (prevents pathological mod debris counts from
+/// exhausting host memory or CPU outside Lua budgets).
+pub(crate) const MAX_SCRIPTED_DEBRIS: i32 = 256; // nocite: design: bounded debris count per destruction in gameplay-scripted matches
+
 /// Throws the debris of a plan, with its draws (S-0312 claim 4, F1).
 fn throw_debris(w: &mut World, p: &DebrisPlan) {
     let tc = &p.tc;
     let half = w.rules().quirks.ranged_draw_half_span;
     // spec: S-0312 F1 (N = R(Y, X − 1))
-    let n = w.rng.ranged(tc.min_debris, tc.max_debris - 1, half);
+    let mut n = w.rng.ranged(tc.min_debris, tc.max_debris - 1, half);
+    if w.object_cap_active() {
+        n = n.min(MAX_SCRIPTED_DEBRIS);
+    }
     let metallic = w.rules().combat.general.metallic_debris.clone();
     // spec: S-0312 F1 (debris animations raised by 20 leptons)
     let raised = Pos::new(p.pos.x, p.pos.y, p.pos.z + 20);
@@ -125,10 +133,19 @@ pub fn deal_debris(
     let max_of = |i: usize| maxima.get(i).copied().unwrap_or(0);
     // spec: S-0303 Edge cases (departure: debris that can never be placed: every paired maximum 0 or −2, so every remainder is 0)
     let never = (0..m).all(|i| matches!(max_of(i), 0 | -2));
-    let mut left = n;
+    let capped = w.object_cap_active();
+    const MAX_SCRIPTED_DEBRIS_STEPS: usize = 1024; // nocite: design: bounded loop iterations for debris dealing in gameplay-scripted matches
+    let mut left = if capped {
+        n.min(MAX_SCRIPTED_DEBRIS)
+    } else {
+        n
+    };
+    let mut created: i32 = 0;
     let mut j: usize = 0;
     while left > 0 {
-        if never && j == m {
+        if (never && j == m)
+            || (capped && (j >= MAX_SCRIPTED_DEBRIS_STEPS || created >= MAX_SCRIPTED_DEBRIS))
+        {
             // spec: S-0303 Edge cases (departure: stop after one full pass over the types, having taken its raw values)
             break;
         }
@@ -146,9 +163,15 @@ pub fn deal_debris(
             // spec: S-0303 Edge cases (departure: a zero divisor, maximum −1, gives the remainder aⱼ; −2147483648 rem −1 is 0; S-0205 claim 3)
             glasnost_num::int::rem(raw.wrapping_abs(), b).min(left)
         };
-        for _ in 0..g.max(0) {
+        let to_make = if capped {
+            g.max(0).min(MAX_SCRIPTED_DEBRIS.saturating_sub(created))
+        } else {
+            g.max(0)
+        };
+        for _ in 0..to_make {
             // spec: S-0317 Changes for other specs (S-0303 claim 22 and S-0312 claim 4: the debris pieces are objects of play, created with the draws of S-0317 claims 3 and 4)
             crate::pieces::create_named(w, &types[i], at, house);
+            created = created.saturating_add(1);
         }
         // spec: S-0303 F6 (ℓⱼ₊₁ = wrap(ℓⱼ − gⱼ): a negative allocation raises the remaining count)
         left = left.wrapping_sub(g);

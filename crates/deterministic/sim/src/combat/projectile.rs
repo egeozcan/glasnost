@@ -1999,7 +1999,10 @@ pub(crate) fn inner_rest(
     // spec: S-0303 claim 22 (warhead debris whatever the damage amount, not when nullified)
     if res != DetonationResult::Nullified && wh.max_debris > 0 {
         // spec: S-0303 F6 (N = R(Y, X − 1))
-        let n = w.rng.ranged(wh.min_debris, wh.max_debris - 1, half);
+        let mut n = w.rng.ranged(wh.min_debris, wh.max_debris - 1, half);
+        if w.object_cap_active() {
+            n = n.min(crate::combat::death::MAX_SCRIPTED_DEBRIS);
+        }
         if wh.debris_types.is_empty() {
             let list = &rules.combat.general.metallic_debris;
             let c = list.len() as i32;
