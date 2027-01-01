@@ -651,6 +651,59 @@ fn matching_gameplay_programs_warn_but_still_run_in_order() {
 }
 
 #[test]
+fn documented_gameplay_patterns_parse_via_production_manifest_validator() {
+    let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
+    let mut parsed = 0usize;
+    let mut in_lua = false;
+    let mut buf = String::new();
+    for line in guide.lines() {
+        if !in_lua && line.trim() == "```lua" {
+            in_lua = true;
+            buf.clear();
+        } else if in_lua && line.trim() == "```" {
+            in_lua = false;
+            let Some(first) = buf.lines().next() else {
+                continue;
+            };
+            let Some(raw_manifest) = first.strip_prefix("-- manifest:") else {
+                continue;
+            };
+            let entry: serde_json::Value = serde_json::from_str(raw_manifest.trim())
+                .unwrap_or_else(|e| panic!("invalid JSON manifest in docs: {e}: {raw_manifest}"));
+            let file = entry["file"]
+                .as_str()
+                .expect("documented manifest must include string file")
+                .to_owned();
+            let manifest = json!({
+                "schema": 1,
+                "name": format!("doc-pattern-{parsed}"),
+                "scripts": [entry],
+            });
+            let bytes = zip(&[
+                ("mod.json", manifest.to_string().as_bytes()),
+                (&file, buf.as_bytes()),
+            ]);
+            let pkg = ModPackage::parse(&bytes)
+                .unwrap_or_else(|e| panic!("production ModPackage::parse failed for {file}: {e}"));
+            assert_eq!(pkg.scripts.len(), 1, "{file} must parse 1 gameplay script");
+            assert_eq!(
+                pkg.scripts[0].api_version(),
+                2,
+                "{file} must resolve to API v2 via its published manifest"
+            );
+            parsed += 1;
+        } else if in_lua {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    assert_eq!(
+        parsed, 6,
+        "expected all 6 documented game-mode patterns to parse via production ModPackage::parse"
+    );
+}
+
+#[test]
 fn duplicate_notices_compare_the_entire_program_and_use_global_script_numbers() {
     let make = |name: &str, events: &[&str], every: u32, units: bool, source: &[u8]| {
         let file = format!("{name}.lua");

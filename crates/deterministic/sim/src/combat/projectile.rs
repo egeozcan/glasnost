@@ -605,7 +605,12 @@ pub fn launch(
             .filter(|x| x.vehicle_scalable)
             .count() as i32;
         // spec: S-0306 claim 16 (spawn delay + trunc(max(N − 5, 0) / 3); a value of 0 means the spawn delay field)
-        let v = p.spawn_delay + (n - 5).max(0) / 3;
+        let extra = (n - 5).max(0) / 3;
+        let v = if w.object_cap_active() {
+            p.spawn_delay.saturating_add(extra)
+        } else {
+            p.spawn_delay.wrapping_add(extra)
+        };
         w.scaled_spawn_delay
             .insert(pid, if v == 0 { p.spawn_delay } else { v });
     }
@@ -798,7 +803,12 @@ fn turn_step(w: &World, pr: &Projectile, rot: i32, near: bool) -> i32 {
         i32::from((256 * qs.rem_euclid(256)) as i16)
     } else {
         // spec: S-0306 Edge cases (missile_turn_wrap off: t = 256 × min(q*, 127))
-        256 * qs.min(127)
+        let q_clamped = qs.min(127);
+        if w.object_cap_active() {
+            q_clamped.saturating_mul(256)
+        } else {
+            q_clamped.wrapping_mul(256)
+        }
     }
 }
 
@@ -806,12 +816,12 @@ fn turn_step(w: &World, pr: &Projectile, rot: i32, near: bool) -> i32 {
 fn turn_towards(cur: i32, goal: i32, t: i32) -> i32 {
     let d = delta(cur as u16, goal as u16);
     // spec: S-0306 F7 (|t| ≥ |δ|: the goal; else f + t for δ ≥ 0, f − t for δ < 0, 16-bit)
-    if t.abs() >= d.abs() {
+    if t.unsigned_abs() >= d.unsigned_abs() {
         goal
     } else if d >= 0 {
-        i32::from((cur + t) as u16)
+        i32::from(cur.wrapping_add(t) as u16)
     } else {
-        i32::from((cur - t) as u16)
+        i32::from(cur.wrapping_sub(t) as u16)
     }
 }
 
@@ -954,7 +964,11 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
             (0, 0, true)
         } else if direct {
             // spec: S-0306 claim 15 (direct: goal the pitch of the vector to the target point, step trunc((t + 256) / 2))
-            (pitch_of(w, wv), i32::from(((t + 256) / 2) as i16), false)
+            (
+                pitch_of(w, wv),
+                i32::from(((i64::from(t) + 256) / 2) as i16),
+                false,
+            )
         } else {
             // Cruise mode (claim 15): the cruising altitude.
             // spec: S-0306 claim 15 (the terrain height of the cell at P′ + 6 × trunc(V))

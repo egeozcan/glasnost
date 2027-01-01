@@ -111,8 +111,14 @@ pub fn airborne_by_height(w: &World, id: ObjectId) -> bool {
     if !o.on_map {
         return false;
     }
+    let surf = w.surface_for(id);
+    let rel = if w.object_cap_active() {
+        o.pos.z.saturating_sub(surf)
+    } else {
+        o.pos.z.wrapping_sub(surf)
+    };
     // spec: S-0307 Terms (airborne: height above the surface at least 208 leptons)
-    o.pos.z - w.surface_for(id) >= 208
+    rel >= 208
 }
 
 /// Whether an object is a target object of table P: an infantry unit,

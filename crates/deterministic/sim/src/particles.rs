@@ -498,6 +498,7 @@ fn split_and_remove(w: &mut World, sys: ObjectId, i: usize) {
     {
         s.particles.remove(i);
         s.looped.remove(&p.id);
+        w.gas.note_particles_removed(1);
     }
 }
 
@@ -1101,9 +1102,13 @@ pub fn spark_turn(w: &mut World, sys: ObjectId) {
     for i in 0..n {
         update_one(w, sys, i);
     }
+    let mut removed = 0;
     if let Some(x) = w.gas.systems.get_mut(&sys) {
+        let before = x.particles.len();
         x.particles.retain(|p| !p.dead);
+        removed = before - x.particles.len();
     }
+    w.gas.note_particles_removed(removed);
 }
 
 /// F10: one burst of sparks of held type `held` at `at`.
@@ -1133,7 +1138,16 @@ fn spark_burst(w: &mut World, sys: ObjectId, t: &crate::gas::SystemType, held: u
     };
     let table = w.rules().quirks.table_root_distance;
     // spec: S-0616 r29 claim 20a (at most BURST_CEILING sparks, with their draws, in one burst)
-    for _ in 0..count.clamp(0, BURST_CEILING) {
+    let capped = w.object_cap_active();
+    let mut limit = count.clamp(0, BURST_CEILING);
+    if capped {
+        let room = crate::gas::MAX_SCRIPTED_PARTICLES.saturating_sub(w.gas.live_particle_count());
+        limit = limit.min(i32::try_from(room).unwrap_or(i32::MAX));
+    }
+    for _ in 0..limit {
+        if capped && !w.consume_scripted_secondary() {
+            break;
+        }
         // spec: S-0616 claim 15 (each spark: the creation draws of one particle at the system's position, the system's position its target point)
         if crate::gas::add_particle(w, sys, held, at, at).is_none() {
             break;
@@ -1310,12 +1324,24 @@ pub fn railgun_turn(w: &mut World, sys: ObjectId) {
             Some(held) => {
                 // spec: S-0616 claim 17 (n ≤ 0: no particle and no ranged draw)
                 // spec: S-0616 r29 claim 20a (at most BURST_CEILING particles, with their draws, in one line)
-                for _ in 0..n.clamp(0, BURST_CEILING) {
+                let capped = w.object_cap_active();
+                let mut limit = n.clamp(0, BURST_CEILING);
+                if capped {
+                    let room = crate::gas::MAX_SCRIPTED_PARTICLES
+                        .saturating_sub(w.gas.live_particle_count());
+                    limit = limit.min(i32::try_from(room).unwrap_or(i32::MAX));
+                }
+                for _ in 0..limit {
+                    if capped && !w.consume_scripted_secondary() {
+                        break;
+                    }
                     // spec: S-0616 claim 17 (per particle: three ranged draws, its creation draws, four more ranged draws; the line's shape is drawing only, so each particle is kept at the system's position)
                     for _ in 0..RAIL_BEFORE {
                         let _ = w.rng.ranged(0, DRAW_TOP, half);
                     }
-                    crate::gas::add_particle(w, sys, held, s_pos, s_target);
+                    if crate::gas::add_particle(w, sys, held, s_pos, s_target).is_none() && capped {
+                        break;
+                    }
                     for _ in 0..RAIL_AFTER {
                         let _ = w.rng.ranged(0, DRAW_TOP, half);
                     }
@@ -1333,9 +1359,13 @@ pub fn railgun_turn(w: &mut World, sys: ObjectId) {
     for i in 0..n {
         update_one(w, sys, i);
     }
+    let mut removed = 0;
     if let Some(x) = w.gas.systems.get_mut(&sys) {
+        let before = x.particles.len();
         x.particles.retain(|p| !p.dead);
+        removed = before - x.particles.len();
     }
+    w.gas.note_particles_removed(removed);
 }
 
 /// Claim 18: a railgun particle's update: two ranged draws, its speed

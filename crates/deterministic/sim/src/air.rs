@@ -402,7 +402,14 @@ fn base(w: &World, id: ObjectId) -> i32 {
 /// minus the terrain surface height at the aircraft's horizontal position,
 /// minus 416 leptons when the deck is its reference (claim 43).
 pub fn height(w: &World, id: ObjectId) -> i32 {
-    w.obj(id).map_or(0, |o| o.pos.z - base(w, id))
+    let b = base(w, id);
+    w.obj(id).map_or(0, |o| {
+        if w.object_cap_active() {
+            o.pos.z.saturating_sub(b)
+        } else {
+            o.pos.z.wrapping_sub(b)
+        }
+    })
 }
 
 /// The listing height in leptons (S-0209 claim 13): world height minus the
@@ -411,13 +418,17 @@ pub fn height(w: &World, id: ObjectId) -> i32 {
 pub fn listing_height(w: &World, id: ObjectId) -> i32 {
     // spec: S-0209 claim 13 (listing height = world height − terrain surface height − deck allowance; the allowance is 416 when the aircraft's own deck mark is set, else 0)
     w.obj(id).map_or(0, |o| {
-        o.pos.z
-            - w.surface_at(o.pos.x, o.pos.y)
-            - if deck_marked(w, id) {
-                DECK_ALLOWANCE
-            } else {
-                0
-            }
+        let surf = w.surface_at(o.pos.x, o.pos.y);
+        let deck = if deck_marked(w, id) {
+            DECK_ALLOWANCE
+        } else {
+            0
+        };
+        if w.object_cap_active() {
+            o.pos.z.saturating_sub(surf).saturating_sub(deck)
+        } else {
+            o.pos.z.wrapping_sub(surf).wrapping_sub(deck)
+        }
     })
 }
 
@@ -807,12 +818,21 @@ pub fn placed(w: &mut World, id: ObjectId) {
     } else {
         a.ground = false;
         a.held = t.cruise;
-        surface.saturating_add(t.cruise)
+        if w.object_cap_active() {
+            surface.saturating_add(t.cruise)
+        } else {
+            surface.wrapping_add(t.cruise)
+        }
     };
     let mode = w.rules().mode;
     // spec: S-0501 claim 1 (the current speed fraction starts at 1 exactly at cruise height, else 0)
     // spec: S-0306 r75 claim 17 (an aircraft member stays at rest at that height after its hold, as an aircraft the map places on the ground does)
-    a.cur = if !warped && z - surface == t.cruise {
+    let rel = if w.object_cap_active() {
+        z.saturating_sub(surface)
+    } else {
+        z.wrapping_sub(surface)
+    };
+    a.cur = if !warped && rel == t.cruise {
         F64::from_i64(1, mode)
     } else {
         F64::ZERO
@@ -1319,6 +1339,19 @@ pub fn climb(h: i32, held: i32, passengers: bool) -> i32 {
 
 /// F2: the descent step (claim 3), with the dead-aircraft floor.
 pub fn descend(h: i32, held: i32, dead: bool) -> i32 {
+    // spec: S-0501 F2 (δ = min(50, max(20, ⌊(h − FLₕ) / 20⌋)))
+    let delta = (h.wrapping_sub(held) / 20).clamp(20, 50);
+    let mut n = h.wrapping_sub(delta);
+    if dead {
+        // spec: S-0501 F2 (a dead aircraft: at least 1 lepton)
+        n = n.max(1);
+    }
+    // spec: S-0501 F2 (then at least 0)
+    n.max(0)
+}
+
+/// Overflow-safe [`descend`] used in capped gameplay-scripted matches.
+fn descend_capped(h: i32, held: i32, dead: bool) -> i32 {
     // spec: S-0501 F2 (δ = min(50, max(20, ⌊(h − FLₕ) / 20⌋)))
     let delta = (h.saturating_sub(held) / 20).clamp(20, 50);
     let mut n = h.saturating_sub(delta);
@@ -2923,10 +2956,15 @@ fn tick_flight(w: &mut World, id: ObjectId, started_landing: bool) -> bool {
     let h = height(w, id);
     if !a.ground {
         let climbing = h < a.held && alive;
+        let capped = w.object_cap_active();
         let nh = if climbing {
             climb(h, a.held, passengers(w, id) > 0)
         } else if h > a.held {
-            descend(h, a.held, dead)
+            if capped {
+                descend_capped(h, a.held, dead)
+            } else {
+                descend(h, a.held, dead)
+            }
         } else {
             h
         };
@@ -2943,7 +2981,11 @@ fn tick_flight(w: &mut World, id: ObjectId, started_landing: bool) -> bool {
         }
         // spec: S-0501 claim 43 (horizontal flight or hovering alone, without one of these altitude or landing transitions, leaves the mark unchanged)
         if let Some(ob) = w.obj_mut(id) {
-            ob.pos.z = surface.saturating_add(nh);
+            ob.pos.z = if capped {
+                surface.saturating_add(nh)
+            } else {
+                surface.wrapping_add(nh)
+            };
         }
         if a.taking_off && nh >= a.held {
             a.taking_off = false;

@@ -6892,3 +6892,624 @@ fn r14_bounce_spawns_steering_overflow_legacy_vertical_makers_clouds_debris_and_
         "must parse, compile via manifest, and execute all 6 documented game-mode patterns"
     );
 }
+
+#[test]
+fn r15_force_shield_legacy_air_railgun_cap_projectile_arith_cloud_rng_barrel_storm_and_doc_progress()
+ {
+    use glasnost_rules::sim::{
+        AnimationType, OverlayType, ParticleSystemType, ParticleType, ProjectileType, UnitType,
+        VoxelAnimationType, WarheadType,
+    };
+    use glasnost_sim::world::Pos;
+
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+
+    // 1. P0-1: Scripted Force Shield with `duration = i32::MAX` and `fade = -1`
+    //    must not overflow/panic on `duration - fade` and must set capped fade wait.
+    let mut r_fs = fixture::ruleset();
+    r_fs.sim.general.superweapons.force_shield_duration = Some(i32::MAX);
+    r_fs.sim
+        .general
+        .superweapons
+        .force_shield_play_fade_sound_time = Some(-1);
+    r_fs.sim.superweapons.insert(
+        "FSMAX".into(),
+        SuperweaponType {
+            kind: Some("ForceShield".into()),
+            recharge_time: Some(Decimal("1".into())),
+            ..Default::default()
+        },
+    );
+    r_fs.registries
+        .entry("superweapons".into())
+        .or_default()
+        .push("FSMAX".into());
+    let fs_rules = Arc::new(SimRules::new(&r_fs, "synthetic-r15-force-shield"));
+    let mut w_fs = glasnost_sim::load::new_game(
+        fs_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(330),
+    )
+    .unwrap();
+    let p_fs = compile_v2(
+        &format!("game.trigger_superweapon('FSMAX', 0, {}, {})", tc.x, tc.y),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_fs = Scripts::new(&[p_fs]).unwrap();
+    sc_fs.before_tick(&mut w_fs, 330);
+    assert_eq!(sc_fs.faults().next(), None);
+    assert!(
+        w_fs.sw.houses[0]
+            .fade
+            .is_some_and(|(wait, _, _)| wait == i32::MAX),
+        "capped Force Shield fade lead must clamp to i32::MAX without panic"
+    );
+
+    // 2. P1-1: Legacy unscripted visiting aircraft with `FlightLevel = i32::MAX` over
+    //    terrain height 104 preserves exact wrapping placement (`z = 104.wrapping_add(i32::MAX)`,
+    //    `cur == 1.0`), whereas capped v2 saturates safely.
+    let mut r_air = fixture::ruleset();
+    let mut jet = UnitType {
+        strength: Some(150),
+        speed: Some(14),
+        locomotor: Some(glasnost_rules::sim::Locomotor::Fly),
+        ..Default::default()
+    };
+    jet.econ.flight_level = Some(i32::MAX);
+    r_air.sim.aircraft.insert("MAXJET".into(), jet);
+    r_air
+        .registries
+        .entry("aircraft".into())
+        .or_default()
+        .push("MAXJET".into());
+    let mut map_l1 = fixture::map();
+    if let Some(cell) = map_l1.cells.get_mut(tc) {
+        cell.level = 1;
+    }
+    let air_rules = Arc::new(SimRules::new(&r_air, "synthetic-r15-legacy-air"));
+    let mut w_air_leg = glasnost_sim::load::new_game(
+        air_rules.clone(),
+        &map_l1,
+        fixture::catalogue(),
+        &fixture::setup(331),
+    )
+    .unwrap();
+    let ti_jet = w_air_leg
+        .rules()
+        .index_of(Kind::Aircraft, "MAXJET")
+        .unwrap();
+    let j_leg =
+        glasnost_sim::objects::create(&mut w_air_leg, Kind::Aircraft, ti_jet, Some(HouseId(0)));
+    w_air_leg
+        .obj_mut(j_leg)
+        .unwrap()
+        .air
+        .get_or_insert_with(Default::default)
+        .visiting = true;
+    let surf = w_air_leg.surface_at(pt.x, pt.y);
+    assert_eq!(surf, 104);
+    glasnost_sim::objects::place(&mut w_air_leg, j_leg, Pos::new(pt.x, pt.y, surf), 0);
+    assert_eq!(
+        w_air_leg.obj(j_leg).unwrap().pos.z,
+        surf.wrapping_add(i32::MAX),
+        "legacy unscripted aircraft placement must preserve wrapping altitude"
+    );
+    assert!(
+        w_air_leg
+            .obj(j_leg)
+            .unwrap()
+            .air
+            .as_ref()
+            .unwrap()
+            .cur
+            .eq_num(glasnost_num::F64::from_i64(1, w_air_leg.rules().mode)),
+        "legacy wrapping rel == cruise must preserve initial speed fraction 1"
+    );
+    let mut w_air_cap = glasnost_sim::load::new_game(
+        air_rules,
+        &map_l1,
+        fixture::catalogue(),
+        &fixture::setup(331),
+    )
+    .unwrap();
+    w_air_cap.gameplay_ext_mut().object_cap = true;
+    let j_cap =
+        glasnost_sim::objects::create(&mut w_air_cap, Kind::Aircraft, ti_jet, Some(HouseId(0)));
+    w_air_cap
+        .obj_mut(j_cap)
+        .unwrap()
+        .air
+        .get_or_insert_with(Default::default)
+        .visiting = true;
+    glasnost_sim::objects::place(&mut w_air_cap, j_cap, Pos::new(pt.x, pt.y, surf), 0);
+    assert_eq!(w_air_cap.obj(j_cap).unwrap().pos.z, i32::MAX);
+
+    // 3. P1-2: Railgun emitters stop early once the cumulative secondary budget or
+    //    O(1) live particle cap is exhausted, completing quickly with bounded work.
+    let mut r_rg = fixture::ruleset();
+    r_rg.registries
+        .entry("particles".into())
+        .or_default()
+        .push("RGP".into());
+    r_rg.sim.particles.insert(
+        "RGP".into(),
+        ParticleType {
+            behaves_like: Some("railgun".into()),
+            max_ec: Some(500),
+            ..Default::default()
+        },
+    );
+    r_rg.registries
+        .entry("particle_systems".into())
+        .or_default()
+        .push("RGSYS".into());
+    r_rg.sim.particle_systems.insert(
+        "RGSYS".into(),
+        ParticleSystemType {
+            behaves_like: Some("railgun".into()),
+            holds_what: Some("RGP".into()),
+            lifetime: Some(50),
+            particles_per_coord: Some(Decimal("100".into())),
+            ..Default::default()
+        },
+    );
+    r_rg.sim.warheads.insert(
+        "RGWH".into(),
+        WarheadType {
+            particle: Some("RGSYS".into()),
+            verses: Some(vec![Decimal("100%".into()); 11]),
+            ..Default::default()
+        },
+    );
+    r_rg.sim.weapons.insert(
+        "RGW".into(),
+        WeaponType {
+            damage: Some(10),
+            warhead: Some("RGWH".into()),
+            ..Default::default()
+        },
+    );
+    let rg_rules = Arc::new(SimRules::new(&r_rg, "synthetic-r15-railgun"));
+    let mut w_rg = glasnost_sim::load::new_game(
+        rg_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(332),
+    )
+    .unwrap();
+    w_rg.gameplay_ext_mut().object_cap = true;
+    let rg_wh = w_rg
+        .rules()
+        .combat
+        .weapon(w_rg.rules().combat.weapon_index["RGW"])
+        .warhead
+        .unwrap();
+    let far_pt = Pos::centre(fixture::at(5, 5), 0);
+    for _ in 0..200 {
+        w_rg.reset_scripted_secondary();
+        glasnost_sim::combat::area::detonate(
+            &mut w_rg,
+            glasnost_sim::combat::area::Detonation {
+                point: pt,
+                damage: 10,
+                warhead: Some(rg_wh),
+                source: None,
+                house: Some(HouseId(0)),
+                resources: true,
+            },
+        );
+    }
+    for s in w_rg.gas.systems.values_mut() {
+        s.target = far_pt;
+    }
+    glasnost_sim::tick::step(&mut w_rg);
+    let total_rg: usize = w_rg.gas.systems.values().map(|s| s.particles.len()).sum();
+    assert!(
+        total_rg <= 4_096 && w_rg.scripted_secondary_ops <= 2_048,
+        "capped railgun emission must stop cleanly within particle and secondary budgets (particles={total_rg}, ops={})",
+        w_rg.scripted_secondary_ops
+    );
+
+    // 4. P1-3: 8 concurrent vehicle-fired scalable projectiles with `spawn_delay = i32::MAX`
+    //    and `missile_turn_wrap = false` with extreme negative `MissileROTVar` do not panic.
+    let mut r_pr = fixture::ruleset();
+    r_pr.globals.quirks.missile_turn_wrap = false;
+    r_pr.sim.general.missile_rot_var = Some(Decimal("-20000000".into()));
+    r_pr.sim.projectiles.insert(
+        "SCALP".into(),
+        ProjectileType {
+            rot: Some(1),
+            scalable: Some(true),
+            spawn_delay: Some(i32::MAX),
+            ..Default::default()
+        },
+    );
+    r_pr.sim.weapons.insert(
+        "SCALW".into(),
+        WeaponType {
+            damage: Some(10),
+            speed: Some(40),
+            range: Some(Decimal("10".into())),
+            projectile: Some("SCALP".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    let pr_rules = Arc::new(SimRules::new(&r_pr, "synthetic-r15-proj-arith"));
+    let mut w_pr = glasnost_sim::load::new_game(
+        pr_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(333),
+    )
+    .unwrap();
+    w_pr.gameplay_ext_mut().object_cap = true;
+    let shooter = testkit::spawn(&mut w_pr, Kind::Vehicle, "CART", 0, tc, 0);
+    let target = testkit::spawn(&mut w_pr, Kind::Vehicle, "CART", 1, fixture::at(5, 0), 0);
+    let scalw = w_pr.rules().combat.weapon_index["SCALW"];
+    let mut fired_ids = Vec::new();
+    for _ in 0..8 {
+        let id = glasnost_sim::combat::projectile::launch(
+            &mut w_pr,
+            shooter,
+            scalw,
+            glasnost_sim::world::Target::Object(target),
+            pt,
+            10,
+        )
+        .unwrap();
+        fired_ids.push(id);
+    }
+    // Unlock and advance until `(id + tick) % 15 == 0` hits `turn_step` with negative MissileROTVar.
+    for &id in &fired_ids {
+        if let Some(p) = w_pr.projectiles.get_mut(&id) {
+            p.locked = false;
+        }
+    }
+    for _ in 0..16 {
+        glasnost_sim::tick::step(&mut w_pr);
+    }
+
+    // 5. P2-4 & P2-3: Refused storm cloud at 512 cap does NOT advance scenario RNG;
+    //    actual barrel overlay detonation and actual lightning storm strike create
+    //    debris with positive budget and suppress debris with exhausted budget.
+    let mut r_bs = fixture::ruleset();
+    r_bs.registries
+        .entry("animations".into())
+        .or_default()
+        .extend(["CLD".into(), "BOLT".into(), "METD".into(), "BEXP".into()]);
+    for name in ["CLD", "BOLT", "METD", "BEXP"] {
+        r_bs.sim.animations.insert(
+            name.into(),
+            AnimationType {
+                frame_count: Some(4),
+                rate: Some(900),
+                canvas_height: Some(200),
+                ..Default::default()
+            },
+        );
+    }
+    r_bs.sim.general.metallic_debris = Some(vec!["METD".into()]);
+    r_bs.sim.general.barrel_explode = Some("BEXP".into());
+    r_bs.sim.general.superweapons.weather_con_clouds = Some(vec!["CLD".into()]);
+    r_bs.sim.general.superweapons.weather_con_bolts = Some(vec!["BOLT".into()]);
+    r_bs.sim.general.superweapons.lightning_deferment = Some(0);
+    r_bs.sim.general.superweapons.lightning_storm_duration = Some(20);
+    r_bs.sim.general.superweapons.lightning_hit_delay = Some(1);
+    r_bs.sim.general.superweapons.lightning_scatter_delay = Some(100);
+    r_bs.sim.general.superweapons.lightning_damage = Some(200);
+    r_bs.sim.general.superweapons.lightning_warhead = Some("HE".into());
+    r_bs.registries
+        .entry("voxel_animations".into())
+        .or_default()
+        .push("BDEBR".into());
+    r_bs.sim.voxel_animations.insert(
+        "BDEBR".into(),
+        VoxelAnimationType {
+            duration: Some(20),
+            ..Default::default()
+        },
+    );
+    r_bs.sim.general.barrel_debris = Some(vec!["BDEBR".into(); 32]);
+    r_bs.registries
+        .entry("overlays".into())
+        .or_default()
+        .push("BRL".into());
+    r_bs.sim.overlays.insert(
+        "BRL".into(),
+        OverlayType {
+            explodes: Some(true),
+            ..Default::default()
+        },
+    );
+    let bs_rules = Arc::new(SimRules::new(&r_bs, "synthetic-r15-barrel-storm"));
+    // Test cloud RNG invariance at exact 512 cap.
+    let mut w_cld = glasnost_sim::load::new_game(
+        bs_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(334),
+    )
+    .unwrap();
+    w_cld.gameplay_ext_mut().object_cap = true;
+    for _ in 0..512 {
+        w_cld.reset_scripted_secondary();
+        glasnost_sim::superweapons::storm::cloud(&mut w_cld, tc);
+    }
+    assert_eq!(w_cld.sw.clouds.len(), 512);
+    let rng_before = w_cld.rng.clone();
+    w_cld.reset_scripted_secondary();
+    glasnost_sim::superweapons::storm::cloud(&mut w_cld, tc);
+    assert_eq!(w_cld.sw.clouds.len(), 512);
+    assert_eq!(
+        w_cld.rng, rng_before,
+        "refused storm cloud at 512 cap must not advance scenario RNG"
+    );
+
+    // Actual barrel overlay detonation: positive vs exhausted budget.
+    let brl_id = w_cld
+        .rules()
+        .overlays
+        .iter()
+        .position(|o| o.name == "BRL")
+        .unwrap() as u8;
+    let he_wh = w_cld
+        .rules()
+        .combat
+        .weapon(w_cld.rules().combat.weapon_index["Missile"])
+        .warhead
+        .unwrap();
+    for exhausted in [false, true] {
+        let mut w_b = glasnost_sim::load::new_game(
+            bs_rules.clone(),
+            &fixture::map(),
+            fixture::catalogue(),
+            &fixture::setup(335),
+        )
+        .unwrap();
+        w_b.gameplay_ext_mut().object_cap = true;
+        w_b.cells.grid.get_mut(tc).unwrap().overlay = brl_id;
+        if exhausted {
+            w_b.scripted_secondary_ops = 10_000;
+        }
+        glasnost_sim::combat::area::detonate(
+            &mut w_b,
+            glasnost_sim::combat::area::Detonation {
+                point: pt,
+                damage: 50,
+                warhead: Some(he_wh),
+                source: None,
+                house: Some(HouseId(0)),
+                resources: true,
+            },
+        );
+        assert_eq!(
+            w_b.cells.cell(tc).unwrap().overlay,
+            0xFF,
+            "barrel overlay must still be removed (exhausted={exhausted})"
+        );
+        if exhausted {
+            assert_eq!(
+                w_b.pieces.len(),
+                0,
+                "exhausted budget must suppress barrel debris pieces"
+            );
+            assert_eq!(
+                w_b.anims.anims.len(),
+                0,
+                "exhausted budget must suppress barrel anims"
+            );
+        } else {
+            assert!(
+                !w_b.anims.anims.is_empty() || !w_b.pieces.is_empty(),
+                "positive budget must create barrel explosion anim / debris"
+            );
+        }
+    }
+
+    // Actual lightning storm strike (`storm::update` hitting a weak building):
+    // positive budget creates metallic debris anims; exhausted budget suppresses them.
+    for exhausted in [false, true] {
+        let mut w_st = glasnost_sim::load::new_game(
+            bs_rules.clone(),
+            &fixture::map(),
+            fixture::catalogue(),
+            &fixture::setup(336),
+        )
+        .unwrap();
+        w_st.gameplay_ext_mut().object_cap = true;
+        let b_vic = testkit::spawn(&mut w_st, Kind::Building, "POWERPLANT", 1, tc, 0);
+        w_st.obj_mut(b_vic).unwrap().health = 1;
+        glasnost_sim::superweapons::storm::request(&mut w_st, Some(HouseId(0)), tc, 20, 0);
+        // Advance ticks so the storm spawns its cloud at tc and strikes tc via `storm::update`.
+        // First tick starts the storm and spawns the cloud (needs positive budget); subsequent
+        // ticks trigger the bolt strike and metallic debris.
+        w_st.tick += 1;
+        glasnost_sim::superweapons::storm::update(&mut w_st);
+        assert!(
+            !w_st.sw.clouds.is_empty(),
+            "storm must spawn its initial cloud on activation"
+        );
+        w_st.anims.anims.clear();
+        w_st.effects.clear();
+        for _ in 0..8 {
+            w_st.tick += 1;
+            if exhausted {
+                w_st.scripted_secondary_ops = 10_000;
+            } else {
+                w_st.reset_scripted_secondary();
+            }
+            glasnost_sim::superweapons::storm::update(&mut w_st);
+            if w_st.obj(b_vic).is_none() {
+                break;
+            }
+        }
+        assert!(
+            w_st.obj(b_vic).is_none(),
+            "lightning storm strike must actually hit and destroy the building (exhausted={exhausted})"
+        );
+        let metd_count = w_st
+            .effects
+            .iter()
+            .filter(|e| matches!(e, glasnost_sim::combat::effects::Effect::Anim { name, .. } if name == "METD"))
+            .count();
+        if exhausted {
+            assert_eq!(
+                metd_count, 0,
+                "exhausted budget must suppress storm strike metallic debris anims"
+            );
+        } else {
+            assert!(
+                metd_count >= 2,
+                "positive budget storm strike must create metallic debris animations (got {metd_count})"
+            );
+        }
+    }
+
+    // 6. P2-1 & P2-2: Occupied-start Regicide & Direct Strike actually spawn kings /
+    //    lane squads without premature draw, and Control Points / CTF progress properly.
+    let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
+    let extract_doc = |filename: &str| -> String {
+        let mut in_lua = false;
+        let mut buf = String::new();
+        for line in guide.lines() {
+            if !in_lua && line.trim() == "```lua" {
+                in_lua = true;
+                buf.clear();
+            } else if in_lua && line.trim() == "```" {
+                in_lua = false;
+                if buf.lines().next().is_some_and(|l| l.contains(filename)) {
+                    return buf
+                        .replace("\"MTNK\"", "\"CART\"")
+                        .replace("\"GAPILL\"", "\"TOWER\"");
+                }
+            } else if in_lua {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        }
+        panic!("doc pattern {filename} not found");
+    };
+    // Regicide with occupied start cells (simulating MCVs sitting on both start cells):
+    let reg_src = extract_doc("regicide.lua");
+    let reg_prog = Program::compile_with(
+        &reg_src,
+        &["start", "destroyed"],
+        Some(15),
+        false,
+        ProgramOptions {
+            api_version: None,
+            buildings: false,
+            houses: true,
+            override_victory: true,
+        },
+    )
+    .unwrap();
+    let mut g_reg = skirmish_game(340);
+    for h in 0..2 {
+        if let Some(st) = g_reg.world.houses[h].base.start {
+            let _ = testkit::spawn(&mut g_reg.world, Kind::Vehicle, "CART", h as u8, st, 0);
+        }
+    }
+    g_reg.set_gameplay_scripts(&[reg_prog]).unwrap();
+    for _ in 0..20 {
+        g_reg.step();
+    }
+    assert_eq!(g_reg.gameplay_faults().next(), None);
+    assert_eq!(
+        g_reg.outcome(),
+        None,
+        "Regicide with occupied starting cells must spawn both kings on nearby open cells and NOT end in premature draw"
+    );
+    let tagged_kings = g_reg.world.gameplay_ext.as_ref().map_or(0, |ext| {
+        ext.tags.values().filter(|m| m.contains_key("king")).count()
+    });
+    assert_eq!(tagged_kings, 2, "both players must have live tagged kings");
+
+    // Direct Strike with occupied start cells spawns units for both sides at tick 45:
+    let ds_src = extract_doc("tug_of_war.lua");
+    let ds_prog = Program::compile_with(
+        &ds_src,
+        &["start"],
+        Some(45),
+        false,
+        ProgramOptions {
+            api_version: Some(2),
+            buildings: false,
+            houses: false,
+            override_victory: false,
+        },
+    )
+    .unwrap();
+    let mut g_ds = skirmish_game(341);
+    for h in 0..2 {
+        if let Some(st) = g_ds.world.houses[h].base.start {
+            let _ = testkit::spawn(&mut g_ds.world, Kind::Vehicle, "CART", h as u8, st, 0);
+        }
+    }
+    let units_before = g_ds
+        .world
+        .objects
+        .values()
+        .filter(|o| live_unit(&g_ds.world, o.id).is_some())
+        .count();
+    g_ds.set_gameplay_scripts(&[ds_prog]).unwrap();
+    for _ in 0..46 {
+        g_ds.step();
+    }
+    assert_eq!(g_ds.gameplay_faults().next(), None);
+    let units_after = g_ds
+        .world
+        .objects
+        .values()
+        .filter(|o| live_unit(&g_ds.world, o.id).is_some())
+        .count();
+    assert!(
+        units_after >= units_before + 4,
+        "Direct Strike with occupied start cells must spawn 2 lane units per side (before={units_before}, after={units_after})"
+    );
+
+    // Control Points: destroying the CP building triggers deterministic fallback (no deadlock):
+    let cp_src = extract_doc("control_points.lua");
+    let cp_prog = Program::compile_with(
+        &cp_src,
+        &["start"],
+        Some(15),
+        false,
+        ProgramOptions {
+            api_version: None,
+            buildings: false,
+            houses: false,
+            override_victory: true,
+        },
+    )
+    .unwrap();
+    let mut g_cp = skirmish_game(342);
+    g_cp.set_gameplay_scripts(&[cp_prog]).unwrap();
+    g_cp.step(); // spawns CP
+    let cp_id = g_cp
+        .world
+        .gameplay_ext
+        .as_ref()
+        .and_then(|ext| {
+            ext.tags
+                .iter()
+                .find(|(_, m)| m.contains_key("cp"))
+                .map(|(&id, _)| id)
+        })
+        .expect("Control Points must spawn a tagged CP building");
+    glasnost_sim::objects::remove(&mut g_cp.world, cp_id);
+    for _ in 0..20 {
+        g_cp.step();
+    }
+    assert_eq!(g_cp.gameplay_faults().next(), None);
+    assert!(
+        g_cp.outcome().is_some(),
+        "Control Points must conclude deterministically when the CP building is destroyed"
+    );
+}

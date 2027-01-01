@@ -381,7 +381,7 @@ for _, e in ipairs(game.events) do
     if e.kind == "destroyed" then
         for side in range(0, 1) do
             if memory.flags[side].carrier == e.id then
-                -- Drop flag at carrier loss cell so either team can recover or return it.
+                -- Drop flag at carrier destruction cell so either team can recover or return it.
                 memory.flags[side].carrier = nil
                 memory.flags[side].x = e.x
                 memory.flags[side].y = e.y
@@ -392,18 +392,19 @@ end
 for side in range(0, 1) do
     local f = memory.flags[side]
     local enemy = 1 - side
+    local base = memory.bases[side]
     if f.carrier then
+        -- Keep f.carrier assigned while temporarily off-map (e.g. inside a transport);
+        -- only score once the live on-map carrier reaches its home base.
         local carriers = game.units_with_tag("flag", side)
-        if #carriers == 0 then
-            f.carrier = nil
-        else
+        if #carriers > 0 then
             local c = carriers[1]
             local home = memory.bases[enemy]
             if (c.x - home.x) * (c.x - home.x) + (c.y - home.y) * (c.y - home.y) <= 9 then
                 unit.set_tag(c, "flag", nil)
                 f.carrier = nil
-                f.x = memory.bases[side].x
-                f.y = memory.bases[side].y
+                f.x = base.x
+                f.y = base.y
                 memory.captures[enemy] = memory.captures[enemy] + 1
                 if memory.captures[enemy] >= 3 then
                     game.declare_winner(enemy)
@@ -411,10 +412,17 @@ for side in range(0, 1) do
             end
         end
     else
-        local nearby = game.units_in_radius(f.x, f.y, 2, { owner = enemy, limit = 1 })
-        if #nearby > 0 then
-            unit.set_tag(nearby[1], "flag", side)
-            f.carrier = nearby[1].id
+        local dropped = f.x ~= base.x or f.y ~= base.y
+        if dropped and #game.units_in_radius(f.x, f.y, 2, { owner = side, limit = 1 }) > 0 then
+            -- Friendly touch returns a dropped flag to its home base.
+            f.x = base.x
+            f.y = base.y
+        else
+            local nearby = game.units_in_radius(f.x, f.y, 2, { owner = enemy, limit = 1 })
+            if #nearby > 0 then
+                unit.set_tag(nearby[1], "flag", side)
+                f.carrier = nearby[1].id
+            end
         end
     end
 end
@@ -436,19 +444,28 @@ if game.tick == 0 then
     return
 end
 local cps = game.buildings_with_tag("cp")
-if #cps > 0 then
-    local cp = cps[1]
-    local p0 = #game.units_in_radius(cp.x, cp.y, 5, { owner = 0, limit = 1 }) > 0
-    local p1 = #game.units_in_radius(cp.x, cp.y, 5, { owner = 1, limit = 1 }) > 0
-    if p0 and not p1 then
-        building.set_owner(cp, 0) -- also detaches any mind-control link
-        memory.tickets[0] = memory.tickets[0] + 1
-        if memory.tickets[0] >= 30 then game.declare_winner(0) end
-    elseif p1 and not p0 then
-        building.set_owner(cp, 1)
-        memory.tickets[1] = memory.tickets[1] + 1
-        if memory.tickets[1] >= 30 then game.declare_winner(1) end
+if #cps == 0 then
+    -- Deterministic fallback if the control point could not be placed or was destroyed.
+    if memory.tickets[0] > memory.tickets[1] then
+        game.declare_winner(0)
+    elseif memory.tickets[1] > memory.tickets[0] then
+        game.declare_winner(1)
+    else
+        game.declare_draw()
     end
+    return
+end
+local cp = cps[1]
+local p0 = #game.units_in_radius(cp.x, cp.y, 5, { owner = 0, limit = 1 }) > 0
+local p1 = #game.units_in_radius(cp.x, cp.y, 5, { owner = 1, limit = 1 }) > 0
+if p0 and not p1 then
+    building.set_owner(cp, 0) -- also detaches any mind-control link
+    memory.tickets[0] = memory.tickets[0] + 1
+    if memory.tickets[0] >= 30 then game.declare_winner(0) end
+elseif p1 and not p0 then
+    building.set_owner(cp, 1)
+    memory.tickets[1] = memory.tickets[1] + 1
+    if memory.tickets[1] >= 30 then game.declare_winner(1) end
 end
 ```
 
@@ -456,17 +473,57 @@ end
 
 ```lua
 -- manifest: { "file": "regicide.lua", "events": ["start", "destroyed"], "every": 15, "houses": true, "override_victory": true }
+local function find_open_cell(sx, sy)
+    local occ = {}
+    for _, u in ipairs(game.units_in_radius(sx, sy, 2)) do
+        occ[u.x * 1024 + u.y] = true
+    end
+    for _, b in ipairs(game.buildings_in_radius(sx, sy, 2)) do
+        for by in range(0, b.height - 1) do
+            for bx in range(0, b.width - 1) do
+                occ[(b.x + bx) * 1024 + (b.y + by)] = true
+            end
+        end
+    end
+    for dy in range(-2, 2) do
+        for dx in range(-2, 2) do
+            local cx = sx + dx
+            local cy = sy + dy
+            if not occ[cx * 1024 + cy] and game.cell(cx, cy).usable then
+                return cx, cy
+            end
+        end
+    end
+    return nil, nil
+end
 if game.tick == 0 then
+    memory.ready = false
     memory.kings = {}
     for _, h in ipairs(game.houses) do
-        if h.role == "player" and not h.removed and not h.observer and h.start_x and game.cell(h.start_x, h.start_y).usable then
-            local k = game.spawn_unit("MTNK", h.id, h.start_x, h.start_y)
-            unit.set_tag(k, "king", h.id)
-            unit.set_armour(k, 50)
-            memory.kings[h.id] = true
+        if h.role == "player" and not h.removed and not h.observer and h.start_x then
+            local kx, ky = find_open_cell(h.start_x, h.start_y)
+            if kx then
+                local k = game.spawn_unit("MTNK", h.id, kx, ky)
+                unit.set_tag(k, "king", h.id)
+                unit.set_armour(k, 50)
+            end
         end
     end
     return
+end
+if not memory.ready then
+    local count = 0
+    for _, h in ipairs(game.houses) do
+        if h.role == "player" and not h.removed and not h.observer and #game.units_with_tag("king", h.id) > 0 then
+            memory.kings[h.id] = true
+            count = count + 1
+        end
+    end
+    memory.ready = true
+    if count < 2 then
+        game.declare_draw()
+        return
+    end
 end
 for _, h in ipairs(game.houses) do
     if memory.kings[h.id] and not h.defeated and #game.units_with_tag("king", h.id) == 0 then
@@ -500,11 +557,28 @@ for side in range(0, 1) do
     local enemy = 1 - side
     local src = memory.lanes[side]
     local dst = memory.lanes[enemy]
+    local occ = {}
+    for _, u in ipairs(game.units_in_radius(src.x, src.y, 2)) do
+        occ[u.x * 1024 + u.y] = true
+    end
+    for _, b in ipairs(game.buildings_in_radius(src.x, src.y, 2)) do
+        for by in range(0, b.height - 1) do
+            for bx in range(0, b.width - 1) do
+                occ[(b.x + bx) * 1024 + (b.y + by)] = true
+            end
+        end
+    end
     local squad = {}
-    for i in range(0, 1) do
-        local sx = src.x + i
-        if game.cell(sx, src.y).usable then
-            squad[#squad + 1] = game.spawn_unit("MTNK", side, sx, src.y)
+    for dy in range(-2, 2) do
+        for dx in range(-2, 2) do
+            if #squad < 2 then
+                local sx = src.x + dx
+                local sy = src.y + dy
+                if not occ[sx * 1024 + sy] and game.cell(sx, sy).usable then
+                    squad[#squad + 1] = game.spawn_unit("MTNK", side, sx, sy)
+                    occ[sx * 1024 + sy] = true
+                end
+            end
         end
     end
     if #squad > 0 then

@@ -919,6 +919,31 @@ pub struct GasWorld {
     pub shared: Option<ObjectId>,
     /// Virus-death animations playing, by object number.
     pub anims: BTreeMap<ObjectId, VirusAnim>,
+    /// Lazily initialized cached total live particle count across all systems
+    /// for O(1) capped admission checks without traversing every system.
+    #[serde(skip)]
+    live_particles: Option<usize>,
+}
+
+impl GasWorld {
+    /// Total live particles across all systems in O(1) amortized time.
+    pub(crate) fn live_particle_count(&mut self) -> usize {
+        *self
+            .live_particles
+            .get_or_insert_with(|| self.systems.values().map(|s| s.particles.len()).sum())
+    }
+
+    pub(crate) fn note_particle_added(&mut self) {
+        if let Some(n) = self.live_particles.as_mut() {
+            *n = n.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn note_particles_removed(&mut self, removed: usize) {
+        if let Some(n) = self.live_particles.as_mut() {
+            *n = n.saturating_sub(removed);
+        }
+    }
 }
 
 /// Creates the shared gas system at game start (claim 1): no owner, the
@@ -965,11 +990,8 @@ pub(crate) fn add_particle(
     at: Pos,
     target: Pos,
 ) -> Option<ObjectId> {
-    if w.object_cap_active() {
-        let total: usize = w.gas.systems.values().map(|s| s.particles.len()).sum();
-        if total >= MAX_SCRIPTED_PARTICLES {
-            return None;
-        }
+    if w.object_cap_active() && w.gas.live_particle_count() >= MAX_SCRIPTED_PARTICLES {
+        return None;
     }
     let rules = w.rules_arc();
     let t = rules.gas.particles.get(ti as usize)?;
@@ -1015,6 +1037,7 @@ pub(crate) fn add_particle(
     };
     // spec: S-0613 claim 5 (a new particle is added at the end of its system's list)
     w.gas.systems.get_mut(&sys)?.particles.push(p);
+    w.gas.note_particle_added();
     Some(id)
 }
 
@@ -1287,6 +1310,9 @@ pub fn system_turn(w: &mut World, id: ObjectId) {
     if s.ending && s.particles.is_empty() {
         // spec: S-0613 claim 17 (then, in the same turn, a marked system that holds no particles leaves play; the shared system is not created again)
         let gone = w.gas.systems.remove(&id);
+        if let Some(ref g) = gone {
+            w.gas.note_particles_removed(g.particles.len());
+        }
         // spec: S-0616 claim 1 and Terms (a system held in an emitter place, damage smoke included, stays there until it leaves play)
         if let Some(o) = gone.and_then(|g| g.owner_object) {
             crate::emitters::release_places(w, o, id);
@@ -1692,10 +1718,13 @@ fn second_pass(w: &mut World, sys: ObjectId) {
         crate::particles::move_one(w, p);
     }
     let dead: Vec<Particle> = list.iter().filter(|p| p.dead).cloned().collect();
+    let before = list.len();
     list.retain(|p| !p.dead);
+    let removed = before - list.len();
     if let Some(s) = w.gas.systems.get_mut(&sys) {
         s.particles = list;
     }
+    w.gas.note_particles_removed(removed);
     // spec: S-0613 claims 6 and 7 (successor creation follows all update effects, newest dead particle first; a dead particle of any kind in a gas system gets one successor) and S-0616 claim 3 (successors follow the system's kind, not the particle's)
     for d in dead.iter().rev() {
         let Some(t) = rules.gas.particles.get(d.type_index as usize) else {

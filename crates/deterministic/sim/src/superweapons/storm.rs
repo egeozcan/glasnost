@@ -194,7 +194,15 @@ pub(crate) fn stage_delay(w: &World, a: &crate::rules::AnimRules, drawn: Option<
 
 /// A cloud over `cell` (claim 17).
 fn make_cloud(w: &mut World, cell: CellXY) {
-    let list = w.rules().superweapons.storm.clouds.clone();
+    // nocite: design: bounded live lightning storm clouds in gameplay-scripted matches
+    const MAX_SCRIPTED_CLOUDS: usize = 512;
+    if w.object_cap_active()
+        && (w.sw.clouds.len() >= MAX_SCRIPTED_CLOUDS || !w.consume_scripted_secondary())
+    {
+        return;
+    }
+    let rules = w.rules_arc();
+    let list = &rules.superweapons.storm.clouds;
     if list.is_empty() {
         // spec: S-0513 claim 21 (an empty cloud animation list: no cloud is made)
         return;
@@ -202,8 +210,7 @@ fn make_cloud(w: &mut World, cell: CellXY) {
     // spec: S-0513 claim 17 (one raw value of the scenario stream modulo the cloud list's length)
     let k = w.rng.list_pick(list.len() as u32) as usize;
     let name = list[k].clone();
-    let mode = w.rules().mode;
-    let rules = w.rules_arc();
+    let mode = rules.mode;
     let Some(anim) = rules.animation(&name).filter(|a| a.frames.is_some()) else {
         // spec: S-0513 claim 21 (a selected cloud type with no image: no cloud is made, a bad-data departure; the importer's warning is the type's missing art)
         w.note(format!(
@@ -229,13 +236,6 @@ fn make_cloud(w: &mut World, cell: CellXY) {
     let mut pos = level_point(w, cell, BRIDGE_LIFT);
     // spec: S-0513 F4 (z = h_level + b₄ + h_c)
     pos.z += h_c;
-    // nocite: design: bounded live lightning storm clouds in gameplay-scripted matches
-    const MAX_SCRIPTED_CLOUDS: usize = 512;
-    if w.object_cap_active()
-        && (w.sw.clouds.len() >= MAX_SCRIPTED_CLOUDS || !w.consume_scripted_secondary())
-    {
-        return;
-    }
     // spec: S-0513 claim 17 (its creation then takes the animation's own creation draws, S-0109)
     // The cloud's playback is the storm's model (claim 46, `Cloud`), so it is not an ordinary animation in play here.
     let delay = crate::load::anim_created(w, &name, Some((pos.x, pos.y, pos.z)), true);
