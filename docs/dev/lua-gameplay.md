@@ -93,7 +93,7 @@ The main menu warns when two enabled scripts have identical source text, event s
 
 * `game.version` is `1` (retained for v1 compatibility). In v2 scripts, `game.api_version` is `2` (legacy v1 scripts omit `game.api_version`, `game.map`, `u.tags`, and `e.attacker_building`). `game.tick` counts completed ticks.
 * `game.map` exposes `{ width, height, coordinate_side, playable_x, playable_y, playable_width, playable_height }`. Note that Glasnost uses an isometric diamond coordinate grid: legal cell coordinates `(x, y)` lie within `0 .. coordinate_side - 1`, while `playable_*` gives the local playable rectangle. Use `game.cell(x, y)` to check `legal` and `usable` for any integer coordinate within the accepted query window `-512..=1023` (illegal coordinates inside `-512..=1023` return `{ legal = false, usable = false, ... }`; coordinates outside `-512..=1023`, such as `game.cell(1024, 0)`, fault the script).
-* `game.events` is a one-based array in simulation order. Each script receives up to 128 events matching **its** subscriptions (`EVENT_LIMIT = 128` per kind per tick, and 128 delivered events per script per batch). `game.dropped` counts additional matches for this script in this batch. The timer still arrives last.
+* `game.events` is a one-based array in simulation order. The engine collects up to 128 simulation events per kind per tick (`EVENT_LIMIT`). Each script receives up to 128 simulation events matching **its** subscriptions across all kinds in a batch. `game.dropped` counts additional matches for that script. When a timer is due, the engine appends it last, so the array can contain **129 entries**.
 * Unit events carry `id`, `name`, `unit_kind`, `owner` when known, cell `x` and `y`, and `health`. Names are rules IDs (up to 96 UTF-8 bytes). Owners are zero-based house indices.
 * `e.unit` / `e.building` / `e.attacker` / `e.attacker_building` / `e.target` / `e.target_building` are **current** capability handles if still live and eligible, or `nil`. Always check handles before writing. Multiple references to the same entity share one table in a batch.
 * With `units: true`, `game.units` lists up to 256 live mobile units in ascending object ID order.
@@ -235,6 +235,7 @@ Each batch gets a fresh VM with the shared integer Lua profile. Use local functi
 
 * Source: 64 KiB, 16,384 compiled instructions, 2,048 constants, 128 functions.
 * Per-invocation VM: 200,000 units of fuel (preludes do not consume user fuel; each host query costs 500 fuel), 8 MiB logical Lua heap, 32,768 objects, 4,096 stack slots, 16 KiB string limit.
+* Each script receives up to **128** matching simulation events per batch plus **one** timer event when due, for at most **129** entries in `game.events`.
 * Each of `game.units` and `game.buildings` scans up to **8,192** object records and returns up to **256** entries. Either limit can set the roster’s truncation flag.
 * Per-batch action budgets:
   * **128** total commands (including `game.notify`)

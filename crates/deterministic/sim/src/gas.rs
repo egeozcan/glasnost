@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 
 use crate::combat::damage::Hit;
 use crate::combat::data::WarheadId;
+use crate::combat::projectile::difference;
 use crate::rules::{AnimRules, Kind, ParticleRules};
 use crate::world::{HouseId, Layer, ObjectId, Pos, World};
 
@@ -1443,12 +1444,13 @@ fn ground(w: &World, x: i32, y: i32, z: i32) -> i32 {
 
 /// Claim 9, F4: the vertical speed on an even tick.
 fn vertical(w: &World, p: &mut Particle) {
-    let a = p.pos.z - ground(w, p.pos.x, p.pos.y, p.pos.z);
+    let a = difference(w, p.pos.z, ground(w, p.pos.x, p.pos.y, p.pos.z));
+    let vz = &mut p.vel[2]; // spec: S-0613 F4 (vertical component)
     // spec: S-0613 F4 (v_z ← max(v_z − 1, −5) when a > 5, otherwise max(v_z, 0))
-    p.vel[2] = if a > HOVER {
-        (p.vel[2] - 1).max(FALL_LIMIT)
+    *vz = if a > i64::from(HOVER) {
+        difference(w, *vz, 1).max(i64::from(FALL_LIMIT)) as i32
     } else {
-        p.vel[2].max(0)
+        (*vz).max(0)
     };
 }
 
@@ -1622,9 +1624,15 @@ fn damage_step(w: &mut World, sys: ObjectId, i: usize) {
         }
         let at = o.pos;
         // spec: S-0613 F7 (D = L(|xₒ − x| + |yₒ − y|), S-0409 F2's lift applied to the horizontal sum, used as the lepton distance)
-        let sum = (at.x - pos.x)
-            .wrapping_abs()
-            .wrapping_add((at.y - pos.y).wrapping_abs());
+        let sum = if w.object_cap_active() {
+            let dx = i64::from(at.x) - i64::from(pos.x);
+            let dy = i64::from(at.y) - i64::from(pos.y);
+            i32::try_from(dx.abs() + dy.abs()).unwrap_or(i32::MAX)
+        } else {
+            at.x.wrapping_sub(pos.x)
+                .wrapping_abs()
+                .wrapping_add(at.y.wrapping_sub(pos.y).wrapping_abs())
+        };
         let d = crate::econ::shroud::height_lift(sum, mode);
         let hit = Hit {
             amount: t.damage,
@@ -1705,11 +1713,23 @@ pub(crate) fn move_particle(w: &World, t: &ParticleType, p: &mut Particle) {
     // spec: S-0613 claim 19 Off (each position's test uses the height z before the move)
     let h1 = ground(w, x1, y1, z);
     // spec: S-0613 F5 (z₁ = z − clamp(z − h₁ − 5, 0, 2))
-    let z1 = z - (z - h1 - HOVER).clamp(0, SINK_STEP);
+    let z1 = if w.object_cap_active() {
+        let sink = z.saturating_sub(h1).saturating_sub(HOVER);
+        z.saturating_sub(sink.clamp(0, SINK_STEP))
+    } else {
+        let sink = z.wrapping_sub(h1).wrapping_sub(HOVER);
+        z.wrapping_sub(sink.clamp(0, SINK_STEP))
+    };
     // spec: S-0613 F5 ((x′, y′) = (x₁ + vₓ, y₁ + vᵧ); z′ = max(z₁ + v_z, H(x′, y′) + 5))
     let x2 = x1.wrapping_add(p.vel[0]);
     let y2 = y1.wrapping_add(p.vel[1]);
-    let z2 = (z1 + p.vel[2]).max(ground(w, x2, y2, z) + HOVER); // spec: S-0613 F5 (never below the hover height above the terrain)
+    let vz = p.vel[2]; // spec: S-0613 F5 (vertical component)
+    let moved = if w.object_cap_active() {
+        z1.saturating_add(vz)
+    } else {
+        z1.wrapping_add(vz)
+    };
+    let z2 = moved.max(ground(w, x2, y2, z) + HOVER);
     p.pos = Pos::new(x2, y2, z2);
 }
 

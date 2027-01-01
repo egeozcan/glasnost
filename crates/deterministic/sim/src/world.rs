@@ -63,8 +63,10 @@ impl Pos {
 
     /// The centre of a cell at height `z` (S-0204 claim 3).
     pub fn centre(c: CellXY, z: i32) -> Self {
-        // spec: S-0204 claim 3 (centre = (256x + 128, 256y + 128))
-        Self::new(256 * c.x + 128, 256 * c.y + 128, z)
+        // An airburst can target the cell beyond an extreme position.
+        // spec: S-0204 claim 3 (centre = (256x + 128, 256y + 128)) and S-0205 claim 1
+        let centre = |v: i32| v.wrapping_mul(256).wrapping_add(128);
+        Self::new(centre(c.x), centre(c.y), z)
     }
 }
 

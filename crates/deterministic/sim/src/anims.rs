@@ -629,6 +629,16 @@ impl Env for AnimEnv<'_> {
     }
 }
 
+// spec: S-0109 claim 22 and S-0205 claim 1 (undo the wrapping displacement
+// at attachment, including when a muzzle crossed the coordinate boundary)
+fn attached_position(owner: Pos, offset: Pos) -> Pos {
+    Pos::new(
+        owner.x.wrapping_add(offset.x),
+        owner.y.wrapping_add(offset.y),
+        owner.z.wrapping_add(offset.z),
+    )
+}
+
 /// An ordinary animation's turn (S-0109 claims 5, 11 and 13 to 22; the
 /// state table).
 pub fn turn(w: &mut World, id: ObjectId) {
@@ -651,7 +661,7 @@ pub fn turn(w: &mut World, id: ObjectId) {
             Some((owner, d)) => w
                 .objects
                 .get(&owner)
-                .map(|o| Some(Pos::new(o.pos.x + d.x, o.pos.y + d.y, o.pos.z + d.z))),
+                .map(|o| Some(attached_position(o.pos, d))),
         };
         if let Some(new_pos) = owner_pos
             && let Some(r) = w.rules.as_deref()
@@ -698,7 +708,7 @@ fn turn_body(w: &mut World, id: ObjectId, mut a: Anim, skip: bool) {
         };
         // spec: S-0109 claim 22 (its position is the owner's plus its displacement at attachment, height included)
         // spec: S-0109 Open questions (an owner its own detonation removes: the update goes on at the owner's last position; our engine's design)
-        a.pos = Some(Pos::new(o.pos.x + d.x, o.pos.y + d.y, o.pos.z + d.z));
+        a.pos = Some(attached_position(o.pos, d));
         if o.kind == Kind::Terrain {
             // spec: S-0109 claim 17 and F5 (c = 5 when attached to a terrain object)
             factor = TERRAIN_FACTOR;

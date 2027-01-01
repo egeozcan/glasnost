@@ -146,7 +146,11 @@ pub fn create(w: &mut World, firer: ObjectId, weapon: WeaponId, launch: Pos) {
         (None, Some(building_depth(w, firer, launch.y)))
     } else {
         // spec: S-0301 claim 22 and S-0109 claim 22 (attached to a firer that is not a building, at its displacement from the firer, height included)
-        let offset = Pos::new(launch.x - at.x, launch.y - at.y, launch.z - at.z);
+        let offset = Pos::new(
+            launch.x.wrapping_sub(at.x),
+            launch.y.wrapping_sub(at.y),
+            launch.z.wrapping_sub(at.z),
+        );
         (Some((firer, offset)), None)
     };
     // spec: S-0301 claim 22 and S-0109 claim 29 (created with no initial loop delay, repeat factor 1 and no reverse request: the creation draws of S-0202 claim 10, then appended to the update order)

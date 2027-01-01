@@ -10121,3 +10121,358 @@ fn r21_minimum_prism_beam_delay_preserves_supporter_turn_order() {
         }
     }
 }
+
+#[cfg(test)]
+fn r22_particle_rules(kind: &str) -> glasnost_rules::schema::Ruleset {
+    use glasnost_rules::sim::{ParticleSystemType, ParticleType};
+
+    let mut r = testkit::combat_ruleset();
+    r.registries.insert("particles".into(), vec!["DOT".into()]);
+    r.sim.particles.insert(
+        "DOT".into(),
+        ParticleType {
+            behaves_like: Some(kind.into()),
+            max_ec: Some(50),
+            ..Default::default()
+        },
+    );
+    r.registries
+        .insert("particle_systems".into(), vec!["JET".into()]);
+    r.sim.particle_systems.insert(
+        "JET".into(),
+        ParticleSystemType {
+            behaves_like: Some(kind.into()),
+            holds_what: Some("DOT".into()),
+            spawn_frames: Some(1),
+            lifetime: Some(10),
+            ..Default::default()
+        },
+    );
+    r
+}
+
+#[test]
+fn r22_natural_railgun_first_turn_after_building_placement() {
+    use glasnost_sim::{gas, save, world::Pos};
+
+    // spec: S-0616 claims 1, 17 and 18, F1 and F12. Density 2^-30
+    // distinguishes the full legacy length 2^31 from the capped i32::MAX.
+    let mut r = r22_particle_rules("railgun");
+    r.sim
+        .land_types
+        .get_mut(&glasnost_rules::sim::LandType::Clear)
+        .unwrap()
+        .buildable = Some(true);
+    r.sim
+        .particle_systems
+        .get_mut("JET")
+        .unwrap()
+        .particles_per_coord = Some(Decimal("0.000000000931322574615478515625".into()));
+    let tower = &mut r.sim.buildings.get_mut("TOWER").unwrap().combat;
+    tower.natural_particle_system = Some("JET".into());
+    tower.natural_particle_location = Some([0, 0, i32::MIN]);
+    let cell = testkit::mid(20, 0, 0);
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, 20, 406);
+        if capped {
+            let program = compile_v2(
+                &format!(
+                    "game.spawn_building('TOWER', 0, {}, {}, true)",
+                    cell.x, cell.y
+                ),
+                &["start"],
+                None,
+                false,
+            )
+            .unwrap();
+            let mut scripts = Scripts::new(&[program]).unwrap();
+            scripts.before_tick(&mut w, 406);
+            assert_eq!(scripts.faults().next(), None);
+            assert!(w.gameplay_ext.as_ref().unwrap().object_cap);
+        } else {
+            testkit::spawn(&mut w, Kind::Building, "TOWER", 0, cell, 0);
+        }
+        let sys = w
+            .objects
+            .values()
+            .find_map(|o| o.combat.natural_smoke)
+            .unwrap();
+        let s = &w.gas.systems[&sys];
+        assert_eq!(s.pos, Pos::centre(cell, i32::MIN));
+        assert_eq!(s.target, Pos::centre(cell, 0));
+        assert!(s.particles.is_empty());
+
+        let count = if capped { 1 } else { 2 };
+        let next = w.next_id;
+        let half = w.rules().quirks.ranged_draw_half_span;
+        let mut rng = w.rng.clone();
+        for _ in 0..count {
+            for _ in 0..3 {
+                rng.ranged(0, i32::MAX - 1, half);
+            }
+            rng.raw();
+            for _ in 0..4 {
+                rng.ranged(0, i32::MAX - 1, half);
+            }
+        }
+        for _ in 0..2 * count {
+            rng.ranged(0, i32::MAX - 1, half);
+        }
+        gas::system_turn(&mut w, sys);
+        let s = &w.gas.systems[&sys];
+        assert!(s.ending);
+        assert_eq!(s.particles.len(), count as usize);
+        assert_eq!(s.particles[0].id, ObjectId(next));
+        assert_eq!(
+            s.particles[0].dir[2].to_f64().gt(glasnost_num::F64::ZERO),
+            capped
+        );
+        assert_eq!(w.next_id, next + count);
+        assert_eq!(w.rng, rng);
+        let restored = save::load(&save::save(&w), w.rules_arc(), testkit::catalogue()).unwrap();
+        assert_eq!(save::state_hash(&restored), save::state_hash(&w));
+    }
+}
+
+#[test]
+fn r22_fire_emitter_swings_from_extreme_vertical_and_horizontal_muzzles() {
+    use glasnost_rules::sim::AnimationType;
+    use glasnost_sim::{anims, combat::fire, gas, particles, world::Target};
+
+    // spec: S-0313 F1, S-0616 F1 and F6. Facing east leaves the forward
+    // offset on x. Both horizontal deltas exceed i32 for the diagonal case.
+    for flh in [[0, 0, i32::MIN], [i32::MIN, i32::MIN, 0], [i32::MAX, 0, 0]] {
+        let mut r = r22_particle_rules("fire");
+        let cart = r.sim.vehicles.get_mut("CART").unwrap();
+        cart.primary = Some("Rifle".into());
+        cart.combat.primary_fire_flh = Some(flh);
+        let weapon = r.sim.weapons.get_mut("Rifle").unwrap();
+        weapon.use_fire_particles = Some(true);
+        weapon.attached_particle_system = Some("JET".into());
+        weapon.anim = Some(vec!["FLASH".into()]);
+        r.registries
+            .insert("animations".into(), vec!["FLASH".into()]);
+        r.sim.animations.insert(
+            "FLASH".into(),
+            AnimationType {
+                frame_count: Some(10),
+                ..Default::default()
+            },
+        );
+        for capped in [false, true] {
+            let mut w = testkit::game_with(&r, 20, 407);
+            if capped {
+                w.activate_object_cap();
+            }
+            let start = testkit::mid(20, 0, 0);
+            let end = testkit::mid(20, 2, 2);
+            w.cells.grid.get_mut(end).unwrap().level = 1;
+            let firer = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, start, 16384);
+            let target = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 1, end, 0);
+            w.obj_mut(firer).unwrap().target = Some(Target::Object(target));
+            w.tick = 5;
+            assert!(fire::shot(&mut w, firer, 0, Target::Object(target)));
+            let sys = w.obj(firer).unwrap().combat.fire_emitter.unwrap().system;
+            let (p, q) = (w.gas.systems[&sys].pos, w.gas.systems[&sys].target);
+            assert_eq!((p.z, q.z), (flh[2], 104));
+            if flh[0] != 0 {
+                assert!(q.x.checked_sub(p.x).is_none());
+            }
+            if flh[1] != 0 {
+                assert!(p.y.checked_sub(q.y).is_none());
+                assert_eq!(particles::step_direction(p, q, w.rules().mode), 1);
+            }
+            // spec: S-0301 claim 22, S-0109 claim 22. The attachment must
+            // recover the same muzzle even if the offset crossed i32::MAX.
+            let flash = *w.anims.anims.keys().next().unwrap();
+            anims::turn(&mut w, flash);
+            assert_eq!(w.anims.anims[&flash].pos, Some(p));
+
+            // All three sums of wrapped squares are in the far band. In
+            // legacy play only the y numerator of the diagonal ratio wraps.
+            let amp = 4 * particles::swing(w.tick, w.rules().mode);
+            assert!(amp > 0);
+            let side_x = match flh[0] {
+                i32::MAX => 0,
+                i32::MIN if !capped => 1,
+                _ => -1,
+            };
+            let next = w.next_id;
+            let mut rng = w.rng.clone();
+            rng.raw(); // lifetime
+            rng.raw(); // insertion
+            gas::system_turn(&mut w, sys);
+            let particles = &w.gas.systems[&sys].particles;
+            assert_eq!(particles.len(), 1);
+            let dot = &particles[0];
+            assert_eq!(dot.id, ObjectId(next));
+            assert_eq!(
+                (dot.aim.x, dot.aim.y, dot.aim.z),
+                (q.x + side_x * amp, q.y + amp, q.z)
+            );
+            if flh[2] == i32::MIN {
+                assert_eq!(dot.dir[2].to_f64().gt(glasnost_num::F64::ZERO), capped);
+            }
+            assert_eq!(w.next_id, next + 1);
+            assert_eq!(w.rng, rng);
+        }
+    }
+}
+
+#[test]
+fn r22_unlocked_steering_missile_crosses_the_height_boundary_in_cruise() {
+    use glasnost_sim::{
+        combat::{effects::Effect, fire, projectile},
+        world::Target,
+    };
+
+    // spec: S-0306 claims 6, 12, 14 and 15, T1 and T2. A downward
+    // voxel launch reverses under negative acceleration. The displacement
+    // wraps the altitude before the first unlocked cruise comparison.
+    let mut r = testkit::combat_ruleset();
+    r.sim.general.missile_rot_var = Some(Decimal("0".into()));
+    let cart = r.sim.vehicles.get_mut("CART").unwrap();
+    cart.primary = Some("Cannon".into());
+    cart.combat.primary_fire_flh = Some([0, 0, 2_147_483_520]);
+    r.sim.weapons.get_mut("Cannon").unwrap().range = Some(Decimal("10".into()));
+    let rocket = r.sim.projectiles.get_mut("Rocket").unwrap();
+    rocket.rot = Some(5);
+    rocket.voxel = Some(true);
+    rocket.acceleration = Some(-256);
+    rocket.course_lock_duration = Some(1);
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, 20, 408);
+        if capped {
+            w.activate_object_cap();
+        }
+        let start = testkit::mid(20, 0, 0);
+        let end = testkit::mid(20, 8, 0);
+        w.cells.grid.get_mut(start).unwrap().level = 1;
+        let firer = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, start, 16384);
+        let victim = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 1, end, 0);
+        let target = Target::Object(victim);
+        w.obj_mut(firer).unwrap().target = Some(target);
+        assert_eq!(w.obj(firer).unwrap().pos.z, 104);
+        assert_eq!(w.obj(victim).unwrap().pos.z, 0);
+        assert!(fire::shot(&mut w, firer, 0, target));
+        let (&id, shot) = w.projectiles.first_key_value().unwrap();
+        assert_eq!(shot.pos.z, 2_147_483_624);
+        assert!(!shot.locked);
+        assert_eq!(shot.turns, 0);
+        assert!(shot.vel[2].lt(glasnost_num::F64::ZERO));
+        let next = w.next_id;
+        projectile::turn(&mut w, id);
+        // Both lift directions still leave the missile deep underground.
+        // Its burst point is raised back to the plateau.
+        assert!(!w.projectiles.contains_key(&id));
+        assert!(w.effects.iter().any(|e| matches!(
+            e, Effect::Detonation { pos, .. } if pos.cell() == start && pos.z == 104
+        )));
+        assert_eq!(w.next_id, next);
+    }
+}
+
+#[test]
+fn r22_gas_sinks_from_a_minimum_height_over_raised_terrain() {
+    use glasnost_sim::{gas, world::Pos};
+
+    // spec: S-0613 F4 and F5, S-0205 claim 1. Exercise both update parities
+    // with an existing particle whose height is below the terrain floor.
+    let r = r22_particle_rules("gas");
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, 20, 409);
+        if capped {
+            w.activate_object_cap();
+        }
+        let cell = testkit::mid(20, 0, 0);
+        w.cells.grid.get_mut(cell).unwrap().level = 1;
+        let sys = ObjectId(w.next_id);
+        gas::warhead_system(&mut w, "JET", Pos::centre(cell, 104), None);
+        w.gas.systems.get_mut(&sys).unwrap().particles[0].pos.z = i32::MIN;
+        w.tick = 0;
+        gas::system_turn(&mut w, sys);
+        let vz = w.gas.systems[&sys].particles[0].vel[2];
+        assert_eq!(vz, if capped { 0 } else { -1 });
+        w.tick = 1;
+        gas::system_turn(&mut w, sys);
+        let z = w.gas.systems[&sys].particles[0].pos.z;
+        assert_eq!(z, if capped { 109 } else { i32::MAX - 2 });
+    }
+}
+
+#[test]
+fn r22_railgun_distance_widens_all_axes_before_squaring() {
+    use glasnost_sim::{
+        combat::{projectile, railgun},
+        world::Pos,
+    };
+
+    // spec: S-0306 claim 27, S-0616 F12. Each square fits in u64, but
+    // their sum does not. The wrapped legacy displacement is one per axis.
+    let mut r = testkit::combat_ruleset();
+    r.globals.quirks.railgun_collinear_hits = false;
+    let lo = Pos::new(i32::MIN, i32::MIN, i32::MIN);
+    let hi = Pos::new(i32::MAX, i32::MAX, i32::MAX);
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, 20, 410);
+        if capped {
+            w.activate_object_cap();
+        }
+        assert_eq!(
+            projectile::d3(&w, hi, lo),
+            if capped { i32::MAX } else { 1 }
+        );
+
+        // Only a widened x component keeps the midpoint on this beam.
+        let from = Pos::new(i32::MIN, 0, 0);
+        let to = Pos::new(0, 1 << 30, 0);
+        let mid = Pos::new(-(1 << 30), 1 << 29, 0);
+        assert_eq!(railgun::near_line(&w, from, to, mid, 1), capped);
+    }
+}
+
+#[test]
+fn r22_projectile_detonation_uses_extreme_heights_for_area_and_debris() {
+    use glasnost_sim::{
+        combat::{area, effects::Effect, projectile},
+        world::Pos,
+    };
+
+    // spec: S-0303 claims 7, 21 and 22, S-0205 claim 1.
+    let mut r = testkit::combat_ruleset();
+    r.globals.quirks.table_root_distance = false;
+    r.sim.general.metallic_debris = Some(vec!["CHIP".into()]);
+    let wh = r.sim.warheads.get_mut("SA").unwrap();
+    wh.min_debris = Some(1);
+    wh.max_debris = Some(2);
+    for capped in [false, true] {
+        let mut w = testkit::game_with(&r, 20, 411);
+        if capped {
+            w.activate_object_cap();
+        }
+        let cell = testkit::mid(20, 0, 0);
+        w.cells.grid.get_mut(cell).unwrap().level = 1;
+        let tower = testkit::spawn(&mut w, Kind::Building, "TOWER", 1, cell, 0);
+        let low = Pos::centre(cell, i32::MIN);
+        let d = area::object_distance(&w, low, tower);
+        let legacy = i32::MIN.wrapping_sub(104) - 208;
+        assert_eq!(d, if capped { 0 } else { legacy });
+        let weapon = w.rules().combat.weapon_index["Rifle"];
+        let point = Pos::centre(testkit::mid(20, 4, 0), 0);
+        let rng = w.rng.clone();
+        for z in [i32::MIN, i32::MAX] {
+            w.effects.clear();
+            let q = Pos::centre(cell, z);
+            projectile::projectile_detonation(&mut w, weapon, 1, point, None, None, q, false);
+            let raised = if capped {
+                z.saturating_add(20)
+            } else {
+                z.wrapping_add(20)
+            };
+            assert!(w.effects.iter().any(|e| matches!(
+                e, Effect::Anim { name, pos, .. } if name == "CHIP" && pos.z == raised
+            )));
+        }
+        assert_eq!(w.rng, rng);
+    }
+}
