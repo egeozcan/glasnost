@@ -223,7 +223,9 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
         None
     } else if wr.disk_laser {
         // spec: S-0615 claim 12 (a disc-laser weapon's shot makes a disc laser instead of a projectile, holding D_s)
-        crate::disc::shot(w, firer, weapon, shot_target, damage);
+        if !crate::disc::shot(w, firer, weapon, shot_target, damage) {
+            return false;
+        }
         None
     } else {
         crate::combat::projectile::launch(w, firer, weapon, shot_target, fp, damage)

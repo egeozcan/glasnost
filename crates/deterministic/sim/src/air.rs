@@ -1533,7 +1533,12 @@ fn point_from(
     // spec: S-0501 claim 6 (a movement point accepted while the aircraft has a target and ammunition: its world height becomes the terrain height there plus the cruise height)
     if raised {
         let cruise = ty_or(w, id, t).cruise;
-        p.z = w.surface_at(p.x, p.y) + cruise;
+        let surface = w.surface_at(p.x, p.y);
+        p.z = if w.object_cap_active() {
+            surface.saturating_add(cruise)
+        } else {
+            surface.wrapping_add(cruise)
+        };
     }
     if let Target::Object(k) = d
         && w.obj(id).is_some_and(|o| o.contact == Some(k))
@@ -1580,23 +1585,32 @@ fn heading_point(w: &World, d: Target) -> Pos {
 /// The truncated table root of the planar squared difference (S-0204
 /// claim 5).
 pub(crate) fn planar(w: &World, a: Pos, b: Pos) -> i32 {
-    let dx = i64::from(a.x - b.x);
-    let dy = i64::from(a.y - b.y);
     let q = w.rules().quirks;
-    root_floor(
-        (dx * dx + dy * dy) as u64,
-        q.table_root_distance,
-        w.rules().mode,
-    )
-    .min(i32::MAX as u64) as i32
+    let sq = if w.object_cap_active() {
+        let dx = i128::from(a.x) - i128::from(b.x);
+        let dy = i128::from(a.y) - i128::from(b.y);
+        u64::try_from(dx * dx + dy * dy).unwrap_or(u64::MAX)
+    } else {
+        let dx = i64::from(a.x.wrapping_sub(b.x));
+        let dy = i64::from(a.y.wrapping_sub(b.y));
+        dx.wrapping_mul(dx).wrapping_add(dy.wrapping_mul(dy)) as u64
+    };
+    root_floor(sq, q.table_root_distance, w.rules().mode).min(i32::MAX as u64) as i32
 }
 
 fn toward(w: &World, from: Pos, to: Pos) -> Facing {
-    direction(
-        i64::from(to.x - from.x),
-        i64::from(to.y - from.y),
-        w.rules().quirks.table_direction,
-    )
+    let (dx, dy) = if w.object_cap_active() {
+        (
+            i64::from(to.x) - i64::from(from.x),
+            i64::from(to.y) - i64::from(from.y),
+        )
+    } else {
+        (
+            i64::from(to.x.wrapping_sub(from.x)),
+            i64::from(to.y.wrapping_sub(from.y)),
+        )
+    };
+    direction(dx, dy, w.rules().quirks.table_direction)
 }
 
 /// Whether the locomotor has stopped (claim 40): no unfinished flight and
@@ -1993,9 +2007,33 @@ fn firing_spot(w: &mut World, id: ObjectId, tg: Target) -> Option<CellXY> {
     }
     .unwrap_or(own_pos);
     // spec: S-0501 claim 39 (radii rho − 256, rho − 512, …, only those strictly above 256; the largest circle with any eligible candidate)
-    let mut radius = rho - 256; // spec: S-0501 Constants (firing-spot radius interval 256)
+    const RING_STEP: i64 = 256; // spec: S-0501 Constants (firing-spot radius interval 256)
+    let capped = w.object_cap_active();
+    let mut radius: i64 = i64::from(rho) - RING_STEP;
+    if capped && radius > RING_STEP {
+        // Skip radii geometrically incapable of intersecting the legal map square
+        // while preserving the exact `radius mod 256` residue and descending order.
+        let side_leptons = i64::from(w.cells.grid.footprint().coordinate_side()) * RING_STEP;
+        let max_dx = i64::from(tp.x)
+            .abs()
+            .max((side_leptons - i64::from(tp.x)).abs());
+        let max_dy = i64::from(tp.y)
+            .abs()
+            .max((side_leptons - i64::from(tp.y)).abs());
+        // nocite: design: triangle-inequality outer bound plus 2-cell trig margin
+        let max_reach = max_dx.saturating_add(max_dy).saturating_add(RING_STEP * 2);
+        if radius > max_reach {
+            let excess = radius - max_reach;
+            let steps = (excess + (RING_STEP - 1)) / RING_STEP;
+            radius -= steps * RING_STEP;
+        }
+    }
     // spec: S-0501 claim 39 (only radii strictly above 256)
-    while radius > 256 {
+    while radius > RING_STEP {
+        if capped && !w.consume_scripted_secondary() {
+            return None;
+        }
+        let r_i32 = radius as i32;
         let mut records: Vec<CellXY> = Vec::new();
         let mut best: Option<i32> = None;
         // spec: S-0501 claim 39 (facings 0, 4096, …, 61440 in order)
@@ -2003,7 +2041,7 @@ fn firing_spot(w: &mut World, id: ObjectId, tg: Target) -> Option<CellXY> {
             let f = (k * 4096) as Facing; // spec: S-0501 Constants (firing-spot angular interval 4096)
             // spec: S-0501 claim 39 (F3's trigonometry and truncation applied to T and the radius)
             let bias = w.rules().quirks.table_trig_negative_bias; // spec: S-0105 F1 (quirks.table_trig_negative_bias)
-            let (x, y) = crate::walk::step_point_b(tp.x, tp.y, f, radius, true, mode, bias);
+            let (x, y) = crate::walk::step_point_b(tp.x, tp.y, f, r_i32, true, mode, bias);
             // spec: S-0501 claim 39 (the cell: integer division toward zero by 256)
             let c = CellXY::new(x / 256, y / 256);
             // spec: S-0501 claim 39 (inside the height-aware usable area and passing the reservation test, the aircraft itself counting; no passability or F7 test)
@@ -2030,7 +2068,7 @@ fn firing_spot(w: &mut World, id: ObjectId, tg: Target) -> Option<CellXY> {
             let prev = records.len().checked_sub(2).map_or(last, |i| records[i]); // spec: S-0501 claim 39 (the preceding record; with one record the last)
             return Some(if u < 50 { last } else { prev }); // spec: S-0501 claim 39 (below 50 the last record's cell)
         }
-        radius -= 256; // spec: S-0501 Constants (firing-spot radius interval 256)
+        radius -= RING_STEP;
     }
     None
 }
@@ -2804,7 +2842,7 @@ fn tick_flight(w: &mut World, id: ObjectId, started_landing: bool) -> bool {
     }
     let dp = dest.map(|d| flight_point_of(w, id, d, Some(&t)));
     let d = dp.map(|p| planar(w, here, p));
-    let dest_above = dp.map(|p| p.z - w.surface_at(p.x, p.y));
+    let dest_above = dp.map(|p| rel_surface(w, p.z, w.surface_at(p.x, p.y)));
     // spec: S-0501 claim 6 (holding height: destination more than 120 leptons above terrain, a target with ammunition left, the run lock, or a type that is not landable)
     // spec: S-0501 claim 6 (an enter movement update clears the mark)
     let entering = current == Some(Behaviour::Enter);
@@ -3198,8 +3236,14 @@ fn landing_step(w: &mut World, id: ObjectId, t: &Ty, started: bool) -> bool {
         touchdown(w, id, true);
     } else {
         // spec: S-0501 claim 7 (a refused cell: it rises by 10 leptons and starts to take off again)
+        const REFUSED_RISE: i32 = 10; // spec: S-0501 claim 7 (rises by 10 leptons)
+        let capped = w.object_cap_active();
         if let Some(ob) = w.obj_mut(id) {
-            ob.pos.z += 10;
+            ob.pos.z = if capped {
+                ob.pos.z.saturating_add(REFUSED_RISE)
+            } else {
+                ob.pos.z.wrapping_add(REFUSED_RISE)
+            };
         }
         if let Some(s) = st_mut(w, id) {
             s.landing = false;
@@ -5144,8 +5188,13 @@ pub(crate) fn set_lock(w: &mut World, id: ObjectId, on: bool) {
 /// (claim 20's kamikaze removal).
 fn full_burst(w: &mut World, id: ObjectId, tg: Target) -> bool {
     let b = primary(w, id).map_or(1, |wp| w.rules().combat.weapon(wp).burst.max(1));
+    let capped = w.object_cap_active();
     let mut ordinary = false;
-    for _ in 0..b {
+    for i in 0..b {
+        // nocite: design: bound repeated same-tick burst shots in capped scripted matches
+        if i > 0 && capped && !w.consume_scripted_secondary() {
+            break;
+        }
         ordinary |= not_a_drop(w, id);
         if !crate::combat::fire::shot(w, id, 0, tg) {
             break;

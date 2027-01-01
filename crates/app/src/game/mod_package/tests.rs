@@ -653,6 +653,57 @@ fn matching_gameplay_programs_warn_but_still_run_in_order() {
 #[test]
 fn documented_gameplay_patterns_parse_via_production_manifest_validator() {
     let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
+    let schema_val: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../data/schema/mod.schema.json"))
+            .expect("data/schema/mod.schema.json must be valid JSON");
+    let script_props = schema_val["properties"]["scripts"]["items"]["properties"]
+        .as_object()
+        .expect("mod.schema.json must define scripts.items.properties");
+    for prop in [
+        "file",
+        "api_version",
+        "events",
+        "every",
+        "units",
+        "buildings",
+        "houses",
+        "override_victory",
+    ] {
+        assert!(
+            script_props.contains_key(prop),
+            "mod.schema.json missing script property {prop}"
+        );
+    }
+    let schema_events: std::collections::BTreeSet<&str> = script_props["events"]["items"]["enum"]
+        .as_array()
+        .expect("mod.schema.json must define scripts.items.properties.events.items.enum")
+        .iter()
+        .map(|v| v.as_str().expect("event enum entry must be string"))
+        .collect();
+    for ev in [
+        "start",
+        "entered",
+        "captured",
+        "damaged",
+        "destroyed",
+        "building_constructed",
+        "building_sold",
+        "building_captured",
+        "building_damaged",
+        "building_destroyed",
+        "production_queued",
+        "production_completed",
+        "production_cancelled",
+        "weapon_fired",
+        "superweapon_launched",
+        "house_defeated",
+        "victory",
+    ] {
+        assert!(
+            schema_events.contains(ev),
+            "mod.schema.json missing gameplay event {ev}"
+        );
+    }
     let mut parsed = 0usize;
     let mut in_lua = false;
     let mut buf = String::new();
@@ -670,6 +721,25 @@ fn documented_gameplay_patterns_parse_via_production_manifest_validator() {
             };
             let entry: serde_json::Value = serde_json::from_str(raw_manifest.trim())
                 .unwrap_or_else(|e| panic!("invalid JSON manifest in docs: {e}: {raw_manifest}"));
+            // Verify every documented manifest key & event is permitted by mod.schema.json.
+            for (k, _) in entry
+                .as_object()
+                .expect("documented manifest entry must be JSON object")
+            {
+                assert!(
+                    script_props.contains_key(k),
+                    "documented manifest key {k} not allowed by mod.schema.json"
+                );
+            }
+            if let Some(evs) = entry.get("events").and_then(|v| v.as_array()) {
+                for ev in evs {
+                    let s = ev.as_str().expect("event must be string");
+                    assert!(
+                        schema_events.contains(s),
+                        "documented manifest event {s} not allowed by mod.schema.json"
+                    );
+                }
+            }
             let file = entry["file"]
                 .as_str()
                 .expect("documented manifest must include string file")

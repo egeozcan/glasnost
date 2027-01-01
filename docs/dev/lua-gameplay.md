@@ -400,10 +400,18 @@ for side in range(0, 1) do
     local carriers = game.units_with_tag("flag", side)
     if f.carrier then
         -- Keep f.carrier assigned while temporarily off-map (e.g. inside a transport).
-        -- If absent for 300 ticks (e.g. destroyed inside a transport), return the flag to base;
-        -- any later re-emerging unit has its stale tag cleared below.
-        if #carriers > 0 then
-            local c = carriers[1]
+        -- Resolve the exact recorded carrier ID and clear any stale tags from earlier
+        -- carriers that re-emerged after a timeout. If absent for 300 ticks (e.g.
+        -- destroyed inside a transport), return the flag to base.
+        local c = nil
+        for _, u in ipairs(carriers) do
+            if u.id == f.carrier then
+                c = u
+            else
+                unit.set_tag(u, "flag", nil)
+            end
+        end
+        if c then
             f.missing_since = nil
             f.x = c.x
             f.y = c.y
@@ -524,6 +532,8 @@ if game.tick == 0 then
     memory.ready = false
     memory.spawned = {}
     memory.kings = {}
+    memory.king_ids = {}
+    memory.missing_since = {}
     local players = {}
     for _, h in ipairs(game.houses) do
         if h.role == "player" and not h.removed and not h.observer and h.start_x then
@@ -547,17 +557,26 @@ if game.tick == 0 then
     end
     return
 end
-if not memory.ready then
-    local destroyed_owner = {}
-    for _, e in ipairs(game.events) do
-        if e.kind == "destroyed" and e.owner ~= nil then
+local destroyed_ids = {}
+local destroyed_owner = {}
+for _, e in ipairs(game.events) do
+    if e.kind == "destroyed" then
+        destroyed_ids[e.id] = true
+        if e.owner ~= nil then
             destroyed_owner[e.owner] = true
         end
     end
+end
+if not memory.ready then
     local count = 0
     for _, h in ipairs(game.houses) do
         if memory.spawned[h.id] then
-            if #game.units_with_tag("king", h.id) > 0 or destroyed_owner[h.id] then
+            local ks = game.units_with_tag("king", h.id)
+            if #ks > 0 then
+                memory.kings[h.id] = true
+                memory.king_ids[h.id] = ks[1].id
+                count = count + 1
+            elseif destroyed_owner[h.id] then
                 memory.kings[h.id] = true
                 count = count + 1
             end
@@ -571,9 +590,26 @@ if not memory.ready then
 end
 local lost = {}
 for _, h in ipairs(game.houses) do
-    if memory.kings[h.id] and not h.defeated and #game.units_with_tag("king", h.id) == 0 then
-        game.defeat_house(h.id, true)
-        lost[h.id] = true
+    if memory.kings[h.id] and not h.defeated then
+        local ks = game.units_with_tag("king", h.id)
+        if #ks > 0 then
+            memory.king_ids[h.id] = ks[1].id
+            memory.missing_since[h.id] = nil
+        else
+            local kid = memory.king_ids[h.id]
+            local king_died = (kid and destroyed_ids[kid]) or (not kid and destroyed_owner[h.id])
+            if king_died then
+                game.defeat_house(h.id, true)
+                lost[h.id] = true
+            elseif not memory.missing_since[h.id] then
+                -- Tolerate temporary off-map absence (e.g. boarding a transport);
+                -- defeat after 300 ticks if the king never re-emerges.
+                memory.missing_since[h.id] = game.tick
+            elseif game.tick - memory.missing_since[h.id] >= 300 then
+                game.defeat_house(h.id, true)
+                lost[h.id] = true
+            end
+        end
     end
 end
 local alive = {}

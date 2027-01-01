@@ -1178,6 +1178,11 @@ impl Game {
                         "unexpected gameplay extension in v1-only scripted save".into(),
                     ));
                 }
+                if scripts.has_v2() && world.next_id == u32::MAX {
+                    return Err(SaveError::Format(
+                        "next_id does not exceed every object id in the save".into(),
+                    ));
+                }
                 if world.override_victory() != scripts.override_victory() {
                     return Err(SaveError::Format(
                         "gameplay victory override disagrees with saved world".into(),

@@ -760,11 +760,13 @@ impl World {
         id
     }
 
-    /// Allocates a fresh object ID if doing so keeps `next_id` strictly below
-    /// `u32::MAX` (preserving non-wrapping IDs and the `save::load` invariant).
+    /// Allocates a fresh object ID. In capped gameplay matches, keeps `next_id`
+    /// strictly below `u32::MAX` (preserving the capped save invariant); in
+    /// uncapped/legacy matches, permits the final representable allocation
+    /// (`u32::MAX - 1` -> `u32::MAX`) while still preventing actual `u32` overflow.
     pub(crate) fn try_new_id(&mut self) -> Option<ObjectId> {
         let next = self.next_id.checked_add(1)?;
-        if next == u32::MAX {
+        if self.object_cap_active() && next == u32::MAX {
             return None;
         }
         let id = ObjectId(self.next_id);
@@ -792,12 +794,16 @@ impl World {
     }
 
     /// Whether allocating `count` IDs (while reserving `reserve` additional IDs)
-    /// keeps `next_id` strictly below `u32::MAX`, preserving non-wrapping IDs
-    /// and the `save::load` invariant (`next_id < u32::MAX`).
+    /// fits within the remaining non-overflowing ID space (`< u32::MAX` in
+    /// capped gameplay worlds, `<= u32::MAX` in legacy uncapped worlds).
     pub(crate) fn has_id_headroom(&self, count: usize, reserve: usize) -> bool {
         let need = count.saturating_add(reserve);
-        let remaining =
-            usize::try_from((u32::MAX - 1).saturating_sub(self.next_id)).unwrap_or(usize::MAX);
+        let limit = if self.object_cap_active() {
+            u32::MAX - 1
+        } else {
+            u32::MAX
+        };
+        let remaining = usize::try_from(limit.saturating_sub(self.next_id)).unwrap_or(usize::MAX);
         need <= remaining
     }
 

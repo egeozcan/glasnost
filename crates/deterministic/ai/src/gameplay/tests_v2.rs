@@ -8049,3 +8049,621 @@ fn r16_fire_particle_reload_targetless_steer_legacy_turn_air_transition_legacy_n
         "flag must recover to base after 300 ticks of off-map absence so another unit can pick it up"
     );
 }
+
+#[test]
+fn r17_disc_burst_bounce_spread_armed_air_shot_speed_legacy_steer_firing_spot_and_legacy_ids() {
+    use glasnost_rules::sim::{
+        AnimationType, BuildingType, OverlayType, ProjectileType, TerrainObjectType, UnitType,
+        WeaponType,
+    };
+    use glasnost_sim::world::Pos;
+
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+
+    // 1. P0-1: Aircraft disc-laser weapon with `burst = i32::MAX` in a capped match
+    //    must stop within the disc cap & secondary work budget instead of OOMing.
+    let mut r_disc = fixture::ruleset();
+    r_disc.sim.projectiles.insert(
+        "DISCP17".into(),
+        ProjectileType {
+            rot: Some(2),
+            ..Default::default()
+        },
+    );
+    r_disc.sim.weapons.insert(
+        "DISCW17".into(),
+        WeaponType {
+            damage: Some(10),
+            speed: Some(100),
+            range: Some(Decimal("8".into())),
+            projectile: Some("DISCP17".into()),
+            warhead: Some("HE".into()),
+            disk_laser: Some(true),
+            burst: Some(i32::MAX),
+            ..Default::default()
+        },
+    );
+    let mut disc_jet: UnitType = r_disc.sim.aircraft.get("JET").unwrap().clone();
+    disc_jet.primary = Some("DISCW17".into());
+    disc_jet.combat.ammo = Some(5);
+    disc_jet.locomotor = Some(glasnost_rules::sim::Locomotor::Fly);
+    r_disc
+        .registries
+        .entry("aircraft".into())
+        .or_default()
+        .push("DISCJET17".into());
+    r_disc.sim.aircraft.insert("DISCJET17".into(), disc_jet);
+    let disc_rules = Arc::new(SimRules::new(&r_disc, "synthetic-r17-disc-burst"));
+    let mut w_disc = glasnost_sim::load::new_game(
+        disc_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(360),
+    )
+    .unwrap();
+    w_disc.gameplay_ext_mut().object_cap = true;
+    let dj = testkit::spawn(&mut w_disc, Kind::Aircraft, "DISCJET17", 0, tc, 0);
+    let tgt_d = testkit::spawn(&mut w_disc, Kind::Vehicle, "CART", 1, fixture::at(3, 0), 0);
+    let p_att = compile_v2(
+        &format!(
+            "local u = game.units_in_radius({}, {}, 0)[1]\n\
+             local t = game.units_in_radius({}, {}, 0)[1]\n\
+             unit.order_attack(u, t)",
+            tc.x,
+            tc.y,
+            fixture::at(3, 0).x,
+            fixture::at(3, 0).y,
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_d = Scripts::new(&[p_att]).unwrap();
+    sc_d.before_tick(&mut w_disc, 360);
+    assert_eq!(sc_d.faults().next(), None);
+    for _ in 0..40 {
+        glasnost_sim::tick::step(&mut w_disc);
+        assert!(
+            w_disc.discs.len() <= glasnost_sim::disc::MAX_SCRIPTED_DISCS,
+            "capped disc-laser count must stay <= {} (got {})",
+            glasnost_sim::disc::MAX_SCRIPTED_DISCS,
+            w_disc.discs.len()
+        );
+    }
+    let _ = (dj, tgt_d);
+
+    // 2. P0-2: Bouncing resource animation with `tiberium_spread_radius = 1_000_000`
+    //    and a tree on an adjacent germinable cell finishes within the capped budget.
+    let mut r_bnc = fixture::ruleset();
+    r_bnc
+        .registries
+        .entry("overlays".into())
+        .or_default()
+        .push("TIB17".into());
+    r_bnc.sim.overlays.insert(
+        "TIB17".into(),
+        OverlayType {
+            tiberium: Some(true),
+            ..Default::default()
+        },
+    );
+    r_bnc
+        .registries
+        .entry("terrain_objects".into())
+        .or_default()
+        .push("TREE17".into());
+    r_bnc
+        .sim
+        .terrain_objects
+        .insert("TREE17".into(), TerrainObjectType::default());
+    r_bnc
+        .registries
+        .entry("animations".into())
+        .or_default()
+        .push("BNCTIB17".into());
+    r_bnc.sim.animations.insert(
+        "BNCTIB17".into(),
+        AnimationType {
+            bouncer: Some(true),
+            is_tiberium: Some(true),
+            tiberium_spawn_type: Some("TIB17".into()),
+            tiberium_spread_radius: Some(1_000_000),
+            frame_count: Some(4),
+            rate: Some(60),
+            ..Default::default()
+        },
+    );
+    let bnc_rules = Arc::new(SimRules::new(&r_bnc, "synthetic-r17-bounce-spread"));
+    let mut w_bnc = glasnost_sim::load::new_game(
+        bnc_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(361),
+    )
+    .unwrap();
+    w_bnc.gameplay_ext_mut().object_cap = true;
+    // Place a tree on an adjacent cell so `offer` returns `Offer::Nothing` repeatedly.
+    let adj = CellXY::new(tc.x + 1, tc.y);
+    let tree_ti = w_bnc
+        .rules()
+        .index_of(Kind::Terrain, "TREE17")
+        .expect("TREE17 terrain registered");
+    let tree = glasnost_sim::objects::create(&mut w_bnc, Kind::Terrain, tree_ti, None);
+    glasnost_sim::objects::place(&mut w_bnc, tree, Pos::centre(adj, 0), 0);
+    glasnost_sim::combat::effects::anim(&mut w_bnc, "BNCTIB17", Pos::centre(tc, 10));
+    for _ in 0..40 {
+        glasnost_sim::tick::step(&mut w_bnc);
+    }
+    assert!(
+        w_bnc.scripted_secondary_ops <= 2_048,
+        "bouncing resource spread must stay within capped secondary work budget (got {})",
+        w_bnc.scripted_secondary_ops
+    );
+
+    // 3. P0-3: Landable armed strafer with `FlightLevel = i32::MAX` ordered via
+    //    `unit.order_attack_cell` onto level-1 terrain must not overflow destination height.
+    let mut r_str = fixture::ruleset();
+    let mut strafer: UnitType = r_str.sim.aircraft.get("JET").unwrap().clone();
+    strafer.econ.flight_level = Some(i32::MAX);
+    strafer.locomotor = Some(glasnost_rules::sim::Locomotor::Fly);
+    strafer.primary = Some("Missile".into());
+    strafer.combat.ammo = Some(2);
+    strafer.econ.landable = Some(true);
+    r_str
+        .registries
+        .entry("aircraft".into())
+        .or_default()
+        .push("STRAF17".into());
+    r_str.sim.aircraft.insert("STRAF17".into(), strafer);
+    let str_rules = Arc::new(SimRules::new(&r_str, "synthetic-r17-armed-air"));
+    let mut map_l1 = fixture::map();
+    let target_cell = fixture::at(4, 0);
+    map_l1.cells.get_mut(target_cell).unwrap().level = 1;
+    let mut w_str = glasnost_sim::load::new_game(
+        str_rules,
+        &map_l1,
+        fixture::catalogue(),
+        &fixture::setup(362),
+    )
+    .unwrap();
+    let st_ti = w_str.rules().index_of(Kind::Aircraft, "STRAF17").unwrap();
+    let st_id = glasnost_sim::objects::create(&mut w_str, Kind::Aircraft, st_ti, Some(HouseId(0)));
+    glasnost_sim::objects::place(&mut w_str, st_id, Pos::centre(tc, 0), 0);
+    let p_str = compile_v2(
+        &format!(
+            "local u = game.units_in_radius({}, {}, 0)[1]\n\
+             unit.order_attack_cell(u, {}, {})",
+            tc.x, tc.y, target_cell.x, target_cell.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_str = Scripts::new(&[p_str]).unwrap();
+    sc_str.before_tick(&mut w_str, 362);
+    assert_eq!(sc_str.faults().next(), None);
+    for _ in 0..20 {
+        glasnost_sim::tick::step(&mut w_str);
+    }
+    assert!(w_str.obj(st_id).is_some());
+
+    // 4. P0-4 & P1-1: Building with extreme `target_coord_offset` (`i32::MIN` and `i32::MAX`)
+    //    must not overflow `shot_speed` or `aim_target_point`, AND legacy vs capped
+    //    steering with `table_root_distance = false` must keep the projectile in flight
+    //    rather than falsely casting `root_n > i32::MAX` negative.
+    let mut r_off = fixture::ruleset();
+    r_off.globals.quirks.table_root_distance = false;
+    let mut b_min: BuildingType = r_off.sim.buildings.get("POWERPLANT").unwrap().clone();
+    b_min.target_coord_offset = Some([i32::MIN, i32::MIN, 0]);
+    let mut b_max: BuildingType = r_off.sim.buildings.get("POWERPLANT").unwrap().clone();
+    b_max.target_coord_offset = Some([i32::MAX, i32::MAX, 0]);
+    let mut b_steer: BuildingType = r_off.sim.buildings.get("POWERPLANT").unwrap().clone();
+    b_steer.target_coord_offset = Some([i32::MIN, 0, 0]);
+    r_off
+        .registries
+        .entry("buildings".into())
+        .or_default()
+        .extend(["BMIN17".into(), "BMAX17".into(), "BSTEER17".into()]);
+    r_off.sim.buildings.insert("BMIN17".into(), b_min);
+    r_off.sim.buildings.insert("BMAX17".into(), b_max);
+    r_off.sim.buildings.insert("BSTEER17".into(), b_steer);
+    r_off.sim.projectiles.insert(
+        "ARC17".into(),
+        ProjectileType {
+            rot: Some(0),
+            arcing: Some(true),
+            ..Default::default()
+        },
+    );
+    r_off.sim.weapons.insert(
+        "ARCW17".into(),
+        WeaponType {
+            damage: Some(10),
+            speed: Some(40),
+            range: Some(Decimal("10".into())),
+            projectile: Some("ARC17".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    r_off.sim.projectiles.insert(
+        "STEER17P".into(),
+        ProjectileType {
+            rot: Some(1),
+            arm: Some(10),
+            ..Default::default()
+        },
+    );
+    r_off.sim.weapons.insert(
+        "STEER17W".into(),
+        WeaponType {
+            damage: Some(10),
+            speed: Some(10),
+            range: Some(Decimal("10".into())),
+            projectile: Some("STEER17P".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    let off_rules = Arc::new(SimRules::new(&r_off, "synthetic-r17-coord-offset"));
+    for capped in [false, true] {
+        // 4a. P0-4: `shot_speed` + `aim_target_point` on extreme min & max offsets.
+        let mut w_off = glasnost_sim::load::new_game(
+            off_rules.clone(),
+            &fixture::map(),
+            fixture::catalogue(),
+            &fixture::setup(363),
+        )
+        .unwrap();
+        if capped {
+            w_off.gameplay_ext_mut().object_cap = true;
+        }
+        let b1 = testkit::spawn(&mut w_off, Kind::Building, "BMIN17", 1, tc, 0);
+        let b2 = testkit::spawn(
+            &mut w_off,
+            Kind::Building,
+            "BMAX17",
+            1,
+            fixture::at(0, 4),
+            0,
+        );
+        let firer = testkit::spawn(&mut w_off, Kind::Vehicle, "CART", 0, fixture::at(2, 2), 0);
+        let arcw = w_off.rules().combat.weapon_index["ARCW17"];
+        let fp = w_off.obj(firer).unwrap().pos;
+        let _ = glasnost_sim::combat::projectile::launch(
+            &mut w_off,
+            firer,
+            arcw,
+            glasnost_sim::world::Target::Object(b1),
+            fp,
+            10,
+        );
+        let _ = glasnost_sim::combat::projectile::launch(
+            &mut w_off,
+            firer,
+            arcw,
+            glasnost_sim::world::Target::Object(b2),
+            fp,
+            10,
+        );
+
+        // 4b. P1-1: Slow ROT=1 steering projectile against `target_coord_offset = [i32::MIN, 0, 0]`
+        //     stays in flight in BOTH legacy (wrapping X diff -> large positive sd) and capped
+        //     (clamped `root_n` <= i32::MAX -> large positive sd), never wrapping negative.
+        let mut w_st = glasnost_sim::load::new_game(
+            off_rules.clone(),
+            &fixture::map(),
+            fixture::catalogue(),
+            &fixture::setup(364),
+        )
+        .unwrap();
+        if capped {
+            w_st.gameplay_ext_mut().object_cap = true;
+        }
+        let bs = testkit::spawn(&mut w_st, Kind::Building, "BSTEER17", 1, tc, 0);
+        let sh = testkit::spawn(&mut w_st, Kind::Vehicle, "CART", 0, fixture::at(2, 0), 0);
+        let sw = w_st.rules().combat.weapon_index["STEER17W"];
+        let sp = Pos::new(
+            w_st.obj(sh).unwrap().pos.x,
+            w_st.obj(sh).unwrap().pos.y,
+            300,
+        );
+        let pid = glasnost_sim::combat::projectile::launch(
+            &mut w_st,
+            sh,
+            sw,
+            glasnost_sim::world::Target::Object(bs),
+            sp,
+            10,
+        )
+        .unwrap();
+        glasnost_sim::combat::projectile::turn(&mut w_st, pid);
+        assert!(
+            w_st.projectiles.contains_key(&pid),
+            "steering projectile must remain in flight (not falsely detonate via negative root cast), capped={capped}"
+        );
+    }
+
+    // 5. P1-2: Non-strafing aircraft with `ROT = 2` visible projectile and range
+    //    `8388607` cells (`2147483392` leptons) must finish `firing_spot` rapidly
+    //    in a capped match via geometric radius skipping + secondary budget.
+    let mut r_rng = fixture::ruleset();
+    r_rng.sim.projectiles.insert(
+        "HUGEP17".into(),
+        ProjectileType {
+            rot: Some(2),
+            inviso: Some(false),
+            ..Default::default()
+        },
+    );
+    r_rng.sim.weapons.insert(
+        "HUGEW17".into(),
+        WeaponType {
+            damage: Some(10),
+            speed: Some(40),
+            range: Some(Decimal("8388607".into())),
+            projectile: Some("HUGEP17".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    let mut huge_jet: UnitType = r_rng.sim.aircraft.get("JET").unwrap().clone();
+    huge_jet.primary = Some("HUGEW17".into());
+    huge_jet.combat.ammo = Some(2);
+    huge_jet.locomotor = Some(glasnost_rules::sim::Locomotor::Fly);
+    r_rng
+        .registries
+        .entry("aircraft".into())
+        .or_default()
+        .push("HUGEJET17".into());
+    r_rng.sim.aircraft.insert("HUGEJET17".into(), huge_jet);
+    let rng_rules = Arc::new(SimRules::new(&r_rng, "synthetic-r17-firing-spot"));
+    let mut w_rng = glasnost_sim::load::new_game(
+        rng_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(365),
+    )
+    .unwrap();
+    w_rng.gameplay_ext_mut().object_cap = true;
+    let hj = testkit::spawn(&mut w_rng, Kind::Aircraft, "HUGEJET17", 0, tc, 0);
+    let tgt_h = testkit::spawn(&mut w_rng, Kind::Vehicle, "CART", 1, fixture::at(3, 0), 0);
+    let _ = glasnost_sim::orders::issue(
+        &mut w_rng,
+        HouseId(0),
+        glasnost_sim::orders::Order::Behaviour {
+            actor: hj,
+            behaviour: glasnost_sim::rules::Behaviour::Attack,
+            attack_move: false,
+            target: Some(glasnost_sim::world::Target::Object(tgt_h)),
+            dest: None,
+        },
+    );
+    for _ in 0..8 {
+        glasnost_sim::tick::step(&mut w_rng);
+    }
+    assert!(
+        w_rng.scripted_secondary_ops <= 2_048,
+        "huge-range firing_spot search must complete within capped secondary budget"
+    );
+
+    // 6. P1-3: Legacy uncapped worlds preserve the final representable ID allocation
+    //    (`u32::MAX - 1` -> `u32::MAX`) and `save::load` acceptance of `next_id == u32::MAX`,
+    //    while refusing overflow past `u32::MAX` and keeping capped worlds `< u32::MAX`.
+    let mut r_id = fixture::ruleset();
+    r_id.registries
+        .entry("animations".into())
+        .or_default()
+        .push("IDAN17".into());
+    r_id.sim.animations.insert(
+        "IDAN17".into(),
+        AnimationType {
+            frame_count: Some(4),
+            rate: Some(60),
+            ..Default::default()
+        },
+    );
+    let id_rules = Arc::new(SimRules::new(&r_id, "synthetic-r17-legacy-ids"));
+    let mut w_leg_id = glasnost_sim::load::new_game(
+        id_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(366),
+    )
+    .unwrap();
+    w_leg_id.next_id = u32::MAX - 1;
+    let s1 = glasnost_sim::anims::spawn(
+        &mut w_leg_id,
+        "IDAN17",
+        Some(pt),
+        glasnost_sim::anims::Spawn::default(),
+    );
+    assert_eq!(
+        s1.id,
+        Some(ObjectId(u32::MAX - 1)),
+        "legacy uncapped world must preserve final representable allocation u32::MAX - 1"
+    );
+    assert_eq!(w_leg_id.next_id, u32::MAX);
+    // Saving & loading this legacy world at `next_id == u32::MAX` must succeed!
+    let leg_save = glasnost_sim::save::save(&w_leg_id);
+    let mut w_leg_reloaded =
+        glasnost_sim::save::load(&leg_save, id_rules.clone(), fixture::catalogue())
+            .expect("legacy uncapped save with next_id == u32::MAX must load");
+    assert_eq!(w_leg_reloaded.next_id, u32::MAX);
+    // Attempting one more allocation at `u32::MAX` must refuse without overflowing!
+    let s2 = glasnost_sim::anims::spawn(
+        &mut w_leg_reloaded,
+        "IDAN17",
+        Some(pt),
+        glasnost_sim::anims::Spawn::default(),
+    );
+    assert_eq!(
+        s2.id, None,
+        "allocation at u32::MAX must refuse without wrapping"
+    );
+    assert_eq!(w_leg_reloaded.next_id, u32::MAX);
+
+    // Capped counterpart: refuses `u32::MAX - 1` allocation and rejects `next_id == u32::MAX` saves.
+    let mut w_cap_id = glasnost_sim::load::new_game(
+        id_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(367),
+    )
+    .unwrap();
+    w_cap_id.gameplay_ext_mut().object_cap = true;
+    w_cap_id.next_id = u32::MAX - 1;
+    let s_cap = glasnost_sim::anims::spawn(
+        &mut w_cap_id,
+        "IDAN17",
+        Some(pt),
+        glasnost_sim::anims::Spawn::default(),
+    );
+    assert_eq!(s_cap.id, None, "capped world must reserve u32::MAX");
+    w_cap_id.next_id = u32::MAX;
+    let cap_save = glasnost_sim::save::save(&w_cap_id);
+    assert!(
+        glasnost_sim::save::load(&cap_save, id_rules, fixture::catalogue()).is_err(),
+        "capped save with next_id == u32::MAX must be rejected"
+    );
+
+    // 7. P2-2 & P2-3: CTF resolves exact carrier ID & clears stale tags; Regicide
+    //    tolerates temporary off-map king absence (< 300 ticks) without instant defeat.
+    let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
+    let extract_doc = |filename: &str| -> String {
+        let mut in_lua = false;
+        let mut buf = String::new();
+        for line in guide.lines() {
+            if !in_lua && line.trim() == "```lua" {
+                in_lua = true;
+                buf.clear();
+            } else if in_lua && line.trim() == "```" {
+                in_lua = false;
+                if buf.lines().next().is_some_and(|l| l.contains(filename)) {
+                    return buf
+                        .replace("\"MTNK\"", "\"CART\"")
+                        .replace("\"GAPILL\"", "\"TOWER\"");
+                }
+            } else if in_lua {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        }
+        panic!("doc pattern {filename} not found");
+    };
+
+    // 7a. P2-2: CTF stale carrier tag is cleared when another unit holds the flag.
+    let ctf_src = extract_doc("ctf.lua");
+    let ctf_prog = Program::compile_with(
+        &ctf_src,
+        &["start", "destroyed"],
+        Some(10),
+        false,
+        ProgramOptions {
+            api_version: None,
+            buildings: false,
+            houses: false,
+            override_victory: true,
+        },
+    )
+    .unwrap();
+    let mut g_ctf = skirmish_game(368);
+    let h0_start = g_ctf.world.houses[0].base.start.unwrap();
+    let h1_start = g_ctf.world.houses[1].base.start.unwrap();
+    let c_real = testkit::spawn(&mut g_ctf.world, Kind::Vehicle, "CART", 0, h1_start, 0);
+    g_ctf.set_gameplay_scripts(&[ctf_prog]).unwrap();
+    for _ in 0..12 {
+        g_ctf.step();
+    }
+    assert_eq!(g_ctf.gameplay_faults().next(), None);
+    // Spawn a stale-tagged unit right on House 0's home base (scoring radius):
+    // because its ID != f.carrier, CTF must clear its stale tag and NOT score!
+    let c_stale = testkit::spawn(&mut g_ctf.world, Kind::Vehicle, "CART", 0, h0_start, 0);
+    g_ctf
+        .world
+        .gameplay_ext_mut()
+        .tags
+        .entry(c_stale)
+        .or_default()
+        .insert("flag".into(), glasnost_sim::gameplay::TagValue::Int(1));
+    for _ in 0..12 {
+        g_ctf.step();
+    }
+    assert_eq!(g_ctf.gameplay_faults().next(), None);
+    assert!(
+        g_ctf.world.gameplay_ext.as_ref().is_some_and(|ext| !ext
+            .tags
+            .get(&c_stale)
+            .is_some_and(|m| m.contains_key("flag"))),
+        "CTF must strip stale flag tag from non-carrier unit"
+    );
+    assert!(
+        g_ctf.world.gameplay_ext.as_ref().is_some_and(|ext| ext
+            .tags
+            .get(&c_real)
+            .is_some_and(|m| m.contains_key("flag"))),
+        "CTF must keep flag tag on the real recorded carrier"
+    );
+
+    // 7b. P2-3: Regicide does NOT immediately defeat a house when its king goes off-map
+    //     temporarily without a `destroyed` event (e.g. inside a transport).
+    let reg_src = extract_doc("regicide.lua");
+    let reg_prog = Program::compile_with(
+        &reg_src,
+        &["start", "destroyed"],
+        Some(15),
+        false,
+        ProgramOptions {
+            api_version: None,
+            buildings: false,
+            houses: true,
+            override_victory: true,
+        },
+    )
+    .unwrap();
+    let mut g_reg = skirmish_game(369);
+    g_reg.set_gameplay_scripts(&[reg_prog]).unwrap();
+    for _ in 0..16 {
+        g_reg.step();
+    }
+    let h1_king = g_reg
+        .world
+        .gameplay_ext
+        .as_ref()
+        .and_then(|ext| {
+            ext.tags
+                .iter()
+                .find(|(id, m)| {
+                    m.contains_key("king")
+                        && g_reg
+                            .world
+                            .obj(**id)
+                            .is_some_and(|o| o.owner == Some(HouseId(1)))
+                })
+                .map(|(&id, _)| id)
+        })
+        .expect("House 1 king must exist");
+    // Simulate boarding a transport (object off-map without a `destroyed` event).
+    glasnost_sim::objects::remove(&mut g_reg.world, h1_king);
+    for _ in 0..30 {
+        g_reg.step();
+    }
+    assert_eq!(g_reg.gameplay_faults().next(), None);
+    assert_eq!(
+        g_reg.outcome(),
+        None,
+        "Regicide must tolerate temporary off-map king absence (< 300 ticks) without instant defeat"
+    );
+    // After >= 300 ticks of continuous absence, Regicide defeats the house so the match cannot deadlock.
+    for _ in 0..305 {
+        g_reg.step();
+    }
+    assert_eq!(g_reg.gameplay_faults().next(), None);
+    assert!(
+        g_reg.outcome().is_some(),
+        "Regicide must conclude after 300 ticks of permanent off-map king absence"
+    );
+}

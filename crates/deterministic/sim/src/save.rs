@@ -329,7 +329,7 @@ fn holds_together(w: &World, rules: &SimRules) -> Result<(), String> {
         .chain(w.update.order.iter())
         .map(|id| id.0)
         .max();
-    if w.next_id == u32::MAX || max_id.is_some_and(|m| w.next_id <= m) {
+    if (w.object_cap_active() && w.next_id == u32::MAX) || max_id.is_some_and(|m| w.next_id <= m) {
         return Err("next_id does not exceed every object id in the save".into());
     }
     for h in &w.houses {
