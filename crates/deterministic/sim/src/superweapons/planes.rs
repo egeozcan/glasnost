@@ -118,35 +118,74 @@ fn send_plane(w: &mut World, h: HouseId, ti: u32, target: CellXY, b: Behaviour) 
     id
 }
 
-/// Exact number of objects [`paradrop`] will allocate for `(h, american)`
-/// (planes + boarded passengers + their creation sets).
-pub(crate) fn paradrop_creation_cost(w: &World, h: HouseId, american: bool) -> usize {
+/// Exact cost on success. A zero-plane launch still counts (S-0513 claims
+/// 42–43), while a capacity refusal must not publish a scripted launch.
+fn flight_cost(
+    capacity: usize,
+    plane: u32,
+    planes: usize,
+    payload: &[(u32, i32)],
+    mut set_size: impl FnMut(Kind, u32, usize) -> usize,
+) -> Option<usize> {
+    let mut remaining = capacity;
+    let mut costs = std::collections::BTreeMap::new();
+    let mut charge = |kind, ty, count: usize| {
+        if count == 0 {
+            return Some(());
+        }
+        // Every creation has a root. In particular, reject an oversized
+        // plane list before visiting any payload entry or creation tree.
+        if count > remaining {
+            return None;
+        }
+        let limit = remaining / count;
+        // One member beyond the per-root limit proves refusal. Every
+        // result reused on a later entry is therefore an exact cost.
+        let size = *costs
+            .entry((kind, ty))
+            .or_insert_with(|| set_size(kind, ty, limit.saturating_add(1)));
+        if size > limit {
+            return None;
+        }
+        remaining -= count * size;
+        Some(())
+    };
+    charge(Kind::Aircraft, plane, planes)?;
+    for &(inf, n) in payload {
+        // spec: S-0522 claims 2–3 (each entry sends a plane, even with no passengers)
+        charge(Kind::Infantry, inf, n.max(0) as usize)?;
+    }
+    Some(capacity - remaining)
+}
+
+pub(crate) fn paradrop_creation_cost(w: &World, h: HouseId, american: bool) -> Option<usize> {
     let Some(plane) = w.rules().superweapons.para_plane else {
-        return 0;
+        return Some(0);
     };
     let g = payload_group(w, h, american);
     let Some(list) = w.rules().superweapons.payloads[g].as_ref() else {
-        return 0;
+        return Some(0);
     };
-    let plane_cost = crate::objects::creation_set_size(w, Kind::Aircraft, plane);
-    let mut total: usize = 0;
-    for &(inf, n) in list {
-        let inf_cost = crate::objects::creation_set_size(w, Kind::Infantry, inf);
-        let count = n.max(0) as usize;
-        total = total
-            .saturating_add(plane_cost)
-            .saturating_add(inf_cost.saturating_mul(count));
-    }
-    total
+    flight_cost(
+        w.flight_capacity(),
+        plane,
+        list.len(),
+        list,
+        |k, t, limit| crate::objects::creation_set_size_up_to(w, k, t, limit),
+    )
 }
 
-/// Exact number of objects [`spy_plane`] will allocate.
-pub(crate) fn spy_plane_creation_cost(w: &World) -> usize {
-    let Some(ti) = w.rules().superweapons.spy_plane else {
-        return 0;
+pub(crate) fn spy_plane_creation_cost(w: &World) -> Option<usize> {
+    let Some(plane) = w.rules().superweapons.spy_plane else {
+        return Some(0);
     };
-    let plane_cost = crate::objects::creation_set_size(w, Kind::Aircraft, ti);
-    spy_plane_count(w).saturating_mul(plane_cost)
+    flight_cost(
+        w.flight_capacity(),
+        plane,
+        spy_plane_count(w),
+        &[],
+        |k, t, limit| crate::objects::creation_set_size_up_to(w, k, t, limit),
+    )
 }
 
 /// Whether the paradrop aircraft type has a safe cruise altitude for flight.
@@ -174,23 +213,26 @@ pub fn paradrop(w: &mut World, h: HouseId, cell: CellXY, american: bool) -> Vec<
     if !w.cells.footprint().is_legal(cell) {
         return planes;
     }
+    let Some(cost) = paradrop_creation_cost(w, h, american) else {
+        return planes;
+    };
     // spec: S-0522 claim 1 (a water-role target is moved once, before any plane is sent)
     let target = paradrop_target(w, cell);
-    let Some(plane) = w.rules().superweapons.para_plane else {
+    let rules = w.rules_arc();
+    let Some(plane) = rules.superweapons.para_plane else {
         // spec: S-0522 claim 2 and Import mapping (no paradrop plane type: no plane is sent)
         return planes;
     };
     let g = payload_group(w, h, american);
-    let Some(list) = w.rules().superweapons.payloads[g].clone() else {
+    let Some(list) = rules.superweapons.payloads[g].as_ref() else {
         // spec: S-0522 claim 2 (lists of different lengths: no plane at all)
         return planes;
     };
-    let cost = paradrop_creation_cost(w, h, american);
-    if !reserve_flight(w, cost) {
+    if w.object_cap_active() && !w.reserve_scripted_creation(cost) {
         return planes;
     }
     // spec: S-0522 claim 2 (one plane per entry, in list order)
-    for (inf, n) in list {
+    for &(inf, n) in list {
         let id = send_plane(w, h, plane, target, Behaviour::ParadropApproach);
         // spec: S-0522 claim 16 (the passengers' creation draws follow the plane's arrival draws)
         for _ in 0..n {
@@ -225,8 +267,10 @@ pub fn spy_plane(w: &mut World, h: HouseId, cell: CellXY) -> Vec<ObjectId> {
         // spec: S-0513 claim 43 (no spy plane type: no plane; the launch still counts)
         return planes;
     };
-    let cost = spy_plane_creation_cost(w);
-    if !reserve_flight(w, cost) {
+    let Some(cost) = spy_plane_creation_cost(w) else {
+        return planes;
+    };
+    if w.object_cap_active() && !w.reserve_scripted_creation(cost) {
         return planes;
     }
     for _ in 0..spy_plane_count(w) {
@@ -236,12 +280,40 @@ pub fn spy_plane(w: &mut World, h: HouseId, cell: CellXY) -> Vec<ObjectId> {
     planes
 }
 
-/// Admit the whole flight, including passengers, before creating any plane.
-fn reserve_flight(w: &mut World, cost: usize) -> bool {
-    let reserve = w.gameplay_object_cap.unwrap_or(0);
-    w.has_id_headroom(cost, reserve)
-        && (!w.object_cap_active()
-            || (w.objects.len().saturating_add(cost).saturating_add(reserve)
-                <= crate::gameplay::MAX_WORLD_OBJECTS
-                && w.reserve_scripted_creation(cost)))
+#[test]
+fn r30_flight_preflight_bounds_tree_walks() {
+    // spec: S-0522 claims 2–3 and S-0611 F5 (one plane per entry,
+    // each passenger has its own creation set). Count walks, not time.
+    let oversized = vec![(1, 0); 20_000];
+    for (capacity, list) in [(4_096, &oversized[..]), (0, &oversized[..1])] {
+        let cost = flight_cost(capacity, 0, list.len(), list, |_, _, _| {
+            panic!("plane count alone exceeds capacity")
+        });
+        assert_eq!(cost, None);
+    }
+
+    let list = [(1, 0), (2, -1), (3, 1), (3, 2)];
+    let mut walks = Vec::new();
+    let cost = flight_cost(4 + 3 * 257, 0, list.len(), &list, |kind, ty, limit| {
+        walks.push((kind, ty));
+        if kind == Kind::Aircraft {
+            1
+        } else {
+            257.min(limit)
+        }
+    });
+    assert_eq!(cost, Some(4 + 3 * 257));
+    assert_eq!(walks, [(Kind::Aircraft, 0), (Kind::Infantry, 3)]);
+
+    // Only six slots remain after the two planes. For two passengers,
+    // seeing the fourth member of the first set proves refusal.
+    let list = [(3, 2), (4, 1)];
+    let cost = flight_cost(8, 0, list.len(), &list, |kind, ty, limit| {
+        if kind == Kind::Aircraft {
+            return 1;
+        }
+        assert_eq!((ty, limit), (3, 4));
+        limit
+    });
+    assert_eq!(cost, None);
 }

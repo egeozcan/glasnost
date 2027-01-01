@@ -248,6 +248,92 @@ fn s0522_claim1_water_target_is_moved_to_land() {
     assert_eq!(planes::paradrop_target(&mut w, at(4, 4)), at(4, 4));
 }
 
+#[test]
+fn r30_repeated_deep_paradrop_refuses_atomically_and_charges_exactly() {
+    use glasnost_sim::gameplay::{
+        Action, ApplyCtx, EventKind, Events, Interests, MAX_WORLD_OBJECTS,
+    };
+    use glasnost_sim::save;
+
+    // spec: S-0506 claim 1, S-0611 F5 (each WALKER creates a chain of
+    // 256 aircraft), S-0522 claims 2–3 (one plane per payload entry).
+    let mut r = ruleset();
+    let mut child = None;
+    for i in 0..256 {
+        let name = format!("NESTED_{i}");
+        let mut unit = r.sim.aircraft["PDPLANE"].clone();
+        unit.combat.spawns = child;
+        unit.combat.spawns_number = Some(1);
+        r.sim.aircraft.insert(name.clone(), unit);
+        r.registries.get_mut("aircraft").unwrap().push(name.clone());
+        child = Some(name);
+    }
+    let walker = &mut r.sim.infantry.get_mut("WALKER").unwrap().combat;
+    walker.spawns = child;
+    walker.spawns_number = Some(1);
+    let g = &mut r.sim.general.superweapons;
+    g.amer_para_drop_inf = Some(vec!["WALKER".into(); 20_000]);
+    g.amer_para_drop_num = Some(vec![0; 20_000]);
+    g.sov_para_drop_inf = Some(vec!["WALKER".into(); 2]);
+    g.sov_para_drop_num = Some(vec![1, 1]);
+    let mut w = game(&r);
+    w.activate_object_cap();
+    let mut launches = Interests::default();
+    launches.add(EventKind::SuperweaponLaunched);
+    let mut journal = Events::default();
+    journal.begin(launches);
+    w.gameplay_events = Some(Box::new(journal));
+    let mut ctx = ApplyCtx::default();
+    let cell = at(2, 1);
+    let launch = Action::TriggerSuperweapon {
+        sw: DROP,
+        house: ALPHA,
+        cell,
+        source: None,
+    };
+    let before = save::state_hash(&w);
+    let first = w.next_id;
+    let cost = 2 * (1 + 1 + 256);
+    Action::TriggerParadrop {
+        house: ALPHA,
+        cell,
+        american: true,
+    }
+    .apply(&mut w, &mut ctx);
+    assert_eq!(w.scripted_creations, 0);
+    for remaining in [0, cost - 1] {
+        w.scripted_creations = 4_096 - remaining;
+        launch.clone().apply(&mut w, &mut ctx);
+        assert_eq!(w.scripted_creations, 4_096 - remaining);
+    }
+    assert_eq!(w.next_id, first);
+    w.scripted_creations = 0;
+    w.next_id = u32::MAX - cost as u32;
+    launch.clone().apply(&mut w, &mut ctx);
+    assert_eq!(w.next_id, u32::MAX - cost as u32);
+    w.next_id = first;
+    w.gameplay_object_cap = Some(MAX_WORLD_OBJECTS - w.objects.len() - (cost - 1));
+    assert!(planes::paradrop(&mut w, ALPHA, cell, false).is_empty());
+    w.gameplay_object_cap = None;
+    assert_eq!(w.scripted_creations, 0);
+    assert_eq!(w.gameplay_events.as_ref().unwrap().count(launches), 0);
+    assert_eq!(
+        save::state_hash(&w),
+        before,
+        "no draws, IDs or partial flight"
+    );
+
+    // spec: S-0513 claim 42 and S-0522 claim 16 (both planes and all
+    // passenger sets are created once, in payload order).
+    w.scripted_creations = 4_096 - cost;
+    launch.apply(&mut w, &mut ctx);
+    assert_eq!(w.next_id, first + cost as u32);
+    assert_eq!(w.scripted_creations, 4_096);
+    assert_eq!(w.gameplay_events.as_ref().unwrap().count(launches), 1);
+    let loaded = save::load(&save::save(&w), w.rules_arc(), testkit::catalogue()).unwrap();
+    assert_eq!(save::state_hash(&loaded), save::state_hash(&w));
+}
+
 // --- Claim 43 ------------------------------------------------------------------------
 
 #[test]

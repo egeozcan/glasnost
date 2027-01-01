@@ -1943,45 +1943,32 @@ impl Action {
                     .types
                     .get(sw as usize)
                     .and_then(|t| t.kind);
-                let (obj_cost, id_cost, altitude_ok) = match kind {
-                    Some(SwKind::Paradrop) => {
-                        let c =
-                            crate::superweapons::planes::paradrop_creation_cost(w, house, false);
-                        (c, c, crate::superweapons::planes::paradrop_altitude_safe(w))
-                    }
-                    Some(SwKind::AmerParadrop) => {
-                        let c = crate::superweapons::planes::paradrop_creation_cost(w, house, true);
-                        (c, c, crate::superweapons::planes::paradrop_altitude_safe(w))
-                    }
-                    Some(SwKind::SpyPlane) => {
-                        let c = crate::superweapons::planes::spy_plane_creation_cost(w);
-                        (
-                            c,
-                            c,
-                            crate::superweapons::planes::spy_plane_altitude_safe(w),
-                        )
-                    }
-                    // nocite: design: one-time nuclear launch allocates warning marker + falling missile (2 IDs)
-                    Some(SwKind::Missile) => (
-                        0,
-                        2,
-                        crate::superweapons::nuke::one_time_altitude_safe(w, cell)
-                            && w.projectiles.len()
-                                < crate::combat::projectile::MAX_SCRIPTED_PROJECTILES,
-                    ),
-                    Some(
-                        SwKind::Dominator | SwKind::Genetic | SwKind::Chrono | SwKind::ChronoWarp,
-                    ) => (0, 1, true),
-                    _ => (0, 0, true),
-                };
                 // Refuse before publishing launch events. The shared plane
                 // dispatch charges both normal and scripted launches once.
-                if !altitude_ok
-                    || (id_cost > 0 && !w.has_id_headroom(id_cost, 0))
-                    || (obj_cost > 0
-                        && (w.objects.len().saturating_add(obj_cost) > MAX_WORLD_OBJECTS
-                            || !w.creation_budget_fits(obj_cost)))
-                {
+                use crate::superweapons::planes;
+                let can_launch = match kind {
+                    Some(SwKind::Paradrop | SwKind::AmerParadrop) => {
+                        let american = kind == Some(SwKind::AmerParadrop);
+                        planes::paradrop_altitude_safe(w)
+                            && planes::paradrop_creation_cost(w, house, american).is_some()
+                    }
+                    Some(SwKind::SpyPlane) => {
+                        planes::spy_plane_altitude_safe(w)
+                            && planes::spy_plane_creation_cost(w).is_some()
+                    }
+                    // nocite: design: one-time nuclear launch allocates warning marker + falling missile (2 IDs)
+                    Some(SwKind::Missile) => {
+                        w.has_id_headroom(2, 0)
+                            && crate::superweapons::nuke::one_time_altitude_safe(w, cell)
+                            && w.projectiles.len()
+                                < crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+                    }
+                    Some(
+                        SwKind::Dominator | SwKind::Genetic | SwKind::Chrono | SwKind::ChronoWarp,
+                    ) => w.has_id_headroom(1, 0),
+                    _ => true,
+                };
+                if !can_launch {
                     return;
                 }
                 crate::superweapons::launch::trigger_scripted(w, house, sw, cell, source);
@@ -1994,14 +1981,6 @@ impl Action {
                 if !valid_house(w, house)
                     || !w.cells.usable(cell)
                     || !crate::superweapons::planes::paradrop_altitude_safe(w)
-                {
-                    return;
-                }
-                let cost = crate::superweapons::planes::paradrop_creation_cost(w, house, american);
-                if cost == 0
-                    || !w.has_id_headroom(cost, 0)
-                    || w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS
-                    || !w.creation_budget_fits(cost)
                 {
                     return;
                 }

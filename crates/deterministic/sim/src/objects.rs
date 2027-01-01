@@ -110,27 +110,28 @@ fn creation_set_size_bounded(
     type Ty = (Kind, u32);
     enum Step {
         Enter(Ty, usize),
-        Exit,
+        Exit(Ty),
     }
     let cap = |n: i32| n.clamp(0, crate::spawn::MAX_CREATED_COUNT) as usize;
     let mut total: usize = 0;
-    let mut path: Vec<Ty> = Vec::new();
+    // Track only the active path. Sibling branches may reuse a type, and
+    // a deep chain should not rescan all ancestors at every level.
+    let mut path = std::collections::BTreeSet::new();
     let mut stack: Vec<Step> = vec![Step::Enter((kind, type_index), 1)];
     while let Some(step) = stack.pop() {
         match step {
-            Step::Exit => {
-                path.pop();
+            Step::Exit(t) => {
+                path.remove(&t);
             }
             Step::Enter(t, mult) => {
-                if mult == 0 || total >= limit {
-                    continue;
-                }
                 total = total.saturating_add(mult).min(limit);
-                if total >= limit || path.contains(&t) {
+                if total >= limit {
+                    return limit;
+                }
+                if !path.insert(t) {
                     continue;
                 }
-                path.push(t);
-                stack.push(Step::Exit);
+                stack.push(Step::Exit(t));
                 if let Some(g) = harvest.group_of(t.0, t.1)
                     && g.count >= 1
                 {
@@ -162,13 +163,23 @@ fn creation_set_size_bounded(
 /// The total number of objects [`create`] allocates for `(kind, type_index)`,
 /// including recursive initial spawn slots and slaves, capped at [`MAX_CREATION_SET`].
 pub(crate) fn creation_set_size(w: &World, kind: Kind, type_index: u32) -> usize {
+    creation_set_size_up_to(w, kind, type_index, MAX_CREATION_SET)
+}
+
+/// Count at most `limit` members of the set that would actually be created.
+pub(crate) fn creation_set_size_up_to(
+    w: &World,
+    kind: Kind,
+    type_index: u32,
+    limit: usize,
+) -> usize {
     let r = w.rules();
     creation_set_size_bounded(
         &r.missiles,
         &r.econ.harvest,
         kind,
         type_index,
-        MAX_CREATION_SET,
+        limit.min(MAX_CREATION_SET),
         RootFill::Full,
     )
 }

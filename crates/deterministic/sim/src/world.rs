@@ -809,14 +809,16 @@ impl World {
     /// fits within the remaining non-overflowing ID space (`< u32::MAX` in
     /// v2 or capped worlds, `<= u32::MAX` in legacy worlds).
     pub(crate) fn has_id_headroom(&self, count: usize, reserve: usize) -> bool {
-        let need = count.saturating_add(reserve);
+        count.saturating_add(reserve) <= self.id_headroom()
+    }
+
+    fn id_headroom(&self) -> usize {
         let limit = if self.reserves_max_id() {
             u32::MAX - 1
         } else {
             u32::MAX
         };
-        let remaining = usize::try_from(limit.saturating_sub(self.next_id)).unwrap_or(usize::MAX);
-        need <= remaining
+        usize::try_from(limit.saturating_sub(self.next_id)).unwrap_or(usize::MAX)
     }
 
     /// Whether house `h` was defeated via gameplay script `defeat_house` and
@@ -853,6 +855,19 @@ impl World {
 
     // nocite: design: bound cumulative creation independently of live capacity
     const MAX_SCRIPTED_CREATIONS_PER_STEP: usize = 4_096;
+
+    /// Flight preflight can stop counting as soon as any of these limits
+    /// is exceeded. Pending creations reserve IDs and live slots only.
+    pub(crate) fn flight_capacity(&self) -> usize {
+        let ids = self.id_headroom();
+        if !self.object_cap_active() {
+            return ids;
+        }
+        let live = crate::gameplay::MAX_WORLD_OBJECTS.saturating_sub(self.objects.len());
+        ids.min(live)
+            .saturating_sub(self.gameplay_object_cap.unwrap_or(0))
+            .min(Self::MAX_SCRIPTED_CREATIONS_PER_STEP.saturating_sub(self.scripted_creations))
+    }
 
     pub(crate) fn creation_budget_fits(&self, count: usize) -> bool {
         self.scripted_creations.saturating_add(count) <= Self::MAX_SCRIPTED_CREATIONS_PER_STEP
