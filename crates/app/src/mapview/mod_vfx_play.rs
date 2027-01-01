@@ -477,6 +477,9 @@ pub(crate) struct ModVfxPlayer {
     decals: VecDeque<ActiveDecal>,
     pending_start: VecDeque<PendingStartHook>,
     delayed: VecDeque<DelayedHook>,
+    /// One horizontal sample per authorized mobile with a movement hook.
+    /// Stationary units need a baseline but must not occupy an emitter slot.
+    trail_positions: FastHashMap<ObjectId, (i32, i32)>,
     trail_accum: FastHashMap<(ObjectId, usize, usize), f32>,
     unit_tags: FastHashMap<ObjectId, UnitTags>,
     tag_rules: Vec<ResolvedTagRule>,
@@ -539,6 +542,7 @@ impl ModVfxPlayer {
             decals: VecDeque::new(),
             pending_start: VecDeque::new(),
             delayed: VecDeque::new(),
+            trail_positions: FastHashMap::default(),
             trail_accum: FastHashMap::default(),
             unit_tags: FastHashMap::default(),
             tag_rules: Vec::new(),
@@ -609,6 +613,7 @@ impl ModVfxPlayer {
         self.decals.clear();
         self.pending_start.clear();
         self.delayed.clear();
+        self.trail_positions.clear();
         self.trail_accum.clear();
         self.unit_tags.clear();
         // These describe the scene still on screen. Compare them with the
@@ -1689,6 +1694,18 @@ impl ModVfxPlayer {
         }
     }
 
+    // Match ModelAnimState's horizontal teleport cutoff (#635). A first
+    // sighting or a jump of more than two cells only establishes a baseline.
+    fn trail_moved(pos: Pos, previous: Option<(i32, i32)>) -> bool {
+        let Some((x, y)) = previous else {
+            return false;
+        };
+        let dx = i64::from(pos.x) - i64::from(x);
+        let dy = i64::from(pos.y) - i64::from(y);
+        let dist2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+        (1..=512 * 512).contains(&dist2)
+    }
+
     fn update_trails(
         &mut self,
         w: &World,
@@ -1701,12 +1718,13 @@ impl ModVfxPlayer {
         let has_move = vfx.hooks.iter().any(|h| h.on == HookEvent::MoveTrail);
         let has_dmg = vfx.hooks.iter().any(|h| h.on == HookEvent::DamagedTrail);
         if !has_move && !has_dmg {
+            self.trail_positions.clear();
             self.trail_accum.clear();
             return;
         }
         let caps = VfxTierCaps::of(self.quality);
         let viewer = view_mode.house();
-        let active_hooks = |o: &Object| {
+        let eligible_hooks = |o: &Object| {
             if !TickEffectIndex::live_body_authorized(w, view_mode, sight, o.id)
                 || !point_visible(w, viewer, sight, o.pos)
             {
@@ -1720,12 +1738,7 @@ impl ModVfxPlayer {
                 let hook = vfx.find_hook(event, Some(&upper))?;
                 vfx.hook_index.get(&(event, hook.target.clone())).copied()
             };
-            let moving = has_move
-                && o.kind.is_mobile()
-                && (o.drive.as_ref().is_some_and(|d| d.step > 0)
-                    || o.walk.as_ref().is_some_and(|wk| wk.target.is_some())
-                    || o.air.as_ref().is_some_and(|a| a.cur.0 > 0));
-            let movement = if moving {
+            let movement = if has_move && o.kind.is_mobile() {
                 index(HookEvent::MoveTrail)
             } else {
                 None
@@ -1757,12 +1770,29 @@ impl ModVfxPlayer {
         // mover precedes the stopped one in world order. Preserve the exact
         // accumulated fraction of every continuously eligible emitter.
         self.trail_accum.retain(|&(id, idx, emitter), _| {
-            w.obj(id)
-                .is_some_and(|o| active_hooks(o).contains(&Some(idx)))
+            let Some(o) = w.obj(id) else {
+                return false;
+            };
+            let [movement, damage] = eligible_hooks(o);
+            (damage == Some(idx)
+                || (movement == Some(idx)
+                    && Self::trail_moved(o.pos, self.trail_positions.get(&id).copied())))
                 && emitter < vfx.hooks[idx].particles.len()
         });
+        // Drop despawned units. The pass below also forgets any object that
+        // loses authorization, even for one tick, before it can emit again.
+        self.trail_positions
+            .retain(|&id, _| w.obj(id).is_some_and(|o| o.kind.is_mobile()));
         for o in w.objects.non_terrain_values() {
-            for idx in active_hooks(o).into_iter().flatten() {
+            let [movement, damage] = eligible_hooks(o);
+            let movement = if let Some(idx) = movement {
+                let previous = self.trail_positions.insert(o.id, (o.pos.x, o.pos.y));
+                Self::trail_moved(o.pos, previous).then_some(idx)
+            } else {
+                self.trail_positions.remove(&o.id);
+                None
+            };
+            for idx in [movement, damage].into_iter().flatten() {
                 self.tick_trail_hook(o, idx, vfx, dt_ms, caps.trails, spawns_left);
             }
         }
@@ -2885,10 +2915,152 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn add_cart_move_hook(player: &mut ModVfxPlayer) {
+        let vfx = Arc::make_mut(player.vfx.as_mut().unwrap());
+        let mut hook = vfx.find_hook(HookEvent::MoveTrail, None).unwrap().clone();
+        hook.target = Some("CART".into());
+        vfx.hook_index
+            .insert((hook.on, hook.target.clone()), vfx.hooks.len());
+        vfx.hooks.push(hook);
+    }
+
+    // design: #635. Watch fog uses active sight (spec: S-0409 claims 8, 19).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn exact_and_wildcard_trails_follow_visible_drive_hover_jumpjet_and_walk_displacement() {
+        use glasnost_rules::sim::Locomotor;
+
+        let house = HouseId(0);
+        let mode = ViewMode::WatchedHouse { house, fog: true };
+        for exact in [true, false] {
+            for loco in [
+                Locomotor::Drive,
+                Locomotor::Hover,
+                Locomotor::Jumpjet,
+                Locomotor::Walk,
+            ] {
+                let mut rules = testkit::combat_ruleset();
+                rules.sim.vehicles.get_mut("CART").unwrap().locomotor = Some(loco);
+                let mut w = testkit::game_with(&rules, 40, 3);
+                let cell = testkit::mid(40, 0, 0);
+                let id = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, cell, 0);
+                let pos = w.obj(id).unwrap().pos;
+                shroud::area_reveal(&mut w, house, pos, 4);
+                let full = watch_cells(&mut w, id, &[pos]);
+                let hidden = watch_cells(&mut w, id, &[]);
+                // An owned body remains known when its point drops out of sight.
+                assert!(hidden.visible(&w, id));
+                assert!(!point_visible(&w, Some(house), Some(&hidden), pos));
+                if let Some(drive) = &mut w.obj_mut(id).unwrap().drive {
+                    drive.step = 1; // Even a stopped driver can have nonzero progress.
+                }
+                let mut player = low_vfx(None, false);
+                if exact {
+                    add_cart_move_hook(&mut player);
+                }
+                let key = (HookEvent::MoveTrail, exact.then(|| "CART".to_owned()));
+                let idx = player.vfx.as_ref().unwrap().hook_index[&key];
+                let mut tick = |dx, sight: &WatchSight| {
+                    w.obj_mut(id).unwrap().pos.x += dx;
+                    player.take_effects(
+                        &w,
+                        &[],
+                        &TickEffectIndex::build(&[]),
+                        &[],
+                        50.0,
+                        mode,
+                        Some(sight),
+                    );
+                    assert!(player.trail_accum.keys().all(|&k| k == (id, idx, 0)));
+                    let count = player.particles.len();
+                    player.particles.clear();
+                    count
+                };
+                assert_eq!(tick(0, &full), 0);
+                for _ in 0..3 {
+                    assert_eq!(tick(1, &full), 0);
+                    assert_eq!(tick(1, &full), 1);
+                }
+                assert_eq!(tick(1, &full), 0);
+                assert_eq!(tick(0, &full), 0); // Stop discards the half interval.
+                assert_eq!(tick(1, &full), 0);
+                assert_eq!(tick(1, &hidden), 0);
+                assert_eq!(tick(1, &full), 0); // Reacquiring sight only reseeds.
+                assert_eq!(tick(1, &full), 0);
+                assert_eq!(tick(1, &full), 1);
+            }
+        }
+    }
+
+    // design: #635. An enemy disguise hides its real type (spec: S-0516 claims 28, 29, 37).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn movement_trails_reseed_on_teleport_disguise_and_view_reset_without_gating_damage() {
+        use glasnost_sim::cloak::disguise::{Disguise, DisguiseAs};
+
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let cell = testkit::mid(40, 0, 0);
+        let id = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 1, cell, 0);
+        let house = HouseId(0);
+        shroud::area_reveal(&mut w, house, Pos::centre(cell, 0), 6);
+        let mut player = low_vfx(None, false);
+        let tick = |player: &mut ModVfxPlayer, w: &World| {
+            player.particles.clear();
+            player.take_effects(
+                w,
+                &[],
+                &TickEffectIndex::build(&[]),
+                &[],
+                100.0,
+                ViewMode::LocalPlayer(house),
+                None,
+            );
+            player.particles.len()
+        };
+        w.obj_mut(id).unwrap().health = 1;
+        assert_eq!(tick(&mut player, &w), 1); // Damage begins on first sight.
+        w.obj_mut(id).unwrap().pos.z += 1;
+        assert_eq!(tick(&mut player, &w), 1);
+        w.obj_mut(id).unwrap().pos.y += 512;
+        assert_eq!(tick(&mut player, &w), 2);
+        let pos = &mut w.obj_mut(id).unwrap().pos;
+        pos.y -= 512;
+        pos.x += 1; // Just beyond the radial cutoff.
+        assert_eq!(tick(&mut player, &w), 1);
+        w.obj_mut(id).unwrap().pos.y -= 1;
+        assert_eq!(tick(&mut player, &w), 2);
+
+        w.obj_mut(id).unwrap().cloak.disguise = Some(Disguise {
+            what: Some(DisguiseAs::Vehicle(0)),
+            house: Some(house),
+            since: 0,
+        });
+        w.obj_mut(id).unwrap().pos.x += 1;
+        assert_eq!(tick(&mut player, &w), 0);
+        assert!(player.trail_accum.is_empty());
+        assert!(player.trail_positions.is_empty());
+        w.obj_mut(id).unwrap().cloak.disguise = None;
+        w.obj_mut(id).unwrap().pos.x += 1;
+        assert_eq!(tick(&mut player, &w), 1);
+        w.obj_mut(id).unwrap().pos.x += 1;
+        assert_eq!(tick(&mut player, &w), 2);
+        player.reset(Some(w.rules()));
+        w.obj_mut(id).unwrap().pos.x += 1;
+        assert_eq!(tick(&mut player, &w), 1);
+        glasnost_sim::objects::remove(&mut w, id);
+        assert_eq!(tick(&mut player, &w), 0);
+        assert!(player.trail_positions.is_empty());
+        assert!(player.trail_accum.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn low_trails_reclaim_stopped_repaired_and_replaced_hooks_before_admission() {
         let caps = VfxTierCaps::of(VfxQuality::Low);
-        let tick = |player: &mut ModVfxPlayer, w: &World, dt| {
+        let tick = |player: &mut ModVfxPlayer, w: &mut World, moving: &[ObjectId], dt| {
+            for &id in moving {
+                w.obj_mut(id).unwrap().pos.x += 1;
+            }
             player.take_effects(
                 w,
                 &[],
@@ -2899,9 +3071,6 @@ mod tests {
                 None,
             );
             assert!(player.trail_accum.len() <= caps.trails);
-        };
-        let set_moving = |o: &mut Object, moving: bool| {
-            o.drive.as_mut().expect("CART drive").step = moving.into();
         };
         for (damaged, replace_hook) in [(false, false), (true, false), (false, true)] {
             let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
@@ -2914,55 +3083,54 @@ mod tests {
                 .collect();
             let (new, control) = (ids[0], ids[1]);
             let healthy = w.obj(control).unwrap().health;
+            tick(&mut player, &mut w, &[], 100.0);
+            assert!(player.trail_accum.is_empty());
             // Fill the cap, leaving one control on the other hook. The
             // newcomer has the lowest id and must not wait for a later tick.
             for &id in &ids[1..] {
-                let o = w.obj_mut(id).unwrap();
                 if damaged != (id == control) {
-                    o.health = 1;
-                } else {
-                    set_moving(o, true);
+                    w.obj_mut(id).unwrap().health = 1;
                 }
             }
-            tick(&mut player, &w, 100.0);
+            let moving = if damaged { &ids[1..2] } else { &ids[2..] };
+            tick(&mut player, &mut w, moving, 100.0);
             assert_eq!(player.trail_accum.len(), caps.trails);
             assert_eq!(player.particles.len(), caps.spawns_per_tick);
+            // Panning away culls the pixels without changing the pool or the clocks.
+            assert!(draw_pixels(&mut player, &w, Some([-100, -100, -90, -90])).is_empty());
+            assert_eq!(
+                draw_pixels(&mut player, &w, None).len(),
+                caps.spawns_per_tick
+            );
             player.particles.clear();
-            tick(&mut player, &w, 40.0);
+            tick(&mut player, &mut w, moving, 40.0);
 
-            if replace_hook {
+            let moving = if replace_hook {
                 // An exact hook supersedes the wildcard for every mover.
-                let vfx = Arc::make_mut(player.vfx.as_mut().unwrap());
-                let mut hook = vfx.find_hook(HookEvent::MoveTrail, None).unwrap().clone();
-                hook.target = Some("CART".into());
-                vfx.hook_index
-                    .insert((hook.on, hook.target.clone()), vfx.hooks.len());
-                vfx.hooks.push(hook);
-            } else {
+                add_cart_move_hook(&mut player);
+                moving
+            } else if damaged {
                 for &id in &ids[2..] {
-                    let o = w.obj_mut(id).unwrap();
-                    if damaged {
-                        o.health = healthy;
-                    } else {
-                        set_moving(o, false);
-                    }
+                    w.obj_mut(id).unwrap().health = healthy;
                 }
-                set_moving(w.obj_mut(new).unwrap(), true);
-            }
+                &ids[..2]
+            } else {
+                &ids[..1]
+            };
             // Only the continuously eligible control keeps its first 40 ms.
-            tick(&mut player, &w, 60.0);
+            tick(&mut player, &mut w, moving, 60.0);
             assert_eq!(
                 player.trail_accum.len(),
                 if replace_hook { caps.trails } else { 2 }
             );
-            let emitted = |p: &ActiveParticle, id| {
+            let emitted = |p: &ActiveParticle, w: &World, id| {
                 let at = w.obj(id).unwrap().pos;
                 (p.x, p.y) == (at.x as f32, at.y as f32)
             };
             assert_eq!(player.particles.len(), 1);
-            assert!(emitted(&player.particles[0], control));
+            assert!(emitted(&player.particles[0], &w, control));
             player.particles.clear();
-            tick(&mut player, &w, 40.0);
+            tick(&mut player, &mut w, moving, 40.0);
             if replace_hook {
                 assert_eq!(player.particles.len(), caps.spawns_per_tick);
                 let vfx = player.vfx.as_ref().unwrap();
@@ -2970,7 +3138,7 @@ mod tests {
                 assert!(player.trail_accum.keys().all(|&(_, idx, _)| idx != old));
             } else {
                 assert_eq!(player.particles.len(), 1);
-                assert!(emitted(&player.particles[0], new));
+                assert!(emitted(&player.particles[0], &w, new));
             }
         }
     }

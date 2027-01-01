@@ -249,6 +249,8 @@ Reference a strict UTF-8 JSON file (`schema: 1`, max 256 KiB, no duplicate keys 
 | `move_trail` | Optional unit ID (exact > wildcard) | `particles` (**1..=4**) | `beams`, `decals`, `anchor`, `apply_status`, `health_below_pct`, `delay_ms` |
 | `damaged_trail` | Optional unit/building ID (exact > wildcard) | `particles` (**1..=4**), `health_below_pct` (`1..=99`, default `50`) | `beams`, `decals`, `anchor`, `apply_status`, `delay_ms` |
 
+`move_trail` counts time only while a visible unit moves horizontally between consecutive ticks, including hover and jumpjet movement. Stopping, losing sight or moving more than 512 leptons in one tick resets the interval. The first sighting after a gap establishes a new starting position. `damaged_trail` can emit even while stationary.
+
 `apply_status` takes `{ "tag": "<status_slug>", "target": "victim" | "attacker" | "self", "duration_ms": 100..=60000 }` and applies only to live, visible authorized units (silent no-op on cell targets or killed victims; up to 8 simultaneous timed tags per unit).
 
 **`VfxQuality` runtime budgets** (`vfx_quality=high|medium|low` in settings; default `high` on desktop, `medium` on wasm32):
