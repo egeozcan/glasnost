@@ -187,6 +187,19 @@ fn load_visuals_declaration(visuals_dir: &Path) -> Result<Option<VisualsManifest
         if decl.is_empty() {
             return Ok(None);
         }
+        // Check the original objects before sidecar synthesis converts them to
+        // Value, which would silently keep only the last copy of each field.
+        let has_grid = decl.vehicle_destroyed.is_some();
+        if decl.effects.len() + usize::from(has_grid) > MAX_EFFECTS {
+            return Err(format!(
+                "manifest.json: use at most {MAX_EFFECTS} mod effects"
+            ));
+        }
+        let manifest_error = |why: String| why.replacen("mod.json", "manifest.json", 1);
+        if let Some(raw) = &decl.vehicle_destroyed {
+            super::effect_grid(raw).map_err(manifest_error)?;
+        }
+        super::parse_effect_specs(&decl.effects, has_grid).map_err(manifest_error)?;
         return Ok(Some(decl));
     }
     let discover = |name: &str| {
@@ -539,6 +552,50 @@ mod tests {
         assert!(err.contains("visuals/"), "{err}");
         assert!(!out3.exists());
         assert!(!tmp.path().join("alpha3-visuals.zip").exists());
+    }
+
+    #[test]
+    fn split_rejects_duplicate_nested_effect_fields_before_publishing_either_zip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        write_file(
+            &src,
+            "mod.json",
+            br#"{"schema":1,"name":"Alpha","rules":["balance.jsonc"]}"#,
+        );
+        write_file(&src, "balance.jsonc", minimal_rules());
+        let visuals = src.join("visuals");
+        for file in ["first.png", "second.png"] {
+            write_file(&visuals, file, png(4, 4, [255; 4]));
+        }
+        let out = tmp.path().join("alpha.zip");
+        for (fields, path) in [
+            (
+                r#""vehicle_destroyed":{"file":"first.png","file":"second.png","columns":1,"rows":1}"#,
+                "vehicle_destroyed",
+            ),
+            (
+                r#""effects":[{"on":"anim","target":"FIRST","target":"SECOND","file":"first.png","columns":1,"rows":1}]"#,
+                "effects 1",
+            ),
+        ] {
+            let ordinary = format!(r#"{{"schema":1,"name":"Alpha","client_only":true,{fields}}}"#);
+            let why = pack_bytes_with_manifest(&visuals, ordinary.as_bytes()).unwrap_err();
+            assert!(
+                why.contains(&format!("mod.json {path}:")) && why.contains("duplicate field"),
+                "{why}"
+            );
+
+            write_file(&visuals, "manifest.json", format!("{{{fields}}}"));
+            let why = pack_split_cosmetics(&src, &out).unwrap_err();
+            assert!(
+                why.contains(&format!("visuals/manifest.json {path}:"))
+                    && why.contains("duplicate field"),
+                "{why}"
+            );
+            assert!(!out.exists());
+            assert!(!sidecar_output_path(&out).exists());
+        }
     }
 
     #[test]
