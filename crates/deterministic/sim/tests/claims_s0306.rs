@@ -1335,6 +1335,25 @@ fn claim9_invisible_projectile_stopped_by_a_wall() {
     assert_eq!(pr(&s, id).pos, c);
 }
 
+// spec: S-0306 claims 9 and 22 (even a distant fire point hits the first intervening wall)
+#[test]
+fn claim9_capped_invisible_shot_from_either_extreme() {
+    let mut r = base();
+    ball(&mut r).inviso = Some(true);
+    ball(&mut r).subject_to_walls = Some(true);
+    overlays(&mut r, &[2]);
+    let mut s = setup(&r, 5, 0);
+    s.w.activate_object_cap();
+    let target = Target::Object(s.t);
+    let y = pos(&s, s.t).y;
+    for (x, dx) in [(i32::MIN, 2), (i32::MAX, 8)] {
+        let wall = cell_of(dx, 0);
+        set_overlay(&mut s.w, wall, 2);
+        let id = fire(&mut s, target, Pos::new(x, y, 30)).unwrap();
+        assert_eq!(pr(&s, id).pos, Pos::centre(wall, 0));
+    }
+}
+
 // spec: S-0306 claim 9 (an invisible flak-scattering projectile: K moved by trunc(R(0, 2B) × D / R₀) in a random direction; scenario P3 variant d)
 #[test]
 fn claim9_invisible_flak_scatter_of_k() {
@@ -3483,6 +3502,27 @@ fn claim22_cliff_sample() {
     set_level(&mut s.w, cell_of(1, 0), 2);
     set_level(&mut s.w, cell_of(2, 0), 6);
     assert_eq!(lof::walk(&s.w, &p, None, a, b), None);
+}
+
+// spec: S-0306 claim 22, S-0009 claims 2 and 7 (the cliff test straddles the map boundary)
+#[test]
+fn claim22_capped_cliff_at_entry_and_exit() {
+    let (mut s, p) = lof_rules(true, false);
+    let edge = CellXY::new(2 * N - 1, N);
+    let middle = c(0, 0, 0);
+    let outside = Pos::new(i32::MAX, middle.y, 0);
+    s.w.activate_object_cap();
+    // The first sample inside the square rises four levels from its
+    // immediate predecessor outside. It is not its own predecessor.
+    set_level(&mut s.w, edge, 4);
+    assert_eq!(lof::walk(&s.w, &p, None, outside, middle), Some(edge));
+    // Leaving negative terrain can also rise four levels, to zero.
+    set_level(&mut s.w, edge, -4);
+    let start = Pos::centre(edge, 0);
+    assert_eq!(
+        lof::walk(&s.w, &p, None, start, outside),
+        Some(CellXY::new(2 * N, N))
+    );
 }
 
 // spec: S-0306 claim 22 (the walk samples i = 0 … n − 1 only: the end cell itself is never sampled, and one cell gives no sample)
