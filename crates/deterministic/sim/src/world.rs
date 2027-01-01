@@ -688,6 +688,10 @@ pub struct World {
     /// matches. Reset once per game step across all gameplay dispatches.
     #[serde(skip)]
     pub scripted_secondary_ops: u32,
+    /// Objects allocated by gameplay actions in this complete game step,
+    /// including discarded placements and objects already removed from play.
+    #[serde(skip)]
+    pub scripted_creations: usize,
 }
 
 impl World {
@@ -841,9 +845,22 @@ impl World {
         }
     }
 
-    /// Resets the per-tick cumulative secondary-effect counter.
+    /// Reset both independent gameplay allowances once per complete step.
     pub fn reset_scripted_secondary(&mut self) {
         self.scripted_secondary_ops = 0;
+        self.scripted_creations = 0;
+    }
+
+    /// Charge an entire creation set before allocating its first member or
+    /// removing a transform source. Removal never refunds creation work.
+    pub(crate) fn reserve_scripted_creation(&mut self, count: usize) -> bool {
+        // nocite: design: bound cumulative scripted creation independently of live capacity
+        const MAX_SCRIPTED_CREATIONS_PER_STEP: usize = 4_096;
+        if self.scripted_creations.saturating_add(count) > MAX_SCRIPTED_CREATIONS_PER_STEP {
+            return false;
+        }
+        self.scripted_creations += count;
+        true
     }
 
     /// Consumes one unit of the per-tick cumulative secondary-effect budget
@@ -864,15 +881,17 @@ impl World {
         true
     }
 
-    /// Check the immediate creation set against the remaining IDs. Only a
-    /// capped match budgets the deferred FreeUnit at production start too.
-    /// Grand opening checks the vehicle's own set again before creating it.
-    pub(crate) fn gameplay_can_create(&self, kind: Kind, type_index: u32) -> bool {
-        let mut cost = crate::objects::creation_set_size(self, kind, type_index);
+    /// Check ID and live capacity, including a deferred FreeUnit in capped
+    /// matches. During a script action also charge the immediate allocation,
+    /// including synchronous effects such as survivors and production restarts.
+    pub(crate) fn gameplay_can_create(&mut self, kind: Kind, type_index: u32) -> bool {
+        let immediate = crate::objects::creation_set_size(self, kind, type_index);
         if !self.object_cap_active() {
-            return self.has_id_headroom(cost, 0);
+            return self.has_id_headroom(immediate, 0);
         }
         let reserve = self.gameplay_object_cap.unwrap_or(0);
+        let mut cost = immediate;
+        // spec: S-0402 claim 18 (grand opening checks the vehicle's own set again)
         if kind == Kind::Building
             && let Some(free) = crate::econ::production::free_unit(self, type_index)
         {
@@ -888,6 +907,7 @@ impl World {
             .saturating_add(cost)
             .saturating_add(reserve)
             <= crate::gameplay::MAX_WORLD_OBJECTS
+            && (self.gameplay_object_cap.is_none() || self.reserve_scripted_creation(immediate))
     }
 
     /// Remove any gameplay tags attached to `id` and drop empty extension state.

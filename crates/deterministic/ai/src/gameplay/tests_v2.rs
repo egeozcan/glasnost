@@ -3835,6 +3835,50 @@ fn r5_asymmetric_deploy_v1_isolation_deferred_free_unit_and_deep_creation_chain(
         "non-instant REFINERY at MAX_WORLD_OBJECTS - 1 must be refused upfront (needs free_unit room)"
     );
 
+    // Instant placement and transformation skip the handover that grants a
+    // free unit (S-0402 claim 18). Both fit in the very last slot.
+    let refinery = ref_rules.index_of(Kind::Building, "REFINERY").unwrap();
+    let instant_id = ObjectId(w_ref1.next_id);
+    let p = compile_v2(
+        &format!(
+            "game.spawn_building('REFINERY', 0, {}, {}, true)",
+            ref_cell.x, ref_cell.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut instant = Scripts::new(&[p]).unwrap();
+    instant.before_tick(&mut w_ref1, 224);
+    assert_eq!(instant.faults().next(), None);
+    assert_eq!(w_ref1.objects.len(), MAX_WORLD_OBJECTS);
+    assert_eq!(
+        live_building(&w_ref1, instant_id).unwrap().type_index,
+        refinery
+    );
+    let replacement = ObjectId(w_ref1.next_id);
+    let p = compile_v2(
+        &format!(
+            "building.transform(game.building_by_id({}), 'REFINERY')",
+            instant_id.0
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut transform = Scripts::new(&[p]).unwrap();
+    transform.before_tick(&mut w_ref1, 224);
+    assert_eq!(transform.faults().next(), None);
+    assert_eq!(w_ref1.objects.len(), MAX_WORLD_OBJECTS);
+    assert!(w_ref1.obj(instant_id).is_none());
+    assert_eq!(
+        live_building(&w_ref1, replacement).unwrap().type_index,
+        refinery
+    );
+    assert_eq!(w_ref1.next_id, replacement.0 + 1);
+
     // 5b. At 4,094 objects, REFINERY spawns (4,095), then another object fills 4,096 before
     //     grand_opening completes -> grand_opening must skip free MINER and stay <= 4,096.
     let mut w_ref2 = glasnost_sim::load::new_game(
@@ -11669,4 +11713,169 @@ fn r25_dominator_timer_shares_animation_slots_across_save_load() {
     tick::step(&mut legacy);
     assert_eq!(legacy.domination.anims.len(), 2);
     assert!(legacy.rng.taken() > before);
+}
+
+#[test]
+fn r28_scripted_creations_share_one_step_across_scripts_and_reload() {
+    // spec: S-0506 claim 1, S-0611 claim 14 and F5 (1 + 10 + 10 * 98 per root)
+    let mut r = fixture::ruleset();
+    for (name, child, count) in [("ROOT", "WING", 10), ("WING", "JET", 98)] {
+        let mut plane = r.sim.aircraft["JET"].clone();
+        plane.combat.spawns = Some(child.into());
+        plane.combat.spawns_number = Some(count);
+        r.sim.aircraft.insert(name.into(), plane);
+        r.registries.get_mut("aircraft").unwrap().push(name.into());
+    }
+    let rules = Arc::new(SimRules::new(&r, "synthetic-r28-creations"));
+    let mut game = Game::new(
+        rules.clone(),
+        &fixture::map(),
+        "duel",
+        fixture::catalogue(),
+        fixture::setup(428),
+    )
+    .unwrap();
+    let cell = fixture::at(0, 0);
+    let first = compile_v2(
+        &format!(
+            "local u = game.spawn_unit('ROOT', 0, {}, {})
+             if game.tick == 1 then u = unit.transform(u, 'ROOT') end
+             unit.despawn(u)",
+            cell.x, cell.y
+        ),
+        &["start"],
+        Some(1),
+        false,
+    )
+    .unwrap();
+    let timer = compile_v2(
+        &format!(
+            "if game.tick == 1 then
+                for i in range(1, 16) do
+                    local u = game.spawn_unit('ROOT', 0, {}, {})
+                    unit.despawn(unit.transform(u, 'ROOT'))
+                end
+             end",
+            cell.x, cell.y
+        ),
+        &[],
+        Some(1),
+        false,
+    )
+    .unwrap();
+    let scripts = [first, timer.clone(), timer.clone(), timer];
+    game.set_gameplay_scripts(&scripts).unwrap();
+    let initial = game.world.next_id;
+    game.step_observing(|w| {
+        assert_eq!(w.next_id, initial + 991);
+        assert_eq!(w.scripted_creations, 991);
+        assert_eq!(w.scripted_secondary_ops, 0);
+    });
+    assert_eq!(game.gameplay_faults().next(), None);
+    assert_eq!(game.gameplay_activations(), &[2, 1, 1, 1]);
+    let w = &game.world;
+    assert_eq!(w.scripted_creations, 4 * 991);
+    // spec: S-0203 claim 13 (the start batch's leftovers cleared at tick entry).
+    // Only the first timer's pair was removed. The next spawn fit, but its
+    // transform and the command on that refused token must leave it intact.
+    assert_eq!(w.leftovers.len(), 2 * 991);
+    let source = ObjectId(w.next_id - 991);
+    assert_eq!(
+        live_unit(w, source)
+            .unwrap()
+            .spawn
+            .as_ref()
+            .unwrap()
+            .slots
+            .len(),
+        10
+    );
+    assert_eq!(w.objects.range(source..).count(), 991);
+    let mut restored =
+        Game::load_with_scripts(&game.save(), rules, fixture::catalogue(), None, &scripts).unwrap();
+    assert_eq!(restored.world.scripted_creations, 0);
+    assert_eq!(game.state_hash(), restored.state_hash());
+    for next in [&mut game, &mut restored] {
+        next.step();
+        assert_eq!(next.gameplay_faults().next(), None);
+        assert_eq!(next.world.scripted_creations, 991);
+        assert_eq!(next.world.leftovers.len(), 991);
+        assert!(next.world.leftovers.keys().all(|&id| id > source));
+    }
+    assert_eq!(game.state_hash(), restored.state_hash());
+}
+
+#[test]
+fn r28_blocked_creation_spends_the_set_and_refused_transforms_preserve_ids() {
+    // spec: S-0216 claim 5, S-0611 claim 14, S-0506 claim 1 (LOBBER and its rocket)
+    let mut w = skirmish_game(429).world;
+    let cell = fixture::at(0, 0);
+    let blocker = testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 0, cell, 0);
+    let cart = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, fixture::at(5, 0), 0);
+    let (id, draws, live) = (w.next_id, w.rng.taken(), w.objects.len());
+    w.scripted_creations = 4_096 - 2;
+    let p = compile_v2(
+        &format!(
+            "game.spawn_unit('LOBBER', 0, {}, {})
+             unit.despawn(unit.transform(game.unit_by_id({}), 'JET'))
+             building.despawn(building.transform(game.building_by_id({}), 'LAB'))
+             game.spawn_unit('CART', 0, {}, {})
+             house.add_credits(0, 1)",
+            cell.x, cell.y, cart.0, blocker.0, cell.x, cell.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let credits = w.houses[0].credits;
+    let mut scripts = Scripts::new(&[p]).unwrap();
+    scripts.before_tick(&mut w, 429);
+    assert_eq!(scripts.faults().next(), None);
+    assert_eq!(w.houses[0].credits, credits + 1);
+    assert_eq!(w.scripted_creations, 4_096);
+    assert_eq!(w.scripted_secondary_ops, 0);
+    assert_eq!((w.next_id, w.rng.taken()), (id + 2, draws + 2));
+    assert_eq!(w.objects.len(), live);
+    assert!(live_unit(&w, cart).is_some());
+    assert!(live_building(&w, blocker).is_some());
+}
+
+#[test]
+fn r28_building_terrain_and_paradrop_share_creation_allowance() {
+    // spec: S-0522 claims 2, 3 and 16 (one plane and two passengers)
+    let mut w = glasnost_sim::load::new_game(
+        extended_rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(430),
+    )
+    .unwrap();
+    let cell = fixture::at(0, 0);
+    let id = w.next_id;
+    w.scripted_creations = 4_096 - 6;
+    let p = compile_v2(
+        &format!(
+            "local b = game.spawn_building('POWERPLANT', 0, {x}, {y}, true)
+             building.despawn(building.transform(b, 'LAB'))
+             game.set_terrain({x} + 4, {y}, 'TREE01')
+             game.trigger_paradrop(0, {x}, {y}, false)
+             game.trigger_paradrop(0, {x}, {y}, false)
+             game.spawn_building('POWERPLANT', 0, {x}, {y}, false)",
+            x = cell.x,
+            y = cell.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut scripts = Scripts::new(&[p]).unwrap();
+    scripts.before_tick(&mut w, 430);
+    assert_eq!(scripts.faults().next(), None);
+    assert_eq!(w.scripted_creations, 4_096);
+    assert_eq!(w.next_id, id + 6);
+    assert_eq!(w.leftovers.len(), 2);
+    assert_eq!(w.obj(ObjectId(id + 2)).unwrap().kind, Kind::Terrain);
+    assert_eq!(w.obj(ObjectId(id + 3)).unwrap().kind, Kind::Aircraft);
 }

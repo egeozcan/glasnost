@@ -1684,9 +1684,7 @@ impl Action {
                 cell,
                 facing,
             } => {
-                if let Some(id) =
-                    spawn_unit_in_world(w, kind, type_index, owner, cell, facing, None)
-                {
+                if let Some(id) = spawn_unit_in_world(w, kind, type_index, owner, cell, facing) {
                     ctx.created.insert(seq, id);
                 }
             }
@@ -1977,7 +1975,8 @@ impl Action {
                 if !altitude_ok
                     || (id_cost > 0 && !w.has_id_headroom(id_cost, 0))
                     || (obj_cost > 0
-                        && w.objects.len().saturating_add(obj_cost) > MAX_WORLD_OBJECTS)
+                        && (w.objects.len().saturating_add(obj_cost) > MAX_WORLD_OBJECTS
+                            || !w.reserve_scripted_creation(obj_cost)))
                 {
                     return;
                 }
@@ -1998,6 +1997,7 @@ impl Action {
                 if cost == 0
                     || !w.has_id_headroom(cost, 0)
                     || w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS
+                    || !w.reserve_scripted_creation(cost)
                 {
                     return;
                 }
@@ -2199,41 +2199,49 @@ fn spawn_unit_in_world(
     owner: HouseId,
     cell: CellXY,
     facing: u8,
-    airborne_z: Option<i32>,
 ) -> Option<ObjectId> {
     if !is_spawnable_mobile(w, kind, type_index) || !valid_house(w, owner) || !w.cells.usable(cell)
     {
         return None;
     }
-    let cost = crate::objects::creation_set_size(w, kind, type_index);
-    if !w.has_id_headroom(cost, 0) || w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
-        return None;
-    }
     if kind == Kind::Aircraft {
         // spec: S-0204 claim 3 (cell centre)
         let (cx, cy) = (256 * cell.x + 128, 256 * cell.y + 128);
-        crate::air::checked_airborne_altitude(w, type_index, cx, cy, airborne_z)?;
-        let id = crate::objects::create(w, kind, type_index, Some(owner));
+        crate::air::checked_airborne_altitude(w, type_index, cx, cy, None)?;
+    }
+    if !w.gameplay_can_create(kind, type_index) {
+        return None;
+    }
+    create_reserved_unit(w, kind, type_index, owner, cell, facing, None)
+}
+
+/// Both spawn and transform have already checked altitude and reserved the
+/// full set. A blocked ground placement still consumes it (S-0611 claim 14).
+fn create_reserved_unit(
+    w: &mut World,
+    kind: Kind,
+    type_index: u32,
+    owner: HouseId,
+    cell: CellXY,
+    facing: u8,
+    airborne_z: Option<i32>,
+) -> Option<ObjectId> {
+    let id = crate::objects::create(w, kind, type_index, Some(owner));
+    if kind == Kind::Aircraft {
+        // spec: S-0204 claim 3 (cell centre)
+        let (cx, cy) = (256 * cell.x + 128, 256 * cell.y + 128);
         let z = w.surface_at(cx, cy);
         let f = facing_from_value(i32::from(facing));
         crate::objects::place(w, id, Pos::new(cx, cy, z), f);
         crate::air::make_airborne(w, id, airborne_z);
         return Some(id);
     }
-    let id = crate::objects::create(w, kind, type_index, Some(owner));
     if crate::objects::place_in_play(w, id, cell, facing) {
         Some(id)
     } else {
         crate::objects::discard_unplaced(w, id);
         None
     }
-}
-
-fn building_creation_cost(w: &World, type_index: u32) -> usize {
-    let base = crate::objects::creation_set_size(w, Kind::Building, type_index);
-    let free = crate::econ::production::free_unit(w, type_index)
-        .map_or(0, |f| crate::objects::creation_set_size(w, f.kind, f.index));
-    base.saturating_add(free)
 }
 
 fn spawn_building_in_world(
@@ -2249,10 +2257,6 @@ fn spawn_building_in_world(
     {
         return None;
     }
-    let cost = building_creation_cost(w, type_index);
-    if !w.has_id_headroom(cost, 0) || w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
-        return None;
-    }
     let test = Test {
         house: owner,
         walls: WallRule::Owner(owner),
@@ -2260,6 +2264,18 @@ fn spawn_building_in_world(
         ignore: None,
     };
     if !crate::econ::placement::cell_test(w, type_index, cell, &test) {
+        return None;
+    }
+    // spec: S-0402 claim 18 (FreeUnit at construction handover; put_instant skips it)
+    if instant {
+        let cost = crate::objects::creation_set_size(w, Kind::Building, type_index);
+        if !w.has_id_headroom(cost, 0)
+            || w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS
+            || !w.reserve_scripted_creation(cost)
+        {
+            return None;
+        }
+    } else if !w.gameplay_can_create(Kind::Building, type_index) {
         return None;
     }
     let id = crate::objects::create(w, Kind::Building, type_index, Some(owner));
@@ -2468,6 +2484,9 @@ fn transform_unit_in_world(
         let (cx, cy) = (256 * cell.x + 128, 256 * cell.y + 128);
         crate::air::checked_airborne_altitude(w, new_type, cx, cy, airborne_z)?;
     }
+    if !w.reserve_scripted_creation(cost) {
+        return None;
+    }
     let saved_tags = w
         .gameplay_ext
         .as_ref()
@@ -2476,7 +2495,7 @@ fn transform_unit_in_world(
     w.gameplay_object_cap = Some(cost);
     remove_scripted_object(w, old_id);
     w.gameplay_object_cap = prev_cap;
-    let new_id = spawn_unit_in_world(w, new_kind, new_type, owner, cell, facing_u8, airborne_z)?;
+    let new_id = create_reserved_unit(w, new_kind, new_type, owner, cell, facing_u8, airborne_z)?;
     let max_hp = crate::combat::damage::strength(w, new_id).max(1);
     if let Some(o) = w.obj_mut(new_id) {
         o.health = scaled_hp.min(max_hp);
@@ -2504,7 +2523,8 @@ fn transform_building_in_world(w: &mut World, old_id: ObjectId, new_type: u32) -
     if !is_spawnable_building(w, new_type) {
         return None;
     }
-    let cost = building_creation_cost(w, new_type);
+    // spec: S-0402 claim 18 (instant replacement has no construction handover)
+    let cost = crate::objects::creation_set_size(w, Kind::Building, new_type);
     if !w.has_id_headroom(cost, 0)
         || w.objects.len().saturating_sub(1).saturating_add(cost) > MAX_WORLD_OBJECTS
     {
@@ -2533,6 +2553,9 @@ fn transform_building_in_world(w: &mut World, old_id: ObjectId, new_type: u32) -
     }
     let old_max = crate::combat::damage::strength(w, old_id).max(1);
     let new_max = w.rules().buildings.get(new_type as usize)?.strength.max(1);
+    if !w.reserve_scripted_creation(cost) {
+        return None;
+    }
     let scaled_hp = ((i64::from(old.health) * i64::from(new_max)) / i64::from(old_max))
         .clamp(1, i64::from(new_max)) as i32;
     let saved_tags = w
@@ -2706,8 +2729,6 @@ fn clear_overlay_in_world(w: &mut World, cell: CellXY) {
 fn set_terrain_in_world(w: &mut World, cell: CellXY, type_index: u32) {
     if !w.cells.usable(cell)
         || is_bridge_cell_or_overlay(w, cell)
-        || !w.has_id_headroom(1, 0)
-        || w.objects.len() >= MAX_WORLD_OBJECTS
         || w.rules().terrain.get(type_index as usize).is_none()
     {
         return;
@@ -2730,6 +2751,9 @@ fn set_terrain_in_world(w: &mut World, cell: CellXY, type_index: u32) {
     if w.cells.occ(cell, Layer::Ground).is_some_and(|r| {
         r.buildings > 0 || r.vehicles > 0 || r.others > 0 || r.marks.iter().any(Option::is_some)
     }) {
+        return;
+    }
+    if !w.gameplay_can_create(Kind::Terrain, type_index) {
         return;
     }
     let id = crate::objects::create(w, Kind::Terrain, type_index, None);
