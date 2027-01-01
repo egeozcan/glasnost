@@ -117,6 +117,32 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
             Box::new(move || Job::Match(mount.map(SharedVfs::into_local), job))
         }
         Job::Import(request) => Box::new(move || Job::Import(request)),
+        Job::FetchCatalog {
+            id,
+            url,
+            fetcher,
+            ticket,
+            lifetime,
+        } => Box::new(move || Job::FetchCatalog {
+            id,
+            url,
+            fetcher,
+            ticket,
+            lifetime,
+        }),
+        Job::FetchRemoteMod {
+            id,
+            request,
+            fetcher,
+            ticket,
+            lifetime,
+        } => Box::new(move || Job::FetchRemoteMod {
+            id,
+            request,
+            fetcher,
+            ticket,
+            lifetime,
+        }),
         Job::Mod {
             choice,
             vfs,
@@ -245,6 +271,12 @@ fn result(done: Done) -> ResultOnMain {
         }),
         Done::Match(reply) => Box::new(move || Done::Match(reply)),
         Done::Imported(reply) => Box::new(move || Done::Imported(reply)),
+        Done::CatalogFetched { ticket, result } => {
+            Box::new(move || Done::CatalogFetched { ticket, result })
+        }
+        Done::RemoteModFetched { ticket, result } => {
+            Box::new(move || Done::RemoteModFetched { ticket, result })
+        }
         Done::Generated(reply) => Box::new(move || Done::Generated(reply)),
         Done::Started(vfs, session, voices) => {
             let vfs = share(vfs);
@@ -325,6 +357,16 @@ impl Loader {
                 },
                 Job::Match(_, job) => Done::Match(job.failed(why)),
                 Job::Import(request) => Done::Imported(request.failed(why)),
+                Job::FetchCatalog { ticket, .. } => Done::CatalogFetched {
+                    ticket,
+                    result: Err(super::mod_fetch::FetchError::Other(why)),
+                },
+                Job::FetchRemoteMod { ticket, .. } => Done::RemoteModFetched {
+                    ticket,
+                    result: Err(super::client::RemoteModError::Fetch(
+                        super::mod_fetch::FetchError::Other(why),
+                    )),
+                },
                 Job::Generate { request, .. } => Done::Generated(request.failed(why)),
                 Job::Start { vfs, .. } => Done::Started(vfs, Box::new(Err(why)), SoundBank::new()),
             });

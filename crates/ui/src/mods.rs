@@ -1,15 +1,33 @@
 //! Local ZIP library. Only the list scrolls. A draft can be abandoned, even
 //! when a combination is invalid or the last attempt to apply it failed.
 
+pub mod catalog;
+pub mod review;
+
 use crate::draw::{DrawList, Rgba, colour};
 use crate::font;
 use crate::geom::{Point, Rect, SafeArea};
 use crate::menu::MenuHit;
 use crate::widget::{self, ScrollMetrics, Targets};
 
-/// An edit to one draft. Row indices are in display order, including disabled mods.
+/// Active top-level tab inside the Mod Manager panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Tab {
+    /// Local mod library and load-order editor.
+    #[default]
+    Installed,
+    /// Browsable remote community mod catalog.
+    Catalog,
+}
+
+/// An edit to one draft, catalog control, or remote-mod consent action.
+/// Row indices are in display order, including disabled mods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// Switch between the Installed and Catalog tabs.
+    Tab(Tab),
+    /// Open the Catalog tab from the compact scrollable body.
+    OpenCatalog,
     /// Choose a file on this device.
     Add,
     /// Add and enable the bundled ZIP offered below the load order.
@@ -38,12 +56,40 @@ pub enum Action {
     DeleteProfile,
     /// Commit the current list.
     Apply,
-    /// Abandon changes.
+    /// Abandon changes or close the Mod Manager.
     Cancel,
+    /// Focus the catalog search input field.
+    CatalogSearchField,
+    /// Clear the active catalog search query.
+    CatalogClearSearch,
+    /// Toggle filtering catalog entries to the active base-game pack.
+    CatalogCompatibleOnly,
+    /// Reload the active catalog feed.
+    CatalogRefresh,
+    /// Switch to the next configured catalog feed.
+    CatalogNextFeed,
+    /// Show or hide the custom catalog feed URL form.
+    CatalogToggleAddFeed,
+    /// Focus the custom catalog feed URL input field.
+    CatalogFeedUrlField,
+    /// Validate and load the entered custom catalog feed URL.
+    CatalogAddFeed,
+    /// Remove the currently selected custom catalog feed.
+    CatalogRemoveFeed,
+    /// Download and inspect the catalog entry at the given display index.
+    CatalogDownload(usize),
+    /// Accept and install/apply (or stage enabled) the verified remote mod.
+    ReviewInstall,
+    /// Add (or stage) the verified remote mod disabled.
+    ReviewAddDisabled,
+    /// Retry a failed remote mod download.
+    ReviewRetry,
+    /// Cancel, decline, or close the remote mod review modal.
+    ReviewClose,
 }
 
 impl Action {
-    /// Whether this action scrolls with the mod list.
+    /// Whether this action scrolls with the active scrollable body.
     pub fn in_list(self) -> bool {
         self.row().is_some()
             || matches!(
@@ -53,6 +99,21 @@ impl Action {
                     | Self::SaveProfile
                     | Self::NextProfile
                     | Self::DeleteProfile
+                    | Self::OpenCatalog
+                    | Self::CatalogSearchField
+                    | Self::CatalogClearSearch
+                    | Self::CatalogCompatibleOnly
+                    | Self::CatalogRefresh
+                    | Self::CatalogNextFeed
+                    | Self::CatalogToggleAddFeed
+                    | Self::CatalogFeedUrlField
+                    | Self::CatalogAddFeed
+                    | Self::CatalogRemoveFeed
+                    | Self::CatalogDownload(_)
+                    | Self::ReviewInstall
+                    | Self::ReviewAddDisabled
+                    | Self::ReviewRetry
+                    | Self::ReviewClose
             )
     }
 
@@ -181,6 +242,9 @@ pub struct Manager<'a> {
     pub preview: Result<&'a [String], &'a str>,
     /// Last import or preparation problem. The player can edit or retry.
     pub error: Option<&'a str>,
+    /// Optional non-fatal persistence or session-only notice (rendered in
+    /// accent colour without a failure prefix).
+    pub notice: Option<&'a str>,
     /// A ZIP is being read or an install is being prepared.
     pub busy: bool,
     /// Whether auto-sorting enabled mods by declared dependencies would fix load order.
@@ -257,9 +321,9 @@ impl Controls {
     }
 }
 
-const LINE: i32 = 18;
-const BUTTON: i32 = 44;
-const GAP: i32 = 6;
+pub(crate) const LINE: i32 = 18;
+pub(crate) const BUTTON: i32 = 44;
+pub(crate) const GAP: i32 = 6;
 const RESET: &str = "Changing active mods resets setup and the generated map.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -367,6 +431,9 @@ impl Manager<'_> {
         if let Some(message) = self.error {
             intro.push(("Change failed. Your game is unchanged.", colour::BAD));
             intro.push((message, colour::TEXT));
+        }
+        if let Some(notice) = self.notice {
+            intro.push((notice, colour::ACCENT));
         }
         if let Err(message) = self.preview {
             intro.push(("Cannot apply this combination", colour::BAD));
@@ -583,21 +650,39 @@ impl Manager<'_> {
                 Rect::new(x + span - width, y, width, BUTTON),
             ]
         };
-        let ([add, off], [cancel, apply]) = if compact {
+        let ([add, off], [cancel, apply], catalog_rect) = if compact {
             let span = (inner - GAP) / 2;
-            (pair(x, footer, span), pair(x + inner - span, footer, span))
+            (
+                pair(x, footer, span),
+                pair(x + inner - span, footer, span),
+                None,
+            )
+        } else if layout == Layout::Inline {
+            let mid_x = x + half + GAP;
+            let mid_w = (inner - 2 * half - 2 * GAP).max(1);
+            let cat_w = 120.min((mid_w - GAP) / 2).max(BUTTON.min(mid_w));
+            let cat_r = Rect::new(mid_x + mid_w - cat_w, top + GAP, cat_w, BUTTON);
+            (
+                pair(x, top + GAP, inner),
+                pair(x, footer, inner),
+                Some(cat_r),
+            )
         } else {
-            (pair(x, top + GAP, inner), pair(x, footer, inner))
+            let third = ((inner - 2 * GAP) / 3).max(1);
+            let last = (inner - 2 * (third + GAP)).max(1);
+            let add_r = Rect::new(x, top + GAP, third, BUTTON);
+            let cat_r = Rect::new(x + third + GAP, top + GAP, third, BUTTON);
+            let off_r = Rect::new(x + 2 * (third + GAP), top + GAP, last, BUTTON);
+            ([add_r, off_r], pair(x, footer, inner), Some(cat_r))
         };
         let active = self.items.iter().filter(|m| m.enabled).count();
         c.button(&mut d, add, Action::Add, "Add ZIP", count < self.capacity);
-        c.button(
-            &mut d,
-            off,
-            Action::AllOff,
-            if compact { "All off" } else { "Turn all off" },
-            active > 0,
-        );
+        let off_label = if !compact && off.w >= font::text_width_med("Turn all off") + 12 {
+            "Turn all off"
+        } else {
+            "All off"
+        };
+        c.button(&mut d, off, Action::AllOff, off_label, active > 0);
         if layout == Layout::Inline && !compact {
             let max_active = self.max_active.max(1);
             let ink = if active > max_active {
@@ -605,8 +690,11 @@ impl Manager<'_> {
             } else {
                 colour::TEXT
             };
+            let text_x = x + half + GAP;
+            let text_w =
+                catalog_rect.map_or(inner - 2 * half, |cat_r| (cat_r.x - text_x - GAP).max(1));
             d.text_centred_med(
-                Rect::new(x + half, top + GAP, inner - 2 * half, BUTTON),
+                Rect::new(text_x, top + GAP, text_w, BUTTON),
                 &format!("{active}/{max_active} enabled"),
                 ink,
             );
@@ -663,9 +751,11 @@ impl Manager<'_> {
         };
         let profile_y = intro_h + rows_h;
         let profiles_total_h = if show_profiles { profile_h + GAP } else { 0 };
+        let open_catalog_y = profile_y + profiles_total_h;
+        let open_catalog_h = if compact { BUTTON + GAP } else { 0 };
         let metrics = ScrollMetrics {
             viewport,
-            content_h: intro_h + rows_h + profiles_total_h,
+            content_h: intro_h + rows_h + profiles_total_h + open_catalog_h,
         };
         let mut scroll = metrics.clamp(scroll);
         if let Some(action) = reveal.filter(|a| a.in_list()) {
@@ -676,6 +766,15 @@ impl Manager<'_> {
                         scroll = metrics.clamp(sort_y - margin);
                     } else if sort_y + BUTTON > scroll + viewport.h {
                         scroll = metrics.clamp(sort_y + BUTTON + margin - viewport.h);
+                    }
+                }
+            } else if action == Action::OpenCatalog {
+                if compact {
+                    let margin = GAP.min((viewport.h - BUTTON).max(0) / 2);
+                    if open_catalog_y < scroll {
+                        scroll = metrics.clamp(open_catalog_y - margin);
+                    } else if open_catalog_y + BUTTON > scroll + viewport.h {
+                        scroll = metrics.clamp(open_catalog_y + BUTTON + margin - viewport.h);
                     }
                 }
             } else if action.is_profile() {
@@ -692,12 +791,13 @@ impl Manager<'_> {
                         scroll = metrics.clamp(p_top + p_h + margin - viewport.h);
                     }
                 }
-            } else {
-                let i = action.row().unwrap_or(count);
-                if let Some(row) = rows.get(i) {
-                    let y = intro_h + rows[..i].iter().map(|r| r.height + GAP).sum::<i32>();
-                    scroll = metrics.clamp(row.reveal(y, layout, action, viewport.h, scroll));
-                }
+            } else if let Some(i) = action
+                .row()
+                .or_else(|| (action == Action::AddBundled).then_some(count))
+                && let Some(row) = rows.get(i)
+            {
+                let y = intro_h + rows[..i].iter().map(|r| r.height + GAP).sum::<i32>();
+                scroll = metrics.clamp(row.reveal(y, layout, action, viewport.h, scroll));
             }
         }
         let mut body = DrawList::new();
@@ -867,6 +967,21 @@ impl Manager<'_> {
                 );
                 ax += bw + GAP;
             }
+            y += profile_h + GAP;
+        }
+        if compact {
+            let cat_label = if inner >= font::text_width_med("Browse catalog") + 24 {
+                "Browse catalog"
+            } else {
+                "Catalog"
+            };
+            c.button(
+                &mut body,
+                Rect::new(x, y, inner, BUTTON),
+                Action::OpenCatalog,
+                cat_label,
+                true,
+            );
         }
         d.clipped(viewport, body);
         widget::scroll_fades(&mut d, metrics, scroll);
@@ -885,6 +1000,9 @@ impl Manager<'_> {
                 text,
                 colour::ACCENT,
             );
+        }
+        if let Some(cat_r) = catalog_rect {
+            c.button(&mut d, cat_r, Action::Tab(Tab::Catalog), "Catalog", true);
         }
         c.button(&mut d, cancel, Action::Cancel, "Cancel", true);
         c.button(&mut d, apply, Action::Apply, "Apply", self.preview.is_ok());
@@ -945,6 +1063,7 @@ mod tests {
             reset: true,
             preview: Ok(&[]),
             error: None,
+            notice: None,
             busy: false,
             can_sort: false,
         }
@@ -1245,6 +1364,7 @@ mod tests {
             reset: true,
             preview: Err("Alpha Overhaul must load after 'legacy-patch'."),
             error: None,
+            notice: None,
             busy: false,
             can_sort: true,
         };
@@ -1386,6 +1506,113 @@ mod tests {
                     .rect_of(&MenuHit::Manage(Action::Reload(1)))
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn compact_open_catalog_reveals_explicitly_without_overlap_or_bundled_fallthrough() {
+        let names = vec!["Alpha".into(), "Beta".into(), "Gamma".into()];
+        let mut m = manager(&names);
+        m.profiles = vec!["Skirmish"];
+        m.active_profile = Some(0);
+
+        let (draw, targets, metrics, scroll) =
+            m.view((264, 195), inset(), None, 0, Some(Action::OpenCatalog));
+        assert!(scroll > 0);
+        let text = draw.texts().concat();
+        assert!(text.contains("Browse catalog"), "{text}");
+        let cat = targets
+            .rect_of(&MenuHit::Manage(Action::OpenCatalog))
+            .unwrap();
+        assert_eq!(cat.h, BUTTON);
+        assert!(cat.w >= BUTTON);
+        assert_eq!(cat.intersect(&metrics.viewport), cat);
+        assert_eq!(
+            targets.hit(cat.centre()),
+            Some(MenuHit::Manage(Action::OpenCatalog))
+        );
+        assert!(targets.list.iter().all(|(other, hit)| {
+            *hit == MenuHit::Manage(Action::OpenCatalog) || other.intersect(&cat).is_empty()
+        }));
+        assert!(
+            targets
+                .rect_of(&MenuHit::Manage(Action::Tab(Tab::Catalog)))
+                .is_none()
+        );
+
+        // On non-compact desktop, OpenCatalog is not shown and revealing it
+        // must not fall through to the bundled mod row.
+        let (_, desktop_targets, desktop_metrics, desktop_scroll) =
+            m.view((960, 600), inset(), None, 0, Some(Action::OpenCatalog));
+        assert_eq!(desktop_scroll, 0);
+        assert!(
+            desktop_targets
+                .rect_of(&MenuHit::Manage(Action::OpenCatalog))
+                .is_none()
+        );
+        let tab_cat = desktop_targets
+            .rect_of(&MenuHit::Manage(Action::Tab(Tab::Catalog)))
+            .unwrap();
+        assert_eq!(tab_cat.h, BUTTON);
+        assert!(tab_cat.w >= BUTTON);
+        assert!(!desktop_metrics.viewport.contains(tab_cat.centre()));
+    }
+
+    #[test]
+    fn installed_tab_preserves_focus_order_and_desktop_toolbar_geometry() {
+        let names = vec!["Alpha".into(), "Beta".into()];
+        let m = manager(&names);
+        for (size, safe) in [
+            ((960, 600), SafeArea::ZERO),
+            ((960, 600), inset()),
+            ((320, 480), inset()),
+            ((480, 208), inset()),
+            ((360, 165), SafeArea::ZERO),
+            ((264, 195), inset()),
+        ] {
+            let (_, targets, _, _) = m.view(size, safe, None, 0, None);
+            assert_eq!(
+                &targets.stops[..3]
+                    .iter()
+                    .map(|s| s.main)
+                    .collect::<Vec<_>>(),
+                &[
+                    MenuHit::Manage(Action::Add),
+                    MenuHit::Manage(Action::AllOff),
+                    MenuHit::Manage(Action::Toggle(0)),
+                ],
+                "focus order broken at {size:?}"
+            );
+        }
+
+        // Desktop 960x600 keeps Add ZIP, Apply and non-overlapping Catalog tab.
+        let (_, targets, _, _) = m.view((960, 600), SafeArea::ZERO, None, 0, None);
+        let add = targets.rect_of(&MenuHit::Manage(Action::Add)).unwrap();
+        let off = targets.rect_of(&MenuHit::Manage(Action::AllOff)).unwrap();
+        let cat = targets
+            .rect_of(&MenuHit::Manage(Action::Tab(Tab::Catalog)))
+            .unwrap();
+        let apply = targets.rect_of(&MenuHit::Manage(Action::Apply)).unwrap();
+        assert!(add.contains(Point::new(175, 60)), "add={add:?}");
+        assert!(apply.contains(Point::new(780, 570)), "apply={apply:?}");
+        assert!(cat.intersect(&add).is_empty());
+        assert!(cat.intersect(&off).is_empty());
+        assert!(cat.w >= BUTTON && cat.h == BUTTON);
+    }
+
+    #[test]
+    fn manager_notice_renders_without_change_failed_prefix() {
+        let names = vec!["Alpha".into()];
+        let mut m = manager(&names);
+        m.notice = Some("Session-only: changes are not saved to local storage.");
+        for size in [(960, 600), (320, 480)] {
+            let (draw, _, _, _) = m.view(size, inset(), None, 0, None);
+            let text = draw.texts().concat();
+            assert!(
+                text.contains("Session-only: changes are not saved to local storage."),
+                "{size:?} {text}"
+            );
+            assert!(!text.contains("Change failed"), "{size:?} {text}");
         }
     }
 }

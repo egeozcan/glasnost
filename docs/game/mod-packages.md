@@ -2,7 +2,7 @@
 
 A Glasnost mod is one local ZIP. It can change just one thing, such as the computer opponent, or bring its own rules, gameplay scripts, opponents, maps, generators and art together. You still need the [Free Pack](../free-pack.md) or a compatible installation of Yuri’s Revenge. Ask the author which game and version they used.
 
-[Field Command ZIP](../../site/mods/Field-Command.zip?raw=1) · [Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [Second Wind ZIP](../../site/mods/Second-Wind.zip?raw=1) · [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [Author guide](mod-authoring.md) · [Agent instructions](mods-for-agents.md) · [Manifest schema](../../data/schema/mod.schema.json)
+[Field Command ZIP](../../site/mods/Field-Command.zip?raw=1) · [Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [Second Wind ZIP](../../site/mods/Second-Wind.zip?raw=1) · [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [Author guide](mod-authoring.md) · [Agent instructions](mods-for-agents.md) · [Manifest schema](../../data/schema/mod.schema.json) · [Catalog schema](../../data/schema/mod-catalog.schema.json)
 
 1. Open the game on [desktop](../../README.md#play-on-your-desktop) or [web](../../README.md#play-in-your-browser). Wait for the Free Pack or choose your own **Game folder**.
 2. Choose **Mods → Add ZIP**, pick the file and leave it zipped. Repeat **Add ZIP** to combine mods. Read the names, sizes, content types and load order notices. Choose **Apply**.
@@ -46,6 +46,62 @@ The game keeps the local library across restarts: `<config>/glasnost/mods.json` 
 ## Play together
 
 Choose **Multiplayer** after applying your selection. In a browser or relay room choose **Share mods and host** (**Share mod and host** for one ZIP). Each guest reviews the offer and chooses **Download and join**. The game checks every ZIP and uses the list for this room, keeping each guest’s local choices intact. Share only distributable files. All files in every enabled ZIP travel together, including unused extras and overridden content. Disabled ZIPs stay local. See the [multiplayer guide](../multiplayer.md#play-with-a-mod) for generated maps, private rooms and reconnects.
+
+## Browse the mod catalog
+
+Both the browser and desktop games can browse static JSON mod catalogs directly from the Mod Manager without making any network requests until you open the catalog or follow a catalog link.
+
+1. Open **Mods → Catalog** (on very short screens, scroll to **Browse catalog** at the bottom of the Installed list).
+2. Type in the search box to filter by mod name, ID, author, summary, or tag (every space-separated word must match). Toggle **All / Compatible** to show only mods compatible with your currently mounted pack.
+3. Use **Switch**, **Add feed**, and **Remove** to manage up to 16 custom catalog feed URLs alongside the built-in curated feed (`site/mods/catalog.json` on the hosted site). Custom feed URLs and your active feed selection persist in settings.
+4. Choose **Download** on a mod card. The game fetches the ZIP over a direct connection, verifies its SHA-256 digest before unpacking or indexing it, and opens a dedicated verification and consent review screen showing the verified `mod.json` metadata, origin URL, `SHA-256: VERIFIED` digest, byte size, pack compatibility, declared capabilities (rules, art, audio, strings, effects, maps, gameplay Lua, Lua AIs, map generators), and dependencies. Nothing is ever auto-enabled: choose **Install and apply**, **Add disabled** (or stage into an open draft when you have unapplied mod changes), or **Decline**.
+
+## Share a mod by URL
+
+Share a direct link to any hosted mod ZIP pinned to its 64-character hexadecimal SHA-256 digest:
+
+```text
+https://egeozcan.github.io/glasnost/play/?mod=https://example.org/mods/My-Mod.zip&sha256=<64-hex-sha256>
+```
+
+You can also link directly to a catalog feed with `?catalog=https://example.org/mods/catalog.json`, or combine both (`?mod=...&sha256=...&catalog=...`). Links targeting the hosted site root forward to `/play/` with all query parameters intact; on the standalone web build, `?mod=`, `?sha256=`, or `?catalog=` automatically launch game mode.
+
+On desktop, pass the same parameters alongside `--game --game-dir DIR` (without conflicting `--mod`, `--mod-dir`, `--rules`, `--lua-ai`, `--lua-map`, `--map`, `--viewer`, `--bench`, `--offscreen`, `--check-rules`, or `--export-rules`):
+
+```sh
+cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack \
+  --mod-url https://example.org/mods/My-Mod.zip \
+  --mod-sha256 <64-hex-sha256>
+
+cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack \
+  --catalog-url https://example.org/mods/catalog.json
+```
+
+* **Mandatory SHA-256 verification:** `?sha256=` / `--mod-sha256` is required for every direct mod URL. The game hashes the downloaded bytes and rejects any mismatch before opening or indexing the ZIP.
+* **Explicit consent:** Remote mods always open the verification and consent screen after hashing and inspection. A link never auto-enables or silently applies a mod.
+* **Direct HTTPS only:** Remote URLs must use `https://` (`http://` is permitted only for local development on `localhost`, `127.0.0.1`, or `[::1]`, and an `https://` page or feed cannot reference a localhost target). HTTP `3xx` redirects are rejected without following.
+
+## Host a static JSON catalog
+
+Any static host (GitHub Pages, Cloudflare R2, S3, Netlify, or a local server) can publish a mod catalog feed conforming to [`data/schema/mod-catalog.schema.json`](../../data/schema/mod-catalog.schema.json). See [`site/mods/catalog.json`](../../site/mods/catalog.json) for the official Free Pack catalog example.
+
+Top-level fields (`additionalProperties: false`, no `null` values on optional fields):
+
+| Field | Requirement |
+| --- | --- |
+| `schema` | Integer `1` (required) |
+| `name` | 1–48 printable ASCII characters (required) |
+| `description`, `homepage`, `updated` | Optional catalog metadata (`homepage` must be a valid `https://` or localhost URL) |
+| `mods` | Array of 0–256 mod entries (required) |
+
+Each entry in `mods` declares `id` (unique lowercase slug `1–48` chars), `name` (1–32 chars matching `mod.json`), `author` (1–48 printable ASCII), `version` (1–32 ASCII), `summary` (1–160 printable ASCII), `url` (relative to the catalog URL or absolute), `bytes` (exact ZIP size, `1..=64 MiB`), and `sha256` (lowercase 64-hex SHA-256 digest), plus optional `tags` (up to 8 lowercase slugs), `target_game` (`"any"`, `"free"`, or `"yr"`), `thumbnail`, and `homepage`.
+
+Hosting requirements:
+
+* **HTTPS and localhost rules:** Serve catalogs and ZIPs over `https://`. Plain `http://` is accepted only for `localhost`, `127.0.0.1`, and `[::1]`, and a non-localhost `https://` feed cannot reference localhost entries.
+* **No redirects:** Serve catalog JSON and mod ZIPs from direct URLs returning `200 OK`. Both desktop and browser clients reject `3xx` redirects.
+* **CORS headers for web clients:** Cross-origin hosts must send `Access-Control-Allow-Origin: *` (or the game’s origin) on both the catalog JSON and the `.zip` files.
+* **Size limits:** Catalog feeds are capped at **512 KiB**; each mod ZIP is capped at **64 MiB**.
 
 ## Play Field Command
 

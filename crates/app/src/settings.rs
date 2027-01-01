@@ -314,6 +314,12 @@ pub struct Settings {
     /// picker (lead's request 2026-11-13)), kept as `maps.<key>=` lines; a
     /// file without them has none.
     pub maps: MapQuery,
+    /// User-added custom remote mod catalog feed URLs (validated HTTPS or
+    /// localhost HTTP, capped at `MAX_CUSTOM_FEEDS`), kept as `catalog.feed=` lines.
+    pub catalog_feeds: Vec<String>,
+    /// Last selected remote mod catalog feed URL (`""` uses the built-in curated feed),
+    /// kept as `catalog.active=`.
+    pub catalog_active: String,
 }
 
 /// A network game a client can rejoin after its link or its process went
@@ -410,6 +416,9 @@ impl Default for Settings {
             touchpad_scroll: true,
             // design: map picker (lead's request 2026-11-13): no search or filter, the install's order
             maps: MapQuery::default(),
+            // nocite: our own client setting (remote mod catalog feeds)
+            catalog_feeds: Vec::new(),
+            catalog_active: String::new(),
         }
     }
 }
@@ -477,6 +486,24 @@ impl Settings {
             for (k, v) in self.maps.kept() {
                 s += &format!("maps.{k}={v}\n");
             }
+        }
+        let mut written_feeds = Vec::new();
+        for feed in &self.catalog_feeds {
+            if written_feeds.len() >= crate::game::mod_catalog::MAX_CUSTOM_FEEDS {
+                break;
+            }
+            if let Ok(valid) = crate::game::mod_url::ValidatedUrl::parse(feed.trim()) {
+                let canonical = valid.as_str().to_owned();
+                if !written_feeds.contains(&canonical) {
+                    s += &format!("catalog.feed={canonical}\n");
+                    written_feeds.push(canonical);
+                }
+            }
+        }
+        if !self.catalog_active.is_empty()
+            && let Ok(valid) = crate::game::mod_url::ValidatedUrl::parse(self.catalog_active.trim())
+        {
+            s += &format!("catalog.active={}\n", valid.as_str());
         }
         s
     }
@@ -554,6 +581,21 @@ impl Settings {
                         .collect::<String>()
                         .trim()
                         .to_owned();
+                }
+                "catalog.feed" => {
+                    if s.catalog_feeds.len() < crate::game::mod_catalog::MAX_CUSTOM_FEEDS
+                        && let Ok(valid) = crate::game::mod_url::ValidatedUrl::parse(v.trim())
+                    {
+                        let canonical = valid.as_str().to_owned();
+                        if !s.catalog_feeds.contains(&canonical) {
+                            s.catalog_feeds.push(canonical);
+                        }
+                    }
+                }
+                "catalog.active" => {
+                    if let Ok(valid) = crate::game::mod_url::ValidatedUrl::parse(v.trim()) {
+                        s.catalog_active = valid.as_str().to_owned();
+                    }
                 }
                 other => {
                     if let Some(name) = other.strip_prefix("maps.") {

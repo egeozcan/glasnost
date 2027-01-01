@@ -9,7 +9,7 @@ pub mod pack;
 use library::Budget;
 pub use library::{
     LOCAL_MAX_BYTES, LOCAL_MAX_MODS, MAX_PROFILES, ModLibrary, ModMap, ModProfile, ModSet,
-    ProfileEntry,
+    ProfileEntry, RemoteMatch,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use library::{ModInput, load_mod_set};
@@ -793,6 +793,11 @@ impl ModPackage {
     /// Optional metadata, compatibility, and dependency declarations.
     pub fn metadata(&self) -> &Metadata {
         &self.metadata
+    }
+
+    /// Total number of declared visual effect entries in this package.
+    pub(in crate::game) fn effect_count(&self) -> usize {
+        self.effects.len() + usize::from(self.vehicle_destroyed.is_some())
     }
 
     pub(super) fn effect_sheets(&self) -> impl Iterator<Item = &art::Sheet> {

@@ -58,6 +58,11 @@ fn load() -> Pin<Box<dyn Future<Output = Result<Option<RawPersisted>, String>>>>
             }
             return Ok(None);
         }
+        if let Ok(err_val) = js_sys::Reflect::get(&value, &JsValue::from_str("error"))
+            && let Some(err_msg) = err_val.as_string()
+        {
+            return Err(err_msg);
+        }
         let state_val = js_sys::Reflect::get(&value, &JsValue::from_str("state"))
             .map_err(|e| format!("{e:?}"))?;
         let state_js: js_sys::JsString = state_val
@@ -214,6 +219,10 @@ fn save(
                 }
                 Ok(())
             }
+            Some("conflict") => Err(
+                "Saved mod list changed in another tab. Reload the page to sync before saving."
+                    .into(),
+            ),
             _ => Err("IndexedDB write failed or quota exceeded".into()),
         }
     })

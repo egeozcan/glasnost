@@ -206,6 +206,41 @@ pub fn load_mod_set(inputs: &[ModInput]) -> Result<Arc<ModSet>, String> {
         .ok_or_else(|| "No enabled mods in input".into())
 }
 
+/// How a verified remote mod package relates to the entries already in a [`ModLibrary`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteMatch {
+    /// No installed entry shares this archive's digest, name, or identifier.
+    None,
+    /// An entry with the exact same SHA-256 digest is already present.
+    Exact {
+        /// Index of the matching entry in the library.
+        index: usize,
+        /// Whether that entry is currently enabled.
+        enabled: bool,
+    },
+    /// A different archive shares the same mod name or explicit identifier and would be replaced.
+    Replaces {
+        /// Index of the existing entry that would be replaced.
+        index: usize,
+        /// Display name of the existing entry.
+        name: String,
+        /// Whether the existing entry is currently enabled.
+        enabled: bool,
+    },
+}
+
+fn same_mod_identity(a: &ModPackage, b: &ModPackage) -> bool {
+    if a.name.eq_ignore_ascii_case(&b.name) {
+        return true;
+    }
+    let a_id = a.effective_id();
+    let b_id = b.effective_id();
+    !a_id.is_empty()
+        && !b_id.is_empty()
+        && (a.id().is_some() || b.id().is_some())
+        && a_id.eq_ignore_ascii_case(b_id)
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::game) struct Entry {
     pub enabled: bool,
@@ -442,6 +477,108 @@ impl ModLibrary {
             source_dir: None,
         });
         Ok(())
+    }
+
+    /// Inspects how `package` relates to existing entries in this library
+    /// (identical SHA-256, same name/id replacement, or brand-new install).
+    pub fn find_remote_conflict(&self, package: &ModPackage) -> RemoteMatch {
+        if let Some((index, entry)) = self
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.package.file.digest == package.file.digest)
+        {
+            return RemoteMatch::Exact {
+                index,
+                enabled: entry.enabled,
+            };
+        }
+        if let Some((index, entry)) = self
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, e)| same_mod_identity(&e.package, package))
+        {
+            return RemoteMatch::Replaces {
+                index,
+                name: entry.package.name.clone(),
+                enabled: entry.enabled,
+            };
+        }
+        RemoteMatch::None
+    }
+
+    /// Transactionally stages a verified remote `package` onto a cloned copy of
+    /// this library, returning the updated library and entry index without
+    /// mutating `self`.
+    ///
+    /// - Identical SHA-256: updates `enabled = existing || enabled` in place.
+    /// - Same name (ASCII case-insensitive) or matching explicit `effective_id`:
+    ///   replaces that entry in place with explicit `enabled`, re-validating
+    ///   the full [`Budget::local()`] across all entries.
+    /// - New entry: checks [`LOCAL_MAX_MODS`] and [`Budget::local()`] and
+    ///   appends with explicit `enabled`.
+    pub fn stage_remote(
+        &self,
+        package: Arc<ModPackage>,
+        enabled: bool,
+    ) -> Result<(Self, usize), String> {
+        let mut candidate = self.clone();
+
+        if let Some((idx, entry)) = candidate
+            .entries
+            .iter_mut()
+            .enumerate()
+            .find(|(_, e)| e.package.file.digest == package.file.digest)
+        {
+            let next_enabled = entry.enabled || enabled;
+            if next_enabled != entry.enabled {
+                entry.enabled = next_enabled;
+                candidate.active_profile = None;
+            }
+            return Ok((candidate, idx));
+        }
+
+        let matches: Vec<usize> = candidate
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| same_mod_identity(&e.package, &package).then_some(i))
+            .collect();
+        if matches.len() > 1 {
+            return Err(format!(
+                "{} conflicts with multiple installed mods ({}, {}). Remove one first.",
+                package.name,
+                candidate.entries[matches[0]].package.name,
+                candidate.entries[matches[1]].package.name,
+            ));
+        }
+        if let Some(&idx) = matches.first() {
+            candidate.entries[idx] = Entry {
+                package,
+                enabled,
+                #[cfg(not(target_arch = "wasm32"))]
+                source_dir: None,
+            };
+            let mut used = Budget::local();
+            for entry in &candidate.entries {
+                used.include(&entry.package)?;
+            }
+            candidate.active_profile = None;
+            return Ok((candidate, idx));
+        }
+
+        let mut used = candidate.budget()?;
+        used.include(&package)?;
+        let idx = candidate.entries.len();
+        candidate.entries.push(Entry {
+            package,
+            enabled,
+            #[cfg(not(target_arch = "wasm32"))]
+            source_dir: None,
+        });
+        candidate.active_profile = None;
+        Ok((candidate, idx))
     }
 
     /// Re-importing an unchanged file must not cause two retained copies.
@@ -1220,5 +1357,128 @@ impl ModSet {
             audio: composed_audio,
             effects,
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod stage_remote_tests {
+    use super::*;
+    use crate::game::mod_package::tests::zip;
+    use serde_json::json;
+
+    fn make_pkg(name: &str, id: Option<&str>, credits: u32) -> Arc<ModPackage> {
+        let mut manifest = json!({
+            "schema": 1,
+            "name": name,
+            "rules": ["r.jsonc"]
+        });
+        if let Some(id) = id {
+            manifest["id"] = json!(id);
+        }
+        let rule = json!({"schema": 1, "mode": "patch", "sim": {"general": {"economy": {
+            "min_money": 2000, "max_money": 26000, "money": credits, "money_increment": 500, "crates": false
+        }}}});
+        let bytes = zip(&[
+            ("mod.json", manifest.to_string().as_bytes()),
+            ("r.jsonc", rule.to_string().as_bytes()),
+        ]);
+        Arc::new(ModPackage::parse(&bytes).unwrap())
+    }
+
+    #[test]
+    fn stage_remote_adds_new_enabled_and_disabled_without_mutating_original() {
+        let mut base = ModLibrary::default();
+        let p1 = make_pkg("Alpha", None, 10000);
+        base.add(p1.clone()).unwrap();
+        base.save_profile(Some("Main")).unwrap();
+
+        let p2 = make_pkg("Beta", None, 11000);
+        assert_eq!(base.find_remote_conflict(&p2), RemoteMatch::None);
+
+        let (staged_on, idx_on) = base.stage_remote(p2.clone(), true).unwrap();
+        assert_eq!(idx_on, 1);
+        assert_eq!(base.entries.len(), 1);
+        assert_eq!(base.active_profile(), Some("Main"));
+        assert_eq!(staged_on.entries.len(), 2);
+        assert!(staged_on.entries[1].enabled);
+        assert_eq!(staged_on.active_profile(), None);
+
+        let (staged_off, idx_off) = base.stage_remote(p2, false).unwrap();
+        assert_eq!(idx_off, 1);
+        assert!(!staged_off.entries[1].enabled);
+        assert_eq!(staged_off.active_profile(), None);
+    }
+
+    #[test]
+    fn stage_remote_handles_identical_sha256_and_in_place_replacement() {
+        let mut base = ModLibrary::default();
+        let v1 = make_pkg("Alpha", Some("alpha-mod"), 10000);
+        base.add(v1.clone()).unwrap();
+        base.entries[0].enabled = false;
+        base.save_profile(Some("Preset")).unwrap();
+
+        assert_eq!(
+            base.find_remote_conflict(&v1),
+            RemoteMatch::Exact {
+                index: 0,
+                enabled: false
+            }
+        );
+
+        // Identical SHA-256 with enabled=false makes no state change and keeps profile.
+        let (same_off, idx) = base.stage_remote(v1.clone(), false).unwrap();
+        assert_eq!(idx, 0);
+        assert!(!same_off.entries[0].enabled);
+        assert_eq!(same_off.active_profile(), Some("Preset"));
+
+        // Identical SHA-256 with enabled=true enables in place and clears active_profile.
+        let (same_on, idx) = base.stage_remote(v1, true).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(same_on.entries.len(), 1);
+        assert!(same_on.entries[0].enabled);
+        assert_eq!(same_on.active_profile(), None);
+
+        // Different SHA-256 matching same effective_id (even with different display name) replaces in place.
+        let v2 = make_pkg("Alpha Remastered", Some("alpha-mod"), 12000);
+        assert_eq!(
+            same_on.find_remote_conflict(&v2),
+            RemoteMatch::Replaces {
+                index: 0,
+                name: "Alpha".into(),
+                enabled: true
+            }
+        );
+
+        let (replaced_off, idx) = same_on.stage_remote(v2.clone(), false).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(replaced_off.entries.len(), 1);
+        assert_eq!(replaced_off.entries[0].package.name(), "Alpha Remastered");
+        assert!(!replaced_off.entries[0].enabled);
+
+        let (replaced_on, idx) = same_on.stage_remote(v2, true).unwrap();
+        assert_eq!(idx, 0);
+        assert!(replaced_on.entries[0].enabled);
+    }
+
+    #[test]
+    fn stage_remote_rejects_ambiguous_collision_and_local_mod_cap() {
+        // Two distinct entries where incoming mod matches one by name and the other by id.
+        let mut dual = ModLibrary::default();
+        dual.add(make_pkg("Twin", None, 10000)).unwrap();
+        dual.add(make_pkg("Other", Some("shared-id"), 11000))
+            .unwrap();
+        let colliding = make_pkg("twin", Some("shared-id"), 12000);
+        assert!(dual.stage_remote(colliding, true).is_err());
+        assert_eq!(dual.entries.len(), 2);
+
+        // LOCAL_MAX_MODS (32) overflow leaves original untouched.
+        let mut full = ModLibrary::default();
+        for i in 0..LOCAL_MAX_MODS {
+            full.add(make_pkg(&format!("Mod {i}"), None, 10000 + i as u32))
+                .unwrap();
+        }
+        let extra = make_pkg("Overflow", None, 20000);
+        assert!(full.stage_remote(extra, false).is_err());
+        assert_eq!(full.entries.len(), LOCAL_MAX_MODS);
     }
 }
