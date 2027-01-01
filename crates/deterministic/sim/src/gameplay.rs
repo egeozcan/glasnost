@@ -1538,6 +1538,13 @@ pub enum Action {
 impl Action {
     /// Apply a validated gameplay action deterministically to `w`.
     pub fn apply(self, w: &mut World, ctx: &mut ApplyCtx) {
+        let prev_cap = w.gameplay_object_cap;
+        w.gameplay_object_cap = Some(0);
+        self.apply_inner(w, ctx);
+        w.gameplay_object_cap = prev_cap;
+    }
+
+    fn apply_inner(self, w: &mut World, ctx: &mut ApplyCtx) {
         match self {
             Self::UnitChange { target, change } => {
                 if let Some(id) = ctx.resolve(target) {
@@ -1868,9 +1875,7 @@ impl Action {
                 if cost > 0 && w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
                     return;
                 }
-                w.gameplay_object_cap = true;
                 crate::superweapons::launch::trigger_scripted(w, house, sw, cell, source);
-                w.gameplay_object_cap = false;
             }
             Self::TriggerParadrop {
                 house,
@@ -2018,7 +2023,6 @@ fn trigger_weapon_at(w: &mut World, weapon: WeaponId, point: Pos, owner: Option<
     let wr = w.rules().combat.weapon(weapon);
     let damage = wr.damage;
     let warhead = wr.warhead;
-    w.gameplay_object_cap = true;
     detonate(
         w,
         Detonation {
@@ -2030,7 +2034,6 @@ fn trigger_weapon_at(w: &mut World, weapon: WeaponId, point: Pos, owner: Option<
             resources: true,
         },
     );
-    w.gameplay_object_cap = false;
 }
 
 fn spawn_unit_in_world(
@@ -2050,16 +2053,18 @@ fn spawn_unit_in_world(
     if w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
         return None;
     }
-    let id = crate::objects::create(w, kind, type_index, Some(owner));
     if kind == Kind::Aircraft {
         // spec: S-0204 claim 3 (cell centre)
         let (cx, cy) = (256 * cell.x + 128, 256 * cell.y + 128);
+        crate::air::checked_airborne_altitude(w, type_index, cx, cy, airborne_z)?;
+        let id = crate::objects::create(w, kind, type_index, Some(owner));
         let z = w.surface_at(cx, cy);
         let f = facing_from_value(i32::from(facing));
         crate::objects::place(w, id, Pos::new(cx, cy, z), f);
         crate::air::make_airborne(w, id, airborne_z);
         return Some(id);
     }
+    let id = crate::objects::create(w, kind, type_index, Some(owner));
     if crate::objects::place_in_play(w, id, cell, facing) {
         Some(id)
     } else {
@@ -2075,7 +2080,10 @@ fn spawn_building_in_world(
     cell: CellXY,
     instant: bool,
 ) -> Option<ObjectId> {
-    if !is_spawnable_building(w, type_index) || !valid_house(w, owner) {
+    if !is_spawnable_building(w, type_index)
+        || !valid_house(w, owner)
+        || !crate::econ::placement::foundation_fits_usable(w, type_index, cell)
+    {
         return None;
     }
     let cost = crate::objects::creation_set_size(w, Kind::Building, type_index);
@@ -2278,11 +2286,19 @@ fn transform_unit_in_world(
     } else {
         None
     };
+    if new_kind == Kind::Aircraft {
+        // spec: S-0204 claim 3 (cell centre)
+        let (cx, cy) = (256 * cell.x + 128, 256 * cell.y + 128);
+        crate::air::checked_airborne_altitude(w, new_type, cx, cy, airborne_z)?;
+    }
     let saved_tags = w
         .gameplay_ext
         .as_ref()
         .and_then(|g| g.tags.get(&old_id).cloned());
+    let prev_cap = w.gameplay_object_cap;
+    w.gameplay_object_cap = Some(cost);
     crate::objects::remove(w, old_id);
+    w.gameplay_object_cap = prev_cap;
     let new_id = spawn_unit_in_world(w, new_kind, new_type, owner, cell, facing_u8, airborne_z)?;
     let max_hp = crate::combat::damage::strength(w, new_id).max(1);
     if let Some(o) = w.obj_mut(new_id) {
@@ -2324,6 +2340,9 @@ fn transform_building_in_world(w: &mut World, old_id: ObjectId, new_type: u32) -
     }
     let owner = old.owner.filter(|&h| valid_house(w, h))?;
     let top_left = old.pos.cell();
+    if !crate::econ::placement::foundation_fits_usable(w, new_type, top_left) {
+        return None;
+    }
     let test = Test {
         house: owner,
         walls: WallRule::Owner(owner),
@@ -2342,7 +2361,10 @@ fn transform_building_in_world(w: &mut World, old_id: ObjectId, new_type: u32) -
         .as_ref()
         .and_then(|g| g.tags.get(&old_id).cloned());
     let old_joiner = crate::walls::joiner(w, old.type_index);
+    let prev_cap = w.gameplay_object_cap;
+    w.gameplay_object_cap = Some(cost);
     crate::objects::remove(w, old_id);
+    w.gameplay_object_cap = prev_cap;
     if let Some(j) = old_joiner {
         crate::walls::joiner_changed(w, j, top_left, old.foundation);
     }

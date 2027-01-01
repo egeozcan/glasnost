@@ -275,6 +275,13 @@ pub fn blocked(w: &World) -> bool {
     w.tick <= w.orders_blocked_through
 }
 
+/// Orders still permitted after a house is defeated: breaking an existing
+/// alliance (S-0414 claim 13; forming one is still rejected by
+/// `victory::alliance` under claim 12) and changing game speed (S-0201 claim 17).
+pub(crate) fn allowed_when_defeated(order: &Order) -> bool {
+    matches!(order, Order::Alliance { .. } | Order::GameSpeed { .. })
+}
+
 /// Issues an order in a house's name during the current tick. Returns
 /// whether it was taken (S-0213 claims 1 and 2).
 ///
@@ -289,8 +296,9 @@ pub fn issue(w: &mut World, house: HouseId, order: Order) -> bool {
         return false;
     }
     // A defeated house (including one with surviving units under `defeat_house(h, false)`)
-    // cannot submit external player/network orders.
-    if crate::econ::victory::defeated(w, house) {
+    // cannot submit external gameplay orders, while keeping S-0414 claim 13 alliance-breaking
+    // and S-0201 claim 17 game-speed changes intact.
+    if crate::econ::victory::defeated(w, house) && !allowed_when_defeated(&order) {
         return false;
     }
     // nocite: our own input validation (#219): a cell outside the window is refused before any arithmetic on it; S-0213 claim 4 checks no cell, and S-0513 claims 1 and 3 take off-map cells, which the window keeps
@@ -493,7 +501,12 @@ pub fn apply_pending(w: &mut World) {
     for hi in 0..w.houses.len() {
         let house = HouseId(hi as u8);
         let orders = std::mem::take(&mut w.houses[hi].pending);
-        if crate::econ::victory::defeated(w, house) {
+        let orders: Vec<Order> = if crate::econ::victory::defeated(w, house) {
+            orders.into_iter().filter(allowed_when_defeated).collect()
+        } else {
+            orders
+        };
+        if orders.is_empty() {
             continue;
         }
         // spec: S-0213 claim 3 (non-behaviour orders first, in issue order)

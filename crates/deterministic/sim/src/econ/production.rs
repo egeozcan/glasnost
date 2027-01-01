@@ -910,6 +910,15 @@ fn start_next(w: &mut World, li: usize, exclude: Option<ObjectId>) {
             Some(b.id) != exclude && tech::could_start(w, b, head)
         });
         if !can.is_empty() {
+            if !w.gameplay_can_create(head.kind, head.index) {
+                if w.gameplay_events.is_some() {
+                    crate::gameplay::production_cancelled(w, house, head, 0);
+                }
+                if w.rules().quirks.unstartable_queue_head_stalls {
+                    return;
+                }
+                continue;
+            }
             // spec: S-0404 claim 10 (started even when every factory that could make it is switched off or has no free dock)
             let ready = can.iter().any(|&b| {
                 w.obj(b).is_some_and(switched_on)

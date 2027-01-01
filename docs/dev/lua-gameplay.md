@@ -226,7 +226,7 @@ Each batch gets a fresh VM with the shared integer Lua profile. Use local functi
 ### Persistent `memory` and lifetime tags
 
 * `memory` persists across batches and saves. Top-level keys must be UTF-8 strings (`<= 128` bytes). Values may be integers, booleans, UTF-8 strings (`<= 128` bytes), or nested tables (with integer or string keys) up to **depth 4**, **256 total keys**, and **18 KiB weighted size**. Cyclic tables, aliased shared table references, functions, host handles/tokens, or replacing the `memory` global itself stop the script with `VmFault::State`.
-* Per-entity tags (`unit.set_tag` / `building.set_tag`) are capped at **512 tagged objects** globally, **8 tags per object**, **32-byte keys**, and **64-byte string values**. Tags are automatically pruned whenever an object is destroyed, sold or despawned, and migrated across `transform`.
+* Per-entity tags (`unit.set_tag` / `building.set_tag`) are capped at **512 tagged objects** globally, **8 tags per object**, **32-byte keys**, and **64-byte string values**. Tags are automatically pruned whenever an object is destroyed, sold or despawned, and migrated across `transform`. Decode-time capacity accounting is conservative for `despawn`: when operating at the 512-object cap and freeing a slot for a newly tagged object in the same batch, call `clear_tags` before `despawn`.
 
 ### Hard budgets and failure isolation
 
@@ -286,6 +286,19 @@ if game.tick == 0 then
     memory.wave = 0
     return
 end
+local h0 = game.house(0)
+if h0.buildings == 0 and h0.units == 0 then
+    game.notify("Defenders wiped out!")
+    game.declare_winner(1)
+    return
+end
+if memory.wave >= 5 then
+    if game.house(1).units == 0 then
+        game.notify("House 0 survived all 5 waves!")
+        game.declare_winner(0)
+    end
+    return
+end
 memory.wave = memory.wave + 1
 local mid = game.map.coordinate_side // 2
 local sx = mid + game.rand_int(-2, 2)
@@ -293,7 +306,6 @@ local sy = mid + game.rand_int(-2, 2)
 if game.cell(sx, sy).usable then
     local u = game.spawn_unit("MTNK", 1, sx, sy)
     unit.set_tag(u, "wave", memory.wave)
-    local h0 = game.house(0)
     if h0.start_x then
         unit.order_attack_move(u, h0.start_x, h0.start_y)
     end

@@ -1843,6 +1843,9 @@ pub fn grand_opening(w: &mut World, building: ObjectId) {
     let Some(zone) = w.rules().unit(free.kind, free.index).map(|u| u.zone) else {
         return;
     };
+    if !w.gameplay_can_create(free.kind, free.index) {
+        return;
+    }
     // spec: S-0402 claim 18 (a new vehicle of the free unit's type, owned by the building's owner; the object creation draw)
     let unit = crate::objects::create(w, free.kind, free.index, Some(owner));
     let refc = w.reference_point(building).cell();

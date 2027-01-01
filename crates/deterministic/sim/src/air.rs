@@ -837,6 +837,34 @@ pub fn placed(w: &mut World, id: ObjectId) {
     }
 }
 
+/// Validates and computes `(z, held)` for placing an aircraft of `type_index`
+/// airborne at world point `(x, y)` without integer overflow.
+pub fn checked_airborne_altitude(
+    w: &World,
+    type_index: u32,
+    x: i32,
+    y: i32,
+    target_z: Option<i32>,
+) -> Option<(i32, i32)> {
+    let r = w.rules();
+    let u = r.unit(Kind::Aircraft, type_index)?;
+    // spec: S-0501 Import mapping (FlightLevel -1 means use the game-wide value)
+    let raw_cruise = u
+        .raw
+        .econ
+        .flight_level
+        .filter(|&v| v != -1)
+        .unwrap_or(r.air.flight_level);
+    let cruise = raw_cruise.max(1);
+    let surface = w.surface_at(x, y);
+    let min_z = surface.checked_add(1)?;
+    let default_z = surface.checked_add(cruise)?;
+    let z = target_z.unwrap_or(default_z).max(min_z);
+    let held = z.checked_sub(surface)?.max(cruise);
+    let _ = surface.checked_add(held)?;
+    Some((z, held))
+}
+
 /// Transitions a newly placed flying aircraft into airborne flight for
 /// gameplay-mod spawns and transforms. Clears any ground occupancy mark
 /// before lifting `pos.z` so removal never double-decrements `rec.others`,
@@ -845,13 +873,12 @@ pub fn make_airborne(w: &mut World, id: ObjectId, target_z: Option<i32>) {
     if !is_aircraft(w, id) {
         return;
     }
-    let Some(t) = ty(w, id) else { return };
-    let Some((x, y)) = w.obj(id).map(|o| (o.pos.x, o.pos.y)) else {
+    let Some((type_index, x, y)) = w.obj(id).map(|o| (o.type_index, o.pos.x, o.pos.y)) else {
         return;
     };
-    let surface = w.surface_at(x, y);
-    let cruise = t.cruise.max(1);
-    let z = target_z.unwrap_or(surface + cruise).max(surface + 1);
+    let Some((z, held)) = checked_airborne_altitude(w, type_index, x, y, target_z) else {
+        return;
+    };
     let mode = w.rules().mode;
     clear_mark(w, id);
     if let Some(ob) = w.obj_mut(id) {
@@ -861,7 +888,7 @@ pub fn make_airborne(w: &mut World, id: ObjectId, target_z: Option<i32>) {
         a.ground = false;
         a.deck = false;
         a.kept_filed = false;
-        a.held = (z - surface).max(cruise);
+        a.held = held;
         a.cur = F64::from_i64(1, mode);
         a.tgt = a.cur;
     }

@@ -670,11 +670,12 @@ pub struct World {
     /// in `save` so standard matches keep their exact bytes.
     #[serde(skip)]
     pub gameplay_ext: Option<Box<crate::gameplay::GameplayExt>>,
-    /// Transient flag active only while applying gameplay-scripted weapons or
-    /// superweapons so synchronous secondary object creation (e.g. building
-    /// survivors, crew, mutation) obeys `gameplay::MAX_WORLD_OBJECTS`.
+    /// Transient object-cap reservation active while applying gameplay actions
+    /// so synchronous secondary object creation (e.g. building survivors, crew,
+    /// mutation, free units, production restarts) obeys `gameplay::MAX_WORLD_OBJECTS`.
+    /// `Some(reserve)` reserves `reserve` extra slots (e.g. for a transform's replacement).
     #[serde(skip)]
-    pub gameplay_object_cap: bool,
+    pub gameplay_object_cap: Option<usize>,
 }
 
 impl World {
@@ -772,14 +773,19 @@ impl World {
     }
 
     /// Whether synchronous secondary object creation during a gameplay action
-    /// fits within `gameplay::MAX_WORLD_OBJECTS`. Always `true` outside
-    /// scripted weapon/superweapon application.
+    /// fits within `gameplay::MAX_WORLD_OBJECTS` (including any reserved slots
+    /// for an in-flight transform replacement). Always `true` outside gameplay
+    /// action application.
     pub(crate) fn gameplay_can_create(&self, kind: Kind, type_index: u32) -> bool {
-        if !self.gameplay_object_cap {
+        let Some(reserve) = self.gameplay_object_cap else {
             return true;
-        }
+        };
         let cost = crate::objects::creation_set_size(self, kind, type_index);
-        self.objects.len().saturating_add(cost) <= crate::gameplay::MAX_WORLD_OBJECTS
+        self.objects
+            .len()
+            .saturating_add(cost)
+            .saturating_add(reserve)
+            <= crate::gameplay::MAX_WORLD_OBJECTS
     }
 
     /// Remove any gameplay tags attached to `id` and drop empty extension state.

@@ -265,6 +265,44 @@ pub fn foundation_cells_of(p: &PlaceType, top_left: CellXY) -> Vec<CellXY> {
     cells_of(p, top_left)
 }
 
+/// Checks whether every foundation cell of building type `t` at `top_left`
+/// lies inside the map's usable area without allocating a cell vector.
+pub fn foundation_fits_usable(w: &World, t: u32, top_left: CellXY) -> bool {
+    let p = place_type(w, t);
+    let (fw, fh) = p.size;
+    if fw <= 0 || fh <= 0 {
+        return false;
+    }
+    let side = i32::from(w.cells.footprint().coordinate_side());
+    if fw > side || fh > side {
+        return false;
+    }
+    let Some(max_x) = top_left.x.checked_add(fw - 1) else {
+        return false;
+    };
+    let Some(max_y) = top_left.y.checked_add(fh - 1) else {
+        return false;
+    };
+    if top_left.x < 0 || top_left.y < 0 || max_x >= side || max_y >= side {
+        return false;
+    }
+    for dy in 0..fh {
+        for dx in 0..fw {
+            // spec: S-0406 claim 2 and Constants (the 8-cell 3 × 3 word lacks the cell (2, 1))
+            if p.refinery && (dx, dy) == (2, 1) {
+                continue;
+            }
+            if !w
+                .cells
+                .usable(CellXY::new(top_left.x + dx, top_left.y + dy))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn cells_of(p: &PlaceType, top_left: CellXY) -> Vec<CellXY> {
     let mut v = crate::objects::foundation_cells(top_left, p.size);
     if p.refinery {

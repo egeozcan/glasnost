@@ -2656,3 +2656,324 @@ fn defeated_house_orders_blocked_power_health_synced_and_scripted_survivors_capp
         w_cap.objects.len()
     );
 }
+
+#[test]
+fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude_overflow() {
+    use glasnost_rules::sim::{BuildingType, UnitType};
+    use glasnost_sim::econ::TypeRef;
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+    use glasnost_sim::orders::Order;
+
+    // 1. P0-1: Building with a huge foundation (32_768 x 32_768) must fault/refuse
+    //    without allocating a massive Vec<CellXY> on spawn_building or building.transform.
+    let mut r_huge = fixture::ruleset();
+    let mut gigantic = BuildingType {
+        strength: Some(500),
+        foundation: Some([32_768, 32_768]),
+        cost: Some(100),
+        owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
+        ..Default::default()
+    };
+    gigantic.econ.power = Some(0);
+    r_huge.sim.buildings.insert("GIGANTIC".into(), gigantic);
+    r_huge
+        .registries
+        .entry("buildings".into())
+        .or_default()
+        .push("GIGANTIC".into());
+    let huge_rules = Arc::new(SimRules::new(&r_huge, "synthetic-huge"));
+    let mut w_huge = glasnost_sim::load::new_game(
+        huge_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(201),
+    )
+    .unwrap();
+    let c = fixture::at(0, 0);
+    let p_spawn_huge = Program::compile(
+        &format!("game.spawn_building('GIGANTIC', 0, {}, {}, true)", c.x, c.y),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_spawn_huge = Scripts::new(&[p_spawn_huge]).unwrap();
+    sc_spawn_huge.before_tick(&mut w_huge, 201);
+    assert!(
+        matches!(sc_spawn_huge.faults().next(), Some((1, _, Fault::Value))),
+        "huge foundation spawn_building must fail fast with Fault::Value"
+    );
+    let orig_b = testkit::spawn(&mut w_huge, Kind::Building, "POWERPLANT", 0, c, 0);
+    let p_xf_huge = Program::compile(
+        &format!(
+            "building.transform(game.building_by_id({}), 'GIGANTIC')",
+            orig_b.0
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_xf_huge = Scripts::new(&[p_xf_huge]).unwrap();
+    sc_xf_huge.before_tick(&mut w_huge, 201);
+    assert_eq!(sc_xf_huge.faults().next(), None);
+    assert!(
+        w_huge.obj(orig_b).is_some(),
+        "huge foundation building.transform must safely no-op without deleting original"
+    );
+
+    // 2. P1-1: Factory transform at MAX_WORLD_OBJECTS must not exceed MAX_WORLD_OBJECTS
+    //    when factory removal cancels an active item and triggers start_next on a
+    //    multi-object creation set (e.g. LOBBER + ROCKET = 2 objects). Also check
+    //    refinery free_unit at cap.
+    let mut r_prod = fixture::ruleset();
+    let mut fact_a = fixture::building(3, 3, 1500, 0);
+    fact_a.factory = Some("vehicle".into());
+    let mut fact_b = fixture::building(3, 3, 1500, 0);
+    fact_b.factory = Some("vehicle".into());
+    r_prod.sim.buildings.insert("FACTA".into(), fact_a);
+    r_prod.sim.buildings.insert("FACTB".into(), fact_b);
+    let breg = r_prod.registries.entry("buildings".into()).or_default();
+    breg.push("FACTA".into());
+    breg.push("FACTB".into());
+    // CART requires FACTA only; LOBBER (spawner: creation set size 2) requires FACTB only.
+    let cart_ty = r_prod.sim.vehicles.get_mut("CART").unwrap();
+    cart_ty.tech_level = Some(1);
+    cart_ty.owner = Some(vec!["Alphaland".into(), "Betaland".into()]);
+    cart_ty.cost = Some(100);
+    cart_ty.econ.prerequisite = Some(vec!["FACTA".into()]);
+    let lob_ty = r_prod.sim.vehicles.get_mut("LOBBER").unwrap();
+    lob_ty.econ.prerequisite = Some(vec!["FACTB".into()]);
+    let prod_rules = Arc::new(SimRules::new(&r_prod, "synthetic-prod-cap"));
+    let mut w_prod = glasnost_sim::load::new_game(
+        prod_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(202),
+    )
+    .unwrap();
+    w_prod.houses[0].credits = 50_000;
+    let fa = testkit::spawn(
+        &mut w_prod,
+        Kind::Building,
+        "FACTA",
+        0,
+        fixture::at(-6, 0),
+        0,
+    );
+    let _fb = testkit::spawn(
+        &mut w_prod,
+        Kind::Building,
+        "FACTB",
+        0,
+        fixture::at(6, 0),
+        0,
+    );
+    for _ in 0..4 {
+        glasnost_sim::tick::step(&mut w_prod);
+    }
+    let cart_idx = prod_rules.names[&(Kind::Vehicle, "CART".into())];
+    let lob_idx = prod_rules.names[&(Kind::Vehicle, "LOBBER".into())];
+    assert!(
+        r_prod.sim.vehicles["LOBBER"].combat.spawns.is_some(),
+        "LOBBER must have a multi-object spawner creation set"
+    );
+    assert!(glasnost_sim::orders::issue(
+        &mut w_prod,
+        HouseId(0),
+        Order::Build {
+            what: TypeRef {
+                kind: Kind::Vehicle,
+                index: cart_idx,
+            },
+        },
+    ));
+    assert!(glasnost_sim::orders::issue(
+        &mut w_prod,
+        HouseId(0),
+        Order::Build {
+            what: TypeRef {
+                kind: Kind::Vehicle,
+                index: lob_idx,
+            },
+        },
+    ));
+    glasnost_sim::orders::apply_pending(&mut w_prod);
+    assert!(
+        w_prod
+            .econ
+            .lines
+            .lines
+            .iter()
+            .any(|l| l.house == HouseId(0) && l.item.is_some() && !l.queue.is_empty()),
+        "CART must be active and LOBBER must be queued before factory transform"
+    );
+    while w_prod.objects.len() < MAX_WORLD_OBJECTS {
+        glasnost_sim::objects::create(&mut w_prod, Kind::Vehicle, 0, Some(HouseId(0)));
+    }
+    assert_eq!(w_prod.objects.len(), MAX_WORLD_OBJECTS);
+    let p_xf_fa = Program::compile(
+        &format!(
+            "building.transform(game.building_by_id({}), 'POWERPLANT')",
+            fa.0
+        ),
+        &[],
+        Some(1),
+        false,
+    )
+    .unwrap();
+    let mut sc_xf_fa = Scripts::new(&[p_xf_fa]).unwrap();
+    sc_xf_fa.after_tick(&mut w_prod, 202);
+    assert_eq!(sc_xf_fa.faults().next(), None);
+    assert!(
+        w_prod.obj(fa).is_none(),
+        "FACTA must have been transformed into POWERPLANT"
+    );
+    assert!(
+        w_prod.objects.len() <= MAX_WORLD_OBJECTS,
+        "factory transform production restart must never exceed MAX_WORLD_OBJECTS: {}",
+        w_prod.objects.len()
+    );
+
+    // 3. P1-2: Defeated house can still break an existing alliance via the actual
+    //    Order::Alliance pipeline (both queued before defeat and issued after defeat),
+    //    while forming new alliances and commanding units remain blocked.
+    let mut r_ally = fixture::ruleset();
+    r_ally.sim.general.economy.allies_allowed = Some(true);
+    r_ally.sim.general.economy.ally_change_allowed = Some(true);
+    let ally_rules = Arc::new(SimRules::new(&r_ally, "synthetic-ally"));
+    let mut setup_ally = fixture::setup(203);
+    setup_ally.alliances = vec![(0, 1)];
+    let mut w_ally = glasnost_sim::load::new_game(
+        ally_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &setup_ally,
+    )
+    .unwrap();
+    let u0 = testkit::spawn(&mut w_ally, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+    for _ in 0..4 {
+        glasnost_sim::tick::step(&mut w_ally);
+    }
+    assert!(w_ally.allied(Some(HouseId(0)), Some(HouseId(1))));
+    // Queue BOTH a unit order and an alliance-break order immediately before defeat.
+    assert!(glasnost_sim::orders::issue(
+        &mut w_ally,
+        HouseId(0),
+        Order::Stop { actor: u0 },
+    ));
+    assert!(glasnost_sim::orders::issue(
+        &mut w_ally,
+        HouseId(0),
+        Order::Alliance { house: HouseId(1) },
+    ));
+    let p_def = Program::compile("game.defeat_house(0, false)", &[], Some(1), true).unwrap();
+    let mut sc_def = Scripts::new(&[p_def]).unwrap();
+    sc_def.after_tick(&mut w_ally, 203);
+    assert_eq!(sc_def.faults().next(), None);
+    assert!(glasnost_sim::econ::victory::defeated(&w_ally, HouseId(0)));
+    // Only the alliance order should remain pending; applying it must break the alliance.
+    assert_eq!(w_ally.houses[0].pending.len(), 1);
+    glasnost_sim::orders::apply_pending(&mut w_ally);
+    assert!(
+        !w_ally.allied(Some(HouseId(0)), Some(HouseId(1)))
+            && !w_ally.allied(Some(HouseId(1)), Some(HouseId(0))),
+        "pre-defeat queued Order::Alliance must still break an existing alliance (S-0414 claim 13)"
+    );
+    // Re-establish alliance and verify post-defeat Order::Alliance breaks it too,
+    // while unit orders are still rejected.
+    w_ally.houses[0].allies.push(HouseId(1));
+    w_ally.houses[1].allies.push(HouseId(0));
+    assert!(!glasnost_sim::orders::issue(
+        &mut w_ally,
+        HouseId(0),
+        Order::Stop { actor: u0 },
+    ));
+    assert!(glasnost_sim::orders::issue(
+        &mut w_ally,
+        HouseId(0),
+        Order::Alliance { house: HouseId(1) },
+    ));
+    glasnost_sim::orders::apply_pending(&mut w_ally);
+    assert!(
+        !w_ally.allied(Some(HouseId(0)), Some(HouseId(1)))
+            && !w_ally.allied(Some(HouseId(1)), Some(HouseId(0))),
+        "post-defeat Order::Alliance must still break an existing alliance (S-0414 claim 13)"
+    );
+    // Attempting to form a new alliance while defeated must remain a no-op (S-0414 claim 12).
+    let _ = glasnost_sim::orders::issue(
+        &mut w_ally,
+        HouseId(0),
+        Order::Alliance { house: HouseId(1) },
+    );
+    glasnost_sim::orders::apply_pending(&mut w_ally);
+    assert!(!w_ally.allied(Some(HouseId(0)), Some(HouseId(1))));
+
+    // 4. P1-3: Aircraft with FlightLevel = i32::MAX on elevated terrain must not
+    //    overflow/panic in spawn_unit or unit.transform.
+    let mut r_air = fixture::ruleset();
+    let mut max_jet: UnitType = r_air.sim.aircraft.get("JET").unwrap().clone();
+    max_jet.econ.flight_level = Some(i32::MAX);
+    r_air.sim.aircraft.insert("MAXJET".into(), max_jet);
+    r_air
+        .registries
+        .entry("aircraft".into())
+        .or_default()
+        .push("MAXJET".into());
+    let air_rules = Arc::new(SimRules::new(&r_air, "synthetic-air-overflow"));
+    let mut map_elev = fixture::map();
+    let elev_cell = fixture::at(0, 0);
+    if let Some(cell_mut) = map_elev.cells.get_mut(elev_cell) {
+        cell_mut.level = 4;
+    }
+    let mut w_air = glasnost_sim::load::new_game(
+        air_rules,
+        &map_elev,
+        fixture::catalogue(),
+        &fixture::setup(204),
+    )
+    .unwrap();
+    let (cx, cy) = (256 * elev_cell.x + 128, 256 * elev_cell.y + 128);
+    assert!(
+        w_air.surface_at(cx, cy) > 0,
+        "test cell must be on elevated terrain"
+    );
+    let before_objs = w_air.objects.len();
+    let p_air_spawn = Program::compile(
+        &format!(
+            "game.spawn_unit('MAXJET', 0, {}, {})",
+            elev_cell.x, elev_cell.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_air_spawn = Scripts::new(&[p_air_spawn]).unwrap();
+    sc_air_spawn.before_tick(&mut w_air, 204);
+    assert_eq!(sc_air_spawn.faults().next(), None);
+    assert_eq!(
+        w_air.objects.len(),
+        before_objs,
+        "extreme flight_level aircraft spawn on elevated terrain must refuse cleanly"
+    );
+    // Spawn a normal airborne JET on elevated terrain and attempt to transform it into MAXJET.
+    let p_air_xf = Program::compile(
+        &format!(
+            "local j = game.spawn_unit('JET', 0, {}, {})\nunit.transform(j, 'MAXJET')",
+            elev_cell.x, elev_cell.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_air_xf = Scripts::new(&[p_air_xf]).unwrap();
+    sc_air_xf.before_tick(&mut w_air, 204);
+    assert_eq!(sc_air_xf.faults().next(), None);
+    assert_eq!(
+        w_air.objects.len(),
+        before_objs + 1,
+        "transform into extreme flight_level aircraft must refuse without deleting the original JET"
+    );
+}

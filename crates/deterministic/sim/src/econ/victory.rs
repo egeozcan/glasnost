@@ -623,7 +623,7 @@ fn defeat_with_destroy(w: &mut World, h: HouseId, destroy_units: bool) {
         r.defeated = true;
     }
     if let Some(house) = w.houses.get_mut(usize::from(h.0)) {
-        house.pending.clear();
+        house.pending.retain(crate::orders::allowed_when_defeated);
     }
     // spec: S-0414 claim 5, S-0409 claim 15 and S-0410 claim 1 (the whole map explored and radar on, at once)
     crate::econ::radar::on_defeat(w, h);

@@ -1818,11 +1818,10 @@ fn decode(
             let owner = req_house(w, &a4)?;
             let cell = req_usable_cell(w, &a5, &a6)?;
             let instant = opt_bool(&a7, false)?;
-            // Validate every foundation cell is inside the usable area.
-            for fc in glasnost_sim::econ::placement::foundation_cells(w, type_index, cell) {
-                if !w.cells.usable(fc) {
-                    return Err(Fault::Value);
-                }
+            // Validate dimensions and every foundation cell are inside the usable area
+            // without allocating a foundation Vec (prevents OOM on huge mod foundations).
+            if !glasnost_sim::econ::placement::foundation_fits_usable(w, type_index, cell) {
+                return Err(Fault::Value);
             }
             let max_hp = w
                 .rules()
