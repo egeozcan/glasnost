@@ -1263,7 +1263,7 @@ pub fn area_shroud(w: &mut World, h: HouseId, cell: CellXY, r: i32) {
     }
     let mut cleared_any = false;
     for &(i, nbs) in &targets {
-        if st.k[i] == 0 && st.g[i] == 0 {
+        if st.g[i] == 0 && (st.k[i] == 0 || (st.k[i] == 1 && st.has(i, EXPLORED))) {
             st.k[i] = 1;
             st.set(i, EXPLORED, false);
             st.set(i, SEEN, false);

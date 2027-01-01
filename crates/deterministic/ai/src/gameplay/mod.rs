@@ -31,7 +31,7 @@ pub const API_VERSION: i32 = 2; // nocite: design: gameplay v2 API level
 // nocite: design: gameplay program identity in local replays
 pub(crate) const REPLAY_TAG: &str = ":gameplay:";
 
-// nocite: design: per-script save byte limit covering 16 KiB weighted GameplayMemory + digest + fault + PRNG
+// nocite: design: per-script save byte limit covering 18 KiB weighted GameplayMemory + digest + fault + PRNG
 const RESTORE_BYTES_PER_SCRIPT: usize = 28 * 1024;
 const RESTORE_OVERHEAD_BYTES: usize = 64; // nocite: design: ScriptsExt framing overhead
 

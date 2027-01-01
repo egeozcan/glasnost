@@ -1048,9 +1048,9 @@ mod tests {
         .unwrap();
         assert_eq!(report.len(), 1);
         assert_eq!(report[0].scripts, 1);
-        // start + 3 timer ticks (5, 10, 15) + victory event on tick 16 = 5 activations;
+        // start + 3 timer ticks (5, 10, 15) = 4 activations;
         // match ends early at tick 16 via declare_winner(0) well before 90 ticks.
         assert!(report[0].ticks < 90, "expected early KOTH finish: {:?}", report[0]);
-        assert!(report[0].script_activations[0] >= 4);
+        assert_eq!(report[0].script_activations, [4]);
     }
 }

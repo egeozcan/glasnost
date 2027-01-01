@@ -1828,20 +1828,16 @@ fn own_ground_claims(w: &World, id: ObjectId, o: &Object, cell: CellXY) -> (u8, 
     if o.kind == Kind::Infantry
         && let Some(rec) = w.cells.occ(cell, Layer::Ground)
     {
-        // Count subcell marks belonging to this infantry (normally 1).
         for m in rec.marks {
-            if m.is_some() {
+            if matches!(
+                m,
+                Some(crate::cells::Mark {
+                    by: crate::cells::Marker::Infantry(oid, _),
+                    ..
+                }) if oid == id
+            ) {
                 marks = marks.saturating_add(1);
             }
-        }
-        // Only trust marks as solely `id`'s when no other infantry is listed here.
-        let other_inf = w
-            .cells
-            .list(cell, Layer::Ground)
-            .iter()
-            .any(|&x| x != id && w.obj(x).is_some_and(|ob| ob.kind == Kind::Infantry));
-        if other_inf {
-            marks = 0;
         }
     }
     if o.kind == Kind::Vehicle {
@@ -1861,11 +1857,12 @@ fn own_ground_claims(w: &World, id: ObjectId, o: &Object, cell: CellXY) -> (u8, 
                     .count() as u8,
             );
         }
-        if let Some(j) = o.jump.as_ref()
-            && j.phase == crate::jump::Phase::Grounded
-            && o.pos.cell() == cell
-        {
-            vehicles = vehicles.saturating_add(1);
+        if let Some(j) = o.jump.as_ref() {
+            for m in [j.mark, j.reservation].into_iter().flatten() {
+                if m.cell == cell && m.layer == Layer::Ground && m.position.is_none() {
+                    vehicles = vehicles.saturating_add(1);
+                }
+            }
         }
     }
     if o.kind == Kind::Aircraft
@@ -1894,6 +1891,21 @@ fn ground_transform_cell_clear(
     {
         return false;
     }
+    // Crate overlays block non-player (Neutral/Special) walkers (S-0209 WO1).
+    if new_kind == Kind::Infantry
+        && c.overlay != NO_OVERLAY
+        && w.rules()
+            .overlays
+            .get(usize::from(c.overlay))
+            .is_some_and(|ov| ov.crate_)
+        && !old.owner.is_some_and(|h| {
+            w.houses
+                .get(usize::from(h.0))
+                .is_some_and(|hh| hh.role == HouseRole::Player)
+        })
+    {
+        return false;
+    }
     // No other object listed in the ground layer (building, terrain, unit).
     if w.cells
         .list(cell, Layer::Ground)
@@ -1910,11 +1922,17 @@ fn ground_transform_cell_clear(
         return false;
     }
     // Check ground occupancy record accounting for `old_id`'s own claims/marks
-    // (catches incoming units claiming `cell` from adjacent cells!).
+    // (catches incoming units claiming `cell` from adjacent cells and stale hostile house!).
     let Some(rec) = w.cells.occ(cell, Layer::Ground) else {
         return false;
     };
     if rec.buildings > 0 {
+        return false;
+    }
+    if new_kind == Kind::Infantry
+        && let Some(h) = rec.house
+        && !w.allied(old.owner, Some(h))
+    {
         return false;
     }
     let (own_marks, own_vehicles, own_others) = own_ground_claims(w, old_id, old, cell);

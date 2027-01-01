@@ -452,6 +452,19 @@ fn regicide_mode_transform_tags_and_refusals() {
     // Unit on clear land that will attempt transform into naval BOAT (incompatible terrain -> refuse).
     let land_unit = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, water_test_cell, 0);
 
+    // Infantry whose cell has an incoming adjacent infantry's `Marker::Infantry` reservation
+    // (must refuse transform to vehicle without deleting source infantry!).
+    let inf_cell = fixture::at(0, 4);
+    let inf_src = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, inf_cell, 0);
+    let incoming_inf = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, fixture::at(1, 4), 0);
+    w.cells.mark_infantry(inf_cell, Layer::Ground, 2, incoming_inf, HouseId(1));
+
+    // Friendly vehicle standing on a cell with a stale hostile `rec.house` under
+    // `occupancy_house_stale` (must refuse transform to infantry without deleting source vehicle!).
+    let stale_cell = fixture::at(0, -4);
+    let stale_veh = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, stale_cell, 0);
+    w.cells.occ_mut(stale_cell, Layer::Ground).unwrap().house = Some(HouseId(1));
+
     let src = format!(
         r#"
         if game.tick == 0 then
@@ -463,11 +476,16 @@ fn regicide_mode_transform_tags_and_refusals() {
             local k2 = unit.transform(k, "CRUSHER")
             unit.set_tag(k2, "flag", nil)
             unit.set_tag(k2, "upgraded", "yes")
-            -- Attempt transform on blocked cell and incompatible terrain (must no-op, not delete).
+            -- Attempt transform on blocked cell, incompatible terrain, incoming infantry mark,
+            -- and stale hostile occupancy house (all must no-op without deleting source units).
             local u_blocked = game.unit_by_id({blocked_id})
             local u_land = game.unit_by_id({land_id})
+            local u_inf = game.unit_by_id({inf_id})
+            local u_stale = game.unit_by_id({stale_id})
             unit.transform(u_blocked, "BUGGY")
             unit.transform(u_land, "BOAT")
+            unit.transform(u_inf, "CART")
+            unit.transform(u_stale, "WALKER")
             return
         end
         if game.tick == 1 then
@@ -489,6 +507,8 @@ fn regicide_mode_transform_tags_and_refusals() {
         my = mid.y,
         blocked_id = target_unit.0,
         land_id = land_unit.0,
+        inf_id = inf_src.0,
+        stale_id = stale_veh.0,
     );
     let prog = Program::compile_with(
         &src,
@@ -506,13 +526,21 @@ fn regicide_mode_transform_tags_and_refusals() {
 
     scripts.before_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
-    // Blocked & incompatible-terrain units MUST still be alive and unchanged!
+    // Blocked, incompatible-terrain, incoming-infantry, and stale-house units MUST stay alive!
     assert_eq!(
         live_unit(&w, target_unit).map(|o| o.type_index),
         w.rules().index_of(Kind::Vehicle, "CART")
     );
     assert_eq!(
         live_unit(&w, land_unit).map(|o| o.type_index),
+        w.rules().index_of(Kind::Vehicle, "CART")
+    );
+    assert_eq!(
+        live_unit(&w, inf_src).map(|o| o.type_index),
+        w.rules().index_of(Kind::Infantry, "WALKER")
+    );
+    assert_eq!(
+        live_unit(&w, stale_veh).map(|o| o.type_index),
         w.rules().index_of(Kind::Vehicle, "CART")
     );
 
@@ -1016,6 +1044,19 @@ fn diplomacy_shroud_ore_overlay_terrain_power_and_read_queries() {
     assert!(shroud::explored(&w, HouseId(0), c_shroud));
     assert_eq!(w.cells.cell(c_ore).unwrap().overlay, glasnost_map::NO_OVERLAY);
     assert!(w.cells.list(c_tree, Layer::Ground).is_empty());
+
+    // Verify shroud_area also shrouds cells explored with k == 1 (e.g. lobby_shroud == false).
+    let c_plain = fixture::at(10, 10);
+    let p_idx = w.cells.idx(c_plain).unwrap();
+    {
+        let hs = w.econ.shroud.houses[0].as_mut().unwrap();
+        hs.k[p_idx] = 1;
+        hs.g[p_idx] = 0;
+        hs.marks[p_idx] |= 0x01; // EXPLORED
+    }
+    assert!(shroud::explored(&w, HouseId(0), c_plain));
+    shroud::area_shroud(&mut w, HouseId(0), c_plain, 1);
+    assert!(!shroud::explored(&w, HouseId(0), c_plain));
 
     // Verify set_ore(_, _, 0) is accepted on an empty-tiberiums ruleset (no-op),
     // and set_ore on a sloped cell is a no-op.
