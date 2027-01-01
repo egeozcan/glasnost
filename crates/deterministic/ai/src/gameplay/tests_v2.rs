@@ -3155,7 +3155,7 @@ fn deploy_oom_flight_altitude_trigger_cap_v2_digest_and_published_wave_survival(
     let mut map_trig = fixture::map();
     let house_idx = 0;
     let trig_def = TriggerDef {
-        owner: TrigOwner::Name(b"Alphaland".to_vec()),
+        owner: TrigOwner::None,
         events: vec![TrigEvent {
             code: 48,
             kind: 0,
@@ -3184,6 +3184,7 @@ fn deploy_oom_flight_altitude_trigger_cap_v2_digest_and_published_wave_survival(
         &fixture::setup(212),
     )
     .unwrap();
+    w_trig.triggers.map.triggers[0].actions[0].number = w_trig.houses[0].country as i32;
     let pp_idx = trig_rules.names[&(Kind::Building, "POWERPLANT".into())];
     // Record two missing starting buildings for House 0 so action 130 attempts to restore both.
     w_trig
@@ -3205,7 +3206,8 @@ fn deploy_oom_flight_altitude_trigger_cap_v2_digest_and_published_wave_survival(
             cell: fixture::at(6, 0),
         });
     let victim = testkit::spawn(&mut w_trig, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
-    w_trig.triggers.objects.insert(victim, 0);
+    glasnost_sim::triggers::object_tag(&mut w_trig, victim, Some(b"TAG0"));
+    assert!(w_trig.triggers.tags.contains_key(&0));
     while w_trig.objects.len() < MAX_WORLD_OBJECTS {
         glasnost_sim::objects::create(&mut w_trig, Kind::Vehicle, 0, Some(HouseId(0)));
     }
@@ -3317,6 +3319,7 @@ fn deploy_oom_flight_altitude_trigger_cap_v2_digest_and_published_wave_survival(
     // 5. P1-3: Execute the EXACT published Wave Survival cookbook script from
     //    docs/dev/lua-gameplay.md through BOTH Victory and Defeat!
     const PUBLISHED_WAVE_SCRIPT: &str = r#"-- manifest: { "file": "waves.lua", "events": ["start"], "every": 30, "units": true, "buildings": true, "override_victory": true }
+-- Spawns up to 5 wave attempts (on usable cells); House 0 wins once 5 attempts have run and no wave attackers remain.
 -- Replace "MTNK" with any valid mobile unit ID from your active ruleset.
 if game.tick == 0 then
     memory.wave = 0
@@ -3788,8 +3791,251 @@ fn r5_asymmetric_deploy_v1_isolation_deferred_free_unit_and_deep_creation_chain(
     sc_deep.before_tick(&mut w_deep, 226);
     assert_eq!(sc_deep.faults().next(), None);
     let created = w_deep.objects.len() - before_deep;
+    assert_eq!(
+        created,
+        glasnost_sim::objects::MAX_CREATION_DEPTH,
+        "deep spawner chain must create exact MAX_CREATION_DEPTH objects matching preflight"
+    );
+    // Also verify preflight agrees exactly at the boundary (4096 - MAX_CREATION_DEPTH existing objects).
+    let mut w_deep_cap = glasnost_sim::load::new_game(
+        Arc::new(SimRules::new(&r_deep, "synthetic-deep-chain-cap")),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(227),
+    )
+    .unwrap();
+    while w_deep_cap.objects.len() < MAX_WORLD_OBJECTS - glasnost_sim::objects::MAX_CREATION_DEPTH {
+        glasnost_sim::objects::create(&mut w_deep_cap, Kind::Vehicle, 0, Some(HouseId(0)));
+    }
+    let p_deep_cap = compile_v2(
+        &format!(
+            "game.spawn_unit('CHAIN_000', 0, {}, {})",
+            ref_cell.x, ref_cell.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_deep_cap = Scripts::new(&[p_deep_cap]).unwrap();
+    sc_deep_cap.before_tick(&mut w_deep_cap, 227);
+    assert_eq!(sc_deep_cap.faults().next(), None);
+    assert_eq!(
+        w_deep_cap.objects.len(),
+        MAX_WORLD_OBJECTS,
+        "exact boundary spawn of deep chain must succeed and reach MAX_WORLD_OBJECTS"
+    );
+}
+
+#[test]
+fn r6_trigger_restore_free_unit_cap_defeated_planter_detonate_and_ownership_prune() {
+    use glasnost_map::triggers::{
+        Action as TrigAction, Event as TrigEvent, Owner as TrigOwner, TagDef, TriggerDef,
+    };
+    use glasnost_rules::sim::{Decimal, WeaponType};
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+    use glasnost_sim::orders::Order;
+    use glasnost_sim::world::Target;
+
+    // 1. P1-1: Trigger action 130 restoring a missing REFINERY (with free_unit = MINER)
+    //    during a scripted detonation must track deferred free_unit across ticks AND
+    //    across save/load, never exceeding MAX_WORLD_OBJECTS.
+    let mut r_tr = fixture::ruleset();
+    r_tr.sim
+        .buildings
+        .get_mut("REFINERY")
+        .unwrap()
+        .econ
+        .free_unit = Some("MINER".into());
+    r_tr.sim.weapons.insert(
+        "KILLER".into(),
+        WeaponType {
+            damage: Some(10_000),
+            rof: Some(10),
+            range: Some(Decimal("5".into())),
+            speed: Some(100),
+            projectile: Some("Bullet".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    let tr_rules = Arc::new(SimRules::new(&r_tr, "synthetic-trig-refinery"));
+    let mut map_tr = fixture::map();
+    let trig_def = TriggerDef {
+        owner: TrigOwner::None,
+        events: vec![TrigEvent {
+            code: 48,
+            kind: 0,
+            value: 0,
+            type_name: None,
+        }],
+        actions: vec![TrigAction {
+            code: 130,
+            number: 0,
+            ..Default::default()
+        }],
+        ..TriggerDef::created(b"T0".to_vec())
+    };
+    map_tr.triggers.triggers.push(trig_def);
+    map_tr.triggers.tags.push(TagDef {
+        id: b"TAG0".to_vec(),
+        repeat: 0,
+        name: b"tag0".to_vec(),
+        first: Some(0),
+        chain: vec![0],
+    });
+    let mut w_tr = glasnost_sim::load::new_game(
+        tr_rules.clone(),
+        &map_tr,
+        fixture::catalogue(),
+        &fixture::setup(230),
+    )
+    .unwrap();
+    w_tr.triggers.map.triggers[0].actions[0].number = w_tr.houses[0].country as i32;
+    let ref_idx = tr_rules.names[&(Kind::Building, "REFINERY".into())];
+    w_tr.triggers
+        .mp
+        .starting
+        .push(glasnost_sim::mp_triggers::StartingBuilding {
+            house: HouseId(0),
+            type_index: ref_idx,
+            cell: fixture::at(-6, 0),
+        });
+    let victim = testkit::spawn(&mut w_tr, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+    glasnost_sim::triggers::object_tag(&mut w_tr, victim, Some(b"TAG0"));
+    assert!(w_tr.triggers.tags.contains_key(&0));
+    // Leave 2 slots free (4,094 objects) so action 130 restores REFINERY (4,095, minus victim = 4,094 -> +1 = 4,095).
+    while w_tr.objects.len() < MAX_WORLD_OBJECTS - 2 {
+        glasnost_sim::objects::create(&mut w_tr, Kind::Vehicle, 0, Some(HouseId(0)));
+    }
+    let p_tr = compile_v2(
+        &format!(
+            "game.trigger_weapon_on('KILLER', game.unit_by_id({}), 1)",
+            victim.0
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_tr = Scripts::new(&[p_tr]).unwrap();
+    sc_tr.before_tick(&mut w_tr, 230);
+    assert_eq!(sc_tr.faults().next(), None);
     assert!(
-        created <= glasnost_sim::objects::MAX_CREATION_DEPTH + 1,
-        "deep spawner chain must be bounded by MAX_CREATION_DEPTH: created {created}"
+        w_tr.gameplay_ext
+            .as_ref()
+            .is_some_and(|g| !g.scripted_free_units.is_empty()),
+        "action-130 restored refinery under capped gameplay must register in scripted_free_units"
+    );
+    // Fill to MAX_WORLD_OBJECTS, round-trip through save/load, then step through handover.
+    while w_tr.objects.len() < MAX_WORLD_OBJECTS {
+        glasnost_sim::objects::create(&mut w_tr, Kind::Vehicle, 0, Some(HouseId(0)));
+    }
+    let saved = glasnost_sim::save::save(&w_tr);
+    let mut w_tr_loaded =
+        glasnost_sim::save::load(&saved, tr_rules.clone(), fixture::catalogue()).unwrap();
+    for _ in 0..40 {
+        glasnost_sim::tick::step(&mut w_tr_loaded);
+        assert!(
+            w_tr_loaded.objects.len() <= MAX_WORLD_OBJECTS,
+            "action-130 restored refinery grand_opening must never exceed MAX_WORLD_OBJECTS: {}",
+            w_tr_loaded.objects.len()
+        );
+    }
+
+    // 2. P1-2: Surviving carrier owner's `Order::Detonate` resolves even when the
+    //    bomb planter's house is defeated (both before issuance and between admission
+    //    and application, under both `detonate_in_planter_name` quirk settings).
+    for quirk in [true, false] {
+        for defeat_before_issue in [true, false] {
+            let mut r_b = fixture::ruleset();
+            r_b.sim.general.ivan_damage = Some(500);
+            let mut sim_r = SimRules::new(&r_b, "synthetic-bomb-defeat");
+            sim_r.quirks.detonate_in_planter_name = quirk;
+            let mut w_b = glasnost_sim::load::new_game(
+                Arc::new(sim_r),
+                &fixture::map(),
+                fixture::catalogue(),
+                &fixture::setup(231),
+            )
+            .unwrap();
+            let carrier = testkit::spawn(&mut w_b, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+            let planter =
+                testkit::spawn(&mut w_b, Kind::Infantry, "WALKER", 1, fixture::at(2, 0), 0);
+            for _ in 0..4 {
+                glasnost_sim::tick::step(&mut w_b);
+            }
+            glasnost_sim::bomb::plant(&mut w_b, Some(planter), Some(Target::Object(carrier)));
+            assert!(glasnost_sim::bomb::carries(&w_b, carrier));
+
+            if defeat_before_issue {
+                glasnost_sim::econ::victory::defeat_scripted(&mut w_b, HouseId(1), true);
+                assert!(glasnost_sim::econ::victory::defeated(&w_b, HouseId(1)));
+                assert!(glasnost_sim::orders::issue(
+                    &mut w_b,
+                    HouseId(0),
+                    Order::Detonate { actor: carrier },
+                ));
+            } else {
+                assert!(glasnost_sim::orders::issue(
+                    &mut w_b,
+                    HouseId(0),
+                    Order::Detonate { actor: carrier },
+                ));
+                glasnost_sim::econ::victory::defeat_scripted(&mut w_b, HouseId(1), true);
+                assert!(glasnost_sim::econ::victory::defeated(&w_b, HouseId(1)));
+            }
+            glasnost_sim::orders::apply_pending(&mut w_b);
+            assert!(
+                !glasnost_sim::bomb::carries(&w_b, carrier),
+                "surviving owner's Order::Detonate must detonate bomb when planter is defeated (quirk={quirk}, before_issue={defeat_before_issue})"
+            );
+        }
+    }
+
+    // 3. P2-2: Ownership change during buildup prunes `scripted_free_units`, and
+    //    `save::load` rejects `scripted_free_units` pointing at already-opened buildings.
+    let mut w_own = glasnost_sim::load::new_game(
+        tr_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(232),
+    )
+    .unwrap();
+    let ref_c = fixture::at(0, 0);
+    let p_own = compile_v2(
+        &format!(
+            "local b = game.spawn_building('REFINERY', 0, {}, {}, false)\nbuilding.set_owner(b, 1)",
+            ref_c.x, ref_c.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_own = Scripts::new(&[p_own]).unwrap();
+    sc_own.before_tick(&mut w_own, 232);
+    assert_eq!(sc_own.faults().next(), None);
+    assert!(
+        w_own.gameplay_ext.is_none(),
+        "building.set_owner during buildup must prune scripted_free_units and empty GameplayExt"
+    );
+    // Tampering a completed/opened building into scripted_free_units must fail save::load.
+    let opened_b = testkit::spawn(
+        &mut w_own,
+        Kind::Building,
+        "REFINERY",
+        0,
+        fixture::at(6, 0),
+        0,
+    );
+    w_own
+        .gameplay_ext_mut()
+        .scripted_free_units
+        .insert(opened_b);
+    let bad_save = glasnost_sim::save::save(&w_own);
+    assert!(
+        glasnost_sim::save::load(&bad_save, tr_rules, fixture::catalogue()).is_err(),
+        "save::load must reject scripted_free_units referencing already-opened building"
     );
 }

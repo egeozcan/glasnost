@@ -123,7 +123,7 @@ fn creation_set_size_bounded(
                     continue;
                 }
                 total = total.saturating_add(mult).min(limit);
-                if total >= limit || path.contains(&t) || path.len() >= MAX_CREATION_DEPTH {
+                if total >= limit || path.contains(&t) || path.len() + 1 >= MAX_CREATION_DEPTH {
                     continue;
                 }
                 path.push(t);

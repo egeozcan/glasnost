@@ -40,7 +40,7 @@ Add up to four entries to `scripts` in [mod.json](../game/mod-packages.md). The 
 | Field | Meaning |
 | --- | --- |
 | `file` | Required ZIP path. A file can serve only one role. |
-| `api_version` | Optional integer (`1` or `2`). Defaults to `2` automatically whenever any v2 event or `buildings`/`houses`/`override_victory` is present, and `1` (strict legacy v1 environment) otherwise. Set `"api_version": 2` explicitly to use v2 queries, commands, PRNG or nested `memory` from a script with only v1 events/timers. |
+| `api_version` | Optional integer (`1` or `2`). Defaults to `2` automatically whenever any v2 event is subscribed or any of `buildings`/`houses`/`override_victory` is set to `true`, and `1` (strict legacy v1 environment) otherwise. Set `"api_version": 2` explicitly to use v2 queries, commands, PRNG or nested `memory` from a script with only v1 events/timers. |
 | `events` | Optional array of unique names from the table below, excluding `timer`. |
 | `every` | Optional integer from 1 to 1,000,000. Add a timer at that interval in simulation ticks. |
 | `units` | Optional boolean, default `false`. Include the bounded mobile-unit roster (`game.units`) on each invocation. |
@@ -282,6 +282,7 @@ end
 
 ```lua
 -- manifest: { "file": "waves.lua", "events": ["start"], "every": 30, "units": true, "buildings": true, "override_victory": true }
+-- Spawns up to 5 wave attempts (on usable cells); House 0 wins once 5 attempts have run and no wave attackers remain.
 -- Replace "MTNK" with any valid mobile unit ID from your active ruleset.
 if game.tick == 0 then
     memory.wave = 0

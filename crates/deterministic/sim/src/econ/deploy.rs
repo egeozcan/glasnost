@@ -671,6 +671,7 @@ pub fn process_construction(w: &mut World, id: ObjectId) -> i32 {
         // spec: S-0406 claim 15 and S-0108 claim 6 (the idle body is requested at the handover: a deferred change the building's own behaviour requests, shown on this tick, delay N(d, s))
         crate::econ::body::enter_idle(w, id, false);
     }
+    let capped = w.take_scripted_free_unit(id);
     if opened {
         // spec: S-0309 claim 31 (without a second grand opening: a building has one at most, so no free unit follows, S-0402 claim 18)
         return CONSTRUCTION_DELAY;
@@ -678,12 +679,7 @@ pub fn process_construction(w: &mut World, id: ObjectId) -> i32 {
     // spec: S-0516 claim 23 (r20, Q-3060: an array that entered play under construction has its grand opening at its handover, with construction still current, so it is not in operation and never adds its disc)
     crate::cloak::sensor::grand_opening(w, id);
     // spec: S-0402 claim 18 (the grand opening, at the end of the build-up in the building's own turn: its free unit)
-    let capped = w
-        .gameplay_ext
-        .as_deref_mut()
-        .is_some_and(|g| g.scripted_free_units.remove(&id));
     if capped {
-        w.prune_gameplay_ext();
         let prev = w.gameplay_object_cap;
         w.gameplay_object_cap = Some(0);
         crate::econ::harvest::grand_opening(w, id);

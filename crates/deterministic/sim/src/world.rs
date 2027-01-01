@@ -780,12 +780,32 @@ impl World {
         let Some(reserve) = self.gameplay_object_cap else {
             return true;
         };
-        let cost = crate::objects::creation_set_size(self, kind, type_index);
+        let mut cost = crate::objects::creation_set_size(self, kind, type_index);
+        if kind == Kind::Building
+            && let Some(free) = crate::econ::production::free_unit(self, type_index)
+        {
+            cost = cost.saturating_add(crate::objects::creation_set_size(
+                self, free.kind, free.index,
+            ));
+        }
         self.objects
             .len()
             .saturating_add(cost)
             .saturating_add(reserve)
             <= crate::gameplay::MAX_WORLD_OBJECTS
+    }
+
+    /// Removes `id` from `gameplay_ext.scripted_free_units`, prunes empty
+    /// extension state, and returns whether `id` was tracked.
+    pub(crate) fn take_scripted_free_unit(&mut self, id: ObjectId) -> bool {
+        let removed = self
+            .gameplay_ext
+            .as_deref_mut()
+            .is_some_and(|ext| ext.scripted_free_units.remove(&id));
+        if removed {
+            self.prune_gameplay_ext();
+        }
+        removed
     }
 
     /// Remove any gameplay tags attached to `id` and drop empty extension state.

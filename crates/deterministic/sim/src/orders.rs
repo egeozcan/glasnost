@@ -287,6 +287,24 @@ pub(crate) fn allowed_when_defeated(order: &Order) -> bool {
     )
 }
 
+/// Pending-queue filter for a defeated house: keeps [`allowed_when_defeated`]
+/// orders as well as already-admitted [`Order::Detonate`] orders routed into
+/// a defeated planter's queue under `quirks.detonate_in_planter_name` on
+/// behalf of an undefeated carrier owner (S-0213 claim 11).
+pub(crate) fn keep_pending_when_defeated(w: &World, order: &Order) -> bool {
+    if allowed_when_defeated(order) {
+        return true;
+    }
+    matches!(
+        order,
+        Order::Detonate { actor }
+            if w.rules().quirks.detonate_in_planter_name
+                && w.obj(*actor)
+                    .and_then(|o| o.owner)
+                    .is_none_or(|owner| !crate::econ::victory::defeated(w, owner))
+    )
+}
+
 /// Issues an order in a house's name during the current tick. Returns
 /// whether it was taken (S-0213 claims 1 and 2).
 ///
@@ -507,7 +525,10 @@ pub fn apply_pending(w: &mut World) {
         let house = HouseId(hi as u8);
         let orders = std::mem::take(&mut w.houses[hi].pending);
         let orders: Vec<Order> = if crate::econ::victory::defeated(w, house) {
-            orders.into_iter().filter(allowed_when_defeated).collect()
+            orders
+                .into_iter()
+                .filter(|o| keep_pending_when_defeated(w, o))
+                .collect()
         } else {
             orders
         };

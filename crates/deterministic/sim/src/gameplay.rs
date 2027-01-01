@@ -1051,8 +1051,15 @@ pub(crate) fn validate_ext(w: &World) -> Result<(), String> {
         let Some(o) = w.obj(id) else {
             return Err("scripted free-unit tracking references missing building".into());
         };
-        if o.kind != Kind::Building {
-            return Err("scripted free-unit tracking references non-building object".into());
+        if o.kind != Kind::Building
+            || !o.econ.construction.building_up
+            || o.econ.construction.opened
+            || crate::econ::production::free_unit(w, o.type_index).is_none()
+        {
+            return Err(
+                "scripted free-unit tracking references ineligible or already-opened building"
+                    .into(),
+            );
         }
     }
     Ok(())

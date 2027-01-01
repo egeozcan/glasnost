@@ -622,8 +622,13 @@ fn defeat_with_destroy(w: &mut World, h: HouseId, destroy_units: bool) {
         // spec: S-0414 claim 5 (the house is marked defeated, whatever happens to its objects afterwards)
         r.defeated = true;
     }
-    if let Some(house) = w.houses.get_mut(usize::from(h.0)) {
-        house.pending.retain(crate::orders::allowed_when_defeated);
+    let hi = usize::from(h.0);
+    if hi < w.houses.len() {
+        let pending = std::mem::take(&mut w.houses[hi].pending);
+        w.houses[hi].pending = pending
+            .into_iter()
+            .filter(|o| crate::orders::keep_pending_when_defeated(w, o))
+            .collect();
     }
     // spec: S-0414 claim 5, S-0409 claim 15 and S-0410 claim 1 (the whole map explored and radar on, at once)
     crate::econ::radar::on_defeat(w, h);
