@@ -453,8 +453,14 @@ fn sample_ticks(session: &mut Session, ticks: u32) -> Result<(), String> {
                 .get(index - 1)
                 .map(|(name, local)| format!("{name} / script {local}: "))
                 .unwrap_or_default();
+            let detail = session
+                .play
+                .game
+                .gameplay_fault_detail(index)
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default();
             return Err(format!(
-                "{source}Gameplay script {index} at tick {at}: {fault}"
+                "{source}Gameplay script {index} at tick {at}: {fault}{detail}"
             ));
         }
     }

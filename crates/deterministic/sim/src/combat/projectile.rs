@@ -514,6 +514,9 @@ pub fn launch(
     let mut vel = initial_velocity(w, yaw, pitch, start);
     // spec: S-0306 claim 5 (only a dropping projectile starts from the firer's own position)
     let start_pos = if p.dropping { o_pos } else { fire_point };
+    if !can_spawn_projectile(w) {
+        return None;
+    }
     let id = w.try_new_id()?;
     // spec: S-0306 claim 9 (the stored target point K; the arm time: 0 against an aircraft)
     let mut stored = shot_tp;
@@ -1136,11 +1139,16 @@ pub fn turn(w: &mut World, id: ObjectId) {
             let sw = pr.top_speed;
             // spec: S-0306 F10 (vertical: trunc(|V|) < S_w: rescaled to trunc(|V|) + α; quirks.vertical_speed_uncapped)
             if sp < sw {
-                let mut l = sp + p.acceleration;
+                let mut l = i64::from(sp) + i64::from(p.acceleration);
                 if !q.vertical_speed_uncapped {
-                    l = l.min(sw);
+                    l = l.min(i64::from(sw));
                 }
-                pr.vel = rescale(w, pr.vel, f(i64::from(l), mode));
+                if w.object_cap_active() {
+                    // nocite: design: bounded vertical projectile speed in capped scripted matches
+                    const MAX_SCRIPTED_VERTICAL_SPEED: i64 = 1_000_000;
+                    l = l.clamp(-MAX_SCRIPTED_VERTICAL_SPEED, MAX_SCRIPTED_VERTICAL_SPEED);
+                }
+                pr.vel = rescale(w, pr.vel, f(l, mode));
             }
             (add_trunc(start, pr.vel), pr.vel)
         }
@@ -1156,7 +1164,7 @@ pub fn turn(w: &mut World, id: ObjectId) {
     // spec: S-0306 claim 15 and T1 (a steering projectile's new position P′ includes the cruise lift in every row of T1, the closing step, the deck test and T2; only the steering distance is measured before the lift)
     let newpos = Pos::new(unlifted.x, unlifted.y, unlifted.z.wrapping_add(lift));
     pr.turns += 1;
-    let hp = newpos.z - w.surface_at(newpos.x, newpos.y);
+    let hp = newpos.z.saturating_sub(w.surface_at(newpos.x, newpos.y));
     let mut rows = Rows::default();
     let nc = newpos.cell();
     let terrain_new = w.surface_at(newpos.x, newpos.y);
@@ -1665,8 +1673,8 @@ fn explode(w: &mut World, pr: &mut Projectile, p: &ProjectileRules) {
     if w.object_cap_active() {
         clusters = clusters.min(MAX_SCRIPTED_CLUSTER);
     }
-    for _ in 0..clusters {
-        if !w.consume_scripted_secondary() {
+    for idx in 0..clusters {
+        if idx > 0 && !w.consume_scripted_secondary() {
             break;
         }
         // spec: S-0306 claim 21 and S-0302 claim 1 (each detonation carries the firer and its house unless the firer was killed between the shot and that detonation, an earlier detonation of this projectile included)
@@ -1702,9 +1710,13 @@ fn explode(w: &mut World, pr: &mut Projectile, p: &ProjectileRules) {
 
 /// Maximum cluster detonations per projectile in gameplay-scripted matches.
 const MAX_SCRIPTED_CLUSTER: i32 = 32; // nocite: design: bounded cluster detonations per projectile in gameplay-scripted matches
-/// Maximum live projectiles allowed for secondary creation (shrapnel / airburst)
-/// in gameplay-scripted matches.
+/// Maximum live projectiles allowed in capped gameplay-scripted matches.
 pub(crate) const MAX_SCRIPTED_PROJECTILES: usize = 4_096; // nocite: design: bounded live projectiles in gameplay-scripted matches
+
+/// Whether a new projectile can enter play under the capped live-projectile limit.
+pub(crate) fn can_spawn_projectile(w: &World) -> bool {
+    !w.object_cap_active() || w.projectiles.len() < MAX_SCRIPTED_PROJECTILES
+}
 
 /// Drops the firer and its house from the turn's copy of a projectile when
 /// a killing hit since the turn began has dropped them from the stored
@@ -1791,7 +1803,7 @@ fn airburst_children(w: &mut World, pr: &Projectile, aw: WeaponId) {
         let stored = cell_target_point(w, Target::Cell(cell));
         // spec: S-0306 T1 (Ω at placement is the full spatial distance from the placed position to K, for every placed projectile; claim 21: the children are placed as claim 8 gives)
         let omega = d3(w, at, stored);
-        if w.object_cap_active() && w.projectiles.len() >= MAX_SCRIPTED_PROJECTILES {
+        if !can_spawn_projectile(w) {
             continue;
         }
         if !w.consume_scripted_secondary() {
@@ -2298,10 +2310,28 @@ pub fn detonate_area(
     house: Option<HouseId>,
     resources: bool,
 ) {
-    if let Some(name) = explosion_anim(w, warhead, damage, at, false) {
+    let _ = detonate_area_in(w, warhead, damage, at, source, house, resources, false);
+}
+
+/// [`detonate_area`] participating in [`crate::combat::death::DeathChain`] when
+/// `chain` is true.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn detonate_area_in(
+    w: &mut World,
+    warhead: WarheadId,
+    damage: i32,
+    at: Pos,
+    source: Option<ObjectId>,
+    house: Option<HouseId>,
+    resources: bool,
+    chain: bool,
+) -> Flow<()> {
+    if let Some(name) = explosion_anim(w, warhead, damage, at, false)
+        && w.consume_scripted_secondary()
+    {
         effects::anim(w, &name, at);
     }
-    area::detonate(
+    match area::detonate_in(
         w,
         Detonation {
             point: at,
@@ -2311,7 +2341,11 @@ pub fn detonate_area(
             house,
             resources,
         },
-    );
+        chain,
+    ) {
+        Flow::Done(_) => Flow::Done(()),
+        Flow::Suspended => Flow::Suspended,
+    }
 }
 
 /// The detonation of a rocket missile at its nose point `at` (S-0506 claim

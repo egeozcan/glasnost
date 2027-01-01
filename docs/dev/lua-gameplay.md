@@ -244,6 +244,7 @@ Each batch gets a fresh VM with the shared integer Lua profile. Use local functi
   * **32** terrain/ore/overlay mutations
 * A runtime error, exhausted VM/per-batch limit, invalid query, invalid command or invalid memory discards the **entire batch**, including commands, notice, memory edits and PRNG advances. Earlier batches remain committed. That script stops for the match and reports its one-based position, batch tick and reason while other scripts keep running.
 * Dynamic apply-time refusals—such as the 4,096-object global world cap, a blocked spawn cell, or an unsafe `transform`—safely no-op that individual action (and any same-batch follow-up commands on its pending token) without faulting the script or rolling back unrelated commands. A blocked ground-unit `spawn_unit` leaves no unit on the map while deterministically retaining any simulation RNG draws and object IDs consumed during placement creation.
+* **Persistent simulation-side caps in v2 matches:** Once any v2 gameplay script commits actions, the match persistently enforces simulation-side resource ceilings so mod rules cannot exhaust host memory or CPU outside Lua budgets: **4,096** live world objects, **4,096** live projectiles, **4,096** live animations, **4,096** live voxel debris pieces, **1,024** live particle systems, **4,096** live particles across all systems, **16,384** foundation cells per placement/deploy, **32** cluster detonations per projectile, **256** debris or middle-event particle requests per event, and a shared **2,048/step** cumulative allowance across secondary operations (extra cluster iterations, shrapnel fragments, airburst children, debris animations/pieces, middle-event particles, particle systems, missile-maker replacements, and destructible-terrain chain blasts). Each ordinary projectile's primary detonation is always preserved even when the secondary allowance is exhausted. Unscripted and legacy v1 matches never activate these caps.
 
 ## Custom game-mode patterns
 
@@ -359,6 +360,155 @@ end
 ```
 
 Note that `game.units_with_tag("wave")` counts live on-map attackers (assuming wave attackers are not loaded into transports or temporarily warped off-map).
+
+### Capture the Flag (CTF) — carrier loss and flag return
+
+```lua
+-- manifest: { "file": "ctf.lua", "events": ["start", "destroyed"], "every": 10, "override_victory": true }
+if game.tick == 0 then
+    local h0 = game.house(0)
+    local h1 = game.house(1)
+    if not (h0 and h1 and h0.start_x and h1.start_x) then
+        game.declare_draw()
+        return
+    end
+    memory.bases = { [0] = { x = h0.start_x, y = h0.start_y }, [1] = { x = h1.start_x, y = h1.start_y } }
+    memory.flags = { [0] = { x = h0.start_x, y = h0.start_y, carrier = nil }, [1] = { x = h1.start_x, y = h1.start_y, carrier = nil } }
+    memory.captures = { [0] = 0, [1] = 0 }
+    return
+end
+for _, e in ipairs(game.events) do
+    if e.kind == "destroyed" then
+        for side in range(0, 1) do
+            if memory.flags[side].carrier == e.id then
+                -- Drop flag at carrier loss cell so either team can recover or return it.
+                memory.flags[side].carrier = nil
+                memory.flags[side].x = e.x
+                memory.flags[side].y = e.y
+            end
+        end
+    end
+end
+for side in range(0, 1) do
+    local f = memory.flags[side]
+    local enemy = 1 - side
+    if f.carrier then
+        local carriers = game.units_with_tag("flag", side)
+        if #carriers == 0 then
+            f.carrier = nil
+        else
+            local c = carriers[1]
+            local home = memory.bases[enemy]
+            if (c.x - home.x) * (c.x - home.x) + (c.y - home.y) * (c.y - home.y) <= 9 then
+                unit.set_tag(c, "flag", nil)
+                f.carrier = nil
+                f.x = memory.bases[side].x
+                f.y = memory.bases[side].y
+                memory.captures[enemy] = memory.captures[enemy] + 1
+                if memory.captures[enemy] >= 3 then
+                    game.declare_winner(enemy)
+                end
+            end
+        end
+    else
+        local nearby = game.units_in_radius(f.x, f.y, 2, { owner = enemy, limit = 1 })
+        if #nearby > 0 then
+            unit.set_tag(nearby[1], "flag", side)
+            f.carrier = nearby[1].id
+        end
+    end
+end
+```
+
+### Control Points — contested capture and permanent ownership
+
+```lua
+-- manifest: { "file": "control_points.lua", "events": ["start"], "every": 15, "override_victory": true }
+if game.tick == 0 then
+    local mid = game.map.coordinate_side // 2
+    if not game.cell(mid, mid).usable then
+        game.declare_draw()
+        return
+    end
+    memory.tickets = { [0] = 0, [1] = 0 }
+    local b = game.spawn_building("GAPILL", 0, mid, mid, true)
+    building.set_tag(b, "cp", true)
+    return
+end
+local cps = game.buildings_with_tag("cp")
+if #cps > 0 then
+    local cp = cps[1]
+    local p0 = #game.units_in_radius(cp.x, cp.y, 5, { owner = 0, limit = 1 }) > 0
+    local p1 = #game.units_in_radius(cp.x, cp.y, 5, { owner = 1, limit = 1 }) > 0
+    if p0 and not p1 then
+        building.set_owner(cp, 0) -- also detaches any mind-control link
+        memory.tickets[0] = memory.tickets[0] + 1
+        if memory.tickets[0] >= 30 then game.declare_winner(0) end
+    elseif p1 and not p0 then
+        building.set_owner(cp, 1)
+        memory.tickets[1] = memory.tickets[1] + 1
+        if memory.tickets[1] >= 30 then game.declare_winner(1) end
+    end
+end
+```
+
+### Regicide — tracked king destruction
+
+```lua
+-- manifest: { "file": "regicide.lua", "events": ["start", "destroyed"], "every": 15, "override_victory": true }
+if game.tick == 0 then
+    memory.kings = {}
+    for _, h in ipairs(game.houses) do
+        if h.playable and h.start_x and game.cell(h.start_x, h.start_y).usable then
+            local k = game.spawn_unit("MTNK", h.id, h.start_x, h.start_y)
+            unit.set_tag(k, "king", h.id)
+            unit.set_health(k, 1000)
+            memory.kings[h.id] = true
+        end
+    end
+    return
+end
+for _, h in ipairs(game.houses) do
+    if memory.kings[h.id] and not h.defeated and #game.units_with_tag("king", h.id) == 0 then
+        game.defeat_house(h.id, true)
+    end
+end
+local alive = {}
+for _, h in ipairs(game.houses) do
+    if memory.kings[h.id] and not h.defeated then alive[#alive + 1] = h.id end
+end
+if #alive == 1 then
+    game.declare_winner(alive[1])
+elseif #alive == 0 then
+    game.declare_draw()
+end
+```
+
+### Direct Strike / Tug-of-War — periodic lane spawning
+
+```lua
+-- manifest: { "file": "tug_of_war.lua", "events": ["start"], "every": 45 }
+if game.tick == 0 then
+    local h0 = game.house(0)
+    local h1 = game.house(1)
+    if not (h0 and h1 and h0.start_x and h1.start_x) then return end
+    memory.lanes = { [0] = { x = h0.start_x, y = h0.start_y }, [1] = { x = h1.start_x, y = h1.start_y } }
+    return
+end
+if not memory.lanes then return end
+for side in range(0, 1) do
+    local enemy = 1 - side
+    local src = memory.lanes[side]
+    local dst = memory.lanes[enemy]
+    if game.cell(src.x, src.y).usable then
+        local squad = {}
+        for i in range(1, 2) do
+            squad[i] = game.spawn_unit("MTNK", side, src.x, src.y)
+        end
+        game.order_group(squad, "attack_move", dst.x, dst.y)
+    end
+end
+```
 
 ## Check and reproduce
 

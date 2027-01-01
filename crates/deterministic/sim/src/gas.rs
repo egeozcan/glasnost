@@ -950,6 +950,11 @@ fn magnitude(r: i32) -> i32 {
     r.wrapping_abs()
 }
 
+/// Maximum live particle systems in a capped gameplay-scripted match.
+pub(crate) const MAX_SCRIPTED_PARTICLE_SYSTEMS: usize = 1_024; // nocite: design: bounded live particle systems in gameplay-scripted matches
+/// Maximum total live particles across all systems in a capped gameplay-scripted match.
+pub(crate) const MAX_SCRIPTED_PARTICLES: usize = 4_096; // nocite: design: bounded total live particles in gameplay-scripted matches
+
 /// Creates one particle of type `ti` in system `sys` at `at` (claim 5),
 /// aimed at target point `target` (S-0616 F1), with its creation draws
 /// (S-0202 claim 15). Returns its object number.
@@ -960,6 +965,12 @@ pub(crate) fn add_particle(
     at: Pos,
     target: Pos,
 ) -> Option<ObjectId> {
+    if w.object_cap_active() {
+        let total: usize = w.gas.systems.values().map(|s| s.particles.len()).sum();
+        if total >= MAX_SCRIPTED_PARTICLES {
+            return None;
+        }
+    }
     let rules = w.rules_arc();
     let t = rules.gas.particles.get(ti as usize)?;
     let (life, smoke, colour) = creation_draws(w, t.draw);
@@ -1063,6 +1074,11 @@ pub fn middle_event_particle(w: &mut World, p: ParticleRules, at: Option<(i32, i
 /// owner object, target point `p`, and one particle of its held type at
 /// once, whatever its kind; its turns are S-0613's (gas) and S-0616's.
 pub fn warhead_system(w: &mut World, name: &str, p: Pos, house: Option<HouseId>) {
+    if w.object_cap_active()
+        && (w.gas.systems.len() >= MAX_SCRIPTED_PARTICLE_SYSTEMS || !w.consume_scripted_secondary())
+    {
+        return;
+    }
     let rules = w.rules_arc();
     let Some(ti) = rules.gas.system(name) else {
         w.note(format!(
@@ -1120,7 +1136,11 @@ pub fn virus_death(w: &mut World, pos: Pos, owner: Option<HouseId>, extra: bool)
         crate::load::anim_created(w, &name, Some(at), true);
         // spec: S-0613 claim 3 (then exactly one particle of its particle type in the shared gas system at the unit's position; the animation is removed in the same step)
         match a.particles {
-            Some((p, _)) => middle_event_particle(w, p, Some(at)),
+            Some((p, _)) => {
+                if w.consume_scripted_secondary() {
+                    middle_event_particle(w, p, Some(at));
+                }
+            }
             // spec: S-0613 Edge cases (no particle type: no particle, a departure; the importer warns)
             None => w.note("S-0613 Edge cases: the virus-death animation names no particle type; no extra particle is made"),
         }
@@ -1143,6 +1163,12 @@ pub fn virus_death(w: &mut World, pos: Pos, owner: Option<HouseId>, extra: bool)
     }
     if end_limit(a).is_none() {
         w.note("S-0109 claim 25: the virus-death animation has no image, so its playback and later middle event are not modelled");
+        return;
+    }
+    if w.object_cap_active()
+        && (w.gas.anims.len() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+            || !w.consume_scripted_secondary())
+    {
         return;
     }
     let t = w.tick;

@@ -116,6 +116,9 @@ fn missile(
     let arm = wr
         .projectile
         .map_or(0, |p| rules.combat.projectiles[p as usize].arm);
+    if !crate::combat::projectile::can_spawn_projectile(w) {
+        return None;
+    }
     let id = w.try_new_id()?;
     let tc = Pos::centre(target, 0);
     let stored = Pos::new(tc.x, tc.y, w.surface_at(tc.x, tc.y));

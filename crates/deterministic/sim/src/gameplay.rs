@@ -1767,6 +1767,7 @@ impl Action {
                     return;
                 }
                 if w.obj(id).and_then(|o| o.owner) == Some(owner) {
+                    crate::mind::detach_victim_silently(w, id);
                     return;
                 }
                 crate::mind::trigger_owner_change(w, id);
@@ -2558,6 +2559,7 @@ fn set_unit_owner_in_world(w: &mut World, id: ObjectId, new: HouseId) {
     let Some(o) = w.obj(id) else { return };
     let old = o.owner;
     if old == Some(new) {
+        crate::mind::detach_victim_silently(w, id);
         return;
     }
     let spawner = o.spawn.is_some();

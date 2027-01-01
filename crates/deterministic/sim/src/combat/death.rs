@@ -236,14 +236,23 @@ impl<T> Flow<T> {
     }
 }
 
-/// A death weapon to set off: weapon, damage, position, source and house.
+/// A death detonation to set off iteratively on [`DeathChain`].
 #[derive(Clone, Copy, Debug)]
-struct Pending {
-    weapon: WeaponId,
-    damage: i32,
-    pos: Pos,
-    source: ObjectId,
-    house: Option<crate::world::HouseId>,
+enum Pending {
+    /// A killed exploding object's death weapon (S-0312 claim 6).
+    Weapon {
+        weapon: WeaponId,
+        damage: i32,
+        pos: Pos,
+        source: ObjectId,
+        house: Option<crate::world::HouseId>,
+    },
+    /// A destroyed resource-spawning terrain object's demolition blast (S-0302 claim 20).
+    Terrain {
+        warhead: crate::combat::data::WarheadId,
+        damage: i32,
+        pos: Pos,
+    },
 }
 
 /// The rest of a killing hit's death effects after its death weapon
@@ -272,6 +281,8 @@ pub(crate) enum Frame {
     Area(Box<crate::combat::area::AreaRest>),
     /// The rest of a projectile detonation after its area damage.
     Inner(Box<crate::combat::projectile::InnerRest>),
+    /// Removing a destroyed terrain object after its nested demolition blast (S-0302 claim 20).
+    Terrain(ObjectId),
 }
 
 /// The death-weapon chain under way inside one killing hit (S-0312 claim
@@ -311,29 +322,56 @@ fn set_off_death_weapon(
     source: ObjectId,
     house: Option<crate::world::HouseId>,
 ) {
+    run_death_chain(
+        w,
+        Pending::Weapon {
+            weapon,
+            damage,
+            pos,
+            source,
+            house,
+        },
+    );
+}
+
+fn run_death_chain(w: &mut World, first: Pending) {
     use crate::combat::area::DetonationResult;
     let base = w.death_chain.frames.len();
-    let mut next = Some(Pending {
-        weapon,
-        damage,
-        pos,
-        source,
-        house,
-    });
+    let mut next = Some(first);
     let mut last = DetonationResult::Missed;
     loop {
         if let Some(p) = next.take() {
             let mark = w.death_chain.frames.len();
-            // spec: S-0312 claims 6 and 33 (the death weapon goes off at once, inside the killing hit; a death weapon its hits reach nests inside it)
-            let flow = crate::combat::projectile::detonate_weapon_in(
-                w,
-                p.weapon,
-                p.damage,
-                p.pos,
-                Some(p.source),
-                p.house,
-                true,
-            );
+            let flow = match p {
+                Pending::Weapon {
+                    weapon,
+                    damage,
+                    pos,
+                    source,
+                    house,
+                } => {
+                    // spec: S-0312 claims 6 and 33 (the death weapon goes off at once, inside the killing hit; a death weapon its hits reach nests inside it)
+                    crate::combat::projectile::detonate_weapon_in(
+                        w,
+                        weapon,
+                        damage,
+                        pos,
+                        Some(source),
+                        house,
+                        true,
+                    )
+                }
+                Pending::Terrain {
+                    warhead,
+                    damage,
+                    pos,
+                } => {
+                    // spec: S-0302 claim 20 (an ore-spawning terrain object's demolition blast runs iteratively depth-first on DeathChain)
+                    crate::combat::projectile::detonate_area_in(
+                        w, warhead, damage, pos, None, None, true, true,
+                    )
+                }
+            };
             if flow == Flow::Suspended {
                 next = stopped(w, mark);
             }
@@ -360,6 +398,7 @@ fn set_off_death_weapon(
             Frame::Inner(r) => {
                 let _ = crate::combat::projectile::inner_rest(w, *r, last);
             }
+            Frame::Terrain(id) => leave_play(w, id),
         }
     }
 }
@@ -752,7 +791,7 @@ pub(crate) fn kill_in(
         };
         if chain {
             // spec: S-0312 claim 33 (inside a death weapon's detonation this death weapon nests: it goes off before the rest of this object's effects and before the outer detonation's later hits, at any depth)
-            w.death_chain.pending = Some(Pending {
+            w.death_chain.pending = Some(Pending::Weapon {
                 weapon: wp,
                 damage: dmg,
                 pos: rest.o.pos,
@@ -854,7 +893,7 @@ fn passenger_killed_inside(
     if exploding && let Some((wp, dmg)) = death_weapon(w, id) {
         if chain {
             // spec: S-0312 claim 33 (inside a death weapon's detonation this death weapon nests: it goes off before the rest of this object's effects and before the outer detonation's later hits, at any depth)
-            w.death_chain.pending = Some(Pending {
+            w.death_chain.pending = Some(Pending::Weapon {
                 weapon: wp,
                 damage: dmg,
                 pos: rest.o.pos,
@@ -1720,19 +1759,42 @@ fn survivors(w: &mut World, id: ObjectId, hit: &Hit, used: usize) {
 
 /// A destroyed terrain object (S-0302 claim 20).
 pub fn terrain_destroyed(w: &mut World, id: ObjectId) {
-    let Some(o) = w.obj(id).cloned() else { return };
+    let _ = terrain_destroyed_in(w, id, false);
+}
+
+/// [`terrain_destroyed`] participating in [`DeathChain`] when `chain` is true
+/// so long connected terrain destruction chains run iteratively without deep
+/// native stack recursion.
+pub(crate) fn terrain_destroyed_in(w: &mut World, id: ObjectId, chain: bool) -> Flow<()> {
+    let Some(o) = w.obj(id).cloned() else {
+        return Flow::Done(());
+    };
     let rules = w.rules_arc();
     let spawns = rules
         .terrain
         .get(o.type_index as usize)
         .is_some_and(|t| t.spawns_resources);
-    if spawns && let Some(h) = rules.combat.general.c4_warhead {
+    if spawns
+        && let Some(h) = rules.combat.general.c4_warhead
+        && w.consume_scripted_secondary()
+    {
         // spec: S-0302 claim 20 (an ore-spawning type: the explosion for 100 with the demolition warhead, and a detonation of 100)
-        crate::combat::projectile::detonate_area(w, h, 100, o.pos, None, None, true);
+        let blast = Pending::Terrain {
+            warhead: h,
+            damage: 100, // spec: S-0302 claim 20 (explosion and detonation of 100)
+            pos: o.pos,
+        };
+        if chain {
+            keep(w, Frame::Terrain(id));
+            w.death_chain.pending = Some(blast);
+            return Flow::Suspended;
+        }
+        run_death_chain(w, blast);
     }
     // spec: S-0302 claim 20 (any other terrain type crumbles and leaves play; its timing is not traced)
     leave_play(w, id);
     let _ = Rank::Rookie;
+    Flow::Done(())
 }
 
 #[cfg(test)]

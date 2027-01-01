@@ -205,6 +205,12 @@ pub fn own_advance(w: &World, t: &ParticleType, at: Pos, target: Pos, u: [F32; 3
 
 /// A new system of type `ti` at `pos`, entered in the update order.
 pub(crate) fn create(w: &mut World, ti: u32, pos: Pos, house: Option<HouseId>) -> Option<ObjectId> {
+    if w.object_cap_active()
+        && (w.gas.systems.len() >= crate::gas::MAX_SCRIPTED_PARTICLE_SYSTEMS
+            || !w.consume_scripted_secondary())
+    {
+        return None;
+    }
     let rules = w.rules_arc();
     let t = rules.gas.systems.get(ti as usize)?;
     let id = w.try_new_id()?;

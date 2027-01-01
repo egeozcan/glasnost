@@ -435,6 +435,14 @@ impl Game {
         self.gameplay.iter().flat_map(|scripts| scripts.faults())
     }
 
+    /// Optional non-serialized diagnostic detail (e.g. exhausted budget
+    /// category and limit) for 1-based gameplay script `index`.
+    pub fn gameplay_fault_detail(&self, index: usize) -> Option<&str> {
+        self.gameplay
+            .as_ref()
+            .and_then(|scripts| scripts.fault_detail(index))
+    }
+
     /// Short presentation-only messages from the most recent tick.
     pub fn gameplay_notices(&self) -> &[String] {
         self.gameplay
@@ -509,6 +517,7 @@ impl Game {
         if self.outcome().is_some() {
             return;
         }
+        self.world.reset_scripted_secondary();
         let seed = self.replay.setup.seed;
         if let Some(scripts) = &mut self.gameplay {
             scripts.before_tick(&mut self.world, seed);
@@ -587,7 +596,7 @@ impl Game {
         }
         // spec: S-0213 claims 1 and 2 (pending orders, including their limit)
         observe(&self.world);
-        tick::step_with(&mut self.world, p);
+        tick::step_with_continued_budget(&mut self.world, p);
         if let Some(scripts) = &mut self.gameplay {
             scripts.after_tick(&mut self.world, seed);
         }

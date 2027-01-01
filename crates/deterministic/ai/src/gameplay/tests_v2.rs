@@ -5813,3 +5813,655 @@ fn r12_cumulative_secondary_budget_nuke_maker_cycle_alt_jumpjet_spatial_and_disa
         );
     }
 }
+
+#[test]
+fn r13_particle_caps_terrain_chain_vertical_accel_single_budget_primary_det_live_caps_mind_detach_and_docs()
+ {
+    use glasnost_rules::sim::{
+        AnimationType, ParticleSystemType, ParticleType, ProjectileType, TerrainObjectType,
+        WarheadType,
+    };
+    use glasnost_sim::world::Pos;
+
+    // 1. P0-1: Animation particle counts (`num_particles = i32::MAX`) — immediate,
+    //    delayed, and draw-only (no shared gas system) — stay bounded by both the
+    //    cumulative secondary budget and the live particle cap, and animation cap
+    //    is checked before `start_event`.
+    let mut r_part = fixture::ruleset();
+    r_part
+        .registries
+        .entry("particles".into())
+        .or_default()
+        .push("PARTX".into());
+    r_part.sim.particles.insert(
+        "PARTX".into(),
+        ParticleType {
+            behaves_like: Some("gas".into()),
+            max_ec: Some(50),
+            ..Default::default()
+        },
+    );
+    r_part
+        .registries
+        .entry("particle_systems".into())
+        .or_default()
+        .push("GasCloudSys".into());
+    r_part.sim.particle_systems.insert(
+        "GasCloudSys".into(),
+        ParticleSystemType {
+            behaves_like: Some("gas".into()),
+            holds_what: Some("PARTX".into()),
+            lifetime: Some(-1),
+            ..Default::default()
+        },
+    );
+    r_part
+        .registries
+        .entry("animations".into())
+        .or_default()
+        .extend(["PARTIMM".into(), "PARTDEL".into()]);
+    r_part.sim.animations.insert(
+        "PARTIMM".into(),
+        AnimationType {
+            spawns_particle: Some("PARTX".into()),
+            num_particles: Some(i32::MAX),
+            middle_frame: Some(0),
+            frame_count: Some(4),
+            rate: Some(900),
+            ..Default::default()
+        },
+    );
+    r_part.sim.animations.insert(
+        "PARTDEL".into(),
+        AnimationType {
+            spawns_particle: Some("PARTX".into()),
+            num_particles: Some(i32::MAX),
+            middle_frame: Some(1),
+            frame_count: Some(4),
+            rate: Some(900),
+            ..Default::default()
+        },
+    );
+    let part_rules = Arc::new(SimRules::new(&r_part, "synthetic-r13-particles"));
+    let mut w_part = glasnost_sim::load::new_game(
+        part_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(300),
+    )
+    .unwrap();
+    w_part.gameplay_ext_mut().object_cap = true;
+    let tc = fixture::at(0, 0);
+    let pt = Pos::centre(tc, 0);
+    // Immediate (`middle_frame = 0`): bounded to <= 256 per event and charged to secondary ops.
+    let _ = glasnost_sim::anims::spawn(
+        &mut w_part,
+        "PARTIMM",
+        Some(pt),
+        glasnost_sim::anims::Spawn::default(),
+    );
+    let total_p: usize = w_part.gas.systems.values().map(|s| s.particles.len()).sum();
+    assert!(
+        total_p <= 256 && w_part.scripted_secondary_ops <= 2_048,
+        "immediate middle_frame=0 particle loop must be bounded (particles={total_p}, ops={})",
+        w_part.scripted_secondary_ops
+    );
+    // Delayed (`middle_frame = 1`): advance ticks until middle event fires; still bounded.
+    let _ = glasnost_sim::anims::spawn(
+        &mut w_part,
+        "PARTDEL",
+        Some(pt),
+        glasnost_sim::anims::Spawn::default(),
+    );
+    for _ in 0..8 {
+        glasnost_sim::tick::step(&mut w_part);
+    }
+    let total_p_del: usize = w_part.gas.systems.values().map(|s| s.particles.len()).sum();
+    assert!(
+        total_p_del <= 4_096,
+        "delayed middle_frame particle creation must stay <= 4096 (got {total_p_del})"
+    );
+    // Draw-only fallback (no shared particle system): still charged and bounded without hanging.
+    w_part.gas.shared = None;
+    w_part.reset_scripted_secondary();
+    let _ = glasnost_sim::anims::spawn(
+        &mut w_part,
+        "PARTIMM",
+        Some(pt),
+        glasnost_sim::anims::Spawn::default(),
+    );
+    assert!(
+        w_part.scripted_secondary_ops > 0 && w_part.scripted_secondary_ops <= 256,
+        "draw-only particle loop must still be bounded and charged (ops={})",
+        w_part.scripted_secondary_ops
+    );
+
+    // 2. P0-2: Long connected chain of nonimmune `spawns_tiberium = true` terrain
+    //    objects destroyed by wood-damaging C4 detonation runs iteratively via
+    //    `DeathChain` without native stack overflow and respects secondary budget.
+    let mut r_ter = fixture::ruleset();
+    r_ter.sim.warheads.insert(
+        "C4WOOD".into(),
+        WarheadType {
+            wood: Some(true),
+            cell_spread: Some(Decimal("1.5".into())),
+            percent_at_max: Some(Decimal("100%".into())),
+            verses: Some(vec![Decimal("100%".into()); 11]),
+            ..Default::default()
+        },
+    );
+    r_ter.sim.general.c4_warhead = Some("C4WOOD".into());
+    r_ter
+        .registries
+        .entry("terrain_objects".into())
+        .or_default()
+        .push("BOOMTREE".into());
+    r_ter.sim.terrain_objects.insert(
+        "BOOMTREE".into(),
+        TerrainObjectType {
+            spawns_tiberium: Some(true),
+            strength: Some(1),
+            immune: Some(false),
+            ..Default::default()
+        },
+    );
+    let ter_rules = Arc::new(SimRules::new(&r_ter, "synthetic-r13-terrain-chain"));
+    let mut w_ter = glasnost_sim::load::new_game(
+        ter_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(301),
+    )
+    .unwrap();
+    w_ter.gameplay_ext_mut().object_cap = true;
+    let tree_idx = w_ter.rules().index_of(Kind::Terrain, "BOOMTREE").unwrap();
+    // Place a snake of 200 adjacent terrain objects on usable map cells.
+    let mut placed_trees = Vec::new();
+    for dy in 0..10 {
+        for dx in 0..20 {
+            let x = if dy % 2 == 0 { dx } else { 19 - dx };
+            let c = fixture::at(x, dy);
+            if !w_ter.cells.usable(c) {
+                continue;
+            }
+            if !w_ter
+                .cells
+                .list(c, glasnost_sim::world::Layer::Ground)
+                .is_empty()
+            {
+                continue;
+            }
+            let id = glasnost_sim::objects::create(&mut w_ter, Kind::Terrain, tree_idx, None);
+            let p = Pos::centre(c, w_ter.surface_at(256 * c.x + 128, 256 * c.y + 128));
+            glasnost_sim::objects::place(&mut w_ter, id, p, 0);
+            placed_trees.push((id, p));
+        }
+    }
+    assert!(placed_trees.len() >= 100);
+    let c4_wh = w_ter.rules().combat.general.c4_warhead.unwrap();
+    let start_pos = placed_trees[0].1;
+    glasnost_sim::combat::projectile::detonate_area(
+        &mut w_ter, c4_wh, 100, start_pos, None, None, true,
+    );
+    let surviving_trees = placed_trees
+        .iter()
+        .filter(|&&(id, _)| w_ter.obj(id).is_some())
+        .count();
+    assert!(
+        surviving_trees < placed_trees.len(),
+        "iterative terrain chain detonation must destroy connected trees without stack overflow"
+    );
+    assert!(w_ter.scripted_secondary_ops <= 2_048);
+
+    // 3. P0-3: Vertical `NukePayload` with `acceleration = i32::MAX` succeeds cleanly
+    //    on its first movement turn under BOTH `vertical_speed_uncapped` settings.
+    for uncapped in [false, true] {
+        let mut r_va = fixture::ruleset();
+        r_va.globals.quirks.vertical_speed_uncapped = uncapped;
+        r_va.sim.projectiles.insert(
+            "VMAXP".into(),
+            ProjectileType {
+                vertical: Some(true),
+                rot: Some(0),
+                acceleration: Some(i32::MAX),
+                ..Default::default()
+            },
+        );
+        r_va.sim.weapons.insert(
+            "NukePayload".into(),
+            WeaponType {
+                damage: Some(100),
+                speed: Some(100),
+                range: Some(Decimal("32".into())),
+                projectile: Some("VMAXP".into()),
+                warhead: Some("HE".into()),
+                ..Default::default()
+            },
+        );
+        r_va.sim.superweapons.insert(
+            "VANUKE".into(),
+            SuperweaponType {
+                kind: Some("MultiMissile".into()),
+                recharge_time: Some(Decimal("1".into())),
+                ..Default::default()
+            },
+        );
+        r_va.registries
+            .entry("superweapons".into())
+            .or_default()
+            .push("VANUKE".into());
+        let va_rules = Arc::new(SimRules::new(&r_va, "synthetic-r13-vertical-accel"));
+        let mut w_va = glasnost_sim::load::new_game(
+            va_rules,
+            &fixture::map(),
+            fixture::catalogue(),
+            &fixture::setup(302),
+        )
+        .unwrap();
+        let p_va = compile_v2(
+            &format!("game.trigger_superweapon('VANUKE', 0, {}, {})", tc.x, tc.y),
+            &["start"],
+            None,
+            false,
+        )
+        .unwrap();
+        let mut sc_va = Scripts::new(&[p_va]).unwrap();
+        sc_va.before_tick(&mut w_va, 302);
+        assert_eq!(w_va.projectiles.len(), 1);
+        for _ in 0..5 {
+            glasnost_sim::tick::step(&mut w_va);
+        }
+    }
+
+    // 4. P1-1: Single cumulative secondary budget reset per `Game::step` across
+    //    start + simulation + post-tick scripts, with save/resume determinism.
+    let p_step = compile_v2(
+        &format!("game.trigger_weapon('ZAP', {}, {}, 0)", tc.x, tc.y),
+        &["start"],
+        Some(1),
+        false,
+    )
+    .unwrap();
+    let mut g_step = skirmish_game(303);
+    g_step
+        .set_gameplay_scripts(std::slice::from_ref(&p_step))
+        .unwrap();
+    g_step.world.scripted_secondary_ops = 1_500;
+    g_step.step();
+    assert!(
+        g_step.world.scripted_secondary_ops < 1_500,
+        "Game::step must reset secondary ops once at step start"
+    );
+    let saved_step = g_step.save();
+    let mut g_reloaded = load_skirmish(&saved_step, std::slice::from_ref(&p_step)).unwrap();
+    g_step.step();
+    g_reloaded.step();
+    assert_eq!(
+        g_step.state_hash(),
+        g_reloaded.state_hash(),
+        "save/resume at Game::step boundary must produce identical hashes"
+    );
+
+    // 5. P1-2: Persistent `lifetime = -1` warhead particle systems are capped at
+    //    `<= 1024` across repeated empty-cell detonations.
+    let mut r_ps = fixture::ruleset();
+    r_ps.registries
+        .entry("particle_systems".into())
+        .or_default()
+        .push("FOREVERPS".into());
+    r_ps.sim.particle_systems.insert(
+        "FOREVERPS".into(),
+        ParticleSystemType {
+            lifetime: Some(-1),
+            ..Default::default()
+        },
+    );
+    r_ps.sim.warheads.insert(
+        "PSWH".into(),
+        WarheadType {
+            particle: Some("FOREVERPS".into()),
+            verses: Some(vec![Decimal("100%".into()); 11]),
+            ..Default::default()
+        },
+    );
+    r_ps.sim.weapons.insert(
+        "PSW".into(),
+        WeaponType {
+            damage: Some(10),
+            warhead: Some("PSWH".into()),
+            ..Default::default()
+        },
+    );
+    let ps_rules = Arc::new(SimRules::new(&r_ps, "synthetic-r13-persistent-ps"));
+    let mut w_ps = glasnost_sim::load::new_game(
+        ps_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(304),
+    )
+    .unwrap();
+    w_ps.gameplay_ext_mut().object_cap = true;
+    let ps_w = w_ps.rules().combat.weapon_index["PSW"];
+    let ps_wh = w_ps.rules().combat.weapon(ps_w).warhead.unwrap();
+    for _ in 0..1_200 {
+        w_ps.reset_scripted_secondary();
+        glasnost_sim::combat::area::detonate(
+            &mut w_ps,
+            glasnost_sim::combat::area::Detonation {
+                point: pt,
+                damage: 10,
+                warhead: Some(ps_wh),
+                source: None,
+                house: Some(HouseId(0)),
+                resources: true,
+            },
+        );
+    }
+    assert!(
+        w_ps.gas.systems.len() <= 1_024,
+        "persistent warhead particle systems must be bounded <= 1024 (got {})",
+        w_ps.gas.systems.len()
+    );
+
+    // 6. P1-3: Exhausting the secondary debris budget must NOT cancel an ordinary
+    //    projectile's primary detonation damage (`cluster == 1`).
+    let mut w_pri = glasnost_sim::load::new_game(
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(305),
+    )
+    .unwrap();
+    w_pri.gameplay_ext_mut().object_cap = true;
+    let vic_pri = testkit::spawn(&mut w_pri, Kind::Vehicle, "CART", 1, tc, 0);
+    let hp_pri_before = w_pri.obj(vic_pri).unwrap().health;
+    // Exhaust secondary ops completely before the ordinary projectile detonates.
+    w_pri.scripted_secondary_ops = 10_000;
+    let w1 = w_pri.rules().combat.weapon_index["Missile"];
+    let pid = w_pri.new_id();
+    let pr_ord = glasnost_sim::combat::state::Projectile {
+        id: pid,
+        weapon: w1,
+        attacker: None,
+        house: Some(HouseId(0)),
+        firer: None,
+        firer_house: Some(HouseId(0)),
+        pos: w_pri.obj(vic_pri).unwrap().pos,
+        vel: [glasnost_num::F64::ZERO; 3],
+        target: Some(glasnost_sim::world::Target::Object(vic_pri)),
+        stored: w_pri.obj(vic_pri).unwrap().pos,
+        placed_at: w_pri.obj(vic_pri).unwrap().pos,
+        arm: 0,
+        placed: 0,
+        damage: 25,
+        omega: 0,
+        top_speed: 100,
+        turns: 0,
+        unlocked: 0,
+        locked: false,
+        closing: glasnost_num::F64::ZERO,
+        prev_cell: tc,
+        fire_point: w_pri.obj(vic_pri).unwrap().pos,
+        nuke_wait: None,
+        vehicle_scalable: false,
+        airburst_child: false,
+        chain: 0,
+        looped: false,
+        multiplier: 256,
+        seize_void: false,
+    };
+    w_pri.projectiles.insert(pid, pr_ord);
+    glasnost_sim::combat::projectile::turn(&mut w_pri, pid);
+    assert!(
+        w_pri.obj(vic_pri).is_none_or(|o| o.health < hp_pri_before),
+        "ordinary projectile primary detonation must still apply damage after secondary budget exhaustion"
+    );
+
+    // 7. P1-4: Exact live-cap enforcement (4,096 animations including in-turn trailer
+    //    creation, and 4,096 projectiles blocking normal weapon launch & missile).
+    let mut r_cap = fixture::ruleset();
+    r_cap
+        .registries
+        .entry("animations".into())
+        .or_default()
+        .extend(["TRAILPAR".into(), "TRAILCH".into()]);
+    r_cap.sim.animations.insert(
+        "TRAILPAR".into(),
+        AnimationType {
+            trailer_anim: Some("TRAILCH".into()),
+            trailer_separation: Some(1),
+            frame_count: Some(20),
+            rate: Some(60),
+            ..Default::default()
+        },
+    );
+    r_cap.sim.animations.insert(
+        "TRAILCH".into(),
+        AnimationType {
+            frame_count: Some(20),
+            rate: Some(60),
+            ..Default::default()
+        },
+    );
+    let cap_rules = Arc::new(SimRules::new(&r_cap, "synthetic-r13-live-caps"));
+    let mut w_cap = glasnost_sim::load::new_game(
+        cap_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(306),
+    )
+    .unwrap();
+    w_cap.gameplay_ext_mut().object_cap = true;
+    let mut parent_anim = None;
+    for _ in 0..4_096 {
+        let s = glasnost_sim::anims::spawn(
+            &mut w_cap,
+            "TRAILPAR",
+            Some(pt),
+            glasnost_sim::anims::Spawn::default(),
+        );
+        assert!(s.id.is_some());
+        if parent_anim.is_none() {
+            parent_anim = s.id;
+        }
+    }
+    assert_eq!(w_cap.anims.anims.len(), 4_096);
+    // Running `turn` on a trailer-emitting parent at exact cap must NOT exceed 4,096!
+    glasnost_sim::anims::turn(&mut w_cap, parent_anim.unwrap());
+    assert!(
+        w_cap.anims.anims.len() <= 4_096,
+        "trailer spawned during anims::turn at cap must not push live anims above 4096 (got {})",
+        w_cap.anims.anims.len()
+    );
+    // Fill projectiles to 4,096 and verify normal launch is refused.
+    let w1_cap = w_cap.rules().combat.weapon_index["Missile"];
+    let shooter = testkit::spawn(&mut w_cap, Kind::Vehicle, "CART", 0, tc, 0);
+    let target_cap = testkit::spawn(&mut w_cap, Kind::Vehicle, "CART", 1, fixture::at(2, 0), 0);
+    let tmpl = glasnost_sim::combat::state::Projectile {
+        id: ObjectId(0),
+        weapon: w1_cap,
+        attacker: None,
+        house: Some(HouseId(0)),
+        firer: None,
+        firer_house: Some(HouseId(0)),
+        pos: pt,
+        vel: [glasnost_num::F64::ZERO; 3],
+        target: Some(glasnost_sim::world::Target::Cell(tc)),
+        stored: pt,
+        placed_at: pt,
+        arm: 0,
+        placed: 0,
+        damage: 10,
+        omega: 0,
+        top_speed: 100,
+        turns: 0,
+        unlocked: 0,
+        locked: false,
+        closing: glasnost_num::F64::ZERO,
+        prev_cell: tc,
+        fire_point: pt,
+        nuke_wait: None,
+        vehicle_scalable: false,
+        airburst_child: false,
+        chain: 0,
+        looped: false,
+        multiplier: 256,
+        seize_void: false,
+    };
+    for _ in 0..4_096 {
+        let mut pr = tmpl.clone();
+        pr.id = w_cap.new_id();
+        w_cap.projectiles.insert(pr.id, pr);
+    }
+    assert_eq!(w_cap.projectiles.len(), 4_096);
+    let fired = glasnost_sim::combat::projectile::launch(
+        &mut w_cap,
+        shooter,
+        w1_cap,
+        glasnost_sim::world::Target::Object(target_cap),
+        pt,
+        10,
+    );
+    assert!(
+        fired.is_none() && w_cap.projectiles.len() == 4_096,
+        "normal weapon launch must obey the 4096 live projectile cap"
+    );
+
+    // 8. P1-5: Same-house `unit.set_owner` and `building.set_owner` detach active
+    //    mind-control victim links so subsequent controller release does NOT revert
+    //    ownership back to the original owner.
+    let mut w_mc = glasnost_sim::load::new_game(
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(307),
+    )
+    .unwrap();
+    let ctrl = testkit::spawn(&mut w_mc, Kind::Vehicle, "CART", 0, fixture::at(0, 0), 0);
+    let vic_u = testkit::spawn(&mut w_mc, Kind::Vehicle, "CART", 1, fixture::at(2, 0), 0);
+    let vic_b = testkit::spawn(
+        &mut w_mc,
+        Kind::Building,
+        "POWERPLANT",
+        1,
+        fixture::at(4, 0),
+        0,
+    );
+    // Simulate House 0's `ctrl` mind-controlling both `vic_u` and `vic_b` (originally House 1).
+    w_mc.mind.controllers.insert(
+        ctrl,
+        glasnost_sim::mind::Controller {
+            capacity: 2,
+            victims: vec![vic_u, vic_b],
+            ..Default::default()
+        },
+    );
+    for v in [vic_u, vic_b] {
+        w_mc.obj_mut(v).unwrap().owner = Some(HouseId(0));
+        w_mc.mind.victims.insert(
+            v,
+            glasnost_sim::mind::Victim {
+                controller: ctrl,
+                original_owner: Some(HouseId(1)),
+                line_until: 100,
+            },
+        );
+    }
+    let p_mc = compile_v2(
+        &format!(
+            "local u = game.units_in_radius({}, {}, 0)[1]\n\
+             local b = game.buildings_in_radius({}, {}, 0)[1]\n\
+             unit.set_owner(u, 0)\n\
+             building.set_owner(b, 0)",
+            fixture::at(2, 0).x,
+            fixture::at(2, 0).y,
+            fixture::at(4, 0).x,
+            fixture::at(4, 0).y,
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_mc = Scripts::new(&[p_mc]).unwrap();
+    sc_mc.before_tick(&mut w_mc, 307);
+    assert_eq!(sc_mc.faults().next(), None);
+    // Release controller: neither unit nor building should revert to House 1!
+    glasnost_sim::mind::release_all(&mut w_mc, ctrl);
+    assert_eq!(
+        w_mc.obj(vic_u).unwrap().owner,
+        Some(HouseId(0)),
+        "same-house unit.set_owner must detach mind control so release keeps House 0"
+    );
+    assert_eq!(
+        w_mc.obj(vic_b).unwrap().owner,
+        Some(HouseId(0)),
+        "same-house building.set_owner must detach mind control so release keeps House 0"
+    );
+
+    // 9. P2-1 & P2-2: Distinct budget-category fault details and every fenced Lua
+    //    pattern in `docs/dev/lua-gameplay.md` compiles cleanly under v2 profile.
+    let p_spawn_ov = compile_v2(
+        &format!(
+            "for i in range(1, 17) do game.spawn_unit('CART', 0, {}, {}) end",
+            tc.x, tc.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut g_sp = skirmish_game(308);
+    g_sp.set_gameplay_scripts(&[p_spawn_ov]).unwrap();
+    g_sp.step();
+    assert!(
+        g_sp.gameplay_fault_detail(1)
+            .is_some_and(|d| d.contains("spawn") && d.contains("16")),
+        "17th spawn must report spawn budget detail (got {:?})",
+        g_sp.gameplay_fault_detail(1)
+    );
+    let p_q_ov = compile_v2(
+        &format!(
+            "for i in range(1, 33) do local _ = game.cell({}, {}) end",
+            tc.x, tc.y
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut g_q = skirmish_game(309);
+    g_q.set_gameplay_scripts(&[p_q_ov]).unwrap();
+    g_q.step();
+    assert!(
+        g_q.gameplay_fault_detail(1)
+            .is_some_and(|d| d.contains("quer") && d.contains("32")),
+        "33rd query must report query budget detail (got {:?})",
+        g_q.gameplay_fault_detail(1)
+    );
+
+    let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
+    let mut compiled_blocks = 0usize;
+    let mut in_lua = false;
+    let mut buf = String::new();
+    for line in guide.lines() {
+        if !in_lua && line.trim() == "```lua" {
+            in_lua = true;
+            buf.clear();
+        } else if in_lua && line.trim() == "```" {
+            in_lua = false;
+            if buf.contains("-- manifest:") {
+                compile_v2(&buf, &["start", "destroyed"], Some(15), true)
+                    .unwrap_or_else(|e| panic!("doc Lua snippet failed to compile: {e}\n{buf}"));
+                compiled_blocks += 1;
+            }
+        } else if in_lua {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    assert!(
+        compiled_blocks >= 6,
+        "expected all 6 custom game-mode Lua patterns in docs/dev/lua-gameplay.md to compile (found {compiled_blocks})"
+    );
+}

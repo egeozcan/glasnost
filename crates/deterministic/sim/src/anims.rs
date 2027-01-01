@@ -46,12 +46,24 @@ pub struct AnimWorld {
     /// [`AnimWorld::anims`] then). Never set between turns.
     #[serde(skip)]
     current: Option<Current>,
+    /// Number of animations temporarily removed from [`AnimWorld::anims`]
+    /// while their turn runs (including trailer creation before `current` is
+    /// set), so live-animation capacity checks count them accurately.
+    #[serde(skip)]
+    in_turn: usize,
     /// Each nuclear strike missile's warning marker, by the missile's
     /// number (S-0513 claim 11): the marker leaves play inside its
     /// missile's removal ([`missile_left`]). An entry whose marker has
     /// ended by its own playback stays until its missile leaves.
     #[serde(default)]
     pub markers: BTreeMap<ObjectId, ObjectId>,
+}
+
+impl AnimWorld {
+    /// Total live animations, including any temporarily popped for `turn`.
+    pub(crate) fn live_count(&self) -> usize {
+        self.anims.len().saturating_add(self.in_turn)
+    }
 }
 
 /// The animation taking its turn.
@@ -195,6 +207,11 @@ pub fn spawn(w: &mut World, name: &str, at: Option<Pos>, s: Spawn) -> Spawned {
 /// [`spawn`] for the type with registration index `index` (`None`: no
 /// such type), already looked up by name.
 pub fn spawn_index(w: &mut World, index: Option<u32>, at: Option<Pos>, s: Spawn) -> Spawned {
+    if w.object_cap_active()
+        && w.anims.live_count() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+    {
+        return Spawned::default();
+    }
     let rules = w.rules_arc();
     let Some(index) = index else {
         return Spawned::default();
@@ -237,7 +254,7 @@ pub fn spawn_index(w: &mut World, index: Option<u32>, at: Option<Pos>, s: Spawn)
         F64::ZERO
     };
     if w.object_cap_active()
-        && w.anims.anims.len() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+        && w.anims.live_count() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
     {
         return Spawned {
             id: None,
@@ -651,9 +668,15 @@ pub fn turn(w: &mut World, id: ObjectId) {
             }
         }
     }
-    let Some(mut a) = w.anims.anims.remove(&id) else {
+    let Some(a) = w.anims.anims.remove(&id) else {
         return;
     };
+    w.anims.in_turn += 1;
+    turn_body(w, id, a, skip);
+    w.anims.in_turn -= 1;
+}
+
+fn turn_body(w: &mut World, id: ObjectId, mut a: Anim, skip: bool) {
     // spec: S-0611 claim 15 (a bouncing animation's point is its position in play from its last motion step, attached to an owner or not)
     let flown = a.pos;
     let mut factor = 1;

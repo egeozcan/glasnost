@@ -468,7 +468,7 @@ fn apply_hit(w: &mut World, target: ObjectId, hit: Hit, chain: bool) -> Flow<Hit
         && crate::gameplay::live_building(w, target).is_some();
     let o_prone = o.infantry.as_ref().is_some_and(|s| s.prone);
     if o_kind == Kind::Terrain {
-        return Flow::Done(terrain_hit(w, target, hit));
+        return terrain_hit_in(w, target, hit, chain);
     }
     // spec: S-0504 claim 10 (sinking is no immunity: damage delivered to a sinking vessel takes the ordinary rules)
     // spec: S-0315 claims 6 and 7 and S-0614 claim 12 (a hit on a host counts before it changes the host's health, stopped hits included; not inside the vehicle factory)
@@ -1267,9 +1267,9 @@ pub(crate) fn credit_bookkeeping(w: &mut World, id: ObjectId, hit: &Hit) -> Opti
 }
 
 /// A hit on a terrain object (S-0302 claim 20).
-fn terrain_hit(w: &mut World, id: ObjectId, hit: Hit) -> HitResult {
+fn terrain_hit_in(w: &mut World, id: ObjectId, hit: Hit, chain: bool) -> Flow<HitResult> {
     let Some(o) = w.obj(id) else {
-        return HitResult::Unaffected;
+        return Flow::Done(HitResult::Unaffected);
     };
     let (o_type_index, h0) = (o.type_index, o.health);
     let rules = w.rules_arc();
@@ -1277,15 +1277,15 @@ fn terrain_hit(w: &mut World, id: ObjectId, hit: Hit) -> HitResult {
     let t = rules.terrain.get(o_type_index as usize).unwrap_or(&no_type);
     // spec: S-0302 claim 20 (stopped unless the warhead has the wood flag and the type is not immune)
     let Some(h) = hit.warhead else {
-        return HitResult::Unaffected;
+        return Flow::Done(HitResult::Unaffected);
     };
     if !rules.combat.warhead(h).wood || t.immune {
-        return HitResult::Unaffected;
+        return Flow::Done(HitResult::Unaffected);
     }
     // spec: S-0302 claim 20 (claims 6, 11 and 12 with the terrain type's armour class; F2 does not apply)
     let m = modified(w, &hit, hit.amount, hit.distance, t.armour);
     if m == 0 {
-        return HitResult::Unaffected;
+        return Flow::Done(HitResult::Unaffected);
     }
     let s = t.strength;
     if m < 0 {
@@ -1294,14 +1294,14 @@ fn terrain_hit(w: &mut World, id: ObjectId, hit: Hit) -> HitResult {
             id,
             (i64::from(h0) - i64::from(m)).min(i64::from(s)) as i32,
         );
-        return HitResult::Unaffected;
+        return Flow::Done(HitResult::Unaffected);
     }
     let mp = m.min(h0);
     let h2 = h0 - mp;
     let res = threshold(w, s, h0, m, mp, h2);
     set_health(w, id, h2);
-    if h2 == 0 {
-        crate::combat::death::terrain_destroyed(w, id);
+    if h2 == 0 && crate::combat::death::terrain_destroyed_in(w, id, chain) == Flow::Suspended {
+        return Flow::Suspended;
     }
-    res
+    Flow::Done(res)
 }

@@ -778,6 +778,29 @@ pub(super) fn run(
     memory: &GameplayMemory,
     prng_seed: [u32; 2],
     prior_prng: Option<[u32; 2]>,
+) -> Result<Output, (Fault, Option<String>)> {
+    let mut detail = None;
+    run_inner(
+        w,
+        program,
+        batch,
+        memory,
+        prng_seed,
+        prior_prng,
+        &mut detail,
+    )
+    .map_err(|fault| (fault, detail))
+}
+
+// nocite: design: two 32-bit PRNG state lanes
+fn run_inner(
+    w: &World,
+    program: &Program,
+    batch: Batch<'_>,
+    memory: &GameplayMemory,
+    prng_seed: [u32; 2],
+    prior_prng: Option<[u32; 2]>,
+    detail: &mut Option<String>,
 ) -> Result<Output, Fault> {
     let mut registry = HostRegistry::new();
     registry.function(QUERY_SYMBOL, NativePolicy::VmLocal, |cx| {
@@ -863,6 +886,9 @@ pub(super) fn run(
                     .filter(|&r| r > 0)
                     .ok_or(Fault::Vm(VmFault::Fuel))?;
                 if queries_used >= MAX_QUERIES {
+                    *detail = Some(format!(
+                        "host queries exceeded limit of {MAX_QUERIES} per batch"
+                    ));
                     return Err(Fault::Budget);
                 }
                 queries_used += 1;
@@ -968,6 +994,7 @@ pub(super) fn run(
             &mut tag_sim,
             &t,
             &mut out,
+            detail,
         )?;
         prev = Some(key);
     }
@@ -1551,6 +1578,7 @@ impl TagSim {
         target: TargetRef,
         key: &str,
         adding: bool,
+        detail: &mut Option<String>,
     ) -> Result<(), Fault> {
         self.ensure(w);
         let e = SimEntity::from(target);
@@ -1558,6 +1586,9 @@ impl TagSim {
         if adding {
             let active = self.active_slots();
             if !active.contains(&root) && active.len() >= MAX_TAGGED_OBJECTS {
+                *detail = Some(format!(
+                    "tagged objects exceeded global limit of {MAX_TAGGED_OBJECTS}"
+                ));
                 return Err(Fault::Budget);
             }
             let set = self.tags.entry(e).or_default();
@@ -1565,6 +1596,9 @@ impl TagSim {
                 if set.is_empty() {
                     self.tags.remove(&e);
                 }
+                *detail = Some(format!(
+                    "tags per object exceeded limit of {MAX_TAGS_PER_OBJECT}"
+                ));
                 return Err(Fault::Budget);
             }
             self.slot_of.entry(e).or_insert(root);
@@ -1719,7 +1753,7 @@ fn req_any_handle(handles: &Handles, v: &Value) -> Result<TargetRef, Fault> {
     handles.resolve_any(handle).ok_or(Fault::Target)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn decode(
     rt: &mut Runtime,
     w: &World,
@@ -1728,6 +1762,7 @@ fn decode(
     tag_sim: &mut TagSim,
     t: &Table,
     out: &mut Output,
+    detail: &mut Option<String>,
 ) -> Result<(), Fault> {
     let tag: moonseed::LuaString = t.raw_get(rt, 1).map_err(|_| Fault::Value)?;
     // nocite: design: positional argument 2 of the trusted API prelude
@@ -1837,6 +1872,9 @@ fn decode(
         }
         "spawn_unit" => {
             if budgets.spawns >= MAX_SPAWNS_PER_BATCH {
+                *detail = Some(format!(
+                    "spawn_unit exceeded spawn limit of {MAX_SPAWNS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let Value::Table(tok) = a2 else {
@@ -1872,6 +1910,9 @@ fn decode(
         }
         "spawn_building" => {
             if budgets.spawns >= MAX_SPAWNS_PER_BATCH {
+                *detail = Some(format!(
+                    "spawn_building exceeded spawn limit of {MAX_SPAWNS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let Value::Table(tok) = a2 else {
@@ -1921,6 +1962,9 @@ fn decode(
         }
         "transform_unit" => {
             if budgets.transforms >= MAX_TRANSFORMS_PER_BATCH {
+                *detail = Some(format!(
+                    "transform_unit exceeded transform limit of {MAX_TRANSFORMS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let Value::Table(tok) = a2 else {
@@ -1947,6 +1991,9 @@ fn decode(
         }
         "transform_bldg" => {
             if budgets.transforms >= MAX_TRANSFORMS_PER_BATCH {
+                *detail = Some(format!(
+                    "transform_bldg exceeded transform limit of {MAX_TRANSFORMS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let Value::Table(tok) = a2 else {
@@ -2086,6 +2133,9 @@ fn decode(
         }
         "trigger_weapon" => {
             if budgets.weapons >= MAX_WEAPONS_PER_BATCH {
+                *detail = Some(format!(
+                    "trigger_weapon exceeded weapon limit of {MAX_WEAPONS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let wname = req_str(rt, &a2, NAME_BYTES)?;
@@ -2096,6 +2146,9 @@ fn decode(
                 .get(wname)
                 .ok_or(Fault::Value)?;
             if !glasnost_sim::gameplay::trigger_weapon_supported(w, weapon, false) {
+                *detail = Some(format!(
+                    "trigger_weapon: weapon '{wname}' uses an unsupported special warhead"
+                ));
                 return Err(Fault::Value);
             }
             let cell = req_legal_cell(w, &a3, &a4)?;
@@ -2112,6 +2165,9 @@ fn decode(
         }
         "trigger_weapon_on" => {
             if budgets.weapons >= MAX_WEAPONS_PER_BATCH {
+                *detail = Some(format!(
+                    "trigger_weapon_on exceeded weapon limit of {MAX_WEAPONS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let wname = req_str(rt, &a2, NAME_BYTES)?;
@@ -2122,6 +2178,9 @@ fn decode(
                 .get(wname)
                 .ok_or(Fault::Value)?;
             if !glasnost_sim::gameplay::trigger_weapon_supported(w, weapon, true) {
+                *detail = Some(format!(
+                    "trigger_weapon_on: weapon '{wname}' uses a firer-dependent special warhead unsupported by scripted triggers"
+                ));
                 return Err(Fault::Value);
             }
             let target = req_any_handle(handles, &a3)?;
@@ -2138,6 +2197,9 @@ fn decode(
         }
         "trigger_superweapon" => {
             if budgets.superweapons >= MAX_SUPERWEAPONS_PER_BATCH {
+                *detail = Some(format!(
+                    "trigger_superweapon exceeded superweapon limit of {MAX_SUPERWEAPONS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let sw_name = req_str(rt, &a2, NAME_BYTES)?;
@@ -2162,6 +2224,9 @@ fn decode(
         }
         "trigger_paradrop" => {
             if budgets.superweapons >= MAX_SUPERWEAPONS_PER_BATCH {
+                *detail = Some(format!(
+                    "trigger_paradrop exceeded superweapon/paradrop limit of {MAX_SUPERWEAPONS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let house = req_house(w, &a2)?;
@@ -2176,6 +2241,9 @@ fn decode(
         }
         "reveal_area" | "shroud_area" => {
             if budgets.shroud_ops >= MAX_SHROUD_OPS_PER_BATCH {
+                *detail = Some(format!(
+                    "{name} exceeded shroud/reveal limit of {MAX_SHROUD_OPS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let house = req_house(w, &a2)?;
@@ -2201,6 +2269,9 @@ fn decode(
         }
         "reveal_map" | "shroud_map" => {
             if budgets.shroud_ops >= MAX_SHROUD_OPS_PER_BATCH {
+                *detail = Some(format!(
+                    "{name} exceeded shroud/reveal limit of {MAX_SHROUD_OPS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let house = req_house(w, &a2)?;
@@ -2213,6 +2284,9 @@ fn decode(
         }
         "set_ore" => {
             if budgets.terrain_ops >= MAX_TERRAIN_OPS_PER_BATCH {
+                *detail = Some(format!(
+                    "set_ore exceeded terrain/ore/overlay limit of {MAX_TERRAIN_OPS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let cell = req_usable_cell(w, &a2, &a3)?;
@@ -2250,6 +2324,9 @@ fn decode(
         }
         "clear_overlay" => {
             if budgets.terrain_ops >= MAX_TERRAIN_OPS_PER_BATCH {
+                *detail = Some(format!(
+                    "clear_overlay exceeded terrain/ore/overlay limit of {MAX_TERRAIN_OPS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let cell = req_usable_cell(w, &a2, &a3)?;
@@ -2258,6 +2335,9 @@ fn decode(
         }
         "set_terrain" => {
             if budgets.terrain_ops >= MAX_TERRAIN_OPS_PER_BATCH {
+                *detail = Some(format!(
+                    "set_terrain exceeded terrain/ore/overlay limit of {MAX_TERRAIN_OPS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let cell = req_usable_cell(w, &a2, &a3)?;
@@ -2270,6 +2350,9 @@ fn decode(
         }
         "clear_terrain" => {
             if budgets.terrain_ops >= MAX_TERRAIN_OPS_PER_BATCH {
+                *detail = Some(format!(
+                    "clear_terrain exceeded terrain/ore/overlay limit of {MAX_TERRAIN_OPS_PER_BATCH} per batch"
+                ));
                 return Err(Fault::Budget);
             }
             let cell = req_usable_cell(w, &a2, &a3)?;
@@ -2344,7 +2427,7 @@ fn decode(
                 Value::Nil => None,
                 _ => Some(parse_tag_value(rt, &a4, Fault::Value)?),
             };
-            tag_sim.set_tag(w, target, &key, value.is_some())?;
+            tag_sim.set_tag(w, target, &key, value.is_some(), detail)?;
             out.actions.push(Action::SetTag {
                 target,
                 building,

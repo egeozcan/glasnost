@@ -299,6 +299,8 @@ pub(crate) struct Scripts {
     buffer: Option<Box<Events>>,
     // Local diagnostics only. A reload starts counting successful batches afresh.
     activations: [u64; MAX_SCRIPTS],
+    /// Non-serialized per-script diagnostic detail for the recorded fault.
+    fault_details: Vec<Option<String>>,
     pub notices: Vec<String>,
     /// Transient developer logs `(1-based script index, message)`, never serialized or hashed.
     pub logs: Vec<(usize, String)>,
@@ -324,6 +326,7 @@ impl Scripts {
             prng: vec![None; programs.len()],
             buffer: None,
             activations: [0; MAX_SCRIPTS],
+            fault_details: vec![None; programs.len()],
             notices: Vec::new(),
             logs: Vec::new(),
         })
@@ -430,6 +433,14 @@ impl Scripts {
             .filter_map(|(i, s)| s.fault.map(|(tick, fault)| (i + 1, tick, fault)))
     }
 
+    /// Optional non-serialized diagnostic detail for 1-based script `index`.
+    pub fn fault_detail(&self, index: usize) -> Option<&str> {
+        index
+            .checked_sub(1)
+            .and_then(|i| self.fault_details.get(i))
+            .and_then(|d| d.as_deref())
+    }
+
     pub fn len(&self) -> usize {
         self.states.len()
     }
@@ -463,7 +474,6 @@ impl Scripts {
     }
 
     fn dispatch(&mut self, w: &mut World, facts: Option<&Events>, start: bool, seed: u32) {
-        w.reset_scripted_secondary();
         let tick = ticks_run(w);
         let mut mutated = false;
         for index in 0..self.programs.len() {
@@ -515,7 +525,12 @@ impl Scripts {
                         self.logs.push((index + 1, line));
                     }
                 }
-                Err(fault) => self.states[index].fault = Some((tick, fault)),
+                Err((fault, detail)) => {
+                    self.states[index].fault = Some((tick, fault));
+                    if let Some(slot) = self.fault_details.get_mut(index) {
+                        *slot = detail;
+                    }
+                }
             }
         }
         if mutated {
