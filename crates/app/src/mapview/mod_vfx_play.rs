@@ -29,7 +29,7 @@ use super::model_anim::{
 };
 use super::protection;
 use super::watch::Sight as WatchSight;
-use crate::art::{EffectGrid, Frames, GpuDegradeTier, Sheet};
+use crate::art::{Frames, GpuDegradeTier, Sheet};
 use crate::game::mod_vfx::{
     BeamBlend, BeamId, BlendMode, BuiltinSimState, DecalEndMode, DecalFrameSelect, DecalId,
     HookAnchor, HookEvent, ModVfx, ParticleId, StatusId, StatusStyleSpec, StatusTarget,
@@ -251,6 +251,59 @@ pub(crate) enum DecalAnchor {
     WarningGround { pos: Pos, sim_anim_id: ObjectId },
 }
 
+impl DecalAnchor {
+    fn visible_pos(
+        &self,
+        w: &World,
+        mode: ViewMode,
+        sight: Option<&WatchSight>,
+        sensors: &mut Option<Vec<ObjectId>>,
+    ) -> Option<Pos> {
+        let viewer = mode.house();
+        let pos = match self {
+            Self::Ground {
+                pos,
+                kill_hidden_from,
+            } => {
+                if kill_hidden_from
+                    .as_ref()
+                    .is_some_and(|hf| viewer.is_some_and(|h| hf.contains(&h)))
+                {
+                    return None;
+                }
+                *pos
+            }
+            Self::Attached { host, displacement } => {
+                if !TickEffectIndex::live_body_authorized(w, mode, sight, *host) {
+                    return None;
+                }
+                offset_pos(w.obj(*host)?.pos, *displacement)
+            }
+            Self::ObjectTarget { target } => {
+                return EffectEndpoint::LiveObject { id: *target }.visible_pos(w, mode, sight);
+            }
+            Self::SourceVehicleGround {
+                pos,
+                source_vehicle,
+            } => {
+                if !TickEffectIndex::live_body_authorized(w, mode, sight, *source_vehicle) {
+                    return None;
+                }
+                *pos
+            }
+            Self::WarningGround { pos, sim_anim_id } => {
+                let anim = w.anims.anims.get(sim_anim_id)?;
+                let at = anim.pos.unwrap_or(*pos);
+                if !warning_marker_authorized(w, mode, anim.warning?, at, sensors) {
+                    return None;
+                }
+                at
+            }
+        };
+        point_visible(w, viewer, sight, pos).then_some(pos)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ActiveDecal {
     uid: u64,
@@ -266,7 +319,7 @@ enum ParticleProvenance {
     Free,
     Target(EffectEndpoint),
     Attached { host: ObjectId, displacement: Pos },
-    SourceVehicle(ObjectId),
+    SourceVehicle { vehicle: ObjectId, event_pos: Pos },
     Warning(ObjectId),
 }
 
@@ -282,6 +335,16 @@ struct ActiveParticle {
     age_ms: f32,
     lifetime_ms: f32,
     provenance: ParticleProvenance,
+}
+
+impl ActiveParticle {
+    fn position(&self) -> Pos {
+        Pos::new(
+            self.x.round() as i32,
+            self.y.round() as i32,
+            self.z.round() as i32,
+        )
+    }
 }
 
 /// Endpoint provenance shared by beams and weapon-target particles.
@@ -316,6 +379,20 @@ struct ActiveBeam {
     duration_ms: f32,
     /// Pre-generated spawn-time arc jitter offsets (NEVER call `self.rng` in `draw_*`).
     jitter: Vec<(i16, i16)>,
+}
+
+impl ActiveBeam {
+    fn visible_endpoints(
+        &self,
+        w: &World,
+        mode: ViewMode,
+        sight: Option<&WatchSight>,
+    ) -> Option<(Pos, Pos)> {
+        Some((
+            self.from.visible_pos(w, mode, sight)?,
+            self.to.visible_pos(w, mode, sight)?,
+        ))
+    }
 }
 
 /// Pending authorization metadata shared by start-time (`loop_delay`) and delayed (`delay_ms`) hooks.
@@ -369,14 +446,6 @@ fn to_render_tint_mode(m: VfxTintMode) -> TintMode {
     }
 }
 
-fn sheet_from_vfx(s: &VfxSpriteSheet) -> Option<Sheet> {
-    let mut sheet = EffectGrid::new(s.file.clone(), s.columns, s.rows, s.offset, s.scale)
-        .with_decoded(s.image.clone(), 0)
-        .ok()?;
-    sheet.set_id(s.sheet_id);
-    Some(sheet)
-}
-
 /// Presentation-only runtime player for Pillar 2 (VFX) & Pillar 3 (Unit Status Styles).
 pub(crate) struct ModVfxPlayer {
     vfx: Option<Arc<ModVfx>>,
@@ -418,23 +487,25 @@ impl ModVfxPlayer {
     ) -> Self {
         let mut sheets = BTreeMap::new();
         if let Some(ref v) = vfx {
+            let mut install = |source: &VfxSpriteSheet| match source.render_sheet() {
+                Ok(sheet) => {
+                    sheets.insert(source.sheet_id, sheet);
+                }
+                Err(reason) => {
+                    log::warn!("Failed to install VFX sheet {}: {reason}", source.sheet_id)
+                }
+            };
             for p in &v.particles {
-                if let Some(sp) = &p.sprite
-                    && let Some(sh) = sheet_from_vfx(&sp.sheet)
-                {
-                    sheets.insert(sp.sheet.sheet_id, sh);
+                if let Some(sp) = &p.sprite {
+                    install(&sp.sheet);
                 }
             }
             for d in &v.decals {
-                if let Some(sh) = sheet_from_vfx(&d.sheet) {
-                    sheets.insert(d.sheet.sheet_id, sh);
-                }
+                install(&d.sheet);
             }
             for st in &v.statuses {
-                if let Some(ov) = &st.overlay
-                    && let Some(sh) = sheet_from_vfx(&ov.sheet)
-                {
-                    sheets.insert(ov.sheet.sheet_id, sh);
+                if let Some(ov) = &st.overlay {
+                    install(&ov.sheet);
                 }
             }
         }
@@ -822,7 +893,10 @@ impl ModVfxPlayer {
         } else if let Some((host, displacement)) = exec.attached {
             ParticleProvenance::Attached { host, displacement }
         } else if let Some(vid) = exec.source_vehicle {
-            ParticleProvenance::SourceVehicle(vid)
+            ParticleProvenance::SourceVehicle {
+                vehicle: vid,
+                event_pos: exec.pos,
+            }
         } else {
             ParticleProvenance::Free
         };
@@ -885,18 +959,22 @@ impl ModVfxPlayer {
 
         // 2. Round 16 F06: transition any active ObjectTarget decals whose target
         //    was killed on this tick while authorized to a fixed ground anchor!
+        let mut sensors = None;
         self.decals.retain_mut(|d| {
-            if let DecalAnchor::ObjectTarget { target } = d.anchor {
-                if let Some(kill) = kill_index.authorized_first_live_kill(w, target, viewer, sight)
-                {
-                    d.anchor = DecalAnchor::Ground {
-                        pos: kill.pos,
-                        kill_hidden_from: Some(kill.hidden_from.clone()),
-                    };
-                } else if !TickEffectIndex::live_body_authorized(w, view_mode, sight, target) {
-                    // Target died unauthorized (denied kill) or left the world -> discard!
-                    return false;
-                }
+            if let DecalAnchor::ObjectTarget { target } = d.anchor
+                && let Some(kill) = kill_index.authorized_first_live_kill(w, target, viewer, sight)
+            {
+                d.anchor = DecalAnchor::Ground {
+                    pos: kill.pos,
+                    kill_hidden_from: Some(kill.hidden_from.clone()),
+                };
+            }
+            // Convert an authorized kill before testing the surviving anchor.
+            if d.anchor
+                .visible_pos(w, view_mode, sight, &mut sensors)
+                .is_none()
+            {
+                return false;
             }
             // Drop expired finite-lifetime decals.
             let Some(spec) = vfx.decals.get(usize::from(d.spec_id.0)) else {
@@ -928,17 +1006,23 @@ impl ModVfxPlayer {
             p.x += p.vx * dt_sec;
             p.y += p.vy * dt_sec;
             p.z += p.vz * dt_sec;
-            true
+            Self::particle_authorized(
+                w,
+                view_mode,
+                sight,
+                p.position(),
+                &p.provenance,
+                &mut sensors,
+            )
         });
 
         // 4. Advance active beams.
         self.beams.retain_mut(|b| {
             b.age_ms += dt_ms;
-            b.age_ms < b.duration_ms
+            b.age_ms < b.duration_ms && b.visible_endpoints(w, view_mode, sight).is_some()
         });
 
         let mut spawns_left = caps.spawns_per_tick;
-        let mut sensors: Option<Vec<ObjectId>> = None;
 
         // 5. Release ready start-time hooks (loop_delay reached 0).
         let mut still_pending_start = VecDeque::new();
@@ -1158,9 +1242,13 @@ impl ModVfxPlayer {
                     };
 
                     // Beams require BOTH muzzle and target anchor authorized & visible.
-                    if let Some((_, to_ep, _)) = resolved_target.as_ref() {
+                    let from_ep = EffectEndpoint::LiveObject { id: *firer };
+                    if !hook.beams.is_empty()
+                        && let Some((_, to_ep, _)) = resolved_target.as_ref()
+                        && from_ep.visible_pos(w, view_mode, sight).is_some()
+                    {
                         for &bid in &hook.beams {
-                            self.spawn_beam(bid, EffectEndpoint::LiveObject { id: *firer }, *to_ep);
+                            self.spawn_beam(bid, from_ep, *to_ep);
                         }
                     }
 
@@ -1680,8 +1768,14 @@ impl ModVfxPlayer {
             let acc = self.trail_accum.entry(key).or_insert(0.0);
             *acc += dt_ms;
             let interval = spec.trail_interval_ms.max(32) as f32;
-            if *acc >= interval {
-                *acc -= interval;
+            // Consume every elapsed interval, even if this tick's spawn
+            // allowance runs out. Only the fractional interval carries over.
+            let bursts = (*acc / interval) as usize;
+            *acc %= interval;
+            for _ in 0..bursts.min(*spawns_left) {
+                if *spawns_left == 0 {
+                    break;
+                }
                 self.spawn_particles_from_spec(pid, o.pos, ParticleProvenance::Free, spawns_left);
             }
         }
@@ -1696,6 +1790,7 @@ impl ModVfxPlayer {
         scene: &mut Scene,
         view_mode: ViewMode,
         sight: Option<&WatchSight>,
+        drawn_view: Option<[i64; 4]>,
         budget: &mut SpriteDrawBudget,
         mut shade_for_pos: impl FnMut(&mut Scene, Pos) -> Shade,
     ) -> (Vec<Item>, DecalSnapshot, DecalPaintState) {
@@ -1703,7 +1798,6 @@ impl ModVfxPlayer {
             self.active_decal_image_ids.clear();
             return (Vec::new(), Vec::new(), Vec::new());
         };
-        let viewer = view_mode.house();
         let max_scale = self.gpu_tier.max_scale();
         let mut items = Vec::new();
         let mut snapshot = Vec::new();
@@ -1716,76 +1810,20 @@ impl ModVfxPlayer {
         }
 
         let clock = self.clock_ms;
-        for d in &self.decals {
-            let Some(spec) = vfx.decals.get(usize::from(d.spec_id.0)) else {
-                continue;
+        // A paused redraw can lose authorization. Test it before view or
+        // budget culling, which must keep the decal for a later frame.
+        self.decals.retain(|d| {
+            let Some(resolved_pos) = d.anchor.visible_pos(w, view_mode, sight, &mut sensors) else {
+                return false;
             };
-            // Re-verify authorization & resolved world anchor on EVERY draw (L08, M07, F06).
-            let resolved_pos = match &d.anchor {
-                DecalAnchor::Ground {
-                    pos,
-                    kill_hidden_from,
-                } => {
-                    if kill_hidden_from
-                        .as_ref()
-                        .is_some_and(|hf| viewer.is_some_and(|h| hf.contains(&h)))
-                    {
-                        continue;
-                    }
-                    if !point_visible(w, viewer, sight, *pos) {
-                        continue;
-                    }
-                    *pos
-                }
-                DecalAnchor::Attached { host, displacement } => {
-                    if !TickEffectIndex::live_body_authorized(w, view_mode, sight, *host) {
-                        continue;
-                    }
-                    let Some(h) = w.obj(*host) else {
-                        continue;
-                    };
-                    let p = offset_pos(h.pos, *displacement);
-                    if !point_visible(w, viewer, sight, p) {
-                        continue;
-                    }
-                    p
-                }
-                DecalAnchor::ObjectTarget { target } => {
-                    if !TickEffectIndex::live_body_authorized(w, view_mode, sight, *target) {
-                        continue;
-                    }
-                    let p = glasnost_sim::combat::range::target_point(w, Target::Object(*target));
-                    if !point_visible(w, viewer, sight, p) {
-                        continue;
-                    }
-                    p
-                }
-                DecalAnchor::SourceVehicleGround {
-                    pos,
-                    source_vehicle,
-                } => {
-                    if !TickEffectIndex::live_body_authorized(w, view_mode, sight, *source_vehicle)
-                        || !point_visible(w, viewer, sight, *pos)
-                    {
-                        continue;
-                    }
-                    *pos
-                }
-                DecalAnchor::WarningGround { pos, sim_anim_id } => {
-                    let Some(s) = w.anims.anims.get(sim_anim_id) else {
-                        continue;
-                    };
-                    let Some(warning) = s.warning else {
-                        continue;
-                    };
-                    let at = s.pos.unwrap_or(*pos);
-                    if !warning_marker_authorized(w, view_mode, warning, at, &mut sensors)
-                        || !point_visible(w, viewer, sight, at)
-                    {
-                        continue;
-                    }
-                    at
-                }
+            let Some(spec) = vfx.decals.get(usize::from(d.spec_id.0)) else {
+                return false;
+            };
+            let Some(sheet) = self.sheets.get(&spec.sheet.sheet_id) else {
+                return false;
+            };
+            let Some((x, y)) = visible_sprite_origin(sheet, resolved_pos, drawn_view) else {
+                return true;
             };
 
             // Compute opacity (0..=255) from lifetime & fade_ms.
@@ -1795,7 +1833,7 @@ impl ModVfxPlayer {
             } else {
                 let life = spec.lifetime_ms as f32;
                 if age_ms >= life {
-                    continue;
+                    return false;
                 }
                 let fade = spec.fade_ms as f32;
                 if fade > 0.0 && age_ms > life - fade {
@@ -1811,7 +1849,7 @@ impl ModVfxPlayer {
             let paint = match spec.blend {
                 BlendMode::Alpha => {
                     if opacity < 32 {
-                        continue;
+                        return true;
                     } else if opacity > 223 {
                         Paint::Lit(shade)
                     } else if opacity > 159 {
@@ -1824,17 +1862,14 @@ impl ModVfxPlayer {
                 }
                 BlendMode::Additive => {
                     if opacity == 0 {
-                        continue;
+                        return true;
                     }
                     Paint::Additive(shade, opacity)
                 }
             };
 
-            let Some(sheet) = self.sheets.get(&spec.sheet.sheet_id) else {
-                continue;
-            };
             let Some(density) = budget.try_charge(sheet, max_scale) else {
-                continue;
+                return true;
             };
             let count = spec.sheet.frame_count().max(1) as u32;
             let frame = match spec.frame_select {
@@ -1848,12 +1883,9 @@ impl ModVfxPlayer {
                 }
             };
             let Some(image) = self.frames.try_get_scaled(scene, sheet, frame, density) else {
-                continue;
+                return true;
             };
             self.active_decal_image_ids.insert(image);
-            let (px, py) = project_lifted(resolved_pos.x, resolved_pos.y, resolved_pos.z);
-            let x = px + sheet.offset.0 - sheet.logical_size.0 / 2;
-            let y = py + sheet.offset.1 - sheet.logical_size.1 / 2;
             let (lw, lh) = scene.logical_size(image);
             snapshot.push((d.uid, image, scene.image_gen(image), x, y, lw, lh));
             paints.push((d.uid, paint));
@@ -1869,7 +1901,8 @@ impl ModVfxPlayer {
                 object: None,
                 stack: None,
             });
-        }
+            true
+        });
         (items, snapshot, paints)
     }
 
@@ -1909,42 +1942,32 @@ impl ModVfxPlayer {
             self.carried_budget = Some(budget);
             return;
         };
-        if self.gpu_tier >= GpuDegradeTier::Tier2 {
-            // Tier 2 trims optional VFX sprite particles!
-            self.carried_budget = Some(budget);
-            return;
-        }
         let max_scale = self.gpu_tier.max_scale();
         let mut sensors: Option<Vec<ObjectId>> = None;
         if scene.rows.is_empty() {
             scene.add_row([0; 256]);
         }
 
-        for p in &self.particles {
+        self.particles.retain(|p| {
             let Some(spec) = vfx.particles.get(usize::from(p.spec_id.0)) else {
-                continue;
+                return false;
             };
             let Some(sp) = &spec.sprite else {
-                continue;
+                return true;
             };
-            let pos = Pos::new(p.x.round() as i32, p.y.round() as i32, p.z.round() as i32);
+            let pos = p.position();
             if !Self::particle_authorized(w, view_mode, sight, pos, &p.provenance, &mut sensors) {
-                continue;
+                return false;
+            }
+            if self.gpu_tier >= GpuDegradeTier::Tier2 {
+                return true;
             }
             let Some(sheet) = self.sheets.get(&sp.sheet.sheet_id) else {
-                continue;
+                return false;
             };
-            let (px, py) = project_lifted(pos.x, pos.y, pos.z);
-            let x = px + sheet.offset.0 - sheet.logical_size.0 / 2;
-            let y = py + sheet.offset.1 - sheet.logical_size.1 / 2;
-            if let Some([l, t, r, b]) = drawn_view
-                && (i64::from(x) >= r
-                    || i64::from(y) >= b
-                    || i64::from(x) + i64::from(sheet.logical_size.0) <= l
-                    || i64::from(y) + i64::from(sheet.logical_size.1) <= t)
-            {
-                continue;
-            }
+            let Some((x, y)) = visible_sprite_origin(sheet, pos, drawn_view) else {
+                return true;
+            };
             let frac = (p.age_ms / p.lifetime_ms).clamp(0.0, 1.0);
             let color = lerp_rgba(spec.color_start, spec.color_end, frac);
             let opacity = color[3];
@@ -1957,7 +1980,7 @@ impl ModVfxPlayer {
             let paint = match spec.blend {
                 BlendMode::Alpha => {
                     if opacity < 32 {
-                        continue;
+                        return true;
                     } else if opacity > 223 {
                         Paint::Lit(shade)
                     } else if opacity > 159 {
@@ -1970,13 +1993,13 @@ impl ModVfxPlayer {
                 }
                 BlendMode::Additive => {
                     if opacity == 0 {
-                        continue;
+                        return true;
                     }
                     Paint::Additive(shade, opacity)
                 }
             };
             let Some(density) = budget.try_charge(sheet, max_scale) else {
-                continue;
+                return true;
             };
             let count = sp.sheet.frame_count().max(1) as u32;
             let raw = ((p.age_ms / 1000.0) * sp.fps).floor().max(0.0) as u32;
@@ -1986,7 +2009,7 @@ impl ModVfxPlayer {
                 raw.min(count - 1)
             };
             let Some(image) = self.frames.try_get_scaled(scene, sheet, frame, density) else {
-                continue;
+                return true;
             };
             let lz = height_lift(pos.z);
             scene.items.push(Item {
@@ -2005,7 +2028,8 @@ impl ModVfxPlayer {
                 object: None,
                 stack: None,
             });
-        }
+            true
+        });
         self.carried_budget = Some(budget);
     }
 
@@ -2018,11 +2042,13 @@ impl ModVfxPlayer {
         sensors: &mut Option<Vec<ObjectId>>,
     ) -> bool {
         let viewer = view_mode.house();
+        if !point_visible(w, viewer, sight, pos) {
+            return false;
+        }
         match prov {
-            ParticleProvenance::Free => point_visible(w, viewer, sight, pos),
+            ParticleProvenance::Free => true,
             ParticleProvenance::Target(endpoint) => {
                 endpoint.visible_pos(w, view_mode, sight).is_some()
-                    && point_visible(w, viewer, sight, pos)
             }
             ParticleProvenance::Attached { host, displacement } => {
                 if !TickEffectIndex::live_body_authorized(w, view_mode, sight, *host) {
@@ -2032,11 +2058,11 @@ impl ModVfxPlayer {
                     return false;
                 };
                 let anchor = offset_pos(h.pos, *displacement);
-                point_visible(w, viewer, sight, anchor) && point_visible(w, viewer, sight, pos)
+                point_visible(w, viewer, sight, anchor)
             }
-            ParticleProvenance::SourceVehicle(vid) => {
-                TickEffectIndex::live_body_authorized(w, view_mode, sight, *vid)
-                    && point_visible(w, viewer, sight, pos)
+            ParticleProvenance::SourceVehicle { vehicle, event_pos } => {
+                TickEffectIndex::live_body_authorized(w, view_mode, sight, *vehicle)
+                    && point_visible(w, viewer, sight, *event_pos)
             }
             ParticleProvenance::Warning(aid) => {
                 let Some(s) = w.anims.anims.get(aid) else {
@@ -2048,7 +2074,6 @@ impl ModVfxPlayer {
                 let at = s.pos.unwrap_or(pos);
                 warning_marker_authorized(w, view_mode, warning, at, sensors)
                     && point_visible(w, viewer, sight, at)
-                    && point_visible(w, viewer, sight, pos)
             }
         }
     }
@@ -2057,7 +2082,7 @@ impl ModVfxPlayer {
     /// BEFORE `watch_sight` clipping and `vehicle_effects.after_lines` (Section 2.3).
     /// NEVER emits `SpotKind::Opaque`!
     pub(crate) fn draw_spots(
-        &self,
+        &mut self,
         w: &World,
         scene: &mut Scene,
         view_mode: ViewMode,
@@ -2073,16 +2098,15 @@ impl ModVfxPlayer {
         let mut sensors: Option<Vec<ObjectId>> = None;
 
         // 1. Beams (viewport AABB clipped before pixel expansion; NEVER SpotKind::Opaque).
-        for b in &self.beams {
+        self.beams.retain(|b| {
+            let Some((from_p, to_p)) = b.visible_endpoints(w, view_mode, sight) else {
+                return false;
+            };
             if spots.len() >= caps.spots_acc || tested >= caps.spots_test {
-                break;
+                return true;
             }
             let Some(spec) = vfx.beams.get(usize::from(b.spec_id.0)) else {
-                continue;
-            };
-            let resolve_ep = |ep: EffectEndpoint| ep.visible_pos(w, view_mode, sight);
-            let (Some(from_p), Some(to_p)) = (resolve_ep(b.from), resolve_ep(b.to)) else {
-                continue;
+                return false;
             };
             let (x0, y0) = project_lifted(from_p.x, from_p.y, from_p.z);
             let (x1, y1) = project_lifted(to_p.x, to_p.y, to_p.z);
@@ -2138,22 +2162,24 @@ impl ModVfxPlayer {
                     );
                 }
             }
-        }
+            true
+        });
 
-        // 2. Procedural (non-sprite) particles.
-        for p in &self.particles {
-            if spots.len() >= caps.spots_acc || tested >= caps.spots_test {
-                break;
-            }
+        // 2. Procedural (non-sprite) particles. Even when a beam uses the
+        // last spot, every remaining anchor must still pass authorization.
+        self.particles.retain(|p| {
             let Some(spec) = vfx.particles.get(usize::from(p.spec_id.0)) else {
-                continue;
+                return false;
             };
             if spec.sprite.is_some() {
-                continue;
+                return true;
             }
-            let pos = Pos::new(p.x.round() as i32, p.y.round() as i32, p.z.round() as i32);
+            let pos = p.position();
             if !Self::particle_authorized(w, view_mode, sight, pos, &p.provenance, &mut sensors) {
-                continue;
+                return false;
+            }
+            if spots.len() >= caps.spots_acc || tested >= caps.spots_test {
+                return true;
             }
             let (px, py) = project_lifted(pos.x, pos.y, pos.z);
             let sz = i32::from(spec.size.clamp(1, 6));
@@ -2165,13 +2191,13 @@ impl ModVfxPlayer {
                     || i64::from(y0 + sz) <= vt
                     || i64::from(y0) >= vb)
             {
-                continue;
+                return true;
             }
             let frac = (p.age_ms / p.lifetime_ms).clamp(0.0, 1.0);
             let color = lerp_rgba(spec.color_start, spec.color_end, frac);
             let alpha = color[3];
             if alpha == 0 {
-                continue;
+                return true;
             }
             let kind = match spec.blend {
                 BlendMode::Additive => {
@@ -2209,7 +2235,8 @@ impl ModVfxPlayer {
                     });
                 }
             }
-        }
+            true
+        });
 
         if !spots.is_empty() {
             scene.spots.push(SpotGroup {
@@ -2467,6 +2494,28 @@ impl ModVfxPlayer {
     }
 }
 
+/// Logical placement and half-open viewport intersection shared by decals
+/// and textured particles. No shade, image slot or budget is needed to cull.
+fn visible_sprite_origin(
+    sheet: &Sheet,
+    pos: Pos,
+    drawn_view: Option<[i64; 4]>,
+) -> Option<(i32, i32)> {
+    let (px, py) = project_lifted(pos.x, pos.y, pos.z);
+    let (width, height) = sheet.logical_size;
+    let x = px + sheet.offset.0 - width / 2;
+    let y = py + sheet.offset.1 - height / 2;
+    if let Some([l, t, r, b]) = drawn_view
+        && (i64::from(x) >= r
+            || i64::from(y) >= b
+            || i64::from(x) + i64::from(width) <= l
+            || i64::from(y) + i64::from(height) <= t)
+    {
+        return None;
+    }
+    Some((x, y))
+}
+
 fn lerp_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
     [0, 1, 2, 3].map(|c| {
         (f32::from(a[c]) + (f32::from(b[c]) - f32::from(a[c])) * t)
@@ -2659,7 +2708,7 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn draw_pixels(player: &ModVfxPlayer, w: &World, view: Option<[i64; 4]>) -> Vec<Spot> {
+    fn draw_pixels(player: &mut ModVfxPlayer, w: &World, view: Option<[i64; 4]>) -> Vec<Spot> {
         let mut scene = Scene::default();
         player.draw_spots(w, &mut scene, ViewMode::Overview, None, view);
         scene
@@ -2691,13 +2740,13 @@ mod tests {
                             EffectEndpoint::Fixed(a),
                             EffectEndpoint::Fixed(b),
                         );
-                        let section = |lo: i32, hi: i32| {
+                        let mut section = |lo: i32, hi: i32| {
                             let view = if horizontal {
                                 [30, lo, 31, hi]
                             } else {
                                 [lo, 30, hi, 31]
                             };
-                            draw_pixels(&player, &w, Some(view.map(i64::from)))
+                            draw_pixels(&mut player, &w, Some(view.map(i64::from)))
                         };
                         let pixels = section(-4, 5);
                         let outer: BTreeSet<_> = pixels
@@ -2747,9 +2796,9 @@ mod tests {
                 ParticleProvenance::Free,
                 &mut budget,
             );
-            let pixels = draw_pixels(&player, &w, Some(view));
+            let pixels = draw_pixels(&mut player, &w, Some(view));
             player.set_quality(VfxQuality::High);
-            let mut reference = draw_pixels(&player, &w, None);
+            let mut reference = draw_pixels(&mut player, &w, None);
             assert_eq!(reference.len(), (1161 + 31) * 3 + 1);
             reference.retain(|s| (0..48).contains(&s.x) && (-4..40).contains(&s.y));
             assert_eq!(pixels, reference);
@@ -2898,6 +2947,48 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn slow_trail_ticks_consume_all_intervals_even_when_spawns_are_exhausted() {
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let id = testkit::spawn(
+            &mut w,
+            SimKind::Vehicle,
+            "CART",
+            0,
+            testkit::mid(40, 0, 0),
+            0,
+        );
+        let o = w.obj(id).unwrap();
+        let caps = VfxTierCaps::of(VfxQuality::Low);
+        for ticks in [&[100.0][..], &[25.0; 4][..]] {
+            for saturated in [false, true] {
+                let mut player = low_vfx(None, false);
+                Arc::make_mut(player.vfx.as_mut().unwrap()).particles[0].trail_interval_ms = 32;
+                let vfx = player.vfx.clone().unwrap();
+                let idx = vfx.hook_index[&(HookEvent::MoveTrail, None)];
+                let tick = |player: &mut ModVfxPlayer, dt, mut left| {
+                    player.tick_trail_hook(o, idx, &vfx, dt, caps.trails, &mut left);
+                };
+                for &dt in ticks {
+                    tick(
+                        &mut player,
+                        dt,
+                        if saturated { 0 } else { caps.spawns_per_tick },
+                    );
+                }
+                assert_eq!(player.particles.len(), if saturated { 0 } else { 3 });
+                assert_eq!(player.trail_accum[&(id, idx, 0)], 4.0);
+                player.particles.clear();
+                for expected in [0, 1, 1, 2] {
+                    tick(&mut player, 16.0, caps.spawns_per_tick);
+                    assert_eq!(player.particles.len(), expected);
+                }
+                assert_eq!(player.trail_accum[&(id, idx, 0)], 4.0);
+            }
+        }
+    }
+
     #[test]
     fn unit_tags_inline_refresh_expiry_and_shortest_remaining_eviction() {
         let mut tags = UnitTags::default();
@@ -2923,26 +3014,8 @@ mod tests {
         assert!(remaining.contains(&StatusId(6))); // 1600
     }
 
-    /// spec: S-0516 claims 28, 29 and 37, S-0110 claim 8.
-    #[test]
-    fn lingering_target_bursts_recheck_body_reference_and_particle_sight() {
+    fn burst_vfx(w: &World) -> ModVfx {
         use crate::game::mod_vfx::{ParticleEmitterSpec, ParticleSpriteSpec};
-        use glasnost_sim::cloak::disguise::{Disguise, DisguiseAs};
-        let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
-        let house = HouseId(0);
-        let mode = ViewMode::LocalPlayer(house);
-        let c = testkit::mid(40, 0, 0);
-        let from = Pos::centre(c, 0);
-        let firer = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, c, 0);
-        let victim = testkit::spawn(
-            &mut w,
-            SimKind::Vehicle,
-            "CART",
-            1,
-            testkit::mid(40, 2, 0),
-            0,
-        );
-        shroud::area_reveal(&mut w, house, from, 5);
         let weapon = w.rules().combat.weapons[0].name.to_ascii_uppercase();
         let emitter = ParticleEmitterSpec {
             count: 1,
@@ -3003,6 +3076,305 @@ mod tests {
         });
         vfx.hook_index
             .insert((HookEvent::Anim, Some("BURST".into())), 1);
+        vfx
+    }
+
+    fn watch_cells(w: &mut World, host: ObjectId, points: &[Pos]) -> WatchSight {
+        let house = HouseId(0);
+        let cells = points
+            .iter()
+            .map(|p| w.cells.idx(p.cell()).unwrap() as u32)
+            .collect();
+        w.obj_mut(host).unwrap().econ.sight.sight = Some(shroud::Applied {
+            owner: Some(house),
+            houses: vec![house],
+            cells,
+        });
+        WatchSight::new(w, house, true)
+    }
+
+    /// spec: S-0409 claims 2 and 8. Only the original event cell loses sight.
+    #[test]
+    fn immediate_and_delayed_maker_and_anim_particles_require_the_deploy_cell() {
+        use glasnost_sim::anim_clock::{AnimQuirks, Env, Playback, Player};
+        struct Fixed;
+        impl Env for Fixed {
+            fn follow_up(&mut self, _: &[u8]) -> Playback {
+                Playback::missing()
+            }
+            fn draw(&mut self, lo: i32, _: i32) -> i32 {
+                lo
+            }
+            fn speed(&self) -> u8 {
+                3
+            }
+            fn normalise(&self) -> bool {
+                false
+            }
+        }
+        let house = HouseId(0);
+        let mode = ViewMode::WatchedHouse { house, fog: true };
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let pos = Pos::centre(testkit::mid(40, 0, 0), 0);
+        let next = offset_pos(pos, Pos::new(256, 0, 0));
+        let vehicle = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, pos.cell(), 0);
+        shroud::area_reveal(&mut w, house, pos, 4);
+        let full = watch_cells(&mut w, vehicle, &[pos, next]);
+        let partial = watch_cells(&mut w, vehicle, &[next]);
+        let id = ObjectId(9001);
+        w.mutation.makers.insert(
+            id,
+            glasnost_sim::mutation::Maker {
+                anim: None,
+                player: Player::new(
+                    b"BURST",
+                    Playback::missing(),
+                    w.tick,
+                    None,
+                    &mut Fixed,
+                    &AnimQuirks::default(),
+                ),
+                pos,
+                layer: glasnost_sim::world::Layer::Ground,
+                owner: None,
+                spot: (pos.cell(), 0),
+                conversion: false,
+            },
+        );
+        let events = [
+            Effect::Maker {
+                id,
+                name: "BURST".into(),
+                pos,
+                owner: None,
+                frame: 0,
+                event: MakerEvent::Made,
+            },
+            Effect::Anim {
+                name: "BURST".into(),
+                pos,
+                delay: None,
+                reverse: false,
+                z_adjust: None,
+                id: None,
+            },
+        ];
+        for event in &events {
+            for delay in [0, 50] {
+                w.obj_mut(vehicle).unwrap().pos = pos;
+                let mut vfx = burst_vfx(&w);
+                vfx.hooks[1].delay_ms = delay;
+                let mut player =
+                    ModVfxPlayer::new(Some(Arc::new(vfx)), VfxQuality::High, Some(w.rules()));
+                let batch = std::slice::from_ref(event);
+                player.take_effects(
+                    &w,
+                    batch,
+                    &TickEffectIndex::build(batch),
+                    &[DeployAnimSource::Owned(vehicle)],
+                    50.0,
+                    mode,
+                    Some(&full),
+                );
+                if delay > 0 {
+                    assert!(player.particles.is_empty());
+                    player.take_effects(
+                        &w,
+                        &[],
+                        &TickEffectIndex::build(&[]),
+                        &[],
+                        50.0,
+                        mode,
+                        Some(&full),
+                    );
+                }
+                assert_eq!(player.particles.len(), 2);
+                w.obj_mut(vehicle).unwrap().pos = next;
+                for particle in &mut player.particles {
+                    particle.vx = 320.0;
+                }
+                for _ in 0..8 {
+                    player.take_effects(
+                        &w,
+                        &[],
+                        &TickEffectIndex::build(&[]),
+                        &[],
+                        100.0,
+                        mode,
+                        Some(&full),
+                    );
+                }
+                assert!(player.particles.iter().all(|p| p.position() == next));
+                assert!(TickEffectIndex::live_body_authorized(
+                    &w,
+                    mode,
+                    Some(&partial),
+                    vehicle
+                ));
+                assert!(point_visible(&w, Some(house), Some(&partial), next));
+                assert!(!point_visible(&w, Some(house), Some(&partial), pos));
+                let mut scene = Scene::default();
+                for (sight, expected) in [(&full, 1), (&partial, 0), (&full, 0)] {
+                    scene.items.clear();
+                    scene.spots.clear();
+                    player.draw_textured_particles(
+                        &w,
+                        &mut scene,
+                        mode,
+                        Some(sight),
+                        None,
+                        SpriteDrawBudget::for_quality(VfxQuality::High, 1),
+                    );
+                    player.draw_spots(&w, &mut scene, mode, Some(sight), None);
+                    assert_eq!(scene.items.len(), expected);
+                    assert_eq!(scene.spots.len(), expected);
+                }
+                assert!(player.particles.is_empty());
+            }
+        }
+    }
+
+    /// spec: S-0409 claims 2 and 8, S-0516 claim 28. An authorized host
+    /// does not grant sight of a displaced anchor or another object's aim point.
+    #[test]
+    fn hidden_anchors_discard_attached_effects_and_beams_on_tick_or_budget_exhausted_redraw() {
+        use crate::game::mod_vfx::BeamSpec;
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let house = HouseId(0);
+        let mode = ViewMode::WatchedHouse { house, fog: true };
+        let pos = Pos::centre(testkit::mid(40, 0, 0), 0);
+        let end = offset_pos(pos, Pos::new(12 * 256, 0, 0));
+        let displacement = Pos::new(0, 256, 0);
+        let anchor = offset_pos(pos, displacement);
+        let host = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, pos.cell(), 0);
+        let target = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, anchor.cell(), 0);
+        shroud::area_reveal(&mut w, house, pos, 4);
+        shroud::area_reveal(&mut w, house, end, 2);
+        w.obj_mut(target).unwrap().econ.sight.sight = None;
+        let full = watch_cells(&mut w, host, &[pos, anchor, end]);
+        let partial = watch_cells(&mut w, host, &[pos, end]);
+        assert!(TickEffectIndex::live_body_authorized(
+            &w,
+            mode,
+            Some(&partial),
+            host
+        ));
+        assert!(!point_visible(&w, Some(house), Some(&partial), anchor));
+        let mut vfx = burst_vfx(&w);
+        let sheet = vfx.particles[0].sprite.as_ref().unwrap().sheet.clone();
+        vfx.decals.push(DecalSpec {
+            id: "mark".into(),
+            sheet,
+            frame_select: DecalFrameSelect::Random,
+            fps: 1.0,
+            end_mode: DecalEndMode::Hold,
+            lifetime_ms: 0,
+            fade_ms: 0,
+            blend: BlendMode::Alpha,
+            provider: ProviderId::Loose,
+        });
+        vfx.beams.push(BeamSpec {
+            id: "beam".into(),
+            duration_ms: 500,
+            width: 5,
+            color: [255; 4],
+            core_color: None,
+            blend: BeamBlend::Additive,
+            arc_segments: 1,
+            arc_jitter: 0,
+            fade: false,
+            provider: ProviderId::Loose,
+        });
+        let vfx = Arc::new(vfx);
+        for on_tick in [false, true] {
+            let mut player = ModVfxPlayer::new(Some(vfx.clone()), VfxQuality::Low, Some(w.rules()));
+            player.spawn_decal(DecalId(0), DecalAnchor::Attached { host, displacement });
+            player.spawn_decal(DecalId(0), DecalAnchor::ObjectTarget { target });
+            let mut left = 2;
+            for pid in [ParticleId(0), ParticleId(1)] {
+                player.spawn_particles_from_spec(
+                    pid,
+                    pos,
+                    ParticleProvenance::Attached { host, displacement },
+                    &mut left,
+                );
+            }
+            // The first beam exhausts Low's spot cap before the second is considered.
+            player.spawn_beam(
+                BeamId(0),
+                EffectEndpoint::Fixed(pos),
+                EffectEndpoint::Fixed(end),
+            );
+            player.spawn_beam(
+                BeamId(0),
+                EffectEndpoint::LiveObject { id: host },
+                EffectEndpoint::LiveObject { id: target },
+            );
+            let mut scene = Scene::default();
+            let draw = |player: &mut ModVfxPlayer, scene: &mut Scene, sight: &WatchSight, draws| {
+                scene.spots.clear();
+                scene.items.clear();
+                let mut budget = SpriteDrawBudget::for_quality(VfxQuality::Low, 1);
+                budget.remaining_draws = draws;
+                let (items, _, _) = player.collect_visible_decals(
+                    &w,
+                    scene,
+                    mode,
+                    Some(sight),
+                    None,
+                    &mut budget,
+                    |_, _| Shade::new(0, 1, 1000),
+                );
+                player.draw_textured_particles(&w, scene, mode, Some(sight), None, budget);
+                player.draw_spots(&w, scene, mode, Some(sight), None);
+                assert_eq!(
+                    scene.spots[0].spots.len(),
+                    VfxTierCaps::of(VfxQuality::Low).spots_acc
+                );
+                (items.len(), scene.items.len())
+            };
+            assert_eq!(draw(&mut player, &mut scene, &full, 24), (2, 1));
+            assert_eq!(player.beams.len(), 2);
+            if on_tick {
+                player.take_effects(
+                    &w,
+                    &[],
+                    &TickEffectIndex::build(&[]),
+                    &[],
+                    50.0,
+                    mode,
+                    Some(&partial),
+                );
+            } else {
+                assert_eq!(draw(&mut player, &mut scene, &partial, 0), (0, 0));
+            }
+            assert!(player.decals.is_empty());
+            assert!(player.particles.is_empty());
+            assert_eq!(player.beams.len(), 1);
+            assert_eq!(draw(&mut player, &mut scene, &full, 24), (0, 0));
+        }
+    }
+
+    /// spec: S-0516 claims 28, 29 and 37, S-0110 claim 8.
+    #[test]
+    fn lingering_target_bursts_recheck_body_reference_and_particle_sight() {
+        use glasnost_sim::cloak::disguise::{Disguise, DisguiseAs};
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let house = HouseId(0);
+        let mode = ViewMode::LocalPlayer(house);
+        let c = testkit::mid(40, 0, 0);
+        let from = Pos::centre(c, 0);
+        let firer = testkit::spawn(&mut w, SimKind::Vehicle, "CART", 0, c, 0);
+        let victim = testkit::spawn(
+            &mut w,
+            SimKind::Vehicle,
+            "CART",
+            1,
+            testkit::mid(40, 2, 0),
+            0,
+        );
+        shroud::area_reveal(&mut w, house, from, 5);
+        let vfx = burst_vfx(&w);
         let mut player = ModVfxPlayer::new(Some(Arc::new(vfx)), VfxQuality::High, Some(w.rules()));
         let shot = |target| Effect::Shot {
             firer,
@@ -3087,6 +3459,19 @@ mod tests {
         ));
         check(&mut player, &w, 2);
         w.obj_mut(victim).unwrap().pos = from;
+        check(&mut player, &w, 2);
+        // Only a new event may restore the discarded target and host bursts.
+        let fresh = &effects[..2];
+        player.take_effects(
+            &w,
+            fresh,
+            &TickEffectIndex::build(fresh),
+            &[],
+            50.0,
+            mode,
+            None,
+        );
+        player.take_effects(&w, &[], &TickEffectIndex::build(&[]), &[], 50.0, mode, None);
         check(&mut player, &w, 4);
         for p in player.particles.iter_mut().filter(|p| {
             matches!(
@@ -3158,6 +3543,9 @@ mod tests {
             ModVfxPlayer::new(Some(mod_vfx.clone()), VfxQuality::High, Some(w.rules()));
         let mode = ViewMode::LocalPlayer(h0);
 
+        // A pre-existing live attachment must convert before pruning,
+        // alongside the new decal produced by the lethal shot itself.
+        player.spawn_decal(DecalId(0), DecalAnchor::ObjectTarget { target: victim });
         // Lethal shot + authorized kill in the same tick!
         damage::apply(
             &mut w,
@@ -3184,23 +3572,30 @@ mod tests {
         let kills = TickEffectIndex::build(&effects);
         let deploy = vec![DeployAnimSource::Unrelated; effects.len()];
         player.take_effects(&w, &effects, &kills, &deploy, 50.0, mode, None);
-        assert_eq!(player.decals.len(), 1);
+        assert_eq!(player.decals.len(), 2);
 
-        // Empty next tick: victim is gone and batch has no kill -> decal MUST persist!
+        assert!(
+            player
+                .decals
+                .iter()
+                .all(|d| matches!(d.anchor, DecalAnchor::Ground { .. }))
+        );
+
+        // Empty next tick: the victim is gone and the batch has no kill.
         let empty_kills = TickEffectIndex::build(&[]);
         player.take_effects(&w, &[], &empty_kills, &[], 50.0, mode, None);
-        assert_eq!(player.decals.len(), 1);
+        assert_eq!(player.decals.len(), 2);
 
         let mut scene = Scene::default();
         let mut budget = SpriteDrawBudget::for_quality(VfxQuality::High, 1);
         let (items, _, _) =
-            player.collect_visible_decals(&w, &mut scene, mode, None, &mut budget, |_, _| {
+            player.collect_visible_decals(&w, &mut scene, mode, None, None, &mut budget, |_, _| {
                 Shade::new(0, 1, 1000)
             });
         assert_eq!(
             items.len(),
-            1,
-            "persistent target decal must draw after lethal shot"
+            2,
+            "both persistent target decals must draw after lethal shot"
         );
 
         // Under fog hiding the impact point, decal is hidden.
@@ -3214,10 +3609,12 @@ mod tests {
                 fog: true,
             },
             Some(&fog),
+            None,
             &mut budget2,
             |_, _| Shade::new(0, 1, 1000),
         );
         assert!(items_fog.is_empty());
+        assert!(player.decals.is_empty());
 
         // Denied kill MUST NEVER create a retained anchor!
         let mut denied_player = ModVfxPlayer::new(Some(mod_vfx), VfxQuality::High, Some(w.rules()));

@@ -4245,6 +4245,7 @@ impl<'a> Builder<'a> {
                 .contains_key(&(Kind::Buildings, i))
         {
             let center = building_model_point(cell, self.foundation(i), z);
+            let (heading, turret, elevation) = building_orientation(facing);
             if let Some(model_items) = self.model_items(
                 Kind::Buildings,
                 i,
@@ -4254,9 +4255,9 @@ impl<'a> Builder<'a> {
                 body_row,
                 Group::Buildings,
                 object,
-                0,
-                facing,
-                0,
+                heading,
+                turret,
+                elevation,
                 true,
                 anim_pose,
             ) {
@@ -6285,7 +6286,7 @@ impl<'a> Builder<'a> {
                 row,
                 Group::Infantry,
                 m.object,
-                m.body,
+                m.model_heading(),
                 m.turret,
                 m.elevation,
                 m.above == 0,
@@ -8594,13 +8595,22 @@ impl Mobile {
     }
 
     pub(super) fn model_heading(&self) -> u16 {
-        // spec: S-0105 claim 3 (flight heading).
-        if matches!(self.attitude, Attitude::Flying { .. }) {
-            self.turret
-        } else {
-            self.body
-        }
+        model_heading(self.attitude, self.body, self.turret)
     }
+}
+
+/// spec: S-0105 claim 3. Flight uses the aiming facing for body and shadow.
+pub(super) fn model_heading(attitude: Attitude, body: u16, turret: u16) -> u16 {
+    if matches!(attitude, Attitude::Flying { .. }) {
+        turret
+    } else {
+        body
+    }
+}
+
+/// spec: S-0105 claim 6. Buildings have a fixed base and a level barrel.
+pub(super) fn building_orientation(turret: u16) -> (u16, u16, u16) {
+    (0, turret, voxel::ELEVATION_LEVEL)
 }
 
 /// The selected turret index of a vehicle (S-0105 claim 43, state table

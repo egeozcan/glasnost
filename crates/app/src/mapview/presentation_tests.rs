@@ -43,7 +43,8 @@ fn with_scene(
         .replace(
             "1=MINEX",
             "1=MINEX\n2=ONLYX\n[TREEX]\nIsAnimated=yes\n[ONLYX]\nIsAnimated=yes",
-        );
+        )
+        + "\n[AircraftTypes]\n1=JET\n[CART]\nFireAngle=20\n";
     let (mut import, catalogue, mut assets) = tests::context_with(&rules_text);
     edit(&mut import, &mut assets);
     let mut palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
@@ -122,6 +123,162 @@ fn overlays(live: &Live, scene: &Scene) -> Vec<(u32, u32)> {
         .filter(|item| item.group == Group::Effects && scene.is_rgba(item.image))
         .map(|item| (item.object.unwrap(), item.image))
         .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_sprite_package(live: &mut Live, size: (u32, u32), grid: (u32, u32), marks: &[Pos]) {
+    use crate::game::mod_package::{ModPackage, layer_presentation_content};
+    use serde_json::json;
+    use std::io::{Cursor, Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    let sheet = json!({"file":"marks.png","columns":grid.0,"rows":grid.1,"scale":1});
+    let mut decal = sheet.clone();
+    decal["lifetime_ms"] = json!(0);
+    decal["offset"] = json!([7, -3]);
+    let vfx = json!({
+        "schema": 1,
+        "decals": {"mark": decal},
+        "particles": {"spark": {"count": 1, "lifetime_ms": [500, 500], "sprite": sheet}},
+        "statuses": {"marked": {"overlay": sheet}},
+        "tag_rules": [{"tag":"marked","when":{"unit_types":["CART"]}}],
+        "hooks": [
+            {"on":"anim","target":"STAMP","decals":["mark"]},
+            {"on":"anim","target":"BURST","particles":["spark"]}
+        ]
+    });
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in [
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Marks","client_only":true,"vfx":"vfx.json"}"#.to_vec(),
+        ),
+        ("vfx.json", vfx.to_string().into_bytes()),
+        (
+            "marks.png",
+            crate::art::tests::png(size.0, size.1, [190, 80, 20, 255]),
+        ),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    let package = ModPackage::parse(&zip.finish().unwrap().into_inner()).unwrap();
+    let (content, warnings) = layer_presentation_content(
+        None,
+        &[Arc::new(package)],
+        glasnost_mapgen::Pack::Free,
+        VfxQuality::Low,
+        false,
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    live.mod_vfx = ModVfxPlayer::new(content.vfx, VfxQuality::Low, Some(&live.rules));
+    live.set_requested_vfx_quality(VfxQuality::Low);
+    let anim = |name: &str, pos| Effect::Anim {
+        name: name.into(),
+        pos,
+        delay: None,
+        reverse: false,
+        z_adjust: None,
+        id: None,
+    };
+    let mut effects: Vec<_> = marks.iter().map(|&p| anim("STAMP", p)).collect();
+    effects.push(anim("BURST", *marks.last().unwrap()));
+    live.mod_vfx.take_effects(
+        &live.world,
+        &effects,
+        &model_anim::TickEffectIndex::build(&effects),
+        &vec![model_anim::DeployAnimSource::Unrelated; effects.len()],
+        50.0,
+        live.view_mode,
+        None,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_sprite_consumers(live: &Live, scene: &Scene, side: u32) {
+    assert_eq!(live.decal_splice_len, 1);
+    let particles: Vec<_> = scene.items[live.objects_end..live.effects_end]
+        .iter()
+        .filter(|item| item.group == Group::Effects && scene.is_rgba(item.image))
+        .collect();
+    assert_eq!(particles.len(), 1);
+    let status = overlays(live, scene);
+    assert_eq!(status.len(), 1);
+    for image in [
+        scene.items[live.decal_splice_at].image,
+        particles[0].image,
+        status[0].1,
+    ] {
+        assert_eq!(scene.logical_size(image), (side, side));
+        assert_eq!(
+            crate::art::tests::rgba_pixels(scene, image)[0],
+            [190, 80, 20, 255]
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn large_scale_one_package_draws_decal_particle_and_overlay() {
+    let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+    let at = cell(0, 0);
+    testkit::spawn(&mut world, SimKind::Vehicle, "CART", 0, at, 0);
+    with_scene(
+        &testkit::empty_map(SIDE),
+        world,
+        None,
+        |_, _| {},
+        |live, inputs, scene| {
+            install_sprite_package(live, (1536, 1024), (6, 4), &[Pos::centre(at, 0)]);
+            live.redraw(inputs, scene);
+            assert_sprite_consumers(live, scene, 256);
+        },
+    );
+}
+
+/// spec: S-0101 F1. The two viewports do not overlap even with scroll padding.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn low_offscreen_decals_leave_budget_and_rebuild_the_splice_on_paused_pan() {
+    let mut world = testkit::game_with(&testkit::combat_ruleset(), SIDE, 3);
+    let near = Pos::centre(cell(14, -4), 0);
+    let far = Pos::centre(cell(-14, 4), 0);
+    testkit::spawn(&mut world, SimKind::Vehicle, "CART", 0, near.cell(), 0);
+    with_scene(
+        &testkit::empty_map(SIDE),
+        world,
+        None,
+        |_, _| {},
+        |live, inputs, scene| {
+            let cap = VfxTierCaps::of(VfxQuality::Low).sprite_draws;
+            assert_eq!(cap, 24);
+            let mut marks = vec![far; cap];
+            marks.push(near);
+            let base_len = scene.cell_pass_len;
+            install_sprite_package(live, (4, 4), (1, 1), &marks);
+            let pan = |live: &mut Live, scene: &mut Scene, pos: Pos| {
+                let (x, y) = project_lifted(pos.x, pos.y, pos.z);
+                let revision = scene.cell_pass_rev;
+                live.battlefield = Some(((x - 32, y - 32), (64, 64)));
+                assert!(live.objects_view_stale() || live.drawn_view.is_none());
+                live.redraw(inputs, scene);
+                assert_ne!(scene.cell_pass_rev, revision);
+                assert_eq!(scene.cell_pass_len, base_len + live.decal_splice_len);
+                let start = live.decal_splice_at;
+                assert!(
+                    scene.items[start..start + live.decal_splice_len]
+                        .iter()
+                        .all(|i| (i.x, i.y) == (x + 5, y - 5))
+                );
+            };
+            pan(live, scene, near);
+            assert_sprite_consumers(live, scene, 4);
+            pan(live, scene, far);
+            assert_eq!(live.decal_splice_len, cap);
+            pan(live, scene, near);
+            assert_sprite_consumers(live, scene, 4);
+        },
+    );
 }
 
 #[test]
@@ -451,6 +608,7 @@ fn bounded_admission_tracks_visible_poses_and_skips_hidden_ghosts() {
                     None,
                     &live.types,
                     &live.models,
+                    &live.mobile_meta,
                 );
                 live.redraw(inputs, scene);
                 assert_eq!(live.model_anim.death_ghosts().len(), 1);
@@ -485,6 +643,227 @@ fn bounded_admission_tracks_visible_poses_and_skips_hidden_ghosts() {
             assert_eq!(live.last_anim_sig.len(), 4);
         },
     );
+}
+
+/// spec: S-0105 claims 3 and 6, S-0206 F1. Exercise both sources of
+/// last_seen, then compare the admitted keys and the actual scene images.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn death_ghosts_keep_live_barrel_flight_and_building_orientation() {
+    use crate::art::{AnimatedKey, Bundle, ClipBinding, ResolvedClip};
+    use glasnost_rules::sim::{Locomotor, MovementZone, UnitType};
+    use glasnost_sim::turning::Turning;
+    use serde_json::json;
+
+    let mut rules = testkit::combat_ruleset();
+    rules
+        .registries
+        .insert("aircraft".into(), vec!["JET".into()]);
+    rules.sim.aircraft.insert(
+        "JET".into(),
+        UnitType {
+            strength: Some(100),
+            speed: Some(10),
+            locomotor: Some(Locomotor::Fly),
+            movement_zone: Some(MovementZone::Fly),
+            ..Default::default()
+        },
+    );
+    let cases = [
+        (SimKind::Vehicle, Kind::Vehicles, "vehicle", "CART"),
+        (SimKind::Aircraft, Kind::Aircraft, "aircraft", "JET"),
+        (SimKind::Building, Kind::Buildings, "building", "TOWER"),
+    ];
+    let edit = |import: &mut glasnost_convert::Import, assets: &mut build::Assets| {
+        // Load actual articulated parts, then attach synthetic clips just as
+        // in the bounded admission fixture. Both keys must include barrel bins.
+        let entries = cases.map(|(_, _, kind, name)| {
+            json!({
+                "model": name, "kind": kind, "file": "body.obj", "size": 32,
+                "turret_file": "part.obj", "barrel_file": "part.obj"
+            })
+        });
+        let bundle = Bundle::new(
+            [
+                (
+                    "pack.json".into(),
+                    json!({"version":2,"entries":entries})
+                        .to_string()
+                        .into_bytes(),
+                ),
+                (
+                    "body.obj".into(),
+                    b"v -1 0 -1\nv 1 0 -1\nv 0 0.5 1\nf 1 2 3\n".to_vec(),
+                ),
+                (
+                    "part.obj".into(),
+                    b"v -0.1 0 0\nv 0.1 0 0\nv 0 0.2 1\nf 1 2 3\n".to_vec(),
+                ),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        assets.modern = pollster::block_on(crate::art::load(
+            &glasnost_vfs::Vfs::default(),
+            &[("aim".into(), Arc::new(bundle))],
+            import,
+            assets,
+            None,
+            &mut warnings,
+        ));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let clip = |clip_idx| {
+            ClipBinding::Resolved(ResolvedClip {
+                clip_idx,
+                duration_ms: 400.0,
+                duration_sec: 0.4,
+                steps: 8,
+                speed: 1.0,
+                looping: false,
+                scale_with_speed: false,
+                reference_speed: 1.0,
+            })
+        };
+        for model in assets.modern.models.values_mut() {
+            assert!(model.is_articulated());
+            model.animations.idle = Some(clip(0));
+            model.animations.death = Some(clip(1));
+        }
+    };
+    for advance in [false, true] {
+        let mut world = testkit::game_with(&rules, SIDE, 3);
+        let mut ids = Vec::new();
+        for (i, (kind, _, _, name)) in cases.iter().enumerate() {
+            let id = testkit::spawn(&mut world, *kind, name, 0, cell(i as i32 * 4 - 4, 0), 8192);
+            let o = world.obj_mut(id).unwrap();
+            o.body = Turning::at(8192);
+            o.turret = Turning::at(24576);
+            o.placed_tick = 0;
+            ids.push(id);
+        }
+        world.tick = 6;
+        with_scene(
+            &testkit::empty_map(SIDE),
+            world,
+            None,
+            edit,
+            |live, inputs, scene| {
+                let turret = if advance { 32768 } else { 24576 };
+                if advance {
+                    live.world.tick += 1;
+                    for &id in &ids {
+                        live.world.obj_mut(id).unwrap().turret = Turning::at(turret);
+                    }
+                    live.model_anim.advance_tick(
+                        &live.world,
+                        50.0,
+                        live.shown_tick(),
+                        live.view_mode,
+                        None,
+                        &live.types,
+                        &live.models,
+                        &live.mobile_meta,
+                    );
+                    live.redraw(inputs, scene);
+                }
+                assert_eq!(live.last_anim_sig.len(), 3);
+                let mut effects = Vec::new();
+                let mut expected = Vec::new();
+                for (&id, (kind, art, _, _)) in ids.iter().zip(cases) {
+                    let o = live.world.obj(id).unwrap();
+                    let model = &live.models[&(art, 0)];
+                    let (heading, elevation) = match kind {
+                        SimKind::Building => (0, voxel::ELEVATION_LEVEL),
+                        SimKind::Aircraft => (
+                            turret,
+                            voxel::barrel_elevation_after(
+                                voxel::DEFAULT_FIRE_ANGLE,
+                                live.world.tick as u32,
+                            ),
+                        ),
+                        _ => (
+                            8192,
+                            voxel::barrel_elevation_after(20, live.world.tick as u32),
+                        ),
+                    };
+                    let death = AnimatedKey::new(model, 1, 0, 8, heading, turret, elevation);
+                    let key = *live
+                        .last_anim_sig
+                        .iter()
+                        .find(|k| k.model_id == death.model_id)
+                        .unwrap();
+                    assert_eq!(
+                        key,
+                        AnimatedKey {
+                            clip_idx: 0,
+                            frame_step: key.frame_step,
+                            ..death
+                        }
+                    );
+                    if kind == SimKind::Vehicle {
+                        assert_ne!(key.elev_step, 0);
+                    }
+                    if kind == SimKind::Building {
+                        assert_eq!(key.elev_step, 0);
+                    }
+                    let poses = live.painter.poses_for_test();
+                    assert_eq!(poses.animated_density(key), Some(1));
+                    let body = poses.lookup_animated(scene, model, key).unwrap().body.0;
+                    assert!(scene.items.iter().any(|item| item.image == body));
+                    expected.push((art, death, elevation));
+                    effects.push(Effect::Killed {
+                        id,
+                        pos: o.pos,
+                        live_kind: Some(kind),
+                        type_index: Some(o.type_index),
+                        hidden_from: Vec::new(),
+                    });
+                }
+                // These are completed removals, including the aircraft (no retained crash wreck).
+                live.world.tick += 1;
+                for &id in &ids {
+                    let o = live.world.obj_mut(id).unwrap();
+                    o.on_map = false;
+                    o.combat.killed = true;
+                }
+                live.model_anim.capture_tick_events(
+                    &live.world,
+                    &effects,
+                    &model_anim::TickEffectIndex::build(&effects),
+                    live.view_mode,
+                    None,
+                );
+                live.redraw(inputs, scene);
+                assert_eq!(live.last_anim_sig.len(), 3);
+                for (art, key, elevation) in expected {
+                    let ghost = live
+                        .model_anim
+                        .death_ghosts()
+                        .iter()
+                        .find(|g| g.art_kind == art)
+                        .unwrap();
+                    assert_eq!(ghost.snapshot.elevation, elevation);
+                    if art == Kind::Buildings {
+                        assert_eq!(ghost.snapshot.elevation, 16384);
+                    }
+                    assert!(live.last_anim_sig.contains(&key));
+                    let poses = live.painter.poses_for_test();
+                    assert_eq!(poses.animated_density(key), Some(1));
+                    let body = poses
+                        .lookup_animated(scene, &live.models[&(art, 0)], key)
+                        .unwrap()
+                        .body
+                        .0;
+                    assert!(
+                        scene.items[live.objects_end..live.effects_end]
+                            .iter()
+                            .any(|item| item.group == Group::Effects && item.image == body)
+                    );
+                }
+            },
+        );
+    }
 }
 
 pub(crate) fn biome(scale: u8) -> Biome {

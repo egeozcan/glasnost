@@ -110,11 +110,23 @@ impl EffectGrid {
     /// still enforcing this entry's byte cap, per-scale pixel cap, and grid
     /// divisibility.
     pub(crate) fn with_decoded(self, image: Arc<RgbaImage>, byte_len: usize) -> Result<Sheet> {
+        let max_pixels = Resources::effect_max_pixels(self.scale);
+        self.with_decoded_limits(image, byte_len, max_pixels, 4096)
+    }
+
+    /// Install an already decoded grid under its source format's image limits.
+    /// VFX textures have a separate allowance even at scale 1.
+    pub(crate) fn with_decoded_limits(
+        self,
+        image: Arc<RgbaImage>,
+        byte_len: usize,
+        max_pixels: u64,
+        max_side: u32,
+    ) -> Result<Sheet> {
         let count = self.validate_meta(byte_len)?;
         let (w, h) = image.dimensions();
         let pixels = u64::from(w) * u64::from(h);
-        if !(1..=Resources::effect_max_pixels(self.scale)).contains(&pixels) || w > 4096 || h > 4096
-        {
+        if !(1..=max_pixels).contains(&pixels) || w > max_side || h > max_side {
             return Err("image exceeds the pixel limit");
         }
         self.build_sheet(image, count)

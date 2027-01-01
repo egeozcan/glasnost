@@ -513,7 +513,7 @@ pub struct Live {
     types: super::FastHashMap<(SimKind, u32), Option<usize>>,
     /// Cached static `(fire_angle, tilt_crash_jumpjet)` per import mobile type
     /// `(Kind, idx)` so [`Live::mobile`] avoids per-unit INI lookups.
-    mobile_meta: super::FastHashMap<(Kind, usize), (i32, bool)>,
+    mobile_meta: MobileArtSettings,
     /// Identity of the current body drawing for picking (#555).
     body_stamp: u64,
     /// Static object index (buildings of the built scene) → simulation
@@ -1107,6 +1107,23 @@ pub fn shadow_anchor(w: &World, o: &Object) -> ShadowAnchor {
     ShadowAnchor { ground, deck }
 }
 
+pub(super) type MobileArtSettings = super::FastHashMap<(Kind, usize), (i32, bool)>;
+
+/// spec: S-0105 claim 6, S-0206 F1. Both live drawing and death snapshots
+/// sample the current tick, including the barrel turn since placement.
+pub(super) fn mobile_angles(w: &World, o: &Object, fire_angle: i32) -> (u16, u16, u16) {
+    let elapsed = placement_age(w.tick, o);
+    (
+        o.body.value(w.tick),
+        o.turret.value(w.tick),
+        voxel::barrel_elevation_after(fire_angle, elapsed),
+    )
+}
+
+fn placement_age(tick: i32, o: &Object) -> u32 {
+    tick.saturating_sub(o.placed_tick).max(0) as u32
+}
+
 /// How an aircraft body is tilted, read-only from the game state (S-0105
 /// claims 41, 42): a rocket missile's current nose pitch (S-0506) and its set's
 /// pitch fractions, or a flying-locomotor aircraft's signed height, current
@@ -1536,6 +1553,29 @@ impl Live {
         // vehicle artwork before the first snapshot, including alternates that
         // have no object of their own (spec: S-0517 claim 12).
         if !inputs.assets.modern.models.is_empty() {
+            // A newly produced mobile can die before learn_types runs on
+            // the next redraw. Include its fire angle in the initial cache.
+            for (&(kind, idx), model) in &inputs.assets.modern.models {
+                if model.animations.death.is_none() {
+                    continue;
+                }
+                let sim = match kind {
+                    Kind::Vehicles => SimKind::Vehicle,
+                    Kind::Aircraft => SimKind::Aircraft,
+                    Kind::Infantry => SimKind::Infantry,
+                    _ => continue,
+                };
+                if let Some(entry) = inputs
+                    .import
+                    .outcome
+                    .registries
+                    .get(&kind)
+                    .and_then(|r| r.get(idx))
+                    && let Some(index) = glasnost_sim::objects::type_index(&rules, sim, &entry.name)
+                {
+                    types.entry((sim, index)).or_insert(Some(idx));
+                }
+            }
             for name in rules
                 .vehicles
                 .iter()
@@ -2002,6 +2042,7 @@ impl Live {
             live.watch_sight.as_ref(),
             &live.types,
             &live.models,
+            &live.mobile_meta,
             live.shown_tick(),
         );
         live.seed_active_deploy_links_resumed();
@@ -2278,6 +2319,7 @@ impl Live {
             self.watch_sight.as_ref(),
             &self.types,
             &self.models,
+            &self.mobile_meta,
         );
         self.refresh_qualified_custom_suppression();
         self.prev_vehicle_state = super::model_anim::snapshot_vehicle_states(&self.world);
@@ -2412,6 +2454,7 @@ impl Live {
             self.watch_sight.as_ref(),
             &self.types,
             &self.models,
+            &self.mobile_meta,
             self.shown_tick(),
         );
         self.prev_vehicle_state = super::model_anim::snapshot_vehicle_states(&self.world);
@@ -3266,6 +3309,7 @@ impl Live {
             self.watch_sight.as_ref(),
             &self.types,
             &self.models,
+            &self.mobile_meta,
             self.shown_tick(),
         );
         self.prev_authorized_buildings.clear();
@@ -4744,12 +4788,13 @@ impl Live {
     /// (S-0105 claim 6), read from the placement tick the game keeps, so a
     /// loaded, joined or caught-up game times each turn as a played one
     /// does (#81); 0 for an object the game does not hold.
+    #[cfg(test)]
     pub(crate) fn ticks_since_placed(&self, id: ObjectId) -> u32 {
         // spec: S-0105 claim 6 (When the turn starts: t₀ is the tick number current at each placement, which the game keeps through a warp's appearance and sets at a drop-pod stand-in's end; First appearance: a drawn frame shows ε = n − t₀, n the tick number current while it is drawn; Saved games: the turn and the tick number survive a save)
         // design: render (#81) a joined game's placement ticks are read as a loaded game's (joining is outside the spec)
-        let tick = self.world.tick;
-        let since = self.world.obj(id).map_or(tick, |o| o.placed_tick);
-        (tick - since).max(0) as u32
+        self.world
+            .obj(id)
+            .map_or(0, |o| placement_age(self.world.tick, o))
     }
 
     /// The body admission test shared by drawing and picking (#555).
@@ -4870,16 +4915,15 @@ impl Live {
             ground
         };
         let above = o.pos.z - surface;
+        let (body, turret, elevation) = mobile_angles(w, o, fire_angle);
         Some(Mobile {
             kind,
             idx,
             owner,
             pos: (o.pos.x, o.pos.y, o.pos.z),
-            // spec: S-0206 F1 (the facings' values at the current tick number)
-            body: o.body.value(w.tick),
-            turret: o.turret.value(w.tick),
-            // spec: S-0105 claim 6 (placed level, then turned toward the fire angle; First appearance: a drawn frame shows ε = n − t₀ with n the tick number current while it is drawn)
-            elevation: voxel::barrel_elevation_after(fire_angle, self.ticks_since_placed(id)),
+            body,
+            turret,
+            elevation,
             // spec: S-0105 claim 16 and S-0609 claim 14 (the animation-frame counter as the simulation keeps it; the bit pattern, taken modulo the frame count)
             anim: o.combat.anim_frame as u32,
             infantry,
@@ -5061,14 +5105,15 @@ impl Live {
             ground
         };
         let above = o.pos.z - surface;
+        let (body, turret, elevation) = mobile_angles(&self.world, o, fire_angle);
         Some(Mobile {
             kind: art_kind,
             idx,
             owner,
             pos: (o.pos.x, o.pos.y, o.pos.z),
-            body: o.body.value(self.world.tick),
-            turret: o.turret.value(self.world.tick),
-            elevation: voxel::barrel_elevation_after(fire_angle, self.ticks_since_placed(id)),
+            body,
+            turret,
+            elevation,
             anim: o.combat.anim_frame as u32,
             infantry,
             object: sim_code(id),
@@ -5816,14 +5861,16 @@ impl Live {
                 else {
                     continue;
                 };
-                let turret = o.turret.value(self.world.tick);
-                let key =
-                    crate::art::AnimatedKey::new(model, clip_idx, frame_step, steps, 0, turret, 0);
+                let (heading, turret, elevation) =
+                    super::build::building_orientation(o.turret.value(self.world.tick));
+                let key = crate::art::AnimatedKey::new(
+                    model, clip_idx, frame_step, steps, heading, turret, elevation,
+                );
                 sig.push(key);
                 anim_reqs.push(crate::art::AnimatedPoseRequest {
                     key,
                     model,
-                    body: 0,
+                    body: heading,
                     turret,
                     duration_sec: super::model_anim::AnimPoseDraw::duration_sec(duration_bits),
                 });
@@ -6181,6 +6228,7 @@ impl Live {
                 scene,
                 self.view_mode,
                 self.watch_sight.as_ref(),
+                self.drawn_view,
                 &mut sprite_budget,
                 |scene, pos| painter.tile_shade_for_cell(scene, palettes, pos.cell()),
             )

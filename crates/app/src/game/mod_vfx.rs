@@ -197,6 +197,25 @@ pub(crate) struct VfxSpriteSheet {
 }
 
 impl VfxSpriteSheet {
+    pub(crate) fn render_sheet(&self) -> Result<crate::art::Sheet, &'static str> {
+        let grid = crate::art::EffectGrid::new(
+            self.file.clone(),
+            self.columns,
+            self.rows,
+            self.offset,
+            self.scale,
+        );
+        // The archive loader already checked the encoded VFX byte limit.
+        let mut sheet = grid.with_decoded_limits(
+            self.image.clone(),
+            0,
+            MAX_VFX_IMAGE_PIXELS,
+            MAX_VFX_IMAGE_SIDE,
+        )?;
+        sheet.set_id(self.sheet_id);
+        Ok(sheet)
+    }
+
     pub(crate) fn frame_count(&self) -> usize {
         (self.columns * self.rows) as usize
     }
@@ -2047,6 +2066,32 @@ pub(in crate::game) async fn load_from_archive(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn scale_one_vfx_and_legacy_grids_keep_distinct_pixel_limits() {
+        for (columns, rows, width, height, legacy_ok, vfx_ok) in [
+            (4, 4, 1024, 1024, true, true),
+            (6, 4, 1536, 1024, false, true),
+            (8, 8, 2048, 2048, false, true),
+            (8, 8, 2056, 2048, false, false),
+        ] {
+            let image = Arc::new(RgbaImage::new(width, height));
+            let grid = crate::art::EffectGrid::new("test.png".into(), columns, rows, [0; 2], 1);
+            assert_eq!(grid.with_decoded(image.clone(), 0).is_ok(), legacy_ok);
+            let sheet = VfxSpriteSheet {
+                file: "test.png".into(),
+                image,
+                sheet_id: 7,
+                columns,
+                rows,
+                scale: 1,
+                physical_size: (width / columns, height / rows),
+                logical_size: ((width / columns) as i32, (height / rows) as i32),
+                offset: [0; 2],
+            };
+            assert_eq!(sheet.render_sheet().is_ok(), vfx_ok, "{width}x{height}");
+        }
+    }
 
     #[test]
     fn strict_vfx_manifest_validation_covers_events_duplicates_nulls_and_arrays() {

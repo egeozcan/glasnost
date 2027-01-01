@@ -19,8 +19,8 @@ use glasnost_sim::mutation::MakerEvent;
 use glasnost_sim::rules::{AnimRules, Kind as SimKind, SimRules};
 use glasnost_sim::world::{HouseId, Object, ObjectId, Pos, World};
 
-use super::build::find_type;
-use super::live::{import_kind, name_bytes, type_name};
+use super::build::{building_orientation, find_type, model_heading};
+use super::live::{MobileArtSettings, attitude, import_kind, mobile_angles, name_bytes, type_name};
 use super::watch::Sight as WatchSight;
 use super::{FastHashMap, FastHashSet};
 use crate::art::{AnimState, ClipBinding, Model, ResolvedClip};
@@ -846,6 +846,41 @@ pub(crate) struct UnitSnapshot {
     pub owner: Option<HouseId>,
 }
 
+impl UnitSnapshot {
+    fn capture(
+        w: &World,
+        o: &Object,
+        art_idx: Option<usize>,
+        mobile_meta: &MobileArtSettings,
+    ) -> Self {
+        let (facing, turret, elevation) = if o.kind == SimKind::Building {
+            building_orientation(o.turret.value(w.tick))
+        } else {
+            // Use the rendered type, including a deployed alternate. The view's
+            // rocking and jumpjet tilts never change the flight heading class.
+            let fire_angle = import_kind(o.kind)
+                .zip(art_idx)
+                .and_then(|key| mobile_meta.get(&key))
+                .map_or(voxel::DEFAULT_FIRE_ANGLE, |&(angle, _)| angle);
+            let (body, turret, elevation) = mobile_angles(w, o, fire_angle);
+            (
+                model_heading(attitude(w, o), body, turret),
+                turret,
+                elevation,
+            )
+        };
+        Self {
+            kind: o.kind,
+            type_index: o.type_index,
+            art_idx,
+            facing,
+            turret,
+            elevation,
+            owner: o.owner,
+        }
+    }
+}
+
 /// Unresolved death ghost frozen at kill time before `Live::redraw` resolves art.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingDeathGhost {
@@ -947,6 +982,7 @@ impl ModelAnimState {
 
     /// Reseeds observable pose history from the canonical world after a
     /// `ViewMode` switch or `Live::resume`, setting `attack_cutoff_tick = Some(shown_tick)`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reseed_from_world(
         &mut self,
         w: &World,
@@ -954,6 +990,7 @@ impl ModelAnimState {
         watch_sight: Option<&WatchSight>,
         types: &FastHashMap<(SimKind, u32), Option<usize>>,
         models: &BTreeMap<(Kind, usize), Model>,
+        mobile_meta: &MobileArtSettings,
         shown_tick: i32,
     ) {
         self.reset(Some(shown_tick));
@@ -970,18 +1007,18 @@ impl ModelAnimState {
             });
             self.prev_turret
                 .insert(o.id, (t_ang, shown_tick.saturating_sub(1)));
-            self.last_seen.insert(
-                o.id,
-                UnitSnapshot {
-                    kind: o.kind,
-                    type_index: o.type_index,
-                    art_idx: authorized_art_index(w, o, types, models),
-                    facing: o.body.value(w.tick),
-                    turret: o.turret.value(w.tick),
-                    elevation: voxel::ELEVATION_LEVEL,
-                    owner: o.owner,
-                },
-            );
+            let art_idx = authorized_art_index(w, o, types, models);
+            self.last_seen
+                .insert(o.id, UnitSnapshot::capture(w, o, art_idx, mobile_meta));
+            // The reseed frame already shows step zero of any resolved idle
+            // (or radar) binding. Its next uninterrupted tick may advance.
+            if let Some(key) = import_kind(o.kind).zip(art_idx)
+                && let Some(model) = models.get(&key)
+                && let Some((state, ClipBinding::Resolved(_))) =
+                    self.select_continuous_state(w, o, model, shown_tick)
+            {
+                self.clip_times.insert(o.id, (state, 0.0));
+            }
         }
     }
 
@@ -1088,6 +1125,7 @@ impl ModelAnimState {
         watch_sight: Option<&WatchSight>,
         types: &FastHashMap<(SimKind, u32), Option<usize>>,
         models: &BTreeMap<(Kind, usize), Model>,
+        mobile_meta: &MobileArtSettings,
     ) {
         // 1. Advance existing pending & resolved death ghosts (including deferred ticks).
         self.pending_ghosts.retain_mut(|pg| {
@@ -1213,32 +1251,18 @@ impl ModelAnimState {
             }
 
             // Update `last_seen` snapshot for potential death ghosts.
-            self.last_seen.insert(
-                o.id,
-                UnitSnapshot {
-                    kind: o.kind,
-                    type_index: o.type_index,
-                    art_idx,
-                    facing: o.body.value(w.tick),
-                    turret: o.turret.value(w.tick),
-                    elevation: voxel::ELEVATION_LEVEL,
-                    owner: o.owner,
-                },
-            );
+            self.last_seen
+                .insert(o.id, UnitSnapshot::capture(w, o, art_idx, mobile_meta));
 
             // Advance model-specific attack expiry & continuous clip_time accumulators.
-            let Some(art_kind) = import_kind(o.kind) else {
+            let Some(model) = import_kind(o.kind)
+                .zip(art_idx)
+                .and_then(|key| models.get(&key))
+                .filter(|model| model.is_animated())
+            else {
+                self.clip_times.remove(&o.id);
                 continue;
             };
-            let Some(idx) = art_idx else {
-                continue;
-            };
-            let Some(model) = models.get(&(art_kind, idx)) else {
-                continue;
-            };
-            if !model.is_animated() {
-                continue;
-            }
 
             // Expire attack clock against this model's attack binding if expired.
             if let Some(clock) = self.attack_clocks.get(&o.id) {
@@ -1254,9 +1278,16 @@ impl ModelAnimState {
                 }
             }
 
-            // Determine active continuous state and advance clip_time_ms.
-            if let Some((state, Some(ClipBinding::Resolved(clip)))) =
+            // A missing binding ends the previous state. Only a clock
+            // already active on the preceding tick accrues elapsed time.
+            let Some((state, ClipBinding::Resolved(clip))) =
                 self.select_continuous_state(w, o, model, shown_tick)
+            else {
+                self.clip_times.remove(&o.id);
+                continue;
+            };
+            if let Some((active, elapsed)) = self.clip_times.get_mut(&o.id)
+                && *active == state
             {
                 let move_mult = if state == AnimState::Move && clip.scale_with_speed {
                     let speed_lpt = if horizontal_disp_leptons > 0.0 {
@@ -1270,13 +1301,9 @@ impl ModelAnimState {
                 } else {
                     1.0
                 };
-                let entry = self.clip_times.entry(o.id).or_insert((state, 0.0));
-                if entry.0 != state {
-                    entry.0 = state;
-                    entry.1 = 0.0;
-                } else {
-                    entry.1 += dt_ms * clip.speed * move_mult;
-                }
+                *elapsed += dt_ms * clip.speed * move_mult;
+            } else {
+                self.clip_times.insert(o.id, (state, 0.0));
             }
         }
 
@@ -1382,11 +1409,11 @@ impl ModelAnimState {
         o: &Object,
         model: &Model,
         shown_tick: i32,
-    ) -> Option<(AnimState, Option<ClipBinding>)> {
-        let try_state = |state: AnimState| -> Option<(AnimState, Option<ClipBinding>)> {
+    ) -> Option<(AnimState, ClipBinding)> {
+        let try_state = |state: AnimState| -> Option<(AnimState, ClipBinding)> {
             match model.animations.get(state) {
-                Some(b) => Some((state, Some(b))),
-                None => model.animations.idle.map(|b| (AnimState::Idle, Some(b))),
+                Some(b) => Some((state, b)),
+                None => model.animations.idle.map(|b| (AnimState::Idle, b)),
             }
         };
         if self.is_moving(o, shown_tick) {
@@ -1398,7 +1425,7 @@ impl ModelAnimState {
         if self.is_radar_spinning(w, o) && model.animations.radar_spin.is_some() {
             return try_state(AnimState::RadarSpin);
         }
-        model.animations.idle.map(|b| (AnimState::Idle, Some(b)))
+        model.animations.idle.map(|b| (AnimState::Idle, b))
     }
 
     /// Evaluates the active `AnimPoseDraw` for an authorized object `o` with
@@ -1482,7 +1509,7 @@ impl ModelAnimState {
 
         // (5)-(8) Continuous states: move > turret_rotate > radar_spin > idle.
         let (state, binding) = self.select_continuous_state(w, o, model, shown_tick)?;
-        match binding? {
+        match binding {
             ClipBinding::Missing => Some(AnimPoseDraw::PinnedRest),
             ClipBinding::Resolved(clip) => {
                 let time_ms = self
@@ -1697,9 +1724,10 @@ mod tests {
         assert!(real_type_authorized(&w, mode, None, w.obj(enemy).unwrap()));
 
         let mut anim = ModelAnimState::default();
+        let meta = MobileArtSettings::default();
         let types = FastHashMap::default();
         let models = BTreeMap::new();
-        anim.reseed_from_world(&w, mode, None, &types, &models, 0);
+        anim.reseed_from_world(&w, mode, None, &types, &models, &meta, 0);
         anim.attack_clocks.insert(enemy, OneShotClock::new());
         assert!(anim.prev_pos.contains_key(&enemy));
 
@@ -1712,7 +1740,7 @@ mod tests {
         });
         assert!(!real_type_authorized(&w, mode, None, w.obj(enemy).unwrap()));
 
-        anim.advance_tick(&w, 50.0, 1, mode, None, &types, &models);
+        anim.advance_tick(&w, 50.0, 1, mode, None, &types, &models, &meta);
         assert!(!anim.prev_pos.contains_key(&enemy));
         assert!(!anim.attack_clocks.contains_key(&enemy));
     }
@@ -1740,6 +1768,51 @@ mod alternate_model_tests {
         model.animations.idle = Some(clip(0, true));
         model.animations.attack = Some(clip(1, false));
         model
+    }
+
+    #[test]
+    fn non_looping_move_restarts_after_absent_or_missing_idle() {
+        for idle in [None, Some(ClipBinding::Missing)] {
+            let mut w = testkit::game_with(&testkit::combat_ruleset(), 24, 3);
+            let id = testkit::spawn(
+                &mut w,
+                SimKind::Vehicle,
+                "CART",
+                0,
+                testkit::mid(24, 0, 0),
+                0,
+            );
+            let types = FastHashMap::from_iter([(
+                (SimKind::Vehicle, w.obj(id).unwrap().type_index),
+                Some(0),
+            )]);
+            let mut model = animated(0, 1.0);
+            model.animations.r#move = model.animations.attack.take();
+            model.animations.idle = idle;
+            let models = BTreeMap::from([((Kind::Vehicles, 0), model)]);
+            let model = &models[&(Kind::Vehicles, 0)];
+            let Some(ClipBinding::Resolved(clip)) = model.animations.r#move else {
+                unreachable!()
+            };
+            let mut anim = ModelAnimState::default();
+            let mode = ViewMode::Overview;
+            let meta = MobileArtSettings::default();
+            anim.reseed_from_world(&w, mode, None, &types, &models, &meta, 0);
+            let mut tick = |moving| {
+                w.tick += 1;
+                if moving {
+                    w.obj_mut(id).unwrap().pos.x += 8;
+                }
+                anim.advance_tick(&w, 100.0, w.tick, mode, None, &types, &models, &meta);
+                anim.evaluate_object(&w, w.obj(id).unwrap(), model, w.tick)
+            };
+            for step in [0, 2, 4, 5, 7, 7, 7] {
+                assert_eq!(tick(true), Some(AnimPoseDraw::from_clip(clip, step)));
+            }
+            assert_eq!(tick(false), idle.map(|_| AnimPoseDraw::PinnedRest));
+            assert_eq!(tick(true), Some(AnimPoseDraw::from_clip(clip, 0)));
+            assert_eq!(tick(true), Some(AnimPoseDraw::from_clip(clip, 2)));
+        }
     }
 
     /// spec: S-0517 claim 12. The alternate has its own speed and attack expiry.
@@ -1770,8 +1843,9 @@ mod alternate_model_tests {
                 models.insert((Kind::Vehicles, 0), animated(0, 1.0));
             }
             let mut anim = ModelAnimState::default();
+            let meta = MobileArtSettings::default();
             let mode = ViewMode::Overview;
-            anim.reseed_from_world(&w, mode, None, &types, &models, 0);
+            anim.reseed_from_world(&w, mode, None, &types, &models, &meta, 0);
             let advance = |anim: &mut ModelAnimState, w: &mut World, shot: bool| {
                 w.tick += 1;
                 let effects: Vec<_> = shot
@@ -1792,7 +1866,7 @@ mod alternate_model_tests {
                     mode,
                     None,
                 );
-                anim.advance_tick(w, 50.0, w.tick, mode, None, &types, &models);
+                anim.advance_tick(w, 50.0, w.tick, mode, None, &types, &models, &meta);
                 let idx = anim.last_seen[&id].art_idx.unwrap();
                 let model = models.get(&(Kind::Vehicles, idx))?;
                 let pose = anim.evaluate_object(w, w.obj(id).unwrap(), model, w.tick)?;
@@ -1807,7 +1881,7 @@ mod alternate_model_tests {
             };
             let _ = advance(&mut anim, &mut w, true);
             w.obj_mut(id).unwrap().econ.deploy.form = Form::Deployed;
-            for step in [2, 4, 6] {
+            for step in [0, 2, 4] {
                 assert_eq!(advance(&mut anim, &mut w, false), Some((1, 0, step)));
             }
             assert_eq!(anim.last_seen[&id].type_index, base);
@@ -1815,11 +1889,11 @@ mod alternate_model_tests {
             for step in [2, 4, 5, 7] {
                 assert_eq!(advance(&mut anim, &mut w, false), Some((1, 1, step)));
             }
-            assert_eq!(advance(&mut anim, &mut w, false), Some((1, 0, 2)));
+            assert_eq!(advance(&mut anim, &mut w, false), Some((1, 0, 0)));
             assert!(!anim.attack_clocks.contains_key(&id));
             let _ = advance(&mut anim, &mut w, true);
             w.obj_mut(id).unwrap().econ.deploy.form = Form::Mobile;
-            for step in [1, 2] {
+            for step in [0, 1] {
                 assert_eq!(
                     advance(&mut anim, &mut w, false),
                     animated_base.then_some((0, 0, step))
@@ -1827,7 +1901,7 @@ mod alternate_model_tests {
             }
             assert!(!anim.attack_clocks.contains_key(&id));
             w.obj_mut(id).unwrap().econ.deploy.form = Form::Deployed;
-            anim.reseed_from_world(&w, mode, None, &types, &models, w.tick);
+            anim.reseed_from_world(&w, mode, None, &types, &models, &meta, w.tick);
             assert_eq!(anim.last_seen[&id].art_idx, Some(1));
             let mut held = animated(0, 1.0);
             held.animations.deploy = held.animations.idle;
