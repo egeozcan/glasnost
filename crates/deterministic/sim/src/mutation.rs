@@ -875,6 +875,9 @@ pub(crate) fn try_make(
     };
     // spec: S-0611 claim 10 (a fresh object of the made type: full health, starting experience under S-0311 claim 11, no passengers, no inherited order)
     // spec: S-0611 claim 14 and F5 (the attempt creates the whole creation set, refused or not, every member owned by the attempt's house; the position-choice draw comes after the whole set)
+    if !w.gameplay_can_create(Kind::Infantry, ty) {
+        return Attempt::Refused;
+    }
     let unit = crate::objects::create(w, Kind::Infantry, ty, Some(house));
     if !place(w, unit, pos) {
         // spec: S-0611 claims 11 and 14 (no unit appears; our engine builds none of the creation set, a documented departure; the set's creation draws, then the position-choice draw where claim 10's choice applies, are not undone)

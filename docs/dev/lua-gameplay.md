@@ -214,7 +214,7 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 | `game.set_terrain(x, y, terrain_type)` / `game.clear_terrain(x, y)` | Places (on clear buildable land) or removes terrain objects on usable cell `(x, y)`. |
 | `game.order_group(units, kind, a, b)` | Helper issuing `"move"`, `"attack_move"`, `"attack"`, `"attack_cell"`, `"stop"`, `"deploy"`, `"guard"` or `"scatter"` to every unit in array `units`. |
 | `game.defeat_house(house_id [, destroy_units])` | Defeats a contender player house (`destroy_units` defaults to `true`). |
-| `game.declare_winner(house_or_array)` | Commits a win for one player house or an array of up to 16 player houses (all other player houses receive a loss). When called in `after_tick`, the match finalizes on the next tick; when called in the `start` batch (tick 0), it finalizes at the end of tick 0. |
+| `game.declare_winner(house_or_array)` | Commits a win for one player house or an array of up to 16 player houses (all other player houses receive a loss). Commands are decoded when the callback finishes, so pass a dedicated array and do not mutate it afterwards in the same batch. When called in `after_tick`, the match finalizes on the next tick; when called in the `start` batch (tick 0), it finalizes at the end of tick 0. |
 | `game.declare_draw()` | Commits a draw (all player houses receive a loss) with the same finalization timing as `declare_winner`. |
 | `game.notify(text)` | One status message per batch of 1–96 printable ASCII characters (`Mod /` prefix). |
 | `game.log(value)` | Bounded developer log helper: up to 32 lines per invocation and 160 printable ASCII bytes per line. Surfaces in the dev log and `mod_tool check` JSON `logs` without entering `Program::digest()` or simulation hashes. |
@@ -241,7 +241,8 @@ Each batch gets a fresh VM with the shared integer Lua profile. Use local functi
   * **4** superweapons / paradrops (`trigger_superweapon` / `trigger_paradrop`)
   * **16** shroud/reveal operations
   * **32** terrain/ore/overlay mutations
-* A runtime error, exhausted limit, invalid query, invalid command or invalid memory discards the **entire batch**, including commands, notice, memory edits and PRNG advances. Earlier batches remain committed. That script stops for the match and reports its one-based position, batch tick and reason while other scripts keep running.
+* A runtime error, exhausted VM/per-batch limit, invalid query, invalid command or invalid memory discards the **entire batch**, including commands, notice, memory edits and PRNG advances. Earlier batches remain committed. That script stops for the match and reports its one-based position, batch tick and reason while other scripts keep running.
+* Dynamic apply-time refusals—such as the 4,096-object global world cap, a blocked spawn cell, or an unsafe `transform`—safely no-op that individual action (and any same-batch follow-up commands on its pending token) without faulting the script or rolling back unrelated commands.
 
 ## Custom game-mode patterns
 
@@ -251,7 +252,9 @@ Each batch gets a fresh VM with the shared integer Lua profile. Use local functi
 -- manifest: { "file": "koth.lua", "events": ["start"], "every": 15, "override_victory": true }
 if game.tick == 0 then
     memory.scores = { [0] = 0, [1] = 0 }
-    memory.hill = { x = 20, y = 20, r = 5 }
+    -- Derive a playable hill center from the active map's isometric grid.
+    local mid = game.map.coordinate_side // 2
+    memory.hill = { x = mid, y = mid, r = 5 }
     return
 end
 local hill = memory.hill
@@ -278,15 +281,23 @@ end
 
 ```lua
 -- manifest: { "file": "waves.lua", "events": ["start"], "every": 30, "override_victory": true }
+-- Replace "MTNK" with any valid mobile unit ID from your active ruleset.
 if game.tick == 0 then
     memory.wave = 0
     return
 end
 memory.wave = memory.wave + 1
-local dx = game.rand_int(-2, 2)
-local u = game.spawn_unit("CART", 1, 25 + dx, 25)
-unit.set_tag(u, "wave", memory.wave)
-unit.order_attack_move(u, 10, 10)
+local mid = game.map.coordinate_side // 2
+local sx = mid + game.rand_int(-2, 2)
+local sy = mid + game.rand_int(-2, 2)
+if game.cell(sx, sy).usable then
+    local u = game.spawn_unit("MTNK", 1, sx, sy)
+    unit.set_tag(u, "wave", memory.wave)
+    local h0 = game.house(0)
+    if h0.start_x then
+        unit.order_attack_move(u, h0.start_x, h0.start_y)
+    end
+end
 ```
 
 ## Check and reproduce

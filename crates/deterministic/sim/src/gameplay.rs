@@ -545,7 +545,7 @@ pub(crate) fn weapon_fired(
     owner: Option<HouseId>,
     pos: Pos,
     weapon: WeaponId,
-    target: Target,
+    (target, target_cell): (Target, CellXY),
 ) {
     if !w
         .gameplay_events
@@ -554,12 +554,9 @@ pub(crate) fn weapon_fired(
     {
         return;
     }
-    let (target_cell, target_obj) = match target {
-        Target::Cell(c) => (c, None),
-        Target::Object(tid) => {
-            let c = w.obj(tid).map_or(pos.cell(), |o| o.pos.cell());
-            (c, Some(tid))
-        }
+    let target_obj = match target {
+        Target::Cell(_) => None,
+        Target::Object(tid) => Some(tid),
     };
     let ev = Event {
         kind: EventKind::WeaponFired,
@@ -1558,12 +1555,18 @@ impl Action {
                 if !(1..=strength).contains(&hp) {
                     return;
                 }
-                let before = w.obj(id).map_or(0, |o| o.health);
+                let (before, owner) = w.obj(id).map_or((0, None), |o| (o.health, o.owner));
                 if let Some(o) = w.obj_mut(id) {
                     o.health = hp;
+                    o.econ.building.noticed_health = hp;
                 }
                 if hp > before {
                     crate::combat::heal::smoke_heal_mark(w, id, hp, strength);
+                }
+                if hp != before
+                    && let Some(h) = owner
+                {
+                    crate::econ::power::recalc(w, h);
                 }
             }
             Self::BuildingRepair { target, amount } => {
@@ -1574,16 +1577,20 @@ impl Action {
                     return;
                 }
                 let strength = crate::combat::damage::strength(w, id);
-                let before = w.obj(id).map_or(0, |o| o.health);
+                let (before, owner) = w.obj(id).map_or((0, None), |o| (o.health, o.owner));
                 if strength < before {
                     return;
                 }
                 let after = before.saturating_add(amount).min(strength);
                 if let Some(o) = w.obj_mut(id) {
                     o.health = after;
+                    o.econ.building.noticed_health = after;
                 }
                 if after > before {
                     crate::combat::heal::smoke_heal_mark(w, id, after, strength);
+                    if let Some(h) = owner {
+                        crate::econ::power::recalc(w, h);
+                    }
                 }
             }
             Self::SpawnUnit {
@@ -1615,6 +1622,14 @@ impl Action {
                 let Some(id) = ctx.resolve(target) else {
                     return;
                 };
+                let joiner = if building {
+                    live_building(w, id).and_then(|o| {
+                        crate::walls::joiner(w, o.type_index)
+                            .map(|j| (j, o.pos.cell(), o.foundation))
+                    })
+                } else {
+                    None
+                };
                 let ok = if building {
                     live_building(w, id).is_some()
                 } else {
@@ -1622,6 +1637,9 @@ impl Action {
                 };
                 if ok {
                     crate::objects::remove(w, id);
+                    if let Some((j, cell, foundation)) = joiner {
+                        crate::walls::joiner_changed(w, j, cell, foundation);
+                    }
                 }
             }
             Self::TransformUnit {
@@ -1850,7 +1868,9 @@ impl Action {
                 if cost > 0 && w.objects.len().saturating_add(cost) > MAX_WORLD_OBJECTS {
                     return;
                 }
+                w.gameplay_object_cap = true;
                 crate::superweapons::launch::trigger_scripted(w, house, sw, cell, source);
+                w.gameplay_object_cap = false;
             }
             Self::TriggerParadrop {
                 house,
@@ -1998,6 +2018,7 @@ fn trigger_weapon_at(w: &mut World, weapon: WeaponId, point: Pos, owner: Option<
     let wr = w.rules().combat.weapon(weapon);
     let damage = wr.damage;
     let warhead = wr.warhead;
+    w.gameplay_object_cap = true;
     detonate(
         w,
         Detonation {
@@ -2009,6 +2030,7 @@ fn trigger_weapon_at(w: &mut World, weapon: WeaponId, point: Pos, owner: Option<
             resources: true,
         },
     );
+    w.gameplay_object_cap = false;
 }
 
 fn spawn_unit_in_world(
@@ -2319,13 +2341,20 @@ fn transform_building_in_world(w: &mut World, old_id: ObjectId, new_type: u32) -
         .gameplay_ext
         .as_ref()
         .and_then(|g| g.tags.get(&old_id).cloned());
+    let old_joiner = crate::walls::joiner(w, old.type_index);
     crate::objects::remove(w, old_id);
+    if let Some(j) = old_joiner {
+        crate::walls::joiner_changed(w, j, top_left, old.foundation);
+    }
     let new_id = crate::objects::create(w, Kind::Building, new_type, Some(owner));
     crate::econ::placement::put_instant(w, new_id, top_left);
     let max_hp = crate::combat::damage::strength(w, new_id).max(1);
+    let final_hp = scaled_hp.min(max_hp);
     if let Some(o) = w.obj_mut(new_id) {
-        o.health = scaled_hp.min(max_hp);
+        o.health = final_hp;
+        o.econ.building.noticed_health = final_hp;
     }
+    crate::econ::power::recalc(w, owner);
     if let Some(tags) = saved_tags
         && !tags.is_empty()
     {

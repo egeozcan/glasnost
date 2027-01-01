@@ -288,6 +288,11 @@ pub fn issue(w: &mut World, house: HouseId, order: Order) -> bool {
     if matches!(order, Order::Routed(_)) {
         return false;
     }
+    // A defeated house (including one with surviving units under `defeat_house(h, false)`)
+    // cannot submit external player/network orders.
+    if crate::econ::victory::defeated(w, house) {
+        return false;
+    }
     // nocite: our own input validation (#219): a cell outside the window is refused before any arithmetic on it; S-0213 claim 4 checks no cell, and S-0513 claims 1 and 3 take off-map cells, which the window keeps
     if !in_window(&order) {
         return false;
@@ -488,6 +493,9 @@ pub fn apply_pending(w: &mut World) {
     for hi in 0..w.houses.len() {
         let house = HouseId(hi as u8);
         let orders = std::mem::take(&mut w.houses[hi].pending);
+        if crate::econ::victory::defeated(w, house) {
+            continue;
+        }
         // spec: S-0213 claim 3 (non-behaviour orders first, in issue order)
         // design: C7-P5 yield (only an order that takes effect ends a unit's giving way: `path::order_given` in the stop, scatter and deploy arms and in `apply_behaviour`, #300)
         for o in orders.iter().filter(|o| !is_behaviour(o)) {

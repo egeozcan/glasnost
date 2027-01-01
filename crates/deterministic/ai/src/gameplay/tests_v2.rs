@@ -2438,3 +2438,221 @@ fn house_classification_mind_control_transfer_out_of_order_winners_and_malformed
     assert_eq!(w_mc.obj(vic_u).unwrap().owner, Some(HouseId(1)));
     assert_eq!(w_mc.obj(vic_b).unwrap().owner, Some(HouseId(1)));
 }
+
+#[test]
+fn defeated_house_orders_blocked_power_health_synced_and_scripted_survivors_capped() {
+    use glasnost_sim::gameplay::MAX_WORLD_OBJECTS;
+    use glasnost_sim::orders::{self, Order};
+    use glasnost_sim::rules::Behaviour;
+    use glasnost_sim::world::Target;
+
+    // 1. Defeated house with surviving units (`defeat_house(1, false)`) cannot issue
+    //    local or network orders, while scripted orders still work.
+    for is_net in [false, true] {
+        let mut setup = fixture::setup(193);
+        setup.skirmish.network = is_net;
+        let prog = Program::compile_with(
+            "if game.tick == 0 then game.defeat_house(1, false) end",
+            &["start"],
+            None,
+            false,
+            ProgramOptions {
+                override_victory: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "duel",
+            fixture::catalogue(),
+            setup,
+        )
+        .unwrap();
+        if is_net {
+            g.install_room_scripts_with_named(None, &[], std::slice::from_ref(&prog))
+                .unwrap();
+        } else {
+            g.set_gameplay_scripts(std::slice::from_ref(&prog)).unwrap();
+        }
+        g.step();
+        assert!(victory::defeated(&g.world, HouseId(1)));
+        let h1_unit = g
+            .world
+            .objects
+            .values()
+            .find(|o| o.on_map && o.owner == Some(HouseId(1)))
+            .expect("house 1 unit survives")
+            .id;
+        let move_order = Order::Behaviour {
+            actor: h1_unit,
+            behaviour: Behaviour::Move,
+            attack_move: false,
+            target: None,
+            dest: Some(Target::Cell(fixture::at(0, 0))),
+        };
+        // External order refused for defeated house (both local and network!).
+        assert!(!orders::issue(&mut g.world, HouseId(1), move_order.clone()));
+        // Even a pre-queued pending order for a defeated house is dropped in apply_pending.
+        g.world.houses[1].pending.push(move_order);
+        orders::apply_pending(&mut g.world);
+        assert_eq!(g.world.obj(h1_unit).unwrap().dest, None);
+    }
+
+    // 2. Building health mutations around `set_power_offset` keep cached power output
+    //    accurate AND blackout expiry boundary (`w.tick == blackout_end`) keeps output at 0.
+    let mut w = glasnost_sim::load::new_game(
+        extended_rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(193),
+    )
+    .unwrap();
+    let plant = testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "POWERPLANT",
+        0,
+        fixture::at(0, 0),
+        0,
+    );
+    glasnost_sim::econ::power::recalc(&mut w, HouseId(0));
+    let full_out = glasnost_sim::econ::power::totals(&w, HouseId(0)).0;
+    assert_eq!(full_out, 100);
+    let p_hp = Program::compile(
+        &format!(
+            "local b = game.building_by_id({})\nbuilding.set_health(b, 1)\nhouse.set_power_offset(0, 10, 0)\nbuilding.set_health(b, b.max_health)",
+            plant.0
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_hp = Scripts::new(&[p_hp]).unwrap();
+    sc_hp.before_tick(&mut w, 193);
+    assert_eq!(sc_hp.faults().next(), None);
+    // Full power restored immediately: 100 (plant at max HP) + 10 (offset) = 110!
+    assert_eq!(glasnost_sim::econ::power::totals(&w, HouseId(0)).0, 110);
+
+    // Blackout expiry boundary: when `w.tick == blackout_end`, `recalc` MUST keep output at 0.
+    w.tick = 50;
+    w.houses[0].econ.power.blackout_end = Some(50);
+    glasnost_sim::econ::power::recalc(&mut w, HouseId(0));
+    assert_eq!(glasnost_sim::econ::power::totals(&w, HouseId(0)).0, 0);
+
+    // 3. Scripted lethal detonation on a crewed building at MAX_WORLD_OBJECTS MUST NOT
+    //    exceed MAX_WORLD_OBJECTS via destruction survivors.
+    let mut r_surv = fixture::ruleset();
+    r_surv.sides = vec![glasnost_rules::schema::Side {
+        name: "First".into(),
+        members: vec![],
+    }];
+    r_surv.sim.countries.get_mut("Alphaland").unwrap().econ.side = Some("First".into());
+    r_surv.sim.general.economy.refund_percent = Some(Decimal("1".into()));
+    r_surv.sim.general.crew_escape = Some(Decimal("1".into()));
+    r_surv.sim.general.allied_survivor_divisor = Some(100);
+    r_surv.sim.general.soviet_survivor_divisor = Some(100);
+    r_surv.sim.general.allied_crew = Some("WALKER".into());
+    r_surv.sim.general.soviet_crew = Some("WALKER".into());
+    let pp = r_surv.sim.buildings.get_mut("POWERPLANT").unwrap();
+    pp.crewed = Some(true);
+    pp.cost = Some(500);
+    pp.foundation = Some([3, 3]);
+    r_surv.sim.weapons.insert(
+        "NUKE_KILL".into(),
+        WeaponType {
+            damage: Some(10_000),
+            rof: Some(10),
+            range: Some(Decimal("5".into())),
+            speed: Some(100),
+            projectile: Some("Bullet".into()),
+            warhead: Some("HE".into()),
+            ..Default::default()
+        },
+    );
+    let surv_rules = Arc::new(SimRules::new(&r_surv, "synthetic-surv"));
+    // First confirm the fixture genuinely spawns survivors when below the cap.
+    let mut w_below = glasnost_sim::load::new_game(
+        surv_rules.clone(),
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(193),
+    )
+    .unwrap();
+    let b_below = testkit::spawn(
+        &mut w_below,
+        Kind::Building,
+        "POWERPLANT",
+        0,
+        fixture::at(0, 0),
+        0,
+    );
+    let before_inf = w_below
+        .objects
+        .iter()
+        .filter(|(_, o)| o.kind == Kind::Infantry)
+        .count();
+    let p_below = Program::compile(
+        &format!(
+            "game.trigger_weapon_on('NUKE_KILL', game.building_by_id({}), 1)",
+            b_below.0
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_below = Scripts::new(&[p_below]).unwrap();
+    sc_below.before_tick(&mut w_below, 193);
+    assert_eq!(sc_below.faults().next(), None);
+    let after_inf = w_below
+        .objects
+        .iter()
+        .filter(|(_, o)| o.kind == Kind::Infantry)
+        .count();
+    assert!(
+        after_inf > before_inf,
+        "crewed building detonation below cap must spawn survivors"
+    );
+
+    // Now at MAX_WORLD_OBJECTS, survivors must be capped so live objects never exceed MAX_WORLD_OBJECTS.
+    let mut w_cap = glasnost_sim::load::new_game(
+        surv_rules,
+        &fixture::map(),
+        fixture::catalogue(),
+        &fixture::setup(193),
+    )
+    .unwrap();
+    let crew_bldg = testkit::spawn(
+        &mut w_cap,
+        Kind::Building,
+        "POWERPLANT",
+        0,
+        fixture::at(0, 0),
+        0,
+    );
+    while w_cap.objects.len() < MAX_WORLD_OBJECTS {
+        glasnost_sim::objects::create(&mut w_cap, Kind::Vehicle, 0, Some(HouseId(0)));
+    }
+    assert_eq!(w_cap.objects.len(), MAX_WORLD_OBJECTS);
+    let p_kill = Program::compile(
+        &format!(
+            "game.trigger_weapon_on('NUKE_KILL', game.building_by_id({}), 1)",
+            crew_bldg.0
+        ),
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sc_kill = Scripts::new(&[p_kill]).unwrap();
+    sc_kill.before_tick(&mut w_cap, 193);
+    assert_eq!(sc_kill.faults().next(), None);
+    assert!(
+        w_cap.objects.len() <= MAX_WORLD_OBJECTS,
+        "scripted weapon survivors must never exceed MAX_WORLD_OBJECTS: {}",
+        w_cap.objects.len()
+    );
+}

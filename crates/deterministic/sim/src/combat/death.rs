@@ -1450,6 +1450,9 @@ fn crew(w: &mut World, id: ObjectId, hit: &Hit) {
         .map_or(0, |u| u.strength);
     let top = s / 2; // spec: S-0312 claim 13 (crew health R(5, trunc(S / 2)))
     // spec: S-0312 claim 13 (a crew that is due takes the creation draw whether or not it can then be placed)
+    if !w.gameplay_can_create(Kind::Infantry, crew_type) {
+        return;
+    }
     let cid = crate::objects::create(w, Kind::Infantry, crew_type, o.owner);
     let Some((pos, layer)) = crew_position(w, id, cid) else {
         // spec: S-0312 claim 13 (a crew that gets no position, or whose placement is refused, never enters play and takes no health draw); S-0611 claim 14 (nor does its creation set)

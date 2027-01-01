@@ -576,13 +576,8 @@ pub fn recalc(w: &mut World, h: HouseId) {
     if hi >= w.houses.len() {
         return;
     }
-    let t = w.tick;
     let was_low = low_power(w, h);
-    let timed = w.houses[hi]
-        .econ
-        .power
-        .blackout_end
-        .is_some_and(|end| t < end);
+    let timed = blackout_running(w, h);
     let ids = counted(w, h);
     let mut o = 0i32;
     let mut d = 0i32;

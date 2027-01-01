@@ -132,6 +132,10 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
     else {
         return false;
     };
+    let target_cell = match target {
+        Target::Cell(c) => c,
+        Target::Object(tid) => w.obj(tid).map_or(pos.cell(), |o| o.pos.cell()),
+    };
     // spec: S-0608 claim 16 (Q-1442: a weapon that is both suicide and draining makes the suicide hit instead of the drain attempt: no attachment, no drain-specific target clearing, no ordinary shot)
     if rules.combat.weapon(weapon).suicide {
         // spec: S-0519 claim 11 (a suicide shot creates no projectile, plays no report, starts no rearm countdown and uses no ammunition: the firer takes one hit of its type's strength instead)
@@ -147,7 +151,7 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
                 owner,
                 pos,
                 weapon,
-                target,
+                (target, target_cell),
             );
         }
         return true;
@@ -179,7 +183,7 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
                 owner,
                 pos,
                 weapon,
-                target,
+                (target, target_cell),
             );
         }
         return true;
@@ -383,6 +387,10 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
         crate::parasite::fired(w, firer, carrier, target);
     }
     if w.gameplay_events.is_some() {
+        let shot_cell = match shot_target {
+            Target::Cell(c) => c,
+            Target::Object(_) => target_cell,
+        };
         crate::gameplay::weapon_fired(
             w,
             firer,
@@ -393,7 +401,7 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
             owner,
             pos,
             weapon,
-            shot_target,
+            (shot_target, shot_cell),
         );
     }
     true

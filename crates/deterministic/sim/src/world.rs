@@ -670,6 +670,11 @@ pub struct World {
     /// in `save` so standard matches keep their exact bytes.
     #[serde(skip)]
     pub gameplay_ext: Option<Box<crate::gameplay::GameplayExt>>,
+    /// Transient flag active only while applying gameplay-scripted weapons or
+    /// superweapons so synchronous secondary object creation (e.g. building
+    /// survivors, crew, mutation) obeys `gameplay::MAX_WORLD_OBJECTS`.
+    #[serde(skip)]
+    pub gameplay_object_cap: bool,
 }
 
 impl World {
@@ -764,6 +769,17 @@ impl World {
         if self.gameplay_ext.as_ref().is_some_and(|g| g.is_empty()) {
             self.gameplay_ext = None;
         }
+    }
+
+    /// Whether synchronous secondary object creation during a gameplay action
+    /// fits within `gameplay::MAX_WORLD_OBJECTS`. Always `true` outside
+    /// scripted weapon/superweapon application.
+    pub(crate) fn gameplay_can_create(&self, kind: Kind, type_index: u32) -> bool {
+        if !self.gameplay_object_cap {
+            return true;
+        }
+        let cost = crate::objects::creation_set_size(self, kind, type_index);
+        self.objects.len().saturating_add(cost) <= crate::gameplay::MAX_WORLD_OBJECTS
     }
 
     /// Remove any gameplay tags attached to `id` and drop empty extension state.
