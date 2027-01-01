@@ -484,60 +484,6 @@ pub(crate) fn uses_maker_route(w: &World, anim_name: &str, dir: DeployDir) -> bo
     !bouncing && glasnost_sim::mutation::makes_infantry(w, idx)
 }
 
-/// Creation-time hover-safe positional correspondence predicate (Section 1.4, N03, Q01).
-pub(crate) fn deploy_event_matches_vehicle(
-    w: &World,
-    event_pos: Pos,
-    pre_tick_pos: Pos,
-    cur_pos: Pos,
-) -> bool {
-    if event_pos == pre_tick_pos || event_pos == cur_pos {
-        return true;
-    }
-    let xy_match = (event_pos.x, event_pos.y) == (pre_tick_pos.x, pre_tick_pos.y)
-        || (event_pos.x, event_pos.y) == (cur_pos.x, cur_pos.y);
-    if !xy_match {
-        return false;
-    }
-    let surface_z = w.surface_at(event_pos.x, event_pos.y);
-    let min_z = pre_tick_pos.z.min(cur_pos.z).min(surface_z);
-    let max_z = pre_tick_pos.z.max(cur_pos.z);
-    event_pos.z >= min_z && event_pos.z <= max_z
-}
-
-fn disappeared_pos_matches(
-    w: &World,
-    event_pos: Pos,
-    prev_pos: Pos,
-    kill_pos: Option<Pos>,
-    cur_pos: Option<Pos>,
-) -> bool {
-    let surface_z = w.surface_at(event_pos.x, event_pos.y);
-    if event_pos == prev_pos {
-        return true;
-    }
-    if (event_pos.x, event_pos.y) == (prev_pos.x, prev_pos.y)
-        && event_pos.z >= prev_pos.z.min(surface_z)
-        && event_pos.z <= prev_pos.z.max(surface_z)
-    {
-        return true;
-    }
-    if let Some(kp) = kill_pos
-        && (kp == event_pos
-            || ((kp.x, kp.y) == (event_pos.x, event_pos.y)
-                && event_pos.z >= kp.z.min(surface_z)
-                && event_pos.z <= kp.z.max(surface_z)))
-    {
-        return true;
-    }
-    if let Some(cp) = cur_pos
-        && deploy_event_matches_vehicle(w, event_pos, prev_pos, cp)
-    {
-        return true;
-    }
-    false
-}
-
 /// Captures viewer-independent `PrevVehicleState` snapshot for all vehicles in `w`.
 pub(crate) fn snapshot_vehicle_states(w: &World) -> FastHashMap<ObjectId, PrevVehicleState> {
     let mut out = FastHashMap::default();
@@ -566,33 +512,121 @@ pub(crate) fn max_deploy_travel_speed(rules: &SimRules, o: &Object) -> i64 {
     i64::from(u.speed.max(0))
 }
 
-#[derive(Clone)]
-struct DeployCandidateEvent {
-    effect_idx: usize,
-    pos: Pos,
+#[derive(Hash, PartialEq, Eq)]
+struct DeployKey {
     anim_upper: Vec<u8>,
     maker_route: bool,
-    eff_reverse: bool,
+    reverse: bool,
 }
 
-#[derive(Clone)]
-struct SurvivingTransition {
-    id: ObjectId,
-    pre_pos: Pos,
-    cur_pos: Pos,
-    anim_upper: Vec<u8>,
-    maker_route: bool,
-    expected_reverse: bool,
+#[derive(Default)]
+struct DeployLevel {
+    events: Vec<usize>,
+    ambiguous_through: Option<i32>,
 }
 
-#[derive(Clone)]
-struct DisappearedCandidate {
-    id: ObjectId,
-    prev_pos: Pos,
-    cur_pos: Option<Pos>,
-    anim_upper: Vec<u8>,
-    maker_route: bool,
-    expected_reverse: bool,
+#[derive(Default)]
+struct DeployGroup {
+    columns: FastHashMap<(i32, i32), BTreeMap<i32, DeployLevel>>,
+    transitions: usize,
+}
+
+/// A transition can emit anywhere between the surface and its hover height
+/// at either endpoint (Section 1.4, N03, Q01). Count a shared XY only once.
+fn deploy_spans(w: &World, pre: Pos, cur: Pos) -> impl Iterator<Item = (Pos, i32)> {
+    let high = pre.z.max(cur.z);
+    let low = pre.z.min(cur.z);
+    std::iter::once(pre)
+        .chain(((pre.x, pre.y) != (cur.x, cur.y)).then_some(cur))
+        .map(move |p| (Pos::new(p.x, p.y, low.min(w.surface_at(p.x, p.y))), high))
+}
+
+impl DeployGroup {
+    fn add_event(&mut self, pos: Pos, idx: usize) {
+        self.columns
+            .entry((pos.x, pos.y))
+            .or_default()
+            .entry(pos.z)
+            .or_default()
+            .events
+            .push(idx);
+    }
+
+    // Mark an entire interval with one update. Even a crowd of vehicles
+    // overlapping a stack of events never materializes a list of pairs.
+    fn block(&mut self, low: Pos, high: i32) {
+        if let Some(column) = self.columns.get_mut(&(low.x, low.y))
+            && let Some((_, level)) = column.range_mut(low.z..=high).next()
+        {
+            level.ambiguous_through = level.ambiguous_through.max(Some(high));
+        }
+    }
+
+    fn claim(
+        &mut self,
+        w: &World,
+        id: ObjectId,
+        pre: Pos,
+        cur: Pos,
+        sources: &mut [DeployAnimSource],
+    ) {
+        self.transitions += 1;
+        // Two hits already disprove uniqueness. Height lookups are bounded
+        // by the distinct i32 heights at this XY, independent of stack size.
+        let pair = {
+            let columns = &self.columns;
+            let mut hits = deploy_spans(w, pre, cur).flat_map(|(low, high)| {
+                columns
+                    .get(&(low.x, low.y))
+                    .into_iter()
+                    .flat_map(move |column| column.range(low.z..=high))
+                    .flat_map(|(_, level)| level.events.iter().copied())
+            });
+            (hits.next(), hits.next())
+        };
+        match pair {
+            (Some(idx), None) => {
+                sources[idx] = match sources[idx] {
+                    DeployAnimSource::Unrelated => DeployAnimSource::Owned(id),
+                    _ => DeployAnimSource::Ambiguous,
+                };
+            }
+            (_, Some(_)) => {
+                for (low, high) in deploy_spans(w, pre, cur) {
+                    self.block(low, high);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    fn resolve(self, sources: &mut [DeployAnimSource]) {
+        let mut paired = 0;
+        for column in self.columns.values() {
+            let mut blocked = None;
+            for (&z, level) in column {
+                blocked = blocked.max(level.ambiguous_through);
+                for &idx in &level.events {
+                    if blocked.is_some_and(|end| z <= end) {
+                        sources[idx] = DeployAnimSource::Ambiguous;
+                    } else if matches!(sources[idx], DeployAnimSource::Owned(_)) {
+                        paired += 1;
+                    }
+                }
+            }
+        }
+        // Only a transition still missing a unique pair can cast doubt on an
+        // otherwise unrelated same-key event elsewhere in this tick.
+        if paired < self.transitions {
+            for level in self.columns.values().flat_map(|column| column.values()) {
+                for &idx in &level.events {
+                    if sources[idx] == DeployAnimSource::Unrelated {
+                        sources[idx] = DeployAnimSource::Ambiguous;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Viewer-independent deploy-event attribution pass over `&w.effects` (Section 0.4,
@@ -624,7 +658,7 @@ pub(crate) fn attribute_deploy_events(
         |anim_name: &str| -> bool { rules.animation(anim_name).is_some_and(|a| a.reverse) };
 
     // Step 0: Exclude provably foreign simulation events BEFORE counting any matches (R01).
-    let mut candidate_events: Vec<DeployCandidateEvent> = Vec::new();
+    let mut groups: FastHashMap<DeployKey, DeployGroup> = FastHashMap::default();
     for (idx, e) in effects.iter().enumerate() {
         match e {
             Effect::Anim {
@@ -647,13 +681,14 @@ pub(crate) fn attribute_deploy_events(
                     continue;
                 }
                 let eff_reverse = *reverse || type_reverse(name);
-                candidate_events.push(DeployCandidateEvent {
-                    effect_idx: idx,
-                    pos: *pos,
-                    anim_upper,
-                    maker_route: false,
-                    eff_reverse,
-                });
+                groups
+                    .entry(DeployKey {
+                        anim_upper,
+                        maker_route: false,
+                        reverse: eff_reverse,
+                    })
+                    .or_default()
+                    .add_event(*pos, idx);
             }
             Effect::Maker {
                 id,
@@ -683,23 +718,29 @@ pub(crate) fn attribute_deploy_events(
                 }
                 // Forward-deploy maker route is always Deploying (`!reverse`).
                 let eff_reverse = type_reverse(name);
-                candidate_events.push(DeployCandidateEvent {
-                    effect_idx: idx,
-                    pos: *pos,
-                    anim_upper,
-                    maker_route: true,
-                    eff_reverse,
-                });
+                groups
+                    .entry(DeployKey {
+                        anim_upper,
+                        maker_route: true,
+                        reverse: eff_reverse,
+                    })
+                    .or_default()
+                    .add_event(*pos, idx);
             }
             _ => {}
         }
     }
-    if candidate_events.is_empty() {
+    if groups.is_empty() {
         return sources;
     }
 
-    // (a) Collect surviving freshly transitioning vehicles.
-    let mut surviving: Vec<SurvivingTransition> = Vec::new();
+    let transition_key = |name: &str, dir: DeployDir| DeployKey {
+        anim_upper: name_bytes(name).to_ascii_uppercase(),
+        maker_route: uses_maker_route(w, name, dir),
+        reverse: dir == DeployDir::Undeploying || type_reverse(name),
+    };
+
+    // (a) Record positional claims by freshly transitioning vehicles.
     for o in w.objects.non_terrain_values() {
         if o.kind != SimKind::Vehicle || !o.on_map {
             continue;
@@ -722,20 +763,12 @@ pub(crate) fn attribute_deploy_events(
             continue;
         };
         let pre_pos = prev_vehicle_state.get(&o.id).map_or(o.pos, |p| p.pos);
-        let maker_route = uses_maker_route(w, anim_name, dir);
-        let expected_reverse = (dir == DeployDir::Undeploying) || type_reverse(anim_name);
-        surviving.push(SurvivingTransition {
-            id: o.id,
-            pre_pos,
-            cur_pos: o.pos,
-            anim_upper: name_bytes(anim_name).to_ascii_uppercase(),
-            maker_route,
-            expected_reverse,
-        });
+        if let Some(group) = groups.get_mut(&transition_key(anim_name, dir)) {
+            group.claim(w, o.id, pre_pos, o.pos, &mut sources);
+        }
     }
 
-    // (b) Collect disappeared / removed / retyped eligible on-map same-tick candidates (O01, Q01).
-    let mut disappeared: Vec<DisappearedCandidate> = Vec::new();
+    // (b) Block positional matches for disappeared / removed / retyped vehicles (O01, Q01).
     for (&vid, prev) in prev_vehicle_state {
         if !prev.on_map {
             continue;
@@ -762,73 +795,26 @@ pub(crate) fn attribute_deploy_events(
         else {
             continue;
         };
-        let maker_route = uses_maker_route(w, anim_name, dir);
-        let expected_reverse = (dir == DeployDir::Undeploying) || type_reverse(anim_name);
-        disappeared.push(DisappearedCandidate {
-            id: vid,
-            prev_pos: prev.pos,
-            cur_pos: cur_obj.map(|c| c.pos),
-            anim_upper: name_bytes(anim_name).to_ascii_uppercase(),
-            maker_route,
-            expected_reverse,
-        });
-    }
-
-    // Build bipartite match sets between candidate_events and surviving vehicles,
-    // and check positionally matching disappeared candidates.
-    let mut ev_matches: Vec<Vec<usize>> = vec![Vec::new(); candidate_events.len()];
-    let mut veh_matches: Vec<Vec<usize>> = vec![Vec::new(); surviving.len()];
-    let mut ev_has_disappeared: Vec<bool> = vec![false; candidate_events.len()];
-    let mut ev_has_any_surviving_same_key: Vec<bool> = vec![false; candidate_events.len()];
-
-    for (ei, ev) in candidate_events.iter().enumerate() {
-        for (vi, v) in surviving.iter().enumerate() {
-            if v.maker_route == ev.maker_route
-                && v.anim_upper == ev.anim_upper
-                && v.expected_reverse == ev.eff_reverse
-            {
-                ev_has_any_surviving_same_key[ei] = true;
-                if deploy_event_matches_vehicle(w, ev.pos, v.pre_pos, v.cur_pos) {
-                    ev_matches[ei].push(vi);
-                    veh_matches[vi].push(ei);
-                }
-            }
-        }
-        for d in &disappeared {
-            if d.maker_route == ev.maker_route
-                && d.anim_upper == ev.anim_upper
-                && d.expected_reverse == ev.eff_reverse
-            {
-                let kp = kill_index.first_live_kills.get(&d.id).map(|k| k.pos);
-                if disappeared_pos_matches(w, ev.pos, d.prev_pos, kp, d.cur_pos) {
-                    ev_has_disappeared[ei] = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    for (ei, ev) in candidate_events.iter().enumerate() {
-        if ev_has_disappeared[ei] {
-            sources[ev.effect_idx] = DeployAnimSource::Ambiguous;
+        let Some(group) = groups.get_mut(&transition_key(anim_name, dir)) else {
             continue;
+        };
+        let kill_pos = kill_index.first_live_kills.get(&vid).map(|k| k.pos);
+        for pos in std::iter::once(prev.pos).chain(kill_pos) {
+            let surface = w.surface_at(pos.x, pos.y);
+            group.block(
+                Pos::new(pos.x, pos.y, pos.z.min(surface)),
+                pos.z.max(surface),
+            );
         }
-        if ev_matches[ei].len() == 1 {
-            let vi = ev_matches[ei][0];
-            if veh_matches[vi].len() == 1 {
-                sources[ev.effect_idx] = DeployAnimSource::Owned(surviving[vi].id);
-            } else {
-                sources[ev.effect_idx] = DeployAnimSource::Ambiguous;
+        if let Some(cur) = cur_obj {
+            for (low, high) in deploy_spans(w, prev.pos, cur.pos) {
+                group.block(low, high);
             }
-        } else if ev_matches[ei].len() > 1 {
-            sources[ev.effect_idx] = DeployAnimSource::Ambiguous;
-        } else if ev_has_any_surviving_same_key[ei] {
-            // A surviving vehicle with the same deploying_anim, route & direction
-            // started transitioning on this tick without a unique match.
-            sources[ev.effect_idx] = DeployAnimSource::Ambiguous;
-        } else {
-            sources[ev.effect_idx] = DeployAnimSource::Unrelated;
         }
+    }
+
+    for group in groups.into_values() {
+        group.resolve(&mut sources);
     }
 
     sources
@@ -1624,6 +1610,76 @@ mod tests {
         // For a local serial player, raw bytes [0xEF, 0x9E, 0x80] stay [0xEF, 0x9E, 0x80] ONLY.
         assert!(anim_bytes_eq(utf8_u_f780, false, &[0xEF, 0x9E, 0x80]));
         assert!(!anim_bytes_eq(utf8_u_f780, false, &[0x80]));
+    }
+
+    /// spec: S-0517 claims 4 and 6. Only a unique creation-tick match
+    /// releases the conservative fallback for the same route and direction.
+    #[test]
+    fn deploy_attribution_keeps_unresolved_competing_and_disappeared_matches_ambiguous() {
+        use DeployAnimSource::{Ambiguous, Owned, Unrelated};
+        let mut rules = testkit::combat_ruleset();
+        rules.sim.vehicles.get_mut("CART").unwrap().deploying_anim = Some("DEPLOYX".into());
+        let mut w = testkit::game_with(&rules, 24, 3);
+        let a = testkit::spawn(
+            &mut w,
+            SimKind::Vehicle,
+            "CART",
+            1,
+            testkit::mid(24, 0, 0),
+            0,
+        );
+        let b = testkit::spawn(
+            &mut w,
+            SimKind::Vehicle,
+            "CART",
+            1,
+            testkit::mid(24, 3, 0),
+            0,
+        );
+        let p = w.obj(a).unwrap().pos;
+        let q = w.obj(b).unwrap().pos;
+        let far = Pos::centre(testkit::mid(24, -4, 0), 0);
+        let prev = snapshot_vehicle_states(&w);
+        let deploying = Form::Deploying { since: w.tick };
+        w.obj_mut(a).unwrap().econ.deploy.form = deploying;
+        let classify = |w: &World, points: &[Pos]| {
+            let effects: Vec<_> = points
+                .iter()
+                .map(|&pos| Effect::Anim {
+                    name: "deployx".into(),
+                    pos,
+                    delay: None,
+                    reverse: false,
+                    z_adjust: None,
+                    id: None,
+                })
+                .collect();
+            attribute_deploy_events(w, &effects, &TickEffectIndex::build(&effects), &prev)
+        };
+        assert_eq!(classify(&w, &[far]), [Ambiguous]);
+        assert_eq!(classify(&w, &[far, p, p]), [Ambiguous; 3]);
+        w.obj_mut(b).unwrap().econ.deploy.form = deploying;
+        assert_eq!(classify(&w, &[far, p]), [Ambiguous, Owned(a)]);
+        assert_eq!(classify(&w, &[far, p, q]), [Unrelated, Owned(a), Owned(b)]);
+
+        // A hover span covers both endpoints. A second claim on p must
+        // invalidate a's otherwise unique match, including when b vanishes.
+        w.obj_mut(b).unwrap().pos = Pos::new(p.x, p.y, 20);
+        let hover = Pos::new(p.x, p.y, 10);
+        assert_eq!(classify(&w, &[far, hover]), [Ambiguous, Owned(b)]);
+        assert_eq!(classify(&w, &[far, p]), [Ambiguous; 2]);
+        assert_eq!(classify(&w, &[far, p, hover, q]), [Ambiguous; 4]);
+        w.obj_mut(b).unwrap().on_map = false;
+        assert_eq!(classify(&w, &[far, p, hover, q]), [Ambiguous; 4]);
+        w.obj_mut(a).unwrap().econ.deploy.form = Form::Mobile;
+        let above = Pos::new(p.x, p.y, 21);
+        assert_eq!(
+            classify(&w, &[above, p, hover, q, far]),
+            [Unrelated, Ambiguous, Ambiguous, Ambiguous, Unrelated]
+        );
+        w.obj_mut(a).unwrap().econ.deploy.form = deploying;
+        w.obj_mut(b).unwrap().pos = q;
+        assert_eq!(classify(&w, &[far, p, q]), [Unrelated, Owned(a), Ambiguous]);
     }
 
     #[test]

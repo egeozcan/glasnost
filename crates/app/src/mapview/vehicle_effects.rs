@@ -129,6 +129,11 @@ impl VehicleEffects {
         self.sheets.iter().any(Sheet::is_hd)
     }
 
+    #[cfg(test)]
+    pub(super) fn playing_positions(&self) -> impl Iterator<Item = Pos> {
+        self.playing.iter().map(|entry| entry.pos)
+    }
+
     pub(super) fn clear(&mut self) {
         self.playing.clear();
     }

@@ -3249,6 +3249,15 @@ mod tests {
     }
 
     fn deploy_events(w: &mut World, pos: Pos, loop_delay: i32) -> [Effect; 2] {
+        deploy_events_with_id(w, pos, loop_delay, ObjectId(9001))
+    }
+
+    fn deploy_events_with_id(
+        w: &mut World,
+        pos: Pos,
+        loop_delay: i32,
+        id: ObjectId,
+    ) -> [Effect; 2] {
         use glasnost_sim::anim_clock::{AnimQuirks, Env, Playback, Player};
         struct Fixed;
         impl Env for Fixed {
@@ -3265,7 +3274,6 @@ mod tests {
                 false
             }
         }
-        let id = ObjectId(9001);
         w.mutation.makers.insert(
             id,
             glasnost_sim::mutation::Maker {
@@ -3439,6 +3447,100 @@ mod tests {
             let mut scene = Scene::default();
             self.legacy.draw_with_mode(&mut scene, w, self.mode, sight);
             assert_eq!(scene.items.len(), bursts);
+        }
+    }
+
+    /// spec: S-0409 claims 2 and 8, S-0517 claim 4, S-0611 claim 8.
+    /// Both restricted consumers must capture just the visible burst, whether
+    /// the hidden enemy deploy is absent, earlier or later in the batch.
+    #[test]
+    fn distant_hidden_deploy_preserves_local_and_watched_anim_and_maker_bursts() {
+        use super::super::model_anim::{attribute_deploy_events, snapshot_vehicle_states};
+        use glasnost_sim::econ::inplace::Form;
+
+        let house = HouseId(0);
+        for maker in [false, true] {
+            let mut rules = testkit::combat_ruleset();
+            rules.sim.vehicles.get_mut("CART").unwrap().deploying_anim = Some("BURST".into());
+            rules
+                .registries
+                .entry("animations".into())
+                .or_default()
+                .push("BURST".into());
+            rules.sim.animations.insert(
+                "BURST".into(),
+                glasnost_rules::sim::AnimationType {
+                    make_infantry: maker.then_some(0),
+                    ..Default::default()
+                },
+            );
+            let mut w = testkit::game_with(&rules, 40, 3);
+            let host = testkit::spawn(
+                &mut w,
+                SimKind::Vehicle,
+                "CART",
+                0,
+                testkit::mid(40, 0, 0),
+                0,
+            );
+            let enemy = testkit::spawn(
+                &mut w,
+                SimKind::Vehicle,
+                "CART",
+                1,
+                testkit::mid(40, 12, 0),
+                0,
+            );
+            let p = w.obj(host).unwrap().pos;
+            let q = w.obj(enemy).unwrap().pos;
+            shroud::area_reveal(&mut w, house, p, 4);
+            let watch = watch_cells(&mut w, host, &[p]);
+            let prev = snapshot_vehicle_states(&w);
+            let event = |w: &mut World, pos, id| {
+                let [made, anim] = deploy_events_with_id(w, pos, 0, id);
+                if maker { made } else { anim }
+            };
+            let visible = event(&mut w, p, ObjectId(9001));
+            let hidden = event(&mut w, q, ObjectId(9002));
+
+            for (batch, expected) in [
+                (vec![visible.clone()], vec![DeployAnimSource::Unrelated]),
+                (
+                    vec![visible.clone(), hidden.clone()],
+                    vec![DeployAnimSource::Unrelated, DeployAnimSource::Owned(enemy)],
+                ),
+                (
+                    vec![hidden, visible],
+                    vec![DeployAnimSource::Owned(enemy), DeployAnimSource::Unrelated],
+                ),
+            ] {
+                if batch.len() > 1 {
+                    w.obj_mut(enemy).unwrap().econ.deploy.form = Form::Deploying { since: w.tick };
+                }
+                w.effects = batch;
+                let index = TickEffectIndex::build(&w.effects);
+                let sources = attribute_deploy_events(&w, &w.effects, &index, &prev);
+                assert_eq!(sources, expected);
+                for (mode, sight) in [
+                    (ViewMode::LocalPlayer(house), None),
+                    (ViewMode::WatchedHouse { house, fog: true }, Some(&watch)),
+                ] {
+                    assert!(point_visible(&w, Some(house), sight, p));
+                    assert!(!point_visible(&w, Some(house), sight, q));
+                    let mut players = BurstPlayers::new(&w, mode);
+                    Arc::make_mut(players.vfx.vfx.as_mut().unwrap()).hooks[1].delay_ms = 0;
+                    players.tick(&w, sight, &sources);
+                    assert!(players.legacy.playing_positions().eq([p]));
+                    players.check(&w, sight, 1);
+                    assert!(
+                        players
+                            .vfx
+                            .particles
+                            .iter()
+                            .all(|particle| particle.position() == p)
+                    );
+                }
+            }
         }
     }
 
