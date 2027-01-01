@@ -8,6 +8,7 @@
 //! interface only reads simulation state and gives orders.
 
 pub mod chat;
+pub mod consent;
 pub mod deathmatch;
 pub mod draw;
 pub mod end;

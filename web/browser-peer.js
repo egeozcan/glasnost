@@ -12,7 +12,11 @@ export function nonce() {
 export function invitation(address, offer) {
   const url = new URL(address);
   url.username = url.password = "";
-  const standaloneGame = url.searchParams.get("mode") === "game";
+  const params = url.searchParams;
+  const mode = params.get("mode");
+  const standaloneGame =
+    mode === "game" ||
+    (!mode && (params.has("mod") || params.has("sha256") || params.has("catalog")));
   url.search = standaloneGame ? "?mode=game" : "";
   url.hash = "invite=" + offer;
   return url.href;

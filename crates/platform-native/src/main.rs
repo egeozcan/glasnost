@@ -54,6 +54,9 @@ fn main() -> std::process::ExitCode {
     let mut lua_ai = None;
     let mut lua_map = None;
     let mut mod_inputs = Vec::new();
+    let mut mod_url = None;
+    let mut mod_sha256 = None;
+    let mut catalog_url = None;
     let mut rules = Vec::new();
     let mut check = false;
     let mut export = None;
@@ -91,6 +94,9 @@ fn main() -> std::process::ExitCode {
             "--game-dir" => value("--game-dir").map(|v| game_dir = Some(v)),
             "--mod" => value("--mod").map(|v| mod_inputs.push(ModInput::Zip(v.into()))),
             "--mod-dir" => value("--mod-dir").map(|v| mod_inputs.push(ModInput::Dir(v.into()))),
+            "--mod-url" => value("--mod-url").map(|v| mod_url = Some(v)),
+            "--mod-sha256" => value("--mod-sha256").map(|v| mod_sha256 = Some(v)),
+            "--catalog-url" => value("--catalog-url").map(|v| catalog_url = Some(v)),
             "--lua-map" => value("--lua-map").map(|v| lua_map = Some(v)),
             "--lua-ai" => value("--lua-ai").map(|v| lua_ai = Some(v)),
             "--check-rules" => {
@@ -123,7 +129,7 @@ fn main() -> std::process::ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: glasnost [--game [--dummy] [--mod FILE.zip]... [--mod-dir DIR]... [--lua-ai FILE] [--lua-map FILE] [--rules FILE]... [--check-rules] [--export-rules FILE] [--map NAME] [--bench SPEC [--offscreen]] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]\n  --mod FILE.zip       Load a mod ZIP with --game --game-dir DIR. Repeat in load order.\n  --mod-dir DIR        Pack and load an unpacked mod folder in memory. Repeat in load order.\n  --rules FILE         Apply a local JSONC file in argument order.\n  --check-rules        Check a skirmish without a window.\n  --export-rules FILE  Check and write a new, private replacement file.\n  Both commands need --game --game-dir DIR. Use --map NAME to select a map."
+                    "usage: glasnost [--game [--dummy] [--mod FILE.zip]... [--mod-dir DIR]... [--mod-url URL --mod-sha256 HEX] [--catalog-url URL] [--lua-ai FILE] [--lua-map FILE] [--rules FILE]... [--check-rules] [--export-rules FILE] [--map NAME] [--bench SPEC [--offscreen]] | --viewer [--map NAME]] [--game-dir DIR] [--relay URL] [--relay-only] [--ice URL] [--backend auto|gl|vulkan] [--frames N]\n  --mod FILE.zip       Load a mod ZIP with --game --game-dir DIR. Repeat in load order.\n  --mod-dir DIR        Pack and load an unpacked mod folder in memory. Repeat in load order.\n  --mod-url URL        Review a digest-pinned remote mod ZIP (requires --mod-sha256 HEX).\n  --mod-sha256 HEX     Expected 64-character hex SHA-256 digest for --mod-url.\n  --catalog-url URL    Open the Mod Manager Catalog tab on a remote JSON catalog feed.\n  --rules FILE         Apply a local JSONC file in argument order.\n  --check-rules        Check a skirmish without a window.\n  --export-rules FILE  Check and write a new, private replacement file.\n  Both commands need --game --game-dir DIR. Use --map NAME to select a map."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -182,6 +188,59 @@ fn main() -> std::process::ExitCode {
         }
     } else {
         None
+    };
+
+    let has_remote_mod = mod_url.is_some() || mod_sha256.is_some() || catalog_url.is_some();
+    if has_remote_mod {
+        if !game || game_dir.is_none() || viewer || bench.is_some() || offscreen {
+            eprintln!(
+                "glasnost: --mod-url, --mod-sha256 and --catalog-url require --game --game-dir DIR without --viewer, --bench or --offscreen"
+            );
+            return ExitCode::from(2);
+        }
+        if check
+            || export.is_some()
+            || !rules.is_empty()
+            || lua_ai.is_some()
+            || lua_map.is_some()
+            || open_map.is_some()
+            || !mod_inputs.is_empty()
+        {
+            eprintln!(
+                "glasnost: use --mod-url/--mod-sha256/--catalog-url without --mod, --mod-dir, --rules, --lua-ai, --lua-map, --check-rules, --export-rules or --map"
+            );
+            return ExitCode::from(2);
+        }
+    }
+    let startup_mod_link = match (mod_url, mod_sha256) {
+        (Some(url), Some(sha)) => {
+            match glasnost_app::game::mod_url::ModLink::parse(&url, &sha, None) {
+                Ok(link) => Some(Ok(link)),
+                Err(e) => {
+                    eprintln!("glasnost: --mod-url/--mod-sha256: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        (Some(_), None) => {
+            eprintln!("glasnost: --mod-url requires --mod-sha256 HEX");
+            return ExitCode::from(2);
+        }
+        (None, Some(_)) => {
+            eprintln!("glasnost: --mod-sha256 requires --mod-url URL");
+            return ExitCode::from(2);
+        }
+        (None, None) => None,
+    };
+    let startup_catalog_url = match catalog_url {
+        Some(url) => match glasnost_app::game::mod_url::ValidatedUrl::parse(&url) {
+            Ok(valid) => Some(Ok(valid)),
+            Err(e) => {
+                eprintln!("glasnost: --catalog-url: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
     };
 
     if game && viewer {
@@ -297,6 +356,9 @@ fn main() -> std::process::ExitCode {
             lua_ai,
             lua_map,
             mod_package,
+            default_catalog_url: None,
+            startup_mod_link,
+            startup_catalog_url,
         })
     } else if viewer {
         glasnost_app::run_viewer(ViewerOptions {

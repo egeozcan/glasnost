@@ -487,6 +487,8 @@ fn state_hash_is_the_same_under_any_settings() {
                     sort: glasnost_ui::mappick::Sort::Name,
                     ..Default::default()
                 },
+                catalog_feeds: vec!["https://mods.example.com/catalog.json".into()],
+                catalog_active: "https://mods.example.com/catalog.json".into(),
             };
             c.settings_changed();
         }

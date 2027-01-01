@@ -54,7 +54,10 @@ pub(crate) fn resource_name(name: &str) -> bool {
 
 /// A mod's entire art directory. Even an external model buffer or texture
 /// must be a member of this snapshot.
-pub struct Bundle(BTreeMap<String, Arc<Vec<u8>>>);
+pub struct Bundle {
+    files: BTreeMap<String, Arc<Vec<u8>>>,
+    animated: bool,
+}
 
 /// Ordered mod art bundles to layer from lowest to highest priority.
 #[derive(Clone, Default)]
@@ -136,13 +139,21 @@ impl Bundle {
                 .ok_or("Art exceeds 32 MiB")?;
             all.insert(name, Arc::new(data));
         }
-        let bundle = Self(all);
-        bundle.check_zip(allow_animations)?;
+        let mut bundle = Self {
+            files: all,
+            animated: false,
+        };
+        bundle.animated = bundle.check_zip(allow_animations)?;
         Ok(bundle)
     }
 
+    /// Declared model animations, recorded during ZIP validation for the UI.
+    pub(crate) fn has_animations(&self) -> bool {
+        self.animated
+    }
+
     pub(super) fn get(&self, name: &str) -> Option<&Arc<Vec<u8>>> {
-        self.0.get(&name.to_ascii_lowercase())
+        self.files.get(&name.to_ascii_lowercase())
     }
 }
 
@@ -247,7 +258,7 @@ impl<'a> Resources<'a> {
         // All of these files have already been charged against the input
         // budget. There is deliberately no folder to fall back to.
         resources.bytes = bundle
-            .0
+            .files
             .iter()
             .map(|(k, v)| (k.clone(), Ok(v.clone())))
             .collect();

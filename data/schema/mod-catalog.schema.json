@@ -1,0 +1,161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Glasnost mod-catalog.json, version 1",
+  "description": "Static-JSON community mod catalog feed validated by glasnost-app::game::mod_catalog.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "name", "mods"],
+  "properties": {
+    "schema": { "type": "integer", "const": 1 },
+    "name": {
+      "description": "Catalog display title.",
+      "$ref": "#/$defs/text48"
+    },
+    "description": {
+      "description": "Optional short single-line catalog summary.",
+      "$ref": "#/$defs/text160"
+    },
+    "homepage": {
+      "description": "Optional catalog homepage URL (HTTPS or localhost in dev, resolved relative to feed URL, no fragment).",
+      "$ref": "#/$defs/url"
+    },
+    "updated": {
+      "description": "Optional ASCII update timestamp or release label.",
+      "$ref": "#/$defs/text32"
+    },
+    "mods": {
+      "description": "Ordered catalog entries (at most 256).",
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "author",
+          "version",
+          "summary",
+          "url",
+          "bytes",
+          "sha256"
+        ],
+        "properties": {
+          "id": {
+            "description": "Unique lowercase catalog identifier within this feed.",
+            "$ref": "#/$defs/slug"
+          },
+          "name": {
+            "description": "Mod display name matching Glasnost's label rules.",
+            "$ref": "#/$defs/label"
+          },
+          "author": {
+            "description": "Mod author name.",
+            "$ref": "#/$defs/text48"
+          },
+          "version": {
+            "description": "ASCII version string matching mod.json.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9.+_-]{0,31}$",
+            "not": { "pattern": "[\\r\\n]" }
+          },
+          "summary": {
+            "description": "Short single-line mod summary.",
+            "$ref": "#/$defs/text160"
+          },
+          "tags": {
+            "description": "Optional list of up to 8 unique lowercase slug tags.",
+            "type": "array",
+            "maxItems": 8,
+            "uniqueItems": true,
+            "items": { "$ref": "#/$defs/tag" }
+          },
+          "target_game": {
+            "description": "Advisory base installation targeted by this mod.",
+            "type": "string",
+            "enum": ["any", "free", "yr"],
+            "default": "any"
+          },
+          "url": {
+            "description": "Relative or absolute URL to the mod ZIP archive (resolved to HTTPS, no fragment).",
+            "$ref": "#/$defs/url"
+          },
+          "bytes": {
+            "description": "Exact byte length of the mod ZIP archive (1 byte to 64 MiB).",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 67108864
+          },
+          "sha256": {
+            "description": "Lowercase 64-character hex SHA-256 digest of the ZIP archive.",
+            "type": "string",
+            "minLength": 64,
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "thumbnail": {
+            "description": "Optional relative or absolute thumbnail image URL (resolved to HTTPS, no fragment).",
+            "$ref": "#/$defs/url"
+          },
+          "homepage": {
+            "description": "Optional relative or absolute homepage or source URL (resolved to HTTPS, no fragment).",
+            "$ref": "#/$defs/url"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[A-Za-z0-9_.'()-]([A-Za-z0-9_.'() -]{0,30}[A-Za-z0-9_.'()-])?$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "slug": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48,
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,47}$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "tag": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 24,
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,23}$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "text32": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[!-~]([ -~]{0,30}[!-~])?$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "text48": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48,
+      "pattern": "^[!-~]([ -~]{0,46}[!-~])?$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "text160": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "pattern": "^[!-~]([ -~]{0,158}[!-~])?$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "url": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[!-\\x22$-~]+$",
+      "not": { "pattern": "[\\r\\n#]" }
+    }
+  }
+}

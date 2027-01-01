@@ -49,8 +49,10 @@
     import init from "./glasnost_platform_web.js";
     const status = document.getElementById("status");
     // The viewer and the game draw their own interface; hide the demo's overlays.
-    const mode = new URLSearchParams(location.search).get("mode");
-    if (mode === "viewer" || mode === "game") {
+    const params = new URLSearchParams(location.search);
+    const mode = params.get("mode");
+    const inferredGame = !mode && (params.has("mod") || params.has("sha256") || params.has("catalog"));
+    if (mode === "viewer" || mode === "game" || inferredGame) {
       status.hidden = true;
       document.querySelector("footer").hidden = true;
       document.title = mode === "viewer" ? "Glasnost: asset viewer" : "Glasnost";

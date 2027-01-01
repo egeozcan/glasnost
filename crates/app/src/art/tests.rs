@@ -815,7 +815,7 @@ pub(super) fn synthetic_skinned_source() -> (Value, Vec<u8>) {
     (doc, bin)
 }
 
-fn synthetic_skinned_glb() -> Vec<u8> {
+pub(crate) fn synthetic_skinned_glb() -> Vec<u8> {
     let (doc, bin) = synthetic_skinned_source();
     glb(doc, bin)
 }

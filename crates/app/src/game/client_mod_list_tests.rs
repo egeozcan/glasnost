@@ -725,8 +725,17 @@ fn keyboard_reveals_each_action_and_follows_moved_and_removed_rows() {
         assert_eq!(rect.h, 44);
         assert!(rect.y >= 21 && rect.bottom() <= 480 - 32);
     }
-    // Step back past Apply, Cancel, SaveProfile, AddBundled, Remove(7) and Replace(7).
-    for _ in 0..6 {
+    // Step back past Apply, Cancel, Catalog tab, SaveProfile, AddBundled, Remove(7) and Replace(7).
+    key(&mut c, Key::Up);
+    assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(Action::Cancel)));
+    key(&mut c, Key::Up);
+    assert_eq!(
+        c.menu_focus.at,
+        Some(MenuHit::Manage(Action::Tab(
+            glasnost_ui::mods::Tab::Catalog
+        )))
+    );
+    for _ in 0..5 {
         key(&mut c, Key::Up);
     }
     assert_eq!(c.menu_focus.at, Some(MenuHit::Manage(Action::Up(7))));
@@ -1100,7 +1109,7 @@ fn failed_startup_restore_shows_pending_allows_retry_and_probe_reflects_mounted_
 
 #[test]
 fn late_web_hydration_does_not_clobber_user_edits_and_remount_rearms_hydration() {
-    use crate::game::mod_store::Hydrated;
+    use crate::game::mod_store::{HydrateOutcome, Hydrated};
 
     // 1. User opens Mods, adds and removes a mod, applies empty library; late startup hydration must NOT clobber.
     let mut c = base();
@@ -1109,29 +1118,33 @@ fn late_web_hydration_does_not_clobber_user_edits_and_remount_rearms_hydration()
     apply(&mut c);
     assert!(c.library.entries.is_empty() && c.active_mod().is_none());
 
-    c.web_mod_store_loaded(Some(Hydrated {
+    c.web_mod_store_loaded(HydrateOutcome::Loaded(Hydrated {
         library: ModLibrary::single(money("StaleSaved", 16000)),
         warnings: Vec::new(),
+        had_io_error: false,
     }));
     assert!(c.job.is_none());
     assert!(c.library.entries.is_empty());
     assert!(c.active_mod().is_none());
 
-    // 2. Delivering None while install is mounted marks hydration finished so a later reply is ignored.
+    // 2. Delivering Empty while web store is attached marks hydration finished so a later reply is ignored.
     let mut c2 = base();
-    c2.web_mod_store_loaded(None);
-    c2.web_mod_store_loaded(Some(Hydrated {
+    c2.set_web_mod_store_attached(true);
+    c2.web_mod_store_loaded(HydrateOutcome::Empty);
+    c2.web_mod_store_loaded(HydrateOutcome::Loaded(Hydrated {
         library: ModLibrary::single(money("LateMod", 17000)),
         warnings: Vec::new(),
+        had_io_error: false,
     }));
     assert!(c2.job.is_none());
     assert!(c2.library.entries.is_empty());
 
     // 3. After remounting a folder on web, reset_web_mod_store_for_remount re-arms hydration.
     assert!(c2.reset_web_mod_store_for_remount());
-    c2.web_mod_store_loaded(Some(Hydrated {
+    c2.web_mod_store_loaded(HydrateOutcome::Loaded(Hydrated {
         library: ModLibrary::single(money("RestoredAfterSwitch", 15500)),
         warnings: Vec::new(),
+        had_io_error: false,
     }));
     finish(&mut c2);
     assert_eq!(c2.active_mod().unwrap().name(), "RestoredAfterSwitch");
@@ -1342,6 +1355,7 @@ fn lua_map_enforces_cosmetic_only_across_post_startup_paths_and_disabled_reload(
     c.apply_restored_library(crate::game::mod_store::Hydrated {
         library: mixed,
         warnings: Vec::new(),
+        had_io_error: false,
     });
     assert!(c.library.all_local_cosmetic_only());
     assert!(c.active_mod().is_some());

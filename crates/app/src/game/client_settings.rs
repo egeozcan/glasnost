@@ -30,11 +30,11 @@ impl Client {
 
     fn close_settings(&mut self) {
         self.rebinding = None;
-        self.shell.screen = if std::mem::take(&mut self.settings_from_game) {
-            Screen::Game
-        } else {
-            Screen::Menu
-        };
+        let to_menu = !std::mem::take(&mut self.settings_from_game);
+        self.shell.screen = if to_menu { Screen::Menu } else { Screen::Game };
+        if to_menu {
+            self.dispatch_pending_startup();
+        }
     }
 
     pub(super) fn settings_click(&mut self, hit: SettingsHit) {
@@ -81,16 +81,20 @@ impl Client {
                 }
             }
             SettingsHit::Reset => {
-                // The relay address, a game to rejoin and the map picker's
-                // search and filters (kept from its own screen) are not
-                // preferences to reset.
+                // The relay address, a game to rejoin, the map picker's
+                // search and filters, and user-added catalog feeds (kept from
+                // their own screens) are not preferences to reset.
                 let relay = std::mem::take(&mut self.settings.relay);
                 let rejoin = self.settings.rejoin.take();
                 let maps = std::mem::take(&mut self.settings.maps);
+                let catalog_feeds = std::mem::take(&mut self.settings.catalog_feeds);
+                let catalog_active = std::mem::take(&mut self.settings.catalog_active);
                 self.settings = Settings {
                     relay,
                     rejoin,
                     maps,
+                    catalog_feeds,
+                    catalog_active,
                     ..Settings::default()
                 };
                 self.settings_changed();

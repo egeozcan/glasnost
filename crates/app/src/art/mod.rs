@@ -1325,12 +1325,17 @@ fn declared_files(
 impl Bundle {
     /// Validate declarations for a packaged ZIP, rejecting `"animations"` unless
     /// `allow_animations` is `true` (client-only cosmetic package).
-    pub(crate) fn check_zip(&self, allow_animations: bool) -> std::result::Result<(), String> {
+    /// Returns whether any entry declares model animations.
+    fn check_zip(&self, allow_animations: bool) -> std::result::Result<bool, String> {
         let bytes = self.get(MANIFEST).ok_or("Missing glasnost-art/pack.json")?;
         let (version, entries) = package_entries(bytes)?;
+        let mut animated = false;
         for (i, entry) in entries.iter().enumerate() {
-            if !allow_animations && matches!(entry, Entry::Model(m) if m.animations.is_some()) {
-                return Err(ANIMATED_ZIP_ERROR.into());
+            if matches!(entry, Entry::Model(m) if m.animations.is_some()) {
+                if !allow_animations {
+                    return Err(ANIMATED_ZIP_ERROR.into());
+                }
+                animated = true;
             }
             for file in declared_files(entry, version, i)? {
                 if self.get(file).is_none() {
@@ -1338,21 +1343,7 @@ impl Bundle {
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Whether this bundle's `pack.json` declares any animated model (`"animations"`).
-    #[cfg(test)]
-    pub(crate) fn has_animations(&self) -> bool {
-        let Some(bytes) = self.get(MANIFEST) else {
-            return false;
-        };
-        let Ok((_, entries)) = package_entries(bytes) else {
-            return false;
-        };
-        entries
-            .iter()
-            .any(|entry| matches!(entry, Entry::Model(m) if m.animations.is_some()))
+        Ok(animated)
     }
 }
 

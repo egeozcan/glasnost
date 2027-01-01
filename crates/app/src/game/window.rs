@@ -108,9 +108,20 @@ pub struct GameOptions {
     pub lua_map: Option<Result<String, String>>,
     /// Desktop mod snapshot to apply once the install is ready.
     pub mod_package: Option<super::mod_package::ModLibrary>,
+    /// Override for the built-in curated mod catalog feed URL.
+    pub default_catalog_url: Option<String>,
+    /// Startup shareable mod deep link (`?mod=&sha256=` or `--mod-url --mod-sha256`)
+    /// or its validation error.
+    pub startup_mod_link: Option<Result<super::mod_url::ModLink, String>>,
+    /// Startup catalog feed deep link (`?catalog=` or `--catalog-url`) or its
+    /// validation error.
+    pub startup_catalog_url: Option<Result<super::mod_url::ValidatedUrl, String>>,
     /// Async IndexedDB persistence hooks for browser builds.
     #[cfg(target_arch = "wasm32")]
     pub web_mod_store: Option<super::mod_store::WebModStore>,
+    /// Browser `fetch()` transport for remote mod catalogs and ZIP archives.
+    #[cfg(target_arch = "wasm32")]
+    pub web_mod_fetch: Option<super::mod_fetch::RemoteFetcher>,
 }
 
 impl GameOptions {
@@ -177,7 +188,9 @@ enum GameEvent {
     #[cfg(target_arch = "wasm32")]
     ModPicked(Arc<()>, Option<web_sys::File>),
     #[cfg(target_arch = "wasm32")]
-    ModStoreLoaded(u64, Option<super::mod_store::Hydrated>),
+    ModStoreLoaded(u64, super::mod_store::HydrateOutcome),
+    #[cfg(target_arch = "wasm32")]
+    ModSaveDone(u64, Result<(), String>),
     #[cfg(target_arch = "wasm32")]
     Mobile(u8, MobileInput),
     #[cfg(target_arch = "wasm32")]
@@ -202,6 +215,9 @@ pub fn run_game(mut options: GameOptions) -> Result<(), winit::error::EventLoopE
     }
     if let Some(rooms) = options.browser_rooms {
         client.browser_connect = Some(rooms.connect);
+        if rooms.invited {
+            client.set_pending_browser_invite(true);
+        }
     }
     if let Some(d) = options.direct {
         client.direct = Some(std::rc::Rc::new(d));
@@ -224,7 +240,19 @@ pub fn run_game(mut options: GameOptions) -> Result<(), winit::error::EventLoopE
     client.lua_ai = options.lua_ai.clone();
     client.lua_map = options.lua_map.clone();
     client.startup_mod = options.mod_package.take();
+    if let Some(url) = options.default_catalog_url.clone() {
+        client.set_default_catalog_url(url);
+    }
+    client.set_startup_mod_link(options.startup_mod_link.take());
+    client.set_startup_catalog_url(options.startup_catalog_url.take());
     client.benchmark = options.bench.is_some();
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(fetcher) = options.web_mod_fetch {
+            client.set_remote_fetcher(fetcher);
+        }
+        client.set_web_mod_store_attached(options.web_mod_store.is_some());
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if options.rule_files.is_empty()
         && options.lua_ai.is_none()
@@ -277,6 +305,8 @@ pub fn run_game(mut options: GameOptions) -> Result<(), winit::error::EventLoopE
         #[cfg(target_arch = "wasm32")]
         mods_probed: String::new(),
         #[cfg(target_arch = "wasm32")]
+        mod_persist_probed: String::new(),
+        #[cfg(target_arch = "wasm32")]
         files_probed: String::new(),
         hidden: Hidden::default(),
         redraw_requested: false,
@@ -285,6 +315,8 @@ pub fn run_game(mut options: GameOptions) -> Result<(), winit::error::EventLoopE
         mobile_bridge: std::rc::Rc::new(MobileBridgeState::default()),
         #[cfg(target_arch = "wasm32")]
         web_mod_load_gen: 0,
+        #[cfg(target_arch = "wasm32")]
+        web_mod_save: super::client::ModSaveTracker::default(),
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -348,6 +380,8 @@ struct GameApp {
     #[cfg(target_arch = "wasm32")]
     mods_probed: String,
     #[cfg(target_arch = "wasm32")]
+    mod_persist_probed: String,
+    #[cfg(target_arch = "wasm32")]
     files_probed: String,
     /// Whether the window is hidden, so that it asks for no redraw (#99).
     hidden: Hidden,
@@ -361,6 +395,9 @@ struct GameApp {
     /// Monotonic generation for async IndexedDB mod library loads (ignores stale replies).
     #[cfg(target_arch = "wasm32")]
     web_mod_load_gen: u64,
+    /// Monotonic generation tracker for async IndexedDB mod library saves (ignores stale replies).
+    #[cfg(target_arch = "wasm32")]
+    web_mod_save: super::client::ModSaveTracker,
 }
 
 /// Layout is sampled only on browser viewport events. Keep the CSS distances
@@ -703,10 +740,11 @@ impl GameApp {
         if let Some(web_store) = self.options.web_mod_store
             && let Some(save) = self.client.take_pending_mod_save()
         {
+            let generation = self.web_mod_save.begin();
+            let proxy = self.proxy.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                if let Err(e) = (web_store.save)(save.state_json, save.zips, save.keep).await {
-                    log::warn!("web mod library not persisted: {e}");
-                }
+                let result = (web_store.save)(save.state_json, save.zips, save.keep).await;
+                let _ = proxy.send_event(GameEvent::ModSaveDone(generation, result));
             });
         }
     }
@@ -1015,25 +1053,11 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 self.options.sync_event_clock(&mut self.client, now_ms());
                 let changed = matches!(*d, Done::Mod { .. } | Done::Prepared(..));
                 let started = matches!(*d, Done::Started(..));
-                let mounted = matches!(*d, Done::Prepared(_, Ok(_)));
-                let invite_ready = matches!(*d, Done::Prepared(_, Ok(_)) | Done::Mod { .. });
-                let had_install = self.client.install.is_some();
                 self.client.done(*d);
                 self.file_dialog();
-                if mounted
-                    && had_install
-                    && self.options.web_mod_store.is_some()
-                    && self.client.reset_web_mod_store_for_remount()
-                {
+                if self.client.take_needs_web_mod_reload() {
                     self.flush_web_mod_save();
                     self.spawn_web_mod_load();
-                }
-                if invite_ready
-                    && self.client.idle_menu()
-                    && let Some(rooms) = self.options.browser_rooms.as_mut()
-                    && std::mem::take(&mut rooms.invited)
-                {
-                    self.client.show_browser_invite();
                 }
                 // Test-only observations. No package names or source text
                 // go to the page. Compare base matches across mod changes.
@@ -1095,6 +1119,15 @@ impl ApplicationHandler<GameEvent> for GameApp {
             GameEvent::ModStoreLoaded(generation, loaded) => {
                 if generation == self.web_mod_load_gen {
                     self.client.web_mod_store_loaded(loaded);
+                    self.request_redraw_if_shown();
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            GameEvent::ModSaveDone(generation, result) => {
+                if self
+                    .web_mod_save
+                    .finish(generation, result, &mut self.client)
+                {
                     self.request_redraw_if_shown();
                 }
             }
@@ -1373,6 +1406,15 @@ impl ApplicationHandler<GameEvent> for GameApp {
                         {
                             let _ = body.dataset().set("glasnostMods", &mods);
                             self.mods_probed = mods;
+                        }
+                        let mod_persist = self.client.persist_notice_kind();
+                        if mod_persist != self.mod_persist_probed
+                            && let Some(body) = web_sys::window()
+                                .and_then(|w| w.document())
+                                .and_then(|d| d.body())
+                        {
+                            let _ = body.dataset().set("glasnostModPersist", mod_persist);
+                            self.mod_persist_probed = mod_persist.to_owned();
                         }
                         let room = self.client.room_probe();
                         if room != self.room_probed
@@ -3490,14 +3532,13 @@ fn sync_mobile_text(bridge: &MobileBridgeState, client: &Client, touch_input: bo
         }
         let new_field = !focused || bridge.field_tag.get() != tag;
         if new_field {
-            let _ = input.set_attribute(
-                "inputmode",
-                if tag == super::client::MAP_SEED_FIELD {
-                    "numeric"
-                } else {
-                    "text"
-                },
-            );
+            let mode = match tag {
+                super::client::MAP_SEED_FIELD => "numeric",
+                super::client::MOD_CATALOG_SEARCH_FIELD => "search",
+                super::client::MOD_CATALOG_FEED_FIELD => "url",
+                _ => "text",
+            };
+            let _ = input.set_attribute("inputmode", mode);
         }
         if bridge.value.borrow_mut().write_back(&rust_text, new_field) {
             bridge.field_tag.set(tag);

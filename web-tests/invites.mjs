@@ -10,6 +10,25 @@ const reply = pack(id, { type: "answer", sdp });
 const url = invitation("https://name:private@example.org/project/play/?ice=secret&relay=private&signal=elsewhere#old", offer);
 assert.equal(url, "https://example.org/project/play/#invite=" + offer);
 assert.equal(invitation("http://localhost:8000/?mode=game&ice=secret", offer), "http://localhost:8000/?mode=game#invite=" + offer);
+assert.equal(
+  invitation(
+    "http://localhost:8000/?mod=https%3A%2F%2Fexample.org%2Fmod.zip&sha256=" + "a".repeat(64) + "&ice=secret",
+    offer,
+  ),
+  "http://localhost:8000/?mode=game#invite=" + offer,
+);
+assert.equal(
+  invitation("http://localhost:8000/?catalog=https%3A%2F%2Fexample.org%2Fcatalog.json&signal=elsewhere", offer),
+  "http://localhost:8000/?mode=game#invite=" + offer,
+);
+assert.equal(
+  invitation("http://localhost:8000/?sha256=" + "b".repeat(64), offer),
+  "http://localhost:8000/?mode=game#invite=" + offer,
+);
+assert.equal(
+  invitation("http://localhost:8000/?mode=viewer&mod=https%3A%2F%2Fexample.org%2Fmod.zip", offer),
+  "http://localhost:8000/#invite=" + offer,
+);
 assert.deepEqual(unpack(url, "offer"), { id, description: { type: "offer", sdp } });
 assert.equal(unpack(" " + reply + "\n", "answer", id).id, id);
 assert.throws(() => unpack(offer, "answer", id));

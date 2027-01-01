@@ -12,7 +12,7 @@ use library::Budget;
 pub(crate) use library::layer_presentation_content;
 pub use library::{
     LOCAL_MAX_BYTES, LOCAL_MAX_MODS, MAX_PROFILES, ModLibrary, ModMap, ModProfile, ModSet,
-    ProfileEntry,
+    ProfileEntry, RemoteMatch,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use library::{ModInput, load_mod_set};
@@ -904,6 +904,11 @@ impl ModPackage {
             .map_or(0, |layer| layer.unique_pixels())
     }
 
+    /// Legacy sprite-sheet effects. VFX manifests have their own capability.
+    pub(in crate::game) fn effect_count(&self) -> usize {
+        self.effects.len() + usize::from(self.vehicle_destroyed.is_some())
+    }
+
     pub(super) fn effect_sheets(&self) -> impl Iterator<Item = &art::Sheet> {
         self.vehicle_destroyed
             .iter()
@@ -941,6 +946,9 @@ impl ModPackage {
                 || !self.effects.is_empty()
                 || self.vfx.is_some()
                 || self.tilesets.is_some(),
+            animated_models: self.art.as_ref().is_some_and(|art| art.has_animations()),
+            vfx: self.vfx.is_some(),
+            tilesets: self.tilesets.is_some(),
             strings: self.strings.is_some(),
             audio: self.audio.is_some(),
         }

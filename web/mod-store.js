@@ -1,6 +1,7 @@
 // Persistent browser storage for the local mod library and profiles.
 // Uses IndexedDB ("glasnost-mods") with object stores "meta" and "zips".
-// Falls back to a silent no-op if IndexedDB is unavailable or blocked.
+// Distinguishes a clean empty store from read failures and enforces
+// optimistic concurrency across browser tabs.
 
 const DB_NAME = "glasnost-mods";
 const DB_VERSION = 1;
@@ -14,6 +15,8 @@ const MAX_BYTES = 64 * 1024 * 1024;
 const LOCAL_MAX_BYTES = 256 * 1024 * 1024;
 
 let writeQueue = Promise.resolve();
+// undefined = not yet loaded, null = confirmed empty store, string = last loaded/saved stateJson.
+let tabBaseState = undefined;
 const textEncoder = new TextEncoder();
 
 function utf8ByteLength(str) {
@@ -66,8 +69,13 @@ function txDone(tx) {
 }
 
 async function doLoad() {
+  if (typeof indexedDB === "undefined") {
+    return { error: "IndexedDB is unavailable or blocked." };
+  }
   const db = await openDb();
-  if (!db) return null;
+  if (!db) {
+    return { error: "IndexedDB is unavailable or blocked." };
+  }
   try {
     const tx = db.transaction([STORE_META, STORE_ZIPS], "readonly");
     const done = txDone(tx);
@@ -75,9 +83,14 @@ async function doLoad() {
     const metaStore = tx.objectStore(STORE_META);
     const zipStore = tx.objectStore(STORE_ZIPS);
     const state = await idbReq(metaStore.get(META_KEY));
+    if (state === undefined) {
+      await done;
+      tabBaseState = null;
+      return null;
+    }
     if (typeof state !== "string" || utf8ByteLength(state) > MAX_STATE_BYTES) {
       await done.catch(() => {});
-      return null;
+      return { error: "Saved mod metadata is corrupt or exceeds size limit." };
     }
     const keys = new Set();
     try {
@@ -97,7 +110,13 @@ async function doLoad() {
     const zipBlobs = [];
     let totalBytes = 0;
     for (const sha of keys) {
-      const raw = await idbReq(zipStore.get(sha));
+      let raw;
+      try {
+        raw = await idbReq(zipStore.get(sha));
+      } catch {
+        await done.catch(() => {});
+        return { error: "Could not read saved mod archives from IndexedDB." };
+      }
       const blob =
         raw instanceof Uint8Array
           ? raw
@@ -112,9 +131,10 @@ async function doLoad() {
       zipBlobs.push(blob);
     }
     await done;
+    tabBaseState = state;
     return { state, zipKeys, zipBlobs };
-  } catch {
-    return null;
+  } catch (err) {
+    return { error: String(err?.message ?? err ?? "IndexedDB read failed") };
   } finally {
     try {
       db.close();
@@ -147,6 +167,22 @@ export function save(stateJson, zipKeys, zipBlobs, keepKeys) {
       done.catch(() => {});
       const metaStore = tx.objectStore(STORE_META);
       const zipStore = tx.objectStore(STORE_ZIPS);
+      const rawCurrent = await idbReq(metaStore.get(META_KEY));
+      const current =
+        typeof rawCurrent === "string"
+          ? rawCurrent
+          : rawCurrent === undefined
+            ? null
+            : Symbol("invalid");
+      if (tabBaseState === undefined || current !== tabBaseState) {
+        try {
+          tx.abort();
+        } catch {
+          // ignore if transaction already finishing/aborted
+        }
+        await done.catch(() => {});
+        return "conflict";
+      }
       const existing = await idbReq(zipStore.getAllKeys());
       const existingSet = new Set();
       for (const key of existing) {
@@ -192,6 +228,7 @@ export function save(stateJson, zipKeys, zipBlobs, keepKeys) {
         }
       }
       await done;
+      tabBaseState = stateJson;
       return "ok";
     } catch {
       // Graceful error return when storage is blocked or quota is exceeded.
