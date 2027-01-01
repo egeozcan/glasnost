@@ -1,6 +1,7 @@
 //! Synthetic live-scene regressions for presentation changes between ticks.
 use super::super::{
     build,
+    live_tests::with_deployers,
     mod_vfx_play::{ModVfxPlayer, VfxTierCaps},
     model_anim, tests, watch,
 };
@@ -1423,4 +1424,388 @@ fn indexed_and_rgba_tiles_agree_on_ambient_tint_through_relight_and_tier_three()
             },
         );
     }
+}
+
+/// spec: S-0517 claims 4, 6, 7 and 12, S-0109 claims 3, 5 and 15.
+/// The form clock finishes at T+3 while the stock player still holds frame zero.
+#[test]
+fn linked_deploy_completion_holds_only_the_declared_pose_until_follow_up() {
+    use crate::art::{ClipBinding, ResolvedClip};
+    use glasnost_sim::econ::inplace::{self, Form};
+    use model_anim::{AnimPoseDraw, DeployProvenance, PlaybackHandle};
+
+    let clip = ResolvedClip {
+        clip_idx: 0,
+        duration_sec: 1.0,
+        duration_ms: 1000.0,
+        looping: false,
+        speed: 1.0,
+        scale_with_speed: false,
+        reference_speed: 1.0,
+        steps: 4,
+    };
+    for binding in [
+        Some(ClipBinding::Resolved(clip)),
+        Some(ClipBinding::Missing),
+        None,
+    ] {
+        with_deployers(
+            1,
+            false,
+            |rules, model| {
+                let a = rules.animations.last_mut().unwrap();
+                a.end = Some(3);
+                a.random_delay = (10, 10);
+                model.animations.deploy = binding;
+            },
+            |live, inputs, scene, ids| {
+                let id = ids[0];
+                let start = live.world.tick;
+                for elapsed in 0..=3 {
+                    inplace::process(&mut live.world, id);
+                    let sid = *live.world.anims.anims.keys().next().unwrap();
+                    glasnost_sim::anims::turn(&mut live.world, sid);
+                    live.world.tick += 1;
+                    live.after_tick();
+                    assert_eq!(live.world.anims.anims[&sid].player.delay(), 10);
+                    if elapsed < 3 {
+                        assert_eq!(
+                            inplace::form(&live.world, id),
+                            Form::Deploying { since: start }
+                        );
+                        assert_eq!(
+                            live.active_deploy_links[&id].provenance,
+                            DeployProvenance::Linked(PlaybackHandle::Sim(sid))
+                        );
+                        live.put_off_frame(inputs, scene);
+                    }
+                }
+                assert_eq!(inplace::form(&live.world, id), Form::Deployed);
+                let sid = live.anims[0].sim.unwrap();
+                let handle = PlaybackHandle::Sim(sid);
+                assert_eq!(
+                    live.completed_suppressed_playbacks.contains_key(&handle),
+                    binding.is_some()
+                );
+                live.redraw(inputs, scene);
+                assert_eq!(live.counts.anims_drawn, usize::from(binding.is_none()));
+                assert!(live.drawn_body_ids.contains(&id));
+                let model = &live.models[&(Kind::Vehicles, 0)];
+                let pose = live.model_anim.evaluate_object(
+                    &live.world,
+                    live.world.obj(id).unwrap(),
+                    model,
+                    live.shown_tick(),
+                );
+                assert_eq!(
+                    pose,
+                    binding.map(|b| match b {
+                        ClipBinding::Resolved(c) => AnimPoseDraw::from_clip(c, 3),
+                        ClipBinding::Missing => AnimPoseDraw::PinnedRest,
+                    })
+                );
+
+                // A different name on the same live handle releases suppression.
+                live.anim_table.insert(
+                    b"NEXTX".to_vec(),
+                    live.anim_table[b"FOLDX".as_slice()].clone(),
+                );
+                live.world.anims.anims.get_mut(&sid).unwrap().player.name = b"NEXTX".to_vec();
+                live.world.tick += 1;
+                live.after_tick();
+                live.redraw(inputs, scene);
+                assert!(!live.completed_suppressed_playbacks.contains_key(&handle));
+                assert_eq!(live.counts.anims_drawn, 1);
+            },
+        );
+    }
+}
+
+/// spec: S-0516 claim 37, S-0517 claims 6–7. Recheck a surviving type at
+/// completion, and finalize its old handle before linking a reversal.
+#[test]
+fn deploy_completion_rechecks_authorization_before_reversal() {
+    use glasnost_sim::cloak::disguise::{Disguise, DisguiseAs};
+    use glasnost_sim::econ::inplace::{self, Form};
+    use model_anim::{DeployProvenance, PlaybackHandle};
+    for denied in [true, false] {
+        with_deployers(
+            1,
+            false,
+            |_, _| {},
+            |live, inputs, scene, ids| {
+                let id = ids[0];
+                let pos = live.world.obj(id).unwrap().pos;
+                let viewer = HouseId(1);
+                shroud::area_reveal(&mut live.world, viewer, pos, 4);
+                live.set_local_viewer(viewer);
+                live.consume_policy_reset();
+                inplace::process(&mut live.world, id);
+                live.world.tick += 1;
+                live.after_tick();
+                let old = live.anims[0].playback_handle();
+                assert!(live.qualified_custom_suppression[&id]);
+
+                if denied {
+                    let o = live.world.obj_mut(id).unwrap();
+                    o.cloak.disguise = Some(Disguise {
+                        what: Some(DisguiseAs::Vehicle(0)),
+                        house: Some(viewer),
+                        since: 0,
+                    });
+                    o.econ.deploy.form = Form::Deployed;
+                } else {
+                    live.world.obj_mut(id).unwrap().econ.deploy.form = Form::Deployed;
+                    inplace::process(&mut live.world, id);
+                }
+                live.world.tick += 1;
+                live.after_tick();
+                live.redraw(inputs, scene);
+                assert_eq!(
+                    live.completed_suppressed_playbacks.contains_key(&old),
+                    !denied
+                );
+                assert_eq!(live.counts.anims_drawn, usize::from(denied));
+                if !denied {
+                    let DeployProvenance::Linked(PlaybackHandle::Sim(next)) =
+                        live.active_deploy_links[&id].provenance
+                    else {
+                        panic!("reversal should own its own player");
+                    };
+                    assert_ne!(PlaybackHandle::Sim(next), old);
+                    assert!(live.active_deploy_links[&id].expected_reverse);
+                }
+            },
+        );
+    }
+}
+
+/// Design #635. spec: S-0517 claims 4 and 6, S-0503 claim 19.
+/// The travel envelope expands independently on each axis and stops at seven cells.
+#[test]
+fn resumed_deploy_competition_caps_axis_drift_and_keeps_distant_sprites() {
+    use glasnost_sim::econ::inplace::Form;
+    use glasnost_sim::rules::Locomotor;
+    for (speed, locomotor) in [
+        (0, Locomotor::Drive),
+        (32, Locomotor::None),
+        (32, Locomotor::Drive),
+    ] {
+        let mobile = speed > 0 && locomotor != Locomotor::None;
+        with_deployers(
+            1,
+            false,
+            |rules, _| {
+                rules.vehicles[0].speed = speed;
+                rules.vehicles[0].locomotor = locomotor;
+            },
+            |live, inputs, scene, ids| {
+                let id = ids[0];
+                let pos = live.world.obj(id).unwrap().pos;
+                let sid = glasnost_sim::anims::spawn(
+                    &mut live.world,
+                    "FOLDX",
+                    Some(pos),
+                    Default::default(),
+                )
+                .id
+                .unwrap();
+                for (elapsed, dx, dy, competes) in [
+                    (0, 256, -256, true),
+                    (0, 257, 0, false),
+                    (1, -288, 288, mobile),
+                    (1, 0, -289, false),
+                    (80, 257, 0, mobile),
+                    (80, 1792, -1792, mobile),
+                    (80, 0, 1793, false),
+                    (80, 2560, 0, false),
+                ] {
+                    let since = live.shown_tick() - elapsed;
+                    live.world.obj_mut(id).unwrap().econ.deploy.form = Form::Deploying { since };
+                    live.world.anims.anims.get_mut(&sid).unwrap().pos =
+                        Some(Pos::new(pos.x + dx, pos.y + dy, pos.z));
+                    live.resume();
+                    live.redraw(inputs, scene);
+                    assert_eq!(live.counts.anims_drawn, 1);
+                    assert_eq!(live.deploy_work.emission_checks, usize::from(competes));
+                    assert_eq!(
+                        live.drawn_body_ids.contains(&id),
+                        !competes,
+                        "{speed} {elapsed} {dx} {dy}"
+                    );
+                }
+            },
+        );
+    }
+}
+
+/// spec: S-0109 claim 8, S-0517 claims 4 and 6. A retained player's actual
+/// direction must match the request OR the type flag.
+#[test]
+fn unproven_deploy_competition_matches_effective_direction() {
+    use glasnost_sim::econ::inplace::Form;
+    use model_anim::DeployProvenance;
+    for (reverse_type, undeploy, reverse_request) in [
+        (false, false, true),
+        (false, true, false),
+        (true, false, false),
+        (false, true, true),
+    ] {
+        with_deployers(
+            1,
+            false,
+            |rules, _| {
+                rules.animations.last_mut().unwrap().reverse = reverse_type;
+            },
+            |live, inputs, scene, ids| {
+                let id = ids[0];
+                let pos = live.world.obj(id).unwrap().pos;
+                glasnost_sim::combat::effects::anim_reversible(
+                    &mut live.world,
+                    "FOLDX",
+                    pos,
+                    reverse_request,
+                );
+                live.resume();
+                let since = live.world.tick;
+                live.world.obj_mut(id).unwrap().econ.deploy.form = if undeploy {
+                    Form::Undeploying { since }
+                } else {
+                    Form::Deploying { since }
+                };
+                live.world.tick += 1;
+                live.after_tick();
+                for provenance in [DeployProvenance::FreshUnmatched, DeployProvenance::Resumed] {
+                    if provenance == DeployProvenance::Resumed {
+                        live.resume();
+                    }
+                    let link = &live.active_deploy_links[&id];
+                    assert_eq!(link.provenance, provenance);
+                    assert_eq!(link.expected_reverse, undeploy || reverse_type);
+                    live.redraw(inputs, scene);
+                    let reverse_player = reverse_request || reverse_type;
+                    assert_eq!(live.anims[0].player.play.reverse, reverse_player);
+                    let competes = reverse_player == (undeploy || reverse_type);
+                    assert_eq!(live.counts.anims_drawn, 1);
+                    assert_eq!(live.deploy_work.emission_checks, usize::from(competes));
+                    assert_eq!(live.drawn_body_ids.contains(&id), !competes);
+                }
+            },
+        );
+    }
+}
+
+/// spec: S-0101 claim 6, S-0109 claims 10 and 26. The retained scene includes
+/// both locations throughout these pans, even when only the shadow is in view.
+#[test]
+fn paused_deploy_competition_tracks_view_inside_scroll_margin() {
+    use glasnost_sim::econ::inplace::Form;
+    for shadow in [false, true] {
+        with_deployers(
+            1,
+            shadow,
+            |_, _| {},
+            |live, inputs, scene, ids| {
+                let id = ids[0];
+                let pos = live.world.obj(id).unwrap().pos;
+                let (x, y) = project_lifted(pos.x, pos.y, pos.z);
+                live.world.obj_mut(id).unwrap().econ.deploy.form = Form::Deploying { since: 0 };
+                glasnost_sim::combat::effects::anim(&mut live.world, "FOLDX", pos);
+                live.resume();
+                let hash = glasnost_sim::save::state_hash(&live.world);
+                for retain in [false, true] {
+                    live.keep_all_objects = retain;
+                    live.battlefield = None;
+                    live.redraw(inputs, scene);
+                    for (offset, competes) in [(0, shadow), (50, false), (100, true), (0, shadow)] {
+                        live.battlefield = Some(((x - 10, y + offset - 10), (20, 20)));
+                        assert!(live.objects_view_stale());
+                        live.redraw(inputs, scene);
+                        assert!(!live.objects_view_stale());
+                        assert_eq!(live.drawn_body_ids.contains(&id), !competes);
+                        assert_eq!(live.counts.anims_drawn, 1, "retain the unproven sprite");
+                    }
+                }
+                assert_eq!(glasnost_sim::save::state_hash(&live.world), hash);
+            },
+        );
+    }
+}
+
+/// spec: S-0611 claims 8–9, S-0109 claim 22, S-0409 claims 2 and 8.
+/// A forward maker competes independently of direction, only while the
+/// current viewer sees it and its source is still unowned and unattached.
+#[test]
+fn resumed_deploy_maker_requires_visible_unowned_live_source() {
+    use glasnost_sim::econ::inplace::Form;
+    with_deployers(
+        1,
+        false,
+        |rules, _| {
+            rules.animations.last_mut().unwrap().make_infantry = 0;
+            rules.econ.shroud.lobby_shroud = true;
+        },
+        |live, inputs, scene, ids| {
+            let id = ids[0];
+            let pos = live.world.obj(id).unwrap().pos;
+            live.world.obj_mut(id).unwrap().econ.deploy.form = Form::Deploying { since: 0 };
+            glasnost_sim::combat::effects::anim(&mut live.world, "FOLDX", pos);
+            live.resume();
+            let mid = live.anims[0].maker.unwrap();
+            live.anims[0].player.play.reverse = true;
+            let check = |live: &mut Live, scene: &mut Scene, competes: bool| {
+                live.redraw(inputs, scene);
+                assert_eq!(live.deploy_work.emission_checks, usize::from(competes));
+                assert_eq!(live.drawn_body_ids.contains(&id), !competes);
+            };
+            check(live, scene, true);
+            let house = HouseId(0);
+            live.set_local_viewer(house);
+            check(live, scene, false);
+            shroud::area_reveal(&mut live.world, house, pos, 4);
+            check(live, scene, true);
+            live.set_watch_sight(Some(watch::Sight::new(&live.world, house, true)));
+            check(live, scene, false);
+            live.set_watch_sight(None);
+            live.anims[0].owner = Some(id);
+            check(live, scene, false);
+            live.anims[0].owner = None;
+            live.world.mutation.makers.get_mut(&mid).unwrap().conversion = true;
+            check(live, scene, false);
+            let maker = live.world.mutation.makers.get_mut(&mid).unwrap();
+            maker.conversion = false;
+            maker.owner = Some(house);
+            check(live, scene, false);
+            live.world.mutation.makers.remove(&mid);
+            check(live, scene, false);
+        },
+    );
+}
+
+/// spec: S-0109 claim 22, S-0513 claim 11. An ordinary-looking sprite
+/// cannot compete on behalf of a missing, attached or foreign source.
+#[test]
+fn resumed_deploy_ordinary_source_must_still_be_eligible() {
+    use glasnost_sim::anims::{Role, WarningMarker};
+    super::super::live_tests::with_resumed_deployers(1, |live, _, _, ids| {
+        let a = &live.anims[0];
+        let sid = a.sim.unwrap();
+        assert!(a.eligible_deploy_playback(&live.world));
+        let sim = live.world.anims.anims.get_mut(&sid).unwrap();
+        sim.role = Role::Parachute;
+        assert!(!a.eligible_deploy_playback(&live.world));
+        let sim = live.world.anims.anims.get_mut(&sid).unwrap();
+        sim.role = Role::Ordinary;
+        sim.owner = Some((ids[0], a.pos));
+        assert!(!a.eligible_deploy_playback(&live.world));
+        let sim = live.world.anims.anims.get_mut(&sid).unwrap();
+        sim.owner = None;
+        sim.warning = Some(WarningMarker {
+            missile: ids[0],
+            house: None,
+        });
+        assert!(!a.eligible_deploy_playback(&live.world));
+        live.world.anims.anims.remove(&sid);
+        assert!(!a.eligible_deploy_playback(&live.world));
+    });
 }

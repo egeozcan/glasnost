@@ -2750,17 +2750,43 @@ pub(super) fn with_resumed_deployers(
     count: i32,
     check: impl FnOnce(&mut Live, &Inputs<'_>, &mut Scene, &[ObjectId]),
 ) {
-    use crate::art::{ClipBinding, Model};
     use glasnost_sim::anims::{Spawn, spawn};
     use glasnost_sim::econ::inplace::Form;
-    use glasnost_sim::rules::{AnimRules, Kind as SimKind};
     use glasnost_sim::world::Pos;
+
+    with_deployers(
+        count,
+        true,
+        |_, _| {},
+        |live, inputs, scene, vehicles| {
+            let pos = Pos::centre(testkit::mid(32, 0, 0), 0);
+            for &id in vehicles {
+                live.world.obj_mut(id).unwrap().econ.deploy.form = Form::Deploying { since: 0 };
+                spawn(&mut live.world, "FOLDX", Some(pos), Spawn::default())
+                    .id
+                    .unwrap();
+            }
+            live.resume();
+            check(live, inputs, scene, vehicles);
+        },
+    );
+}
+
+pub(super) fn with_deployers(
+    count: i32,
+    shadow: bool,
+    configure: impl FnOnce(&mut glasnost_sim::rules::SimRules, &mut crate::art::Model),
+    check: impl FnOnce(&mut Live, &Inputs<'_>, &mut Scene, &[ObjectId]),
+) {
+    use crate::art::{ClipBinding, Model};
+    use glasnost_sim::rules::{AnimRules, Kind as SimKind};
     use std::sync::Arc;
 
     let text = RULES.replace("CARX", "CART") + "[Animations]\n0=FOLDX\n";
     let art = format!(
-        "{}[FOLDX]\nShadow=yes\nYDrawOffset=-900\n",
-        super::tests::ART
+        "{}[FOLDX]\nShadow={}\nYDrawOffset=100\n",
+        super::tests::ART,
+        if shadow { "yes" } else { "no" }
     );
     let (mut import, catalogue, mut assets) = super::tests::context_full(&text, &art);
     import.arts.insert(
@@ -2770,18 +2796,20 @@ pub(super) fn with_resumed_deployers(
     assets.insert(b"foldx.shp", shp((10, 10), 4, (2, 2), (4, 4)));
     let mut model = Model::test_triangle(1);
     model.animations.deploy = Some(ClipBinding::Missing);
-    assets.modern.models.insert((Kind::Vehicles, 0), model);
-
     let map = testkit::empty_map(32);
     let mut rules = (*testkit::rules()).clone();
     rules.vehicles[0].deploying_anim = Some("foldx".into());
     rules.vehicles[0].speed = 32;
+    rules.vehicles[0].sight = 0;
+    rules.vehicles[0].simple_deployer = true;
     rules.animations.push(AnimRules {
         name: "FOLDX".into(),
         frames: Some(4),
-        shadow: true,
+        shadow,
         ..Default::default()
     });
+    configure(&mut rules, &mut model);
+    assets.modern.models.insert((Kind::Vehicles, 0), model);
     let rules = Arc::new(rules);
     let setup = testkit::setup(5);
     let mut world =
@@ -2799,7 +2827,13 @@ pub(super) fn with_resumed_deployers(
     let (mut built, painter) = build_parts(&inputs, true);
     let mut vehicles = Vec::new();
     for i in 0..count {
-        let cell = testkit::mid(32, i % 16 - 8, i / 16 - 8);
+        // Repeat cells for the load test so every axis stays within seven
+        // cells. Both vehicles in the per-vehicle test start outside one cell.
+        let cell = if count == 1 {
+            testkit::mid(32, 0, 0)
+        } else {
+            testkit::mid(32, i % 15 - 7, (i / 15) % 15 - 7)
+        };
         let id = testkit::spawn(&mut world, SimKind::Vehicle, "CART", 0, cell, 0);
         vehicles.push(id);
     }
@@ -2810,14 +2844,6 @@ pub(super) fn with_resumed_deployers(
         (world, rules, setup, Vec::new()),
     );
     live.world.tick = 513;
-    let pos = Pos::centre(testkit::mid(32, 20, 0), 0);
-    for &id in &vehicles {
-        live.world.obj_mut(id).unwrap().econ.deploy.form = Form::Deploying { since: 0 };
-        spawn(&mut live.world, "FOLDX", Some(pos), Spawn::default())
-            .id
-            .unwrap();
-    }
-    live.resume();
     check(&mut live, &inputs, &mut built.scene, &vehicles);
 }
 
@@ -2860,7 +2886,7 @@ fn resumed_deploy_competition_indexes_once_and_memoizes_per_redraw() {
         );
 
         // spec: S-0409 claims 2 and 8. This watcher owns the vehicles but
-        // has no active sight at the distant playback point.
+        // has no active sight at the in-range playback point.
         live.set_watch_sight(Some(super::watch::Sight::new(
             &live.world,
             HouseId(0),

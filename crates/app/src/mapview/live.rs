@@ -760,9 +760,8 @@ pub struct Live {
     /// was put off: they join the changed overlays at the next redraw, as
     /// that tick's redraw would have joined them (design: render (#138)).
     joined_overlays: BTreeSet<CellXY>,
-    /// The battlefield view's origin and size at the latest redraw, for the
-    /// electric bolts' view test (S-0316 claim 5); `None` (no view known):
-    /// every bolt counts as in view.
+    /// The displayed battlefield origin and size for deploy competition and
+    /// the electric bolts' view test (S-0316 claim 5). `None` is unbounded.
     pub battlefield: Option<((i32, i32), (u32, u32))>,
     /// Network frames can be resized while the next body redraw is
     /// suppressed (S-0201 claims 15 and 16). Keep all object drawings
@@ -778,6 +777,8 @@ pub struct Live {
     /// Padded world-pixel bounds `[x0, y0, x1, y1]` covered by the last
     /// [`Live::redraw`] when `battlefield` was `Some`; `None` when unbounded.
     drawn_view: Option<[i64; 4]>,
+    /// A deploy decision used the exact viewport, including a negative coverage result.
+    deploy_view_dependent: bool,
     /// Whether our own debug markers are drawn for what has no art (the
     /// viewer); the game client draws only art.
     debug_markers: bool,
@@ -1007,27 +1008,29 @@ impl LiveAnim {
     }
 
     fn eligible_deploy_playback(&self, world: &World) -> bool {
+        if self.owner.is_some()
+            || self.ring.is_some()
+            || self.drainer.is_some()
+            || self.shooter.is_some()
+            || self.walker.is_some()
+            || self.dominating.is_some()
+        {
+            return false;
+        }
         if let Some(mid) = self.maker {
             return world
                 .mutation
                 .makers
                 .get(&mid)
-                .is_none_or(|m| !m.conversion && m.owner.is_none());
+                .is_some_and(|m| !m.conversion && m.owner.is_none());
         }
-        self.owner.is_none()
-            && self.ring.is_none()
-            && self.drainer.is_none()
-            && self.shooter.is_none()
-            && self.walker.is_none()
-            && self.dominating.is_none()
-            && self
-                .sim
-                .and_then(|id| world.anims.anims.get(&id))
-                .is_none_or(|s| {
-                    s.warning.is_none()
-                        && s.owner.is_none()
-                        && s.role == glasnost_sim::anims::Role::Ordinary
-                })
+        self.sim.is_none_or(|id| {
+            world.anims.anims.get(&id).is_some_and(|s| {
+                s.warning.is_none()
+                    && s.owner.is_none()
+                    && s.role == glasnost_sim::anims::Role::Ordinary
+            })
+        })
     }
 }
 
@@ -1045,7 +1048,8 @@ pub(super) struct DeployWork {
 #[derive(Default)]
 struct DeployPass {
     suppressed: super::FastHashSet<usize>,
-    groups: super::FastHashMap<(Vec<u8>, bool), VecDeque<DeployCandidate>>,
+    groups: super::FastHashMap<super::model_anim::DeployKey, VecDeque<DeployCandidate>>,
+    view_dependent: bool,
     #[cfg(test)]
     work: DeployWork,
 }
@@ -1059,7 +1063,7 @@ struct DeployCandidate {
 
 impl DeployPass {
     fn new(live: &Live) -> Self {
-        use super::model_anim::{DeployProvenance, canonical_anim_bytes, point_visible};
+        use super::model_anim::{DeployKey, DeployProvenance, canonical_anim_bytes, point_visible};
 
         let mut pass = Self::default();
         let mut suppressed = super::FastHashSet::default();
@@ -1104,13 +1108,13 @@ impl DeployPass {
                 pass.suppressed.insert(i);
                 continue;
             }
-            let Some(group) = pass.groups.get_mut(&(playback.1, a.maker.is_some())) else {
+            let key = DeployKey::competition(playback.1, a.maker.is_some(), a.player.play.reverse);
+            let Some(group) = pass.groups.get_mut(&key) else {
                 continue;
             };
             if !a.eligible_deploy_playback(&live.world)
                 || !point_visible(&live.world, viewer, live.watch_sight.as_ref(), a.pos)
-                || !live.watch_cell(a.pos.cell())
-                || !live.warning_shown(a, &mut sensors)
+                || !live.anim_shown(a, &mut sensors)
             {
                 continue;
             }
@@ -1141,10 +1145,11 @@ impl DeployPass {
             group.pop_front();
         }
         let elapsed_ticks = (i64::from(shown_tick) - i64::from(link.transition_tick)).max(0);
-        let max_dist = super::model_anim::max_deploy_travel_speed(rules, o)
+        // Design #635. Allow one cell on each axis plus at most six cells of drift.
+        let reach = super::model_anim::max_deploy_travel_speed(rules, o)
             .saturating_mul(elapsed_ticks)
-            .saturating_add(512);
-        let max_dist_sq = max_dist.saturating_mul(max_dist);
+            .min(1536)
+            + 256;
         for candidate in group {
             if candidate.visible == Some(false) {
                 continue;
@@ -1155,7 +1160,7 @@ impl DeployPass {
             }
             let dx = i64::from(candidate.pos.x) - i64::from(o.pos.x);
             let dy = i64::from(candidate.pos.y) - i64::from(o.pos.y);
-            if dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) > max_dist_sq {
+            if dx.abs().max(dy.abs()) > reach {
                 continue;
             }
             // Range is vehicle-specific. Colour and independent shadow coverage
@@ -1165,6 +1170,7 @@ impl DeployPass {
                 {
                     self.work.emission_checks += 1;
                 }
+                self.view_dependent = true;
                 candidate.visible = Some(emits(candidate));
             }
             if candidate.visible == Some(true) {
@@ -1738,8 +1744,11 @@ impl Live {
         if !inputs.assets.modern.models.is_empty() {
             // A newly produced mobile can die before learn_types runs on
             // the next redraw. Include its fire angle in the initial cache.
+            // A deploy binding likewise has to qualify before that redraw.
             for (&(kind, idx), model) in &inputs.assets.modern.models {
-                if model.animations.death.is_none() {
+                if model.animations.death.is_none()
+                    && (kind != Kind::Vehicles || model.animations.deploy.is_none())
+                {
                     continue;
                 }
                 let sim = match kind {
@@ -2111,6 +2120,7 @@ impl Live {
             route_mode: false,
             status_view: None,
             drawn_view: None,
+            deploy_view_dependent: false,
             debug_markers: true,
             move_flash,
             viewer: initial_viewer,
@@ -2237,7 +2247,7 @@ impl Live {
     }
 
     fn seed_active_deploy_links_resumed(&mut self) {
-        use super::model_anim::{ActiveDeployLink, DeployDir, DeployProvenance, uses_maker_route};
+        use super::model_anim::{ActiveDeployLink, DeployDir, DeployProvenance};
         self.active_deploy_links.clear();
         for o in self.world.objects.non_terrain_values() {
             if !o.on_map || o.kind != SimKind::Vehicle {
@@ -2246,59 +2256,80 @@ impl Live {
             let Some((dir, since)) = DeployDir::of_form(o.econ.deploy.form) else {
                 continue;
             };
-            let Some(anim_name) = self
-                .rules
-                .unit(o.kind, o.type_index)
-                .and_then(|u| u.deploying_anim.as_deref())
-            else {
-                continue;
-            };
-            let orig_anim_bytes = name_bytes(anim_name);
-            let maker_route = uses_maker_route(&self.world, anim_name, dir);
-            self.active_deploy_links.insert(
-                o.id,
-                ActiveDeployLink {
-                    orig_kind: o.kind,
-                    orig_type_index: o.type_index,
-                    dir,
-                    transition_tick: since,
-                    orig_anim_bytes,
-                    uses_maker_route: maker_route,
-                    expected_reverse: dir == DeployDir::Undeploying,
-                    provenance: DeployProvenance::Resumed,
-                },
-            );
+            if let Some(link) =
+                ActiveDeployLink::new(&self.world, o, dir, since, DeployProvenance::Resumed)
+            {
+                self.active_deploy_links.insert(o.id, link);
+            }
         }
+    }
+
+    // Build at most one handle index per phase, and only if a proven link needs
+    // checking. Following effects can remove or rename players between phases.
+    fn deploy_handle_matcher(
+        anims: &[LiveAnim],
+    ) -> impl FnMut(super::model_anim::PlaybackHandle, &[u8]) -> bool + '_ {
+        let mut index = None;
+        move |handle, orig: &[u8]| {
+            let players = index.get_or_insert_with(|| {
+                anims
+                    .iter()
+                    .map(|a| (a.playback_handle(), a))
+                    .collect::<super::FastHashMap<_, _>>()
+            });
+            players.get(&handle).is_some_and(|a| {
+                super::model_anim::anim_bytes_eq(
+                    &a.player.name,
+                    a.sim.is_some() || a.maker.is_some(),
+                    orig,
+                )
+            })
+        }
+    }
+
+    fn qualifies_for_deploy_suppression(&self, o: &Object) -> bool {
+        super::model_anim::real_type_authorized(
+            &self.world,
+            self.view_mode,
+            self.watch_sight.as_ref(),
+            o,
+        ) && self
+            .types
+            .get(&(o.kind, o.type_index))
+            .copied()
+            .flatten()
+            .and_then(|idx| self.models.get(&(Kind::Vehicles, idx)))
+            .is_some_and(|m| m.animations.deploy.is_some())
     }
 
     fn finalize_ended_deploy_links(&mut self) {
         use super::model_anim::{DeployDir, DeployProvenance};
-        let mut to_remove = Vec::new();
+        let mut ended = Vec::new();
         for (&vid, link) in &self.active_deploy_links {
-            let ended_reason = match self.world.obj(vid) {
-                None => Some(true), // removed
-                Some(o) if !o.on_map => Some(true),
-                Some(o) if o.kind != link.orig_kind || o.type_index != link.orig_type_index => {
-                    Some(true)
-                }
-                Some(o) => match DeployDir::of_form(o.econ.deploy.form) {
-                    Some((dir, since)) if dir == link.dir && since == link.transition_tick => None,
-                    _ => Some(false), // completed/flipped transition while staying on map
-                },
-            };
-            if let Some(removed_or_retyped) = ended_reason {
-                to_remove.push((vid, removed_or_retyped));
+            let original = self.world.obj(vid).filter(|o| {
+                o.on_map && o.kind == link.orig_kind && o.type_index == link.orig_type_index
+            });
+            if original.is_some_and(|o| {
+                DeployDir::of_form(o.econ.deploy.form) == Some((link.dir, link.transition_tick))
+            }) {
+                continue;
             }
+            // spec: S-0517 claims 6–7. The playback can outlive completion or
+            // reversal. Only removal/retyping uses the last active qualification.
+            let qualified = matches!(link.provenance, DeployProvenance::Linked(_))
+                && original.map_or_else(
+                    || self.qualified_custom_suppression.get(&vid) == Some(&true),
+                    |o| self.qualifies_for_deploy_suppression(o),
+                );
+            ended.push((vid, qualified));
         }
-        for (vid, removed_or_retyped) in to_remove {
-            let qualified = self
-                .qualified_custom_suppression
-                .remove(&vid)
-                .unwrap_or(false);
+        let mut handle_still_matches = Self::deploy_handle_matcher(&self.anims);
+        for (vid, qualified) in ended {
+            self.qualified_custom_suppression.remove(&vid);
             if let Some(link) = self.active_deploy_links.remove(&vid)
-                && removed_or_retyped
                 && qualified
                 && let DeployProvenance::Linked(handle) = link.provenance
+                && handle_still_matches(handle, &link.orig_anim_bytes)
             {
                 self.completed_suppressed_playbacks
                     .insert(handle, link.orig_anim_bytes);
@@ -2307,24 +2338,8 @@ impl Live {
     }
 
     fn prune_switched_or_ended_deploy_handles(&mut self) {
-        use super::model_anim::{DeployProvenance, PlaybackHandle, anim_bytes_eq};
-        let anims = &self.anims;
-        let handle_still_matches = |handle: PlaybackHandle, orig: &[u8]| -> bool {
-            match handle {
-                PlaybackHandle::Sim(id) => anims
-                    .iter()
-                    .any(|a| a.sim == Some(id) && anim_bytes_eq(&a.player.name, true, orig)),
-                PlaybackHandle::Maker(id) => anims
-                    .iter()
-                    .any(|a| a.maker == Some(id) && anim_bytes_eq(&a.player.name, true, orig)),
-                PlaybackHandle::Serial(serial) => anims.iter().any(|a| {
-                    a.serial == serial
-                        && a.sim.is_none()
-                        && a.maker.is_none()
-                        && anim_bytes_eq(&a.player.name, false, orig)
-                }),
-            }
-        };
+        use super::model_anim::DeployProvenance;
+        let mut handle_still_matches = Self::deploy_handle_matcher(&self.anims);
         for link in self.active_deploy_links.values_mut() {
             if let DeployProvenance::Linked(handle) = link.provenance
                 && !handle_still_matches(handle, &link.orig_anim_bytes)
@@ -2337,22 +2352,14 @@ impl Live {
     }
 
     fn refresh_qualified_custom_suppression(&mut self) {
-        use super::model_anim::real_type_authorized;
+        use super::model_anim::DeployProvenance;
         self.qualified_custom_suppression.clear();
-        for &vid in self.active_deploy_links.keys() {
-            let qualified = self.world.obj(vid).is_some_and(|o| {
-                real_type_authorized(&self.world, self.view_mode, self.watch_sight.as_ref(), o)
-                    && self
-                        .types
-                        .get(&(o.kind, o.type_index))
-                        .copied()
-                        .flatten()
-                        .and_then(|idx| {
-                            let k = import_kind(o.kind)?;
-                            self.models.get(&(k, idx))
-                        })
-                        .is_some_and(|m| m.animations.deploy.is_some())
-            });
+        for (&vid, link) in &self.active_deploy_links {
+            let qualified = matches!(link.provenance, DeployProvenance::Linked(_))
+                && self
+                    .world
+                    .obj(vid)
+                    .is_some_and(|o| self.qualifies_for_deploy_suppression(o));
             self.qualified_custom_suppression.insert(vid, qualified);
         }
     }
@@ -2645,6 +2652,17 @@ impl Live {
         self.prev_vehicle_state = super::model_anim::snapshot_vehicle_states(&self.world);
         self.seed_active_deploy_links_resumed();
         self.refresh_qualified_custom_suppression();
+    }
+
+    /// Common draw policy for stock animations and prospective deploy competitors.
+    fn anim_shown(&self, a: &LiveAnim, sensors: &mut Option<Vec<ObjectId>>) -> bool {
+        self.watch_sight.as_ref().is_none_or(|s| {
+            s.clear(&self.world, a.pos.cell())
+                && [a.owner, a.ring, a.drainer, a.shooter.map(|(id, _)| id)]
+                    .into_iter()
+                    .flatten()
+                    .all(|id| self.world.obj(id).is_none_or(|o| s.body(&self.world, o)))
+        }) && self.warning_shown(a, sensors)
     }
 
     /// Whether the viewer sees playing animation `a`: every animation but a
@@ -4194,7 +4212,7 @@ impl Live {
     fn take_effects(&mut self) {
         use super::model_anim::{
             ActiveDeployLink, DeployAnimSource, DeployDir, DeployProvenance, PlaybackHandle,
-            TickEffectIndex, attribute_deploy_events, uses_maker_route,
+            TickEffectIndex, attribute_deploy_events,
         };
         let now = self.shown_tick();
         let dt_ms = self.tick_dt_ms();
@@ -4344,19 +4362,15 @@ impl Live {
                         Some(sim_id) => PlaybackHandle::Sim(sim_id),
                         None => PlaybackHandle::Serial(serial),
                     };
-                    self.active_deploy_links.insert(
-                        vid,
-                        ActiveDeployLink {
-                            orig_kind: o.kind,
-                            orig_type_index: o.type_index,
-                            dir,
-                            transition_tick: since_tick,
-                            orig_anim_bytes: name_bytes(name),
-                            uses_maker_route: false,
-                            expected_reverse: dir == DeployDir::Undeploying,
-                            provenance: DeployProvenance::Linked(handle),
-                        },
-                    );
+                    if let Some(link) = ActiveDeployLink::new(
+                        &self.world,
+                        o,
+                        dir,
+                        since_tick,
+                        DeployProvenance::Linked(handle),
+                    ) {
+                        self.active_deploy_links.insert(vid, link);
+                    }
                 }
                 if !sprite && self.debug_markers {
                     self.transients.push(Transient {
@@ -4401,20 +4415,15 @@ impl Live {
                 if let Some(DeployAnimSource::Owned(vid)) = deploy_sources.get(event_idx).copied()
                     && let Some(o) = self.world.obj(vid)
                     && let Some((dir, since_tick)) = DeployDir::of_form(o.econ.deploy.form)
+                    && let Some(link) = ActiveDeployLink::new(
+                        &self.world,
+                        o,
+                        dir,
+                        since_tick,
+                        DeployProvenance::Linked(PlaybackHandle::Maker(*id)),
+                    )
                 {
-                    self.active_deploy_links.insert(
-                        vid,
-                        ActiveDeployLink {
-                            orig_kind: o.kind,
-                            orig_type_index: o.type_index,
-                            dir,
-                            transition_tick: since_tick,
-                            orig_anim_bytes: name_bytes(name),
-                            uses_maker_route: true,
-                            expected_reverse: false,
-                            provenance: DeployProvenance::Linked(PlaybackHandle::Maker(*id)),
-                        },
-                    );
+                    self.active_deploy_links.insert(vid, link);
                 }
             }
         }
@@ -4434,26 +4443,15 @@ impl Live {
             {
                 continue;
             }
-            let Some(anim_name) = self
-                .rules
-                .unit(o.kind, o.type_index)
-                .and_then(|u| u.deploying_anim.as_deref())
-            else {
-                continue;
-            };
-            self.active_deploy_links.insert(
-                o.id,
-                ActiveDeployLink {
-                    orig_kind: o.kind,
-                    orig_type_index: o.type_index,
-                    dir,
-                    transition_tick: since_tick,
-                    orig_anim_bytes: name_bytes(anim_name),
-                    uses_maker_route: uses_maker_route(&self.world, anim_name, dir),
-                    expected_reverse: dir == DeployDir::Undeploying,
-                    provenance: DeployProvenance::FreshUnmatched,
-                },
-            );
+            if let Some(link) = ActiveDeployLink::new(
+                &self.world,
+                o,
+                dir,
+                since_tick,
+                DeployProvenance::FreshUnmatched,
+            ) {
+                self.active_deploy_links.insert(o.id, link);
+            }
         }
         for e in &effects {
             if let Effect::Drain {
@@ -5166,7 +5164,7 @@ impl Live {
         inputs: &Inputs,
         scene: &mut Scene,
         id: ObjectId,
-        view: Option<[i64; 4]>,
+        battlefield: Option<[i64; 4]>,
         deploy: &mut DeployPass,
         coverage_budget: &mut usize,
     ) -> Option<Mobile> {
@@ -5203,7 +5201,7 @@ impl Live {
                             a.idx,
                             a.frame,
                             (a.pos.x, a.pos.y, a.pos.z),
-                            view,
+                            battlefield,
                             coverage_budget,
                         )
                     })
@@ -5808,6 +5806,7 @@ impl Live {
             .resolve_pending_ghosts(&self.rules, inputs.import, &self.models);
 
         let view = self.object_view();
+        let battlefield = self.battlefield_rect(0);
         let mobile_ids: Vec<ObjectId> = self.mobile_order().collect();
         let mut deploy = DeployPass::new(self);
         self.painter.begin_coverage_pass();
@@ -5815,11 +5814,19 @@ impl Live {
         let mobiles: Vec<_> = mobile_ids
             .into_iter()
             .filter_map(|id| {
-                self.mobile_for_draw(inputs, scene, id, view, &mut deploy, &mut coverage_budget)
-                    .map(|m| (id, m))
+                self.mobile_for_draw(
+                    inputs,
+                    scene,
+                    id,
+                    battlefield,
+                    &mut deploy,
+                    &mut coverage_budget,
+                )
+                .map(|m| (id, m))
             })
             .collect();
 
+        self.deploy_view_dependent = deploy.view_dependent;
         let suppressed = deploy.suppressed;
         #[cfg(test)]
         {
@@ -6511,16 +6518,7 @@ impl Live {
             };
             // spec: S-0101 claim 6, S-0109 claims 26 and 27. An animation's
             // shifted image or tiled stack may reach far beyond its anchor.
-            if let Some(s) = &self.watch_sight
-                && (!s.clear(&self.world, a.pos.cell())
-                    || [a.owner, a.ring, a.drainer, a.shooter.map(|(id, _)| id)]
-                        .into_iter()
-                        .flatten()
-                        .any(|id| self.world.obj(id).is_some_and(|o| !s.body(&self.world, o))))
-            {
-                continue;
-            }
-            if !self.warning_shown(a, &mut sensors) {
+            if !self.anim_shown(a, &mut sensors) {
                 continue;
             }
             if suppressed.contains(&i) {
@@ -7694,19 +7692,27 @@ impl Live {
     }
 
     fn padded_battlefield(&self) -> Option<[i64; 4]> {
+        self.battlefield_rect(OBJECT_SCROLL_MARGIN)
+    }
+
+    fn battlefield_rect(&self, margin: i64) -> Option<[i64; 4]> {
         self.battlefield.map(|((ox, oy), (vw, vh))| {
             [
-                i64::from(ox) - OBJECT_SCROLL_MARGIN,
-                i64::from(oy) - OBJECT_SCROLL_MARGIN,
-                i64::from(ox) + i64::from(vw) + OBJECT_SCROLL_MARGIN,
-                i64::from(oy) + i64::from(vh) + OBJECT_SCROLL_MARGIN,
+                i64::from(ox) - margin,
+                i64::from(oy) - margin,
+                i64::from(ox) + i64::from(vw) + margin,
+                i64::from(oy) + i64::from(vh) + margin,
             ]
         })
     }
 
-    /// Whether the battlefield extends outside the region the last
-    /// redraw covered, requiring another object pass before it is shown.
+    /// A change to the viewport can change deploy coverage even inside the
+    /// scroll margin or with all objects retained. The padded bounds uniquely
+    /// identify the viewport of the last full redraw, independent of status.
     pub fn objects_view_stale(&self) -> bool {
+        if self.deploy_view_dependent && self.drawn_view != self.padded_battlefield() {
+            return true;
+        }
         match (self.drawn_view, self.battlefield) {
             (None, _) => false,
             (Some(_), None) => true,
@@ -8378,7 +8384,22 @@ fn deploy_index_preserves_route_name_bytes_and_qualified_suppression() {
             .provenance = DeployProvenance::Linked(linked);
         live.completed_suppressed_playbacks
             .insert(live.anims[1].playback_handle(), b"f\x80".to_vec());
-        live.anims[2].maker = live.anims[2].sim.take();
+        live.refresh_qualified_custom_suppression();
+        let mid = live.anims[2].sim.take().unwrap();
+        live.anims[2].maker = Some(mid);
+        let pos = live.anims[2].pos;
+        live.world.mutation.makers.insert(
+            mid,
+            glasnost_sim::mutation::Maker {
+                anim: None,
+                player: live.anims[2].player.clone(),
+                pos,
+                layer: Layer::Ground,
+                owner: None,
+                spot: (pos.cell(), 0),
+                conversion: false,
+            },
+        );
         live.active_deploy_links
             .get_mut(&ids[2])
             .unwrap()
@@ -8390,9 +8411,10 @@ fn deploy_index_preserves_route_name_bytes_and_qualified_suppression() {
             .orig_anim_bytes = encoded.to_vec();
 
         let pass = DeployPass::new(live);
-        assert!(pass.groups[&(b"F\x80".to_vec(), false)].is_empty());
-        assert_eq!(pass.groups[&(b"F\x80".to_vec(), true)].len(), 1);
-        assert_eq!(pass.groups[&(encoded.to_vec(), false)].len(), 1);
+        let group = |i: usize| &pass.groups[&live.active_deploy_links[&ids[i]].competition_key()];
+        assert!(group(1).is_empty());
+        assert_eq!(group(2).len(), 1);
+        assert_eq!(group(3).len(), 1);
         live.redraw(inputs, scene);
         assert_eq!(live.counts.anims_drawn, 2);
         assert_eq!(live.deploy_work.emission_checks, 2);

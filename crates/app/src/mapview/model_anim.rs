@@ -460,14 +460,42 @@ pub(crate) struct ActiveDeployLink {
 }
 
 impl ActiveDeployLink {
-    /// Competition after creation matches the route and original name only.
-    /// Reverse playback is a creation-time attribution constraint.
-    pub(super) fn competition_key(&self) -> (Vec<u8>, bool) {
-        (
+    pub(super) fn new(
+        w: &World,
+        o: &Object,
+        dir: DeployDir,
+        transition_tick: i32,
+        provenance: DeployProvenance,
+    ) -> Option<Self> {
+        let name = w
+            .rules()
+            .unit(o.kind, o.type_index)?
+            .deploying_anim
+            .as_deref()?;
+        Some(Self {
+            dir,
+            transition_tick,
+            orig_kind: o.kind,
+            orig_type_index: o.type_index,
+            orig_anim_bytes: name_bytes(name),
+            uses_maker_route: uses_maker_route(w, name, dir),
+            expected_reverse: expected_reverse(w.rules(), name, dir),
+            provenance,
+        })
+    }
+
+    pub(super) fn competition_key(&self) -> DeployKey {
+        DeployKey::competition(
             self.orig_anim_bytes.to_ascii_uppercase(),
             self.uses_maker_route,
+            self.expected_reverse,
         )
     }
+}
+
+// spec: S-0517 claims 4 and 6, S-0109 claim 8. Either request can reverse playback.
+fn expected_reverse(rules: &SimRules, name: &str, dir: DeployDir) -> bool {
+    dir == DeployDir::Undeploying || rules.animation(name).is_some_and(|a| a.reverse)
 }
 
 /// Viewer-independent classification of each `Effect::Anim` / forward `Effect::Maker` event.
@@ -520,14 +548,29 @@ pub(crate) fn max_deploy_travel_speed(rules: &SimRules, o: &Object) -> i64 {
     let Some(u) = rules.unit(o.kind, o.type_index) else {
         return 0;
     };
+    if u.locomotor == glasnost_sim::rules::Locomotor::None {
+        return 0;
+    }
     i64::from(u.speed.max(0))
 }
 
 #[derive(Hash, PartialEq, Eq)]
-struct DeployKey {
+pub(super) struct DeployKey {
     anim_upper: Vec<u8>,
     maker_route: bool,
     reverse: bool,
+}
+
+impl DeployKey {
+    /// Makers are a distinct forward creation route. Only ordinary players
+    /// must match the effective direction at draw time.
+    pub(super) fn competition(anim_upper: Vec<u8>, maker_route: bool, reverse: bool) -> Self {
+        Self {
+            anim_upper,
+            maker_route,
+            reverse: !maker_route && reverse,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -748,7 +791,7 @@ pub(crate) fn attribute_deploy_events(
     let transition_key = |name: &str, dir: DeployDir| DeployKey {
         anim_upper: name_bytes(name).to_ascii_uppercase(),
         maker_route: uses_maker_route(w, name, dir),
-        reverse: dir == DeployDir::Undeploying || type_reverse(name),
+        reverse: expected_reverse(rules, name, dir),
     };
 
     // (a) Record positional claims by freshly transitioning vehicles.
