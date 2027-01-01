@@ -507,7 +507,7 @@ impl Scripts {
                     if !out.actions.is_empty() {
                         mutated = true;
                         if program.v2 {
-                            w.gameplay_ext_mut().object_cap = true;
+                            w.activate_object_cap();
                         }
                         let mut ctx = ApplyCtx::default();
                         for action in out.actions {

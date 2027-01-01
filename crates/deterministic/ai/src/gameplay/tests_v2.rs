@@ -8984,3 +8984,468 @@ fn r18_regicide_hidden_before_discovery_ignores_unrelated_destruction() {
         );
     }
 }
+
+#[test]
+fn r19_gap_budget_survives_reactivation_and_reload() {
+    use glasnost_sim::{econ::power, save};
+
+    let mut r = fixture::ruleset();
+    r.globals.quirks.gap_radius_wrap = false;
+    r.globals.quirks.offmap_cells_shared = true;
+    r.globals.quirks.shroud_point_cell_wrap = true;
+    r.globals.quirks.gap_end_keeps_cover = false;
+    for (name, radius) in [("HUGEGAP", 255), ("MIDGAP", 46)] {
+        let mut b = fixture::building(1, 1, 100, -1);
+        b.gap_generator = Some(true);
+        b.econ.gap_radius_in_cells = Some(radius);
+        r.sim.buildings.insert(name.into(), b);
+        r.registries.get_mut("buildings").unwrap().push(name.into());
+    }
+    // Shared off-map indices make even a small map reproduce the large field.
+    let mut w = testkit::game_with(&r, 64, 380);
+    let old = testkit::spawn(&mut w, Kind::Building, "HUGEGAP", 0, CellXY::new(54, 64), 0);
+    shroud::gap_refresh(&mut w, old);
+    let running = |w: &World, id| w.obj(id).unwrap().econ.sight.gap.is_some();
+    let retained = |w: &World| {
+        w.objects
+            .values()
+            .filter_map(|o| o.econ.sight.gap.as_ref())
+            .map(|gap| {
+                gap.cells.len()
+                    + gap
+                        .explored_at_start
+                        .iter()
+                        .map(|(_, v)| v.len())
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+    };
+    assert!(retained(&w) > shroud::MAX_SCRIPTED_GAP_CELLS);
+
+    let program = compile_v2(
+        r#"
+            game.spawn_building("HUGEGAP", 0, 56, 64, true)
+            game.spawn_building("HUGEGAP", 0, 58, 64, true)
+            local b = game.spawn_building("POWERPLANT", 0, 60, 64, true)
+            building.transform(b, "HUGEGAP")
+            for i in range(1, 6) do
+                game.spawn_building("MIDGAP", 0, 62 + i * 2, 64, true)
+            end
+        "#,
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut scripts = Scripts::new(&[program]).unwrap();
+    scripts.before_tick(&mut w, 380);
+    assert_eq!(scripts.faults().next(), None);
+    assert!(!running(&w, old));
+    shroud::crate_reveal(&mut w, HouseId(1));
+    glasnost_sim::tick::step(&mut w);
+    let ids = |name| {
+        let index = w.rules().index_of(Kind::Building, name).unwrap();
+        w.objects
+            .values()
+            .filter(|o| o.kind == Kind::Building && o.type_index == index)
+            .map(|o| o.id)
+            .collect::<Vec<_>>()
+    };
+    let huge = ids("HUGEGAP");
+    let medium = ids("MIDGAP");
+    assert_eq!((huge.len(), medium.len()), (4, 6));
+    assert!(huge.iter().all(|&id| !running(&w, id)));
+    let active = medium.iter().copied().find(|&id| running(&w, id)).unwrap();
+    let waiting = medium.iter().copied().find(|&id| !running(&w, id)).unwrap();
+    assert!(w.objects.values().any(|o| {
+        o.econ.sight.gap.as_ref().is_some_and(|g| {
+            g.explored_at_start
+                .iter()
+                .any(|(_, cells)| !cells.is_empty())
+        })
+    }));
+    assert!(retained(&w) <= shroud::MAX_SCRIPTED_GAP_CELLS);
+
+    let bytes = save::save(&w);
+    let mut restored = save::load(&bytes, w.rules_arc(), testkit::catalogue()).unwrap();
+    assert_eq!(save::save(&restored), bytes);
+    for world in [&mut w, &mut restored] {
+        shroud::gap_refresh(world, waiting);
+        assert!(!running(world, waiting));
+        power::switch(world, active, false);
+        assert!(!running(world, active));
+        shroud::gap_refresh(world, waiting);
+        assert!(running(world, waiting));
+        power::switch(world, active, true);
+        shroud::gap_refresh(world, active);
+        assert!(!running(world, active));
+        world.obj_mut(waiting).unwrap().owner = Some(HouseId(1));
+        shroud::owner_changed(world, waiting);
+        assert!(running(world, waiting));
+        assert!(retained(world) <= shroud::MAX_SCRIPTED_GAP_CELLS);
+    }
+    assert_eq!(save::state_hash(&w), save::state_hash(&restored));
+}
+
+#[test]
+fn r19_jumpjet_extreme_height_on_a_plateau() {
+    use glasnost_rules::sim::{LocomotionClass, Locomotor, MovementZone};
+    use glasnost_sim::{air::MAX_SAFE_ALTITUDE, econ::assign_destination, jump, world::Target};
+
+    let mut r = fixture::ruleset();
+    for (name, registry, class) in [
+        ("SKYCAR", "vehicles", LocomotionClass::Hover),
+        ("SKYWALKER", "infantry", LocomotionClass::Foot),
+    ] {
+        let mut u = glasnost_rules::sim::UnitType {
+            strength: Some(200),
+            speed: Some(4),
+            locomotor: Some(Locomotor::Jumpjet),
+            locomotion_class: Some(class),
+            movement_zone: Some(MovementZone::Fly),
+            jumpjet: Some(true),
+            jumpjet_height: Some(i32::MAX),
+            jumpjet_climb: Some(Decimal("2147483648".into())),
+            // Keep the wobble positive throughout the flight so it pushes
+            // against the upper altitude bound all the way to descent.
+            jumpjet_wobbles: Some(Decimal("0.02".into())),
+            jumpjet_deviation: Some(i32::MAX),
+            ..Default::default()
+        };
+        // Exercise both the turn-dependent cruise band and an extreme turn field.
+        if registry == "vehicles" {
+            u.jumpjet_turn_rate = Some(i32::MAX);
+            r.sim.vehicles.insert(name.into(), u);
+        } else {
+            r.sim.infantry.insert(name.into(), u);
+        }
+        r.registries.get_mut(registry).unwrap().push(name.into());
+    }
+    let mut w = testkit::game_with(&r, fixture::SIZE, 381);
+    for x in 34..=46 {
+        for y in 32..=48 {
+            w.cells.grid.get_mut(CellXY::new(x, y)).unwrap().level = 1;
+        }
+    }
+
+    // Before the first v2 action, the release build wraps the snap altitude
+    // below ground and then floors it at the terrain. Keep this unit in ascent.
+    let old = testkit::spawn(&mut w, Kind::Vehicle, "SKYCAR", 0, CellXY::new(36, 34), 0);
+    assign_destination(&mut w, old, Some(Target::Cell(CellXY::new(44, 34))));
+    jump::tick(&mut w, old);
+    assert_eq!(jump::phase(&w, old), Some(jump::Phase::Ascending));
+    assert_eq!(w.obj(old).unwrap().jump.as_ref().unwrap().ht, i32::MAX);
+    jump::tick(&mut w, old);
+    assert_eq!(
+        w.obj(old).unwrap().pos.z,
+        104i32.wrapping_add(i32::MAX).max(104)
+    );
+
+    let p = compile_v2(
+        r#"
+            local v = game.spawn_unit("SKYCAR", 0, 36, 37)
+            local i = game.spawn_unit("SKYWALKER", 0, 36, 40)
+            local tv = unit.transform(game.spawn_unit("CART", 0, 36, 43), "SKYCAR")
+            local ti = unit.transform(game.spawn_unit("WALKER", 0, 36, 46), "SKYWALKER")
+            unit.order_move(v, 44, 37)
+            unit.order_move(i, 44, 40)
+            unit.order_move(tv, 44, 43)
+            unit.order_move(ti, 44, 46)
+        "#,
+        &["start"],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut scripts = Scripts::new(&[p]).unwrap();
+    scripts.before_tick(&mut w, 381);
+    assert_eq!(scripts.faults().next(), None);
+    let jets: Vec<_> = w
+        .objects
+        .values()
+        .filter(|o| o.jump.is_some())
+        .map(|o| o.id)
+        .collect();
+    assert_eq!(jets.len(), 5);
+    assert_eq!(
+        jets.iter()
+            .filter(|&&id| w.obj(id).unwrap().kind == Kind::Infantry)
+            .count(),
+        2
+    );
+    testkit::run(&mut w, 2);
+    for &id in &jets {
+        assert_eq!(jump::height_above(&w, id), MAX_SAFE_ALTITUDE);
+        assert_eq!(
+            w.obj(id).unwrap().jump.as_ref().unwrap().ht,
+            MAX_SAFE_ALTITUDE
+        );
+    }
+    let mut descending = std::collections::BTreeSet::new();
+    for _ in 0..300 {
+        glasnost_sim::tick::step(&mut w);
+        for &id in &jets {
+            assert!((0..=MAX_SAFE_ALTITUDE).contains(&jump::height_above(&w, id)));
+            if jump::phase(&w, id) == Some(jump::Phase::Descending) {
+                descending.insert(id);
+            }
+        }
+        if jets
+            .iter()
+            .all(|&id| jump::phase(&w, id) == Some(jump::Phase::Grounded))
+        {
+            break;
+        }
+    }
+    assert_eq!(descending.len(), jets.len());
+    for id in jets {
+        assert_eq!(jump::phase(&w, id), Some(jump::Phase::Grounded));
+        assert_eq!(w.obj(id).unwrap().pos.cell().x, 44);
+        assert_eq!(jump::height_above(&w, id), 0);
+    }
+}
+
+#[test]
+fn r19_nuclear_impact_creates_radiation_with_extreme_colour() {
+    use glasnost_sim::{radiation, superweapons::nuke};
+
+    let mut r = fixture::ruleset();
+    r.sim.weapons.get_mut("NukePayload").unwrap().rad_level = Some(1);
+    let g = &mut r.sim.general;
+    g.rad_color = Some([0, i32::MAX, 0]);
+    g.rad_tint_factor = Some(Decimal("1".into()));
+    g.rad_duration_multiple = Some(200);
+    g.rad_light_delay = Some(1);
+    g.rad_level_max = Some(1);
+    r.sim.superweapons.insert(
+        "CLNUKE".into(),
+        SuperweaponType {
+            kind: Some("MultiMissile".into()),
+            recharge_time: Some(Decimal("1".into())),
+            ..Default::default()
+        },
+    );
+    r.registries
+        .get_mut("superweapons")
+        .unwrap()
+        .push("CLNUKE".into());
+    let cell = fixture::at(0, 0);
+    for capped in [true, false] {
+        let mut w = testkit::game_with(&r, fixture::SIZE, 382);
+        if capped {
+            let program = compile_v2(
+                &format!(
+                    "game.trigger_superweapon('CLNUKE', 0, {}, {})",
+                    cell.x, cell.y
+                ),
+                &["start"],
+                None,
+                false,
+            )
+            .unwrap();
+            let mut scripts = Scripts::new(&[program]).unwrap();
+            scripts.before_tick(&mut w, 382);
+            assert_eq!(scripts.faults().next(), None);
+            assert!(w.gameplay_ext.as_ref().unwrap().object_cap);
+        } else {
+            let sw = w
+                .rules()
+                .superweapons
+                .types
+                .iter()
+                .position(|t| t.name == "CLNUKE")
+                .unwrap();
+            nuke::one_time(&mut w, Some(HouseId(0)), sw as u32, cell);
+        }
+        assert_eq!(w.projectiles.len(), 1);
+        assert!(w.radiation.fields.is_empty());
+        for _ in 0..260 {
+            glasnost_sim::tick::step(&mut w);
+            if !w.radiation.fields.is_empty() {
+                break;
+            }
+        }
+        assert!(w.projectiles.is_empty());
+        assert_eq!(w.radiation.fields.len(), 1);
+        assert_eq!(radiation::centre_field_level(&w, cell), Some(1));
+        assert_eq!(radiation::exposure(&w, cell), 1);
+        let green = if capped {
+            1000
+        } else {
+            1000i32.wrapping_mul(i32::MAX) / 255
+        };
+        assert_eq!(radiation::lights(&w)[0].tint, [0, green, 0]);
+        glasnost_sim::tick::step(&mut w);
+        assert_eq!(radiation::lights(&w)[0].tint[1], green * 199 / 200);
+    }
+}
+
+#[test]
+fn r19_radiation_top_up_and_decay_keep_wide_products() {
+    use glasnost_sim::radiation;
+
+    let mut r = fixture::ruleset();
+    r.sim.weapons.get_mut("NukePayload").unwrap().rad_level = Some(i32::MAX);
+    r.globals.quirks.radiation_add_overdraw = false;
+    let g = &mut r.sim.general;
+    g.rad_duration_multiple = Some(i32::MAX);
+    g.rad_level_delay = Some(-1);
+    g.rad_light_delay = Some(1);
+    g.rad_light_factor = Some(Decimal("2147483648".into()));
+    g.rad_tint_factor = Some(Decimal("1".into()));
+    g.rad_color = Some([0, 255, 0]);
+    let mut w = testkit::game_with(&r, fixture::SIZE, 383);
+    w.activate_object_cap();
+    let weapon = w.rules().combat.weapon_index["NukePayload"];
+    let cell = fixture::at(0, 0);
+    radiation::detonation(&mut w, weapon, cell);
+    assert_eq!(w.radiation.fields[0].duration, i32::MAX);
+    assert_eq!(radiation::centre_field_level(&w, cell), Some(i32::MAX));
+    assert_eq!(radiation::lights(&w)[0].intensity, 2000);
+    for _ in 0..2 {
+        w.tick += 1;
+        radiation::maintenance(&mut w);
+    }
+    assert_eq!(radiation::centre_field_level(&w, cell), Some(i32::MAX - 2));
+    assert_eq!(radiation::lights(&w)[0].tint[1], 999);
+    // Negative level delay makes the remaining-step subtraction cross i32::MIN.
+    radiation::detonation(&mut w, weapon, cell);
+    assert_eq!(w.radiation.fields.len(), 1);
+    assert_eq!(radiation::centre_field_level(&w, cell), Some(i32::MAX));
+    assert_eq!(w.radiation.fields[0].left, i32::MAX);
+    assert_eq!(radiation::lights(&w)[0].tint[1], 1000);
+}
+
+#[test]
+fn r19_refinery_production_checks_the_miner_when_it_opens() {
+    use glasnost_sim::econ::{TypeRef, harvest, sell};
+
+    let mut r = fixture::ruleset();
+    r.sim.buildings.get_mut("REFINERY").unwrap().econ.free_unit = Some("MINER".into());
+    let rules = Arc::new(SimRules::new(&r, "synthetic-r19-refinery"));
+    let building = |name| TypeRef {
+        kind: Kind::Building,
+        index: rules.index_of(Kind::Building, name).unwrap(),
+    };
+    let refinery = building("REFINERY");
+    let plant = building("POWERPLANT");
+    let h = HouseId(0);
+    let v1 = [Program::compile("memory.ready = true", &["start"], None, false).unwrap()];
+    let v2 = [compile_v2("memory.ready = true", &["start"], None, false).unwrap()];
+    for (scripts, reserve) in [(&[][..], false), (&v1[..], false), (&v2[..], true)] {
+        for queued in [false, true] {
+            let mut game = Game::new(
+                rules.clone(),
+                &fixture::map(),
+                "duel",
+                fixture::catalogue(),
+                fixture::setup(384),
+            )
+            .unwrap();
+            if !scripts.is_empty() {
+                game.set_gameplay_scripts(scripts).unwrap();
+            }
+            game.step();
+            assert_eq!(game.gameplay_faults().next(), None);
+            let w = &mut game.world;
+            assert_eq!(w.v2_id_reserve, reserve);
+            assert!(w.gameplay_ext.is_none());
+            testkit::spawn(w, Kind::Building, "YARD", 0, fixture::at(-6, 0), 0);
+            let free = production::free_unit(w, refinery.index).unwrap();
+            assert_eq!(free.index, rules.index_of(Kind::Vehicle, "MINER").unwrap());
+            if queued {
+                production::build(w, h, plant);
+                // Ordinary building orders cannot queue. Seed the saved queue
+                // directly, then exercise the real cancel -> start_next path.
+                let line = w
+                    .econ
+                    .lines
+                    .lines
+                    .iter_mut()
+                    .find(|line| line.house == h && line.kind == production::LineKind::Building)
+                    .unwrap();
+                assert_eq!(line.item.as_ref().unwrap().t, plant);
+                line.queue.push(refinery);
+            }
+            let limit = if reserve { u32::MAX - 1 } else { u32::MAX };
+            w.next_id = limit - 1;
+            let mut expected = w.rng.clone();
+            expected.raw();
+            if queued {
+                production::cancel(w, h, plant, false);
+            } else {
+                production::build(w, h, refinery);
+            }
+            let item = production::line_of(w, h, refinery)
+                .unwrap()
+                .item
+                .as_ref()
+                .unwrap();
+            assert_eq!(item.t, refinery);
+            let id = item.object;
+            assert_eq!(id, ObjectId(limit - 1));
+            assert_eq!(w.next_id, limit);
+            assert_eq!(w.rng, expected);
+            assert!(item.start_price > sell::adjusted_cost(w, refinery.index));
+
+            let (bytes, hash) = game.save_and_state_hash();
+            let mut restored =
+                Game::load_with_scripts(&bytes, rules.clone(), fixture::catalogue(), None, scripts)
+                    .unwrap();
+            assert_eq!(restored.state_hash(), hash);
+            let w = &mut restored.world;
+            assert_eq!(w.v2_id_reserve, reserve);
+            placement::put_instant(w, id, fixture::at(0, 0));
+            let before = (w.objects.len(), w.rng.taken());
+            harvest::grand_opening(w, id);
+            assert_eq!(w.next_id, limit);
+            assert_eq!((w.objects.len(), w.rng.taken()), before);
+        }
+    }
+}
+
+#[test]
+fn r19_capped_refinery_requires_room_for_both_objects() {
+    use glasnost_sim::{econ::TypeRef, gameplay::MAX_WORLD_OBJECTS, objects};
+
+    let mut r = fixture::ruleset();
+    r.sim.buildings.get_mut("REFINERY").unwrap().econ.free_unit = Some("MINER".into());
+    let mut w = testkit::game_with(&r, fixture::SIZE, 385);
+    let p = compile_v2("house.add_credits(0, 1)", &["start"], None, false).unwrap();
+    let mut scripts = Scripts::new(&[p]).unwrap();
+    scripts.before_tick(&mut w, 385);
+    assert_eq!(scripts.faults().next(), None);
+    assert!(w.gameplay_ext.as_ref().unwrap().object_cap);
+    testkit::spawn(&mut w, Kind::Building, "YARD", 0, fixture::at(-6, 0), 0);
+    let refinery = TypeRef {
+        kind: Kind::Building,
+        index: w.rules().index_of(Kind::Building, "REFINERY").unwrap(),
+    };
+    let owner = HouseId(0);
+    let next = w.next_id;
+    w.next_id = u32::MAX - 2;
+    let draws = w.rng.taken();
+    production::build(&mut w, owner, refinery);
+    assert!(production::line_of(&w, owner, refinery).is_none());
+    assert_eq!((w.next_id, w.rng.taken()), (u32::MAX - 2, draws));
+
+    w.next_id = next;
+    let cart = w.rules().index_of(Kind::Vehicle, "CART").unwrap();
+    while w.objects.len() < MAX_WORLD_OBJECTS - 2 {
+        objects::create(&mut w, Kind::Vehicle, cart, Some(owner));
+    }
+    let last = objects::create(&mut w, Kind::Vehicle, cart, Some(owner));
+    let before = (w.next_id, w.rng.taken());
+    production::build(&mut w, owner, refinery);
+    assert!(production::line_of(&w, owner, refinery).is_none());
+    assert_eq!((w.next_id, w.rng.taken()), before);
+    objects::discard_unplaced(&mut w, last);
+    production::build(&mut w, owner, refinery);
+    assert!(
+        production::line_of(&w, owner, refinery)
+            .unwrap()
+            .item
+            .is_some()
+    );
+    assert_eq!(w.objects.len(), MAX_WORLD_OBJECTS - 1);
+}

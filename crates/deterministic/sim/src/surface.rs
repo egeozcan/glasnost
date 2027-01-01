@@ -85,7 +85,14 @@ impl World {
 
     /// An object's height above the surface (glossary).
     pub fn height_above_surface(&self, id: crate::world::ObjectId) -> i32 {
-        self.obj(id).map_or(0, |o| o.pos.z - self.surface_for(id))
+        self.obj(id).map_or(0, |o| {
+            let surface = self.surface_for(id);
+            if self.object_cap_active() {
+                o.pos.z.saturating_sub(surface)
+            } else {
+                o.pos.z.wrapping_sub(surface)
+            }
+        })
     }
 }
 

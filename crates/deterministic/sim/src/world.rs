@@ -830,6 +830,15 @@ impl World {
             || self.gameplay_ext.as_ref().is_some_and(|g| g.object_cap)
     }
 
+    /// Commit the first v2 mutation. Fields already running when the cap
+    /// starts must leave room for their later alliance changes too.
+    pub fn activate_object_cap(&mut self) {
+        if !self.gameplay_ext.as_ref().is_some_and(|g| g.object_cap) {
+            self.gameplay_ext_mut().object_cap = true;
+            crate::econ::shroud::limit_running_gaps(self);
+        }
+    }
+
     /// Resets the per-tick cumulative secondary-effect counter.
     pub fn reset_scripted_secondary(&mut self) {
         self.scripted_secondary_ops = 0;
@@ -852,13 +861,15 @@ impl World {
         true
     }
 
-    /// Whether creating an object of `(kind, type_index)` (plus its creation
-    /// set and any `FreeUnit`) fits within remaining non-wrapping `u32` object
-    /// IDs (always enforced) and `gameplay::MAX_WORLD_OBJECTS` (enforced
-    /// whenever `gameplay_object_cap` or `gameplay_ext.object_cap` is active).
+    /// Check the immediate creation set against the remaining IDs. Only a
+    /// capped match budgets the deferred FreeUnit at production start too.
+    /// Grand opening checks the vehicle's own set again before creating it.
     pub(crate) fn gameplay_can_create(&self, kind: Kind, type_index: u32) -> bool {
-        let reserve = self.gameplay_object_cap.unwrap_or(0);
         let mut cost = crate::objects::creation_set_size(self, kind, type_index);
+        if !self.object_cap_active() {
+            return self.has_id_headroom(cost, 0);
+        }
+        let reserve = self.gameplay_object_cap.unwrap_or(0);
         if kind == Kind::Building
             && let Some(free) = crate::econ::production::free_unit(self, type_index)
         {
@@ -868,9 +879,6 @@ impl World {
         }
         if !self.has_id_headroom(cost, reserve) {
             return false;
-        }
-        if !self.object_cap_active() {
-            return true;
         }
         self.objects
             .len()

@@ -68,7 +68,8 @@ fn physics(w: &mut World, id: ObjectId) {
     let mut z = height_step(w, id, &mut j, &f, mode);
     let p = pos(w, id);
     let heading = j.heading.value(tick);
-    let (nx, ny) = step_position(w, p, heading, j.vc.to_i32_common(), mode);
+    let speed = flight_step(w, j.vc, MAX_STEP, mode);
+    let (nx, ny) = step_position(w, p, heading, speed, mode);
     let crashing = j.phase == Phase::Crashing;
     let entering = j.crash_started && !matches!(j.phase, Phase::Crashing | Phase::Crashed);
     j.crossed_deck = false;
@@ -79,7 +80,8 @@ fn physics(w: &mut World, id: ObjectId) {
         let before = z;
         let rate = if held { crate::lift::rate(w, id) } else { None };
         let k = rate.map_or(f.crash, |r| r.to_f64());
-        z = int(z, mode).sub(k, mode).to_i32_common();
+        let ceiling = w.surface_at(p.x, p.y) + BRIDGE_HEIGHT + MAX_SAFE_ALTITUDE;
+        z = flight_step(w, int(z, mode).sub(k, mode), ceiling, mode);
         if let Some(r) = rate {
             // spec: S-0502 claim 18 (magnetic lift: the crash rate grows by 1 lepton per tick, each tick, each new rate narrowed to single precision; S-0607 claim 15: the extra drop uses the current rate, and only after that drop does the rate grow by 1.0)
             let grown = r.to_f64().add(int(1, mode), mode).to_f32(mode);
@@ -109,8 +111,8 @@ fn physics(w: &mut World, id: ObjectId) {
     if snap && let Some(tg) = target {
         let t = crate::process::target_pos(w, tg);
         let d = direction(
-            i64::from(t.x - p.x),
-            i64::from(t.y - p.y),
+            i64::from(difference(w, t.x, p.x)),
+            i64::from(difference(w, t.y, p.y)),
             w.rules().quirks.table_direction,
         );
         j.heading = Turning::at(d);
@@ -161,8 +163,8 @@ fn turn_towards(w: &mut World, id: ObjectId, d: Pos) {
     let Some(f) = fields(w, id) else { return };
     let p = pos(w, id);
     let target = direction(
-        i64::from(d.x - p.x),
-        i64::from(d.y - p.y),
+        i64::from(difference(w, d.x, p.x)),
+        i64::from(difference(w, d.y, p.y)),
         w.rules().quirks.table_direction,
     );
     let tick = w.tick;
@@ -274,10 +276,11 @@ fn ascending_outcome(w: &mut World, id: ObjectId) {
 /// The horizontal distance ρ from the position to a point, the table square
 /// root truncated (S-0204 claim 5).
 fn rho(w: &World, p: Pos, d: Pos) -> i32 {
-    let (dx, dy) = (i64::from(d.x - p.x), i64::from(d.y - p.y));
+    let dx = i64::from(difference(w, d.x, p.x));
+    let dy = i64::from(difference(w, d.y, p.y));
     let mode = w.rules().mode;
     let r = root_floor(
-        (dx * dx + dy * dy) as u64,
+        (dx * dx) as u64 + (dy * dy) as u64,
         w.rules().quirks.table_root_distance,
         mode,
     );
@@ -310,12 +313,21 @@ fn cruising_outcome(w: &mut World, id: ObjectId) {
     };
     let dd = ((delta / 128 + 1) / 2) % 256; // spec: S-0502 F6 (D = ((⌊δ / 128⌋ + 1) div 2) mod 256)
     let one = int(1, mode);
-    // spec: S-0502 F6 and Constants (the cruise bands: speed divisors 8, 4, 10, 2 and 5, distance factor 50, the middle band's height factor 0.75, the low bands' height divisor 2)
+    // F6 compares and divides products. Widen before either operation,
+    // preserving the original signed product in uncapped matches.
+    let product = |a: i32, b: i32| {
+        if w.object_cap_active() {
+            i64::from(a) * i64::from(b)
+        } else {
+            i64::from(a.wrapping_mul(b))
+        }
+    };
+    let twice_speed = product(2, s); // spec: S-0502 F6 (second band)
+    let turn_distance = product(50, s); // spec: S-0502 F6 (third band numerator)
     let (vm, ht) = if r < s {
         // spec: S-0502 F6 (ρ < S: S / 8, and H / 2 when it has no target)
         (int(s / 8, mode), none.then_some(f.height / 2))
-    } else if r < 2 * s {
-        // spec: S-0502 F6 (the second band: ρ < 2S)
+    } else if i64::from(r) < twice_speed {
         // spec: S-0502 F6 (ρ < 2S: S / 4, and max(S / 10, 1.0) when D > T; H / 2 when it has no target)
         let v = if dd > t {
             int(s / 10, mode).max(one)
@@ -323,15 +335,14 @@ fn cruising_outcome(w: &mut World, id: ObjectId) {
             int(s / 4, mode)
         };
         (v, none.then_some(f.height / 2)) // spec: S-0502 F6 (H / 2 when it has no target)
-    } else if t > 0 && r < (50 * s) / t {
-        // spec: S-0502 F6 and Constants (the third band: ρ < (50 × S) div T, band distance factor 50)
+    } else if t > 0 && i64::from(r) < turn_distance / i64::from(t) {
         // spec: S-0502 F6 (ρ < (50 × S) div T: S / 2, and max(S / 5, 1.0) when D > 5T; trunc(H × 0.75) when it has no target; T = 0 gives an empty band, S-0502 claim 25)
-        let v = if dd > 5 * t {
+        let v = if i64::from(dd) > product(5, t) {
             int(s / 5, mode).max(one)
         } else {
             int(s / 2, mode)
         };
-        (v, none.then_some(f.height * 3 / 4)) // spec: S-0502 F6 (trunc(H × 0.75) when it has no target)
+        (v, none.then_some((product(f.height, 3) / 4) as i32)) // spec: S-0502 F6 (trunc(H × 0.75) when it has no target)
     } else {
         // spec: S-0502 F6 (otherwise S at the full height H, whether or not it has a target)
         (int(s, mode), Some(f.height))
