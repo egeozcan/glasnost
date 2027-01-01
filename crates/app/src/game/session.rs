@@ -1437,23 +1437,46 @@ impl Session {
         self.gpu_degrade_tier
     }
 
-    /// Rebuild the object pass if a deploy decision used a different sampling
-    /// grid. The caller synchronizes the resulting scene again before drawing.
+    /// CPU composition always samples logical centres. Keep the requested
+    /// render scale intact so a transient fallback can recover at full density.
+    pub(crate) fn redraw_for_cpu_coverage(&mut self) -> bool {
+        self.redraw_for_coverage(1, |_| Some(1), false)
+    }
+
+    /// Recheck the synchronized GPU atlas. Only RGBA residency can change
+    /// again when adding a pose, so indexed coverage always uses the target.
     pub(crate) fn redraw_for_atlas_coverage(
         &mut self,
         resident: impl Fn(u32) -> Option<u8>,
         conservative: bool,
     ) -> bool {
-        if self.redraw_suppressed()
-            || !self
-                .scene
-                .coverage_scales
-                .iter()
-                .any(|(&id, &used)| (!conservative || used.is_some()) && used != resident(id))
-        {
+        self.redraw_for_coverage(self.render_scale.clamp(1, 4) as u8, resident, conservative)
+    }
+
+    fn redraw_for_coverage(
+        &mut self,
+        indexed_scale: u8,
+        resident: impl Fn(u32) -> Option<u8>,
+        conservative: bool,
+    ) -> bool {
+        if self.redraw_suppressed() {
+            return false;
+        }
+        let indexed_changed = self
+            .scene
+            .indexed_coverage_scale
+            .is_some_and(|used| used != indexed_scale);
+        let rgba_changed = self
+            .scene
+            .coverage_scales
+            .iter()
+            .any(|(&id, &used)| (!conservative || used.is_some()) && used != resident(id));
+        if !indexed_changed && !rgba_changed {
             return false;
         }
         self.with_live_redraw(|live, inputs, scene| {
+            // The new pass may reach a previously unnecessary indexed shadow.
+            scene.indexed_coverage_scale = Some(indexed_scale);
             for (&id, scale) in &mut scene.coverage_scales {
                 *scale = if conservative { None } else { resident(id) };
             }
@@ -8693,6 +8716,127 @@ pub(super) mod cache_and_deadline_tests {
         }
         .write();
         loaded.assets.insert(b"test.shp", sprite);
+    }
+
+    /// Design #635. A resumed deploy and an ordinary, shadowless playback
+    /// at the same point. Only one texel of each aligned 2× frame has ink.
+    pub(in crate::game) fn indexed_deploy_session(
+        texel: usize,
+    ) -> (Session, impl Fn(&Session) -> bool) {
+        use crate::art::{ClipBinding, Model};
+        use glasnost_fmt::shp::{ShpWriter, WriteFrame};
+        use glasnost_sim::anims::{Spawn, spawn};
+        use glasnost_sim::econ::inplace::Form;
+        use glasnost_sim::rules::AnimRules;
+
+        let mut rules = (*testkit::rules()).clone();
+        rules.vehicles[0].deploying_anim = Some("FOLDX".into());
+        rules.animations.push(AnimRules {
+            name: "FOLDX".into(),
+            frames: Some(4),
+            shadow: false,
+            ..Default::default()
+        });
+        let mut loaded = Loaded::bare(
+            testkit::empty_map(32),
+            Arc::new(rules),
+            testkit::catalogue(),
+            &testkit::setup(5),
+        )
+        .unwrap();
+        loaded.import =
+            make_import("[VehicleTypes]\n0=CART\n[CART]\n[Animations]\n0=FOLDX\n[FOLDX]\n");
+        test_sprite(&mut loaded, Kind::Animations, b"FOLDX");
+        let mut pixels = vec![0; 16];
+        pixels[texel] = 21;
+        let hd = ShpWriter {
+            width: 4,
+            height: 4,
+            frames: (0..4)
+                .map(|_| WriteFrame {
+                    x: 0,
+                    y: 0,
+                    image: IndexedImage::new(4, 4, pixels.clone()).unwrap(),
+                    compression: 1,
+                })
+                .collect(),
+        }
+        .write();
+        loaded.assets.hd = crate::hd::HdAssets::of_sprites([(b"TEST.SHP".to_vec(), hd)].into());
+        let mut model = Model::test_triangle(1);
+        model.animations.deploy = Some(ClipBinding::Missing);
+        loaded
+            .assets
+            .modern
+            .models
+            .insert((Kind::Vehicles, 0), model);
+        let mut old = loaded.live.take().unwrap();
+        let id = testkit::spawn(
+            &mut old.world,
+            SKind::Vehicle,
+            "CART",
+            0,
+            testkit::mid(32, 0, 0),
+            0,
+        );
+        let pos = old.world.obj(id).unwrap().pos;
+        old.world.obj_mut(id).unwrap().econ.deploy.form = Form::Deploying { since: 0 };
+        spawn(&mut old.world, "FOLDX", Some(pos), Spawn::default())
+            .id
+            .unwrap();
+        let (inputs, _) = loaded.split();
+        let (mut built, painter) = build::build_parts(&inputs, true);
+        loaded.live = Some(Live::new(
+            &inputs,
+            &mut built,
+            painter,
+            (old.world, old.rules, old.setup, old.substituted),
+        ));
+        loaded.built = built;
+        let mut s = Session::bare(loaded, "test".into(), None).unwrap();
+        s.paused = true;
+        assert_eq!(s.select_render_scale(Some(4096), 2), 2);
+        s.watch_replay();
+        let body = move |s: &Session| {
+            s.scene.items.iter().any(|i| {
+                i.object == Some(live::sim_code(id))
+                    && i.group == Group::Vehicles
+                    && s.scene.is_rgba(i.image)
+            })
+        };
+        (s, body)
+    }
+
+    /// spec: S-0109, S-0517. CPU centres see (1,1) but miss (0,0).
+    #[test]
+    fn indexed_deploy_follows_cpu_and_gpu_grids_once_per_switch() {
+        for texel in [0, 5] {
+            let (mut s, body) = indexed_deploy_session(texel);
+            let hash = glasnost_sim::save::state_hash(&s.play.game.world);
+            assert!(!body(&s));
+            assert_eq!(s.scene.indexed_coverage_scale, Some(2));
+            assert!(s.scene.coverage_scales.is_empty());
+            s.network = true;
+            assert!(
+                !s.redraw_for_cpu_coverage(),
+                "paused network scene is frozen"
+            );
+            s.network = false;
+            assert!(s.redraw_for_cpu_coverage());
+            assert_eq!(body(&s), texel == 0);
+            assert_eq!(s.render_scale(), 2);
+            assert!(!s.redraw_for_cpu_coverage());
+            assert!(s.redraw_for_atlas_coverage(|_| None, false));
+            assert!(!body(&s));
+            assert!(!s.redraw_for_atlas_coverage(|_| None, false));
+            assert_eq!(glasnost_sim::save::state_hash(&s.play.game.world), hash);
+            // Later permanent CPU frames install a 1× requested density.
+            assert_eq!(s.select_render_scale(Some(4096), 1), 1);
+            s.update_marks();
+            assert_eq!(body(&s), texel == 0);
+            assert_eq!(s.scene.indexed_coverage_scale, None);
+            assert!(!s.redraw_for_cpu_coverage());
+        }
     }
 
     #[test]

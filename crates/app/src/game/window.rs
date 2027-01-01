@@ -2514,76 +2514,38 @@ impl GpuDraw {
             }
         }
         let mut actual_map_scale = 1u32;
-        if on_gpu {
-            let outcome = client
-                .session
-                .as_mut()
-                .map(|s| self.prepare_map(device, queue, s, serial));
-            if let (Some(outcome), Some(s)) = (outcome, client.session.as_ref()) {
-                match outcome {
-                    PreflightOutcome::ProceedGpu => {
-                        match self.render_map(device, queue, s, encoder) {
-                            Ok((phys, scale)) => {
-                                self.inflight_retry_count = 0;
-                                client.painter.set_image_hd(
-                                    MAP_IMAGE,
-                                    (phys.0 as i32, phys.1 as i32),
-                                    scale > 1,
-                                );
-                                actual_map_scale = scale;
-                            }
-                            Err(e) => {
-                                log::warn!("this game's battlefield is drawn on the CPU: {e}");
-                                self.fallback.failed(&mut client.cpu_map, serial);
-                                self.retire_map(queue);
-                                self.clear_retire_wake_arm();
-                                // design: render (#101): this frame's battlefield is composed on the CPU too, so no frame shows a stale one
-                                let v = s.view();
-                                let (cw, ch, rgba) = fit_cpu_rgba_to_limit(
-                                    v.size.0,
-                                    v.size.1,
-                                    s.map_rgba(),
-                                    max_tex,
-                                );
-                                self.batch
-                                    .set_image(device, queue, MAP_IMAGE, cw, ch, &rgba);
-                                client.painter.set_image_hd(
-                                    MAP_IMAGE,
-                                    (cw as i32, ch as i32),
-                                    false,
-                                );
-                                actual_map_scale = 1;
-                            }
-                        }
-                    }
-                    PreflightOutcome::TransientCpu => {
-                        // Present ONLY this frame via lossless CPU composition
-                        // without entering permanent `self.fallback.failed`.
-                        let v = s.view();
-                        let (cw, ch, rgba) =
-                            fit_cpu_rgba_to_limit(v.size.0, v.size.1, s.map_rgba(), max_tex);
-                        self.batch
-                            .set_image(device, queue, MAP_IMAGE, cw, ch, &rgba);
-                        client
-                            .painter
-                            .set_image_hd(MAP_IMAGE, (cw as i32, ch as i32), false);
-                        actual_map_scale = 1;
-                    }
-                    PreflightOutcome::PermanentFallback(e) => {
-                        log::warn!("this game's battlefield is drawn on the CPU: {e}");
-                        self.fallback.failed(&mut client.cpu_map, serial);
-                        self.retire_map(queue);
-                        let v = s.view();
-                        let (cw, ch, rgba) =
-                            fit_cpu_rgba_to_limit(v.size.0, v.size.1, s.map_rgba(), max_tex);
-                        self.batch
-                            .set_image(device, queue, MAP_IMAGE, cw, ch, &rgba);
-                        client
-                            .painter
-                            .set_image_hd(MAP_IMAGE, (cw as i32, ch as i32), false);
-                        actual_map_scale = 1;
-                    }
+        if on_gpu && let Some(s) = client.session.as_mut() {
+            let result = match self.prepare_map(device, queue, s, serial) {
+                PreflightOutcome::ProceedGpu => {
+                    self.render_map(device, queue, s, encoder).map(Some)
                 }
+                PreflightOutcome::TransientCpu => Ok(None),
+                PreflightOutcome::PermanentFallback(e) => Err(e),
+            };
+            if let Ok(Some((phys, scale))) = result {
+                self.inflight_retry_count = 0;
+                client
+                    .painter
+                    .set_image_hd(MAP_IMAGE, (phys.0 as i32, phys.1 as i32), scale > 1);
+                actual_map_scale = scale;
+            } else {
+                if let Err(e) = result {
+                    log::warn!("this game's battlefield is drawn on the CPU: {e}");
+                    self.fallback.failed(&mut client.cpu_map, serial);
+                    self.retire_map(queue);
+                    self.clear_retire_wake_arm();
+                }
+                // Both transient and permanent fallback compose this frame at
+                // logical centres, including failures after a successful sync.
+                s.redraw_for_cpu_coverage();
+                let v = s.view();
+                let (cw, ch, rgba) =
+                    fit_cpu_rgba_to_limit(v.size.0, v.size.1, s.map_rgba(), max_tex);
+                self.batch
+                    .set_image(device, queue, MAP_IMAGE, cw, ch, &rgba);
+                client
+                    .painter
+                    .set_image_hd(MAP_IMAGE, (cw as i32, ch as i32), false);
             }
         }
         let batched = self.lap();
@@ -2671,13 +2633,10 @@ impl GpuDraw {
         for attempt in 0..=2 {
             let outcome = self.preflight_and_degrade(device, queue, s, serial);
             if !matches!(outcome, PreflightOutcome::ProceedGpu) {
-                // CPU composition samples at 1x even on a transient retry.
-                s.redraw_for_atlas_coverage(|_| Some(1), false);
                 return outcome;
             }
             let start = self.lap();
             if let Err(e) = self.sync_map(device, queue, s, serial) {
-                s.redraw_for_atlas_coverage(|_| Some(1), false);
                 return PreflightOutcome::PermanentFallback(e);
             }
             self.laps.sync += self.lap() - start;
@@ -3892,6 +3851,58 @@ mod tests {
         );
         assert!(frame_clock(Some(0)).is_some());
         assert!(frame_clock(Some(7)).is_some());
+    }
+
+    /// Design #635. Drive both fallback paths through the frame that first
+    /// loses the GPU. A transient retry must release the pose on recovery.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn indexed_deploy_survives_inflight_and_permanent_cpu_frames() {
+        use crate::game::session::cache_and_deadline_tests::indexed_deploy_session;
+        use glasnost_render::offscreen::OFFSCREEN_FORMAT;
+
+        let g = match gpu::shared_device() {
+            Ok(g) => g,
+            Err(gpu::SharedGpuError::NoAdapter(_))
+                if !std::env::var("GLASNOST_REQUIRE_GPU").is_ok_and(|v| v == "1") =>
+            {
+                return;
+            }
+            Err(e) => panic!("device opens: {e}"),
+        };
+        let prepare = |draw: &mut GpuDraw, client: &mut Client| {
+            let mut encoder = g.device.create_command_encoder(&Default::default());
+            let size = (client.size.0 as u32, client.size.1 as u32);
+            draw.prepare(&g.device, &g.queue, client, size, &mut encoder);
+            g.queue.submit([encoder.finish()]);
+        };
+        const BUDGET: u64 = 32 * 1024 * 1024;
+        for permanent in [false, true] {
+            let (s, body) = indexed_deploy_session(0);
+            assert!(!body(&s));
+            let mut client = Client::new();
+            client.cpu_map = false;
+            client.shell.screen = Screen::Game;
+            client.session = Some(s);
+            client.set_window((2048, 1536), 2.0);
+            let mut draw = GpuDraw::new(&g.device, OFFSCREEN_FORMAT);
+            let indexed = if permanent { 0 } else { BUDGET };
+            draw.set_test_atlas_budgets(Some((1024, BUDGET, indexed)));
+            let complete = draw.retired_atlas_bytes().begin_retire(0, indexed);
+            prepare(&mut draw, &mut client);
+            let s = client.session.as_ref().unwrap();
+            assert_eq!(client.cpu_map, permanent);
+            assert_eq!(s.pending_gpu_recheck, !permanent);
+            assert_eq!(s.render_scale(), 2);
+            assert!(body(s));
+            complete();
+            prepare(&mut draw, &mut client);
+            let s = client.session.as_ref().unwrap();
+            assert_eq!(body(s), permanent);
+            assert_eq!(draw.map_bound_gpu, !permanent);
+            assert!(!s.pending_gpu_recheck);
+            assert_eq!(draw.inflight_retry_count, 0);
+        }
     }
 
     /// #130. design: render (#130): the battlefield's targets and their

@@ -315,6 +315,10 @@ pub struct Scene {
     /// emits. A missing density means it checked all possible reductions.
     /// The client rechecks these dependencies after synchronizing the atlas.
     pub coverage_scales: std::collections::BTreeMap<u32, Option<u8>>,
+    /// Compositor grid used by the last object pass for scaled indexed
+    /// coverage, or None if no decision depended on it. Indexed images
+    /// share one target grid since the atlas never reduces them individually.
+    pub indexed_coverage_scale: Option<u8>,
     /// Monotonic per-image rewrite generation (omitted means `0`), bumped
     /// whenever an existing image slot is rewritten or reused.
     generations: std::collections::BTreeMap<u32, u64>,

@@ -2083,6 +2083,7 @@ struct AnimCoverageCache {
     entries: super::FastHashMap<AnimCoverageKey, Coverage>,
     /// Dependencies for this pass only. Published once the item list is ready.
     scales: BTreeMap<u32, Option<u8>>,
+    indexed_scale: Option<u8>,
     pending: bool,
 }
 
@@ -10039,6 +10040,7 @@ impl Painter {
     /// Finishes one redraw: retires unused transient voxel poses, cutouts and
     /// large images back into `self.pool.free`.
     pub fn end_redraw(&mut self, scene: &mut Scene) {
+        scene.indexed_coverage_scale = self.anim_coverage_cache.indexed_scale.take();
         std::mem::swap(
             &mut scene.coverage_scales,
             &mut self.anim_coverage_cache.scales,
@@ -10467,6 +10469,7 @@ impl Painter {
 
     pub(super) fn begin_coverage_pass(&mut self) {
         self.anim_coverage_cache.scales.clear();
+        self.anim_coverage_cache.indexed_scale = None;
         self.anim_coverage_cache.pending = false;
     }
 
@@ -10758,8 +10761,8 @@ impl Painter {
         view: Option<[i64; 4]>,
         coverage_budget: &mut usize,
     ) -> bool {
-        // The tier caps sheet admission. Indexed HD images still sample at
-        // the render scale, while RGBA images can be reduced again on upload.
+        // The tier caps sheet admission. Coverage may still need a different
+        // grid for CPU composition or an RGBA atlas reduction.
         let target_density = self.render_scale.clamp(1, 4) as u8;
         let mut b = Builder {
             map: inputs.map,
@@ -10956,7 +10959,25 @@ impl AnimCoverageCache {
         };
         let rect = [x0, y0, x1, y1];
         let max_d = target_density.clamp(1, scene.image_scale(img_id));
-        if max_d > 1 && scene.is_rgba(img_id) {
+        if max_d > 1 {
+            if !scene.is_rgba(img_id) {
+                // CPU fallback keeps the requested HD density for GPU recovery.
+                // Use the same compositor for every indexed query, including
+                // shadows first reached when colour misses on the CPU grid.
+                let grid = if scene.indexed_coverage_scale == Some(1) {
+                    1
+                } else {
+                    target_density
+                };
+                self.indexed_scale = Some(grid);
+                return self.covered_at_density(
+                    scene,
+                    img_id,
+                    rect,
+                    grid.min(max_d),
+                    coverage_budget,
+                );
+            }
             if let Some(&Some(d)) = scene.coverage_scales.get(&img_id) {
                 let d = d.clamp(1, max_d);
                 self.scales.insert(img_id, Some(d));
@@ -11024,9 +11045,9 @@ impl AnimCoverageCache {
                     if (dx, dy) != (start_x, start_y) {
                         self.remember(key, Coverage::Scanning { x: dx, y: dy });
                     }
-                    // Pending RGBA samples cannot prove the replacement will
+                    // Pending HD samples cannot prove the replacement will
                     // survive a reduction. Keep the pose until the scan finishes.
-                    return !scene.is_rgba(img_id);
+                    return !scene.is_rgba(img_id) && scene.image_scale(img_id) == 1;
                 }
                 *coverage_budget -= 1;
                 let sx = if native {
@@ -11696,9 +11717,48 @@ mod coverage_tests {
         Arc::make_mut(painter.anim_types.get_mut(&0).unwrap()).shadow = true;
         assert!(visible(&mut painter, &mut scene));
         assert_eq!(scene.images[2].pixels()[0], 21);
+        // A newly reached HD shadow must use the CPU grid too, even if the
+        // preceding pass only depended on the RGBA colour plane.
+        let shadow = |texel: usize| {
+            let mut px = vec![0; 16];
+            px[texel] = 21;
+            IndexedImage::new(4, 4, px).unwrap()
+        };
+        assert!(scene.resize_image_scaled(2, shadow(0), 2));
+        scene.indexed_coverage_scale = Some(1);
+        assert!(!visible(&mut painter, &mut scene));
+        assert_eq!(scene.indexed_coverage_scale, Some(1));
+        assert!(scene.resize_image_scaled(2, shadow(5), 2));
+        assert!(visible(&mut painter, &mut scene));
         painter.begin_coverage_pass();
         painter.end_redraw(&mut scene);
         assert!(scene.coverage_scales.is_empty());
+        assert_eq!(scene.indexed_coverage_scale, None);
+    }
+
+    #[test]
+    fn indexed_deploy_resumes_cpu_scan_without_reusing_gpu_ink() {
+        let mut scene = Scene::default();
+        let mut px = vec![0; 16];
+        px[0] = 1;
+        let id = scene
+            .add_image_scaled(IndexedImage::new(4, 4, px).unwrap(), 2)
+            .unwrap();
+        let mut cache = AnimCoverageCache::default();
+        let mut query = |grid, budget: usize| {
+            scene.indexed_coverage_scale = Some(grid);
+            cache.pending = false;
+            let mut left = budget;
+            let covered = cache.image_has_coverage_in_view(&scene, id, 0, 0, None, 2, &mut left);
+            assert_eq!(cache.indexed_scale, Some(grid));
+            assert_eq!(left, 0);
+            (covered, cache.pending)
+        };
+        assert_eq!(query(2, 1), (true, false));
+        assert_eq!(query(1, 3), (false, true));
+        assert_eq!(query(2, 0), (true, false));
+        assert_eq!(query(1, 1), (false, false));
+        assert_eq!(query(1, 0), (false, false));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
