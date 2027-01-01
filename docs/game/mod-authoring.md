@@ -408,7 +408,8 @@ For a game check, optionally give both country IDs, human first and CPU second. 
 | --- | --- |
 | `ok`, `scope`, `name` | Exit 0, `true`, `"skirmish"` and either the mod name or a count such as `"2 mods"`. |
 | `mods`, `notices` | Manifest names in load order and any nonblocking warnings. Duplicate gameplay programs still run separately. |
-| `matches` | One sample per effective fixed map, or the first installed map if none were included. Then one per effective generator. Signal Reach gives two samples. |
+| `matches` | One sample per effective fixed map, or the first installed map if none were included. The checker also samples each effective generator and up to four additional installed maps that match tileset bindings. Signal Reach gives two samples. |
+| `tileset_coverage` | Optional top-level array with one result per declared map, generator or theater binding. See the coverage rules below. |
 | `source`, `index` | `maps`, `installed` or `generators` and the one-based position in that group. Generators use four starts, size 80, temperate, map seed 42. |
 | `map`, `seed` | Layout content ID and **match** seed. Changing the match seed leaves the generator recipe alone. |
 | `rules_hash` | Resolved simulation rules for this layout. A weapon edit can change it before any vehicle fires. |
@@ -417,11 +418,21 @@ For a game check, optionally give both country IDs, human first and CPU second. 
 | `lua`, `named_ais` | The selection supplied an AI and a Lua seat was selected. `named_ais` appears when named `ais` are present. Check the actual tactics in play. |
 | `scripts`, `script_activations` | Number of gameplay programs and successful event batches per program in load order. One batch can contain several events or produce no effects. A runtime fault fails the check. |
 | `logs` | Optional array (omitted when empty, up to 64 lines per sample) containing bounded non-hashed `game.log` / `map.log` output from gameplay Lua, AI and mapgen previews. |
+| `diagnostics` | Optional array per sample. Each art warning includes `severity` and `message`, plus the package name in `provider`, one-based `entry` and `named_ai` when applicable. Missing clips and animations on OBJ models use the rest pose and pass with a warning. |
 | `start`, `ticks`, `state` | Simulation hash at launch, ticks run and final simulation hash. Repeat with identical inputs. |
 
 A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an OS failure before the tool starts can give no report. A valid archive can still refer to the wrong game or fail in a match. The checker reports failed simulation ticks, sampled script errors and observed packaged-art fallbacks.
 
-When the selection includes `tilesets.json`, `mod_tool check` samples up to **4 additional matching installed maps** covering declared `map_bindings` and `auto_apply_theaters`, records both the `declaring_provider` (the package that declared the winning binding) and `final_biome_provider` (the package whose biome definition won after overrides), and classifies every declared `map_bindings` and `auto_apply_theaters` entry by strict disjoint precedence: **`won` > `shadowed`** (including `superseded_by_binding` when another binding won, or `superseded_to_stock` when a later package redefined a biome without that theater and the map fell back to stock) **> `budget-skipped`** (matched valid installed maps beyond the 4-extra-map sampling cap) **> `unmatched`** (matched zero installed or packaged maps). Unmatched, shadowed and budget-skipped bindings emit nonblocking warnings while invalid assets or runtime errors fail the check.
+In `tileset_coverage`, use `binding_kind`, `binding_key` and `biome_id` to identify a declaration. The zero-based `declaring_provider` indexes `mods`. A winning binding also reports `winning_provider`, which can differ when a later package redefines the biome. When present, `row` indexes `matches` from zero. Script log limits do not truncate coverage or diagnostics.
+
+The checker assigns the first applicable `status` below. A binding that did not win gets a `reason` and can still pass the check.
+
+| Status | Meaning |
+| --- | --- |
+| `won` | The binding selected the biome for at least one sample. An exact generator name takes precedence over its alias with or without the `Mod ` prefix. |
+| `shadowed` | Another binding won a matching sample (`superseded_by_binding`), or a later biome definition dropped the theater and the map used stock art (`superseded_to_stock`). |
+| `budget_skipped` | Only installed maps beyond the four additional samples matched. |
+| `unmatched` | No map or generator matched. |
 
 One short test cannot cover every seed, country, camera angle, long-game strategy or production chain. If a design deliberately requires two starts, test with `mod_tool map` using two starts and play the result. The default four-start preview will still fail. To ship just that result, use `maps` like Narrows.
 

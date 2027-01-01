@@ -12,6 +12,7 @@ pub use glasnost_lua::SOURCE_LIMIT;
 use glasnost_map::Theater;
 pub use lua::check_script;
 pub use palette::Palette;
+pub use writer::{PreviewRole, PreviewRoles};
 
 /// Minimum supported public Lua contract, independent of AI scripts and saved games.
 pub const VERSION: i32 = 1;
@@ -176,6 +177,8 @@ impl std::fmt::Display for BiomeSlug {
 pub struct GeneratedMap {
     /// Encoded `.map` file bytes (100% independent of `biome` and `logs`).
     pub bytes: Vec<u8>,
+    /// Local picker metadata only. Never encoded into the map or shared layout.
+    pub preview_roles: PreviewRoles,
     /// Bounded developer log lines emitted via `map.log(...)`.
     pub logs: Vec<String>,
     /// Optional presentation-only biome slug declared via `map.biome(slug)`.
@@ -215,8 +218,10 @@ pub fn generate_with_metadata(
         return Err("The map needs a different theater".into());
     }
     let (field, logs, biome) = lua::draw_with_metadata(recipe, source, palette, allow_biome_call)?;
+    let (bytes, preview_roles) = writer::encode(&field, palette);
     Ok(GeneratedMap {
-        bytes: writer::encode(&field, palette),
+        bytes,
+        preview_roles,
         logs,
         biome,
     })

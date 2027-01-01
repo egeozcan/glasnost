@@ -269,6 +269,24 @@ pub(crate) struct DeclaredBiomeBinding {
     pub(crate) superseded_by_provider: Option<ProviderId>,
 }
 
+/// The exact declaration selected during generation, before the final biome lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GeneratorBinding {
+    pub(crate) key: String,
+    pub(crate) declaring_provider: ProviderId,
+    pub(crate) biome_id: BiomeSlug,
+}
+
+/// Exact design name first, then the supported aliases in lookup order.
+pub(crate) fn generator_keys(design_name: &str) -> impl Iterator<Item = String> {
+    let lower = design_name.to_ascii_lowercase();
+    let stripped = lower.strip_prefix("mod ").map(str::to_owned);
+    let prefixed = format!("mod {lower}");
+    std::iter::once(lower)
+        .chain(stripped)
+        .chain(std::iter::once(prefixed))
+}
+
 /// Winning biome resolution trace recorded on each `Session` for `mod_tool check`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedBiomeTrace {
@@ -307,6 +325,9 @@ pub(crate) struct ModTilesets {
     pub(crate) map_bindings: BTreeMap<String, (BiomeSlug, ProviderId)>,
     /// Effective generator bindings (`lowercase(design_name)` -> `(biome_id, declaring_provider)`).
     pub(crate) generator_bindings: BTreeMap<String, (BiomeSlug, ProviderId)>,
+    /// Set only on a match's private presentation catalogue for a generated
+    /// layout that was accepted on Auto and had no standalone Lua selection.
+    pub(crate) selected_generator: Option<GeneratorBinding>,
     /// Raw binding declarations preserved BEFORE deduplication for `mod_tool check`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) declared_bindings: Vec<DeclaredBiomeBinding>,
@@ -447,32 +468,22 @@ impl ModTilesets {
             by_id,
             map_bindings,
             generator_bindings,
+            selected_generator: None,
             declared_bindings,
         })
     }
 
     /// Look up a `generator_bindings` entry matching either exact normalized
     /// `design_name` or with `"Mod "` stripped/prefixed.
-    pub(crate) fn generator_binding(&self, design_name: &str) -> Option<(BiomeSlug, ProviderId)> {
-        let lower = design_name.to_ascii_lowercase();
-        if let Some((slug, provider)) = self.generator_bindings.get(&lower)
-            && self.by_id.contains_key(slug)
-        {
-            return Some((slug.clone(), *provider));
-        }
-        if let Some(stripped) = lower.strip_prefix("mod ")
-            && let Some((slug, provider)) = self.generator_bindings.get(stripped)
-            && self.by_id.contains_key(slug)
-        {
-            return Some((slug.clone(), *provider));
-        }
-        let prefixed = format!("mod {lower}");
-        if let Some((slug, provider)) = self.generator_bindings.get(&prefixed)
-            && self.by_id.contains_key(slug)
-        {
-            return Some((slug.clone(), *provider));
-        }
-        None
+    pub(crate) fn generator_binding(&self, design_name: &str) -> Option<GeneratorBinding> {
+        generator_keys(design_name).find_map(|key| {
+            let (slug, provider) = self.generator_bindings.get(&key)?;
+            self.by_id.contains_key(slug).then(|| GeneratorBinding {
+                key,
+                declaring_provider: *provider,
+                biome_id: slug.clone(),
+            })
+        })
     }
 
     /// Deterministic 5-step biome precedence (Section 0.2):
@@ -1763,7 +1774,11 @@ mod tests {
         // Generator binding matches raw and "Mod "-prefixed names.
         assert_eq!(
             merged.generator_binding("Mod Switchyard"),
-            Some((BiomeSlug::parse("ash").unwrap(), ProviderId::Package(0)))
+            Some(GeneratorBinding {
+                key: "switchyard".into(),
+                declaring_provider: ProviderId::Package(0),
+                biome_id: BiomeSlug::parse("ash").unwrap(),
+            })
         );
     }
 }

@@ -1915,12 +1915,19 @@ impl Client {
             self.active_mod()
                 .and_then(|m| m.compose_shared().ok().flatten())
         };
-        let presentation = self.build_presentation_content(
+        let mut presentation = self.build_presentation_content(
             shared_owned.as_deref(),
             selected_biome,
             Some(selected_label.clone()),
             false,
         );
+        if selected_origin == super::session::MapOrigin::Generated
+            && let Some(selected) = &self.generation.selected
+            && let Some(binding) = &selected.generator_binding
+            && let Some(tilesets) = &mut presentation.tilesets
+        {
+            Arc::make_mut(tilesets).selected_generator = Some(binding.clone());
+        }
         let Some(vfs) = self.vfs.take() else {
             self.shell.start_failed();
             return;

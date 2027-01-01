@@ -638,7 +638,20 @@ pub(crate) async fn load_with_content(
             map_warnings.push(w);
         }
         match resolved {
-            Some((bio, trace)) => (Some(bio), Some(trace)),
+            Some((bio, mut trace)) => {
+                // Generation already chose between exact and aliased keys. Retain
+                // that declaration independently of the final definition's provider.
+                if let Some(binding) = &tilesets.selected_generator
+                    && pres.selected_biome.as_ref() == Some(&binding.biome_id)
+                {
+                    trace.declaring_provider = Some(binding.declaring_provider);
+                    trace.binding_kind_and_key = (
+                        crate::game::mod_tileset::BiomeBindingKind::GeneratorBinding,
+                        binding.key.clone(),
+                    );
+                }
+                (Some(bio), Some(trace))
+            }
             None => (None, None),
         }
     } else {

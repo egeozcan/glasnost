@@ -3338,6 +3338,31 @@ impl Session {
         }
     }
 
+    /// The checker reads the complete loader results once before leaving.
+    /// Live draw and registration failures are separate from loader fallbacks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn art_diagnostics(&self) -> impl Iterator<Item = crate::art::ArtDiagnostic> {
+        let failures = self
+            .loaded
+            .live
+            .iter()
+            .flat_map(|live| &live.notes)
+            .filter(|note| crate::art::is_warning(note))
+            .map(|note| crate::art::ArtDiagnostic {
+                severity: crate::art::ArtSeverity::Error,
+                provider: None,
+                entry: None,
+                message: note.clone(),
+            });
+        self.loaded
+            .assets
+            .modern
+            .diagnostics
+            .iter()
+            .cloned()
+            .chain(failures)
+    }
+
     /// Art can fall back at import, during icon registration or on a live
     /// draw. Keep the menu message independent of the number of frames.
     pub(super) fn art_warning(&self) -> Option<&str> {

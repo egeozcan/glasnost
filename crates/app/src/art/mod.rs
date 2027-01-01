@@ -174,8 +174,34 @@ pub(crate) fn is_warning(message: &str) -> bool {
             .is_some_and(|(_, rest)| rest.starts_with(DIRECTORY))
 }
 
+/// Whether a declaration was rejected or kept with a supported fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtSeverity {
+    /// Valid entry with a presentation fallback.
+    Warning,
+    /// Rejected manifest or entry, or a failure to draw installed art.
+    Error,
+}
+
+/// One loader diagnostic before menu aggregation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ArtDiagnostic {
+    /// Classification assigned by the loader.
+    pub severity: ArtSeverity,
+    /// Package name, including for a single packaged layer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// One-based manifest entry, if applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry: Option<usize>,
+    /// Reason and affected target, without the menu's layer prefix.
+    pub message: String,
+}
+
 #[derive(Default, Debug, Clone)]
 pub(crate) struct Pack {
+    pub(crate) diagnostics: Vec<ArtDiagnostic>,
     pub(crate) sprites: BTreeMap<Vec<u8>, Sheet>,
     pub(crate) icons: BTreeMap<TypeRef, Arc<RgbaImage>>,
     /// Opt-in `version: 2` HD icons (`scale > 1`), kept alongside the 1× base
@@ -549,7 +575,8 @@ impl Entry {
         Ok(files)
     }
 
-    fn label(&self) -> String {
+    /// Full sanitized detail and, when needed, a shorter menu label.
+    fn labels(&self) -> (String, Option<String>) {
         let (kind, target, file) = match self {
             Self::Icon { icon, file, .. } => ("icon", icon, file),
             Self::Sprite(grid) => ("sprite", &grid.sprite, &grid.file),
@@ -569,7 +596,9 @@ impl Entry {
                 _ => s.into(),
             }
         }
-        format!("{kind} {}, {}", short(target), short(file))
+        let compact = (target.len() > 36 || file.len() > 36)
+            .then(|| format!("{kind} {}, {}", short(target), short(file)));
+        (format!("{kind} {target}, {file}"), compact)
     }
 }
 
@@ -668,8 +697,8 @@ pub(crate) fn fit_icon(image: &Arc<RgbaImage>, bounds: (i32, i32)) -> Arc<RgbaIm
 
 struct LayerLoader<'a, 'b> {
     files: Resources<'a>,
+    provider: Option<&'a str>,
     layer: Option<Arc<str>>,
-    log_warnings: bool,
     version: u32,
     import: &'a Import,
     assets: &'a Assets,
@@ -694,12 +723,30 @@ struct LayerLoader<'a, 'b> {
 }
 
 impl LayerLoader<'_, '_> {
+    fn diagnostic(&mut self, severity: ArtSeverity, entry: usize, message: String) {
+        self.pack.diagnostics.push(ArtDiagnostic {
+            severity,
+            provider: self.provider.map(str::to_owned),
+            entry: Some(entry),
+            message,
+        });
+    }
+
+    fn animation_fallback(&mut self, entry: usize, state: AnimState, reason: &str) {
+        let message = format!(
+            "{DIRECTORY} entry {entry} animation '{}' {reason}, using rest pose fallback",
+            state.as_str()
+        );
+        self.diagnostic(ArtSeverity::Warning, entry, message.clone());
+        self.warn(message);
+    }
+
     fn warn(&mut self, message: String) {
         let full = match &self.layer {
             Some(name) => format!("{name}: {message}"),
             None => message,
         };
-        if self.log_warnings {
+        if self.provider.is_none() {
             log::warn!("{full}");
         }
         self.warnings.push(full);
@@ -1048,10 +1095,7 @@ impl LayerLoader<'_, '_> {
                             .transpose()?;
 
                         for state in missing_states {
-                            self.warn(format!(
-                                "{DIRECTORY} entry {entry_num} animation '{}' clip not found, using rest pose fallback",
-                                state.as_str()
-                            ));
+                            self.animation_fallback(entry_num, state, "clip not found");
                         }
 
                         Model {
@@ -1092,10 +1136,7 @@ impl LayerLoader<'_, '_> {
                         let mut model_anims = ModelAnimations::default();
                         for (state, _) in anim_specs {
                             model_anims.set(state, ClipBinding::Missing);
-                            self.warn(format!(
-                                "{DIRECTORY} entry {entry_num} animation '{}' unsupported on OBJ model, using rest pose fallback",
-                                state.as_str()
-                            ));
+                            self.animation_fallback(entry_num, state, "unsupported on OBJ model");
                         }
                         let s2 = (size + 2) as usize;
                         Model {
@@ -1441,8 +1482,8 @@ impl Default for LoadBudgets {
 #[allow(clippy::too_many_arguments)]
 async fn load_layer<'a>(
     mut files: Resources<'a>,
-    layer_prefix: Option<&str>,
-    log_warnings: bool,
+    provider: Option<&'a str>,
+    prefix_layer: bool,
     import: &'a Import,
     assets: &'a Assets,
     rules: Option<&'a SimRules>,
@@ -1450,15 +1491,22 @@ async fn load_layer<'a>(
     pack: &mut Pack,
     warnings: &mut Vec<String>,
 ) {
+    let layer_prefix = provider.filter(|_| prefix_layer);
     let manifest = match files.read(MANIFEST).await.and_then(|b| manifest(&b)) {
         Ok(m) => m,
         Err(e) => {
             let msg = format!("{DIRECTORY}/{MANIFEST} ignored ({e}), using original art");
+            pack.diagnostics.push(ArtDiagnostic {
+                severity: ArtSeverity::Error,
+                provider: provider.map(str::to_owned),
+                entry: None,
+                message: msg.clone(),
+            });
             let full = match layer_prefix {
                 Some(name) => format!("{name}: {msg}"),
                 None => msg,
             };
-            if log_warnings {
+            if provider.is_none() {
                 log::warn!("{full}");
             }
             warnings.push(full);
@@ -1485,8 +1533,8 @@ async fn load_layer<'a>(
     let mut layer_sheet = start_sheet;
     let mut loader = LayerLoader {
         files,
+        provider,
         layer: layer_prefix.map(Arc::<str>::from),
-        log_warnings,
         version,
         import,
         assets,
@@ -1510,16 +1558,20 @@ async fn load_layer<'a>(
         let id = budgets.next_id;
         budgets.next_id += 1;
         let entry_num = i + 1;
-        let (label, result) = match serde_json::from_str::<Entry>(value.get()) {
-            Ok(entry) => (entry.label(), loader.install(id, entry_num, entry).await),
-            Err(_) => ("unknown target".into(), Err("invalid entry fields")),
+        let ((label, compact), result) = match serde_json::from_str::<Entry>(value.get()) {
+            Ok(entry) => (entry.labels(), loader.install(id, entry_num, entry).await),
+            Err(_) => (("unknown target".into(), None), Err("invalid entry fields")),
         };
         if let Err(e) = result {
             bad += 1;
+            let message = |target: &str| {
+                format!(
+                    "{DIRECTORY} entry {entry_num} skipped ({e}), keeping existing art ({target})"
+                )
+            };
+            loader.diagnostic(ArtSeverity::Error, entry_num, message(&label));
             if bad <= MAX_WARNINGS {
-                loader.warn(format!(
-                    "{DIRECTORY} entry {entry_num} skipped ({e}), keeping existing art ({label})"
-                ));
+                loader.warn(message(compact.as_deref().unwrap_or(&label)));
             }
         }
     }
@@ -1562,7 +1614,7 @@ pub(crate) async fn load(
         load_layer(
             picked,
             None,
-            true,
+            false,
             import,
             assets,
             rules,
@@ -1578,8 +1630,8 @@ pub(crate) async fn load(
     for (name, bundle) in bundles {
         load_layer(
             Resources::bundled(bundle),
-            multi.then_some(name.as_str()),
-            false,
+            Some(name),
+            multi,
             import,
             assets,
             rules,

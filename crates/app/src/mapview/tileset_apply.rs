@@ -305,6 +305,32 @@ pub(crate) fn biome_fog_uniform(ambiance: &BiomeAmbiance) -> [u8; 4] {
     ]
 }
 
+/// Remap classified ground before picker sampling and ambiance grading. Installed
+/// RGB previews have no reliable terrain classification and skip this step.
+pub(crate) fn remap_generated_preview(
+    rgb: &mut [u8],
+    roles: &glasnost_mapgen::PreviewRoles,
+    biome: &Biome,
+) {
+    use glasnost_mapgen::PreviewRole;
+    let colors = &biome.ambiance.minimap_colors;
+    if colors.is_empty() {
+        return;
+    }
+    roles.remap(rgb, |role| {
+        let role = match role {
+            PreviewRole::Clear => TerrainRole::Clear,
+            PreviewRole::Water => TerrainRole::Water,
+            PreviewRole::Road => TerrainRole::Road,
+            PreviewRole::Rough => TerrainRole::Rough,
+            PreviewRole::Green => TerrainRole::Green,
+            PreviewRole::Sand => TerrainRole::Sand,
+            PreviewRole::Ramp => TerrainRole::Ramp,
+        };
+        colors.get(&role).copied()
+    });
+}
+
 /// Applies the active biome's ambiance transform to a map preview RGBA buffer in place
 /// (for `client_maps.rs` `PREVIEW_IMAGE` decoding, leaving `.map` bytes & `map_id` untouched).
 pub(crate) fn preview_rgba_with_biome(rgba: &mut [u8], width: u32, height: u32, biome: &Biome) {

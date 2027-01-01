@@ -948,6 +948,42 @@ fn map_log_is_bounded_sanitized_and_never_changes_map_bytes_or_op_budget() {
 }
 
 #[test]
+fn preview_roles_preserve_unclassified_pixels_and_partial_coverage() {
+    // spec: S-0009 claim 24. Sidecar sampling follows the encoded RGB rows.
+    let r = recipe();
+    let source = r#"
+        map.require_version(1)
+        map.rect(-3, -3, 3, 3, "ore")
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    let generated = generate_with_metadata(r, source, &palette(r.theater), true).unwrap();
+    let doc = glasnost_ini::Document::parse(&generated.bytes, Default::default(), &mut Vec::new());
+    let preview = glasnost_convert::map::list_facts(&doc, Default::default())
+        .preview
+        .unwrap()
+        .decode();
+    let mut rgb = preview.rgb.clone();
+    generated.preview_roles.remap(&mut rgb, |_| None);
+    assert!(rgb == preview.rgb);
+    generated.preview_roles.remap(&mut rgb, |role| {
+        (role == PreviewRole::Clear).then_some([12, 24, 36])
+    });
+    let n = r.size as usize;
+    let at = |x: usize| (n + x) * preview.width as usize + 2 * (n + x);
+    let before = preview.rgb.as_chunks::<3>().0;
+    let after = rgb.as_chunks::<3>().0;
+    let ore = before[at(0)];
+    assert_eq!(after[at(0)], ore);
+    assert_eq!(after[at(10)], [12, 24, 36]);
+    assert_eq!(
+        after[at(3)],
+        [0, 1, 2].map(|i| ((3 * u16::from(ore[i]) + [12, 24, 36][i]) / 4) as u8)
+    );
+    assert_eq!(before[0], after[0]);
+}
+
+#[test]
 fn biome_slug_validation_and_map_biome_provenance() {
     assert_eq!(BiomeSlug::parse("volcanic").unwrap().as_str(), "volcanic");
     assert_eq!(

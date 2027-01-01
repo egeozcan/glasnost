@@ -580,6 +580,119 @@ fn touch_generator_from_picker_through_soft_keyboard_to_setup() {
 }
 
 #[test]
+fn generated_preview_remaps_minimap_roles_and_restores_auto() {
+    // spec: S-0009 claims 24 and 25. Local picker changes must preserve the
+    // original packed RGB and numbered start markers.
+    use crate::game::mod_package::tests::zip;
+
+    let package = zip(&[
+        ("mod.json", br#"{"schema":1,"name":"Palettes","client_only":true,"tilesets":"tilesets.json"}"#),
+        ("tilesets.json", br#"{"schema":1,"biomes":[
+            {"id":"alpha","name":"Alpha","ambiance":{"minimap_colors":{"clear":[8,72,16],"water":[24,40,208]}}},
+            {"id":"beta","name":"Beta","ambiance":{"minimap_colors":{"clear":[232,104,24],"water":[84,4,36]}}}
+        ]}"#),
+    ]);
+    let mut c = Client::new();
+    c.resize((960, 600));
+    c.lua_map = Some(Ok("map.require_version(1) map.rect(-3,-3,3,3,'water') \
+         map.start(20,0) map.start(-20,0) map.start(0,20) map.start(0,-20)"
+        .into()));
+    c.startup_mod = Some(ModLibrary::single(Arc::new(
+        ModPackage::parse(&package).unwrap(),
+    )));
+    c.mount(files());
+    finish(&mut c);
+    c.menu_press(MenuHit::Skirmish);
+    c.setup_press(SetupHit::OpenMaps);
+    press(&mut c, GenHit::Open);
+    let original = c.generation.draft.as_ref().unwrap().map.clone();
+    assert!(original.info.marks.is_some());
+    let auto = upload(&mut c);
+    let packed = original.info.preview.as_ref().unwrap().decode();
+    assert!(auto == maps::preview_rgba(&packed).rgba);
+
+    let mut first = None;
+    for (clear, water) in [
+        ([8u8, 72, 16], [24u8, 40, 208]),
+        ([232, 104, 24], [84, 4, 36]),
+    ] {
+        press(&mut c, GenHit::Biome(1));
+        let draft = &c.generation.draft.as_ref().unwrap().map;
+        assert!(draft.bytes == original.bytes);
+        assert_eq!(draft.hash, content_hash(&original.bytes));
+        assert_eq!(draft.info.marks, original.info.marks);
+        let decoded = c.previews.decoded(maps::DRAFT);
+        let n = decoded.h as usize / 2;
+        // The middle of the pond, clear ground, and the 3:1 shoreline.
+        let pixel =
+            |x: usize| decoded.rgba.as_chunks::<4>().0[(n + x) * decoded.w as usize + 2 * (n + x)];
+        assert_eq!(pixel(0), [water[0], water[1], water[2], 255]);
+        assert_eq!(pixel(10), [clear[0], clear[1], clear[2], 255]);
+        let edge = [0, 1, 2].map(|i| ((3 * u16::from(water[i]) + u16::from(clear[i])) / 4) as u8);
+        assert_eq!(pixel(3), [edge[0], edge[1], edge[2], 255]);
+        let expected = decoded.rgba.clone();
+        let uploaded = upload(&mut c);
+        assert!(uploaded == expected && uploaded != auto);
+        if let Some(alpha) = &first {
+            assert_ne!(&uploaded, alpha);
+        } else {
+            first = Some(uploaded);
+        }
+    }
+
+    press(&mut c, GenHit::Biome(1));
+    assert!(upload(&mut c) == auto);
+    press(&mut c, GenHit::Biome(1));
+    press(&mut c, GenHit::Use);
+    assert!(upload(&mut c) == first.unwrap());
+    let accepted = &c.generation.selected.as_ref().unwrap().map;
+    assert!(accepted.bytes == original.bytes);
+    assert_eq!(accepted.hash, original.hash);
+    assert_eq!(accepted.info.marks, original.info.marks);
+}
+
+#[test]
+fn manual_and_lua_biomes_do_not_credit_a_same_slug_generator_binding() {
+    use crate::game::{mod_package::tests::zip, mod_tileset::BiomeBindingKind};
+
+    let package = zip(&[
+        ("mod.json", br#"{"schema":1,"name":"Ash","client_only":true,"tilesets":"tilesets.json"}"#),
+        ("tilesets.json", br#"{"schema":1,"biomes":[{"id":"ash","name":"Ash"}],"generator_bindings":{"Custom":"ash"}}"#),
+    ]);
+    for lua in [true, false] {
+        let mut c = Client::new();
+        c.resize((960, 600));
+        let selection = if lua { "map.biome('ash')" } else { "" };
+        c.lua_map = Some(Ok(format!(
+            "map.require_version(1) {selection} for _, p in ipairs(map.ring(55)) do map.start(p.x,p.y) end"
+        )));
+        c.startup_mod = Some(ModLibrary::single(Arc::new(
+            ModPackage::parse(&package).unwrap(),
+        )));
+        c.mount(files());
+        finish(&mut c);
+        c.menu_press(MenuHit::Skirmish);
+        c.setup_press(SetupHit::OpenMaps);
+        press(&mut c, GenHit::Open);
+        let auto = c.generation.draft.as_ref().unwrap();
+        assert_eq!(auto.generator_binding.is_none(), lua);
+        if !lua {
+            press(&mut c, GenHit::Biome(1));
+        }
+        press(&mut c, GenHit::Use);
+        c.setup_press(SetupHit::Start_);
+        finish(&mut c);
+        let trace = c.session.as_ref().unwrap().resolved_biome_trace().unwrap();
+        assert_eq!(
+            trace.binding_kind_and_key.0,
+            BiomeBindingKind::ExplicitUiOrLua
+        );
+        assert_eq!(trace.declaring_provider, None);
+        assert_eq!(trace.biome_id.as_str(), "ash");
+    }
+}
+
+#[test]
 fn generator_biome_override_preserves_map_bytes_and_updates_preview() {
     use crate::game::mod_package::tests::zip;
 

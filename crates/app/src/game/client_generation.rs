@@ -43,12 +43,17 @@ pub struct Generated {
 /// generator preview can still be played if it exceeds the room limits.
 pub(super) struct Preview {
     pub(super) map: Arc<LocalMap>,
+    /// Projection metadata stays with this local draft or accepted preview.
+    /// Only the map itself is eligible for sharing.
+    pub(super) roles: glasnost_mapgen::PreviewRoles,
     pub(super) sharing: Result<FileInfo, String>,
     /// Original automatic biome choice from standalone Lua `map.biome(...)`
     /// or `tilesets.json` `generator_bindings`, kept separate from the UI's
     /// manual override so toggling back to `"Auto"` restores it on the same
     /// `.map` bytes.
     pub(super) auto_biome: Option<BiomeSlug>,
+    /// Auto's declaration while editing, retained on acceptance only if it won.
+    pub(super) generator_binding: Option<crate::game::mod_tileset::GeneratorBinding>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) logs: Vec<String>,
 }
@@ -101,8 +106,10 @@ impl Generation {
                     });
                     Preview {
                         map,
+                        roles: generated.preview_roles,
                         sharing,
                         auto_biome,
+                        generator_binding: None,
                         #[cfg(not(target_arch = "wasm32"))]
                         logs,
                     }
@@ -461,9 +468,10 @@ impl Client {
             Ok(mut m) => {
                 if m.auto_biome.is_none()
                     && let Some(ts) = tilesets.as_ref()
-                    && let Some((slug, _)) = ts.generator_binding(&design_name)
+                    && let Some(binding) = ts.generator_binding(&design_name)
                 {
-                    m.auto_biome = Some(slug);
+                    m.auto_biome = Some(binding.biome_id.clone());
+                    m.generator_binding = Some(binding);
                 }
                 let effective = manual.or_else(|| m.auto_biome.clone());
                 if let Some(map) = Arc::get_mut(&mut m.map) {
@@ -499,9 +507,13 @@ impl Client {
         let Some(setup) = &mut self.shell.setup else {
             return;
         };
-        let Some(m) = self.generation.draft.take() else {
+        let Some(mut m) = self.generation.draft.take() else {
             return;
         };
+        // A manual selection wins even if its slug equals the automatic one.
+        if self.generation.biome != 0 {
+            m.generator_binding = None;
+        }
         let index = install.maps.len() + self.generation.maps.len();
         // Every generated map shares this slot. A previous map's rules
         // error doesn't apply to the newly accepted bytes.

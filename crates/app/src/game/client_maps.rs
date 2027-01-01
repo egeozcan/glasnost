@@ -138,6 +138,11 @@ impl Previews {
     pub(super) fn kept(&self) -> usize {
         self.kept.len()
     }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn decoded(&self, at: usize) -> &Decoded {
+        &self.kept.iter().rev().find(|(k, _)| k.at == at).unwrap().1
+    }
 }
 
 /// The map picker's samples as RGBA, ready for upload.
@@ -421,7 +426,21 @@ impl Client {
             return;
         };
         // spec: S-0009 claim 24 and S-0012 claim 8 (the preview's pixels, read row by row from its expanded block; a short stream leaves the rest black)
-        let p = src.decode();
+        let mut p = src.decode();
+        let generated = if at == DRAFT {
+            self.generation.draft.as_ref()
+        } else if at == i.maps.len() + self.generation.maps.len() {
+            self.generation.selected.as_ref()
+        } else {
+            None
+        };
+        if let (Some(preview), Some(biome)) = (generated, biome.as_deref()) {
+            crate::mapview::tileset_apply::remap_generated_preview(
+                &mut p.rgb,
+                &preview.roles,
+                biome,
+            );
+        }
         let mut d = preview_rgba(&p);
         if let Some(biome) = biome {
             crate::mapview::tileset_apply::preview_rgba_with_biome(&mut d.rgba, d.w, d.h, &biome);
