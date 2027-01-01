@@ -10798,7 +10798,7 @@ fn ai_counts_scripted_output_after_summing_plants_even_during_temporary_blackout
                 assert_eq!(w.houses[0].econ.power.output, 0);
             }
             let plan = Script::new(h, fixture::plan());
-            assert_eq!(plan.plant_output(&w), expected);
+            assert_eq!(plan.own_summary(&w).plants.output(), expected);
             assert_eq!(power::plant_output(&w, h), expected);
             assert_eq!(plan.power_short(&w), expected <= drain);
             assert_eq!(power::short(&w, h), expected <= drain);
@@ -10808,6 +10808,90 @@ fn ai_counts_scripted_output_after_summing_plants_even_during_temporary_blackout
             );
             assert_eq!(power::short_after(&w, h, candidate), expected <= drain + 30);
         }
+    }
+}
+
+#[test]
+fn ai_applies_negative_offsets_after_pending_and_prospective_buildings() {
+    use crate::{power, scripted::Script};
+    use glasnost_sim::{econ::TypeRef, orders::Order};
+
+    // The existing plant produces 100 and the prospective foundry drains 30.
+    // A queued refinery drains another 40. A queued plant adds 100 instead.
+    let house = HouseId(0);
+    for (offset, drain, pending, expected_drain, short, after) in [
+        (-80, -100, None, 0, false, false),
+        (-80, -100, Some("REFINERY"), 0, false, false),
+        (-80, -50, Some("REFINERY"), 0, false, true),
+        (-80, -10, Some("REFINERY"), 30, true, true),
+        (-180, 0, Some("POWERPLANT"), -20, false, true),
+        (-220, 0, Some("POWERPLANT"), 0, true, true),
+    ] {
+        let mut w = skirmish_game(417).world;
+        testkit::spawn(&mut w, Kind::Building, "YARD", 0, fixture::at(-6, 0), 0);
+        testkit::spawn(
+            &mut w,
+            Kind::Building,
+            "POWERPLANT",
+            0,
+            fixture::at(0, 0),
+            0,
+        );
+        let rules = w.rules_arc();
+        let building = |name| TypeRef {
+            kind: Kind::Building,
+            index: rules.index_of(Kind::Building, name).unwrap(),
+        };
+        let foundry = building("FOUNDRY");
+        let plant = building("POWERPLANT");
+        let p = compile_v2(
+            &format!("house.set_power_offset(0, {offset}, {drain})"),
+            &["start"],
+            None,
+            false,
+        )
+        .unwrap();
+        let mut scripts = Scripts::new(&[p]).unwrap();
+        scripts.before_tick(&mut w, 417);
+        assert_eq!(scripts.faults().next(), None);
+        if let Some(name) = pending {
+            let item = building(name);
+            production::build(&mut w, house, item);
+            assert_eq!(
+                production::line_of(&w, house, item)
+                    .unwrap()
+                    .item
+                    .as_ref()
+                    .unwrap()
+                    .t,
+                item
+            );
+        }
+        let plan = Script::new(house, fixture::plan());
+        assert_eq!(power::coming_drain(&w, house), expected_drain);
+        assert_eq!(power::short(&w, house), short);
+        assert_eq!(plan.power_short(&w), short);
+        assert_eq!(power::short_after(&w, house, foundry), after);
+        assert_eq!(plan.power_short_after(&w, foundry), after);
+        let mut orders = vec![Order::Build { what: foundry }];
+        power::plant_first(&w, house, Some(plant), None, &mut orders);
+        assert_eq!(
+            orders,
+            [Order::Build {
+                what: if after { plant } else { foundry }
+            }]
+        );
+        // Compare both projections with the meter after the buildings appear.
+        if let Some(name) = pending {
+            testkit::spawn(&mut w, Kind::Building, name, 0, fixture::at(5, 0), 0);
+        }
+        glasnost_sim::econ::power::recalc(&mut w, house);
+        let meter = &w.houses[0].econ.power;
+        assert_eq!(meter.output <= meter.drain, short);
+        testkit::spawn(&mut w, Kind::Building, "FOUNDRY", 0, fixture::at(0, 5), 0);
+        glasnost_sim::econ::power::recalc(&mut w, house);
+        let meter = &w.houses[0].econ.power;
+        assert_eq!(meter.output <= meter.drain, after);
     }
 }
 
