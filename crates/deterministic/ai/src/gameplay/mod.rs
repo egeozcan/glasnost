@@ -47,12 +47,18 @@ pub fn required_by(replay: &Replay) -> bool {
 
 const API: &str = include_str!("api.lua"); // nocite: design: gameplay v1 helpers
 const EXT_API: &str = include_str!("api_ext.lua"); // nocite: design: gameplay v2 helpers
+// nocite: design: #634 gameplay HUD helpers
+const HUD_API: &str = include_str!("api_hud.lua");
 // nocite: design: immutable helper bytecode
 static PRELUDE: LazyLock<CompiledChunk> =
     LazyLock::new(|| glasnost_lua::compile(API, b"=api").expect("checked gameplay API"));
 // nocite: design: immutable v2 helper bytecode
 static EXT_PRELUDE: LazyLock<CompiledChunk> =
     LazyLock::new(|| glasnost_lua::compile(EXT_API, b"=api_ext").expect("checked gameplay v2 API"));
+// nocite: design: #634 immutable HUD helper bytecode
+static HUD_PRELUDE: LazyLock<CompiledChunk> = LazyLock::new(|| {
+    glasnost_lua::compile(HUD_API, b"=api_hud").expect("checked gameplay HUD API")
+});
 
 /// Optional v2 manifest options for a gameplay script.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,6 +73,8 @@ pub struct ProgramOptions {
     pub houses: bool,
     /// Suppress default elimination checks so scripts control match outcome.
     pub override_victory: bool,
+    /// Enable declarative mod HUD widgets and world-space indicators (v2, #634).
+    pub hud: bool,
 }
 
 impl ProgramOptions {
@@ -79,7 +87,7 @@ impl ProgramOptions {
     }
 
     fn has_v2_options(self) -> bool {
-        self.buildings || self.houses || self.override_victory
+        self.buildings || self.houses || self.override_victory || self.hud
     }
 }
 
@@ -95,6 +103,7 @@ pub struct Program {
     buildings: bool,
     houses: bool,
     override_victory: bool,
+    hud: bool,
     v2: bool,
     digest: [u8; 32], // nocite: SHA-256
 }
@@ -207,6 +216,12 @@ impl Program {
             if interests.contains(EventKind::ModAction) {
                 hash.update(b"\0glasnost-gameplay-mod_action\0");
             }
+            // nocite: design: #634 preserve exact v1/v2/mod_action digests when hud is false.
+            if options.hud {
+                hash.update(b"\0glasnost-gameplay-hud\0");
+                hash.update((HUD_API.len() as u32).to_le_bytes());
+                hash.update(HUD_API);
+            }
         }
         Ok(Self {
             chunk,
@@ -218,6 +233,7 @@ impl Program {
             buildings: options.buildings,
             houses: options.houses,
             override_victory: options.override_victory,
+            hud: options.hud,
             v2,
             digest: hash.finalize().into(),
         })
@@ -242,6 +258,11 @@ impl Program {
     /// Whether this program overrides default victory/elimination checks.
     pub fn override_victory(&self) -> bool {
         self.override_victory
+    }
+
+    /// Whether this program opts into declarative mod HUD widgets (#634).
+    pub fn hud(&self) -> bool {
+        self.hud
     }
 
     fn timer_due(&self, tick: i32) -> bool {
@@ -397,6 +418,69 @@ impl Scripts {
     /// Whether any installed program uses gameplay API v2.
     pub fn has_v2(&self) -> bool {
         self.programs.iter().any(|p| p.v2)
+    }
+
+    /// Whether any installed program opts into declarative mod HUD widgets (#634).
+    pub fn has_hud(&self) -> bool {
+        self.programs.iter().any(|p| p.hud)
+    }
+
+    /// Bitmask of opted-in HUD publishers (`0..MAX_SCRIPTS`).
+    pub fn hud_eligible_mask(&self) -> u8 {
+        self.programs.iter().enumerate().fold(
+            0u8,
+            |mask, (i, p)| if p.hud { mask | (1u8 << i) } else { mask },
+        )
+    }
+
+    /// Bitmask of opted-in HUD publishers that have not faulted.
+    pub fn hud_active_mask(&self) -> u8 {
+        self.programs
+            .iter()
+            .zip(&self.states)
+            .enumerate()
+            .fold(0u8, |mask, (i, (p, st))| {
+                if p.hud && st.fault.is_none() {
+                    mask | (1u8 << i)
+                } else {
+                    mask
+                }
+            })
+    }
+
+    /// Bitmask of opted-in HUD publishers subscribed to `EventKind::ModAction`.
+    pub fn hud_subscriber_mask(&self) -> u8 {
+        self.programs.iter().enumerate().fold(0u8, |mask, (i, p)| {
+            if p.hud && p.subscribes_mod_action() {
+                mask | (1u8 << i)
+            } else {
+                mask
+            }
+        })
+    }
+
+    /// Whether HUD publisher `index` could have committed a batch by `ticks`.
+    pub fn publisher_could_commit(&self, index: usize, ticks: i32) -> bool {
+        self.programs
+            .get(index)
+            .zip(self.states.get(index))
+            .is_some_and(|(p, st)| p.hud && st.could_commit_at(p, ticks))
+    }
+
+    /// Whether any opted-in HUD publisher could have committed a batch by `ticks`.
+    pub fn any_hud_could_commit(&self, ticks: i32) -> bool {
+        self.programs
+            .iter()
+            .zip(&self.states)
+            .any(|(p, st)| p.hud && st.could_commit_at(p, ticks))
+    }
+
+    /// Whether any subscribed HUD publisher could have published a choice card by `ticks`.
+    pub fn any_hud_choice_could_commit(&self, ticks: i32) -> bool {
+        self.programs
+            .iter()
+            .zip(&self.states)
+            .any(|(p, st)| p.hud && p.subscribes_mod_action() && st.could_commit_at(p, ticks))
     }
 
     /// Configured listeners, including programs that faulted before a save.
@@ -557,6 +641,7 @@ impl Scripts {
                 timed,
                 facts,
                 count,
+                publisher_index: index,
             };
             let prng_seed = derive_prng_seed(seed, index, &program.digest);
             let prior_prng = self.prng[index];
@@ -569,7 +654,8 @@ impl Scripts {
                 prior_prng,
             ) {
                 Ok(out) => {
-                    if !out.actions.is_empty() {
+                    let had_actions = !out.actions.is_empty();
+                    if had_actions {
                         mutated = true;
                         if program.v2 {
                             w.activate_object_cap();
@@ -578,6 +664,17 @@ impl Scripts {
                         for action in out.actions {
                             action.apply(w, &mut ctx);
                         }
+                    }
+                    let had_hud = if let Some(staged) = out.hud {
+                        glasnost_sim::mod_hud::commit_batch(w, staged);
+                        true
+                    } else {
+                        false
+                    };
+                    // Prune dangling unit/cell/choice HUD references after any
+                    // script batch that mutated the world (even non-HUD scripts).
+                    if w.mod_hud.is_some() && had_actions && !had_hud {
+                        glasnost_sim::mod_hud::prune(w);
                     }
                     self.states[index].memory = out.memory;
                     self.prng[index] = out.prng;
@@ -594,6 +691,9 @@ impl Scripts {
                     self.states[index].fault = Some((tick, fault));
                     if let Some(slot) = self.fault_details.get_mut(index) {
                         *slot = detail;
+                    }
+                    if program.hud {
+                        glasnost_sim::mod_hud::fault_publisher(w, index as u8);
                     }
                 }
             }

@@ -446,6 +446,7 @@ impl Script {
             buildings: self.buildings,
             houses: self.houses,
             override_victory: self.override_victory,
+            hud: self.hud,
         };
         match plan {
             Some(plan) => {

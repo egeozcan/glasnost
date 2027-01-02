@@ -280,6 +280,10 @@
           "override_victory": {
             "description": "Suppress default elimination checks so scripts control match outcomes (v2).",
             "type": "boolean", "default": false
+          },
+          "hud": {
+            "description": "Enable declarative mod HUD widgets and world indicators (v2).",
+            "type": "boolean", "default": false
           }
         },
         "if": {
@@ -293,7 +297,8 @@
             },
             "buildings": { "const": false },
             "houses": { "const": false },
-            "override_victory": { "const": false }
+            "override_victory": { "const": false },
+            "hud": { "const": false }
           }
         },
         "anyOf": [

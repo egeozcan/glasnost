@@ -536,6 +536,8 @@ struct Script {
     houses: bool,
     #[serde(default)]
     override_victory: bool,
+    #[serde(default)]
+    hud: bool,
 }
 
 #[derive(Deserialize)]
