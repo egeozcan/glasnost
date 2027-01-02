@@ -645,6 +645,7 @@ fn play(plan: &Plan) -> Played {
                     ticket: b.ticket,
                     build: b.build.clone(),
                     rules_hash: b.rules_hash.clone(),
+                    mission: None,
                 },
             );
             let mut b = Peer::new(b, &map, conn, true, net.t);
@@ -1015,6 +1016,7 @@ fn past_the_grace_period_the_house_surrenders_on_every_peer_on_one_tick() {
             ticket: b.ticket,
             build: b.build.clone(),
             rules_hash: b.rules_hash.clone(),
+            mission: None,
         },
     );
     net.t += LATENCY;
@@ -1128,6 +1130,7 @@ fn rejoin_msg(code: &str, slot: u8, ticket: [u8; 16], build: &str) -> ToRelay {
         ticket,
         build: build.into(),
         rules_hash: "rules-1".into(),
+        mission: None,
     }
 }
 

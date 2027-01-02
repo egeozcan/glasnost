@@ -2,7 +2,11 @@
 //! layout. The hub knows their sizes and identity, never their file paths.
 //! Receivers pull one small window at a time over the reliable lobby link.
 
+use std::collections::BTreeSet;
+
+use glasnost_sim::mission::{MissionKey, shared_inputs_digest};
 use glasnost_sim::mod_options::ModOptions;
+use glasnost_sim::world::{AiDifficulty, AiSeat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -177,6 +181,130 @@ impl Resume {
     }
 }
 
+/// Pinned co-op campaign mission offer bound inside [`Offer`] (`#631`).
+///
+/// Freezes the authoritative [`MissionKey`], packaged [`super::MapChoice`],
+/// and canonical [`glasnost_ui::setup::Setup`] so no unbound mutable selector
+/// exists in the lobby protocol.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionOffer {
+    /// Authoritative mission identity.
+    pub key: MissionKey,
+    /// Exact packaged map description (`starts`, public label, content hash).
+    pub map: super::MapChoice,
+    /// Exact canonical setup derived from the mission plan (no normalization).
+    pub setup: glasnost_ui::setup::Setup,
+}
+
+impl MissionOffer {
+    /// Validate mission-offer shape, shared ZIP digest and owner script
+    /// capability, and canonical co-op setup constraints before any
+    /// normalization or mutation.
+    // nocite: design #631 pinned mission offer validation
+    pub(crate) fn valid(&self, mods: &[ModInfo]) -> bool {
+        use glasnost_ui::setup::{MAX_SLOTS, MapEntry, Slot, SlotKind, TEAMS, rows};
+
+        if self.key.validate().is_err() || mods.is_empty() {
+            return false;
+        }
+        let digests: Vec<[u8; 32]> = mods.iter().map(|m| m.zip.digest).collect();
+        if shared_inputs_digest(&digests) != self.key.shared_inputs_digest {
+            return false;
+        }
+        if !mods
+            .iter()
+            .any(|m| m.zip.digest == self.key.owner_zip_sha256 && m.scripts.gameplay > 0)
+        {
+            return false;
+        }
+        if super::room::check_map(&self.map).is_err() {
+            return false;
+        }
+        let setup = &self.setup;
+        if setup.map != 0
+            || setup.option_layout_selected
+            || setup.credits != 0
+            || setup.units != 0
+            || setup.flags[0]
+            || setup.flags[2]
+            || !setup.fixes
+            || setup.speed >= super::room::SPEEDS
+        {
+            return false;
+        }
+        let map_rows = rows(Some(&MapEntry {
+            label: self.map.label.clone(),
+            starts: self.map.starts,
+        }));
+        let any_mod_ai = mods.iter().any(|m| m.scripts.ai);
+        let mut seen_ai = false;
+        let mut seen_closed = false;
+        let mut human_count = 0usize;
+        let mut ai_count = 0usize;
+        let mut human_team: Option<u8> = None;
+        let mut seen_starts = BTreeSet::new();
+
+        for (i, &slot) in setup.slots.iter().enumerate() {
+            if i >= map_rows || seen_closed {
+                if slot != Slot::closed() {
+                    return false;
+                }
+                seen_closed = true;
+                continue;
+            }
+            match slot.kind {
+                SlotKind::Closed => {
+                    if slot != Slot::closed() {
+                        return false;
+                    }
+                    seen_closed = true;
+                }
+                SlotKind::Human | SlotKind::Ai => {
+                    if slot.country.is_none() || slot.colour != Some(i as u8) {
+                        return false;
+                    }
+                    let Some(team) = slot.team else {
+                        return false;
+                    };
+                    if team == 0 || team > TEAMS {
+                        return false;
+                    }
+                    let Some(start) = slot.start else {
+                        return false;
+                    };
+                    if start >= self.map.starts || !seen_starts.insert(start) {
+                        return false;
+                    }
+                    if slot.kind == SlotKind::Human {
+                        if seen_ai || slot.ai != AiSeat::DEFAULT {
+                            return false;
+                        }
+                        human_count += 1;
+                        match human_team {
+                            None => human_team = Some(team),
+                            Some(t) if t != team => return false,
+                            Some(_) => {}
+                        }
+                    } else {
+                        seen_ai = true;
+                        ai_count += 1;
+                        if human_team == Some(team) {
+                            return false;
+                        }
+                        let allowed_script = slot.ai.script == AiSeat::DEFAULT_SCRIPT
+                            || (glasnost_ai::scripts::mod_ai_index(slot.ai.script).is_some()
+                                && any_mod_ai);
+                        if slot.ai.difficulty != AiDifficulty::Normal || !allowed_script {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        human_count >= 2 && ai_count >= 1 && (human_count + ai_count) <= map_rows.min(MAX_SLOTS)
+    }
+}
+
 /// Small enough for the normal room preview. The content is frozen until
 /// the last member leaves, independent of which member currently hosts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +317,8 @@ pub struct Offer {
     pub layout_binding: Option<LayoutBinding>,
     /// An exact saved game at the end of the stream, when resuming.
     pub resume: Option<Box<Resume>>,
+    /// Pinned co-op campaign mission offer, when hosting a campaign mission (`#631`).
+    pub mission: Option<Box<MissionOffer>>,
     /// Identity every member must confirm.
     pub id: ContentId,
 }
@@ -207,7 +337,7 @@ impl Offer {
         layout: Option<FileInfo>,
         resume: Option<Box<Resume>>,
     ) -> Option<Self> {
-        Self::build(mods, layout, None, resume)
+        Self::build(mods, layout, None, resume, None)
     }
 
     /// Freeze a generated layout and the options used for its preview.
@@ -216,7 +346,21 @@ impl Offer {
         layout: FileInfo,
         binding: LayoutBinding,
     ) -> Option<Self> {
-        Self::build(mods, Some(layout), Some(binding), None)
+        Self::build(mods, Some(layout), Some(binding), None, None)
+    }
+
+    /// Bind a fresh co-op campaign mission offer (`#631`).
+    pub fn with_mission(mods: Vec<ModInfo>, mission: MissionOffer) -> Option<Self> {
+        Self::build(mods, None, None, None, Some(Box::new(mission)))
+    }
+
+    /// Bind a saved co-op campaign mission resume offer (`#631`).
+    pub fn with_mission_resume(
+        mods: Vec<ModInfo>,
+        mission: MissionOffer,
+        resume: Box<Resume>,
+    ) -> Option<Self> {
+        Self::build(mods, None, None, Some(resume), Some(Box::new(mission)))
     }
 
     fn build(
@@ -224,12 +368,14 @@ impl Offer {
         layout: Option<FileInfo>,
         layout_binding: Option<LayoutBinding>,
         resume: Option<Box<Resume>>,
+        mission: Option<Box<MissionOffer>>,
     ) -> Option<Self> {
         let mut offer = Self {
             mods,
             layout,
             layout_binding,
             resume,
+            mission,
             id: [0; 32],
         };
         if !offer.valid_files() {
@@ -253,6 +399,11 @@ impl Offer {
             hash.update(b"glasnost room resume v1");
             hash.update(postcard::to_allocvec(resume).expect("a resume offer serializes"));
         }
+        if let Some(mission) = &self.mission {
+            // nocite: design #631 domain-separated mission offer identity suffix
+            hash.update(b"glasnost room mission v1");
+            hash.update(postcard::to_allocvec(mission).expect("a mission offer serializes"));
+        }
         hash.finalize().into()
     }
 
@@ -265,6 +416,7 @@ impl Offer {
                 self.mods.is_empty()
                     || self.layout.is_none()
                     || self.resume.is_some()
+                    || self.mission.is_some()
                     || b.options.is_empty()
                     || !generated_map(&b.map)
             })
@@ -275,6 +427,20 @@ impl Offer {
             || self.mods.is_empty() && self.layout.is_none() && self.resume.is_none()
         {
             return false;
+        }
+        if let Some(mission) = &self.mission {
+            if self.layout.is_some() || self.layout_binding.is_some() || !mission.valid(&self.mods)
+            {
+                return false;
+            }
+            if let Some(saved) = &self.resume
+                && (!saved.shared_scripts
+                    || saved.local_rules
+                    || saved.map != mission.map
+                    || saved.setup != mission.setup)
+            {
+                return false;
+            }
         }
         let mut remaining = MAX_ZIP;
         let mut programs = glasnost_ai::gameplay::MAX_SCRIPTS;

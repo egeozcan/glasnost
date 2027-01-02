@@ -8,6 +8,7 @@
 //! compares the same two values it refuses too.
 
 use glasnost_ai::lua;
+use glasnost_sim::mission::MissionKey;
 use glasnost_sim::mod_options::ModOptions;
 use glasnost_sim::save::Replay;
 use glasnost_sim::world::{GameSetup, HouseRole};
@@ -173,28 +174,47 @@ pub fn content_hash(bytes: &[u8]) -> String {
 /// The SHA-256 of the saved setup alone. Path reports already bind the
 /// actual strategy in their snapshot, which may use a local Lua file.
 pub fn setup_hash(setup: &GameSetup) -> String {
-    fingerprint(setup, None, &ModOptions::default())
+    fingerprint(setup, None, &ModOptions::default(), None)
 }
 
 /// Path report identity, including any immutable inputs outside GameSetup.
 pub fn replay_setup_hash(replay: &Replay) -> String {
-    fingerprint(&replay.setup, None, &replay.mod_options)
+    fingerprint(
+        &replay.setup,
+        None,
+        &replay.mod_options,
+        replay.mission.as_ref(),
+    )
 }
 
-fn fingerprint(setup: &GameSetup, program: Option<&lua::Program>, options: &ModOptions) -> String {
+fn fingerprint(
+    setup: &GameSetup,
+    program: Option<&lua::Program>,
+    options: &ModOptions,
+    mission: Option<&MissionKey>,
+) -> String {
     let mut hash = Sha256::new();
     hash.update(postcard::to_allocvec(setup).expect("a setup serializes"));
     if let Some(program) = program {
         hash.update(program.digest());
     }
-    finish_setup_hash(hash, options)
+    finish_setup_hash(hash, options, mission)
 }
 
-// Keep the original byte stream for games without options.
-fn finish_setup_hash(mut hash: Sha256, options: &ModOptions) -> String {
+// Keep the original byte stream for games without options or mission binding.
+fn finish_setup_hash(
+    mut hash: Sha256,
+    options: &ModOptions,
+    mission: Option<&MissionKey>,
+) -> String {
     if !options.is_empty() {
         hash.update(b"glasnost setup mod options v1");
         hash.update(postcard::to_allocvec(options).expect("mod options serialize"));
+    }
+    if let Some(key) = mission {
+        // nocite: design #631 domain-separated mission setup hash suffix
+        hash.update(b"glasnost setup mission v1");
+        hash.update(key.digest());
     }
     crate::sim::hex(&hash.finalize().into())
 }
@@ -237,9 +257,11 @@ impl StartInfo {
             params,
             &ModOptions::default(),
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn for_setup(
         build: &str,
         rules_hash: &str,
@@ -247,6 +269,7 @@ impl StartInfo {
         setup: &GameSetup,
         params: Params,
         options: &ModOptions,
+        mission: Option<&MissionKey>,
         shared: Option<(crate::lobby::content::ContentId, &str)>,
     ) -> Self {
         let slots = slots_of(setup);
@@ -256,7 +279,7 @@ impl StartInfo {
             hash.update(id);
             hash.update(postcard::to_allocvec(setup).expect("a setup serializes"));
             hash.update(replay_identity);
-            finish_setup_hash(hash, options)
+            finish_setup_hash(hash, options, mission)
         } else {
             let program = slots
                 .iter()
@@ -265,7 +288,7 @@ impl StartInfo {
                         && setup.ai_seat(usize::from(slot.house)).script == lua::ID
                 })
                 .then(lua::Program::bundled);
-            fingerprint(setup, program.as_ref(), options)
+            fingerprint(setup, program.as_ref(), options, mission)
         };
         Self {
             build: build.to_owned(),
@@ -297,8 +320,30 @@ impl StartInfo {
             &replay.setup,
             params,
             &replay.mod_options,
+            replay.mission.as_ref(),
             content.map(|id| (id, replay.rules_hash.as_str())),
         )
+    }
+
+    /// Canonical co-op mission match digest shared across every peer (`#631` R5).
+    ///
+    /// Binds the Hub-generated game `instance`, agreed room `content` ID,
+    /// authoritative `seed`, and the canonical [`StartInfo`] fields while
+    /// excluding local seat indices and private rejoin tickets.
+    // nocite: design #631 domain-separated co-op mission match digest
+    pub fn mission_match_digest(
+        &self,
+        instance: [u8; 16],
+        content: crate::lobby::content::ContentId,
+        seed: u32,
+    ) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"glasnost mission match v1\0");
+        h.update(instance);
+        h.update(content);
+        h.update(seed.to_le_bytes());
+        h.update(postcard::to_allocvec(self).expect("start info serializes"));
+        h.finalize().into()
     }
 
     /// Call once for a fresh offer with a layout binding, including when

@@ -28,10 +28,12 @@ pub mod content;
 pub mod room;
 pub mod wire;
 
+pub use content::MissionOffer;
 pub use room::{CHAT_CHARS, Room, Started, clean_chat};
 pub use wire::{
-    Begin, ChatLine, Edit, FromRelay, MAX_SIGNAL, MapChoice, MemberView, Offered, Part, Refusal,
-    RoomInfo, RoomView, Signal, Ticket, ToRelay, Value,
+    Begin, ChatLine, Edit, FromRelay, MAX_SIGNAL, MapChoice, MemberView, MissionAgreed,
+    MissionBegin, MissionDecision, MissionRejoin, MissionReport, MissionResultKind, NoMarkerKind,
+    Offered, Part, Refusal, RoomInfo, RoomView, Signal, Ticket, ToRelay, Value,
 };
 
 /// A member of a room: the relay's number for the member's connection.

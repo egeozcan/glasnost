@@ -17,8 +17,12 @@
 //! The format is our own: the magic `GRJN`, [`TRANSFER_VERSION`], then the
 //! [`Transfer`] in postcard (`// nocite: our own netcode`).
 
+use std::fmt;
+
 use glasnost_ai::game::Game;
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::session::{Catchup, Session};
 use crate::sim::{hash_from_hex, hex};
@@ -32,8 +36,9 @@ pub const TRANSFER_MAGIC: [u8; 4] = *b"GRJN";
 /// Version 2 (#488): a slot's life queues every drop reported after a
 /// readmission not yet run, not just one.
 /// Version 3 (M9): the sender's active play clock for results and saves.
+/// Version 4 (#631): optional bounded mission checkpoint history.
 // nocite: our own netcode
-pub const TRANSFER_VERSION: u8 = 3;
+pub const TRANSFER_VERSION: u8 = 4;
 
 /// The largest part, in bytes: a part's lobby message stays under the
 /// relay's message limit (64 KiB) with room for its header.
@@ -43,6 +48,245 @@ pub const PART_BYTES: usize = 60_000;
 /// The largest transfer a rejoining peer takes, in bytes.
 // nocite: our own netcode (far above a large map's save)
 pub const MAX_TRANSFER: usize = 64 * 1024 * 1024;
+
+/// Maximum number of recent periodic 32-byte state hashes carried in a
+/// [`MissionCheckpointHistory`] tail (`128 KiB` maximum, `#631` R2 P1).
+// nocite: design #631 bounded checkpoint suffix ring capacity
+pub const MAX_CHECKPOINT_TAIL: usize = 4096;
+
+// nocite: design #631 domain separator for rolling checkpoint chain seed
+const MISSION_CHAIN_SEED_DOMAIN: &[u8] = b"glasnost mission checkpoint seed v1\0";
+// nocite: design #631 domain separator for rolling checkpoint chain step fold
+const MISSION_CHAIN_FOLD_DOMAIN: &[u8] = b"glasnost mission checkpoint fold v1\0";
+// nocite: design #631 domain separator for GRJN v4 mission history integrity digest
+const MISSION_HISTORY_INTEGRITY_DOMAIN: &[u8] = b"glasnost mission history integrity v1\0";
+
+/// Initial rolling 32-byte checkpoint chain seed for a co-op campaign match
+/// (`#631` R5).
+pub fn mission_chain_seed(match_digest: [u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(MISSION_CHAIN_SEED_DOMAIN);
+    h.update(match_digest);
+    h.finalize().into()
+}
+
+/// Domain-separated fold of one periodic checkpoint hash into the rolling
+/// 32-byte mission chain (`#631` R5/R2 P1).
+///
+/// `frame` is the absolute completed session frame count at which `hash` was
+/// sampled (`(checkpoint_index + 1) * hash_every`).
+pub fn fold_checkpoint(prev: [u8; 32], frame: u32, hash: Hash) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(MISSION_CHAIN_FOLD_DOMAIN);
+    h.update(prev);
+    h.update(frame.to_le_bytes());
+    h.update(hash);
+    h.finalize().into()
+}
+
+/// Domain-separated integrity digest binding a transferred
+/// [`MissionCheckpointHistory`] to `save_hash` and `catchup.ran` (`#631` R5).
+pub fn mission_history_integrity(
+    match_digest: [u8; 32],
+    count: u32,
+    chain: [u8; 32],
+    prefix: [u8; 32],
+    tail: &[Hash],
+    save_hash: Hash,
+    ran: u32,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(MISSION_HISTORY_INTEGRITY_DOMAIN);
+    h.update(match_digest);
+    h.update(count.to_le_bytes());
+    h.update(chain);
+    h.update(prefix);
+    h.update((tail.len() as u32).to_le_bytes());
+    for entry in tail {
+        h.update(entry);
+    }
+    h.update(save_hash);
+    h.update(ran.to_le_bytes());
+    h.finalize().into()
+}
+
+fn de_checkpoint_tail<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Hash>, D::Error> {
+    struct TailVisitor;
+    impl<'de> Visitor<'de> for TailVisitor {
+        type Value = Vec<Hash>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "at most {MAX_CHECKPOINT_TAIL} checkpoint hashes")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            if let Some(hint) = seq.size_hint()
+                && hint > MAX_CHECKPOINT_TAIL
+            {
+                return Err(de::Error::custom(format!(
+                    "checkpoint tail length {hint} exceeds {MAX_CHECKPOINT_TAIL}"
+                )));
+            }
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_CHECKPOINT_TAIL);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(hash) = seq.next_element::<Hash>()? {
+                if out.len() >= MAX_CHECKPOINT_TAIL {
+                    return Err(de::Error::custom(format!(
+                        "checkpoint tail exceeds {MAX_CHECKPOINT_TAIL}"
+                    )));
+                }
+                out.push(hash);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(TailVisitor)
+}
+
+/// Bounded periodic checkpoint chain history carried in GRJN v4 transfers for
+/// co-op campaign missions (`#631` R5 / R2 P1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionCheckpointHistory {
+    /// Common match digest (`StartInfo::mission_match_digest`).
+    pub match_digest: [u8; 32],
+    /// Total periodic checkpoints folded from frame zero (`catchup.ran / hash_every`).
+    pub count: u32,
+    /// Rolling chain digest after all `count` checkpoints.
+    pub chain: [u8; 32],
+    /// Rolling chain digest immediately before `tail[0]` (equals seed when
+    /// `tail.len() == count`).
+    pub prefix: [u8; 32],
+    /// Suffix of the last `min(count, MAX_CHECKPOINT_TAIL)` periodic state
+    /// hashes, oldest first.
+    #[serde(deserialize_with = "de_checkpoint_tail")]
+    pub tail: Vec<Hash>,
+    /// Integrity digest binding `(match_digest, count, chain, prefix, tail,
+    /// save_hash, catchup.ran)`.
+    pub integrity: [u8; 32],
+}
+
+impl MissionCheckpointHistory {
+    /// Compute and attach the integrity digest for `(save_hash, ran)`.
+    pub fn with_integrity(mut self, save_hash: Hash, ran: u32) -> Self {
+        self.integrity = mission_history_integrity(
+            self.match_digest,
+            self.count,
+            self.chain,
+            self.prefix,
+            &self.tail,
+            save_hash,
+            ran,
+        );
+        self
+    }
+
+    /// Validate structural invariants that do not depend on `hash_every`:
+    /// canonical tail length, seed prefix when tail covers from frame zero,
+    /// zero-count chain identity, and integrity digest binding.
+    pub fn validate_structural(&self, save_hash: Hash, ran: u32) -> Result<(), RejoinError> {
+        let expected_tail = (self.count as usize).min(MAX_CHECKPOINT_TAIL);
+        if self.tail.len() != expected_tail {
+            return Err(RejoinError::Format(format!(
+                "mission checkpoint tail length {} does not match count {}",
+                self.tail.len(),
+                self.count
+            )));
+        }
+        let seed = mission_chain_seed(self.match_digest);
+        if self.tail.len() == self.count as usize && self.prefix != seed {
+            return Err(RejoinError::Format(
+                "mission checkpoint prefix does not match match seed".into(),
+            ));
+        }
+        if self.count == 0 && self.chain != seed {
+            return Err(RejoinError::Format(
+                "zero-checkpoint mission chain does not match match seed".into(),
+            ));
+        }
+        let expected_integrity = mission_history_integrity(
+            self.match_digest,
+            self.count,
+            self.chain,
+            self.prefix,
+            &self.tail,
+            save_hash,
+            ran,
+        );
+        if self.integrity != expected_integrity {
+            return Err(RejoinError::Format(
+                "mission checkpoint history integrity mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Full validation against `hash_every`, `expected_match_digest`,
+    /// `save_hash`, and `catchup.ran`, including exact chain recomputation
+    /// from `prefix` and `tail` using absolute session frame numbers.
+    pub fn validate(
+        &self,
+        hash_every: u32,
+        expected_match_digest: [u8; 32],
+        save_hash: Hash,
+        ran: u32,
+    ) -> Result<(), RejoinError> {
+        if hash_every == 0 {
+            return Err(RejoinError::Format(
+                "mission checkpoint hash_every must be nonzero".into(),
+            ));
+        }
+        if self.match_digest != expected_match_digest {
+            return Err(RejoinError::Format(
+                "mission checkpoint match digest mismatch".into(),
+            ));
+        }
+        if self.count != ran / hash_every {
+            return Err(RejoinError::Format(format!(
+                "mission checkpoint count {} disagrees with ran {ran} / {hash_every}",
+                self.count
+            )));
+        }
+        self.validate_structural(save_hash, ran)?;
+        let Some(recomputed) = self.digest_at(self.count, hash_every) else {
+            return Err(RejoinError::Format(
+                "mission checkpoint frame arithmetic overflow".into(),
+            ));
+        };
+        if recomputed != self.chain {
+            return Err(RejoinError::Format(
+                "mission checkpoint chain recomputation mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Recompute the rolling checkpoint chain digest at checkpoint count `c`
+    /// (`0 <= c <= self.count`) when `c` lies within the retained overlap
+    /// `[self.count - self.tail.len(), self.count]` (or `c == 0`). Returns
+    /// `None` if `c` is ahead of `self.count`, falls before the retained tail
+    /// window, or overflows frame arithmetic.
+    pub fn digest_at(&self, c: u32, hash_every: u32) -> Option<[u8; 32]> {
+        if hash_every == 0 || c > self.count {
+            return None;
+        }
+        if c == 0 {
+            return Some(mission_chain_seed(self.match_digest));
+        }
+        let tail_len = u32::try_from(self.tail.len()).ok()?;
+        let start_idx = self.count.checked_sub(tail_len)?;
+        if c < start_idx {
+            return None;
+        }
+        let mut acc = self.prefix;
+        let steps = (c - start_idx) as usize;
+        for (i, &h) in self.tail[..steps].iter().enumerate() {
+            let idx = start_idx.checked_add(i as u32)?;
+            let frame = idx.checked_add(1)?.checked_mul(hash_every)?;
+            acc = fold_checkpoint(acc, frame, h);
+        }
+        Some(acc)
+    }
+}
 
 /// What a rejoining peer is sent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +300,9 @@ pub struct Transfer {
     /// Active time in 16-ms units at capture, zero for a headless peer.
     /// Presentation only (S-0414 claim 23). Never used for lockstep.
     pub clock_units: i64,
+    /// Bounded mission checkpoint history, present iff this transfer belongs
+    /// to a co-op campaign mission (`#631`).
+    pub mission_history: Option<MissionCheckpointHistory>,
 }
 
 /// Why a transfer cannot be used.
@@ -94,17 +341,33 @@ impl std::error::Error for RejoinError {}
 
 impl Transfer {
     /// The transfer of a serving peer: its session's catch-up and its game
-    /// after the same ticks. `None` before the session runs.
+    /// after the same ticks. `None` before the session runs or when mission
+    /// history presence disagrees with `game.mission_key()`.
     pub fn of(session: &Session, game: &Game) -> Option<Self> {
+        if game.mission_key().is_some() != session.has_mission_history() {
+            return None;
+        }
         let catchup = session.catch_up()?;
         // design: perf (#565) the save and the hash from one serialization of the state
         let (save, hash) = game.save_and_state_hash();
         let hash = hash_from_hex(&hash)?;
+        let mission_history = session.mission_checkpoint_history_for(hash);
+        if let Some(ref history) = mission_history {
+            history
+                .validate(
+                    session.params().hash_every,
+                    history.match_digest,
+                    hash,
+                    catchup.ran,
+                )
+                .ok()?;
+        }
         Some(Self {
             catchup,
             hash,
             save,
             clock_units: 0,
+            mission_history,
         })
     }
 
@@ -118,6 +381,9 @@ impl Transfer {
 
     /// Reads a transfer. Never panics on hostile bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, RejoinError> {
+        if bytes.len() > MAX_TRANSFER {
+            return Err(RejoinError::Format("transfer exceeds maximum size".into()));
+        }
         let head = TRANSFER_MAGIC.len() + 1;
         if bytes.len() < head || bytes[..TRANSFER_MAGIC.len()] != TRANSFER_MAGIC {
             return Err(RejoinError::Format("no transfer header".into()));
@@ -136,7 +402,31 @@ impl Transfer {
                 rest.len()
             )));
         }
+        if let Some(ref history) = t.mission_history {
+            history.validate_structural(t.hash, t.catchup.ran)?;
+        }
         Ok(t)
+    }
+
+    /// Validate that this transfer carries a valid mission checkpoint history
+    /// matching `(hash_every, expected_match_digest)` before loading the save.
+    pub fn validate_mission_history(
+        &self,
+        hash_every: u32,
+        expected_match_digest: [u8; 32],
+    ) -> Result<&MissionCheckpointHistory, RejoinError> {
+        let Some(ref history) = self.mission_history else {
+            return Err(RejoinError::Format(
+                "missing mission checkpoint history".into(),
+            ));
+        };
+        history.validate(
+            hash_every,
+            expected_match_digest,
+            self.hash,
+            self.catchup.ran,
+        )?;
+        Ok(history)
     }
 
     /// Loads the game under the rejoining peer's own rules and tile
@@ -149,12 +439,21 @@ impl Transfer {
     /// A room resumed from disk starts a new frame sequence at zero.
     /// Its simulation still counts all ticks from the original match.
     pub fn load_at(&self, like: &Game, base: u32) -> Result<Game, RejoinError> {
+        if like.mission_key().is_some() != self.mission_history.is_some() {
+            return Err(RejoinError::Format(
+                "mission transfer history presence disagrees with local game".into(),
+            ));
+        }
+        if let Some(ref history) = self.mission_history {
+            history.validate_structural(self.hash, self.catchup.ran)?;
+        }
         let g = crate::sim::load_snapshot(like, &self.save).map_err(RejoinError::Load)?;
         // A Lua replay binds the strategy and public map summary as well
         // as the rules. Check against the rejoining peer's own game.
         if g.replay().rules_hash != like.replay().rules_hash
             || g.replay().mod_options != like.replay().mod_options
             || g.replay().setup != like.replay().setup
+            || g.mission_key() != like.mission_key()
         {
             return Err(RejoinError::Load("replay inputs differ".into()));
         }
@@ -175,6 +474,24 @@ impl Transfer {
             });
         }
         Ok(g)
+    }
+
+    /// Validate full mission checkpoint history against `(hash_every,
+    /// expected_match_digest)` and load the saved mission game at `base`.
+    pub fn load_mission_at(
+        &self,
+        like: &Game,
+        base: u32,
+        hash_every: u32,
+        expected_match_digest: [u8; 32],
+    ) -> Result<Game, RejoinError> {
+        if like.mission_key().is_none() {
+            return Err(RejoinError::Format(
+                "local game is not a campaign mission".into(),
+            ));
+        }
+        self.validate_mission_history(hash_every, expected_match_digest)?;
+        self.load_at(like, base)
     }
 }
 
